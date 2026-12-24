@@ -115,6 +115,7 @@ pub(crate) struct ParaRec {
 /// only links to it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ImageRec {
+    pub style: u32,
     pub data: u32,
     pub xform: u32,
     /// Left, bottom, width and height before `xform`, in y-up points.
@@ -1216,7 +1217,7 @@ fn paragraph(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
 
 /// Version 9 added the id of a format name before the data list, and the name itself at the end.
 fn image_import(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
-    let _style = x.c.id()?;
+    let style = x.c.id()?;
     let _parent = x.c.id()?;
     if x.version > 3 {
         x.c.skip(4)?;
@@ -1236,7 +1237,7 @@ fn image_import(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     if x.version >= 11 {
         x.c.skip(2)?;
     }
-    Ok(Rec::Image(ImageRec { data, xform, b }))
+    Ok(Rec::Image(ImageRec { style, data, xform, b }))
 }
 
 fn swf_import(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {

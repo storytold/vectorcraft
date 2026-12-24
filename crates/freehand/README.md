@@ -20,7 +20,7 @@ per inch, with every transform composed. It does not write FreeHand files.
 | Linear gradients (`TaperedFillX` with a stop list) and radial gradients (`RadialFillX`) | linear and radial gradients, when a shown object uses them |
 | Text blocks (`TextColumn`, `TextInPath`, `TFOnPath`) | text, best effort: string, font name, size, box, orientation, scale and colour |
 | Symbol instances | the symbol's artwork, with the instance matrix |
-| Placed images whose file is stored in the drawing (`ImageImport`) | embedded images, with their size, scale, rotation, skew and reflection. The picture keeps its own colors: a color applied to a black-and-white or gray image is not applied |
+| Placed images whose file is stored in the drawing (`ImageImport`) | embedded images, with their size, scale, rotation, skew and reflection. The picture keeps its own colors: a color given to a black-and-white or gray image is left off, with a warning. A photo's orientation tag does not turn it in its box, which is VectorCraft's own rule |
 
 Y-up page space is flipped so each page's top-left is the artboard's origin.
 
@@ -32,7 +32,8 @@ Files with text effects (`TextEffs`), and FreeHand 8 files with text on a path
 (`PathTextLineInfo`), are refused, because the size of those records is not confirmed.
 So are FreeHand 8 and 9 files with a contour gradient (`ContourFill`, `NewContourFill`).
 Placed images are left out when the drawing only links to them, when they have no size, or when
-VectorCraft does not read their format. Placed Flash movies (`SwfImport`) are left out. Tile fills are left unfilled. Pattern
+they are damaged or in a format VectorCraft does not read. A shape filled with such an image shows
+its own fill. Placed Flash movies (`SwfImport`) are left out. Tile fills are left unfilled. Pattern
 fills and pattern strokes become their solid colour. Procedure (custom) paints and PostScript
 paints become a solid colour. Lens fills become a flat colour (or nothing, for magnify and
 invert). Conic gradients become linear. Contour gradients become radial. Tapered gradients
@@ -168,7 +169,9 @@ A compound path's children spend the same object budget and the same geometry bu
 as any other path, before their points are allocated. Layer names, gradient stops and dash arrays share an additional attribute byte budget of 256 MiB. The text budget covers expanded text,
 run metadata and storage needed to resolve UTF-16 offsets. A spent budget keeps the runs
 already read. The files of placed images share 256 MiB when they are joined from their pieces, and a
-file that several images show is joined once. An image past that budget is left out with a warning.
+file that several images show is joined once. The engine decodes each file once, and the images of
+one drawing share an allowance of decoded pixels (`IMAGE_BYTES`). An image past either budget is
+left out with a warning.
 Record-graph cycles,
 a symbol whose art contains that symbol, style chains and group nesting stop at 64 levels in
 this crate; the engine then merges anything past its own document depth, the same way it does

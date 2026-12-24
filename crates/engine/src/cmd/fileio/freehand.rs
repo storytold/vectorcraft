@@ -13,12 +13,17 @@ use vectorcraft_doc::text::{CharStyle, TextKind, TextObject, TextRun};
 use vectorcraft_doc::{Artboard, Document, ImageObject, LayerColor, Node, NodeKind};
 use vectorcraft_freehand::{self as fh, Fill, Item, Path as FhPath, Rgba, Stroke};
 
-use super::load::{err, raster_image};
+use super::load::{err, header_layout, is_raster_image, raster_image};
 use crate::Result;
+use crate::cmd::links::{kept_unread, readable_and_kept};
+
+/// Bytes the images of one drawing may take together, decoded as RGBA. A small file can name
+/// many highly compressed images.
+const IMAGE_BYTES: u64 = 2 * vectorcraft_doc::MAX_RASTER_ALLOC;
 
 pub(super) fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
     let drawn = fh::read(bytes, fh::Limits::default()).map_err(|e| err(e.to_string()))?;
-    let mut b = Builder { doc: Document::new(612.0, 792.0), warnings: Vec::new(), layer: 0, images: HashMap::new() };
+    let mut b = Builder::new(Document::new(612.0, 792.0));
     b.document(&drawn);
     b.doc.limit_depth_noting(&mut b.warnings);
     let mut warnings: Vec<String> = drawn.warnings.iter().map(|w| format!("FreeHand: {w}.")).collect();
@@ -30,12 +35,32 @@ struct Builder {
     doc: Document,
     warnings: Vec<String>,
     layer: u8,
-    /// Stored images by the address of their file's bytes, which the drawing keeps alive: the key
-    /// and the size in pixels, or `None` when the file could not be read.
-    images: HashMap<usize, Option<(String, u32, u32)>>,
+    /// Stored images by the address of their file's bytes, which the drawing keeps alive, or why
+    /// one was left out.
+    images: HashMap<usize, std::result::Result<Stored, &'static str>>,
+    /// What is left of [`IMAGE_BYTES`].
+    image_bytes: u64,
+    /// Placed images left out so far.
+    images_lost: usize,
+}
+
+/// A decoded image file.
+#[derive(Clone)]
+struct Stored {
+    key: String,
+    width: u32,
+    height: u32,
+    /// From the picture as it is shown to the picture as the file stores it, both in a unit square.
+    turn: Affine,
+    /// Whether the file is black-and-white or gray, so that the drawing can give it a color.
+    gray: bool,
 }
 
 impl Builder {
+    fn new(doc: Document) -> Self {
+        Self { doc, warnings: Vec::new(), layer: 0, images: HashMap::new(), image_bytes: IMAGE_BYTES, images_lost: 0 }
+    }
+
     fn warn(&mut self, w: &str) {
         if !self.warnings.iter().any(|x| x == w) {
             self.warnings.push(w.to_string());
@@ -100,9 +125,14 @@ impl Builder {
                 Some(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: false })))
             }
             Item::ClipGroup { clip, children } => {
+                let lost = self.images_lost;
                 let mut nodes = Vec::new();
                 nodes.push(self.path_node(clip, true, false));
                 nodes.extend(children.iter().filter_map(|k| self.item(k)));
+                if self.images_lost > lost && nodes.iter().skip(1).all(|n| draws_nothing(n)) {
+                    // The shape shows its own paint in place of the image it lost.
+                    return Some(self.path_node(clip, false, true));
+                }
                 Some(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Group { children: nodes, clip: true })))
             }
             Item::Compound(path) => Some(self.compound(path)),
@@ -112,35 +142,64 @@ impl Builder {
         }
     }
 
-    /// A placed image, embedded. Instances of one image file share the stored image, which is
-    /// decoded once.
+    /// A placed image, embedded, or a warning that says why it was left out.
     fn image(&mut self, image: &fh::Image) -> Option<Arc<Node>> {
+        let node = self.image_node(image);
+        node.map_err(|why| {
+            self.images_lost += 1;
+            self.warn(why);
+        })
+        .ok()
+    }
+
+    fn image_node(&mut self, image: &fh::Image) -> std::result::Result<Arc<Node>, &'static str> {
+        // Instances of one image file share the stored image, which is decoded once.
         let file = image.file.as_ptr() as usize;
-        let stored = match self.images.get(&file) {
+        let Stored { key, width, height, turn, gray } = match self.images.get(&file) {
             Some(stored) => stored.clone(),
             None => {
-                let stored = raster_image(&image.file).ok().map(|r| {
-                    self.doc.images.entry(r.key.clone()).or_insert(r.blob);
-                    (r.key, r.width, r.height)
-                });
+                let stored = self.store(&image.file);
                 self.images.insert(file, stored.clone());
                 stored
             }
-        };
-        let Some((key, width, height)) = stored else {
-            self.warn("a placed image in a format that could not be read was left out");
-            return None;
-        };
+        }?;
         // The pixel grid fills the parallelogram the file places the picture in.
         let (w, h) = (f64::from(width.max(1)), f64::from(height.max(1)));
-        let xf = Affine::new([image.right[0] / w, image.right[1] / w, image.down[0] / h, image.down[1] / h, image.origin[0], image.origin[1]]);
+        let place = Affine::new([image.right[0], image.right[1], image.down[0], image.down[1], image.origin[0], image.origin[1]]);
+        let xf = place * turn * Affine::scale_non_uniform(1.0 / w, 1.0 / h);
         let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| xf * Point::new(x, y));
         if !corners.iter().all(|p| p.x.abs() <= crate::MAX_COORD && p.y.abs() <= crate::MAX_COORD) {
-            self.warn("a placed image outside the drawing area was left out");
-            return None;
+            return Err("a placed image outside the drawing area was left out");
+        }
+        if gray && image.color.is_some_and(|c| c.r > 0.0 || c.g > 0.0 || c.b > 0.0) {
+            self.warn("the color of a black-and-white or gray image was left off");
         }
         let object = ImageObject { key, width, height, xf, link: None, placement: Default::default(), pixels: None };
-        Some(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Image(Box::new(object)))))
+        Ok(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Image(Box::new(object)))))
+    }
+
+    /// `file` decoded into the document's images, within what is left of [`IMAGE_BYTES`].
+    fn store(&mut self, file: &[u8]) -> std::result::Result<Stored, &'static str> {
+        let rgba = |w: u32, h: u32| u64::from(w) * u64::from(h) * 4;
+        let known = header_layout(file).map(|(_, w, h, _)| rgba(w, h));
+        if self.image_bytes == 0 || known.is_some_and(|bytes| bytes > self.image_bytes) {
+            return Err("placed images past the safety limit were left out");
+        }
+        let read = raster_image(file).and_then(|mut r| {
+            r.blob = readable_and_kept(r.blob, kept_unread(file), false)?;
+            Ok(r)
+        });
+        let used = match (&read, known) {
+            (_, Some(bytes)) => bytes,
+            (Ok(r), None) => rgba(r.width, r.height),
+            // How much a damaged file made the decoder do is not known.
+            (Err(_), None) if is_raster_image(file) => vectorcraft_doc::MAX_RASTER_ALLOC,
+            (Err(_), None) => 0,
+        };
+        self.image_bytes = self.image_bytes.saturating_sub(used);
+        let r = read.map_err(|_| "a placed image that is damaged or in a format that could not be read was left out")?;
+        self.doc.images.entry(r.key.clone()).or_insert(r.blob);
+        Ok(Stored { key: r.key, width: r.width, height: r.height, turn: stored_turn(file), gray: is_gray(file) })
     }
 
     fn path_node(&mut self, path: &FhPath, clipping: bool, painted: bool) -> Arc<Node> {
@@ -231,6 +290,36 @@ impl Builder {
     }
 }
 
+/// Whether `n` is a group with no art in it. A clipping path alone is not art.
+fn draws_nothing(n: &Node) -> bool {
+    let NodeKind::Group { children, clip } = &n.kind else { return false };
+    children.iter().skip(usize::from(*clip)).all(|n| draws_nothing(n))
+}
+
+/// From a unit square of the picture as [`raster_image`] turns it (a photo's orientation tag) to
+/// one of the picture as the file stores it. The drawing's box is taken as the stored picture's.
+fn stored_turn(file: &[u8]) -> Affine {
+    use craft_image_codecs::Format as F;
+    let turned = matches!(craft_image_codecs::detect(file), Some(F::Png | F::Jpeg | F::Gif | F::WebP | F::Tiff));
+    let tag = turned.then(|| vectorcraft_doc::cmyk::exif_orientation(file)).flatten().map_or(1, |o| o.to_exif());
+    Affine::new(match tag {
+        2 => [-1.0, 0.0, 0.0, 1.0, 1.0, 0.0],
+        3 => [-1.0, 0.0, 0.0, -1.0, 1.0, 1.0],
+        4 => [1.0, 0.0, 0.0, -1.0, 0.0, 1.0],
+        5 => [0.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+        6 => [0.0, -1.0, 1.0, 0.0, 0.0, 1.0],
+        7 => [0.0, -1.0, -1.0, 0.0, 1.0, 1.0],
+        8 => [0.0, 1.0, -1.0, 0.0, 1.0, 0.0],
+        _ => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+    })
+}
+
+/// Whether the picture is gray or has two colors, as a black-and-white bitmap does.
+fn is_gray(file: &[u8]) -> bool {
+    let two_colors = || craft_image_codecs::inspect_raster(file).ok().flatten().and_then(|i| i.palette).is_some_and(|p| p.len() == 2);
+    craft_image_codecs::classify_tone(file).is_some() || two_colors()
+}
+
 fn style_of(run: &fh::TextRun) -> CharStyle {
     let mut style = CharStyle::default();
     if !run.font.is_empty() {
@@ -301,10 +390,121 @@ mod tests {
     fn imported_artboards_and_the_next_new_board_have_distinct_ids() {
         let page = fh::Page { x: 0.0, y: 0.0, width: 100.0, height: 80.0 };
         let drawing = fh::Document { pages: vec![page; 4], layers: vec![], warnings: vec![] };
-        let mut builder = Builder { doc: Document::new(100.0, 80.0), warnings: vec![], layer: 0, images: HashMap::new() };
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
         builder.document(&drawing);
         let mut ids: std::collections::HashSet<_> = builder.doc.artboards.iter().map(|board| board.id).collect();
         assert_eq!(ids.len(), drawing.pages.len());
         assert!(ids.insert(builder.doc.next_artboard_id()));
+    }
+
+    fn encoded(image: image::DynamicImage, format: image::ImageFormat) -> Vec<u8> {
+        let mut file = Vec::new();
+        image.write_to(&mut std::io::Cursor::new(&mut file), format).unwrap();
+        file
+    }
+
+    /// A 4 by 2 pixel PNG in one color.
+    fn png(color: [u8; 3]) -> Vec<u8> {
+        encoded(image::RgbImage::from_pixel(4, 2, image::Rgb(color)).into(), image::ImageFormat::Png)
+    }
+
+    fn placed(file: &[u8]) -> fh::Image {
+        fh::Image { origin: [10.0, 20.0], right: [30.0, 0.0], down: [0.0, 20.0], color: None, file: file.into() }
+    }
+
+    fn square(fill: Rgba) -> FhPath {
+        let line = |x: f64, y: f64| [[x, y]; 3];
+        let sides = vec![line(50.0, 0.0), line(50.0, 50.0), line(0.0, 50.0)];
+        FhPath {
+            subpaths: vec![fh::Subpath { start: [0.0, 0.0], cubics: sides, closed: true }],
+            even_odd: false,
+            fill: Fill::Solid(fill),
+            stroke: None,
+        }
+    }
+
+    #[test]
+    fn a_shape_keeps_its_fill_when_the_image_inside_it_is_left_out() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let filled = |file: &[u8]| Item::ClipGroup { clip: square(red), children: vec![Item::Group(vec![Item::Image(placed(file))])] };
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+
+        let node = builder.item(&filled(b"not an image file")).unwrap();
+        assert!(matches!(node.kind, NodeKind::Path { clipping: false, .. }), "{:?}", node.kind);
+        let [AppearanceItem::Fill(fill)] = node.appearance.items.as_slice() else { panic!("{:?}", node.appearance) };
+        assert_eq!(fill.paint, Paint::solid(color(red)));
+        assert_eq!(builder.warnings, ["a placed image that is damaged or in a format that could not be read was left out"]);
+
+        let node = builder.item(&filled(&png([0, 0, 255]))).unwrap();
+        let NodeKind::Group { children, clip: true } = &node.kind else { panic!("{:?}", node.kind) };
+        let [shape, _] = children.as_slice() else { panic!("{children:?}") };
+        assert!(shape.appearance.items.is_empty(), "the image takes the place of the fill");
+        assert_eq!(builder.warnings.len(), 1);
+    }
+
+    #[test]
+    fn a_damaged_picture_is_left_out_with_a_warning() {
+        let whole = png([9, 9, 9]);
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        // The header and its size are still there.
+        assert!(builder.image(&placed(&whole[..whole.len() / 2])).is_none());
+        assert_eq!(builder.warnings, ["a placed image that is damaged or in a format that could not be read was left out"]);
+        assert!(builder.doc.images.is_empty());
+        assert!(builder.image(&placed(&whole)).is_some());
+    }
+
+    #[test]
+    fn images_past_the_drawings_allowance_are_left_out() {
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        // One 4 by 2 picture takes 32 bytes.
+        builder.image_bytes = 40;
+        let first = placed(&png([1, 2, 3]));
+        assert!(builder.image(&first).is_some());
+        assert!(builder.image(&placed(&png([4, 5, 6]))).is_none());
+        assert_eq!(builder.warnings, ["placed images past the safety limit were left out"]);
+        assert!(builder.image(&first).is_some(), "a stored picture is not counted again");
+        assert_eq!((builder.image_bytes, builder.doc.images.len()), (8, 1));
+    }
+
+    #[test]
+    fn a_color_on_a_gray_picture_is_named_in_a_warning() {
+        let gray = encoded(image::GrayImage::from_pixel(4, 2, image::Luma([90])).into(), image::ImageFormat::Png);
+        let red = Some(Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 });
+        let black = Some(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 });
+        for (file, color, warned) in [(&gray, red, true), (&gray, black, false), (&gray, None, false), (&png([200, 10, 10]), red, false)] {
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            assert!(builder.image(&fh::Image { color, ..placed(file) }).is_some());
+            let warnings = if warned { vec!["the color of a black-and-white or gray image was left off"] } else { vec![] };
+            assert_eq!(builder.warnings, warnings, "{color:?}");
+        }
+    }
+
+    /// The box in the drawing holds the picture as the file stores it, so a photo's orientation
+    /// tag does not turn or stretch it there.
+    #[test]
+    fn a_photo_with_an_orientation_tag_fills_its_box_as_stored() {
+        // Red at the top left, green at the top right, blue at the bottom left.
+        let photo = image::RgbImage::from_fn(48, 32, |x, y| match (x / 16, y / 16) {
+            (0, 0) => image::Rgb([220, 0, 0]),
+            (2, 0) => image::Rgb([0, 220, 0]),
+            (0, 1) => image::Rgb([0, 0, 220]),
+            _ => image::Rgb([255, 255, 255]),
+        });
+        let jpg = encoded(photo.into(), image::ImageFormat::Jpeg);
+        for tag in 1..=8u16 {
+            let exif = [b"Exif\0\0".as_slice(), &super::super::tests::exif_block(tag, (72, 72))].concat();
+            let size = u16::try_from(exif.len() + 2).unwrap().to_be_bytes();
+            let file = [&jpg[..2], &[0xff, 0xe1], &size, &exif, &jpg[2..]].concat();
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            let node = builder.image(&placed(&file)).unwrap();
+            let NodeKind::Image(shown) = &node.kind else { panic!("{:?}", node.kind) };
+            let pixels = image::load_from_memory(&builder.doc.images[&shown.key].bytes).unwrap().into_rgb8();
+            // The middle of each colored block of the 30 by 20 box, 48 by 32 pixels as stored.
+            for (at, channel) in [((15.0, 25.0), 0), ((35.0, 25.0), 1), ((15.0, 35.0), 2)] {
+                let p = shown.xf.inverse() * Point::from(at);
+                let pixel = pixels.get_pixel(p.x as u32, p.y as u32).0;
+                assert!((0..3).all(|c| (pixel[c] > 150) == (c == channel)), "tag {tag} at {at:?}: {pixel:?}");
+            }
+        }
     }
 }

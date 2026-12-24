@@ -101,6 +101,9 @@ pub struct Image {
     pub origin: [f64; 2],
     pub right: [f64; 2],
     pub down: [f64; 2],
+    /// The solid fill of the picture's style. FreeHand draws a black-and-white or gray picture in
+    /// this color.
+    pub color: Option<Rgba>,
     /// The image file as it was placed, in its own format. This crate does not decode it. Every
     /// instance of one stored file shares the same bytes.
     pub file: Arc<[u8]>,
@@ -110,7 +113,11 @@ pub struct Image {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
     Group(Vec<Item>),
-    ClipGroup { clip: Path, children: Vec<Item> },
+    /// `clip` cuts `children`. Its own fill is what the shape shows when no child can be drawn.
+    ClipGroup {
+        clip: Path,
+        children: Vec<Item>,
+    },
     Compound(Path),
     Path(Path),
     Text(Text),
@@ -423,7 +430,7 @@ impl<'a> Builder<'a> {
                 Ok(out)
             }
             Step::Text(text) => Ok(self.text_item(id, text, matrix).into_iter().collect()),
-            Step::Image(image) => Ok(self.image_item(image, matrix).into_iter().collect()),
+            Step::Image(image) => Ok(self.image_item(image, matrix)?.into_iter().collect()),
             Step::Movie => {
                 self.note("placed Flash movies were left out");
                 Ok(Vec::new())
@@ -609,7 +616,6 @@ impl<'a> Builder<'a> {
             return Ok(plain(path));
         }
         let mut clip = path;
-        clip.fill = Fill::None;
         let outline = if let Some(stroke) = clip.stroke.take() {
             self.charge_geometry(path_segments(&clip))?;
             Some(Path { subpaths: clip.subpaths.clone(), even_odd: clip.even_odd, fill: Fill::None, stroke: Some(stroke) })
@@ -634,7 +640,7 @@ impl<'a> Builder<'a> {
     }
 
     /// A placed image, or a warning that says why it was left out.
-    fn image_item(&mut self, image: ImageRec, matrix: Matrix) -> Option<Item> {
+    fn image_item(&mut self, image: ImageRec, matrix: Matrix) -> Result<Option<Item>, Error> {
         let m = mul(matrix, self.xform(image.xform));
         let [left, bottom, width, height] = image.b;
         let origin = apply(m, [left, bottom + height]);
@@ -645,15 +651,21 @@ impl<'a> Builder<'a> {
         let finite = origin.iter().chain(&right).chain(&down).all(|v| v.is_finite());
         if !finite || width <= 0.0 || height <= 0.0 || area <= 0.0 {
             self.note("placed images without a size were left out");
-            return None;
+            return Ok(None);
         }
-        match self.image_file(image.data) {
-            Ok(file) => Some(Item::Image(Image { origin, right, down, file })),
+        let file = match self.image_file(image.data) {
+            Ok(file) => file,
             Err(why) => {
                 self.note(why);
-                None
+                return Ok(None);
             }
-        }
+        };
+        let (fill, ..) = self.styles(image.style)?;
+        let color = match self.raw.get(fill) {
+            Some(Rec::Fill(FillRec::Solid(color))) => self.rgba(*color, 0),
+            _ => None,
+        };
+        Ok(Some(Item::Image(Image { origin, right, down, color, file })))
     }
 
     /// The image file `list` holds, joined from its pieces once however often it is drawn.
@@ -1849,7 +1861,7 @@ mod tests {
             (3, b, [f64::MAX, 0., 0., 0., f64::MAX, 0.], "placed images without a size were left out"),
         ] {
             let mut builder = Builder::new(&file, &Limits::default());
-            assert_eq!(builder.image_item(ImageRec { data, xform: 0, b }, matrix), None, "{note}");
+            assert_eq!(builder.image_item(ImageRec { style: 0, data, xform: 0, b }, matrix).unwrap(), None, "{note}");
             assert_eq!(builder.notes.keys().collect::<Vec<_>>(), [note], "list {data}, {b:?}, {matrix:?}");
         }
     }
@@ -1858,13 +1870,13 @@ mod tests {
     fn joined_image_files_stop_at_the_budget_and_repeats_are_free() {
         let file = image_pieces();
         let mut builder = Builder::new(&file, &Limits { max_decompressed: 10, ..Limits::default() });
-        let image = |data| ImageRec { data, xform: 0, b: [0., 0., 20., 10.] };
+        let image = |data| ImageRec { style: 0, data, xform: 0, b: [0., 0., 20., 10.] };
         for _ in 0..3 {
-            let Some(Item::Image(joined)) = builder.image_item(image(3), IDENTITY) else { panic!("the image fits") };
+            let Some(Item::Image(joined)) = builder.image_item(image(3), IDENTITY).unwrap() else { panic!("the image fits") };
             assert_eq!(*joined.file, [1, 2, 3, 4, 5, 6]);
         }
         assert_eq!(builder.image_budget, 4);
-        assert_eq!(builder.image_item(image(4), IDENTITY), None);
+        assert_eq!(builder.image_item(image(4), IDENTITY).unwrap(), None);
         assert!(builder.notes.contains_key("placed images past the safety limit were left out"));
         assert_eq!(builder.image_budget, 4);
     }
@@ -1872,13 +1884,33 @@ mod tests {
     #[test]
     fn a_shape_can_be_filled_with_a_placed_image() {
         let mut file = image_pieces();
-        file.recs.push(Rec::Image(ImageRec { data: 3, xform: 0, b: [0., 0., 20., 10.] }));
+        file.recs.push(Rec::Image(ImageRec { style: 0, data: 3, xform: 0, b: [0., 0., 20., 10.] }));
         let mut builder = Builder::new(&file, &Limits::default());
-        let path = Path { subpaths: vec![rect_sub([0., 0., 10., 10.], 0., 0.).unwrap()], even_odd: false, fill: Fill::None, stroke: None };
+        let fill = Fill::Solid(rgba(1., 0., 0., 1.));
+        let path = Path { subpaths: vec![rect_sub([0., 0., 10., 10.], 0., 0.).unwrap()], even_odd: false, fill, stroke: None };
         let Item::ClipGroup { clip, children } = builder.with_content(path.clone(), false, 7, IDENTITY).unwrap() else { panic!("a clip group") };
-        assert_eq!(clip, path);
+        assert_eq!(clip, path, "the shape keeps its own fill for an image that cannot be decoded");
         assert!(matches!(children.as_slice(), [Item::Image(_)]));
         assert!(builder.notes.is_empty(), "{:?}", builder.notes);
+    }
+
+    #[test]
+    fn a_placed_image_carries_the_solid_fill_of_its_style() {
+        let mut file = image_pieces();
+        file.recs.extend([
+            Rec::Str("fill".into()),
+            Rec::Color(ColorRec::Rgb(1., 0., 0.)),
+            Rec::Fill(FillRec::Solid(8)),
+            Rec::Pairs { parent: 0, pairs: vec![(7, 9)] },
+        ]);
+        file.names = vec!["Data".into(); 6];
+        file.names.push("MName".into());
+        let mut builder = Builder::new(&file, &Limits::default());
+        for (style, color) in [(10, Some(rgba(1., 0., 0., 1.))), (0, None)] {
+            let image = ImageRec { style, data: 3, xform: 0, b: [0., 0., 20., 10.] };
+            let Some(Item::Image(image)) = builder.image_item(image, IDENTITY).unwrap() else { panic!("an image") };
+            assert_eq!(image.color, color);
+        }
     }
 
     #[test]

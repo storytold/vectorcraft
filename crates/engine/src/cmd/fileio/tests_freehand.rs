@@ -163,7 +163,7 @@ fn a_placed_image_opens_embedded_where_the_file_puts_it() {
 fn a_placed_image_that_cannot_be_decoded_leaves_the_rest_of_the_drawing() {
     let bytes = vectorcraft_freehand::synth::placed_image(b"not an image file", 9);
     let (doc, warnings) = freehand::import(&bytes).unwrap();
-    assert_eq!(warnings, ["FreeHand: a placed image in a format that could not be read was left out."]);
+    assert_eq!(warnings, ["FreeHand: a placed image that is damaged or in a format that could not be read was left out."]);
     assert!(images(&doc).is_empty() && doc.images.is_empty());
     let mut paths = 0;
     walk(&doc.layers[0], &mut |n| paths += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. })));
