@@ -742,7 +742,7 @@ fn arb_docx_leaf() -> impl Strategy<Value = String> {
 const RTF_WORDS: &str = "par line pard plain b i ul ulnone fs f cf u uc qc qj li fi sb sa rtlpar cell row tab fonttbl colortbl red blue \
                          pict bin deff super sub up dn scaps caps ansicpg mac stylesheet upr ud footnote ftnalt chftn v header headerl \
                          headerr headerf footer footerf facingp titlepg sectd sect deleted revised chpgn field fldinst \
-                         fldrslt zzunknown";
+                         fldrslt listtext pntext zzunknown";
 
 /// A piece of an RTF file: a brace, a control word the reader knows or doesn't (with a parameter
 /// in or out of range, or none), a control symbol, text or raw bytes.
