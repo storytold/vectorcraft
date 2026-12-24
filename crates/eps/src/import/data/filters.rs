@@ -472,10 +472,10 @@ pub(super) fn decode(f: &Filter, raw: &[u8]) -> Res<(Vec<u8>, usize, Option<u8>)
             (hex_decode(body).ok_or(PsError::Ps("ioerror", "ASCIIHexDecode".into()))?, end.map_or(raw.len(), |e| e + 1))
         }
         "ASCII85Decode" => {
-            let end = find(raw, b"~>");
-            let mut text = String::from_utf8_lossy(raw.get(..end.unwrap_or(raw.len())).unwrap_or_default()).into_owned();
+            let end = ps::ascii85_end(raw);
+            let mut text = String::from_utf8_lossy(raw.get(..end.as_ref().map_or(raw.len(), |e| e.start)).unwrap_or_default()).into_owned();
             text.push_str("~>");
-            (ps::ascii85_decode(&text).ok_or(PsError::Ps("ioerror", "ASCII85Decode".into()))?, end.map_or(raw.len(), |e| e + 2))
+            (ps::ascii85_decode(&text).ok_or(PsError::Ps("ioerror", "ASCII85Decode".into()))?, end.map_or(raw.len(), |e| e.end))
         }
         "RunLengthDecode" => run_length(raw)?,
         "FlateDecode" | "LZWDecode" => {

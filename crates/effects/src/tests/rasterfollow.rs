@@ -3,12 +3,13 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, Anchor, BezPath, PathData, Point, Rect, Shape, SubPath, shapes};
+use craft_geom::{Affine, Anchor, BezPath, PathData, Point, Rect, Shape, SubPath, Vec2, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::repeater::BackdropMode;
 use vectorcraft_doc::{
-    Appearance, BlendSpacing, BlendSpec, Document, Effect, Node, NodeId, NodeKind, PatternDef, RepeatKind, RepeatSpec, StrokeLayer, Symbol,
+    Appearance, BlendEase, BlendEaseType, BlendOrientation, BlendSpacing, BlendSpec, Document, Effect, Node, NodeId, NodeKind, PatternDef,
+    RepeatKind, RepeatSpec, StrokeLayer, Symbol,
 };
 
 use crate::geometry::{Budget, MAX_EFFECT_LINES, apply_geometry_carrying_within};
@@ -173,27 +174,87 @@ fn a_brushed_stroke_draws_when_its_placed_path_fits_a_copy() {
     let mut d = Document::new(200.0, 200.0);
     d.symbols.push(Symbol { name: "brushed".into(), art: Arc::new(brushed.clone()), dynamic: false });
     d.patterns.push(PatternDef::new("brushed", vec![Arc::new(brushed.clone())]));
+    let mut clear_art = square(5, vec![]);
+    clear_art.opacity = 0.0;
     for (scale, fits) in [(1.0, false), (2.0, true)] {
         let xf = Affine::scale(scale);
         let instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "brushed".into(), xf });
         let mut patterned = square(3, vec![]);
         patterned.appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: "brushed".into(), xf };
         for (what, n, draws) in [("symbol", instance, fits), ("pattern", patterned, true)] {
-            let mut art = |path: Option<&BezPath>, _: &StrokeLayer, _: &mut usize| {
-                let none = path.is_some_and(|p| p.bounding_box().width() < 75.0);
-                Some(if none { vec![] } else { vec![square(4, vec![])] })
-            };
-            assert_eq!(art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut art), draws, "{what} at scale {scale}");
+            // On a shorter path the brush places nothing, or only a tile that is clear.
+            for short in [vec![], vec![clear_art.clone()]] {
+                let mut art = |path: Option<&BezPath>, _: &StrokeLayer, _: &mut usize| {
+                    let is_short = path.is_some_and(|p| p.bounding_box().width() < 75.0);
+                    Some(if is_short { short.clone() } else { vec![square(4, vec![])] })
+                };
+                let looked = art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut art);
+                assert_eq!(looked, draws, "{what} at scale {scale}, {} pieces on a short path", short.len());
+            }
         }
     }
-    let mut clear_art = square(5, vec![]);
-    clear_art.opacity = 0.0;
     let mut along_paths = 0;
     let draws = art_draws(&d, &brushed, false, &mut { MAX_LOOKED_AT }, &mut |path, _, _| {
         along_paths += usize::from(path.is_some());
         Some(vec![clear_art.clone()])
     });
     assert_eq!((draws, along_paths), (false, 0), "clear brush art");
+}
+
+/// The brushed keys of a blend without a spine are drawn where they are, so a brush that places
+/// nothing on them doesn't draw. The blend's steps, and keys that it places along a spine, count as
+/// drawing.
+#[test]
+fn a_brushed_blend_key_draws_when_its_path_fits_a_copy() {
+    let mut brushed = square(1, vec![]);
+    *brushed.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    brushed.appearance.stroke_mut().unwrap().brush = Some("Brush".into());
+    let mut moved = brushed.clone();
+    moved.transform(Affine::translate((60.0, 0.0)), true);
+    let d = Document::new(200.0, 200.0);
+    let (far, page, path) = (BlendSpacing::Distance(1000.0), BlendOrientation::AlignToPage, BlendOrientation::AlignToPath);
+    let spine = PathData::single(SubPath::polyline(&[Point::new(25.0, 25.0), Point::new(85.0, 25.0)], false));
+    for (what, spacing, orientation, spine, no_spine, expected) in [
+        ("no steps", far, page, None, false, false),
+        ("one step", BlendSpacing::Steps(1), page, None, false, true),
+        ("turned along the path", far, path, None, false, true),
+        ("a spine of its own", far, page, Some(spine.clone()), false, true),
+        ("a spine it was made without", far, page, Some(spine), true, false),
+    ] {
+        let spec = Box::new(BlendSpec { spacing, orientation, spine, no_spine, ..Default::default() });
+        let keys = vec![Arc::new(brushed.clone()), Arc::new(moved.clone())];
+        let n = Node::new(NodeId(2), NodeKind::Blend { children: keys, spec });
+        // The brush has art, and places none of it on the keys' paths.
+        let draws =
+            art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut |path, _, _| Some(if path.is_some() { vec![] } else { vec![square(3, vec![])] }));
+        assert_eq!(draws, expected, "{what}");
+    }
+}
+
+/// Placing a brush's pieces measures all of its art, so the art comes off what may be looked at
+/// first: a brush whose art holds more objects or anchors than are left counts as drawing, and its
+/// pieces aren't asked for.
+#[test]
+fn a_brushs_whole_art_comes_off_what_is_left_to_look_at() {
+    let d = Document::new(100.0, 100.0);
+    let mut brushed = square(1, vec![]);
+    *brushed.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    brushed.appearance.stroke_mut().unwrap().brush = Some("Brush".into());
+    // The first member draws, so the rest of the group isn't looked at.
+    let members = (0..200).map(|i| Arc::new(square(10 + i, vec![]))).collect();
+    let mut masked = square(4, vec![]);
+    masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(path_node(5, wavy(200), vec![]), true)));
+    let arts = [("200 objects", Node::group(NodeId(2), members)), ("200 anchors", path_node(3, wavy(200), vec![])), ("a mask's anchors", masked)];
+    for (what, art) in arts {
+        for (limit, expected) in [(100, (true, 0)), (MAX_LOOKED_AT, (false, 1))] {
+            let mut along_paths = 0;
+            let draws = art_draws(&d, &brushed, false, &mut { limit }, &mut |path, _, _| {
+                along_paths += usize::from(path.is_some());
+                Some(if path.is_some() { vec![] } else { vec![art.clone()] })
+            });
+            assert_eq!((draws, along_paths), expected, "{what}, {limit} to look at");
+        }
+    }
 }
 
 /// The steps of a blend draw where its keys don't: between hidden keys, and between a painted key at
@@ -242,7 +303,7 @@ fn a_blend_draws_when_its_steps_do() {
     let mut left = MAX_LOOKED_AT;
     assert!(!draws(&clear, &mut left), "clear steps");
     let looked_at = MAX_LOOKED_AT - left;
-    assert!((16..100).contains(&looked_at), "two steps of the eight anchors are looked at, not 1,000: {looked_at}");
+    assert!((16..100).contains(&looked_at), "four steps of the eight anchors are looked at, not 1,000: {looked_at}");
     assert!(draws(&clear, &mut 2), "steps past what may be looked at");
     // A single step takes a pattern from the nearer key by the color shift.
     let mut d = Document::new(100.0, 100.0);
@@ -257,6 +318,63 @@ fn a_blend_draws_when_its_steps_do() {
     });
     assert!(!middle, "the middle step takes the unpainted key's paint");
     assert_ne!(behind, ahead, "the color shift moves the step to the patterned key one way only");
+    // At -100% the colors of up to 15 steps are all nearer the second key, the unpainted one.
+    for (steps, color_shift, expected) in
+        [(2, 0.0, true), (2, 100.0, true), (2, -100.0, false), (14, -100.0, false), (16, -100.0, true), (1000, -100.0, true)]
+    {
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(steps), color_shift, ..Default::default() });
+        let n = Node::new(NodeId(2), NodeKind::Blend { children: keys.clone(), spec });
+        let draws = art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None);
+        assert_eq!(draws, expected, "{steps} steps, color shift {color_shift}");
+    }
+    // The easing chooses the key that a step is a copy of. Ease In puts both steps nearer the first
+    // key, the unpainted one, and does nothing between keys in one place, which have no line.
+    d.symbols.push(Symbol { name: "shown".into(), art: Arc::new(square(4, vec![])), dynamic: false });
+    let center = |n: &Node| n.geometric_bounds().unwrap().center();
+    for (ramp, x, expected) in [(0.0, 60.0, true), (1.0, 60.0, false), (1.0, 0.0, true)] {
+        let mut instance = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "shown".into(), xf: Affine::IDENTITY });
+        instance.transform(Affine::translate(center(&keys[1]) - center(&instance) + Vec2::new(x, 0.0)), true);
+        instance.visible = false;
+        let spec = BlendSpec {
+            spacing: BlendSpacing::Steps(2),
+            orientation: BlendOrientation::AlignToPath,
+            ease: BlendEase { kind: BlendEaseType::In, ramp },
+            ..Default::default()
+        };
+        let n = Node::new(NodeId(2), NodeKind::Blend { children: vec![keys[1].clone(), Arc::new(instance)], spec: Box::new(spec) });
+        let draws = art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None);
+        assert_eq!(draws, expected, "ramp {ramp}, {x} pt apart");
+    }
+    // Blended to a copy twice its size, a blend of hidden keys 10 pt apart has them 16 pt apart at
+    // 3/5 of the way and 18 pt apart at 4/5. At a distance of 11.5 pt it makes a step from 17.25 pt.
+    let inner = |scale: f64| {
+        let side = |x: f64| {
+            let mut n = Node::clone(&key(false, 1.0, true));
+            n.transform(Affine::translate((x, 0.0)), true);
+            Arc::new(n)
+        };
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Distance(11.5), ..Default::default() });
+        let mut n = Node::new(NodeId(6), NodeKind::Blend { children: vec![side(0.0), side(10.0)], spec });
+        n.transform(Affine::scale(scale), true);
+        n.visible = false;
+        Arc::new(n)
+    };
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(4), ..Default::default() });
+    let n = Node::new(NodeId(2), NodeKind::Blend { children: vec![inner(1.0), inner(2.0)], spec });
+    assert!(art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None), "the last copy of the inner blend");
+    // Each pair of keys has its own count: the patterned key is too near the next one for a step, and
+    // the many steps after that are between unpainted keys.
+    let unpainted = |x: f64| {
+        let mut n = Node::clone(&keys[1]);
+        n.transform(Affine::translate((x, 0.0)), true);
+        Arc::new(n)
+    };
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Distance(1.0), ..Default::default() });
+    let n = Node::new(NodeId(2), NodeKind::Blend { children: vec![keys[0].clone(), keys[1].clone(), unpainted(500.0)], spec });
+    let mut left = MAX_LOOKED_AT;
+    assert!(!art_draws(&d, &n, false, &mut left, &mut |_, _, _| None), "no step takes the pattern");
+    let looked_at = MAX_LOOKED_AT - left;
+    assert!((16..200).contains(&looked_at), "not all of the 499 steps are looked at: {looked_at}");
 }
 
 /// A Repeater whose copies take a color from its backdrop draws source art with only a clear
@@ -400,13 +518,14 @@ fn rasterize_before_a_transform_keeps_its_options() {
 }
 
 /// The Transform effects after the last Rasterize effect move or copy its image when, from the
-/// first of them on, every visible effect is a Transform effect that does not move at random and at
-/// most one of them makes copies. Hidden ones, and ones with Transform Objects off, leave the image
-/// where it is.
+/// first of them on, every visible effect is a Transform effect that does not move at random and
+/// they ask for at most 1001 places in all, the original's included. Hidden ones, and ones with
+/// Transform Objects off, leave the image where it is.
 #[test]
 fn rasterize_following_ignores_hidden_and_objects_off() {
     let rasterize = || fx(crate::RASTERIZE, json!({}));
     let scale = || transform(json!({"scaleH": 200, "scaleV": 200}));
+    let copies = |n: u32| transform(json!({"moveH": 10, "copies": n}));
     let mut hidden = scale();
     hidden.visible = false;
     let off = transform(json!({"scaleH": 200, "objects": false}));
@@ -427,7 +546,17 @@ fn rasterize_following_ignores_hidden_and_objects_off() {
         (vec![rasterize(), transform(json!({"copies": 2}))], Some(vec![1])),
         (vec![rasterize(), transform(json!({"moveH": 10, "copies": 2})), scale()], Some(vec![1, 2])),
         (vec![rasterize(), transform(json!({"moveH": 10, "copies": 2, "objects": false}))], None),
-        (vec![rasterize(), transform(json!({"moveH": 10, "copies": 2})), transform(json!({"moveV": 10, "copies": 3}))], None),
+        // Copies of copies carry it too, up to as many places as one Transform effect can ask for:
+        // 1001 = 11 × 91.
+        (vec![rasterize(), copies(2), copies(3)], Some(vec![1, 2])),
+        (vec![rasterize(), copies(1), scale(), copies(1), copies(1)], Some(vec![1, 2, 3, 4])),
+        (vec![rasterize(), copies(1000)], Some(vec![1])),
+        (vec![rasterize(), copies(10), copies(90)], Some(vec![1, 2])),
+        (vec![rasterize(), copies(10), copies(91)], None),
+        (vec![rasterize(), copies(1000), copies(1)], None),
+        (vec![rasterize(), copies(1000), copies(1000), copies(1000), copies(1000), copies(1000), copies(1000), copies(1000)], None),
+        (vec![rasterize(), copies(2), shadow.clone(), copies(2)], None),
+        (vec![rasterize(), copies(2), transform(json!({"moveH": 10, "copies": 2, "random": true}))], None),
         (vec![rasterize(), transform(json!({"moveH": 10, "copies": 2})), shadow], None),
         (vec![rasterize(), transform(json!({"scaleH": 200, "random": true}))], None),
         (vec![rasterize(), transform(json!({"scaleH": 200, "copies": 2, "random": true}))], None),
@@ -509,6 +638,24 @@ fn each_copy_carries_the_image() {
     assert_eq!(maps.len(), 100, "{}", maps.len());
 }
 
+/// A second Transform effect with copies repeats every place the first one made, about the bounds
+/// of all of them: its last copy of the last copy is lowest and the original is on top.
+#[test]
+fn copies_of_copies_carry_the_image() {
+    let staged = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+    let rasterize = fx(crate::RASTERIZE, json!({}));
+    let effects = [rasterize.clone(), transform(json!({"moveH": 100, "copies": 2})), transform(json!({"moveV": 50, "copies": 1}))];
+    let maps = crate::stage_maps(&effects, &[1, 2], &staged).unwrap();
+    let want = [(200.0, 50.0), (100.0, 50.0), (0.0, 50.0), (200.0, 0.0), (100.0, 0.0), (0.0, 0.0)].map(Affine::translate);
+    assert!(same_maps(&maps, &want), "{maps:?}");
+    // The two copies span 10..130 pt, so the second effect turns both about (70, 20).
+    let effects = [rasterize, transform(json!({"moveH": 100, "copies": 1})), transform(json!({"rotate": 90, "copies": 1}))];
+    let maps = crate::stage_maps(&effects, &[1, 2], &staged).unwrap();
+    let turn = Affine::translate((70.0, 20.0)) * Affine::rotate(-90f64.to_radians()) * Affine::translate((-70.0, -20.0));
+    let moved = Affine::translate((100.0, 0.0));
+    assert!(same_maps(&maps, &[turn * moved, turn, moved, Affine::IDENTITY]), "{maps:?}");
+}
+
 /// An SVG filter keeps its options: it paints in its own user space.
 #[test]
 fn an_svg_filter_before_a_transform_keeps_its_options() {
@@ -574,6 +721,7 @@ fn a_fills_shadow_follows_the_fills_own_transform() {
         }
         let mut d = Document::new(800.0, 800.0);
         let layer = d.layers[0].id;
+        d.raise_next_id(10_000);
         d.insert(Some(layer), 0, n).unwrap();
         let baked = bake_document(&d).unwrap();
         let b = baked.node(NodeId(11)).unwrap();
@@ -633,6 +781,7 @@ fn a_fills_own_transform_leaves_the_shadow_after_it() {
         assert!(!expanded.is_empty() && near(&expanded, &vec![(10.0, 0.0); expanded.len()]), "{effects:?}: expanded {expanded:?}");
         let mut d = Document::new(800.0, 800.0);
         let layer = d.layers[0].id;
+        d.raise_next_id(10_000);
         d.insert(Some(layer), 0, n).unwrap();
         let baked = bake_document(&d).unwrap();
         let b = shadows_in(baked.node(NodeId(18)).unwrap());
@@ -951,6 +1100,7 @@ fn nested_and_baked_directions_match_canvas() {
     // Baked for export: the Transform effect is applied and the filter keeps the turned light.
     let mut d = Document::new(800.0, 800.0);
     let layer = d.layers[0].id;
+    d.raise_next_id(10_000);
     d.insert(Some(layer), 0, square(36, vec![relief(), turn()])).unwrap();
     d.insert(Some(layer), 1, g).unwrap();
     let baked = bake_document(&d).unwrap();
@@ -974,6 +1124,7 @@ fn nested_group_turns_round_the_light_once() {
     assert_eq!(lights_in(&art), vec![Light::TopLeft; 2]);
     let mut d = Document::new(800.0, 800.0);
     let layer = d.layers[0].id;
+    d.raise_next_id(10_000);
     d.insert(Some(layer), 0, outer).unwrap();
     let baked = bake_document(&d).unwrap();
     for id in [42, 43] {
@@ -1033,6 +1184,7 @@ fn expanded_and_exported_objects_keep_the_shadow_the_canvas_draws() {
     // A path and a group, baked for export.
     let mut d = Document::new(800.0, 800.0);
     let layer = d.layers[0].id;
+    d.raise_next_id(10_000);
     d.insert(Some(layer), 0, square(8, effects.clone())).unwrap();
     let mut g = Node::group(NodeId(9), vec![std::sync::Arc::new(square(10, vec![]))]);
     g.appearance.effects = effects.clone();
@@ -1095,6 +1247,7 @@ fn a_groups_transform_moves_its_members_shadows() {
         assert!(near(&shadows_in(&art), &[want; 3]), "{params}: drawn {:?}", shadows_in(&art));
         let mut d = Document::new(800.0, 800.0);
         let layer = d.layers[0].id;
+        d.raise_next_id(10_000);
         d.insert(Some(layer), 0, g).unwrap();
         let baked = bake_document(&d).unwrap();
         for id in [21, 22, 23] {
@@ -1361,6 +1514,7 @@ fn an_objects_transform_moves_its_fills_shadows() {
         }
         let mut d = Document::new(800.0, 800.0);
         let layer = d.layers[0].id;
+        d.raise_next_id(10_000);
         d.insert(Some(layer), 0, n).unwrap();
         let baked = bake_document(&d).unwrap();
         let drawn = shadows_in(baked.node(NodeId(40)).unwrap());
@@ -1991,6 +2145,82 @@ fn baked_type_whose_transform_moves_its_copies_keeps_a_shadow_on_each() {
     let n = type_node(99, vec![shadow(10.0, 0.0, 0.0), transform(json!({"moveH": 150, "copies": 1}))]);
     let drawn = baked(n);
     assert!(near(&shadows_in(&drawn), &[(10.0, 0.0), (10.0, 0.0)]), "{:?}", shadows_in(&drawn));
+}
+
+/// `n`, type or a symbol instance, in perspective: drawn smaller the farther right it is.
+fn in_perspective(mut n: Node) -> Node {
+    let mut plane = vectorcraft_doc::PerspectiveAttachment::new("right", 0.0);
+    plane.projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0]);
+    n.extras_mut().perspective = Some(Box::new(plane));
+    n
+}
+
+/// Each copy that a Transform effect makes of type or a symbol instance in perspective carries the
+/// shadow listed before that effect at the offset and blur it has on a copy of the flat object, and
+/// the copies are on the plane where they are without the shadow: drawn and expanded. A shadow
+/// listed after the Transform effect paints once around all the copies. Built without fonts, only
+/// the instance is checked.
+#[test]
+fn each_copy_of_type_or_a_symbol_instance_in_perspective_carries_the_shadow_listed_before_it() {
+    let fonts = fonts();
+    if !fonts {
+        eprintln!("type skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+    }
+    let objects = |effects: Vec<Effect>| {
+        let (inst, art) = instance(301, effects.clone());
+        let mut out = vec![("instance", in_perspective(inst), Some(art))];
+        if fonts {
+            out.push(("type", in_perspective(type_node(302, effects)), None));
+        }
+        out
+    };
+    for (params, want, blurs) in copying_cases() {
+        let plain = objects(vec![transform(params.clone())]);
+        for ((kind, n, symbol), (_, plain, _)) in objects(vec![shadow(10.0, 0.0, 4.0), transform(params.clone())]).into_iter().zip(plain) {
+            assert_eq!(crate::outer_effects(&n).len(), 1, "{kind} {params}");
+            let symbol = symbol.as_ref();
+            let placed = crate::reshape(None, &plain, symbol).unwrap().geometric_bounds().unwrap();
+            for (how, drawn) in [("drawn", crate::reshape(None, &n, symbol)), ("expanded", expand_outlined(None, &n, symbol))] {
+                let drawn = drawn.unwrap_or_else(|| panic!("{kind} {params}: {how}"));
+                let what = format!("{kind} {params}: {how}");
+                assert!(drawn.appearance.effects.is_empty(), "{what} {:?}", drawn.appearance.effects);
+                assert!(near(&shadows_in(&drawn), &want), "{what} {:?}", shadows_in(&drawn));
+                let b = shadow_blurs_in(&drawn);
+                assert!(b.len() == blurs.len() && b.iter().zip(&blurs).all(|(x, y)| (x - y).abs() < 1e-9), "{what} blurs {b:?}");
+                let at = drawn.geometric_bounds().unwrap();
+                let off = [at.x0 - placed.x0, at.y0 - placed.y0, at.x1 - placed.x1, at.y1 - placed.y1];
+                assert!(off.iter().all(|d| d.abs() < 1e-6), "{what}: {at:?}, without the shadow {placed:?}");
+            }
+        }
+    }
+    let effects = vec![shadow(10.0, 0.0, 0.0), transform(json!({"rotate": 90, "copies": 1})), shadow(0.0, 5.0, 0.0)];
+    for (kind, n, symbol) in objects(effects) {
+        let drawn = crate::reshape(None, &n, symbol.as_ref()).unwrap();
+        assert!(near(&shadows_in(&drawn), &[(0.0, 5.0), (0.0, -10.0), (10.0, 0.0)]), "{kind}: {:?}", shadows_in(&drawn));
+    }
+}
+
+/// Area type in perspective does not draw the fill of its frame, with or without a shadow on each
+/// copy of its Transform effect. Built without fonts, nothing is checked.
+#[test]
+fn copies_of_area_type_in_perspective_leave_its_frame_out() {
+    if !fonts() {
+        eprintln!("skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+        return;
+    }
+    let painted = |effects: Vec<Effect>| {
+        let mut n = type_node(303, effects);
+        if let vectorcraft_doc::NodeKind::Text(t) = &mut n.kind {
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 100.0)) };
+            t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+        }
+        let drawn = crate::reshape(None, &in_perspective(n), None).unwrap();
+        (paths_in(&drawn), shadows_in(&drawn).len())
+    };
+    let copies = || transform(json!({"moveH": 100, "copies": 1}));
+    let (plain, _) = painted(vec![copies()]);
+    assert!(plain > 0, "the letters");
+    assert_eq!(painted(vec![shadow(10.0, 0.0, 4.0), copies()]), (plain, 2), "the letters alone, with a shadow on each copy");
 }
 
 /// Type with a fill whose own geometry effects reshape it keeps one set of raster effects around

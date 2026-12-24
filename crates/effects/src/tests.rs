@@ -7,11 +7,13 @@ use super::*;
 mod clipfx;
 mod imageoutline;
 mod loneanchor;
+mod maskart;
 mod painted;
 mod rasterfollow;
 mod scale;
 mod solidcontext;
 mod transformfx;
+mod typereach;
 mod typestroke;
 
 fn fx(id: &str, params: Value) -> Effect {
@@ -467,12 +469,17 @@ fn projected_type_for_warp() -> Node {
 /// Supplied bitmap glyphs can all fit as Transform copies yet exceed the mesh-warp budget.
 #[test]
 fn checked_type_outlines_refuse_warped_bitmap_copies_over_budget() {
-    let mut type_node = projected_type_for_warp();
-    let outlines = Node::group(type_node.id, (2..6).map(warp_test_image).collect());
-    type_node.appearance.effects.push(fx("distort.transform", json!({"copies": 1000, "moveH": 1})));
-    assert!(reshape_type_checked(None, &type_node, &outlines).is_some(), "the copies alone fit");
-    type_node.appearance.effects.push(fx("warp.arc", json!({"bend": 50})));
-    assert!(reshape_type_checked(None, &type_node, &outlines).is_none(), "the mesh pieces do not fit");
+    // With a shadow before the Transform effect, each copy carries it.
+    for before in [vec![], vec![fx("stylize.dropShadow", json!({}))]] {
+        let shadows = before.len();
+        let mut type_node = projected_type_for_warp();
+        let outlines = Node::group(type_node.id, (2..6).map(warp_test_image).collect());
+        type_node.appearance.effects = before;
+        type_node.appearance.effects.push(fx("distort.transform", json!({"copies": 1000, "moveH": 1})));
+        assert!(reshape_type_checked(None, &type_node, &outlines).is_some(), "{shadows} shadows: the copies alone fit");
+        type_node.appearance.effects.push(fx("warp.arc", json!({"bend": 50})));
+        assert!(reshape_type_checked(None, &type_node, &outlines).is_none(), "{shadows} shadows: the mesh pieces do not fit");
+    }
 }
 
 /// A Warp refused because a supplied image has a linked mask is incomplete too.
@@ -2521,6 +2528,42 @@ fn a_distance_parameters_range_comes_from_its_documentation() {
     assert_eq!(length_range("path.offsetPath", "offset"), None);
     assert_eq!(length_range("stylize.glowingEdges", "edgeBrightness"), None);
     assert_eq!(length_range("no.such", "edgeWidth"), None);
+}
+
+/// A number documented with a range and no unit has that range, and Radial Blur draws an amount past an end as that end.
+#[test]
+fn a_number_parameters_range_comes_from_its_documentation() {
+    assert_eq!(number_range("blur.radial", "amount"), Some(1.0..=100.0));
+    for (past, end) in [(0.0, 1.0), (250.0, 100.0)] {
+        let drawn = |amount: f64| crate::pixel::parse("blur.radial", &json!({"amount": amount}));
+        assert_eq!(drawn(past), drawn(end), "{past}");
+    }
+    // Distances, raster pixels, numbers without a range, and unknown effects and parameters have none.
+    assert_eq!(number_range("stylize.glowingEdges", "edgeWidth"), None);
+    assert_eq!(number_range("pixelate.colorHalftone", "maxRadius"), None);
+    assert_eq!(number_range("blur.gaussian", "radius"), None);
+    assert_eq!(number_range("blur.radial", "method"), None);
+    assert_eq!(number_range("no.such", "amount"), None);
+}
+
+/// The effects that draw a texture surface have the range they keep its scaling and relief within.
+#[test]
+fn a_texture_surfaces_scaling_and_relief_have_a_range() {
+    for id in ["artistic.roughPastels", "artistic.underpainting", "sketch.conteCrayon", "texture.texturizer"] {
+        assert_eq!(texture_surface_range(id, "scaling"), Some(50.0..=200.0), "{id}");
+        assert_eq!(texture_surface_range(id, "relief"), Some(0.0..=50.0), "{id}");
+        // The effect draws a number past an end as that end.
+        for (key, past, end) in [("scaling", 20.0, 50.0), ("scaling", 300.0, 200.0), ("relief", -5.0, 0.0), ("relief", 80.0, 50.0)] {
+            assert_eq!(crate::pixel::parse(id, &json!({key: past})), crate::pixel::parse(id, &json!({key: end})), "{id}: {key} {past}");
+        }
+    }
+    assert_eq!(texture_surface_range("distort.glass", "scaling"), Some(50.0..=200.0));
+    assert_eq!(texture_surface_range("distort.glass", "relief"), None, "Glass has no relief");
+    // Other parameters, a relief without a texture and unknown effects have none.
+    assert_eq!(texture_surface_range("distort.glass", "distortion"), None);
+    assert_eq!(texture_surface_range("sketch.notePaper", "relief"), None);
+    assert_eq!(texture_surface_range("texture.patchwork", "relief"), None);
+    assert_eq!(texture_surface_range("no.such", "scaling"), None);
 }
 
 #[test]

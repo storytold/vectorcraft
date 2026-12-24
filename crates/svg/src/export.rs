@@ -23,7 +23,7 @@ use crate::{
 
 use craft_svg::write::SvgWriter;
 
-use crate::css::{self, Props, blend_css, css_string, font_descriptor};
+use crate::css::{self, Props, blend_css, css_string};
 
 mod images;
 mod nodes;
@@ -34,11 +34,11 @@ mod variables;
 
 pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
-pub(crate) use nodes::{MASK_FLAGS, Reuse};
+pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse};
 use nodes::{MaskLog, SharedMasks, SymbolDef, SymbolKey};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
-use text::FontUse;
+use text::{FaceKey, FontUse};
 
 /// The space in which a stroke's weight and turns are measured.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -187,6 +187,7 @@ fn write(
         filter_context: FilterContext::default(),
         brushes: None,
         knockout: doc.page_knockout,
+        knockout_levels: 0,
         anonymous: false,
         suppress_identity: false,
         knockout_filters: HashMap::new(),
@@ -209,6 +210,7 @@ fn write(
         symbol_nodes: 0,
         inline_graphic: false,
         fonts: Vec::new(),
+        face_names: HashMap::new(),
         images: ImageLog::default(),
         colorized: HashMap::new(),
         layer_nest: 0,
@@ -425,12 +427,15 @@ struct Writer<'a> {
     filter_context: FilterContext,
     /// Whether the group being written is a knockout group (what its neutral children inherit).
     knockout: bool,
+    /// The masks around the lower elements of knockout groups that hold what is being written.
+    /// Symbol definitions, opacity masks and pattern tiles are pictures of their own and start at 0.
+    knockout_levels: usize,
     /// Writing a copy of an object (a knockout mask): no object ids, so they stay unique.
     anonymous: bool,
     /// Suppress duplicate object identity while retaining character links.
     suppress_identity: bool,
-    /// The filters that paint art black keeping its alpha (knockout masks), by the region
-    /// attributes they were defined with.
+    /// The filters that paint knockout shapes black (knockout masks), by the region attributes
+    /// they were defined with and the opacity they were made for.
     knockout_filters: HashMap<String, String>,
     /// The masks written with the picture being written, which knockout shapes use again.
     masks: MaskLog,
@@ -453,7 +458,7 @@ struct Writer<'a> {
     linked: Vec<LinkedImage>,
     observe_image: Option<&'a ImageSourceObserver<'a>>,
     /// The transform of the symbol instances written out as their own art around the object
-    /// being written (document space; identity outside them and in symbol defs).
+    /// being written (document space; identity outside them, in symbol defs and in pattern tiles).
     instance_xf: Affine,
     /// The full instance placement, including inline graphics, relative to the current definition.
     stroke_instance_xf: Affine,
@@ -477,6 +482,8 @@ struct Writer<'a> {
     inline_graphic: bool,
     /// The characters type uses from each face ([`ExportOptions::embed_fonts`]).
     fonts: Vec<FontUse>,
+    /// How each font that type names is written ([`Writer::face_names`]).
+    face_names: HashMap<FaceKey, Arc<css::FaceNames>>,
     /// The images written, which the ones drawn more than once share.
     images: ImageLog,
     /// The generated PNGs of gray images, keyed by source, size and baked RGB, each with whether

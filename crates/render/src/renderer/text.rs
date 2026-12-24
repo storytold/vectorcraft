@@ -498,7 +498,7 @@ impl Renderer {
         let view = Affine::translate((-x0, -y0)) * output;
         let visible = view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
         let px = 1.0 / view.determinant().abs().sqrt().max(1e-12);
-        let frame = Frame { mt: false, view, visible, px, output: view, ..*f };
+        let frame = Frame { mt: false, view, visible, px, coarser: 1.0, output: view, ..*f };
         let threshold = match t.anti_alias {
             TypeAntiAlias::None => AntiAlias::None.threshold(),
             // The frame's pixels are smaller than the output's in a supersampled export, whose art
@@ -509,7 +509,7 @@ impl Renderer {
         // Pixels kept from an earlier frame, for the type of the node itself (not a copy of its
         // text): drawn on output pixels of the same size, rotation and phase, holding those needed.
         let own = matches!(&n.kind, NodeKind::Text(o) if std::ptr::eq(&**o, t));
-        let key = (std::ptr::from_ref(n) as usize, f.ink, f.raster_neutral_marks(n), f.opts.coverage_opacity);
+        let key = (std::ptr::from_ref(n) as usize, f.ink, f.raster_neutral_marks(n), f.opts.plans_coverage());
         let linear = fx::linear_key(output);
         let shift = output.translation();
         let settings = (t.anti_alias, threshold, f.opts.anti_alias, f.opts.precise, self.alpha.to_bits());

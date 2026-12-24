@@ -114,6 +114,11 @@ pub struct DocState {
     /// Bound Object act on. Panel state, not art selection: not saved, not undoable
     /// (`variable.highlight`). A name, so renaming a variable moves the highlight with it.
     pub variables_highlight: Option<String>,
+    /// The character settings chosen with no type selected, which the Type tools give the type they
+    /// make next: the attributes that differ from `[Normal Character Style]`, in the form
+    /// `charStyle.new` takes (`text.newTypeStyle`). Kept while the document is open: not saved, not
+    /// undoable.
+    pub new_type_attrs: Arc<serde_json::Map<String, Value>>,
     /// The order of the Variables panel's list: the column it is sorted by, and whether it is
     /// reversed. Panel state: not saved, not undoable (`variable.sort`).
     pub variables_sort: cmd::VariableSort,
@@ -664,6 +669,7 @@ impl DocState {
             layer_rows: vec![],
             layers_reveal: None,
             variables_highlight: None,
+            new_type_attrs: Default::default(),
             variables_sort: Default::default(),
             isolation: None,
             isolation_changes: Default::default(),
@@ -1063,6 +1069,13 @@ impl DocState {
         e.gradient_marks = gradient_marks;
         e.transform_again = TransformAgain::at(self);
         self.history.push_undo(e);
+        self.clear_redo();
+        self.trim_history();
+    }
+
+    /// Clears the redo steps and the Reselect target they could restore, which an open undo group keeps for a
+    /// cancel.
+    pub(crate) fn clear_redo(&mut self) {
         let group_redo = self.undo_group.as_mut().map(|group| {
             group.redo.retain(|e| !e.group_redo);
             group.earlier_redo.append(&mut group.redo);
@@ -1075,7 +1088,6 @@ impl DocState {
         {
             group.undone_target = Some(target);
         }
-        self.trim_history();
     }
     /// Lets steps go while the history is over its step limit or memory budget, and the bookmarks
     /// on states that nothing keeps within reach ([`crate::history::Holds`]).
@@ -1096,6 +1108,11 @@ impl DocState {
     pub fn canceled_paints(&self, selection: &std::sync::Weak<Selection>) -> Option<(&Paint, &Paint)> {
         self.canceled_interactions.iter().find(|(s, ..)| s.as_ptr() == selection.as_ptr()).map(|(_, fill, stroke)| (fill, stroke))
     }
+    /// [`Self::new_type_attrs`], or those from before a preview of others on show.
+    pub fn chosen_new_type_attrs(&self) -> &Arc<serde_json::Map<String, Value>> {
+        self.interaction.as_ref().filter(|it| it.previews_new_type()).map_or(&self.new_type_attrs, |it| &it.new_type_attrs)
+    }
+
     /// Discard an interaction while remembering its cancellation, without restoring its document.
     /// Scope rollback has already restored its own baseline before calling this.
     pub(crate) fn discard_interaction(&mut self) -> Option<Interaction> {
@@ -1122,13 +1139,17 @@ impl DocState {
             self.doc = it.doc;
             self.take_freed_svg_source_targets(previous_next_id);
             self.selection = Arc::unwrap_or_clone(it.selection);
+            // A patch beneath the interaction may have removed objects it had selected.
+            self.selection.prune(&self.doc);
             self.sync_new_art();
             cmd::globaledit::follow_history(self);
             self.active_layer = it.active_layer;
             self.layer_rows = it.layer_rows;
             self.variables_highlight = it.variables_highlight;
+            self.new_type_attrs = it.new_type_attrs;
             self.isolation = it.isolation;
             self.isolation_changes = it.isolation_changes;
+            self.leave_isolation_if_gone();
             self.revision += 1;
         }
     }

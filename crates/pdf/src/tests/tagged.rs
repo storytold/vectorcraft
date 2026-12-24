@@ -237,10 +237,8 @@ fn type_is_a_paragraph_in_stacking_order_and_the_rest_is_an_artifact() {
 
 #[test]
 fn mixed_direction_text_has_actual_text() {
-    let db = vectorcraft_text::FontDb::global();
-    let Some(face) =
-        ["Arial", "Noto Sans Hebrew", "DejaVu Sans", "Liberation Sans"].into_iter().filter_map(|f| db.face(f, "Regular")).find(|f| f.covers('ש'))
-    else {
+    let Some(face) = super::hebrew_face() else {
+        eprintln!("SKIPPED: mixed_direction_text_has_actual_text; no font covers Hebrew");
         return;
     };
     let text = "Latin שלום end";
@@ -254,9 +252,8 @@ fn mixed_direction_text_has_actual_text() {
 #[test]
 fn mixed_direction_text_starting_before_a_path_has_actual_text() {
     let db = vectorcraft_text::FontDb::global();
-    let Some(face) =
-        ["Arial", "Noto Sans Hebrew", "DejaVu Sans", "Liberation Sans"].into_iter().filter_map(|f| db.face(f, "Regular")).find(|f| f.covers('ש'))
-    else {
+    let Some(face) = super::hebrew_face() else {
+        eprintln!("SKIPPED: mixed_direction_text_starting_before_a_path_has_actual_text; no font covers Hebrew");
         return;
     };
     let text = "Latin שלום end";

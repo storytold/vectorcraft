@@ -2,7 +2,7 @@
 //! (unknown keys are ignored, so one params object can carry the options of several formats).
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::Rect;
@@ -11,6 +11,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use vectorcraft_doc::{Artboard, CanvasKind, Document, Node, NodeKind, SYMBOL_SIZES, SymbolOverride};
 use vectorcraft_render::AntiAlias;
+use vectorcraft_render::addons::halftone::uncut_strokes;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 use vectorcraft_render::encode::jpeg::{self, JpegOptions};
 use vectorcraft_render::encode::quantize::{Dither, PaletteOptions, Reduction};
@@ -24,6 +25,9 @@ use super::imagemap::{self, MapKind};
 use super::screens::ScreenSize;
 
 const C: &str = "document.export";
+
+/// The most characters of an object's name that a PSD export's warning quotes.
+const MAX_NOTE_NAME: usize = 40;
 
 /// The params that pick artboards (the fields of [`ArtboardPick`]).
 pub const ARTBOARD_PARAMS: [&str; 3] = ["artboard", "artboards", "range"];
@@ -88,6 +92,9 @@ pub struct Encoded {
     /// What joins the file's stem and the artboard name when there is a file per artboard
     /// (default `-`; EPS uses `_`, as the reference app names them).
     pub joiner: Option<&'static str>,
+    /// The areas of the document the files show, for the check of their type's fonts; `None`: the
+    /// whole of it.
+    pub(super) areas: Option<Vec<Rect>>,
 }
 
 /// What a note an export gives with its file is about.
@@ -356,11 +363,14 @@ impl RasterOptions {
     }
 
     /// The render and encoder settings: `ppi`, else 72 × `scale`, else the document's resolution,
-    /// within 0.01–64 pixels per point;
+    /// within 0.01–64 pixels per point (a `ppi` or `scale` that isn't positive is an error);
     /// `background`, else `page` (the document's background).
     fn settings(&self, page: Option<[u8; 3]>, document_ppi: f64) -> Result<RasterExportOptions> {
         if let Some(ppi) = self.ppi.filter(|p| !(p.is_finite() && *p > 0.0)) {
             return Err(bad(C, format!("ppi must be a positive number, not {ppi}")));
+        }
+        if let Some(scale) = self.scale.filter(|s| !(s.is_finite() && *s > 0.0)) {
+            return Err(bad(C, format!("scale must be a positive number, not {scale}")));
         }
         let ppi = self.ppi.unwrap_or_else(|| self.scale.map_or(document_ppi, |scale| 72.0 * scale));
         let color_model = parse(self.color_model.as_deref(), jpeg::ColorModel::from_id, "colorModel", "rgb, cmyk or gray")?;
@@ -513,11 +523,12 @@ pub(super) fn art_page(cmd: &str, doc: &Document, p: &Value, left_out: impl Fn(&
 /// The bounds of the visible art of `doc` that a `format` file of the art's bounds draws, as
 /// [`art_page`] measures it with that format's default options: for HP-GL without what a plot
 /// leaves out ([`vectorcraft_cad::hpgl::write::plots_nothing`]), for other formats all of it (the
-/// non-printing layers a PDF leaves out depend on options chosen after the save panel). `None`
-/// when there is none, which such an export refuses.
+/// non-printing layers a PDF leaves out depend on options chosen after the save panel). A native
+/// template file keeps its template sublayers, so they count for it. `None` when there is none,
+/// which such an export refuses.
 pub fn export_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
     let doc = &*doc.without_edit_modes();
-    let doc = &*doc.without_template_sublayers();
+    let doc = &*if format == "template" { Cow::Borrowed(doc) } else { doc.without_template_sublayers() };
     bounds_without(doc, &|n| format == "hpgl" && vectorcraft_cad::hpgl::write::plots_nothing(doc, n))
 }
 
@@ -1140,6 +1151,7 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
     }
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let uncut_before = uncut_strokes();
     let (encoded, fallback) = with_lobe_fallback(|| encode_files(doc, f, p, base));
     let mut enc = encoded?;
     // Baking, flattening and drawing stop early when cancelled and leave a truncated result.
@@ -1159,10 +1171,15 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
     {
         enc.warnings.push(w.into());
     }
-    // Formats that draw type: missing fonts come out in the fallback font (PDF and SVG say so
-    // themselves: SVG only when it outlines or embeds fonts).
-    if (f.raster || matches!(f.id, "eps" | "emf" | "wmf" | "pict" | "hpgl" | "cmx"))
-        && let Some(w) = crate::cmd::fonts::substitution_warning(doc)
+    if let Some(w) = crate::cmd::rasterfx::uncut_strokes_warning(uncut_before)
+        && !enc.warnings.iter().any(|note| note == w)
+    {
+        enc.warnings.push(w.into());
+    }
+    // Formats that draw type: missing fonts come out in the fallback font. PSD, PDF and SVG
+    // check their own layer options (SVG warns only when it outlines or embeds fonts).
+    if ((f.raster && f.id != "psd") || matches!(f.id, "eps" | "emf" | "wmf" | "pict" | "hpgl" | "cmx"))
+        && let Some(w) = crate::cmd::fonts::substitution_warning(doc, &doc.layers, enc.areas.as_deref(), super::export::HiddenArtwork::Omitted)
     {
         enc.warnings.push(w);
     }
@@ -1261,7 +1278,7 @@ mod seconds_tests {
     }
 }
 
-/// [`encode_all`] without the font substitution warning.
+/// [`encode_all`], with format-specific font substitution warnings.
 fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
     let doc = &*doc.without_edit_modes();
     // Formats that only draw the art leave out template sublayers before any layer's own fills,
@@ -1363,7 +1380,17 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             let doc = &*filled;
             let mut enc = Encoded::default();
             let mut renderer = vectorcraft_render::Renderer::new();
+            // The objects whose blending with the art below the PSD layers don't keep, once each.
+            let (mut lost_blends, mut seen_blends) = (vec![], HashSet::new());
+            // The fonts of the type in the PSD files.
+            let mut psd_fonts = BTreeSet::new();
             let total = chosen.len() as u64;
+            // `ppi`, else `scale`, asking for more than the limit (`width` and `height` win over both).
+            let over_limit = match (size, o.ppi, o.scale) {
+                (None, Some(ppi), _) if ppi / 72.0 > 64.0 => Some(("ppi", ppi)),
+                (None, None, Some(scale)) if scale > 64.0 => Some(("scale", scale)),
+                _ => None,
+            };
             for (done, b) in chosen.into_iter().enumerate() {
                 vectorcraft_doc::cancel::check()?;
                 vectorcraft_doc::cancel::progress(done as u64, total, &format!("Rendering artboard {} of {total}", done + 1));
@@ -1392,8 +1419,21 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                         )]);
                     }
                 }
+                if let Some((key, requested)) = over_limit {
+                    enc.add_setting_notes([format!(
+                        "{key} {requested} needs more than 64 pixels per point: artboard {} was written {width} × {height} px",
+                        b + 1
+                    )]);
+                }
                 enc.maps.extend(imagemap::build(doc, region, scale, map, enc.files.len()));
-                let bytes = renderer.export_region(doc, region, format, &settings).map_err(EngineError::Other)?;
+                let bytes = if format == RasterFormat::Psd {
+                    let (bytes, report) = renderer.export_psd(doc, region, &settings).map_err(EngineError::Other)?;
+                    psd_fonts.extend(crate::cmd::fonts::psd_fonts(doc, region, &report.art));
+                    lost_blends.extend(report.lost.into_iter().filter(|l| seen_blends.insert(l.id)).map(|l| l.name));
+                    bytes
+                } else {
+                    renderer.export_region(doc, region, format, &settings).map_err(EngineError::Other)?
+                };
                 // File Info as PNG text chunks.
                 let bytes = if matches!(format, RasterFormat::Png | RasterFormat::Png8) {
                     vectorcraft_render::encode::png::with_text(bytes, &doc.metadata.png_text(doc.info_title()))
@@ -1410,6 +1450,24 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             }
             let regions: Vec<Rect> = enc.files.iter().filter_map(|(b, _)| b.and_then(|b| doc.artboards.get(b))).map(|a| a.rect).collect();
             enc.warnings.extend(crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, Some(&regions)));
+            if !lost_blends.is_empty() {
+                // On one line, whatever the names hold.
+                let names: Vec<String> = lost_blends
+                    .iter()
+                    .map(|n| {
+                        let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+                        let mut short: String = n.chars().take(MAX_NOTE_NAME).map(|c| if breaks(c) { ' ' } else { c }).collect();
+                        if n.chars().nth(MAX_NOTE_NAME).is_some() {
+                            short.push('…');
+                        }
+                        short
+                    })
+                    .collect();
+                let what = super::losses_summary(&names);
+                enc.warnings.push(format!("blend modes were lost in the PSD layers: art in {what} no longer blends with the layers below it"));
+            }
+            enc.warnings.extend(crate::cmd::fonts::substitution_warning_of(psd_fonts));
+            enc.areas = Some(regions);
             return Ok(enc);
         }
         _ => return Err(bad(C, format!("no encoder for {} yet", f.label))),

@@ -34,7 +34,7 @@ pub use composite::{
     CompositeClass, CompositeClasses, CompositeFont, CompositePart, CompositeParts, CustomCharSet,
 };
 pub use file_fonts::{FILE_FONT_MIME, FileFont, FileFontFace, FileFonts, MAX_FILE_FONTS, text_hash};
-pub use fragment::TypeFragment;
+pub use fragment::{TypeFragment, round_drawn_length};
 pub(crate) use kinsoku_set::read_sets as read_kinsoku_sets;
 pub use kinsoku_set::{KINSOKU_BUILT_IN, KINSOKU_CATEGORY_MAX, KINSOKU_NAME_MAX, KINSOKU_SEQUENCE, KINSOKU_SETS_MAX, KinsokuSet};
 pub use mojikumi_set::{MojikumiClass, MojikumiSet, MojikumiSpacing};
@@ -50,7 +50,7 @@ pub use tabs_lists::{
 };
 pub use wrap::{
     changed_wrap_copy_units, resolve_symbol_wrap, resolve_wrap, resolve_wrap_bounded, same_wrap_inputs, symbol_wrap_copy_units, wrap_copy_units,
-    wrap_outline, wrap_source_objects, wrap_sources, wrap_work,
+    wrap_members, wrap_outline, wrap_source_objects, wrap_sources, wrap_work,
 };
 
 /// A text object. `runs` split into paragraphs at `\n`.

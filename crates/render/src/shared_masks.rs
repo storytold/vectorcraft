@@ -120,7 +120,7 @@ impl Renderer {
         for (id, users) in OpacityMask::shared_by(parts) {
             let (mut covered, mut everywhere): (Option<Rect>, bool) = (None, false);
             for n in users {
-                match self.frame_bounds_of(f, n) {
+                match self.offscreen_bounds_of(f, n) {
                     Some(b) => covered = Some(covered.map_or(b, |c| c.union(b))),
                     None => everywhere |= n.is_container(),
                 }

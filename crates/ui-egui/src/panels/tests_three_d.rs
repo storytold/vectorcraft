@@ -1282,6 +1282,22 @@ fn expand_as_wireframes_replaces_the_object_with_its_edges() {
     assert_eq!(undo_len(&app), history);
 }
 
+/// With General › Expand as Wireframes Traces Strokes as Single Lines on, the panel's button gives a
+/// stroked plane as one path.
+#[test]
+fn expand_as_wireframes_follows_the_single_lines_preference() {
+    for on in [false, true] {
+        let mut app = app();
+        app.run("paint.setStroke", json!({"color": "#000000"})).unwrap();
+        app.run("prefs.set", json!({"key": "wireframesTraceStrokesAsLines", "value": on})).unwrap();
+        set_type(&mut app, "plane").unwrap();
+        let id = app.session.active().unwrap().selection.objects[0];
+        super::expand_as_wireframes(&mut app).unwrap();
+        let paths = app.session.active().unwrap().doc.node(id).unwrap().children().unwrap().len();
+        assert_eq!(paths == 1, on, "{on}: {paths} paths");
+    }
+}
+
 /// An app with a square given Extrude & Bevel with `params`, and the panel on its Lighting page.
 fn lighting(params: Value) -> (Rc<RefCell<VectorcraftApp>>, Fixture) {
     let mut app = app();

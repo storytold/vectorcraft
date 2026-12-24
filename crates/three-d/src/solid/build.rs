@@ -2,8 +2,8 @@ use craft_geom::kurbo::ParamCurveDeriv;
 
 use super::outline::{self, Along, Budget, CURVE_TOLERANCE};
 use super::rings::{
-    CURVE_PIECES, MAX_PIECES, MAX_PLANE_POINTS, MAX_SOLID_POINTS, Ring, Span, TOO_COMPLEX_SURFACE, collapse_width, curve_pieces, inset, left,
-    signed_area, solid_rings_traced, square_corners,
+    CURVE_PIECES, MAX_PIECES, MAX_PLANE_POINTS, MAX_SOLID_POINTS, Ring, Span, TOO_COMPLEX_SURFACE, check_outline, collapse_width, curve_pieces,
+    inset, left, signed_area, solid_rings_traced, square_corners,
 };
 use super::side;
 use super::{
@@ -1430,6 +1430,21 @@ pub(crate) fn plane_faces(path: &PathData, rule: FillRule, bounds: Rect, view: V
     let rings: Vec<&Ring> = rings.iter().collect();
     b.outline(0, |c| outline::face(&rings, c, &along, &mut Budget::default()));
     Ok(b.finish())
+}
+
+/// `path` itself, rather than the area inside it, turned as [`plane`] turns that area about the
+/// center of `bounds`: one subpath for each of its subpaths of two anchors or more, closed where
+/// that one is closed, whose segments are the curves [`plane`] gives the same segments. With
+/// `close` a straight line closes each open subpath, as a fill closes it.
+pub fn plane_lines(path: &PathData, close: bool, bounds: Rect, view: View) -> Result<PathData, String> {
+    check_bounds(bounds)?;
+    check_outline(path, MAX_PLANE_POINTS)?;
+    let camera = Camera::new(view, bounds, 0.0);
+    let m = Placing::new(&camera, bounds.center(), Turn::new(bounds, 0.0, 1.0, 0.0), 0.0);
+    let at = |span: &Span, t: f64| camera.project(m.place(span.curve.eval(t)));
+    let map = |p: Point| camera.project(m.place(p));
+    let along = Along { at: &at, map: Some(&map), affine: camera.eye.is_none(), tolerance: CURVE_TOLERANCE };
+    Ok(outline::lines(path, close, &map, &along, &mut Budget::default()))
 }
 
 /// The distance from `p` to the segment `a`–`b`.
