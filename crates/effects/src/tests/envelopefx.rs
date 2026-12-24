@@ -1,17 +1,20 @@
 //! Envelopes with a geometry effect of their own, or in a group or linked opacity mask that is
 //! evaluated for one: Distort Appearance and Distort Pattern Fills bend what they bend without it.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use craft_geom::{Affine, Homography, Rect, Shape, shapes};
+use craft_geom::kurbo::{PathEl, flatten};
+use craft_geom::{Affine, BezPath, FillRule, Homography, Point, Rect, Shape, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, smooth_handles};
 use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, OpacityMask};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Node, NodeId, NodeKind, OpacityMask, StrokeLayer, Symbol};
 
 use crate::{
-    bake_document, evaluate_container, expand_live_deep, member_leaves, member_shapes, project_leaves, project_leaves_reserving, reshape, shape_art,
+    InstanceEffectTransfer, add_instance_row_effects, bake_document, evaluate_container, expand_live_deep, member_leaves, member_shapes,
+    project_leaves, project_leaves_reserving, reshape, shape_art,
 };
 
 fn fx(id: &str, params: Value) -> Effect {
@@ -195,6 +198,259 @@ fn an_effect_on_an_envelope_keeps_its_pattern_fills_bent() {
     });
     assert_eq!(patterns, 0, "no pattern fill is left unbent");
     assert!(painted(&art).len() > 1, "the tiles are drawn");
+}
+
+/// Paints that tell the parts of the clip group in [`flared`] apart: its pattern's dots, the stroke
+/// of its clipping path and the art it clips.
+const DOT: [f32; 3] = [0.0, 0.0, 1.0];
+const LINE: [f32; 3] = [1.0, 0.0, 0.0];
+const ART: [f32; 3] = [0.0, 1.0, 0.0];
+
+fn color([r, g, b]: [f32; 3]) -> Color {
+    Color::rgb(r, g, b)
+}
+
+/// The corners of a rectangle's outline, clockwise from the top left.
+type Ring = [(f64, f64); 4];
+
+// The envelope of `flared` takes (x, y) to (x + xy / 100, y), so each side of an upright rectangle
+// stays straight and its corners give the bent shape.
+/// The clipping path, (20, 20) to (60, 60).
+const REGION: Ring = [(24.0, 20.0), (72.0, 20.0), (96.0, 60.0), (32.0, 60.0)];
+/// The dot of the pattern tile that covers the clipping path, (30, 30) to (50, 50).
+const BENT_DOT: Ring = [(39.0, 30.0), (65.0, 30.0), (75.0, 50.0), (45.0, 50.0)];
+/// The edges of the clipping path's 8 pt stroke, (16, 16) to (64, 64) and (24, 24) to (56, 56).
+const BENT_LINE: [Ring; 2] =
+    [[(18.56, 16.0), (74.24, 16.0), (104.96, 64.0), (26.24, 64.0)], [(29.76, 24.0), (69.44, 24.0), (87.36, 56.0), (37.44, 56.0)]];
+/// The clipped art, (0, 0) to (100, 100).
+const BENT_ART: Ring = [(0.0, 0.0), (100.0, 0.0), (200.0, 100.0), (0.0, 100.0)];
+
+fn upright(id: u64, from: f64, to: f64, look: Appearance) -> Node {
+    Node::path(NodeId(id), shapes::rectangle(Rect::new(from, from, to, to)), look)
+}
+
+fn filled(rgb: [f32; 3]) -> Appearance {
+    Appearance::basic(Paint::solid(color(rgb)), Paint::None, 0.0)
+}
+
+/// A document whose pattern "Dots" has a 100 pt tile with one dot in it.
+fn doc_with_dots() -> Document {
+    let mut dots = PatternDef::new("Dots", vec![Arc::new(upright(109, 30.0, 50.0, filled(DOT)))]);
+    dots.tile = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let mut doc = Document::new(400.0, 400.0);
+    doc.patterns.push(dots);
+    doc
+}
+
+/// The paint of a clipping path in [`flared`]: a pattern fill, an 8 pt stroke or both.
+fn clip_look(pattern: bool, stroke: bool) -> Appearance {
+    let fill = if pattern { pattern_paint("Dots") } else { Paint::None };
+    if stroke { Appearance::basic(fill, Paint::solid(color(LINE)), 8.0) } else { Appearance::basic(fill, Paint::None, 0.0) }
+}
+
+/// A clip group in a mesh envelope that flares toward its bottom edge: it takes (x, y) of the box
+/// (0, 0) to (100, 100) to (x + xy / 100, y). `clip` clips a larger square.
+fn flared(clip: Node, options: EnvelopeOptions) -> Node {
+    let art = upright(111, 0.0, 100.0, filled(ART));
+    let clipped = Node::new(NodeId(112), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+    // The unpainted square gives the contents their box, which the clipping path would shrink.
+    let content = vec![Arc::new(upright(113, 0.0, 100.0, Appearance::default())), Arc::new(clipped)];
+    let points = [(0.0, 0.0), (100.0, 0.0), (0.0, 100.0), (200.0, 100.0)].map(Point::from).to_vec();
+    // Handles a third of the way along each straight side make the mesh follow that rule exactly.
+    let handles = smooth_handles(1, 1, &points);
+    Node::new(
+        NodeId(101),
+        NodeKind::Envelope {
+            content,
+            kind: Box::new(EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles }),
+            frame: Box::new(Affine::IDENTITY),
+            options,
+            fidelity: 50.0,
+            editing: false,
+        },
+    )
+}
+
+/// A region or paint of [`flared`] in evaluated art: its kind (see [`parts`]), how many clip groups
+/// clip it, and its outline.
+type Part = (&'static str, usize, &'static [Ring]);
+
+const CLIP: Part = ("clip", 0, &[REGION]);
+/// The dots have a clip of their own, in the shape of the fill, inside the clip group.
+const DOT_CLIP: Part = ("clip", 1, &[REGION]);
+const DOTS: Part = ("dot", 2, &[BENT_DOT]);
+const CLIPPED: Part = ("art", 1, &[BENT_ART]);
+/// The outline of the stroke paints over the clip group, which does not clip it.
+const OUTLINED: Part = ("line", 0, &BENT_LINE);
+/// A pattern fill taken out of the clipping path, and one that is still on it.
+const PATTERN_INSIDE: Part = ("pattern", 1, &[REGION]);
+const PATTERN_ON_CLIP: Part = ("pattern", 0, &[REGION]);
+const STROKE_ON_CLIP: Part = ("stroke", 0, &[REGION]);
+
+/// What `art` clips to and paints, in paint order, each with how many clip groups clip it and its
+/// outline: "clip" for a clipping path's region, "dot" for a pattern's dot, "line" for the filled
+/// outline of the clipping path's stroke, "art" for the clipped art, "pattern" for a pattern fill
+/// and "stroke" for a stroke. A clip group does not clip its own clipping path.
+fn parts(art: &Node) -> Vec<(&'static str, usize, BezPath)> {
+    fn add(n: &Node, clips: bool, depth: usize, rows: &mut Vec<(&'static str, usize, BezPath)>) {
+        if let Some(outline) = n.stroke_path() {
+            if clips {
+                rows.push(("clip", depth, outline.clone()));
+            }
+            for item in n.appearance.items.iter().filter(|item| crate::paints(item)) {
+                let solid = |rgb| item.paint().color() == Some(color(rgb));
+                let kind = match item {
+                    AppearanceItem::Stroke(_) => "stroke",
+                    AppearanceItem::Fill(f) if matches!(f.paint, Paint::Pattern { .. }) => "pattern",
+                    AppearanceItem::Fill(_) if solid(DOT) => "dot",
+                    AppearanceItem::Fill(_) if solid(LINE) => "line",
+                    AppearanceItem::Fill(_) if solid(ART) => "art",
+                    AppearanceItem::Fill(_) => "another paint",
+                };
+                rows.push((kind, depth, outline.clone()));
+            }
+            return;
+        }
+        for (i, c) in n.children().into_iter().flatten().enumerate() {
+            let clips = i == 0 && n.clips();
+            add(c, clips, depth + usize::from(n.clips() && !clips), rows);
+        }
+    }
+    let mut rows = vec![];
+    add(art, false, 0, &mut rows);
+    rows
+}
+
+/// `outline` is made of `rings`, moved right by `by`: one contour a ring, with a point at each
+/// corner and none off their sides.
+fn assert_rings(outline: &BezPath, rings: &[Ring], by: f64, what: &str) {
+    const NEAR: f64 = 0.02;
+    let rings: Vec<[Point; 4]> = rings.iter().map(|ring| ring.map(|(x, y)| Point::new(x + by, y))).collect();
+    let (mut contours, mut points) = (0, vec![]);
+    flatten(outline, 0.001, |el| match el {
+        PathEl::MoveTo(p) => {
+            contours += 1;
+            points.push(p);
+        }
+        PathEl::LineTo(p) => points.push(p),
+        _ => {}
+    });
+    assert_eq!(contours, rings.len(), "{what}: {outline:?}");
+    let off_side = |p: Point, a: Point, b: Point| {
+        let along = ((p - a).dot(b - a) / (b - a).hypot2()).clamp(0.0, 1.0);
+        p.distance(a + (b - a) * along)
+    };
+    for &p in &points {
+        let off = rings.iter().flat_map(|r| (0..4).map(|i| off_side(p, r[i], r[(i + 1) % 4]))).fold(f64::INFINITY, f64::min);
+        assert!(off < NEAR, "{what}: {p:?} is {off} pt off the sides of {rings:?}");
+    }
+    for &corner in rings.iter().flatten() {
+        let off = points.iter().map(|p| p.distance(corner)).fold(f64::INFINITY, f64::min);
+        assert!(off < NEAR, "{what}: no point at {corner:?}: {points:?}");
+    }
+}
+
+/// [`parts`] of `art` are `expected`, moved right by `by`.
+fn assert_parts(art: &Node, expected: &[Part], by: f64, what: &str) {
+    let rows = parts(art);
+    let drawn: Vec<(&str, usize)> = rows.iter().map(|&(kind, depth, _)| (kind, depth)).collect();
+    assert_eq!(drawn, expected.iter().map(|&(kind, depth, _)| (kind, depth)).collect::<Vec<_>>(), "{what}");
+    for ((kind, _, outline), (_, _, rings)) in rows.iter().zip(expected) {
+        assert_rings(outline, rings, by, &format!("{what}, {kind}"));
+    }
+}
+
+/// The pattern fill and the stroke of a clipping path bend with an envelope that has an effect, as
+/// Envelope Options ask, and the path clips to its own bent shape: the tiles paint behind the
+/// clipped art, inside the clip, and the stroke's outline paints over the clip group. With Distort
+/// Pattern Fills off the fill stays a pattern fill, and with Distort Appearance off the stroke
+/// stays a stroke too.
+#[test]
+fn an_effect_on_an_envelope_keeps_the_paint_of_a_clipping_path_bent() {
+    let doc = doc_with_dots();
+    let all = bending();
+    let no_patterns = EnvelopeOptions { distort_pattern_fills: false, ..all };
+    let no_appearance = EnvelopeOptions { distort_appearance: false, ..all };
+    for (what, (fills, strokes), options, expected) in [
+        ("both", (true, true), all, vec![CLIP, DOT_CLIP, DOTS, CLIPPED, OUTLINED]),
+        ("pattern fill", (true, false), all, vec![CLIP, DOT_CLIP, DOTS, CLIPPED]),
+        ("stroke", (false, true), all, vec![CLIP, CLIPPED, OUTLINED]),
+        ("both, Distort Pattern Fills off", (true, true), no_patterns, vec![CLIP, PATTERN_INSIDE, CLIPPED, OUTLINED]),
+        ("pattern fill, Distort Pattern Fills off", (true, false), no_patterns, vec![CLIP, PATTERN_ON_CLIP, CLIPPED]),
+        ("stroke, Distort Pattern Fills off", (false, true), no_patterns, vec![CLIP, CLIPPED, OUTLINED]),
+        ("both, Distort Appearance off", (true, true), no_appearance, vec![CLIP, PATTERN_ON_CLIP, STROKE_ON_CLIP, CLIPPED]),
+    ] {
+        let path = upright(110, 20.0, 60.0, clip_look(fills, strokes));
+        let contour = Arc::new(upright(114, 20.0, 60.0, Appearance::default()));
+        let mut compound = Node::new(NodeId(110), NodeKind::Compound { children: vec![contour], rule: FillRule::EvenOdd });
+        compound.appearance = path.appearance.clone();
+        for (shape, clipping) in [("path", path), ("compound path", compound)] {
+            let what = format!("{what}, {shape}");
+            let envelope = flared(clipping, options);
+            assert_parts(&expand_live_deep(Some(&doc), &envelope), &expected, 0.0, &what);
+
+            let mut group = Node::group(NodeId(103), vec![Arc::new(envelope.clone())]);
+            group.appearance.effects.push(moved(40.0));
+            assert_parts(&evaluate_container(Some(&doc), &group).unwrap(), &expected, 40.0, &format!("{what}, effect on the group"));
+
+            let mut effected = envelope;
+            effected.appearance.effects.push(moved(40.0));
+            assert_parts(&reshape(Some(&doc), &effected, None).unwrap(), &expected, 40.0, &format!("{what}, effect on the envelope"));
+        }
+    }
+}
+
+/// In a symbol's art, the outlined stroke of that clipping path takes the instance's stroke effects,
+/// and its pattern fill, which stays one fill there, takes the fill effects, on the canvas and in
+/// print. The region takes neither.
+#[test]
+fn the_paint_of_a_clipping_path_in_an_envelope_takes_the_instances_row_effects() {
+    let mut doc = doc_with_dots();
+    let art = flared(upright(110, 20.0, 60.0, clip_look(true, true)), bending());
+    doc.symbols.push(Symbol { name: "S".into(), art: Arc::new(art.clone()), dynamic: false });
+    let mut instance = Node::new(NodeId(108), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+    let (mut fill, mut stroke) = (FillLayer::new(Paint::None), StrokeLayer::new(Paint::None, 1.0));
+    fill.effects.push(moved(3.0));
+    stroke.effects.push(moved(7.0));
+    instance.appearance.items.extend([AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)]);
+
+    let mut canvas = art.clone();
+    add_instance_row_effects(Some(&doc), &instance, &mut canvas);
+    let symbols = doc.symbol_boxes().quick();
+    let transfer = InstanceEffectTransfer::new(&symbols);
+    let mut print = art;
+    transfer.transfer_instance(&instance, &mut print, &|_| true, &|_, _, _, _| None, &HashSet::new()).expect("print takes the art");
+
+    for (what, art) in [("canvas", canvas), ("print", print)] {
+        // The effects stay on the rows, so the outlines are where the envelope puts them.
+        assert_parts(&art, &[CLIP, PATTERN_INSIDE, CLIPPED, OUTLINED], 0.0, what);
+        let mut moves = vec![];
+        art.walk(&mut |n| {
+            for item in n.appearance.items.iter().filter(|item| crate::paints(item)) {
+                moves.push(item.effects().iter().filter_map(|e| e.params["moveH"].as_f64()).collect::<Vec<_>>());
+            }
+        });
+        assert_eq!(moves, [[3.0], [3.0], [7.0]], "{what}: the pattern fill, the clipped art, then the stroke");
+    }
+}
+
+/// The paint of that clipping path bends in a linked opacity mask too, on the canvas and in print
+/// artwork, which projects the mask with the object.
+#[test]
+fn projecting_a_linked_mask_bends_the_paint_of_a_clipping_path_in_it() {
+    let doc = doc_with_dots();
+    let mask = Node::group(NodeId(105), vec![Arc::new(flared(upright(110, 20.0, 60.0, clip_look(true, true)), bending()))]);
+    let mut masked = stroked();
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+    let mut canvas = Node::group(NodeId(104), vec![Arc::new(masked)]);
+    let mut print = canvas.clone();
+    let right = Homography([[1.0, 0.0, 40.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    project_leaves(&mut canvas, &right, Some(&doc));
+    assert!(project_leaves_reserving(&mut print, &right, Some(&doc), &|_| true));
+    for (what, art) in [("canvas", canvas), ("print", print)] {
+        let mask = &art.children().unwrap()[0].extras().mask.as_ref().unwrap().art;
+        assert_parts(mask, &[CLIP, DOT_CLIP, DOTS, CLIPPED, OUTLINED], 40.0, what);
+    }
 }
 
 /// An envelope in a linked opacity mask is projected with its strokes bent, in print artwork, which
