@@ -634,6 +634,7 @@ fn a_dashed_line_off_the_canvas_draws_nothing() {
     view.rotation = 0.3;
     let clip = view.rect.expand(8.0);
     let (run, _) = visible_run(&view, Point::new(-1e6, 100.0), Point::new(1e6, 100.0), clip).unwrap();
+    // test-lint: allow all-unguarded a run is always its two ends
     assert!(run.iter().all(|p| clip.expand(1e-2).contains(*p)), "{run:?}");
     assert!(visible_run(&view, Point::new(-1e6, 5000.0), Point::new(1e6, 5000.0), clip).is_none());
     assert!(visible_run(&view, Point::new(0.0, 100.0), Point::new(f64::INFINITY, 100.0), clip).is_none());

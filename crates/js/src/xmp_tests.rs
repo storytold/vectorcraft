@@ -1114,6 +1114,7 @@ proptest! {
     }
 
     /// Arbitrary bytes never make the packet parser or scanner panic.
+    // test-lint: allow no-assertion a fuzz test: any bytes may hold a packet or not; they only must not panic
     #[test]
     fn arbitrary_bytes_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..512)) {
         let _ = xmp::find_packet(&bytes);
