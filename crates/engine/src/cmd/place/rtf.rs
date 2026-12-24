@@ -332,6 +332,8 @@ struct Reader {
     /// The code page and the character formatting of the last byte read.
     byte_page: u16,
     byte_chars: Chars,
+    /// That byte is a lead byte whose trail byte hasn't been read.
+    lead_waits: bool,
     default_font: i32,
     fonts: HashMap<i32, String>,
     font_sets: HashMap<i32, FontSet>,
@@ -459,16 +461,19 @@ impl Reader {
         let chars = std::mem::replace(&mut self.group.chars, self.byte_chars);
         self.decode(self.byte_chars, TextDecoder::finish);
         self.group.chars = chars;
+        self.lead_waits = false;
     }
 
     /// Adds the characters `read` takes from the decoder to the current destination. When a byte
-    /// is not the trail byte of the lead byte before it, U+FFFD comes before the byte's own
-    /// character, in the lead byte's formatting `lead`.
+    /// is not the trail byte of the lead byte before it, U+FFFD comes first, in the lead byte's
+    /// formatting `lead`, and then the byte's own character, if it has one.
     fn decode(&mut self, lead: Chars, read: impl FnOnce(&mut TextDecoder, &mut String)) {
         let mut decoded = std::mem::take(&mut self.decoded);
         read(&mut self.decoder, &mut decoded);
         let mut own = decoded.as_str();
-        if let Some(rest) = own.strip_prefix(char::REPLACEMENT_CHARACTER).filter(|rest| !rest.is_empty()) {
+        // A byte that gives no character is a lead byte.
+        let waited = std::mem::replace(&mut self.lead_waits, own.is_empty());
+        if let Some(rest) = own.strip_prefix(char::REPLACEMENT_CHARACTER).filter(|_| waited) {
             let chars = std::mem::replace(&mut self.group.chars, lead);
             self.character(char::REPLACEMENT_CHARACTER);
             self.group.chars = chars;
@@ -932,9 +937,16 @@ mod tests {
             let read: Vec<_> = s.runs.iter().map(|r| (r.text.as_str(), r.style.font_family.as_str())).collect();
             assert_eq!(read, runs, "{body}");
         }
-        let s = read(r"{\rtf1\ansi\ansicpg932 \'93\b\par A}");
-        let read: Vec<_> = s.runs.iter().map(|r| (r.text.as_str(), r.style.font_style.as_str())).collect();
-        assert_eq!(read, [("\u{FFFD}", "Regular"), ("\nA", "Bold")]);
+        for (body, runs) in [
+            (r"932 \'93\b\par A", [("\u{FFFD}", "Regular"), ("\nA", "Bold")]),
+            // In Big5, A4 81 is one U+FFFD, and so is FF, which is no lead byte.
+            (r"950 \'a4\b\'81 X", [("\u{FFFD}", "Regular"), (" X", "Bold")]),
+            (r"950 A\b\'ff X", [("A", "Regular"), ("\u{FFFD} X", "Bold")]),
+        ] {
+            let s = read(&format!(r"{{\rtf1\ansi\ansicpg{body}}}"));
+            let read: Vec<_> = s.runs.iter().map(|r| (r.text.as_str(), r.style.font_style.as_str())).collect();
+            assert_eq!(read, runs, "{body}");
+        }
     }
 
     #[test]
