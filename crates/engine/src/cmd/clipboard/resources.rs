@@ -31,7 +31,7 @@ use vectorcraft_doc::{
 
 use super::super::brushsym::{set_natural_size, stored_natural_size};
 use super::super::compositefonts::{CompositeImport, node_families, plan_import};
-use super::super::typecmd::{refresh_bounds, refresh_bounds_in, same_once_fitted};
+use super::super::typecmd::{refresh_bounds, refresh_bounds_but_inline, refresh_bounds_in, same_once_fitted};
 
 use super::super::patterncmds::add_pattern;
 use super::super::{EngineError, Result, bad, unique_name};
@@ -1402,15 +1402,18 @@ impl Imported {
     /// Lay out the type that came without its layout in the art of the symbols, patterns and graph
     /// designs this import added to `d`, in the composite fonts `d` has. Art read from a file has
     /// no layouts, and until it has, an instance's box, a tile's art and an inline graphic are
-    /// measured by an estimate. The art `d` had already is left as it is.
+    /// measured by an estimate. The art `d` had already is left as it is, and type that shows
+    /// symbols inline is laid out as the edit ends ([`refresh_bounds_but_inline`]).
     pub(crate) fn lay_out_added(&self, d: &mut Document) {
         if self.added_symbols.is_empty() && self.added_patterns.is_empty() && self.added_designs.is_empty() {
             return;
         }
         let _fonts = (!d.composite_fonts.is_empty()).then(|| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
-        d.symbols.iter_mut().filter(|s| self.added_symbols.contains(&s.name)).for_each(|s| refresh_bounds_in(&mut s.art));
-        d.patterns.iter_mut().filter(|p| self.added_patterns.contains(&p.name)).flat_map(|p| p.art.iter_mut()).for_each(refresh_bounds_in);
-        d.graph_designs.iter_mut().filter(|g| self.added_designs.contains(&g.name)).for_each(|g| refresh_bounds_in(&mut g.art));
+        refresh_bounds_but_inline(d, |d, lay| {
+            d.symbols.iter_mut().filter(|s| self.added_symbols.contains(&s.name)).for_each(|s| lay(&mut s.art));
+            d.patterns.iter_mut().filter(|p| self.added_patterns.contains(&p.name)).flat_map(|p| p.art.iter_mut()).for_each(&mut *lay);
+            d.graph_designs.iter_mut().filter(|g| self.added_designs.contains(&g.name)).for_each(|g| lay(&mut g.art));
+        });
     }
     /// Point a pasted copy at the document's resources. A pie's legend labels in wedges that now show a color of the
     /// other darkness take the contrast a redraw sets there. Fonts the copy carries are bound to the faces `d` holds.

@@ -1063,6 +1063,27 @@ fn type_pasted_back_brings_back_a_removed_composite_font() {
     assert_eq!((steps(&s), names(&s).len()), (start, 0));
 }
 
+/// The type of a graph design from a file is laid out in the composite font that comes with it,
+/// which the fonts in use before the import do not hold.
+#[test]
+fn a_files_graph_design_is_measured_in_the_composite_font_it_brings() {
+    const NAME: &str = "CF File Design";
+    let (bytes, id, width) = full_roman_file(NAME);
+    let mut src = vectorcraft_format::load(&bytes).unwrap();
+    let art = std::sync::Arc::new(src.node(NodeId(id)).unwrap().clone());
+    src.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Coin".into(), art });
+    let db = vectorcraft_text::FontDb::global();
+    let _fonts = db.lend_document_composite_fonts(&[]);
+    let mut d = vectorcraft_doc::Document::new(200.0, 200.0);
+    crate::cmd::clipboard::resources::import_graph_designs(&src, &mut d, &["Coin".to_string()]).unwrap();
+    assert_eq!((d.composite_fonts.len(), d.graph_designs.len()), (1, 1));
+    let NodeKind::Text(t) = &d.graph_designs[0].art.kind else { panic!("not text") };
+    let without = vectorcraft_text::layout(db, t).bounds.width();
+    assert!((without - width).abs() > 1e-6, "CONTROL: without the composite font the type is as wide: {without}");
+    let measured = t.cached_bounds.unwrap().width();
+    assert!((measured - width).abs() < 1e-6, "{measured} beside {width}");
+}
+
 /// Type pasted back into the document it was copied from is measured in the composite font the
 /// document has now, also when it was copied in a missing font of that name, and the type of an
 /// opacity mask is too.

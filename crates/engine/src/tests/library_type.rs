@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::{Value, json};
-use vectorcraft_color::{Paint, Swatch};
+use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::{
-    Appearance, AreaFit, CharStyle, Document, GraphDesign, Node, NodeId, NodeKind, OpacityMask, PatternDef, Symbol, TextKind, TextObject,
+    Appearance, AreaFit, CharStyle, Document, GraphDesign, InlineArt, Justify, Node, NodeId, NodeKind, OpacityMask, ParaStyle, PatternDef, Symbol,
+    TextKind, TextObject, TextRun,
 };
 
 use crate::cmd::typecmd::MEASURED;
@@ -62,12 +63,15 @@ fn file(fill: impl FnOnce(&mut Document)) -> Vec<u8> {
 /// A symbol of each name of `objects` holding that type, loaded into `s` as a library from a file
 /// named after the first one's text → the library's id.
 fn symbol_library(s: &mut Session, objects: Vec<(String, TextObject)>) -> Value {
-    let name = format!("{}.vectorcraft", objects[0].1.plain_text());
-    let bytes = file(|d| {
-        for (i, (name, t)) in objects.into_iter().enumerate() {
-            d.symbols.push(Symbol { name, art: node(1000 + i as u64, t), dynamic: false });
-        }
-    });
+    let name = objects[0].1.plain_text().lines().next().unwrap().to_string();
+    let symbols = objects.into_iter().enumerate().map(|(i, (name, t))| Symbol { name, art: node(1000 + i as u64, t), dynamic: false });
+    load_symbols(s, &name, symbols.collect())
+}
+
+/// `symbols` loaded into `s` as a library from a file named `name` → the library's id.
+fn load_symbols(s: &mut Session, name: &str, symbols: Vec<Symbol>) -> Value {
+    let name = format!("{name}.vectorcraft");
+    let bytes = file(|d| d.symbols.extend(symbols));
     run(s, "symbol.loadLibrary", json!({"dataBase64": vectorcraft_format::base64_encode(&bytes), "name": name}))["library"].clone()
 }
 
@@ -192,6 +196,121 @@ fn library_symbols_with_frames_at_any_height_are_not_added_twice() {
     let again = run(&mut s, "symbol.addFromLibrary", json!({"library": lib}));
     assert_eq!((&again["added"], &again["existing"]), (&json!([]), &first["added"]), "{again}");
     assert_eq!((undo_len(&s), doc(&s).symbols.len()), (steps, 32));
+}
+
+/// Area type `text` with Block on, in a frame 180 points wide its lines were not sized to.
+fn unfitted_block(text: &str) -> TextObject {
+    let mut t = type_object(text);
+    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 180.0, 150.0)) };
+    t.dynamic_text = true;
+    t
+}
+
+/// Adds every symbol of library `lib` again: each is one the document has, and nothing changes.
+fn assert_all_are_known(s: &mut Session, lib: &Value, names: &Value) {
+    let (steps, symbols) = (undo_len(s), doc(s).symbols.clone());
+    let again = run(s, "symbol.addFromLibrary", json!({"library": lib}));
+    assert_eq!((&again["added"], &again["existing"]), (&json!([]), names), "{again}");
+    assert_eq!(undo_len(s), steps);
+    assert_eq!(doc(s).symbols, symbols);
+}
+
+/// Block gives each line a size of its own, which splits the run the library has.
+#[test]
+fn a_library_symbol_with_block_type_is_not_added_twice() {
+    let mut s = session();
+    let lib = symbol_library(&mut s, vec![("Label".into(), unfitted_block("illicit\nillicit illicit"))]);
+    let first = run(&mut s, "symbol.addFromLibrary", json!({"library": lib}));
+    assert_eq!(first["added"], json!(["Label"]), "{first}");
+    let sizes: Vec<f64> = text_of(&doc(&s).symbols[0].art).runs.iter().map(|r| r.style.size).collect();
+    assert_eq!(sizes.len(), 2, "{sizes:?}");
+    assert!(sizes[0] > sizes[1] + 1.0, "the short line is larger: {sizes:?}");
+    assert_all_are_known(&mut s, &lib, &first["added"]);
+}
+
+/// Comparing Block type lays it out only when the characters are the same but for what Block sets.
+#[test]
+fn block_type_of_another_look_is_told_apart_without_laying_it_out() {
+    let mut s = session();
+    let plain = unfitted_block("illicit\nillicit illicit");
+    let (mut red, mut tracked) = (plain.clone(), plain.clone());
+    red.runs[0].style.fill = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    tracked.runs[0].style.tracking = 50.0;
+    for (t, name) in [(plain, "Label"), (red, "Label 2"), (tracked, "Label 3")] {
+        let lib = symbol_library(&mut s, vec![("Label".into(), t)]);
+        MEASURED.with_borrow_mut(Vec::clear);
+        let r = run(&mut s, "symbol.addFromLibrary", json!({"library": lib}));
+        assert_eq!(MEASURED.take(), ["illicit\nillicit illicit"], "{name}: laid out once, as it is added");
+        assert_eq!(r["added"], json!([name]), "{r}");
+    }
+}
+
+/// A file can hold fewer paragraph styles than paragraphs, and laying the type out fills them in.
+#[test]
+fn a_library_symbol_whose_paragraph_styles_were_filled_in_is_not_added_twice() {
+    let mut s = session();
+    let mut t = type_object("illicit\nillicit");
+    t.paras = vec![ParaStyle { justify: Justify::Center, ..t.para.clone() }];
+    let lib = symbol_library(&mut s, vec![("Label".into(), t)]);
+    let first = run(&mut s, "symbol.addFromLibrary", json!({"library": lib}));
+    assert_eq!(first["added"], json!(["Label"]), "{first}");
+    assert_eq!(text_of(&doc(&s).symbols[0].art).paras.len(), 2);
+    assert_all_are_known(&mut s, &lib, &first["added"]);
+}
+
+/// `t` with an inline graphic of symbol `symbol` after its first run.
+fn showing(mut t: TextObject, symbol: &str) -> TextObject {
+    let style = t.runs[0].style.clone();
+    t.runs.insert(1, TextRun::inline(InlineArt::new(symbol), style));
+    t
+}
+
+/// An inline graphic takes its size from its symbol, so the type around it is laid out when the
+/// symbol is there, once, and the size does not make the symbol another one.
+#[test]
+fn library_symbols_showing_a_symbol_inline_are_laid_out_once_and_not_added_twice() {
+    let mut s = session();
+    let bar = Node::path(NodeId(1000), shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 10.0)), Appearance::default_art());
+    let mut auto = unfitted_label("auto ");
+    // Too narrow for the text beside a graphic 5 em wide, and wide enough beside one of 1 em.
+    auto.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 120.0, 150.0)) };
+    let mut block = showing(unfitted_block("block "), "Bar");
+    block.runs.push(TextRun::new("\nillicit", block.runs[0].style.clone()));
+    let labels = [("Point", showing(type_object("point "), "Bar")), ("Auto", showing(auto, "Bar")), ("Block", block)];
+    let mut symbols = vec![Symbol { name: "Bar".into(), art: Arc::new(bar), dynamic: false }];
+    symbols.extend(labels.into_iter().zip(1001..).map(|((name, t), id)| Symbol { name: name.into(), art: node(id, t), dynamic: false }));
+    let lib = load_symbols(&mut s, "Marks", symbols);
+
+    MEASURED.with_borrow_mut(Vec::clear);
+    let first = run(&mut s, "symbol.addFromLibrary", json!({"library": lib}));
+    assert_eq!(first["added"].as_array().unwrap().len(), 4, "{first}");
+    let mut laid = MEASURED.take();
+    laid.sort();
+    assert_eq!(laid, ["auto \u{fffc}", "block \u{fffc}\nillicit", "point \u{fffc}"]);
+    let d = doc(&s);
+    let size = d.inline_art_bounds("Bar").unwrap();
+    assert!(size.width() > size.height() * 4.0, "{size:?}");
+    for name in ["Point", "Auto", "Block"] {
+        let t = text_of(&d.symbols.iter().find(|x| x.name == name).unwrap().art);
+        let graphics: Vec<_> = t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.bounds).collect();
+        assert_eq!(graphics, [Some(size)], "{name}");
+        assert_eq!(t.cached_bounds, Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds), "{name}");
+    }
+    assert_all_are_known(&mut s, &lib, &first["added"]);
+}
+
+/// The slot of an inline graphic whose symbol is missing stays empty, and the type is laid out.
+#[test]
+fn a_library_symbol_showing_a_missing_symbol_inline_is_laid_out() {
+    let mut s = session();
+    let lib = symbol_library(&mut s, vec![("Label".into(), showing(type_object(NARROW), "Nowhere"))]);
+    MEASURED.with_borrow_mut(Vec::clear);
+    let first = run(&mut s, "symbol.addFromLibrary", json!({"library": lib}));
+    assert_eq!(first["added"], json!(["Label"]), "{first}");
+    assert_eq!(MEASURED.take(), [format!("{NARROW}\u{fffc}")]);
+    let t = text_of(&doc(&s).symbols[0].art);
+    assert_eq!(t.cached_bounds, Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds));
+    assert_all_are_known(&mut s, &lib, &first["added"]);
 }
 
 #[test]

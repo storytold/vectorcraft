@@ -8,8 +8,8 @@ use craft_geom::{Affine, PathData, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, AreaFit, CharStyle, Document, Justify, Node, NodeId, NodeKind, PerspectiveAttachment, RubyAlign, RubyPosition,
-    RubySpan, TextObject,
+    Appearance, AppearanceItem, AreaFit, Document, Justify, Node, NodeId, NodeKind, PerspectiveAttachment, RubyAlign, RubyPosition, RubySpan,
+    TextObject,
 };
 
 use super::edit::selected_roots;
@@ -605,15 +605,46 @@ pub(crate) fn refresh_bounds_in(art: &mut Arc<Node>) {
     each_text_where(art, &mut unmeasured, &mut refresh_bounds);
 }
 
+/// Lay out the type in the trees of `d` that `trees` runs its closure on that lacks the layout
+/// caches, for a caller in a [`Session::edit`]. Type is left out when one of its inline graphics
+/// has yet to take its symbol's size: the end of the edit gives it that size and lays the type out
+/// ([`super::inline::refresh`]).
+pub(crate) fn refresh_bounds_but_inline(d: &mut Document, trees: impl Fn(&mut Document, &mut dyn FnMut(&mut Arc<Node>))) {
+    let mut names = std::collections::BTreeSet::new();
+    trees(d, &mut |art| {
+        each_text_where(art, &mut |t| unmeasured(t) && t.runs.iter().all(|r| r.inline.is_none()), &mut refresh_bounds);
+        let mut note = |t: &TextObject| {
+            if unmeasured(t) {
+                names.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.clone()));
+            }
+            false
+        };
+        has_text_where(art, &mut note);
+    });
+    if names.is_empty() {
+        return;
+    }
+    let sizes = d.inline_art_bounds_for(names.iter().map(String::as_str));
+    let sizes: std::collections::HashMap<String, _> = names.into_iter().zip(sizes).collect();
+    let sized = |t: &TextObject| t.runs.iter().filter_map(|r| r.inline.as_ref()).all(|i| sizes.get(&i.symbol) == Some(&i.bounds));
+    trees(d, &mut |art| each_text_where(art, &mut |t| unmeasured(t) && sized(t), &mut refresh_bounds));
+}
+
+/// Whether Block sizes the lines of `t`.
+fn is_block(t: &TextObject) -> bool {
+    t.dynamic_text && matches!(t.kind, vectorcraft_doc::TextKind::Area { .. })
+}
+
 /// Whether laying out `t` changes more than its caches: Auto Size fits its frame, Block its sizes.
 fn fits_itself(t: &TextObject) -> bool {
-    t.dynamic_text || auto_height_frame(t).is_some()
+    is_block(t) || auto_height_frame(t).is_some()
 }
 
 /// Whether `a` and `b` are the same art by `same` once the type in them that lacks the layout
 /// caches is laid out, which can change more than the caches: Auto Size fits a frame, Block sizes
 /// the lines, and the paragraph styles are matched to the paragraphs. Type is laid out only when
-/// the art is the same but for what fitting changes.
+/// the art is the same but for what [`without_fit`] takes out. An inline graphic without a size
+/// has the size that one of the same symbol in the other art has.
 pub(crate) fn same_once_fitted<F>(a: &[Arc<Node>], b: &[Arc<Node>], same: F) -> bool
 where
     F: Fn(&[Arc<Node>], &[Arc<Node>]) -> bool,
@@ -631,22 +662,48 @@ where
     if !same(&unfitted(a), &unfitted(b)) {
         return false;
     }
-    let mut fit = |t: &mut TextObject| if fits_itself(t) { refresh_bounds(t) } else { t.normalize_paras() };
+    let mut sizes = std::collections::HashMap::new();
+    for n in a.iter().chain(b) {
+        let mut note = |t: &TextObject| {
+            sizes.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).filter_map(|i| Some((i.symbol.clone(), i.bounds?))));
+            false
+        };
+        has_text_where(n, &mut note);
+    }
+    let mut fit = |t: &mut TextObject| {
+        if !fits_itself(t) {
+            return t.normalize_paras();
+        }
+        for i in t.runs.iter_mut().filter_map(|r| r.inline.as_mut()) {
+            i.bounds = i.bounds.or_else(|| sizes.get(&i.symbol).copied());
+        }
+        refresh_bounds(t);
+    };
     let (a, b) = (changed(a, &mut waits, &mut fit), changed(b, &mut waits, &mut fit));
     same(&a, &b)
 }
 
 /// Take out of `t` what laying it out sets, to compare it without a layout: the top and height of
 /// an Auto Size frame (scaling a frame about its top edge can round that edge), and with Block on
-/// the runs, whose sizes and splits follow the frame, but for their text.
+/// what [`block::block_fit`] writes into the characters (the sizes, the leading and the shifts and
+/// gaps that follow the size) and the runs it splits at the lines. A glyph choice keeps a run
+/// apart from the one before it, so it is taken out as well.
 fn without_fit(t: &mut TextObject) {
     t.normalize_paras();
     if let Some(b) = auto_height_frame(t) {
         let frame = craft_geom::shapes::rectangle(craft_geom::Rect::new(b.x0, 0.0, b.x1, 1.0));
         t.kind = vectorcraft_doc::TextKind::Area { frame };
     }
-    if t.dynamic_text {
-        t.runs = vec![vectorcraft_doc::TextRun { text: t.plain_text(), style: CharStyle::default(), inline: None }];
+    if is_block(t) {
+        for r in &mut t.runs {
+            let st = &mut r.style;
+            (st.size, st.leading, st.glyph_alternate) = (0.0, None, None);
+            (st.baseline_shift, st.tcy_up_down, st.tcy_left_right, st.warichu_gap) = (0.0, 0.0, 0.0, 0.0);
+            if let Some(i) = &mut r.inline {
+                i.baseline_shift = 0.0;
+            }
+        }
+        vectorcraft_text::edit::normalize(&mut t.runs);
     }
 }
 
