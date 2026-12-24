@@ -2742,6 +2742,57 @@ fn projecting_a_linked_mask_charges_its_blend_clipping_region_once() {
     }
 }
 
+/// The blend steps that only make a clipping region do not pay for the outlines of the type beside
+/// them, in a Repeat with an effect of its own: each step adds to what the mask is charged.
+#[test]
+fn projecting_a_linked_mask_charges_a_clipping_region_apart_from_outlined_type() {
+    use std::sync::Arc;
+    use vectorcraft_doc::color::{Color, Paint};
+    use vectorcraft_doc::{CharStyle, NodeId, OpacityMask, RepeatKind, RepeatSpec, TextObject};
+
+    let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
+    let charged = |steps: u32, grouped: bool| {
+        let mut clip = mask_clip_blend();
+        let NodeKind::Blend { spec, .. } = &mut clip.kind else { panic!("a blend") };
+        spec.spacing = vectorcraft_doc::BlendSpacing::Steps(steps);
+        clip.appearance.effects.push(fx("path.offsetPath", json!({"offset": 10})));
+        let mut source = clipfx::clip_group(100, clip);
+        // Each outlines to a group of three paths, one per run: far more objects than the region has steps.
+        let letters = (0..40).map(|i| {
+            let mut text = TextObject::point(Point::new(0.0, 10.0), "A", CharStyle::default());
+            for red in [0.5, 1.0] {
+                let mut run = text.runs[0].clone();
+                run.style.fill = Paint::solid(Color::rgb(red, 0.0, 0.0));
+                text.runs.push(run);
+            }
+            Arc::new(Node::new(NodeId(300 + i), NodeKind::Text(Box::new(text))))
+        });
+        source.children_mut().unwrap().extend(letters);
+        let mut repeat = RepeatSpec::grid(vec![Arc::new(source)], 20.0, 20.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("a grid") };
+        (*rows, *cols) = (1, 1);
+        let mut mask = Node::new(NodeId(400), NodeKind::Repeat(repeat));
+        mask.appearance.effects.push(fx("path.offsetPath", json!({"offset": 1})));
+        if grouped {
+            mask = Node::group(NodeId(401), vec![Arc::new(mask)]);
+        }
+        let mut masked = Node::path(NodeId(201), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default_art());
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        let mut art = Node::group(NodeId(202), vec![Arc::new(masked)]);
+        let total = std::cell::Cell::new(0_usize);
+        let reserve = |nodes: usize| {
+            total.set(total.get() + nodes);
+            true
+        };
+        assert!(project_leaves_reserving(&mut art, &h, None, &reserve), "in a group: {grouped}");
+        total.get()
+    };
+    for grouped in [false, true] {
+        let (few, many) = (charged(2, grouped), charged(8, grouped));
+        assert!(many >= few + 6, "in a group: {grouped}, {few} with 2 steps and {many} with 8");
+    }
+}
+
 /// A Repeat with an effect of its own in a linked mask is charged as one without, and generating
 /// it stops at the first refusal, as the mask's art itself and in a group in it.
 #[test]

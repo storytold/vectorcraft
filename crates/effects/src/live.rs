@@ -6,6 +6,7 @@
 //! along its bent outlines at their own weight ([`bake_type_appearance`], #6644); with Distort
 //! Pattern Fills the pattern tiles do.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect, Vec2};
@@ -99,6 +100,21 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
     })
 }
 
+thread_local! {
+    /// The objects that evaluating the regions of live clipping paths under a reserve left out of the
+    /// art on this thread ([`left_out`]).
+    static LEFT_OUT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The number of objects that [`with_distort_hooks`] has left out of the art on this thread for the
+/// regions of live clipping paths: those charged to its `reserve` that only made a region, and the
+/// clipping paths that the regions replaced. A caller that charges what the finished art adds over
+/// its source and over what it has reserved adds the difference between two calls, so that these
+/// objects do not offset other new ones.
+pub(crate) fn left_out() -> usize {
+    LEFT_OUT.get()
+}
+
 /// Run `f` with the hooks for what an envelope bends with its art, when effects are then applied to
 /// that art: strokes, geometry effects and pattern tiles, as [`with_hooks`] gives them, except that
 /// a stroke with a gradient along or across it stays a stroke ([`bake_appearance_for_effects`]).
@@ -122,9 +138,20 @@ pub(crate) fn with_distort_hooks<R>(doc: Option<&Document>, reserve: Option<&dyn
     let type_appearance = |n: &Node| bake(&|| bake_type_appearance(doc, n));
     let clip_appearance = |n: &Node| bake(&|| bake_clip_appearance(n));
     let separate_clip_paint = |n: &Node| bake(&|| crate::reshape::separate_clip(n));
-    let charge = |nodes: usize| reserve.is_none_or(|reserve| reserve(nodes));
-    let region_of = |n: &Node| crate::HiddenArt::bake(|| crate::clip::live_clip_region_reserving(n, reserve));
-    let clip_region = |n: &Node| charge(0).then(|| region_of(n)).flatten().filter(|_| charge(1));
+    let clip_region = |n: &Node| {
+        let Some(reserve) = reserve else { return crate::HiddenArt::bake(|| crate::clip::live_clip_region(n)) };
+        let made = Cell::new(0_usize);
+        let charge = |nodes: usize| {
+            let accepted = reserve(nodes);
+            made.set(made.get().saturating_add(if accepted { nodes } else { 0 }));
+            accepted
+        };
+        let region = reserve(0).then(|| crate::HiddenArt::bake(|| crate::clip::live_clip_region_reserving(n, Some(&charge)))).flatten();
+        let region = region.filter(|_| reserve(1));
+        let replaced = if region.is_some() { n.count_with_masks() } else { 0 };
+        LEFT_OUT.set(LEFT_OUT.get().wrapping_add(made.get()).wrapping_add(replaced));
+        region
+    };
     let tiles = |name: &str, xf: Affine, region: Rect| {
         if !open() {
             return None;
