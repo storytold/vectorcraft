@@ -1332,12 +1332,15 @@ impl Interp<'_> {
     /// Add grayscale image `blob` (`w` × `h` pixels, mapped into user space by `xf`) colorized by
     /// `paint`, which overprints when `overprint` is on.
     fn add_colorized_image(&mut self, blob: ImageBlob, (w, h): (u32, u32), xf: Affine, paint: Paint, overprint: bool) -> Res {
-        self.keep(paint_bytes(&paint))?;
+        let bytes = paint_bytes(&paint);
+        self.keep(bytes)?;
         let mut node = self.image_node(blob, w, h, xf);
         node.extras_mut().colorize = Some(Box::new(paint));
         node.extras_mut().colorize_overprint = overprint;
         let clips = self.g.clips.clone();
-        self.out.push(node, &clips);
+        if self.out.push(node, &clips).is_none() {
+            self.unalloc(bytes);
+        }
         Ok(())
     }
 

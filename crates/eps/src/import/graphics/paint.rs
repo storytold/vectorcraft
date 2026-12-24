@@ -307,8 +307,18 @@ impl Interp<'_> {
         Ok(nodes)
     }
 
-    /// An axial or radial shading as a gradient, `m` mapping its space onto the document.
+    /// An axial or radial shading as a gradient, `m` mapping its space onto the document. What it
+    /// takes counts only while it is made: the caller counts it for as long as it keeps it.
     pub(super) fn gradient(&mut self, sh: &DictRef, m: Affine) -> Res<Option<GradientPaint>> {
+        let mut names = 0;
+        let g = self.make_gradient(sh, m, &mut names);
+        self.unalloc(names);
+        g
+    }
+
+    /// [`Self::gradient`], which counts the names of the inks of its stops as it copies them and adds
+    /// the bytes counted to `names`.
+    fn make_gradient(&mut self, sh: &DictRef, m: Affine, names: &mut usize) -> Res<Option<GradientPaint>> {
         let get = |k: &str| sh.borrow().get(&Key::name(k)).cloned();
         let kind = get("ShadingType").and_then(|o| o.as_num()).unwrap_or(0.0);
         if !is_gradient(sh) {
@@ -398,7 +408,9 @@ impl Interp<'_> {
             let kept = stops.len();
             stops.extend(before);
             stops.push(after);
-            self.keep(super::state::stop_names(stops.get(kept..).unwrap_or_default()))?;
+            let copied = super::state::stop_names(stops.get(kept..).unwrap_or_default());
+            *names += copied;
+            self.keep(copied)?;
         }
         let (gk, geom) = if radial {
             let centre = Point::new(c(3), c(4));

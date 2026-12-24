@@ -369,22 +369,26 @@ impl Out {
         }
     }
 
-    /// Fill `bp` with `paint`.
-    pub(super) fn fill(&mut self, bp: BezPath, rule: FillRule, paint: Paint, overprint: bool, clips: &[Arc<Clip>]) {
+    /// Fill `bp` with `paint`; `false` when it was left out.
+    #[must_use]
+    pub(super) fn fill(&mut self, bp: BezPath, rule: FillRule, paint: Paint, overprint: bool, clips: &[Arc<Clip>]) -> bool {
         self.count(&paint);
         let item = AppearanceItem::Fill(FillLayer { overprint, ..FillLayer::new(paint) });
         let mut n = Node::path(NodeId(0), PathData::from_bezpath(&bp), Appearance { items: vec![item], ..Appearance::default() });
         if let NodeKind::Path { rule: r, .. } = &mut n.kind {
             *r = rule;
         }
-        if self.push(n, clips).is_some() {
+        let added = self.push(n, clips).is_some();
+        if added {
             self.merge = Some(bp);
         }
+        added
     }
 
     /// Stroke `bp` with `st`: joins the object just filled with the same path, under the same
-    /// clips (`gsave fill grestore stroke`).
-    pub(super) fn stroke(&mut self, bp: BezPath, st: StrokeLayer, clips: &[Arc<Clip>]) {
+    /// clips (`gsave fill grestore stroke`). `false` when it was left out.
+    #[must_use]
+    pub(super) fn stroke(&mut self, bp: BezPath, st: StrokeLayer, clips: &[Arc<Clip>]) -> bool {
         self.count(&st.paint);
         if self.merge.as_ref() == Some(&bp) {
             let here = self.chain(clips);
@@ -393,11 +397,11 @@ impl Out {
             {
                 last.appearance.items.push(AppearanceItem::Stroke(st));
                 self.merge = None;
-                return;
+                return true;
             }
         }
         let n = Node::path(NodeId(0), PathData::from_bezpath(&bp), Appearance { items: vec![AppearanceItem::Stroke(st)], ..Appearance::default() });
-        self.push(n, clips);
+        self.push(n, clips).is_some()
     }
 
     /// Does a clip to `path` repeat the one just made, a path with an open subpath, with nothing
