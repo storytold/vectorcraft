@@ -555,6 +555,7 @@ fn apply_rows(art: &mut Node, rows: &InstanceRowEffects, transfer: RowTransfer<'
 /// Both mark the filled paths that were character strokes, or strokes an envelope with Distort
 /// Appearance outlined, so the stroke effects reach those. `None` when print refuses it.
 fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
+    let _total = live_total(n);
     let Some((_, reserve, outline)) = transfer.print else {
         let _marked = MarkedStrokes::enter();
         let mut art = evaluated(transfer.doc, n);
@@ -616,21 +617,23 @@ fn row_member_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     if reserve(growth) { art } else { empty() }
 }
 
-/// For a live object `n` with geometry effects, or a Repeater whose boundary's effects distort its
-/// copies, one total of the art of images and symbol instances for what the live objects in `n` draw and
-/// the other objects in it ([`crate::group::PlacedTotal`]). Held from before `n` is evaluated until the
-/// effects of the objects in it are applied.
+/// For a live object `n`, with effects or without, one total of the art of images and symbol instances
+/// for what the live objects in `n` draw and the other objects in it ([`crate::group::PlacedTotal`]).
+/// Held while `n` is evaluated and, where the effects of the objects in it are applied after that, until
+/// they are. `None` for a placed document without geometry effects: the images in its file take no room
+/// from its symbol instances, which all stay instances once their count refuses one
+/// ([`crate::placed::file_art`]).
 fn live_total(n: &Node) -> Option<crate::group::PlacedTotal> {
-    let distorted = matches!(&n.kind, NodeKind::Repeat(r) if r.distorted());
-    if distorted || vectorcraft_doc::live::is_live(n) && !geometry_effects(n).is_empty() { crate::group::PlacedTotal::enter() } else { None }
+    let apart = matches!(n.kind, NodeKind::PlacedDocument(_)) && geometry_effects(n).is_empty();
+    if vectorcraft_doc::live::is_live(n) && !apart { crate::group::PlacedTotal::enter() } else { None }
 }
 
-/// [`Hooks::enter_member`] for `n`: [`later_effects_of`], and while the live objects in a group or
-/// layer that takes the shapes of its members are evaluated, envelopes give the shapes of their
-/// paths ([`PathShapes`]).
+/// [`Hooks::enter_member`] for `n`: [`later_effects_of`], for a live object [`live_total`], and while
+/// the live objects in a group or layer that takes the shapes of its members are evaluated, envelopes
+/// give the shapes of their paths ([`PathShapes`]).
 fn enter_member(n: &Node) -> Option<Box<dyn std::any::Any>> {
-    let (later, shapes) = (later_effects_of(n), PathShapes::for_members_of(n));
-    (later.is_some() || shapes.is_some()).then(|| Box::new((later, shapes)) as Box<dyn std::any::Any>)
+    let (later, shapes, total) = (later_effects_of(n), PathShapes::for_members_of(n), live_total(n));
+    (later.is_some() || shapes.is_some() || total.is_some()).then(|| Box::new((later, shapes, total)) as Box<dyn std::any::Any>)
 }
 
 /// While the live objects in `n`, a group, layer or live object, are evaluated, the Transform
@@ -1264,7 +1267,9 @@ fn outline_text_as_drawn(doc: &Document, n: &Node, frame: &InlineFrame) -> Optio
 /// ([`vectorcraft_doc::live::reserve_placement_work`]) or the symbol art limit
 /// ([`SYMBOL_ART_MAX_NODES`]) takes; the placement limit, for the art of a symbol instance in it,
 /// leaves the instance's art out. A live object that would make more objects than live evaluation
-/// takes ([`vectorcraft_doc::live::generation_refusals`]) is drawn empty. An instance whose art its
+/// takes ([`vectorcraft_doc::live::generation_refusals`]) is drawn empty. The images in the graphic
+/// that take their own effects share one total ([`crate::group::PlacedTotal`]), and one that total has
+/// no room for keeps its effects and makes the graphic incomplete. An instance whose art its
 /// symbol's 9-slice guides would cut into more than [`vectorcraft_doc::MAX_SYMBOL_NODES`] objects
 /// is not given as its art, and neither is one nested more than
 /// [`vectorcraft_doc::depth::MAX_DEPTH`] symbols deep below `symbol`. Type at the inline depth limit
@@ -1297,6 +1302,8 @@ fn placed_inline(
     let shown = RefCell::new(inside.to_vec());
     let member = |m: &Node| inline_member_art(symbols, m, &nodes, &shown, frame);
     let mut graphic = Node::group(id, vec![Arc::new(placed)]);
+    // What the live objects in the graphic draw and its other members share one total of placed art.
+    let _total = crate::group::PlacedTotal::enter();
     let graphic = crate::group::in_symbols(inside, || {
         noting_refusals(true, || {
             let prepass = live_effects_as_drawn(doc, &mut graphic, &member, &nodes, frame, true);
@@ -2376,6 +2383,7 @@ fn resolved_with(
         Some(art)
     };
     let _shapes = PathShapes::for_members_of(n);
+    let _total = live_total(n);
     crate::group::in_symbols(shown, || {
         let mut art = crate::live::with_distort_hooks(paint_doc, reserve, |h| {
             let hooks = Hooks {
@@ -3874,6 +3882,7 @@ pub(crate) fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Opt
             let live_member = |m: &Node, _: usize| live_member(m, Some(&hook_charge));
             // As `evaluated` evaluates it: type outlined and symbol instances left in place.
             let _shapes = PathShapes::for_members_of(art);
+            let _total = live_total(art);
             let mut out = crate::live::with_distort_hooks(doc, Some(&hook_charge), |h| {
                 let hooks = Hooks {
                     outline: Some(&outline_text),
@@ -8727,6 +8736,61 @@ mod inline_member_tests {
             assert!(live_effects_as_drawn(Some(&doc), &mut repeat, &outline_text, &SymbolNodes::default(), &frame, true), "{what}");
             assert!(INLINES_DROPPED.replace(false), "{what}: the Warp cannot bend the mask");
             assert_eq!(crate::group::PlacedTotal::placed().0 - before, images / 2 * made, "{what}");
+        }
+    }
+
+    /// The images in the repeats with effects of an inline graphic share one total, whether a group or a
+    /// repeat without effects holds the repeats: with room for the art of one image, the other keeps its
+    /// own effect and the graphic is reported as incomplete.
+    #[test]
+    fn the_images_in_the_live_objects_of_a_graphic_share_one_total() {
+        let mut doc = Document::new(100.0, 100.0);
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let one_cell = |doc: &mut Document, source: Node| {
+            let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(source)], 0.0, 0.0);
+            if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+                (*rows, *cols) = (1, 1);
+            }
+            Node::new(doc.alloc_id(), NodeKind::Repeat(grid))
+        };
+        let image = |doc: &mut Document| {
+            let pixels =
+                ImageObject { key: "k".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+            let mut n = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(pixels)));
+            n.appearance.effects.push(effect("path.offsetPath", serde_json::json!({"offset": 2})));
+            n
+        };
+        let mut repeats = vec![];
+        for _ in 0..2 {
+            let image = image(&mut doc);
+            let mut repeat = one_cell(&mut doc, image);
+            repeat.appearance.effects.push(effect("distort.transform", serde_json::json!({"scaleH": 50, "scaleV": 50})));
+            repeats.push(Arc::new(repeat));
+        }
+        let one = image(&mut doc);
+        let nodes = image_art_nodes(&one);
+        let made = own_effects_art(Some(&doc), &one).unwrap().count_with_masks() as u64;
+        assert!(nodes > 0);
+        let group = Node::group(doc.alloc_id(), repeats);
+        let plain = one_cell(&mut doc, group.clone());
+        add_symbol(&mut doc, "Group", group);
+        add_symbol(&mut doc, "Repeat", plain);
+        for symbol in ["Group", "Repeat"] {
+            let n = typed(&mut doc, "H", vec![InlineArt::new(symbol)]);
+            // How many images are drawn, and how many geometry effects are left on objects.
+            let left = |room: u64| {
+                let art = graphic(&crate::group::starting_with_placed_room(room, || outline_art(Some(&doc), &n, None)).unwrap());
+                let (mut images, mut effects) = (0, 0);
+                art.walk(&mut |c| {
+                    images += usize::from(matches!(c.kind, NodeKind::Image(_)));
+                    effects += geometry_effects(c).len();
+                });
+                (images, effects)
+            };
+            assert_eq!(left(SYMBOL_ART_MAX_NODES), (2, 0), "{symbol}: room for both");
+            INLINES_DROPPED.set(false);
+            assert_eq!(left(made.max(nodes) + nodes - 1), (2, 1), "{symbol}: room for one");
+            assert!(INLINES_DROPPED.replace(false), "{symbol}: the graphic is incomplete");
         }
     }
 

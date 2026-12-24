@@ -2101,13 +2101,21 @@ fn the_instances_in_a_groups_live_members_with_effects_share_one_total() {
     }
 }
 
-/// The same goes for a repeat with an effect that holds both repeats in the art of an instance whose fill
-/// has an effect, on the canvas and in print.
+/// The same goes for a repeat, with an effect or without, that holds both repeats in the art of an instance
+/// whose fill has an effect, on the canvas and in print.
 #[test]
 fn the_instances_in_live_objects_in_an_instances_art_share_one_total_on_the_canvas_and_in_print() {
     let own = |id: u64| with_effect(instance_of(id, "s"), offset_10());
     let repeats = [6, 7].map(|id| Arc::new(with_effect(one_cell(own(id)), scaled(50.0))));
-    let art = one_cell(with_effect(one_cell(Node::group(NodeId(10), repeats.into())), scaled(50.0)));
+    let plain = one_cell(Node::group(NodeId(10), repeats.into()));
+    one_total_on_the_canvas_and_in_print("repeat with an effect", one_cell(with_effect(plain.clone(), scaled(50.0))));
+    one_total_on_the_canvas_and_in_print("repeat without effects", plain);
+}
+
+/// Check that the two instances of symbol "s" in `art`, the art of an instance whose fill has an effect,
+/// share one total.
+fn one_total_on_the_canvas_and_in_print(holder: &str, art: Node) {
+    let own = |id: u64| with_effect(instance_of(id, "s"), offset_10());
     let doc = doc_with_symbols(vec![("s", Node::group(NodeId(20), vec![Arc::new(square_at_100())])), ("outer", art.clone())]);
     let mut host = instance_of(8, "outer");
     let mut fill = FillLayer::new(Paint::None);
@@ -2135,31 +2143,45 @@ fn the_instances_in_live_objects_in_an_instances_art_share_one_total_on_the_canv
             let (paths, instances, _) = paths_and_rest(&starting_with_placed_room(room, drawn));
             (paths.len(), instances)
         };
-        assert_eq!(with_room(crate::SYMBOL_ART_MAX_NODES), (2, 0), "{what}: room for both");
-        assert_eq!(with_room(made.max(nodes) + nodes - 1), (1, 1), "{what}: room for one");
+        assert_eq!(with_room(crate::SYMBOL_ART_MAX_NODES), (2, 0), "{holder}, {what}: room for both");
+        assert_eq!(with_room(made.max(nodes) + nodes - 1), (1, 1), "{holder}, {what}: room for one");
     }
 }
 
-/// The images in the repeats of a repeat with an effect share one total too when an instance of the symbol
-/// that holds it takes part in a Pathfinder operation: with room for the art of one image, the other
-/// keeps its own effect.
+/// The images in the repeats of a repeat, with an effect or without, share one total too when an instance
+/// of the symbol that holds it takes part in a Pathfinder operation: with room for the art of one image,
+/// the other keeps its own effect.
 #[test]
 fn the_images_in_live_objects_in_a_symbol_share_one_total() {
-    let image = |id: u64| with_effect(image_node(id), offset_10());
-    let repeats = [6, 7].map(|id| Arc::new(with_effect(one_cell(image(id)), scaled(50.0))));
-    let repeat = with_effect(one_cell(Node::group(NodeId(10), repeats.into())), scaled(50.0));
-    let doc = doc_with_symbols(vec![("outer", Node::group(NodeId(20), vec![Arc::new(repeat)]))]);
-    let nodes = crate::reshape::image_art_nodes(&image(6));
-    let made = crate::reshape::own_effects_art(Some(&doc), &image(6)).unwrap().count_with_masks() as u64;
-    assert!(nodes > 0);
-    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
-    // How many effects of the images are left.
-    let left = |room: u64| {
-        let draw = || plain_instance_art(Some(&doc), &instance_of(8, "outer"), &hook, &SymbolNodes::default()).unwrap();
-        paths_and_rest(&starting_with_placed_room(room, draw)).2
-    };
-    assert_eq!(left(crate::SYMBOL_ART_MAX_NODES), 0, "room for both");
-    assert_eq!(left(made + nodes - 1), 1, "room for one");
+    let plain = one_cell(Node::group(NodeId(10), images_in_repeats()));
+    for (what, repeat) in [("with an effect", with_effect(plain.clone(), scaled(50.0))), ("without effects", plain)] {
+        let doc = doc_with_symbols(vec![("outer", Node::group(NodeId(20), vec![Arc::new(repeat)]))]);
+        let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+        let left = |room: u64| {
+            let draw = || plain_instance_art(Some(&doc), &instance_of(8, "outer"), &hook, &SymbolNodes::default()).unwrap();
+            images_and_effects(&starting_with_placed_room(room, draw))
+        };
+        assert_eq!(left(crate::SYMBOL_ART_MAX_NODES), (2, 0), "{what}: room for both");
+        assert_eq!(left(room_for_one_image()), (2, 1), "{what}: room for one");
+    }
+}
+
+/// The images in the repeats with effects of a repeat without effects share one total, on the canvas and
+/// in an opacity mask, whether or not a limit is charged for the mask: with room for the art of one image,
+/// the other keeps its own effect.
+#[test]
+fn the_images_in_the_live_members_of_a_plain_live_object_share_one_total() {
+    let doc = doc_with_symbols(vec![]);
+    let plain = one_cell(Node::group(NodeId(10), images_in_repeats()));
+    let canvas = || crate::reshape::evaluated(Some(&doc), &plain);
+    let mask = || crate::reshape::outlined_mask_art(Some(&doc), &plain, None);
+    let charged_mask = || crate::reshape::outlined_mask_art(Some(&doc), &plain, Some(&|_| true));
+    let cases: [(&str, &dyn Fn() -> Node); 3] = [("canvas", &canvas), ("mask", &mask), ("charged mask", &charged_mask)];
+    for (what, drawn) in cases {
+        let left = |room: u64| images_and_effects(&starting_with_placed_room(room, drawn));
+        assert_eq!(left(crate::SYMBOL_ART_MAX_NODES), (2, 0), "{what}: room for both");
+        assert_eq!(left(room_for_one_image()), (2, 1), "{what}: room for one");
+    }
 }
 
 /// Images 6 and 7, each with an effect of its own in a repeat with an effect.
@@ -2185,15 +2207,28 @@ fn room_for_one_image() -> u64 {
 }
 
 /// The images in the repeats with effects of a group with an effect share one total when the group takes
-/// part in a Pathfinder operation, and so do those in the symbol of an instance with an effect: with room
-/// for the art of one image, the other keeps its own effect.
+/// part in a Pathfinder operation, and so do those in a repeat without effects, those in the symbol of an
+/// instance with an effect, and those in the symbols of the instances with effects in such a symbol: with
+/// room for the art of one image, the other keeps its own effect.
 #[test]
 fn the_images_in_the_live_members_of_a_pathfinder_operand_share_one_total() {
-    let doc = doc_with_symbols(vec![("outer", Node::group(NodeId(20), images_in_repeats()))]);
-    let group = with_effect(Node::group(NodeId(10), images_in_repeats()), scaled(50.0));
-    let instance = with_effect(instance_of(8, "outer"), scaled(50.0));
+    let image = |id: u64| with_effect(image_node(id), offset_10());
+    let instance = |id: u64, symbol: &str| with_effect(instance_of(id, symbol), scaled(50.0));
+    let doc = doc_with_symbols(vec![
+        ("outer", Node::group(NodeId(20), images_in_repeats())),
+        ("one", image(21)),
+        ("two", image(22)),
+        ("nested", Node::group(NodeId(23), vec![Arc::new(instance(24, "one")), Arc::new(instance(25, "two"))])),
+    ]);
+    let members = Node::group(NodeId(10), images_in_repeats());
+    let cases = [
+        ("repeat without effects", one_cell(members.clone())),
+        ("group", with_effect(members, scaled(50.0))),
+        ("instance", instance(8, "outer")),
+        ("nested instances", instance(9, "nested")),
+    ];
     let hook = |c: &Node| crate::outline_object(Some(&doc), c);
-    for (what, operand) in [("group", &group), ("instance", &instance)] {
+    for (what, operand) in &cases {
         let left = |room: u64| images_and_effects(&starting_with_placed_room(room, || shape_art(Some(&doc), operand, Some(&hook)).unwrap()));
         assert_eq!(left(crate::SYMBOL_ART_MAX_NODES), (2, 0), "{what}: room for both");
         assert_eq!(left(room_for_one_image()), (2, 1), "{what}: room for one");
