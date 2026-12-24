@@ -212,7 +212,7 @@ pub(in crate::ai_editing) const SPREAD: &str = "gradients that repeat or reflect
 /// Can `g` be written as a gradient (a linear, radial, conic or diamond one with stops, no more
 /// than the `.ai` reader reads; a conic is written linear, [`CONIC`], and a diamond radial,
 /// [`DIAMOND`])?
-fn writable_gradient(g: &Gradient) -> bool {
+pub(super) fn writable_gradient(g: &Gradient) -> bool {
     !matches!(g.kind, GradientKind::Freeform | GradientKind::Contour) && !g.stops.is_empty() && g.stops.len() <= crate::import::MAX_GRADIENT_STOPS
 }
 
@@ -433,14 +433,25 @@ impl Writer<'_> {
         isometry && self.direct(&s.paint) && crate::ai_ops::plain_stroke(s)
     }
 
-    /// `n`'s paint `items` as one path object paints: no paint, a fill, a plain line, or both, the
-    /// line over the fill; `None` when it has other paint.
-    pub(super) fn plain_paint<'i>(&self, items: &'i [AppearanceItem]) -> Option<(Option<&'i FillLayer>, Option<&'i StrokeLayer>)> {
+    /// The paint `items` of an object of transparency `xy` as one path object paints: no paint, a
+    /// fill, a plain line, or both, the line over the fill, and the path object's transparency, which
+    /// is a single item's own on an object without any. `None` when the object has other paint, or a
+    /// fill or stroke whose opacity or blending mode the path object can't have.
+    pub(super) fn plain_paint<'i>(
+        &self,
+        items: &'i [AppearanceItem],
+        xy: super::Xy,
+    ) -> Option<(Option<&'i FillLayer>, Option<&'i StrokeLayer>, super::Xy)> {
+        let xy = match items {
+            [one] if super::translucent(one) && xy.draws_plain() => super::Xy::of_item(one),
+            _ if items.iter().any(super::translucent) => return None,
+            _ => xy,
+        };
         match items {
-            [] => Some((None, None)),
-            [AppearanceItem::Fill(f)] if self.direct(&f.paint) => Some((Some(f), None)),
-            [AppearanceItem::Stroke(s)] if self.direct_stroke(s) => Some((None, Some(s))),
-            [AppearanceItem::Fill(f), AppearanceItem::Stroke(s)] if self.direct(&f.paint) && self.direct_stroke(s) => Some((Some(f), Some(s))),
+            [] => Some((None, None, xy)),
+            [AppearanceItem::Fill(f)] if self.direct(&f.paint) => Some((Some(f), None, xy)),
+            [AppearanceItem::Stroke(s)] if self.direct_stroke(s) => Some((None, Some(s), xy)),
+            [AppearanceItem::Fill(f), AppearanceItem::Stroke(s)] if self.direct(&f.paint) && self.direct_stroke(s) => Some((Some(f), Some(s), xy)),
             _ => None,
         }
     }

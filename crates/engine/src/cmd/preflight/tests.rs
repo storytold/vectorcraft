@@ -164,7 +164,7 @@ fn a_blend_step_reports_the_missing_link_of_a_hidden_key() {
         std::fs::write(&path, png([200, 50, 10])).unwrap();
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
-        s.execute("file.place", &json!({"path": path, "link": true, "x": 5, "y": 5})).unwrap();
+        s.execute("file.place", &json!({"path": path, "link": true, "at": [10, 10]})).unwrap();
         let image = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
         let shown = s.execute("shape.rectangle", &json!({"x": 130, "y": 5, "width": 20, "height": 10})).unwrap()["id"].as_u64().unwrap();
         s.execute("select.set", &json!({"ids": [image.0, shown]})).unwrap();
@@ -193,7 +193,7 @@ fn a_blend_step_reports_the_missing_link_of_the_copy_it_draws() {
         std::fs::write(&path, png([200, 50, 10])).unwrap();
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
-        s.execute("file.place", &json!({"path": path, "link": true, "x": 5, "y": 5})).unwrap();
+        s.execute("file.place", &json!({"path": path, "link": true, "at": [10, 10]})).unwrap();
         s.execute("edit.duplicate", &json!({"dx": 100})).unwrap();
         let ids: Vec<_> = s.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.id).collect();
         let [hidden, shown] = ids[..] else { panic!("two images: {ids:?}") };

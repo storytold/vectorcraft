@@ -150,11 +150,15 @@
 //!   and a gradient mesh's corners are in that space; an envelope's contents in its dictionary are
 //!   in the canvas's space with y down.
 //! - Art styles, as the reader reads them (`style.rs`, `read/ops.rs`): a path, compound path or
-//!   group with live effects or linked to a graphic style is written as its drawn look (`u`, its
+//!   group with live effects or linked to a graphic style, and a path or compound path with several
+//!   solid fills or strokes or with fills or strokes that have an opacity or a blending mode of their
+//!   own (each in its filter's blend filter), is written as its drawn look (`u`, its
 //!   vector art as its geometry effects leave it, without shadows, glows or feathers, `U`, its
 //!   transparency, `0 0 Xd`, `6 () XW`), then the object itself on `%_` lines (its points painted
 //!   with nothing, or with its gradient fill; a group with its members) with its name and opacity
-//!   mask, then `1 (style) XW`. The styles are written in a non-printing block after the symbols
+//!   mask, then `1 (style) XW`. Type on the layers with fills, strokes or live effects of its own, or
+//!   linked to a graphic style, is written the same way: its outlines as the drawn look, then its
+//!   text object on `%_` lines. The styles are written in a non-printing block after the symbols
 //!   (`%AI9_BeginArtStyles`, each `/KnownStyle :` with its name and a filter tree: a chain of the
 //!   stack of fills and strokes with the contents among them, the effects and the blend filter), the
 //!   Graphic Styles panel's first; the panel's order follows the palette (`%AI9_BeginArtStyleList`).
@@ -201,7 +205,8 @@
 //! loss a warning: type the text document can't hold (in opacity masks, pattern tiles, symbols and
 //! art cut to a clipping object, mirrored, turned or unevenly scaled area type and type on a path, inline graphics, ruby,
 //! gradient paint, pattern paint in a symbol's definition or an envelope's contents or of a pattern that
-//! can't be written as a pattern, an appearance of its own) as its outlines and its inline graphics'
+//! can't be written as a pattern, an opacity mask, an appearance of its own that no art style holds or
+//! that is on type in perspective, a thread, a graph, an envelope or a symbol or on a large canvas) as its outlines and its inline graphics'
 //! art, the character and paragraph attributes the text document doesn't hold, freeform gradients, gradients
 //! along or across a stroke and gradients without stops, with more than 256 stops or without extent
 //! as their average color
@@ -228,9 +233,10 @@
 //! in a Lab swatch's color that RGB can't show, meshes in pattern tiles and in art cut to a clipping
 //! object and every mesh on a large canvas as their drawn look, blends the reader wouldn't read back live as their steps, other live objects (placed
 //! documents included) as their art, strokes a plain line can't draw and the object's art style doesn't hold
-//! as their filled outlines, several fills or strokes as a group of a path for each, freeform
+//! as their filled outlines, several fills or strokes, and a fill or stroke with an opacity or a
+//! blending mode of its own beside another, as a group of a path for each with its transparency, freeform
 //! gradient swatches, gradient swatches of more than 256 stops, swatches of patterns written as
-//! tiles and the placement of pattern swatches that move, turn or scale their pattern, the opacity and blending modes of single fills and strokes, opacity masks on
+//! tiles and the placement of pattern swatches that move, turn or scale their pattern, opacity masks on
 //! layers and opacity masks nested too deep, and, on objects written without an art style, live
 //! effects other than geometry effects left out; graphic styles the reader wouldn't read, links to
 //! graphic styles on objects not written with them, brushes the reader wouldn't read back, and every
@@ -379,6 +385,9 @@ pub struct AiEditingOptions {
     pub created: Option<i64>,
     /// The form of the data (an EPS always has the newest).
     pub version: AiVersion,
+    /// Carry the ICC profile assigned to the document for its color mode. Colors aren't converted,
+    /// and a document without an assigned profile gets none.
+    pub embed_profiles: bool,
 }
 
 /// The editing data and what it couldn't hold.
@@ -554,7 +563,17 @@ fn export_held_inner(
     if v14 && doc.artboards.iter().enumerate().any(|(i, ab)| ab.name != format!("Artboard {}", i + 1)) {
         w.warnings.push(ARTBOARD_NAMES_14.into());
     }
-    document_data(&mut s, doc, to_art, origin, &library, o.version);
+    let profile = if o.embed_profiles { assigned_profile(doc, &mut w.warnings) } else { None };
+    if profile.is_some()
+        && w.other_rgb
+        && doc.color_mode == vectorcraft_doc::ColorMode::Rgb
+        && let Some(name) = doc.color_profiles.rgb.as_deref()
+    {
+        w.warnings.push(format!(
+            "RGB images whose pixels aren't in the assigned color profile “{name}” keep their own numbers in the editing data for other apps, which may show their colors differently"
+        ));
+    }
+    document_data(&mut s, doc, to_art, origin, &library, o.version, profile.as_deref());
     if !w.texts.is_empty() {
         s.push_str(&w.texts.section(doc));
     }
@@ -1153,8 +1172,9 @@ fn ruler_units(u: Unit) -> u8 {
 /// The `/Document` dictionary: the artboards ([`artboards`], or in version 14 data [`crop_areas`]),
 /// then the index of the active artboard (`CropAreaActive`: the one [`Document::opened_artboard`]
 /// names, else the first), the canvas's size and the `library` of variables. They are written in
-/// the `/Recorded` part of the dictionary, followed by an empty `/NotRecorded` part.
-fn document_data(s: &mut String, doc: &Document, to_art: Affine, origin: (f64, f64), library: &str, version: AiVersion) {
+/// the `/Recorded` part of the dictionary, followed by the `/NotRecorded` part, which holds the
+/// document's ICC `profile`, if any ([`assigned_profile`]).
+fn document_data(s: &mut String, doc: &Document, to_art: Affine, origin: (f64, f64), library: &str, version: AiVersion, profile: Option<&[u8]>) {
     let active = doc.opened_artboard.and_then(|id| doc.artboards.iter().position(|a| a.id == id)).unwrap_or(0);
     s.push_str("%AI9_BeginDocumentData\n%_/Document :\n%_/Dictionary :\n%_/Array :\n");
     match version {
@@ -1165,7 +1185,18 @@ fn document_data(s: &mut String, doc: &Document, to_art: Affine, origin: (f64, f
     let _ = writeln!(s, "%_{CANVAS_SIZE} /Int (AIDocumentCanvasSize) ,");
     // The variable library, after the canvas size.
     s.push_str(library);
-    s.push_str("%_; /Recorded ,\n%_/Dictionary : /NotRecorded ,\n%_; /NotRecorded ,\n%_;\n%AI9_EndDocumentData\n");
+    if profile.is_some() {
+        let which = if doc.color_mode == vectorcraft_doc::ColorMode::Cmyk { 2 } else { 1 };
+        let _ = writeln!(s, "%_1 /Int (kAIParametersEmbedProfileKey) ,\n%_{which} /Int (kAIParametersWhichProfileKey) ,");
+    }
+    s.push_str("%_; /Recorded ,\n%_/Dictionary : /NotRecorded ,\n");
+    // The profile's bytes as a `/Binary` entry in comment lines, then their count.
+    if let Some(bytes) = profile {
+        s.push_str("%_/Binary : /ASCII85Decode ,\n");
+        ps::push_ascii85_comments(s, bytes);
+        let _ = writeln!(s, "%_; (AI12 Document Profile Data) ,\n%_{} /Int (AI12 Document Profile Size) ,", bytes.len());
+    }
+    s.push_str("%_; /NotRecorded ,\n%_;\n%AI9_EndDocumentData\n");
 }
 
 /// The pixel aspect ratio of `ab`'s video ruler.
@@ -1185,6 +1216,25 @@ fn crop_areas(s: &mut String, doc: &Document, to_art: Affine) {
         let _ = writeln!(s, "%_(0 {safe} {cross} {center} 0 {par:.6} {:.6} {:.6} {:.6} {:.6}) /String ,", r.x0, r.y1, r.x1, r.y0);
     }
     s.push_str("%_; (CropAreaArray) ,\n");
+}
+
+/// The bytes of the ICC profile assigned to `doc` for its color mode, as the profile's file holds
+/// them; `None` when it has none (a working space isn't one), or with a warning when the profile
+/// isn't available or holds colors of another mode.
+fn assigned_profile(doc: &Document, warnings: &mut Vec<String>) -> Option<Arc<[u8]>> {
+    let (name, space) = match doc.color_mode {
+        vectorcraft_doc::ColorMode::Cmyk => (&doc.color_profiles.cmyk, *b"CMYK"),
+        vectorcraft_doc::ColorMode::Rgb => (&doc.color_profiles.rgb, *b"RGB "),
+    };
+    let name = name.as_deref()?;
+    let why = match vectorcraft_color::cms::icc_bytes(name) {
+        // A loaded profile can be replaced under the same name by one of another color space.
+        Ok(bytes) if vectorcraft_doc::cmyk::icc_color_space(&bytes) == Some(space) => return Some(bytes),
+        Ok(_) => "its color space isn't the document's".to_string(),
+        Err(e) => e.to_string(),
+    };
+    warnings.push(format!("the assigned color profile “{name}” is left out of the editing data for other apps: {why}"));
+    None
 }
 
 /// The artboards as the `ArtboardArray` of the `/Document` dictionary: each one's top-left and
