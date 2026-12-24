@@ -94,6 +94,26 @@ fn the_art_s_bounds_of_an_export_hold_its_brush_art() {
     assert!((w - 20.0).abs() <= 1.0 && (h - 40.0).abs() <= 1.0, "{w} × {h}");
 }
 
+/// With the slices not clipped to the artboards, the tiles of Save for Web cover the brush art that
+/// its image holds, and `slice.list` gives the same rectangles.
+#[test]
+fn auto_slices_hold_the_brush_art_of_the_image() {
+    let (mut s, _, at) = nib_session();
+    s.execute("object.slice.create", &json!({"x": at.x + 45.0, "y": at.y + 45.0, "width": 10, "height": 10})).unwrap();
+    s.execute("object.slice.clipToArtboard", &json!({"on": false})).unwrap();
+    let list = s.execute("slice.list", &json!({})).unwrap()["slices"].as_array().unwrap().clone();
+    let side = |v: &Value, key: &str| v[key].as_f64().unwrap();
+    let tiles = list.iter().map(|v| Rect::from_origin_size((side(v, "x"), side(v, "y")), (side(v, "width"), side(v, "height"))));
+    let covered = tiles.reduce(|a, b| a.union(b)).unwrap();
+    assert!(near(covered, NIB + at.to_vec2(), 0.5), "{covered:?}");
+
+    let r = s.execute("document.exportForWeb", &json!({"format": "png24", "slices": "all", "clipToArtboard": false})).unwrap();
+    let files = r["files"].as_array().unwrap();
+    assert_eq!(files.len(), list.len());
+    let pixels: f64 = files.iter().map(|f| png_size(&b64(f))).map(|(w, h)| w * h).sum();
+    assert_eq!(pixels, side(&r, "width") * side(&r, "height"), "every pixel of the image is in one tile");
+}
+
 /// The width and height of the `viewBox` of an SVG file.
 fn view_size(svg: &str) -> (f64, f64) {
     let view = svg.split_once("viewBox=\"").unwrap().1.split('"').next().unwrap();
