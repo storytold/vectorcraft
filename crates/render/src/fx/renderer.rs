@@ -790,9 +790,10 @@ impl Renderer {
         let whole_color = separations.is_some() && draws_from_whole_color(effects::outer_effects(a));
         let symbols = if whole_color { f.bitmap_source.unwrap_or(f.symbols) } else { f.symbols };
         let mut art = self.fx_art(symbols, a, cache);
-        // The dots of Vector Halftone and the marks of Crop Marks are drawn as they are, in the
-        // object's own inks, so the visible plates map them here.
-        let drafted = effects::has_crop_marks(a) || effects::addons::halftone::has_halftone(a);
+        // The dots of Vector Halftone and the crop marks around the whole object are drawn as they
+        // are, in the object's own inks, so the visible plates map them here. The marks that copies
+        // carry go through the effects listed after the copies, as the copies do.
+        let drafted = effects::has_outer_crop_marks(a) || effects::addons::halftone::has_halftone(a);
         if let Some(proof) = separations
             && (!whole_color || drafted)
             && previous.as_ref().is_none_or(|previous| !Arc::ptr_eq(previous, &art))
