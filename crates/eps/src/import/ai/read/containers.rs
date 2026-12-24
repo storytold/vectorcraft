@@ -691,9 +691,11 @@ impl<'a> Reader<'a> {
         let mut f = self.close("LB", |k| matches!(k, Kind::Layer(_)))?;
         let state = self.layer_state.take();
         self.container_undo = None;
-        // An `Xy` right after the layer's last mesh or blend, then `LB`: the layer's, not theirs.
+        // An `Xy` right after the layer's last mesh (or the group of its patches) or blend, then `LB`:
+        // the layer's, not theirs.
         if let (Some(_), Some(before)) = (state, self.mesh_undo.take())
-            && let Some(mesh) = f.children.last_mut().filter(|n| matches!(n.kind, NodeKind::Mesh(_) | NodeKind::Blend { .. }))
+            && let Some(mesh) =
+                f.children.last_mut().filter(|n| matches!(n.kind, NodeKind::Mesh(_) | NodeKind::Group { .. } | NodeKind::Blend { .. }))
         {
             (mesh.opacity, mesh.blend, mesh.isolate, mesh.knockout, mesh.knockout_shape) = before;
         }

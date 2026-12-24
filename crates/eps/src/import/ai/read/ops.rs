@@ -10,7 +10,7 @@ use super::{
     HashMap, HashSet, Instance, Knockout, LayerColor, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, Reader, Rect, ShownNames, StrokeLayer, V,
     obj, paint,
 };
-use crate::import::ai::envelope::VariedStroke;
+use crate::import::ai::envelope::WeighedStroke;
 use craft_geom::PathData;
 use vectorcraft_doc::{ArrowAlign, Arrowhead};
 
@@ -737,9 +737,9 @@ impl<'a> Reader<'a> {
         let gs = self.gs.clone();
         let in_layer = matches!(self.frames.last(), Some(Frame { kind: Kind::Layer(_), .. }));
         let clip = self.legacy_clip;
-        if let Some(n) =
-            self.last_object().filter(|n| (mesh_ended && matches!(n.kind, NodeKind::Mesh(_))) || matches!(n.kind, NodeKind::Blend { .. }))
-        {
+        // A mesh whose patches don't make one grid is a group of them.
+        let mesh = |n: &Node| mesh_ended && matches!(n.kind, NodeKind::Mesh(_) | NodeKind::Group { .. });
+        if let Some(n) = self.last_object().filter(|n| mesh(n) || matches!(n.kind, NodeKind::Blend { .. })) {
             // The mesh's or blend's, or the layer's when it is the layer's last object: kept for either.
             let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
             (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
@@ -945,11 +945,16 @@ impl<'a> Reader<'a> {
         // with dashes aligned to corners and path ends, whose fitting is VectorCraft's own, within
         // checks of its own ([`crate::import::ai::MAX_DASH_CHECKS`]) and without weighing the page:
         // the envelopes' checks and share of the page check stay theirs alone. Type with such
-        // dashes keeps its drawn look, as before. A stroke with one centered width array, whose
-        // widths between its points are VectorCraft's own, takes one of the same checks, where the
-        // comparison is fine enough to show its widths ([`varied_stroke`]).
+        // dashes waits over its drawn look until it is laid out
+        // ([`crate::import::ai::envelope::WarpedType::settle_dashed`]). A stroke with one centered
+        // width array, whose widths between its points are VectorCraft's own, takes one of the same
+        // checks, where the comparison is fine enough to show its widths ([`varied_stroke`]).
+        let mut dashed = None;
         let appearance = match appearance {
-            Some(ap) if aligns_dashes(&ap) && slot_of(object.name.as_deref()).is_some() => None,
+            Some(ap) if aligns_dashes(&ap) && slot_of(object.name.as_deref()).is_some() => {
+                dashed = Some(ap);
+                None
+            }
             Some(ap) if matches!(object.kind, NodeKind::Image(_)) && ap.effects.iter().any(|e| e.id.starts_with("warp.")) => {
                 let alike = self.envelope_checks > 0 && {
                     self.envelope_checks -= 1;
@@ -1027,7 +1032,8 @@ impl<'a> Reader<'a> {
             }
         }
         // Showing the look of a hidden object shows what it draws.
-        if centered && !look.visible {
+        let shows_members = (centered || dashed.is_some()) && !look.visible;
+        if shows_members {
             show_members(look);
         }
         if is_text {
@@ -1054,6 +1060,9 @@ impl<'a> Reader<'a> {
                 }
                 self.type_left_plain.push(TypeLeftPlain { slot: object.id, beside });
             }
+            // As many wait as there are checks left, those that later take none among them.
+            let dashed = dashed.filter(|_| self.dashed_type.len() < self.dash_checks);
+            self.dashed_type.extend(dashed.and_then(|ap| dashed_look(&object, look, ap, type_copies, style)));
             if empty || (look.opacity >= 1.0 && look.blend == BlendMode::Normal && !look.isolate && !look.knockout_shape) {
                 (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =
                     (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
@@ -1072,6 +1081,8 @@ impl<'a> Reader<'a> {
             (object.opacity, object.blend, object.isolate, object.knockout_shape) = (1.0, BlendMode::Normal, false, false);
             object.visible = true;
             object.locked = false;
+            // A hidden group hides the look, so the look shows with it.
+            look.visible |= shows_members && !visible;
             let mut group = Node::group(self.doc.alloc_id(), vec![Arc::new(look), Arc::new(object)]);
             (group.opacity, group.blend, group.isolate, group.knockout, group.knockout_shape) = state;
             group.visible = visible;
@@ -1099,6 +1110,30 @@ fn draws_art(n: &Node, depth: usize) -> bool {
         || !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. })
         || n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none())
         || n.children().into_iter().flatten().any(|c| c.visible && draws_art(c, depth + 1))
+}
+
+/// The type of slot `object` under `style`, read as `appearance`, to compare with `look` once it is
+/// laid out. The look drew `type_copies` copies of its characters, no longer in it. `None` when the
+/// two can't be compared: the look had more than one copy, draws nothing else or draws other type,
+/// or the style paints both over and under the characters, where a copy of them was in the look
+/// (what lay between isn't known).
+fn dashed_look(
+    object: &Node,
+    look: &Node,
+    appearance: Appearance,
+    type_copies: usize,
+    style: String,
+) -> Option<crate::import::ai::envelope::DashedLook> {
+    let one_side = type_copies == 0 || [0, appearance.items.len()].contains(&appearance.contents_at());
+    if type_copies > 1 || !one_side || !draws(look, &HashSet::new()) || holds_type(look) {
+        return None;
+    }
+    let mut styled = object.clone();
+    styled.appearance = appearance.into();
+    (styled.opacity, styled.blend, styled.isolate, styled.knockout, styled.knockout_shape) =
+        (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
+    let characters = type_copies == 1;
+    Some(crate::import::ai::envelope::DashedLook { slot: object.id, look: look.id, characters, style, styled: Arc::new(styled) })
 }
 
 /// Is `n` or anything in it a text slot?
@@ -1445,7 +1480,7 @@ fn look_alike(
     object: &Node,
     appearance: &Appearance,
     look: &Node,
-    varied: Option<&VariedStroke>,
+    varied: Option<&WeighedStroke>,
     (hidden_ids, kept_type): (&HashSet<NodeId>, &HashSet<NodeId>),
     hidden: bool,
     layer: NodeId,
@@ -1493,34 +1528,14 @@ fn can_check_widths(object: &Node, in_brush_art: bool, checks: usize) -> bool {
 
 /// The one shown variable-width stroke of `appearance` on `object`, for [`look_alike`].
 /// `None` when it has none or more than one, or when the stroke's widths would not show even with
-/// nothing past it in the comparison ([`VariedStroke::shows_at`]).
-fn varied_stroke(object: &Node, appearance: &Appearance) -> Option<VariedStroke> {
-    let mut varied = appearance.items.iter().filter_map(|i| match i {
-        AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() => s.profile.as_ref().map(|p| (i, s.width * p.widest())),
+/// nothing past it in the comparison ([`WeighedStroke::new`]).
+fn varied_stroke(object: &Node, appearance: &Appearance) -> Option<WeighedStroke> {
+    let mut varied = appearance.items.iter().enumerate().filter_map(|(at, i)| match i {
+        AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() => s.profile.as_ref().map(|p| (at, s.width * p.widest())),
         _ => None,
     });
-    let (Some((item, width)), None) = (varied.next(), varied.next()) else { return None };
-    let painted = |items: Vec<AppearanceItem>| {
-        let mut node = object.clone();
-        node.appearance = Appearance { items, ..Appearance::default() }.into();
-        (node.visible, node.opacity, node.blend) = (true, 1.0, BlendMode::Normal);
-        node
-    };
-    // Its arrowheads don't take its widths. At half its opacity, it shows only where the comparison
-    // also tells a pixel it half covers from one it leaves.
-    let bare = |i: &AppearanceItem| match i {
-        AppearanceItem::Stroke(s) if std::ptr::eq(i, item) => {
-            AppearanceItem::Stroke(StrokeLayer { start_arrow: None, end_arrow: None, opacity: s.opacity / 2.0, ..s.clone() })
-        }
-        _ => i.clone(),
-    };
-    let stroke = VariedStroke {
-        with: painted(appearance.items.iter().map(bare).collect()),
-        without: painted(appearance.items.iter().filter(|i| !std::ptr::eq(*i, item)).cloned().collect()),
-        width,
-    };
-    let scale = crate::import::native::compare::compare_scale(stroke.with.visual_bounds()?);
-    stroke.shows_at(scale).then_some(stroke)
+    let (Some((at, width)), None) = (varied.next(), varied.next()) else { return None };
+    WeighedStroke::new(object, appearance, at, vec![], width)
 }
 
 /// Show every object in container `n`, at any depth.
@@ -2489,6 +2504,40 @@ mod tests {
         assert_eq!(legacy_data_end(b"\n%_(a\n%_X=\n%AI11_EndTextDocument\n", section), 6);
         // Outside a section no comment is its marker.
         assert_eq!(legacy_data_end(b"\n%_(a\n%AI11_EndTextDocument\nb\n", None), 28);
+    }
+
+    /// Type with aligned dashes is compared with its look only where the look drew its characters at
+    /// most once, draws something else and no other type, and the style paints all on one side of the
+    /// characters where the look drew them.
+    #[test]
+    fn dashed_type_is_compared_only_with_a_look_that_can_be_told_from_it() {
+        let mut slot = Node::group(NodeId(1), vec![]);
+        slot.name = Some(format!("{}0", super::super::document::TEXT_SLOT));
+        let black = || square(3, Paint::solid(vectorcraft_color::Color::BLACK));
+        let other = Arc::new(Node { id: NodeId(4), ..slot.clone() });
+        // Two items, the characters under both, between them or over both.
+        let appearance = |contents_at: usize| {
+            let mut a = Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 2.0);
+            a.items.truncate(1);
+            a.items.push(a.items[0].clone());
+            a.set_contents_at(contents_at);
+            a
+        };
+        for (contents_at, copies, art, characters) in [
+            (0, 0, vec![black()], Some(false)),
+            (0, 1, vec![black()], Some(true)),
+            (2, 1, vec![black()], Some(true)),
+            (1, 0, vec![black()], Some(false)),
+            (1, 1, vec![black()], None),
+            (0, 2, vec![black()], None),
+            (0, 0, vec![black(), other], None),
+            (0, 0, vec![square(3, Paint::None)], None),
+        ] {
+            let held = art.len();
+            let look = Node::group(NodeId(2), art);
+            let got = dashed_look(&slot, &look, appearance(contents_at), copies, String::new());
+            assert_eq!(got.map(|d| (d.slot, d.look, d.characters)), characters.map(|c| (slot.id, look.id, c)), "{contents_at} {copies} {held}");
+        }
     }
 
     #[test]

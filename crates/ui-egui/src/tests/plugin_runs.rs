@@ -351,21 +351,15 @@ fn a_filter_that_reports_progress_shows_a_bar_and_sees_cancel() {
     let doc = app.session.doc().unwrap().doc.clone();
     app.run("plugin.dialog", json!({"id": id})).unwrap();
     // Waits for the run's thread to report the share (a handshake: the thread never stops before
-    // it is cancelled, and a run that ended leaves the loop).
-    loop {
+    // it is cancelled, and a run that ended ends the wait).
+    vectorcraft_testkit::wait_until("the run's second report", || {
         plugin_runs::poll(&mut app);
-        match app.plugin_runs.running.first() {
-            Some(r) if r.progress.counts() != (250, 1000) => std::thread::yield_now(),
-            _ => break,
-        }
-    }
+        app.plugin_runs.running.first().is_none_or(|r| r.progress.counts() == (250, 1000))
+    });
     assert_eq!(app.plugin_runs.running.first().map(|r| r.progress.counts()), Some((250, 1000)), "the second report, after the first was clamped");
     assert_eq!(plugin_runs::shown(&app).and_then(|s| s.fraction), Some(0.25));
     assert_eq!(app.run("plugin.cancelRuns", json!({})).unwrap()["cancelled"], 1);
-    while !app.plugin_runs.running.is_empty() {
-        plugin_runs::poll(&mut app);
-        std::thread::yield_now();
-    }
+    finish_runs(&mut app);
     assert_eq!(app.session.doc().unwrap().doc, doc);
     assert_eq!(app.ui.status, vectorcraft_engine::EngineError::Cancelled.to_string());
 }
@@ -388,10 +382,10 @@ fn install_light(app: &mut VectorcraftApp, id: &str, progress: bool, params: &st
 /// Applies the runs' results as the frames would, until none is left (each run ends: it returns,
 /// or its budget stops it).
 fn finish_runs(app: &mut VectorcraftApp) {
-    while !app.plugin_runs.running.is_empty() {
+    vectorcraft_testkit::wait_until("the runs to end", || {
         plugin_runs::poll(app);
-        std::thread::yield_now();
-    }
+        app.plugin_runs.running.is_empty()
+    });
 }
 
 /// Runs the jobs [`held_window`] held, then applies the runs' results as the frames would.
@@ -1061,6 +1055,13 @@ fn on_the_web_a_filter_that_calls_commands_holds_the_documents_until_it_ends() {
     assert!(export_progress::now(&app) - shown.started >= export_progress::DELAY, "shown before the delay");
     assert_eq!((shown.cancel, shown.hide), ("plugin.cancelRuns", None), "with Cancel only");
     assert_eq!(app.run("plugin.hideRuns", json!({})).unwrap_err(), e, "only Cancel goes through");
+    // The interaction it holds does not keep its own window away.
+    assert!(app.session.in_interaction());
+    let ctx = app.ui_ctx.clone().expect("a window");
+    let mut draw = || crate::tests_labels::shapes_text(&crate::testing::part_frame(&mut app, &ctx, Default::default(), export_progress::show));
+    draw(); // a new window measures itself unseen first
+    let texts = draw();
+    assert!(texts.contains("The plug-in is computing…") && texts.contains("Cancel"), "{texts}");
     fake.ready(1);
     plugin_runs::poll(&mut app);
     fake.serve(1);

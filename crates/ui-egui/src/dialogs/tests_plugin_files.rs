@@ -213,6 +213,38 @@ fn cleared_files_are_not_read() {
     panel.app().run("plugin.remove", json!({"id": id})).unwrap();
 }
 
+/// A preset is saved while a file is chosen, without the file, and saving and applying one leaves the chosen file
+/// for the run. A dialog with only file rows has no presets.
+#[test]
+fn a_parameter_preset_leaves_the_chosen_files() {
+    let files = Files::new("preset");
+    let id = "test.ui.files.preset";
+    let params = r#"{"size":{"type":"int","min":1,"max":20,"default":4,"label":"Size"},"art":{"type":"file","label":"Art"}}"#;
+    let (mut panel, picker) = opened(id, params, &[]);
+    panel.room(egui::vec2(900.0, 800.0));
+    choose(&mut panel, &picker, "Choose File…", &[&files.path("art.json")]);
+    panel.click("New…");
+    panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+    panel.type_text("Four");
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    panel.frame();
+    assert_eq!(json!(panel.app().ui.plugin_presets), json!({format!("plugin/{id}"): {"Four": {"size": 4}}}));
+    assert_eq!(fields(&panel.app())["preset"], "Four", "a chosen file does not stop the preset from being the current one");
+    super::tests_export::set(&mut panel.app(), "size", json!(9));
+    super::tests_export::set(&mut panel.app(), "preset", json!("Four"));
+    panel.frame();
+    assert_eq!(fields(&panel.app())["size"].as_f64(), Some(4.0));
+    assert_eq!(shown(&panel), json!(["art.json"]));
+    let before = steps(&panel);
+    panel.click("OK");
+    assert_eq!(steps(&panel), before + 1, "the run read the file");
+
+    install(&mut panel.app(), id, ONE, &[]);
+    open(&mut panel, id);
+    assert!(!panel.shows("New…"));
+    panel.app().run("plugin.remove", json!({"id": id})).unwrap();
+}
+
 /// A row that is hidden when OK is pressed gives the run no file.
 #[test]
 fn a_hidden_rows_files_are_not_read() {
@@ -263,10 +295,11 @@ fn a_background_run_reads_the_chosen_file() {
     choose(&mut panel, &picker, "Choose File…", &[&files.path("art.json")]);
     let before = steps(&panel);
     panel.click("OK");
-    while !panel.app().plugin_runs.running.is_empty() {
-        crate::plugin_runs::poll(&mut panel.app());
-        std::thread::yield_now();
-    }
+    vectorcraft_testkit::wait_until("the run to end", || {
+        let mut app = panel.app();
+        crate::plugin_runs::poll(&mut app);
+        app.plugin_runs.running.is_empty()
+    });
     let status = panel.app().ui.status.clone();
     assert_eq!(steps(&panel), before + 1, "{status}");
     panel.app().run("plugin.remove", json!({"id": id})).unwrap();
