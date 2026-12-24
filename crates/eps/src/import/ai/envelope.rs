@@ -1337,11 +1337,11 @@ fn transform_step(appearance: &Appearance) -> Option<Vec2> {
 /// Is an arrowhead that covers `area` pixels, drawn in `live` within each of `places` (in pixels), one
 /// for each copy, drawn alike in each of them in `drawn`? `bare` is `live` without it. Of the pixels in
 /// a place, those where `drawn` looks different from `live` are at most half of those that look
-/// different without the arrowhead, and in all places together at most half of one place's even share
-/// of those, as the places of close copies overlap. Where none does, it is alike only when it is large
-/// enough to be seen ([`SEEN_HEAD`]) and other art covers it: hardly a pixel changes even faintly
-/// without it, and `drawn` hardly differs. A smaller or fainter one isn't told from none, so it isn't
-/// alike.
+/// different without the arrowhead. Where none does, it is alike only when it is large enough to be
+/// seen ([`SEEN_HEAD`]) and other art covers it: hardly a pixel changes even faintly without it, and
+/// `drawn` hardly differs. A smaller or fainter one isn't told from none, so it isn't alike. Where the
+/// places of copies overlap, what one arrowhead alone draws can be any part of them: it must be large
+/// enough to be seen and no pixel that looks different without it may differ in `drawn`.
 fn head_alike(live: &Rendered, drawn: &Rendered, bare: &Rendered, places: impl IntoIterator<Item = Rect>, area: f64) -> bool {
     let (w, h) = (live.width as usize, live.height as usize);
     if [drawn, bare].iter().any(|r| (r.width, r.height) != (live.width, live.height)) {
@@ -1352,9 +1352,13 @@ fn head_alike(live: &Rendered, drawn: &Rendered, bare: &Rendered, places: impl I
     let is_wrong = |i: usize| looks_apart(&pixel(live, i), &pixel(drawn, i));
     let (shown, wrong) = (pixel_sums(w, h, is_shown), pixel_sums(w, h, is_wrong));
     let changed = pixel_sums(w, h, |i| pixel(live, i) != pixel(bare, i));
-    // The pixels in the places where the arrowhead shows, and how many places those are.
-    let (mut within, mut showing) = (vec![false; w * h], 0usize);
-    let each = places.into_iter().all(|place| {
+    let exact = std::cell::LazyCell::new(|| area >= SEEN_HEAD && !(0..w * h).any(|i| is_shown(i) && is_wrong(i)));
+    let mut last = None::<Rect>;
+    places.into_iter().all(|place| {
+        // Each copy is as far from the one before it as any other is.
+        if last.replace(place).is_some_and(|last| last.inflate(2.0, 2.0).overlaps(place)) && !*exact {
+            return false;
+        }
         // The whole pixels that hold the place and one more on each side.
         let [x0, x1] = [place.x0.floor() - 1.0, place.x1.ceil() + 1.0].map(|x| x.clamp(0.0, w as f64) as usize);
         let [y0, y1] = [place.y0.floor() - 1.0, place.y1.ceil() + 1.0].map(|y| y.clamp(0.0, h as f64) as usize);
@@ -1363,16 +1367,8 @@ fn head_alike(live: &Rendered, drawn: &Rendered, bare: &Rendered, places: impl I
             f64::from(at(x1, y1) + at(x0, y0) - at(x0, y1) - at(x1, y0))
         };
         let (shown, wrong) = (count(&shown), count(&wrong));
-        if shown == 0.0 {
-            return area >= SEEN_HEAD && wrong * 8.0 <= area && count(&changed) * 2.0 <= area;
-        }
-        showing += 1;
-        (y0..y1).for_each(|y| within[y * w + x0..y * w + x1].fill(true));
-        wrong * 2.0 <= shown
-    });
-    let all = (0..w * h).filter(|i| within[*i] && is_shown(*i));
-    let (all, wrong) = all.fold((0usize, 0usize), |(all, wrong), i| (all + 1, wrong + usize::from(is_wrong(i))));
-    each && wrong * 2 * showing <= all
+        if shown > 0.0 { wrong * 2.0 <= shown } else { area >= SEEN_HEAD && wrong * 8.0 <= area && count(&changed) * 2.0 <= area }
+    })
 }
 
 /// For each corner (x, y) of the pixels of a raster `w` wide and `h` high, row by row, how many of the
@@ -1717,7 +1713,7 @@ mod tests {
         // Three close copies, each of them over at least half of the next: what one alone draws is a
         // small part of the pixels in its place.
         let close = [0.0, 4.0, 8.0].map(|x| Rect::new(x, 0.0, x + 10.0, 10.0));
-        let (all, without) = (raster(&[(0..18, 255)]), raster(&[(0..7, 255), (11..18, 255)]));
+        let (all, without) = (raster(&[(0..18, 255)]), raster(&[(0..8, 255), (10..18, 255)]));
         assert!(head_alike(&all, &all, &none, close, 100.0));
         assert!(!head_alike(&all, &without, &none, close, 100.0));
     }
