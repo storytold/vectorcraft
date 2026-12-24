@@ -86,7 +86,7 @@ impl PaletteWindow {
     /// Draws the palette's controls in `ui` and takes what the person did, as its body does.
     #[cfg(test)]
     pub(crate) fn paint(&mut self, ui: &mut Ui) {
-        let pass = script_window::controls(ui, &shown_dialog(&self.palette.dialog, &self.pending), &self.drafts, true, &self.queued_texts);
+        let pass = script_window::controls(ui, &shown_dialog(&self.palette.dialog, &self.pending), &self.drafts, &self.queued_texts);
         self.take_pass(pass.drafts.into_iter().collect(), pass.events);
     }
 
@@ -242,7 +242,7 @@ impl StackDialog for PaletteWindow {
             .modeless()
             .initial_focus(Initial::Keep)
             .opened(Bind::bound(open))
-            .show(ui, |ui, _| script_window::controls(ui, &dialog, drafts_now, true, queued_texts));
+            .show(ui, |ui, _| script_window::controls(ui, &dialog, drafts_now, queued_texts));
         let pass = shown.inner.unwrap_or_default();
         let mut events = pass.events;
         // The close box gives the script the close; the palette stays open until the script closes

@@ -6657,7 +6657,8 @@ The dialog and each control have a `graphics` object
   The dialog also lists those entries in its report's `drawErrors`. These limits are VectorCraft's own.
 
 In the app, the dialog (kind `scriptWindow`) draws the controls where they were laid out and has a Stop button,
-which ends the run as `script.stop` does. It stays open while one of its handlers runs and closes when `show()`
+which ends the run as `script.stop` does. It stays open while one of its handlers runs, when a click or a typed text
+waits for the handler to return, and closes when `show()`
 returns. Enter outside a field clicks the default button, also with the keyboard focus on a slider or another
 control that Enter does not click. Escape clicks the
 cancel button, or closes the dialog when it has none. Quitting while it waits, or while one of its handlers runs,

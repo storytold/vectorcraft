@@ -445,6 +445,70 @@ fn access_nodes(app: &mut VectorcraftApp) -> Vec<(egui::accesskit::NodeId, egui:
     access_frame(app).platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
 }
 
+/// The middle of the control `found`, called `what` when it is not there.
+fn center(found: Option<&egui::accesskit::Node>, what: &str) -> egui::Pos2 {
+    let b = found.and_then(egui::accesskit::Node::bounds).unwrap_or_else(|| panic!("no {what}"));
+    egui::pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5)
+}
+
+/// A click at `at`, one frame for each of its events.
+fn click(app: &mut VectorcraftApp, at: egui::Pos2) {
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    step(app, vec![egui::Event::PointerMoved(at)]);
+    step(app, vec![button(true)]);
+    step(app, vec![button(false)]);
+}
+
+/// `onChange` of the first field takes more host calls than one frame of the run may make.
+#[test]
+fn a_field_keeps_the_focus_and_its_typing_while_another_field_s_handler_takes_frames() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); var a = w.add('edittext', undefined, ''); var b = w.add('edittext', undefined, ''); \
+         a.onChange = function () { for (var k = 0; k < 600; k++) vc.log(k); a.text += '!'; }; var r = w.show(); vc.log([r, a.text, b.text]);",
+    );
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    access_nodes(&mut app);
+    let nodes = access_nodes(&mut app);
+    let fields: Vec<egui::Pos2> =
+        nodes.iter().filter(|(_, n)| n.role() == egui::accesskit::Role::TextInput).map(|(_, n)| center(Some(n), "edit field")).collect();
+    assert_eq!(fields.len(), 2);
+    click(&mut app, fields[0]);
+    step(&mut app, vec![egui::Event::Text("x".into())]);
+    click(&mut app, fields[1]);
+    script_runs::poll(&mut app);
+    assert!(app.session.script_running() && app.session.script_window().is_none(), "the handler of the first field paused");
+    step(&mut app, vec![egui::Event::Text("1".into())]);
+    step(&mut app, vec![egui::Event::Text("2".into())]);
+    let shown = |app: &VectorcraftApp, i: usize| with_window(app, |d| d.shown_text(i)).flatten();
+    assert_eq!(shown(&app, 1).as_deref(), Some("x"), "the field shows the text its handler has");
+    assert_eq!(typed(&app, 2).as_deref(), Some("12"));
+    assert!(until_window(&mut app));
+    assert_eq!(shown(&app, 1).as_deref(), Some("x!"), "the field shows what the handler left");
+    give(&mut app, json!({"event": "close"})).unwrap();
+    run_to_end(&mut app);
+    assert_eq!(log(&app).as_array().unwrap().last(), Some(&json!([0, "x!", "12"])));
+}
+
+#[test]
+fn a_field_shows_its_queued_text_when_the_dialog_waits_again() {
+    let mut app = app();
+    start(&mut app, &format!("{FORM} vc.log([w.show(), name.text, bold.value]);"));
+    assert!(until_window(&mut app));
+    with_window(&app, |d| {
+        d.queue(&UiEvent::Click(2));
+        d.queue(&UiEvent::Change(1, UiValue::Text("Ann".into())));
+    })
+    .unwrap();
+    assert!(until_window(&mut app));
+    assert_eq!(with_window(&app, |d| d.shown_text(1)).flatten().as_deref(), Some("Ann"), "the change waits behind the click");
+    assert_eq!(app.session.script_window().unwrap().nodes[1].text, "first");
+    app.session.script_request_stop();
+    assert!(!until_window(&mut app));
+}
+
 #[test]
 fn a_typed_text_the_script_refuses_stays_in_its_field_when_a_click_on_a_button_takes_the_focus() {
     let mut app = app();
@@ -453,19 +517,8 @@ fn a_typed_text_the_script_refuses_stays_in_its_field_when_a_click_on_a_button_t
     step(&mut app, Vec::new());
     access_nodes(&mut app);
     let nodes = access_nodes(&mut app);
-    let center = |found: Option<&egui::accesskit::Node>, what: &str| {
-        let b = found.and_then(egui::accesskit::Node::bounds).unwrap_or_else(|| panic!("no {what}"));
-        egui::pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5)
-    };
     let field = center(nodes.iter().map(|(_, n)| n).find(|n| n.role() == egui::accesskit::Role::TextInput), "edit field");
     let ok = center(nodes.iter().map(|(_, n)| n).find(|n| n.role() == egui::accesskit::Role::Button && n.label() == Some("OK")), "OK button");
-    let click = |app: &mut VectorcraftApp, at: egui::Pos2| {
-        let button =
-            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
-        step(app, vec![egui::Event::PointerMoved(at)]);
-        step(app, vec![button(true)]);
-        step(app, vec![button(false)]);
-    };
     click(&mut app, field);
     let long = "x".repeat(16 * 1024 + 1);
     step(&mut app, vec![egui::Event::Text(long.clone())]);
