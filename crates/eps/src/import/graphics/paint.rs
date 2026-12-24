@@ -528,8 +528,8 @@ impl Interp<'_> {
             stops.extend(before);
             stops.push(after);
             let copied = super::state::stop_names(stops.get(kept..).unwrap_or_default());
-            *names += copied;
             self.keep(copied)?;
+            *names += copied;
         }
         let (gk, geom) = if radial {
             let centre = Point::new(c(3), c(4));
