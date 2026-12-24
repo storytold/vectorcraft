@@ -429,15 +429,18 @@ impl PatternDef {
         let mut out = vec![];
         for o in offsets {
             let m = paint_xf * self.instance_xf(o);
-            for a in &self.art {
-                let mut n = (**a).clone();
-                place_art(&mut n, m, scaling);
-                zero_ids(&mut n);
-                out.push(n);
-            }
+            out.extend(self.art.iter().map(|a| placed_copy(a, m, scaling)));
         }
         Some(out)
     }
+}
+
+/// A copy of pattern art `a` placed by `m` with `scaling` ([`place_art`]), without ids (id 0).
+pub fn placed_copy(a: &Node, m: Affine, scaling: impl Into<crate::node::Scaling>) -> Node {
+    let mut n = a.clone();
+    place_art(&mut n, m, scaling);
+    zero_ids(&mut n);
+    n
 }
 
 /// Transform pattern art `n` by `m` with `scaling`, as a pattern places its art: the opacity masks

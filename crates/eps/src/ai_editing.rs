@@ -210,13 +210,15 @@
 //! as their average color
 //! (gradients that dither are written without dither's noise, Perceptual gradients and gradients
 //! mixed around the hue wheel as the stops on their curve in process colors, at most 256, and
-//! gradient stops linked to global process colors as their colors), pattern fills whose tiles aren't a grid, whose art reaches past
-//! the tile or is painted with patterns, and pattern fills in large-canvas symbols, as their tiles cut
-//! to the shape, clipping groups and clipping layers whose clipping object isn't a path,
+//! gradient stops linked to global process colors as their colors), patterns whose tiles aren't a grid or
+//! whose art reaches past the tile as one period of their tiling, cut at its edge (a definition's
+//! tiles make a grid and its box cuts off its art), without the opaque copies another copy hides,
+//! pattern fills in another pattern's tile, in large-canvas symbols or of a period of more than
+//! 20,000 objects as their tiles cut to the shape, clipping groups and clipping layers whose clipping object isn't a path,
 //! and the clipping groups inside them, as their art cut to that object (its fill cut too, its
 //! stroke not; an image in a clipping group of the region it is cut to), images that can't be
 //! decoded or have more than 33,554,432 pixels as their outlines filled mid gray, images of 16 bits
-//! a channel at 8 bits, linked images in opacity masks, pattern tiles and symbols as embedded images,
+//! a channel at 8 bits, copies of images past 512 MB of image data in all left out, linked images in opacity masks, pattern tiles and symbols as embedded images,
 //! symbol instances with a fill, appearance changes, isolation, knockout or knockout shape of their
 //! own, instances of symbols with 9-slice guides or pattern paint, instances in pattern tiles or in art cut to a
 //! clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols holding
