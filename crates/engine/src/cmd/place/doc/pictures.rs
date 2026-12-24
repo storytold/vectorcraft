@@ -29,7 +29,7 @@ use craft_cfb::CompoundFile;
 use flate2::read::ZlibDecoder;
 use vectorcraft_doc::cancel;
 
-use super::super::docx::pictures::{Drawings, LeftOut, Limits, MAX_PICTURE};
+use super::super::docx::pictures::{Drawings, LeftOut, Limits, MAX_PICTURE, kept_crop};
 use super::super::pictures::{Picture, Pictures, Source};
 use super::{bytes_at, u16_at, u32_at};
 
@@ -144,7 +144,9 @@ impl<'a> Inline<'a> {
             return None;
         }
         let Some(blip) = shape.blip else {
-            return Some(Err(if shape.linked { LeftOut::Linked } else { LeftOut::Unreadable }));
+            // One that is cropped away shows nothing in the document, so it has no warning.
+            let why = if shape.linked { LeftOut::Linked } else { LeftOut::Unreadable };
+            return kept_crop(shape.picture.crop).map(|_| Err(why));
         };
         // The name its notes give it.
         let name = format!("image{}", self.found.len() + 1);

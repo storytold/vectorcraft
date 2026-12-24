@@ -345,6 +345,30 @@ fn pictures_of_a_doc_that_cant_be_read_are_left_out() {
     assert_eq!((t.plain_text(), warnings), (format!("a{ART}b"), vec![]));
 }
 
+/// A picture that is cropped away shows nothing in the document, so it is left out without a warning
+/// whether its file is in the document, linked or missing. A linked or missing one that shows any
+/// part has the warning.
+#[test]
+fn a_picture_of_a_doc_cropped_away_is_left_out_without_a_warning() {
+    // Half of the picture is cut from its top, and `bottom` from its bottom.
+    fn cropped(bottom: i32) -> Stored {
+        Stored { props: vec![PIB, (0x0100, 0x8000), (0x0101, bottom)], ..Stored::of(png_blip(&png(20, 10, RED))) }
+    }
+    let linked = |bottom: i32| Stored { mm: 0x66, name: "C:\\logo.png", files: vec![], ..cropped(bottom) };
+    let missing = |bottom: i32| Stored { files: vec![], ..cropped(bottom) };
+    let mut s = session();
+    for (picture, part, warnings) in [
+        (cropped as fn(i32) -> Stored, format!("a{ART}b"), vec![]),
+        (linked, "ab".to_string(), vec![LINKED.to_string()]),
+        (missing, "ab".to_string(), vec![DAMAGED.to_string()]),
+    ] {
+        let (t, none) = place(&mut s, &letter("a\u{1}b\r", &[picture(0x8000)]));
+        assert_eq!((t.plain_text().as_str(), none), ("ab", vec![]));
+        let (t, found) = place(&mut s, &letter("a\u{1}b\r", &[picture(0x4000)]));
+        assert_eq!((t.plain_text(), found), (part, warnings));
+    }
+}
+
 /// A shape that is no picture and the anchor of a floating one are left out with one warning, and a
 /// hidden picture without any.
 #[test]
