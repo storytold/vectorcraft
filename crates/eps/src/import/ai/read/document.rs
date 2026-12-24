@@ -673,6 +673,8 @@ pub struct Symbols {
     pub canvas_scale: f64,
     /// [`Structure::symbols_own_size`].
     pub own_size: bool,
+    /// [`Structure::drawn_steps`].
+    pub drawn_steps: super::super::blend::DrawnSteps,
 }
 
 /// The symbols of the editing data `data`, for a file whose layers aren't read (a symbol library
@@ -699,6 +701,9 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
         for symbol in &mut r.doc.symbols {
             link_styles(std::slice::from_mut(&mut symbol.art), &links, &styles, 0);
         }
+        for step in r.drawn_steps.objects_mut() {
+            link_styles(std::slice::from_mut(step), &links, &styles, 0);
+        }
     }
     let mut shown = Document::new(1.0, 1.0);
     shown.symbols = std::mem::take(&mut r.doc.symbols);
@@ -710,8 +715,8 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
     });
     // The colors the art is linked to that the file defines, once each.
     let mut linked = std::collections::HashSet::new();
-    for s in &mut shown.symbols {
-        vectorcraft_doc::swatches::map_node_solid_paints(Arc::make_mut(&mut s.art), &mut |_, link, _| {
+    for art in shown.symbols.iter_mut().map(|s| &mut s.art).chain(r.drawn_steps.objects_mut()) {
+        vectorcraft_doc::swatches::map_node_solid_paints(Arc::make_mut(art), &mut |_, link, _| {
             linked.extend(link.clone());
             false
         });
@@ -728,10 +733,10 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
         .iter()
         .map(|(s, _)| s.name.as_str())
         .chain(swatches.iter().map(|s| s.name.as_str()))
-        .chain(art_names(symbols.iter().map(|(s, _)| &*s.art)))
+        .chain(art_names(symbols.iter().map(|(s, _)| &*s.art).chain(r.drawn_steps.objects().map(|n| &**n))))
         .collect();
     names.absorb_among(std::mem::take(&mut r.names), &used);
-    Some(Symbols { symbols, images, swatches, canvas_scale: r.canvas_scale, own_size: r.symbols_own_size })
+    Some(Symbols { symbols, images, swatches, canvas_scale: r.canvas_scale, own_size: r.symbols_own_size, drawn_steps: r.drawn_steps })
 }
 
 impl Reader<'_> {
@@ -1269,6 +1274,15 @@ impl<'a> Reader<'a> {
         if k.is_finite() && k > 0.0 { k } else { 1.0 }
     }
 
+    /// Draw the symbols of `doc` `k` times as large, their blends that would then make another number
+    /// of steps being the steps the file draws ([`super::super::blend::DrawnSteps::put_back`]).
+    fn scale_symbols(&mut self, doc: &mut Document, k: f64) {
+        if self.drawn_steps.put_back(doc.symbols.iter_mut().map(|s| &mut s.art), k) {
+            self.warn(super::super::blend::DRAWN);
+        }
+        crate::import::scale_symbols(doc, k);
+    }
+
     /// The space an image's matrix is in → where the art being read goes: [`Self::space`], and in a
     /// symbol's art (outside a pattern's definition) the canvas's space turned y up about art space's
     /// origin there, as an instance's matrix in it is; `None` there without a template box. In a
@@ -1591,6 +1605,7 @@ impl<'a> Reader<'a> {
             n.children().into_iter().flatten().for_each(|c| hold(c, held));
         }
         self.typed_envelopes.iter().flat_map(|e| e.before.iter().chain(&e.inner)).for_each(|n| hold(n, &mut held));
+        self.drawn_steps.objects().for_each(|n| hold(n, &mut held));
         if super::assets::apply(&mut self.doc, &self.assets, &held) {
             self.warn(super::assets::CUT);
         }
@@ -1598,7 +1613,7 @@ impl<'a> Reader<'a> {
         // A Large Canvas copy's symbols are at its art's scale too ([`Self::ensure_space`]), except
         // in data VectorCraft wrote.
         if let Some(s) = self.symbol_scale() {
-            crate::import::scale_symbols(&mut doc, s);
+            self.scale_symbols(&mut doc, s);
         }
         // The active artboard, when it is not the first (the default).
         let active = self.active_board.filter(|i| *i > 0 && *i < self.artboards.len());
@@ -1708,8 +1723,8 @@ impl<'a> Reader<'a> {
             let links: HashMap<NodeId, u32> = self.style_links.iter().filter_map(|(node, name)| Some((*node, *ids.get(name)?))).collect();
             if !links.is_empty() {
                 link_styles(&mut doc.layers, &links, &styles, 0);
-                for symbol in &mut doc.symbols {
-                    link_styles(std::slice::from_mut(&mut symbol.art), &links, &styles, 0);
+                for art in doc.symbols.iter_mut().map(|s| &mut s.art).chain(self.drawn_steps.objects_mut()) {
+                    link_styles(std::slice::from_mut(art), &links, &styles, 0);
                 }
                 for pattern in &mut doc.patterns {
                     link_styles(&mut pattern.art, &links, &styles, 0);
@@ -1732,6 +1747,9 @@ impl<'a> Reader<'a> {
             }
             for w in &mut self.warped_type {
                 vectorcraft_doc::swatches::map_node_solid_paints(&mut w.look, &mut follow);
+            }
+            for step in self.drawn_steps.objects_mut() {
+                vectorcraft_doc::swatches::map_node_solid_paints(Arc::make_mut(step), &mut follow);
             }
             for e in &mut self.typed_envelopes {
                 for n in e.before.iter_mut().chain(e.inner.iter_mut()) {
@@ -1806,7 +1824,8 @@ impl<'a> Reader<'a> {
                 alone: None,
                 type_clips: self.type_clips,
             },
-            typed_blends: super::super::blend::TypedBlends { blends: self.typed_blends, budget: self.blend_budget },
+            typed_blends: super::super::blend::TypedBlends { blends: self.typed_blends, budget: self.blend_budget, grown: None },
+            drawn_steps: self.drawn_steps,
             styles_read,
             text_paints,
             page_widths: Default::default(),

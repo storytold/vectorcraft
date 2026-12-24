@@ -25,6 +25,12 @@
 //! straight between its keys' centers. A blend whose parts don't agree, whose spacing isn't one of
 //! these, or that doesn't come out as drawn, keeps its drawn steps.
 //!
+//! A large canvas file holds its art at a fraction of its size, and a record's distance with it. The
+//! distance is read in the units the art is read in. Where the art is read at that fraction and drawn
+//! larger once it is read, a blend that would then make another number of steps is its drawn steps
+//! again ([`DrawnSteps`]): VectorCraft counts Smooth Color's steps from the keys' sizes in points
+//! too, so a small blend can make more steps at its own size.
+//!
 //! Type is a text object that names a story of the text document, which is read after the layers. A
 //! blend whose keys hold type waits for it ([`TypedBlend`]) and is then checked against its drawn
 //! steps in the same way, with the characters, font, size and paint of its type compared too
@@ -134,6 +140,27 @@ fn orientation(bits: u32) -> Option<BlendOrientation> {
 fn distance(bits: u32) -> Option<f64> {
     let d: f64 = f32::from_bits(bits).to_string().parse().ok()?;
     (d.is_finite() && d > 0.0).then_some(d)
+}
+
+/// A Specified Distance of `d` points in units `k` times as small, as a record would hold it
+/// ([`distance`]): 0.3 is 3 in units ten times as small and 3 is 0.3 in units ten times as large.
+/// One that a 32-bit float can't hold is the plain product.
+pub(crate) fn scaled_distance(d: f64, k: f64) -> f64 {
+    distance(((d * k) as f32).to_bits()).unwrap_or(d * k)
+}
+
+/// Does `blend` make as many steps between each pair of its keys when it is drawn `k` times as large,
+/// its keys, their strokes and its Specified Distance with it ([`crate::import::scale_art`])? Smooth
+/// Color counts from the keys' sizes in points as well as from their colors, and Specified Distance
+/// has a least distance in points, so either count can change. The steps are counted, not laid out.
+pub(crate) fn same_steps_scaled(blend: &NodeKind, k: f64) -> bool {
+    let NodeKind::Blend { children: keys, spec } = blend else { return true };
+    if k == 1.0 || matches!(spec.spacing, BlendSpacing::Steps(_)) {
+        return true;
+    }
+    let mut scaled = Node::new(NodeId(0), blend.clone());
+    crate::import::scale_art(&mut scaled, k);
+    matches!(&scaled.kind, NodeKind::Blend { children, spec: at } if blend_steps(children, at) == blend_steps(keys, spec))
 }
 
 /// The keys' ids in a blend's record `words`, in its order; `None` when they aren't there.
@@ -289,9 +316,73 @@ pub(crate) struct TypedBlend {
 pub struct TypedBlends {
     pub(super) blends: Vec<TypedBlend>,
     pub(super) budget: usize,
+    /// How many times as large the layers are drawn once they are read ([`Self::drawn_at`]);
+    /// `None`: they are read at their size.
+    pub(super) grown: Option<f64>,
+}
+
+/// The live blends whose step count can change with their size (every spacing but Specified Steps),
+/// by id, each with its steps as the file draws them, in the units they were read in.
+#[derive(Debug, Default)]
+pub struct DrawnSteps(HashMap<NodeId, Vec<Arc<Node>>>);
+
+impl DrawnSteps {
+    /// Remember the group `steps`, the drawn steps that live blend `blend` takes the place of.
+    pub(super) fn remember(&mut self, blend: &Node, steps: NodeKind) {
+        if let (NodeKind::Blend { spec, .. }, NodeKind::Group { children, .. }) = (&blend.kind, steps)
+            && !matches!(spec.spacing, BlendSpacing::Steps(_))
+        {
+            self.0.insert(blend.id, children);
+        }
+    }
+
+    /// The remembered steps: what is done to the document's objects once they are all read is done to
+    /// these too.
+    pub(super) fn objects(&self) -> impl Iterator<Item = &Arc<Node>> {
+        self.0.values().flatten()
+    }
+
+    /// [`Self::objects`], to change.
+    pub(super) fn objects_mut(&mut self) -> impl Iterator<Item = &mut Arc<Node>> {
+        self.0.values_mut().flatten()
+    }
+
+    /// The blends of `art` that would make another number of steps when it is drawn `k` times as
+    /// large ([`same_steps_scaled`]) are their drawn steps again, under their ids; to be called
+    /// before it is drawn so. Is there one?
+    pub(crate) fn put_back<'a>(&self, art: impl IntoIterator<Item = &'a mut Arc<Node>>, k: f64) -> bool {
+        fn walk(n: &mut Arc<Node>, steps: &HashMap<NodeId, Vec<Arc<Node>>>, k: f64) -> bool {
+            let n = Arc::make_mut(n);
+            let drawn = steps.get(&n.id).filter(|_| !same_steps_scaled(&n.kind, k));
+            let mut back = drawn.is_some();
+            if let Some(children) = drawn {
+                n.kind = NodeKind::Group { children: children.clone(), clip: false };
+            }
+            if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+                back |= walk(&mut mask.art, steps, k);
+            }
+            for c in n.children_mut().into_iter().flatten() {
+                back |= walk(c, steps, k);
+            }
+            back
+        }
+        if self.0.is_empty() || k == 1.0 {
+            return false;
+        }
+        let mut back = false;
+        for n in art {
+            back |= walk(n, &self.0, k);
+        }
+        back
+    }
 }
 
 impl TypedBlends {
+    /// The layers are drawn `k` times as large once they are read.
+    pub(crate) fn drawn_at(&mut self, k: f64) {
+        self.grown = Some(k);
+    }
+
     /// The text slots of the waiting blends' key objects.
     pub(crate) fn slots(&self) -> HashSet<NodeId> {
         self.blends.iter().flat_map(|b| &b.slots).copied().collect()
@@ -308,14 +399,15 @@ impl TypedBlends {
     }
 
     /// Make each blend live where it comes out as its drawn steps ([`live_blend`]), now that its text
-    /// slots hold their type: `part_of` gives the one object that a part of a blend became (a part
+    /// slots hold their type, and makes as many steps at the size the layers are then drawn at
+    /// ([`same_steps_scaled`]): `part_of` gives the one object that a part of a blend became (a part
     /// that isn't a text slot is itself), if it is one. The live blend takes the place of the drawn
     /// steps under their id, with all they carry. A blend keeps its drawn steps where its keys or its
     /// steps hold threaded type, its steps an object bound to a variable, or area type wraps around
     /// it ([`wrapped_around`]). The blend's own art leaves the document either way. Returns how many
     /// kept their drawn steps.
     pub(crate) fn settle(self, doc: &mut Document, part_of: impl Fn(NodeId) -> Option<NodeId>) -> usize {
-        let Self { blends, mut budget } = self;
+        let Self { blends, mut budget, grown } = self;
         if blends.is_empty() {
             return 0;
         }
@@ -343,7 +435,7 @@ impl TypedBlends {
                     return None;
                 }
                 let roles = roles.into_iter().filter_map(|(id, role)| Some((part_of(id)?, role))).collect();
-                live_blend(own, steps, &record, &roles, &mut budget)
+                live_blend(own, steps, &record, &roles, &mut budget).filter(|kind| same_steps_scaled(kind, grown.unwrap_or(1.0)))
             });
             if let Some(own) = &own {
                 own.walk(&mut |n| {
@@ -671,15 +763,17 @@ fn moved_by(from: &PathData, to: &PathData) -> Option<kurbo::Vec2> {
 }
 
 /// What the reader makes of a blend written as the key objects `keys`, named by `ids` in their
-/// order, the spine `spine` (`None`: no spine part), the record `bytes` and the drawn steps `drawn`:
-/// the live blend's settings, or `None` where it keeps the drawn steps. Takes from `budget` as
-/// [`live_blend`] does.
+/// order, the spine `spine` (`None`: no spine part), the record `bytes` and the drawn steps `drawn`,
+/// in data whose layers draw `grown` times as large: the live blend's settings as read, or `None`
+/// where it keeps the drawn steps, read as written or `grown` times as large. Takes from `budget` as
+/// [`live_blend`] does for one reading.
 pub(crate) fn blend_reads(
     keys: &[Arc<Node>],
     ids: &[String],
     spine: Option<&PathData>,
     bytes: &[u8],
     drawn: &[Node],
+    grown: f64,
     budget: &mut usize,
 ) -> Option<BlendSpec> {
     let record = record(bytes)?;
@@ -696,10 +790,20 @@ pub(crate) fn blend_reads(
     }
     let edit = Node::new(NodeId(u64::MAX - 1), NodeKind::Group { children: parts, clip: false });
     let drawn = Node::new(NodeId(u64::MAX - 2), NodeKind::Group { children: drawn.iter().cloned().map(Arc::new).collect(), clip: false });
-    match live_blend(&edit, &drawn, &record, &roles, budget)? {
-        NodeKind::Blend { spec, .. } => Some(*spec),
-        _ => None,
+    let mut left = *budget;
+    let NodeKind::Blend { spec, .. } = live_blend(&edit, &drawn, &record, &roles, budget)? else { return None };
+    if grown != 1.0 {
+        let grow = |mut n: Node| {
+            crate::import::scale_art(&mut n, grown);
+            n
+        };
+        let mut record = record;
+        if let Some(BlendSpacing::Distance(d)) = &mut record.spacing {
+            *d = scaled_distance(*d, grown);
+        }
+        live_blend(&grow(edit), &grow(drawn), &record, &roles, &mut left)?;
     }
+    Some(*spec)
 }
 
 /// The anchor of `spine`'s first subpath each key's centre sits on (within a point), each a
@@ -1318,6 +1422,45 @@ mod tests {
         assert_eq!(hex_bytes(b"4a4B"), Some(vec![0x4a, 0x4b]));
     }
 
+    /// A distance at another scale is the one a record at that scale holds, and comes back the same
+    /// at the first scale; one too small for a 32-bit float is the plain product.
+    #[test]
+    fn a_distance_is_scaled_as_a_record_holds_it() {
+        for (d, tenth) in [(3.0, 0.3), (25.0, 2.5), (0.7, 0.07), (28.346457, 2.8346457)] {
+            assert_eq!(scaled_distance(d, 0.1), tenth);
+            assert_eq!(scaled_distance(tenth, 10.0), d);
+        }
+        assert_eq!(scaled_distance(1e-60, 0.1), 1e-60 * 0.1);
+        assert_eq!(scaled_distance(0.0, 10.0), 0.0);
+    }
+
+    /// Whether a blend makes as many steps at a tenth of its size: Specified Steps always, Smooth
+    /// Color where its colors set the count at both sizes (squares 800 pt apart) and not where the
+    /// tenth is too short for them (20 pt apart), Specified Distance where the tenth of it is at
+    /// least the smallest distance.
+    #[test]
+    fn steps_are_compared_at_another_scale() {
+        let blend = |apart: f64, spacing: BlendSpacing| {
+            let key = |id: u64, x: f64, c: Color| {
+                let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 20.0, 20.0));
+                Arc::new(Node::path(NodeId(id), path, vectorcraft_doc::Appearance::basic(Paint::solid(c), Paint::None, 0.0)))
+            };
+            let children = vec![key(1, 0.0, Color::rgb(1.0, 0.0, 0.0)), key(2, apart, Color::rgb(0.0, 0.0, 1.0))];
+            NodeKind::Blend { children, spec: Box::new(BlendSpec { spacing, ..BlendSpec::default() }) }
+        };
+        for (what, apart, spacing, same) in [
+            ("steps", 20.0, BlendSpacing::Steps(3), true),
+            ("smooth, far", 800.0, BlendSpacing::SmoothColor, true),
+            ("smooth, near", 20.0, BlendSpacing::SmoothColor, false),
+            ("distance", 20.0, BlendSpacing::Distance(3.0), true),
+            ("smallest distance", 4.0, BlendSpacing::Distance(0.05), false),
+        ] {
+            let kind = blend(apart, spacing);
+            assert_eq!(same_steps_scaled(&kind, 0.1), same, "{what}");
+            assert!(same_steps_scaled(&kind, 1.0), "{what}");
+        }
+    }
+
     /// A blend that would lay out more than the import's budget has left isn't made live, and
     /// takes nothing from it.
     #[test]
@@ -1674,11 +1817,21 @@ mod tests {
     }
 
     /// A blend that waited for its type takes the place of its drawn steps, under their id and
-    /// name, when they agree; when they don't, the steps stay. Its own hidden art goes either way,
-    /// and so do the bindings of its key objects.
+    /// name, when they agree; when they don't, the steps stay, as they do when it would make another
+    /// number of steps at the size it is then drawn at (3 at a distance of 25 points, and none once
+    /// the distance is less than the least one). Its own hidden art goes either way, and so do the
+    /// bindings of its key objects.
     #[test]
     fn a_waiting_blend_settles_without_its_own_art() {
-        for (odd, live) in [("Word", true), ("Drow", false)] {
+        let far = Some(BlendSpacing::Distance(25.0));
+        for (odd, spacing, grown, live) in [
+            ("Word", None, None, true),
+            ("Drow", None, None, false),
+            ("Word", None, Some(1e-4), true),
+            ("Word", far, None, true),
+            ("Word", far, Some(10.0), true),
+            ("Word", far, Some(1e-4), false),
+        ] {
             let (mut edit, mut drawn, roles) = two_type_keys(odd);
             edit.visible = false;
             drawn.name = Some("Words".into());
@@ -1688,10 +1841,10 @@ mod tests {
             let [edit, drawn] = [edit, drawn].map(|n| doc.insert(Some(layer), usize::MAX, n).map(|_| ()));
             assert_eq!((edit.is_ok(), drawn.is_ok()), (true, true));
             doc.variables.bindings.insert(NodeId(1), Default::default());
-            let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
+            let record = Record { ids: vec!["A".into(), "B".into()], spacing, orientation: None };
             let waiting = TypedBlend { edit: NodeId(10), drawn: NodeId(11), record, roles, slots: vec![NodeId(1), NodeId(2)] };
-            let kept = TypedBlends { blends: vec![waiting], budget: 1000 }.settle(&mut doc, Some);
-            assert_eq!(kept, usize::from(!live), "{odd}");
+            let kept = TypedBlends { blends: vec![waiting], budget: 1000, grown }.settle(&mut doc, Some);
+            assert_eq!(kept, usize::from(!live), "{odd} {spacing:?} {grown:?}");
             let art = doc.layers[0].children().cloned().unwrap_or_default();
             let [only] = art.as_slice() else { panic!("{odd}: {art:#?}") };
             assert_eq!((only.id, only.name.as_deref(), only.visible), (NodeId(11), Some("Words"), true), "{odd}");
@@ -1733,7 +1886,7 @@ mod tests {
                 }
                 let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
                 let waiting = TypedBlend { edit: NodeId(10), drawn: NodeId(11), record, roles, slots: vec![NodeId(1), NodeId(2)] };
-                let waiting = TypedBlends { blends: vec![waiting], budget: 1000 };
+                let waiting = TypedBlends { blends: vec![waiting], budget: 1000, grown: None };
                 let waiting = if as_drawn { waiting.left_as_drawn() } else { waiting };
                 assert_eq!(waiting.settle(&mut doc, Some), usize::from(!live), "{what}");
                 assert!(doc.node(NodeId(10)).is_none(), "{what}");
@@ -1774,7 +1927,7 @@ mod tests {
         let entries = doc.text_threads.iter().map(Vec::len).sum::<usize>() + doc.variables.bindings.len();
         assert_eq!(entries, 73);
         let before = FORGET_LOOKUPS.get();
-        assert_eq!(TypedBlends { blends, budget: 1_000 }.settle(&mut doc, Some), 8);
+        assert_eq!(TypedBlends { blends, budget: 1_000, grown: None }.settle(&mut doc, Some), 8);
         assert_eq!(FORGET_LOOKUPS.get() - before, entries);
         assert_eq!(doc.layers[0].children().map(Vec::len), Some(8), "the drawn steps alone");
         assert_eq!(doc.text_threads, [others, vec![vec![NodeId(70_001), NodeId(70_002)]]].concat());

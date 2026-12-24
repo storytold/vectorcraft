@@ -226,7 +226,8 @@
 //! guides, export types left out, gradient meshes the reader wouldn't read back as
 //! they are, folded meshes mostly turned over, meshes with a point in a Lab spot color or
 //! in a Lab swatch's color that RGB can't show, meshes in pattern tiles and in art cut to a clipping
-//! object and every mesh on a large canvas as their drawn look, blends the reader wouldn't read back live as their steps, other live objects (placed
+//! object and every mesh on a large canvas as their drawn look, blends the reader wouldn't read back live
+//! and blends that make another number of steps at a large canvas's scale as their steps, other live objects (placed
 //! documents included) as their art, strokes a plain line can't draw and the object's art style doesn't hold
 //! as their filled outlines, several fills or strokes as a group of a path for each, freeform
 //! gradient swatches, gradient swatches of more than 256 stops, swatches of patterns written as
@@ -475,6 +476,7 @@ fn export_held_inner(
         }
         d
     });
+    let full_size = if scale == 1.0 { HashMap::new() } else { writer::counted_at_full_size(doc, 1.0 / scale) };
     // Symbols are defined at their own size, whatever the canvas.
     let symbol_doc = doc;
     let doc = reduced.as_ref().unwrap_or(doc);
@@ -490,7 +492,8 @@ fn export_held_inner(
     w.symbols_live = scale == 1.0;
     w.brushes_live = scale == 1.0;
     w.meshes_live = scale == 1.0;
-    w.blends_live = scale == 1.0;
+    w.canvas_scale = scale;
+    w.full_size = full_size;
     w.unbaked_blends = unbaked_blends;
     w.symbol_doc = symbol_doc;
     w.texts.canvas_scale = scale;

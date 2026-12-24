@@ -926,7 +926,7 @@ fn use_symbols(
     if !doc.symbols.is_empty() {
         return;
     }
-    let Some(ai::Symbols { symbols, images, swatches, canvas_scale, own_size }) = ai::symbols(data, doc, names) else { return };
+    let Some(ai::Symbols { symbols, images, mut swatches, canvas_scale, own_size, drawn_steps }) = ai::symbols(data, doc, names) else { return };
     let (mut symbols, registrations): (Vec<_>, Vec<_>) = symbols.into_iter().unzip();
     let k = match page {
         _ if own_size => None,
@@ -934,8 +934,20 @@ fn use_symbols(
         LibraryPage::Pdf { unit, boards, trim } => data_scale(doc, unit, canvas_scale, boards, trim.and_then(|t| t.sizes.as_deref())),
     };
     if let Some(k) = k {
+        if drawn_steps.put_back(symbols.iter_mut().map(|s| &mut s.art), k) && !warnings.iter().any(|n| n == ai::BLEND_DRAWN) {
+            warnings.push(ai::BLEND_DRAWN.to_string());
+        }
         scale_symbol_art(&mut symbols, k);
     }
+    // The swatches are also those of the drawn steps that didn't come back.
+    let mut linked = std::collections::HashSet::new();
+    for s in &mut symbols {
+        vectorcraft_doc::swatches::map_node_solid_paints(Arc::make_mut(&mut s.art), &mut |_, link, _| {
+            linked.extend(link.clone());
+            false
+        });
+    }
+    swatches.retain(|s| linked.contains(&s.name));
     for (key, blob) in images {
         doc.images.entry(key).or_insert(blob);
     }

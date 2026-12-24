@@ -30,7 +30,7 @@ mod variables;
 
 #[cfg(test)]
 pub(super) use blends::BLENDS;
-pub(super) use blends::unbaked_blends;
+pub(super) use blends::{counted_at_full_size, unbaked_blends};
 #[cfg(test)]
 pub(super) use brushes::BRUSHES;
 #[cfg(test)]
@@ -396,8 +396,12 @@ pub(super) struct Writer<'a> {
     series_tag: Option<String>,
     /// Where the `Go` lines of the graph being written start in [`Self::body`].
     graph_tags: Vec<usize>,
-    /// Blends may be written live; false on a large canvas, where they are written as their steps.
-    pub(super) blends_live: bool,
+    /// The scale of the large canvas the layers are written on, at 1/`canvas_scale`
+    /// ([`super::canvas_scale`]); 1 on a plain canvas.
+    pub(super) canvas_scale: f64,
+    /// On a large canvas, the objects whose blends are drawn from the document at its own size
+    /// ([`blends::counted_at_full_size`]).
+    pub(super) full_size: blends::FullSize,
     /// How many more objects the reader's blends may lay out ([`crate::import::BLEND_BUDGET`]).
     blend_budget: usize,
     /// How many blends with type in their key objects were written live, and how many text objects
@@ -524,7 +528,8 @@ impl<'a> Writer<'a> {
             in_graph: false,
             series_tag: None,
             graph_tags: vec![],
-            blends_live: true,
+            canvas_scale: 1.0,
+            full_size: HashMap::new(),
             blend_budget: crate::import::BLEND_BUDGET,
             typed_blends: (0, 0),
             has_text_wrap: None,
@@ -1115,13 +1120,23 @@ impl<'a> Writer<'a> {
         // image, which hold nothing: they are written at any depth.
         if self.nest < MAX_NEST || matches!(n.kind, NodeKind::Mesh(_)) || n.is_distorted_image() {
             let written = vectorcraft_effects::WrittenArt { hidden: true, ..Default::default() };
-            let (g, copies) = vectorcraft_effects::expand_with_undistorted_copies(self.doc, n, written);
+            // Art whose blends would make other steps at the canvas's scale is drawn at its own size
+            // and then scaled, an object at a time.
+            let full = self.at_full_size(n);
+            let (g, copies) = match &full {
+                Some(full) => vectorcraft_effects::expand_with_undistorted_copies(self.symbol_doc, full, written),
+                None => vectorcraft_effects::expand_with_undistorted_copies(self.doc, n, written),
+            };
             let groups = std::mem::replace(&mut self.undistorted_groups, copies == vectorcraft_effects::UndistortedCopies::Groups);
             let painted = self.painted;
             self.nest += 1;
             self.drawn += 1;
             for c in g.children().map(Vec::as_slice).unwrap_or_default() {
-                self.node(c);
+                if full.is_some() {
+                    self.node(&self.on_canvas(c));
+                } else {
+                    self.node(c);
+                }
             }
             self.drawn -= 1;
             self.nest -= 1;
@@ -1277,8 +1292,10 @@ impl<'a> Writer<'a> {
     fn mask_art_in_layer(&self, mask: &OpacityMask) -> Arc<Node> {
         let mut art = mask.art.clone();
         if self.reduces_mask(mask) && !self.pattern_mask_art {
-            Arc::make_mut(&mut art).transform(
-                Affine::scale(1.0 / self.mask_canvas_scale),
+            let k = 1.0 / self.mask_canvas_scale;
+            let reduced = Arc::make_mut(&mut art);
+            reduced.transform(
+                Affine::scale(k),
                 vectorcraft_doc::Scaling {
                     strokes: !self.expanded_mask_art,
                     effects: Some(vectorcraft_effects::scale_effect),
@@ -1286,6 +1303,7 @@ impl<'a> Writer<'a> {
                     ..Default::default()
                 },
             );
+            crate::import::scale_blend_distances(reduced, k);
         }
         art
     }

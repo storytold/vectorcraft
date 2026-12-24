@@ -7,6 +7,7 @@ use super::{
     Reader, V, obj,
 };
 use kurbo::Point;
+use vectorcraft_doc::live::BlendSpacing;
 use vectorcraft_doc::{TextKind, TextObject, TextWrap, VariableKind};
 
 /// The note for a text frame whose transparency can't be kept apart from its text's.
@@ -1200,6 +1201,10 @@ impl<'a> Reader<'a> {
     pub(super) fn end_blend(&mut self) {
         let Some((_, hex)) = self.blend_record.take() else { return };
         let mut record = crate::import::ai::blend::hex_bytes(&hex).as_deref().and_then(crate::import::ai::blend::record);
+        // The record's distance is in the art's units, and the art is at its size here.
+        if let Some(BlendSpacing::Distance(d)) = record.as_mut().and_then(|r| r.spacing.as_mut()) {
+            *d = crate::import::ai::blend::scaled_distance(*d, self.space_scale());
+        }
         if self.wait_for_key_type(&mut record) {
             // The state block that follows is the drawn steps', which the live blend takes over.
             self.after_object = true;
@@ -1239,6 +1244,7 @@ impl<'a> Reader<'a> {
                     (steps.opacity, steps.blend, steps.isolate, steps.knockout, steps.knockout_shape);
                 // Its note, URL and data (object tags) too.
                 blend.extras_mut().attrs = steps.extras_mut().attrs.take();
+                self.drawn_steps.remember(&blend, steps.kind);
                 f.children.push(blend);
             }
             None => {

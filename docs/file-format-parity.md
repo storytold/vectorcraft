@@ -250,8 +250,10 @@ private editing data. VectorCraft:
   are drawn, are written as their steps with a warning, as are blends inside objects with geometry or Pathfinder
   effects or a group's own fills and strokes, blends in opacity masks, pattern tiles, symbols and art cut to a
   clipping object or nested eight levels deep in art written in place of other objects (symbol instances, live
-  objects, brushed strokes), blends whose art would pass the most objects VectorCraft's reader reads, and every blend
-  on a large canvas. Gradient meshes are written as meshes: each mesh point's place, color, opacity and handles, patch by
+  objects, brushed strokes), blends whose art would pass the most objects VectorCraft's reader reads, and blends on
+  a large canvas that make another number of steps at the tenth of their size they are written at (a small blend in
+  Smooth Color, or a Specified Distance under 0.1 pt), which are written as the steps they make at their own size.
+  Gradient meshes are written as meshes: each mesh point's place, color, opacity and handles, patch by
   patch; a reflected mesh is written with its columns in reverse order, and opens with each row's points in reverse
   order. Mesh points are written without their links to swatches, and a point in a Lab color in RGB, as a Lab fill is.
   Where the colors between the points of a mesh with a Lab point would then show more than three 8-bit steps off, the

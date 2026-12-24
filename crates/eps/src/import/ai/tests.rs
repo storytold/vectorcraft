@@ -13263,6 +13263,101 @@ fn a_smooth_color_blend_comes_in_with_its_drawn_steps() {
     }
 }
 
+/// On a large canvas (`%AI24_LargeCanvasScale: 10`), a record's distance is at the art's written
+/// scale: it is read ten times as large where the art is, and as written where the art is drawn ten
+/// times as large later. Smooth Color between squares 20 points apart makes 160 steps, and more at
+/// ten times the size: the 160 drawn stay where the art is read at that size, and come back where a
+/// live blend is drawn ten times as large later.
+#[test]
+fn a_blend_on_a_large_canvas_is_live_where_its_steps_stay_as_many() {
+    use vectorcraft_doc::live::BlendSpacing;
+    let large = |body: &str| stream(&layer(body)).replacen("%%EndComments", "%AI24_LargeCanvasScale: 10\n%%EndComments", 1);
+    let structure = |data: &str, at_full_size: bool| super::read(data.as_bytes(), at_full_size).unwrap_or_else(|e| panic!("{e}"));
+    let first = |data: &str, at_full_size: bool| {
+        let s = structure(data, at_full_size);
+        (art(&s.doc).into_iter().next().expect("an object"), s.warnings)
+    };
+    let straight = "%_10 50 m\n%_110 50 L\n";
+    let spaced = blend_file(straight, [Some("A"), Some("B")], &blend_record_spaced(&['A', 'B'], 2, 25.0, 3));
+    for (at_full_size, distance) in [(true, 250.0), (false, 25.0)] {
+        let (blend, warnings) = first(&large(&spaced), at_full_size);
+        let NodeKind::Blend { children, spec } = &blend.kind else { panic!("{at_full_size}: {:?} {warnings:?}", blend.kind) };
+        assert_eq!(spec.spacing, BlendSpacing::Distance(distance), "{at_full_size}");
+        assert_eq!(vectorcraft_doc::blend::blend_steps(children, spec), [3], "{at_full_size}");
+    }
+    let mut s = structure(&large(&spaced), false);
+    assert!(!s.drawn_steps.put_back(&mut s.doc.layers, 10.0), "as many steps at ten times the size");
+    let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
+    let near = blend_file_apart("%_10 50 m\n%_30 50 L\n", [Some("A"), Some("B")], &smooth, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, 160);
+    let drawn = |n: &Node, what: &str| {
+        assert_eq!(n.children().map(Vec::len), Some(162), "{what}: the keys and steps as drawn");
+        assert!(matches!(n.kind, NodeKind::Group { .. }), "{what}: {:?}", n.kind);
+    };
+    let (steps, warnings) = first(&large(&near), true);
+    drawn(&steps, "at full size");
+    assert!(warnings.iter().any(|w| w == super::blend::DRAWN), "{warnings:?}");
+    let mut s = structure(&large(&near), false);
+    let blend = art(&s.doc).into_iter().next().expect("an object");
+    assert!(matches!(blend.kind, NodeKind::Blend { .. }), "{:?} {:?}", blend.kind, s.warnings);
+    assert!(!s.drawn_steps.put_back(&mut s.doc.layers, 1.0), "at the size it was read at");
+    assert!(s.drawn_steps.put_back(&mut s.doc.layers, 10.0));
+    let back = art(&s.doc).into_iter().next().expect("an object");
+    drawn(&back, "put back");
+    assert_eq!(back.id, blend.id);
+}
+
+/// The drawn steps that a live blend becomes again are linked as the document's other objects are: to
+/// a global color under the free name it took (the palette's gradient `Sky` has its own), to a listed
+/// graphic style and to an Asset Export asset.
+#[test]
+fn drawn_steps_put_back_keep_their_links() {
+    let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
+    let near = blend_file_apart("%_10 50 m\n%_30 50 L\n", [Some("A"), Some("B")], &smooth, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, 160);
+    let (red, blue) = (square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], false), square(20.0, 40.0, 20.0, [0.0, 0.0, 1.0], false));
+    assert_eq!((near.matches(&red).count(), near.matches(&blue).count()), (1, 1), "the first and the last step");
+    let sky = red.replacen("0 0 0 0 1 0 0 Xa", "0 0 0 0 1 0 0 (Sky) 0 1 Xk", 1);
+    let styled = format!("0 Ae\nu\n{blue}U\n{}1 (Blue) XW\n", square(20.0, 40.0, 20.0, [0.0, 0.0, 1.0], true));
+    let near = near.replacen(&red, &format!("{sky}{}", art_id(2)), 1).replacen(&blue, &styled, 1);
+    let gradient = "%AI5_BeginGradient: (Sky)\n(Sky) 0 2 Bd\n[\n%_1 0 50 0 Bs\n%_0 0 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let palette = "%AI5_BeginPalette\n0 0 Pb\nBb\n2 (Sky) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n(Sky)\nPc\nPB\n%AI5_EndPalette\n";
+    let styles = styles_and_list(&[fill_style("Blue", "0 0 0 0 0 0 1 Xa\n")], &["Blue"]);
+    let mut s = read_ok(&format!("{gradient}{palette}{styles}{}{}", asset_record(&[("1", "Step", &[2])]), layer(&near)));
+    let blend = art(&s.doc).into_iter().next().expect("an object");
+    assert!(matches!(blend.kind, NodeKind::Blend { .. }), "{:?} {:?}", blend.kind, s.warnings);
+    assert!(s.drawn_steps.put_back(&mut s.doc.layers, 10.0));
+    let back = art(&s.doc).into_iter().next().expect("an object");
+    let steps = back.children().expect("the drawn steps");
+    let (first, last) = (steps.first().expect("the first step"), steps.last().expect("the last step"));
+    assert!(matches!(fill(first), Paint::Solid { swatch: Some(link), .. } if link == "Sky 2"), "{:?}", fill(first));
+    assert_eq!(last.extras().graphic_style, Some(1), "{last:#?}");
+    assert_eq!(s.doc.assets.iter().map(|a| a.nodes.clone()).collect::<Vec<_>>(), [vec![first.id]]);
+}
+
+/// The scale a file opens at decides which blends stay live, not the one it declares: at the size it
+/// declares a large canvas for, a blend that would make more steps opens as the steps the file
+/// draws, and beside a page of the art's own size it is live.
+#[test]
+fn a_blend_opens_as_its_steps_only_where_its_page_is_larger() {
+    use crate::import::tests_native;
+    let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
+    let near = blend_file_apart("%_10 50 m\n%_30 50 L\n", [Some("A"), Some("B")], &smooth, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, 160);
+    let data = tests_native::private(&tests_native::native_large_canvas(100.0, 10.0, &tests_native::layer("Art", true, &near)));
+    for (side, live) in [(1000.0, false), (100.0, true)] {
+        let layers = crate::AiLayers::decode(&data).with_pdf_crop_box();
+        let (doc, notes, read) =
+            crate::layered_ai_from(layers, Document::new(side, side), vec![], false, true, 1.0, NameEncoding::default()).unwrap();
+        assert!(read, "{side}: {notes:?}");
+        let (mut blends, mut steps) = (0, vec![]);
+        doc.walk(|n| match &n.kind {
+            NodeKind::Blend { .. } => blends += 1,
+            NodeKind::Group { children, .. } if children.len() == 162 => steps.extend(n.geometric_bounds().map(|b| b.width().round())),
+            _ => {}
+        });
+        assert_eq!((blends, steps), if live { (1, vec![]) } else { (0, vec![400.0]) }, "{side}: {notes:?}");
+        assert_eq!(notes.iter().filter(|n| *n == super::blend::DRAWN).count(), usize::from(!live), "{side}: {notes:?}");
+    }
+}
+
 /// A blend whose spacing doesn't lay out its drawn steps keeps them: a distance that lays out
 /// nine, and Smooth Color between red and blue (more steps than the three drawn); and so does a
 /// spacing the reader doesn't know or a distance that isn't a positive number.

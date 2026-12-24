@@ -22,8 +22,12 @@
 //!
 //! Each blend is checked with the reader's own reading ([`crate::import::blend_reads`]) before it is
 //! written: one the reader would read with other settings is written as its steps.
+//!
+//! On a large canvas a blend is written at the canvas's scale with the rest of the layers, its
+//! distance too, and stays live only where it makes as many steps at that scale as at its own. The
+//! others are written as the steps they make at their own size ([`counted_at_full_size`]).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -35,10 +39,11 @@ use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, StrokeLa
 
 use super::{MAX_NEST, Writer, Xy, clip_path, hide, texts};
 use crate::import::{
-    BLEND_PLUGIN, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_KEY_SLOTS, MAX_TYPED_BLENDS, blend_reads, texts_in, type_as_read, wrapped_around,
+    BLEND_PLUGIN, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_KEY_SLOTS, MAX_TYPED_BLENDS, blend_reads, same_steps_scaled, texts_in, type_as_read,
+    wrapped_around,
 };
 
-pub(in crate::ai_editing) const BLENDS: &str = "blends with easing, a color shift, start points of their own, or Fill to Stroke as Rings, blends that keep contour starts other than the ones the keys match best, blends with effects, an appearance or an opacity mask of their own, blends of objects other than type, paths, compound paths and groups, of type that is threaded, Dynamic Text, scaled by two factors, in a Lab color, painted with a pattern, with attributes the editing copy leaves out or that it holds as outlines, of area type in a document with text wrap options, blends of type with text wrap options or in a group with them in a document with area type, blends of type past 256 or past 1,000 text objects in their key objects, blends of clipping groups whose clipping object is hidden or isn't a path or compound path, of more than 62 key objects, of hidden key objects, of key objects that hold a blend, of key objects with geometry or Pathfinder effects or a group's own fills and strokes, or of key objects the editing copy would change (empty paths or subpaths, paths and compound path members of several subpaths, several fills or strokes, strokes a plain line can't draw, dashes of more than 64 lengths, hidden fills or strokes, fills or strokes other than a color, in a Lab color or with transparency or effects of their own, effects or opacity masks), blends where one key object has a fill or stroke of no paint or a stroke of no width and another has one that draws, blends inside objects with geometry or Pathfinder effects or a group's own fills and strokes, blends whose spine has more than one part, blends whose step count is close to where rounding changes it, blends that would open with other settings or not as they are drawn, blends in opacity masks, pattern tiles, symbols and art cut to a clipping object or nested eight levels deep in art written in place of other objects (symbol instances, live objects, brushed strokes), blends whose art would pass the most objects the reader reads, and every blend on a large canvas are written as their steps in the editing data for other apps";
+pub(in crate::ai_editing) const BLENDS: &str = "blends with easing, a color shift, start points of their own, or Fill to Stroke as Rings, blends that keep contour starts other than the ones the keys match best, blends with effects, an appearance or an opacity mask of their own, blends of objects other than type, paths, compound paths and groups, of type that is threaded, Dynamic Text, scaled by two factors, in a Lab color, painted with a pattern, with attributes the editing copy leaves out or that it holds as outlines, of area type in a document with text wrap options, blends of type with text wrap options or in a group with them in a document with area type, blends of type past 256 or past 1,000 text objects in their key objects, blends of clipping groups whose clipping object is hidden or isn't a path or compound path, of more than 62 key objects, of hidden key objects, of key objects that hold a blend, of key objects with geometry or Pathfinder effects or a group's own fills and strokes, or of key objects the editing copy would change (empty paths or subpaths, paths and compound path members of several subpaths, several fills or strokes, strokes a plain line can't draw, dashes of more than 64 lengths, hidden fills or strokes, fills or strokes other than a color, in a Lab color or with transparency or effects of their own, effects or opacity masks), blends where one key object has a fill or stroke of no paint or a stroke of no width and another has one that draws, blends inside objects with geometry or Pathfinder effects or a group's own fills and strokes, blends whose spine has more than one part, blends whose step count is close to where rounding changes it, blends that would open with other settings or not as they are drawn, blends in opacity masks, pattern tiles, symbols and art cut to a clipping object or nested eight levels deep in art written in place of other objects (symbol instances, live objects, brushed strokes), blends whose art would pass the most objects the reader reads, and blends that make another number of steps at the reduced scale of a large canvas are written as their steps in the editing data for other apps";
 
 /// How far (pt) the lengths a blend counts its steps from may move when written (coordinates are
 /// written to 4 decimals and read back through art space) without changing a count.
@@ -77,7 +82,11 @@ impl Writer<'_> {
         // Hidden lines (pattern tiles, opacity masks), symbols' definitions and art cut to a
         // clipping object aren't read as live blends. (No blend is drawn in a look: styled objects
         // hold only paths, compound paths and groups of them.)
-        if !self.blends_live || self.hidden > 0 || self.in_symbol || self.clip.is_some() || self.nest >= MAX_NEST {
+        if self.hidden > 0 || self.in_symbol || self.clip.is_some() || self.nest >= MAX_NEST {
+            return None;
+        }
+        // At a large canvas's scale it makes other steps than the ones drawn ([`counted_at_full_size`]).
+        if self.full_size.contains_key(&n.id) {
             return None;
         }
         // Baking changes its keys, or the art it sits in ([`unbaked_blends`]).
@@ -186,7 +195,7 @@ impl Writer<'_> {
         // The spine part as written: the first subpath of the spine laid out.
         let part = written.spine.as_ref().and_then(|s| s.subpaths.first()).map(|sp| PathData::single(sp.clone()));
         let mut budget = self.blend_budget;
-        let read = blend_reads(keys, &ids, part.as_ref(), &record, &drawn, &mut budget)?;
+        let read = blend_reads(keys, &ids, part.as_ref(), &record, &drawn, self.canvas_scale, &mut budget)?;
         if read != written {
             return None;
         }
@@ -197,6 +206,22 @@ impl Writer<'_> {
         }
         self.blend_budget = budget;
         Some(LiveBlend { keys: given.clone(), ids, spine: part, record, steps })
+    }
+
+    /// Object `n` of the layers as it is in the document at its own size, when its blends are drawn
+    /// from there ([`counted_at_full_size`]); `None` for the others, and for art drawn for another
+    /// object or a definition, which isn't the layers' own.
+    pub(super) fn at_full_size(&self, n: &Node) -> Option<Arc<Node>> {
+        let own = self.canvas_scale != 1.0 && self.drawn == 0 && !self.in_symbol && self.defining.is_empty();
+        self.full_size.get(&n.id).filter(|_| own).cloned().flatten()
+    }
+
+    /// `n`, art drawn at the document's own size, at the canvas's scale, as the layers are.
+    pub(super) fn on_canvas(&self, n: &Arc<Node>) -> Arc<Node> {
+        let mut n = n.clone();
+        crate::ai_editing::unmark_design_copies(&mut n);
+        crate::import::scale_art(Arc::make_mut(&mut n), 1.0 / self.canvas_scale);
+        n
     }
 
     /// Has an object of the document text wrap options?
@@ -392,6 +417,43 @@ pub(in crate::ai_editing) fn unbaked_blends(doc: &Document) -> HashSet<NodeId> {
     }
     let mut out = HashSet::new();
     walk(&doc.layers, &mut out);
+    out
+}
+
+/// The objects [`counted_at_full_size`] finds, by id: each as it is at its own size, or `None` where
+/// two of them have the same id, which are then drawn at the canvas's scale.
+pub(in crate::ai_editing) type FullSize = HashMap<NodeId, Option<Arc<Node>>>;
+
+/// The objects on `doc`'s layers, opacity masks' art included, whose blends are drawn from `doc` when
+/// the layers are written `k` times as large: the blends that make another number of steps at that
+/// size ([`same_steps_scaled`]), which are written as the steps they make at their own, and the
+/// blends, envelopes, repeats and intertwined groups that hold a blend, whose art is drawn with those
+/// of the blends in them.
+pub(in crate::ai_editing) fn counted_at_full_size(doc: &Document, k: f64) -> FullSize {
+    /// Does `n` hold a blend, or is it one?
+    fn walk(n: &Arc<Node>, k: f64, out: &mut FullSize) -> bool {
+        let mut holds = false;
+        for c in n.children().into_iter().flatten() {
+            holds |= walk(c, k, out);
+        }
+        if let Some(mask) = &n.extras().mask {
+            walk(&mask.art, k, out);
+        }
+        let blend = matches!(n.kind, NodeKind::Blend { .. });
+        let full = match n.kind {
+            NodeKind::Blend { .. } => holds || !same_steps_scaled(&n.kind, k),
+            NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => holds,
+            _ => false,
+        };
+        if full {
+            out.entry(n.id).and_modify(|e| *e = None).or_insert_with(|| Some(n.clone()));
+        }
+        holds || blend
+    }
+    let mut out = FullSize::new();
+    for layer in &doc.layers {
+        walk(layer, k, &mut out);
+    }
     out
 }
 
