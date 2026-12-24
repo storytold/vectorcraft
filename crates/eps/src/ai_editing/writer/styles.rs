@@ -1129,7 +1129,7 @@ impl Writer<'_> {
             self.warn(super::DYNAMIC_TEXT);
         }
         self.set_object_xy(xy.object());
-        texts::stub(&mut self.body, typed.story, 0, &typed.text, self.to_art);
+        texts::stub(&mut self.body, typed.story, 0, &typed.text, self.to_art, !self.v14);
     }
 
     /// A styled path's or compound path's points: painted with nothing, or with its gradient fill
