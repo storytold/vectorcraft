@@ -22,7 +22,8 @@
 //!   box in the order of their anchors, each from a new paragraph and without blank paragraphs at
 //!   its end ([`boxes`]). A text box anchored in hidden or deleted text or in a field's
 //!   instructions is left out with them; one in a group has no anchor of its own and is always
-//!   placed. When the text boxes can't be read, the main text is placed without them. This order is
+//!   placed. A text box whose anchor can't be read is placed after those with one, with a warning.
+//!   When the text boxes can't be read, the main text is placed without them. These rules are
 //!   VectorCraft's own.
 //! - Notes: the text of the footnotes and then of the endnotes is placed after the text boxes, each
 //!   note from a new paragraph, in the order of their references ([`notes`]). The references of
@@ -1266,6 +1267,8 @@ struct Seen {
     text_boxes: bool,
     /// Text boxes anchored in text that is left out.
     hidden_boxes: bool,
+    /// Text boxes whose text was placed though their anchor could not be read.
+    unread_anchors: bool,
     /// Text boxes that could not be read.
     unread_boxes: bool,
     /// Footnotes and endnotes whose text was placed, ones whose references are in text that is left
@@ -1287,12 +1290,10 @@ fn set(flags: &mut [bool; 2], kind: usize) {
 enum Part {
     #[default]
     Main,
-    TextBox,
+    /// The text box at this index of the reader's.
+    TextBox(usize),
     /// Footnote (`kind` 0) or endnote (1) `index` of the reader's.
-    Note {
-        kind: usize,
-        index: usize,
-    },
+    Note { kind: usize, index: usize },
 }
 
 /// Where a story (the main text, a text box or a note) starts in what a [`Reader`] has read.
@@ -1467,7 +1468,7 @@ impl<'a> Reader<'a> {
     /// whether it is placed, and which one it is.
     fn part_after(&self, n: usize) -> Option<(usize, bool, Part)> {
         if let Some(b) = self.boxes.get(n) {
-            return Some((b.at, b.shown, Part::TextBox));
+            return Some((b.at, b.shown, Part::TextBox(n)));
         }
         let mut index = n - self.boxes.len();
         for (kind, notes) in self.notes.iter().enumerate() {
@@ -1575,7 +1576,10 @@ impl<'a> Reader<'a> {
             self.pending = Some(last);
         }
         match self.part {
-            Part::TextBox if !blank => self.seen.text_boxes = true,
+            Part::TextBox(index) if !blank => {
+                self.seen.text_boxes = true;
+                self.seen.unread_anchors |= self.boxes.get(index).is_some_and(|b| b.unread_anchor);
+            }
             Part::Note { kind, .. } if !blank => set(&mut self.seen.notes, kind),
             _ => {}
         }
@@ -1809,6 +1813,9 @@ impl<'a> Reader<'a> {
         }
         if self.seen.hidden_boxes {
             out.push("the Word document's text boxes anchored in hidden or deleted text or in a field's instructions were left out".to_string());
+        }
+        if self.seen.unread_anchors {
+            out.push("the Word document's text boxes whose anchors can't be read were placed, hidden or deleted ones included".to_string());
         }
         for ((name, notes), _) in notes::NAMES.iter().zip(&self.notes).zip(self.seen.notes).filter(|(_, placed)| *placed) {
             // The document may number them in another way.

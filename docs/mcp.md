@@ -17411,7 +17411,11 @@ the number in the note's text, are placed as numbers counted through the documen
 for endnotes, whatever number format, starting number or restarts the document sets. Table cells are separated by tabs
 and each row is a paragraph, and a field places as its result. Hidden and deleted text, field instructions, pictures and
 embedded objects, symbols that name their own font, headers, footers and comments are left out, and so are a text box
-anchored in text that is left out, a note referred to in such text, and text boxes and notes that can't be read.
+anchored in text that is left out, a note referred to in such text, and text boxes and notes that can't be read. A text
+box whose anchor can't be read is placed after the other text boxes, in the order the document lists them, even when it
+is anchored in hidden or deleted text, and a warning says so. That holds for every text box when the list of anchors has
+a wrong size or is missing though the main text has anchors, and otherwise for the text boxes whose own entry gives a
+position that holds no anchor; anchors in placed text that no text box takes count as pictures.
 `warnings` names each kind of content left out or changed once (pictures and objects, symbols, fields, tracked changes,
 tables, text boxes, footnotes, endnotes, and the other stories the document has); a field with no result is left out
 with its own warning. A document last saved with fast save places as it was last saved, with the formatting its piece
