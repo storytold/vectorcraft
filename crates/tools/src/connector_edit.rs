@@ -568,6 +568,85 @@ impl ConnectorDrag {
     }
 }
 
+/// What a key did to a handle of a selected connector: the actions to run, as one undo step, and the handle that
+/// holds the keyboard after them ([`part_key`]) when it is no longer the one the key was pressed on.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Keyed {
+    pub actions: Vec<Action>,
+    pub focus: Option<u64>,
+}
+
+/// The handle of the selected connectors that `key` numbers ([`part_key`]), and where it is.
+fn handle_of(cx: &ToolContext, key: u64) -> Option<(Part, Point)> {
+    Handles::of(cx).iter().enumerate().find_map(|(ordinal, handles)| handles.parts().into_iter().find(|(part, _)| part_key(ordinal, *part) == key))
+}
+
+/// The press on handle `key` that a key makes in place of the pointer, and where the handle is.
+fn keyed_press(cx: &ToolContext, key: u64, mods: Mods) -> Option<(ConnectorDrag, Point)> {
+    let (_, at) = handle_of(cx, key)?;
+    let drag = ConnectorDrag::hit(cx, at, mods).filter(|drag| drag.key == key)?;
+    Some((drag, at))
+}
+
+/// `part` of the connector that `key` names a handle of.
+fn sibling(key: u64, part: Part) -> u64 {
+    part_key((key >> 16) as usize, part)
+}
+
+/// An arrow key on handle `key`: the drag of that handle by the keyboard increment toward `direction` (a unit
+/// vector; ten times with Shift, a tenth with Cmd), as one undo step. A waypoint and an elbow's leg move exactly
+/// that far, without being drawn into line; a plus sign becomes a waypoint that far from it; a corner widget makes
+/// the radius larger with Right and Up and smaller with Left and Down. An end moves freely and attaches where the
+/// move brings it nearer to a port or an outline within the pointer's reach of it, so a move away from where it is
+/// attached lets go.
+pub fn nudge(cx: &ToolContext, key: u64, direction: Vec2, mods: Mods) -> Keyed {
+    let step = crate::context::nudge_step(cx.keyboard_increment, mods.shift, mods.cmd);
+    let Some((mut drag, at)) = keyed_press(cx, key, Mods::default()) else { return Keyed::default() };
+    drag.moved = true;
+    let by = match (drag.part, drag.turn) {
+        (Part::Corner(_), Some(turn)) => {
+            let out = at - turn.at;
+            if out.hypot() <= 0.0 {
+                return Keyed::default();
+            }
+            out / out.hypot() * if direction.x - direction.y > 0.0 { step } else { -step }
+        }
+        _ => direction * step,
+    };
+    let (to, free) = (at + by, Mods { alt: true, ..Mods::default() });
+    let ended = matches!(drag.part, Part::End(_));
+    let mut actions = drag.drag(cx, to, if ended { Mods::default() } else { free });
+    if ended && drag.target.is_some_and(|end| end.binding.is_some() && end.at.distance(to) >= end.at.distance(at)) {
+        drag.drag(cx, to, free);
+    }
+    let focus = match (drag.part, &drag.legs) {
+        (Part::Middle(i), None) => Some(sibling(key, Part::Waypoint(i))),
+        _ => None,
+    };
+    actions.extend(drag.finish());
+    Keyed { focus: focus.filter(|_| !actions.is_empty()), actions }
+}
+
+/// Enter or Space on handle `key`: a plus sign becomes a waypoint where it is. The other handles have nothing to
+/// activate.
+pub fn activate(cx: &ToolContext, key: u64) -> Keyed {
+    match handle_of(cx, key) {
+        Some((Part::Middle(i), _)) => match keyed_press(cx, key, Mods { cmd: true, ..Mods::default() }) {
+            Some((drag, _)) if drag.legs.is_none() => Keyed { actions: drag.finish(), focus: Some(sibling(key, Part::Waypoint(i))) },
+            _ => Keyed::default(),
+        },
+        _ => Keyed::default(),
+    }
+}
+
+/// Delete or Backspace on handle `key`: a waypoint is removed, and the plus sign in its place holds the keyboard.
+/// The other handles are not deleted: `None`, so the key reaches the selection.
+pub fn delete(cx: &ToolContext, key: u64) -> Option<Keyed> {
+    let (Part::Waypoint(i), _) = handle_of(cx, key)? else { return None };
+    let (drag, _) = keyed_press(cx, key, Mods { cmd: true, ..Mods::default() })?;
+    Some(Keyed { actions: drag.finish(), focus: Some(sibling(key, Part::Middle(i))) })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

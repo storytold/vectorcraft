@@ -12,10 +12,13 @@
 //! PLAN: `mod selection_widgets;` in `canvas.rs` is canvas-w10's. The `craft::ui::{contract, canvas, primitives,
 //! style}` and `craft::behavior` paths are assumed to be the framework crates' public paths for the items used.
 
-use craft::behavior::{CanvasView, Cursor, HitLevel, HitPriority, HitShape, Metrics, PartKey, PointerButton, PressPhase, PressState, Sense};
+use craft::behavior::{
+    CanvasView, Cursor, Granularity, HitLevel, HitPriority, HitShape, Metrics, PartKey, PointerButton, PressPhase, PressState, Sense,
+};
 use craft::ui::canvas::CanvasSpace;
-use craft::ui::contract::{Common, Component, Cx, MeasureCx, Outcome, PaintUi, PartsCx, Pointer as _, Props as _, Role, Show as _};
+use craft::ui::contract::{Common, Component, Cx, Focus as _, MeasureCx, Outcome, PaintUi, PartsCx, Pointer as _, Props as _, Role, Show as _};
 use craft::ui::primitives::{PaintShape, StrokeWidth};
+use craft::ui::runtime::keys::Intent;
 use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx};
 use craft_geom::{Point, Vec2 as DocVec};
 use egui::{Color32, CornerRadius, Pos2, Rect, Response, Vec2};
@@ -87,6 +90,19 @@ struct Item {
     with_cmd: bool,
     /// The name of the part's own entry in the accessibility tree.
     name: Option<String>,
+    /// The centre of a part that is a focus stop: a handle of a smart connector, which the keys move as a drag does.
+    stop: Option<Pos2>,
+}
+
+/// A key on the focused handle of a smart connector.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum HandleKey {
+    /// An arrow: its direction on screen, with Shift and with Cmd or Ctrl.
+    Nudge(Vec2, bool, bool),
+    /// Enter or Space.
+    Activate,
+    /// Delete or Backspace.
+    Delete,
 }
 
 /// A grid control as drawn: its centre, and the bar a spacing slider is.
@@ -117,8 +133,6 @@ struct ConnectorMarks {
     color: DataColor,
     ends: Vec<Pos2>,
     waypoints: Vec<Pos2>,
-    /// The waypoint the keyboard acts on.
-    active: Option<Pos2>,
     /// The corner widget of a rounded elbow, which sets its corner radius, in its object's layer colour as a shape's
     /// corner widgets are.
     corners: Vec<(Pos2, DataColor)>,
@@ -162,7 +176,7 @@ impl Layout {
     }
 
     fn indexed_item(&mut self, widget: Widget, index: u64, hit: HitShape, cursor: Cursor, priority: u8) {
-        self.items.push(Item { widget, index, hit, cursor, priority, with_cmd: false, name: None });
+        self.items.push(Item { widget, index, hit, cursor, priority, with_cmd: false, name: None, stop: None });
     }
 
     /// Whether `widget` has a part to press.
@@ -313,13 +327,7 @@ impl Layout {
 
     /// The handles of the selected smart connectors. While `drag` holds one, only the part it took is declared, under
     /// the key the press found, so the press keeps it as the route changes under the pointer.
-    pub(super) fn connectors(
-        &mut self,
-        cx: &ToolContext,
-        view: &CanvasView,
-        drag: Option<&connector_edit::ConnectorDrag>,
-        active: Option<(vectorcraft_doc::NodeId, usize)>,
-    ) {
+    pub(super) fn connectors(&mut self, cx: &ToolContext, view: &CanvasView, drag: Option<&connector_edit::ConnectorDrag>) {
         let at = |p: Point| view.to_screen(p);
         let all = connector_edit::Handles::of(cx);
         if all.is_empty() {
@@ -329,7 +337,6 @@ impl Layout {
             color: doc_rgb(cx.smart_guide_color),
             ends: vec![],
             waypoints: vec![],
-            active: None,
             corners: vec![],
             middles: vec![],
             lines: vec![],
@@ -375,12 +382,7 @@ impl Layout {
                 }
                 match part {
                     connector_edit::Part::End(_) => marks.ends.push(c),
-                    connector_edit::Part::Waypoint(i) => {
-                        if active == Some((handles.id, i)) {
-                            marks.active = Some(c);
-                        }
-                        marks.waypoints.push(c);
-                    }
+                    connector_edit::Part::Waypoint(_) => marks.waypoints.push(c),
                     connector_edit::Part::Corner(_) => marks.corners.push((c, doc_rgb(cx.doc.layer_color(handles.id)))),
                     _ => marks.middles.push(c),
                 }
@@ -398,6 +400,7 @@ impl Layout {
                     };
                     if let Some(item) = self.items.last_mut() {
                         item.name = Some(name);
+                        item.stop = Some(c);
                     }
                 }
             }
@@ -451,11 +454,22 @@ pub(super) struct SelectionWidgets {
     common: Common,
     layout: Layout,
     presses: Vec<(Widget, PressState)>,
+    /// The keys pressed on the focused connector handle this pass, by the handle's number.
+    keys: Vec<(u64, HandleKey)>,
+    /// The connector handle to give the keyboard to, while the control holds it: the handle a key made of the one
+    /// it was pressed on.
+    refocus: Option<u64>,
 }
 
 impl SelectionWidgets {
     fn new(layout: Layout) -> Self {
-        SelectionWidgets { common: Common::new(), layout, presses: vec![] }.label(tl!("Selection widgets"))
+        SelectionWidgets { common: Common::new(), layout, presses: vec![], keys: vec![], refocus: None }.label(tl!("Selection widgets"))
+    }
+
+    /// The connector handle that holds the keyboard, among the ones declared.
+    fn focused_handle(&self, part: Option<craft::behavior::PartRef>) -> Option<&Item> {
+        let part = part.filter(|part| part.key == Widget::Connector.key())?;
+        self.layout.items.iter().find(|item| item.widget == Widget::Connector && item.stop.is_some() && Some(item.index) == part.index)
     }
 }
 
@@ -463,6 +477,7 @@ impl SelectionWidgets {
 pub(super) struct WidgetsOutput {
     response: Response,
     presses: Vec<(Widget, PressState)>,
+    keys: Vec<(u64, HandleKey)>,
 }
 
 impl Outcome for WidgetsOutput {
@@ -475,7 +490,6 @@ impl Outcome for WidgetsOutput {
 
 impl Component for SelectionWidgets {
     const ROLE: Role = Role::GROUP;
-    const STOPS: bool = false;
     const OVERLAYS: bool = false;
     type Style = WidgetStyle;
     type Output = WidgetsOutput;
@@ -502,13 +516,21 @@ impl Component for SelectionWidgets {
         let modified = (mods.cmd || mods.ctrl || mods.alt) && !cx.gesture_running();
         let cmd = mods.cmd || mods.ctrl || cx.gesture_running();
         for item in self.layout.items.iter().filter(|item| (item.widget.takes_modified() || !modified) && (!item.with_cmd || cmd)) {
+            // A connector's handle is a focus stop: a press gives it the keyboard, and the keys move it as a drag does.
+            let sense = if item.stop.is_some() { Sense::DRAG | Sense::CLICK | Sense::TAKE_FOCUS } else { Sense::DRAG | Sense::CLICK };
             let part = cx
                 .part(item.widget.key().at(item.index), item.hit.clone())
-                .sense(Sense::DRAG | Sense::CLICK)
+                .sense(sense)
                 .priority(HitPriority::new(HitLevel::Edge, item.priority))
                 .cursor(item.cursor.clone());
-            if let Some(name) = &item.name {
-                part.node(Role::BUTTON, name.clone()).pointer_only("connector.set moves an end and sets the waypoints");
+            match (&item.name, item.stop) {
+                (Some(name), Some(_)) => {
+                    part.node(Role::BUTTON, name.clone()).focusable().nudges().deletes().button_keys();
+                }
+                (Some(name), None) => {
+                    part.node(Role::BUTTON, name.clone()).pointer_only("connector.set moves an end and sets the waypoints");
+                }
+                _ => {}
             }
         }
     }
@@ -520,6 +542,27 @@ impl Component for SelectionWidgets {
             {
                 self.presses.push((item.widget, result.press));
             }
+        }
+        let active = cx.active_part();
+        if let Some(index) = self.focused_handle(active).map(|item| item.index)
+            && let Some(part) = active
+        {
+            if let Some((direction, mods)) = cx.intents().take_nudge() {
+                self.keys.push((index, HandleKey::Nudge(direction, mods.shift, mods.cmd || mods.ctrl)));
+            }
+            let forward = cx.intents().take_exact(&Intent::delete(true, Granularity::Unit));
+            if forward | cx.intents().take_exact(&Intent::delete(false, Granularity::Unit)) {
+                self.keys.push((index, HandleKey::Delete));
+            }
+            if cx.take_part_key_activation(part).is_some() {
+                self.keys.push((index, HandleKey::Activate));
+            }
+        }
+        // The handle a key made of the focused one takes the keyboard from it; the control never takes it from elsewhere.
+        if let Some(index) = self.refocus.filter(|_| cx.is_focused())
+            && self.layout.items.iter().any(|item| item.widget == Widget::Connector && item.stop.is_some() && item.index == index)
+        {
+            cx.focus_part(Widget::Connector.key().at(index));
         }
     }
 
@@ -609,8 +652,11 @@ impl Component for SelectionWidgets {
                     draw.fill(&ring, style.fill);
                     draw.stroke(&ring, StrokeWidth::Medium, m.color);
                 }
-                if let Some(at) = m.active {
-                    draw.stroke(&PaintShape::Circle(at, r * 1.6), StrokeWidth::Medium, m.color);
+                // The handle that holds the keyboard is ringed, over a halo that keeps the ring apart from the art.
+                if let Some(at) = self.focused_handle(cx.active_part()).and_then(|item| item.stop) {
+                    let ring = PaintShape::Circle(at, r * 1.8);
+                    draw.stroke(&ring, StrokeWidth::Heavy, style.halo);
+                    draw.stroke(&ring, StrokeWidth::Medium, style.accent);
                 }
                 // A corner widget is a ring around a dot, as a shape's corner widgets are.
                 for (at, color) in &m.corners {
@@ -629,7 +675,7 @@ impl Component for SelectionWidgets {
     }
 
     fn finish(self, cx: Cx<'_, Self>) -> WidgetsOutput {
-        WidgetsOutput { response: cx.response.clone(), presses: self.presses }
+        WidgetsOutput { response: cx.response.clone(), presses: self.presses, keys: self.keys }
     }
 }
 
@@ -778,6 +824,54 @@ pub(super) fn end_hidden(app: &mut VectorcraftApp, held: &mut Option<Held>, layo
     }
 }
 
+/// Runs `key`, pressed on the connector handle numbered `index` while it holds the keyboard: an arrow moves the handle
+/// as a drag of it does, Enter or Space makes a waypoint of a plus sign, and Delete removes a waypoint, each as one
+/// undo step. Delete on a handle that is not a waypoint deletes the selection, as it does on the canvas. The status
+/// bar, a live region, says what an end is attached to once a key has moved it.
+pub(super) fn handle_key(app: &mut VectorcraftApp, view: &CanvasView, index: u64, key: HandleKey) {
+    use connector_edit::Part;
+    let info = app.view_info();
+    let keyed = app.session.with_tool_context(info, |cx| match key {
+        HandleKey::Nudge(direction, shift, cmd) => {
+            let by = view.unmap_vec(direction);
+            let length = by.hypot();
+            (length > 0.0).then(|| connector_edit::nudge(cx, index, by / length, Mods { shift, cmd, ..Mods::default() }))
+        }
+        HandleKey::Activate => Some(connector_edit::activate(cx, index)),
+        HandleKey::Delete => connector_edit::delete(cx, index),
+    });
+    let Some(keyed) = keyed else {
+        if key == HandleKey::Delete
+            && let Err(e) = app.run("edit.clear", serde_json::json!({}))
+        {
+            app.ui.status = e;
+        }
+        return;
+    };
+    if keyed.actions.is_empty() {
+        return;
+    }
+    let result = app.session.apply_actions(keyed.actions);
+    super::apply_requests(app, result);
+    app.ui.connector_refocus = keyed.focus;
+    // An end: what it holds now.
+    let end = [false, true].into_iter().find(|last| connector_edit::part_key((index >> 16) as usize, Part::End(*last)) == index);
+    if let (Some(last), HandleKey::Nudge(..)) = (end, key) {
+        let attached = app.session.active().and_then(|st| {
+            let id = *st.selection.objects.get((index >> 16) as usize)?;
+            let connector = st.doc.node(id)?.extras().connector?;
+            Some(if last { connector.end } else { connector.start }.is_some())
+        });
+        match (last, attached) {
+            (false, Some(true)) => app.status("Smart Connector start attached."),
+            (false, Some(false)) => app.status("Smart Connector start free."),
+            (true, Some(true)) => app.status("Smart Connector end attached."),
+            (true, Some(false)) => app.status("Smart Connector end free."),
+            _ => {}
+        }
+    }
+}
+
 /// Gives connector `id` the route after its own, in the order the options list them.
 pub(super) fn next_route(app: &mut VectorcraftApp, id: vectorcraft_doc::NodeId) {
     use vectorcraft_doc::connector::Route;
@@ -828,21 +922,20 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     });
     // A selected smart connector shows its handles with the tools that select and with its own.
     let connectors = matches!(tool, "selection" | "directSelection" | vectorcraft_tools::connector::ID) && app.ui.view.edges;
-    let active = app.ui.connector_waypoint;
     let layout = app.session.with_tool_context(info, |cx| {
         let mut layout = Layout::of(cx, &space.view, visible, repeater_drag, radial_drag);
         if connectors {
-            layout.connectors(
-                cx,
-                &space.view,
-                connector_drag,
-                crate::shortcuts::connector_waypoint(cx.doc, cx.selection, active).map(|(id, index, _)| (id, index)),
-            );
+            layout.connectors(cx, &space.view, connector_drag);
         }
         layout
     });
     end_hidden(app, &mut held, &layout);
-    let out = SelectionWidgets::new(layout).show_at(ui, space.view.rect);
+    let mut widgets = SelectionWidgets::new(layout);
+    widgets.refocus = app.ui.connector_refocus.take();
+    let out = widgets.show_at(ui, space.view.rect);
+    for (index, key) in out.keys {
+        handle_key(app, &space.view, index, key);
+    }
     for (widget, press) in out.presses {
         if !press.phase.start().is_some_and(|s| s.button == PointerButton::Primary) {
             continue;
@@ -867,9 +960,6 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         advance(app, &mut held, widget, g, mods);
         if widget != Widget::Connector {
             continue;
-        }
-        if let (Gesture::Press(_), Some(Held { drag: Drag::Connector(drag), .. })) = (g, &held) {
-            app.ui.connector_waypoint = drag.waypoint();
         }
         // A double click on a connector's line gives it the next route.
         if let Some(id) = clicked
