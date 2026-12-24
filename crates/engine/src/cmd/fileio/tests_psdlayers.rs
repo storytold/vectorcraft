@@ -3561,6 +3561,66 @@ fn a_vector_mask_that_cant_be_read_is_told_from_an_empty_one() {
     assert!(read(&two, 5).is_err() && read(&two, 100).is_ok());
 }
 
+/// A closed subpath of one knot with both handles drawn out is a loop that shows what it encloses.
+/// An open one, and a closed one without both handles, encloses nothing.
+#[test]
+fn a_loop_of_one_knot_is_part_of_the_vector_mask() {
+    let anchor = (0.25, 0.25);
+    let read = |closed: bool, pre: (f64, f64), post: (f64, f64)| {
+        let knot = PsdKnot { linked: false, pre, anchor, post };
+        let data = vector_mask(0, false, &[PsdSubpath { closed, operation: 1, knots: vec![knot] }]);
+        psdvector::VectorMask::read(&data, FRAME, 255, &mut 100).unwrap().unwrap()
+    };
+    // From (4, 4) out to (7, 7) and back.
+    let mask = read(true, (0.25, 0.75), (0.75, 0.25));
+    assert!(mask.is_plain());
+    let (left, top, gray, outside) = mask.gray([0, 0, 16, 16]).unwrap();
+    assert_eq!((left, top, outside), (4, 4, 0));
+    assert_eq!(gray.get_pixel(1, 1).0[0], 255, "the pixel at 5, 5 is inside the loop");
+    for (closed, pre, post) in [(false, (0.25, 0.75), (0.75, 0.25)), (true, anchor, anchor), (true, anchor, (0.75, 0.25))] {
+        assert!(!read(closed, pre, post).is_plain(), "{closed} {pre:?} {post:?}");
+    }
+}
+
+/// A merge whose layer has a vector mask too large to read in the memory allowed isn't made: the
+/// layers stay apart and keep their masks. Below a layer in a mode VectorCraft lacks, in an
+/// isolated and in a pass-through group, and clipped to a layer.
+#[test]
+fn a_vector_mask_past_the_memory_allowed_leaves_the_merge_unmade() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let folder = |mode: &'static [u8; 4]| {
+        let mut g = group("Folder", mode);
+        g.blocks.push((*b"vmsk", vector_mask(0, false, &[square(1, 0.0, 0.0, 1.0, 1.0)])));
+        g
+    };
+    let small = |name: &'static str| layer(name, [0, 0, 2, 2], [100, 50, 0, 255]);
+    let burn = || L { blend: b"lbrn", ..small("Burn") };
+    let normal = "1 layer in blend modes VectorCraft doesn't have came in as Normal: the merge needs more memory than allowed";
+    let unclipped = "1 layer clipped to the layer below came in unclipped: the merge needs more memory than allowed";
+    let cases = [
+        ("isolated", vec![group_end(), small("In"), folder(b"norm"), burn()], ["Folder", "Burn"], 0, normal),
+        ("pass-through", vec![group_end(), small("In"), folder(b"pass"), burn()], ["Folder", "Burn"], 0, normal),
+        ("clipped", vec![small("Base"), group_end(), small("In"), L { clipped: true, ..folder(b"norm") }], ["Base", "Folder"], 1, unclipped),
+    ];
+    for (what, layers, names, masked, said) in cases {
+        let f = file(16, 16, &layers, 8, false, false);
+        // The mask's 16 × 16 pixels take 256 bytes; each layer's canvas takes 64.
+        let (doc, warnings) = psdlayers::import(&f, false, 200, cms).unwrap_or_else(|e| panic!("{what}: {e}")).unwrap();
+        assert_eq!(doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), names, "{what}: {warnings:?}");
+        assert_eq!(warnings, [said], "{what}");
+        let mask = doc.layers[masked].extras().mask.as_deref().unwrap_or_else(|| panic!("{what}: no mask"));
+        assert_eq!(path_of(&mask.art).0, [0.0, 0.0, 16.0, 16.0], "{what}");
+        // With the memory for it, the merge is made.
+        let (doc, _) = psdlayers::import(&f, false, 1 << 20, cms).unwrap().unwrap();
+        assert_eq!(doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), [names.join(" + ")], "{what}");
+    }
+    // A pass-through group that draws nothing doesn't need its mask: the merge around it is made.
+    let nothing = |name: &'static str| L { bare: true, ..layer(name, [0, 0, 1, 1], [0; 4]) };
+    let f = file(16, 16, &[small("Base"), group_end(), nothing("In"), folder(b"pass"), burn()], 8, false, false);
+    let (doc, warnings) = psdlayers::import(&f, false, 200, cms).unwrap().unwrap();
+    assert_eq!(doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), ["Base + Folder + Burn"], "{warnings:?}");
+}
+
 /// The vector mask of a layer with pixels, and of a group, becomes an opacity mask holding its
 /// path: white, clipping to it, or black when it is inverted; switched off when it is disabled, and
 /// not linked when it isn't.

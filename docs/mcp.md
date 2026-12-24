@@ -19424,8 +19424,8 @@ offer the conversion and the hidden layers only for a file that is opened or emb
 flat image. The rest are VectorCraft's own rules:
 
 - The layers are read as `document.open` reads them (below) and placed as one group named after the file. A layer
-  becomes an image (a solid color shape that stores no pixels, a path) and a layer group becomes a group, each with the layer's name, visibility, opacity, blend mode
-  and opacity mask. A Pass Through group is not isolated; a group in any other mode is.
+  becomes an image, or a path when it is a solid color fill that `document.open` brings in as one, and a layer group
+  becomes a group, each with the layer's name, visibility, opacity, blend mode and opacity mask. A Pass Through group is not isolated; a group in any other mode is.
 - The group takes the place the merged image would take: `at` centers the file's canvas and `rect` fits it. When
   layers reach past the canvas, hidden layers included, the group is a clip group whose clipping path is the canvas.
 - The layers are never linked. With `layers: true`, `link` is false unless it is given, and `link: true` is an
@@ -19572,10 +19572,13 @@ The rest are VectorCraft's own rules:
   default color is black and shows it when white. A disabled mask is kept, switched off.
 - Type and shape layers, and gradient and pattern fill layers that store pixels, come in as the pixels the file
   stores. A solid color fill layer that stores no pixels comes in as an image of its color (RGB, CMYK, Grayscale, Lab
-  or HSB) over the canvas or, when it has a vector mask, as a path of that shape filled with the color: a CMYK
-  color stays CMYK in a CMYK file, and any other comes in as RGB. When it is merged, or its vector mask is inverted or has a density below 100%, it
-  is an image shown through the mask instead. A gradient or pattern shape that stores no pixels, and one whose vector
-  mask can't be read, isn't drawn, and the layers clipped to it are left out.
+  or HSB) over the canvas when it has no vector mask or a disabled one. With an enabled vector mask that shows it
+  inside a path at a density of 100%, it comes in as that path filled with the color: a CMYK color stays CMYK in a CMYK
+  file, and any other comes in as RGB. When it is merged, or its vector mask is inverted, has no path or has a density
+  below 100%, it is an image shown through the mask instead. When its vector mask can't be read, it is an image shown
+  through the mask the file stores drawn from the vector mask, if there is one and it is enabled; otherwise it isn't
+  drawn. A gradient or pattern shape that stores no pixels isn't drawn either. The layers clipped to a shape that isn't
+  drawn are left out.
 - The vector mask of any other layer or group becomes its opacity mask, holding the mask's path; its subpaths add,
   subtract, intersect and exclude as the file says. Inverted, it shows the layer outside the path; a disabled one is
   kept, switched off, and an unlinked one is not linked. With a layer mask, or at a density below 100%, the opacity mask
@@ -19614,7 +19617,8 @@ The rest are VectorCraft's own rules:
   read, layer effects that are switched on, the other knockouts (top-level layers, clipped layers, layers that others
   are clipped to, Pass Through groups with layers in other modes, other Knockout values, and merges that need more
   memory than allowed), the strokes of shape layers that store no pixels, mask feathers and vector masks that can't be
-  read are not applied; the `warnings` count them.
+  read are not applied; the `warnings` count them. A vector mask that can't be read isn't counted when the file stores a
+  mask drawn from it that is enabled: that mask is used instead.
 - Layer channels may be raw, PackBits or zipped (with or without prediction) at 8, 16 and 32 bits.
 - A file without layers opens as its merged image. A file whose layers can't be read opens as its merged image
   with a warning, and when the merged image can't be read either, the file is refused with an error.

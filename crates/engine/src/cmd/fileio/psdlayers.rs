@@ -2821,12 +2821,21 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
     /// Unit `u` composited onto `acc`. A pass-through group lays its layers onto `acc` one by one,
     /// so that they blend with what is below it; at less than full opacity or with a layer mask, the
     /// result is then faded back toward `acc` as it was by the opacity and the mask. Anything else
-    /// is drawn alone first. `false` when the canvas would need more memory than allowed.
+    /// is drawn alone first. `false` when the canvas or a mask would need more memory than allowed.
     fn composite(&mut self, acc: &mut Option<Canvas>, u: &Unit<'_>) -> Result<bool, String> {
         if let (Body::Group(g, items), Blend::Pass) = (&u.body, u.blend) {
             let mask = match u.mask_of {
+                Some(i) if !self.mask_fits(i, 0)? => {
+                    // A group at 0 opacity, or of layers that all store no pixels and draw nothing,
+                    // needs no mask.
+                    let mut layers = vec![];
+                    if u.opacity > 0.0 && !(self.painters(items, &mut layers)? && layers.is_empty()) {
+                        return Ok(false);
+                    }
+                    None
+                }
                 Some(i) => self.mask(i)?,
-                _ => None,
+                None => None,
             };
             // Onto nothing, a group that laid nothing onto nothing before lays nothing again.
             let (fresh, painted) = (acc.is_none(), self.painted.get());
@@ -2957,7 +2966,11 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             }
         };
         if let Some(i) = mask_of {
-            self.apply_mask(&mut c, i)?;
+            if self.mask_fits(i, 0)? {
+                self.apply_mask(&mut c, i)?;
+            } else if c.px.iter().any(|p| p[3] > 0.0) {
+                return Ok(Drawn::TooLarge);
+            }
         }
         Ok(Drawn::Canvas(c))
     }

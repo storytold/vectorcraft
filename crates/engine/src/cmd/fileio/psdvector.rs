@@ -176,9 +176,9 @@ pub(super) fn soften(v: u8, density: u8) -> u8 {
     255 - hides as u8
 }
 
-/// The components of path records `records`, their subpaths of two knots or more in the canvas's
-/// pixels. An error for a subpath whose knots aren't as many as it says, an unknown operation, a
-/// point past the coordinate limit, or more than [`MAX_KNOTS`] knots.
+/// The components of path records `records`, their subpaths in the canvas's pixels. An error for a
+/// subpath whose knots aren't as many as it says, an unknown operation, a point past the coordinate
+/// limit, or more than [`MAX_KNOTS`] knots.
 fn components(records: &[PathRecord], frame: Frame) -> Result<Vec<Component>, ()> {
     let (mut out, mut knots, mut left): (Vec<Component>, Vec<PsdKnot>, usize) = (vec![], vec![], 0);
     let mut closed = true;
@@ -218,13 +218,17 @@ fn components(records: &[PathRecord], frame: Frame) -> Result<Vec<Component>, ()
     if left == 0 { Ok(out) } else { Err(()) }
 }
 
-/// Add the subpath of `knots` to `outline`. One of a single knot has no area: it isn't added.
+/// Add the subpath of `knots` to `outline`. One of a single knot is a loop when it is closed and
+/// both its handles are drawn out; any other one has no area, and isn't added.
 fn subpath(outline: &mut BezPath, knots: &[PsdKnot], closed: bool, frame: Frame) -> Result<(), ()> {
     let at = |(x, y): (f64, f64)| {
         let p = Point::new(x * frame.size.0 + frame.shift.0, y * frame.size.1 + frame.shift.1);
         if p.x.abs() <= frame.limit.0 && p.y.abs() <= frame.limit.1 { Ok(p) } else { Err(()) }
     };
-    let [first, .., last] = knots else { return Ok(()) };
+    let (Some(first), Some(last)) = (knots.first(), knots.last()) else { return Ok(()) };
+    if knots.len() == 1 && !(closed && first.pre != first.anchor && first.post != first.anchor) {
+        return Ok(());
+    }
     outline.move_to(at(first.anchor)?);
     let mut segment = |from: &PsdKnot, to: &PsdKnot| {
         let (a, b, p) = (at(from.post)?, at(to.pre)?, at(to.anchor)?);
