@@ -2405,12 +2405,16 @@ fn new_clip_group(d: &mut Document, id: NodeId, (path, rule): FileClip) -> Resul
     let clip = clipping_path(d.alloc_id(), path, rule);
     let group = d.alloc_id();
     d.wrap(&[id], |mut children| {
+        let mut clips = false;
         // The object is art in the new group.
         for child in children.iter_mut().filter(|child| child.is_clipping_path()) {
+            clips = true;
             Arc::make_mut(child).set_clipping_path(false);
         }
         children.push(Arc::new(clip));
-        Node::new(group, NodeKind::Group { children, clip: true })
+        let mut group = Node::new(group, NodeKind::Group { children, clip: true });
+        group.set_clipping_path(clips);
+        group
     })?;
     Ok(())
 }
@@ -4932,6 +4936,29 @@ mod tests {
             let mask = clip.extras().mask.as_ref().unwrap();
             assert_eq!(mask.art.path_data(), Some(&rect(15.0)));
         }
+    }
+
+    /// A clipping path that its file's clipping path and its Placement Options both clip goes on
+    /// clipping, in the outer of the two new clip groups.
+    #[test]
+    fn a_clipping_path_put_in_two_clip_groups_goes_on_clipping() {
+        let rect = |width| shapes::rectangle(Rect::new(0.0, 0.0, width, 20.0));
+        let mut d = Document::new(100.0, 100.0);
+        let art = Node::path(d.alloc_id(), rect(50.0), Appearance::default_art());
+        let mut mask = Node::path(d.alloc_id(), rect(40.0), Appearance::default_art());
+        mask.set_clipping_path(true);
+        let (art_id, mask_id, outer) = (art.id, mask.id, d.alloc_id());
+        let clip = Node::new(outer, NodeKind::Group { children: vec![Arc::new(art), Arc::new(mask)], clip: true });
+        d.insert(Some(d.layers[0].id), 0, clip).unwrap();
+
+        new_clip_group(&mut d, mask_id, (rect(30.0), FillRule::EvenOdd)).unwrap();
+        let file = d.parent_of(mask_id).unwrap();
+        new_clip_group(&mut d, file, (rect(20.0), FillRule::NonZero)).unwrap();
+        let placement = d.parent_of(file).unwrap();
+        let clip = d.node(outer).unwrap();
+        assert_eq!(clip.children().unwrap().iter().map(|c| c.id).collect::<Vec<_>>(), [art_id, placement]);
+        assert_eq!(clip.clipping_path().map(|c| c.id), Some(placement));
+        assert!(!d.node(file).unwrap().is_clipping_path() && !d.node(mask_id).unwrap().is_clipping_path());
     }
 
     #[test]

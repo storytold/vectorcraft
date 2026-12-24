@@ -1384,8 +1384,9 @@ undo step:
   The clipping path of a clip sent with its children goes on top of them, also when that clip is sent back
   unchanged. A patch that changes nothing leaves the clipping path of a clip it sends where it was. An
   `order` entry for that clip applies after that: its children go in the listed order (a layer's ruler guides stay
-  above its art), and the clipping path still clips wherever the entry puts it among them. A clip sent with another of
-  its objects first, and without its old clipping path or with that one not marked `clipping`, clips by the first.
+  above its art), and the clipping path still clips wherever the entry puts it among them. A clip sent without its
+  old clipping path, or with that one not marked `clipping`, clips by its first object marked `clipping`, or by its
+  first object when none is marked.
   `index` counts from the bottom of the stacking order, where the clipping path is usually on top, and not in the
   order of the full JSON.
 - `remove` takes ids, and `order` a `parent` with the ids of its `children`, the bottom one first (the summary lists
