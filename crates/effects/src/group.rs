@@ -162,10 +162,11 @@ pub type OutlineHook<'a> = &'a dyn Fn(&Node) -> Option<Node>;
 /// The paths and compound paths `n` takes part in a compound shape or a Pathfinder operation as,
 /// back to front: a compound shape as its area, a blend, an envelope or an object with a warp as
 /// the art it draws, a group or layer with a Pathfinder effect as the shapes the operation leaves,
-/// and type and symbol instances as their art through `hook`. Past
-/// [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) objects of symbol art, further
-/// instances add nothing. The swatches and patterns that live-effect plug-ins painting their
-/// pieces name are looked up in `doc` ([`shape_art`]).
+/// and type and symbol instances as their art through `hook`. A symbol instance
+/// in a clipping path, which draws nothing and does not clip, adds nothing, and neither do
+/// further instances past [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) objects of symbol
+/// art. The swatches and patterns that live-effect plug-ins painting their pieces name are looked
+/// up in `doc` ([`shape_art`]).
 pub fn member_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Vec<Node> {
     let mut out = vec![];
     leaves(doc, n, hook, &SymbolNodes::default(), &mut out);
@@ -231,8 +232,13 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => match compound_shape_art_in(doc, n, hook, nodes) {
             Some(art) => out.push(art),
             None => {
+                let region = |m: &Node| region_art(hook, m);
+                let clipping_path = usize::from(n.clips());
+                for c in children.iter().take(clipping_path) {
+                    leaves(doc, c, hook.is_some().then_some(&region as OutlineHook), nodes, out);
+                }
                 // The original shapes of a Shaper group are not drawn, so they take no part.
-                for c in children.iter().skip(usize::from(n.extras().shaper.is_some() && !n.clips())) {
+                for c in children.iter().skip(usize::from(n.clips() || n.extras().shaper.is_some())) {
                     leaves(doc, c, hook, nodes, out);
                 }
             }
@@ -267,6 +273,11 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
             }
         }
     }
+}
+
+/// The art `hook` gives `m` in a clipping path: none for a symbol instance, which adds nothing there.
+fn region_art(hook: Option<OutlineHook>, m: &Node) -> Option<Node> {
+    if matches!(m.kind, NodeKind::SymbolInstance { .. }) { None } else { hook?(m) }
 }
 
 /// `art`, the art `hook` gave an instance of the symbol named `symbol`, with the live objects and
@@ -336,9 +347,12 @@ fn has_visible_geometry(doc: Option<&Document>, n: &Node, hook: Option<OutlineHo
         }
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             let outlined = outlined || (!operates(n) && crate::has_geometry(&n.appearance.effects));
+            let region = |m: &Node| region_art(hook, m);
+            let supplies = |c: &Arc<Node>| has_visible_geometry(doc, c, hook.is_some().then_some(&region as OutlineHook), nodes, outlined);
             // The original shapes of a Shaper group are not drawn.
-            let sources = usize::from(n.extras().shaper.is_some() && !n.clips());
-            children.iter().skip(sources).any(|c| has_visible_geometry(doc, c, hook, nodes, outlined))
+            let skipped = usize::from(n.clips() || n.extras().shaper.is_some());
+            children.iter().take(usize::from(n.clips())).any(supplies)
+                || children.iter().skip(skipped).any(|c| has_visible_geometry(doc, c, hook, nodes, outlined))
         }
         NodeKind::Blend { children, .. } | NodeKind::Envelope { content: children, .. } => {
             children.iter().any(|c| has_visible_geometry(doc, c, hook, nodes, true))
@@ -362,9 +376,13 @@ fn holds_operation(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, 
     }
     match &n.kind {
         NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
+            let region = |m: &Node| region_art(hook, m);
+            let holds = |c: &Arc<Node>| holds_operation(doc, c, hook.is_some().then_some(&region as OutlineHook), nodes);
             // The original shapes of a Shaper group are not drawn.
-            let sources = usize::from(n.extras().shaper.is_some() && !n.clips());
-            n.children().is_some_and(|ch| ch.iter().skip(sources).any(|c| holds_operation(doc, c, hook, nodes)))
+            let skipped = usize::from(n.clips() || n.extras().shaper.is_some());
+            n.children().is_some_and(|ch| {
+                ch.iter().take(usize::from(n.clips())).any(holds) || ch.iter().skip(skipped).any(|c| holds_operation(doc, c, hook, nodes))
+            })
         }
         NodeKind::SymbolInstance { symbol, .. } => hook.is_some_and(|h| {
             // The evaluation has counted this art in `nodes`: the count here only bounds the look at it.
@@ -1184,6 +1202,15 @@ pub fn has_container_appearance(n: &Node) -> bool {
     is_container(n) && (has_own_paint(n) || n.appearance.effects.iter().any(|e| e.visible && !is_pathfinder(&e.id)))
 }
 
+/// [`crate::outline_object`] for a member of a compound shape or a Pathfinder operation. `None` for a
+/// symbol instance while an export bakes a clipping path, whose region instances add nothing to.
+fn member_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) && crate::bake::baking_clipping_path() {
+        return None;
+    }
+    crate::outline_object(doc, n)
+}
+
 /// The regions a group's or layer's own fills and strokes paint, in document space, each with its
 /// fill rule: every visible member path and compound path, type as its glyph outlines and live
 /// objects evaluated; a compound shape as its area, with the symbol instances among its members
@@ -1199,7 +1226,7 @@ pub fn member_shapes(doc: Option<&Document>, n: &Node) -> Vec<(PathData, FillRul
         match &n.kind {
             NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => out.extend(crate::reshape::leaf_geometry(n)),
             NodeKind::Group { .. } if n.is_compound_shape() => {
-                let hook = |c: &Node| crate::outline_object(doc, c);
+                let hook = |c: &Node| member_art(doc, c);
                 match compound_shape_area(doc, n, Some(&hook)) {
                     Some(area) => out.push((area, FillRule::NonZero)),
                     None => members(doc, n, out),
@@ -1598,7 +1625,7 @@ pub fn evaluate_container_rows(doc: Option<&Document>, n: &Node, keep: fn(&Appea
 /// group take no part, and `m` is no Shaper group after.
 fn combine_members(doc: Option<&Document>, m: &mut Node) {
     drop_shaper_sources(m);
-    let hook = |c: &Node| crate::outline_object(doc, c);
+    let hook = |c: &Node| member_art(doc, c);
     let result = pathfinder_children(doc, m, Some(&hook)).unwrap_or_default();
     if let Some(ch) = m.children_mut() {
         *ch = result;
@@ -1853,7 +1880,7 @@ fn draw_mask(doc: Option<&Document>, n: &mut Node) {
     }
     let art = crate::reshape::outlined_mask_art(doc, &mask.art, None);
     let mut holder = Node::group(art.id, vec![Arc::new(art)]);
-    members_as_drawn(doc, &mut holder);
+    crate::bake::with_clipping_path(false, || members_as_drawn(doc, &mut holder));
     if let Some([drawn]) = holder.children().map(Vec::as_slice) {
         mask.art = drawn.clone();
     }

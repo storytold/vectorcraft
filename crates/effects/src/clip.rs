@@ -285,10 +285,6 @@ fn glyph_runs(n: &Node) -> Option<Node> {
         (r.style.underline, r.style.strikethrough) = (false, false);
     }
     let mut runs = crate::reshape::outline_text_with_frame(&n, false)?;
-    // A color glyph is a group or an image among the paths of the runs.
-    if let Some(ch) = runs.children_mut() {
-        ch.retain(|c| matches!(c.kind, NodeKind::Path { .. }));
-    }
     if let Some(h) = n.projection() {
         crate::reshape::project_leaves(&mut runs, &h, None);
     }

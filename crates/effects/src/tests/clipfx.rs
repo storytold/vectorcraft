@@ -85,6 +85,31 @@ fn an_expanded_clipping_path_keeps_its_region() {
     assert!(expanded_clip(&Node::group(NodeId(6), vec![Arc::new(hidden)])).is_none());
 }
 
+/// A symbol instance in the clipping path of opacity mask art, alone or in a Repeat, adds nothing
+/// to the region where the instances in the mask become art, and one among the clipped art becomes
+/// its symbol's art.
+#[test]
+fn an_instance_in_a_masks_clipping_path_adds_nothing_to_the_region() {
+    let instance = |id: u64| Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Wide".into(), xf: craft_geom::Affine::IDENTITY }));
+    let mut doc = Document::new(400.0, 400.0);
+    let look = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+    let wide = Node::path(NodeId(20), shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 300.0)), look);
+    doc.symbols.push(vectorcraft_doc::Symbol { name: "Wide".into(), art: Arc::new(wide), dynamic: false });
+    let repeat = Node::new(NodeId(4), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![instance(5)], 20.0, 20.0)));
+    for (what, member) in [("instance", instance(3)), ("repeat", Arc::new(repeat))] {
+        let clip = Node::group(NodeId(1), vec![Arc::new(clipping_path(2, vec![])), member]);
+        let mut art = clip_group(6, clip);
+        art.children_mut().unwrap().push(instance(7));
+        let mut n = Node::path(NodeId(8), shapes::rectangle(Rect::new(50.0, 50.0, 150.0, 150.0)), Appearance::default_art());
+        n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+        let mut left = 1_000;
+        assert!(crate::draw_mask_art(&doc, &mut n, &mut left, false, &|_| true), "{what}");
+        let members = n.extras().mask.as_ref().unwrap().art.children().unwrap().clone();
+        assert_eq!(bounds(&members[0]), Rect::new(50.0, 50.0, 150.0, 150.0), "{what}");
+        assert!(matches!(members[2].kind, NodeKind::Group { .. }), "{what}: the clipped instance becomes art: {:?}", members[2]);
+    }
+}
+
 /// A brushed stroke of a clipping path becomes its brush art beside the region.
 #[test]
 fn expand_art_expands_a_clipping_paths_brushed_stroke() {
@@ -1518,6 +1543,31 @@ fn a_pathfinder_effect_on_clipping_type_leaves_its_letters_apart() {
     let want = extent(&clip);
     clip.appearance.effects.push(fx("pathfinder.subtract", json!({})));
     assert_extent(extent(&clip), want, "clipping type");
+}
+
+/// Type with a geometry effect clips to the region of its glyph outlines, as it does without the
+/// effect: the art of its color glyphs is no part of it.
+#[test]
+fn color_glyph_art_adds_nothing_to_the_region_of_type_with_a_geometry_effect() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colr_family, colr_font};
+    vectorcraft_text::FontDb::global().add_font(colr_font(false).expect("the test font builds"));
+    let mut plain = painted_type(4, true, false);
+    if let NodeKind::Text(t) = &mut plain.kind {
+        for r in &mut t.runs {
+            r.text = format!("{COLOUR_CHAR}I");
+            (r.style.font_family, r.style.font_style) = (colr_family(false).into(), "Regular".into());
+        }
+    }
+    let mut moved = plain.clone();
+    moved.appearance.effects.push(fx("distort.transform", json!({"moveH": 30.0})));
+    let paths = |n: &Node| n.children().unwrap().iter().filter(|c| matches!(c.kind, NodeKind::Path { .. })).count();
+    let runs = crate::clipping_text_runs(&moved).unwrap();
+    assert_eq!((paths(&runs), runs.children().unwrap().len()), (1, 1), "the outlines of the run alone");
+    let doc = Document::new(400.0, 400.0);
+    let art = crate::clipping_type_art(&moved, &doc.inline_bounds(), |_| Ok::<_, ()>(())).unwrap().unwrap();
+    assert_eq!((paths(&art), art.children().unwrap().len()), (1, 1), "the outlines of the run alone");
+    let (region, area) = extent(&plain);
+    assert_extent(extent(&moved), (region + craft_geom::Vec2::new(30.0, 0.0), area), "with the effect");
 }
 
 /// An Outline Stroke effect without a width gives clipping type the region of its characters'

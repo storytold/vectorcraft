@@ -4365,6 +4365,44 @@ fn review11_clipping_container_keeps_own_paint() {
     assert!(found, "container fill survives the frame-first wrapper");
 }
 
+/// A symbol instance in a clipping path takes no part in a compound shape or a Pathfinder
+/// operation, in a plain clip group, one with a geometry effect, one in an envelope and one in a
+/// symbol's art, while one among the clipped art does.
+#[test]
+fn an_instance_in_a_clipping_path_is_no_leaf() {
+    let instance = |id: u64, symbol: &str| {
+        let xf = craft_geom::Affine::IDENTITY;
+        Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf }))
+    };
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let wide = Node::path(NodeId(20), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 10.0)), look);
+    let clip = Arc::new(Node::group(NodeId(1), vec![sq(2, 0.0, red), instance(3, "Wide")]));
+    let mut plain = Node::group(NodeId(4), vec![clip, sq(5, 5.0, red), instance(6, "Wide")]);
+    plain.set_clips(true);
+    let mut moved = plain.clone();
+    moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 10}), visible: true });
+    let envelope = NodeKind::Envelope {
+        content: vec![Arc::new(plain.clone())],
+        kind: Box::new(vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 5.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+        fidelity: 50.0,
+        editing: false,
+        options: Default::default(),
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+    };
+    let envelope = Node::new(NodeId(7), envelope);
+    let mut doc = Document::new(100.0, 100.0);
+    for (name, art) in [("Wide", wide), ("Clipped", plain.clone())] {
+        doc.symbols.push(vectorcraft_doc::Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+    }
+    let hook = |n: &Node| crate::outline_object(Some(&doc), n);
+    for (what, n) in [("plain", plain), ("moved", moved), ("envelope", envelope), ("symbol", (*instance(8, "Clipped")).clone())] {
+        let leaves = member_leaves(Some(&doc), &n, Some(&hook));
+        let wide = leaves.iter().filter(|l| l.geometric_bounds().is_some_and(|b| b.width() > 25.0)).count();
+        assert_eq!((leaves.len(), wide), (3, 1), "{what}: the two squares and the clipped instance");
+    }
+}
+
 /// Art of a symbol in perspective that holds a graph takes the unlinked masks of the graph's copies
 /// of its designs through the projection.
 #[test]

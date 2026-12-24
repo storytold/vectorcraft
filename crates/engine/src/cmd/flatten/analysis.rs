@@ -3320,20 +3320,25 @@ mod tests {
     }
 
     /// Art that a clip group hides shows where the Pathfinder group around it paints: a Transform
-    /// effect of that group moves it off the page the art stands on.
+    /// effect of that group, or of the clip group in it, moves it off the page the art stands on.
     #[test]
     fn hidden_art_in_a_pathfinder_group_shows_where_the_group_paints() {
-        let mut d = Document::new(200.0, 200.0);
-        let art = black_square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0));
-        let clip = black_square(&mut d, Rect::new(100.0, 100.0, 140.0, 140.0));
-        let inner = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art.clone())], clip: true });
-        let mut outer = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(inner)], clip: false });
-        for (id, params) in [("pathfinder.add", serde_json::json!({})), ("distort.transform", serde_json::json!({"moveH": 1000}))] {
-            outer.appearance.effects.push(Effect { id: id.into(), params, visible: true });
-        }
-        d.insert(Some(d.layers[0].id), 0, outer).unwrap();
-        for (page, misses) in [(Rect::new(-20.0, -20.0, 200.0, 200.0), true), (Rect::new(980.0, -20.0, 1200.0, 200.0), false)] {
-            assert_eq!(OutlineOutput::new(std::slice::from_ref(&page), &d, art.id).misses(&d, &art), misses, "page {page:?}");
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        for clip_group_moves in [false, true] {
+            let mut d = Document::new(200.0, 200.0);
+            let art = black_square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0));
+            let clip = black_square(&mut d, Rect::new(100.0, 100.0, 140.0, 140.0));
+            let mut inner = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art.clone())], clip: true });
+            let mut pathfinder = vec![effect("pathfinder.add", serde_json::json!({}))];
+            let moves = if clip_group_moves { &mut inner.appearance.effects } else { &mut pathfinder };
+            moves.push(effect("distort.transform", serde_json::json!({"moveH": 1000})));
+            let mut outer = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(inner)], clip: false });
+            outer.appearance.effects = pathfinder;
+            d.insert(Some(d.layers[0].id), 0, outer).unwrap();
+            for (page, misses) in [(Rect::new(-20.0, -20.0, 200.0, 200.0), true), (Rect::new(980.0, -20.0, 1200.0, 200.0), false)] {
+                let output = OutlineOutput::new(std::slice::from_ref(&page), &d, art.id);
+                assert_eq!(output.misses(&d, &art), misses, "page {page:?}, the clip group moves: {clip_group_moves}");
+            }
         }
     }
 

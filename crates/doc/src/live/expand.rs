@@ -73,10 +73,10 @@ pub struct Hooks<'a> {
     pub geometry_only: bool,
     /// Distort Pattern Fills: the tiles a pattern fill lays (see [`PatternTiles`]).
     pub pattern: Option<PatternTiles<'a>>,
-    /// In a clipping path, the `appearance` and `pattern` hooks of painted art, which the linked
-    /// opacity masks in it bend with.
+    /// In a clipping path, the `appearance`, `pattern` and `outline_clip` hooks of painted art, which
+    /// the linked opacity masks in it bend with.
     #[doc(hidden)]
-    pub painted_hooks: Option<(Outliner<'a>, Option<PatternTiles<'a>>)>,
+    pub painted_hooks: Option<(Outliner<'a>, Option<PatternTiles<'a>>, Outliner<'a>)>,
     /// The document whose symbols' art counts toward the instance budget of a Repeat of their
     /// instances ([`crate::RepeatSpec::expand`]).
     pub symbols: Option<&'a crate::Document>,
@@ -124,6 +124,14 @@ impl Hooks<'_> {
         Self { outline_at_depth: self.outline_at_depth.map(|o| DepthOutliner { level: o.level + 1, ..o }), ..self }
     }
 
+    /// The hooks for art that is part of a clipping path evaluated apart from its container, when
+    /// `clipping` is set: type gives only its glyph outlines, clip groups only their region, strokes
+    /// and pattern fills stay paint, and symbol instances stay. The linked opacity masks that bend
+    /// with that art are evaluated as painted art.
+    pub fn in_clipping_path(self, clipping: bool) -> Self {
+        if clipping { self.with_clipping(|_| true).keeping_paint() } else { self }
+    }
+
     fn with_clipping(self, clipping: impl FnOnce(bool) -> bool) -> Self {
         let clipping = clipping(self.clipping);
         Self { outline_at_depth: self.outline_at_depth.map(|o| DepthOutliner { clipping, ..o }), clipping, ..self }
@@ -133,22 +141,21 @@ impl Hooks<'_> {
     /// supply a region, so strokes stay strokes and pattern fills stay paint there.
     fn member(self, is_clip: bool) -> Self {
         let hooks = self.child().with_clipping(|clipping| clipping || is_clip);
-        if is_clip {
-            Self {
-                painted_hooks: hooks.painted_hooks.or(Some((hooks.appearance, hooks.pattern))),
-                appearance: hooks.clip_appearance,
-                pattern: None,
-                ..hooks
-            }
-        } else {
-            hooks
-        }
+        if is_clip { hooks.keeping_paint() } else { hooks }
+    }
+
+    /// The hooks of a clipping path in place of those of painted art, which
+    /// [`Self::painted_hooks`] keeps for the linked opacity masks in it.
+    fn keeping_paint(self) -> Self {
+        let painted = (self.appearance, self.pattern, self.outline_clip);
+        Self { painted_hooks: self.painted_hooks.or(Some(painted)), appearance: self.clip_appearance, pattern: None, ..self }
     }
 
     /// The hooks for the art of a linked opacity mask, which is painted art also in a clipping path.
     fn mask_art(self) -> Self {
         let hooks = self.child().with_clipping(|_| false);
-        if let Some((appearance, pattern)) = hooks.painted_hooks { Self { appearance, pattern, painted_hooks: None, ..hooks } } else { hooks }
+        let Some((appearance, pattern, outline_clip)) = hooks.painted_hooks else { return hooks };
+        Self { appearance, pattern, outline_clip, painted_hooks: None, ..hooks }
     }
 
     /// Is `n` left unevaluated because it does not draw ([`Self::visible_appearance_only`])? The art

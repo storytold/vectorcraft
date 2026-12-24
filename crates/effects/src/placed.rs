@@ -184,10 +184,13 @@ fn masks_as_art(
         let available = nodes.left();
         let refusals = vectorcraft_doc::live::generation_refusals();
         let mut art = Node::group(NodeId(0), vec![mask.drawn_art()]);
-        if members_as_drawn(doc, &mut art, nodes, IN_MASK) {
-            members_as_art(doc, &mut art, outline, nodes, &[], (0, IN_MASK));
-            masks_as_art(doc, &mut art, outline, nodes, &mut MaskOwner::any(), (depth + 1, IN_MASK));
-        }
+        // The mask is painted art, also that of an object in a clipping path an export bakes.
+        crate::bake::with_clipping_path(false, || {
+            if members_as_drawn(doc, &mut art, nodes, IN_MASK) {
+                members_as_art(doc, &mut art, outline, nodes, &[], (0, IN_MASK));
+                masks_as_art(doc, &mut art, outline, nodes, &mut MaskOwner::any(), (depth + 1, IN_MASK));
+            }
+        });
         let art = art.children_mut().and_then(Vec::pop);
         if let Some(left) = owner.left.as_deref_mut() {
             // The objects the mask gains, where that is more than `nodes` took for them.
@@ -280,8 +283,11 @@ fn member_at<'a>(n: &'a mut Node, path: &[usize]) -> Option<&'a mut Arc<Node>> {
 /// Replaces the visible symbol instances in `n` by the art they draw, and the visible live objects
 /// that hold instances or geometry effects by their evaluated art. Applies the geometry effects of the
 /// members of each replacement before recursively replacing its instances, so effects around
-/// an instance leave its art as the canvas draws it. `nodes` limits replacements, and `shown` names
-/// the enclosing symbols. Objects that [`draws`] leaves out with `knockout` stay as they are.
+/// an instance leave its art as the canvas draws it. The clipping path of a clip group or clipping
+/// layer stays as it is: instances add nothing to the region it clips to, and the effects of the
+/// members of a live object don't reshape that region ([`crate::clip_outline`]). `nodes` limits
+/// replacements, and `shown` names the enclosing symbols. Objects that [`draws`] leaves out with
+/// `knockout` stay as they are.
 fn members_as_art(
     doc: &Document,
     n: &mut Node,
@@ -339,8 +345,9 @@ fn members_as_art(
         members_as_art(doc, &mut art, outline, nodes, shown, (depth + 1, knockout));
         drop(later);
         *n = art;
-    } else if let Some(children) = n.children_mut() {
-        for (i, c) in children.iter_mut().enumerate().filter(|(_, c)| c.visible) {
+    } else {
+        let clipping_path = usize::from(n.clips());
+        for (i, c) in n.children_mut().into_iter().flatten().enumerate().skip(clipping_path).filter(|(_, c)| c.visible) {
             members_as_art(doc, Arc::make_mut(c), outline, nodes, shown, (depth + 1, inside(i)));
         }
     }

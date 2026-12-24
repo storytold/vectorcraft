@@ -1764,6 +1764,115 @@ fn baked(n: Option<&Node>) -> bool {
     n.is_some_and(|n| !matches!(n.kind, NodeKind::SymbolInstance { .. }))
 }
 
+/// Clip group 704 whose clipping path is `region`, clipping instance 705 of the symbol "Drawn".
+fn clipping_to(region: Node) -> Node {
+    let clipped = instance(705, "Drawn", craft_geom::Affine::IDENTITY);
+    let mut group = Node::group(NodeId(704), vec![Arc::new(region), Arc::new(clipped)]);
+    group.set_clips(true);
+    group
+}
+
+/// The first clip group in object `id` of `d`.
+fn clip_group(d: &Document, id: u64) -> Node {
+    let mut found = None;
+    d.node(NodeId(id)).unwrap().walk(&mut |n| {
+        if found.is_none() && n.clips() {
+            found = Some(n.clone());
+        }
+    });
+    found.unwrap_or_else(|| panic!("object {id} holds a clip group"))
+}
+
+/// The region a clip group clips to is the same in an export as on the canvas when its clipping path
+/// is a group of a square and a symbol instance: an instance with a Transform effect of its own, one
+/// of a symbol whose art has an effect, and one in a group with a live Pathfinder. So it is with the
+/// clip group on a layer, with a Transform effect of its own and in the art of a symbol. The clipped
+/// instance becomes art each time.
+#[test]
+fn an_instance_in_a_clipping_path_adds_nothing_to_the_exported_region() {
+    use craft_geom::Affine;
+    let square = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let region_box = |clip: &Node| crate::clip_outline(clip).unwrap().0.bounding_box();
+    let transform = || fx("distort.transform", json!({"moveH": 100.0}));
+    for case in ["own effect", "symbol with an effect", "Pathfinder"] {
+        let mut member = instance(701, if case == "own effect" { "Plain" } else { "Drawn" }, Affine::IDENTITY);
+        if case == "own effect" {
+            member.appearance.effects.push(transform());
+        }
+        let path = Node::path(NodeId(700), shapes::rectangle(square), Appearance::default_art());
+        let mut region = Node::group(NodeId(703), vec![Arc::new(path), Arc::new(member)]);
+        if case == "Pathfinder" {
+            region.appearance.effects.push(fx("pathfinder.add", json!({})));
+        }
+        assert!(near_rect(region_box(&region), square), "{case}: the canvas clips to the square");
+        for place in ["layer", "moved clip group", "symbol"] {
+            let mut group = clipping_to(region.clone());
+            let mut want = square;
+            if place == "moved clip group" {
+                group.appearance.effects.push(transform());
+                want = want + Vec2::new(100.0, 0.0);
+            }
+            let (mut d, id) = if place == "symbol" {
+                let mut d = doc_with(instance(900, "Holder", Affine::IDENTITY));
+                add_symbol(&mut d, "Holder", group);
+                (d, 900)
+            } else {
+                (doc_with(group), 704)
+            };
+            add_symbol(&mut d, "Drawn", moved_square(800));
+            add_symbol(&mut d, "Plain", Node::path(NodeId(801), shapes::rectangle(Rect::new(50.0, 0.0, 60.0, 90.0)), Appearance::default_art()));
+            let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+            let group = clip_group(&out, id);
+            let clip = &group.children().unwrap()[0];
+            assert!(near_rect(region_box(clip), want), "{case}, {place}: {:?}", region_box(clip));
+            // A Pathfinder leaves only its result.
+            let member = find(clip, 701);
+            assert_eq!(member.is_some(), case != "Pathfinder", "{case}, {place}");
+            assert!(!baked(member), "{case}, {place}: the instance in the clipping path stays");
+            assert!(baked(find(&group, 705)), "{case}, {place}: the clipped instance becomes art");
+        }
+    }
+}
+
+/// An instance in the opacity mask of an object in a clipping path becomes the art it draws, as an
+/// instance in any other mask does.
+#[test]
+fn placing_symbols_reaches_instances_in_the_masks_of_a_clipping_path() {
+    let member = masked_square(700, instance(702, "Drawn", craft_geom::Affine::IDENTITY), false);
+    let mut d = doc_with(clipping_to(Node::group(NodeId(703), vec![Arc::new(member)])));
+    add_symbol(&mut d, "Drawn", moved_square(800));
+    let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+    let group = clip_group(&out, 704);
+    let (still, b) = mask_art(find(&group, 700).unwrap());
+    assert!(!still && b.is_some_and(|b| near_rect(b, Rect::new(110.0, 40.0, 120.0, 50.0))), "{b:?}");
+}
+
+/// An envelope baked in a clipping path keeps an instance among its contents as it is, while the
+/// linked opacity mask that bends with them holds the instance's art, as it does anywhere else.
+#[test]
+fn an_envelope_in_a_clipping_path_bends_the_instances_in_a_linked_mask() {
+    let masked = masked_square(700, instance(702, "Plain", craft_geom::Affine::IDENTITY), false);
+    let envelope = Node::new(
+        NodeId(703),
+        NodeKind::Envelope {
+            content: vec![Arc::new(masked), Arc::new(instance(701, "Plain", craft_geom::Affine::IDENTITY))],
+            kind: Box::new(vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+            options: Default::default(),
+            fidelity: 50.0,
+            editing: false,
+        },
+    );
+    let mut d = Document::new(400.0, 400.0);
+    add_symbol(&mut d, "Plain", Node::path(NodeId(801), shapes::rectangle(Rect::new(2.0, 2.0, 8.0, 8.0)), Appearance::default_art()));
+    let art = with_clipping_path(true, || crate::expanded_live_group(Some(&d), &envelope));
+    let [square, member] = art.children().unwrap().as_slice() else { panic!("the square and the instance: {art:?}") };
+    assert!(matches!(member.kind, NodeKind::SymbolInstance { .. }), "{member:?}");
+    let mut instances = 0;
+    square.extras().mask.as_ref().unwrap().art.walk(&mut |n| instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+    assert_eq!(instances, 0, "the mask holds the instance's art");
+}
+
 /// An instance baked inside another instance's art counts the art it bakes to, the copies its
 /// symbol's effects make included: art that fits exactly takes the last of the budget, and art
 /// whose symbol fits but whose baked art does not leaves the instance as it is and still counts.

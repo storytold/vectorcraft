@@ -70,7 +70,9 @@ pub(crate) fn separate_type_paint(n: &Node) -> Option<Node> {
 }
 
 /// Run `f` with the hooks live evaluation needs; symbols and patterns come from `doc` (without a
-/// document, symbol instances and pattern tiles stay as they are).
+/// document, symbol instances and pattern tiles stay as they are). While an export bakes a clipping
+/// path, the art gives the region the canvas clips to: type as its glyphs alone, strokes and pattern
+/// fills left as paint, and symbol instances, which add nothing to it, as they are.
 fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> R) -> R {
     // Envelopes map type from its glyphs here too, without an engine session.
     vectorcraft_text::register_envelope_ink();
@@ -84,7 +86,7 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
     let tiles = |name: &str, xf: Affine, region: Rect| doc?.pattern(name)?.instances_in_for_warp(xf, region);
     let appearance = |n: &Node| bake_appearance(doc, n);
     let type_appearance = |n: &Node| bake_type_appearance(doc, n);
-    f(Hooks {
+    let hooks = Hooks {
         outline: Some(&outline),
         outline_clip: Some(&crate::reshape::clipping_text_region),
         appearance: Some(&appearance),
@@ -95,7 +97,12 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
         pattern: Some(&tiles),
         symbols: doc,
         ..Default::default()
-    })
+    };
+    if !crate::bake::baking_clipping_path() {
+        return f(hooks);
+    }
+    let glyphs = |n: &Node| crate::clip::outline_clip_glyphs(n, None);
+    f(Hooks { outline_clip: Some(&glyphs), ..hooks.in_clipping_path(true) })
 }
 
 /// Run `f` with the hooks for what an envelope bends with its art, when effects are then applied to
@@ -305,6 +312,80 @@ mod tests {
         pattern.tile = Rect::new(0.0, 0.0, 5.0, 5.0);
         doc.patterns.push(pattern);
         doc
+    }
+
+    /// While an export bakes a clipping path, art in an envelope gives the shapes the canvas clips
+    /// to: a path without its bent stroke and pattern tiles, and type without its frame or the
+    /// outlines of strokes placed unevenly. Its linked opacity mask bends as anywhere else.
+    #[test]
+    fn envelopes_in_an_exported_clipping_path_give_the_region_of_the_canvas() {
+        let doc = doc_with_tiles();
+        let options = EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() };
+        let look = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Tiles"), Paint::solid(Color::BLACK), 4.0);
+        let mut path = square(10, look.clone());
+        path.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(square(11, look), false)));
+        let mut uneven = painted_type();
+        if let NodeKind::Text(t) = &mut uneven.kind {
+            t.xf = Affine::scale_non_uniform(1.0, 0.5);
+        }
+        let glyphs = |n: &Node| crate::clip::outline_clip_glyphs(n, None);
+        let baked = |n: &Node| crate::bake::with_clipping_path(true, || bent(&doc, n.clone(), options));
+        for (case, n) in [("path", &path), ("type", &painted_type()), ("uneven type", &uneven)] {
+            let drawn = bent(&doc, n.clone(), options);
+            let canvas = live::expand_deep(&enveloped(n.clone(), options), Some(&glyphs));
+            let want = paths(&canvas.children().unwrap()[1]);
+            assert!(!want.is_empty() && want != paths(&drawn), "{case}: the art draws more than it clips to");
+            assert_eq!(paths(&baked(n)), want, "{case}");
+        }
+        // An envelope in a group evaluated for the group's effects gives the same region.
+        let group = Node::group(NodeId(902), vec![Arc::new(enveloped(path.clone(), options))]);
+        let member = |clipping| {
+            let art = crate::bake::with_clipping_path(clipping, || crate::reshape::evaluated(Some(&doc), &group));
+            paths(&art.children().unwrap()[0].children().unwrap()[1])
+        };
+        let canvas = paths(&live::expand_deep(&enveloped(path.clone(), options), Some(&glyphs)).children().unwrap()[1]);
+        assert_ne!(member(false), canvas, "the group's envelope draws more than it clips to");
+        assert_eq!(member(true), canvas, "an envelope in a group");
+        // Type that clips in the mask, unpainted, keeps the underline in its region there.
+        let mut underlined = unpainted(painted_type());
+        if let NodeKind::Text(t) = &mut underlined.kind {
+            t.runs[0].style.underline = true;
+        }
+        let mut clip_mask = path.clone();
+        clip_mask.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(clipping(underlined), false)));
+        let mask = |n: &Node| paths(&n.extras().mask.as_ref().unwrap().art);
+        for (case, n) in [("painted art", &path), ("a clip group", &clip_mask)] {
+            assert_eq!(mask(&baked(n)), mask(&bent(&doc, n.clone(), options)), "{case} in the mask bends as anywhere else");
+        }
+    }
+
+    /// An envelope in a placed document in the art of an opacity mask bends its stroke and its
+    /// instance as painted art, also while an export bakes the clipping path that holds the mask.
+    #[test]
+    fn placed_documents_in_the_mask_of_an_exported_clipping_path_keep_their_paint() {
+        let look = || Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 4.0);
+        let mut file = Document::new(100.0, 100.0);
+        file.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(square(30, look())) });
+        let instance = Node::new(NodeId(31), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+        let members = Node::group(NodeId(32), vec![Arc::new(square(33, look())), Arc::new(instance)]);
+        let envelope = enveloped(members, EnvelopeOptions { distort_appearance: true, ..Default::default() });
+        let placed = vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("/art/mask-in-clipping-path.vectorcraft"),
+            key: "mask-in-clipping-path".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 100.0,
+            height: 100.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let read = (file, Node::group(NodeId(0), vec![Arc::new(envelope)]), Rect::new(0.0, 0.0, 100.0, 100.0));
+        vectorcraft_doc::placed_document::prime(&placed, Default::default(), read);
+        let mask = Node::group(NodeId(34), vec![Arc::new(Node::new(NodeId(35), NodeKind::PlacedDocument(Box::new(placed))))]);
+        let doc = Document::new(100.0, 100.0);
+        let art = |clipping| paths(&crate::bake::with_clipping_path(clipping, || crate::reshape::outlined_mask_art(Some(&doc), &mask, None)));
+        assert!(art(false).len() > 3, "the envelope's frame, and a fill and a stroke outline for each square");
+        assert_eq!(art(true), art(false));
     }
 
     #[test]
