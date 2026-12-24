@@ -4265,6 +4265,7 @@ fn reshape_linked_leaves(
     for (i, e) in fx.iter().enumerate() {
         // The raster effects that follow this effect then follow the Transform effects after it.
         let _later = (!held).then(|| crate::raster::LaterGroups::enter_listed(fx.get(i + 1..).unwrap_or_default(), seed));
+        warped.refuse_unmeasured(art);
         let letters = if letters_box { letter_bounds(art, |letters| warped.bounds(letters)) } else { None };
         let bounds = letters.or_else(|| warped.bounds(art));
         // Empty outlines (including art emptied by an earlier effect) have nothing left to reshape.
@@ -7029,15 +7030,21 @@ impl WarpedImages {
     }
 
     /// Can `art` be measured by the pieces of the images under it that this table lists: does it have
-    /// room for them, as a limit on the work does ([`vectorcraft_doc::live::has_work_room`])? That limit
-    /// refuses the art when it does not: an effect placed by the bounds of the images unbent would
-    /// put the art elsewhere, also when a later effect leaves an image without pieces ([`image_cut`]).
+    /// room for them, as a limit on the work does ([`vectorcraft_doc::live::has_work_room`])?
     fn measures(&self, art: &Node) -> bool {
-        if self.images.is_empty() || !self.fits(art, crate::distort::MAX_COPY_OBJECTS) {
-            return false;
+        !self.images.is_empty() && self.fits(art, crate::distort::MAX_COPY_OBJECTS) && vectorcraft_doc::live::has_work_room(self.pieces(art))
+    }
+
+    /// Before an effect takes `art`: a limit on the work without room to measure the images under it
+    /// bent ([`Self::measures`]) refuses it. The effect would be placed by the bounds of the images
+    /// unbent, also when it leaves an image without pieces ([`image_cut`]).
+    fn refuse_unmeasured(&self, art: &Node) {
+        if !self.images.is_empty() && self.fits(art, crate::distort::MAX_COPY_OBJECTS) {
+            let pieces = self.pieces(art);
+            if !vectorcraft_doc::live::has_work_room(pieces) {
+                vectorcraft_doc::live::reserve_copy_work(pieces);
+            }
         }
-        let pieces = self.pieces(art);
-        vectorcraft_doc::live::has_work_room(pieces) || vectorcraft_doc::live::reserve_copy_work(pieces)
     }
 
     /// How many objects the pieces of the images under `n` that this table lists are. An image that
