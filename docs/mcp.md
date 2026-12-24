@@ -501,10 +501,11 @@ something for you to do.
 
 - **Not installed**: **Install** adds the font.
 - **Installing**, **Updating** or **Removing** with the font's name: the job runs. **Cancel** stops an install or an
-  update that has not written the font yet, and the store stays as it was, also while the installed font is kept up
-  to date: the next change is installed again. A removal can't be canceled. After a change of the family name or the
+  update that has not started to store the font, and the store stays as it was, also while the installed font is kept
+  up to date: the next change is installed again. A job that already stores the font, or waits because another app
+  uses the store, goes on to its end. A removal can't be canceled. After a change of the family name or the
   style, a job goes on with the font it started with. The status bar then says what it did, and the window shows the
-  cause when it fails. A job that you canceled shows neither. An update that **Keep installed font up to date** makes
+  cause when it fails. A job that **Cancel** stopped shows neither. An update that **Keep installed font up to date** makes
   shows neither this status nor **Cancel**.
 - **Installed, up to date**: the installed font matches the drawing. **Remove** takes it out of the store.
 - **Changed since install**: **Update** replaces the installed font with the drawing as it is now. Create Font
@@ -523,7 +524,9 @@ More about installed fonts:
 - **Keep installed font up to date**, in the **More font actions** menu, installs the font again one second after the
   last change of the settings or the drawing. It is off when a drawing opens and is not saved. Updates need worker threads, and run while Create
   Font is open and shows the drawing. They wait while a dialog previews a change. A newer change cancels an update
-  that has not written the font yet. Turning the setting off does too, and no later change is installed. The setting belongs to one family name and style: after a change of either it is
+  that has not started to store the font. Turning the setting off does too. An update that already stores the font, or
+  waits because another app uses the store, can still replace the font after that, but no later change is
+  installed. The setting belongs to one family name and style: after a change of either it is
   off. An update replaces only a build that Create Font installed for this drawing since the drawing was opened, or
   that matched the drawing when the two were compared. When another drawing or app has replaced or removed the font
   since, the setting turns off and the store stays as it is. For a font that differs from the drawing and that Create
