@@ -2979,8 +2979,8 @@ fn line_starts_doc(t: &TextObject) -> Vec<Point> {
 /// as often as it goes round: an aligned line leaves the tracking after its last character out
 /// of its width, and the frame Convert To Area Type makes ends where the lines are aligned, with
 /// room for that tracking (line breaking counts it). Lines area type wraps at a space or after a
-/// hyphen keep their place as the paragraphs Convert To Point Type makes of them (words without a
-/// kerning pair across the wrap, which a new paragraph doesn't keep).
+/// hyphen keep their place when Convert To Point Type ends them in forced line breaks (words
+/// without a kerning pair across the wrap), also when two spaces hang past the wrap.
 #[test]
 fn converting_tracked_type_between_point_and_area_keeps_it_in_place() {
     for j in ["left", "center", "right"] {
@@ -3007,7 +3007,7 @@ fn converting_tracked_type_between_point_and_area_keeps_it_in_place() {
             }
         }
         // Area type wrapped at a space and after a hyphen, to point type.
-        for text in ["Wave Wave Wave", "Mode-Mode-Mode"] {
+        for text in ["Wave Wave Wave", "Wave  Wave  Wave", "Wave\u{3000}Wave\u{3000}Wave", "Mode-Mode-Mode"] {
             let mut s = session();
             let r = s.execute("text.create", &json!({"x": 50, "y": 100, "text": text, "size": 20, "area": {"width": 90, "height": 200}})).unwrap();
             let id = NodeId(r["id"].as_u64().unwrap());

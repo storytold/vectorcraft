@@ -53,6 +53,15 @@ fn text_export_writes_the_stories_in_stacking_order() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn text_export_ends_a_line_at_a_forced_line_break() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    text(&mut s, 10.0, 40.0, "One\u{2028}Two");
+    let file = b64(&s.execute("document.export", &json!({"format": "txt", "lineEndings": "crlf"})).unwrap());
+    assert_eq!(String::from_utf8(file).unwrap(), "One\r\nTwo\r\n");
+}
+
 /// The chunk types of RIFF WebP file `file`, in order.
 fn webp_chunks(file: &[u8]) -> Vec<[u8; 4]> {
     assert_eq!((&file[..4], &file[8..12]), (&b"RIFF"[..], &b"WEBP"[..]));

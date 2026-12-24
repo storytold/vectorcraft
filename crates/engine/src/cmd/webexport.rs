@@ -1244,7 +1244,9 @@ fn page(doc: &Document, stem: &str, (w, h): (u32, u32), placed: &[(Option<&Cell>
                         .and_then(|c| c.area.id)
                         .and_then(|i| doc.node(i))
                         .and_then(|n| match &n.kind {
-                            NodeKind::Text(t) => Some(t.plain_text().split(['\n', '\r', '\u{2029}']).map(attr).collect::<Vec<_>>().join("<br>")),
+                            NodeKind::Text(t) => {
+                                Some(t.plain_text().split(['\n', '\r', '\u{2028}', '\u{2029}']).map(attr).collect::<Vec<_>>().join("<br>"))
+                            }
                             _ => None,
                         })
                         .unwrap_or_default(),

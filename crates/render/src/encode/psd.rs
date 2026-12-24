@@ -632,7 +632,7 @@ fn html_text(n: &Node) -> String {
     let NodeKind::Text(t) = &n.kind else { return String::new() };
     t.plain_text()
         .replace("\r\n", "\n")
-        .split(['\n', '\r', '\u{2029}'])
+        .split(['\n', '\r', '\u{2028}', '\u{2029}'])
         .map(|l| l.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"))
         .collect::<Vec<_>>()
         .join("<br>")

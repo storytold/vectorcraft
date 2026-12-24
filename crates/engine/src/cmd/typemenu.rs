@@ -52,7 +52,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert To Point Type",
             ["Type"],
             None,
-            "{ids?|id?} area type → point type; soft line wraps become line breaks, a frame of threaded text leaves its thread with the text it holds, and Dynamic Text (Block) is turned off, keeping the sizes it set → {ids}",
+            "{ids?|id?} area type → point type; soft line wraps become forced line breaks (U+2028), which keep their paragraphs as they are, a frame of threaded text leaves its thread with the text it holds, and Dynamic Text (Block) is turned off, keeping the sizes it set → {ids}",
             |s| has_selected_text_kind(s, |kind| matches!(kind, TextKind::Area { .. }), "select area type"),
             to_point
         ),
@@ -959,18 +959,6 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
     Some(out)
 }
 
-/// (run, byte within the run) for a byte offset into the plain text.
-fn locate(runs: &[TextRun], byte: usize) -> Option<(usize, usize)> {
-    let mut off = 0;
-    for (i, r) in runs.iter().enumerate() {
-        if byte < off + r.text.len() {
-            return Some((i, byte - off));
-        }
-        off += r.text.len();
-    }
-    None
-}
-
 fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = texts(s, p, "type.convertToPointType")?;
     // With no area type among the objects, the document and its undo history stay as they are.
@@ -990,34 +978,35 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
             let fb = lay.line_xf.inverse().transform_rect_bbox(fb);
             let plain = t.plain_text();
             let baseline = lay.lines.first().map(|l| l.baseline).unwrap_or(fb.y0 + t.first_style().size * 0.8);
-            // Soft wraps → explicit breaks (replace the space before the wrap when there is one).
+            // Soft wraps → forced line breaks, in place of the spaces that hang past the wrap: before a
+            // forced line break they would count in the width of an aligned line and move it.
             // A line after a paragraph return or a forced line break (U+2028) already starts there.
             let hard = |b: usize| plain.get(..b).is_some_and(|s| s.ends_with(['\n', '\u{2028}']));
-            let mut breaks: Vec<usize> = lay.lines.iter().skip(1).map(|l| l.start).filter(|&b| b > 0 && !hard(b)).collect();
+            // Each wrap with the start of the line before it, which its spaces don't reach past.
+            let starts = lay.lines.iter().zip(lay.lines.iter().skip(1)).map(|(before, l)| (l.start, before.start));
+            let mut breaks: Vec<(usize, usize)> = starts.filter(|&(b, _)| b > 0 && !hard(b)).collect();
             breaks.sort_unstable();
-            breaks.dedup();
-            for b in breaks.into_iter().rev() {
-                // Each wrapped line becomes a paragraph with its paragraph's attributes.
-                if plain.as_bytes().get(b - 1) == Some(&b' ') {
-                    if let Some((ri, bi)) = locate(&t.runs, b - 1) {
-                        t.splice_paras(b - 1, b, "\n");
-                        t.runs[ri].text.replace_range(bi..bi + 1, "\n");
-                    }
-                } else if let Some((ri, bi)) = locate(&t.runs, b) {
-                    t.splice_paras(b, b, "\n");
-                    // Never inside an inline graphic's run: at the end of the run before it, or a
-                    // run of its own.
-                    match t.runs.get(ri) {
-                        Some(r) if r.inline.is_some() => match ri.checked_sub(1).and_then(|p| t.runs.get_mut(p)) {
-                            Some(prev) if prev.inline.is_none() => prev.text.push('\n'),
-                            _ => {
-                                let style = t.runs.get(ri).map(|r| r.style.clone()).unwrap_or_default();
-                                t.runs.insert(ri, TextRun::new("\n", style));
-                            }
-                        },
-                        _ => t.runs[ri].text.insert(bi, '\n'),
-                    }
-                }
+            breaks.dedup_by_key(|(b, _)| *b);
+            for (b, line_start) in breaks.into_iter().rev() {
+                // A forced line break keeps the line in its paragraph: no new list number, first-line
+                // indent or paragraph space.
+                // The spaces are those that hang at a wrap (`SGlyph::is_space`): none inside a warichu
+                // block, where only a tab is not set with the block.
+                let space = |c: char| matches!(c, ' ' | '\t' | '\u{3000}' | '\u{2002}'..='\u{200B}');
+                let in_block = |byte: usize| {
+                    let mut end = 0;
+                    let run = t.runs.iter().find(|r| {
+                        end += r.text.len();
+                        byte < end
+                    });
+                    run.is_some_and(|r| r.style.warichu && !(t.vertical && r.style.tate_chu_yoko))
+                };
+                let hangs = |(i, c): (usize, char)| space(c) && (c == '\t' || !in_block(line_start + i));
+                let a = plain.get(line_start..b).map_or(b, |line| {
+                    line_start + line.char_indices().rev().find(|&at| !hangs(at)).map_or(0, |(i, c)| i + c.len_utf8())
+                });
+                vectorcraft_text::edit::replace_range(&mut t.runs, a, b, "\u{2028}");
+                t.ruby_after_replace(a, b, '\u{2028}'.len_utf8());
             }
             // The point origin sits where the alignment anchors the first line.
             let p0 = t.para_at(0);
@@ -1042,7 +1031,8 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
             // where it was. After the conversion every line starts a paragraph or follows a forced
             // line break, so the lines of both layouts match one for one. A paragraph whose lines
             // differ (a forced line break after clipped spaces) keeps its indent, so its line with
-            // clipped spaces still moves by its share of them.
+            // clipped spaces still moves by its share of them. That includes the last line of a
+            // wrapped paragraph, as its soft wraps are now forced line breaks.
             let share = |j: Justify| match j {
                 Justify::Center | Justify::JustifyCenter => 0.5,
                 Justify::Right | Justify::JustifyRight => 1.0,

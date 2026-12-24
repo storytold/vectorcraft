@@ -375,13 +375,13 @@ fn slices_give_one_image_each_and_a_page() {
     let one_slice = run(&mut s, "document.exportForWeb.preview", json!({"slice": layout[0]["number"]}));
     assert_eq!((one_slice["width"].as_f64(), one_slice["height"].as_f64()), (layout[0]["width"].as_f64(), layout[0]["height"].as_f64()));
     // An HTML Text slice: the type's text, escaped, with its lines joined by <br>.
-    let t = run(&mut s, "text.create", json!({"x": 20, "y": 150, "text": "A&B\nC"}))["id"].as_u64().unwrap();
+    let t = run(&mut s, "text.create", json!({"x": 20, "y": 150, "text": "A&B\nC\u{2028}D"}))["id"].as_u64().unwrap();
     run(&mut s, "object.slice.make", json!({"ids": [t]}));
     run(&mut s, "select.set", json!({"ids": [t]}));
     run(&mut s, "object.slice.options", json!({"kind": "htmlText"}));
     let f = files(&run(&mut s, "document.exportForWeb", json!({"output": "html"})));
     let html = String::from_utf8(f[0].1.clone()).unwrap();
-    assert!(html.contains(">A&amp;B<br>C</div>"), "{html}");
+    assert!(html.contains(">A&amp;B<br>C<br>D</div>"), "{html}");
 }
 
 /// An image of the art's bounds holds the slice of an object in a template sublayer of a filled layer,
