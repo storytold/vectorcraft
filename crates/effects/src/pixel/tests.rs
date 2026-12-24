@@ -2804,7 +2804,7 @@ fn artistic_params_take_defaults_and_stay_in_range() {
         fx("artistic.cutout", json!({"levels": 1e308, "edgeSimplicity": -5, "edgeFidelity": "NaN"})),
         PixelFx::Cutout { levels: 8.0, simplicity: 0.0, fidelity: 2.0 }
     );
-    assert_eq!(fx("artistic.dryBrush", json!({})), PixelFx::DryBrush { size: 2.0, detail: 10.0, texture: 1.0 });
+    assert_eq!(fx("artistic.dryBrush", json!({})), PixelFx::DryBrush { size: 2.0, detail: 8.0, texture: 1.0 });
     assert_eq!(
         fx("artistic.dryBrush", json!({"brushSize": 1e308, "brushDetail": 0, "texture": -2})),
         PixelFx::DryBrush { size: 10.0, detail: 0.0, texture: 1.0 }
@@ -2857,7 +2857,7 @@ fn artistic_params_take_defaults_and_stay_in_range() {
         ),
         PixelFx::RoughPastels { length: 0.0, detail: 20.0, texture: Texture::Canvas, scaling: 0.5, relief: 50.0, light: Light::Top, invert: true }
     );
-    assert_eq!(fx("artistic.fresco", json!({})), PixelFx::Fresco { brush_size: 2.0, brush_detail: 10.0, texture: 1.0 });
+    assert_eq!(fx("artistic.fresco", json!({})), PixelFx::Fresco { brush_size: 2.0, brush_detail: 8.0, texture: 1.0 });
     assert_eq!(
         fx("artistic.fresco", json!({"brushSize": 0, "brushDetail": 99, "texture": 4.7})),
         PixelFx::Fresco { brush_size: 1.0, brush_detail: 10.0, texture: 3.0 }
@@ -2877,20 +2877,21 @@ fn artistic_outsets_and_docs() {
         "artistic.dryBrush",
         "artistic.fresco",
         "artistic.neonGlow",
+        "artistic.paintDaubs",
+        "artistic.paletteKnife",
         "artistic.plasticWrap",
         "artistic.posterEdges",
         "artistic.underpainting",
     ] {
         assert_eq!(fx(id, json!({})).outset(Rect::new(0.0, 0.0, 40.0, 30.0)), 0.0, "{id} keeps the object's shape");
     }
-    assert_eq!(fx("artistic.paintDaubs", json!({})), PixelFx::PaintDaubs { size: 10.0, sharpness: 25.0, kind: PaintDaubBrush::Simple });
+    assert_eq!(fx("artistic.paintDaubs", json!({})), PixelFx::PaintDaubs { size: 8.0, sharpness: 7.0, kind: PaintDaubBrush::Simple });
     assert_eq!(
         fx("artistic.paintDaubs", json!({"brushSize": 0, "sharpness": 99, "brushType": "wideBlurry"})),
         PixelFx::PaintDaubs { size: 1.0, sharpness: 40.0, kind: PaintDaubBrush::WideBlurry }
     );
     let doc = crate::effect_info("artistic.paintDaubs").unwrap().params;
     assert!(PAINT_DAUB_BRUSH_TYPES.iter().all(|(_, v)| doc.contains(&format!("\"{v}\""))), "{doc}");
-    assert!(fx("artistic.paintDaubs", json!({})).outset(Rect::new(0.0, 0.0, 40.0, 30.0)) > 0.0);
     for (id, key, table) in
         [("artistic.underpainting", "texture", TEXTURES.as_slice()), ("artistic.underpainting", "lightDirection", LIGHT_DIRECTIONS.as_slice())]
     {
@@ -3025,7 +3026,7 @@ fn fresco_keeps_coverage_and_responds_to_texture() {
     fx("artistic.fresco", json!({"texture": 3})).apply(&mut high, w, h, &space(w, h));
     assert_ne!(low, src);
     assert_ne!(high, src);
-    assert_ne!(low, high, "deeper texture changes the relief");
+    assert_ne!(low, high, "Texture darkens busy areas more");
     for (a, b) in low.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0) {
         assert_eq!(a[3], b[3], "alpha is preserved");
     }
@@ -3105,13 +3106,15 @@ fn paint_daubs_coarsens_a_ramp_and_keeps_coverage() {
 #[test]
 fn paint_daubs_larger_brushes_flatten_more() {
     let (w, h) = (80, 40);
-    let src = ramp(w, h);
-    let dab_colours = |size: f64| {
+    // Dark bands of 2 and 10 points across light paint.
+    let src = image(w, h, |x, _| grey(if (20..22).contains(&x) || (50..60).contains(&x) { 40 } else { 200 }));
+    let bands = |size: f64| {
         let mut out = src.clone();
-        fx("artistic.paintDaubs", json!({"brushSize": size, "sharpness": 20})).apply(&mut out, w, h, &space(w, h));
-        colours(&out).len()
+        fx("artistic.paintDaubs", json!({"brushSize": size, "sharpness": 0})).apply(&mut out, w, h, &space(w, h));
+        [21, 55].map(|x| at(&out, w, x, h / 2)[0])
     };
-    assert!(dab_colours(35.0) < dab_colours(8.0), "{} vs {}", dab_colours(35.0), dab_colours(8.0));
+    assert_eq!(bands(8.0), [200, 40], "light paint covers the narrow band");
+    assert_eq!(bands(35.0), [200, 200], "a larger brush covers both");
 }
 
 #[test]
@@ -3223,12 +3226,11 @@ fn artistic_filters_look_the_same_at_any_resolution() {
 
 #[test]
 fn palette_knife_params_take_defaults_and_stay_in_range() {
-    assert_eq!(fx("artistic.paletteKnife", json!({})), PixelFx::PaletteKnife { stroke_size: 10.0, stroke_detail: 2.0, softness: 3.0 });
+    assert_eq!(fx("artistic.paletteKnife", json!({})), PixelFx::PaletteKnife { stroke_size: 25.0, stroke_detail: 3.0, softness: 0.0 });
     assert_eq!(
         fx("artistic.paletteKnife", json!({"strokeSize": 0, "strokeDetail": 0, "softness": 99})),
         PixelFx::PaletteKnife { stroke_size: 1.0, stroke_detail: 1.0, softness: 10.0 }
     );
-    assert!(fx("artistic.paletteKnife", json!({})).outset(Rect::new(0.0, 0.0, 40.0, 30.0)) > 0.0);
 }
 
 #[test]

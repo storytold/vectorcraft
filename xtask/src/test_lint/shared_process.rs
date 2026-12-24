@@ -521,17 +521,25 @@ impl Scope {
     /// Whether an import that writes `name` out is in scope at `at`: in its module, or in a block
     /// around it.
     pub(super) fn imports(&self, file: &File, name: &str, at: usize) -> bool {
-        let scope = scope_at(&file.m, at);
-        let mut here = &scope[..];
-        loop {
-            if self.imports.iter().any(|i| i.scope == here && i.name == name) {
-                return true;
+        self.importing(file, name, at).is_some()
+    }
+
+    /// The offset of the block around `at` whose import [`Scope::imports`] finds. `None` when it is an
+    /// import of the module, or there is none.
+    pub(super) fn importing_block(&self, file: &File, name: &str, at: usize) -> Option<usize> {
+        self.importing(file, name, at)?.last()?.strip_prefix('{')?.parse().ok()
+    }
+
+    /// The nearest scope around `at` with an import that writes `name` out.
+    fn importing(&self, file: &File, name: &str, at: usize) -> Option<Vec<String>> {
+        let mut here = scope_at(&file.m, at);
+        while !self.imports.iter().any(|i| i.scope == here && i.name == name) {
+            if !in_block(&here) {
+                return None;
             }
-            if !in_block(here) {
-                return false;
-            }
-            here = &here[..here.len() - 1];
+            here.pop();
         }
+        Some(here)
     }
 
     pub(super) fn of(file: &File) -> Scope {
