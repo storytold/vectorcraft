@@ -108,6 +108,7 @@ use crate::{DocState, Document, NodeId, NodeKind, Session, WindowView};
 mod clipboard;
 mod colors;
 mod defaults;
+mod gradients;
 mod images;
 pub(super) mod layers;
 mod matrix;
@@ -137,12 +138,13 @@ pub(crate) use print::postscript_name;
 #[cfg(test)]
 pub(crate) use save_open::with_extension;
 
-pub(super) use resources::{Kind as ResourceKind, gone as resources_gone, held as holds_resources};
+pub(super) use resources::{Gone as ResourceGone, gone as resources_gone, held as holds_resources};
 pub use variables::{MAX_HANDLES, STALE_DATASET, STALE_VARIABLE};
 
-/// Resources a command's steps removed or renamed (a document's uid, the kind and the name), and
-/// the names the steps compared.
-type GoneResources = (HashSet<(u64, ResourceKind, String)>, u64);
+/// Resources a command's steps removed or renamed and gradients whose stops they changed (a
+/// document's uid, which of these the step did, and the name), and the names and stops the steps
+/// compared.
+type GoneResources = (HashSet<(u64, ResourceGone, String)>, u64);
 
 /// What [`after_command`] compares with, taken before each command a script runs
 /// ([`variables::before_command`]). The resources earlier commands removed stay noted until the

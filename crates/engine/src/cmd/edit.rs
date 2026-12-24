@@ -1014,6 +1014,7 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
         s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)), restore_gradient_row);
     }
     s.deliver_swatch_changes(uid, &swatch_edits, Delivery::Undo);
+    s.script_style_trail.relinked = true;
     Ok(json!({ "undone": label, "name": name }))
 }
 
@@ -1094,6 +1095,7 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
         s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)), restore_gradient_row);
     }
     s.deliver_swatch_changes(uid, &swatch_edits, Delivery::Redo);
+    s.script_style_trail.relinked = true;
     Ok(json!({ "redone": label, "name": name }))
 }
 
