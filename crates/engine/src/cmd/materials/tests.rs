@@ -319,7 +319,10 @@ fn graphics_on_a_library_material_are_left_out_of_the_export_with_a_warning() {
     let past = command(&mut s, "assets.export3D", json!({"assets":assets}));
     assert!(past["files"].is_array() && past["warnings"].is_null(), "{}", past["warnings"]);
     for face in ["side", "front"] {
-        command(&mut s, "threeD.mapGraphic", json!({"symbol":"Mark","face":face,"ids":[id]}));
+        // The graphic of this face alone: `threeD.mapGraphic` would keep the one on the face before it.
+        let graphics = json!([{"symbol":"Mark","face":face,"x":0,"y":0,"scale":100}]);
+        command(&mut s, "select.set", json!({"ids":[id]}));
+        command(&mut s, "effect.setParams", json!({"index":0,"params":{"graphics":graphics}}));
         for format in ["gltf", "usda", "usdz", "obj"] {
             command(&mut s, "assets.set3DFormat", json!({"assets":assets,"format":format}));
             let exported = command(&mut s, "assets.export3D", json!({"assets":assets}));
