@@ -83,20 +83,40 @@ soft grain, black takes light speckles and white stays clean. The tonal curve an
 are interpretations, not verified proprietary behaviour. Saturated colour channels may clip. The parameter
 ranges and defaults are chosen for VectorCraft, not asserted as measured proprietary defaults.
 
-Cutout, Neon Glow and Poster Edges (`artistic.cutout`, `artistic.neonGlow`, `artistic.posterEdges`)
-follow the same two public references, with original algorithms. Cutout softens the object's colours (Edge Simplicity, less with Edge
-Fidelity), splits each colour channel into Number of Levels steps, and paints each resulting piece
-in the average colour that falls into it, so hues survive. Poster Edges
-posterizes each colour channel to Posterization + 2 levels and draws black lines on the edges of
-any channel and of the object's outline, wider with Edge Thickness and darker, on fainter edges
-too, with Edge Intensity. Neon Glow redraws the object in dimmed greys screened with a glow colour
-from its light areas (positive Glow Size) or its dark ones (negative), spread by the size and as
-strong as Glow Brightness; with no foreground and background colours in Illustrator's model, the
-glow colour is the effect's own parameter. All three keep coverage, work in document units at any
-Document Raster Effects resolution, and use the generic effect dialog with live preview. Ranges and
-defaults are chosen for VectorCraft. Evidence: `crates/effects/src/pixel/artistic.rs`, the
-`artistic_*`, `cutout_*`, `poster_edges_*` and `neon_glow_*` tests in `crates/effects/src/pixel/tests.rs`,
-and `artistic_settings_survive_a_save_and_open` in `crates/engine/src/tests/rasterfilters.rs`.
+Cutout (`artistic.cutout`) follows the same two public references, with an original algorithm. It softens the
+object's colours (Edge Simplicity, less with Edge Fidelity), splits each colour channel into Number of Levels
+steps, and paints each resulting piece in the average colour that falls into it, so hues survive. It keeps
+coverage, works in document units at any Document Raster Effects resolution, and uses the generic effect dialog
+with live preview. Ranges and defaults are chosen for VectorCraft. Evidence: `crates/effects/src/pixel/artistic.rs`,
+the `artistic_*` and `cutout_*` tests in `crates/effects/src/pixel/tests.rs`, and
+`artistic_settings_survive_a_save_and_open` in `crates/engine/src/tests/rasterfilters.rs`.
+
+Colored Pencil, Neon Glow, Plastic Wrap, Poster Edges, Rough Pastels and Underpainting (`artistic.coloredPencil`,
+`artistic.neonGlow`, `artistic.plasticWrap`, `artistic.posterEdges`, `artistic.roughPastels`,
+`artistic.underpainting`) draw the object again from its tones and edges, with original algorithms and ranges and
+defaults chosen for VectorCraft. They keep coverage, paint nothing outside the object, and work in document units
+at any Document Raster Effects resolution.
+- Colored Pencil (Pencil Width 1–24, default 4; Stroke Pressure 0–15, default 8; Paper Brightness 0–50, default
+  25): crossed diagonal lines along edges and in busy areas, in bands that widen with Pencil Width. Flat areas
+  stay as gray paper, from black at Paper Brightness 0 to white at 50.
+- Neon Glow (Glow Size -24–24, default 5; Glow Brightness 0–50, default 15; Color, default blue): the object
+  in grays. From size 0 up the light areas glow around darker ones and go dark farther in; below 0 the dark areas
+  glow.
+- Plastic Wrap (Highlight Strength 0–20, default 15; Detail 0–15, default 9; Smoothness 1–15, default 7): a shiny
+  film that bulges over flat areas and folds over busy ones. Detail lets fainter edges shape it, and Smoothness
+  widens the folds. It measures the whole object, so a zoomed-in view draws it from a raster of all of it.
+- Poster Edges (Edge Thickness 0–10, default 2; Edge Intensity 0–10, default 1; Posterization 0–6, default 2):
+  2^(Posterization + 1) even steps of tone above black, in the object's own hues, with black lines on the darker
+  side of its edges and inside its outline. A tone is a color's largest channel, so pure hues and white meet
+  without a line.
+- Rough Pastels (Stroke Length 0–40, default 6; Stroke Detail 1–20, default 4; Relief 0–50, default 20; Light
+  Direction, default Bottom): colors dragged up to the right in broken strokes over the surface. Stroke Detail
+  sets their contrast. Flat areas show the surface only faintly.
+- Underpainting (Brush Size 0–40, default 6; Texture Coverage 0–40, default 16; Relief 0–50, default 4): soft
+  brushwork that leaves out marks narrower than the brush. Only what the object covers counts, so a thin line by
+  itself keeps its color. The surface shows where colors change.
+
+Tests: `pixel::tests_drawn::*` and `tests_rasterfilters`.
 
 Dry Brush, Fresco, Paint Daubs and Palette Knife (`artistic.dryBrush`, `artistic.fresco`,
 `artistic.paintDaubs`, `artistic.paletteKnife`) repaint the object in flat patches, with original

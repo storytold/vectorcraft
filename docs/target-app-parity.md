@@ -1654,7 +1654,7 @@ The full feature/readiness headline remains unchanged at its existing rounding.
 
 Cutout, Neon Glow and Poster Edges (G2, 2026-10-16) follow as original Artistic filters with live
 preview, undo, appearance editing and save/reopen, keeping coverage at any Document Raster Effects
-resolution. Evidence: `crates/effects/src/pixel/artistic.rs`, its `cutout_*`, `neon_glow_*` and
+resolution. Evidence: `crates/effects/src/pixel/artistic.rs` and `drawn.rs`, the `cutout_*`, `neon_glow_*` and
 `poster_edges_*` tests, and `artistic_settings_survive_a_save_and_open` in
 `crates/engine/src/tests/rasterfilters.rs`. Smudge Stick, Sponge and Watercolor follow (G2, 2026-10-16) as original Artistic filters with the same
 live preview, undo, appearance editing and save/reopen; evidence: `crates/effects/src/pixel/paint.rs`,

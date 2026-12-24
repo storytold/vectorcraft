@@ -1,0 +1,270 @@
+//! Artistic › Colored Pencil, Neon Glow, Plastic Wrap, Poster Edges, Rough Pastels and Underpainting.
+
+use craft_geom::Affine;
+use serde_json::{Value, json};
+
+use super::tests_paint::{fx, grey, image, run, space, survives, tone};
+use super::*;
+
+const FILTERS: [&str; 6] = [
+    "artistic.coloredPencil",
+    "artistic.neonGlow",
+    "artistic.plasticWrap",
+    "artistic.posterEdges",
+    "artistic.roughPastels",
+    "artistic.underpainting",
+];
+
+/// The pixel (`x`, `y`) of a picture `w` pixels wide.
+fn at(d: &[u8], w: usize, x: usize, y: usize) -> [u8; 4] {
+    d.as_chunks::<4>().0[y * w + x]
+}
+
+/// The tones along the middle row of a picture `w` pixels wide.
+fn row(d: &[u8], w: usize) -> Vec<u8> {
+    (0..w).map(|x| tone(d, w, x)).collect()
+}
+
+/// `a` on the left of column `split`, `b` from there on.
+fn halves(w: usize, h: usize, split: usize, a: [u8; 4], b: [u8; 4]) -> Vec<u8> {
+    image(w, h, |x, _| if x < split { a } else { b })
+}
+
+/// A square of `inner` 20 pixels from the sides of a 100 × 100 picture of `outer`.
+fn square(outer: u8, inner: u8) -> Vec<u8> {
+    image(100, 100, |x, y| grey(if (20..80).contains(&x) && (20..80).contains(&y) { inner } else { outer }))
+}
+
+#[test]
+fn colored_pencil_leaves_flat_areas_as_gray_paper_and_draws_along_edges() {
+    let src = halves(80, 40, 40, [30, 60, 160, 255], [230, 120, 40, 255]);
+    let out = run("artistic.coloredPencil", json!({}), &src, 80, 40);
+    for x in [5, 75] {
+        assert_eq!(at(&out, 80, x, 20), grey(128), "paper at column {x}");
+    }
+    let edge = at(&out, 80, 37, 20);
+    assert!(edge[2] > edge[0] + 60, "the edge keeps the blue beside it: {edge:?}");
+    // The paper runs from black to white, and lines without pressure leave only paper.
+    for (paper, v) in [(0, 0), (50, 255)] {
+        let out = run("artistic.coloredPencil", json!({"strokePressure": 0, "paperBrightness": paper}), &src, 80, 40);
+        assert!(out.as_chunks::<4>().0.iter().all(|p| *p == grey(v)), "paper brightness {paper}");
+    }
+}
+
+#[test]
+fn colored_pencil_draws_wider_bands_with_a_wider_pencil() {
+    let src = halves(120, 40, 60, grey(40), grey(220));
+    let drawn =
+        |width: f64| row(&run("artistic.coloredPencil", json!({"pencilWidth": width}), &src, 120, 40), 120).iter().filter(|v| **v != 128).count();
+    let (narrow, wide) = (drawn(2.0), drawn(20.0));
+    assert!(narrow > 0 && wide > narrow + 5, "{narrow} and {wide}");
+}
+
+#[test]
+fn neon_glow_lights_a_light_area_beside_a_dark_one_and_darkens_its_middle() {
+    let src = halves(120, 40, 40, grey(0), grey(255));
+    let out = run("artistic.neonGlow", json!({}), &src, 120, 40);
+    let near = at(&out, 120, 44, 20);
+    assert!(near[2] > 80 && near[2] > near[0] + 60, "the glow takes its color: {near:?}");
+    assert_eq!(at(&out, 120, 110, 20), grey(0), "wide light areas go dark");
+    let wide = run("artistic.neonGlow", json!({"glowSize": 20}), &src, 120, 40);
+    assert!(at(&wide, 120, 60, 20)[2] > at(&out, 120, 60, 20)[2] + 40, "a larger glow spreads farther");
+}
+
+#[test]
+fn plastic_wrap_bulges_over_flat_areas() {
+    let lit = row(&run("artistic.plasticWrap", json!({}), &square(60, 120), 100, 100), 100);
+    assert!(lit[50] > lit[26] + 20, "the middle shines more than the rim: {lit:?}");
+    // White cannot get lighter: the film dims it, less beside its edges.
+    let white = row(&run("artistic.plasticWrap", json!({}), &square(60, 255), 100, 100), 100);
+    assert!(white[50] < 235 && white[21] > white[50] + 15, "{white:?}");
+}
+
+#[test]
+fn poster_edges_steps_the_tones_and_keeps_the_hues() {
+    let color = [200u8, 90, 30, 255];
+    let src = image(40, 40, |_, _| color);
+    for steps in [0, 2] {
+        let p = at(&run("artistic.posterEdges", json!({"posterization": steps}), &src, 40, 40), 40, 20, 20);
+        for c in [1, 2] {
+            let (own, now) = (f64::from(color[c]) / f64::from(color[0]), f64::from(p[c]) / f64::from(p[0]));
+            assert!((own - now).abs() < 0.01, "posterization {steps}: {p:?}");
+        }
+    }
+    let ramp = image(256, 8, |x, _| grey(x as u8));
+    let mut tones = row(&run("artistic.posterEdges", json!({"posterization": 1, "edgeThickness": 0}), &ramp, 256, 8), 256);
+    tones.dedup();
+    assert_eq!(tones, [0, 64, 128, 191, 255], "four even steps above black");
+}
+
+#[test]
+fn poster_edges_draws_lines_on_the_darker_side_only() {
+    let src = halves(60, 40, 30, grey(60), grey(200));
+    let line = |thickness: f64| {
+        let out = row(&run("artistic.posterEdges", json!({"edgeThickness": thickness, "edgeIntensity": 10, "posterization": 6}), &src, 60, 40), 60);
+        assert_eq!((out[2], out[57]), (60, 199), "no line round the picture, nor in flat areas");
+        assert!(out[32..].iter().all(|v| *v > 190), "the lighter side stays: {out:?}");
+        out.iter().filter(|v| **v < 20).count()
+    };
+    let (thin, thick) = (line(2.0), line(10.0));
+    assert!(thin > 0 && thick > thin, "{thin} and {thick}");
+}
+
+#[test]
+fn rough_pastels_drags_color_up_to_the_right() {
+    let src = image(80, 80, |x, y| grey(if (38..42).contains(&x) && (38..42).contains(&y) { 20 } else { 200 }));
+    let out = run("artistic.roughPastels", json!({"strokeLength": 20, "relief": 0}), &src, 80, 80);
+    let dragged = |right: f64, down: f64| {
+        let ink =
+            |t: i32| 200 - i32::from(at(&out, 80, (40.0 + right * f64::from(t)).round() as usize, (40.0 + down * f64::from(t)).round() as usize)[0]);
+        (5..20).map(ink).sum::<i32>()
+    };
+    assert!(dragged(0.8, -0.6) > 400, "{}", dragged(0.8, -0.6));
+    for (right, down) in [(-0.8, -0.6), (-0.8, 0.6), (0.8, 0.6)] {
+        assert!(dragged(right, down) < 100, "nothing towards ({right}, {down}): {}", dragged(right, down));
+    }
+}
+
+#[test]
+fn canvas_only_roughens_flat_areas_a_little() {
+    let src = image(60, 60, |_, _| grey(150));
+    let most = |id: &str| run(id, json!({"relief": 20}), &src, 60, 60).as_chunks::<4>().0.iter().map(|p| p[0].abs_diff(150)).max().unwrap_or(0);
+    let pastels = most("artistic.roughPastels");
+    assert!((1..12).contains(&pastels), "{pastels}");
+    assert_eq!(most("artistic.underpainting"), 0, "the canvas shows only where colors change");
+}
+
+/// The black ink of a CMYK object: the light on a surface goes in its other inks.
+#[test]
+fn a_rough_pastels_surface_adds_no_black_ink() {
+    let mut out = image(60, 60, |_, _| grey(200));
+    fx("artistic.roughPastels", json!({})).apply(&mut out, 60, 60, &PixelSpace { channels: Channels::KPlane, ..space(60, 60) });
+    assert!(out.as_chunks::<4>().0.iter().all(|p| *p == grey(200)));
+}
+
+#[test]
+fn colored_pencil_draws_between_a_pure_color_and_white() {
+    let src = halves(60, 40, 30, [255, 0, 0, 255], grey(255));
+    let out = run("artistic.coloredPencil", json!({}), &src, 60, 40);
+    assert_eq!(at(&out, 60, 26, 20), [255, 0, 0, 255]);
+}
+
+#[test]
+fn translucent_art_keeps_its_color() {
+    let pink = image(40, 40, |_, _| [128, 0, 0, 128]);
+    for id in ["artistic.roughPastels", "artistic.underpainting"] {
+        let p = at(&run(id, json!({}), &pink, 40, 40), 40, 20, 20);
+        assert!(p[0] > 115 && p[1] < 10 && p[3] == 128, "{id}: {p:?}");
+    }
+    // Beside opaque art too.
+    let src = halves(80, 40, 40, [255, 0, 0, 255], [0, 0, 102, 102]);
+    assert_eq!(at(&run("artistic.posterEdges", json!({}), &src, 80, 40), 80, 60, 20), [0, 0, 102, 102]);
+}
+
+#[test]
+fn underpainting_keeps_the_color_of_a_thin_line_by_itself() {
+    let line = image(40, 40, |x, _| if (19..21).contains(&x) { [0, 0, 0, 255] } else { [0; 4] });
+    assert_eq!(run("artistic.underpainting", json!({}), &line, 40, 40), line);
+}
+
+/// Zoomed out, a line narrower than a pixel still shows, fainter.
+#[test]
+fn poster_edges_lines_show_in_coarse_pixels() {
+    let (w, h) = (40, 20);
+    let line = |px: f64| {
+        let mut out = halves(w, h, w / 2, grey(100), grey(240));
+        fx("artistic.posterEdges", json!({})).apply(&mut out, w, h, &PixelSpace { px, to_doc: Affine::scale(px), ..space(w, h) });
+        at(&out, w, w / 2 - 1, h / 2)[0]
+    };
+    let (fine, coarse, flat) = (line(3.4), line(10.0), 96);
+    assert!(fine + 10 < coarse && coarse + 10 < flat, "{fine} and {coarse}");
+}
+
+#[test]
+fn poster_edges_outlines_an_object_inside_its_shape() {
+    let src = image(40, 40, |x, y| if (8..32).contains(&x) && (8..32).contains(&y) { grey(200) } else { [0; 4] });
+    let out = run("artistic.posterEdges", json!({"edgeIntensity": 10}), &src, 40, 40);
+    let line = (8..12).map(|x| at(&out, 40, x, 20)[0]).min().unwrap_or(255);
+    assert!(line < 90 && at(&out, 40, 20, 20)[0] > 180, "{line} and {:?}", at(&out, 40, 20, 20));
+}
+
+#[test]
+fn underpainting_softens_edges_and_leaves_out_narrow_marks() {
+    let edge = halves(100, 60, 50, grey(40), grey(220));
+    let turning = |brush: f64| {
+        let out = row(&run("artistic.underpainting", json!({"brushSize": brush, "relief": 0}), &edge, 100, 60), 100);
+        out.iter().filter(|v| (45..215).contains(*v)).count()
+    };
+    let (small, large) = (turning(6.0), turning(40.0));
+    assert!(small >= 15 && large > small + 8, "{small} and {large}");
+    let line = image(60, 60, |x, _| grey(if (29..31).contains(&x) { 40 } else { 220 }));
+    let out = run("artistic.underpainting", json!({}), &line, 60, 60);
+    assert!(out.as_chunks::<4>().0.iter().all(|p| *p == grey(220)), "a line narrower than the brush goes");
+}
+
+#[test]
+fn drawn_filters_keep_coverage_and_paint_nothing_outside() {
+    // A disc with a half covered rim.
+    let src = image(60, 60, |x, y| match (x as f64 - 29.5).hypot(y as f64 - 29.5) {
+        d if d < 18.0 => [180, 90, 40, 255],
+        d if d < 22.0 => [20, 45, 80, 128],
+        _ => [0; 4],
+    });
+    for id in FILTERS {
+        let out = run(id, json!({}), &src, 60, 60);
+        assert_ne!(out, src, "{id}");
+        for (o, s) in out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0) {
+            assert!(o[3] == s[3] && o[..3].iter().all(|v| *v <= o[3]), "{id}: {s:?} became {o:?}");
+        }
+        assert_eq!(fx(id, json!({})).outset(Rect::new(0.0, 0.0, 40.0, 30.0)), 0.0, "{id}");
+    }
+}
+
+#[test]
+fn drawn_filters_survive_odd_spaces() {
+    let farthest: [(&str, Value); 6] = [
+        ("artistic.coloredPencil", json!({"pencilWidth": 24, "strokePressure": 15})),
+        ("artistic.neonGlow", json!({"glowSize": -24, "glowBrightness": 50})),
+        ("artistic.plasticWrap", json!({"highlightStrength": 20, "detail": 0, "smoothness": 15})),
+        ("artistic.posterEdges", json!({"edgeThickness": 10, "edgeIntensity": 0})),
+        ("artistic.roughPastels", json!({"strokeLength": 40, "scaling": 50, "relief": 50})),
+        ("artistic.underpainting", json!({"brushSize": 40, "textureCoverage": 40, "relief": 50})),
+    ];
+    for (id, params) in farthest {
+        survives(id, &[json!({}), params]);
+    }
+}
+
+/// A part of a picture with the margin [`PixelFx::reach`] asks for draws as it does in the whole.
+#[test]
+fn drawn_filters_read_no_farther_than_their_reach() {
+    let (w, h) = (260, 200);
+    let art = |x: usize, y: usize| {
+        let v = ((x * x / 9 + y * 7) % 251) as u8;
+        match (x / 23 + y / 17) % 3 {
+            0 => [v, 90, 200, 255],
+            _ if (x / 11).is_multiple_of(2) => [40, v, 60, 255],
+            _ => [230, 220, v / 2, 255],
+        }
+    };
+    for (id, p) in [
+        ("artistic.coloredPencil", json!({"pencilWidth": 8})),
+        ("artistic.neonGlow", json!({"glowSize": -9})),
+        ("artistic.posterEdges", json!({"edgeThickness": 10})),
+        ("artistic.roughPastels", json!({"strokeLength": 0})),
+        ("artistic.roughPastels", json!({"strokeLength": 30})),
+        ("artistic.underpainting", json!({"brushSize": 40})),
+    ] {
+        let f = fx(id, p.clone());
+        let far = f.reach(1.0).unwrap().ceil() as usize;
+        let mut whole = image(w, h, art);
+        f.apply(&mut whole, w, h, &space(w, h));
+        let (left, top, wide, high) = (120 - far, 100 - far, 20 + 2 * far, 10 + 2 * far);
+        let mut part = image(wide, high, |x, y| art(x + left, y + top));
+        f.apply(&mut part, wide, high, &PixelSpace { to_doc: Affine::translate((left as f64, top as f64)), ..space(w, h) });
+        for (x, y) in (100..110).flat_map(|y| (120..140).map(move |x| (x, y))) {
+            let (a, b) = (at(&whole, w, x, y), at(&part, wide, x - left, y - top));
+            assert!((0..3).all(|c| a[c].abs_diff(b[c]) <= 1), "{id} {p} at ({x}, {y}): {a:?} and {b:?}");
+        }
+    }
+}
