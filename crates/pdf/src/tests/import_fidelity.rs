@@ -1877,6 +1877,7 @@ fn an_image_mask_in_an_alpha_soft_mask_counts_where_its_gradient_paints() {
     m.art.walk(&mut |n| art.push(n.clone()));
     let filled = art.iter().find_map(|n| n.appearance.fill()).expect("the gradient's area");
     let Paint::Gradient(g) = &filled.paint else { panic!("{:?}", filled.paint) };
+    assert!(g.gradient.stops.len() > 1);
     assert!(g.gradient.stops.iter().all(|s| s.color.to_rgb() == [1.0; 3]), "white, whatever its colors");
     assert!(art.iter().any(|n| matches!(n.kind, NodeKind::Path { clipping: true, .. })), "cut at its ends");
     let inner = art.iter().find_map(|n| n.extras().mask.as_deref()).expect("the image mask");
