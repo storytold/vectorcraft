@@ -196,6 +196,23 @@ fn a_font_two_documents_use_stays_until_both_close() {
     assert!(!available(&mut s, family));
 }
 
+/// The document a batch places a file in keeps the font next to that file that its type is drawn in.
+#[test]
+fn a_batch_that_places_a_file_keeps_the_font_next_to_it() {
+    let family = "Beside Batch Placed Sans";
+    let dir = TempDir::new("beside-batch-placed");
+    let (folder, _) = package(&dir, "pkg", family, &[("Placed.ttf", &font(family, "Version 1.000"))]);
+    let mut s = Session::new();
+    s.execute("prefs.set", &json!({"key": "loadDocumentFonts", "value": true})).unwrap();
+    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+    let batch = json!({"folder": folder, "placeInSameDocument": true, "commands": [{"command": "object.unlockAll"}]});
+    let r = s.execute("action.batch", &batch).unwrap();
+    assert_eq!((&r["count"], &r["failed"]), (&json!(1), &json!(0)), "{r}");
+    assert_eq!(s.documents().len(), 1, "the file is closed");
+    assert_eq!(status(&mut s, family), "exact");
+    assert_eq!(files(&mut s), [folder.join("Fonts").join("Placed.ttf")]);
+}
+
 #[test]
 fn of_two_files_of_one_name_the_reply_says_which_is_used() {
     let family = "Beside Twin Sans";

@@ -3622,8 +3622,12 @@ fn placed_threads_in_a_carried_font_become_separate_frames() {
     assert!(!imported_frame(&doc, a).file_fonts_in_use().is_empty());
     let nodes: Vec<_> = doc.layers[0].children().unwrap().iter().map(|n| (**n).clone()).collect();
 
-    let (_, threads) = crate::cmd::place::copies(&mut Document::new(600.0, 300.0), &nodes, &doc.text_threads);
+    assert!(imported_frame(&doc, b).first_para_continues, "the second frame starts inside the paragraph");
+
+    let (copies, threads) = crate::cmd::place::copies(&mut Document::new(600.0, 300.0), &nodes, &doc.text_threads);
     assert!(threads.is_empty(), "{threads:?}");
+    let continues = |node: &Node| matches!(&node.kind, NodeKind::Text(t) if t.first_para_continues);
+    assert!(!copies.iter().any(|copy| continues(copy)), "each separate frame starts a paragraph");
 
     let mut installed = nodes;
     for node in &mut installed {

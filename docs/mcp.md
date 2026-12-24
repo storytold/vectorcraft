@@ -15120,11 +15120,16 @@ VectorCraft's own:
   or layer that has an effect or a gradient fitted to its bounds, or in an Objects on Path group, so the art looks the
   same. Threaded type stays threaded, as with `file.place` without `link` and with `links.embed`; a frame that is left
   out splits its thread, and frames drawn in a font embedded in the file become separate frames that keep their text
-  and font.
+  and font. Such a frame starts a paragraph of its own, so a frame whose text went on from the frame before can show
+  that paragraph's first-line indent and list marker. Type drawn in a font from the Fonts folder next to the file
+  (`loadDocumentFonts`) keeps that font: the document uses it from the folder. When the Fonts folders of two files
+  hold different versions of one font, type that names no version is drawn in the one loaded first, also while the
+  steps play on the later file.
 - The groups go on top of the active layer, in the order of the files. Each one is centered on the document's first
-  artboard, as `file.place` centers art without `at`. They are selected after the batch.
+  artboard, as `file.place` centers art without `at`. They are selected after the batch. Once a step runs Undo or Redo
+  in that document, a group that a step renamed or changed into another kind of object is left out of the selection.
 - All the groups are one undo step named by `label`, together with any edits the steps make to that document. A batch
-  that places nothing adds no undo step.
+  that places nothing and whose steps don't edit that document adds no undo step.
 - A file with no art to place, with art or opacity-mask art that would lie outside the canvas, whose document a step
   closed, or that opens only as the embedded preview of an Affinity file gives an `error` like any other failed file:
   `stopOnError` applies to it, and `errorLogPath` logs it. When a step closes the document the files go into, or a

@@ -682,8 +682,10 @@ struct SameDocument {
     reverts: u64,
     /// The document opened for the file being played, until it is closed.
     source: std::cell::Cell<Option<u64>>,
-    /// The groups placed so far, in the order of the files.
-    placed: std::cell::RefCell<Vec<vectorcraft_doc::NodeId>>,
+    /// The groups placed so far and their names, in the order of the files.
+    placed: std::cell::RefCell<Vec<(vectorcraft_doc::NodeId, String)>>,
+    /// The document's [`crate::DocState::history_restores`] when `placed` was last checked.
+    restores: std::cell::Cell<u64>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -700,7 +702,8 @@ impl SameDocument {
         }
         let st = s.doc()?;
         st.target_parent()?;
-        Ok(Self { uid: st.uid, reverts: st.reverts, source: Default::default(), placed: Default::default() })
+        let restores = std::cell::Cell::new(st.history_restores);
+        Ok(Self { uid: st.uid, reverts: st.reverts, source: Default::default(), placed: Default::default(), restores })
     }
 
     /// Makes the document the active one again. An error when a step closed or reverted it.
@@ -724,10 +727,24 @@ impl SameDocument {
         }
     }
 
-    /// Closes the document opened for the source file at `path` without saving it and, when the
-    /// steps played on it (`played`: the file's row), adds its art to the document as a group named
-    /// after the file. The row then gives the group's id as `placed`. `warnings` are those of
-    /// opening the file.
+    /// The ids of the groups placed so far, for [`crate::cmd::place::add_group`]. Once an Undo or Redo
+    /// in the document `st` has restored another state, a new object may have taken a group's id, so
+    /// only a group with the name that was placed counts then.
+    fn still_placed(&self, st: &crate::DocState) -> Vec<vectorcraft_doc::NodeId> {
+        let mut placed = self.placed.borrow_mut();
+        if self.restores.replace(st.history_restores) != st.history_restores {
+            placed.retain(|(id, name)| {
+                let same = |n: &vectorcraft_doc::Node| matches!(n.kind, vectorcraft_doc::NodeKind::Group { .. }) && n.name.as_ref() == Some(name);
+                st.doc.node(*id).is_some_and(same)
+            });
+        }
+        placed.iter().map(|(id, _)| *id).collect()
+    }
+
+    /// When the steps played on the document opened for the source file at `path` (`played`: the
+    /// file's row), adds its art to the document as a group named after the file. The row then gives
+    /// the group's id as `placed`. The file's document is closed without saving it either way.
+    /// `warnings` are those of opening the file.
     fn place(&self, s: &mut Session, label: &str, path: &str, warnings: &[String], played: Result<Value>) -> Result<Value> {
         const C: &str = "action.batch";
         let art = played.and_then(|row| {
@@ -739,15 +756,19 @@ impl SameDocument {
             let group = crate::cmd::place::document_group(file, &super::file_name(path), warnings, C)?;
             Ok((row, group))
         });
-        let closed = self.close_source(s);
         let active = self.activate(s);
-        let (mut row, group) = art?;
-        closed?;
-        active?;
-        let id = crate::cmd::place::add_group(s, label, group, &self.placed.borrow(), C)?;
-        self.placed.borrow_mut().push(id);
-        row["placed"] = json!(id.0);
-        Ok(row)
+        let placed = art.and_then(|(mut row, group)| {
+            active?;
+            let before = self.still_placed(s.doc()?);
+            let id = crate::cmd::place::add_group(s, label, group, &before, C)?;
+            self.placed.borrow_mut().push((id, super::file_name(path)));
+            row["placed"] = json!(id.0);
+            Ok(row)
+        });
+        // Closed after its art went in: the document then keeps the fonts from the file's own Fonts
+        // folder that the art is drawn in.
+        self.close_source(s)?;
+        placed
     }
 }
 
@@ -3084,6 +3105,47 @@ mod tests {
         s.doc_mut().unwrap().reverts += 1;
         let error = same.activate(&mut s).unwrap_err().to_string();
         assert!(error.contains("the action reverted the document"), "{error}");
+    }
+
+    /// Opens the file at `path` and places its art through `same`, as the batch does → the group's id.
+    fn place_file(s: &mut Session, same: &SameDocument, path: &std::path::Path) -> vectorcraft_doc::NodeId {
+        let path = path.to_string_lossy();
+        s.execute("document.open", &json!({"path": path})).unwrap();
+        same.source.set(Some(s.active().unwrap().uid));
+        let row = same.place(s, "Icons", &path, &[], Ok(json!({}))).unwrap();
+        vectorcraft_doc::NodeId(row["placed"].as_u64().unwrap())
+    }
+
+    /// An object that took the id of a group that Undo removed is not selected with the groups
+    /// placed since. A group that Redo brought back is, also when it was moved.
+    #[test]
+    fn batch_placing_selects_only_its_own_groups_after_undo() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-undone");
+        let (a, b) = (write_svg(&dir, "a.svg", "#f00"), write_svg(&dir, "b.svg", "#0f0"));
+        for redo in [false, true] {
+            let mut s = target();
+            let same = SameDocument::active(&mut s, "action.batch").unwrap();
+            let first = place_file(&mut s, &same, &a);
+            s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+            if redo {
+                s.execute("edit.redo", &json!({})).unwrap();
+            } else {
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert!(s.active().unwrap().doc.node(first).is_none());
+                let square = json!({"x": 0, "y": 0, "width": 20, "height": 20});
+                for _ in 0..10 {
+                    if s.active().unwrap().doc.node(first).is_none() {
+                        s.execute("shape.rectangle", &square).unwrap();
+                    }
+                }
+            }
+            assert!(s.active().unwrap().doc.node(first).is_some(), "the id is in use again");
+            let second = place_file(&mut s, &same, &b);
+            let expected = if redo { vec![first, second] } else { vec![second] };
+            assert_eq!(s.active().unwrap().selection.objects, expected, "redo: {redo}");
+            assert_eq!(s.documents().len(), 1, "the files are closed");
+        }
     }
 
     /// The frames of a thread are one thread in the document they are placed in, by a batch, by
