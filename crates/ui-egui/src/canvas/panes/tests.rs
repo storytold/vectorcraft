@@ -858,6 +858,40 @@ fn each_window_outlines_the_selection_of_its_own_document() {
     assert!(app.canvas.pane_memos.is_empty(), "no window shows a pane");
 }
 
+/// Two windows of one document at different zooms each keep their selection's marks and the mesh drawn from them: frames
+/// that change nothing build neither, while another document is current and while one of the two windows is.
+#[test]
+fn windows_of_one_document_keep_the_marks_each_draws() {
+    let mut app = app_with(2);
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let made = app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 80})).unwrap();
+    app.run("select.set", json!({"ids": [made["id"]]})).unwrap();
+    app.select_tool("directSelection");
+    app.run("window.newWindow", json!({})).unwrap();
+    app.run("window.arrange.tile", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    rested(&mut app, &ctx);
+    crate::doc_windows::view_mut(&mut app, (0, 1)).unwrap().zoom *= 2.0;
+    let built = || {
+        use crate::canvas::selection::tests::{MARKS_BUILT, MESHES_BUILT};
+        (MARKS_BUILT.with(std::cell::Cell::get), MESHES_BUILT.with(std::cell::Cell::get))
+    };
+    for current in [1, 0] {
+        app.run("document.activate", json!({"index": current})).unwrap();
+        let start = built();
+        rested(&mut app, &ctx);
+        let before = built();
+        if current == 1 {
+            assert!(before.1 > start.1, "the windows draw meshes of the selection's marks");
+        }
+        rested(&mut app, &ctx);
+        assert_eq!(built(), before, "document {current} current: frames that change nothing");
+    }
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    rested(&mut app, &ctx);
+    assert_eq!((app.canvas.pane_memos.len(), app.canvas.window_memos.len()), (1, 2), "one set for the document, one for each of its windows");
+}
+
 /// A pane draws its document through its own view's Outline or Preview: the white pasteboard and the registration points
 /// of symbol instances show in the window whose view is in Outline, and only there.
 #[test]

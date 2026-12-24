@@ -133,6 +133,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.session.active().is_none() {
         app.canvas.selection_marks = None;
         app.canvas.pane_memos.clear();
+        app.canvas.window_memos.clear();
         marks::release_text_marks(app);
         crate::panels::retain_task_bar_paint_popover(app, ui, false, false);
     }

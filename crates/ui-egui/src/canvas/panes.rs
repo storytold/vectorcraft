@@ -409,7 +409,7 @@ pub(crate) fn catch_waiting(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// Window `w`'s [`Slot`].
-fn slot(app: &VectorcraftApp, (i, n): Win) -> Option<Slot> {
+pub(super) fn slot(app: &VectorcraftApp, (i, n): Win) -> Option<Slot> {
     app.session.documents().get(i).map(|d| (d.uid, n))
 }
 
@@ -531,18 +531,18 @@ fn show_body(app: &mut VectorcraftApp, ui: &mut Ui, w: Win, cell: egui::Rect, ki
     super::show_document(app, &mut child, w, kind)
 }
 
-/// Whether a pane shows the open document `uid` while another document is current: a pane of Tile, a floating window, or
-/// the main window behind a floating current one.
-pub(super) fn shows_pane_of(app: &VectorcraftApp, uid: u64) -> bool {
-    let at = |i: usize| app.session.documents().get(i).is_some_and(|st| st.uid == uid);
-    let Some(open) = (0..app.session.documents().len()).find(|i| at(*i)) else { return false };
-    if app.session.active_index() == Some(open) {
+/// Whether a pane shows the window of `slot`, which is open and not the current one: a pane of Tile, a floating window,
+/// or the main window behind a floating current one.
+pub(super) fn shows_pane_of(app: &VectorcraftApp, slot: Slot) -> bool {
+    let Some(open) = app.session.documents().iter().position(|st| st.uid == slot.0) else { return false };
+    let win = (open, slot.1);
+    if crate::doc_windows::current(app) == Some(win) {
         return false;
     }
     let tiled = &app.canvas.panes.last_slots;
-    app.ui.floating.iter().any(|w| w.uid == uid)
-        || tiled.iter().flatten().any(|slot| slot.0 == uid)
-        || (tiled.is_empty() && crate::doc_windows::tab_window(app).is_some_and(|(i, _)| i == open))
+    app.ui.floating.iter().any(|w| (w.uid, w.view) == slot)
+        || tiled.contains(&Some(slot))
+        || (tiled.is_empty() && crate::doc_windows::tab_window(app) == Some(win))
 }
 
 /// The pane of window `w` (document `i`'s view `n`), not the current one, in `cell`: its picture

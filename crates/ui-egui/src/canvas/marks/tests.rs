@@ -182,6 +182,57 @@ fn a_document_without_a_pane_keeps_no_pane_memos() {
     assert!(uids(&app).is_empty(), "the second document is only under its tab");
 }
 
+/// Two windows of one document that show different type each keep the hidden characters and the spelling lines of their
+/// own type from pass to pass, while another document is current and while one of the two windows is.
+#[test]
+fn windows_of_one_document_keep_the_marks_of_the_type_each_shows() {
+    type Laid = (NodeId, Arc<Vec<PlacedMark>>, Underlines);
+    let mut app = app();
+    let ids = [text(&mut app, 20, 60, "qzxv one"), text(&mut app, 3000, 60, "qzxv two")];
+    app.run("window.newWindow", json!({})).unwrap();
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("window.arrange.floatAllInWindows", json!({})).unwrap();
+    app.ui.view.hidden_chars = true;
+    app.ui.view.auto_spell_check = true;
+    let mut far = view();
+    far.center.x += 2980.0;
+    let shown = [((0, 1), view()), ((0, 2), far)];
+    let uid = app.session.documents()[0].uid;
+    // The marks window `win` keeps, with the inputs they were laid out with: other tests change the fonts.
+    let kept = |app: &VectorcraftApp, win: Win| -> (Vec<Laid>, _) {
+        let (hidden, spelling) = if crate::doc_windows::current(app) == Some(win) {
+            (&app.canvas.hidden_chars, &app.canvas.spelling)
+        } else {
+            let memos = &app.canvas.window_memos[&(uid, win.1)];
+            (&memos.hidden_chars, &memos.spelling)
+        };
+        let laid = hidden.marks.iter().map(|(id, (_, marks))| (*id, marks.clone(), spelling.lines[id].1.clone())).collect();
+        (laid, (hidden.inputs.clone(), spelling.inputs.clone()))
+    };
+    let pass = |app: &mut VectorcraftApp| {
+        for (win, view) in &shown {
+            with_memos_of(app, *win, |app| _ = marks_in(app, view, *win));
+        }
+        shown.map(|(win, _)| kept(app, win))
+    };
+    for current in [1, 0] {
+        app.run("document.activate", json!({"index": current})).unwrap();
+        let (before, after) = (0..100)
+            .find_map(|_| {
+                let (before, after) = (pass(&mut app), pass(&mut app));
+                before.iter().zip(&after).all(|(a, b)| a.1 == b.1).then_some((before, after))
+            })
+            .expect("the fonts settle");
+        for (window, (before, after)) in before.iter().zip(&after).enumerate() {
+            let [(was, hidden, lines)] = &before.0[..] else { panic!("window {window} keeps the marks of one text object") };
+            let [(now, hidden_now, lines_now)] = &after.0[..] else { panic!("window {window} keeps the marks of one text object") };
+            assert_eq!([*was, *now], [ids[window]; 2], "document {current} current: the text object of window {window}");
+            assert!(Arc::ptr_eq(hidden, hidden_now), "document {current} current: window {window} keeps its hidden characters");
+            assert!(Arc::ptr_eq(lines, lines_now), "document {current} current: window {window} keeps its spelling lines");
+        }
+    }
+}
+
 /// The type in a pane is laid out with its own document's composite fonts, not with the ones of the same name in the
 /// current document.
 #[test]

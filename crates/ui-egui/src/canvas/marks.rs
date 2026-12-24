@@ -178,56 +178,81 @@ pub(crate) fn release_text_marks(app: &mut VectorcraftApp) {
     app.canvas.text_nodes = TextNodes::default();
 }
 
-/// The memos of [`crate::CanvasCache`] the marks of one document are drawn from, for a document that a pane shows
+/// The memos of [`crate::CanvasCache`] that depend on what one window shows, for a window other than the current one
+/// ([`with_memos_of`]): two windows of one document can show different parts of it.
+#[derive(Default)]
+pub(crate) struct WindowMemos {
+    hidden_chars: HiddenChars,
+    spelling: SpellingMarks,
+    selection_marks: Option<super::selection::SelectionMarks>,
+}
+
+impl WindowMemos {
+    /// Exchanges these memos with the ones in `canvas`.
+    fn swap(&mut self, canvas: &mut crate::CanvasCache) {
+        use std::mem::swap;
+        swap(&mut self.hidden_chars, &mut canvas.hidden_chars);
+        swap(&mut self.spelling, &mut canvas.spelling);
+        swap(&mut self.selection_marks, &mut canvas.selection_marks);
+    }
+}
+
+/// The memos of [`crate::CanvasCache`] that every window of one document shares, for a document that a pane shows
 /// while another one is current ([`with_memos_of`]).
 #[derive(Default)]
 pub(crate) struct PaneMemos {
-    hidden_chars: HiddenChars,
-    spelling: SpellingMarks,
     text_nodes: TextNodes,
     slices: Option<crate::SliceCache>,
     print_tiling: Option<crate::PrintTilingCache>,
     print_tiling_failed: Option<crate::print::PpdInstant>,
     print_ppd_watch: crate::print::PpdWatch,
     selection_bounds: Option<((u64, u64), Option<Rect>)>,
-    selection_marks: Option<super::selection::SelectionMarks>,
 }
 
 impl PaneMemos {
     /// Exchanges these memos with the ones in `canvas`.
     fn swap(&mut self, canvas: &mut crate::CanvasCache) {
         use std::mem::swap;
-        swap(&mut self.hidden_chars, &mut canvas.hidden_chars);
-        swap(&mut self.spelling, &mut canvas.spelling);
         swap(&mut self.text_nodes, &mut canvas.text_nodes);
         swap(&mut self.slices, &mut canvas.slices);
         swap(&mut self.print_tiling, &mut canvas.print_tiling);
         swap(&mut self.print_tiling_failed, &mut canvas.print_tiling_failed);
         swap(&mut self.print_ppd_watch, &mut canvas.print_ppd_watch);
         swap(&mut self.selection_bounds, &mut canvas.selection_bounds);
-        swap(&mut self.selection_marks, &mut canvas.selection_marks);
     }
 }
 
-/// Runs `draw` with the memos of window `win`'s document in [`crate::CanvasCache`]. The current document's memos stay
-/// there; every other document that a pane shows has a set of its own ([`crate::CanvasCache::pane_memos`]), so that the
-/// pane reuses them from one frame to the next, and its type is laid out with its own composite fonts.
+/// Runs `draw` with the memos of window `win` and of its document in [`crate::CanvasCache`]. The current window's memos
+/// stay there. Every other window that a pane shows has a set of its own ([`crate::CanvasCache::window_memos`]), another
+/// view of the current document too, and every other document one that its windows share
+/// ([`crate::CanvasCache::pane_memos`]), so that a pane reuses them from one frame to the next. The type of a document
+/// that is not current is laid out with its own composite fonts.
 pub(super) fn with_memos_of(app: &mut VectorcraftApp, win: Win, draw: impl FnOnce(&mut VectorcraftApp)) {
-    if !app.canvas.pane_memos.is_empty() {
-        let mut kept = std::mem::take(&mut app.canvas.pane_memos);
-        kept.retain(|uid, _| super::panes::shows_pane_of(app, *uid));
-        app.canvas.pane_memos = kept;
+    if !app.canvas.window_memos.is_empty() {
+        let mut windows = std::mem::take(&mut app.canvas.window_memos);
+        windows.retain(|slot, _| super::panes::shows_pane_of(app, *slot));
+        let current = app.session.active().map(|st| st.uid);
+        app.canvas.pane_memos.retain(|uid, _| Some(*uid) != current && windows.keys().any(|slot| slot.0 == *uid));
+        app.canvas.window_memos = windows;
     }
-    let other = app.session.documents().get(win.0).filter(|_| !super::shows_current(app, win));
-    let Some(st) = other else { return draw(app) };
-    let uid = st.uid;
-    // The database holds the current document's composite fonts.
-    let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&st.doc.composite_fonts);
-    let mut memos = app.canvas.pane_memos.remove(&uid).unwrap_or_default();
-    memos.swap(&mut app.canvas);
-    draw(app);
-    memos.swap(&mut app.canvas);
-    app.canvas.pane_memos.insert(uid, memos);
+    let pane = super::panes::slot(app, win).filter(|_| crate::doc_windows::current(app) != Some(win));
+    let Some(slot) = pane else { return draw(app) };
+    let mut window = app.canvas.window_memos.remove(&slot).unwrap_or_default();
+    window.swap(&mut app.canvas);
+    match app.session.documents().get(win.0).filter(|_| !super::shows_current(app, win)) {
+        Some(st) => {
+            // The database holds the current document's composite fonts.
+            let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&st.doc.composite_fonts);
+            let mut document = app.canvas.pane_memos.remove(&slot.0).unwrap_or_default();
+            document.swap(&mut app.canvas);
+            draw(app);
+            document.swap(&mut app.canvas);
+            app.canvas.pane_memos.insert(slot.0, document);
+        }
+        None => draw(app),
+    }
+    window.swap(&mut app.canvas);
+    app.canvas.window_memos.insert(slot, window);
 }
 
 /// [`marks_in`] the current window.

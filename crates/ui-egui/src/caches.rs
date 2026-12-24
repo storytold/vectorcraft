@@ -186,6 +186,9 @@ pub struct CanvasCache {
     /// By document uid: what the panes of the documents other than the current one draw their marks from
     /// ([`canvas::marks::PaneMemos`]).
     pub(crate) pane_memos: HashMap<u64, canvas::marks::PaneMemos>,
+    /// By document uid and view number: what the windows other than the current one draw their marks from, for the part
+    /// of the document each shows ([`canvas::marks::WindowMemos`]).
+    pub(crate) window_memos: HashMap<(u64, u32), canvas::marks::WindowMemos>,
     /// [`VectorcraftApp::content_bounds_of`] for (document uid, revision), one entry for each open document.
     pub content_bounds: Vec<((u64, u64), Option<craft_geom::Rect>)>,
     /// Drawing snapshots corresponding to the values in `content_bounds`.
