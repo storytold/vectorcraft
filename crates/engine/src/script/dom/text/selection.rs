@@ -50,8 +50,6 @@ const SEVERAL_FRAMES: &str = "a text selection is in one text frame or is the wh
 const APART: &str = "addToDocument: the range does not touch the selected text, and only one range of text can be selected";
 /// The error for `deSelect` on the middle of the selected text.
 const MIDDLE: &str = "deSelect: the range is in the middle of the selected text, and only one range of text can be selected";
-/// The error of Copy and Cut while text is selected.
-const COPY_TEXT: &str = "copying selected text is not available yet; select the text frame to copy it";
 
 /// The selected text for the tool, at the end of the run.
 #[derive(Clone)]
@@ -83,13 +81,13 @@ pub(super) struct Held {
 }
 
 /// The selected text as it is now.
-struct Picked {
-    place: Place,
-    reach: Reach,
+pub(super) struct Picked {
+    pub(super) place: Place,
+    pub(super) reach: Reach,
 }
 
 /// Where the Type tool selects a range of text.
-enum Reach {
+pub(super) enum Reach {
     /// Bytes `start..end` of one frame's text.
     Frame { frame: NodeId, start: usize, end: usize },
     /// The whole text of a story, with the first frame that holds text and the bytes it holds.
@@ -220,7 +218,7 @@ pub(in crate::script::dom) fn end_for_objects(h: &Host) {
 }
 
 /// The selected text of the document `uid` as it is now.
-fn current(h: &Host, uid: u64) -> std::result::Result<Option<Picked>, HostError> {
+pub(super) fn current(h: &Host, uid: u64) -> std::result::Result<Option<Picked>, HostError> {
     follow(h)?;
     let Some(held) = h.dom.text.selected.borrow().clone().filter(|held| held.uid == uid) else { return Ok(None) };
     let place = match place_of(h, &held.range) {
@@ -241,7 +239,7 @@ fn current(h: &Host, uid: u64) -> std::result::Result<Option<Picked>, HostError>
 
 /// What selecting text does with the objects selected already.
 #[derive(Clone, Copy, PartialEq)]
-enum Others {
+pub(super) enum Others {
     /// They are deselected.
     Drop,
     /// They stay selected.
@@ -252,7 +250,7 @@ enum Others {
 
 /// Selects bytes `start..end` of the story's text `w` is of and the text frame, and does what
 /// `others` says with the objects selected already.
-fn hold(h: &Host, w: &Whole, start: usize, end: usize, others: Others) -> std::result::Result<(), HostError> {
+pub(super) fn hold(h: &Host, w: &Whole, start: usize, end: usize, others: Others) -> std::result::Result<(), HostError> {
     let doc = w.item.doc;
     let Some(reach) = reach(h, w, start, end)? else { return Err(HostError::Error(SEVERAL_FRAMES.into())) };
     let range = range_at(h, w, start, end)?;
@@ -264,8 +262,10 @@ fn hold(h: &Host, w: &Whole, start: usize, end: usize, others: Others) -> std::r
         super::super::set_selection(h, doc, ids)?;
     } else {
         let last = h.dom.text.selected.borrow().as_ref().filter(|held| held.uid == doc.uid).map(|held| (held.frame, held.own));
-        if with_doc(h, doc, |_, st| st.selection.objects.contains(&frame)) {
-            own = last.is_some_and(|(f, own)| f == frame && own);
+        // The frame that text is selected in already can be selected through a group it is in.
+        let same = last.filter(|(f, _)| *f == frame);
+        if same.is_some() || with_doc(h, doc, |_, st| st.selection.objects.contains(&frame)) {
+            own = same.is_some_and(|(_, own)| own);
         } else {
             super::super::selection_ids(h, doc, &item)?;
             on_doc(h, doc.uid, false, |h| command(h, "select.add", &json!({"ids": [frame.0]})))?;
@@ -405,17 +405,6 @@ pub(in crate::script::dom) fn assign(h: &Host, doc: Doc, d: &Data) -> Option<Ans
         }
         choose(h, &p, false)
     }))
-}
-
-/// Refuses Copy and Cut while characters of the active document are selected: they act on the
-/// selected objects, also at an insertion point.
-pub(in crate::script::dom) fn check_copy(h: &Host) -> std::result::Result<(), HostError> {
-    let uid = h.session.borrow().active().map(|st| st.uid);
-    let Some(uid) = uid else { return Ok(()) };
-    match current(h, uid)? {
-        Some(Picked { place, .. }) if place.start < place.end => Err(HostError::Error(COPY_TEXT.into())),
-        _ => Ok(()),
-    }
 }
 
 /// The selected text at the end of the run.

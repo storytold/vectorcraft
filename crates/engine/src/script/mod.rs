@@ -1686,8 +1686,11 @@ pub(crate) struct StyleTrail {
     /// For a batch: the uid of the document the run has text selected in, and that document's
     /// selection.
     text_selection: Option<(u64, crate::Selection)>,
-    /// Whether a step of the batch selected or deselected objects of that document.
+    /// Whether a step of the batch changed that document's selection.
     ends_text_selection: bool,
+    /// The uids of the documents a step of the batch chose the selected objects of
+    /// ([`dom::selects_objects`]).
+    objects_chosen: std::collections::HashSet<u64>,
 }
 
 impl StyleTrail {
@@ -1736,16 +1739,23 @@ pub(crate) fn note_style_lists(s: &mut Session) {
 /// After the step `id` of a batch, which ran with `params` and gave `reply`: notes whether the step
 /// ends the text selection of the script that runs the batch ([`dom::after_kept_command`]), as the
 /// same command on its own does. It does when it changed the selection of the text's document, also
-/// when a later step puts it back, or selected the objects that were selected already. A preview's
-/// steps are not noted: a script's preview is canceled, which puts the selection back.
+/// when a later step puts it back, or selected the objects that were selected already. A step that
+/// selects objects is noted also while no text is selected. A preview's steps are not noted: a
+/// script's preview is canceled, which puts the selection back.
 pub(crate) fn note_selecting_step(s: &mut Session, id: &str, params: &Value, reply: &Value) {
-    if !s.script_in_run || s.previewing || s.script_style_trail.ends_text_selection {
+    if !s.script_in_run || s.previewing {
+        return;
+    }
+    if dom::selects_objects(id, params, reply)
+        && let Some(uid) = s.active().map(|st| st.uid)
+    {
+        s.script_style_trail.objects_chosen.insert(uid);
+    }
+    if s.script_style_trail.ends_text_selection {
         return;
     }
     let Some((uid, objects)) = &s.script_style_trail.text_selection else { return };
-    let changed = s.docs.iter().find(|d| d.uid == *uid).is_none_or(|st| st.selection != *objects);
-    let ends = changed || (s.active().is_some_and(|st| st.uid == *uid) && dom::selects_objects(id, params, reply));
-    s.script_style_trail.ends_text_selection = ends;
+    s.script_style_trail.ends_text_selection = s.docs.iter().find(|d| d.uid == *uid).is_none_or(|st| st.selection != *objects);
 }
 
 /// After a step of a batch a script runs, and after each command it runs: notes the swatches,
@@ -3066,6 +3076,12 @@ impl Session {
         self.plugin_events_script_ended(true);
         // The edit of the person's text goes on while text of the same type object is selected.
         let mut user_text = self.script_user_text.take();
+        // Escape still goes back to the tool it went back to before the run when the same tool goes
+        // on in other text of the document: a cut or a paste can move the insertion point to
+        // another frame of the story.
+        let same_tool =
+            |user: &&user_text::UserText| tool.is_none() && user.tool == self.tool_id() && text.as_ref().is_some_and(|text| text.uid == user.uid);
+        let prev_tool = user_text.as_ref().filter(same_tool).map(|user| user.prev_tool.clone());
         if let Some(mut ended) = user_text.take_if(|user| !text.as_ref().is_some_and(|text| user.edits(text))) {
             if objects_chosen {
                 ended.keep_selection();
@@ -3084,7 +3100,12 @@ impl Session {
                     self.give_back_user_text(user_text, &text.selection);
                 }
                 Some(user_text) => self.select_user_text(user_text, &text.selection),
-                None => self.set_tool_option("textSelection", &text.selection),
+                None => {
+                    self.set_tool_option("textSelection", &text.selection);
+                    if let Some(prev_tool) = prev_tool {
+                        self.set_tool_option("prevTool", &prev_tool);
+                    }
+                }
             }
         }
         self.note_text_left();

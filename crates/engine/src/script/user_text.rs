@@ -21,7 +21,7 @@ pub(crate) struct UserText {
     /// The tool's `textSelection` option.
     pub(super) selection: Value,
     /// The tool that ending the edit goes back to (the `prevTool` option).
-    prev_tool: Value,
+    pub(super) prev_tool: Value,
     /// The objects that ending the edit selects again, with Select Newly Drawn Objects off.
     before: Option<DrawingSelection>,
     /// Whether the tool made the type, and ending the edit discards it when it is empty.

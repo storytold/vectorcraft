@@ -5163,8 +5163,8 @@ through `$`:
   number, and at that point or past it the call throws a `RangeError`.
 - `app.copy()`, `app.cut()` and `app.paste()` (https://ai-scripting.docsforadobe.dev/jsobjref/Application/) run
   `edit.copy`, `edit.cut` and `edit.paste` on the active document inside the run's transaction. With nothing selected
-  `copy` and `cut` do nothing, while characters of the active document are selected they throw, and with the clipboard empty `paste` does nothing; `paste` with no document open throws
-  `No active document`. VectorCraft's own rules: `paste` takes what VectorCraft's clipboard holds (a Copy or Cut in
+  `copy` and `cut` do nothing, and with the clipboard empty `paste` does nothing; `paste` with no document open throws
+  `No active document`. While text of the active document is selected, the three act on that text ("Selected text" below). VectorCraft's own rules: `paste` takes what VectorCraft's clipboard holds (a Copy or Cut in
   VectorCraft, or what the last Paste took from another app), not art another app copied since. A run that finishes
   after a Copy or Cut (these functions, or `edit.copy`, `edit.cut`, `artboard.copy` or `artboard.cut` through
   `vc.run`, also inside `command.batch` or an action), with the clipboard still holding what the Copy or Cut put
@@ -5750,7 +5750,7 @@ through `$`:
   belongs only to an empty range there. A range keeps its place while the script edits the frame
   through these objects: an edit before it moves it, an edit over one of its ends takes that end to the edge of the
   edit's new text, so a range the edit covers holds the new text, and an insertion at one of its ends joins it, except text
-  that `duplicate` or `move` puts there. When a
+  that `duplicate`, `move` or `app.paste` puts there. When a
   member finds the frame's text different from the text these objects last saw, because `vc.run` or an undo changed
   it, a range made before throws `Stale text range`, and so does its `typename`; a change that was reversed before
   that read leaves the text as the range knew it, and the range keeps working. After `file.revert`, a range made
@@ -5816,12 +5816,26 @@ through `$`:
   progress is applied to the document first, as its own undo step. New point type that is still empty is removed before
   the script starts, as when its edit ends. The text counts toward the data a run can pass. When the script does
   not select other text or end the selection, and chooses no tool, the same tool has the text selected after the run, with
-  the caret at the same end. When the person has chosen another tool while the script ran, or no text of that text frame
-  is selected any more, the text's edit ends as it does when the person chooses another tool. A run that fails
-  leaves the person's text selection as it was. In a document in the back, `selection` lists objects until the script
-  selects text there. Commands run with `vc.run` act on the selected objects, and `app.copy()` and `app.cut()` throw
-  while characters of the active document are selected, by the script or by the person; at an insertion point they take
-  the selected objects.
+  the caret at the same end. When no text of that text frame is selected any more, the text's edit ends as it does when
+  the person chooses another tool. It also ends when the person has chosen a tool while the script ran, unless the script
+  has selected text of that frame itself or left an insertion point there with `app.cut()` or `app.paste()`. A run that
+  fails leaves the person's text selection as it was. In a document in the back, `selection` lists objects until the
+  script selects text there. Commands run with `vc.run` act on the selected objects.
+- `app.copy()`, `app.cut()` and `app.paste()` while text of the active document is selected, by the script or by the
+  person (https://ai-scripting.docsforadobe.dev/jsobjref/Application/), follow Copy, Cut and Paste in the Type Tool.
+  VectorCraft's own rules: `copy` takes the selected characters with their character and paragraph attributes. `cut`
+  also takes them out of the text and leaves an insertion point there. At an insertion point both do nothing and the
+  clipboard keeps what it holds. `paste` puts the clipboard's text in place of the selected characters, or at the
+  insertion point, and leaves an insertion point after it. Characters keep the attributes they were copied with, unless
+  the `pasteTextFormatting` preference is `plain`. With `plain`, and for the text of type copied as objects, the pasted
+  text takes the attributes of the text it is put into and has no inline graphics, and nothing is pasted when no text is
+  left. A text range that starts or ends at the insertion point does not take the pasted text in. An insertion point that
+  would be in a text frame that cannot be selected is at the start or the end of the text of the frame that was edited,
+  and the next `paste` goes there. The clipboard holds what was copied last, objects or characters, and `paste` of
+  other art, artboards or ruler guides runs `edit.paste`, which ends the text selection. `cut` and `paste` over a whole
+  story throw `Cannot edit TextFrame` and change nothing when one of the text frames that hold its text is hidden,
+  locked or on a locked artboard. Copied and pasted text counts toward the limit on data a run may pass before it is
+  copied.
 - `Document.characterStyles` and `Document.paragraphStyles`
   (https://ai-scripting.docsforadobe.dev/jsobjref/CharacterStyles/,
   https://ai-scripting.docsforadobe.dev/jsobjref/ParagraphStyles/) list the document's styles with `length`, `[i]`,

@@ -397,6 +397,7 @@ fn layer_set_has_selected(h: &Host, a: &[Data]) -> Answer {
     }
     let command_id = if on { "select.add" } else { "select.toggle" };
     on_doc(h, doc.uid, false, |h| command(h, command_id, &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
+    super::text::selection::end_in(h, doc.uid);
     Ok(Data::Undefined)
 }
 

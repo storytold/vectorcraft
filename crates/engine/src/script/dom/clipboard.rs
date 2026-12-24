@@ -4,16 +4,17 @@
 //! transaction.
 //!
 //! VectorCraft's own rules, which the help page does not state: with nothing selected, or no
-//! document open, `copy` and `cut` do nothing; while characters of the active document
-//! are selected they throw, since they copy objects; with the clipboard empty `paste` does nothing; and
-//! `paste` with no document open throws `No active document`. `paste` takes the session's
-//! clipboard, not art another app copied since. A run that finishes after a Copy or Cut, by any
-//! command, with the clipboard still holding what it copied, reports `copied`, and the desktop app
-//! then offers the clipboard to other apps.
+//! document open, `copy` and `cut` do nothing; while text is selected, by the script
+//! (`TextRange.select`) or by the person, the three act on that text ([`super::text::clip`]); with
+//! the clipboard empty `paste` does nothing; and `paste` with no document open throws
+//! `No active document`. `paste` takes the session's clipboard, not art another app copied since. A
+//! run that finishes after a Copy or Cut, by any command, with the clipboard still holding what it
+//! copied, reports `copied`, and the desktop app then offers the clipboard to other apps.
 
 use serde_json::json;
 use vectorcraft_js::{Data, HostError};
 
+use super::text::clip;
 use super::{Answer, Described, Host, Link, NO_ACTIVE_DOCUMENT, command, method, named, returns};
 
 /// The clipboard functions of `Application`.
@@ -27,7 +28,6 @@ pub(super) fn app_members(link: &Link) -> Vec<Described> {
 
 /// Runs `id` when the active document has something it acts on.
 fn on_selection(h: &Host, id: &str) -> Answer {
-    super::text::selection::check_copy(h)?;
     let ready = crate::cmd::has_selection_guides_or_artboard_tool(&h.session.borrow()).is_ok();
     if ready {
         command(h, id, &json!({}))?;
@@ -36,11 +36,11 @@ fn on_selection(h: &Host, id: &str) -> Answer {
 }
 
 fn copy(h: &Host, _: &[Data]) -> Answer {
-    on_selection(h, "edit.copy")
+    if clip::copy(h)? { Ok(Data::Undefined) } else { on_selection(h, "edit.copy") }
 }
 
 fn cut(h: &Host, _: &[Data]) -> Answer {
-    on_selection(h, "edit.cut")
+    if clip::cut(h)? { Ok(Data::Undefined) } else { on_selection(h, "edit.cut") }
 }
 
 fn paste(h: &Host, _: &[Data]) -> Answer {
@@ -51,7 +51,7 @@ fn paste(h: &Host, _: &[Data]) -> Answer {
         }
         !s.clipboard.is_empty()
     };
-    if ready {
+    if ready && !clip::paste(h)? {
         command(h, "edit.paste", &json!({}))?;
     }
     Ok(Data::Undefined)

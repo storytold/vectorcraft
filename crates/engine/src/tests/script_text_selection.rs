@@ -408,18 +408,278 @@ fn selecting_the_text_frame_as_an_object_ends_the_text_selection() {
     assert_eq!(out, [json!([1, true, 0])]);
 }
 
-/// Copy and Cut take objects, so they do not run in place of a copy of the selected characters.
+/// The text the clipboard holds.
+fn on_clipboard(s: &Session) -> Option<String> {
+    s.clipboard.text()
+}
+
+/// Point type "Big small" at 12 pt, with "Big" at 40 pt.
+fn big_and_small() -> (Session, NodeId) {
+    let (mut s, id) = doc_with("Big small");
+    s.execute("text.setRangeStyle", &json!({"id": id.0, "start": 0, "end": 3, "size": 40})).unwrap();
+    (s, id)
+}
+
 #[test]
-fn copy_and_cut_throw_while_text_is_selected() {
+fn copied_characters_keep_their_attributes_where_they_are_pasted() {
+    let (mut s, id) = big_and_small();
+    let before = undo_steps(&s);
+    let r = run(
+        &mut s,
+        &format!(
+            "{FRAME} t.words[0].select(); app.copy(); vc.log([d.selection.contents, t.contents]);\
+             t.words[1].select(); app.paste();\
+             vc.log([t.contents, d.selection.length, d.selection.start, t.characters[3].size, t.characters[4].size, t.characters[6].size]);\
+             var w = t.words[0], r = t.characters[0]; r.length = 0; r.select(); app.paste();\
+             vc.log([t.contents, d.selection.start, w.contents, w.start]);"
+        ),
+    )
+    .unwrap();
+    // The word that starts at the insertion point does not take the pasted text in.
+    assert_eq!(r["log"], json!([["Big", "Big small"], ["Big Big", 0, 7, 12, 40, 40], ["BigBig Big", 3, "Big", 3]]));
+    assert_eq!(r["copied"], json!(true));
+    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(on_clipboard(&s).as_deref(), Some("Big"));
+    // The insertion point after the pasted text is selected in the Type tool.
+    assert_eq!(in_tool(&s), (json!(id.0), json!(3), json!(3)));
+}
+
+#[test]
+fn cut_takes_the_characters_out_and_leaves_an_insertion_point() {
     let (mut s, id) = doc_with("one two three");
-    for call in ["app.copy();", "app.cut();"] {
-        let e = failure(&mut s, &format!("{FRAME} t.words[1].select(); {call}"));
-        assert!(e.contains("copying selected text is not available yet"), "{call} {e}");
-        assert!(s.clipboard.is_empty(), "{call}");
+    let before = undo_steps(&s);
+    let r = run(
+        &mut s,
+        &format!(
+            "{FRAME} var last = t.words[2]; t.words[1].select(); app.cut();\
+             vc.log([t.contents, d.selection.length, d.selection.start, last.contents, last.start]);"
+        ),
+    )
+    .unwrap();
+    assert_eq!(r["log"], json!([["one  three", 0, 4, "three", 5]]));
+    assert_eq!(r["copied"], json!(true));
+    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(on_clipboard(&s).as_deref(), Some("two"));
+    assert_eq!(in_tool(&s), (json!(id.0), json!(4), json!(4)));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(log(&mut s, &format!("{FRAME} vc.log(t.contents);")), [json!("one two three")]);
+}
+
+#[test]
+fn copy_and_cut_at_an_insertion_point_keep_the_clipboard() {
+    let (mut s, _) = doc_with("one two three");
+    log(&mut s, &format!("{FRAME} t.words[0].select(); app.copy();"));
+    let before = undo_steps(&s);
+    let r = run(
+        &mut s,
+        &format!("{FRAME} var r = t.characters[5]; r.length = 0; r.select(); app.copy(); app.cut(); vc.log([t.contents, d.selection.start]);"),
+    )
+    .unwrap();
+    assert_eq!(r["log"], json!([["one two three", 5]]));
+    assert_eq!(r.get("copied"), None);
+    assert_eq!(undo_steps(&s), before);
+    assert_eq!(on_clipboard(&s).as_deref(), Some("one"));
+}
+
+/// The pasted characters are the ones they replace, so the document is not edited.
+#[test]
+fn pasting_the_same_characters_edits_nothing() {
+    let (mut s, id) = big_and_small();
+    let before = undo_steps(&s);
+    let r = run(&mut s, &format!("{FRAME} t.words[0].select(); app.copy(); app.paste(); vc.log([t.contents, d.selection.length]);")).unwrap();
+    assert_eq!(r["log"], json!([["Big small", 0]]));
+    assert_eq!(r["changed"], json!([]));
+    assert_eq!(undo_steps(&s), before);
+    assert_eq!(in_tool(&s), (json!(id.0), json!(3), json!(3)));
+    // A whole story over itself too.
+    let (mut s, (_, first), (_, second)) = threaded();
+    let before = undo_steps(&s);
+    let source = "var st = app.activeDocument.stories[0]; st.textRange.select(); app.copy(); app.paste();\
+                  vc.log([st.textRange.contents, app.selection.length, app.selection.start]);";
+    let r = run(&mut s, source).unwrap();
+    let all = first + &second;
+    assert_eq!(r["log"], json!([[all, 0, all.len()]]));
+    assert_eq!(r["changed"], json!([]));
+    assert_eq!(undo_steps(&s), before);
+}
+
+/// Pasted text that flows into a locked frame leaves the insertion point in the frame it was put
+/// into, so the next call acts on text and not on the text frame.
+#[test]
+fn the_insertion_point_stays_out_of_a_locked_frame() {
+    let (mut s, (a, first), (_, second)) = threaded();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, st = d.stories[0], a = st.textFrames[0], b = st.textFrames[1]; b.locked = true;\
+         a.textRange.select(); app.copy(); app.paste(); app.paste();\
+         vc.log([st.textRange.contents, d.selection.length, d.selection.start == a.characters.length, a.selected, b.selected]);\
+         app.cut(); vc.log(d.textFrames.length);",
+    );
+    let twice = first.clone() + &first + &second;
+    assert_eq!(out, [json!([twice, 0, true, true, false]), json!(2)]);
+    assert_eq!(selected(&s), vec![a]);
+    // The first word of the second frame starts where the locked first one ends.
+    let (mut s, (_, first), (b, second)) = threaded();
+    let word = first.split_whitespace().count();
+    let start = second.len() - second.trim_start().len();
+    let out = log(
+        &mut s,
+        &format!(
+            "var d = app.activeDocument, st = d.stories[0], a = st.textFrames[0], b = st.textFrames[1]; a.locked = true;\
+             st.words[{word}].select(); app.cut(); vc.log([d.selection.length, d.selection.start, a.selected, b.selected]);"
+        ),
+    );
+    assert_eq!(out, [json!([0, start, false, true])]);
+    assert_eq!(selected(&s), vec![b]);
+}
+
+#[test]
+fn a_whole_story_is_cut_and_pasted() {
+    let (mut s, (_, first), (b, second)) = threaded();
+    let story = "var d = app.activeDocument, st = d.stories[0], a = st.textFrames[0], b = st.textFrames[1];";
+    let out = log(
+        &mut s,
+        &format!(
+            "{story} st.textRange.select(); app.cut(); vc.log([a.contents, b.contents, d.selection.length, a.selected, b.selected]);\
+             app.paste(); vc.log([st.textRange.contents, d.selection.length, d.selection.start, a.selected, b.selected]);"
+        ),
+    );
+    let all = first.clone() + &second;
+    assert_eq!(out, [json!(["", "", 0, true, false]), json!([all, 0, all.len(), false, true])]);
+    assert_eq!(on_clipboard(&s), Some(all));
+    assert_eq!(selected(&s), vec![b]);
+    assert_eq!(in_tool(&s), (json!(b.0), json!(second.len()), json!(second.len())));
+    assert_eq!(s.tool_options()["story"], Value::Null);
+    // Text pasted at the end of the first frame flows into the second one, with the insertion point
+    // after it.
+    let out = log(
+        &mut s,
+        &format!(
+            "{story} a.textRange.select(); app.copy(); app.paste(); vc.log([d.selection.start, a.selected]); app.paste();\
+             vc.log([st.textRange.contents, d.selection.length, d.selection.start, a.selected, b.selected]);"
+        ),
+    );
+    let twice = first.clone() + &first + &second;
+    assert_eq!(out, [json!([first.len(), true]), json!([twice, 0, 2 * first.len(), false, true])]);
+    assert_eq!(selected(&s), vec![b]);
+}
+
+/// A story is replaced as a whole, so one text frame that may not change refuses the edit. Its
+/// text can be copied.
+#[test]
+fn cut_and_paste_of_a_story_refuse_a_hidden_or_locked_frame() {
+    for hide in ["b.locked = true;", "b.hidden = true;"] {
+        let (mut s, (_, first), (b, second)) = threaded();
+        let story = "var d = app.activeDocument, st = d.stories[0], a = st.textFrames[0], b = st.textFrames[1];";
+        log(&mut s, &format!("{story} a.words[0].select(); app.copy(); {hide}"));
+        let before = undo_steps(&s);
+        let out = log(
+            &mut s,
+            &format!(
+                "{story} st.textRange.select(); function t(f) {{ try {{ app[f](); }} catch (e) {{ vc.log(e.message); }} }}\
+                 t('cut'); t('paste'); vc.log([st.textRange.contents, d.selection.contents]);"
+            ),
+        );
+        let refused = json!(format!("Cannot edit TextFrame {}: it, or a layer or group it is in, is hidden or locked", b.0));
+        let all = first + &second;
+        assert_eq!(out, [refused.clone(), refused, json!([all, all])], "{hide}");
+        assert_eq!(undo_steps(&s), before, "{hide}");
+        assert_eq!(on_clipboard(&s).as_deref(), Some("alpha"), "{hide}");
+        log(&mut s, &format!("{story} st.textRange.select(); app.copy();"));
+        assert_eq!(on_clipboard(&s), Some(all), "{hide}");
     }
-    log(&mut s, &format!("{FRAME} t.words[1].select(); d.selection = t; app.copy();"));
-    assert!(!s.clipboard.is_empty());
+}
+
+/// The clipboard holds one copy, of objects or of characters.
+#[test]
+fn paste_takes_what_was_copied_last() {
+    let (mut s, id) = doc_with("one two three");
+    s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 20, "height": 20})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let out = log(
+        &mut s,
+        &format!(
+            "{FRAME} var p = d.pathItems[0]; t.words[0].select(); app.copy(); d.selection = p; app.copy();\
+             t.words[1].select(); app.paste(); vc.log([t.contents, t.textSelection.length, d.pathItems.length, d.selection[0].typename]);\
+             d.selection = p; app.copy(); t.words[0].select(); app.copy(); t.words[1].select(); app.paste();\
+             vc.log([t.contents, t.textSelection.length, d.pathItems.length, d.textFrames.length]);"
+        ),
+    );
+    assert_eq!(out, [json!(["one two three", 0, 2, "PathItem"]), json!(["one one three", 1, 2, 1])]);
     assert_eq!(selected(&s), vec![id]);
+    // An artboard that holds only type is pasted as an artboard.
+    let (mut s, _) = doc_with("one two three");
+    let out = log(
+        &mut s,
+        &format!(
+            "{FRAME} vc.run('artboard.copy', {{indices: [0], art: true}}); t.words[0].select(); app.paste();\
+             vc.log([t.contents, d.artboards.length, d.textFrames.length]);"
+        ),
+    );
+    assert_eq!(out, [json!(["one two three", 2, 2])]);
+}
+
+/// The text of type copied as objects, and characters with the `pasteTextFormatting` preference
+/// `plain`, take the attributes of the text around them.
+#[test]
+fn type_copied_as_objects_and_plain_pastes_take_the_attributes_of_the_text_around() {
+    let (mut s, _) = doc_with("a small one");
+    let mark = s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 5, "height": 5})).unwrap()["id"].clone();
+    s.execute("symbol.new", &json!({"name": "Mark", "ids": [mark]})).unwrap();
+    let big = s.execute("text.create", &json!({"x": 20, "y": 200, "text": "Big", "size": 40})).unwrap()["id"].clone();
+    s.execute("text.insertInline", &json!({"id": big, "at": 1, "symbol": "Mark"})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    // The type made last is `textFrames[0]`. Its inline graphic is not pasted.
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, t = d.textFrames[1]; d.selection = d.textFrames[0]; app.copy(); t.words[1].select(); app.paste();\
+         vc.log([t.contents, t.characters[2].size, d.selection.length, d.selection.start, d.textFrames.length]);",
+    );
+    assert_eq!(out, [json!(["a Big one", 12, 0, 5, 2])]);
+    let (mut s, _) = big_and_small();
+    s.execute("prefs.set", &json!({"key": "pasteTextFormatting", "value": "plain"})).unwrap();
+    let out = log(
+        &mut s,
+        &format!(
+            "{FRAME} t.words[0].select(); app.copy(); t.words[1].select(); app.paste(); vc.log([t.contents, t.characters[0].size, t.characters[4].size]);"
+        ),
+    );
+    assert_eq!(out, [json!(["Big Big", 40, 12])]);
+    // A control character in text from another app is left out.
+    s.execute("clipboard.importText", &json!({"text": "x\u{b}y"})).unwrap();
+    let out = log(&mut s, &format!("{FRAME} t.words[1].select(); app.paste(); vc.log(t.contents);"));
+    assert_eq!(out, [json!("Big xy")]);
+}
+
+#[test]
+fn a_failed_run_puts_the_cut_text_and_the_clipboard_back() {
+    let (mut s, _) = doc_with("one two three");
+    log(&mut s, &format!("{FRAME} t.words[0].select(); app.copy();"));
+    let before = undo_steps(&s);
+    let e = failure(&mut s, &format!("{FRAME} t.words[1].select(); app.cut(); app.paste(); app.paste(); throw new Error('stop');"));
+    assert!(e.contains("stop"), "{e}");
+    assert_eq!(on_clipboard(&s).as_deref(), Some("one"));
+    assert_eq!(undo_steps(&s), before);
+    assert_eq!(log(&mut s, &format!("{FRAME} vc.log(t.contents);")), [json!("one two three")]);
+}
+
+/// The pasted text is counted before anything else of the paste, so a text past the limit ends the
+/// run where a short one gives the error of the locked frame, which the script catches.
+#[test]
+fn pasted_text_counts_toward_the_runs_data_limit_before_it_is_put_in() {
+    let ends = |text: &str| {
+        let (mut s, ..) = threaded();
+        s.execute("clipboard.importText", &json!({"text": text})).unwrap();
+        let source = "var st = app.activeDocument.stories[0]; st.textFrames[1].locked = true; st.textRange.select();\
+                      try { app.paste(); vc.log('pasted'); } catch (e) { vc.log(e.message.indexOf('Cannot edit TextFrame')); }";
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 15)));
+        let r = run(&mut s, source);
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+        r.map(|r| r["log"].clone()).map_err(|e| e.to_string())
+    };
+    assert_eq!(ends("ab cd"), Ok(json!([0])));
+    let e = ends(&"ab ".repeat(11_000)).unwrap_err();
+    assert!(e.contains("more data"), "{e}");
 }
 
 #[test]

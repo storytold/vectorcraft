@@ -1149,15 +1149,27 @@ fn ends_run(e: &HostError) -> bool {
 
 /// Marks stale the style objects whose styles a command the run ran removed or renamed, and notes
 /// the swatches, symbols, styles and brushes it removed or renamed with the ones earlier commands
-/// removed. No text is selected any more after a batch with a step that ended the text selection.
+/// removed. No text is selected any more after a batch with a step that ended the text selection, or
+/// one that selected objects of its document.
 pub(super) fn after_kept_command(h: &Host) {
-    let (taken, scanned, ends_text_selection) = {
+    let (taken, scanned, ends_text_selection, objects_chosen) = {
         let mut s = h.session.borrow_mut();
         let trail = &mut s.script_style_trail;
-        (std::mem::take(&mut trail.resources_gone), std::mem::take(&mut trail.resources_scanned), trail.ends_text_selection)
+        (
+            std::mem::take(&mut trail.resources_gone),
+            std::mem::take(&mut trail.resources_scanned),
+            trail.ends_text_selection,
+            std::mem::take(&mut trail.objects_chosen),
+        )
     };
     if ends_text_selection {
         text::selection::end_for_objects(h);
+    }
+    // An object-model call that runs a batch sets the selected text itself.
+    if !h.dom.saving() {
+        for uid in objects_chosen {
+            text::selection::end_in(h, uid);
+        }
     }
     {
         let mut gone = h.dom.resources_gone.borrow_mut();
@@ -2822,6 +2834,7 @@ fn item_set_selected(h: &Host, a: &[Data]) -> Answer {
     let ids = if on { selection_ids(h, item.doc, arg(a, 0))? } else { vec![item.id] };
     let id = if on { "select.add" } else { "select.toggle" };
     on_doc(h, item.doc.uid, false, |h| command(h, id, &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
+    text::selection::end_in(h, item.doc.uid);
     Ok(Data::Undefined)
 }
 

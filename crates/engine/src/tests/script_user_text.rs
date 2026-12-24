@@ -203,48 +203,144 @@ fn a_script_changes_or_ends_the_persons_text_selection() {
     }
 }
 
-/// `app.copy()` and `app.cut()` act on objects, so they throw while the person's text is selected.
+/// Copy leaves the person's characters selected, with the caret at the same end. Cut takes them out,
+/// and the tool has the insertion point there and goes back to the same tool after the edit.
 #[test]
-fn copy_and_cut_throw_while_the_persons_text_is_selected() {
-    for call in ["app.copy();", "app.cut();"] {
-        let (mut s, id) = editing(7, 4);
-        let e = run(&mut s, call).unwrap_err().to_string();
-        assert!(e.contains("copying selected text is not available yet"), "{call} {e}");
-        assert!(s.clipboard.is_empty(), "{call}");
-        assert_eq!(in_tool(&s), [json!(id.0), json!(7), json!(4)], "{call}");
+fn copy_and_cut_take_the_characters_the_person_selected() {
+    let (mut s, _) = editing(7, 4);
+    let (steps, options) = (undo_steps(&s), s.tool_options());
+    let r = run(&mut s, "app.copy(); vc.log(app.selection.contents);").unwrap();
+    assert_eq!(r["log"], json!(["two"]));
+    assert_eq!(r["copied"], json!(true));
+    assert_eq!(s.clipboard.text().as_deref(), Some("two"));
+    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(s.tool_options(), options);
+
+    let (mut s, id) = editing(7, 4);
+    let steps = undo_steps(&s);
+    let r = run(&mut s, &format!("{FRAME} app.cut(); vc.log([t.contents, d.selection.length, d.selection.start]);")).unwrap();
+    assert_eq!(r["log"], json!([["one  three", 0, 4]]));
+    assert_eq!(r["copied"], json!(true));
+    assert_eq!(s.clipboard.text().as_deref(), Some("two"));
+    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(s.tool_id(), "type");
+    assert_eq!(in_tool(&s), [json!(id.0), json!(4), json!(4)]);
+    assert_eq!(s.tool_options()["prevTool"], "directSelection");
+    assert_eq!(selected(&s), [id]);
+}
+
+#[test]
+fn copy_and_cut_do_nothing_at_the_persons_insertion_point() {
+    let (mut s, id) = editing(3, 3);
+    let (steps, options) = (undo_steps(&s), s.tool_options());
+    let r = run(&mut s, &format!("{FRAME} app.copy(); app.cut(); vc.log([t.contents, d.textFrames.length]);")).unwrap();
+    assert_eq!(r["log"], json!([["one two three", 1]]));
+    assert_eq!(r.get("copied"), None);
+    assert!(s.clipboard.is_empty());
+    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(s.tool_options(), options);
+    assert_eq!(selected(&s), [id]);
+}
+
+/// The pasted text takes the place of the person's characters, or goes in at the insertion point,
+/// and the same tool has the insertion point after it.
+#[test]
+fn paste_puts_text_where_the_person_selected_it() {
+    for tool in ["type", "areaType", "verticalType", "eyedropper"] {
+        for (anchor, caret, text, now) in [(7, 4, "one XY three", 6), (3, 3, "oneXY two three", 5)] {
+            let (mut s, id) = editing(0, 0);
+            s.execute("clipboard.importText", &json!({"text": "XY"})).unwrap();
+            select_text(&mut s, tool, id, anchor, caret);
+            let source = format!("{FRAME} app.paste(); vc.log([t.contents, d.selection.length, d.selection.start, d.textFrames.length]);");
+            assert_eq!(log(&mut s, &source), [json!([text, 0, now, 1])], "{tool} {text}");
+            assert_eq!(s.tool_id(), tool, "{text}");
+            assert_eq!(in_tool(&s), [json!(id.0), json!(now), json!(now)], "{tool} {text}");
+            assert_eq!(selected(&s), [id], "{tool} {text}");
+        }
     }
 }
 
-/// An insertion point has no characters selected, so the text frame is what they take.
+/// Cutting the person's whole story leaves the insertion point in its first frame, also when the
+/// person edits another one. The tool goes back to the same tool after the edit.
 #[test]
-fn copy_and_cut_take_the_text_frame_at_the_persons_insertion_point() {
-    let (mut s, id) = editing(3, 3);
-    log(&mut s, "app.copy();");
-    assert!(!s.clipboard.is_empty());
-    assert_eq!(in_tool(&s), [json!(id.0), json!(3), json!(3)]);
-    assert_eq!(log(&mut s, "app.cut(); vc.log(app.activeDocument.textFrames.length);"), [json!(0)]);
-    assert!(!s.clipboard.is_empty());
-    assert_eq!(s.tool_options()["editing"], Value::Null);
+fn cutting_the_persons_whole_story_goes_on_in_its_first_frame() {
+    let (mut s, [a, b], [first, second]) = threaded(LONG);
+    select_text(&mut s, "type", b, 0, 0);
+    s.set_tool_option("selectAll", &json!({"story": [a.0, b.0], "editing": b.0}));
+    let steps = undo_steps(&s);
+    let story = "var d = app.activeDocument, st = d.stories[0], a = st.textFrames[0], b = st.textFrames[1];";
+    let out = log(&mut s, &format!("{story} app.cut(); vc.log([a.contents, b.contents, d.selection.length, a.selected, b.selected]);"));
+    assert_eq!(out, [json!(["", "", 0, true, false])]);
+    assert_eq!(s.clipboard.text(), Some(first + &second));
+    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(in_tool(&s), [json!(a.0), json!(0), json!(0)]);
+    assert_eq!(s.tool_options()["story"], Value::Null);
+    assert_eq!(s.tool_options()["prevTool"], "directSelection");
+    assert_eq!(selected(&s), [a]);
+}
+
+/// A tool goes on editing type whose group is selected, and a cut leaves the group selected.
+#[test]
+fn a_cut_in_type_of_a_selected_group_keeps_the_group_selected() {
+    let (mut s, id) = editing(7, 4);
+    s.execute("object.group", &json!({"ids": [id.0]})).unwrap();
+    let group = selected(&s);
+    assert_eq!(group.len(), 1);
+    assert_ne!(group, [id]);
+    assert_eq!(in_tool(&s), [json!(id.0), json!(7), json!(4)]);
+    log(&mut s, "app.cut();");
+    assert_eq!(plain(&s, id), "one  three");
+    assert_eq!(selected(&s), group);
+    assert_eq!(in_tool(&s), [json!(id.0), json!(4), json!(4)]);
 }
 
 #[test]
 fn a_run_that_fails_leaves_the_persons_text_selection_as_it_was() {
-    let nested = (0..70).fold(json!(1), |v, _| json!([v]));
-    for (source, args, message) in [
-        ("var d = app.activeDocument; d.selection = null; throw new Error('stop');", json!({}), "stop"),
-        ("app.activeDocument.textFrames[0].contents = 'x'; app.selectTool('pen'); throw new Error('stop');", json!({}), "stop"),
-        ("var = 1;", json!({}), "SyntaxError"),
-        ("1;", json!({"a": nested}), "nested more than 64 levels deep"),
+    for (source, message) in [
+        ("var d = app.activeDocument; d.selection = null; throw new Error('stop');", "stop"),
+        ("app.activeDocument.textFrames[0].contents = 'x'; app.selectTool('pen'); throw new Error('stop');", "stop"),
+        // The text is shorter than the person's selection when the run fails.
+        ("app.activeDocument.textFrames[0].textRange.select(); app.cut(); throw new Error('stop');", "stop"),
+        ("app.cut(); app.paste(); app.paste(); throw new Error('stop');", "stop"),
+        ("var = 1;", "SyntaxError"),
     ] {
         let (mut s, id) = editing(7, 4);
         let (steps, options) = (undo_steps(&s), s.tool_options());
-        let e = s.execute("script.run", &json!({"source": source, "args": args})).unwrap_err().to_string();
+        let e = run(&mut s, source).unwrap_err().to_string();
         assert!(e.contains(message), "{source} {e}");
         assert_eq!(s.tool_id(), "type", "{source}");
         assert_eq!(s.tool_options(), options, "{source}");
         assert_eq!(selected(&s), [id], "{source}");
         assert_eq!(undo_steps(&s), steps, "{source}");
+        assert_eq!(plain(&s, id), "one two three", "{source}");
+        assert!(s.clipboard.is_empty(), "{source}");
     }
+}
+
+/// `script.run` refuses such arguments before the run begins. A run that begins with them ends
+/// after the fresh tool took the place of the person's.
+#[test]
+fn a_run_refused_for_its_arguments_leaves_the_persons_text_selected() {
+    let nested = (0..70).fold(json!(1), |v, _| json!([v]));
+    let (mut s, id) = editing(7, 4);
+    let options = s.tool_options();
+    let request = script::Request {
+        name: "t.js".into(),
+        name_given: true,
+        file: None,
+        checked_real: None,
+        source: "1;".into(),
+        args: [("a".to_string(), nested)].into_iter().collect(),
+        fuel: script::DEFAULT_FUEL,
+        locale: "en_US".into(),
+        answers: Vec::new(),
+        module: false,
+        actions: Vec::new(),
+    };
+    let e = s.script_start(request).unwrap_err().to_string();
+    assert!(e.contains("nested more than 64 levels deep"), "{e}");
+    assert_eq!(s.tool_options(), options);
+    assert_eq!(selected(&s), [id]);
 }
 
 /// The run gives the text back to the tool that held it, and `app.selectTool` chooses another one.
@@ -290,6 +386,15 @@ fn a_run_in_the_app_gives_the_text_back_when_it_ends_or_is_stopped() {
     assert_eq!(pump(&mut s).unwrap()["log"], json!(["two"]));
     assert_eq!(s.tool_id(), "selection");
     assert_eq!(selected(&s), [id]);
+    // Unless the script selected text or left an insertion point, which needs a type tool.
+    for (source, range) in [("app.activeDocument.textFrames[0].words[0].select();", [0, 3]), ("app.cut();", [4, 4])] {
+        let (mut s, id) = editing(7, 4);
+        start(&mut s, source);
+        s.select_tool("selection", ViewInfo::default()).unwrap();
+        pump(&mut s).unwrap();
+        assert_eq!(s.tool_id(), "type", "{source}");
+        assert_eq!(in_tool(&s), [json!(id.0), json!(range[0]), json!(range[1])], "{source}");
+    }
 }
 
 /// The tool edits text of the active document. A document in the back has objects selected, and the
@@ -351,6 +456,14 @@ fn a_run_that_leaves_new_type_ends_its_edit() {
         ("vc.run('text.editRange', {id: ID, start: 0, end: 0, insert: 'x'});".to_string(), true, None),
         (format!("{T}.selected = true;"), true, Some(true)),
         (format!("app.selectTool('pen'); {T}.selected = true;"), true, Some(true)),
+        (format!("{T}.selected = false; {T}.selected = true;"), true, Some(true)),
+        (
+            "var d = app.activeDocument, l = d.layers[0]; d.pathItems[0].locked = true; l.hasSelectedArtwork = false; l.hasSelectedArtwork = true;"
+                .to_string(),
+            true,
+            Some(true),
+        ),
+        ("app.selectTool('pen'); vc.run('command.batch', {commands: [{command: 'select.set', params: {ids: [ID]}}]});".to_string(), true, Some(true)),
         // Objects chosen in another document are not a choice in this one.
         (
             "app.selectTool('pen'); var a = app.activeDocument; var b = app.documents.add(); b.selection = null; app.activeDocument = a;".to_string(),
@@ -387,6 +500,23 @@ fn new_type_whose_other_text_a_script_selects_is_still_new() {
     s.select_tool("selection", ViewInfo::default()).unwrap();
     assert!(s.active().unwrap().doc.node(id).is_none());
     assert_eq!(selected(&s), [rect]);
+}
+
+/// The edit of new type goes on after a cut or a paste. At its end the objects from before the type
+/// are selected, and type the cut left empty is discarded.
+#[test]
+fn a_cut_or_a_paste_in_new_type_goes_on_with_its_edit() {
+    for (source, caret, stays) in [("app.cut();", 0, false), ("app.cut(); app.paste();", 3, true)] {
+        let (mut s, id, rect) = new_type();
+        s.tool_text("new", ViewInfo::default()).unwrap();
+        s.set_tool_option("select", &json!({"start": 0, "end": 3}));
+        log(&mut s, source);
+        assert_eq!(s.clipboard.text().as_deref(), Some("new"), "{source}");
+        assert_eq!(in_tool(&s), [json!(id.0), json!(caret), json!(caret)], "{source}");
+        s.select_tool("selection", ViewInfo::default()).unwrap();
+        assert_eq!(s.active().unwrap().doc.node(id).is_some(), stays, "{source}");
+        assert_eq!(selected(&s), [rect], "{source}");
+    }
 }
 
 /// The edit of new type ends when the script, or the person while it runs, chooses a tool that
