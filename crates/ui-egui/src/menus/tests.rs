@@ -1121,6 +1121,21 @@ fn the_document_bar_is_on_in_touch_and_kept_with_each_workspace() {
     assert!(!document_bar_on(&restored), "and so do the preferences");
     reset(&mut app);
     assert_eq!(on(&app), Some(true), "Reset brings it back");
+    // Saving a new workspace leaves the setting with the one it was saved from.
+    assert_eq!(run_ui_command(&mut app, "window.documentBar", &Value::Null).unwrap().unwrap(), json!(false));
+    save_as(&mut app.ui, "Without").unwrap();
+    assert_eq!(on(&app), Some(false), "the workspace saved starts with the setting");
+    switch(&mut app, TOUCH).unwrap();
+    assert_eq!(on(&app), Some(false), "Touch keeps it off after a workspace was saved from it");
+    reset(&mut app);
+    // The same when Touch already holds changes from an earlier switch.
+    switch(&mut app, ESSENTIALS).unwrap();
+    switch(&mut app, TOUCH).unwrap();
+    assert_eq!(run_ui_command(&mut app, "window.documentBar", &Value::Null).unwrap().unwrap(), json!(false));
+    save_as(&mut app.ui, "Without 2").unwrap();
+    switch(&mut app, TOUCH).unwrap();
+    assert_eq!(on(&app), Some(false), "changes kept earlier take the setting too");
+    reset(&mut app);
     // Settings from before the field: Touch as it was left, and the state the app was closed in.
     let mut saved = serde_json::to_value(&app.ui).unwrap();
     saved.as_object_mut().unwrap().remove("document_bar");

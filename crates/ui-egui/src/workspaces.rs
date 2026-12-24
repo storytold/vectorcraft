@@ -568,21 +568,23 @@ pub fn set_units(app: &mut VectorcraftApp, p: &Value) -> Result<UnitOverrides, S
     Ok(units)
 }
 
-/// Keep the toolbars made with New Toolbar and the live units in the current workspace's changes,
-/// and nothing else that its changes do not already hold.
-fn keep_toolbars_and_units(ui: &mut UiState) {
+/// Keep the toolbars made with New Toolbar, the live units and the Document Bar's setting in the current workspace's
+/// changes, and nothing else that its changes do not already hold.
+fn keep_toolbars_units_and_document_bar(ui: &mut UiState) {
     let id = ui.workspaces.set.current.clone();
     let toolbars = ui.custom_toolbars.clone();
     let units = ui.workspace_units;
+    let document_bar = ui.document_bar;
     let w = &mut ui.workspaces;
     if let Some(left) = w.edited.get_mut(&id) {
         left.toolbars = toolbars;
         left.units = units;
+        left.document_bar = document_bar;
         return;
     }
     let saved = saved_record(w, &id);
-    if saved.toolbars != toolbars || saved.units != units {
-        w.remember(&id, WorkspaceRecord { toolbars, units, ..saved });
+    if saved.toolbars != toolbars || saved.units != units || saved.document_bar != document_bar {
+        w.remember(&id, WorkspaceRecord { toolbars, units, document_bar, ..saved });
     }
 }
 
@@ -600,9 +602,10 @@ pub fn save_as(ui: &mut UiState, name: &str) -> Result<(), String> {
     if resolve(&ui.workspaces.set, &id).is_some_and(|w| w.id != id) {
         return Err("This workspace name is not available".into());
     }
-    // The workspace left keeps its toolbars and units, which the one saved starts with a copy of.
+    // The workspace left keeps its toolbars, its units and its Document Bar setting, which the one saved starts with a
+    // copy of.
     if existing.as_deref() != Some(ui.workspaces.set.current.as_str()) {
-        keep_toolbars_and_units(ui);
+        keep_toolbars_units_and_document_bar(ui);
     }
     // A bar that shows because the workspace left is Touch stays on in the one saved from it.
     ui.document_bar = ui.document_bar.or(document_bar_on(ui).then_some(true));
