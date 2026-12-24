@@ -851,7 +851,7 @@ fn write_step(app: &mut VectorcraftApp, uid: u64, path: &str, target: SaveTarget
     }
     let (mode, params, ask, suggested, retrying, retry, picked_ext) = {
         let done = app.saves.done.get_mut(&uid).ok_or(file_asks::closed())?;
-        // `None` without a picked type: the typed or suggested extension decides (macOS has no type menu).
+        // `None` without a picked type: the typed or suggested extension decides (Windows reports no type).
         let picked_ext = file_type.and_then(|i| done.filters.get(i)).and_then(|f| f.extensions.first().cloned());
         (done.mode, done.params.clone(), done.ask_options, done.suggested.clone(), done.retrying, done.retry.take(), picked_ext)
     };
@@ -1450,7 +1450,7 @@ fn with_save_extension(path: &str, f: &Format, mode: SaveMode) -> String {
 }
 
 /// [`with_save_extension`] for a save panel that reports the file type picked in it (`picked`,
-/// that type's extension; the XDG portal's panel on Linux and the BSDs), which then takes `f`'s
+/// that type's extension; the panels of macOS and of the XDG portal on Linux and the BSDs), which then takes `f`'s
 /// place. A path that still ends in the extension of the name the panel suggested (`suggested`),
 /// in any letter case, gets the picked type's extension instead, unless that extension is one of
 /// the picked type's; such a path stays as typed. Without a picked type, or with one the panel did not
