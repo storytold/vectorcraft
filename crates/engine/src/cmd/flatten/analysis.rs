@@ -1,10 +1,10 @@
 use vectorcraft_doc::placed_document::PlacedSwatchLinks;
 
-use super::apply::expand_transparent_tile_images;
+use super::apply::{clear_transparency, expand_transparent_tile_images};
 use super::options::FlattenOptions;
 use super::{
     Affine, Arc, BTreeSet, Color, Document, Effect, EngineError, ImageBlob, Knockout, Node, NodeId, NodeKind, PlacedDocument, Rect, effects,
-    isolated_doc, try_outline_strokes_with_retry,
+    isolated_doc, stroke_brush, try_outline_strokes_with_retry,
 };
 
 /// Page checks for failed outlines. The prepared art has its own ancestors inside each root.
@@ -307,7 +307,9 @@ impl Scratch {
     /// their art, live objects evaluated and strokes outlined (brush strokes as their art), each keeping the
     /// object's transparency. Decorated placements stay whole during planning.
     /// A path or compound clipping path stays intact: outlining its
-    /// strokes would change the clip region and lose which paint belongs inside or outside it.
+    /// strokes would change the clip region and lose which paint belongs inside or outside it. One with
+    /// a brush stroke becomes its region, with what it paints as art beside it
+    /// ([`Self::separate_brushed_clip`]).
     /// A path whose strokes cannot be outlined keeps them. If the outline is required, record the error in `outline_error`.
     pub(super) fn plain(&mut self, n: &Node) -> Node {
         self.plain_in(n, None)
@@ -316,14 +318,7 @@ impl Scratch {
     /// [`Self::plain_in`] for `root` of `source`, with the opacity and knockout of the groups and
     /// layers around it that isolation leaves out.
     pub(super) fn plain_root(&mut self, n: &Node, source: &Document, root: NodeId, output: Option<OutlineOutput<'_>>) -> Node {
-        let (mut ancestor_opacity, mut parent_knockout) = (1.0, false);
-        let ancestry = source.ancestry(root).unwrap_or_default();
-        for a in ancestry.iter().take(ancestry.len().saturating_sub(1)).filter_map(|id| source.node(*id)) {
-            if !parent_knockout {
-                ancestor_opacity *= a.opacity;
-            }
-            parent_knockout = a.knocks_out(parent_knockout);
-        }
+        let (ancestor_opacity, parent_knockout) = enclosing_transparency(source, root);
         let previous = (self.ancestor_opacity, self.parent_knockout);
         (self.ancestor_opacity, self.parent_knockout) = (ancestor_opacity, parent_knockout);
         let plain = self.plain_in(n, output);
@@ -355,6 +350,20 @@ impl Scratch {
             self.symbols.remove(symbol);
         }
         plain
+    }
+
+    /// Clip group or clipping layer `n` with its clipping path separated from what that path paints
+    /// ([`effects::expand_clipping`]) when one of the strokes it paints has a brush: brush art can
+    /// reach past the path's own bounds and have transparency of its own. `None` for any other.
+    fn separate_brushed_clip(&self, n: &Node) -> Option<Node> {
+        let clip = n.children().filter(|_| n.clips())?.first().filter(|c| c.visible)?;
+        let mut brushed = false;
+        clip.walk(&mut |c| {
+            brushed |= c.appearance.items.iter().any(|i| {
+                matches!(i, super::AppearanceItem::Stroke(s) if crate::cmd::pathops::outlinable(s) && stroke_brush(&self.doc, &self.brushes, s).is_some())
+            });
+        });
+        if brushed && clip.clip_paint().stroke.is_some() { effects::expand_clipping(n) } else { None }
     }
 
     /// Live object `placed` evaluated into a group as the canvas draws it: an envelope bends the art of
@@ -584,6 +593,12 @@ impl Scratch {
         {
             return self.plain_in(&group, output);
         }
+        if !self.clipping
+            && !self.preserve_strokes
+            && let Some(group) = self.separate_brushed_clip(n)
+        {
+            return self.plain_in(&group, output);
+        }
         if self.clipping
             && let Some(region) = live_clip_region(n)
         {
@@ -677,6 +692,12 @@ impl Scratch {
                     None
                 } else {
                     match try_outline_strokes_with_retry(&mut self.doc, &self.brushes, n) {
+                        // A brush can paint a single piece that stands for the path itself: a symbol
+                        // instance, type or live object, which needs converting like any other art.
+                        Ok((Some(art), _)) if brushed => {
+                            let knockout = if art.is_container() { Knockout::Off } else { art.knockout };
+                            return self.plain_in(&Node { knockout, ..art }, output);
+                        }
                         Ok((outlined, filtered)) => outlined.or(filtered),
                         Err(error) => {
                             self.report(n, output, error);
@@ -699,6 +720,8 @@ impl Scratch {
         let preserve_strokes = previous || (self.preparing && !self.inspecting && vectorcraft_doc::live::is_drawn_live(&m));
         // A Repeater does not paint its boundary, its last source node.
         let boundary = matches!(&m.kind, NodeKind::Repeat(r) if r.boundary().is_some());
+        // Its opacity, mask and effects draw nothing either, unless it clips or distorts the copies.
+        let undrawn_boundary = matches!(&m.kind, NodeKind::Repeat(r) if !r.expands_to_one_group());
         let clips = m.clips();
         let clipping = self.clipping;
         if !matches!(m.kind, NodeKind::Compound { .. })
@@ -716,7 +739,11 @@ impl Scratch {
                     }
                     if self.inspecting && boundary && i + 1 == ch.len() {
                         let mut unpainted = (**c).clone();
-                        unpainted.appearance.items.clear();
+                        if undrawn_boundary {
+                            clear_transparency(&mut unpainted);
+                        } else {
+                            unpainted.appearance.items.clear();
+                        }
                         return Arc::new(unpainted);
                     }
                     if !parent_knockout {
@@ -1369,6 +1396,14 @@ fn visible_fx(fx: &[Effect]) -> bool {
     fx.iter().any(|e| e.visible)
 }
 
+/// The opacity of the groups and layers around object `id` of `d`, multiplied, leaving out those that
+/// are members of a knockout group, and whether the innermost one is a knockout group.
+pub(super) fn enclosing_transparency(d: &Document, id: NodeId) -> (f32, bool) {
+    let ancestry = d.ancestry(id).unwrap_or_default();
+    let around = ancestry.iter().take(ancestry.len().saturating_sub(1)).filter_map(|id| d.node(*id));
+    around.fold((1.0, false), |(opacity, knockout), a| (if knockout { opacity } else { opacity * a.opacity }, a.knocks_out(knockout)))
+}
+
 /// Effects on the object or on one of its fills or strokes that draws them, not a hidden one
 /// (raster effects, once baked).
 pub(super) fn has_effects(n: &Node) -> bool {
@@ -1398,7 +1433,14 @@ pub(super) fn painted(n: &Node) -> Option<Rect> {
                 })
                 .reduce(|a, b| a.union(b))?
         }
-        _ => n.visual_bounds()?,
+        _ => {
+            let b = n.visual_bounds()?;
+            // The box of a clip group leaves out the effects of its clipping path, whose frame and
+            // strokes paint outside the clip with them.
+            let clip = n.children().filter(|_| n.clips()).and_then(|ch| ch.first()).filter(|clip| effects::clip_has_effects(clip));
+            let paint = clip.map(|clip| clip.clip_paint()).unwrap_or_default();
+            [paint.background, paint.stroke].iter().flatten().filter_map(painted).fold(b, |a, b| a.union(b))
+        }
     };
     let rows = n.appearance.items.iter().filter(|i| effects::draws_effects(n, i));
     let fx = rows.map(|i| effects::outset(i.effects(), b)).fold(effects::outset(&n.appearance.effects, b), f64::max);
@@ -1847,6 +1889,30 @@ mod tests {
 
     fn holds_instance(n: &Node) -> bool {
         matches!(n.kind, NodeKind::SymbolInstance { .. }) || n.children().into_iter().flatten().any(|c| holds_instance(c))
+    }
+
+    /// The opacities around an object multiply, but for those of the members of a knockout group. The
+    /// innermost group or layer decides whether the object is in a knockout group.
+    #[test]
+    fn enclosing_transparency_leaves_out_knockout_members() {
+        for (outer_knockout, inner_knockout, expected) in [
+            (Knockout::Off, Knockout::Off, (0.25, false)),
+            (Knockout::Off, Knockout::On, (0.25, true)),
+            (Knockout::On, Knockout::Off, (0.5, false)),
+            (Knockout::On, Knockout::Neutral, (0.5, true)),
+        ] {
+            let mut d = Document::new(40.0, 40.0);
+            let mut art = black_square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0));
+            // The object's own opacity is not around it.
+            art.opacity = 0.1;
+            let id = art.id;
+            let mut inner = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+            (inner.opacity, inner.knockout) = (0.5, inner_knockout);
+            let l = Arc::make_mut(&mut d.layers[0]);
+            (l.opacity, l.knockout) = (0.5, outer_knockout);
+            *l.children_mut().unwrap() = vec![Arc::new(inner)];
+            assert_eq!(enclosing_transparency(&d, id), expected, "{outer_knockout:?}, {inner_knockout:?}");
+        }
     }
 
     #[test]
