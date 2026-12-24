@@ -1596,8 +1596,9 @@ fn tile_moved(d: &Document, name: &str) -> bool {
 
 /// An export that writes pattern tiles bakes the live art of the patterns that its art uses: in an
 /// object, in another pattern's tile, in an enabled mask it writes, in a symbol, in a graphic in type
-/// and in a brush. The tiles of a pattern that nothing uses, or only a hidden object or a disabled
-/// mask, stay as they are, and so do all of them in other exports and in plain baking.
+/// and in a brush. The tiles of a pattern that nothing uses, or only a hidden object, a disabled mask
+/// or the fill of a Repeater's boundary, stay as they are, and so do all of them in other exports and
+/// in plain baking.
 #[test]
 fn exports_that_write_tiles_bake_the_live_art_of_the_patterns_they_use() {
     use craft_geom::Affine;
@@ -1610,7 +1611,19 @@ fn exports_that_write_tiles_bake_the_live_art_of_the_patterns_they_use() {
     };
     let mut text = TextObject::point(Point::new(10.0, 40.0), "A", CharStyle::default());
     text.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("S"), CharStyle::default()));
+    let repeater = |art: Node, boundary: Node, clipped: bool| {
+        let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(art)], Arc::new(boundary));
+        let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.clipped = clipped;
+        Node::new(NodeId(700), NodeKind::Repeat(spec))
+    };
+    let masked = || masked_square(702, patterned(703, "Tile"), false);
     for (what, n, used) in [
+        ("a Repeater's copies", repeater(patterned(701, "Tile"), patterned(702, "None"), false), true),
+        ("a Repeater's boundary", repeater(patterned(701, "None"), patterned(702, "Tile"), false), false),
+        ("a clipped Repeater's boundary", repeater(patterned(701, "None"), patterned(702, "Tile"), true), false),
+        ("the mask of a boundary", repeater(patterned(701, "None"), masked(), false), false),
+        ("the mask of a clipped Repeater's boundary", repeater(patterned(701, "None"), masked(), true), true),
         ("an object", patterned(700, "Tile"), true),
         ("another tile", patterned(700, "Outer"), true),
         ("a mask", masked_square(700, patterned(701, "Tile"), false), true),

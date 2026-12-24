@@ -888,15 +888,23 @@ fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), us
                 drawn(&mut stack, true, pattern.as_str(), level + 1);
             }
         }
-        let mask = n.extras().mask.as_ref().filter(|m| masks && !m.disabled).map(|m| &m.art);
         let members = if hidden == Hidden::InBlend || matches!(n.kind, NodeKind::Blend { .. }) { Hidden::InBlend } else { Hidden::LeftOut };
-        stack.extend(n.children().into_iter().flatten().map(|c| (&**c, level + 1, members)));
+        // A Repeater's copies leave its boundary out, and a clipped one's clip path is unpainted.
+        let (children, clip) = match &n.kind {
+            NodeKind::Repeat(r) => {
+                let clipped = matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(g) if g.clipped);
+                (r.repeated(), r.boundary().filter(|_| clipped))
+            }
+            _ => (n.children().map_or(&[][..], Vec::as_slice), None),
+        };
+        stack.extend(children.iter().map(|c| (&**c, level + 1, members)));
         // Objects can share a mask, also inside one they share.
-        if let Some(art) = mask {
-            let deepest = masked.entry(Arc::as_ptr(art)).or_default();
-            if level + 1 > *deepest {
-                *deepest = level + 1;
-                stack.push((&**art, level + 1, Hidden::LeftOut));
+        for (n, level) in std::iter::once((n, level + 1)).chain(clip.map(|c| (&**c, level + 2))) {
+            let Some(m) = n.extras().mask.as_ref().filter(|m| masks && !m.disabled) else { continue };
+            let deepest = masked.entry(Arc::as_ptr(&m.art)).or_default();
+            if level > *deepest {
+                *deepest = level;
+                stack.push((&*m.art, level, Hidden::LeftOut));
             }
         }
     }
