@@ -8895,9 +8895,14 @@ already walks Image Trace. Short agent entry points:
   batch did not write fails instead, other than
   the source file (for data sets, the document's own file), so a write these names do not foresee, such as an
   artboard file named after an artboard a step renamed, keeps the file that was there. An SVG export or save with
-  `images: link` does not write an image again when the file by its name is a plain file that is not read-only,
-  that the file access in force lets Batch read, and that holds its bytes already; otherwise the write is checked as
-  any other, so it fails on a file the batch did not write. A link to a folder there is not replaced either.
+  `images: link`, or a DXF or DWG export with images, does not write an image again when the file by its name is a
+  plain file that is not read-only, that Batch can read under the file access in force, and that holds its bytes
+  already. When Batch cannot read the file, the image is written again if the file is not read-only, still has the
+  expected length, and was last written by this batch with the same bytes, and if no script has changed its contents
+  since (a script that only sets or clears `readonly` does not count) and no later write to it has failed partway. A
+  script that renames the image, or a folder it is in, also ends this, even when it gives the old name back. A
+  read-only file there fails the export or save. Any other write is checked as above, so it fails on a file the batch
+  did not write, also one that holds the image's bytes. A link to a folder there is not replaced either.
 - Action set files: `ui.actionSet.save {set?: index, id?, path?}` writes the Actions panel's set at `set` (0 is the
   top set; by default the current set) with its actions to an action set file at `path`, else a picked file named
   after the set (the web downloads it), and returns `{path}`. `id` holds the panel's own set id, which the panel menu
@@ -9047,8 +9052,9 @@ already walks Image Trace. Short agent entry points:
   file or data set or from another document, or that any other step wrote earlier in the batch, also at a path of its
   own (`overrideExport` off, or a step such as `document.exportPdf` or `file.saveCopy` that the batch does not point
   there). A file that a Save or Save As step saved the same document to for the same file or data set is written
-  again. Two names count as one file when the folder opens them as one, as names that differ only in case do in a
-  folder that ignores case. These are VectorCraft's own rules.
+  again, and so is a linked image that the batch last wrote with the same bytes and cannot read back (the Batch entry
+  above has the conditions). Two names count as one file when the folder opens them as one, as names that differ only
+  in case do in a folder that ignores case. These are VectorCraft's own rules.
   `overrideExport` also points recorded `document.exportFont` steps there, ending the name in the step's `format`
   (`ttf`, `otf`, `woff`, `woff2`, `svg`, `ufoz`, `png` or `csv`, and `.zip` for `web`), and `document.exportFontSpecimen` steps, ending it in
   `.pdf`. A later redirected export in the same pass numbers its name past an earlier `web` package's `.zip`.
