@@ -440,8 +440,9 @@ fn type_rgb_paints_read_back_unchanged_in_a_wide_gamut_working_space() {
 }
 
 /// With a working RGB space other than sRGB, a Lab fill, a Lab gradient stop, type filled with a
-/// Lab color and a freeform gradient's average color are written as RGB values in the working RGB
-/// space, so they read back as RGB colors that show as the colors they were written for.
+/// Lab color, a gradient mesh's Lab points and a freeform gradient's average color are written as RGB
+/// values in the working RGB space, so they read back as RGB colors that show as the colors they were
+/// written for.
 #[test]
 fn lab_paints_read_back_as_the_same_color_in_a_wide_gamut_working_space() {
     const CHILD: &str = "VECTORCRAFT_TEST_AI_EDITING_WIDE_GAMUT_LAB";
@@ -484,6 +485,8 @@ fn lab_paints_read_back_as_the_same_color_in_a_wide_gamut_working_space() {
         vec![AppearanceItem::Fill(FillLayer::new(gradient_paint(free, None, None)))],
     );
     doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let n = mesh_node(&mut doc, grid_mesh(Rect::new(100.0, 10.0, 120.0, 30.0), 1, 1, |_, _| fill));
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
     let average = {
         let (a, b) = (a.to_rgb(), b.to_rgb());
         [0, 1, 2].map(|i| (a[i] + b[i]) / 2.0)
@@ -495,9 +498,15 @@ fn lab_paints_read_back_as_the_same_color_in_a_wide_gamut_working_space() {
         assert!(g.iter().zip(want).all(|(a, b)| (a - b).abs() < 2e-3), "{what} {got:?} shows as {g:?}, not {want:?}");
     };
     let mut solids = vec![(fill.to_rgb(), "fill"), (average, "freeform gradient's average")].into_iter();
-    let (mut stops, mut runs) = (0, 0);
+    let (mut stops, mut runs, mut points) = (0, 0, 0);
     for n in back.layers[0].children().unwrap() {
         match (&n.kind, n.appearance.fill_paint()) {
+            (NodeKind::Mesh(m), _) => {
+                for p in &m.points {
+                    shows_as(p.color, fill.to_rgb(), "mesh point");
+                    points += 1;
+                }
+            }
             (NodeKind::Text(t), _) => {
                 for r in &t.runs {
                     let Paint::Solid { color, .. } = r.style.fill else { panic!("type fill {:?}", r.style.fill) };
@@ -517,7 +526,7 @@ fn lab_paints_read_back_as_the_same_color_in_a_wide_gamut_working_space() {
             (_, p) => panic!("unexpected paint {p:?}"),
         }
     }
-    assert_eq!((solids.len(), stops), (0, 1));
+    assert_eq!((solids.len(), stops, points), (0, 1, 4));
     assert!(runs > 0, "the type is read back as type");
 }
 
@@ -2082,6 +2091,92 @@ fn a_template_sublayer_in_an_intertwine_object_keeps_its_art() {
     assert!(held[1].is_template() && held[1].visible, "the template sublayer");
     let art: Vec<_> = held[1].children().unwrap().iter().map(|n| n.geometric_bounds()).collect();
     assert_eq!(art, [Some(Rect::new(60.0, 40.0, 80.0, 60.0))], "the template sublayer's art");
+}
+
+/// The template sublayer of a symbol with 9-slice guides keeps its art in the editing data when an
+/// effect on an instance reads the symbol, where the pages have a guide path in its place.
+#[test]
+fn a_template_sublayer_of_a_9_slice_symbol_keeps_its_art() {
+    let mut doc = Document::new(100.0, 80.0);
+    let mut art = dressed(&mut doc, None, true);
+    art.appearance = Default::default();
+    let notes = art.children().unwrap()[1].id;
+    doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+    doc.set_symbol_nine_slice("S", Some(Default::default()));
+    let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+    let params = serde_json::json!({"moveH": 5});
+    instance.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    doc.insert(Some(doc.layers[0].id), 0, instance).unwrap();
+    let held = |doc: &Document| -> Vec<_> {
+        let layer = doc.symbols[0].art.children().unwrap().iter().find(|n| n.id == notes).unwrap();
+        layer.children().unwrap().iter().map(|n| (n.is_guide(), n.geometric_bounds())).collect()
+    };
+    let square = Some(Rect::new(60.0, 40.0, 80.0, 60.0));
+    assert_eq!(held(&doc.without_template_sublayers()), [(true, square)], "the pages");
+    assert_eq!(held(&baked(&doc).unwrap()), [(false, square)], "the editing data");
+}
+
+/// A symbol that an effect on one instance reads and a repeat places has a copy for that instance in the
+/// editing data, as on the pages, and both keep the art of their template sublayers. An instance on its
+/// own that no effect reads makes no copy.
+#[test]
+fn a_symbol_read_by_one_instance_has_a_copy_that_keeps_its_template_art() {
+    let mut doc = Document::new(100.0, 80.0);
+    let mut art = dressed(&mut doc, None, true);
+    art.appearance = Default::default();
+    let notes = art.children().unwrap()[1].id;
+    doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+    for reads in [true, false] {
+        let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+        let params = serde_json::json!({"moveH": 5});
+        instance.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: reads });
+        doc.insert(Some(doc.layers[0].id), 0, instance).unwrap();
+    }
+    assert!(matches!(doc.with_read_symbols_apart(), Cow::Borrowed(_)), "no repeat places the symbol");
+    let source = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+    let spec = vectorcraft_doc::RepeatSpec::radial(vec![Arc::new(source)], 3, Some(40.0));
+    let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
+    doc.insert(Some(doc.layers[0].id), 0, repeat).unwrap();
+    let doc = doc.with_read_symbols_apart();
+    let held = |doc: &Document| -> Vec<_> {
+        let held = |art: &Node| art.children().unwrap().iter().find(|n| n.id == notes).unwrap().children().unwrap().len();
+        doc.symbols.iter().map(|s| (s.name.clone(), held(&s.art))).collect()
+    };
+    let expected = |read: usize| vec![("S".to_owned(), 1), ("S read".to_owned(), read)];
+    assert_eq!(held(&doc.without_template_sublayers()), expected(0), "the pages");
+    assert_eq!(held(&baked(&doc).unwrap()), expected(1), "the editing data");
+}
+
+/// A template layer whose only art is a guide path of its own, or that is hidden and empty, is not an
+/// emptied one when only the template sublayer in its opacity mask, or in that of the guide path, is
+/// emptied. The export would make copies of the document for it without end.
+#[test]
+fn a_template_layer_that_keeps_its_art_is_not_put_back() {
+    for (with_guide, on_guide) in [(true, false), (true, true), (false, false)] {
+        let mut doc = Document::new(100.0, 80.0);
+        let art = dressed(&mut doc, None, true);
+        let mask = Some(Box::new(OpacityMask::new(art, true)));
+        let mut notes = Node::layer(doc.alloc_id(), "Notes", LayerColor::Preset(2));
+        notes.visible = with_guide;
+        let mut own = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        if let NodeKind::Path { guide, .. } = &mut own.kind {
+            *guide = true;
+        }
+        if on_guide {
+            own.extras_mut().mask = mask;
+        } else {
+            notes.extras_mut().mask = mask;
+        }
+        if let NodeKind::Layer { children, template, .. } = &mut notes.kind {
+            *template = true;
+            children.extend(with_guide.then(|| Arc::new(own)));
+        }
+        doc.layers = vec![Arc::new(notes)];
+        let printed = doc.without_template_sublayers();
+        let case = format!("guide {with_guide}, mask on it {on_guide}");
+        assert!(matches!(printed, Cow::Owned(_)), "{case}: the template sublayer in the mask is emptied");
+        assert!(with_outer_template_sublayers(&printed, &doc).is_none(), "{case}: no layer is put back");
+    }
 }
 
 /// The objects of a template sublayer that is put back have ids that no other object has, and the
@@ -11805,7 +11900,7 @@ fn speckled_photo(doc: &mut Document) -> Node {
 /// The sizes `%%BeginData:` gives the images' samples in the program written from `doc`.
 fn sample_sizes(doc: &Document) -> Vec<usize> {
     let program = export_ai_editing(doc, &opts()).unwrap().program;
-    String::from_utf8_lossy(&program).lines().filter_map(|l| l.strip_prefix("%%BeginData: ")?.trim().parse().ok()).collect()
+    String::from_utf8_lossy(&program).lines().filter_map(|l| l.strip_prefix("%%BeginData: ")).map(|n| n.trim().parse().unwrap()).collect()
 }
 
 /// The samples of a 64 × 64 RGB image, as `%%BeginData:` counts them (`XI` and CR LF too).
@@ -11999,7 +12094,7 @@ fn samples_within_each_limit(doc: &Document) -> Vec<(usize, bool, Vec<usize>, Ve
     (0..=read)
         .map(|max| {
             let text = String::from_utf8_lossy(&export_within(doc, &opts(), max).unwrap().program).replace("\r\n", "\n");
-            let size = |l: &str| l.strip_prefix("%%BeginData: ")?.trim().parse::<usize>().ok();
+            let size = |l: &str| l.strip_prefix("%%BeginData: ").map(|n| n.trim().parse::<usize>().unwrap());
             let hidden = text.lines().filter_map(|l| size(l.strip_prefix("%_")?)).collect();
             let shown = text.lines().filter_map(size).collect();
             (max, text.contains("(AI9_Mask)"), hidden, shown)
@@ -12057,7 +12152,7 @@ fn a_clipped_image_with_a_live_warp_keeps_all_of_its_pixels() {
     // The image itself, on `%_` lines.
     let program = export_ai_editing(&doc, &opts()).unwrap().program;
     let hidden: Vec<usize> =
-        String::from_utf8_lossy(&program).lines().filter_map(|l| l.strip_prefix("%_%%BeginData: ")?.trim().parse().ok()).collect();
+        String::from_utf8_lossy(&program).lines().filter_map(|l| l.strip_prefix("%_%%BeginData: ")).map(|n| n.trim().parse().unwrap()).collect();
     assert_eq!(hidden, [SPECKLED_WHOLE]);
     let back = read_back(&doc);
     let mut images = vec![];
@@ -19160,71 +19255,178 @@ fn filled_paths(nodes: &[Arc<Node>], out: &mut Vec<(Rect, Color)>) {
     }
 }
 
+/// A 1 × 1 mesh over `r`, without handles, whose bottom right point is dragged across the patch's
+/// diagonal: the patch folds there, and its other three corners still turn as before.
+fn folded_at_a_corner(r: Rect) -> GradientMesh {
+    let mut m = grid_mesh(r, 1, 1, |_, c| Color::rgb(0.5 * c as f32, 0.0, 0.0));
+    m.points[3].p = craft_geom::Point::new(r.x0 + 10.0, r.y0 + 10.0);
+    without_handles(&mut m);
+    m
+}
+
+fn without_handles(m: &mut GradientMesh) {
+    for p in &mut m.points {
+        p.handles = [craft_geom::Vec2::ZERO; 4];
+    }
+}
+
+/// `doc`'s one mesh is written as a mesh, without the warning about drawn looks, and is read back
+/// from the editing data as the mesh `want` ([`assert_mesh_exact`]).
+fn assert_mesh_kept(doc: &Document, want: &GradientMesh, what: &str) {
+    let out = export_ai_editing(doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::MESHES), "{what}: {:?}", out.warnings);
+    let back = meshes_in(&read_back(doc));
+    assert_eq!(back.len(), 1, "{what}: one mesh read back");
+    assert_mesh_exact(mesh_of(&back[0]), want, what);
+}
+
+/// A mesh with points in Lab colors, beside one in a CMYK color, is written as a mesh and comes back
+/// with those points in the RGB colors they show as, each patch's middle showing the color it showed.
+#[test]
+fn mesh_points_in_lab_colors_are_read_back_in_rgb() {
+    let m = grid_mesh(Rect::new(20.0, 20.0, 120.0, 220.0), 2, 1, |r, c| match (r, c) {
+        (0, 0) => MINT,
+        (0, _) => Color::lab(60.0, 20.0, -30.0),
+        (1, 0) => Color::lab(45.0, -25.0, 15.0),
+        _ => Color::cmyk(0.1, 0.6, 0.2, 0.05),
+    });
+    let mut want = m.clone();
+    for p in &mut want.points {
+        if let Color::Lab { .. } = p.color {
+            let [r, g, b] = p.color.to_rgb();
+            p.color = Color::rgb(r, g, b);
+        }
+    }
+    let doc = mesh_document(|doc| mesh_node(doc, m.clone()));
+    assert_mesh_kept(&doc, &want, "Lab points");
+    let back = meshes_in(&read_back(&doc));
+    for r in 0..2 {
+        let (shown, read) = (m.color_at(r, 0, 0.5, 0.5).0.to_rgb(), mesh_of(&back[0]).color_at(r, 0, 0.5, 0.5).0.to_rgb());
+        for i in 0..3 {
+            assert!((shown[i] - read[i]).abs() < 2e-3, "patch {r}'s middle shows {read:?}, not {shown:?}");
+        }
+    }
+}
+
+/// A 1 × 1 mesh whose left points are the global Lab swatch `Tone` of `full` and whose right points
+/// are its `tint` (0 to 1). With `spot`, the swatch is a spot color.
+fn lab_swatch_mesh(full: Color, tint: f32, spot: bool) -> Document {
+    let mut doc = mesh_document(|doc| {
+        let mut m = grid_mesh(Rect::new(20.0, 20.0, 120.0, 120.0), 1, 1, |_, _| full);
+        for (i, p) in m.points.iter_mut().enumerate() {
+            p.set_paint(&linked("Tone", full, if i % 2 == 0 { 1.0 } else { tint }));
+        }
+        mesh_node(doc, m)
+    });
+    let mut swatches: Vec<Swatch> = doc.swatches.iter().cloned().collect();
+    swatches.push(Swatch { name: "Tone".into(), paint: solid(full), global: true, spot });
+    doc.swatches = swatches.into();
+    doc
+}
+
+/// Points linked to one Lab swatch mix in Lab, and written in RGB they mix in RGB. A mesh of a soft
+/// swatch, where both show nearly the same colors, is written as a mesh. Others are written as their
+/// drawn look, with a warning: one of a deep blue, where the red in the middle would be about ten
+/// 8-bit steps lower; one of a dark purple, where a color would be clearly off part of the way along
+/// but hardly in the middle; one of a cyan that RGB can't show; one of a spot color, whose ink the
+/// drawn look keeps; and one of a CMYK swatch beside white Lab points, which mix as inks.
+#[test]
+fn a_mesh_of_a_lab_swatch_is_kept_when_it_shows_the_same_colors() {
+    let tone = Color::lab(60.0, 20.0, -30.0);
+    let soft = lab_swatch_mesh(tone, 0.2, false);
+    let mut want = mesh_of(&meshes_in(&soft)[0]).clone();
+    for p in &mut want.points {
+        let [r, g, b] = p.color.to_rgb();
+        p.color = Color::rgb(r, g, b);
+    }
+    assert_mesh_kept(&soft, &want, "soft swatch");
+    let beside_white = mesh_document(|doc| {
+        let ink = Color::cmyk(1.0, 0.8, 0.0, 0.2);
+        let mut m = grid_mesh(Rect::new(20.0, 20.0, 120.0, 120.0), 1, 1, |_, c| if c == 0 { ink } else { Color::lab(100.0, 0.0, 0.0) });
+        for p in m.points.iter_mut().step_by(2) {
+            p.set_paint(&linked("Ink", ink, 1.0));
+        }
+        mesh_node(doc, m)
+    });
+    for (what, doc) in [
+        ("inks beside white", beside_white),
+        ("deep blue", lab_swatch_mesh(Color::lab(35.0, 40.0, -80.0), 0.2, false)),
+        ("dark purple", lab_swatch_mesh(Color::lab(20.0, 45.0, -50.0), 0.0, false)),
+        ("a cyan RGB can't show", lab_swatch_mesh(Color::lab(55.0, -37.0, -50.0), 1.0, false)),
+        ("spot color", lab_swatch_mesh(tone, 0.2, true)),
+    ] {
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::MESHES), "{what}: {:?}", out.warnings);
+        assert!(!holds_a_mesh(&read_back(&doc)), "{what}");
+    }
+}
+
+/// Folded meshes are written as meshes with their rows and columns in order, so what lies on top
+/// where they cover themselves stays on top: a patch folded back over the one beside it, a patch
+/// folded at one corner by a point dragged across it or by handles that cross; and a mesh with a
+/// patch of no width, which has no angles.
+#[test]
+fn folded_meshes_are_read_back_as_they_are() {
+    let r = Rect::new(20.0, 20.0, 120.0, 120.0);
+    let red = |_: usize, c: usize| Color::rgb(0.5 * c as f32, 0.0, 0.0);
+    let mut back_over = grid_mesh(r, 1, 2, red);
+    let mut no_width = grid_mesh(r, 1, 2, red);
+    for row in 0..2 {
+        back_over.points[row * 3 + 2].p.x = 40.0;
+        no_width.points[row * 3 + 1].p.x = 120.0;
+    }
+    without_handles(&mut back_over);
+    without_handles(&mut no_width);
+    let mut crossed = grid_mesh(r, 1, 1, red);
+    without_handles(&mut crossed);
+    // The top left point's handle towards the point below leans right of the one towards the point
+    // beside it. The corners stay put.
+    crossed.points[0].handles[H_DOWN] = craft_geom::Vec2::new(30.0, 10.0);
+    crossed.points[0].handles[H_RIGHT] = craft_geom::Vec2::new(10.0, 30.0);
+    for (name, m) in [
+        ("folded over the patch beside it", back_over),
+        ("folded at a corner", folded_at_a_corner(r)),
+        ("handles crossed", crossed),
+        ("a patch of no width", no_width),
+    ] {
+        let doc = mesh_document(|doc| mesh_node(doc, m.clone()));
+        assert_mesh_kept(&doc, &m, name);
+    }
+}
+
+/// Meshes of up to 256 rows and columns are written as meshes.
+#[test]
+fn very_large_meshes_are_read_back_as_they_are() {
+    for (rows, cols) in [(256, 1), (1, 256), (130, 130)] {
+        let m = grid_mesh(Rect::new(20.0, 20.0, 380.0, 380.0), rows, cols, |r, c| Color::gray((r + c) as f32 / (rows + cols) as f32));
+        let doc = mesh_document(|doc| mesh_node(doc, m.clone()));
+        assert_mesh_kept(&doc, &m, &format!("{rows} × {cols}"));
+    }
+}
+
 /// Meshes the reader wouldn't read back as they are, and meshes in places where the writer doesn't
-/// write them as meshes, are written as their drawn look, with a warning: a point in a Lab color;
-/// more than 128 rows (129); more than 128 columns (129); a mesh whose points all lie in one place
-/// (the reader takes its rows for columns); a folded mesh, whose patches turn different ways; a
-/// patch folded at one corner, by a point dragged across it or by handles that cross; a mesh
-/// in art cut to a clipping object; and a mesh on a large canvas. The drawn look reads back as
+/// write them as meshes, are written as their drawn look, with a warning: more than 256 rows (257);
+/// more than 256 columns (257); a folded mesh that is also reflected, so most of its corners turn the
+/// other way; a mesh whose points all lie in one place (none of its corners has an angle); a mesh in
+/// art cut to a clipping object; and a mesh on a large canvas. The drawn look reads back as
 /// filled paths in more than one color covering the mesh's box, and no mesh.
 #[test]
 fn meshes_the_reader_cant_read_are_written_as_their_drawn_look() {
     let r = Rect::new(20.0, 20.0, 120.0, 120.0);
     let mut cases: Vec<(&str, Document)> = vec![
         (
-            "Lab point",
+            "257 rows",
+            mesh_document(|doc| mesh_node(doc, grid_mesh(Rect::new(20.0, 20.0, 120.0, 300.0), 257, 1, |r, _| Color::gray(r as f32 / 257.0)))),
+        ),
+        (
+            "257 columns",
+            mesh_document(|doc| mesh_node(doc, grid_mesh(Rect::new(20.0, 20.0, 300.0, 120.0), 1, 257, |_, c| Color::gray(c as f32 / 257.0)))),
+        ),
+        (
+            "folded and mostly turned over",
             mesh_document(|doc| {
-                let mut m = grid_mesh(r, 1, 1, |_, _| Color::rgb(0.2, 0.4, 0.6));
-                m.points[3].color = MINT;
-                mesh_node(doc, m)
-            }),
-        ),
-        (
-            "129 rows",
-            mesh_document(|doc| mesh_node(doc, grid_mesh(Rect::new(20.0, 20.0, 120.0, 300.0), 129, 1, |r, _| Color::gray(r as f32 / 129.0)))),
-        ),
-        (
-            "129 columns",
-            mesh_document(|doc| mesh_node(doc, grid_mesh(Rect::new(20.0, 20.0, 300.0, 120.0), 1, 129, |_, c| Color::gray(c as f32 / 129.0)))),
-        ),
-        (
-            "folded",
-            mesh_document(|doc| {
-                let mut m = grid_mesh(r, 1, 2, |_, c| Color::rgb(0.5 * c as f32, 0.0, 0.0));
-                // The right column's points fold back over the left patch; the edges are straight.
-                for row in 0..2 {
-                    m.points[row * 3 + 2].p = craft_geom::Point::new(40.0, m.points[row * 3 + 2].p.y);
-                }
-                for p in &mut m.points {
-                    p.handles = [craft_geom::Vec2::ZERO; 4];
-                }
-                mesh_node(doc, m)
-            }),
-        ),
-        (
-            "folded at a corner",
-            mesh_document(|doc| {
-                let mut m = grid_mesh(r, 1, 1, |_, c| Color::rgb(0.5 * c as f32, 0.0, 0.0));
-                // The bottom right point is dragged across the patch's diagonal; its top left corner
-                // still turns as before.
-                m.points[3].p = craft_geom::Point::new(30.0, 30.0);
-                for p in &mut m.points {
-                    p.handles = [craft_geom::Vec2::ZERO; 4];
-                }
-                mesh_node(doc, m)
-            }),
-        ),
-        (
-            "handles crossed",
-            mesh_document(|doc| {
-                let mut m = grid_mesh(r, 1, 1, |_, c| Color::rgb(0.5 * c as f32, 0.0, 0.0));
-                // The top left point's handles cross inside the patch: the one towards the point
-                // below leans right of the one towards the point beside it. The corners stay put.
-                for p in &mut m.points {
-                    p.handles = [craft_geom::Vec2::ZERO; 4];
-                }
-                m.points[0].handles[vectorcraft_doc::live::H_DOWN] = craft_geom::Vec2::new(30.0, 10.0);
-                m.points[0].handles[vectorcraft_doc::live::H_RIGHT] = craft_geom::Vec2::new(10.0, 30.0);
+                let mut m = folded_at_a_corner(r);
+                m.transform(Affine::new([-1.0, 0.0, 0.0, 1.0, 140.0, 0.0]));
                 mesh_node(doc, m)
             }),
         ),
@@ -19451,8 +19653,8 @@ fn a_mesh_in_a_symbol_is_written_about_the_canvas_point_of_the_origin() {
 }
 
 /// A mesh eight levels down in art written in place of symbol instances (where deeper art is left
-/// out) is written as a mesh: it holds no objects of its own. A folded one there is written as its
-/// drawn look, whose paths hold nothing either.
+/// out) is written as a mesh: it holds no objects of its own. One there that is folded and reflected
+/// is written as its drawn look, whose paths hold nothing either.
 #[test]
 fn a_mesh_eight_levels_down_is_written_as_a_mesh() {
     let nested = |fold: bool| {
@@ -19463,6 +19665,7 @@ fn a_mesh_eight_levels_down_is_written_as_a_mesh() {
                 for row in 0..2 {
                     m.points[row * 3 + 2].p.x = 10.0;
                 }
+                m.transform(Affine::new([-1.0, 0.0, 0.0, 1.0, 60.0, 0.0]));
             }
             let m = mesh_node(doc, m);
             doc.symbols.push(Symbol { dynamic: false, name: "S0".into(), art: Arc::new(m) });

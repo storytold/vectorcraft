@@ -182,9 +182,11 @@
 //!   and size, `/Data` (the reader passes over the version and `/Data`), and each patch's place, color
 //!   space and four corners (color, opacity, point and handles) as `X#` entries on `%_` lines,
 //!   `/End X!`; the mesh's transparency before it, its name and opacity mask after it
-//!   (`writer::meshes`). A mesh is written as it is only when the reader reads it back so, when every
-//!   patch turns the same way (a reflected mesh's columns are written in reverse order), and outside
-//!   pattern tiles, art cut to a clipping object and a large canvas.
+//!   (`writer::meshes`). A point in a Lab color is written in RGB. A mesh is written as a mesh only
+//!   when the reader reads it back so (a reflected mesh's columns are written in reverse order), when
+//!   it has no point in a Lab spot color or in a Lab swatch's color that RGB can't show and isn't
+//!   folded and mostly turned over, and outside pattern tiles, art cut to a clipping object and a
+//!   large canvas.
 //! - Blends, as the reader reads them (`blend.rs`): the blend's key objects and spine as a group on
 //!   `%_` lines, each key's `/ArtDictionary` naming it a key and its id and the spine's naming it the
 //!   spine (written when the blend has a spine of its own); its steps drawn, a group;
@@ -222,10 +224,10 @@
 //! symbols past 4,096 as their art (symbol art past [`vectorcraft_doc::MAX_SYMBOL_NODES`] objects
 //! in all left out), instances of symbols the document doesn't have as empty groups, symbols' 9-slice
 //! guides, export types left out, gradient meshes the reader wouldn't read back as
-//! they are, folded meshes, meshes in pattern tiles and in art cut to a clipping object and every mesh
-//! on a large canvas as their drawn look, blends the reader wouldn't read back live as
-//! their steps, other live objects (placed documents included) as their art,
-//! strokes a plain line can't draw and the object's art style doesn't hold
+//! they are, folded meshes mostly turned over, meshes with a point in a Lab spot color or
+//! in a Lab swatch's color that RGB can't show, meshes in pattern tiles and in art cut to a clipping
+//! object and every mesh on a large canvas as their drawn look, blends the reader wouldn't read back live as their steps, other live objects (placed
+//! documents included) as their art, strokes a plain line can't draw and the object's art style doesn't hold
 //! as their filled outlines, several fills or strokes as a group of a path for each, freeform
 //! gradient swatches, gradient swatches of more than 256 stops, swatches of patterns written as
 //! tiles and the placement of pattern swatches that move, turn or scale their pattern, the opacity and blending modes of single fills and strokes, opacity masks on
@@ -428,7 +430,9 @@ fn export_held_inner(
     keep_wraps: bool,
     eps_page: Option<Rect>,
 ) -> Result<AiEditingOutput, String> {
-    let doc = source;
+    // A symbol whose art only some of its instances' appearances read has a copy for those, as on the
+    // pages.
+    let doc = &*source.with_read_symbols_apart();
     let board = doc.artboards.first().ok_or("the document has no artboard")?.rect;
     if !(board.is_finite() && board.width() > 0.0 && board.height() > 0.0) {
         return Err("the document has no artboard".into());
@@ -597,7 +601,9 @@ fn splice(text: &[u8], payloads: &[Vec<u8>]) -> Vec<u8> {
 /// ([`Document::without_template_sublayers`]), as the file's pages draw them, and the template
 /// sublayers are kept as the effects show them on the canvas, with the layers and groups in them baked
 /// the same way ([`with_outer_template_sublayers`]). Those that an effect joins into one shape with the
-/// other art, and those in a blend, envelope or repeat, are left out.
+/// other art, and those in a blend, envelope or repeat, are left out. The template sublayers of symbols
+/// are put back by the places of the symbols, so `doc` has the copies of symbols that the pages show
+/// ([`Document::with_read_symbols_apart`]).
 fn baked(doc: &Document) -> Option<Document> {
     let Cow::Owned(printed) = doc.without_template_sublayers() else { return baked_whole(doc) };
     let mut full = baked_whole(doc)?;
@@ -623,7 +629,7 @@ fn with_outer_template_sublayers(copy: &Document, doc: &Document) -> Option<Docu
         if Arc::ptr_eq(copy, whole) {
             return None;
         }
-        if Templates::emptied(copy) {
+        if Templates::emptied(copy) && !Templates::keeps_art(copy, whole) {
             let mut layer = whole.clone();
             if !placed {
                 Document::empty_template_sublayers(std::slice::from_mut(&mut layer));
@@ -667,9 +673,25 @@ struct Templates<'a> {
 }
 
 impl Templates<'_> {
-    /// Is `n` a template layer without art, as [`Document::without_template_sublayers`] leaves one?
+    /// Is `n` a template layer without art, as [`Document::without_template_sublayers`] leaves one:
+    /// hidden and empty, or, in the art of a symbol with 9-slice guides, with a guide path alone?
     fn emptied(n: &Node) -> bool {
-        n.is_template() && !n.visible && n.children().is_none_or(|c| c.is_empty())
+        n.is_template()
+            && match n.children().map_or(&[][..], Vec::as_slice) {
+                [] => !n.visible,
+                [only] => only.is_guide() && !only.is_ruler_guide(),
+                _ => false,
+            }
+    }
+
+    /// Does `copy` still hold the art of `whole`, the layer it is a copy of, but for the opacity masks
+    /// in it? A layer that was hidden and empty, or held one guide path, passes for an emptied one
+    /// ([`Self::emptied`]). The guide path of an emptied layer has the id of an object of `whole` that
+    /// is not the only guide path there.
+    fn keeps_art(copy: &Node, whole: &Node) -> bool {
+        let (held, art) = (copy.children().map_or(&[][..], Vec::as_slice), whole.children().map_or(&[][..], Vec::as_slice));
+        let same = |(a, b): (&Arc<Node>, &Arc<Node>)| a.id == b.id && a.is_guide() == b.is_guide();
+        copy.visible == whole.visible && held.len() == art.len() && held.iter().zip(art).all(same)
     }
 
     /// Keep the template layers in `n`, also inside others, that have an id under `end`: baking
