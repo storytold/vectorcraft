@@ -98,6 +98,8 @@
 //!   `rect_…` or `…_rect`, whole or through a corner, edge or size) equals numbers written out;
 //! * `default-swatch`: a test that adds a swatch under a name a new document already has, so a link
 //!   by that name finds the default one ([`default_swatch`]);
+//! * `default-brush`: a test that takes a brush of the default library by its position, so a change
+//!   of the library's order gives it a brush of another type ([`default_brush`]);
 //! * `path-text`: an assertion in test code that compares the text of a path (`.display()`,
 //!   `.to_string_lossy()`, `.to_str()`) with a literal of several names, or the text of a path one
 //!   `join` built from several names (`dir.join("a/b.png")`): Windows writes `\` between names. In
@@ -155,12 +157,22 @@
 //!   the process it shares with the crate's other tests ([`shared_process`]).
 //! - `document-date`: a comparison of two whole documents that `file.new` dates from the clock, which
 //!   differ when a second passes between them ([`document_date`]).
+//! - `export-date`: a comparison of two whole PDF, EPS or AI exports that hold the clock's
+//!   date ([`export_date`]).
+//! - `font-scan`: a test that counts the app's builds without a wait for the scan of the installed
+//!   fonts, whose end adds one ([`font_scan`]).
+//! - `shared-state`: a test that changes a setting of the whole process, other than the color
+//!   settings, without a lock or a process of its own ([`shared_state`]).
+//! - `render-origin`: a part of a view drawn from an origin of its own, compared exactly with the
+//!   whole view ([`render_origin`]).
 //! - `value-skip`: a return with only a comment to explain it, when a value the test computed does
 //!   not fit ([`value_skip`]).
 //! - `fitted-bounds`: an exact comparison of the bounds of art that a projection or a curve fit made
 //!   with a rectangle of numbers ([`fitted_bounds`]).
 //! - `cache-key`: two tests of a file that put a placed file in the process's cache under one key
 //!   ([`cache_key`]).
+//! - `unlisted-param`: a parameter given to a command whose params text does not list it, which not
+//!   every command refuses ([`command_params`]).
 //! - `session-fonts`: a test about composite fonts that lays out type of two sessions without
 //!   lending the fonts of each document ([`session_fonts`]).
 //! - `set-compare`: an `assert_eq!` of a list collected into a set with another set the test builds,
@@ -169,6 +181,29 @@
 //!   anything ([`font_skip`]).
 //! - `dialog-before-panel`: a dialog opened on an app before the app goes into the panel fixture,
 //!   whose window does not hold it ([`panel_dialog`]).
+//! - `section-name`: a panel test that asks for a collapsible section by its title alone, which finds
+//!   the region of the section and not its header ([`section_name`]).
+//! - `font-version`: a comparison of two reads of a value that the scan of the system's fonts can
+//!   change between them ([`font_version`]).
+//! - `tag-count`: counts of a file's elements by their tags that a test compares only with each other
+//!   ([`tag_count`]).
+//! - `unbounded-wait`: a loop that waits for another thread with no time limit, so the test hangs when
+//!   what it waits for does not happen ([`unbounded_wait`]).
+//! - `timed-gate`: a fake that holds a thread for the test and fails when a time limit runs out, so a
+//!   slow test fails ([`timed_gate`]).
+//! - `fixed-bytes`: an upper bound in fixed bytes on the memory a document keeps, which a new field of
+//!   `Document` or `Node` breaks ([`fixed_bytes`]).
+//! - `dropped-parse`: a list of parsed values that leaves out what it cannot read ([`dropped_parse`]).
+//! - `message-borrow`: an `assert_eq!` whose failure message borrows or locks what its operands still
+//!   hold, so a failure shows a borrow panic or hangs ([`message_borrow`]).
+//! - `dropped-frame`: an egui frame whose output a test throws away, which panics when the frame changed
+//!   a texture ([`dropped_frame`]).
+//! - `held-wait`: a test waits for all of the background work while its own gate still holds a part of
+//!   it ([`held_wait`]).
+//! - `written-id`: an object looked up by an id the test wrote out, in a document that can give the id
+//!   to another object ([`written_id`]).
+//! - `empty-maximum`: an upper bound on the maximum of a collection that can be empty, which the start
+//!   value of the maximum passes ([`empty_maximum`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -199,21 +234,42 @@ use std::process::{Command, Stdio};
 
 mod cache_key;
 mod clock_step;
+mod command_params;
 mod deep_stack;
+mod default_brush;
 mod default_swatch;
 mod document_date;
+mod dropped_frame;
+mod dropped_parse;
+mod empty_maximum;
+mod export_date;
 mod fitted_bounds;
+mod fixed_bytes;
 mod flow;
+mod font_scan;
 mod font_skip;
+mod font_version;
+mod held_wait;
 mod link_time;
+mod memo;
+mod message_borrow;
+mod name_scopes;
 mod os_paths;
 mod panel_dialog;
+mod parallel;
 mod path_word;
 mod reach;
+mod render_origin;
+mod section_name;
 mod session_fonts;
 mod set_compare;
 mod shared_process;
+mod shared_state;
+mod tag_count;
+mod timed_gate;
+mod unbounded_wait;
 mod value_skip;
+mod written_id;
 
 /// Test files that read Rust source on purpose: they audit the source tree.
 pub const SOURCE_AUDITS: &[&str] = &[
@@ -279,6 +335,7 @@ pub enum Rule {
     NeverRun,
     ExactPixel,
     DefaultSwatch,
+    DefaultBrush,
     PathText,
     PathFormat,
     VerbatimPath,
@@ -290,17 +347,34 @@ pub enum Rule {
     SharedFolder,
     SharedColor,
     DocumentDate,
+    ExportDate,
+    FontScan,
+    SharedState,
+    RenderOrigin,
     ValueSkip,
     FittedBounds,
     CacheKey,
+    UnlistedParam,
     SessionFonts,
     SetCompare,
     SilentFontSkip,
     DialogBeforePanel,
+    SectionName,
+    FontVersion,
+    TagCount,
+    UnboundedWait,
+    TimedGate,
+    FixedBytes,
+    DroppedParse,
+    MessageBorrow,
+    DroppedFrame,
+    HeldWait,
+    WrittenId,
+    EmptyMaximum,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 36] = [
+    pub const ALL: [Rule; 54] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -319,6 +393,7 @@ impl Rule {
         Rule::NeverRun,
         Rule::ExactPixel,
         Rule::DefaultSwatch,
+        Rule::DefaultBrush,
         Rule::PathText,
         Rule::PathFormat,
         Rule::VerbatimPath,
@@ -330,13 +405,30 @@ impl Rule {
         Rule::SharedFolder,
         Rule::SharedColor,
         Rule::DocumentDate,
+        Rule::ExportDate,
+        Rule::FontScan,
+        Rule::SharedState,
+        Rule::RenderOrigin,
         Rule::ValueSkip,
         Rule::FittedBounds,
         Rule::CacheKey,
+        Rule::UnlistedParam,
         Rule::SessionFonts,
         Rule::SetCompare,
         Rule::SilentFontSkip,
         Rule::DialogBeforePanel,
+        Rule::SectionName,
+        Rule::FontVersion,
+        Rule::TagCount,
+        Rule::UnboundedWait,
+        Rule::TimedGate,
+        Rule::FixedBytes,
+        Rule::DroppedParse,
+        Rule::MessageBorrow,
+        Rule::DroppedFrame,
+        Rule::HeldWait,
+        Rule::WrittenId,
+        Rule::EmptyMaximum,
     ];
 
     pub fn id(self) -> &'static str {
@@ -359,6 +451,7 @@ impl Rule {
             Rule::NeverRun => "never-run",
             Rule::ExactPixel => "exact-pixel",
             Rule::DefaultSwatch => "default-swatch",
+            Rule::DefaultBrush => "default-brush",
             Rule::PathText => "path-text",
             Rule::PathFormat => "path-format",
             Rule::VerbatimPath => "verbatim-path",
@@ -370,13 +463,30 @@ impl Rule {
             Rule::SharedFolder => "shared-folder",
             Rule::SharedColor => "shared-color",
             Rule::DocumentDate => "document-date",
+            Rule::ExportDate => "export-date",
+            Rule::FontScan => "font-scan",
+            Rule::SharedState => "shared-state",
+            Rule::RenderOrigin => "render-origin",
             Rule::ValueSkip => "value-skip",
             Rule::FittedBounds => "fitted-bounds",
             Rule::CacheKey => "cache-key",
+            Rule::UnlistedParam => "unlisted-param",
             Rule::SessionFonts => "session-fonts",
             Rule::SetCompare => "set-compare",
             Rule::SilentFontSkip => "silent-font-skip",
             Rule::DialogBeforePanel => "dialog-before-panel",
+            Rule::SectionName => "section-name",
+            Rule::FontVersion => "font-version",
+            Rule::TagCount => "tag-count",
+            Rule::UnboundedWait => "unbounded-wait",
+            Rule::TimedGate => "timed-gate",
+            Rule::FixedBytes => "fixed-bytes",
+            Rule::DroppedParse => "dropped-parse",
+            Rule::MessageBorrow => "message-borrow",
+            Rule::DroppedFrame => "dropped-frame",
+            Rule::HeldWait => "held-wait",
+            Rule::WrittenId => "written-id",
+            Rule::EmptyMaximum => "empty-maximum",
         }
     }
 
@@ -403,6 +513,9 @@ impl Rule {
             }
             Rule::DefaultSwatch => {
                 "use a name the default palette lacks (crates/color/src/swatch.rs), or take the default swatch out before adding this one"
+            }
+            Rule::DefaultBrush => {
+                "look the brush up by its name (`vectorcraft_brush::find(&d, \"3 pt. Round\")`) or by its kind: another brush can take its position"
             }
             Rule::PathText => "compare `Path`s, or join each name separately (dir.join(\"a\").join(\"b.png\")): Windows writes `\\` between names",
             Rule::PathFormat => "build the path with `Path::join`, one name at a time",
@@ -431,6 +544,18 @@ impl Rule {
             Rule::DocumentDate => {
                 "pass `\"created\": null` (or one number for both) to `file.new` where the test makes the documents: without it each document takes the current second"
             }
+            Rule::ExportDate => {
+                "compare what the test is about (the page content, the objects read back), or write both PDF files with `PdfOptions { created: Some(0), .. }`: page information and Preserve Editing still hold the time of writing"
+            }
+            Rule::FontScan => {
+                "call `vectorcraft_text::FontDb::global().family_list()` before the app draws its first frame, or before frames without input in front of the first count: it waits until the installed fonts are read"
+            }
+            Rule::SharedState => {
+                "start the test with `if !in_own_process(\"path::of::the_test\") { return; }`, or hold a lock that every test reading the setting takes and restore the setting before it is released: `cargo test` runs the tests of a binary side by side in one process"
+            }
+            Rule::RenderOrigin => {
+                "compare within one level where a pixel differs from its neighbors, or draw both views from one origin: coordinates round differently from another origin"
+            }
             Rule::ValueSkip => {
                 "build the input so that the value is always there and `expect` it, or print `SKIPPED: …` before the return, which `cargo test -- --nocapture` shows: a comment is in no log"
             }
@@ -439,6 +564,9 @@ impl Rule {
             }
             Rule::CacheKey => {
                 "give each test a key of its own: the cache of placed files is the whole process's, and `cargo test` runs the tests of a crate in one"
+            }
+            Rule::UnlistedParam => {
+                "use the command that takes the parameter, or the name the params text gives it; when the command reads the parameter, add it to the text"
             }
             Rule::SessionFonts => {
                 "hold `FontDb::global().lend_document_composite_fonts(&doc.composite_fonts)` while the type of a document is laid out: the font database keeps those of the session before"
@@ -449,6 +577,36 @@ impl Rule {
             }
             Rule::DialogBeforePanel => {
                 "make the panel first, open the dialog through `&mut panel.app()`, then draw a frame: the panel gives the app a window of its own"
+            }
+            Rule::SectionName => {
+                "ask for the header by its role (`rect_role(title, Role::BUTTON)`, `click_role`, `focused_role`, `access_role` with `AccessActionKind::Focus`): an open section's region has the title too"
+            }
+            Rule::FontVersion => {
+                "hold `steady_fonts(FontDb::global())` from before the first read (before the app is made): the scan of the system's fonts changes the value when it ends"
+            }
+            Rule::TagCount => "assert the exact number of the element that the writer emits: counts of a tag it does not use are 0 on both sides",
+            Rule::UnboundedWait => {
+                "wait with `vectorcraft_testkit::wait_until(what, || …)`, which fails with `what` when the wait takes too long, or panic in the loop once a deadline has passed"
+            }
+            Rule::TimedGate => "wait with `recv()`: the time runs while the test works, and a test that fails drops its sender, which ends the wait",
+            Rule::FixedBytes => "compute the bound from `size_of`, or compare with what an unchanged copy keeps: a new field changes the count",
+            Rule::DroppedParse => {
+                "`unwrap` the parse of each value, after leaving out what is no value by what it is (an empty part, another operator): a value written wrong otherwise disappears"
+            }
+            Rule::MessageBorrow => {
+                "bind the compared value to a local before the assertion: `assert_eq!` holds the temporary values of its operands until the message is written"
+            }
+            Rule::DroppedFrame => {
+                "end the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`: dropping the output panics when the frame changed a texture"
+            }
+            Rule::HeldWait => {
+                "let the held work go on first, or wait only for the work that is not held (`font_downloads.join_list()`): the test's thread waits for a thread that waits for the test"
+            }
+            Rule::WrittenId => {
+                "give the object an id other than 1, and call `d.fix_next_id()` after the last `insert`, or `d.raise_next_id(10_000)` on the new document, so that no other object gets its id"
+            }
+            Rule::EmptyMaximum => {
+                "also assert the number of entries, or that there are some: the maximum of an empty collection is the start value of the `fold`"
             }
         }
     }
@@ -500,13 +658,17 @@ impl Hit {
     }
 }
 
-/// What the rules need beyond the file: asserting helper names by crate, the variables CI sets, and
-/// the `cfg` predicates each file's module inherits from the `mod` declarations above it.
+/// What the rules need beyond the file: asserting helper names by crate, the variables CI sets, the
+/// `cfg` predicates each file's module inherits from the `mod` declarations above it, by module the
+/// titles of the collapsible sections with whether each starts open, and the parameters each command
+/// lists.
 #[derive(Default)]
 pub struct Ctx {
     pub helpers: HashMap<String, HashSet<String>>,
     pub ci_env: HashSet<String>,
     pub module_cfgs: HashMap<String, Vec<String>>,
+    pub sections: HashMap<String, HashMap<String, Option<bool>>>,
+    pub params: HashMap<String, BTreeSet<String>>,
 }
 
 /// Whether a parent file's changed lines touch a `mod` declaration or `cfg` attribute that `gates`
@@ -561,8 +723,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let sources = read_all(root, &files)?;
         let overrides = with_root_routes(path_overrides(sources.iter().map(|(p, s)| (p.as_str(), s.as_str()))), &files);
         let module_cfgs = module_cfgs(&files, &read_work, &overrides);
-        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs };
-        let hits: Vec<Hit> = sources.iter().flat_map(|(p, s)| lint_file(p, s, &ctx)).collect();
+        let params = command_params::listed(&sources);
+        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections: section_name::titles(&sources), params };
+        let hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         print!("{}", report(&hits, sources.len()));
         return Ok(());
     }
@@ -596,12 +759,16 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     for path in lost.keys() {
         module_cfgs.insert(path.clone(), vec!["any()".to_owned()]);
     }
-    let ctx = Ctx { helpers: asserting_helpers(&read_all(root, &helper_files)?), ci_env, module_cfgs };
+    let beside = read_all(root, &helper_files)?;
+    // A test of any crate can run a command, so the commands are read wherever the change is.
+    let commands: Vec<String> = files.iter().filter(|p| command_params::declares(p)).cloned().collect();
+    let params = command_params::listed(&read_all(root, &commands)?);
+    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections: section_name::titles(&beside), params };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
     // test when it becomes newly off or moves from report-only to failing.
     let base_gates = module_gates(&gated, &read_base, &base_overrides);
     let base_cfgs = base_gates.iter().map(|(p, g)| (p.clone(), g.preds.clone())).collect();
-    let base_ctx = Ctx { helpers: ctx.helpers.clone(), ci_env: ctx.ci_env.clone(), module_cfgs: base_cfgs };
+    let base_ctx = Ctx { helpers: ctx.helpers.clone(), ci_env: ctx.ci_env.clone(), module_cfgs: base_cfgs, ..Ctx::default() };
     // The base's `never-run` hits on the file as it was at the base (the current source when the
     // file is new or moved), computed once per file on its first parent-attributed hit.
     let base_off: RefCell<HashMap<String, (String, Vec<Hit>)>> = RefCell::new(HashMap::new());
@@ -619,9 +786,11 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
             || lost.get(path).is_some_and(|parents| parents.iter().any(|p| changed.contains_key(p)))
     };
     let (mut counted, mut older) = (vec![], 0usize);
-    for (path, src) in read_all(root, &present)? {
+    let sources = read_all(root, &present)?;
+    let hits = parallel::map(&sources, |(path, src)| lint_file(path, src, &ctx));
+    for ((path, src), hits) in sources.into_iter().zip(hits) {
         let parent_changed = route_changed(&path);
-        for hit in lint_file(&path, &src, &ctx) {
+        for hit in hits {
             if touches(&hit, changed.get(&path).and_then(Option::as_ref))
                 || (hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit))
             {
@@ -1992,10 +2161,10 @@ fn after_ident(b: &[u8], out: &mut [u8], start: usize, literals: bool) -> usize 
 }
 
 fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if needle.is_empty() || from >= hay.len() {
-        return None;
-    }
-    hay[from..].windows(needle.len()).position(|w| w == needle).map(|p| p + from)
+    let (first, rest) = needle.split_first()?;
+    let end = hay.len().checked_sub(rest.len())?;
+    // Most offsets fail on the first byte, before the call that compares the others.
+    (from..end).find(|&at| hay[at] == *first && hay[at + 1..].starts_with(rest))
 }
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
@@ -2533,8 +2702,7 @@ type Def = (String, bool, Vec<String>);
 pub fn asserting_helpers(files: &[(String, String)]) -> HashMap<String, HashSet<String>> {
     let mut defs: HashMap<String, Vec<Def>> = HashMap::new();
     // Each file's path, its definitions, and the names its own definitions decide.
-    let mut by_file: Vec<(&str, Vec<Def>, HashSet<String>)> = vec![];
-    for (path, src) in files {
+    let by_file: Vec<(&str, Vec<Def>, HashSet<String>)> = parallel::map(files, |(path, src)| {
         let m = mask(src);
         let regions = test_regions(path, &m, &tests_in(&m));
         let depths = brace_depths(&m);
@@ -2554,11 +2722,17 @@ pub fn asserting_helpers(files: &[(String, String)]) -> HashMap<String, HashSet<
         // A call with a path (`other::near(…)`) may reach another module's function, and calls
         // keep only the last name, so a name the file also calls with a path keeps the crate's
         // verdict. A definition below the file's top level also keeps the crate's verdict.
-        let names = own.iter().map(|d| d.0.clone()).filter(|n| !nested.contains(n) && !called_with_path(&m, n)).collect();
+        let with_path = names_with_path(&m);
+        let names =
+            own.iter().map(|d| d.0.clone()).filter(|n| !nested.contains(n) && !with_path.contains(n.trim_end_matches('!').as_bytes())).collect();
+        (path.as_str(), own, names)
+    });
+    for (path, own, _) in &by_file {
         defs.entry(crate_of(path)).or_default().extend(own.iter().cloned());
-        by_file.push((path, own, names));
     }
-    let testkit = defs.get(TESTKIT).cloned().unwrap_or_default();
+    // `wait_until` panics when a wait takes too long, which checks nothing about the result.
+    let mut testkit = defs.get(TESTKIT).cloned().unwrap_or_default();
+    testkit.retain(|(name, ..)| name != "wait_until");
     let mut out: HashMap<String, HashSet<String>> = defs
         .iter()
         .map(|(krate, own)| (krate.clone(), checking(HashSet::new(), own.iter().chain(if krate == TESTKIT { &[][..] } else { &testkit[..] }))))
@@ -2573,23 +2747,34 @@ pub fn asserting_helpers(files: &[(String, String)]) -> HashMap<String, HashSet<
     out
 }
 
-/// Whether the masked file names `name` (a function, or `name!` for a macro) after a `::` path,
-/// other than in a `use` declaration that renames it (`use other::near as comparison;`). An import
-/// that keeps the name can bring another module's `name` into scope.
-fn called_with_path(m: &[u8], name: &str) -> bool {
-    let name = name.trim_end_matches('!');
-    words(m, name.as_bytes(), 0, m.len()).into_iter().any(|at| {
-        let after = skip_ws(m, at + name.len());
+/// The names in the masked file that follow a `::` path, other than in a `use` declaration that
+/// renames them (`use other::near as comparison;`). An import that keeps the name can bring another
+/// module's function of that name into scope.
+fn names_with_path(m: &[u8]) -> HashSet<&[u8]> {
+    let mut out = HashSet::new();
+    let mut from = 0;
+    while let Some(colons) = find(m, b"::", from) {
+        from = colons + 1;
+        let at = colons + 2 + m[colons + 2..].iter().take_while(|c| c.is_ascii_whitespace()).count();
+        let (start, end) = name_at(m, at);
+        if start != at || end == at {
+            continue;
+        }
+        let name = &m[at..end];
+        let after = skip_ws(m, end);
         let renamed = m[after..].starts_with(b"as") && !m.get(after + 2).copied().is_some_and(is_ident) && {
             let mut alias = skip_ws(m, after + 2);
             if m[alias..].starts_with(b"r#") {
                 alias += 2;
             }
             let alias_end = alias + m[alias..].iter().take_while(|&&c| is_ident(c)).count();
-            &m[alias..alias_end] != name.as_bytes()
+            &m[alias..alias_end] != name
         };
-        m[..at].trim_ascii_end().ends_with(b"::") && !(renamed && in_use(m, at))
-    })
+        if !(renamed && in_use(m, at)) {
+            out.insert(name);
+        }
+    }
+    out
 }
 
 /// Whether the masked text at `at` is inside a `use` declaration, its groups (`use a::{b, c}`)
@@ -2780,15 +2965,33 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(link_time::hits(&file));
     hits.extend(path_word::hits(&file));
     hits.extend(default_swatch::hits(&file));
+    hits.extend(default_brush::hits(&file));
     hits.extend(shared_process::hits(&file, inherited_cfgs));
     hits.extend(document_date::hits(&file));
+    hits.extend(export_date::hits(&file));
+    hits.extend(font_scan::hits(&file));
+    hits.extend(shared_state::hits(&file));
+    hits.extend(render_origin::hits(&file));
     hits.extend(value_skip::hits(&file));
     hits.extend(fitted_bounds::hits(&file));
     hits.extend(cache_key::hits(&file));
+    hits.extend(command_params::hits(&file, &ctx.params));
     hits.extend(session_fonts::hits(&file));
     hits.extend(set_compare::hits(&file));
     hits.extend(font_skip::hits(&file));
     hits.extend(panel_dialog::hits(&file));
+    hits.extend(section_name::hits(&file, &ctx.sections));
+    hits.extend(font_version::hits(&file));
+    hits.extend(tag_count::hits(&file));
+    hits.extend(unbounded_wait::hits(&file));
+    hits.extend(timed_gate::hits(&file));
+    hits.extend(fixed_bytes::hits(&file));
+    hits.extend(dropped_parse::hits(&file));
+    hits.extend(message_borrow::hits(&file));
+    hits.extend(dropped_frame::hits(&file));
+    hits.extend(held_wait::hits(&file));
+    hits.extend(written_id::hits(&file));
+    hits.extend(empty_maximum::hits(&file));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
@@ -3005,20 +3208,7 @@ fn let_binding(body: &[u8], name: &[u8], pos: usize) -> Option<usize> {
 
 /// The last active `let` that binds `name` in this build.
 fn let_binding_for(body: &[u8], name: &[u8], pos: usize, active: &dyn Fn(usize) -> bool) -> Option<usize> {
-    words(body, b"let", 0, pos).into_iter().rev().filter(|&at| active(at)).find(|&at| {
-        let start = at + 3;
-        let end = let_pattern_end(body, start);
-        if !pattern_binds(body, name, start, end) {
-            return false;
-        }
-        let head = body[..at].trim_ascii_end();
-        let conditional =
-            [&b"if"[..], b"while"].into_iter().any(|k| head.ends_with(k) && !head[..head.len() - k.len()].last().copied().is_some_and(is_ident));
-        if conditional {
-            return let_body(body, start).is_some_and(|(_, open, close)| open < pos && pos < close);
-        }
-        statement_end(body, at) < pos && pos < block_close(body, at)
-    })
+    name_scopes::binders(body).let_at(name, pos, active)
 }
 
 /// The end of the `let` pattern that starts at `end`: its `=`, its `;` or its `else`.
@@ -4108,6 +4298,9 @@ fn in_stringify(b: &[u8], from: usize, to: usize, at: usize) -> bool {
 
 /// The brackets around the arguments of each `stringify!` in `b[from..to]`.
 fn stringify_args(b: &[u8], from: usize, to: usize) -> Vec<(usize, usize)> {
+    if !contains(&b[from..to], b"stringify") {
+        return vec![];
+    }
     calls_at(b, from, to).into_iter().filter(|(_, name, _)| name == "stringify!").filter_map(|(p, _, _)| macro_args(b, p)).collect()
 }
 
@@ -7923,10 +8116,8 @@ const SKIP_GUARDS_ANY_CASE: &[&str] = &[
     "joiner_test_faces",
     "mark_text(",
     "arabic_style",
-    "has_family",
     "variable_font",
     "fontdb",
-    ".face(",
     "covers(",
     "thai",
     "cjk",
@@ -8034,11 +8225,13 @@ fn uncommented_skip(file: &File, src: &[u8], open: usize, at: usize, end: usize)
     asserted
         || printed
         || names_resource(&src[stmt..end])
+        || font_skip::asks_for_font(m, open, (stmt, end))
         || ["in_own_process", "OWN_PROCESS", "_TEST_CHILD", "current_exe()"].iter().any(|g| contains(wide, g.as_bytes()))
         || !words(wide, b"CHILD", 0, wide.len()).is_empty()
 }
 
-/// Whether the code asks for a resource that can be missing, the platform or a child process.
+/// Whether the code asks for a resource that can be missing, the platform or a child process. For the
+/// fonts that it asks a font database for, see [`font_skip::asks_for_font`].
 fn names_resource(code: &[u8]) -> bool {
     let guard = norm(code);
     let lower = guard.to_ascii_lowercase();
@@ -12374,11 +12567,10 @@ fn arm_end(m: &[u8], from: usize) -> usize {
 /// Sibling arms exclude definite overwrites even when a loop could execute both arms.
 /// Possible-execution checks may instead follow that loop across iterations.
 fn in_sibling_arm(m: &[u8], from: usize, at: usize, to: usize, may_repeat: bool) -> bool {
-    (from..at.saturating_sub(1)).filter(|&arrow| &m[arrow..arrow + 2] == b"=>").any(|arrow| {
-        let first = skip_ws(m, arrow + 2);
-        let Some(owner) = enclosing_open(m, arrow).filter(|&open| m[open] == b'{') else { return false };
-        let close = matching(m, owner).unwrap_or(m.len());
-        let last = block_arm_end(m, first).unwrap_or_else(|| arm_end(m, first).min(close));
+    name_scopes::binders(m).arms().iter().filter(|arm| from <= arm.arrow && arm.arrow + 1 < at).any(|arm| {
+        let first = skip_ws(m, arm.arrow + 2);
+        let Some((owner, close)) = arm.owner.filter(|&(open, _)| m[open] == b'{') else { return false };
+        let last = arm.end;
         first <= at && at < last && owner < to && to < close && !(first <= to && to < last) && !(may_repeat && in_shared_loop(m, from, owner, to))
     })
 }
@@ -14264,127 +14456,19 @@ fn reaching_init(body: &[u8], name: &str, before: usize) -> Option<Option<(Strin
 /// The function returns the offset of the innermost `for` whose pattern binds `name` at `before`,
 /// including the pattern itself.
 fn for_binding(body: &[u8], name: &str, before: usize) -> Option<usize> {
-    words(body, b"for", 0, before).into_iter().rev().find(|&at| {
-        // `in` is found as a word outside the pattern's brackets, so a line break around it still
-        // ends the pattern, and the braces of `for Row { n } in …` are not the loop body.
-        let Some(kw) = words(body, b"in", at + 3, body.len()).into_iter().find(|&kw| bracket_depth(&body[at + 3..kw]) == 0) else { return false };
-        let iter = skip_ws(body, kw + 2);
-        loop_body(body, iter)
-            .is_some_and(|(open, close)| (before < kw || open < before) && before < close && pattern_binds(body, name.as_bytes(), at + 3, kw))
-    })
+    name_scopes::binders(body).for_at(name.as_bytes(), before)
 }
 
 /// This function returns the parameter-list offset of the innermost closure that binds `name` at
 /// `before`, including parameter declarations. `for_each(|n| assert_eq!(n, 1))` binds `n`.
 fn closure_binding(body: &[u8], name: &str, before: usize) -> Option<usize> {
-    let mut found = None;
-    let mut i = 0;
-    while i < before.min(body.len()) {
-        if body[i] != b'|' {
-            i += 1;
-            continue;
-        }
-        // A closure's `|` follows an opening bracket, a separator, `=` or `move`; `a | b` and
-        // `a || b` follow an operand.
-        let lead = body[..i].trim_ascii_end();
-        let opens = lead.last().is_none_or(|&c| matches!(c, b'(' | b'[' | b'{' | b',' | b'=' | b';')) || lead.ends_with(b"move");
-        let Some(close) = body[i + 1..].iter().position(|&c| c == b'|').map(|p| p + i + 1) else { break };
-        if !opens || close == i + 1 {
-            i = if opens { close + 1 } else { i + 1 };
-            continue;
-        }
-        let from = skip_ws(body, close + 1);
-        let end = match body.get(from) {
-            Some(b'{') => matching(body, from),
-            _ => {
-                // The expression body ends at the first `,`, `;` or closing bracket outside its own
-                // brackets; a turbofish (`forward::<u8, u16>(body)`) is skipped whole.
-                let (mut depth, mut k, mut end) = (0usize, from, None);
-                while k < body.len() {
-                    let next = skip_turbofish(body, k);
-                    if next != k {
-                        k = next;
-                        continue;
-                    }
-                    match body[k] {
-                        b'(' | b'[' | b'{' => depth += 1,
-                        b')' | b']' | b'}' if depth == 0 => {
-                            end = Some(k);
-                            break;
-                        }
-                        b')' | b']' | b'}' => depth -= 1,
-                        b',' | b';' if depth == 0 => {
-                            end = Some(k);
-                            break;
-                        }
-                        _ => {}
-                    }
-                    k += 1;
-                }
-                end
-            }
-        };
-        // A parameter's type (`|_: helper|`) binds nothing.
-        let binds = split_args(body, i + 1, close).into_iter().any(|(f, t)| pattern_binds(body, name.as_bytes(), f, t));
-        if binds && i < before && end.is_some_and(|end| before < end) {
-            found = Some(i);
-        }
-        i = close + 1;
-    }
-    found
+    name_scopes::binders(body).closure_at(name.as_bytes(), before)
 }
 
 /// This function returns the pattern, guard, or `=>` offset of the innermost match arm that binds
 /// `name` at `before`. `Some(n) => assert_eq!(n, 1)` binds `n`. `None => …` does not bind `n`.
 fn arm_binding(body: &[u8], name: &str, before: usize) -> Option<usize> {
-    let mut found = None;
-    for arrow in (0..body.len().saturating_sub(1)).filter(|&i| &body[i..i + 2] == b"=>") {
-        // The pattern runs back to the `{` or `,` that opens the arm, or to the `}` that ends the
-        // block body of the arm before it, which needs no comma.
-        let owner = enclosing_open(body, arrow);
-        let previous = (0..arrow.saturating_sub(1)).rev().find(|&at| &body[at..at + 2] == b"=>" && enclosing_open(body, at) == owner);
-        let floor = previous.and_then(|at| block_arm_end(body, skip_ws(body, at + 2))).unwrap_or(0);
-        let mut depth = 0usize;
-        let mut start = arrow;
-        while start > floor {
-            match body[start - 1] {
-                b'}' if depth == 0
-                    && enclosing_open(body, start - 1)
-                        .is_some_and(|open| matching(body, open) == Some(start - 1) && body[..open].trim_ascii_end().ends_with(b"=>")) =>
-                {
-                    break;
-                }
-                b')' | b']' | b'}' => depth += 1,
-                b'(' | b'[' | b'{' if depth == 0 => break,
-                b'(' | b'[' | b'{' => depth -= 1,
-                b',' if depth == 0 => break,
-                _ => {}
-            }
-            start -= 1;
-        }
-        // A guard (`Some(x) if x == n`) reads names; it does not bind them.
-        let guard = words(body, b"if", start, arrow).first().copied().unwrap_or(arrow);
-        if guard >= before {
-            if start <= before && pattern_binds(body, name.as_bytes(), start, guard) {
-                found = Some(start);
-            }
-            continue;
-        }
-        if !pattern_binds(body, name.as_bytes(), start, guard) {
-            continue;
-        }
-        // The arm's body: a block, or an expression up to the `,` or brace that ends the arm.
-        let from = skip_ws(body, arrow + 2);
-        let end = block_arm_end(body, from).or_else(|| {
-            let bound = owner.and_then(|open| matching(body, open)).unwrap_or(body.len());
-            Some(arm_end(body, from).min(bound))
-        });
-        if end.is_some_and(|end| before < end) {
-            // The binding starts at the guard, so a `let` inside the guard or the body is later.
-            found = Some(guard);
-        }
-    }
-    found
+    name_scopes::binders(body).arm_at(name.as_bytes(), before)
 }
 
 /// [`reaching_init`] over `let` bindings alone, with the position of the binding that decides it.
@@ -15200,6 +15284,15 @@ struct Loaded<'a> {
     chain: &'a [String],
 }
 
+/// What [`declared_cfgs`] reads out of a file whatever module it looks for.
+struct Parent {
+    src: String,
+    m: Vec<u8>,
+    lines: Lines,
+    /// The file's `cfg` attributes, read on the first declaration that loads a module.
+    spans: OnceCell<Vec<CfgSpan>>,
+}
+
 /// The `cfg` predicates under which `src`, the file `parent`, loads `want`: those on the
 /// `mod <name>;` declarations that load it (by name, or through a `#[path]` override) and on the
 /// items, inline modules and file around them, with the 1-based lines of those declarations and
@@ -15208,8 +15301,13 @@ struct Loaded<'a> {
 /// declares its modules in its own directory, as a `mod.rs` or a crate root does. `via` keeps only
 /// the declarations that load `want` by name (`Named`) or through `#[path]` (`Path`).
 fn declared_cfgs(src: &str, parent: &str, want: &Loaded, owns_dir: bool, via: Via) -> Option<(Vec<String>, Vec<usize>)> {
-    let m = mask(src);
-    let lines = Lines::new(src);
+    // Every module a file declares is looked up in that file.
+    thread_local! {
+        static PARENTS: memo::Recent<Parent> = const { memo::Recent::new() };
+    }
+    let new = || Parent { src: src.to_owned(), m: mask(src), lines: Lines::new(src), spans: OnceCell::new() };
+    let read = PARENTS.with(|parents| parents.get(|known| known.src == src, new));
+    let (m, lines) = (read.m.as_slice(), &read.lines);
     let (dir, file) = parent.rsplit_once('/').unwrap_or(("", parent));
     let mod_rs = owns_dir || owns_its_dir(parent);
     let mut default_dir = if mod_rs { dir.to_owned() } else { join_path(dir, file.strip_suffix(".rs").unwrap_or(file)) };
@@ -15217,28 +15315,30 @@ fn declared_cfgs(src: &str, parent: &str, want: &Loaded, owns_dir: bool, via: Vi
         default_dir = join_path(&default_dir, seg);
     }
     let (mut each, mut at_lines) = (vec![], vec![]);
-    // The file's `cfg` attributes, read on the first declaration that loads `want`.
-    let mut spans: Option<Vec<CfgSpan>> = None;
-    for at in words(&m, b"mod", 0, m.len()) {
-        let start = skip_ws(&m, at + 3);
+    for at in words(m, b"mod", 0, m.len()) {
+        let start = skip_ws(m, at + 3);
         let end = start + m[start..].iter().take_while(|&&c| is_ident(c)).count();
-        if end == start || m.get(skip_ws(&m, end)) != Some(&b';') {
+        if end == start || m.get(skip_ws(m, end)) != Some(&b';') {
+            continue;
+        }
+        let item = m[..at].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
+        // A declaration of another name loads `want` only through a path attribute.
+        if &m[start..end] != want.name.as_bytes() && !contains(&m[item..at], b"path") {
             continue;
         }
         // The conditions under which the inline modules around the declaration resolve to `want.chain`.
         let mut via_chain: Vec<Vec<String>> =
-            inline_routes(&m, src.as_bytes(), at).into_iter().filter(|(c, _)| c == want.chain).map(|(_, k)| k).collect();
+            inline_routes(m, src.as_bytes(), at).into_iter().filter(|(c, _)| c == want.chain).map(|(_, k)| k).collect();
         let inline_cond = match via_chain.len() {
             0 => continue,
             1 => via_chain.pop().filter(|k| !k.is_empty()).map(|k| format!("all({})", k.join(","))),
             _ => Some(format!("any({})", via_chain.iter().map(|k| format!("all({})", k.join(","))).collect::<Vec<_>>().join(","))),
         };
-        let item = m[..at].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
         // A `cfg_attr` override loads its path where its condition holds, and the default (or a
         // plain `#[path]`) elsewhere.
-        let conditional = cfg_attr_paths(&m, src.as_bytes(), item, at);
+        let conditional = cfg_attr_paths(m, src.as_bytes(), item, at);
         let overrides_here = |rel: &str| override_path(dir, file, mod_rs, want.chain, rel) == want.path;
-        let fallback = match path_attr(&m, src.as_bytes(), item, at) {
+        let fallback = match path_attr(m, src.as_bytes(), item, at) {
             Some(rel) => via != Via::Named && overrides_here(&rel),
             None => {
                 via != Via::Path
@@ -15258,17 +15358,17 @@ fn declared_cfgs(src: &str, parent: &str, want: &Loaded, owns_dir: bool, via: Vi
             (false, false, _) => Some(format!("any({})", selected.join(","))),
         };
         // Inner attributes cover the file, and [`cfgs_at`] reads them.
-        let attrs: Vec<CfgAttr> = cfg_attrs(&m, src.as_bytes(), item, at).into_iter().filter(|a| !a.inner).collect();
+        let attrs: Vec<CfgAttr> = cfg_attrs(m, src.as_bytes(), item, at).into_iter().filter(|a| !a.inner).collect();
         at_lines.push(lines.of(at));
         // Every line of a multiline attribute counts: an edit inside its predicate changes it.
         at_lines.extend(attrs.iter().flat_map(|a| lines.of(a.at)..=lines.of(a.end)));
         let mut preds: Vec<String> = attrs.iter().map(|a| a.pred.clone()).collect();
         if let Some(route) = route {
             preds.push(route);
-            at_lines.extend(lines.of(skip_ws(&m, item))..=lines.of(at));
+            at_lines.extend(lines.of(skip_ws(m, item))..=lines.of(at));
         }
         preds.extend(inline_cond);
-        for (p, a, e) in cfgs_at(spans.get_or_insert_with(|| cfg_spans(&m, src.as_bytes())), at)
+        for (p, a, e) in cfgs_at(read.spans.get_or_init(|| cfg_spans(m, src.as_bytes())), at)
             .into_iter()
             .filter(|(_, a, _)| !attrs.iter().any(|attr| attr.at == *a))
         {
@@ -15476,7 +15576,18 @@ fn join_path(base: &str, rel: &str) -> String {
 /// at most [`MAX_INLINE_ROUTES`] are kept.
 fn inline_routes(m: &[u8], src: &[u8], at: usize) -> Vec<(Vec<String>, Vec<String>)> {
     let mut routes: Vec<(String, Vec<String>)> = vec![(String::new(), vec![])];
-    for open in (0..at).filter(|&open| m[open] == b'{' && matching(m, open).is_some_and(|close| close > at)) {
+    // The braces still open at `at`, outermost first.
+    let mut opens = vec![];
+    for (i, &c) in m.iter().enumerate().take(at) {
+        match c {
+            b'{' => opens.push(i),
+            b'}' => {
+                opens.pop();
+            }
+            _ => {}
+        }
+    }
+    for open in opens.into_iter().filter(|&open| matching(m, open).is_some()) {
         let head = m[..open].trim_ascii_end();
         let name = head.iter().rev().take_while(|&&c| is_ident(c)).count();
         let before = head[..head.len() - name].trim_ascii_end();
@@ -17095,6 +17206,9 @@ mod tests {
         assert_eq!(hits_in("crates/y/tests/it.rs", src, &ctx), [(8, "no-assertion")], "another crate's helper does not count");
         let kit = asserting_helpers(&[("crates/testkit/src/lib.rs".to_owned(), src.to_owned()), ("crates/y/src/lib.rs".to_owned(), String::new())]);
         assert!(kit["crates/y"].contains("twice"), "testkit helpers count in every crate: {kit:?}");
+        let waits = src.replace("same", "wait_until");
+        let kit = asserting_helpers(&[("crates/testkit/src/lib.rs".to_owned(), waits), ("crates/y/src/lib.rs".to_owned(), String::new())]);
+        assert!(!kit["crates/y"].contains("wait_until"), "a wait checks no result: {kit:?}");
         assert_eq!(hits_in("crates/x/tests/it.rs", src, &Ctx::default()), [(8, "no-assertion")]);
     }
 
@@ -20912,7 +21026,9 @@ mod tests {
             "fn wait(q: &Q) {\n    while 3 > { q.len() } {\n        thread::sleep(D);\n    }\n}\n",
         ];
         for src in polls {
-            assert_eq!(hits(src), [], "{src}");
+            // Some of these loops never give up, which `unbounded-wait` reports.
+            let found: Vec<_> = hits(src).into_iter().filter(|h| h.1 != "unbounded-wait").collect();
+            assert_eq!(found, [], "{src}");
         }
         let timed = [
             "fn wait() {\n    for _ in 0..3 {\n        if ready() {\n            thread::sleep(D);\n        }\n    }\n}\n",

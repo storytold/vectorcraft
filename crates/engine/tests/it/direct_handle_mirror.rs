@@ -1,4 +1,5 @@
-//! Temporary Cmd/Control symmetry while Direct Selection drags an existing handle.
+//! Temporary Cmd/Control symmetry while Direct Selection drags an existing handle, and scaling both
+//! handles in proportion instead when the preference for it is on.
 
 use craft_geom::{Anchor, AnchorKind, Point};
 use serde_json::{Value, json};
@@ -706,4 +707,361 @@ fn direct_handle_cmd_that_lends_direct_selection_from_the_pen_does_not_mirror_ty
     assert_mirrored(text_anchor(&s, id), q, AnchorKind::Smooth);
     pointer(&mut s, PointerKind::Up, q, cmd());
     assert_eq!(s.tool_id(), "pen");
+}
+
+/// Turn on Cmd/Ctrl-Drag Scales Both Handles in Proportion.
+fn scale_on_cmd(s: &mut Session) {
+    run(s, "prefs.set", json!({"key": "cmdDragScalesHandles", "value": true}));
+}
+
+/// `a` with each handle's end `factor` of the way from the anchor to where it is.
+fn scaled(a: Anchor, factor: f64) -> Anchor {
+    Anchor { h_in: a.p + (a.h_in - a.p) * factor, h_out: a.p + (a.h_out - a.p) * factor, ..a }
+}
+
+fn assert_scaled(got: Anchor, from: Anchor, factor: f64) {
+    near(got.p, from.p);
+    let want = scaled(from, factor);
+    handles(got, want.h_in, want.h_out, from.kind);
+}
+
+/// #13281: with the preference on, a Cmd/Ctrl-drag of either handle keeps the anchor and the
+/// tangent and scales both handles by one factor, whatever the pointer's distance from the line and
+/// with Shift held too. Letting Cmd/Ctrl go returns to an ordinary drag from the handles as they
+/// were, and the whole drag is one undo step.
+#[test]
+fn cmd_drag_scales_both_handles_with_the_preference_on() {
+    let mut s = session();
+    assert!(!s.prefs.cmd_drag_scales_handles, "off by default");
+    scale_on_cmd(&mut s);
+    let id = curve(&mut s, Point::new(50.0, 100.0));
+    let (before, from) = (snapshot(&s), anchor(&s, id));
+    let original = node(&s, id);
+    press_handle(&mut s, from.h_out);
+    let q = Point::new(220.0, 130.0);
+    pointer(&mut s, PointerKind::Drag, q, cmd());
+    assert_scaled(anchor(&s, id), from, 1.5);
+    assert_other_geometry(&s, id, &original);
+    pointer(&mut s, PointerKind::Drag, q, Mods::default());
+    let free = anchor(&s, id);
+    near(free.h_out, q);
+    assert!((free.h_in.distance(free.p) - 50.0).abs() < 1e-6, "an ordinary drag keeps the other length: {free:?}");
+    pointer(&mut s, PointerKind::Drag, q, Mods { shift: true, ..cmd() });
+    assert_scaled(anchor(&s, id), from, 1.5);
+    pointer(&mut s, PointerKind::Up, q, cmd());
+    let committed = snapshot(&s);
+    assert_eq!((committed.undo, &committed.selection), (before.undo + 1, &before.selection));
+    run(&mut s, "edit.undo", json!({}));
+    assert_content(&s, &before);
+
+    // The incoming handle, with Cmd/Ctrl held before the press.
+    pointer(&mut s, PointerKind::Down, from.h_in, cmd());
+    let q = Point::new(75.0, 60.0);
+    pointer(&mut s, PointerKind::Drag, q, cmd());
+    pointer(&mut s, PointerKind::Up, q, cmd());
+    assert_scaled(anchor(&s, id), from, 0.5);
+}
+
+/// Dragged past the anchor, both handles retract; dragged back in the same gesture, they return in
+/// proportion.
+#[test]
+fn a_scaling_drag_past_the_anchor_retracts_both_handles_and_comes_back() {
+    let mut s = session();
+    scale_on_cmd(&mut s);
+    let id = curve(&mut s, Point::new(50.0, 100.0));
+    let from = anchor(&s, id);
+    press_handle(&mut s, from.h_out);
+    pointer(&mut s, PointerKind::Drag, Point::new(60.0, 100.0), cmd());
+    assert_scaled(anchor(&s, id), from, 0.0);
+    let q = Point::new(140.0, 100.0);
+    pointer(&mut s, PointerKind::Drag, q, cmd());
+    assert_scaled(anchor(&s, id), from, 0.5);
+    pointer(&mut s, PointerKind::Up, q, cmd());
+    assert_scaled(anchor(&s, id), from, 0.5);
+}
+
+/// Alt keeps its priority, Space still moves the anchor with its handles, and the Cmd/Ctrl that
+/// lends Direct Selection from the Pen does not scale.
+#[test]
+fn a_scaling_drag_yields_to_alt_space_and_a_lent_press() {
+    let mut s = session();
+    scale_on_cmd(&mut s);
+    let id = curve(&mut s, Point::new(50.0, 100.0));
+    let from = anchor(&s, id);
+    press_handle(&mut s, from.h_out);
+    let q = Point::new(140.0, 120.0);
+    pointer(&mut s, PointerKind::Drag, q, Mods { alt: true, ..cmd() });
+    handles(anchor(&s, id), from.h_in, q, AnchorKind::Corner);
+    pointer(&mut s, PointerKind::Drag, q, cmd());
+    let d = craft_geom::Vec2::new(30.0, 10.0);
+    pointer(&mut s, PointerKind::Drag, q + d, Mods { space: true, ..cmd() });
+    let moved = Anchor { p: from.p + d, h_in: from.h_in + d, h_out: from.h_out + d, ..from };
+    assert_scaled(anchor(&s, id), moved, 0.5);
+    pointer(&mut s, PointerKind::Up, q + d, cmd());
+
+    let mut s = session();
+    scale_on_cmd(&mut s);
+    let id = curve(&mut s, Point::new(50.0, 100.0));
+    s.select_tool("pen", view()).unwrap();
+    pointer(&mut s, PointerKind::Down, from.h_out, cmd());
+    let q = Point::new(180.0, 160.0);
+    pointer(&mut s, PointerKind::Drag, q, cmd());
+    handles(anchor(&s, id), Point::new(60.0, 70.0), q, AnchorKind::Smooth);
+    pointer(&mut s, PointerKind::Up, q, cmd());
+}
+
+#[test]
+fn a_scaling_drag_covers_type_on_a_path_in_drawn_space_and_blend_spines() {
+    let mut s = session();
+    scale_on_cmd(&mut s);
+    let id = path_text(&mut s);
+    let (from, properties) = (text_anchor(&s, id), text_properties(&s, id));
+    press_handle(&mut s, from.h_out);
+    let v = from.h_out - from.p;
+    // Beside the handle's line on the page: its nearest point is half of the way out.
+    let q = from.p + v * 0.5 + craft_geom::Vec2::new(-v.y, v.x) * 0.25;
+    pointer(&mut s, PointerKind::Drag, q, cmd());
+    pointer(&mut s, PointerKind::Up, q, cmd());
+    assert_scaled(text_anchor(&s, id), from, 0.5);
+    assert_eq!(text_properties(&s, id), properties);
+
+    let mut s = session();
+    scale_on_cmd(&mut s);
+    let id = blend(&mut s);
+    let (from, keys, _) = blend_state(&s, id);
+    press_handle(&mut s, from.h_out);
+    let q = Point::new(220.0, 140.0);
+    pointer(&mut s, PointerKind::Drag, q, cmd());
+    pointer(&mut s, PointerKind::Up, q, cmd());
+    let (after, after_keys, _) = blend_state(&s, id);
+    assert_scaled(after, from, 1.5);
+    assert_eq!(after_keys, keys);
+}
+
+/// A selected blend of `keys` squares whose spine, a path of `anchors`, comes from Replace Spine.
+fn replaced_spine(s: &mut Session, keys: usize, anchors: Value, closed: bool) -> NodeId {
+    let mut ids = Vec::new();
+    for i in 0..keys {
+        ids.push(run(s, "shape.rectangle", json!({"x": 60 * i, "y": 400, "width": 10, "height": 10}))["id"].clone());
+    }
+    let id = NodeId(run(s, "object.blend.make", json!({"ids": ids, "steps": 1}))["id"].as_u64().unwrap());
+    let path = run(s, "path.create", json!({"anchors": anchors, "closed": closed}))["id"].clone();
+    run(s, "select.set", json!({"ids": [id.0, path]}));
+    run(s, "object.blend.replaceSpine", json!({}));
+    id
+}
+
+/// The outline of blend `id`'s spine as it is displayed, and as an edit pins it to the keys.
+fn spine_outlines(s: &Session, id: NodeId) -> (craft_geom::SubPath, craft_geom::SubPath) {
+    let vectorcraft_doc::NodeKind::Blend { children, spec } = node(s, id).kind else { panic!("blend") };
+    let edit = vectorcraft_doc::blend::pin_spine_for_edit(&children, &spec).unwrap();
+    (edit.displayed, edit.path.subpaths[0].clone())
+}
+
+/// A replacement spine whose first segment is split for the middle key: its second point's incoming
+/// handle is 50 pt long as displayed and shorter once the spine is pinned.
+fn split_spine(s: &mut Session) -> NodeId {
+    let anchors = json!([{"x": 100, "y": 100, "out": [150, 180]}, {"x": 250, "y": 100, "in": [200, 100], "out": [280, 100]}, {"x": 300, "y": 100}]);
+    let id = replaced_spine(s, 3, anchors, false);
+    let (displayed, pinned) = spine_outlines(s, id);
+    handles(displayed.anchors[1], Point::new(200.0, 100.0), Point::new(280.0, 100.0), AnchorKind::Smooth);
+    assert_eq!(pinned.anchors.len(), 4);
+    assert!(pinned.anchors[2].h_in.x > 226.0, "less than half of the displayed handle: {:?}", pinned.anchors[2]);
+    id
+}
+
+/// The first edit of a replacement spine can split a segment for a key, which shortens the handles
+/// at its ends. The factor is the displayed handle's all the same: half of it shortens both pinned
+/// handles to half, and a handle already where it is displayed records no undo step.
+#[test]
+fn proportional_scales_a_replacement_spine_by_its_displayed_handle() {
+    let mut s = session();
+    let id = split_spine(&mut s);
+    let from = spine_outlines(&s, id).1.anchors[2];
+    let to = |x: f64, mode: &str| json!({"id": id.0, "anchor": 1, "handle": "in", "x": x, "y": 100, mode: true});
+    let before = snapshot(&s);
+    for mode in ["proportional", "link"] {
+        run(&mut s, "object.blend.spine.moveAnchor", to(200.0, mode));
+        assert_eq!(snapshot(&s), before, "{mode}: already in place");
+    }
+    run(&mut s, "object.blend.spine.moveAnchor", to(225.0, "proportional"));
+    assert_scaled(spine_outlines(&s, id).0.anchors[2], from, 0.5);
+    assert_eq!(s.doc().unwrap().history.undo.len(), before.undo + 1);
+}
+
+/// The same with Direct Selection: every sample of the drag counts from the displayed handle, and a
+/// drop where the drag began records no undo step.
+#[test]
+fn a_scaling_drag_of_a_replacement_spine_counts_from_its_displayed_handle() {
+    let mut s = session();
+    scale_on_cmd(&mut s);
+    let id = split_spine(&mut s);
+    s.select_tool("directSelection", view()).unwrap();
+    let (displayed, pinned) = spine_outlines(&s, id);
+    let (shown, from) = (displayed.anchors[1], pinned.anchors[2]);
+    pointer(&mut s, PointerKind::Down, shown.p, Mods::default());
+    pointer(&mut s, PointerKind::Up, shown.p, Mods::default());
+    let before = snapshot(&s);
+    let half = Point::new(225.0, 130.0);
+    press_handle(&mut s, shown.h_in);
+    pointer(&mut s, PointerKind::Drag, half, cmd());
+    assert_scaled(spine_outlines(&s, id).0.anchors[2], from, 0.5);
+    pointer(&mut s, PointerKind::Drag, shown.h_in, cmd());
+    pointer(&mut s, PointerKind::Up, shown.h_in, cmd());
+    assert_eq!(snapshot(&s), before);
+
+    press_handle(&mut s, shown.h_in);
+    pointer(&mut s, PointerKind::Drag, Point::new(210.0, 100.0), cmd());
+    pointer(&mut s, PointerKind::Drag, half, cmd());
+    pointer(&mut s, PointerKind::Up, half, cmd());
+    assert_scaled(spine_outlines(&s, id).0.anchors[2], from, 0.5);
+    assert_eq!(s.doc().unwrap().history.undo.len(), before.undo + 1);
+}
+
+/// The first edit of a closed replacement spine opens it at its first point, and a copy of that
+/// point ends the closing segment: an edit of the point's handles shapes both of its segments.
+#[test]
+fn a_handle_of_a_closed_replacement_spines_first_point_shapes_both_segments() {
+    let anchors = json!([{"x": 200, "y": 100, "in": [140, 100], "out": [240, 100]}, {"x": 300, "y": 300}, {"x": 100, "y": 300}]);
+    let ends = |x: f64, side: &str, mode: &str| {
+        let mut s = session();
+        let id = replaced_spine(&mut s, 2, anchors.clone(), true);
+        assert!(spine_outlines(&s, id).0.closed);
+        run(&mut s, "object.blend.spine.moveAnchor", json!({"id": id.0, "anchor": 0, "handle": side, "x": x, "y": 100, mode: true}));
+        let after = spine_outlines(&s, id).0;
+        assert!(!after.closed);
+        (after.anchors.first().unwrap().h_out.x, after.anchors.last().unwrap().h_in.x)
+    };
+    let near = |(out, incoming): (f64, f64), want: (f64, f64)| {
+        assert!((out - want.0).abs() < 1e-6 && (incoming - want.1).abs() < 1e-6, "{out} {incoming}, expected {want:?}");
+    };
+    near(ends(220.0, "out", "proportional"), (220.0, 170.0));
+    near(ends(170.0, "in", "independent"), (240.0, 170.0));
+    near(ends(230.0, "out", "symmetric"), (230.0, 170.0));
+    near(ends(170.0, "in", "link"), (240.0, 170.0));
+}
+
+/// The three commands that place a handle: `proportional` records no undo step when both handles
+/// are already there, and is refused with a param that places the other handle otherwise, with a
+/// value that is not true or false, for an unknown handle side, and for a handle without a length.
+#[test]
+fn proportional_refuses_what_it_cannot_scale_and_records_no_step_in_place() {
+    let with = |base: &Value, extra: Value| {
+        let mut p = base.clone();
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        p
+    };
+    let mut s = session();
+    let path = curve(&mut s, Point::new(50.0, 100.0));
+    let text = path_text(&mut s);
+    let spine = blend(&mut s);
+    let end = text_anchor(&s, text).h_out;
+    let cases = [
+        ("path.setHandle", json!({"id": path.0, "anchor": 1, "which": "out", "x": 180, "y": 100})),
+        ("text.setPathHandle", json!({"id": text.0, "anchor": 1, "which": "out", "x": end.x, "y": end.y})),
+        ("object.blend.spine.moveAnchor", json!({"id": spine.0, "anchor": 1, "handle": "out", "x": 180, "y": 100})),
+    ];
+    for (command, there) in &cases {
+        let before = snapshot(&s);
+        run(&mut s, command, with(there, json!({"proportional": true})));
+        assert_eq!(snapshot(&s), before, "{command}: both handles already in place");
+        for value in [json!("yes"), Value::Null] {
+            refused(&mut s, command, with(there, json!({"proportional": value})), "`proportional` must be true or false");
+        }
+        for other in ["independent", "symmetric"] {
+            let both = with(there, json!({"proportional": true, other: true}));
+            refused(&mut s, command, both, &format!("`{other}` and `proportional` cannot both be true"));
+        }
+        // Far across the handle's line, the nearest point of the line is still an ordinary one.
+        refused(&mut s, command, with(there, json!({"proportional": true, "y": 1e12})), "x and y must be finite");
+        let side = if there.get("handle").is_some() { "handle" } else { "which" };
+        let unknown = with(there, json!({"proportional": true, side: "inn"}));
+        let message = if side == "handle" { "handle must be in or out" } else { "`which` must be one of in, out" };
+        refused(&mut s, command, unknown, message);
+        // The first anchor's incoming handle has no length.
+        let none = with(there, json!({"proportional": true, "anchor": 0, side: "in"}));
+        refused(&mut s, command, none, "`proportional` scales a handle that has a length");
+    }
+    for (command, there) in [&cases[0], &cases[2]] {
+        let both = with(there, json!({"proportional": true, "link": true}));
+        refused(&mut s, command, both, "`link` and `proportional` cannot both be true");
+    }
+    let point = json!({"id": spine.0, "anchor": 1, "x": 180, "y": 100, "proportional": true});
+    refused(&mut s, "object.blend.spine.moveAnchor", point, "`proportional` places a handle");
+    let nowhere = json!({"id": path.0, "anchor": 9, "which": "out", "x": 180, "y": 100, "proportional": true});
+    refused(&mut s, "path.setHandle", nowhere, "no such anchor");
+    let nowhere = json!({"id": spine.0, "anchor": 9, "handle": "out", "x": 180, "y": 100, "proportional": true});
+    refused(&mut s, "object.blend.spine.moveAnchor", nowhere, "no such spine point");
+}
+
+/// The other handle can go much farther than the point given: one that would take a path or a
+/// spine past the canvas is refused, on an object that is not selected too.
+#[test]
+fn proportional_keeps_an_unselected_object_within_the_canvas() {
+    let mut s = session();
+    let path = curve(&mut s, Point::new(-1900.0, 100.0));
+    let text = path_text(&mut s);
+    let spine = blend(&mut s);
+    run(&mut s, "object.blend.spine.moveAnchor", json!({"id": spine.0, "anchor": 1, "handle": "in", "x": -1900, "y": 100}));
+    run(&mut s, "select.set", json!({"ids": []}));
+    // 80 pt to 1,000,000 pt: the point is within the canvas's 4,000,000 pt, and the incoming handle
+    // would be 25,000,000 pt long.
+    let far = json!({"id": path.0, "anchor": 1, "which": "out", "x": 1_000_100, "y": 100, "proportional": true});
+    refused(&mut s, "path.setHandle", far, "coordinate out of range");
+    let far = json!({"id": spine.0, "anchor": 1, "handle": "out", "x": 1_000_100, "y": 100, "proportional": true});
+    refused(&mut s, "object.blend.spine.moveAnchor", far, "coordinate out of range");
+    let a = text_anchor(&s, text);
+    let far = a.p + (a.h_out - a.p) * 1e6;
+    let far = json!({"id": text.0, "anchor": 1, "which": "out", "x": far.x, "y": far.y, "proportional": true});
+    refused(&mut s, "text.setPathHandle", far, "would reach past the canvas");
+
+    // 20 pt inside the left edge, the longer incoming handle takes the curve past it.
+    let limit = s.doc().unwrap().doc.coord_limit();
+    let typed = |s: &Session| {
+        let vectorcraft_doc::NodeKind::Text(t) = node(s, text).kind else { panic!("text on a path") };
+        t
+    };
+    let left = typed(&s).bounds().unwrap().x0;
+    run(&mut s, "object.transform", json!({"ids": [text.0], "matrix": [1, 0, 0, 1, 20.0 - limit - left, 0]}));
+    assert!(s.doc().unwrap().selection.objects.is_empty());
+    let mut probe = typed(&s);
+    assert!(probe.bounds().unwrap().x0 > -limit);
+    let a = text_anchor(&s, text);
+    let at = a.p + (a.h_out - a.p) * 4.0;
+    assert!(probe.scale_path_handles((0, 1), true, at));
+    assert!(probe.bounds().unwrap().x0 < -limit);
+    let outside = json!({"id": text.0, "anchor": 1, "which": "out", "x": at.x, "y": at.y, "proportional": true});
+    refused(&mut s, "text.setPathHandle", outside, "would reach past the canvas");
+}
+
+/// At an open end `symmetric` leaves the handle on the side without a segment alone; `proportional`
+/// scales it too.
+#[test]
+fn proportional_scales_both_handles_at_an_open_end() {
+    let mut s = session();
+    let anchors = json!([{"x": 100, "y": 100, "in": [50, 100], "out": [180, 100]}, {"x": 320, "y": 220}]);
+    let id = NodeId(run(&mut s, "path.create", json!({"anchors": anchors}))["id"].as_u64().unwrap());
+    let end = |s: &Session| node(s, id).path_data().unwrap().subpaths[0].anchors[0];
+    let from = end(&s);
+    run(&mut s, "path.setHandle", json!({"id": id.0, "anchor": 0, "which": "out", "x": 140, "y": 100, "proportional": true}));
+    assert_scaled(end(&s), from, 0.5);
+}
+
+/// `at` moves the anchor with both handles before they scale, in the same undo step.
+#[test]
+fn proportional_scales_from_where_at_puts_the_anchor() {
+    let mut s = session();
+    let id = curve(&mut s, Point::new(50.0, 100.0));
+    let from = anchor(&s, id);
+    let undo = s.doc().unwrap().history.undo.len();
+    let p = json!({"id": id.0, "anchor": 1, "which": "in", "x": 85, "y": 130, "at": [110, 120], "proportional": true});
+    run(&mut s, "path.setHandle", p);
+    let d = craft_geom::Vec2::new(10.0, 20.0);
+    let moved = Anchor { p: from.p + d, h_in: from.h_in + d, h_out: from.h_out + d, ..from };
+    assert_scaled(anchor(&s, id), moved, 0.5);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+
+    let p = json!({"id": id.0, "anchor": 1, "x": moved.h_out.x, "y": moved.h_out.y, "proportional": true});
+    run(&mut s, "path.setHandle", p);
+    assert_scaled(anchor(&s, id), moved, 1.0);
 }

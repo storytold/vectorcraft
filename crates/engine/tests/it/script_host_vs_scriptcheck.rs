@@ -173,7 +173,7 @@ const INSIDE: &[(&str, &str)] = &[
          rasterItems rasterItems= symbolItems symbolItems= textFrames",
     ),
     ("GroupItems.", "prototype"),
-    ("GroupItems.prototype.", "add constructor createFromFile createFromFile= getByName index length parent removeAll toString typename"),
+    ("GroupItems.prototype.", "add constructor createFromFile getByName index length parent removeAll toString typename"),
     ("CompoundPathItem.", "prototype"),
     ("CompoundPathItem.prototype.", "constructor pathItems"),
     ("CompoundPathItems.", "prototype"),
@@ -213,7 +213,7 @@ const INSIDE: &[(&str, &str)] = &[
     ("RasterItem.", "prototype"),
     (
         "RasterItem.prototype.",
-        "bitsPerChannel boundingBox channels colorants colorants= colorize colorize= colorizedGrayscale constructor \
+        "bitsPerChannel boundingBox channels colorants colorize colorizedGrayscale constructor \
          contentVariable contentVariable= embedded embedded= file imageColorSpace matrix matrix= overprint overprint= status \
          trace transparent",
     ),
