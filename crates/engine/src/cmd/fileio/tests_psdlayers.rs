@@ -3794,7 +3794,8 @@ fn a_cmyk_layer_whose_rgba_read_doesnt_fit_leaves_the_merge_unmade() {
     let (doc, warnings) = psdlayers::import(&cmyk_file(1200, 1000, &[lower, top], 8, &[]), false, allowed, cms).unwrap().unwrap();
     assert_eq!(doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), ["Lower", "Top"], "{warnings:?}");
     assert_eq!(warnings, ["1 layer in blend modes VectorCraft doesn't have came in as Normal: the merge needs more memory than allowed"]);
-    assert!(doc.layers.iter().all(|l| cmyk_blob(&doc, &l.children().unwrap()[0]).is_cmyk()));
+    let inks: Vec<bool> = doc.layers.iter().map(|l| cmyk_blob(&doc, &l.children().unwrap()[0]).is_cmyk()).collect();
+    assert_eq!(inks, [true, true]);
 }
 
 /// The vector mask of a layer with pixels, and of a group, becomes an opacity mask holding its
