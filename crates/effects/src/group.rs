@@ -170,7 +170,9 @@ pub fn member_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>
 }
 
 /// [`member_leaves`], where the shapes that the Pathfinder effects of a compound shape leave have only
-/// the compound shape's own fills and strokes, without the stroke that Outline gives them.
+/// the compound shape's own fills and strokes, without the stroke that Outline gives them, and an
+/// unplaced gradient in those stays unplaced. A compound shape in a group or layer with a Pathfinder
+/// effect takes part in that effect as it is drawn.
 pub fn member_leaves_in_own_paint(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Vec<Node> {
     member_leaves_in(doc, n, hook, &SymbolNodes::own_paint())
 }
@@ -395,22 +397,26 @@ fn holds_operation(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, 
 /// budget of a live Pathfinder ([`pathfinder_children`]), its members' own shapes take their place,
 /// or the area of a compound shape whose members are within it. `None` for any other object
 /// ([`operates`]). The symbol art is counted in `nodes`. The fills and strokes of a compound shape
-/// stay on the group, which has none when it holds the members' own shapes; [`paint_members`]
-/// gives them to the shapes.
-fn operated(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Option<Node> {
+/// stay on the group for [`paint_members`] to give to the shapes, and the flag is set. It is not set
+/// for a group or layer, nor when the group holds the own shapes of a compound shape's members, which
+/// keep their own paint: the group then has none.
+fn operated(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Option<(Node, bool)> {
     if !operates(n) {
         return None;
     }
     let shared = |shapes: Vec<Node>| -> Vec<Arc<Node>> { shapes.into_iter().map(Arc::new).collect() };
     let mut m = n.clone();
     m.appearance.effects.retain(|e| e.id != crate::trap::TRAP);
-    let pieces = match n.is_compound_shape().then(|| compound_area(doc, n, hook, nodes)).transpose() {
-        Ok(area) => pathfinder_pieces(doc, &m, area, hook, Some(nodes)).unwrap_or_else(shared),
+    let (pieces, painted) = match n.is_compound_shape().then(|| compound_area(doc, n, hook, nodes)).transpose() {
+        Ok(area) => {
+            let pieces = nodes.as_drawn(|| pathfinder_pieces(doc, &m, area, hook, Some(nodes)));
+            (pieces.unwrap_or_else(shared), n.is_compound_shape())
+        }
         Err(members) => {
             crate::note_incomplete_effect();
             m.appearance.items.clear();
             m.appearance.contents_index = None;
-            shared(members)
+            (shared(members), false)
         }
     };
     m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
@@ -419,7 +425,7 @@ fn operated(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: 
     if n.is_compound_shape() {
         m.extras_mut().compound_shape = false;
     }
-    Some(m)
+    Some((m, painted))
 }
 
 /// Give each path of `m`, the shapes that the Pathfinder effects of a compound shape leave
@@ -427,7 +433,8 @@ fn operated(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: 
 /// as the contents slot says: the canvas paints the compound shape's result with them. An unplaced
 /// gradient is placed across all the shapes when there are several. With a fill that paints, the
 /// open outlines that Outline leaves are closed ([`close_outlines`]), so that they take part filled.
-/// With `own_only`, the shapes lose the paint of their own.
+/// With `own_only`, the shapes lose the paint of their own, also when `m` has no fills and strokes,
+/// and an unplaced gradient stays unplaced, as `m` has it.
 fn paint_members(m: &mut Node, own_only: bool) {
     fn paint(n: &mut Node, below: &[AppearanceItem], above: &[AppearanceItem], (filled, own_only): (bool, bool)) {
         for c in n.children_mut().into_iter().flatten().map(Arc::make_mut) {
@@ -443,11 +450,11 @@ fn paint_members(m: &mut Node, own_only: bool) {
             }
         }
     }
-    if m.appearance.items.is_empty() {
+    if m.appearance.items.is_empty() && !own_only {
         return;
     }
     let one = matches!(m.children().map(Vec::as_slice), Some([c]) if !is_container(c));
-    let bounds = if one { None } else { m.geometric_bounds() };
+    let bounds = if one || own_only { None } else { m.geometric_bounds() };
     let contents_index = m.appearance.contents_index.take();
     let mut own = Appearance { items: std::mem::take(&mut m.appearance.items), contents_index, ..Default::default() };
     if let Some(b) = bounds {
@@ -641,7 +648,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
     let fx = crate::reshape::geometry_effects(n);
     let outline = hook.unwrap_or(&crate::outline_text);
     // A Pathfinder operation runs before the geometry effects of its group, as on the canvas.
-    if let Some(mut m) = operated(doc, n, hook, nodes) {
+    if let Some((mut m, painted)) = operated(doc, n, hook, nodes) {
         if !fx.is_empty() {
             let mut owner = m.appearance.effects.clone();
             let carry;
@@ -652,7 +659,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
                 crate::raster::follow_items_of(&mut m, &owner);
             }
         }
-        if n.is_compound_shape() {
+        if painted {
             paint_members(&mut m, nodes.takes_own_paint());
         }
         return Some(m);

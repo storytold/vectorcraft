@@ -3043,6 +3043,32 @@ fn a_nested_compound_shape_past_its_budget_takes_part_as_its_members() {
         shape.extras_mut().compound_shape = true;
         assert_eq!(member_leaves(None, &shape, None).len(), 260, "{id}");
         assert_eq!(crate::try_whole_effects(|| member_leaves(None, &shape, None).len()), Err(crate::IncompleteEffect), "{id}");
+        // They keep their own paint, also where the shape's own paint is asked for.
+        let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let own = member_leaves_in_own_paint(None, &shape, None);
+        assert_eq!(own.len(), 260, "{id}");
+        assert!(own.iter().all(|n| n.appearance.fill_paint() == red), "{id}: the members' own fill");
+    }
+}
+
+/// In its own paint, a compound shape without fills and strokes gives shapes without any, also with
+/// Outline, and the shapes of one with an unplaced gradient have it unplaced.
+#[test]
+fn a_compound_shapes_own_paint_is_what_it_has() {
+    use vectorcraft_color::{Gradient, GradientPaint};
+    let gradient = AppearanceItem::Fill(FillLayer::new(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())))));
+    for id in ["pathfinder.divide", "pathfinder.outline"] {
+        for items in [vec![], vec![gradient.clone()]] {
+            let mut shape =
+                with_effect(Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), sq(2, 20.0, Color::BLACK)]), effect(id, serde_json::json!({})));
+            shape.extras_mut().compound_shape = true;
+            shape.appearance.items = items.clone();
+            let out = member_leaves_in_own_paint(None, &shape, None);
+            assert!(out.len() > 1, "{id}: {out:?}");
+            for n in &out {
+                assert_eq!(n.appearance.items, items, "{id}");
+            }
+        }
     }
 }
 

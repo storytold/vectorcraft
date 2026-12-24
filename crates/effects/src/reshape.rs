@@ -1843,18 +1843,27 @@ pub const SYMBOL_ART_MAX_NODES: u64 = 4 * crate::group::PATHFINDER_MAX_SEGMENTS 
 /// The second field says that the evaluation gives the shapes of a compound shape its own fills and
 /// strokes alone ([`SymbolNodes::own_paint`]).
 #[derive(Debug, Default)]
-pub(crate) struct SymbolNodes(std::cell::Cell<u64>, bool);
+pub(crate) struct SymbolNodes(std::cell::Cell<u64>, std::cell::Cell<bool>);
 
 impl SymbolNodes {
     /// The budget of an evaluation in which the shapes that a compound shape's Pathfinder effects leave
     /// have only the compound shape's own fills and strokes, without the stroke of Outline.
     pub(crate) fn own_paint() -> Self {
-        SymbolNodes(std::cell::Cell::default(), true)
+        SymbolNodes(std::cell::Cell::default(), std::cell::Cell::new(true))
     }
 
     /// Is this the budget of an evaluation that [`SymbolNodes::own_paint`] describes?
     pub(crate) fn takes_own_paint(&self) -> bool {
-        self.1
+        self.1.get()
+    }
+
+    /// `f`, an evaluation counted here in which compound shapes take part in an operation, painted as
+    /// they are drawn also in an evaluation that [`SymbolNodes::own_paint`] describes.
+    pub(crate) fn as_drawn<T>(&self, f: impl FnOnce() -> T) -> T {
+        let own = self.1.replace(false);
+        let out = f();
+        self.1.set(own);
+        out
     }
 
     /// Start the count again with room for at most `left` more objects, up to [`SYMBOL_ART_MAX_NODES`].

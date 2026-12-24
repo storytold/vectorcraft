@@ -280,6 +280,56 @@ fn a_compound_shape_takes_the_own_paint_of_a_shape_in_a_symbol() {
     }
 }
 
+/// Make Compound Shape takes the same paint from a front compound shape in a symbol instance as from
+/// the shape itself: no fill or stroke when it has none, and a gradient that has no place of its own.
+#[test]
+fn a_compound_shape_in_a_symbol_gives_the_paint_it_gives_outside() {
+    use vectorcraft_color::{Gradient, GradientPaint, Paint};
+    use vectorcraft_doc::{AppearanceItem, Effect, FillLayer};
+    let gradient = AppearanceItem::Fill(FillLayer::new(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())))));
+    let paint = |items: &[AppearanceItem], effect: &str, in_operation: bool, in_symbol: bool| {
+        // Two squares apart, so that the effect leaves several shapes.
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+        let squares = [square(&mut s, 0.0, "#ff0000"), square(&mut s, 150.0, "#0000ff")];
+        run(&mut s, "select.set", json!({"ids": squares.map(|id| id.0)}));
+        let add_effect = |s: &mut Session, id: NodeId, effect: &str| {
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            d.node_mut(id).unwrap().appearance.effects.push(Effect { id: effect.into(), params: json!({}), visible: true });
+        };
+        let group = |s: &mut Session| NodeId(run(s, "object.group", json!({}))["id"].as_u64().unwrap());
+        let mut front = make(&mut s, "add");
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(front).unwrap().appearance.items = items.to_vec();
+        add_effect(&mut s, front, effect);
+        if in_operation {
+            front = group(&mut s);
+            add_effect(&mut s, front, "pathfinder.divide");
+        }
+        if in_symbol {
+            run(&mut s, "symbol.new", json!({}));
+            front = group(&mut s);
+        }
+        let back = square(&mut s, 300.0, "#00ff00");
+        run(&mut s, "object.arrange.sendToBack", json!({}));
+        run(&mut s, "select.set", json!({"ids": [back.0, front.0]}));
+        let outer = make(&mut s, "add");
+        node(&s, outer).appearance.items.clone()
+    };
+    for effect in ["pathfinder.divide", "pathfinder.outline"] {
+        for items in [vec![], vec![gradient.clone()]] {
+            for in_symbol in [false, true] {
+                assert_eq!(paint(&items, effect, false, in_symbol), items, "{effect}, in a symbol: {in_symbol}");
+            }
+        }
+        // In a group with a Pathfinder effect the shape takes part as it is drawn, with its gradient
+        // placed across its shapes.
+        let items = [gradient.clone()];
+        let drawn = paint(&items, effect, true, false);
+        assert_ne!(drawn, items, "{effect}: the gradient is placed");
+        assert_eq!(paint(&items, effect, true, true), drawn, "{effect}, in a group and a symbol");
+    }
+}
+
 /// The area compound shape `id` draws, symbol instances among its members as their symbols' art.
 fn drawn(s: &Session, id: NodeId) -> f64 {
     let d = &s.doc().unwrap().doc;

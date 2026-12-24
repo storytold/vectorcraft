@@ -11809,12 +11809,12 @@ A compound shape with a visible Pathfinder effect of its own takes part as the s
 each painted with the compound shape's fills and strokes: one with Crop, which has nothing below its area to crop, takes
 part without area, and one with Outline as the outlines of its area. When the compound shape has a visible fill that has
 a paint, those outlines take part filled, a hole in the area included, as on the canvas. A hidden fill, or one without a
-paint, does not fill them, and with `removeUnpainted` on, Outline and Divide then leave nothing of the area, so the
-compound shape takes part without area. When the members of the compound shape are past the limits of a live Pathfinder,
-they take part with their own shapes and paint instead, with Crop too. When only the effect on the area is past them,
-the area takes part as it is, with the compound shape's fills and strokes. A hidden Pathfinder effect, or a Trap effect,
-does not change how the group, layer or compound shape takes part: a compound shape with only those takes part as its
-area, whose holes stay open. Crop takes each shape of a member as a shape of its own and crops to the front one alone:
+paint, does not fill them. When no visible fill has a paint and `removeUnpainted` is on, Outline and Divide leave nothing
+of the area, so the compound shape takes part without area. When the members of the compound shape are past the limits
+of a live Pathfinder, they take part with their own shapes and paint instead, with Crop too. When only the effect on the
+area is past them, the area takes part as it is, with the compound shape's fills and strokes. A hidden Pathfinder effect,
+or a Trap effect, does not change how the group, layer or compound shape takes part: a compound shape with only those
+takes part as its area, whose holes stay open. Crop takes each shape of a member as a shape of its own and crops to the front one alone:
 one square of a compound shape of two squares apart with Divide, and both squares of it without an effect.
 
 ```json
