@@ -32,9 +32,10 @@ pub use craft_objects::{Report, model::Feature};
 #[cfg(feature = "craft-objects")]
 pub use flavours::OBJECTS;
 pub use flavours::{
-    AI, BITMAP, COPIES, DWG, DXF, EMF, EPS, FILE_HEAD, Flavour, HPGL, PASTE_ORDER, PDF, PNG, PUBLIC_ORDER, SVG, TEXT, file_flavour, is_address,
-    names_a_picture,
+    AI, AICB, BITMAP, COPIES, DWG, DXF, EMF, EPS, FILE_HEAD, FREEHAND, FREEHAND_8, FREEHAND_9, FREEHAND_10, FREEHAND_11, FREEHAND_MX, Flavour, HPGL,
+    PASTE_ORDER, PDF, PNG, PUBLIC_ORDER, SVG, TEXT, file_flavour, is_address, names_a_picture, types_after,
 };
+pub use flavours::{ArtRead, art_command, read_art};
 pub use flavours::{ImageRead, read_image, read_pixels};
 pub use private::PRIVATE;
 pub(crate) use resources::SwatchChoices;

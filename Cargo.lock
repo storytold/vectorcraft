@@ -9542,6 +9542,7 @@ dependencies = [
  "vectorcraft-engine",
  "vectorcraft-eps",
  "vectorcraft-format",
+ "vectorcraft-freehand",
  "vectorcraft-pdf",
  "vectorcraft-plugins",
  "vectorcraft-render",

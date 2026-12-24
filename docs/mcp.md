@@ -17759,14 +17759,25 @@ password?, editingData?}` (the page's objects; with `editingData: true` the data
 object of its editing data comes in as `document.open` reads it, each layer's objects in stacking order and a hidden
 layer's objects hidden, or the page's objects when `document.open` would not use that copy; a `.ai` saved without PDF
 compatibility comes in from its editing data the same way with or without `editingData`), `clipboard.importEps
-{dataBase64}` (an EPS or other PostScript picture's objects, as `document.open` reads one, a hidden layer's objects
-hidden), `clipboard.importImage {dataBase64, mime?}` (an embedded image at 100% of its physical size) or
+{dataBase64}` (the objects of an EPS or other PostScript picture, or of a legacy `.ai` program, as `document.open`
+reads one, a hidden layer's objects hidden, without paths of one point that paint nothing; the reply has
+`preview: true` when only the file's preview picture could be read), `clipboard.importFreeHand {dataBase64}` (the objects of a FreeHand drawing: FreeHand clipboard data or a file),
+`clipboard.importImage {dataBase64, mime?}` (an embedded image at 100% of its physical size) or
 `clipboard.importText {text, table?}` (point text in the default type style; cells copied from a spreadsheet,
 tab-separated rows with the same number of cells, become a group `Table` of point type per cell over 0.5 pt
 `Gridlines`, unless `table: false`), each centred on `center`
 (default: the first artboard); then any `edit.paste*` command pastes it. The desktop app does this itself: Copy and
 Cut publish the formats to the system clipboard, and a Paste outside text editing first reads what another app
-copied (SVG, then PDF, then text, then a bitmap; SVG markup in text counts as SVG). A background thread makes the
+copied (FreeHand clipboard data, then SVG, PDF, EPS, EMF, legacy `.ai` paths, text and a bitmap; SVG markup in text
+counts as SVG). FreeHand clipboard data, EPS or legacy paths that can't be read give way to the formats after them. After
+FreeHand clipboard data that can't be read, the legacy paths come before the EPS. An EPS that gives only its preview
+picture gives way to an EMF or legacy paths, and pastes when neither can be read. When a picture pastes because the
+vector formats beside it can't be read, the status bar shows "Pasted as a picture: the copied vector art couldn't be
+read". When the reader of FreeHand clipboard data, an EPS or legacy paths left out or simplified something, the status bar
+shows the first note and how many there are, and hovering the message lists them. Copied files don't give way to one
+another: Paste takes the first one that is art, or reports why it can't be read. An EPS with neither readable PostScript nor a preview, with no other readable vector format beside it, pastes
+nothing and reports why. FreeHand clipboard data is asked for by the Windows format names `FreeHand 8.0`, `FreeHand 9.0`,
+`FreeHand 10.0`, `FreeHand 11.0` and `FreeHand MX`. A background thread makes the
 formats and they are published when they are ready. While that thread has a save, an export, a print or a recovery
 copy to finish, Copy and Cut make and publish them at once. When another Copy or Cut, or a copy of text in
 VectorCraft, comes first, they are dropped. Pasting what VectorCraft copied keeps the lossless internal clipboard,

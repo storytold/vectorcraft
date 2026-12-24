@@ -1,0 +1,1 @@
+Paste reads FreeHand clipboard data and legacy `.ai` paths as vector art. An EPS that gives only its preview picture gives way to a metafile or legacy paths beside it. When a picture pastes because the vector formats beside it can't be read, the status bar says so. A pasted EPS or legacy path data leaves out paths of one point that paint nothing. Headline numbers unchanged.
