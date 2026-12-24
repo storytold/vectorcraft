@@ -3,7 +3,7 @@ use super::*;
 const ZH: fn() -> Lang = || lang("zh-hant");
 
 /// The language with `code`.
-fn lang(code: &str) -> Lang {
+pub(crate) fn lang(code: &str) -> Lang {
     Lang::from_code(code).unwrap_or_else(|| panic!("{code} registered"))
 }
 
@@ -1781,6 +1781,16 @@ fn untranslated_report_checks_the_profile_question_words() {
     }
 }
 
+/// The untranslated report lists the titles of the windows of a file being opened and a drawing
+/// being converted.
+#[test]
+fn untranslated_report_checks_the_names_of_background_jobs() {
+    let reported = reported_messages();
+    for title in ["Opening {name}", "Converting {name}"] {
+        assert!(reported.contains(title), "the report skips {title:?}");
+    }
+}
+
 /// The untranslated report checks the messages of the effects, of the crates whose errors the
 /// engine and the effects pass on, and of the tools.
 #[test]
@@ -2677,7 +2687,8 @@ const MESSAGE_MARKERS: &[&str] = &[".status(", "ui.status = ", "status = ", "Oth
 /// `.type_error(msg)`, `.throw(kind, msg)` and the XPath evaluator's `.error(msg)`, with the reasons
 /// it gives for a property it cannot define or assign (`.reject_bool(throw, key, why)` and
 /// `.reject(throw, key, why)`), and the interface's `unavailable(tool, reason)` (a tool's place that
-/// no toolbar can show, which Help puts in the status bar). A helper that starts with `.` is a method of any receiver; any other
+/// no toolbar can show, which Help puts in the status bar) and `let label = format!(…)`, the name of a job
+/// that the status bar and the progress window show with `…` after it (`opening.rs`, `io/save.rs`). A helper that starts with `.` is a method of any receiver; any other
 /// is a function, not a type's own function of the same name (`Grays::param(C, p)`).
 const ERROR_HELPERS: &[(&str, &str, usize)] = &[
     ("engine", "bad(", 1),
@@ -2701,6 +2712,7 @@ const ERROR_HELPERS: &[(&str, &str, usize)] = &[
     ("js", ".reject_bool(", 2),
     ("js", ".reject(", 2),
     ("ui-egui", "unavailable(", 1),
+    ("ui-egui", "let label = format!(", 0),
 ];
 
 /// Error variants whose first argument is a name, not a message: a command id
@@ -2712,9 +2724,10 @@ const NAME_VARIANTS: &[&str] = &["UnknownCommand", "Ps"];
 const LATER_MESSAGE_VARIANTS: &[(&str, usize)] = &[("Disabled", 1)];
 
 /// Messages that are signals, not text for people, the name of a plug-in export that an error
-/// message holds (`vc_manifest points outside memory`), and the steps of the path to a script
-/// result's part that an error message holds (`vc.run: the result{place} is too large for a script`).
-const NOT_MESSAGES: &[&str] = &["quit", "cancelled", "vc_manifest", "[{i}]{place}", ".{k}{place}"];
+/// message holds (`vc_manifest points outside memory`), the steps of the path to a script
+/// result's part that an error message holds (`vc.run: the result{place} is too large for a script`),
+/// and labels made of names alone (`panels/retype.rs`, `dialogs/plugin_archive.rs`).
+const NOT_MESSAGES: &[&str] = &["quit", "cancelled", "vc_manifest", "[{i}]{place}", ".{k}{place}", "{name}: {family}", "{file}{folder}"];
 
 /// Every status and error message literal in [`MESSAGE_CRATES`] and every tool's status
 /// ([`tool_statuses`]), test modules aside, as catalog templates: `{}` becomes `{_1}`, `{_2}` …
@@ -2912,9 +2925,9 @@ fn marked_source_messages(
                 let owner = code[..at].strip_suffix("::").map(|p| p.rsplit(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or(""));
                 !owner.is_some_and(|o| o.starts_with(|c: char| c.is_ascii_uppercase()))
             })
-            // `format!(` given as a helper, and an `error(` helper that is an `#[error(…)]` attribute, take a format string.
+            // A helper that ends in `format!(`, and an `error(` helper that is an `#[error(…)]` attribute, take a format string.
             .filter_map(move |(at, _)| {
-                skip_args(&code[at + call.len()..], before).map(|rest| (rest, call == "format!(" || code[..at].ends_with("#[")))
+                skip_args(&code[at + call.len()..], before).map(|rest| (rest, call.ends_with("format!(") || code[..at].ends_with("#[")))
             })
     });
     let mut out = vec![];
