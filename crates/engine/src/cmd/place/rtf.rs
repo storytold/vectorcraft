@@ -35,8 +35,10 @@
 //!   that no page shows, and those in notes or in other headers and footers, are left out with a
 //!   warning.
 //! - Tracked changes: deleted text (`\deleted`) is left out with its notes and inserted text
-//!   (`\revised`) is kept, with a warning. The headers and footers of a section whose text is hidden
-//!   or deleted are placed like those of any other.
+//!   (`\revised`) is kept, with a warning. The number or bullet of a list item (`\listtext`,
+//!   `\pntext`) is left out with an item whose text and paragraph mark are hidden or deleted, and so
+//!   is that of a paragraph that goes on from one whose mark is. The headers and footers of a section
+//!   whose text is hidden or deleted are placed like those of any other.
 //!
 //! Other control words are skipped, and so are hidden text (`\v`) and the groups of destinations
 //! that are not the document's text: every other `\*` destination, the style sheet, document
@@ -45,10 +47,11 @@
 //! headers and footers in them. A page number, section number, date or time that is a control word
 //! (`\chpgn`) has no result in the file and is left out with a warning, and so is a field whose
 //! result is empty.
-//! Groups nested deeper than [`MAX_GROUPS`] share the formatting of the deepest one read, but a
-//! destination that starts in one of them ends with it. A file whose text, notes, headers and
-//! footers together have more than [`MAX_PARAGRAPHS`] paragraphs, more than [`MAX_RUNS`] runs of
-//! one formatting or more than [`text::MAX_TEXT`] bytes of note numbers is refused.
+//! Groups nested deeper than [`MAX_GROUPS`] share the formatting of the deepest one read, hidden and
+//! deleted text included, but a destination that starts in one of them ends with it. A file whose
+//! text, notes, headers and footers together have more than [`MAX_PARAGRAPHS`] paragraphs, more than
+//! [`MAX_RUNS`] runs of one formatting or more than [`text::MAX_TEXT`] bytes of note numbers is
+//! refused.
 
 use std::collections::HashMap;
 
@@ -285,12 +288,32 @@ struct Group {
     upr: bool,
     /// A `\field` group of the text: the [`Reader::items`] before it.
     field: Option<usize>,
+    /// The text is a list item's number or bullet ([`Reader::marker`]).
+    marker: bool,
 }
 
 impl Default for Group {
     fn default() -> Self {
-        Self { dest: Dest::Body, chars: Chars::default(), para: Para::default(), deleted: false, inserted: false, uc: 1, upr: false, field: None }
+        Self {
+            dest: Dest::Body,
+            chars: Chars::default(),
+            para: Para::default(),
+            deleted: false,
+            inserted: false,
+            uc: 1,
+            upr: false,
+            field: None,
+            marker: false,
+        }
     }
+}
+
+/// Where the text being read ended before a list item's number or bullet: how many runs it had, how
+/// many bytes in the last one, and its [`Flow::cell_tab`].
+struct Marker {
+    spans: usize,
+    bytes: usize,
+    cell_tab: bool,
 }
 
 /// The document's text, a note, a header or a footer as it is read, or all notes of one kind or all
@@ -382,6 +405,10 @@ struct Reader {
     note: Option<Note>,
     /// The last `\chftn` of the document's paragraph: a run of its text and a byte in it.
     reference: Option<(usize, usize)>,
+    /// The number or bullet of the list item being read, while the item has no other text.
+    marker: Option<Marker>,
+    /// The mark of the paragraph before was hidden or deleted, so that this one goes on in it.
+    joined: bool,
     /// The footnotes and the endnotes read, and how many of each are numbered.
     notes: [Flow; 2],
     counts: [u32; 2],
@@ -619,6 +646,9 @@ impl Reader {
     /// The last run of the text being read, a new one when the formatting has changed. None past
     /// [`MAX_RUNS`].
     fn span(&mut self) -> Option<&mut String> {
+        if !self.group.marker {
+            self.marker = None;
+        }
         let chars = self.group.chars;
         if self.flow.spans.last().is_none_or(|(_, f)| *f != chars) {
             if self.total(|f| f.spans.len()) >= MAX_RUNS {
@@ -645,12 +675,44 @@ impl Reader {
         }
         self.flow.cell_tab = false;
         self.reference = None;
+        self.marker = None;
+        self.joined = false;
         if self.total(|f| f.paras.len()) >= MAX_PARAGRAPHS {
             self.full = true;
             return;
         }
         self.flow.paras.push(self.group.para);
         self.push('\n');
+    }
+
+    /// A paragraph mark or the end of a table row. A hidden or deleted one takes the number or bullet
+    /// of a list item without other text with it.
+    fn paragraph_mark(&mut self) {
+        if self.group.dest == Dest::Body && self.left_out() {
+            self.joined = true;
+            if let Some(m) = self.marker.take() {
+                self.flow.spans.truncate(m.spans);
+                if let Some((s, _)) = self.flow.spans.last_mut() {
+                    s.truncate(m.bytes);
+                }
+                self.flow.cell_tab = m.cell_tab;
+            }
+        }
+        self.end_paragraph();
+    }
+
+    /// `\listtext` or `\pntext`: the rest of the group is a list item's number or bullet, which is left
+    /// out when it is hidden or deleted and when it is not at the start of a line.
+    fn open_marker(&mut self) {
+        let last = self.flow.spans.last().map_or("", |(s, _)| s.as_str());
+        let inside = self.joined && !self.flow.cell_tab && !last.is_empty() && !last.ends_with('\n');
+        let (spans, bytes, cell_tab) = (self.flow.spans.len(), last.len(), self.flow.cell_tab);
+        if self.left_out() || inside {
+            self.set_dest(Dest::Skip);
+            return;
+        }
+        self.marker = Some(Marker { spans, bytes, cell_tab });
+        self.group.marker = true;
     }
 
     /// `\footnote`: the rest of the group is a note, in the default formatting.
@@ -667,6 +729,9 @@ impl Reader {
         }
         self.group.chars = Chars::default();
         self.group.para = Para::default();
+        self.group.marker = false;
+        self.marker = None;
+        self.joined = false;
         self.note = Some(Note { depth: self.stack.len(), kind: 0, reference, number: None, main: std::mem::take(&mut self.flow) });
     }
 
@@ -683,6 +748,8 @@ impl Reader {
             return;
         }
         self.cell_tab();
+        // The place stays valid: the text up to it is kept.
+        self.marker = None;
         let at = self.span().map(|s| s.len());
         self.reference = self.flow.spans.len().checked_sub(1).zip(at);
     }
@@ -720,6 +787,8 @@ impl Reader {
             self.number();
         }
         let Some(note) = self.note.take() else { return };
+        self.marker = None;
+        self.joined = false;
         let mut text = std::mem::replace(&mut self.flow, note.main);
         if text.end() {
             return;
@@ -846,20 +915,20 @@ impl Reader {
             }
             "uc" => self.group.uc = usize::try_from(v).unwrap_or(0),
             "u" => self.unicode(v),
-            "par" | "line" => self.end_paragraph(),
+            "line" => self.end_paragraph(),
+            "par" | "row" | "nestrow" => self.paragraph_mark(),
+            "listtext" | "pntext" if self.group.dest == Dest::Body && self.overflow == 0 => self.open_marker(),
             "sect" => {
                 // Hidden or deleted text ends its section too.
                 if self.group.dest == Dest::Body && self.note.is_none() {
                     self.headers.end_section();
                 }
-                self.end_paragraph();
-            }
-            "row" | "nestrow" => {
-                self.flow.cell_tab = false;
-                self.end_paragraph();
+                self.paragraph_mark();
             }
             "cell" | "nestcell" if self.group.dest == Dest::Body => {
                 if !self.left_out() {
+                    self.marker = None;
+                    self.joined = false;
                     self.cell_tab();
                     self.flow.cell_tab = true;
                 }
@@ -1127,6 +1196,19 @@ mod tests {
             (r"a{\deleted\par\line\sect\tab\emdash\'e9\u233?\'0a}b\par c", "ab\nc", vec![accepted]),
             (r"\trowd a\cell{\deleted b\cell}c\cell\row", "a\tc", vec![accepted]),
             (r"a{\deleted\chpgn}", "a", vec![accepted]),
+            // The end of a row; the cells on both sides of it stay apart.
+            (r"a\cell b\cell{\deleted\row}c\cell d\cell\row", "a\tb\tc\td", vec![accepted]),
+            // The number of a list item goes with its text and its mark, in or before the deleted text.
+            (r"a\par{\deleted{\listtext\pard\plain 1.\tab}b\par}c", "a\nc", vec![accepted]),
+            (r"a\par{\listtext\pard\plain 1.\tab}{\deleted b\par}{\listtext 2.\tab}c", "a\n2.\tc", vec![accepted]),
+            (r"a\cell{\pntext 1.\tab}{\deleted b\par}c\cell\row", "a\tc", vec![accepted]),
+            // It stays with an item that has other text, a cell, or a mark.
+            (r"{\listtext 1.\tab}b{\deleted c\par}d", "1.\tbd", vec![accepted]),
+            (r"{\listtext 1.}{\deleted b}\cell{\deleted\par}c", "1.\tc", vec![accepted]),
+            (r"{\pntext 1.\tab}{\deleted b\line}\par c", "1.\t\nc", vec![accepted]),
+            (r"{\listtext 1.\tab}{\footnote x{\deleted\par}y}{\deleted\par}a", "1.\ta\nxy", vec![accepted]),
+            // The next item goes on in the line of one whose mark is deleted.
+            (r"{\listtext 1.\tab}b{\deleted\par}{\listtext 2.\tab}c", "1.\tbc", vec![accepted]),
             // The notes in it are not counted.
             (r"a{\deleted\chftn{\footnote\chftn  x}}b\chftn{\footnote\chftn  y}", "ab1\n1 y", vec![accepted, notes]),
             (

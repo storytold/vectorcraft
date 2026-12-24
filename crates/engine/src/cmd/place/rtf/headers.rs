@@ -162,8 +162,10 @@ impl Reader {
             self.revisions |= r.revisions;
             self.unstored |= r.unstored;
             self.fields_left_out |= r.fields_left_out;
-            self.full |= r.full;
-            if self.full {
+            if r.full {
+                self.full = true;
+                // Its own numbers can be past the most.
+                self.numbers = self.numbers.max(r.numbers);
                 return out;
             }
             let numbered = r.counts != NO_NOTES.0;
@@ -246,7 +248,7 @@ mod tests {
     use std::cell::Cell;
     use std::hash::Hasher;
 
-    use super::super::{MAX_PARAGRAPHS, MAX_RUNS, import};
+    use super::super::{MAX_PARAGRAPHS, MAX_RUNS, import, text};
     use super::*;
 
     const PLACED: &str = "the RTF file's headers and footers were placed after its text, each one once";
@@ -438,6 +440,11 @@ mod tests {
         let runs = |n: usize, m: usize| format!("{{\\header {}}}{}", "{\\b a}b".repeat(m / 2), "{\\b a}b".repeat(n / 2));
         assert_eq!(import(runs(MAX_RUNS / 2, MAX_RUNS / 2)), Ok(2));
         assert!(import(runs(MAX_RUNS / 2, MAX_RUNS / 2 + 2)).unwrap_err().contains("100000 runs"));
+        // Endnote 3888 of a header is numbered with 15 letters each of the `n` times it writes its number.
+        let numbers =
+            |n: usize| format!("a{{\\header h{}{{\\footnote\\ftnalt {}}}}}", "{\\footnote\\ftnalt\\chftn}".repeat(3887), "\\chftn".repeat(n));
+        assert_eq!(import(numbers(1)), Ok(3890));
+        assert!(import(numbers(text::MAX_TEXT / 15)).unwrap_err().contains("too many note numbers"));
     }
 
     #[test]
