@@ -20944,13 +20944,20 @@ scaling win over the driver's standard ones, and the standard pages per sheet, b
 a driver that also keeps such an option in its private settings can still apply it. A `printer` that is
 not an installed printer is an error. A driver without such a dialog opens the printer's preferences instead, and once they open the
 settings kept for that printer are dropped. When the printer's preferences do not start and the system's printer settings open
-instead, the settings kept for that printer stay. A job on the default printer takes the settings kept for the printer that is
+instead, the settings kept for that printer stay. While any printer's driver is still being asked for its paper sizes, the command
+waits up to 3 seconds for it to finish and then opens the dialog; when a driver is still being asked after that, the command
+gives an error and opens nothing. With no `printer` given and no printer installed, the command opens the system's printer
+settings without this wait. A job on the default printer takes the settings kept for the printer that is
 the default when it is sent.
 In the app, `file.print` with no params opens the Print dialog, and with params it prints through the system
 (`printer`: a name from `print.printers`, default the system's default printer) or, with `toFile`, a `path` or no printing available, saves the PDF. `paper` names the printer
 driver's keyword for the paper (`Letter`, `CR80`, `iso_a4_210x297mm`), which the job asks the print queue for as its
 `media` on macOS and Linux. `paper` is an error on Windows, with file output, with `directPdf`, or when the value is
-not such a keyword. The Print dialog sends the keyword of the Size chosen when the printer's driver lists that paper. A printer whose PPD is not on this machine (a driverless or
+not such a keyword. The Print dialog sends the keyword of the Size chosen when the printer's driver lists that paper. On
+Windows, the dialog lists the sizes the printer's driver gives, with a custom size at the size of the paper the printer's preferences
+choose. It keeps its own sizes when the driver does not answer within 10 seconds of being asked. While an earlier lookup of another
+printer is still running, the driver is asked up to 15 seconds later, and the 10 seconds start when that lookup ends, or 15 seconds
+after the driver was asked if that is sooner. A printer whose PPD is not on this machine (a driverless or
 remote queue), or any printer when `CUPS_SERVER` or `ServerName` names a scheduler other than CUPS's own domain socket, a socket a `Listen` line of `/etc/cups/cupsd.conf` names (or a link to either),
 `localhost`, `127.0.0.1` or `[::1]` (each with no port or port 631), or when no scheduler is named, CUPS has no domain
 socket and `IPP_PORT` sets a port other than 631, lists the paper sizes `lpoptions -l` reports for it, and when its server has no PPD either, the sizes

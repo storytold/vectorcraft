@@ -1208,7 +1208,8 @@ prints without the dialog (with `printerOptions?` for the driver options); `prin
 where Setup… shows the driver's own dialog) and `print.printerSetup {printer?}` opens their system settings (Setup…). On
 Windows it shows the printer driver's own dialog (print quality, media type and the driver's other options), and the jobs
 printed through the driver on that printer for the rest of the session use the settings chosen there (a `directPdf` job
-does not); a driver without such a dialog opens the printer's preferences instead. Desktop submission returns `{background: true, printed: false, printer, status}`
+does not); a driver without such a dialog opens the printer's preferences instead, and a printer's
+driver still being asked for its paper sizes after 3 seconds makes it an error. Desktop submission returns `{background: true, printed: false, printer, status}`
 while the spooler runs on a worker. `ui.inspect` lists it under `background`; completion or refusal
 appears in `ui.status`. Quit waits for submissions. PDF/PostScript export and the browser's print
 dialog retain their existing command results.
