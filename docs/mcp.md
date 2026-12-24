@@ -4310,7 +4310,7 @@ The transform, Align, Object Properties and Live Shape Properties commands refus
 that is not true or false with `` `strokes` must be true or false ``, naming the key, and leave the document and its
 undo history as they were: the options `copy`, `strokes`, `corners`, `patterns`, `objects`, `typeAreas` and `drawn` in
 `object.transform`, `object.move`, `object.nudge`, `object.rotate`, `object.scale`, `object.reflect`, `object.shear`,
-`object.transformAgain` and `object.setBounds`; `anchors`, `releaseOutside` and `drawBehind` in `object.transform`; `big` and `fine` in `object.nudge`;
+`object.transformAgain` and `object.setBounds`; `anchors`, `releaseOutside`, `drawBehind` and `keepBoxAngle` in `object.transform`; `keepBoxAngle` in `object.shear`; `big` and `fine` in `object.nudge`;
 `absolute` in `object.rotate`; `proportional` in `object.setBounds`; `patterns` in `object.align`, `object.distribute`,
 `object.distributeSpacing` and `object.pushTogether`; `visible`, `locked`, `isolate` and `knockoutShape` in `object.setProps`; and
 `invertPie`, `makeSidesEqual`, `relativeRadii`, `strokes` and `patterns` in `object.setLiveShape`. A null is read as a
@@ -8213,8 +8213,7 @@ on the guide's layer, selected as one (an angled artboard guide off its artboard
 which has no line to make a path of, stays a ruler guide); the reply's `ids` list it after the transformed objects. Such a guide path
 gets its bounding box turned by the transform as any object's box is, starting from 0° for the guide as it stood.
 After a rotation the box lies along the line at the angle turned, so the Rotate field shows that angle and
-`object.rotate` with `absolute` sets it; a horizontal shear leaves the page's x axis, and so the box angle,
-unchanged. `guideBox: false` on the transform leaves the path's box square to the page instead. Transform Again
+`object.rotate` with `absolute` sets it; a shear leaves the box angle unchanged, as it does for any object's box. `guideBox: false` on the transform leaves the path's box square to the page instead. Transform Again
 repeats both values. `object.rotate`, `object.scale`, `object.reflect`, `object.shear`, `object.transform`,
 `object.setBounds`, and `object.transformAgain` when it repeats a transform kept as a matrix, note the `guideBox`
 and `guideLines` values used in their journal entries, whatever is selected. A saved step without `guideLines`,
