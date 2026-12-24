@@ -4,7 +4,7 @@ use crate::addons::halftone::{add_uncut_strokes, uncut_strokes};
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::frame::FxArtWarnings;
 
-use super::bounds::{cull_bounds, dotted, drawn_bounds, drawn_box, effected_path_carrying, node_bezpath, rasterize_stage};
+use super::bounds::{cull_bounds, dotted, drawn_bounds, drawn_box, effected_path_carrying, node_bezpath, rasterize_stage, with_brush_art};
 use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Made, Reads, Shadow, ShadowEntry};
 use super::pixels::{FilterReach, crop_budget};
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
@@ -881,7 +881,8 @@ impl Renderer {
                     Some(b) => b,
                     None => rasterize_bounds(f.symbols, a, &rfx),
                 };
-                let reach = bounds.map_or(reach, |b| reach.union(b));
+                // Rasterize's bounds hold the brush art already.
+                let reach = bounds.map_or_else(|| with_brush_art(f.symbols, art, reach), |b| reach.union(b));
                 let content = Content {
                     node: a,
                     owner: Some(a),

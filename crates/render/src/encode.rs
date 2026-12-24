@@ -297,7 +297,8 @@ pub fn first_artboard_png(doc: &Document, max_side: u32) -> Result<Option<Vec<u8
 /// evaluated art, where it draws them; retained objects stay whole. A clipping result
 /// with additional visible layer effects is measured as a whole to include their reach. The geometry
 /// effects of a layer without a Pathfinder effect, and a non-clipping layer's own effects other
-/// than geometry and Pathfinder effects, are not measured. `None` when no object overlaps `rect`.
+/// than geometry and Pathfinder effects, are not measured, those that each copy of its Transform
+/// effect carries included. `None` when no object overlaps `rect`.
 /// Fit to Artwork Bounds measures the full swept stroke, including inner lobes.
 pub fn art_bounds_on(doc: &Document, rect: Rect) -> Option<Rect> {
     art_bounds_on_with(doc, rect, None)
@@ -332,6 +333,12 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
             && !n.appearance.effects.iter().any(|e| e.visible)
             && !n.appearance.items.iter().any(crate::effects::paints)
     }
+    /// Is `n` a copy that the Transform effect of layer `layer` made, in the layer's evaluated art,
+    /// with the raster effects listed before that effect (`carried`)? Those effects are the layer's
+    /// own, which a layer that doesn't clip leaves out of these bounds.
+    fn is_carrying_copy(n: &Node, layer: vectorcraft_doc::NodeId, carried: bool) -> bool {
+        carried && matches!(n.kind, NodeKind::Group { clip: false, .. }) && n.id == layer && !n.appearance.items.iter().any(crate::effects::paints)
+    }
     /// Bounds of an evaluated object's painting contents: containers with paint of their own are
     /// measured whole, and unpainted result pieces are left out.
     fn painting_bounds(symbols: &SymbolBoxes, c: &Arc<Node>) -> Option<Rect> {
@@ -355,10 +362,14 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
         members: Arc<[Arc<Node>]>,
         retained: std::collections::HashSet<*const Node>,
         copies: bool,
+        /// Each copy carries the raster effects listed before the Transform effect of the source, the
+        /// layer being measured. The copies of a layer in it are measured with their effects.
+        carried: bool,
     }
     type Members = std::collections::HashMap<*const Node, Rc<MemberLookup>>;
     // Clipping art needs no member lookup; other art shares one lookup across all placements of each source.
-    fn evaluated_members(symbols: &SymbolBoxes, art: &Node, source: &Node, cache: &mut Members) -> Rc<MemberLookup> {
+    // `measured`: `source` is the layer being measured, not a layer in it.
+    fn evaluated_members(symbols: &SymbolBoxes, art: &Node, source: &Node, measured: bool, cache: &mut Members) -> Rc<MemberLookup> {
         if art.clips() {
             return Rc::new(MemberLookup::default());
         }
@@ -370,7 +381,8 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                     .into();
                 let retained = source.children().into_iter().flatten().map(Arc::as_ptr).collect();
                 let copies = crate::effects::geometry_makes_copies(&source.appearance.effects);
-                Rc::new(MemberLookup { members, retained, copies })
+                let carried = measured && crate::effects::outer_effects(source).len() < source.appearance.effects.len();
+                Rc::new(MemberLookup { members, retained, copies, carried })
             })
             .clone()
     }
@@ -440,7 +452,7 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
             // Geometry keeps result members in order, including pieces that share a source ID.
             // Each placement starts that sequence again. A member and its traps share an ID, so
             // pointer identity before geometry tells which objects stayed whole.
-            if is_placement(c, art.id) {
+            if is_placement(c, art.id) || is_carrying_copy(c, source.id, lookup.carried) {
                 let bounds = if lookup.copies {
                     on_members(symbols, c, source, members, lookup, cache, keep)
                 } else {
@@ -488,7 +500,7 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                 }
                 NodeKind::Layer { clip: false, .. } => {
                     let source = member.map_or(c.as_ref(), |m| m.as_ref());
-                    let members = evaluated_members(symbols, c, source, cache);
+                    let members = evaluated_members(symbols, c, source, false, cache);
                     on_members(symbols, c, source, &members.members, &members, cache, keep)
                 }
                 NodeKind::Group { .. } if c.appearance.items.iter().any(crate::effects::paints) => {
@@ -541,7 +553,7 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                     if let Some(art) = crate::effects::evaluate_container(Some(doc), n) {
                         let mut pieces = Vec::new();
                         let mut cache = Members::new();
-                        let members = evaluated_members(symbols, &art, n, &mut cache);
+                        let members = evaluated_members(symbols, &art, n, true, &mut cache);
                         // Each painted object keeps its own bounds, inside placement groups and non-clipping layers too.
                         let _ = on_members(symbols, &art, n, &members.members, &members, &mut cache, &mut |b| {
                             pieces.push(b);

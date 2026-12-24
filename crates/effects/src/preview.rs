@@ -41,6 +41,7 @@
 //! for selection controls. They omit hidden group members and, with [`Measure::glyphs`], take
 //! point type by the ink of its glyphs (Measure Type by Glyph Bounds).
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -55,10 +56,11 @@ use crate::group::has_own_paint;
 use crate::reshape::{geometry_effects, leaf_geometry};
 use crate::stroke;
 use crate::{
-    GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_carrying, apply_geometry_with, crop_marks_art, evaluate_container,
-    expanded_live_group, has_adjustment, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster, has_item_geometry,
-    has_pathfinder, has_revolve, has_solid, has_transform_art, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints,
-    raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in, stage_maps, staged_effects,
+    GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_carrying, apply_geometry_with, container_outer_effects,
+    crop_marks_art, evaluate_container, expanded_live_group, has_adjustment, has_copied_row_raster, has_crop_marks, has_geometry,
+    has_instance_row_raster, has_item_geometry, has_pathfinder, has_revolve, has_solid, has_transform_art, item_effects_in, needs_bake,
+    needs_outline, outer_effects, outline_art, paints, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in, stage_maps,
+    staged_effects,
 };
 
 /// Most symbol instances in one object whose art [`Drawn`] measures with geometry or 3D effects
@@ -1253,7 +1255,12 @@ impl<'s, 'd> Drawn<'s, 'd> {
         {
             return Some(b);
         }
-        Some(self.grown_extent(self.raster_extent(n)?, &raster_effects_of(&n.appearance.effects, n.id.0)))
+        // The copies of a group or layer that carry its raster effects are measured with them.
+        let own = match n.kind {
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => container_outer_effects(Some(self.symbols.document()), n),
+            _ => Cow::Borrowed(n.appearance.effects.as_slice()),
+        };
+        Some(self.grown_extent(self.raster_extent(n)?, &raster_effects_of(&own, n.id.0)))
     }
 
     /// The area the renderer takes for path or compound path `n` with effects in symbol art: the box

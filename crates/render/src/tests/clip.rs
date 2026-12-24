@@ -456,6 +456,91 @@ fn artboard_bounds_test_a_copied_pathfinder_layers_members_and_result_pieces_sep
     assert!(first_copy.is_some_and(|b| b.x1 <= 100.0 && b.y0 >= 200.0), "the renderer takes in only the first rectangle's copy: {first_copy:?}");
 }
 
+/// The copies of a Pathfinder layer that each carry its shadow are tested piece by piece, as copies
+/// without a shadow are.
+#[test]
+fn artboard_bounds_test_the_pieces_of_copies_that_carry_a_layers_shadow_separately() {
+    let mut d = Document::new(600.0, 300.0);
+    let l = d.layers[0].id;
+    for (i, (x0, x1)) in [(0.0, 50.0), (500.0, 600.0)].into_iter().enumerate() {
+        let r = Node::path(d.alloc_id(), rect(Rect::new(x0, 0.0, x1, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        d.insert(Some(l), i, r).unwrap();
+    }
+    let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    Arc::make_mut(&mut d.layers[0]).appearance.effects.extend([
+        effect("pathfinder.divide", serde_json::json!({})),
+        effect("stylize.dropShadow", serde_json::json!({"x": 20, "y": 0, "blur": 0})),
+        effect("distort.transform", serde_json::json!({"moveV": 200, "copies": 1})),
+    ]);
+    let mut renderer = Renderer::new();
+    let gap_rect = Rect::new(200.0, 0.0, 300.0, 300.0);
+    let copy_rect = Rect::new(0.0, 200.0, 50.0, 300.0);
+    for on in [crate::encode::art_bounds_on(&d, gap_rect), renderer.art_bounds_on(&d, gap_rect)] {
+        assert!(on.is_none(), "an artboard between the original and copied pieces has no art bounds: {on:?}");
+    }
+    for on in [crate::encode::art_bounds_on(&d, copy_rect), renderer.art_bounds_on(&d, copy_rect)] {
+        assert!(on.is_some_and(|b| b.x1 <= 100.0 && b.y0 >= 199.9), "only the first rectangle's copy: {on:?}");
+    }
+}
+
+/// The shadow that each copy of a member's own Transform effect carries is measured, as a member's
+/// shadow is, when the copies of its layer carry the layer's shadow too: a rectangle 0..50 across
+/// has its shadow 40 pt to its right, up to 90.
+#[test]
+fn artboard_bounds_take_in_a_members_copied_shadow_when_its_layers_copies_carry_one() {
+    let mut d = Document::new(600.0, 600.0);
+    let l = d.layers[0].id;
+    let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let mut r = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 50.0, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    r.appearance.effects.extend([
+        effect("stylize.dropShadow", serde_json::json!({"x": 40, "y": 0, "blur": 0})),
+        effect("distort.transform", serde_json::json!({"moveV": 120, "copies": 1})),
+    ]);
+    d.insert(Some(l), 0, r).unwrap();
+    // Trap keeps the path.
+    Arc::make_mut(&mut d.layers[0]).appearance.effects.extend([
+        effect("pathfinder.trap", serde_json::json!({})),
+        effect("stylize.dropShadow", serde_json::json!({"x": 5, "y": 0, "blur": 0})),
+        effect("distort.transform", serde_json::json!({"moveV": 300, "copies": 1})),
+    ]);
+    let board = Rect::new(0.0, 0.0, 200.0, 600.0);
+    for on in [crate::encode::art_bounds_on(&d, board), Renderer::new().art_bounds_on(&d, board)] {
+        assert!(on.is_some_and(|b| b.x1 >= 88.0), "the member's shadow is measured: {on:?}");
+    }
+}
+
+/// The copies of a sublayer that each carry its shadow are measured with that shadow: the artwork
+/// bounds of a rectangle 0..50 across reach 70, where its shadow 20 pt to the right ends.
+#[test]
+fn artboard_bounds_take_in_the_shadow_that_each_copy_of_a_pathfinder_sublayer_carries() {
+    let mut d = Document::new(600.0, 320.0);
+    let l = d.layers[0].id;
+    let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let mut sublayer = Node::layer(d.alloc_id(), "Sublayer", vectorcraft_doc::LayerColor::Preset(1));
+    let sub = sublayer.id;
+    sublayer.appearance.effects.extend([
+        effect("pathfinder.divide", serde_json::json!({})),
+        effect("stylize.dropShadow", serde_json::json!({"x": 20, "y": 0, "blur": 0})),
+        effect("distort.transform", serde_json::json!({"moveV": 200, "copies": 1})),
+    ]);
+    d.insert(Some(l), 0, sublayer).unwrap();
+    let r = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 50.0, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    d.insert(Some(sub), 0, r).unwrap();
+    // Trap keeps the sublayer, and the outer Transform moves its evaluated copies.
+    Arc::make_mut(&mut d.layers[0])
+        .appearance
+        .effects
+        .extend([effect("pathfinder.trap", serde_json::json!({})), effect("distort.transform", serde_json::json!({"moveV": 10}))]);
+    let mut renderer = Renderer::new();
+    // Over the original, then over the copy only.
+    for board in [Rect::new(0.0, 0.0, 200.0, 150.0), Rect::new(0.0, 205.0, 200.0, 320.0)] {
+        for on in [crate::encode::art_bounds_on(&d, board), renderer.art_bounds_on(&d, board)] {
+            let on = on.expect("the board holds a copy");
+            assert!((on.x1 - 70.0).abs() < 1.5, "the shadow's right edge over {board:?}: {on:?}");
+        }
+    }
+}
+
 #[test]
 fn artboard_bounds_test_a_copied_pathfinder_sublayers_members_and_result_pieces_separately() {
     let mut d = Document::new(600.0, 320.0);

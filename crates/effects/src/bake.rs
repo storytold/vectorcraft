@@ -1332,6 +1332,7 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     // The members' raster effects then follow the Transform effects of `n` as well.
     let later = crate::raster::LaterGroups::enter(n);
     let mut m = crate::reshape::evaluated(Some(d), n);
+    crate::group::drop_shaper_sources(&mut m);
     let mut kept = false;
     keep(d, &mut m, &moves, false, &mut kept);
     if !kept {

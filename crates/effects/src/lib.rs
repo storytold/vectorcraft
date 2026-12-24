@@ -89,9 +89,9 @@ pub use distort::transform_move;
 pub use drawn::{BrushArt, MAX_LOOKED_AT, art_draws};
 pub use group::{
     OutlineHook, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PathfinderEffectOptions,
-    compound_shape_area, compound_shape_art, draws_effects, evaluate_container, has_container_appearance, has_pathfinder, is_pathfinder,
-    member_leaves, member_shapes, paints, pathfinder_children, pinned_container_appearance, shape_art, takes_pathfinder_options,
-    within_budget as pathfinder_within_budget,
+    compound_shape_area, compound_shape_art, draws_effects, evaluate_container, evaluate_container_rows, has_container_appearance, has_pathfinder,
+    is_pathfinder, member_leaves, member_shapes, paints, paints_when_shown, pathfinder_children, pinned_container_appearance, shape_art,
+    takes_pathfinder_options, within_budget as pathfinder_within_budget,
 };
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
 pub use live::{
@@ -111,10 +111,10 @@ pub use raster::{
 };
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, add_instance_row_effects, add_instance_row_effects_to_parts, clip_region_path,
-    clipping_text_outline, clipping_text_runs, drawn_outer_effects, expand_outlined, follows_image_pixels, geometry_makes_copies, gives_image_shape,
-    has_copied_row_raster, has_gradient_copies, has_instance_row_raster, has_item_geometry, has_painted_effects, has_transform_art,
-    has_transform_copies, has_transform_options, image_paint, instance_as_art, needs_outline, outer_effects, outline_art, outline_text,
-    outline_text_with_inlines, paint_type_piece, project_leaves, project_leaves_reserving, reshape, reshape_type_checked,
+    clipping_text_outline, clipping_text_runs, container_outer_effects, drawn_outer_effects, expand_outlined, follows_image_pixels,
+    geometry_makes_copies, gives_image_shape, has_copied_row_raster, has_gradient_copies, has_instance_row_raster, has_item_geometry,
+    has_painted_effects, has_transform_art, has_transform_copies, has_transform_options, image_paint, instance_as_art, needs_outline, outer_effects,
+    outline_art, outline_text, outline_text_with_inlines, paint_type_piece, project_leaves, project_leaves_reserving, reshape, reshape_type_checked,
     reshape_type_with_inline_art_checked, reshape_with_complete_inlines, separate_clipping_text_paint, separate_type_clip, try_separate_type_clip,
     try_separate_type_clip_reserving, unmark_inlines,
 };
