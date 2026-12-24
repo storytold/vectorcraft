@@ -867,6 +867,21 @@ fn a_header_the_engine_cannot_convert_with_is_refused() {
     }
 }
 
+/// A profile file longer than its header says is cut to that size, and one shorter gets its own size
+/// in the header. A padded file is the profile it pads, with its bytes kept.
+#[test]
+fn a_profile_is_read_at_the_size_its_header_gives() {
+    let icc = icc_bytes(DISPLAY_P3).unwrap().to_vec();
+    let padded = [&icc[..], &[0; 3]].concat();
+    let with_size = |size: usize| [&u32::try_from(size).unwrap().to_be_bytes()[..], &icc[4..]].concat();
+    for (what, file) in [("right", icc.clone()), ("padded", padded.clone()), ("larger", with_size(icc.len() + 3)), ("too small", with_size(0))] {
+        assert!(icc::sized(&file)[..] == icc, "{what}");
+    }
+    let [read, whole] = [&padded, &icc].map(|file| IccProfile::from_bytes(None, file).unwrap());
+    assert_eq!(read.identity(), whole.identity());
+    assert!(read.bytes().unwrap() == padded);
+}
+
 /// Neither a large file nor a small one whose tags share a large table may take much memory.
 #[test]
 fn oversized_profiles_are_refused() {
