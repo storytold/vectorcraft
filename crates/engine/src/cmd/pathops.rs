@@ -2510,6 +2510,22 @@ pub(super) fn without_transparent_strokes(n: &Node) -> std::borrow::Cow<'_, Node
     std::borrow::Cow::Owned(filtered)
 }
 
+/// The brush of stroke `st` of art in `d`: the brush of that name in `brushes`, or in the library of
+/// the placed file whose art holds the stroke ([`StrokeLayer::brush_placement`]). `None` when the
+/// stroke has no brush or its library has none of that name.
+pub(super) fn stroke_brush<'a>(
+    d: &Document,
+    brushes: &'a [vectorcraft_brush::Brush],
+    st: &StrokeLayer,
+) -> Option<std::borrow::Cow<'a, vectorcraft_brush::Brush>> {
+    use std::borrow::Cow;
+    let name = st.brush.as_deref()?;
+    match &st.brush_placement {
+        Some(key) => vectorcraft_brush::mounted_brush(d, key, name).map(Cow::Owned),
+        None => brushes.iter().find(|b| b.name == name).map(Cow::Borrowed),
+    }
+}
+
 /// The art stroke `st` of a path (`path`, `rule`) paints, as fills: its brush art (with the
 /// stroke's opacity, blend mode and raster effects), or the outline of the stroke (as on the canvas)
 /// filled with the stroke's paint, opacity, blend mode and effects (a gradient along or across the stroke: gradient meshes in a clip group shaped
@@ -2521,8 +2537,8 @@ pub(crate) fn outlined_stroke(
     rule: FillRule,
     st: &StrokeLayer,
 ) -> Result<Option<Node>> {
-    if let Some(b) = st.brush.as_deref().and_then(|name| brushes.iter().find(|b| b.name == name)) {
-        let mut pieces = vectorcraft_brush::stroke_pieces(d, b, &path.to_bezpath(), st);
+    if let Some(b) = stroke_brush(d, brushes, st) {
+        let mut pieces = vectorcraft_brush::stroke_pieces(d, &b, &path.to_bezpath(), st);
         let art = match pieces.len() {
             0 => return Ok(None),
             1 => pieces.remove(0),

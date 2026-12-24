@@ -1883,6 +1883,7 @@ dependencies = [
  "craft-jpeg",
  "craft-metadata",
  "craft-tiff",
+ "craft-video",
  "crc32fast",
  "exr",
  "flate2",
@@ -2790,6 +2791,15 @@ dependencies = [
  "flate2",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "craft-video"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=0b7026e9672bbad2d3af5b10591b78fe47958862#0b7026e9672bbad2d3af5b10591b78fe47958862"
+dependencies = [
+ "craft-media",
  "thiserror 2.0.21",
 ]
 
@@ -9463,6 +9473,7 @@ dependencies = [
  "icu_segmenter",
  "kurbo 0.13.1",
  "log",
+ "rustix 1.1.6",
  "serde_json",
  "skrifa 0.47.0",
  "subsetter",
