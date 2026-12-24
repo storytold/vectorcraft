@@ -14,7 +14,7 @@ use super::tests_composite::{FONT, glyph, sfnts};
 
 /// A program defining Type 42 font `/Plain42` whose `Encoding` gives codes 1 to `names.len()`
 /// glyph names `/g1`, `/g2`… mapped through `CharStrings` to the glyph of each of `glyphs`.
-fn font(glyphs: &[u32]) -> String {
+pub(super) fn font(glyphs: &[u32]) -> String {
     let mut enc = String::new();
     let mut strings = String::new();
     for (i, g) in glyphs.iter().enumerate() {
@@ -125,6 +125,28 @@ fn type_in_a_carried_type42_font_draws_with_the_files_glyphs() {
     assert!(vectorcraft_text::layout(db, t).glyphs.iter().all(|g| db.is_file_font(g.font_id)));
     let o = origins(t);
     assert!((o[1] - o[0] - 50.0 * wh).abs() < 0.05, "{o:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_document_folder_family_does_not_discard_type42_glyphs() {
+    use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
+
+    let family = "Type42FolderFixture";
+    let dir = vectorcraft_testkit::temp_dir("type42-folder-family");
+    let path = dir.join("Folder.ttf");
+    let info = FileFontInfo { family: family.into(), style: "Regular".into(), postscript: family.into(), ..Default::default() };
+    let outline = kurbo::Shape::to_path(&kurbo::Rect::new(50.0, 0.0, 450.0, 700.0), 0.1);
+    std::fs::write(&path, build_file_font(&info, &[FileGlyph { ch: 'x', outline, advance: 500.0 }]).unwrap()).unwrap();
+    let db = FontDb::global();
+    let owner = u64::MAX;
+    assert!(db.use_document_fonts(owner, db.read_unloaded_file(&path, u64::MAX).faces));
+    std::fs::remove_file(path).unwrap();
+    let source = font(&[glyph('H').0]).replace("Plain42", family);
+    let r = read(&format!("{source} /{family} findfont 50 scalefont setfont 10 20 moveto (\\001) show"));
+    db.release_document_fonts(owner);
+    let t = &texts(&r)[0];
+    assert!(!t.file_fonts_in_use().is_empty(), "{:?}", r.warnings);
 }
 
 /// `xshow` and `ashow` put each character where they say: the type's tracking makes up the
