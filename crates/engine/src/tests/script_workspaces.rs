@@ -26,12 +26,12 @@ impl ScriptWorkspaces for Names {
             }
             WorkspaceCall::Reset => Some("now".into()),
         };
-        Some(WorkspaceChange { call, id })
+        Some(WorkspaceChange { call, id, saved: None })
     }
 }
 
 fn change(call: WorkspaceCall, id: Option<&str>) -> WorkspaceChange {
-    WorkspaceChange { call, id: id.map(str::to_owned) }
+    WorkspaceChange { call, id: id.map(str::to_owned), saved: None }
 }
 
 fn run(s: &mut Session, source: &str) -> Result<Value> {
@@ -97,6 +97,20 @@ fn one_run_calls_the_workspace_methods_a_limited_number_of_times() {
     assert!(s.take_script_workspace_changes().is_empty());
     // The next run starts its own count.
     assert_eq!(log(&mut s, "vc.log(app.resetWorkspace());"), json!([true]));
+}
+
+#[test]
+fn a_call_with_a_bad_workspace_name_counts_toward_the_limit() {
+    let mut s = Session::new();
+    for method in ["saveWorkspace", "switchWorkspace", "deleteWorkspace"] {
+        let source = format!(
+            "for (var i = 1; i < {MAX_WORKSPACE_CALLS}; i++) try {{ app.{method}(5); }} catch (e) {{}}\
+             vc.log(app.resetWorkspace());\
+             try {{ app.resetWorkspace(); vc.log('ran'); }} catch (e) {{ vc.log(e.name); }}\
+             try {{ app.{method}(5); vc.log('ran'); }} catch (e) {{ vc.log(e.name); }}"
+        );
+        assert_eq!(log(&mut s, &source), json!([true, "RangeError", "RangeError"]), "{method}");
+    }
 }
 
 #[test]

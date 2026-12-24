@@ -120,6 +120,48 @@ fn a_save_leaves_the_workspace_the_person_saved_under_its_name() {
     assert!(app.session.script_report().unwrap()["workspaceError"].is_string());
 }
 
+/// The person saves Mine again, or deletes it and makes another Mine, while a script that acts on it
+/// runs: the script's change and the ones after it are left out.
+#[test]
+fn a_change_leaves_the_workspace_the_person_saved_again() {
+    for call in ["app.deleteWorkspace('Mine')", "app.saveWorkspace('Mine')", "app.switchWorkspace('Mine')"] {
+        for delete_first in [false, true] {
+            let mut app = app();
+            app.run("window.workspace.new", json!({"name": "Mine"})).unwrap();
+            app.run("window.workspace", json!({"name": "Essentials"})).unwrap();
+            start(&mut app, &format!("vc.log({call}); app.saveWorkspace('Last');"));
+            if delete_first {
+                app.run("window.workspace.delete", json!({"name": "Mine"})).unwrap();
+            }
+            app.ui.control_bar = !app.ui.control_bar;
+            app.run("window.workspace.new", json!({"name": "Mine"})).unwrap();
+            app.run("window.workspace", json!({"name": "Essentials"})).unwrap();
+            let before = app.ui.workspaces.clone();
+            finish(&mut app);
+            assert_eq!(log(&app), json!([true]), "{call}");
+            assert_eq!(app.ui.workspaces, before, "{call}, deleted first: {delete_first}");
+            assert!(app.session.script_report().unwrap()["workspaceError"].is_string(), "{call}");
+        }
+    }
+}
+
+/// A run's own saves are no change of the person's: its later calls act on what it saved.
+#[test]
+fn a_script_acts_on_the_workspaces_it_saved() {
+    let mut app = app();
+    app.run("window.workspace.new", json!({"name": "Mine"})).unwrap();
+    app.run("window.workspace", json!({"name": "Essentials"})).unwrap();
+    start(
+        &mut app,
+        "app.saveWorkspace('Mine'); app.resetWorkspace(); app.saveWorkspace('New'); app.switchWorkspace('Mine'); app.deleteWorkspace('New');\
+         app.switchWorkspace('Essentials'); app.deleteWorkspace('Mine'); app.saveWorkspace('Mine'); app.resetWorkspace();",
+    );
+    finish(&mut app);
+    assert!(app.session.script_report().unwrap().get("workspaceError").is_none(), "{}", app.ui.status);
+    assert_eq!(current_name(&app.ui), "Mine");
+    assert!(find(&app.ui, "New").is_none());
+}
+
 /// Starts `chosen` after the startup script a.jsx, which holds `startup`. The folder's name ends in
 /// `label`.
 fn start_after(app: &mut VectorcraftApp, label: &str, startup: &str, chosen: &str) -> std::path::PathBuf {

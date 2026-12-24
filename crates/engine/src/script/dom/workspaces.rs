@@ -7,13 +7,14 @@
 //! - The methods run on a copy of the app's workspaces. The app makes the changes in order once the
 //!   run ends without an error, and a run that fails or is stopped changes no workspace.
 //! - They give `true` when the change can be made and `false`, with nothing changed, when it
-//!   cannot: no workspace has the name, the name to save is a built-in workspace's or another
-//!   workspace's id, or the workspace to delete is built in or current.
+//!   cannot: no workspace has the name to switch to or delete, the name to save is a built-in
+//!   workspace's or another workspace's id, or the workspace to delete is built in or current.
 //! - A name is read as Window › Workspace's commands read it: in any case, without the spaces
 //!   around it, and a workspace's id names it too. Saving under the name of a saved workspace
 //!   replaces it, and the workspace saved becomes the current one.
 //! - A name that is not a string, is empty or is longer than [`MAX_TEXT_BYTES`] throws, and so does
-//!   a call after the first [`MAX_WORKSPACE_CALLS`] of a run.
+//!   a call after the first [`MAX_WORKSPACE_CALLS`] of a run. A call that throws for its name counts
+//!   as one of them.
 //! - Where there are no workspaces (`vectorcraft-cli`, the headless server and a script run inside
 //!   `command.batch`), each method throws [`NO_WORKSPACES`].
 
@@ -46,16 +47,16 @@ impl State {
         std::mem::take(&mut *self.changes.borrow_mut())
     }
 
-    /// Makes the change `call` asks for to the run's copy and keeps it for the frontend. → whether
-    /// it can be made.
-    fn change(&self, call: WorkspaceCall) -> Answer {
+    /// Counts the method call, then makes the change `call` reads from its arguments to the run's
+    /// copy and keeps it for the frontend. → whether it can be made.
+    fn change(&self, call: impl FnOnce() -> Result<WorkspaceCall, HostError>) -> Answer {
         let mut copy = self.copy.borrow_mut();
         let copy = copy.as_mut().ok_or_else(|| HostError::Error(NO_WORKSPACES.into()))?;
         if self.calls.get() >= MAX_WORKSPACE_CALLS {
             return Err(HostError::Range(format!("a script calls the workspace methods at most {MAX_WORKSPACE_CALLS} times")));
         }
         self.calls.set(self.calls.get() + 1);
-        let change = copy.change(call);
+        let change = copy.change(call()?);
         let made = change.is_some();
         self.changes.borrow_mut().extend(change);
         Ok(Data::Bool(made))
@@ -76,22 +77,22 @@ fn name(a: &[Data], call: &str) -> Result<String, HostError> {
 
 /// `app.saveWorkspace(workspaceName)`.
 fn save(h: &Host, a: &[Data]) -> Answer {
-    h.dom.workspaces.change(WorkspaceCall::Save(name(a, "saveWorkspace")?))
+    h.dom.workspaces.change(|| name(a, "saveWorkspace").map(WorkspaceCall::Save))
 }
 
 /// `app.switchWorkspace(workspaceName)`.
 fn switch(h: &Host, a: &[Data]) -> Answer {
-    h.dom.workspaces.change(WorkspaceCall::Switch(name(a, "switchWorkspace")?))
+    h.dom.workspaces.change(|| name(a, "switchWorkspace").map(WorkspaceCall::Switch))
 }
 
 /// `app.deleteWorkspace(workspaceName)`.
 fn delete(h: &Host, a: &[Data]) -> Answer {
-    h.dom.workspaces.change(WorkspaceCall::Delete(name(a, "deleteWorkspace")?))
+    h.dom.workspaces.change(|| name(a, "deleteWorkspace").map(WorkspaceCall::Delete))
 }
 
 /// `app.resetWorkspace()`.
 fn reset(h: &Host, _: &[Data]) -> Answer {
-    h.dom.workspaces.change(WorkspaceCall::Reset)
+    h.dom.workspaces.change(|| Ok(WorkspaceCall::Reset))
 }
 
 /// The members this module adds to `Application`'s.
