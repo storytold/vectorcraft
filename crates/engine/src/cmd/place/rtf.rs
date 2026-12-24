@@ -22,20 +22,33 @@
 //!   without the blank paragraphs at their ends. An automatic number (`\chftn`) is placed as text
 //!   before the note's group, where the last one of that paragraph is, and in the note: 1, 2, 3 for
 //!   footnotes and i, ii, iii for endnotes, counted through the document. A note without one keeps
-//!   the mark its text has and is not counted. A note in hidden text, in another note, or in a
-//!   group nested deeper than [`MAX_GROUPS`] is left out with a warning. The order and the numbers
-//!   are VectorCraft's own; a file that gives its notes a starting number, restarts or another
-//!   number format gets a warning that its own numbering is left out.
+//!   the mark its text has and is not counted. A note in hidden or deleted text, in another note, or
+//!   in a group nested deeper than [`MAX_GROUPS`] is left out with a warning. The order and the
+//!   numbers are VectorCraft's own; a file that gives its notes a starting number, restarts or
+//!   another number format gets a warning that its own numbering is left out.
+//! - Headers and footers: the text of each header and footer that a page of the document can show
+//!   ([`headers`]) is placed once after the notes, each from a new paragraph and starting in the
+//!   default formatting: section after section, first the headers and then the footers, of the first
+//!   page, of odd pages (every page, when even pages have none of their own) and of even pages. One
+//!   with the same text and formatting as an earlier one is not placed again. Their notes follow
+//!   those of the document's text. The order and which ones are placed are VectorCraft's own. Those
+//!   that no page shows, and those in notes or in other headers and footers, are left out with a
+//!   warning.
+//! - Tracked changes: deleted text (`\deleted`) is left out with its notes and inserted text
+//!   (`\revised`) is kept, with a warning. The headers and footers of a section whose text is hidden
+//!   or deleted are placed like those of any other.
 //!
 //! Other control words are skipped, and so are hidden text (`\v`) and the groups of destinations
 //! that are not the document's text: every other `\*` destination, the style sheet, document
-//! information, pictures, objects, shapes, headers, footers, note separators, the text for
-//! readers without nested tables (`\nonesttables`) and field instructions (a field's result is
-//! read), with the notes in them.
+//! information, pictures, objects, shapes, note separators, the text for readers without nested
+//! tables (`\nonesttables`) and field instructions (a field's result is read), with the notes,
+//! headers and footers in them. A page number, section number, date or time that is a control word
+//! (`\chpgn`) has no result in the file and is left out with a warning, and so is a field whose
+//! result is empty.
 //! Groups nested deeper than [`MAX_GROUPS`] share the formatting of the deepest one read, but a
-//! destination that starts in one of them ends with it. A file whose text and notes together have
-//! more than [`MAX_PARAGRAPHS`] paragraphs, more than [`MAX_RUNS`] runs of one formatting or more
-//! than [`text::MAX_TEXT`] bytes of note numbers is refused.
+//! destination that starts in one of them ends with it. A file whose text, notes, headers and
+//! footers together have more than [`MAX_PARAGRAPHS`] paragraphs, more than [`MAX_RUNS`] runs of
+//! one formatting or more than [`text::MAX_TEXT`] bytes of note numbers is refused.
 
 use std::collections::HashMap;
 
@@ -44,6 +57,10 @@ use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle
 use super::stories::{NOTE_NAMES, note_number, story_end};
 use super::text::{self, Story};
 use super::{Paint, Result, bad, fileio};
+
+mod headers;
+
+use headers::Headers;
 
 /// RTF files as `file.place` reports them (not a format `document.open` reads).
 pub(super) const FORMAT: fileio::Format = fileio::Format {
@@ -79,8 +96,13 @@ pub(super) fn is_rtf(bytes: &[u8]) -> bool {
 /// A file that ends inside a group was cut short; bytes after the outermost group's closing brace
 /// are not checked.
 pub(super) fn is_complete(bytes: &[u8]) -> bool {
-    let mut depth = 0usize;
-    let mut i = 0;
+    group_end(bytes, 0, 0).is_some()
+}
+
+/// The closing brace of the outermost of the `depth` groups open at `bytes[at]` (0: of the first
+/// group opened from there on); None when the file ends before it.
+fn group_end(bytes: &[u8], at: usize, mut depth: usize) -> Option<usize> {
+    let mut i = at;
     while let Some(&b) = bytes.get(i) {
         match b {
             b'\\' => {
@@ -94,23 +116,24 @@ pub(super) fn is_complete(bytes: &[u8]) -> bool {
                 let len = usize::try_from(n.unwrap_or(0)).unwrap_or(0);
                 match end.checked_add(len) {
                     Some(next) if next <= bytes.len() => i = next,
-                    _ => return false,
+                    _ => return None,
                 }
                 continue;
             }
             b'{' => depth += 1,
             // The document ends where its outermost group closes; bytes after it are not read.
-            b'}' if depth <= 1 => return true,
+            b'}' if depth <= 1 => return Some(i),
             b'}' => depth -= 1,
             _ => {}
         }
         i += 1;
     }
-    false
+    None
 }
 
-/// The text of an RTF file's `bytes`, then its footnotes and endnotes, with their character and
-/// paragraph formatting, and a warning for each thing about the notes that is left out.
+/// The text of an RTF file's `bytes`, then its footnotes and endnotes, then its headers and
+/// footers, with their character and paragraph formatting, and a warning for each kind of content
+/// that is left out or placed in another way than the document shows it.
 pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     if bytes.len() > text::MAX_TEXT {
         return Err(bad(cmd, format!("the RTF file is too large to place as type (at most {} MB)", text::MAX_TEXT >> 20)));
@@ -119,72 +142,9 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
         return Err(bad(cmd, "not an RTF file: it doesn't start with {\\rtf"));
     }
     let mut r = Reader::default();
-    let mut i = bytes.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(0);
-    let mut starred = false;
-    while let Some(&b) = bytes.get(i) {
-        if r.full {
-            break;
-        }
-        i += 1;
-        match b {
-            b'{' => {
-                starred = false;
-                r.open();
-            }
-            b'}' => {
-                starred = false;
-                // The end of the outermost group is the end of the document.
-                if !r.close() {
-                    break;
-                }
-            }
-            b'\\' => {
-                let Some(&next) = bytes.get(i) else { break };
-                if next.is_ascii_alphabetic() {
-                    let (word, n, end) = control_word(bytes, i);
-                    i = end;
-                    if word == "bin" {
-                        // Binary data: never text, and one character of a `\uN` fallback.
-                        i = i.saturating_add(usize::try_from(n.unwrap_or(0)).unwrap_or(0)).min(bytes.len());
-                        r.skip = r.skip.saturating_sub(1);
-                        continue;
-                    }
-                    r.word(word, n, std::mem::take(&mut starred));
-                    continue;
-                }
-                i += 1;
-                match next {
-                    b'*' => starred = true,
-                    b'\'' => {
-                        if let Some(v) = bytes
-                            .get(i..i + 2)
-                            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
-                            .and_then(|h| std::str::from_utf8(h).ok())
-                            .and_then(|h| u8::from_str_radix(h, 16).ok())
-                        {
-                            i += 2;
-                            r.byte(v);
-                        }
-                    }
-                    b'\r' | b'\n' => r.word("par", None, false),
-                    b'\t' => r.put('\t'),
-                    b'~' => r.put('\u{A0}'),
-                    b'-' => r.put('\u{AD}'),
-                    b'_' => r.put('\u{2011}'),
-                    b'\\' | b'{' | b'}' => r.put(char::from(next)),
-                    // Other control symbols (index entries, formula characters) count as one
-                    // character of a `\uN` fallback.
-                    _ => r.skip = r.skip.saturating_sub(1),
-                }
-            }
-            // Line breaks in the file are not text.
-            b'\r' | b'\n' => {}
-            b'\t' => r.put('\t'),
-            0..=0x1F => {}
-            _ => r.byte(b),
-        }
-    }
-    r.finish(cmd)
+    let bytes = bytes.trim_ascii_start();
+    r.read(bytes);
+    r.finish(bytes, cmd)
 }
 
 /// The control word whose letters start at `bytes[at]`: its name (at most 32 letters), its numeric
@@ -242,7 +202,7 @@ enum Dest {
     Skip,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum Script {
     #[default]
     Normal,
@@ -250,8 +210,8 @@ enum Script {
     Sub,
 }
 
-/// Character formatting (what `\plain` resets).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Character formatting (what `\plain` resets, with the marks of tracked changes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Chars {
     /// The font table's font number; None: the default font (`\deff`).
     font: Option<i32>,
@@ -292,7 +252,7 @@ impl Default for Chars {
 }
 
 /// Paragraph formatting (what `\pard` resets); lengths in twips.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Para {
     justify: Justify,
     left: i32,
@@ -303,25 +263,38 @@ struct Para {
     rtl: Option<bool>,
 }
 
+impl std::hash::Hash for Para {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let Self { justify, left, right, first, before, after, rtl } = self;
+        (std::mem::discriminant(justify), left, right, first, before, after, rtl).hash(state);
+    }
+}
+
 /// The state a group keeps: it is restored when the group ends.
 #[derive(Clone, Copy, Debug)]
 struct Group {
     dest: Dest,
     chars: Chars,
     para: Para,
+    /// Text a tracked change deleted (`\deleted`), which is not placed, or inserted (`\revised`).
+    deleted: bool,
+    inserted: bool,
     /// How many fallback characters follow each `\uN`.
     uc: usize,
     /// A `\upr` group: of its two groups, the ANSI one is skipped and the `\*\ud` one is read.
     upr: bool,
+    /// A `\field` group of the text: the [`Reader::items`] before it.
+    field: Option<usize>,
 }
 
 impl Default for Group {
     fn default() -> Self {
-        Self { dest: Dest::Body, chars: Chars::default(), para: Para::default(), uc: 1, upr: false }
+        Self { dest: Dest::Body, chars: Chars::default(), para: Para::default(), deleted: false, inserted: false, uc: 1, upr: false, field: None }
     }
 }
 
-/// The document's text or a note as it is read, or the notes of one kind.
+/// The document's text, a note, a header or a footer as it is read, or all notes of one kind or all
+/// headers and footers.
 #[derive(Default)]
 struct Flow {
     /// The text, in runs of one character formatting; paragraphs end with `\n`.
@@ -350,8 +323,15 @@ impl Flow {
         blank
     }
 
-    /// Adds `next` from a new paragraph; both have ended.
+    /// Adds `next` from a new paragraph; both have ended or are empty.
     fn append(&mut self, next: Flow) {
+        if next.spans.is_empty() {
+            return;
+        }
+        if self.spans.is_empty() {
+            *self = next;
+            return;
+        }
         if let Some((s, _)) = self.spans.last_mut() {
             s.push('\n');
         }
@@ -409,20 +389,121 @@ struct Reader {
     numbers: usize,
     /// The document numbers its footnotes and its endnotes in another way than [`note_number`].
     own_numbering: [bool; 2],
-    /// Notes in hidden text were left out, and ones in other notes or nested too deep.
+    /// Notes in hidden or deleted text were left out, and ones in other notes or nested too deep.
     hidden_notes: bool,
     nested_notes: bool,
+    /// The headers and footers, which are read after the document's text ([`headers`]).
+    headers: Headers,
+    /// The header or footer (its [`Headers::slot`]) whose text comes next.
+    header: Option<usize>,
+    /// The text is that of a header or footer.
+    in_header: bool,
+    /// Headers and footers in notes or in other ones were left out, ones for pages that none of the
+    /// sections has, and ones in place of which another one shows.
+    nested_headers: bool,
+    unused_headers: bool,
+    replaced_headers: bool,
+    /// The text has tracked changes.
+    revisions: bool,
+    /// Page numbers, section numbers, dates or times without a result in the file were left out.
+    unstored: bool,
+    /// How many characters, paragraph marks, pictures and objects the text and the notes have had so
+    /// far, left out or not; and whether a field had none in its result.
+    items: usize,
+    fields_left_out: bool,
     /// Past [`MAX_PARAGRAPHS`], [`MAX_RUNS`] or the most `numbers`.
     full: bool,
 }
 
 impl Reader {
+    /// Reads `bytes` up to the end of the outermost group, or until the text is `full`.
+    fn read(&mut self, bytes: &[u8]) {
+        let mut i = 0;
+        let mut starred = false;
+        while let Some(&b) = bytes.get(i) {
+            if self.full {
+                break;
+            }
+            i += 1;
+            match b {
+                b'{' => {
+                    starred = false;
+                    self.open();
+                }
+                b'}' => {
+                    starred = false;
+                    // The end of the outermost group is the end of the document.
+                    if !self.close() {
+                        break;
+                    }
+                }
+                b'\\' => {
+                    let Some(&next) = bytes.get(i) else { break };
+                    if next.is_ascii_alphabetic() {
+                        let (word, n, end) = control_word(bytes, i);
+                        i = end;
+                        if word == "bin" {
+                            // Binary data: never text, and one character of a `\uN` fallback.
+                            i = i.saturating_add(usize::try_from(n.unwrap_or(0)).unwrap_or(0)).min(bytes.len());
+                            self.skip = self.skip.saturating_sub(1);
+                            continue;
+                        }
+                        self.word(word, n, std::mem::take(&mut starred));
+                        if let Some(slot) = self.header.take() {
+                            // The rest of the group is a header or footer.
+                            let end = group_end(bytes, i, 1).unwrap_or(bytes.len());
+                            self.headers.add(slot, (i, end), self.mac, self.group.uc);
+                            i = end;
+                        }
+                        continue;
+                    }
+                    i += 1;
+                    match next {
+                        b'*' => starred = true,
+                        b'\'' => {
+                            if let Some(v) = bytes
+                                .get(i..i + 2)
+                                .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
+                                .and_then(|h| std::str::from_utf8(h).ok())
+                                .and_then(|h| u8::from_str_radix(h, 16).ok())
+                            {
+                                i += 2;
+                                self.byte(v);
+                            }
+                        }
+                        b'\r' | b'\n' => self.word("par", None, false),
+                        b'\t' => self.put('\t'),
+                        b'~' => self.put('\u{A0}'),
+                        b'-' => self.put('\u{AD}'),
+                        b'_' => self.put('\u{2011}'),
+                        b'\\' | b'{' | b'}' => self.put(char::from(next)),
+                        // Other control symbols (index entries, formula characters) count as one
+                        // character of a `\uN` fallback.
+                        _ => self.skip = self.skip.saturating_sub(1),
+                    }
+                }
+                // Line breaks in the file are not text.
+                b'\r' | b'\n' => {}
+                b'\t' => self.put('\t'),
+                0..=0x1F => {}
+                _ => self.byte(b),
+            }
+        }
+    }
+
+    /// Whether text in the current formatting is hidden or deleted, and so left out.
+    fn left_out(&mut self) -> bool {
+        self.revisions |= self.group.deleted || self.group.inserted;
+        self.group.deleted || self.group.chars.hidden
+    }
+
     fn open(&mut self) {
         self.skip = 0;
         if self.stack.len() >= MAX_GROUPS {
             self.overflow += 1;
         } else {
             self.stack.push(self.group);
+            self.group.field = None;
             if std::mem::take(&mut self.group.upr) {
                 self.group.dest = Dest::Skip;
             }
@@ -451,6 +532,7 @@ impl Reader {
             self.overflow -= 1;
             return true;
         }
+        self.fields_left_out |= self.group.field == Some(self.items);
         if self.note.as_ref().is_some_and(|n| n.depth == self.stack.len()) {
             self.end_note();
         }
@@ -503,8 +585,10 @@ impl Reader {
 
     /// Character `c` in the current destination.
     fn text(&mut self, c: char) {
-        match self.group.dest {
-            Dest::Body if self.group.chars.hidden => {}
+        let dest = self.group.dest;
+        self.items += usize::from(dest == Dest::Body);
+        match dest {
+            Dest::Body if self.left_out() => {}
             // A line feed written as an escape: each `\n` of the text ends a paragraph.
             Dest::Body if c == '\n' => self.end_paragraph(),
             Dest::Body => {
@@ -553,9 +637,10 @@ impl Reader {
         self.notes.iter().chain(main).chain([&self.flow]).map(count).sum()
     }
 
-    /// Ends the paragraph being read (unless its mark is hidden text).
+    /// Ends the paragraph being read (unless its mark is hidden or deleted text).
     fn end_paragraph(&mut self) {
-        if self.group.dest != Dest::Body || self.group.chars.hidden {
+        self.items += usize::from(self.group.dest == Dest::Body);
+        if self.group.dest != Dest::Body || self.left_out() {
             return;
         }
         self.flow.cell_tab = false;
@@ -570,7 +655,7 @@ impl Reader {
 
     /// `\footnote`: the rest of the group is a note, in the default formatting.
     fn open_note(&mut self) {
-        let hidden = self.group.chars.hidden;
+        let hidden = self.left_out();
         let nested = self.note.is_some() || self.overflow > 0;
         self.hidden_notes |= hidden;
         self.nested_notes |= nested && !hidden;
@@ -588,7 +673,7 @@ impl Reader {
     /// `\chftn`: the place of a note's automatic number, in the note or in the document's text
     /// before it.
     fn note_mark(&mut self) {
-        if self.group.dest != Dest::Body || self.group.chars.hidden {
+        if self.group.dest != Dest::Body || self.left_out() {
             return;
         }
         if self.note.is_some() {
@@ -640,11 +725,7 @@ impl Reader {
             return;
         }
         if let Some(notes) = self.notes.get_mut(note.kind) {
-            if notes.spans.is_empty() {
-                *notes = text;
-            } else {
-                notes.append(text);
-            }
+            notes.append(text);
         }
         self.full |= self.total(|f| f.paras.len()) > MAX_PARAGRAPHS;
     }
@@ -686,6 +767,11 @@ impl Reader {
             self.group.dest = parent.dest;
             return;
         }
+        if self.group.dest == Dest::Body
+            && matches!(w, "pict" | "shppict" | "object" | "shp" | "chftn" | "chpgn" | "sectnum" | "chdate" | "chdpl" | "chdpa" | "chtime")
+        {
+            self.items += 1;
+        }
         // An ignorable destination (`\*`): VectorCraft reads none of them but notes, which some
         // writers mark so.
         if starred && w != "footnote" {
@@ -710,6 +796,9 @@ impl Reader {
             "fonttbl" => self.set_dest(Dest::Fonts),
             "colortbl" => self.set_dest(Dest::Colors),
             "upr" => self.group.upr = true,
+            "field" if self.group.dest == Dest::Body && self.overflow == 0 => {
+                self.group.field = (!self.left_out()).then_some(self.items);
+            }
             "footnote" if self.group.dest == Dest::Body => self.open_note(),
             // An endnote, unless the note has its number already.
             "ftnalt" => {
@@ -718,6 +807,18 @@ impl Reader {
                 }
             }
             "chftn" => self.note_mark(),
+            "header" | "headerl" | "headerr" | "headerf" | "footer" | "footerl" | "footerr" | "footerf" if self.group.dest == Dest::Body => {
+                if self.note.is_some() || self.in_header {
+                    self.nested_headers = true;
+                    self.set_dest(Dest::Skip);
+                } else {
+                    self.header = Headers::slot(w);
+                }
+            }
+            "facingp" => self.headers.facing = true,
+            // Formatting of the section, which a note doesn't have.
+            "titlepg" if self.note.is_none() => self.headers.title_page = true,
+            "sectd" if self.note.is_none() => self.headers.title_page = false,
             "stylesheet" | "info" | "pict" | "object" | "shp" | "nonshppict" | "header" | "headerl" | "headerr" | "headerf" | "footer"
             | "footerl" | "footerr" | "footerf" | "footnote" | "annotation" | "fldinst" | "pn" | "listtable" | "listoverridetable" | "revtbl"
             | "rsidtbl" | "filetbl" | "bkmkstart" | "bkmkend" | "xe" | "tc" | "txe" | "template" | "ftnsep" | "ftnsepc" | "ftncn" | "aftnsep"
@@ -745,14 +846,26 @@ impl Reader {
             }
             "uc" => self.group.uc = usize::try_from(v).unwrap_or(0),
             "u" => self.unicode(v),
-            "par" | "line" | "sect" => self.end_paragraph(),
+            "par" | "line" => self.end_paragraph(),
+            "sect" => {
+                // Hidden or deleted text ends its section too.
+                if self.group.dest == Dest::Body && self.note.is_none() {
+                    self.headers.end_section();
+                }
+                self.end_paragraph();
+            }
             "row" | "nestrow" => {
                 self.flow.cell_tab = false;
                 self.end_paragraph();
             }
-            "cell" | "nestcell" if self.group.dest == Dest::Body && !c.hidden => {
-                self.cell_tab();
-                self.flow.cell_tab = true;
+            "cell" | "nestcell" if self.group.dest == Dest::Body => {
+                if !self.left_out() {
+                    self.cell_tab();
+                    self.flow.cell_tab = true;
+                }
+            }
+            "chpgn" | "sectnum" | "chdate" | "chdpl" | "chdpa" | "chtime" if self.group.dest == Dest::Body => {
+                self.unstored |= !self.left_out();
             }
             "tab" => self.text('\t'),
             "emdash" => self.text('\u{2014}'),
@@ -769,7 +882,12 @@ impl Reader {
             "zwnj" => self.text('\u{200C}'),
             "ltrmark" => self.text('\u{200E}'),
             "rtlmark" => self.text('\u{200F}'),
-            "plain" => *c = Chars::default(),
+            "plain" => {
+                *c = Chars::default();
+                (self.group.deleted, self.group.inserted) = (false, false);
+            }
+            "deleted" => self.group.deleted = on,
+            "revised" => self.group.inserted = on,
             "fs" => c.half_points = n.unwrap_or(24),
             "b" => c.bold = on,
             "i" => c.italic = on,
@@ -842,9 +960,10 @@ impl Reader {
         s
     }
 
-    /// The document's text and then its footnotes and endnotes, without blank paragraphs at the end
-    /// of each, with each paragraph's attributes and the warnings [`import`] gives.
-    fn finish(mut self, cmd: &str) -> Result<(Story, Vec<String>)> {
+    /// The document's text, then its footnotes and endnotes, then the headers and footers of the
+    /// file's `bytes`, without blank paragraphs at the end of each, with each paragraph's attributes
+    /// and the warnings [`import`] gives.
+    fn finish(mut self, bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
         let too_many = || {
             bad(
                 cmd,
@@ -855,6 +974,7 @@ impl Reader {
         };
         // A file cut short can end inside a note.
         self.end_note();
+        let headers = if self.full { Flow::default() } else { self.place_headers(bytes) };
         if self.numbers > text::MAX_TEXT {
             return Err(bad(cmd, format!("the RTF file has too many note numbers to place as type (at most {} MB)", text::MAX_TEXT >> 20)));
         }
@@ -863,15 +983,16 @@ impl Reader {
         }
         let mut story = std::mem::take(&mut self.flow);
         let mut blank = story.end();
-        for notes in std::mem::take(&mut self.notes).into_iter().filter(|n| !n.spans.is_empty()) {
-            // Notes take the place of text that is blank.
+        let headers_placed = !headers.spans.is_empty();
+        for next in std::mem::take(&mut self.notes).into_iter().chain([headers]).filter(|f| !f.spans.is_empty()) {
+            // Notes, headers and footers take the place of text that is blank.
             if std::mem::take(&mut blank) {
-                story = notes;
+                story = next;
             } else {
-                story.append(notes);
+                story.append(next);
             }
         }
-        if story.paras.len() > MAX_PARAGRAPHS {
+        if story.paras.len() > MAX_PARAGRAPHS || story.spans.len() > MAX_RUNS {
             return Err(too_many());
         }
         let mut runs: Vec<TextRun> = vec![];
@@ -902,16 +1023,31 @@ impl Reader {
             })
             .collect();
         let mut warnings = vec![];
+        if self.revisions {
+            warnings.push("the RTF file's tracked changes were accepted: deleted text was left out and inserted text kept".to_string());
+        }
         for (kind, name) in NOTE_NAMES.iter().enumerate() {
             if self.own_numbering.get(kind) == Some(&true) && self.counts.get(kind).is_some_and(|n| *n > 0) {
                 warnings.push(format!("the RTF file's own numbering of its {name} was left out: they are numbered from {}", note_number(kind, 1)));
             }
         }
         if self.hidden_notes {
-            warnings.push("the RTF file's notes in hidden text were left out".to_string());
+            warnings.push("the RTF file's notes in hidden or deleted text were left out".to_string());
         }
         if self.nested_notes {
             warnings.push(format!("the RTF file's notes in other notes or in groups nested more than {MAX_GROUPS} deep were left out"));
+        }
+        for (seen, warning) in [
+            (headers_placed, "headers and footers were placed after its text, each one once"),
+            (self.unused_headers, "headers and footers for first or even pages that no section uses were left out"),
+            (self.replaced_headers, "headers and footers in place of which another one of the same section shows were left out"),
+            (self.nested_headers, "headers and footers in its notes or in other headers and footers were left out"),
+            (self.unstored, "page numbers, section numbers, dates and times without a stored result were left out"),
+            (self.fields_left_out, "fields without a result were left out"),
+        ] {
+            if seen {
+                warnings.push(format!("the RTF file's {warning}"));
+            }
         }
         Ok((Story { runs, paras }, warnings))
     }
@@ -965,7 +1101,7 @@ mod tests {
     fn destinations_that_are_not_text_are_skipped() {
         let s = read(concat!(
             r"{\rtf1{\fonttbl{\f0 Arial;}}{\*\generator Some Writer;}{\info{\title T}}{\stylesheet{\s1 Heading;}}",
-            r"{\header H}A{\*\bkmkstart b}{\field{\*\fldinst HYPERLINK x}{\fldrslt link}}{\pict\pngblip 89504e47}\bin2 {}B}",
+            r"{\annotation H}A{\*\bkmkstart b}{\field{\*\fldinst HYPERLINK x}{\fldrslt link}}{\pict\pngblip 89504e47}\bin2 {}B}",
             "trailing"
         ));
         assert_eq!(text_of(&s), "AlinkB");
@@ -975,6 +1111,35 @@ mod tests {
     fn hidden_text_and_the_text_for_older_readers_are_skipped() {
         let s = read(r"{\rtf1 One{\v  hidden\par more\cell\par}\sect Two {\nonesttables flat copy}three}");
         assert_eq!(text_of(&s), "One\nTwo three");
+    }
+
+    #[test]
+    fn deleted_text_is_left_out_and_inserted_text_kept() {
+        let accepted = "the RTF file's tracked changes were accepted: deleted text was left out and inserted text kept";
+        let notes = "the RTF file's notes in hidden or deleted text were left out";
+        for (body, text, warnings) in [
+            // To the end of the group, to `\deleted0` and to `\plain`.
+            (r"a{\deleted\revauthdel1\revdttmdel1 b{\i c}}d", "ad", vec![accepted]),
+            (r"a\deleted b\deleted0 c\deleted1 d\plain e", "ace", vec![accepted]),
+            (r"a{\revised\revauth1 b}c", "abc", vec![accepted]),
+            (r"a{\revised b{\deleted c}}", "ab", vec![accepted]),
+            // Deleted breaks and cells, and characters written as control words.
+            (r"a{\deleted\par\line\sect\tab\emdash\'e9\u233?\'0a}b\par c", "ab\nc", vec![accepted]),
+            (r"\trowd a\cell{\deleted b\cell}c\cell\row", "a\tc", vec![accepted]),
+            (r"a{\deleted\chpgn}", "a", vec![accepted]),
+            // The notes in it are not counted.
+            (r"a{\deleted\chftn{\footnote\chftn  x}}b\chftn{\footnote\chftn  y}", "ab1\n1 y", vec![accepted, notes]),
+            (
+                r"a{\footnote x{\deleted y}z}{\header h{\deleted i}}",
+                "a\nxz\nh",
+                vec![accepted, "the RTF file's headers and footers were placed after its text, each one once"],
+            ),
+            (r"a{\revised{\footnote x}}", "a\nx", vec![accepted]),
+            // Marks that no text of the document has.
+            (r"a{\*\zz\deleted b}{\deleted\b}\deleted0\revised0", "a", vec![]),
+        ] {
+            assert_eq!(placed(body), (text.to_string(), warnings.iter().map(ToString::to_string).collect()), "{body}");
+        }
     }
 
     #[test]
@@ -1118,16 +1283,19 @@ mod tests {
         // Note separators, and notes in destinations that are not the text.
         let skipped = concat!(
             r"{\*\ftnsep\chftnsep sep}{\*\ftnsepc\chftnsepc sep}{\ftncn c}{\*\aftnsep\chftnsep sep}{\aftnsepc sep}{\aftncn c}",
-            r"{\header h{\footnote\chftn}}{\field{\*\fldinst X{\footnote\chftn}}{\fldrslt r\chftn{\footnote\chftn  kept}}}",
+            r"{\annotation h{\footnote\chftn}}{\field{\*\fldinst X{\footnote\chftn}}{\fldrslt r\chftn{\footnote\chftn  kept}}}",
             r"{\nonesttables q\chftn{\footnote\chftn}}"
         );
         assert_eq!(placed(skipped), ("r1\n1 kept".to_string(), vec![]));
         let hidden = r"a{\v h\chftn{\footnote\chftn  x}}b\chftn{\footnote\chftn  y}";
-        assert_eq!(placed(hidden), ("ab1\n1 y".to_string(), vec!["the RTF file's notes in hidden text were left out".to_string()]));
+        assert_eq!(placed(hidden), ("ab1\n1 y".to_string(), vec!["the RTF file's notes in hidden or deleted text were left out".to_string()]));
         // The number before a note that is left out is not that of the next one.
         assert_eq!(placed(r"a\chftn{\*\zz{\footnote x}}b*{\footnote * y}"), ("ab*\n* y".to_string(), vec![]));
         let hidden = r"a\chftn{\v{\footnote x}}b*{\footnote * star}c\chftn{\footnote y}";
-        assert_eq!(placed(hidden), ("ab*c1\n* star\ny".to_string(), vec!["the RTF file's notes in hidden text were left out".to_string()]));
+        assert_eq!(
+            placed(hidden),
+            ("ab*c1\n* star\ny".to_string(), vec!["the RTF file's notes in hidden or deleted text were left out".to_string()])
+        );
         let nested = "the RTF file's notes in other notes or in groups nested more than 512 deep were left out";
         assert_eq!(placed(r"a{\footnote x{\footnote\chftn y}z}"), ("a\nxz".to_string(), vec![nested.to_string()]));
         let deep = format!("{}a{{\\footnote x}}{}b", "{".repeat(600), "}".repeat(600));

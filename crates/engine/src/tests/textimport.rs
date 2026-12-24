@@ -221,7 +221,25 @@ fn rtf_places_as_area_type_with_its_character_and_paragraph_formatting() {
 #[test]
 fn rtf_notes_place_and_open_after_the_text_with_a_warning_for_ones_left_out() {
     let rtf = br"{\rtf1 Text\chftn{\footnote\ftnalt\chftn  end}\chftn{\footnote\chftn  foot}{\v{\footnote hidden}}.\par}";
-    let (text, warnings) = ("Texti1.\n1 foot\ni end", json!(["the RTF file's notes in hidden text were left out"]));
+    let (text, warnings) = ("Texti1.\n1 foot\ni end", json!(["the RTF file's notes in hidden or deleted text were left out"]));
+    let mut s = session();
+    let r = s.execute("file.place", &json!({"name": "a.rtf", "dataBase64": vectorcraft_format::base64_encode(rtf)})).unwrap();
+    assert_eq!((placed(&s, &r).0.as_str(), &r["warnings"]), (text, &warnings));
+    let r = open_text(&mut s, "a.rtf", rtf, json!({})).unwrap();
+    assert_eq!((opened_text(&s).0.as_str(), &r["warnings"]), (text, &warnings));
+}
+
+#[test]
+fn rtf_headers_place_and_open_after_the_text_without_deleted_text() {
+    let rtf = br"{\rtf1{\header Head {\deleted old}{\revised new}\par}{\headerf First}Text{\deleted  gone}\chftn{\footnote foot}.\par}";
+    let (text, warnings) = (
+        "Text1.\nfoot\nHead new",
+        json!([
+            "the RTF file's tracked changes were accepted: deleted text was left out and inserted text kept",
+            "the RTF file's headers and footers were placed after its text, each one once",
+            "the RTF file's headers and footers for first or even pages that no section uses were left out",
+        ]),
+    );
     let mut s = session();
     let r = s.execute("file.place", &json!({"name": "a.rtf", "dataBase64": vectorcraft_format::base64_encode(rtf)})).unwrap();
     assert_eq!((placed(&s, &r).0.as_str(), &r["warnings"]), (text, &warnings));

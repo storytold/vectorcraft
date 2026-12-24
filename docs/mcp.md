@@ -17386,13 +17386,20 @@ margin.
 An RTF file (any file but a `.txt` that starts with `{\rtf`) is placed the same way, without `text` options, and keeps
 its formatting: each run's font, size, bold and italic, underline, strikethrough, all caps, small caps, superscript or
 subscript, baseline shift and color, and each paragraph's alignment, indents, space before and after and direction.
-Table cells are separated by tabs and each row is a paragraph; hidden text, pictures, headers and footers are left out.
+Table cells are separated by tabs and each row is a paragraph; hidden text, deleted text (with a warning) and pictures
+are left out.
 The footnotes and then the endnotes follow the text, each from a new paragraph. Automatic numbers are placed as text at
 the reference and in the note, 1, 2, 3 for footnotes and i, ii, iii for endnotes, counted through the document; a note
-without an automatic number keeps the mark its text has. `warnings` says when notes in hidden text, in other notes or in
-groups nested more than 512 deep were left out, and when the file numbers its notes in another way. The limits of
-100,000 paragraphs and 100,000 runs of one formatting count the notes too, and a file whose automatic numbers take more
-than 4 MB is refused. `file.place` answers `format: "rtf"`.
+without an automatic number keeps the mark its text has. `warnings` says when notes in hidden or deleted text, in other
+notes or in groups nested more than 512 deep were left out, and when the file numbers its notes in another way. The
+headers and footers come last, each from a new paragraph and once, not once for each page: for each section its headers
+and then its footers, those of the first page, of odd pages (every page, when even pages have none of their own) and of
+even pages. One that a section takes from the section before it, or that has the same text and formatting as an earlier
+one, is not placed again. One that no page shows is left out with a warning, unless it is blank or the same as a placed
+one, and so are one in a note or in another header or footer, and fields, page numbers, section numbers, dates and
+times that the file stores without a result. The limits of 100,000 paragraphs and 100,000 runs of one formatting count
+the notes, headers and footers too, and a file whose automatic numbers take more than 4 MB is refused. `file.place`
+answers `format: "rtf"`.
 
 A Word document (a ZIP package named `.docx`, or one that holds `word/document.xml`, except a `.txt` file) is placed
 the same way and keeps the same formatting, taken from the document defaults, the paragraph style and the character

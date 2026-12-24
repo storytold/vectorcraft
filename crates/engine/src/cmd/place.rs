@@ -24,8 +24,8 @@
 //!   document instead, as a VectorCraft document does (below).
 //! - A text file becomes area type, decoded and cleaned up with the Text Import Options (`text`,
 //!   [`text`]).
-//! - An RTF file becomes area type with its character and paragraph formatting, its footnotes and
-//!   endnotes after its text ([`rtf`]).
+//! - An RTF file becomes area type with its character and paragraph formatting, its footnotes,
+//!   endnotes, headers and footers after its text ([`rtf`]).
 //! - A Word document (`.docx`) becomes area type with the character and paragraph formatting its
 //!   styles and direct formatting give ([`docx`]).
 //! - A Word 97-2003 document (`.doc`) becomes area type the same way, its main text and then its
