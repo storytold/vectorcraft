@@ -1,7 +1,10 @@
-use super::{Affine, Arc, BezPath, BlendMode, Color, FillRule, GradientStop, HashMap, Node, PathData, Point, XNode, roxmltree};
+use super::{Affine, Arc, BezPath, BlendMode, Color, FillRule, GradientStop, HashMap, HashSet, Node, PathData, Point, XNode, roxmltree};
 use craft_geom::path::{Anchor, AnchorKind, SubPath};
 use craft_geom::shapes::KAPPA;
 use craft_svg::tree::usvg;
+
+use super::budget::svg_name;
+use super::prepass::UNCLIPPED;
 
 /// `n` with every object id (its descendants' and its mask art's too) zeroed, to compare art.
 pub(super) fn without_ids(n: &Node) -> Node {
@@ -83,6 +86,24 @@ pub(super) fn mask_flags(xml: &roxmltree::Document) -> HashMap<String, (bool, bo
     xml.descendants().filter(|n| n.tag_name().name() == "mask" && n.has_attribute(attr)).filter_map(flags).collect()
 }
 
+/// The ids of the `<clipPath>` elements usvg reads: it may give the id of another one to a clip path it
+/// makes.
+pub(super) fn clip_path_ids(xml: &roxmltree::Document) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    // The elements left in one usvg doesn't read.
+    let mut unread = 0;
+    for n in xml.descendants().filter(XNode::is_element) {
+        if unread > 0 {
+            unread -= 1;
+        } else if svg_name(n).is_none() {
+            unread = n.descendants().skip(1).filter(XNode::is_element).count();
+        } else if svg_name(n) == Some("clipPath") {
+            ids.extend(n.attribute("id").map(str::to_string));
+        }
+    }
+    ids
+}
+
 /// Prefix of the ids [`prepass`] gives the elements it has to find again that have none.
 pub(crate) const MADE_UP_ID: &str = "vectorcraft-id-";
 
@@ -98,10 +119,6 @@ pub(crate) fn href<'a>(a: XNode<'a, '_>) -> Option<&'a str> {
 
 pub(super) fn aff(t: usvg::Transform) -> Affine {
     Affine::new([t.sx as f64, t.ky as f64, t.kx as f64, t.sy as f64, t.tx as f64, t.ty as f64])
-}
-
-pub(super) fn is_plain(g: &usvg::Group) -> bool {
-    g.clip_path().is_none() && only_clips(g)
 }
 
 /// Does group `g` leave its art as it is, but for a clip path (no mask, filter, opacity or blend)?
@@ -221,7 +238,7 @@ fn clip_shapes_depth(cp: &usvg::ClipPath, ts: Affine, depth: usize, reads: &mut 
             match c {
                 usvg::Node::Group(g) => {
                     let m_child = m * aff(g.transform());
-                    if let Some(child_cp) = g.clip_path() {
+                    if let Some(child_cp) = g.clip_path().filter(|cp| cp.id() != UNCLIPPED) {
                         let mut child_shapes = Vec::new();
                         collect(g, m_child, depth + 1, reads, text, &mut child_shapes);
                         if !child_shapes.is_empty() {

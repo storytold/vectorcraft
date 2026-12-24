@@ -3,8 +3,8 @@
 //! or one page each in a PDF); without artboards the export covers the visible art. OK
 //! picks the file, then the format's options dialog follows (PNG/JPEG/WebP/PNG-8/GIF Options, SVG
 //! Options, Text Export Options, DXF Options, DWG Options, EPS Options, HP-GL Options, and Save
-//! PDF), else the file is written. The formats of
-//! installed exporter plug-ins come after the built-in ones: they write the whole document (from
+//! PDF), else the file is written. The formats are listed by name, those of
+//! installed exporter plug-ins among them. A plug-in's format writes the whole document (from
 //! Export Selection, the selection), and one with parameters asks for them before writing
 //! (`plugin::open_export`). Export Selection ([`export_selection`]) takes the same route after its
 //! save panel, and every format then writes the selection alone, cropped to it.
@@ -79,9 +79,11 @@ pub(crate) fn remember(app: &mut VectorcraftApp, scope: Option<Scope>, format: &
 static BUILT_IN: LazyLock<Vec<&'static Format>> =
     LazyLock::new(|| fileio::FORMATS.iter().filter(|f| f.write && !matches!(f.id, "vectorcraft" | "ai")).collect());
 
-/// The formats Export As writes: the built-in ones, then those of the installed exporter plug-ins.
+/// The formats Export As writes, by name: the built-in ones and those of the installed exporter plug-ins.
 pub(super) fn formats() -> Vec<&'static Format> {
-    BUILT_IN.iter().copied().chain(fileio::plugin_formats().into_iter().filter(|f| f.write)).collect()
+    let mut all: Vec<&'static Format> = BUILT_IN.iter().copied().chain(fileio::plugin_formats().into_iter().filter(|f| f.write)).collect();
+    all.sort_by_cached_key(|f| fileio::label_sort_key(f.label));
+    all
 }
 
 /// Is `f` an exporter plug-in's format?

@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::{CharStyle, Document, FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, Node, NodeKind, TextObject};
-use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, FontFace, FontMatch, MAX_FILE_GLYPHS, build_file_font, cased_chars, shaped_texts};
+use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, FontFace, MAX_FILE_GLYPHS, build_file_font, cased_chars, shaped_texts};
 
 /// The characters a subset needs to cover: for All Caps and Small Caps type, the capitals it is drawn in.
 /// Layout can take missing whitespace from a fallback face.
@@ -181,7 +181,7 @@ type PageFont = (ImageBlob, Arc<FontFace>);
 /// isn't installed.
 fn unavailable_font_style(db: &FontDb, name: &str) -> Option<FontStyle> {
     let (family, style, _) = super::document_font(name, None, None);
-    (!db.resolve(&family, &style).is_some_and(|(_, m)| m == FontMatch::Exact)).then_some((family, style))
+    (!db.overrides_file_font(&family, &style)).then_some((family, style))
 }
 
 /// Fonts that aren't available, grouped by family and style when only one PostScript name maps there.

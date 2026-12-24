@@ -2,10 +2,11 @@
 //! of their art. [`super::effect_cull_bounds`] measures a brushed stroke by the plain stroke's width.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{BezPath, union_opt};
+use vectorcraft_brush::{ArtScale, BrushKind};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::placed_document::ReadDocument;
 use vectorcraft_doc::{Document, SymbolOverride, symbol_overrides::dynamic_art};
@@ -14,7 +15,7 @@ use super::bounds::{
     apply, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art, paints, ran, rasterize_stage, spread,
     staged_reach, with_own_raster_reach, with_raster_reach,
 };
-use super::predicates::has_object_fx;
+use super::predicates::{has_object_fx, keeps_undrawn};
 use super::{Affine, AppearanceItem, GeomContext, Node, NodeKind, Rect, Shape, SymbolBoxes, effects};
 
 /// Budget for evaluating symbol instances, inline graphics, placed documents and live objects in one measurement.
@@ -24,8 +25,9 @@ const PLACEMENTS: usize = 4096;
 
 /// The bounds of the brush art that the painted brushed strokes of `n` and of the objects in it draw,
 /// with the raster effects on that art. The art is made along the path the stroke draws, after its
-/// geometry effects. Hidden and fully transparent objects, guides and template layers draw none,
-/// and a clip group or clipping layer only its clipping path's. Inline graphics are measured by
+/// geometry effects. Hidden and fully transparent objects, guides and template layers draw none, but
+/// for the template layers that the effects of a group or layer read ([`keeps_undrawn`]). A clip
+/// group or clipping layer draws only its clipping path's. Inline graphics are measured by
 /// their placed symbol art. Blends, envelopes and repeats are measured by their evaluated art,
 /// with cull bounds grown by the source members' brush reach as a fallback when
 /// evaluation fails or the budget runs out. An object with a 3D effect gives the bounds of the
@@ -54,6 +56,8 @@ pub(crate) fn brush_art_bounds_each<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dy
 
 struct SymbolBrushBounds {
     inline_depth: u32,
+    /// Whether the template layers in the art count ([`reads_templates`]).
+    templates: bool,
     changes: Vec<SymbolOverride>,
     plate_strokes: Option<Box<[Option<Paint>]>>,
     bounds: Option<Rect>,
@@ -96,6 +100,12 @@ impl Measure<'_, '_> {
         }
         if !self.may_draw_brush(n) {
             return None;
+        }
+        // The effects of `n` read the art of the template layers in it, which counts as other art does.
+        if reads_templates(n) && holds_shown_template(n) {
+            let mut shown = n.clone();
+            show_templates(&mut shown);
+            return self.object(&shown);
         }
         if let Some(art) = effects::crop_marks_art(n) {
             return self.object(&art);
@@ -174,7 +184,7 @@ impl Measure<'_, '_> {
                 }
                 let ran = ran(doc, n);
                 let b = self.strokes(n, &ran, &effected_path(doc, n, &node_bezpath(n)?))?;
-                Some(spread(self.symbols, &ran.appearance.effects, b))
+                Some(spread(self.symbols, &effects::raster_effects_of(&ran.appearance.effects, n.id.0), b))
             }
             NodeKind::Text(t) => {
                 // The type path is painted below the characters, and type's own strokes along the
@@ -196,7 +206,7 @@ impl Measure<'_, '_> {
                 items.iter().fold(None, |acc, c| union_opt(acc, self.object(c)))
             }
             NodeKind::Intertwine { children } => children.iter().fold(None, |acc, c| union_opt(acc, self.object(c))),
-            NodeKind::SymbolInstance { symbol, xf } => self.symbol_instance(n, symbol, *xf, false),
+            NodeKind::SymbolInstance { symbol, xf } => self.symbol_instance(n, symbol, *xf, None),
             NodeKind::PlacedDocument(p) => {
                 if self.depth >= vectorcraft_doc::placed_document::MAX_DEPTH {
                     return None;
@@ -236,36 +246,43 @@ impl Measure<'_, '_> {
         self.inline_depth.set(depth + 1);
         let b = crate::text_geom::text_geom(&t).inlines.iter().fold(None, |acc, ig| {
             let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { return acc };
-            let xf = t.xf * ig.xf * doc.symbol_natural_xf(&art.symbol);
-            let instance = Node::new(n.id, NodeKind::SymbolInstance { symbol: art.symbol.clone(), xf });
-            union_opt(acc, self.symbol_instance(&instance, &art.symbol, xf, true))
+            let placement = doc.inline_placement(&art.symbol, t.xf * ig.xf);
+            let instance = Node::new(n.id, NodeKind::SymbolInstance { symbol: art.symbol.clone(), xf: placement.xf });
+            union_opt(acc, self.symbol_instance(&instance, &art.symbol, placement.xf, Some(placement.stroke_scale)))
         });
         self.inline_depth.set(depth);
         b
     }
 
-    /// Measures a symbol placement, scaling strokes with the art for an inline graphic.
-    fn symbol_instance(&self, n: &Node, symbol: &str, xf: Affine, inline: bool) -> Option<Rect> {
+    /// Measures a symbol placement: an instance, or an inline graphic whose strokes scale by `inline`.
+    fn symbol_instance(&self, n: &Node, symbol: &str, xf: Affine, inline: Option<f64>) -> Option<Rect> {
         if !self.take_placement() {
             let (bounds, reach) = self.symbol_brush_bounds(symbol, n);
             let b = bounds.map(|b| {
-                let slice = if inline { None } else { self.symbols.slice_map(symbol, xf) };
+                let slice = if inline.is_some() { None } else { self.symbols.slice_map(symbol, xf) };
                 let placed = slice.as_ref().map_or_else(|| xf.transform_rect_bbox(b), |map| map.placement_bounds(b));
                 with_own_raster_reach(self.symbols, n, placed)
             });
-            return self.fallback(n, b, reach, geometric_scale(xf));
+            // The strokes of an inline graphic scale by `inline`; allow for the rotation of the type too.
+            let strokes = inline.map_or(0.0, |s| s * std::f64::consts::SQRT_2);
+            return self.fallback(n, b, reach, geometric_scale(xf).max(strokes));
         }
         let doc = self.symbols.document();
         let art = self.symbols.measure_art(symbol, |source| {
-            if inline {
-                let mut art = crate::node_checks::place(source, xf, true, None);
+            if inline.is_some() {
+                let mut art = crate::node_checks::place(source, xf, inline, None);
                 Arc::make_mut(&mut art).visible = true;
                 Some(art)
             } else {
-                effects::instance_as_art(Some(doc), n, Some(&dynamic_art(source, n))).map(Arc::new)
+                effects::instance_as_art(Some(doc), n, Some(&dynamic_art(source, n))).map(|mut art| {
+                    if reads_templates(n) {
+                        show_templates(&mut art);
+                    }
+                    Arc::new(art)
+                })
             }
         })??;
-        if inline { self.object(&art) } else { self.art(&art) }
+        if inline.is_some() { self.object(&art) } else { self.art(&art) }
     }
 
     /// Measures brush bounds and per-stroke reach once per set of appearance changes and inline
@@ -276,8 +293,10 @@ impl Measure<'_, '_> {
         let extras = n.extras();
         let changes = &extras.symbol_overrides;
         let plate_strokes = &extras.plate_override_strokes;
+        let templates = reads_templates(n);
         let matches = |entry: &SymbolBrushBounds| {
             entry.inline_depth == self.inline_depth.get()
+                && entry.templates == templates
                 && entry.plate_strokes == *plate_strokes
                 && if plate_strokes.is_some() {
                     entry.changes == *changes
@@ -295,6 +314,7 @@ impl Measure<'_, '_> {
                 let index = entries.len();
                 entries.push(SymbolBrushBounds {
                     inline_depth: self.inline_depth.get(),
+                    templates,
                     changes: changes.clone(),
                     plate_strokes: plate_strokes.clone(),
                     bounds: None,
@@ -306,6 +326,9 @@ impl Measure<'_, '_> {
             instance.extras_mut().art_stroke_scale = None;
             let mut art = dynamic_art(source, &instance);
             art.visible = true;
+            if templates {
+                show_templates(&mut art);
+            }
             let previous = self.reach.replace(0.0);
             let b = self.object(&art);
             let reach = self.reach.replace(previous);
@@ -342,9 +365,61 @@ impl Measure<'_, '_> {
         if placed.is_none() && reach <= 0.0 {
             return None;
         }
-        let reach = reach * n.art_stroke_scale().max(scale);
+        let reach = reach * n.art_stroke_scale().max(scale) * self.effect_scale(n);
         self.reach.set(self.reach.get().max(reach));
         union_opt(crate::brush_fx::cull_bounds(self.symbols, n).map(|b| b.inflate(reach, reach)), placed)
+    }
+
+    /// How many times farther the Transform effects of `n`, and those a symbol instance's top stroke
+    /// gives the strokes in its art, can make its brush art reach.
+    fn effect_scale(&self, n: &Node) -> f64 {
+        let passes = |s: &&vectorcraft_doc::StrokeLayer| s.visible && s.opacity > 0.0 && matches!(n.kind, NodeKind::SymbolInstance { .. });
+        let row = n.appearance.stroke().filter(passes).map_or(&[][..], |s| &s.effects);
+        let (own, row) = (effects::transform_growth(&n.appearance.effects, Some(n.id.0)), effects::transform_growth(row, None));
+        let (strokes, paths) = (own.strokes * row.strokes, own.paths * row.paths);
+        // Without larger paths, no art needs more room than its strokes do.
+        let grown = if paths > 1.0 { self.art_growth(n, strokes, paths) } else { strokes };
+        let turned = if own.turned || row.turned { std::f64::consts::SQRT_2 } else { 1.0 };
+        (grown * turned).max(1.0)
+    }
+
+    /// How many times wider the brush art in `n` gets, and in the symbols it shows, when its strokes
+    /// get `strokes` times wider and its paths `paths` times longer. Placed files and raster effects
+    /// scale as the paths do, and an art brush with Scale Proportionately widens with its path too.
+    fn art_growth(&self, n: &Node, strokes: f64, paths: f64) -> f64 {
+        let doc = self.symbols.document();
+        let (mut whole, mut proportional) = (false, false);
+        let mut seen = HashSet::new();
+        let mut names = vec![];
+        let mut look = |art: &Node, names: &mut Vec<String>| {
+            art.walk(&mut |c| {
+                whole = whole || matches!(c.kind, NodeKind::PlacedDocument(_)) || effects::has_raster_effects(c);
+                proportional = proportional
+                    || c.appearance.items.iter().any(|item| {
+                        let AppearanceItem::Stroke(s) = item else { return false };
+                        let brush = self.brushes.stroke(doc, s);
+                        brush.is_some_and(|b| matches!(&b.kind, BrushKind::Art(a) if a.scale == ArtScale::Proportional))
+                    });
+                match &c.kind {
+                    NodeKind::SymbolInstance { symbol, .. } => names.push(symbol.clone()),
+                    NodeKind::Text(t) => names.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|art| art.symbol.clone())),
+                    _ => {}
+                }
+            });
+        };
+        look(n, &mut names);
+        while let Some(name) = names.pop() {
+            if let Some(symbol) = self.symbols.symbol(&name)
+                && seen.insert(name)
+            {
+                look(&symbol.art, &mut names);
+            }
+        }
+        match (whole, proportional) {
+            (_, true) => strokes.max(1.0) * paths,
+            (true, false) => strokes.max(paths),
+            (false, false) => strokes,
+        }
     }
 
     /// The brush art of `art`, the evaluated form of a live object, an object with effects or a symbol instance.
@@ -370,7 +445,7 @@ impl Measure<'_, '_> {
             _ if vectorcraft_brush::has_brush(piece) => self.strokes(piece, piece, &node_bezpath(piece)?),
             _ => None,
         };
-        b.map(|b| spread(self.symbols, effects::outer_effects(piece), b))
+        b.map(|b| spread(self.symbols, &effects::raster_effects_of(effects::outer_effects(piece), piece.id.0), b))
     }
 
     /// The brush art of the members of group or layer `n`: those a clip leaves whole, which is its
@@ -443,6 +518,30 @@ impl Measure<'_, '_> {
         let left = self.left.get();
         self.left.set(left.saturating_sub(1));
         left > 0
+    }
+}
+
+/// Do the effects of `n` read the art of the template layers in it, or in its symbol's art?
+fn reads_templates(n: &Node) -> bool {
+    has_object_fx(n) && keeps_undrawn(n)
+}
+
+/// Does `n` hold a visible template layer?
+fn holds_shown_template(n: &Node) -> bool {
+    let mut holds = false;
+    n.walk(&mut |c| holds |= c.visible && c.is_template());
+    holds
+}
+
+/// Make the template layers in `n` ordinary layers.
+fn show_templates(n: &mut Node) {
+    if let NodeKind::Layer { template, .. } = &mut n.kind {
+        *template = false;
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        if holds_shown_template(c) {
+            show_templates(Arc::make_mut(c));
+        }
     }
 }
 
