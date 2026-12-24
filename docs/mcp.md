@@ -2865,7 +2865,8 @@ the plot draw is measured. The art of an instance that goes through 9-slice guid
 such objects are then left out of the placed art.
 A document whose only visible art is left out is refused, and Export As refuses an HP-GL plot of it before the save
 dialog. An HP-GL plot follows the paths of brushed strokes. DXF and DWG use the region to set the drawing's origin
-and omit objects wholly outside it. All three measure the art or selection by its plain paths and strokes.
+and omit objects wholly outside it. All three measure the art or selection by its plain paths and strokes,
+except that they leave room for the brush art of the brushed strokes in a blend, envelope or repeat.
 A PDF of that page, from either command, carries no Preserve Editing data; when Preserve Editing is on (as it
 is in VectorCraft Default), the export comes back with a warning that says so. A `.ai` export with
 `useArtboards: false` writes that one page too, without the native document and without the editing copy for other
