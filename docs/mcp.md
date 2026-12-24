@@ -5778,9 +5778,10 @@ through `$`:
   `gradientStops.removeAll()` keeps the first and the last. Stops have no names, so `getByName` throws `Not found`. A
   stop's `color` takes a solid color or a `SpotColor`, which links the stop to the spot at its `tint`. The stops of a
   freeform gradient can be read and not changed. A `GradientStop` object follows its stop through changes made with
-  these objects, and when the spot its stop is linked to is recolored, renamed or removed. After any other change to the
-  gradient's stops, such as a stop linked to another spot in its place or a `swatch.merge` of its spot into another
-  swatch, it throws `Stale GradientStop`, also when a later command puts the stops back. A spot's `colorType` reads and takes only `ColorModel.SPOT` (`ColorModel.REGISTRATION` for Registration), a gray spot's `spotKind` is
+  these objects, and when a spot that any stop of the gradient is linked to is recolored, renamed or removed. After any
+  other change to the gradient's stops, such as a stop linked to another spot in its place, a `swatch.merge` of a linked
+  spot into another swatch, or an undo or redo that ends a stop's link, every `GradientStop` object of the gradient
+  throws `Stale GradientStop`, also when a later command puts the stops back. A spot's `colorType` reads and takes only `ColorModel.SPOT` (`ColorModel.REGISTRATION` for Registration), a gray spot's `spotKind` is
   `SpotColorKind.SPOTCMYK`, and `getInternalColor()` gives the
   components on the color classes' scales. `symbols.add` leaves the source art as it is, and removing a symbol turns
   its instances into plain art. `applyTo` and `mergeTo` take one page item of the same document that can be edited,

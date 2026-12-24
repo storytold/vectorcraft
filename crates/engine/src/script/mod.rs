@@ -1673,6 +1673,10 @@ pub(crate) struct StyleTrail {
     /// Whether the run holds resource objects, so that the steps note what they remove.
     watch_resources: bool,
     docs: Vec<(u64, Arc<crate::Document>)>,
+    /// Whether the step now running is a `swatch.merge`, an undo or a redo, which can end the link of
+    /// a gradient stop in another way than by removing the swatch it names. Taken by
+    /// [`note_resources`].
+    pub(crate) relinked: bool,
     pub(in crate::script) resources_gone: std::collections::HashSet<(u64, dom::ResourceGone, String)>,
     /// The resource names the steps compared, charged to the run with the check that follows.
     pub(crate) resources_scanned: u64,
@@ -1727,6 +1731,7 @@ pub(crate) fn note_style_lists(s: &mut Session) {
 /// already compared is not compared again.
 fn note_resources(s: &mut Session) {
     let trail = &mut s.script_style_trail;
+    let relinked = std::mem::take(&mut trail.relinked);
     if !trail.watch_resources {
         return;
     }
@@ -1737,7 +1742,7 @@ fn note_resources(s: &mut Session) {
             continue;
         };
         if !Arc::ptr_eq(&last.1, &st.doc) {
-            let (gone, scanned) = dom::resources_gone(&last.1, &st.doc);
+            let (gone, scanned) = dom::resources_gone(&last.1, &st.doc, relinked);
             trail.resources_scanned = trail.resources_scanned.saturating_add(scanned);
             for (what, name) in gone {
                 trail.resources_gone.insert((st.uid, what, name));

@@ -1536,6 +1536,7 @@ fn swatch_merge(s: &mut Session, p: &Value) -> Result<Value> {
         let unplated = drop_stop_plates(p, &merged_names);
         p.map_links(&mut relink) | unplated
     })?;
+    s.script_style_trail.relinked = true;
     Ok(json!({"name": keep, "merged": merged, "relinked": relinked}))
 }
 

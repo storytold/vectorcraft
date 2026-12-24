@@ -357,6 +357,41 @@ fn a_linked_gradient_stop_goes_stale_when_a_stop_with_another_link_replaces_it()
     }
 }
 
+/// `Flat` is a swatch that art does not link to, with the color of `Ink`, so that merging `Ink` into
+/// it leaves the stop as deleting `Ink` does.
+#[test]
+fn a_linked_gradient_stop_goes_stale_when_its_spot_is_merged_into_a_plain_swatch_of_its_color() {
+    let merge = "{command: 'swatch.merge', params: {names: ['Flat', 'Ink']}}";
+    let stale = json!("Stale GradientStop");
+    for (change, want) in [
+        ("vc.run('swatch.merge', {names: ['Flat', 'Ink']});".to_string(), stale.clone()),
+        (format!("vc.run('command.batch', {{commands: [{merge}]}});"), stale.clone()),
+        // The step after the merge does not hide it, and the merge does not mark the step after it.
+        (format!("vc.run('command.batch', {{commands: [{merge}, {{command: 'swatch.delete', params: {{name: 'Other'}}}}]}});"), stale.clone()),
+        (
+            "vc.run('command.batch', {commands: [{command: 'swatch.merge', params: {names: ['Flat', 'Other']}},\
+             {command: 'swatch.delete', params: {name: 'Ink'}}]});"
+                .to_string(),
+            json!(0),
+        ),
+        // Redoing the merge, with the stop read again after the undo.
+        (
+            "vc.run('swatch.merge', {names: ['Flat', 'Ink']}); app.undo(); a = d.gradients.getByName('Duo').gradientStops[0];\
+             vc.log(a.color.spot.name); app.redo();"
+                .to_string(),
+            stale,
+        ),
+        ("vc.run('swatch.delete', {name: 'Ink'});".to_string(), json!(0)),
+    ] {
+        let (mut s, _) = duo();
+        s.execute("swatch.new", &json!({"name": "Flat", "color": "#204080"})).unwrap();
+        let before = ramp(&s, "Duo").stops[0].color;
+        assert_eq!(held_stop_after(&mut s, &change).last(), Some(&want), "{change}");
+        let after = &ramp(&s, "Duo").stops[0];
+        assert_eq!((after.color, after.swatch.as_deref()), (before, None), "{change}");
+    }
+}
+
 #[test]
 fn undoing_a_batch_that_linked_a_stop_to_a_new_spot_leaves_its_object_stale() {
     let (mut s, edit) = duo();

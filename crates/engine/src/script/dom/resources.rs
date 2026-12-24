@@ -351,8 +351,9 @@ fn gradient_paints(d: &Document) -> impl Iterator<Item = (&str, &GradientPaint)>
 /// stop is linked to do not count: the color of a stop that keeps its link and inks, the new name
 /// in the link when the step renamed that swatch, which keeps its place in the panel's order, and
 /// the end of the link, the color kept, when the step deleted it or made it a swatch that art does
-/// not link to.
-fn stops_changed(old: &Document, new: &Document) -> (Vec<String>, u64) {
+/// not link to. With `relinked` the end of a link counts too: a merge into a swatch that art does
+/// not link to can leave the same stops as deleting the spot does.
+fn stops_changed(old: &Document, new: &Document, relinked: bool) -> (Vec<String>, u64) {
     // The first swatch of a name is the one the name stands for.
     let first = |d| {
         let mut by_name: HashMap<&str, &GradientPaint> = HashMap::new();
@@ -376,7 +377,7 @@ fn stops_changed(old: &Document, new: &Document) -> (Vec<String>, u64) {
     let renamed = |from: &str, to: &str| ended(from) && !before.contains_key(to) && before.get(from) == after.get(to);
     let follows = |a: &GradientStop, b: &GradientStop| match (a.swatch.as_deref(), b.swatch.as_deref()) {
         (Some(from), Some(to)) => (a.tint, a.plates) == (b.tint, b.plates) && (from == to || renamed(from, to)),
-        (Some(from), None) => a.color == b.color && ended(from),
+        (Some(from), None) => !relinked && a.color == b.color && ended(from),
         _ => false,
     };
     let same =
@@ -394,8 +395,9 @@ fn stops_changed(old: &Document, new: &Document) -> (Vec<String>, u64) {
 /// The swatches, spots, gradients, color groups, symbols, graphic styles and brushes `old` has and
 /// `new` does not, each with its kind, the gradients whose stops changed ([`stops_changed`]), and
 /// how many names and stops were compared. Only the lists that changed are compared. A swatch that
-/// stops being a spot or a gradient is listed as that alone.
-pub(in crate::script) fn gone(old: &Document, new: &Document) -> (Vec<(Gone, String)>, u64) {
+/// stops being a spot or a gradient is listed as that alone. `relinked` tells that the step was a
+/// `swatch.merge`, an undo or a redo.
+pub(in crate::script) fn gone(old: &Document, new: &Document, relinked: bool) -> (Vec<(Gone, String)>, u64) {
     let changed = |kind: Kind| match kind {
         Kind::Swatch | Kind::Spot | Kind::Gradient => {
             !Shared::ptr_eq(&old.swatches, &new.swatches) || !Shared::ptr_eq(&old.swatch_groups, &new.swatch_groups)
@@ -417,7 +419,7 @@ pub(in crate::script) fn gone(old: &Document, new: &Document) -> (Vec<(Gone, Str
         out.extend(was.into_iter().filter(|n| !now.contains(n)).map(|n| (Gone::Resource(kind), n)));
     }
     if changed(Kind::Gradient) {
-        let (stops, compared) = stops_changed(old, new);
+        let (stops, compared) = stops_changed(old, new, relinked);
         work += compared;
         out.extend(stops.into_iter().map(|n| (Gone::Stops, n)));
     }
