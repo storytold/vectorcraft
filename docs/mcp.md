@@ -2780,6 +2780,8 @@ and reflected or repeated gradients (`spreadMethod`) import as gradients that re
 found in the SVG's folder; only files on this computer or the SVG's network share are read, and pasted SVG reads only
 absolute paths) stay linked images (see Linked images); SVG files and `data:` SVGs become art; a file that
 can't be read becomes a placeholder in its box, named in `warnings` and `missingLinks`.
+CSS custom properties (`--name`) and `var()` are worked out, and `warnings` names those without a usable value. Those set in an at-rule (`@media`) or with a selector import doesn't read aren't seen. What a `<use>` shows doesn't take the ones set on or around the `<use>`; those that would change it
+are named too.
 
 Native files: `run_command document.save {compress: true}` writes a gzip-compressed `.vectorcraft` (the
 `useCompression` preference makes that the default for saves; compressed files open like any other, told apart by
@@ -8410,8 +8412,8 @@ already walks Image Trace. Short agent entry points:
   instance's own values as they are. `attributes.set` without `ids` or `id` changes the instance's `imageMap`,
   `url` and `note` as one undo step, and refuses `overprintFill`, `overprintStroke` and `showCenter`, which belong to the
   selected object; `attributes.info` and the Attributes panel show the instance's image map, URL and note, with
-  `symbolPart` true and no value for overprinting, Show Center, the fill rule and the path direction, whose controls the
-  panel dims. `appearance.copyFrom` takes the source's
+  `symbolPart` true, the selected object's own overprint values, and no value for Show Center, the fill rule and the
+  path direction. The panel dims the overprint boxes and those controls. `appearance.copyFrom` takes the source's
   fill and stroke (including a gradient or pattern) for this instance only when `ids` is omitted and `reverse`,
   `append` and `defaultsOnly` are false or omitted, and only for each paint the Eyedropper Options pick up and
   apply; a paint disabled in either tree stays as it was. With `ids`, and `reverse` false or omitted, it copies
@@ -9320,6 +9322,8 @@ already walks Image Trace. Short agent entry points:
   Enter or OK runs `imageTrace.presets.save` (with the panel's settings for a new preset, with `newName` for a rename),
   and Escape or Cancel saves nothing. A built-in preset's name, `Custom` or another saved preset's name shows a message
   under the field and keeps it open. Its Delete (a saved preset) runs `imageTrace.presets.delete`.
+  In the open preset list, the row menu of a saved preset renames or deletes it with the same commands; a refused name
+  shows in the status bar, and both items are disabled for a built-in preset.
   `ui.tracingPresetsDialog {selected?}` opens Edit › Tracing Presets…: the built-in presets in brackets (read-only)
   and the saved ones, with the selected preset's settings. Its New… (from the selected preset) and Edit… (a saved
   preset) open an editor with the Image Trace panel's settings; OK saves with `imageTrace.presets.save` and Cancel saves
@@ -12532,7 +12536,9 @@ export writes as an image in process colors, such as a dithered fill, has no spo
 The Attributes panel (`window.panel {panel: "attributes"}`, Cmd+F11) reads `attributes.info {ids?}`:
 `overprintFill`, `overprintStroke`, `showCenter`, `imageMap`, `url`, `note`, `fillRule` and `reversed` (null where the
 objects differ), `recentUrls` and `symbolPart` (true while an object of a dynamic symbol instance's art is selected:
-the values are then the instance's image map, URL and note, and the rest are null). `attributes.set {overprintFill?,
+the values are then the instance's image map, URL and note and the selected object's own overprint values, and the rest
+are null). `overprintFill` and `overprintStroke` are also null where nothing has a fill or a stroke; the panel shows a
+dash in a box only where the overprint values of the targeted fills or strokes differ (also within one object), and an unchecked box where there is nothing to overprint. `attributes.set {overprintFill?,
 overprintStroke?, showCenter?, imageMap?, url?, note?, ids?}` sets them in one undo step; `path.setFillRule {rule: "nonZero"|"evenOdd"}` sets the fill rule of the
 paths and compound paths, and `path.reverse {reversed?}` makes subpaths run counter-clockwise (true) or clockwise
 (false). When every subpath of a path or compound path turns alike, its strokes' width profiles (left and right swapped) and pen
@@ -13218,6 +13224,23 @@ the dialog on those settings next time.
 `object.pathfinder.trap` and `addon.contour.set` reject a param of the wrong type, such as `"offset": true`,
 `"joins": 3`, `"rows": "many"` or `"addGuides": "yes"`, and change nothing. A distance still takes a string with a unit
 (`"5 mm"`). `joins` must be `miter`, `round` or `bevel`. Omitting a param or giving null keeps its default.
+
+`object.path.offsetPath` puts one new object above each selected path or group and returns their ids; a group gives a
+group of its paths' offsets. A path that an inset leaves nothing of gives no object and no id, so `ids` can be shorter
+than the selection; when nothing is left of any of them, the command gives an error and changes nothing. Clipping paths,
+hidden and locked members of a group and the source shapes of a Shaper Group get no offset. When a selected group clips,
+or has opacity, a blend mode, an opacity mask, isolated blending, knockout, fills, strokes or effects of its own, or
+holds such a group, the offsets go inside it instead, each directly above its original, so the group's clipping path and
+look apply to them. The returned ids are then those of the objects inside the group. A plain group in there gets a group
+of offsets above it. A compound shape, a graph, other live or generated art, a group used as a clipping path and a group
+other than a clip group with a Pathfinder effect keep their members: a group of offsets goes above each one, with its
+opacity, blend mode, isolated blending, knockout and opacity mask. A selected group inside one of these keeps its
+members too. Locked members of these get offsets, since they are part of the art the group draws. A clip group in one
+of these gives a clip group of offsets with an unpainted copy of its clipping path, except in a compound shape and in a
+group whose Pathfinder effect combines or divides its members, which use the paths of the groups in them without those
+groups' clipping and look. The offset of a path keeps the path's fills, strokes, effects, opacity, blend mode, isolated
+blending, knockout and opacity mask. In the groups of offsets above those last two, whose result is drawn without the
+opacity masks, isolated blending and knockout of their paths, it has none of these three.
 
 `object.path.cleanUp` with `hairlineSlivers: true` also removes hairline slivers: closed paths and compound paths with
 a visible fill, no visible stroke and no effect, so thin that no circle `sliverWidth` across fits inside their fill
@@ -15794,14 +15817,34 @@ lands on:
   this off: whichever of the two is nearer happens, measured to where the art meets the other art before it slides
   along it or goes to a crossing or a midpoint there, and it lines up when both are as near. Lined up on one axis alone,
   it also slides along the other onto the other art. With Shift it slides along the drag's own line until they meet,
-  unless it lines up sooner. An Alt copy also lands on the original. With `false` it lines up as described and its art
-  does not land. A selection grabbed by an anchor or by its edge lands that point, with this on or off. The contents of
-  an envelope and, while the guides are hidden, guide objects do not count as anchors or edges of the selection. A guide
-  object that Lock Guides deselects during the drag stays behind and does not count either. The
-  search is limited, so in very dense art the selection may land on the nearest contact found by then, not the nearest
-  of all. With View › Snap to Grid on (unless Prioritize Snap Targets Over Grid is on), or with Snap to Pixel on and its
+  unless it lines up sooner. An Alt copy also lands on the original. With `false` it lines up as described and its
+  anchors and edges do not land; its outline still lands tangent with `snapMovedTangent` on. A selection grabbed by an
+  anchor or by its edge lands that point, with this on or off, unless `snapMovedTangent` lands the outline instead. The
+  contents of an envelope and, while the guides are hidden, guide objects do not count as anchors or edges of the
+  selection. A guide object that Lock Guides deselects during the drag stays behind and does not count either until
+  the guides are unlocked, nor do the selected guide objects once one of them is deleted, hidden or locked. The search is limited, so in very dense art the selection may land on the nearest contact
+  found by then, not the nearest of all. With View › Snap to Grid on (unless Prioritize Snap Targets Over Grid is on), or with Snap to Pixel on and its
   `moving` option on, its art does not land and the move snaps to the grid (with `forceSnapToGrid` off, only near a
-  grid line) or to whole pixels instead. A value other than `true` or `false` (a boolean or that string) is refused.
+  grid line) or to whole pixels instead, with Shift on one axis alone, as it stays on its line. A value other than
+  `true` or `false` (a boolean or that string) is refused.
+- `snapMovedTangent` (Snap Moved Objects Tangent to Paths, on by default; also in the Snapping menu): with Smart Guides
+  and `snapTangent` on, a selection moved by dragging (as for `snapMovedNearest`) lands where its outline is tangent to
+  another path within `snappingTolerance`: a curve against a curve, from outside or inside, or a curve against a
+  straight segment. It may be grabbed inside, by an anchor or by its edge, however far from where the outlines touch.
+  Where it can touch in two places at once within `snappingTolerance`, it does, even when touching in one is nearer. Each
+  touch shows a line along the tangent (with `alignmentGuides` on) and the label "tangent" (with `anchorPathLabels` on). Going back with `snapToLastLocation` comes first. A
+  grabbed point that comes near an anchor, corner or center, or that lands where paths or ruler guides cross or in the
+  middle of a segment, stays there. When the bounds or a ruler guide line up as near or nearer, the selection lines up;
+  in line on one axis alone, it also slides along the other until it touches. Where lining up on both axes also makes it
+  touch, as with two circles side by side, it goes there even when another touch is nearer or the point of the edge it
+  is held by is near a path. A grabbed anchor that lands elsewhere on a path stays there when that is as near or
+  nearer; a point of the edge does not. With `snapMovedNearest` on, an anchor of the selection landing on an anchor nearer than lining up comes before touching, and its other landings
+  come after. With Shift the selection slides along the drag's own line until it touches in one place. No slide goes along
+  a straight side to the end of a rounded corner or of the side: it only lines up there. An Alt copy also lands tangent to
+  the original. Straight edges against straight segments, images, type and the contents of an envelope do not count. The
+  search is limited, as for `snapMovedNearest`. With `false` the outline does not land tangent. With View › Snap to Grid
+  or Snap to Pixel the move snaps as described for `snapMovedNearest`. A value other than `true` or `false` (a boolean or
+  that string) is refused.
 - `snapActiveArtboardOnly` (Snap Only to the Active Artboard, off by default): moved, resized and drawn points
   snap only to art whose bounds touch the view's active artboard (`ViewInfo.artboard`; on its edge counts), and of
   the artboards only to that one, with Smart Guides and with View › Snap to Point alike. Ruler guides, the grid and pixels still snap, the path
@@ -15916,11 +15959,11 @@ Guides off, this drag leaves a 70 × 50 and a 90 × 50 copy and the 110 × 70 re
   shows it, in the same text; at a caret it leaves the text as it is. In the app, `type.highlightKerning` (Cmd+Alt+K),
   `type.highlightTracking` (no default key) and `type.highlightFontName` (Cmd+Alt+Shift+F) show the Character panel and
   give its Kerning or Tracking field the keyboard focus with the value selected, or open its font family menu with the
-  search field focused; each replies `{field: "kerning" | "tracking" | "fontName"}`. Without selected type or text the
-  Type tool edits, the panel shows and the command fails. Type › Size › Other… runs `type.highlightFontSize` (`{}`, no
+  search field focused; each replies `{field: "kerning" | "tracking" | "fontName"}`. With no type selected the
+  fields set new type (`text.newTypeStyle`); without a document the panel shows and the command fails. Type › Size › Other… runs `type.highlightFontSize` (`{}`, no
   default key), which gives the Character panel's Font Size field the keyboard focus the same way (blank when the
-  selected sizes differ; the size typed and Enter apply through `text.setStyle {size}` as one undo step) and replies
-  `{field: "fontSize"}`; the menu item is dimmed without selected type or text the Type tool edits.
+  selected sizes differ; the size typed and Enter apply through `text.setStyle {size}` as one undo step, or with no type
+  selected through `text.newTypeStyle {size}` without an undo step) and replies `{field: "fontSize"}`; the menu item is dimmed without a document.
   The UI command `type.underline` (Cmd+Shift+U,
   in remote mode `press_key {key: "U", mods: {cmd: true, shift: true}}` or `invoke_menu`) does what the Character
   panel's Underline button does: it underlines the Type tool's selected text or the selected type objects, or removes
@@ -21002,7 +21045,8 @@ Asian comma and full stop as hanging punctuation and the Bunri-Kinshi pairs; Non
 Type › Kinsoku Shori Settings… opens a dialog on the document's sets: Kinsoku Set picks one, New adds a set based on
 the choice in Based on (Hard, Soft, None or a set of the dialog), Delete takes the one picked out, the four fields edit
 its categories (inseparable sequences separated by spaces), and Unicode with Add puts the character of a code point
-(`U+3001` or `3001`) into Cannot Start Line, Cannot End Line or Hanging Punctuation. Nothing changes until OK, which
+(`U+3001` or `3001`) into Cannot Start Line, Cannot End Line or Hanging Punctuation. In the open Kinsoku Set list, the
+row menu of a set renames or deletes it; the set picked stays picked when another one is deleted. Nothing changes until OK, which
 runs `type.kinsokuSets.set`; a refused set keeps the dialog open. The Paragraph panel's Kinsoku Set lists the custom
 sets after None, Hard and Soft, and its last entry opens the dialog. Importing and exporting sets is not available.
 The help page:
@@ -21136,7 +21180,7 @@ them. A value that is not a number is refused with `` `tcyUpDown` must be a numb
 Tate-chu-yoko Settings dialog (the menu item shows with Show East Asian Options) on the values the selected characters
 share, a blank field where they differ; OK sends the values that changed and leaves a blank field's value alone. OK
 with a field that is not a length returns `Up/Down must be a number` or `Left/Right must be a number` and keeps the
-dialog open.
+dialog open. With no type selected it opens on new type's values and OK sets them (`text.newTypeStyle`).
 
 ```json
 {"name":"run_command","arguments":{"command":"text.setRangeStyle","params":{"id":12,"start":0,"end":4,"tateChuYoko":true,"tcyUpDown":2,"tcyLeftRight":-1}}}
@@ -21181,7 +21225,8 @@ outside its range is refused with `` `warichuLines` must be a whole number from 
 `` `warichuScale` must be from 10 to 100 ``, naming the key, and an unknown alignment with the list of the values. One
 undo step; a `text.setFormat` or `text.setRangeStyle` call that changes nothing records none. `ui.warichuSettings` opens the Warichu Settings dialog on the
 values the selected characters share, a blank field where they differ; OK sends the values that changed and leaves a
-blank field's value alone. Alignment is a row of icon buttons, one per `warichuAlign` value, with the Paragraph panel's
+blank field's value alone. With no type selected it opens on new type's values and OK sets them (`text.newTypeStyle`).
+Alignment is a row of icon buttons, one per `warichuAlign` value, with the Paragraph panel's
 icons for the alignments it shares; the dialog opens with none pressed when the characters differ. The row's automation
 key is `warichuSettings.warichuAlign`, and each button's key adds its id (`warichuSettings.warichuAlign.center`).
 Setting the dialog's `warichuAlign` field to a value that is not one of those ids is refused and leaves the field as it
@@ -21344,7 +21389,10 @@ per 100%. Switching the display unit preserves the stored percentages, and Q edi
 and retain their validated ranges. `ui.dialog.set` accepts `units` as `percent` or `q`; this affects the dialog only. New adds a
 font based on the one picked, Delete takes it out, Load… adds the fonts of a file, Replace… takes the fonts of a file in
 place of the dialog's and Save… writes the one picked. Custom shows the font's custom character sets: Character Set picks
-one, New adds a set based on the one picked, Delete takes it out, and Rename renames it. Character › Direct Entry adds the characters typed, and Character ›
+one, New adds a set based on the one picked, Delete takes it out, and Rename renames it. In the open Composite Font and
+Character Set lists, the row menu of a font or set renames or deletes it; the one picked stays picked when another one is deleted. New
+and Rename refuse the name of an installed font (in any case) for a composite font, and a notice names that font; a name
+that one of the document's composite fonts had when the dialog opened stays allowed. Character › Direct Entry adds the characters typed, and Character ›
 Unicode adds the characters of hexadecimal codes (`3042`, `U+3042`, several separated by spaces or commas); Add skips
 characters the set already lists. Delete takes the character picked out of the set. Show Sample (Hide Sample when it
 shows) draws the font picked in a line of sample text, with the first character of each custom set added, and a button
@@ -22169,6 +22217,35 @@ its own glyph (`text.setRangeStyle` takes it; any other value is refused). It is
 ```json
 {"name":"run_command","arguments":{"command":"text.setRangeStyle","params":{"id":7,"start":4,"end":6,"features":["salt=2"]}}}
 {"name":"run_command","arguments":{"command":"text.setRangeStyle","params":{"id":7,"start":4,"end":6,"featureChanges":["-salt"]}}}
+```
+
+## Character settings for new type
+
+With no type selected, the Character and OpenType panels, the Control bar's Character group (while a Type tool is in use),
+Type › Font, Type › Size, Type › Bold, Type › Italic and Type › Underline choose the character settings of the type the
+Type tools make next: point type, area type and type on a path
+([Line and character spacing](https://helpx.adobe.com/illustrator/using/line-character-spacing.html)). They do so through
+`text.newTypeStyle {reset?, …}`, which takes the character settings of `text.setRangeStyle` (`font`, `style`, `size`,
+`leading`, `tracking`, `kerning`, `baselineShift`, `hScale`, `vScale`, `rotation`, `features`, `featureChanges`,
+`language` and the others). A setting left out stays as chosen, except that a new font or style clears
+`fontAxes`. While an object of a symbol instance's art is selected, the controls set nothing. `reset: true` first goes
+back to `[Normal Character Style]`. With no setting given, the command changes nothing and returns the settings chosen. `id`,
+`start`, `end`, `story`, `keepLineGap`, `fill`, `stroke`, `keepModel`, `strokeWidth`, `strokeOptions`, `kerningBefore` and
+`glyphAlternate` are refused, naming the key.
+
+It returns `{attrs, warning?}`: `attrs` holds the settings that differ from `[Normal Character Style]`, by the names
+`charStyle.new` takes, and `warning` names a font or style that is not available. Each document keeps its own settings
+until it closes. They are not saved and record no undo step. A plug-in may not call the command.
+
+`text.create` and `text.createInPath` take such an object as `attrs`, checked as `charStyle.new` checks its own; `size`,
+`font`, `style` and `color` win over it. The Type tools fill it with the settings chosen. Without `attrs`, the two
+commands do not use the settings chosen: to make such type with a command, pass the `attrs` that `text.newTypeStyle {}`
+returns. The second call below gives its own settings instead.
+
+```json
+{"name":"run_command","arguments":{"command":"text.newTypeStyle","params":{"font":"Source Sans 3","size":24,"hScale":80,"features":["ordn","frac"]}}}
+{"name":"run_command","arguments":{"command":"text.create","params":{"x":40,"y":60,"text":"1/2","attrs":{"size":24,"features":["frac"]}}}}
+{"name":"run_command","arguments":{"command":"text.newTypeStyle","params":{"reset":true}}}
 ```
 
 ## New type in a Japanese interface

@@ -263,10 +263,11 @@ fn a_background_run_reads_the_chosen_file() {
     choose(&mut panel, &picker, "Choose File…", &[&files.path("art.json")]);
     let before = steps(&panel);
     panel.click("OK");
-    while !panel.app().plugin_runs.running.is_empty() {
-        crate::plugin_runs::poll(&mut panel.app());
-        std::thread::yield_now();
-    }
+    vectorcraft_testkit::wait_until("the run to end", || {
+        let mut app = panel.app();
+        crate::plugin_runs::poll(&mut app);
+        app.plugin_runs.running.is_empty()
+    });
     let status = panel.app().ui.status.clone();
     assert_eq!(steps(&panel), before + 1, "{status}");
     panel.app().run("plugin.remove", json!({"id": id})).unwrap();
