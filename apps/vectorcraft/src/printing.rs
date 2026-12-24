@@ -110,7 +110,9 @@ impl SystemPrint {
                 RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
                 _ => None,
             });
-            Self { parent, ..Self::default() }
+            // The driver is asked in this process, so the lookup keeps the time.
+            let papers = PaperLookup { limit: Some(DRIVER_LIMIT), ..Default::default() };
+            Self { parent, papers, ..Self::default() }
         }
         #[cfg(not(windows))]
         {
@@ -249,19 +251,26 @@ const PAPER_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// The most paper-size workers alive at once, stalled ones included.
 const PAPER_WORKERS: usize = 4;
 
-/// The paper-size lookup: the printer it reads with its worker's channel, the read waiting to start with the time it
-/// began waiting, and the start times and completion flags of its workers. A read starts when no worker runs, or when
+/// How long a Windows driver has to list its paper sizes before its printer is given none. Elsewhere each program that
+/// a lookup runs has its own limit.
+#[cfg(any(windows, test))]
+const DRIVER_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The paper-size lookup: the printer it reads with its worker's channel, its start time and the time its limit counts
+/// from, the read waiting to start with the time it began waiting, the start times and completion flags of its workers,
+/// and how long a worker has to answer (`None`: no limit). A read starts when no worker runs, or when
 /// the newest still-running worker has run [`PAPER_WAIT`] and fewer than [`PAPER_WORKERS`] are alive.
 struct CatalogLookup<T> {
-    current: Option<(String, std::sync::mpsc::Receiver<Vec<T>>)>,
+    current: Option<(String, std::sync::mpsc::Receiver<Vec<T>>, std::time::Instant, std::time::Instant)>,
     waiting: Option<(String, CatalogRead<T>, std::time::Instant)>,
     started: Vec<(std::time::Instant, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     workers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    limit: Option<std::time::Duration>,
 }
 
 impl<T> Default for CatalogLookup<T> {
     fn default() -> Self {
-        Self { current: None, waiting: None, started: Vec::new(), workers: Default::default() }
+        Self { current: None, waiting: None, started: Vec::new(), workers: Default::default(), limit: None }
     }
 }
 
@@ -280,7 +289,9 @@ impl<T: Send + 'static> CatalogLookup<T> {
     /// waiting reads another printer, or when none is in flight; the earlier one's answer is dropped. Only the newest
     /// waiting read starts, when the workers allow it at `now`. Each new or replacement read begins waiting at `now`.
     /// Finished workers do not delay a waiting read. A read that has waited [`PAPER_WAIT`] while
-    /// [`PAPER_WORKERS`] workers stall is dropped, and the printer gets no paper sizes.
+    /// [`PAPER_WORKERS`] workers stall is dropped, and the printer gets no paper sizes. A read whose worker has run for
+    /// the limit without an answer is dropped as well, and that worker counts as alive until it ends. While an older
+    /// worker runs, the limit does not count, for up to [`PAPER_WAIT`].
     fn poll(
         &mut self,
         printer: &str,
@@ -288,7 +299,7 @@ impl<T: Send + 'static> CatalogLookup<T> {
         now: std::time::Instant,
         read: impl FnOnce(String) -> Vec<T> + Send + 'static,
     ) -> PrinterLookup<Vec<T>> {
-        let wanted = self.waiting.as_ref().map(|(p, ..)| p).or(self.current.as_ref().map(|(p, _)| p));
+        let wanted = self.waiting.as_ref().map(|(p, ..)| p).or(self.current.as_ref().map(|(p, ..)| p));
         if fresh || wanted.is_none_or(|p| p != printer) {
             self.current = None;
             self.waiting = Some((printer.to_string(), Box::new(read), now));
@@ -313,7 +324,7 @@ impl<T: Send + 'static> CatalogLookup<T> {
                 return PrinterLookup::Ready(Vec::new());
             }
             self.started.push((now, running));
-            self.current = Some((name, receive));
+            self.current = Some((name, receive, now, now));
         }
         if let Some((.., since)) = &self.waiting {
             if now.saturating_duration_since(*since) < PAPER_WAIT {
@@ -322,10 +333,20 @@ impl<T: Send + 'static> CatalogLookup<T> {
             self.waiting = None;
             return PrinterLookup::Ready(Vec::new());
         }
-        let result = match self.current.as_ref().map(|(_, receive)| receive.try_recv()) {
-            Some(Ok(items)) => PrinterLookup::Ready(items),
-            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return PrinterLookup::Pending,
-            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) | None => PrinterLookup::Ready(Vec::new()),
+        // Drivers are asked one at a time, so the limit counts from the end of the older workers, for up to PAPER_WAIT.
+        if self.started.len() > 1
+            && let Some((.., started, asked)) = &mut self.current
+        {
+            *asked = now.min(*started + PAPER_WAIT);
+        }
+        let result = match self.current.as_ref().map(|(_, receive, _, asked)| (receive.try_recv(), *asked)) {
+            Some((Ok(items), _)) => PrinterLookup::Ready(items),
+            Some((Err(std::sync::mpsc::TryRecvError::Empty), asked))
+                if self.limit.is_none_or(|limit| now.saturating_duration_since(asked) < limit) =>
+            {
+                return PrinterLookup::Pending;
+            }
+            Some((Err(_), _)) | None => PrinterLookup::Ready(Vec::new()),
         };
         self.current = None;
         result
@@ -334,7 +355,7 @@ impl<T: Send + 'static> CatalogLookup<T> {
 
 /// Look up only an installed printer's own name.
 fn installed_papers(printer: &str) -> Vec<Paper> {
-    if printer.is_empty() || !system::printers().iter().any(|p| p.name == printer) {
+    if printer.is_empty() || !system::queues().iter().any(|p| p.name == printer) {
         return Vec::new();
     }
     system::papers(printer)
@@ -358,19 +379,11 @@ mod system {
     pub fn queues() -> Vec<Printer> {
         craft::print::printer_queues().into_iter().map(Printer::from).collect()
     }
-    /// The paper sizes of an installed printer's driver: its CUPS PPD, or Windows' printer settings.
+    /// The paper sizes of an installed printer's driver: its CUPS PPD, or the sizes the driver lists on Windows.
     pub fn papers(printer: &str) -> Vec<Paper> {
         #[cfg(windows)]
         {
-            // The name goes in as an environment variable, never into the script's text.
-            const SCRIPT: &str = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Drawing; $s = New-Object System.Drawing.Printing.PrinterSettings; \
-                $s.PrinterName = $env:VC_PRINTER; foreach ($p in $s.PaperSizes) { \"$($p.RawKind)`t$($p.PaperName)`t$($p.Width)`t$($p.Height)\" }";
-            use std::os::windows::process::CommandExt as _;
-            // CREATE_NO_WINDOW: no console window opens over the app.
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let mut command = Command::new("powershell.exe");
-            command.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT]).env("VC_PRINTER", printer).creation_flags(CREATE_NO_WINDOW);
-            paper_output(&mut command).map(|out| vectorcraft_ui_egui::print::windows_papers(&String::from_utf8_lossy(&out))).unwrap_or_default()
+            craft::print::windows_paper_sizes(printer).map(|sizes| vectorcraft_ui_egui::print::windows_papers(&sizes)).unwrap_or_default()
         }
         #[cfg(not(windows))]
         {
@@ -593,6 +606,7 @@ mod system {
         })
     }
     /// Drain output while polling the child, and stop discovery after ten seconds.
+    #[cfg(not(windows))]
     fn paper_output(command: &mut Command) -> Option<Vec<u8>> {
         use std::io::Read as _;
         use std::process::Stdio;
@@ -915,6 +929,55 @@ mod paper_lookup_tests {
         // Only the newest choice is read, once the stalled worker ends.
         assert_eq!(settle(&mut lookup, "Plotter", at(2)), paper("Changed"));
         assert_eq!(started.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_driver_that_does_not_answer_within_the_limit_gives_no_sizes() {
+        use std::sync::atomic::Ordering;
+        let mut lookup = PaperLookup { limit: Some(super::DRIVER_LIMIT), ..Default::default() };
+        let (stalled, read) = gated("Late");
+        assert!(matches!(lookup.poll("Card", true, at(0), read), Papers::Pending));
+        assert!(matches!(lookup.poll("Card", false, at(9), |_| panic!("polling starts no lookup")), Papers::Pending));
+        match lookup.poll("Card", false, at(10), |_| panic!("polling starts no lookup")) {
+            Papers::Ready(papers) => assert_eq!(papers, []),
+            Papers::Pending => panic!("the lookup of a driver that does not answer did not end"),
+        }
+        // The driver still holds its worker, so the next read waits for that worker.
+        assert_eq!(lookup.workers.load(Ordering::SeqCst), 1, "the stalled worker still counts");
+        assert!(matches!(lookup.poll("Office", true, at(11), |_| paper("Office")), Papers::Pending));
+        assert_eq!(lookup.workers.load(Ordering::SeqCst), 1, "no second worker starts yet");
+        // Its late answer goes to no printer.
+        let _ = stalled.send(());
+        assert_eq!(settle(&mut lookup, "Office", at(12)), paper("Office"));
+    }
+
+    #[test]
+    fn a_driver_asked_after_a_slow_one_gets_its_limit_once_the_slow_one_ends() {
+        use std::sync::atomic::Ordering;
+        let start = || {
+            let mut lookup = PaperLookup { limit: Some(super::DRIVER_LIMIT), ..Default::default() };
+            let (slow, read) = gated("Slow");
+            assert!(matches!(lookup.poll("Asleep", true, at(0), read), Papers::Pending));
+            let (office, read) = gated("Office");
+            assert!(matches!(lookup.poll("Office", true, at(1), read), Papers::Pending));
+            assert!(matches!(lookup.poll("Office", false, at(15), |_| panic!("polling starts no lookup")), Papers::Pending));
+            assert_eq!(lookup.workers.load(Ordering::SeqCst), 2, "Office is asked beside the slow driver");
+            // More than the limit after Office's worker started, the slow driver still runs.
+            assert!(matches!(lookup.poll("Office", false, at(29), |_| panic!("polling starts no lookup")), Papers::Pending));
+            (lookup, slow, office)
+        };
+        // The slow driver answers, and then Office's.
+        let (mut lookup, slow, office) = start();
+        let _ = slow.send(());
+        let _ = office.send(());
+        assert_eq!(settle(&mut lookup, "Office", at(30)), paper("Office"));
+        // The slow driver never answers: the limit counts from 15 seconds after Office's worker started.
+        let (mut lookup, _slow, _office) = start();
+        assert!(matches!(lookup.poll("Office", false, at(39), |_| panic!("polling starts no lookup")), Papers::Pending));
+        match lookup.poll("Office", false, at(40), |_| panic!("polling starts no lookup")) {
+            Papers::Ready(papers) => assert_eq!(papers, []),
+            Papers::Pending => panic!("the lookup behind a driver that does not answer did not end"),
+        }
     }
 
     #[test]

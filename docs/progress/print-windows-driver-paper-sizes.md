@@ -1,0 +1,1 @@
+On Windows, File › Print asks the printer's driver for its paper sizes directly instead of starting PowerShell, so the Size list no longer depends on `powershell.exe` being allowed to run. Custom sizes and sizes under an inch stay in the list, and a driver that does not answer within 10 seconds leaves the dialog's own sizes.
