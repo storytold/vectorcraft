@@ -2301,6 +2301,9 @@ fn resolved(
         Some(art)
     };
     let _shapes = PathShapes::for_members_of(n);
+    // An export also bakes the clipping path of a clip group through here. Where something takes
+    // the shapes of the paths, strokes and pattern fills already stay paint.
+    let region = nodes.1.get() || (crate::bake::baking_clipping_path() && !PathShapes::on());
     let mut art = crate::live::with_distort_hooks(paint_doc, reserve, |h| {
         let hooks = Hooks {
             outline_at_depth: Some(DepthOutliner::new(&inner)),
@@ -2312,9 +2315,9 @@ fn resolved(
             reserve,
             ..h
         };
-        vectorcraft_doc::live::expand_deep_hooks(n, hooks.in_clipping_path(nodes.1.get()))
+        vectorcraft_doc::live::expand_deep_hooks(n, hooks.in_clipping_path(region))
     });
-    if !nodes.1.get() {
+    if !region {
         instances_as_art(doc, paint_doc, &mut art, outline, nodes, shown, &finished.borrow());
     }
     art

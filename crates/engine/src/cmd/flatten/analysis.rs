@@ -788,7 +788,6 @@ impl Scratch {
                 }
                 made
             }
-            NodeKind::PlacedDocument(_) if self.clipping => n.placed_frame(),
             NodeKind::PlacedDocument(p) => self.placed_art(n, p, output),
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) if !self.preparing => {
                 let Some((expanded, failures)) = self.live_art(n, output) else {
@@ -966,8 +965,12 @@ impl Scratch {
     /// The art placed document `n` (`p`) shows as plain art in one group with `n`'s transparency,
     /// its resources named as [`Document::with_placed_art`] names them in `doc`. A color linked to
     /// a swatch that `doc` defines differently keeps its look, unlinked.
-    /// `None` when there is no art to show, or during planning when `n` has its own paint.
+    /// `None` when there is no art to show, or during planning when `n` has its own paint. In a
+    /// clipping path, it is the frame `n` clips by.
     fn placed_art(&mut self, n: &Node, p: &PlacedDocument, output: Option<OutlineOutput<'_>>) -> Option<Node> {
+        if self.clipping {
+            return n.placed_frame();
+        }
         let decorated = n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
         if decorated && !self.preparing {
             return None;
