@@ -23,7 +23,7 @@
 use super::empty_maximum::call_end;
 use super::fill_presence::{Asked, only_asked, repeats};
 use super::flow::{Span, arguments, receiver, unborrowed};
-use super::{File, Hit, Rule, calls_at, contains, is_ident, norm};
+use super::{File, Hit, Rule, calls_at, contains, is_ident, norm, words};
 
 /// How a test reaches every pixel of a picture. Other lists of numbers have `chunks(4)` as well.
 const PIXELS: &[&str] = &[
@@ -39,7 +39,7 @@ const PIXELS: &[&str] = &[
 
 pub(super) fn hits(file: &File) -> Vec<Hit> {
     let m = &file.m;
-    if !contains(m, b"any(") || !contains(m, b"pixels") && !contains(m, b"rgba") {
+    if words(m, b"any", 0, m.len()).is_empty() || !contains(m, b"pixels") && !contains(m, b"rgba") {
         return vec![];
     }
     only_asked(file, Rule::ColorPresence, "this color anywhere in the picture passes this check", asked)

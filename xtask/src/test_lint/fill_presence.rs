@@ -23,13 +23,18 @@
 
 use super::empty_maximum::{call_end, parts, plain};
 use super::flow::{Callable, Source, Span, arguments, binding, callables, called, locals, receiver, unborrowed};
-use super::{File, Hit, PLAIN_ASSERTS, Rule, TestFn, calls_at, contains, is_ident, macro_calls, norm, skip_ws, words};
+use super::{
+    File, Hit, PLAIN_ASSERTS, Rule, TestFn, calls_at, enclosing_open, is_ident, item_at, macro_calls, norm, skip_ws, statement_start, words,
+};
 
 /// The names of a tuple's entry that says whether its path is filled.
 const FLAGS: &[&str] = &["fill", "filled", "is_filled", "has_fill"];
 
-/// Steps that select some of the entries of a list, or a part of a picture.
-const NARROWS: &[&str] = &[".filter(", ".filter_map(", ".skip(", ".skip_while(", ".take(", ".take_while(", "crop", "sub_image", ".view("];
+/// Methods that select some of the entries of a list.
+const NARROWS: &[&str] = &["filter", "filter_map", "skip", "skip_while", "take", "take_while", "view"];
+
+/// Functions and methods that give a part of a picture.
+const CROPS: &[&str] = &["crop", "crop_imm", "sub_image"];
 
 /// An `.any(…)` over the entries of a list.
 pub(super) struct Asked {
@@ -40,7 +45,7 @@ pub(super) struct Asked {
 }
 
 pub(super) fn hits(file: &File) -> Vec<Hit> {
-    if !contains(&file.m, b"any(") {
+    if words(&file.m, b"any", 0, file.m.len()).is_empty() {
         return vec![];
     }
     only_asked(file, Rule::FillPresence, "a filled path of any shape passes this check", asked)
@@ -82,7 +87,9 @@ pub(super) fn only_asked(file: &File, rule: Rule, note: &str, asked: fn(&[u8], S
             .filter_map(|(from, to)| closure(&asked(m, (from + 1, to))?))
             .collect();
         for (at, condition, asked) in &found {
-            if closure(asked).is_some_and(|closure| denied.contains(&closure)) || used_again(file, &all, t, asked.list, &idle) {
+            let is_denied = closure(asked).is_some_and(|closure| denied.contains(&closure));
+            // The test does not run the body of a function where it declares it.
+            if is_denied || !declared_around(m, t, *at).is_empty() || used_again(file, &all, t, asked.list, &idle) {
                 continue;
             }
             let mut hit = file.hit(*at, rule, &t.name, note.to_owned());
@@ -154,7 +161,8 @@ fn used_again(file: &File, all: &[Callable], t: &TestFn, list: Span, idle: &[Spa
     }
     let text = norm(&m[list.0..list.1]);
     // Also in a function or a closure of the file that gives the list.
-    let narrows = |(from, to): Span| NARROWS.iter().any(|step| contains(&m[from..to], step.as_bytes()));
+    let step = |name: &str, method: bool| method && NARROWS.contains(&name) || CROPS.contains(&name);
+    let narrows = |(from, to): Span| calls_at(m, from, to).iter().any(|(_, name, method)| step(name, *method));
     let calls = calls_at(m, list.0, list.1).into_iter().filter(|(.., method)| !method);
     if narrows(list) || calls.flat_map(|(at, name, _)| called(file, all, &name, at)).any(|i| narrows(all[i].body)) {
         return true;
@@ -171,8 +179,8 @@ fn used_again(file: &File, all: &[Callable], t: &TestFn, list: Span, idle: &[Spa
         let same = |at: usize| binding(m, all, name, at).is_none_or(|(other, _)| other == from) && !binds(m, at);
         // The list can also have the name that the `let` reads.
         let idle = [idle, &[value]].concat();
-        return locals(m, (value.1, t.close)).into_iter().any(|(at, own)| own == name && outside(at) && same(at) && !measured(at))
-            || used_again(file, all, t, value, &idle);
+        let looks = |at: usize| outside(at) && same(at) && !measured(at) && runs(m, t, at);
+        return locals(m, (value.1, t.close)).into_iter().any(|(at, own)| own == name && looks(at)) || used_again(file, all, t, value, &idle);
     }
     // A parameter, or a name that a loop or a pattern binds.
     if field || matches!(local, Some((_, Some(_)))) {
@@ -182,12 +190,28 @@ fn used_again(file: &File, all: &[Callable], t: &TestFn, list: Span, idle: &[Spa
     if words(m, b"mut", list.0, list.1).into_iter().any(|at| m[..at].trim_ascii_end().ends_with(b"&")) {
         return false;
     }
-    // The masked source has no text in its strings.
-    let source = |(from, to): Span| norm(&file.src[from..to]);
+    // The masked source has no text in its strings, where a space counts.
+    let source = |span: Span| file.src_norm(span);
     (t.open..t.close).any(|at| {
         let starts = !is_ident(m[at]) || !is_ident(m[at - 1]) && !m[..at].trim_ascii_end().ends_with(b".");
         let end = if starts && outside(at) { repeats(m, at, &text) } else { None };
-        end.is_some_and(|end| source((at, end)) == source(list) && !only_length(m, end))
+        end.is_some_and(|end| source((at, end)) == source(list) && !only_length(m, end) && runs(m, t, at))
+    })
+}
+
+/// The functions and macros that the test declares around `at`: the name of each, and where it is.
+fn declared_around<'a>(m: &'a [u8], t: &TestFn, at: usize) -> Vec<(&'a [u8], Span)> {
+    let declared = words(m, b"fn", t.open, at).into_iter().chain(words(m, b"macro_rules", t.open, at));
+    declared.filter_map(|from| item_at(m, from).map(|(name, _, _, to)| (name, (from, to)))).filter(|&(_, (_, to))| at < to).collect()
+}
+
+/// Whether the test can run the code at `at`: not in a function or a macro that it declares and does not
+/// name again. The method of a trait, such as `drop`, runs without its name.
+fn runs(m: &[u8], t: &TestFn, at: usize) -> bool {
+    declared_around(m, t, at).into_iter().all(|(name, (from, to))| {
+        let head = enclosing_open(m, from).filter(|&open| open > t.open).map_or((from, from), |open| (statement_start(m, t.open + 1, open), open));
+        let of_trait = [&b"impl"[..], b"for"].iter().all(|word| !words(m, word, head.0, head.1).is_empty());
+        of_trait || words(m, name, t.open, t.close).into_iter().any(|used| used < from || to < used)
     })
 }
 
@@ -248,6 +272,7 @@ mod tests {
             "let art = leaves(&n);\nassert!(\n    art\n        .iter()\n        .any(|n| n.appearance.has_visible_fill())\n);",
             "let art = leaves(&n);\nassert!(art.iter().any(|n: &Node| !n.appearance.fill_paint().is_none()));",
             "let out = export(&n);\nassert!(out.paths.iter().any(|(_, fill, _)| *fill));",
+            "assert!(leaves(&n).iter().any /* some path */ (|(_, fill, _)| *fill));",
         ] {
             assert_eq!(in_test(body), 1, "{body}");
         }
@@ -262,6 +287,9 @@ mod tests {
             "assert!(looks.iter().any(|(t, _, fill)| t == \"0\" && fill == \"#ff8800\"));",
             "assert!(leaves(&n).iter().filter(|(path, ..)| covers(path)).any(|(_, fill, _)| *fill));",
             "let there: Vec<_> = leaves(&n).into_iter().filter(|(path, ..)| covers(path)).collect();\nassert!(there.iter().any(|(_, fill, _)| *fill));",
+            "assert!(leaves(&n).iter().filter /* the face */ (|(path, ..)| covers(path)).any(|(_, fill, _)| *fill));",
+            "let there = leaves(&n).into_iter().filter_map /* the face */ (face).collect::<Vec<_>>();\nassert!(there.iter().any(|(_, fill, _)| *fill));",
+            "let there = || leaves(&n).into_iter().filter /* the face */ (face).collect::<Vec<_>>();\nassert!(there().iter().any(|(_, fill, _)| *fill));",
             "assert!(leaves(&n).iter().any(|n| n.appearance.fill().is_some_and(|f| f.paint == blue)));",
             // No path is filled, or there is one without a fill.
             "assert!(!leaves(&n).iter().any(|(_, fill, _)| *fill));",
@@ -324,9 +352,38 @@ mod tests {
             ("assert!(paths(&open(\"a\")).iter().any(|(_, fill, _)| *fill));\nassert_eq!(bounds(&paths(&open(\"b\"))), square);".to_owned(), 1),
             ("assert!(paths(&open(\"a\")).iter().any(|(_, fill, _)| *fill));\nassert_eq!(bounds(&paths(&open(\"a\"))), square);".to_owned(), 0),
             ("assert!(leaves(&n).iter().any(|(_, fill, _)| *fill));\nfor (path, ..) in leaves( &n ) {\nassert!(inside(path));\n}".to_owned(), 0),
+            // A space in a string is a part of the name of the file, and a comment is not.
+            ("assert!(paths(&open(\"a b\")).iter().any(|(_, fill, _)| *fill));\nassert_eq!(bounds(&paths(&open(\"ab\"))), square);".to_owned(), 1),
+            ("assert!(paths(&open(\"a\")).iter().any(|(_, fill, _)| *fill));\ncheck(&paths(&open(/* it */ \"a\")));".to_owned(), 0),
         ] {
             assert_eq!(in_test(&body), count, "{body}");
         }
+    }
+
+    #[test]
+    fn a_function_in_the_test_counts_only_when_the_test_names_it() {
+        let asked = "assert!(leaves(&n).iter().any(|(_, fill, _)| *fill));";
+        let helper = "fn check(n: Node) {\nassert_eq!(bounds(&leaves(&n)), square);\n}";
+        assert_eq!(in_test(&format!("fn check(n: Node) {{\n{asked}\n}}")), 0, "an assertion that the test does not run");
+        assert_eq!(in_test(&format!("fn check(n: Node) {{\n{asked}\n}}\ncheck(shape());")), 0, "an assertion in a function that the test calls");
+        assert_eq!(in_test(&format!("{helper}\n{asked}")), 1, "a look in a function that the test does not call");
+        assert_eq!(in_test(&format!("{helper}\n{asked}\ncheck(n);")), 0, "a look in a function that the test calls");
+        let nested = "fn check(n: Node) {\nfn inner(n: Node) {\nassert_eq!(bounds(&leaves(&n)), square);\n}\ninner(n);\n}";
+        assert_eq!(in_test(&format!("{nested}\n{asked}")), 1, "nothing calls the outer function");
+        assert_eq!(in_test(&format!("{nested}\n{asked}\ncheck(n);")), 0);
+        // A macro of the test can read its locals.
+        let list = "let art = leaves(&n);\nassert!(art.iter().any(|(_, fill, _)| *fill));";
+        let shape = "macro_rules! shape {\n() => {\nassert_eq!(art[0].0.bounds(), Some(square))\n};\n}";
+        assert_eq!(in_test(&format!("{list}\n{shape}")), 1);
+        assert_eq!(in_test(&format!("{list}\n{shape}\nshape!();")), 0);
+        let closure = "let same = || assert_eq!(art[0].0.bounds(), Some(square));\nmacro_rules! shape {\n() => {\nsame()\n};\n}\nshape!();";
+        assert_eq!(in_test(&format!("{list}\n{closure}")), 0, "a closure that a macro calls");
+        // `drop` runs without its name.
+        let on_drop = |of: &str| {
+            format!("struct Last;\nimpl {of} {{\nfn drop(&mut self) {{\nassert_eq!(bounds(&leaves(&n)), square);\n}}\n}}\nlet _last = Last;")
+        };
+        assert_eq!(in_test(&format!("{}\n{asked}", on_drop("Drop for Last"))), 0);
+        assert_eq!(in_test(&format!("{}\n{asked}", on_drop("Last"))), 1, "a method that the test does not call");
     }
 
     #[test]
