@@ -1168,8 +1168,8 @@ fn the_product_and_version_are_values_in_systemdict_and_statusdict() {
 }
 
 /// The interpreter's own strings are read-only (PLRM 3rd ed., `product` in §8.2): every operator
-/// that writes into a string refuses them, through any dictionary or interval, and later reads
-/// find them unchanged. A copy a program makes of them stays writable.
+/// that writes into a string refuses them with `invalidaccess`, through any dictionary or interval,
+/// and later reads find them unchanged. A copy a program makes of them stays writable.
 #[test]
 fn the_product_and_version_strings_are_read_only() {
     for s in ["product", "version", "statusdict /product get", "systemdict /version get", "product 1 2 getinterval", "/product load"] {
@@ -1184,6 +1184,10 @@ fn the_product_and_version_strings_are_read_only() {
             "(X\n) /ReusableStreamDecode filter exch readline",
             "(*) exch { pop } exch /Category resourceforall",
         ] {
+            // Not caught, the error stops the file with its name and the operator: the last one of `write`.
+            let op = write.rsplit(' ').next().unwrap();
+            let err = import(&eps(&format!("{s} {write}"))).unwrap_err();
+            assert!(err.contains(&format!("invalidaccess in `{op}`")), "{s} {write}: {err}");
             check(&format!(
                 "/before {s} dup length string copy def mark {{ {s} {write} }} stopped /refused exch def cleartomark refused {s} before eq and"
             ));
