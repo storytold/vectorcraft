@@ -293,6 +293,89 @@ fn a_request_the_window_never_answered_is_not_sent_again() {
     assert_eq!(app.join().unwrap(), (edit(1), edit(2)));
 }
 
+// The app refuses a request it would not read (one over its size limit) with a null id, or none: the
+// call reports the app's reason and that nothing was run. The refused connection carries nothing
+// more, even while the app holds it open, and the next call opens a new one.
+#[test]
+fn a_request_the_window_refuses_without_an_id_reports_the_reason() {
+    let why = "request exceeds 1048576 bytes";
+    for refusal in [json!({"id": null, "ok": false, "error": why}), json!({"ok": false, "error": why})] {
+        let line = refusal.to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut window = Window::new(listener.local_addr().unwrap().port(), TOKEN.into());
+        let app = std::thread::spawn(move || {
+            let mut refused = AppEnd::accept(&listener);
+            let first = refused.request();
+            writeln!(refused.out, "{line}").unwrap();
+            // This end stays open until the client drops the connection, or for `WAIT`.
+            let sent_after = refused.rest();
+            let mut next = AppEnd::accept(&listener);
+            let second = next.request();
+            next.answer(&second, "");
+            (first["params"].clone(), sent_after, second["params"].clone())
+        });
+        let e = window.call("engine.execute", edit(1)).unwrap_err();
+        assert!(e.contains(why) && e.contains("nothing was run"), "{refusal}: {e}");
+        assert!(!e.contains("may or may not have run"), "{refusal}: {e}");
+        assert_eq!(window.call("engine.execute", edit(2)), Ok(edit(2)), "{refusal}");
+        assert_eq!(app.join().unwrap(), (edit(1), String::new(), edit(2)), "{refusal}");
+    }
+}
+
+// An app at its connection limit refuses the connection with a null id, whether it says so instead
+// of the challenge or of the sign-in: the call reports the reason and that nothing was sent.
+#[test]
+fn a_connection_the_window_refuses_without_an_id_reports_the_reason() {
+    for challenge_answered in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut window = Window::new(listener.local_addr().unwrap().port(), TOKEN.into());
+        let app = std::thread::spawn(move || {
+            let (mut out, _) = listener.accept().unwrap();
+            out.set_read_timeout(Some(WAIT)).unwrap();
+            let mut reader = BufReader::new(out.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if challenge_answered {
+                let (reply, _) = ServerHandshake::new().reply(line.trim_end(), TOKEN);
+                writeln!(out, "{reply}").unwrap();
+                reader.read_line(&mut line).unwrap();
+            }
+            writeln!(out, "{}", json!({"id": null, "ok": false, "error": "connection limit reached"})).unwrap();
+            // Whatever the client still sends on the refused connection.
+            let _ = reader.read_line(&mut line);
+            line
+        });
+        let e = window.call("engine.execute", edit(1)).unwrap_err();
+        assert!(e.contains("refused the connection: connection limit reached"), "challenge answered: {challenge_answered}: {e}");
+        assert!(e.contains("nothing was sent"), "challenge answered: {challenge_answered}: {e}");
+        assert!(!window.is_usable(), "challenge answered: {challenge_answered}");
+        let sent = app.join().unwrap();
+        assert!(sent.contains(CHALLENGE_METHOD) && !sent.contains("engine.execute"), "{sent}");
+    }
+}
+
+// Only a refusal answers a call without its id. A success or a notification that carries none is
+// skipped, and the call takes its own reply.
+#[test]
+fn a_line_without_an_id_that_refuses_nothing_is_skipped() {
+    let strays = [json!({"id": null, "ok": true, "result": "stray"}), json!({"ok": true, "result": "stray"}), json!({"event": "changed"})];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut window = Window::new(listener.local_addr().unwrap().port(), TOKEN.into());
+    let app = std::thread::spawn(move || {
+        let mut end = AppEnd::accept(&listener);
+        let request = end.request();
+        for stray in strays {
+            writeln!(end.out, "{stray}").unwrap();
+        }
+        end.answer(&request, "");
+        end
+    });
+    assert_eq!(window.call("engine.execute", edit(1)), Ok(edit(1)));
+    assert!(window.is_usable(), "the connection stays open");
+    drop(window);
+    assert_eq!(app.join().unwrap().rest(), "");
+}
+
 // Without the `AI-MCP` flag, VectorCraft's own consent decides, read from the settings folder on each
 // call: with it off and the app closed, plain `mcp` runs headless as before; with it on, the
 // closed-app choice applies (an error asking to open VectorCraft here). The open window is found
