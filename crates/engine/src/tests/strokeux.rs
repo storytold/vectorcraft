@@ -489,13 +489,53 @@ fn undoing_a_weight_step_without_basic_appearance_keeps_the_weight_put_back() {
     }
 }
 
+/// After a step of strokes that end up with different weights new art keeps its weight, also through Undo. With New Art
+/// Has Basic Appearance off it has the weight of the first selected object's stroke after each.
+#[test]
+fn a_step_of_strokes_of_different_weights_gives_new_art_no_shared_weight() {
+    for (basic, stepped, undone) in [(true, 1.0, 1.0), (false, 4.0, 3.0)] {
+        let (mut s, a) = three_point_stroke();
+        let b = rect(&mut s, 60.0);
+        run(&mut s, "stroke.set", json!({"ids": [b.0], "weight": 7}));
+        run(&mut s, "appearance.setNewArtBasic", json!({"on": basic}));
+        select(&mut s, &[a, b]);
+        run(&mut s, "stroke.set", json!({"weight": 1, "defaultsOnly": true}));
+        assert_eq!(s.paint.stroke_width, 1.0, "setup, basic: {basic}");
+        run(&mut s, "stroke.weightUp", json!({}));
+        assert_eq!(s.paint.stroke_width, stepped, "stepped, basic: {basic}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.paint.stroke_width, undone, "undone, basic: {basic}");
+    }
+}
+
+/// With New Art Has Basic Appearance off, a selected dot gives new art no look, so Undo of an undo group with a step of
+/// its weight leaves new art the stepped weight.
+#[test]
+fn undoing_a_group_with_a_weight_step_of_a_dot_leaves_the_weight_of_new_art() {
+    let mut s = session();
+    let dot = run(&mut s, "path.freehand", json!({"points": [[120, 80]], "style": "brush", "dot": true}));
+    let dot = NodeId(dot["id"].as_u64().unwrap());
+    run(&mut s, "stroke.set", json!({"ids": [dot.0], "weight": 3}));
+    select(&mut s, &[dot]);
+    run(&mut s, "appearance.setNewArtBasic", json!({"on": false}));
+    run(&mut s, "stroke.set", json!({"weight": 1, "defaultsOnly": true}));
+    run(&mut s, "edit.undoGroup.begin", json!({}));
+    run(&mut s, "stroke.weightUp", json!({}));
+    run(&mut s, "edit.undoGroup.end", json!({}));
+    assert_eq!(s.paint.stroke_width, 4.0, "stepped");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc().unwrap().doc.node(dot).unwrap().appearance.stroke_width(), 3.0);
+    assert_eq!(s.paint.stroke_width, 4.0, "undone");
+}
+
 /// With New Art Has Basic Appearance off, a weight that Undo puts back lasts as long as one set with `defaultsOnly`:
 /// through an interaction canceled without a preview, until the next command or preview gives new art the selection's
-/// look again. With nothing selected after that command, new art keeps the weight.
+/// look again. With nothing selected after that command, or when it changes only new art, new art keeps the weight.
 #[test]
 fn a_weight_put_back_by_undo_lasts_as_long_as_one_set_for_new_art() {
-    for (undone, next, weight) in
-        [(false, "select", 3.0), (true, "select", 3.0), (false, "preview", 3.0), (true, "preview", 3.0), (false, "none", 1.0), (true, "none", 1.0)]
+    for (next, weight, undone) in [("select", 3.0), ("preview", 3.0), ("none", 1.0), ("fill", 1.0)]
+        .into_iter()
+        .flat_map(|(next, weight)| [(next, weight, false), (next, weight, true)])
     {
         let (mut s, a) = three_point_stroke();
         run(&mut s, "appearance.setNewArtBasic", json!({"on": false}));
@@ -512,6 +552,9 @@ fn a_weight_put_back_by_undo_lasts_as_long_as_one_set_for_new_art() {
             "select" => select(&mut s, &[a]),
             "none" => {
                 run(&mut s, "select.none", json!({}));
+            }
+            "fill" => {
+                run(&mut s, "paint.setFill", json!({"none": true, "defaultsOnly": true}));
             }
             _ => {
                 s.begin_interaction("Move").unwrap();

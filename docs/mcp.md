@@ -2040,18 +2040,22 @@ Bring Forward for Cmd+], and fails when there is none; a tool takes such a press
 
 After `stroke.weightUp` or `stroke.weightDown`, the next object drawn takes the weight the stepped strokes ended up with
 when they share one. When they do not, new art keeps its weight. A step that changes only the weight of new art records
-no undo step, so `undo` after it reverts the edit before it. `undo` and `redo` of a step that changed a stroke also put
-back the weight of new art while it still has the weight on the other side of the step. A different weight chosen since
-stays, or, with New Art Has Basic Appearance off, gives way to the weight of the selection that `undo` or `redo` restores.
-With that option off, the weight put back beside a selected object lasts as long as one set with `defaultsOnly: true`.
-After the next command, or a preview even when it is canceled, new art takes the appearance of the selected object again,
-its weight included. When nothing or a dot from a Paintbrush click is selected then, new art keeps the weight.
+no undo step, so `undo` after it reverts the edit before it. `undo` and `redo` of a step that gave new art a shared weight
+also put back the weight of new art while it still has the weight on the other side of the step. A different weight chosen
+since stays.
+
+With New Art Has Basic Appearance off, new art takes the appearance of the first selected object after every command and
+preview, also a preview that is canceled, and with it the weight of that object's stroke. So new art has that weight after
+a step of strokes that do not share one, and after an `undo` or `redo` that does not put a weight back. The weight of new
+art stays when nothing or a dot from a Paintbrush click is the first selected object, and after a command that changes
+only new art, such as one with `defaultsOnly: true`. A weight that `undo` put back stays after that `undo` too, and lasts
+as long as one set with `defaultsOnly: true`.
 
 An undo group, which `command_batch` opens only with `atomic: true`, does not record a weight step of new art. Undoing one
-leaves that weight as it is, or, with the option off and an object selected, gives new art the weight of the restored
-selection. The edits of a `command_batch` without `atomic: true` are undone one by one, each as described above.
+puts no weight back: new art keeps its weight, or, with the option off, takes one from the restored selection as after any
+other command. The edits of a `command_batch` without `atomic: true` are undone one by one, each as described above.
 
-Both paragraphs have an exception, whether the option is on or off: an undo step that records all the paints of new art.
+These rules have an exception, whether the option is on or off: an undo step that records all the paints of new art.
 An undo group that changes the document color mode is one, and so is a color mode change on its own that converts those
 paints. `undo` puts back the paints it recorded from before the change and `redo` the ones it recorded after it, the
 stroke weight included, also when another weight was chosen since.
