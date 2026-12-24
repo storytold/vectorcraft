@@ -1,3 +1,4 @@
+use super::nodes::OutlineScale;
 use super::output::{xml_attr_escape, xml_text};
 use super::{
     Affine, AppearanceItem, Arc, BTreeSet, BezPath, BlendMode, CharStyle, FillRule, FontDb, FontFace, GradientKind, HashMap, ImageTag, Justify, Node,
@@ -892,7 +893,9 @@ fn aligned(st: &CharStyle) -> bool {
 
 #[derive(Clone, Copy)]
 struct StrokeScale {
-    outline_scale: Option<f64>,
+    /// How strokes on glyph outlines are outlined. `None` for type scaled evenly to a smaller size,
+    /// whose strokes are planned as any others.
+    outline_scale: Option<OutlineScale>,
     extra_decimals: u8,
 }
 
@@ -905,13 +908,14 @@ fn stroke_scale(xf: Affine) -> Option<StrokeScale> {
         return None;
     }
     let length = x.max(y);
-    let outline = x == 0.0 || y == 0.0 || (x - y).abs() > EPS * length || dot.abs() > EPS * length * length;
+    let even = !(x == 0.0 || y == 0.0 || (x - y).abs() > EPS * length || dot.abs() > EPS * length * length);
     // Each local coordinate is rounded independently. Both errors can add in the same
     // document-space direction, so use the largest absolute row sum of the transform.
     let coordinate_scale = (a.abs() + c.abs()).max(b.abs() + d.abs());
     let extra_decimals = coordinate_scale.log10().ceil().max(0.0) as u8;
     let scale = a.hypot(c).max(b.hypot(d));
-    let outline_scale = outline.then_some(if scale.is_finite() { scale } else { 1.0 });
+    let scale = if scale.is_finite() { scale } else { 1.0 };
+    let outline_scale = (!even || scale > 1.0).then_some(OutlineScale { scale, even });
     Some(StrokeScale { outline_scale, extra_decimals })
 }
 
