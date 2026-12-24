@@ -3,9 +3,9 @@ use super::entries::{Content, DocInputs, Drawn, FX_RASTER_BUDGET, Inputs, ItemGe
 use super::raster::{
     BandPixels, BandRasterRequest, BitmapPasses, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, SharedCharges, TileId, ViewCrop,
     add_rasterize_band_fallbacks, band_work_fallbacks, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, draws_in_bands,
-    filter_region, filter_region_within, hard_edged, image_bands, image_owner, image_size, linear_key, looks_around, note_band_work_fallback, pan_margin,
-    rasterize_band_fallbacks, rasterize_budget, reads_whole_color, restore_band_work_fallbacks, restore_rasterize_band_fallbacks, separate_pixels,
-    separated_plane, transparent_bitmap,
+    filter_region, filter_region_within, hard_edged, image_bands, image_owner, image_size, linear_key, looks_around, note_band_work_fallback,
+    pan_margin, rasterize_band_fallbacks, rasterize_budget, reads_whole_color, restore_band_work_fallbacks, restore_rasterize_band_fallbacks,
+    separate_pixels, separated_plane, transparent_bitmap,
 };
 #[cfg(test)]
 use super::raster::{RASTERIZED, RASTERIZED_FROM_FRAME};

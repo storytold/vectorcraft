@@ -1219,12 +1219,7 @@ impl StagedArt {
 
 /// The maps of [`stage_maps`], the original's first and then each copy's, and the art with those
 /// Transform effects applied.
-fn placed_art(
-    effects: &[Effect],
-    at: &[usize],
-    geometry: &dyn Fn(&[Effect]) -> PathData,
-    seed: u64,
-) -> Option<(Vec<Affine>, StagedArt)> {
+fn placed_art(effects: &[Effect], at: &[usize], geometry: &dyn Fn(&[Effect]) -> PathData, seed: u64) -> Option<(Vec<Affine>, StagedArt)> {
     let mut art = StagedArt::of(&staged_effects(effects, at, seed), geometry, seed)?;
     let mut b = art.bounds()?;
     let mut maps = vec![Affine::IDENTITY];
