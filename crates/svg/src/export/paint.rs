@@ -307,15 +307,22 @@ impl Writer<'_> {
         let doc = self.doc;
         let def = doc.pattern(name)?;
         let m = self.xf * xf;
+        // Tiny's clips outside strokes are as fine as the patterns around this one enlarge them: a def
+        // written for a smaller size is too coarse, unless no more can be written.
+        let stretch = if self.tiny() { self.around_stretch } else { 1.0 };
         let key = format!("{name}|{}|{:?}", self.decimals, m.as_coeffs());
-        if let Some(id) = self.patterns.get(&key) {
+        let nested = self.pattern_nest > 4;
+        if let Some(sizes) = self.patterns.get(&key)
+            && let Some((finest, id)) = sizes.last()
+            && (*finest >= stretch || nested || sizes.len() >= MAX_PATTERN_SIZES)
+        {
             return Some(id.clone());
         }
-        if self.pattern_nest > 4 {
+        if nested {
             return None;
         }
         let id = self.fresh_id("pattern");
-        self.patterns.insert(key, id.clone());
+        self.patterns.entry(key).or_default().push((stretch, id.clone()));
         let (pw, ph) = def.period();
         let (saved_body, saved_xf, saved_depth) = (std::mem::take(&mut self.body), self.xf, self.depth);
         // The instances around the painted object leave the tile as it is.
@@ -1164,6 +1171,9 @@ impl Writer<'_> {
         }
     }
 }
+
+/// Most times a pattern at one placement is written for the sizes SVG Tiny draws it at.
+const MAX_PATTERN_SIZES: usize = 8;
 
 /// Most pixels along a side of a linear, radial, conic or diamond gradient's image.
 const MAX_GRADIENT_PX: f64 = 4096.0;

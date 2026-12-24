@@ -251,6 +251,49 @@ fn an_outside_stroke_stays_off_where_a_strikethrough_crosses_a_letter() {
     }
 }
 
+/// Bars 0.0004 pt thick that cross in the middle of a 100 pt tile, stroked outside: the pattern "Tile".
+fn crossed_bars() -> vectorcraft_doc::PatternDef {
+    use craft_geom::{Rect, shapes};
+    let mut cross = shapes::rectangle(Rect::new(0.0, 49.9998, 100.0, 50.0002));
+    cross.subpaths.extend(shapes::rectangle(Rect::new(49.9998, 0.0, 50.0002, 100.0)).subpaths);
+    let mut look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.01);
+    look.stroke_mut().unwrap().align = StrokeAlign::Outside;
+    let art = Node::path(vectorcraft_doc::NodeId(0), cross, look);
+    let mut tile = vectorcraft_doc::PatternDef::new("Tile", vec![std::sync::Arc::new(art)]);
+    tile.tile = Rect::new(0.0, 0.0, 100.0, 100.0);
+    tile
+}
+
+/// A pattern inside another is written again where SVG Tiny draws it larger than before, for its clips
+/// outside strokes to be exact there. A smaller one uses what is written, and so does one past the
+/// eighth size.
+#[test]
+fn a_tiny_pattern_in_a_pattern_is_written_again_where_it_is_larger() {
+    use craft_geom::{Rect, shapes};
+    let many: Vec<f64> = (1..=12).map(f64::from).collect();
+    for (scales, patterns, inexact) in
+        [(vec![1.0, 100.0], 4, true), (vec![100.0, 1.0], 3, false), (vec![100.0, 100.0], 2, false), (many, 12 + 8, true)]
+    {
+        let mut d = Document::new(80.0, 80.0);
+        d.patterns.push(crossed_bars());
+        let tiled = |pattern: &str, side: f64, xf: Affine| {
+            let fill = vectorcraft_doc::Appearance::basic(Paint::Pattern { pattern: pattern.into(), xf }, Paint::None, 0.0);
+            Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), fill)
+        };
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Outer", vec![std::sync::Arc::new(tiled("Tile", 100.0, Affine::IDENTITY))]));
+        for &scale in &scales {
+            let mut square = tiled("Outer", 80.0, Affine::scale(scale));
+            square.id = d.alloc_id();
+            d.insert(d.default_layer(), usize::MAX, square).unwrap();
+        }
+        let opts = ExportOptions { profile: Profile::Tiny12, artboard: Some(0), ..Default::default() };
+        let out = vectorcraft_svg::export_full(&d, &opts, None);
+        assert_eq!(out.svg.matches("<pattern ").count(), patterns, "drawn {scales:?} times as large");
+        let warned = out.warnings.iter().any(|w| w == vectorcraft_doc::stroke_geometry::OUTSIDE_CLIP_INEXACT);
+        assert_eq!(warned, inexact, "drawn {scales:?} times as large");
+    }
+}
+
 /// The clip outside parts too thin to unite at their own size is exact in SVG Tiny when a pattern or
 /// the type's transform enlarges them.
 #[test]
@@ -263,16 +306,8 @@ fn a_tiny_clip_outside_a_shape_is_as_fine_as_its_size_on_the_page() {
         out.warnings.iter().any(|w| w == vectorcraft_doc::stroke_geometry::OUTSIDE_CLIP_INEXACT)
     };
     for (scale, want) in [(1.0, true), (100.0, false)] {
-        // Bars that cross in the middle of a 100 pt tile.
-        let mut cross = shapes::rectangle(Rect::new(0.0, 49.9998, 100.0, 50.0002));
-        cross.subpaths.extend(shapes::rectangle(Rect::new(49.9998, 0.0, 50.0002, 100.0)).subpaths);
-        let mut look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.01);
-        look.stroke_mut().unwrap().align = StrokeAlign::Outside;
-        let art = Node::path(vectorcraft_doc::NodeId(0), cross, look);
         let mut d = Document::new(80.0, 80.0);
-        let mut tile = vectorcraft_doc::PatternDef::new("Tile", vec![std::sync::Arc::new(art)]);
-        tile.tile = Rect::new(0.0, 0.0, 100.0, 100.0);
-        d.patterns.push(tile);
+        d.patterns.push(crossed_bars());
         let xf = Affine::translate((40.0, 40.0)) * Affine::scale(scale) * Affine::translate((-50.0, -50.0));
         let fill = vectorcraft_doc::Appearance::basic(Paint::Pattern { pattern: "Tile".into(), xf }, Paint::None, 0.0);
         let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0)), fill);

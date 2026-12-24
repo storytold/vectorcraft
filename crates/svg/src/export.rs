@@ -420,8 +420,9 @@ struct Writer<'a> {
     linked_names: HashSet<String>,
     names: HashMap<NodeId, String>,
     depth: usize,
-    /// `<pattern>` def ids by pattern name + placement.
-    patterns: HashMap<String, String>,
+    /// `<pattern>` def ids by pattern name + placement, each with the [`Self::around_stretch`] it was
+    /// written for (1 except in SVG Tiny), smallest first.
+    patterns: HashMap<String, Vec<(f64, String)>>,
     /// Gradient def ids by content (everything but the id).
     gradients: HashMap<String, String>,
     pattern_nest: u32,
