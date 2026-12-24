@@ -705,14 +705,25 @@ fn picture(doc: &mut Document, r: Rect) -> Node {
 fn a_distorted_image_nested_as_deep_as_the_limit_is_written_as_its_nearest_placement() {
     let mut doc = Document::new(200.0, 100.0);
     let mut art = picture(&mut doc, Rect::new(10.0, 10.0, 90.0, 90.0));
+    let mut placed = art.clone();
     art.set_image_corners([(40.0, 10.0), (60.0, 10.0), (90.0, 90.0), (10.0, 90.0)].map(|(x, y)| craft_geom::Point::new(x, y))).unwrap();
-    for i in 0..8 {
-        let name = format!("S{i}");
-        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.clone(), art: Arc::new(art) });
-        art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf: Affine::IDENTITY });
-    }
-    doc.insert(doc.default_layer(), usize::MAX, art).unwrap();
-    let out = write(&doc);
+    let near = vectorcraft_doc::image_quad::nearest_affine(&art).unwrap();
+    let NodeKind::Image(im) = &mut placed.kind else { panic!("an image") };
+    im.xf = near;
+    let nested = |mut art: Node| {
+        let mut doc = doc.clone();
+        for i in 0..8 {
+            let name = format!("S{i}");
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.clone(), art: Arc::new(art) });
+            art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf: Affine::IDENTITY });
+        }
+        doc.insert(doc.default_layer(), usize::MAX, art).unwrap();
+        doc
+    };
+    let o = LegacyAiOptions { title: "Sample".into(), created: Some(0), ..Default::default() };
+    let out = export_legacy_ai(&nested(art), &o).unwrap();
+    // The file draws the undistorted image at that placement, not the distorted one.
+    prints_as(&out.bytes, &nested(placed), &o);
     assert!(out.warnings.iter().any(|w| w == DEEP_DISTORTED), "{:?}", out.warnings);
     let text = String::from_utf8(out.bytes).unwrap();
     assert_eq!(text.lines().filter(|l| l.ends_with(" XI")).count(), 1, "the one image");
