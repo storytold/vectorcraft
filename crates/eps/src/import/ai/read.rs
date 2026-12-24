@@ -710,8 +710,8 @@ struct Reader<'a> {
     /// The live envelopes made so far and the drawn art each took the place of
     /// ([`Structure::envelopes_drawn`]).
     envelopes_drawn: Vec<(NodeId, Node)>,
-    /// A group, a plug-in group or a blend just ended, its state (`Xy`, `Xd`, `XW`) not yet read: also
-    /// after its dictionary (its name, its opacity mask and the mask's art) and a stroke style.
+    /// A group, a plug-in group, a blend or non-native art just ended, its state (`Xy`, `Xd`, `XW`) not
+    /// yet read: also after its dictionary (its name, its opacity mask and the mask's art) and a stroke style.
     group_ended: bool,
     /// The object that just ended, also after its dictionary, after text of an older format version
     /// with no art, and after the `9 () XW` that ends a drawn look, until an operator other than

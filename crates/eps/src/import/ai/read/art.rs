@@ -272,7 +272,10 @@ impl<'a> Reader<'a> {
         let gs = self.gs.clone();
         let mut group = self.new_node(NodeKind::Group { children: art.into_iter().map(Arc::new).collect(), clip: false }, &gs);
         group.name = Some(NON_NATIVE_ART.into());
-        self.add(group, self.obj_hidden)
+        self.add(group, self.obj_hidden)?;
+        // The state block after its dictionary is its own, as a group's follows its end.
+        self.group_ended = true;
+        Ok(())
     }
 
     // ---- paths -----------------------------------------------------------------------------
