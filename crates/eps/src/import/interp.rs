@@ -5,7 +5,7 @@
 //! recursing program ends with [`PsError::Limit`] instead of hanging.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use craft_geom::Affine;
@@ -118,6 +118,9 @@ pub(crate) struct Interp<'a> {
     /// The Type 1 fonts read from the encrypted part of their programs, by the `CharStrings`
     /// dictionary given to their font dictionaries (see `type1`).
     pub type1: Vec<(DictRef, Rc<super::type1::Font>)>,
+    /// What the `CharStrings` dictionaries of the fonts the file only names are copied from, by the installed font they are
+    /// set in and the names they can have (see `text`).
+    pub char_strings: HashMap<(Option<u32>, super::text::GlyphNames), Dict>,
     /// The CIDFonts a FontSet's Compact Font Format data defined, by their dictionaries: the
     /// data and the font's index in it (see `cid`).
     pub cff: Vec<(DictRef, Rc<super::cid::Cff>)>,
@@ -271,6 +274,7 @@ impl<'a> Interp<'a> {
             type42: vec![],
             cmaps: vec![],
             type1: vec![],
+            char_strings: HashMap::new(),
             cff: vec![],
             cid_subrs: vec![],
             cmap_font: 0,

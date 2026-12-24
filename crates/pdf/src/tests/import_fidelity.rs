@@ -1870,3 +1870,169 @@ fn zero_width_lines_import_as_hairlines() {
     let back = widths(&roundtrip(&d));
     assert_eq!(back.len(), 3, "hairlines survive the PDF round trip: {back:?}");
 }
+
+// ---------- image masks painted with a gradient or a pattern ----------
+
+/// Resources of a page that paints with patterns: `/A` runs across the page from red to blue, `/B`
+/// the same between x 30 and 70 only, `/M` is a mesh of one triangle, `/T` a coloured cell and `/U`
+/// an uncoloured one. `/I` is an 8 × 1 image mask that paints its left half.
+fn stencil_page(content: &str, extra: &[&str]) -> Vec<u8> {
+    let g = first_extra(1);
+    let axial = |x0: u32, x1: u32, extend: bool| {
+        format!(
+            "<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [{x0} 0 {x1} 0] /Extend [{extend} {extend}] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >>"
+        )
+    };
+    let cell = |kind: u32| format!("/PatternType 1 /PaintType {kind} /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << >>");
+    let mesh = "<< /ShadingType 4 /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 255 0 255 0 1 0 1 0 1] \
+                /Filter /ASCIIHexDecode /Length 41 >>\nstream\n000000FF0000 006400 00FF00 000064 0000FF>\nendstream";
+    let mask = "/Type /XObject /Subtype /Image /Width 8 /Height 1 /ImageMask true /BitsPerComponent 1 /Filter /ASCIIHexDecode";
+    let objects = [
+        stream(&cell(1), "0 1 0 rg 0 0 5 5 re f"),
+        stream(&cell(2), "0 0 5 5 re f"),
+        mesh.to_string(),
+        stream(mask, "0F>"),
+        stream(&format!("{mask} /Decode [1 0]"), "F0>"),
+    ];
+    let resources = format!(
+        "/Pattern << /A {} /B {} /T {g} 0 R /U {} 0 R /M << /PatternType 2 /Shading {} 0 R >> >> /ColorSpace << /CU [/Pattern /DeviceRGB] >> \
+         /XObject << /I {} 0 R /J {} 0 R >> /ExtGState << /Soft << /SMask << /Type /Mask /S /Alpha /G {} 0 R >> >> /Half << /ca 0.5 /BM /Multiply >> >>",
+        axial(0, 100, true),
+        axial(30, 70, false),
+        g + 1,
+        g + 2,
+        g + 3,
+        g + 4,
+        g + 5,
+    );
+    let extra: Vec<&str> = objects.iter().map(String::as_str).chain(extra.iter().copied()).collect();
+    one_page(content, &resources, &extra)
+}
+
+/// Where image `n`, a grayscale one shown in white, lets what is under it show: its pixels in a row.
+fn shows_through(d: &Document, n: &Node) -> Vec<bool> {
+    let NodeKind::Image(im) = &n.kind else { panic!("an image: {n:?}") };
+    let white = n.extras().colorize.as_deref().and_then(Paint::color);
+    assert_eq!(white.map(|c| c.to_rgb()), Some([1.0; 3]), "white, so all of what it covers shows");
+    let img = craft_image_codecs::decode(&d.images[&im.key].bytes).unwrap();
+    assert_eq!(img.layout(), craft_image_codecs::ChannelLayout::Gray);
+    img.into_data().iter().map(|v| *v == 0).collect()
+}
+
+const LEFT_HALF: [bool; 8] = [true, true, true, true, false, false, false, false];
+
+#[test]
+fn an_image_mask_shows_the_gradient_or_pattern_that_paints_it() {
+    for set in ["/Pattern cs /A scn", "/Pattern cs /T scn", "/CU cs 1 0 0 /U scn"] {
+        // The same paint in a rectangle, in the image mask, and in it turned, its bits inverted.
+        let d = open(&stencil_page(&format!("{set} 0 0 20 20 re f q 80 0 0 40 10 50 cm /I Do Q q 20 20 -10 10 50 10 cm /J Do Q"), &[]));
+        let objs = objects(&d);
+        let [rect, mask, turned] = objs.as_slice() else { panic!("{set}: three objects: {objs:#?}") };
+        for n in [mask, turned] {
+            assert_eq!(n.appearance.fill().map(|f| &f.paint), rect.appearance.fill().map(|f| &f.paint), "{set}");
+            let m = n.extras().mask.as_deref().expect("the image mask as its opacity mask");
+            assert!(m.clip && !m.invert);
+            assert_eq!(shows_through(&d, &m.art), LEFT_HALF, "{set}");
+            assert!(near(m.art.geometric_bounds().unwrap(), n.geometric_bounds().unwrap()), "{set}: the mask is over all of it");
+        }
+        assert!(near(mask.geometric_bounds().unwrap(), Rect::new(10.0, 10.0, 90.0, 50.0)), "{:?}", mask.geometric_bounds());
+        assert_eq!(turned.path_data().map(|p| p.anchor_count()), Some(4));
+        assert_eq!(d.images.len(), 1, "one image, however often it is drawn");
+    }
+}
+
+#[test]
+fn an_image_mask_painted_in_a_color_stays_a_live_image_beside_one_painted_with_a_gradient() {
+    let d = open(&stencil_page("0 0 1 rg q 80 0 0 20 10 10 cm /I Do Q /Pattern cs /A scn q 80 0 0 20 10 50 cm /I Do Q", &[]));
+    let objs = objects(&d);
+    let [plain, painted] = objs.as_slice() else { panic!("two objects: {objs:#?}") };
+    let (NodeKind::Image(im), Some(m)) = (&plain.kind, painted.extras().mask.as_deref()) else { panic!("{objs:#?}") };
+    assert_eq!(plain.extras().colorize.as_deref().and_then(Paint::color).map(|c| c.to_rgb()), Some([0.0, 0.0, 1.0]));
+    assert!(plain.extras().mask.is_none());
+    assert!(matches!(&m.art.kind, NodeKind::Image(other) if other.key == im.key), "they share the image");
+}
+
+#[test]
+fn an_image_mask_shows_only_what_its_gradient_paints() {
+    // A gradient that stops at its ends, and a mesh that covers a corner of the image.
+    let d = open(&stencil_page("/Pattern cs /B scn q 80 0 0 40 10 50 cm /I Do Q", &[]));
+    let band = all(&d).into_iter().find(|n| matches!(n.kind, NodeKind::Path { clipping: true, .. })).expect("the gradient's own area");
+    let b = band.geometric_bounds().unwrap();
+    assert!((b.x0 - 30.0).abs() < 0.1 && (b.x1 - 70.0).abs() < 0.1, "{b:?}");
+    assert_eq!(shows_through(&d, &the_mask(&d).1.art), LEFT_HALF);
+    let d = open(&stencil_page("/Pattern cs /M scn q 80 0 0 40 10 50 cm /I Do Q", &[]));
+    assert!(all(&d).iter().any(|n| matches!(n.kind, NodeKind::Mesh(_))));
+    assert!(!all(&d).iter().any(|n| matches!(n.kind, NodeKind::Image(_))), "no image of its own");
+    assert_eq!(shows_through(&d, &the_mask(&d).1.art), LEFT_HALF);
+}
+
+#[test]
+fn a_one_pixel_image_mask_painted_with_a_gradient_is_a_plain_rectangle() {
+    // Files draw rectangles as 1 × 1 image masks. One that paints none of its pixels draws nothing.
+    let draw = |bit: &str| format!("/Pattern cs /A scn q 80 0 0 40 10 50 cm BI /W 1 /H 1 /IM true /BPC 1 /F /AHx ID {bit}> EI Q");
+    let d = open(&stencil_page(&draw("00"), &[]));
+    let objs = objects(&d);
+    let [n] = objs.as_slice() else { panic!("one object: {objs:#?}") };
+    assert!(matches!(n.appearance.fill().map(|f| &f.paint), Some(Paint::Gradient(_))) && n.extras().mask.is_none());
+    assert!(d.images.is_empty());
+    assert!(objects(&open(&stencil_page(&draw("80"), &[]))).is_empty());
+}
+
+#[test]
+fn an_image_mask_painted_with_a_gradient_keeps_its_opacity_and_blend_mode() {
+    let d = open(&stencil_page("/Half gs /Pattern cs /A scn q 80 0 0 40 10 50 cm /I Do Q", &[]));
+    let (n, _) = the_mask(&d);
+    assert_eq!(n.blend, BlendMode::Multiply);
+    let fill = n.appearance.fill().unwrap();
+    assert!((n.opacity * fill.opacity - 0.5).abs() < 0.01, "once, not twice: {} × {}", n.opacity, fill.opacity);
+}
+
+#[test]
+fn an_image_mask_in_an_alpha_soft_mask_counts_where_its_gradient_paints() {
+    // The soft mask's group draws the image mask with the gradient between x 30 and 70: its shape
+    // counts, not its colors.
+    let group = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >>",
+        "/Pattern cs /B scn q 80 0 0 40 10 50 cm /I Do Q",
+    );
+    let d = open(&stencil_page("/Soft gs 0 0 1 rg 0 0 100 100 re f", &[&group]));
+    let (_, m) = the_mask(&d);
+    let mut art = vec![];
+    m.art.walk(&mut |n| art.push(n.clone()));
+    let filled = art.iter().find_map(|n| n.appearance.fill()).expect("the gradient's area");
+    let Paint::Gradient(g) = &filled.paint else { panic!("{:?}", filled.paint) };
+    assert!(g.gradient.stops.len() > 1);
+    assert!(g.gradient.stops.iter().all(|s| s.color.to_rgb() == [1.0; 3]), "white, whatever its colors");
+    assert!(art.iter().any(|n| matches!(n.kind, NodeKind::Path { clipping: true, .. })), "cut at its ends");
+    let inner = art.iter().find_map(|n| n.extras().mask.as_deref()).expect("the image mask");
+    assert_eq!(shows_through(&d, &inner.art), LEFT_HALF);
+}
+
+#[test]
+fn a_soft_mask_keeps_the_image_mask_that_its_gradient_shows_through() {
+    // The soft mask and what it masks paint the same gradient, as a gradient with stop opacity is
+    // written. An image mask in it, of eight pixels or of one, still hides what lies past it.
+    let one = "BI /W 1 /H 1 /IM true /BPC 1 /F /AHx ID 00> EI";
+    for (image, shown) in [("/I Do", &LEFT_HALF[..]), (one, &[true][..])] {
+        let group = stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >>",
+            &format!("/Pattern cs /A scn q 80 0 0 40 10 50 cm {image} Q"),
+        );
+        let d = open(&stencil_page("/Soft gs /Pattern cs /A scn 0 0 100 100 re f", &[&group]));
+        let (_, m) = the_mask(&d);
+        let inner = m.art.extras().mask.as_deref().expect("the image mask");
+        assert_eq!(shows_through(&d, &inner.art), shown, "{image}");
+    }
+}
+
+#[test]
+fn a_mesh_stays_inside_a_turned_one_pixel_image_mask() {
+    // The mesh covers half of the page, all of it in the box of the turned square, and crosses its sides.
+    let d = open(&stencil_page("/Pattern cs /M scn q 50 50 -50 50 50 0 cm BI /W 1 /H 1 /IM true /BPC 1 /F /AHx ID 00> EI Q", &[]));
+    let nodes = all(&d);
+    assert!(nodes.iter().any(|n| matches!(n.kind, NodeKind::Mesh(_))));
+    let clip = nodes.iter().find(|n| matches!(n.kind, NodeKind::Path { clipping: true, .. })).expect("the square clips it");
+    let corner = |x: f64, y: f64| clip.path_data().unwrap().subpaths[0].anchors.iter().any(|a| a.p.distance(craft_geom::Point::new(x, y)) < 0.1);
+    assert!(corner(50.0, 0.0) && corner(100.0, 50.0) && corner(50.0, 100.0) && corner(0.0, 50.0), "{clip:?}");
+}
