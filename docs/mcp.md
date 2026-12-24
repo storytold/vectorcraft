@@ -11824,7 +11824,8 @@ Crop still cuts to the frontmost member that has a shape: it skips one that its 
 nested clipping group or clipping layer takes part, in these effects and in a compound shape, as what its clipping path
 shows of its visible members. A fill of the clipping path takes part behind them when the path is visible. A stroke of
 the path adds no area, and a path that is hidden or has no fill is no shape of its own. Without such a fill, a group whose
-path shows nothing of its visible members takes part without area, and one with no visible members takes no part. A
+path shows nothing of the shapes of its visible members takes part without area, and one whose visible members have no
+shapes (a group that clips only an image, for example) or that has no visible members takes no part. A
 clipping layer with a Pathfinder effect of its own takes part without its clip: as all the shapes that the effect leaves,
 or with Trap as all its members. Making a compound shape takes the paint of the frontmost shape that such a group shows.
 The own fills and strokes of a nested clipping group paint the region of its clipping path, so in these effects its own
