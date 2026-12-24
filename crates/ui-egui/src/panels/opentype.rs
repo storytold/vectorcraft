@@ -2,7 +2,7 @@
 //! ordinals, fractions, figure style, position, stylistic sets from the panel or its menu, and with
 //! the East Asian options the menu's Proportional Metrics, H or V Style and Roman Italics) for the
 //! selected text (every frame of each selected threaded story) or the Type tool's selected
-//! characters.
+//! characters, or with no type selected for new type.
 
 use craft::behavior::Mixed;
 use craft::keymap::CommandRef;
@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{CharStyle, NodeId, NodeKind, TextObject, TextRun};
 use vectorcraft_text::{EXTRA_FEATURES, FontDb, OtFeatures, StylisticSet};
 
-use super::character::{command_text_doc, each_style, shared, shared_styles, text_editing, text_editing_kept, text_style};
+use super::character::{char_style, command_text_doc, each_style, sets_new_type, shared, shared_styles, text_editing, text_editing_kept};
 use crate::VectorcraftApp;
 
 /// The panel menu's Reset OpenType Features command.
@@ -261,6 +261,10 @@ fn edit(app: &mut VectorcraftApp, change: Change) -> Result<(), String> {
                 .filter_map(text)
                 .all(|t| t.runs.iter().all(|r| same(t, &r.style))),
         }
+    } else if sets_new_type(app) {
+        let mut unchanged = true;
+        each_style(app, |t, _, s, _| unchanged &= same(t, s));
+        unchanged
     } else {
         let mut runs = app
             .session
@@ -290,7 +294,7 @@ fn set(app: &mut VectorcraftApp, f: OtFeatures) -> Result<(), String> {
 
 /// Send `tags` as the `key` param (`features` or `featureChanges`) for the Type tool's range or
 /// caret, or else for every frame of the selected stories
-/// ([`super::character::selected_stories`]).
+/// ([`super::character::selected_stories`]), or for new type with no type selected.
 fn run_features(app: &mut VectorcraftApp, editing: Option<(NodeId, usize, usize)>, key: &str, tags: Vec<String>) -> Result<(), String> {
     // After Select All in threaded text: every frame of the story.
     let story = super::character::text_story(app).and_then(|story| story.first().copied());
@@ -298,6 +302,7 @@ fn run_features(app: &mut VectorcraftApp, editing: Option<(NodeId, usize, usize)
         (Some(_), Some(first)) => ("text.setRangeStyle", json!({ "id": first.0, "story": true })),
         (Some((id, a, b)), None) if b > a => ("text.setRangeStyle", json!({ "id": id.0, "start": a, "end": b })),
         (Some((id, _, _)), None) => ("text.setRangeStyle", json!({ "id": id.0 })),
+        (None, _) if sets_new_type(app) => ("text.newTypeStyle", json!({})),
         (None, _) => {
             let mut p = json!({});
             super::character::target_selected_stories(app, &mut p);
@@ -325,7 +330,7 @@ fn choose(ui: &mut Ui, label: &'static str, names: &[&'static str], shown: Optio
 }
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let Some((st, _)) = text_style(app) else {
+    let Some(st) = char_style(app) else {
         Text::new(tl!("Select text to set its OpenType features.")).shade(Shade::Muted).show(ui);
         return;
     };
@@ -386,7 +391,7 @@ fn feature_row_menu(app: &VectorcraftApp, ui: &mut Ui, flag: Flag, shown: Option
     if MenuItem::new(if on { tl!("Turn Off") } else { tl!("Turn On") }).show(ui).ran {
         chosen = Some(Change::Toggle(flag, !on));
     }
-    if MenuItem::new(tl!("Reset OpenType Features")).enabled(text_style(app).is_some()).show(ui).ran {
+    if MenuItem::new(tl!("Reset OpenType Features")).enabled(char_style(app).is_some()).show(ui).ran {
         chosen = Some(Change::Reset);
     }
     chosen
@@ -486,8 +491,8 @@ fn toggle_ref(tag: &str) -> CommandRef {
 /// has no disabled state, so the submenu is absent while the font offers no sets.
 pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
     let mut rows = vec![PanelRow::Command(CommandRef::new(RESET))];
-    let sets: Vec<PanelRow> = text_style(app)
-        .map(|(st, _)| offered_sets(&st))
+    let sets: Vec<PanelRow> = char_style(app)
+        .map(|st| offered_sets(&st))
         .unwrap_or_default()
         .iter()
         .filter_map(set_tag)
@@ -507,11 +512,11 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
 /// The titles, checks and enabled states of the rows [`menu_rows`] lists. A set or item is checked
 /// when every character it changes has it; chosen then, it turns off.
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
-    let style = text_style(app);
+    let style = char_style(app);
     let has = style.is_some();
     states.set(CommandRef::new(RESET), CommandState::new().enabled(has).title(tl!("Reset OpenType Features")));
     let features = feature_reader();
-    let sets = style.map(|(st, _)| set_entries(app, &st, &features)).unwrap_or_default();
+    let sets = style.map(|st| set_entries(app, &st, &features)).unwrap_or_default();
     for (set, flag, on) in &sets {
         if let Some(tag) = flag.tag() {
             states.set(toggle_ref(tag), CommandState::new().title(set_label(set)).checked(*on).enabled(true));
@@ -545,11 +550,11 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Resul
 
 /// `ui.openType.proportionalMetrics`: turn the `proportionalMetrics` character attribute off when
 /// every character the item changes has it, else on, through the Character panel's format route
-/// ([`super::character::run_format`]). With no type it changes nothing.
+/// ([`super::character::run_format`]). Without a document it is refused.
 fn proportional_metrics(app: &mut VectorcraftApp) -> Result<Value, String> {
     // Typing that isn't in the document yet is applied before the text is read.
     text_editing_kept(app)?;
-    if text_style(app).is_none() {
+    if char_style(app).is_none() {
         return Err(format!("{METRICS} is not available now"));
     }
     let on = shown(app, |_, s| s.proportional_metrics) == Some(true);
@@ -573,6 +578,7 @@ fn toggle(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
 mod tests {
     use vectorcraft_doc::NodeId;
 
+    use super::super::character::text_style;
     use super::*;
     use crate::tests::panel_harness::Panel;
 
@@ -673,11 +679,33 @@ mod tests {
     }
 
     #[test]
-    fn an_opentype_edit_reports_when_no_text_is_selected() {
+    fn an_opentype_edit_reports_without_a_document() {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.run("file.new", json!({})).unwrap();
         let flag = Flag::Field(|f| &mut f.small_caps);
         assert!(edit(&mut app, Change::Toggle(flag, true)).is_err());
+    }
+
+    /// With no type selected the panel's rows set new type: a feature reads back on, goes on beside the
+    /// features chosen before, and turns off again, with no undo step and the type in the document as it was.
+    #[test]
+    fn a_panel_row_sets_new_type_with_no_type_selected() {
+        let mut app = selected_text();
+        app.session.execute("select.set", &json!({"ids": []})).unwrap();
+        let undo = undo_steps(&app);
+        let doc = app.session.active().unwrap().doc.clone();
+        let tags = |app: &VectorcraftApp| char_style(app).unwrap().features;
+        let caps = Flag::Field(|f| &mut f.small_caps);
+        edit(&mut app, Change::Toggle(caps, true)).unwrap();
+        assert_eq!(shown_flag_with_reader(&app, caps, &feature_reader()), Some(true));
+        edit(&mut app, Change::Toggle(Flag::Extra("salt"), true)).unwrap();
+        let both = tags(&app);
+        assert!(both.len() == 2 && ["smcp", "salt"].iter().all(|tag| both.iter().any(|f| f == tag)), "{both:?}");
+        edit(&mut app, Change::Toggle(caps, false)).unwrap();
+        assert_eq!(tags(&app), ["salt"]);
+        run(&mut app, RESET, &json!({})).unwrap().unwrap();
+        assert!(tags(&app).is_empty());
+        assert_eq!(undo_steps(&app), undo);
+        assert_eq!(app.session.active().unwrap().doc, doc);
     }
 
     fn selected_text() -> VectorcraftApp {
@@ -1070,8 +1098,10 @@ mod tests {
         run(&mut app, TOGGLE, &json!({"tag": tag})).unwrap().unwrap();
         assert_eq!(text_style(&app).unwrap().0.features, ["smcp"]);
         app.session.execute("select.set", &json!({"ids": []})).unwrap();
-        assert!(!menu_rows(&app).iter().any(|row| matches!(row, PanelRow::Submenu(..))), "the submenu is left out with no text selected");
-        assert_eq!(state_of(&app, &CommandRef::new(RESET)), Some(CommandState::new().enabled(false).title("Reset OpenType Features")));
+        assert_eq!(state_of(&app, &CommandRef::new(RESET)), Some(CommandState::new().enabled(true).title("Reset OpenType Features")));
+        let empty = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        assert!(!menu_rows(&empty).iter().any(|row| matches!(row, PanelRow::Submenu(..))), "the submenu is left out without a document");
+        assert_eq!(state_of(&empty, &CommandRef::new(RESET)), Some(CommandState::new().enabled(false).title("Reset OpenType Features")));
         assert_eq!(run(&mut app, "ui.openType.nothing", &json!({})), None);
     }
 
@@ -1204,7 +1234,7 @@ mod tests {
     }
 
     /// Proportional Metrics is in the panel menu with the East Asian options only, before H or V
-    /// Style, and with no type selected it is disabled: run, it changes nothing.
+    /// Style. With no type selected it sets new type, and without a document it is disabled and refused.
     #[test]
     fn proportional_metrics_shows_with_the_east_asian_options() {
         let mut app = selected_text();
@@ -1216,10 +1246,14 @@ mod tests {
         assert!(at < kana, "Proportional Metrics comes before H or V Style");
         assert_eq!(state_of(&app, &metrics), Some(toggled("Proportional Metrics", false)));
         app.session.execute("select.set", &json!({"ids": []})).unwrap();
-        assert_eq!(state_of(&app, &metrics), Some(CommandState::new().title("Proportional Metrics").checked(false).enabled(false)));
         let undo = undo_steps(&app);
-        assert!(matches!(run(&mut app, METRICS, &json!({})), Some(Err(_))));
-        assert_eq!(undo_steps(&app), undo, "no text: nothing changes");
+        assert_eq!(run(&mut app, METRICS, &json!({})), Some(Ok(json!({"on": true}))));
+        assert_eq!(state_of(&app, &metrics), Some(toggled("Proportional Metrics", true)), "new type has it");
+        assert_eq!(undo_steps(&app), undo);
+        let mut empty = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        empty.session.prefs.show_east_asian_options = true;
+        assert_eq!(state_of(&empty, &metrics), Some(CommandState::new().title("Proportional Metrics").checked(false).enabled(false)));
+        assert!(matches!(run(&mut empty, METRICS, &json!({})), Some(Err(_))));
     }
 
     /// With the Type tool's characters only partly set, Proportional Metrics shows unchecked; run,
