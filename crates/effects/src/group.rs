@@ -499,7 +499,8 @@ fn removes_strokes(op: PathfinderOp) -> bool {
 /// ([`crate::reshape::ShapeSources`]), as they would hide those shapes and the art behind them: the
 /// outlines of the character strokes of stretched or sheared type, and the shapes for the strokes of
 /// a type object, of its frame, of a nested group, and of a path whose fills and strokes have effects
-/// of their own.
+/// of their own. So do the strokes that an envelope with Distort Appearance outlines in the art of a
+/// placed document, also those of a path without a fill.
 fn remove_strokes(leaves: &mut Vec<Node>) {
     leaves.retain(|l| !l.extras().shape_source.is_some_and(|s| s.stroke));
     for l in leaves.iter_mut().filter(|l| !l.appearance.items.iter().all(AppearanceItem::is_fill)) {
@@ -507,17 +508,43 @@ fn remove_strokes(leaves: &mut Vec<Node>) {
     }
 }
 
-/// Make the shapes of the type object in front of `leaves` one shape, so that Crop takes the whole
-/// object as its cropping shape: type gives one for each run of its characters and more for its own
-/// fills and its frame. Returns false when they have no area left at `precision`.
-fn unite_front_type(leaves: &mut Vec<Node>, precision: f64) -> bool {
-    let object = |l: &Node| l.extras().shape_source.and_then(|s| s.type_object);
-    let Some((id, front)) = leaves.last().and_then(|l| Some((l.id, object(l)?))) else { return true };
-    let others = leaves.iter().rposition(|l| object(l) != Some(front)).map_or(0, |i| i + 1);
-    if leaves.len() - others < 2 {
-        return true;
+/// The index in `leaves` of the first shape of the object in front: of all the shapes with its number
+/// ([`vectorcraft_doc::ShapeSource::object`]), or of the last shape alone when that has none.
+fn front_shapes_at(leaves: &[Node]) -> usize {
+    let object = |l: &Node| l.extras().shape_source.and_then(|s| s.object);
+    match leaves.last().and_then(object) {
+        Some(front) => leaves.iter().rposition(|l| object(l) != Some(front)).map_or(0, |i| i + 1),
+        None => leaves.len().saturating_sub(1),
     }
-    let parts: Vec<(PathData, FillRule)> = leaves.drain(others..).filter_map(|l| geometry(&l)).collect();
+}
+
+/// The shapes that Crop crops to when the object in front of `leaves` draws only strokes that are
+/// shapes, which [`remove_strokes`] removes: that object's shapes. Empty when it draws other shapes
+/// too, which stay. Strokes apart from the shapes of their object lie over those, so they are passed
+/// over, unless `leaves` has nothing else: then the last one is the cropping shape.
+fn front_strokes(leaves: &[Node]) -> Vec<Node> {
+    let mut behind = leaves;
+    while !behind.is_empty() {
+        let (rest, shapes) = behind.split_at(front_shapes_at(behind));
+        if !shapes.iter().all(|l| l.extras().shape_source.is_some_and(|s| s.stroke)) {
+            return vec![];
+        }
+        if shapes.iter().any(|l| l.extras().shape_source.is_some_and(|s| s.object.is_some())) {
+            return shapes.to_vec();
+        }
+        behind = rest;
+    }
+    leaves.last().cloned().into_iter().collect()
+}
+
+/// Make the shapes of the object in front of `leaves` one shape, so that Crop takes the whole object
+/// as its cropping shape: type gives one for each run of its characters and more for its own fills
+/// and its frame, and a path without a fill one for each of its strokes that becomes a shape. Returns
+/// false when they have no area left at `precision`.
+fn unite_front_shapes(leaves: &mut Vec<Node>, precision: f64) -> bool {
+    let at = front_shapes_at(leaves);
+    let Some(id) = leaves.last().map(|l| l.id).filter(|_| leaves.len() - at > 1) else { return true };
+    let parts: Vec<(PathData, FillRule)> = leaves.drain(at..).filter_map(|l| geometry(&l)).collect();
     let refs: Vec<(&PathData, FillRule)> = parts.iter().map(|(p, r)| (p, *r)).collect();
     let united = po::unite_all_with(&refs, precision);
     let has_area = !united.is_empty();
@@ -749,19 +776,17 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
         let mut shapes: Vec<po::Shape> = vec![];
         // Keys of the group operands whose art has no area left at the precision.
         let mut collapsed: Vec<u64> = vec![];
-        // Crop crops to the member in front, also when all that member draws is a stroke.
+        // Crop crops to the front object of the member in front, also when that draws only strokes.
         let front = if op == PathfinderOp::Crop { all.iter().rposition(|lv| !lv.is_empty()) } else { None };
         if removes_strokes(op) {
             for (i, lv) in all.iter_mut().enumerate() {
-                let drawn = (front == Some(i)).then(|| lv.clone());
+                let cropping = if front == Some(i) { front_strokes(lv) } else { vec![] };
                 remove_strokes(lv);
-                if let Some(drawn) = drawn.filter(|_| lv.is_empty()) {
-                    *lv = drawn;
-                }
+                lv.extend(cropping);
             }
         }
         if let Some(front) = front.and_then(|i| all.get_mut(i))
-            && !unite_front_type(front, options.precision)
+            && !unite_front_shapes(front, options.precision)
         {
             return Some(vec![]);
         }

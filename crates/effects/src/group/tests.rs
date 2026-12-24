@@ -358,6 +358,89 @@ fn crop_crops_to_a_stroked_frame_without_letters() {
     assert!((shown(red) - 50.0).abs() < 0.1 && (shown(blue) - 30.0).abs() < 0.1, "{made:?}");
 }
 
+/// With a front group of two type objects that draw only their stroked frames, Crop crops to the top
+/// frame. The stroke of the other frame is removed, so that frame draws nothing and hides nothing.
+#[test]
+fn crop_removes_the_stroked_frames_behind_the_one_it_crops_to() {
+    let framed = |id: u64, frame: Rect| {
+        let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(frame) };
+        t.type_path_paint = Some(Box::new(Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0)));
+        Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))
+    };
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let frames = [framed(3, Rect::new(0.0, 0.0, 6.0, 10.0)), framed(4, Rect::new(2.0, 0.0, 8.0, 10.0))];
+    // The front group holds the two frames alone, or over a blue square that covers the red one.
+    for (behind, color) in [(None, red), (Some(sq(5, 0.0, blue)), blue)] {
+        let front = Node::group(NodeId(2), behind.into_iter().chain(frames.clone()).collect());
+        let mut g = Node::group(NodeId(10), vec![sq(1, 0.0, red), Arc::new(front)]);
+        g.appearance.effects.push(Effect { id: "pathfinder.crop".into(), params: serde_json::json!({}), visible: true });
+        let made = results(&g);
+        assert_eq!(strokes_and_fill(&made, color), (0, true), "{made:?}");
+        let shown: f64 = made.iter().filter(|p| p.appearance.fill_paint().color() == Some(color)).map(|p| area(p)).sum();
+        assert!((shown - 60.0).abs() < 0.1, "{shown}: {made:?}");
+    }
+}
+
+/// Trim, Merge and Crop remove the stroke of a path without a fill that an envelope with Distort
+/// Appearance has outlined as a filled path, as it does in the art of a placed document. The hook of a
+/// symbol instance stands for that evaluation here. Nothing of the stroke hides the art behind.
+#[test]
+fn trim_merge_and_crop_remove_an_unfilled_stroke_that_an_envelope_bends() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let (green, blue) = (Color::rgb(0.0, 1.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let filled =
+        |id: u64, r: Rect, c: Color| Arc::new(Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(Paint::solid(c), Paint::None, 0.0)));
+    let stroked = |r: Rect| Node::path(NodeId(3), shapes::rectangle(r), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0));
+    // A square across x = 50, and one to its left whose Transform effect, which scales strokes, makes
+    // a copy to its right as an object of its own.
+    let across = stroked(Rect::new(30.0, 30.0, 70.0, 70.0));
+    let mut copied = stroked(Rect::new(25.0, 40.0, 45.0, 60.0));
+    let params = serde_json::json!({"moveH": 30, "copies": 1, "strokes": true});
+    copied.appearance.effects.push(Effect { id: "distort.transform".into(), params, visible: true });
+    for (what, content) in [("one stroke", across), ("a copied stroke", copied)] {
+        let envelope = Node::new(
+            NodeId(6),
+            NodeKind::Envelope {
+                content: vec![Arc::new(content)],
+                kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(craft_geom::Affine::IDENTITY),
+                options: EnvelopeOptions { distort_appearance: true, ..Default::default() },
+                fidelity: 50.0,
+                editing: false,
+            },
+        );
+        let hook = |n: &Node| matches!(n.kind, NodeKind::SymbolInstance { .. }).then(|| crate::expanded_live_group(None, &envelope));
+        let bent = Arc::new(Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY }));
+        let evaluated = |members: Vec<Arc<Node>>, effect: &str| {
+            let mut g = Node::group(NodeId(10), members);
+            g.appearance.effects.push(Effect { id: effect.into(), params: serde_json::json!({}), visible: true });
+            pathfinder_children(None, &g, Some(&hook)).unwrap()
+        };
+        let shown =
+            |pieces: &[Arc<Node>], c: Color| -> f64 { pieces.iter().filter(|p| p.appearance.fill_paint().color() == Some(c)).map(|p| area(p)).sum() };
+        let (back, left_half) = (filled(1, Rect::new(0.0, 0.0, 100.0, 100.0), green), filled(4, Rect::new(0.0, 0.0, 50.0, 100.0), blue));
+        // Between the green square and the blue one, which covers the left half.
+        let between = |effect: &str| evaluated(vec![back.clone(), bent.clone(), left_half.clone()], effect);
+        let divided = between("pathfinder.divide");
+        assert!(shown(&divided, Color::BLACK) > 10.0, "{what}: Divide keeps the outline: {divided:?}");
+        for effect in ["pathfinder.trim", "pathfinder.merge", "pathfinder.crop"] {
+            let made = between(effect);
+            assert_eq!(strokes_and_fill(&made, Color::BLACK), (0, false), "{what}, {effect}: {made:?}");
+            assert!((shown(&made, green) - 5_000.0).abs() < 1.0, "{what}, {effect}: the green square is whole where it shows: {made:?}");
+        }
+        // In front, over the blue square in the same group, the whole outline is what Crop crops to.
+        let front = Arc::new(Node::group(NodeId(5), vec![left_half.clone(), bent.clone()]));
+        let in_front = |effect: &str| evaluated(vec![back.clone(), front.clone()], effect);
+        let outline = shown(&in_front("pathfinder.divide"), Color::BLACK);
+        let made = in_front("pathfinder.crop");
+        let (left, right) = (shown(&made, blue), shown(&made, green));
+        assert!(left > 10.0 && right > 10.0, "{what}: {left} and {right}: {made:?}");
+        assert!((left + right - outline).abs() < outline * 0.01, "{what}: {left} and {right} of {outline}: {made:?}");
+        assert_eq!(strokes_and_fill(&made, Color::BLACK), (0, false), "{what}: {made:?}");
+    }
+}
+
 /// Two instances of one symbol in front, whose art has the same ids, stay two objects: Crop crops to
 /// the one on top.
 #[test]

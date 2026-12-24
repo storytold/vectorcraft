@@ -46,10 +46,11 @@ impl ClipPaintBounds {
 /// What a shape in evaluated art is from ([`NodeExtras::shape_source`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShapeSource {
-    /// The type object it is an outline of: a number of its own for each object outlined.
-    pub type_object: Option<u32>,
-    /// It draws only strokes of an object that has other shapes: a stroke outlined as a filled path,
-    /// or a shape apart from the object's fills that its strokes paint.
+    /// The object it is an outline of: a number of its own for each type object, and for each path
+    /// without a fill whose strokes become shapes.
+    pub object: Option<u32>,
+    /// It draws only strokes: a stroke outlined as a filled path, or a shape apart from the object's
+    /// fills that its strokes paint.
     pub stroke: bool,
 }
 

@@ -1611,12 +1611,12 @@ impl Drop for InlineFrame {
 }
 
 thread_local! {
-    /// How many [`ShapeSources`] are held, and how many type objects have been marked while one was.
+    /// How many [`ShapeSources`] are held, and how many objects have been numbered while one was.
     static SHAPE_SOURCES: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
 }
 
-/// While held, the shapes that evaluating art on this thread makes are marked with the type object
-/// they outline and with whether they draw only strokes of an object that has other shapes
+/// While held, the shapes that evaluating art on this thread makes are marked with the type object, or
+/// the path without a fill, that they outline and with whether they draw only strokes
 /// ([`vectorcraft_doc::NodeExtras::shape_source`]).
 pub(crate) struct ShapeSources;
 
@@ -1631,8 +1631,8 @@ impl ShapeSources {
         SHAPE_SOURCES.get().0 > 0
     }
 
-    /// The number of the next type object, or `None` when shapes are not marked.
-    fn next_type() -> Option<u32> {
+    /// The number of the next object, or `None` when shapes are not marked.
+    pub(crate) fn next_object() -> Option<u32> {
         let (held, objects) = SHAPE_SOURCES.get();
         if held == 0 {
             return None;
@@ -1649,24 +1649,24 @@ impl Drop for ShapeSources {
     }
 }
 
-/// Mark `art` and all its members as made from type `type_object` when it is given, and with `stroke`
-/// as drawing only strokes. Shapes already marked as strokes stay marked so.
-fn mark_source(art: &mut Node, type_object: Option<u32>, stroke: bool) {
+/// Mark `art` and all its members as made from the object numbered `object` when it is given, and with
+/// `stroke` as drawing only strokes. Shapes already marked as strokes stay marked so.
+pub(crate) fn mark_source(art: &mut Node, object: Option<u32>, stroke: bool) {
     let had = art.extras().shape_source;
     let stroke = stroke || had.is_some_and(|s| s.stroke);
-    let type_object = type_object.or(had.and_then(|s| s.type_object));
-    art.extras_mut().shape_source = Some(vectorcraft_doc::ShapeSource { type_object, stroke });
+    let object = object.or(had.and_then(|s| s.object));
+    art.extras_mut().shape_source = Some(vectorcraft_doc::ShapeSource { object, stroke });
     for c in art.children_mut().into_iter().flatten() {
-        mark_source(Arc::make_mut(c), type_object, stroke);
+        mark_source(Arc::make_mut(c), object, stroke);
     }
 }
 
 /// While a [`ShapeSources`] is held, mark `art` as made from what `from` is marked with, and with
-/// `stroke` as drawing only strokes of an object that has other shapes.
+/// `stroke` as drawing only strokes.
 pub(crate) fn keep_source(art: &mut Node, from: Option<&Node>, stroke: bool) {
     let had = from.and_then(|n| n.extras().shape_source);
     if ShapeSources::held() && (stroke || had.is_some()) {
-        mark_source(art, had.and_then(|s| s.type_object), stroke || had.is_some_and(|s| s.stroke));
+        mark_source(art, had.and_then(|s| s.object), stroke || had.is_some_and(|s| s.stroke));
     }
 }
 
@@ -1711,7 +1711,7 @@ fn outline_text_art<E>(
     let (runs, all) = collect_glyph_outlines(t, db, &layout, &reserve)?;
     let bounds = layout.bounds;
     let mut colours = outline_colour_glyphs(&layout, t.xf, &reserve)?;
-    let object = ShapeSources::next_type();
+    let object = ShapeSources::next_object();
     let path = |bp: &kurbo::BezPath| PathData::from_bezpath(bp).transformed(t.xf);
     let mut children: Vec<Arc<Node>> = vec![];
     for (i, (bp, run)) in runs.iter().zip(&t.runs).enumerate() {

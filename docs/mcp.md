@@ -11828,11 +11828,13 @@ takes the name of the member whose shape the effect leaves. These are VectorCraf
 
 `pathfinder.trim`, `pathfinder.merge` and `pathfinder.crop` draw the shapes of a group's or layer's members without
 their strokes, as the panel's operations leave them, and Merge joins the shapes that then have the same fills, opacity
-and blend mode. `pathfinder.crop` crops to the whole of the front object, every run of its characters when it is type.
-The members keep their strokes for when the effect is hidden or removed. Strokes of the group, layer or compound shape
-itself still draw over the result. After `pathfinder.outline` on the same object these three draw nothing, because only
-strokes paint the edges that Outline leaves. After `pathfinder.divide` the areas that it gave to a shape for strokes
-(the outlined strokes of stretched type, or a type object's own stroke) stay empty.
+and blend mode. `pathfinder.crop` crops to the topmost shape of the front member. When that shape is from type, it crops
+to the whole type object, every run of its characters included, or to its stroked frame when it has no characters. When
+the front member is a group or a symbol instance, the shapes behind its topmost one are cropped with the rest of the
+art. The members keep their strokes for when the effect is hidden or removed. Strokes of the group, layer or compound
+shape itself still draw over the result. After `pathfinder.outline` on the same object these three draw nothing,
+because only strokes paint the edges that Outline leaves. After `pathfinder.divide` the areas that it gave to a shape
+for strokes (the outlined strokes of stretched type, or a type object's own stroke) stay empty.
 
 Each Effect › Pathfinder effect (`pathfinder.add` … `pathfinder.softMix`, not Trap) keeps Pathfinder Options of its own
 in its params: `precision` (a number, 0.001–10 pt), `removeRedundantPoints` and `removeUnpainted` (true or false), which
