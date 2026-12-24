@@ -214,7 +214,8 @@ fn the_dollar_objects_localize_property_is_not_the_global_localize_function() {
 #[test]
 fn features_are_listed_in_alphabetical_order_of_their_ids() {
     let ids: Vec<&str> = FeatureId::ALL.iter().map(|f| f.id()).collect();
-    assert!(ids.windows(2).all(|w| w[0] < w[1]), "{ids:?}");
+    assert!(ids.len() > 1 && ids.windows(2).all(|w| w[0] < w[1]), "{ids:?}");
+    // test-lint: allow all-unguarded ids, asserted above, holds one id for each entry
     assert!(FeatureId::ALL.windows(2).all(|w| w[0] < w[1]), "the enum is declared in the order of its ids");
 }
 
@@ -534,6 +535,7 @@ fn braced_name_escape_reports_later_syntax_and_member() {
     ] {
         let r = report(src);
         assert!(r.members.iter().all(|m| !m.name.starts_with("app")), "{src:?}: {:?}", r.members);
+        // test-lint: allow all-unguarded a source with no name to report may have no problems at all
         assert!(r.problems.iter().all(|p| p.detail.as_deref().is_none_or(|d| !d.starts_with("\\u{"))), "{src:?}: {:?}", r.problems);
     }
     // In an included file, the report names the file.
