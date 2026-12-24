@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::text::MAX_FILE_FONTS;
 use vectorcraft_doc::{CharStyle, Document, FileFont, FileFonts, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_render::effects::pixel::LoadedTexture;
-use vectorcraft_text::{FontDb, FontFace, FontMatch, cased_chars, shaped_texts};
+use vectorcraft_text::{FontDb, FontFace, FontMatch, FontWait, cased_chars, shaped_texts};
 
 use super::super::fileinfo::imported_title;
 use super::super::{Result, Session, bad, bool_or, clipboard, parse_range, str_param};
@@ -833,6 +833,17 @@ pub(super) fn own_fonts_only() -> vectorcraft_text::LentCompositeFonts<'static> 
     FontDb::global().lend_document_composite_fonts(&[])
 }
 
+/// Wait for the installed fonts when opening native document `d` settles something by them that
+/// laying its type out again would not: the text each frame of a thread holds, which fonts the file
+/// carries draw, and the note about composite fonts named like installed ones.
+pub(crate) fn wait_for_native_type_fonts(d: &Document) {
+    let mut carried = false;
+    vectorcraft_text::for_each_text(d, |t| carried |= t.file_fonts.is_some());
+    if carried || !d.text_threads.is_empty() || !d.composite_fonts.is_empty() {
+        FontDb::global().wait_for_installed();
+    }
+}
+
 /// [`load`] with `document.open` options (the PDF pages, box and password; the DXF and SVG options).
 pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded> {
     // The fonts the file is read in, read first: importers measure type as they read it, and a
@@ -843,6 +854,9 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         Some(u) => err(format!("can't open `{}`: {}", file_name(name), u.hint)),
         None => err(format!("can't open `{name}`: not a format VectorCraft reads (see document.formats)")),
     })?;
+    // What the other readers make of a file's type depends on the installed fonts (names, spacing,
+    // notes), so their lookups wait for the first scan. A file without type makes none.
+    let _wait = (!matches!(format.id, "vectorcraft" | "template" | "freehand")).then(|| FontWait::current().waiting().enter());
     let title = file_name(name);
     if opts.layer_comp.is_some() && !(matches!(format.id, "psd" | "psb") && opts.layers) {
         return Err(bad("document.open", LAYER_COMP_ONLY));
@@ -876,6 +890,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         }
         "vectorcraft" | "template" => {
             let (mut d, info, mut warnings) = decode_native_file(bytes)?;
+            wait_for_native_type_fonts(&d);
             warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut d));
             native_pdf_compatible = Some(info.pdf_compatible);
             native_has_preview = info.has_preview;
@@ -1182,7 +1197,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                     if bytes.len() <= super::freehand_input_limit()
                         && vectorcraft_metafile::is_pict(bytes)
                         && let Some(pict) = super::format("pict")
-                        && let Ok(picture) = super::metafile::import_pict(bytes)
+                        && let Ok(picture) = FontWait::current().waiting().run(|| super::metafile::import_pict(bytes))
                     {
                         format = pict;
                         picture
@@ -1416,7 +1431,8 @@ pub fn read_for_open(name: &str, bytes: &[u8], path: Option<String>, p: &Value, 
 /// `document.open`'s params `p` ([`crate::cmd::place::text_document`]); any other file as
 /// [`load_with`] reads it with `opts`.
 fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Result<Loaded> {
-    let Some((doc, format, warnings)) = crate::cmd::place::text_document(name, bytes, p)? else { return load_with(name, bytes, opts) };
+    let text = FontWait::current().waiting().run(|| crate::cmd::place::text_document(name, bytes, p));
+    let Some((doc, format, warnings)) = text? else { return load_with(name, bytes, opts) };
     Ok(Loaded {
         visual_mismatch: false,
         doc,
@@ -1455,12 +1471,13 @@ pub fn read_for_open_asking(
     if opts.layer_comp.is_some() && (opts.link_pages || !psd()) {
         return Err(bad("document.open", LAYER_COMP_ONLY));
     }
+    let waiting = || FontWait::current().waiting();
     let (loaded, color_mode) = if opts.link_pages {
-        (linked_pages(name, bytes, path.as_deref(), &opts)?, None)
+        (waiting().run(|| linked_pages(name, bytes, path.as_deref(), &opts))?, None)
     } else {
         match super::importer::pick(name, bytes, p)? {
             Some(_) if opts.layer_comp.is_some() => return Err(bad("document.open", LAYER_COMP_ONLY)),
-            Some(plugin) => (super::importer::load(name, bytes, path.as_deref(), &plugin, p)?, opts.color_mode),
+            Some(plugin) => (waiting().run(|| super::importer::load(name, bytes, path.as_deref(), &plugin, p))?, opts.color_mode),
             // The color mode `p` asks for converts the colors after the policies did, through the
             // profiles the document keeps.
             None => (text_or_load(name, bytes, p, &LoadOptions { color_mode: None, ..opts.clone() })?, opts.color_mode),
@@ -1588,7 +1605,8 @@ impl ReadFile {
         let Some((update_links, low_res_proxy_eps)) = self.links_left.take() else { return };
         let base = crate::cmd::links::LinkBase::file(self.path.as_deref());
         let mut doc = self.loaded.doc.clone();
-        let links = vectorcraft_doc::cancel::quiet(|| crate::cmd::links::resolve(&mut doc, base, update_links, low_res_proxy_eps));
+        let resolve = || crate::cmd::links::resolve(&mut doc, base, update_links, low_res_proxy_eps);
+        let links = FontWait::current().waiting().run(|| vectorcraft_doc::cancel::quiet(resolve));
         if vectorcraft_doc::cancel::is_cancelled() {
             self.links_left = Some((update_links, low_res_proxy_eps));
             return;
@@ -1722,7 +1740,10 @@ pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&st
     }
     let policy_changed = apply_policies(&mut loaded);
     let base = crate::cmd::links::LinkBase::file(path);
-    let links = crate::cmd::links::resolve(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
+    // A linked file's type is measured where it is placed, once: in the installed fonts.
+    let links = FontWait::current()
+        .waiting()
+        .run(|| crate::cmd::links::resolve(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps));
     vectorcraft_doc::cancel::check()?;
     clear_resolved_link_warnings(&mut loaded);
     let opened = open_loaded(s, loaded, links, path.map(str::to_string), &opts, true, policy_changed)?;

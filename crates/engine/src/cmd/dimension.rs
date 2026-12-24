@@ -553,6 +553,8 @@ pub(crate) fn conform(doc: &mut Document) {
     if stale.is_empty() {
         return;
     }
+    // A label is centered by its measured width here only, so it is measured in the installed fonts.
+    let _fonts = vectorcraft_text::FontWait::current().waiting().enter();
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
     let cms = super::colormgmt::doc_cms(doc);
     vectorcraft_color::cms::with_active(cms, || {

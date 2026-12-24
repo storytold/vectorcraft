@@ -362,6 +362,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Notice::new(Tone::Neutral, tl!("Preflight updates when the edit finishes.").to_owned()).layout(NoticeLayout::Centred).show(ui);
         return;
     }
+    // Until the installed fonts are read, every font would be reported missing.
+    if app.session.awaits_fonts() {
+        app.ui.preflight_panel.menu = None;
+        Notice::new(Tone::Neutral, tl!("Loading fonts…").to_owned()).layout(NoticeLayout::Centred).show(ui);
+        return;
+    }
     let cache = cached(app, ui, force);
     if let Some(error) = cache.error {
         app.ui.preflight_panel.menu = None;

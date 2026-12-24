@@ -811,6 +811,8 @@ impl VectorcraftApp {
             // Keep the status bar's progress moving and pick the result up when it arrives.
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+        // The copies written below hold type laid out in the fonts now.
+        self.session.poll_fonts();
         if let Some(wait) = recovery::frame(self, now) {
             // The timer and heartbeat run in an idle window too.
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));

@@ -68,6 +68,15 @@ impl VectorcraftApp {
                 self.deferred_control = Some(req);
                 break;
             }
+            // Nor does it see type laid out while the installed fonts are still being read. The
+            // frames asked for meanwhile answer a request past its deadline.
+            if self.session.awaits_fonts() {
+                self.deferred_control = Some(req);
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                break;
+            }
+            self.session.poll_fonts();
+            let _fonts = vectorcraft_text::FontWait::current().waiting().enter();
             // After a click the menus' states can be a frame or two older than the app: a request waits until a frame has
             // drawn the new ones, and while one waits the next frame reads them. A hidden window draws no frame to wait for.
             if self.menus.behind() && !self.viewport_hidden(ctx) {

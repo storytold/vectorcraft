@@ -15,6 +15,7 @@ use vectorcraft_doc::Document;
 use vectorcraft_engine::file_access::ScopeHandle;
 use vectorcraft_render::effects::stroke::{trim_generation, with_trim_inner_lobes};
 use vectorcraft_render::{RenderOptions, Rendered, Renderer};
+use vectorcraft_text::FontWait;
 
 use crate::CacheKey;
 
@@ -28,6 +29,9 @@ pub struct Job {
     /// The automation roots in force where the job was made: the render reads linked files under
     /// them, as it would on that thread.
     pub scope: ScopeHandle,
+    /// Whether type waits for the installed fonts' first scan where the job was made: it is laid
+    /// out in the same fonts here.
+    pub fonts: FontWait,
     /// The document's deferred live-effect plug-in stages and first-view budget: the render runs
     /// inside their view ([`vectorcraft_plugins::deferred::Deferrals::view`]).
     pub effects: vectorcraft_plugins::deferred::Deferrals,
@@ -88,6 +92,7 @@ impl TestDoneSender {
 /// effects, with the worker's renderer `r` and its last frame `kept`.
 pub(crate) fn render(r: &mut Renderer, kept: &mut Option<crate::canvas::KeptFrame>, job: Job) -> Done {
     let t0 = monotonic_ms();
+    let _fonts = job.fonts.clone().enter();
     let frame = job.scope.clone().run(|| job.effects.view(|| crate::canvas::render_job(r, kept, &job)));
     let ms = monotonic_ms() - t0;
     Done {

@@ -208,6 +208,83 @@ pub fn waits_for_plugin_loads(id: &str) -> bool {
     (id.starts_with(vectorcraft_plugins::PREFIX) && id != "plugin.capabilities") || waits_for_tool_edit(id)
 }
 
+/// Journaled commands that go ahead while type is laid out without the installed fonts: they open,
+/// close or show a document, and store nothing of how type is laid out. So do `file.new…` and
+/// `select.…`.
+const SKIPS_FONT_SCAN: &[&str] = &["document.open", "document.activate", "document.move", "file.close", "file.closeAll", "app.toast"];
+
+/// Queries that wait for the installed fonts: they run other commands, write what a document looks
+/// like, or tell which fonts are missing. So do `clipboard.export…`, `clipboard.import…` (what they
+/// read is pasted as it is) and [`writes_artwork`]'s. `css.selection`, `css.generate` and
+/// `document.svgSource` do not: the panels that show them ask again when the type is laid out again.
+const WAITS_FOR_FONT_SCAN: &[&str] = &[
+    "command.batch",
+    "cut.dryRun",
+    "cut.preview",
+    "document.auditFontOutlines",
+    "document.compare",
+    "document.json",
+    "document.preflight",
+    "document.serialize",
+    "object.repeater.geometry.copy",
+    "print.preview",
+    "script.run",
+    "script.startup.run",
+    "text.addFontFiles",
+    "text.compareFonts",
+    "text.findFontFiles",
+    "text.fonts",
+    "text.missingFonts",
+    "text.similarFonts",
+    "type.retypeFonts",
+    "type.retypeSimilar",
+    "webExport.optimizeToFileSize",
+];
+
+/// How the ids of the commands start that write, print or copy out the document, or open the dialog
+/// that does, the app's own included.
+const WRITES_ARTWORK: &[&str] = &[
+    "assets.export",
+    "css.copy",
+    "css.export",
+    "cut.export",
+    "document.export",
+    "document.save",
+    "file.export",
+    "file.package",
+    "file.print",
+    "file.save",
+    "file.showPackage",
+    "ui.collectForExport",
+    "ui.cutDialog",
+    "ui.cutDryRun",
+    "ui.packageDialog",
+    "ui.savePdfDialog",
+];
+
+/// Does command `id`, the engine's or the app's own, write, print or copy out the document, or open
+/// the dialog that does? The app lays type out in the installed fonts first
+/// ([`crate::Session::finish_fonts`]). The export presets and settings, which panels read, hold no
+/// artwork.
+pub fn writes_artwork(id: &str) -> bool {
+    WRITES_ARTWORK.iter().any(|start| id.starts_with(start)) && !id.starts_with("document.exportPresets") && id != "document.exportSettings"
+}
+
+/// Does engine command `id` wait for the installed fonts' first scan when type has been laid out
+/// without them ([`crate::Session::awaits_fonts`])? Every command that can edit, save, export or
+/// print does; queries that only read, selecting, and opening and closing documents do not.
+pub fn waits_for_fonts(id: &str) -> bool {
+    find_command(id).is_some_and(|spec| {
+        if spec.journal {
+            !(SKIPS_FONT_SCAN.contains(&id) || id.starts_with("select.") || id.starts_with("file.new"))
+        } else {
+            WAITS_FOR_FONT_SCAN.contains(&id)
+                || ["clipboard.export", "clipboard.import"].iter().any(|start| id.starts_with(start))
+                || writes_artwork(id)
+        }
+    })
+}
+
 /// Journaled commands that write a file and change nothing in the document: with an object of a
 /// dynamic symbol instance's art selected, they read the instance as queries do
 /// ([`crate::Session::execute`]).

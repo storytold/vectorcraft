@@ -919,6 +919,54 @@ fn a_command_reads_type_measured_in_the_fonts_now() {
     assert!(read > fallback + 1.0, "read {read}, the fallback's width {fallback}");
 }
 
+/// Typing holds back laying the document out again; writing the document out keeps the typing, as
+/// one undo step, and lays it out.
+#[test]
+fn a_document_written_while_typing_is_laid_out_in_the_fonts_now() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Written Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let (typed, beside) = (point_type(&mut s, 40.0, FAMILY), point_type(&mut s, 80.0, FAMILY));
+    let steps = s.doc().unwrap().history.undo.len();
+    s.begin_interaction("Typing").unwrap();
+    s.preview("text.setText", &json!({"id": typed, "text": "Wider words"})).unwrap();
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    install(&mut other, FAMILY);
+    s.poll_fonts();
+    assert!(!measured_now(&text(&s, beside)), "typing holds the document");
+    s.finish_fonts().unwrap();
+    for id in [typed, beside] {
+        assert!(measured_now(&text(&s, id)), "{id}");
+    }
+    assert_eq!(text(&s, typed).runs[0].text, "Wider words");
+    assert!(!s.in_interaction());
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+}
+
+/// A drag stays open, and nothing is recorded, when the document is written out during it.
+#[test]
+fn a_document_written_during_a_drag_is_laid_out_in_the_fonts_now() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Dragged Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let id = point_type(&mut s, 40.0, FAMILY);
+    let steps = s.doc().unwrap().history.undo.len();
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    let at = text(&s, id).xf;
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    install(&mut other, FAMILY);
+    s.finish_fonts().unwrap();
+    assert!(measured_now(&text(&s, id)));
+    assert_eq!(text(&s, id).xf, at, "what is dragged stays where it is");
+    assert!(s.in_interaction());
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+}
+
 /// The Type tool editing a frame of threaded type hears of the flow the fonts changed: after an
 /// Undo, its caret is within the frame's text as it flowed.
 #[test]

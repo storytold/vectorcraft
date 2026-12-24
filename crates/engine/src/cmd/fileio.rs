@@ -39,6 +39,7 @@ mod encode;
 pub mod eps;
 mod export;
 mod freehand;
+pub(crate) use freehand::freehand_font;
 
 /// Maximum input accepted by the FreeHand reader, in bytes.
 pub fn freehand_input_limit() -> usize {
@@ -105,6 +106,7 @@ pub(crate) use load::is_raster_image;
 pub(crate) use load::page_or_editing_data;
 pub(crate) use load::samples_png;
 pub(crate) use load::source;
+pub(crate) use load::wait_for_native_type_fonts;
 pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_lossy_overwrite, same_file};
 pub use load::{
     Loaded, RasterImage, ReadFile, detect, file_name, load, load_with, open_bytes, open_bytes_with, open_read, open_template, raster_image,

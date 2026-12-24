@@ -2115,9 +2115,10 @@ fn glyph_categories(s: &mut Session, p: &Value) -> Result<Value> {
 /// stays "not measured yet".
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// [`GENERATION`] now.
+/// [`GENERATION`] now, one more once the first scan of the installed fonts ends that type was laid
+/// out without ([`vectorcraft_text::FontDb::late_scans`]).
 pub(crate) fn generation() -> u64 {
-    GENERATION.load(std::sync::atomic::Ordering::Acquire)
+    GENERATION.load(std::sync::atomic::Ordering::Acquire).wrapping_add(vectorcraft_text::FontDb::global().late_scans())
 }
 
 /// The fonts every document may draw in changed: every open document's type is measured again

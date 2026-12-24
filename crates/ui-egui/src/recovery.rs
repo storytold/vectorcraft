@@ -28,6 +28,8 @@ pub struct Timer {
     last: Option<f64>,
     /// When the heartbeat was last refreshed (app time, s).
     beat: f64,
+    /// The documents (by uid) whose copies another app removed, to write again.
+    lost: Vec<u64>,
     /// The recovery folders that failure messages named, latest last, at most [`NAMED`]: replies to
     /// automation clients hide those outside their read roots.
     pub named: Vec<String>,
@@ -71,11 +73,13 @@ pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
     if !(0.0..recovery::HEARTBEAT_EVERY).contains(&(now - app.recovery.beat)) {
         app.recovery.beat = now;
         // Copies another app removed while this one's timers were paused (it took this one for
-        // gone) are written again at once.
+        // gone) are written again, once copies can be made.
         let lost = recovery::heartbeat(&mut app.session);
-        if !lost.is_empty()
-            && let Some(store) = recovery::store(&app.session)
-        {
+        app.recovery.lost.extend(lost);
+    }
+    if !app.recovery.lost.is_empty() && !holds_copies(app) {
+        let lost = std::mem::take(&mut app.recovery.lost);
+        if let Some(store) = recovery::store(&app.session) {
             write(app, &store, |uid| lost.contains(&uid));
         }
     }
@@ -121,7 +125,8 @@ pub fn offer(app: &mut VectorcraftApp) -> bool {
 /// Start a recovery copy of every document that needs one when the interval has passed since the
 /// last (the first call only starts the clock) → how many were started. While a plug-in run holds
 /// the documents ([`vectorcraft_engine::cmd::plugin::FilterRun::begin_calls`]) the round waits for
-/// it to end, since its edits are undone when it fails or is canceled.
+/// it to end, since its edits are undone when it fails or is canceled. It also waits while type is
+/// laid out without the installed fonts ([`vectorcraft_engine::Session::awaits_fonts`]).
 pub fn tick(app: &mut VectorcraftApp, now: f64) -> usize {
     let prefs = &app.session.prefs;
     let Some(store) = recovery::store(&app.session).filter(|_| prefs.autosave_recovery) else {
@@ -131,7 +136,7 @@ pub fn tick(app: &mut VectorcraftApp, now: f64) -> usize {
     let interval = f64::from(prefs.autosave_interval.max(1)) * 60.0;
     match app.recovery.last {
         Some(t) if now >= t && now - t < interval => return 0,
-        Some(t) if now >= t && app.session.plugin_calls_open() => return 0,
+        Some(t) if now >= t && holds_copies(app) => return 0,
         Some(t) if now >= t => app.recovery.last = Some(now),
         // First call, or a clock that went back: the interval starts now.
         _ => {
@@ -142,10 +147,15 @@ pub fn tick(app: &mut VectorcraftApp, now: f64) -> usize {
     write(app, &store, |_| true)
 }
 
+/// Whether the documents are in a state no recovery copy is made of ([`tick`]).
+fn holds_copies(app: &VectorcraftApp) -> bool {
+    app.session.plugin_calls_open() || app.session.awaits_fonts()
+}
+
 /// Start a recovery copy of every document that needs one and `pick` picks (by uid) → how many
-/// were started. None while a plug-in run holds the documents ([`tick`]).
+/// were started. None while a copy has to wait ([`tick`]).
 fn write(app: &mut VectorcraftApp, store: &Arc<dyn RecoveryStore>, pick: impl Fn(u64) -> bool) -> usize {
-    if app.session.plugin_calls_open() {
+    if holds_copies(app) {
         return 0;
     }
     recovery::forget_clean(&mut app.session);

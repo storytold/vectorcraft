@@ -36,12 +36,18 @@ impl VectorcraftApp {
     pub(super) fn watch_fonts(&mut self, ctx: &egui::Context) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let (ctx, changed) = (ctx.clone(), std::sync::Arc::clone(&self.fonts_changed));
+            let (repaint, changed) = (ctx.clone(), std::sync::Arc::clone(&self.fonts_changed));
             let watch = vectorcraft_text::FontDb::global().catalog().watch(crate::state::FONT_INSTALL_POLL, move |_| {
                 changed.store(true, std::sync::atomic::Ordering::Release);
-                ctx.request_repaint();
+                repaint.request_repaint();
             });
             self.font_watch = Some(watch);
+            // Type laid out before the first scan ended is laid out again by the next frame, which
+            // an idle window wouldn't draw. After a scan that failed, that frame starts another.
+            let (ready, failed) = (ctx.clone(), ctx.clone());
+            let catalog = vectorcraft_text::FontDb::global().catalog();
+            catalog.notify_when_ready(move || ready.request_repaint());
+            catalog.notify_scan_failure(move || failed.request_repaint());
         }
         #[cfg(target_arch = "wasm32")]
         let _ = ctx;

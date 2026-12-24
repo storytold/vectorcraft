@@ -208,6 +208,15 @@ impl Session {
         if self.plugins_loading() && crate::waits_for_plugin_loads(id) {
             self.finish_plugin_loads();
         }
+        // Type laid out while the installed fonts were still being read is laid out in them, by the
+        // poll below, before a command that edits it or writes it out.
+        let waits = crate::waits_for_fonts(id);
+        if waits && crate::writes_artwork(id) && self.depth == 0 && !self.previewing {
+            self.finish_fonts()?;
+        } else if waits && self.awaits_fonts() {
+            vectorcraft_text::FontDb::global().wait_for_installed();
+        }
+        let _fonts = waits.then(|| vectorcraft_text::FontWait::current().waiting().enter());
         // A command, a step of a batch included, that leaves the active document with another
         // selection counts as a selection change ([`crate::DocState::selections`]), whichever way
         // it wrote the selection. The selections are compared by a summary that takes constant time.

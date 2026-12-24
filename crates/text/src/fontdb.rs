@@ -38,6 +38,7 @@ mod scan;
 mod stylistic_sets;
 mod traits;
 mod unavailable;
+mod wait;
 mod wanted;
 
 #[cfg(test)]
@@ -90,6 +91,7 @@ pub use unavailable::{
     CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, LACKING_GLYPHS_NOTE, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, UnavailableFonts,
     for_each_text,
 };
+pub use wait::{FontWait, FontWaitGuard};
 pub use wanted::{WantedFont, WantedFonts};
 
 /// Weak indexes of live file-font resources, by content hash (collisions checked by bytes) and id.
@@ -117,6 +119,10 @@ pub struct FontDb {
     /// never depends on what ran before them. The first lookup registers the bundled faces,
     /// read from the binary in place.
     catalog: Arc<Catalog>,
+    /// A catalog without fonts, for lookups that don't wait for the first scan ([`FontWait`]).
+    no_installed: std::sync::OnceLock<Arc<Catalog>>,
+    /// Whether a lookup was answered without the installed fonts ([`FontDb::answers_without_installed`]).
+    stood_in: std::sync::atomic::AtomicBool,
     /// Fonts files carried for their type ([`vectorcraft_doc::FileFonts`]): apart from the faces,
     /// so no family name, font menu, fallback or PostScript name lookup finds them.
     pub(super) file_faces: RwLock<FileFaces>,

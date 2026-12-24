@@ -183,10 +183,11 @@ impl Builder {
             return None;
         }
         let first = text.runs.first()?;
-        let mut obj = TextObject::point(Point::new(text.x, text.y), &first.text, style_of(first));
+        let unresolved = &mut self.doc.unresolved_fonts;
+        let mut obj = TextObject::point(Point::new(text.x, text.y), &first.text, style_of(first, unresolved));
         let [a, b, c, d] = text.axes;
         obj.xf = kurbo::Affine::new([a, b, c, d, text.x, text.y]);
-        obj.runs = text.runs.iter().map(|r| TextRun::new(r.text.clone(), style_of(r))).collect();
+        obj.runs = text.runs.iter().map(|r| TextRun::new(r.text.clone(), style_of(r, unresolved))).collect();
         if text.width > 0.5 && text.height > 0.5 && text.width.is_finite() && text.height.is_finite() {
             obj.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, text.width, text.height)) };
         }
@@ -194,13 +195,28 @@ impl Builder {
     }
 }
 
-fn style_of(run: &fh::TextRun) -> CharStyle {
+/// The family and style of the font a FreeHand file names `name`, in the style `requested`.
+pub(crate) fn freehand_font(name: &str, requested: &str) -> (String, String) {
+    let fonts = vectorcraft_text::FontDb::global();
+    fonts.by_postscript_name(name).unwrap_or_else(|| fonts.canonical(name, requested))
+}
+
+/// The style of `run`. While its font can't be looked up among the installed fonts, it keeps the
+/// name the file gives it, noted in `unresolved` ([`Document::unresolved_fonts`]).
+fn style_of(run: &fh::TextRun, unresolved: &mut Vec<(String, String)>) -> CharStyle {
     let mut style = CharStyle::default();
     if !run.font.is_empty() {
-        let fonts = vectorcraft_text::FontDb::global();
         // FreeHand stores the family name for this face. Its upright style is Light.
         let requested_style = if run.font.eq_ignore_ascii_case("BookmanITC Lt BT") { "Light" } else { &style.font_style };
-        (style.font_family, style.font_style) = fonts.by_postscript_name(&run.font).unwrap_or_else(|| fonts.canonical(&run.font, requested_style));
+        (style.font_family, style.font_style) = if vectorcraft_text::FontDb::global().answers_without_installed() {
+            let name = (run.font.clone(), requested_style.to_string());
+            if !unresolved.contains(&name) {
+                unresolved.push(name.clone());
+            }
+            name
+        } else {
+            freehand_font(&run.font, requested_style)
+        };
     }
     if run.size.is_finite() && run.size > 0.0 {
         style.size = run.size;

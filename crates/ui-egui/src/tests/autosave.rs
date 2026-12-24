@@ -317,6 +317,20 @@ fn a_drag_in_progress_holds_a_round() {
     round_waits_for("drag", |app| app.session.begin_interaction("Move").unwrap(), |app| app.session.cancel_interaction().unwrap());
 }
 
+/// Saving would keep the typing to lay the type out in the changed fonts, and so end it.
+#[test]
+fn typing_while_the_fonts_changed_holds_a_round() {
+    round_waits_for(
+        "typing",
+        |app| {
+            app.session.begin_interaction("Typing").unwrap();
+            app.session.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+            Session::new().execute("text.rescanFonts", &json!({})).unwrap();
+        },
+        |app| app.session.cancel_interaction().unwrap(),
+    );
+}
+
 #[test]
 fn a_file_another_app_changed_is_asked_about_and_cancel_leaves_it() {
     let d = dir("changed");

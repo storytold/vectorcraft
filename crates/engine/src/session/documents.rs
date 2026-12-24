@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use serde_json::Value;
-use vectorcraft_doc::{Node, NodeId, TextObject};
+use vectorcraft_doc::{Node, NodeId, TextObject, TextRun};
 use vectorcraft_render::effects::stroke;
 
 use super::{
@@ -559,6 +559,47 @@ impl Session {
         self.poll_fonts_with_selection_remap(true).1
     }
 
+    /// Whether an open document has type that may be laid out without the installed fonts, whose
+    /// first scan has not ended yet ([`vectorcraft_text::FontWait::not_waiting`]).
+    pub fn awaits_fonts(&self) -> bool {
+        vectorcraft_text::FontDb::global().stands_in()
+            && self.docs.iter().any(|st| text_trees(&st.doc).any(|tree| has_text_where(tree, &mut |_| true)))
+    }
+
+    /// Before the documents are written out: wait for the installed fonts when some type may be laid
+    /// out without them ([`Session::awaits_fonts`]), and lay out the type measured before the fonts
+    /// last changed ([`Session::poll_fonts`]). Typing that keeps the active document from it is kept
+    /// first, as one undo step; under another interaction, the document on show is laid out. While a
+    /// script, a plug-in call or a tool holds the documents, they stay as they are.
+    pub fn finish_fonts(&mut self) -> Result<()> {
+        if self.awaits_fonts() {
+            vectorcraft_text::FontDb::global().wait_for_installed();
+        }
+        self.poll_fonts();
+        if self.holds_type_layout() {
+            return Ok(());
+        }
+        if self.type_out_of_date() && cmd::typing_in_progress(self) {
+            cmd::settle_interaction(self)?;
+            self.poll_fonts();
+        }
+        if self.type_out_of_date() {
+            self.measure_type_in_fonts_now(false);
+        }
+        Ok(())
+    }
+
+    /// Whether the active document's type was measured before the fonts last changed. Laying it out
+    /// again waits while something is under way in it ([`Session::poll_fonts`]).
+    pub fn type_out_of_date(&self) -> bool {
+        self.active().is_some_and(|st| st.doc.type_measured.get() != cmd::fonts::generation())
+    }
+
+    /// Whether something under way needs every document's type left as it is.
+    fn holds_type_layout(&self) -> bool {
+        self.depth > 0 || self.holds_interaction() || self.script_running() || self.plugin_calls_open() || self.tool_busy()
+    }
+
     /// History restores its own selected objects. Keep the current Type frame until the
     /// history notification places its caret in the restored text. An ordinary batch that
     /// fails can still need the story range from before this poll.
@@ -637,7 +678,7 @@ impl Session {
         if self.docs.iter().all(|st| st.doc.type_measured.get() == now) {
             return (false, false, false);
         }
-        if self.depth > 0 || self.holds_interaction() || self.script_running() || self.plugin_calls_open() || self.tool_busy() {
+        if self.holds_type_layout() {
             return (false, true, false);
         }
         let before = remap_selection.then(|| cmd::font_reflow_selection(self)).flatten();
@@ -946,6 +987,10 @@ fn sets_in_any(t: &TextObject, names: &HashSet<String>) -> bool {
 fn measure_document(st: &mut DocState, now: u64) -> bool {
     // Outside a command, or for a document in the back, the limit set is not this document's.
     let _limit = vectorcraft_doc::canvas::CoordLimit::set(st.doc.coord_limit());
+    let resolves = !st.doc.unresolved_fonts.is_empty() && !vectorcraft_text::FontDb::global().answers_without_installed();
+    if resolves {
+        st.change_unsaved(|doc| resolve_fonts(Arc::make_mut(doc)));
+    }
     let mut trees = vec![];
     for (i, tree) in text_trees(&st.doc).enumerate() {
         let mut tree = tree.clone();
@@ -1028,7 +1073,36 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
         false
     });
     st.doc.type_measured.set(now);
-    changed || sampled_changed
+    resolves || changed || sampled_changed
+}
+
+/// Give the type of `doc` that still has a font name as its file gave it
+/// ([`Document::unresolved_fonts`]) the family and style reading the file now would give it.
+fn resolve_fonts(doc: &mut Document) {
+    let names: Vec<_> = std::mem::take(&mut doc.unresolved_fonts)
+        .into_iter()
+        .map(|(name, style)| {
+            let font = cmd::fileio::freehand_font(&name, &style);
+            (name, style, font)
+        })
+        .collect();
+    let font_of = |r: &TextRun| names.iter().find(|(name, style, _)| r.style.font_family == *name && r.style.font_style == *style);
+    let mut named = |t: &TextObject| t.runs.iter().any(|r| font_of(r).is_some());
+    let mut resolve = |t: &mut TextObject| {
+        for r in &mut t.runs {
+            if let Some((.., (family, style))) = font_of(r) {
+                r.style.font_family.clone_from(family);
+                r.style.font_style.clone_from(style);
+            }
+        }
+    };
+    for tree in text_trees_mut(doc) {
+        each_text_where(tree, &mut named, &mut resolve);
+    }
+    let art = doc.pattern_edit.iter_mut().filter_map(|e| e.original.as_mut()).flat_map(|p| p.art.iter_mut());
+    for tree in art {
+        each_text_where(tree, &mut named, &mut resolve);
+    }
 }
 
 /// Refresh what the Repeaters of `st`'s document store of their boundaries after `inputs` changed →

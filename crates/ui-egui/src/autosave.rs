@@ -226,12 +226,15 @@ pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
 }
 
 /// Whether something under way would be cut into by a save now. Typing (the Type tool's open
-/// interaction) is not: File → Save saves it too.
+/// interaction) is not: File → Save saves it too. Typing in a document to lay out again in changed
+/// fonts is: the save would end it ([`vectorcraft_engine::Session::finish_fonts`]).
 fn busy(app: &VectorcraftApp) -> bool {
     agents_can_act(app)
         || app.closing.is_some()
         || app.ui.recording.is_some()
         || app.session.plugin_calls_open()
+        || app.session.awaits_fonts()
+        || (app.session.typing_in_progress() && app.session.type_out_of_date())
         || crate::plugin_runs::any_running(app)
         || app.dialog_has_keys()
         || app.file_dialog_open()
