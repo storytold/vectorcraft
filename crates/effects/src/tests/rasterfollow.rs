@@ -1165,6 +1165,23 @@ fn a_transform_of_the_art_after_a_shadow_keeps_its_reference_point_in_the_group(
     }
 }
 
+/// The canvas draws the last 16 Rasterize effects of an object. One on white listed before them gives
+/// no box to clip to, and its room around the art is not counted for a later one on white.
+#[test]
+fn an_image_on_white_that_is_not_drawn_has_no_outline() {
+    let raster = |background: &str, room: u32| {
+        fx(crate::RASTERIZE, json!({"background": background, "addAround": room, "useDocumentResolution": false, "resolution": 72}))
+    };
+    let b = Rect::new(10.0, 10.0, 30.0, 40.0);
+    let outline = |effects: &[Effect]| crate::white_image_outline(effects, Some(b), 72.0, 7).map(|(path, _)| path.bounding_box());
+    let clear = |n: usize| vec![raster("transparent", 0); n];
+    let first_drawn = outline(&[vec![raster("white", 20)], clear(15)].concat()).unwrap();
+    assert!(first_drawn.x0 <= b.x0 - 20.0 && first_drawn.x1 >= b.x1 + 20.0, "{first_drawn:?}");
+    assert_eq!(outline(&[vec![raster("white", 20)], clear(16)].concat()), None);
+    let last = outline(&[vec![raster("white", 20)], clear(15), vec![raster("white", 0)]].concat()).unwrap();
+    assert!(last.x0 > b.x0 - 10.0 && last.x1 < b.x1 + 10.0, "{last:?}");
+}
+
 /// Raster effects after a Transform effect with Random on paint around the image too, which moves by
 /// the shares of the object's id in the group around it.
 #[test]
@@ -3105,7 +3122,14 @@ fn copies_of_area_type_in_perspective_leave_its_frame_out() {
             t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
         }
         let drawn = crate::reshape(None, &in_perspective(n), None).unwrap();
-        (paths_in(&drawn), shadows_in(&drawn).len())
+        // The letters of a copy that carries a shadow are one path, so their outlines are counted.
+        let mut outlines = 0;
+        drawn.walk(&mut |m| {
+            if let vectorcraft_doc::NodeKind::Path { path, .. } = &m.kind {
+                outlines += path.subpaths.len();
+            }
+        });
+        (outlines, shadows_in(&drawn).len())
     };
     let copies = || transform(json!({"moveH": 100, "copies": 1}));
     let (plain, _) = painted(vec![copies()]);
