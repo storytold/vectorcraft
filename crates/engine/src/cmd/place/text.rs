@@ -306,7 +306,7 @@ pub(super) fn area_text(mut story: Story, frame: Rect, setup: &vectorcraft_doc::
         if let Some(para) = story.paras.get_mut(i) {
             let first = para.first_line_indent;
             let start = if first < 0.0 { -(width + (-first).max(marker.style.size / 4.0)).max(LIST_HANGING_INDENT) } else { first - width + 0.001 };
-            para.first_line_indent = start.max(-MAX_PARA_DISTANCE);
+            para.first_line_indent = start.clamp(-MAX_PARA_DISTANCE, MAX_PARA_DISTANCE);
         }
     }
     if !story.runs.is_empty() {
@@ -406,14 +406,16 @@ mod tests {
 
     #[test]
     fn right_aligned_markers_keep_the_first_line_indent_in_its_range() {
-        let mut story = Story::plain("one\ntwo".into());
-        // With a hanging indent and without one.
-        story.paras = [-9.0, 0.0].map(|first_line_indent| vectorcraft_doc::ParaStyle { first_line_indent, ..Default::default() }).into();
+        let mut story = Story::plain("one\ntwo\n".into());
+        // A wide marker with a hanging indent and without one, and an empty list paragraph, which
+        // has no marker, at the greatest indent.
+        story.paras =
+            [-9.0, 0.0, MAX_PARA_DISTANCE].map(|first_line_indent| vectorcraft_doc::ParaStyle { first_line_indent, ..Default::default() }).into();
         let wide = vectorcraft_doc::TextRun::new("M".repeat(200), vectorcraft_doc::CharStyle { size: 100.0, ..Default::default() });
-        story.right_markers = vec![(0, wide.clone()), (1, wide)];
+        story.right_markers = vec![(0, wide.clone()), (1, wide), (2, marker("", vectorcraft_doc::CharStyle::default()))];
         let t = area_text(story, Rect::new(0.0, 0.0, 200.0, 200.0), &vectorcraft_doc::DocSetup::default());
         let indents: Vec<f64> = t.paragraph_styles().iter().map(|p| p.first_line_indent).collect();
-        assert_eq!(indents, [-MAX_PARA_DISTANCE; 2]);
+        assert_eq!(indents, [-MAX_PARA_DISTANCE, -MAX_PARA_DISTANCE, MAX_PARA_DISTANCE]);
     }
 
     #[test]

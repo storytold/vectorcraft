@@ -209,7 +209,8 @@ impl<'a> Drawings<'a> {
             "w:txbxContent" => found.boxes.push(n),
             "mc:AlternateContent" => self.alternate(n, space, found),
             "w:drawing" => {
-                let Some(frame) = n.elements().find(|c| matches!(c.name.as_str(), "wp:inline" | "wp:anchor")) else { return };
+                // Of several frames, Word shows the last one ([MS-OI29500] §2.1, on Part 1 §17.3.3.9).
+                let Some(frame) = n.elements().filter(|c| matches!(c.name.as_str(), "wp:inline" | "wp:anchor")).last() else { return };
                 if hidden(frame) {
                     found.unseen = true;
                 } else if let Some(data) = get(frame, "a:graphic").and_then(|g| get(g, "a:graphicData")) {
