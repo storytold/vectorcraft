@@ -916,6 +916,34 @@ fn a_plot_of_the_arts_bounds_places_a_plain_9_slice_instance_beside_one_with_an_
     }
 }
 
+/// An effect of an instance of a symbol with 9-slice guides places its result by the box of the
+/// symbol's whole art, its non-printing layer included, so the bounds keep that layer: without it
+/// they would miss the plotted art.
+#[test]
+fn a_plot_of_the_arts_bounds_keeps_the_layers_that_place_a_9_slice_instances_effect() {
+    use craft_geom::{Affine, Rect};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Document, Effect, LayerColor, Node, NodeKind, SymbolNineSlice};
+
+    let mut d = Document::new(400.0, 400.0);
+    let square = plot_rect(&mut d, Rect::new(10.0, 10.0, 30.0, 30.0), true);
+    let far = plot_rect(&mut d, Rect::new(300.0, 10.0, 320.0, 30.0), true);
+    let mut layer = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(0));
+    if let NodeKind::Layer { children, printable, .. } = &mut layer.kind {
+        *printable = false;
+        children.push(far);
+    }
+    plot_symbol(&mut d, "Panel", vec![square, Arc::new(layer)], false);
+    d.set_symbol_nine_slice("Panel", Some(SymbolNineSlice::default()));
+    let mut instance = plot_instance(&mut d, "Panel", Affine::IDENTITY);
+    instance.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"scaleH": 200.0}), visible: true });
+    plot_on_layer(&mut d, instance);
+    // The whole art's box runs from x 10 to 320, so x maps to 2x - 165 and the square starts at
+    // -145. Without the layer the box would end at 30, and the bounds would start at 0.
+    let b = super::export_art_bounds(&d, "hpgl").unwrap();
+    assert!((b.x0 + 145.0).abs() < 1e-6, "{b:?}");
+}
+
 /// The copies of a symbol that the bounds are measured on, for an instance's own effect and for the
 /// changes an instance makes to a dynamic symbol's art, never take the name of a symbol of the
 /// document, whatever characters its name holds.
