@@ -100,3 +100,40 @@ fn tiny_stretched_type_keeps_a_pattern_stroke_written_as_tiles() {
     assert!(canvas.ink() > 200, "the stroke shows on the canvas");
     assert_similar(&canvas, &render_artboard(&import(&report.bytes).unwrap()), 24.0, 0.003);
 }
+
+/// Type left of the page whose character stroke's miter spike reaches onto it is written, alone
+/// and in a group, a knockout group and a symbol. Without the stroke, the type is left out.
+#[test]
+fn type_whose_miter_spike_reaches_the_page_is_written() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Knockout, Symbol};
+
+    for mitered in [true, false] {
+        let stroke = if mitered { Paint::solid(Color::BLACK) } else { Paint::None };
+        let style = CharStyle { stroke, stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
+        // The wedge's tip is at x = -15 and the spike's point at about x = 13.
+        let t = vectorcraft_text::test_fonts::wedge_type(Point::new(-85.0, 60.0), style).unwrap();
+        for what in ["type", "group", "knockout group", "symbol"] {
+            let mut d = Document::new(200.0, 100.0);
+            let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t.clone())));
+            let n = match what {
+                "type" => text,
+                "symbol" => {
+                    d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(text) });
+                    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: craft_geom::Affine::IDENTITY })
+                }
+                _ => {
+                    let mut g = Node::group(d.alloc_id(), vec![Arc::new(text)]);
+                    g.knockout = if what == "group" { g.knockout } else { Knockout::On };
+                    g
+                }
+            };
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, n).unwrap();
+            let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
+            let mut written = 0;
+            back.walk(|n| written += usize::from(!n.is_container()));
+            assert_eq!(written > 0, mitered, "{what}: {written} objects");
+        }
+    }
+}
