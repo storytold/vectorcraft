@@ -1171,7 +1171,7 @@ impl Renderer {
                         None => {
                             let count = sym.art.count() as u64;
                             let placed =
-                                vectorcraft_doc::charge_symbol_art(&mut used, count, || (self.placed_art(&sym.art, *xf, false, Some(n)), count));
+                                vectorcraft_doc::charge_symbol_art(&mut used, count, || (self.placed_art(&sym.art, *xf, None, Some(n)), count));
                             if placed.is_some() {
                                 self.note_symbols_admitted(count);
                             }

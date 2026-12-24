@@ -332,21 +332,21 @@ const PSD_LAYERS: FormatOption = FormatOption {
     name: "layers",
     ty: "boolean",
     default: "true",
-    description: "write layers: each top-level layer a pixel layer with its opacity and blend mode (a background colour is a Background layer); false: one flat image, on white where transparent. The user and object slices are written either way",
+    description: "write layers: each top-level layer a pixel layer with its opacity and blend mode (a background colour is a Background layer); a layer holding objects that blend with the layers below it becomes a group of those objects, each a layer with its blend mode, and pixel layers of the art between them; a warning names the art whose blend modes the layers can't keep; false: one flat image, on white where transparent. The user and object slices are written either way",
 };
 
 const MAX_EDITABILITY: FormatOption = FormatOption {
     name: "maxEditability",
     ty: "boolean",
     default: "false",
-    description: "with layers: layers and sublayers become groups and every object a layer of its own, named as the Layers panel names it (text by its text); clipping, masked or knockout layers stay one layer",
+    description: "with layers: layers and sublayers become groups and every object a layer of its own, named as the Layers panel names it (text by its text); clipping, masked or knockout layers stay one layer, and so do groups, unless objects in them blend with the art below (see layers)",
 };
 
 const PRESERVE_TEXT: FormatOption = FormatOption {
     name: "preserveText",
     ty: "boolean",
     default: "false",
-    description: "with layers: horizontal and vertical point type in solid colors, with left-to-right paragraphs that set only their alignment, without strokes, effects or an appearance of its own, becomes editable type layers (with their pixels); a layer holding such type becomes a group of its type layers and pixel layers of the art between them, unless other art in it blends in a mode other than normal; refused with layers: false",
+    description: "with layers: horizontal and vertical point type in solid colors, with left-to-right paragraphs that set only their alignment, without strokes, effects or an appearance of its own, becomes editable type layers (with their pixels); a layer holding such type becomes a group of its type layers and pixel layers of the art between them, unless other art in it has a blend mode that a layer of its own can't keep; refused with layers: false",
 };
 
 const PSD_HIDDEN_LAYERS: FormatOption = FormatOption {
@@ -565,6 +565,8 @@ pub const FORMATS: &[Format] = &[
     reader("jpeg2000", "JPEG 2000", &["jpf", "jpx", "jp2", "j2k", "j2c", "jpc"], "image/jp2", true),
     // HEVC-coded HEIF still images, decoded to PNG; image sequences are not read.
     reader("heif", "HEIC/HEIF", &["heic", "heif"], "image/heic", true),
+    // AV1-coded AVIF still images, decoded to PNG; an image sequence opens as its still image.
+    reader("avif", "AVIF", &["avif"], "image/avif", true),
     // jxl-oxide reads a JPEG XL file's first frame, which is stored as PNG. Exports don't write it.
     reader("jxl", "JPEG XL", &["jxl"], "image/jxl", true),
     // `.cdr` drawings of versions 1 to 27 (`WL` files, RIFF files from version 3, and the ZIP packages of 14 on), read by
@@ -663,6 +665,7 @@ pub const OPEN_EXTS: &[&str] = &[
     "jpc",
     "heic",
     "heif",
+    "avif",
     "psd",
     "pdd",
     "psb",
@@ -709,7 +712,7 @@ pub const OPEN_EXTS: &[&str] = &[
 
 /// Extensions in [`OPEN_EXTS`] the packaging declares no type for: Photoshop documents belong to
 /// raster editors, so Finder and file managers don't offer a vector app for them, and there is no
-/// `.epsf`, `.ps`, Targa, PCX, Pixar, JPEG 2000, HEIC/HEIF, JPEG XL, `.cdr` or `.cmx` type, nor one for the `.pns`, `.dib`, `.rle` and `.jpe`
+/// `.epsf`, `.ps`, Targa, PCX, Pixar, JPEG 2000, HEIC/HEIF, AVIF, JPEG XL, `.cdr` or `.cmx` type, nor one for the `.pns`, `.dib`, `.rle` and `.jpe`
 /// names of PNG, BMP and JPEG files, or the JFIF names `.jfif`, `.jfi` and `.jif` of JPEG files
 /// (File › Open and Place still read them all). On Linux the desktop entry's EPS and JPEG types
 /// (shared-mime-info's) also cover `.epsf` and `.jpe`, so file managers offer VectorCraft for them.
@@ -717,7 +720,7 @@ pub const OPEN_EXTS: &[&str] = &[
 /// either.
 pub const UNASSOCIATED_EXTS: &[&str] = &[
     "psd", "pdd", "psb", "epsf", "ps", "pns", "dib", "rle", "jpe", "jfif", "jfi", "jif", "tga", "vda", "icb", "vst", "pcx", "pxr", "jpf", "jpx",
-    "jp2", "j2k", "j2c", "jpc", "heic", "heif", "jxl", "cdr", "cdt", "cmx", "pct", "pic", "pict", "cgm", "pcraft",
+    "jp2", "j2k", "j2c", "jpc", "heic", "heif", "avif", "jxl", "cdr", "cdt", "cmx", "pct", "pic", "pict", "cgm", "pcraft",
 ];
 
 /// The extension that picks each writable format when exporting (the format's first; PNG-8 shares
@@ -752,7 +755,7 @@ const WORD_EXTS: &[&str] = &["docx", "doc"];
 /// sets it ([`TEXT_EXTS`], [`RTF_EXTS`], [`DOCX_EXTS`] and [`DOC_EXTS`]).
 pub const TEXT_DOCUMENT_EXTS: &[&str] = &["txt", "rtf", "docx", "doc"];
 
-/// The Open and Place dialogs' filters of text, RTF and Word files, after the document formats.
+/// The Open and Place dialogs' filters of text, RTF and Word files.
 fn text_document_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
     [("Text", TEXT_EXTS), ("RTF", RTF_EXTS), ("Word", WORD_EXTS)].into_iter()
 }
@@ -796,6 +799,7 @@ pub const PLACE_EXTS: &[&str] = &[
     "jpc",
     "heic",
     "heif",
+    "avif",
     "psd",
     "pdd",
     "psb",
@@ -859,51 +863,67 @@ pub fn read_extensions(f: &Format) -> &'static [&'static str] {
 /// The built-in readable format of extension `ext` (any case, leading dot allowed): [`format`]'s
 /// when it reads, else the one [`READ_ALIASES`] gives it (`.dib` is BMP). Importer plug-ins are
 /// not looked at ([`importer_formats`]).
-/// DWG drawings are readable only in a build with a DWG decoder ([`vectorcraft_cad::dwg::DECODES`]).
+/// DWG drawings and AVIF images are readable only in a build with their decoder ([`Decoders`]).
 pub fn readable_format(ext: &str) -> Option<&'static Format> {
-    readable_format_in(ext, vectorcraft_cad::dwg::DECODES)
+    readable_format_in(ext, Decoders::BUILT)
 }
 
 /// The built-in format a file of extension `ext` is taken for ([`super::load::detect`]): [`readable_format`]'s,
-/// with DWG also in a build without a DWG decoder.
+/// with DWG and AVIF also in a build without their decoder.
 pub(crate) fn recognized_format(ext: &str) -> Option<&'static Format> {
-    readable_format_in(ext, true)
+    readable_format_in(ext, Decoders { dwg: true, avif: true })
 }
 
-/// [`readable_format`] in a build that decodes DWG drawings when `dwg`.
-fn readable_format_in(ext: &str, dwg: bool) -> Option<&'static Format> {
+/// The decoders that only some builds have.
+#[derive(Clone, Copy)]
+struct Decoders {
+    /// DWG drawings ([`vectorcraft_cad::dwg::DECODES`]).
+    dwg: bool,
+    /// AVIF images ([`super::avifread::DECODES`]).
+    avif: bool,
+}
+
+impl Decoders {
+    /// The decoders of this build.
+    const BUILT: Self = Self { dwg: vectorcraft_cad::dwg::DECODES, avif: super::avifread::DECODES };
+}
+
+/// [`readable_format`] in a build with `decoders`.
+fn readable_format_in(ext: &str, decoders: Decoders) -> Option<&'static Format> {
     let k = ext.trim_start_matches('.').to_ascii_lowercase();
     builtin(&k)
-        .filter(|f| reads_in(f, dwg))
+        .filter(|f| reads_in(f, decoders))
         .or_else(|| READ_ALIASES.iter().find(|(_, exts)| exts.contains(&k.as_str())).and_then(|(id, _)| builtin(id)))
 }
 
-/// Whether format `f` reads in this build: DWG drawings only where a DWG decoder is built in.
+/// Whether format `f` reads in this build: DWG drawings and AVIF images only where their decoder is
+/// built in.
 pub(crate) fn reads(f: &Format) -> bool {
-    reads_in(f, vectorcraft_cad::dwg::DECODES)
+    reads_in(f, Decoders::BUILT)
 }
 
-/// Whether format `f` reads in a build that decodes DWG drawings when `dwg`.
-fn reads_in(f: &Format, dwg: bool) -> bool {
-    f.read && (dwg || !reads_as_dwg(f.id))
+/// Whether format `f` reads in a build with `decoders`.
+fn reads_in(f: &Format, decoders: Decoders) -> bool {
+    f.read && (decoders.dwg || !reads_as_dwg(f.id)) && (decoders.avif || f.id != "avif")
 }
 
-/// `exts` less `.dwg`, `.dws` and `.dwt` in a build without a DWG decoder (`dwg` false).
-fn listed_in(exts: &[&'static str], dwg: bool) -> Vec<&'static str> {
-    exts.iter().copied().filter(|e| dwg || !matches!(*e, "dwg" | "dws" | "dwt")).collect()
+/// `exts` less `.dwg`, `.dws` and `.dwt` in a build without a DWG decoder, and less `.avif` in one
+/// without an AVIF decoder.
+fn listed_in(exts: &[&'static str], decoders: Decoders) -> Vec<&'static str> {
+    exts.iter().copied().filter(|e| (decoders.dwg || !matches!(*e, "dwg" | "dws" | "dwt")) && (decoders.avif || *e != "avif")).collect()
 }
 
-/// The extensions File › Open reads as a document in this build: [`OPEN_EXTS`], less `.dwg`, `.dws` and `.dwt` where
-/// no DWG decoder is built in ([`vectorcraft_cad::dwg::DECODES`]).
+/// The extensions File › Open reads as a document in this build: [`OPEN_EXTS`], less those whose
+/// decoder is not built in ([`Decoders`]).
 pub fn open_exts() -> &'static [&'static str] {
-    static EXTS: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| listed_in(OPEN_EXTS, vectorcraft_cad::dwg::DECODES));
+    static EXTS: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| listed_in(OPEN_EXTS, Decoders::BUILT));
     &EXTS
 }
 
-/// The extensions File › Place reads in this build: [`PLACE_EXTS`], less `.dwg` where no DWG
-/// decoder is built in ([`vectorcraft_cad::dwg::DECODES`]).
+/// The extensions File › Place reads in this build: [`PLACE_EXTS`], less those whose decoder is not
+/// built in ([`Decoders`]).
 pub fn place_exts() -> &'static [&'static str] {
-    static EXTS: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| listed_in(PLACE_EXTS, vectorcraft_cad::dwg::DECODES));
+    static EXTS: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| listed_in(PLACE_EXTS, Decoders::BUILT));
     &EXTS
 }
 
@@ -912,14 +932,17 @@ pub fn readable_format_for_name(name: &str) -> Option<&'static Format> {
     Some(extension(name)).filter(|e| !e.is_empty()).and_then(|e| readable_format(&e))
 }
 
-/// One dialog filter per readable format.
-fn format_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
-    format_filters_in(vectorcraft_cad::dwg::DECODES)
+/// One filter of an open dialog: its name and the extensions it lists.
+pub type DialogFilter = (&'static str, &'static [&'static str]);
+
+/// One dialog filter per readable format, in the order of [`FORMATS`].
+fn format_filters() -> impl Iterator<Item = DialogFilter> {
+    format_filters_in(Decoders::BUILT)
 }
 
-/// [`format_filters`] in a build that decodes DWG drawings when `dwg`.
-fn format_filters_in(dwg: bool) -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
-    FORMATS.iter().filter(move |f| reads_in(f, dwg)).map(|f| (f.label, read_extensions(f)))
+/// [`format_filters`] in a build with `decoders`.
+fn format_filters_in(decoders: Decoders) -> impl Iterator<Item = DialogFilter> {
+    FORMATS.iter().filter(move |f| reads_in(f, decoders)).map(|f| (f.label, read_extensions(f)))
 }
 
 /// Whether a file named `name` can only be opened, by an importer plug-in: an installed importer lists
@@ -1022,29 +1045,51 @@ pub fn open_extensions() -> &'static [&'static str] {
     importer_open_part().0
 }
 
+/// The key that sorts format names in dialogs: alphabetically, ignoring letter case.
+pub fn label_sort_key(label: &str) -> String {
+    label.to_lowercase()
+}
+
+/// `filters` in the order dialogs list them: the VectorCraft format, then the others by name
+/// ([`label_sort_key`]). Filters of one name keep their order.
+pub(super) fn in_dialog_order(filters: impl IntoIterator<Item = DialogFilter>) -> Vec<DialogFilter> {
+    let mut filters: Vec<DialogFilter> = filters.into_iter().collect();
+    // By extension: a plug-in can take the format's name but not its extension.
+    filters.sort_by_cached_key(|(label, exts)| (!exts.contains(&"vectorcraft"), label_sort_key(label)));
+    filters
+}
+
+/// File › Open's filters ([`open_filters_with`]) for the files the engine opens.
+pub fn open_filters() -> impl Iterator<Item = DialogFilter> {
+    open_filters_with([])
+}
+
 /// File › Open's filters: "All readable files" first ([`open_extensions`] with
-/// [`TEXT_DOCUMENT_EXTS`]), then one per readable format, then text, RTF and Word (`.docx` and
-/// `.doc`), then one per importer plug-in (under its name, with the extensions [`open_extensions`]
-/// takes from it), then swatch and graphic style libraries (which open in their library panels),
-/// Libraries panel libraries, flattener, PDF, print, perspective grid and export presets and
-/// composite fonts (imported), shortcut sets, scripts (checked without running them) and plug-ins
-/// (installed).
-pub fn open_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+/// [`TEXT_DOCUMENT_EXTS`]), then VectorCraft, then the other documents by name: the readable
+/// formats, text, RTF and Word (`.docx` and `.doc`) and one per importer plug-in (under its name,
+/// with the extensions [`open_extensions`] takes from it). The files that are not documents follow
+/// as a group of their own, by name: swatch and graphic style libraries (which open in their library
+/// panels), Libraries panel libraries, flattener, PDF, print, perspective grid and export presets and
+/// composite fonts (imported), shortcut sets, scripts (checked without running them), plug-ins
+/// (installed) and `others`, the ones only the caller opens.
+pub fn open_filters_with(others: impl IntoIterator<Item = DialogFilter>) -> impl Iterator<Item = DialogFilter> {
     let (_, all, importers) = importer_open_part();
-    std::iter::once(("All readable files", all)).chain(format_filters()).chain(text_document_filters()).chain(importers).chain(other_open_filters())
+    std::iter::once(("All readable files", all))
+        .chain(in_dialog_order(format_filters().chain(text_document_filters()).chain(importers)))
+        .chain(in_dialog_order(other_open_filters().chain(others)))
 }
 
-/// [`open_filters`] without the importer plug-ins: "All readable files" lists [`OPEN_EXTS`]. For
-/// open dialogs whose files the built-in readers read (New from Template, Load Styles, a document
-/// picked for its swatches, symbols, brushes or graphic styles).
-pub fn builtin_open_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
-    std::iter::once(("All readable files", open_exts())).chain(format_filters()).chain(other_open_filters())
+/// [`open_filters`] without text, RTF and Word files and the importer plug-ins: "All readable files"
+/// lists [`OPEN_EXTS`]. For open dialogs whose files the built-in readers read (New from Template,
+/// Load Styles, a document picked for its swatches, symbols, brushes or graphic styles).
+pub fn builtin_open_filters() -> impl Iterator<Item = DialogFilter> {
+    std::iter::once(("All readable files", open_exts())).chain(in_dialog_order(format_filters())).chain(in_dialog_order(other_open_filters()))
 }
 
-/// The open-dialog filters after the document formats: swatch and graphic style libraries,
-/// Libraries panel libraries, presets (perspective grid presets among them), composite fonts,
-/// shortcut sets, scripts and plug-ins.
-fn other_open_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+/// The open-dialog filters of files that are not documents, unsorted: swatch and graphic style
+/// libraries, Libraries panel libraries, presets (perspective grid presets among them), composite
+/// fonts, shortcut sets, scripts and plug-ins.
+fn other_open_filters() -> impl Iterator<Item = DialogFilter> {
     std::iter::once(("Swatch libraries", crate::cmd::swatchlib::LIBRARY_EXTS))
         .chain(std::iter::once(("Graphic Style Libraries", std::slice::from_ref(&vectorcraft_doc::style_libs::STYLES_EXT))))
         .chain(std::iter::once(("Libraries", crate::cmd::library::LIBRARY_EXTS)))
@@ -1071,12 +1116,15 @@ pub fn library_open_filters(
     std::iter::once((library_label, library_exts)).chain(builtin_open_filters().filter(move |f| f.0 != library_label))
 }
 
-/// File → Place dialog filters: "All placeable files", then one per placeable format, then text,
-/// RTF and Word (`.docx` and `.doc`).
-pub fn place_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
-    std::iter::once(("All placeable files", place_exts()))
-        .chain(format_filters().filter(|(_, exts)| exts.iter().all(|ext| PLACE_EXTS.contains(ext))))
-        .chain(text_document_filters())
+/// File → Place dialog filters: "All placeable files", then VectorCraft, then the other placeable
+/// formats, text, RTF and Word (`.docx` and `.doc`) by name.
+pub fn place_filters() -> impl Iterator<Item = DialogFilter> {
+    std::iter::once(("All placeable files", place_exts())).chain(in_dialog_order(placeable_filters()))
+}
+
+/// One dialog filter per built-in format File › Place reads, text, RTF and Word among them, unsorted.
+fn placeable_filters() -> impl Iterator<Item = DialogFilter> {
+    format_filters().filter(|(_, exts)| exts.iter().all(|ext| PLACE_EXTS.contains(ext))).chain(text_document_filters())
 }
 
 /// File › Place's part for the installed importer plug-ins whose manifests set `place`: the
@@ -1123,11 +1171,11 @@ fn importer_place_part() -> ImporterPart {
 
 /// File › Place's own dialog filters: [`place_filters`], with the extensions of the installed
 /// importer plug-ins that place their files in "All placeable files" and one filter per such
-/// importer after the others, under its name ([`places_with_importer`]). Pickers that relink an
-/// image use [`place_filters`].
-pub fn place_dialog_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+/// importer, under its name ([`places_with_importer`]) and sorted among the others. Pickers that
+/// relink an image use [`place_filters`].
+pub fn place_dialog_filters() -> impl Iterator<Item = DialogFilter> {
     let (all, importers) = importer_place_part();
-    std::iter::once(("All placeable files", all)).chain(place_filters().skip(1)).chain(importers)
+    std::iter::once(("All placeable files", all)).chain(in_dialog_order(placeable_filters().chain(importers)))
 }
 
 /// A format by id or extension (any case, leading dot allowed; `jpeg` finds `jpg`): a built-in
@@ -1307,29 +1355,47 @@ pub(super) fn formats(_: &mut Session, _: &Value) -> Result<Value> {
 }
 
 #[cfg(test)]
-mod dwg_listing_tests {
+mod decoder_listing_tests {
     use super::*;
+
+    const ALL: Decoders = Decoders { dwg: true, avif: true };
+
+    /// A build with every decoder lists `ext`; one with `without` lists none of `gone`, and every
+    /// other extension.
+    fn listed_only_with_its_decoder(ext: &'static str, without: Decoders, gone: &[&'static str]) {
+        assert_eq!(readable_format_in(ext, ALL).map(|f| f.id), Some(ext));
+        assert_eq!(listed_in(OPEN_EXTS, ALL), OPEN_EXTS);
+        assert_eq!(listed_in(PLACE_EXTS, ALL), PLACE_EXTS);
+        assert!(format_filters_in(ALL).any(|(_, exts)| exts.contains(&ext)));
+        for e in gone {
+            assert!(readable_format_in(e, without).is_none(), ".{e} is not readable");
+            assert!(!listed_in(OPEN_EXTS, without).contains(e), "File › Open does not list .{e}");
+            assert!(!listed_in(PLACE_EXTS, without).contains(e), "File › Place does not list .{e}");
+            assert!(format_filters_in(without).all(|(_, exts)| !exts.contains(e)), "no filter lists .{e}");
+        }
+        assert_eq!(listed_in(OPEN_EXTS, without).len(), OPEN_EXTS.len() - gone.len(), "every other extension stays");
+    }
 
     #[test]
     fn dwg_is_listed_only_in_a_build_that_decodes_it() {
-        assert_eq!(readable_format_in("dwg", true).map(|f| f.id), Some("dwg"));
-        assert_eq!(listed_in(OPEN_EXTS, true), OPEN_EXTS);
-        assert_eq!(listed_in(PLACE_EXTS, true), PLACE_EXTS);
-        assert!(format_filters_in(true).any(|(_, exts)| exts.contains(&"dwg")));
         // Without a decoder, nothing offers DWG drawings, standards files or templates.
-        for e in ["dwg", "dws", "dwt"] {
-            assert!(readable_format_in(e, false).is_none(), ".{e} is not readable");
-            assert!(!listed_in(OPEN_EXTS, false).contains(&e), "File › Open does not list .{e}");
-            assert!(!listed_in(PLACE_EXTS, false).contains(&e), "File › Place does not list .{e}");
-            assert!(format_filters_in(false).all(|(_, exts)| !exts.contains(&e)), "no filter lists .{e}");
-        }
-        assert!(readable_format_in("dxf", false).is_some(), "DXF still is");
-        let drawing_exts = OPEN_EXTS.iter().filter(|e| matches!(**e, "dwg" | "dws" | "dwt")).count();
-        assert_eq!(listed_in(OPEN_EXTS, false).len(), OPEN_EXTS.len() - drawing_exts, "every other extension stays");
+        let without = Decoders { dwg: false, avif: true };
+        listed_only_with_its_decoder("dwg", without, &["dwg", "dws", "dwt"]);
+        assert!(readable_format_in("dxf", without).is_some(), "DXF still is");
         // This build lists DWG exactly when it decodes it.
         let dwg = vectorcraft_cad::dwg::DECODES;
         assert_eq!(open_exts().contains(&"dwg"), dwg);
         assert_eq!(place_exts().contains(&"dwg"), dwg);
         assert_eq!(readable_format("dwg").is_some(), dwg);
+    }
+
+    #[test]
+    fn avif_is_listed_only_in_a_build_that_decodes_it() {
+        listed_only_with_its_decoder("avif", Decoders { dwg: true, avif: false }, &["avif"]);
+        let avif = super::super::avifread::DECODES;
+        assert_eq!(open_exts().contains(&"avif"), avif);
+        assert_eq!(place_exts().contains(&"avif"), avif);
+        assert_eq!(readable_format("avif").is_some(), avif);
+        assert_eq!(recognized_format("avif").map(|f| f.id), Some("avif"), "a file is still recognized, and refused with a message");
     }
 }

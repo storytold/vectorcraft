@@ -187,6 +187,41 @@ fn a_300_px_png_at_300_ppi_places_as_72_pt_centred_selected_and_undoable() {
     assert!(top_children(&s).is_empty(), "each Place is one undo step");
 }
 
+/// `parent` names the layer or group the art goes on top of, whatever is isolated; `replace`,
+/// `template` and an id that is no layer or group are refused with the document unchanged.
+#[test]
+fn parent_places_the_art_on_top_of_the_named_layer_or_group() {
+    let mut s = session();
+    let square = |s: &mut Session, x: f64| s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+    let inner = square(&mut s, 10.0);
+    s.execute("select.set", &json!({"ids": [inner]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].clone();
+    let other = square(&mut s, 40.0);
+    s.execute("select.set", &json!({"ids": [other]})).unwrap();
+    let isolated = s.execute("object.group", &json!({})).unwrap()["id"].clone();
+    s.execute("object.isolate", &json!({"id": isolated})).unwrap();
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#0000ff"/></svg>"##;
+    let layer = json!(s.doc().unwrap().doc.layers[0].id.0);
+    for parent in [&group, &layer] {
+        let r = place(&mut s, "art.svg", svg, json!({"parent": parent}));
+        let kids: Vec<u64> = node(&s, parent).children().unwrap().iter().map(|n| n.id.0).collect();
+        assert_eq!(kids.last(), r["ids"][0].as_u64().as_ref(), "{parent}");
+    }
+    assert_eq!(node(&s, &isolated).children().unwrap().len(), 1);
+    let before = s.doc().unwrap().doc.clone();
+    for (extra, message) in [
+        (json!({"parent": group, "template": true}), "drop parent"),
+        (json!({"parent": other}), "is not a layer or group"),
+        (json!({"parent": 999_999}), "no layer or group 999999"),
+    ] {
+        let mut p = file("art.svg", svg);
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let e = s.execute("file.place", &p).unwrap_err().to_string();
+        assert!(e.contains(message), "{extra}: {e}");
+        assert!(s.doc().unwrap().doc == before, "{extra}: the document changed");
+    }
+}
+
 #[test]
 fn rect_fits_the_art_inside_keeping_its_aspect() {
     let mut s = session();
@@ -1069,6 +1104,73 @@ fn placed_art_does_not_share_a_symbol_whose_pattern_moves() {
         }))
     });
     assert_eq!(fills, ["Dots 2"]);
+}
+
+/// The fill, brush and 3D graphic of a type path follow the names that the resources a placed file
+/// brings take in the document.
+#[test]
+fn placed_type_paths_use_the_resources_their_file_brings() {
+    let define = |s: &mut Session, size: f64| {
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": size, "height": 8})).unwrap();
+        let tile = s.doc().unwrap().selection.objects[0].0;
+        s.execute("object.pattern.make", &json!({"ids": [tile], "edit": false, "name": "Dots"})).unwrap();
+        s.execute("symbol.new", &json!({"name": "Star", "ids": [tile]})).unwrap();
+        s.execute("brush.new", &json!({"type": "calligraphic", "name": "Nib", "params": {"angle": 20, "roundness": 30, "size": size}})).unwrap();
+    };
+    let mut src = session();
+    define(&mut src, 8.0);
+    src.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let painted = src.doc().unwrap().selection.objects[0];
+    src.execute("paint.setFill", &json!({"swatch": "Dots"})).unwrap();
+    src.execute("brush.apply", &json!({"name": "Nib"})).unwrap();
+    src.execute("effect.apply", &json!({"effect": "threeD.extrude", "item": null})).unwrap();
+    src.execute("threeD.mapGraphic", &json!({"symbol": "Star"})).unwrap();
+    let area = json!({"x": 50, "y": 50, "area": {"width": 80, "height": 40}, "text": "Ink"});
+    let text = NodeId(src.execute("text.create", &area).unwrap()["id"].as_u64().unwrap());
+    // The type path alone uses the resources: the file holds no other object.
+    let d = Arc::make_mut(&mut src.doc_mut().unwrap().doc);
+    let appearance = (*d.node(painted).unwrap().appearance).clone();
+    let NodeKind::Text(t) = &mut d.node_mut(text).unwrap().kind else { panic!("not text") };
+    t.type_path_paint = Some(Box::new(appearance));
+    for layer in &mut d.layers {
+        Arc::make_mut(layer).children_mut().unwrap().retain(|child| child.id == text);
+    }
+    let bytes = serialize(&mut src, "vectorcraft");
+
+    let used = |s: &Session, placed: &Value| {
+        let mut found = None;
+        node(s, &placed["ids"][0]).walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                found = t.type_path_paint.as_deref().cloned();
+            }
+        });
+        let appearance = found.expect("the type path's appearance");
+        let Paint::Pattern { pattern, .. } = appearance.fill_paint() else { panic!("a pattern fill") };
+        let brush = appearance.stroke().and_then(|stroke| stroke.brush.clone()).expect("a brush");
+        (pattern, brush, vectorcraft_render::effects::appearance_graphic_symbols(&appearance))
+    };
+    // A document that defines the three names differently.
+    let mut s = session();
+    define(&mut s, 30.0);
+    // A field and an entry that this version does not read stay in the stored brush library.
+    let entries = |s: &Session| s.doc().unwrap().doc.unknown[vectorcraft_brush::DOC_KEY].as_array().unwrap().clone();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let stored = d.unknown.get_mut(vectorcraft_brush::DOC_KEY).unwrap().as_array_mut().unwrap();
+    stored[0]["extra"] = json!(7);
+    stored.push(json!({"name": "Later", "type": "later"}));
+    let before = entries(&s);
+    let placed = place(&mut s, "label.vectorcraft", &bytes, json!({"crop": "bounding"}));
+    assert_eq!(used(&s, &placed), ("Dots 2".into(), "Nib 2".into(), vec!["Star 2".to_string()]));
+    let after = entries(&s);
+    assert_eq!(after[..before.len()], before[..], "the stored brushes stay as they were");
+    assert_eq!(after[before.len()..].iter().map(|b| &b["name"]).collect::<Vec<_>>(), ["Nib 2"]);
+    // A document without them gets the definitions.
+    let mut fresh = session();
+    let placed = place(&mut fresh, "label.vectorcraft", &bytes, json!({"crop": "bounding"}));
+    assert_eq!(used(&fresh, &placed), ("Dots".into(), "Nib".into(), vec!["Star".to_string()]));
+    let doc = &fresh.doc().unwrap().doc;
+    assert!(doc.pattern("Dots").is_some() && doc.symbols.iter().any(|symbol| symbol.name == "Star"));
+    assert_eq!(fresh.execute("brush.get", &json!({"name": "Nib"})).unwrap()["size"], json!(8.0));
 }
 
 #[test]

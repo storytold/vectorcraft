@@ -12,9 +12,9 @@ use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::clipnest::{Clip, Drawn, MAX_NEST, deep_clips};
 use vectorcraft_doc::pattern::PatternDef;
-use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, FillLayer, LineCap, LineJoin, Node, NodeId, NodeKind, StrokeLayer};
+use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, FillLayer, LineCap, LineJoin, Node, NodeId, NodeKind, OpacityMask, StrokeLayer};
 
-use super::interp::{Interp, MAX_GSAVE, matrix_obj};
+use super::interp::{Interp, MAX_GSAVE, Spare, matrix_obj};
 use super::obj::{DictRef, Key, Obj, Op, PsError, Res, Shared, clamp_between, ps_err};
 
 mod ops;
@@ -49,8 +49,12 @@ const MAX_HIVAL: usize = 4095;
 pub(crate) const MAX_PATH: usize = 1 << 20;
 /// Most path elements drawn in all (each object's clips and groups counting as elements too).
 const MAX_DRAWN: usize = 1 << 24;
-/// Samples taken of a shading function that isn't a plain interpolation.
+/// Samples taken of a shading function that isn't a plain interpolation, or whose colours aren't
+/// because of the tint transform of its inks.
 const SHADING_SAMPLES: usize = 32;
+/// What one file's gradients in several inks may spend on the colours between their stops, apart
+/// from the budget of the program: past it, they keep only their own stops, with a warning.
+const CURVE_BUDGET: Spare = Spare { ops: 5_000_000, memory: 1 << 26 };
 /// Most bounds of a stitched linear function that become a gradient's stops (two where the pieces
 /// don't meet): past it, the function is sampled like any other (each stop evaluates the whole
 /// function).
@@ -73,3 +77,4 @@ const NESTED_PATTERNS: &str = "patterns nested too deeply are filled with mid-gr
 pub(crate) const MAX_APART: u32 = 8;
 const UNKNOWN_FUNCTIONS: &str = "shadings whose functions are of an unknown type are filled with their middle colour";
 const UNKNOWN_SHADINGS: &str = "shadings of an unknown type were left out";
+pub(super) const CURVES_CUT: &str = "gradients in several inks may differ in color between their stops";
