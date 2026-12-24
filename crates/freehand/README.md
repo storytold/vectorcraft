@@ -21,6 +21,7 @@ per inch, with every transform composed. It does not write FreeHand files.
 | Text blocks (`TextColumn`, `TextInPath`) | text, best effort: string, font name, size, box, orientation, scale and colour |
 | Text on a path (`TFOnPath`), in versions 9 to 11 | type on a path, from the start of the path its property `0x13D1` names, with the same text attributes. The path is taken through the text's own transform |
 | Symbol instances | the symbol's artwork, with the instance matrix |
+| Placed images whose file is stored in the drawing (`ImageImport`) | embedded images, with their size, scale, rotation, skew and reflection. The picture keeps its own colors: a color given to a black-and-white or gray image is left off, with a warning. A photo's orientation tag does not turn it in its box, which is VectorCraft's own rule |
 
 Y-up page space is flipped so each page's top-left is the artboard's origin.
 
@@ -28,10 +29,12 @@ Y-up page space is flipped so each page's top-left is the artboard's origin.
 
 These are skipped or approximated. Each kind is named once in the warnings, with a count.
 
-Files with text effects (`TextEffs`), and FreeHand 8 files with a placed image (`ImageImport`) or
-text on a path (`PathTextLineInfo`), are refused, because the size of those records is not confirmed.
+Files with text effects (`TextEffs`), and FreeHand 8 files with text on a path
+(`PathTextLineInfo`), are refused, because the size of those records is not confirmed.
 So are FreeHand 8 and 9 files with a contour gradient (`ContourFill`, `NewContourFill`).
-Other placed images (`ImageImport`, `SwfImport`) are left out. Tile fills are left unfilled. Pattern
+Placed images are left out when the drawing only links to them, when they have no size, or when
+they are damaged or in a format VectorCraft does not read. A shape filled with such an image shows
+its own fill. Placed Flash movies (`SwfImport`) are left out. Tile fills are left unfilled. Pattern
 fills and pattern strokes become their solid colour. Procedure (custom) paints and PostScript
 paints become a solid colour. Lens fills become a flat colour (or nothing, for magnify and
 invert). Conic gradients become linear. Contour gradients become radial. Tapered gradients
@@ -106,7 +109,6 @@ decompressor diagnostic:
 * `the FreeHand file has a record whose size is not known`
 * `the FreeHand file has text on a path, which cannot be read from this FreeHand version`
 * `the FreeHand file has text effects, which cannot be read`
-* `the FreeHand file has a placed image, which cannot be read from this FreeHand version`
 * `the FreeHand file has a contour gradient, which cannot be read from this FreeHand version`
 * `unsupported FreeHand version {n}: VectorCraft opens FreeHand 8 to MX (11); open it in a newer FreeHand and save, or export it as EPS, PDF or AI`
 
@@ -132,6 +134,9 @@ checked by inspecting existing files locally. All fixtures checked into this rep
 * **Checked locally, not committed.** The reader was checked against FreeHand 9 files, one
   FreeHand 10 file and a collection of MX files their owners supplied for local testing. Those
   files are not in this repository.
+* **Placed images.** The record layout, version 8 included, is in the same reference. It was
+  checked against a placed bitmap in one FreeHand 9 file. No version 8, 10 or 11 file with a
+  placed image was available to check.
 
 ## Validation
 
@@ -173,7 +178,10 @@ are decoded once per source record. Each instance keeps its transform and overri
 A compound path's children spend the same object budget and the same geometry budget
 as any other path, before their points are allocated. Layer names, gradient stops and dash arrays share an additional attribute byte budget of 256 MiB. The text budget covers expanded text,
 run metadata and storage needed to resolve UTF-16 offsets. A spent budget keeps the runs
-already read.
+already read. The files of placed images share 256 MiB when they are joined from their pieces, and a
+file that several images show is joined once. The engine decodes each file once, and the images of
+one drawing share an allowance of decoded pixels (`IMAGE_BYTES`). An image past either budget is
+left out with a warning.
 Record-graph cycles,
 a symbol whose art contains that symbol, style chains and group nesting stop at 64 levels in
 this crate; the engine then merges anything past its own document depth, the same way it does

@@ -796,6 +796,17 @@ proptest! {
         prop_assert!(pdf.is_ok(), "{:?}", pdf.err());
         prop_assert_eq!(lines, if text.is_empty() { vec![] } else { vec![text] });
     }
+
+    // Whatever the placed file holds, the drawing around it opens.
+    #[test]
+    fn freehand_placed_files_render_and_export(file in prop::collection::vec(any::<u8>(), 0..256), bmp in any::<bool>(), version in 8u8..=11) {
+        let mut file = file;
+        if bmp {
+            file.splice(0..0, *b"BM");
+        }
+        let bytes = vectorcraft_freehand::synth::placed_image(&file, version);
+        prop_assert_eq!(freehand_artboards("FreeHand placed file", &bytes)?, Some(1));
+    }
 }
 
 /// Run the same import, render and export checks for every input. Damaged files
@@ -879,7 +890,7 @@ fn freehand_cubics(items: &[vectorcraft_freehand::Item]) -> usize {
             vectorcraft_freehand::Item::Group(kids) => freehand_cubics(kids),
             vectorcraft_freehand::Item::ClipGroup { clip, children } => freehand_path_cubics(clip) + freehand_cubics(children),
             vectorcraft_freehand::Item::Path(path) | vectorcraft_freehand::Item::Compound(path) => freehand_path_cubics(path),
-            vectorcraft_freehand::Item::Text(_) => 0,
+            vectorcraft_freehand::Item::Text(_) | vectorcraft_freehand::Item::Image(_) => 0,
         })
         .sum()
 }

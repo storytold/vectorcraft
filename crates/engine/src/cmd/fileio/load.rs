@@ -222,7 +222,7 @@ fn image_format(f: craft_image_codecs::Format) -> Option<&'static Format> {
 
 /// The image's size and the bytes a pixel of it takes decoded, from its header
 /// ([`vectorcraft_doc::decode::decoded_layout`]), for bytes in a format craft-image-codecs tells.
-fn header_layout(bytes: &[u8]) -> Option<(craft_image_codecs::Format, u32, u32, u64)> {
+pub(super) fn header_layout(bytes: &[u8]) -> Option<(craft_image_codecs::Format, u32, u32, u64)> {
     let format = craft_image_codecs::detect(bytes)?;
     let (w, h, per_pixel) = vectorcraft_doc::decode::decoded_layout(bytes, format)?;
     Some((format, w, h, per_pixel))

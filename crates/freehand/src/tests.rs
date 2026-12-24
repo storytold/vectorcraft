@@ -274,7 +274,7 @@ fn count_cubics(items: &[Item]) -> usize {
             Item::Group(kids) => count_cubics(kids),
             Item::ClipGroup { clip, children } => path_cubics(clip) + count_cubics(children),
             Item::Path(path) | Item::Compound(path) => path_cubics(path),
-            Item::Text(_) => 0,
+            Item::Text(_) | Item::Image(_) => 0,
         })
         .sum()
 }
@@ -285,7 +285,7 @@ fn count_paths(items: &[Item]) -> usize {
         .map(|item| match item {
             Item::Path(_) => 1,
             Item::Group(kids) | Item::ClipGroup { children: kids, .. } => count_paths(kids),
-            Item::Compound(_) | Item::Text(_) => 0,
+            Item::Compound(_) | Item::Text(_) | Item::Image(_) => 0,
         })
         .sum()
 }
@@ -501,7 +501,7 @@ fn has_path(items: &[Item]) -> bool {
     items.iter().any(|item| match item {
         Item::Path(_) => true,
         Item::Group(kids) | Item::ClipGroup { children: kids, .. } => has_path(kids),
-        Item::Compound(_) | Item::Text(_) => false,
+        Item::Compound(_) | Item::Text(_) | Item::Image(_) => false,
     })
 }
 
@@ -654,7 +654,7 @@ fn text_of(doc: &crate::Document) -> String {
                     }
                 }
                 Item::Group(kids) | Item::ClipGroup { children: kids, .. } => walk(kids, out),
-                Item::Path(_) | Item::Compound(_) => {}
+                Item::Path(_) | Item::Compound(_) | Item::Image(_) => {}
             }
         }
     }
@@ -724,6 +724,27 @@ fn text_on_a_path_in_freehand_8_is_refused_by_name() {
     assert_eq!(message(&synth::text_on_path("Curved", 8)), "the FreeHand file has text on a path, which cannot be read from this FreeHand version");
 }
 
+/// The triangle is stored after the image, so it only comes back right when the reader took the
+/// whole image record.
+#[test]
+fn a_placed_image_keeps_its_file_and_its_place_in_every_version() {
+    let file: Vec<u8> = (0..=99).collect();
+    for version in 8..=11u8 {
+        let doc = read(&synth::placed_image(&file, version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        assert!(doc.warnings.is_empty(), "v{version}: {:?}", doc.warnings);
+        let [Item::Image(image), Item::Group(kids), Item::Path(triangle)] = doc.layers[0].items.as_slice() else {
+            panic!("v{version}: {:?}", doc.layers)
+        };
+        assert_eq!(*image.file, *file, "v{version}: the pieces are joined in the order of the list");
+        let corners = |image: &Image| [image.origin, image.right, image.down];
+        assert_eq!(corners(image), [[50.0, 170.0], [0.0, -40.0], [30.0, 0.0]], "v{version}");
+        let [Item::Image(again)] = kids.as_slice() else { panic!("v{version}: {kids:?}") };
+        assert_eq!(corners(again), [[110.0, 170.0], [0.0, -40.0], [30.0, 0.0]], "v{version}");
+        assert!(std::sync::Arc::ptr_eq(&image.file, &again.file), "v{version}: both share the file");
+        assert_eq!(triangle.subpaths[0].start, [0.0, 200.0], "v{version}");
+    }
+}
+
 /// FreeHand 8 stores the record stream raw. Its length is the data block after the 12-byte header.
 fn raw_stream_len(bytes: &[u8]) -> usize {
     let Some(head) = bytes.get(8..12) else { return 0 };
@@ -734,7 +755,7 @@ fn raw_stream_len(bytes: &[u8]) -> usize {
 #[test]
 fn fuzz_seeds_have_complete_drawing_containers() {
     let seeds = synth::fuzz_seeds();
-    assert_eq!(seeds.len(), 12);
+    assert_eq!(seeds.len(), 13);
     for (name, bytes) in seeds {
         assert!(has_drawing_structure(&bytes), "{name}");
     }

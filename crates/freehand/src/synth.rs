@@ -845,6 +845,104 @@ pub fn demo() -> Vec<u8> {
     demo_at(9)
 }
 
+/// A 200 by 200 pt page with the image file `file` placed twice, and one triangle stored after the
+/// image, in the layout of FreeHand `version` (8, 9, 10 or 11). The picture is 40 by 30 pt and
+/// turned a quarter to the left: its top-left corner is 50 pt from the left of the page and 170 pt
+/// from the top. A group repeats it 60 pt to the right. The file is cut into pieces of 32 bytes,
+/// stored last piece first.
+pub fn placed_image(file: &[u8], version: u8) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+    records.push(("MName".into(), mname("pages")));
+    records.push(("MName".into(), mname("Ink")));
+    let mut pieces: Vec<u32> = file.rchunks(32).map(|piece| push(&mut records, "Data", data(piece))).collect();
+    pieces.reverse();
+    let data = push(&mut records, "DataList", data_list(&pieces, file.len()));
+    let turn = push(&mut records, "Xform", matrix_at([0.0, -1.0, 100.0, 1.0, 0.0, 20.0], version));
+    let image = push(&mut records, "ImageImport", image_import(data, turn, [10.0, 20.0, 40.0, 30.0], version));
+    let triangle = push(&mut records, "Path", path(0, 1, &[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]));
+    let shift = push(&mut records, "Xform", xform_at(60.0, 0.0, version));
+    let again = push(&mut records, "MList", list(&[image]));
+    let group = push(&mut records, "Group", group(again, shift));
+    let layer_list = push(&mut records, "MList", list(&[image, group, triangle]));
+    let layer = push(&mut records, "Layer", layer(layer_list, 2));
+    let layers = push(&mut records, "MList", list(&[layer]));
+    let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 200.0, 200.0));
+    let pages = push(&mut records, "MList", list(&[page_id]));
+    let props = push(&mut records, "PropLst", prop_list(1, pages));
+    let block_id = push(&mut records, "Block", block_at(layers, layer, version));
+    pack_at(&records, block_id, props, version)
+}
+
+/// `piece` in a Data record, which is padded to whole 4-byte blocks.
+fn data(piece: &[u8]) -> Vec<u8> {
+    let blocks = piece.len().div_ceil(4);
+    let mut w = Buf(Vec::new());
+    w.u16(u16::try_from(blocks).unwrap_or(0));
+    w.u32(u32::try_from(piece.len()).unwrap_or(0));
+    w.0.extend_from_slice(piece);
+    w.zeros(blocks * 4 - piece.len());
+    w.0
+}
+
+fn data_list(pieces: &[u32], size: usize) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    w.u16(u16::try_from(pieces.len()).unwrap_or(0));
+    w.u32(u32::try_from(size).unwrap_or(0));
+    w.u32(0);
+    for id in pieces {
+        w.id(*id);
+    }
+    w.0
+}
+
+/// `m11, m12, m13, m21, m22, m23` with all six numbers stored.
+fn matrix_at([a, b, x, c, d, y]: [f64; 6], version: u8) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    if version <= 8 {
+        w.zeros(2);
+    } else {
+        w.u8(0x03);
+        w.u8(0x60);
+    }
+    for v in [a, c, b, d, x, y] {
+        w.fixed(v);
+    }
+    if version <= 8 {
+        w.zeros(26);
+    } else {
+        // The reader skips the inverse, so an identity stands in for it.
+        w.u8(0x04);
+        w.u8(0);
+    }
+    w.0
+}
+
+fn image_import(data: u32, xform: u32, b: [f64; 4], version: u8) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    w.id(0);
+    w.id(0);
+    w.zeros(8);
+    if version > 8 {
+        w.id(0);
+    }
+    w.id(data);
+    w.id(0);
+    w.id(xform);
+    for v in b {
+        w.fixed(v);
+    }
+    // No byte is zero, so a reader that takes a different size misreads the next record.
+    w.0.extend_from_slice(&[0x5A; 18]);
+    if version > 8 {
+        w.0.extend_from_slice(b"BMP\0");
+    }
+    if version >= 11 {
+        w.0.extend_from_slice(&[0x5A; 2]);
+    }
+    w.0
+}
+
 /// A FreeHand 8 Data record whose opaque bytes match the positional PICT probe.
 /// Returns an error when the supplied picture cannot fit the record's 16-bit block count.
 pub fn with_pict_header(picture: &[u8]) -> Result<Vec<u8>, &'static str> {
@@ -879,6 +977,7 @@ pub fn fuzz_seeds() -> Vec<(String, Vec<u8>)> {
         ("many-paths.fh".into(), many_paths(32, 4)),
         ("compound-children.fh".into(), compound_children(32, 4)),
         ("text-on-path.fh".into(), text_on_path("Curved", 9)),
+        ("placed-image.fh".into(), placed_image(b"any image file", 9)),
     ]);
     seeds
 }

@@ -2,12 +2,13 @@
 //! already baked in. One FreeHand point is one document point (1/72 inch).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use kurbo::{Affine, CubicBez, ParamCurveExtrema, Point, Rect, Vec2};
 
 use crate::Error;
 use crate::container::{self, Limits};
-use crate::records::{ColorRec, FillRec, GradNote, IDENTITY, Matrix, Node3, Prop, RawFile, Rec, ShapeRec, StrokeRec, TextRec};
+use crate::records::{ColorRec, FillRec, GradNote, IDENTITY, ImageRec, Matrix, Node3, Prop, RawFile, Rec, ShapeRec, StrokeRec, TextRec};
 
 /// Red, green, blue and alpha, each 0…1.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -97,14 +98,34 @@ pub struct Text {
     pub path: Option<Subpath>,
 }
 
+/// A placed image whose file is stored in the drawing. The picture fills the parallelogram that
+/// starts at `origin`, its top-left corner, and has the sides `right` and `down`, in y-down points.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Image {
+    pub origin: [f64; 2],
+    pub right: [f64; 2],
+    pub down: [f64; 2],
+    /// The solid fill of the picture's style. FreeHand draws a black-and-white or gray picture in
+    /// this color.
+    pub color: Option<Rgba>,
+    /// The image file as it was placed, in its own format. This crate does not decode it. Every
+    /// instance of one stored file shares the same bytes.
+    pub file: Arc<[u8]>,
+}
+
 /// One object on a layer, back to front within its parent.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
     Group(Vec<Item>),
-    ClipGroup { clip: Path, children: Vec<Item> },
+    /// `clip` cuts `children`. Its own fill is what the shape shows when no child can be drawn.
+    ClipGroup {
+        clip: Path,
+        children: Vec<Item>,
+    },
     Compound(Path),
     Path(Path),
     Text(Text),
+    Image(Image),
 }
 
 /// A layer. Visibility 3 is shown. Any other value is kept, with its objects, and marked hidden.
@@ -176,6 +197,9 @@ struct Builder<'a> {
     budget: usize,
     /// Bytes still allowed for expanded text. Starts at `Limits::max_decompressed`.
     text_budget: usize,
+    /// Bytes still allowed for image files joined from their pieces. Starts at
+    /// `Limits::max_decompressed`.
+    image_budget: usize,
     attribute_bytes: usize,
     /// Cubic segments still allowed. Starts at `Limits::max_geometry`.
     geometry: usize,
@@ -187,6 +211,8 @@ struct Builder<'a> {
     style_parts: HashMap<u32, StylePick>,
     styles: HashMap<u32, (u32, u32, u32)>,
     text_styles: HashMap<u32, (&'a str, f64, Rgba)>,
+    /// Image files by the id of their data list, or why one could not be read.
+    images: HashMap<u32, Result<Arc<[u8]>, &'static str>>,
     stack: Vec<u32>,
     mask_only: bool,
     /// Top left of the first page, where text that has lost its path is placed.
@@ -205,6 +231,8 @@ impl<'a> Builder<'a> {
             budget: limits.max_items,
             // Expanded text, style runs and scratch storage, charged before allocation.
             text_budget: limits.max_decompressed,
+            // A data list can name one piece many times, so the joined size is charged.
+            image_budget: limits.max_decompressed,
             attribute_bytes: limits.max_decompressed,
             // Cubic segments still allowed across every path and shape. A shared path
             // record is charged again each time its geometry is built.
@@ -215,6 +243,7 @@ impl<'a> Builder<'a> {
             style_parts: HashMap::new(),
             styles: HashMap::new(),
             text_styles: HashMap::new(),
+            images: HashMap::new(),
             stack: Vec::new(),
             mask_only: false,
             corner: [0.0, 0.0],
@@ -408,8 +437,9 @@ impl<'a> Builder<'a> {
                 Ok(out)
             }
             Step::Text(text) => Ok(self.text_item(id, text, matrix)?.into_iter().collect()),
-            Step::Image => {
-                self.note("placed images were left out");
+            Step::Image(image) => Ok(self.image_item(image, matrix)?.into_iter().collect()),
+            Step::Movie => {
+                self.note("placed Flash movies were left out");
                 Ok(Vec::new())
             }
             Step::Guides => {
@@ -436,7 +466,8 @@ impl<'a> Builder<'a> {
             Some(Rec::SymbolInstance { class, matrix }) => Step::Symbol { class: *class, matrix: *matrix },
             Some(Rec::Blend { lists }) => Step::Blend(*lists),
             Some(Rec::Text(text)) => Step::Text(text),
-            Some(Rec::Image) => Step::Image,
+            Some(Rec::Image(image)) => Step::Image(*image),
+            Some(Rec::Movie) => Step::Movie,
             Some(_) if self.raw.name(id) == "Guides" => Step::Guides,
             Some(_) => {
                 let n = self.raw.name(id);
@@ -592,7 +623,6 @@ impl<'a> Builder<'a> {
             return Ok(plain(path));
         }
         let mut clip = path;
-        clip.fill = Fill::None;
         let outline = if let Some(stroke) = clip.stroke.take() {
             self.charge_geometry(path_segments(&clip))?;
             Some(Path { subpaths: clip.subpaths.clone(), even_odd: clip.even_odd, fill: Fill::None, stroke: Some(stroke) })
@@ -614,6 +644,67 @@ impl<'a> Builder<'a> {
         let group = *group;
         let local = sane(local, self);
         self.one(group, mul(matrix, local))
+    }
+
+    /// A placed image, or a warning that says why it was left out.
+    fn image_item(&mut self, image: ImageRec, matrix: Matrix) -> Result<Option<Item>, Error> {
+        let m = mul(matrix, self.xform(image.xform));
+        let [left, bottom, width, height] = image.b;
+        let origin = apply(m, [left, bottom + height]);
+        let right = [m[0] * width, m[3] * width];
+        let down = [-m[1] * height, -m[4] * height];
+        // The cross product is the area of the drawn parallelogram.
+        let area = (right[0] * down[1] - right[1] * down[0]).abs();
+        let finite = origin.iter().chain(&right).chain(&down).all(|v| v.is_finite());
+        if !finite || width <= 0.0 || height <= 0.0 || area <= 0.0 {
+            self.note("placed images without a size were left out");
+            return Ok(None);
+        }
+        let file = match self.image_file(image.data) {
+            Ok(file) => file,
+            Err(why) => {
+                self.note(why);
+                return Ok(None);
+            }
+        };
+        let (fill, ..) = self.styles(image.style)?;
+        let color = match self.raw.get(fill) {
+            Some(Rec::Fill(FillRec::Solid(color))) => self.rgba(*color, 0),
+            _ => None,
+        };
+        Ok(Some(Item::Image(Image { origin, right, down, color, file })))
+    }
+
+    /// The image file `list` holds, joined from its pieces once however often it is drawn.
+    fn image_file(&mut self, list: u32) -> Result<Arc<[u8]>, &'static str> {
+        if let Some(found) = self.images.get(&list) {
+            return found.clone();
+        }
+        let found = self.join_pieces(list);
+        self.images.insert(list, found.clone());
+        found
+    }
+
+    fn join_pieces(&mut self, list: u32) -> Result<Arc<[u8]>, &'static str> {
+        let Some(Rec::DataList(ids)) = self.raw.get(list) else {
+            return Err("placed images whose file is not stored in the drawing were left out");
+        };
+        let pieces: Option<Vec<&[u8]>> = ids
+            .iter()
+            .map(|&id| match self.raw.get(id) {
+                Some(Rec::Data(bytes)) => Some(bytes.as_slice()),
+                _ => None,
+            })
+            .collect();
+        let Some(pieces) = pieces.filter(|pieces| pieces.iter().any(|piece| !piece.is_empty())) else {
+            return Err("placed images with missing data were left out");
+        };
+        let size = pieces.iter().fold(0usize, |sum, piece| sum.saturating_add(piece.len()));
+        if size > self.image_budget {
+            return Err("placed images past the safety limit were left out");
+        }
+        self.image_budget -= size;
+        Ok(pieces.concat().into())
     }
 
     fn text_item(&mut self, id: u32, text: &TextRec, matrix: Matrix) -> Result<Option<Item>, Error> {
@@ -1530,6 +1621,7 @@ fn has_drawable(items: &[Item]) -> bool {
         Item::Group(kids) | Item::ClipGroup { children: kids, .. } => has_drawable(kids),
         Item::Path(path) | Item::Compound(path) => !path.subpaths.is_empty() && (!matches!(path.fill, Fill::None) || path.stroke.is_some()),
         Item::Text(text) => text.runs.iter().any(|run| !run.text.is_empty()),
+        Item::Image(_) => true,
     })
 }
 
@@ -1554,7 +1646,8 @@ enum Step<'a> {
     Symbol { class: u32, matrix: Matrix },
     Blend([u32; 3]),
     Text(&'a TextRec),
-    Image,
+    Image(ImageRec),
+    Movie,
     Guides,
     Other(String),
     Missing,
@@ -1831,6 +1924,93 @@ mod tests {
         let result = builder.with_content(path.clone(), false, 1, IDENTITY).unwrap();
         assert_eq!(result, Item::Path(path));
         assert!(builder.notes.contains_key("content fills were left unfilled"));
+    }
+
+    /// Records 1 and 2 are pieces of 4 and 2 bytes. Lists: 3 names both, 4 repeats the first, 5
+    /// names a record that is not a piece, and 6 is empty.
+    fn image_pieces() -> RawFile {
+        RawFile {
+            version: 11,
+            names: vec![],
+            block_id: 0,
+            props_id: 0,
+            fallback: None,
+            recs: vec![
+                Rec::Data(vec![1, 2, 3, 4]),
+                Rec::Data(vec![5, 6]),
+                Rec::DataList(vec![1, 2]),
+                Rec::DataList(vec![1, 1, 1]),
+                Rec::DataList(vec![1, 3]),
+                Rec::DataList(vec![]),
+            ],
+        }
+    }
+
+    #[test]
+    fn an_image_that_cannot_be_read_is_left_out_with_the_reason() {
+        let file = image_pieces();
+        let b = [0., 0., 20., 10.];
+        for (data, b, matrix, note) in [
+            (0, b, IDENTITY, "placed images whose file is not stored in the drawing were left out"),
+            (1, b, IDENTITY, "placed images whose file is not stored in the drawing were left out"),
+            (5, b, IDENTITY, "placed images with missing data were left out"),
+            (6, b, IDENTITY, "placed images with missing data were left out"),
+            (3, [0., 0., 0., 10.], IDENTITY, "placed images without a size were left out"),
+            (3, [0., 0., 20., -10.], IDENTITY, "placed images without a size were left out"),
+            (3, b, [1., 1., 0., 1., 1., 0.], "placed images without a size were left out"),
+            (3, b, [f64::MAX, 0., 0., 0., f64::MAX, 0.], "placed images without a size were left out"),
+        ] {
+            let mut builder = Builder::new(&file, &Limits::default());
+            assert_eq!(builder.image_item(ImageRec { style: 0, data, xform: 0, b }, matrix).unwrap(), None, "{note}");
+            assert_eq!(builder.notes.keys().collect::<Vec<_>>(), [note], "list {data}, {b:?}, {matrix:?}");
+        }
+    }
+
+    #[test]
+    fn joined_image_files_stop_at_the_budget_and_repeats_are_free() {
+        let file = image_pieces();
+        let mut builder = Builder::new(&file, &Limits { max_decompressed: 10, ..Limits::default() });
+        let image = |data| ImageRec { style: 0, data, xform: 0, b: [0., 0., 20., 10.] };
+        for _ in 0..3 {
+            let Some(Item::Image(joined)) = builder.image_item(image(3), IDENTITY).unwrap() else { panic!("the image fits") };
+            assert_eq!(*joined.file, [1, 2, 3, 4, 5, 6]);
+        }
+        assert_eq!(builder.image_budget, 4);
+        assert_eq!(builder.image_item(image(4), IDENTITY).unwrap(), None);
+        assert!(builder.notes.contains_key("placed images past the safety limit were left out"));
+        assert_eq!(builder.image_budget, 4);
+    }
+
+    #[test]
+    fn a_shape_can_be_filled_with_a_placed_image() {
+        let mut file = image_pieces();
+        file.recs.push(Rec::Image(ImageRec { style: 0, data: 3, xform: 0, b: [0., 0., 20., 10.] }));
+        let mut builder = Builder::new(&file, &Limits::default());
+        let fill = Fill::Solid(rgba(1., 0., 0., 1.));
+        let path = Path { subpaths: vec![rect_sub([0., 0., 10., 10.], 0., 0.).unwrap()], even_odd: false, fill, stroke: None };
+        let Item::ClipGroup { clip, children } = builder.with_content(path.clone(), false, 7, IDENTITY).unwrap() else { panic!("a clip group") };
+        assert_eq!(clip, path, "the shape keeps its own fill for an image that cannot be decoded");
+        assert!(matches!(children.as_slice(), [Item::Image(_)]));
+        assert!(builder.notes.is_empty(), "{:?}", builder.notes);
+    }
+
+    #[test]
+    fn a_placed_image_carries_the_solid_fill_of_its_style() {
+        let mut file = image_pieces();
+        file.recs.extend([
+            Rec::Str("fill".into()),
+            Rec::Color(ColorRec::Rgb(1., 0., 0.)),
+            Rec::Fill(FillRec::Solid(8)),
+            Rec::Pairs { parent: 0, pairs: vec![(7, 9)] },
+        ]);
+        file.names = vec!["Data".into(); 6];
+        file.names.push("MName".into());
+        let mut builder = Builder::new(&file, &Limits::default());
+        for (style, color) in [(10, Some(rgba(1., 0., 0., 1.))), (0, None)] {
+            let image = ImageRec { style, data: 3, xform: 0, b: [0., 0., 20., 10.] };
+            let Some(Item::Image(image)) = builder.image_item(image, IDENTITY).unwrap() else { panic!("an image") };
+            assert_eq!(image.color, color);
+        }
     }
 
     #[test]

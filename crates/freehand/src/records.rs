@@ -111,6 +111,17 @@ pub(crate) struct ParaRec {
     pub runs: Vec<(u16, u32)>,
 }
 
+/// A placed image. `data` names the list that holds the image file, and is 0 when the drawing
+/// only links to it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ImageRec {
+    pub style: u32,
+    pub data: u32,
+    pub xform: u32,
+    /// Left, bottom, width and height before `xform`, in y-up points.
+    pub b: [f64; 4],
+}
+
 #[derive(Debug)]
 pub(crate) enum Rec {
     None,
@@ -182,7 +193,13 @@ pub(crate) enum Rec {
         paras: Vec<u32>,
     },
     Paragraph(ParaRec),
-    Image,
+    Image(ImageRec),
+    /// A placed Flash movie.
+    Movie,
+    /// One piece of an embedded file.
+    Data(Vec<u8>),
+    /// The pieces of one embedded file, in order.
+    DataList(Vec<u32>),
 }
 
 pub(crate) struct RawFile {
@@ -400,7 +417,6 @@ fn unknown_record(name: &str) -> Result<Rec, Error> {
     match name {
         "PathTextLineInfo" => Err("the FreeHand file has text on a path, which cannot be read from this FreeHand version".into()),
         "TextEffs" => Err("the FreeHand file has text effects, which cannot be read".into()),
-        "ImageImport" => Err("the FreeHand file has a placed image, which cannot be read from this FreeHand version".into()),
         "ContourFill" | "NewContourFill" => Err("the FreeHand file has a contour gradient, which cannot be read from this FreeHand version".into()),
         _ => Err(crate::unknown_size()),
     }
@@ -1199,29 +1215,29 @@ fn paragraph(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     Ok(Rec::Paragraph(ParaRec { block, runs }))
 }
 
+/// Version 9 added the id of a format name before the data list, and the name itself at the end.
 fn image_import(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
-    if x.version <= 8 {
-        return unknown_record("ImageImport");
-    }
-    let _ = x.c.id()?;
-    let _ = x.c.id()?;
+    let style = x.c.id()?;
+    let _parent = x.c.id()?;
     if x.version > 3 {
         x.c.skip(4)?;
     }
     x.c.skip(4)?;
-    let _ = x.c.id()?;
-    let _ = x.c.id()?;
-    let _ = x.c.id()?;
-    let _ = x.c.id()?;
-    for _ in 0..4 {
-        let _ = x.c.fixed()?;
+    if x.version > 8 {
+        let _format = x.c.id()?;
     }
+    let data = x.c.id()?;
+    let _file = x.c.id()?;
+    let xform = x.c.id()?;
+    let b = [x.c.fixed()?, x.c.fixed()?, x.c.fixed()?, x.c.fixed()?];
     x.c.skip(18)?;
-    let _ = x.c.cstr(1024)?;
+    if x.version > 8 {
+        let _format = x.c.cstr(1024)?;
+    }
     if x.version >= 11 {
         x.c.skip(2)?;
     }
-    Ok(Rec::Image)
+    Ok(Rec::Image(ImageRec { style, data, xform, b }))
 }
 
 fn swf_import(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
@@ -1236,7 +1252,7 @@ fn swf_import(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
         let _ = x.c.fixed()?;
     }
     x.c.skip(7)?;
-    Ok(Rec::Image)
+    Ok(Rec::Movie)
 }
 
 fn data_rec(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
@@ -1245,21 +1261,20 @@ fn data_rec(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     if nbytes > x.limits.max_decompressed {
         return Err(crate::entries());
     }
-    x.c.skip(nbytes)?;
+    let bytes = x.c.bytes(nbytes)?;
     let pad_to = mul_size(blocks, 4, x.limits.max_decompressed)?;
     if pad_to < nbytes {
         return Err(x.c.fail());
     }
     x.c.skip(pad_to - nbytes)?;
-    Ok(Rec::None)
+    Ok(Rec::Data(bytes.to_vec()))
 }
 
 fn data_list(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     let count = x.c.u16()?;
     let _total = x.c.u32()?;
     x.c.skip(4)?;
-    let _ids = read_ids(x, count)?;
-    Ok(Rec::None)
+    Ok(Rec::DataList(read_ids(x, count)?))
 }
 
 fn symbol_class(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
@@ -1549,7 +1564,6 @@ mod tests {
         for (name, version, content) in [
             ("PathTextLineInfo", 8, "text on a path"),
             ("TextEffs", 11, "text effects"),
-            ("ImageImport", 8, "a placed image"),
             ("ContourFill", 9, "a contour gradient"),
             ("NewContourFill", 9, "a contour gradient"),
             ("Other", 11, "a record whose size is not known"),
