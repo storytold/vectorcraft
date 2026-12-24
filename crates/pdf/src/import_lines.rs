@@ -28,7 +28,7 @@ use vectorcraft_doc::{
 };
 use vectorcraft_text::{PositionedGlyph, TextLayout};
 
-use crate::import_text::{LineFacts, median};
+use crate::import_text::{LineFacts, OutlineArea, median, outlines_glyph};
 
 /// Which page each imported object is on, and which are clipped to it.
 #[derive(Default)]
@@ -132,21 +132,20 @@ impl PageClips {
 }
 
 /// The stroke paths `nodes` draw when they are the outlines of the glyphs whose ink boxes are
-/// `ink`, stroked one by one alike (no fill, mask or blending, fully opaque).
-fn outline_stroke(nodes: &[Arc<Node>], ink: &[Rect]) -> Option<AppearanceItem> {
+/// `ink` and areas `areas`, stroked one by one alike (no fill, mask or blending, fully opaque).
+fn outline_stroke(nodes: &[Arc<Node>], ink: &[Rect], areas: &[OutlineArea]) -> Option<AppearanceItem> {
     let first = nodes.first()?;
     let [stroke @ AppearanceItem::Stroke(_)] = first.appearance.items.as_slice() else { return None };
-    let on_glyph = |n: &Node, r: &Rect| {
-        let tol = 0.01 * (r.width() + r.height()) + 0.01;
+    let on_glyph = |n: &Node, ink: Rect, area: &OutlineArea| {
         let NodeKind::Path { path, clipping: false, guide: false, live: None, .. } = &n.kind else { return false };
-        let b = path.to_bezpath().bounding_box();
         n.appearance == first.appearance
             && n.extras().mask.is_none()
             && n.opacity >= 0.999
             && n.blend == BlendMode::Normal
-            && [(b.x0, r.x0), (b.y0, r.y0), (b.x1, r.x1), (b.y1, r.y1)].iter().all(|(a, b)| (a - b).abs() <= tol)
+            && outlines_glyph(&path.to_bezpath(), ink, area)
     };
-    (nodes.len() == ink.len() && nodes.iter().zip(ink).all(|(n, r)| on_glyph(n, r))).then(|| stroke.clone())
+    let one_each = nodes.len() == ink.len() && ink.len() == areas.len();
+    (one_each && nodes.iter().zip(ink.iter().zip(areas)).all(|(n, (ink, area))| on_glyph(n, *ink, area))).then(|| stroke.clone())
 }
 
 /// Each type object among `nodes` whose glyphs' outlines are stroked by the paths right after it
@@ -158,17 +157,17 @@ fn outline_stroke(nodes: &[Arc<Node>], ink: &[Rect]) -> Option<AppearanceItem> {
 fn join_strokes(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, knockout: bool, clips: &mut PageClips) {
     let mut i = 0;
     while i < nodes.len() {
-        let ink = nodes
+        let (ink, areas) = nodes
             .get(i)
             .filter(|n| matches!(n.kind, NodeKind::Text(_)) && n.appearance.items.is_empty())
             .filter(|n| n.blend == BlendMode::Normal && n.extras().mask.is_none())
             .and_then(|n| lines.get(&n.id))
-            .map_or(&[][..], |f| f.ink.as_slice());
+            .map_or((&[][..], &[][..]), |f| (f.ink.as_slice(), f.ink_areas.as_slice()));
         let k = ink.len();
         if k > 0 {
             let faded = nodes.get(i).is_some_and(|n| n.opacity < OPAQUE);
             let own = |n: &Arc<Node>| if faded { with_own_fill(n).map(Arc::new) } else { Some(n.clone()) };
-            let stroke_of = |paths: &[Arc<Node>]| outline_stroke(paths, ink).filter(|s| !knockout || (!faded && s.opacity() >= OPAQUE));
+            let stroke_of = |paths: &[Arc<Node>]| outline_stroke(paths, ink, areas).filter(|s| !knockout || (!faded && s.opacity() >= OPAQUE));
             if let Some(stroke) = nodes.get(i + 1..i + 1 + k).and_then(stroke_of) {
                 if let Some(mut t) = nodes.get(i).and_then(own) {
                     Arc::make_mut(&mut t).appearance.items.push(stroke);

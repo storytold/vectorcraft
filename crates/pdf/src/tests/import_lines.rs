@@ -82,8 +82,8 @@ fn page(content: &str) -> Vec<u8> {
     vectorcraft_testkit::pdf::pdf(&[PdfPage { resources: HELVETICA.into(), ..PdfPage::new(100.0, 100.0, content) }], None)
 }
 
-/// The outline of glyph `c` drawn at 24 pt from (x, y), in PDF operators (y up), stroked.
-fn outline(c: char, x: f64, y: f64) -> String {
+/// The outline of glyph `c` drawn at 24 pt from (x, y up), as it comes in (y down).
+fn glyph_path(c: char, x: f64, y: f64) -> BezPath {
     let opts = ImportOptions { text_as: TextAs::Outlines, ..Default::default() };
     let d = import_with_report(&page(&format!("BT /F1 24 Tf {x} {y} Td ({c}) Tj ET")), &opts).unwrap().document;
     let mut p: Option<BezPath> = None;
@@ -92,9 +92,13 @@ fn outline(c: char, x: f64, y: f64) -> String {
             p = Some(path.to_bezpath());
         }
     });
+    p.unwrap()
+}
+
+/// [`glyph_path`] in PDF operators (y up), stroked.
+fn outline(c: char, x: f64, y: f64) -> String {
     let pt = |q: Point| format!("{:.3} {:.3}", q.x, 100.0 - q.y);
-    let ops: String = p
-        .unwrap()
+    let ops: String = glyph_path(c, x, y)
         .elements()
         .iter()
         .map(|e| match e {
@@ -129,6 +133,31 @@ fn a_stroke_written_as_stroked_glyph_outlines_is_the_types_stroke() {
     // A stroke that isn't on the glyphs stays a path.
     let d = import(&page(&format!("{text}0 0 1 RG 0.5 w {}", outline('H', 40.0, 50.0)))).unwrap();
     assert_eq!(d.layers[0].children().unwrap().len(), 2);
+}
+
+/// A stroked frame with the bounds of a glyph's ink is not the glyph's stroke: it stays a path, drawn
+/// over or under the type, in the type's color or another, within the page and where its stroke
+/// alone reaches past the edge.
+#[test]
+fn a_frame_around_a_glyph_is_not_the_types_stroke() {
+    for y in [50.0, 0.1] {
+        let b = glyph_path('H', 10.0, y).bounding_box();
+        let frame = format!("0.5 w {:.3} {:.3} {:.3} {:.3} re S ", b.x0, 100.0 - b.y1, b.width(), b.height());
+        let text = format!("BT 1 0 0 rg /F1 24 Tf 10 {y} Td (H) Tj ET ");
+        for color in ["0 0 1 RG", "1 0 0 RG"] {
+            for content in [format!("{text}{color} {frame}"), format!("{color} {frame}{text}")] {
+                let (mut stroked, mut types) = (vec![], vec![]);
+                import(&page(&content)).unwrap().walk(|n| match &n.kind {
+                    NodeKind::Path { path, clipping: false, .. } => stroked.push(path.to_bezpath().bounding_box()),
+                    NodeKind::Text(_) => types.push(n.appearance.items.len()),
+                    _ => {}
+                });
+                assert_eq!(types, [0], "the type has no stroke of its own: {content}");
+                assert_eq!(stroked.len(), 1, "the frame stays: {content}");
+                assert!((stroked[0].x0 - b.x0).abs() < 0.01 && (stroked[0].y1 - b.y1).abs() < 0.01, "{:?}: {content}", stroked[0]);
+            }
+        }
+    }
 }
 
 /// Type across two artboards that touch, over its stroke, in a layer that holds the art of both

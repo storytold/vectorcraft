@@ -16,7 +16,7 @@ use super::{
     Upright, Walked, clipped, contains, fold_stop_opacity, function_paint, gradient_shape, is_rectangle, luminance, mask_spec, shading_gradient,
 };
 use crate::import_fonts::program_facts;
-use crate::import_text::in_reading_order;
+use crate::import_text::{in_reading_order, outlines_glyph};
 use vectorcraft_text::FileFontInfo;
 
 /// The most lines of type kept for a text-showing operator's stroke pass ([`Builder::park_text`]):
@@ -1068,15 +1068,13 @@ impl<'p> Builder<'p> {
         }
         let (p, opacity) = self.paint(paint, true, walked);
         let Some(line) = &self.text else { return false };
-        let Some(ink) = line.ink.last() else { return false };
+        let (Some(ink), Some(area)) = (line.ink.last(), line.ink_areas.last()) else { return false };
         if line.held.len() + 1 != line.ink.len() || opacity < 0.999 || !line.last_fill().is_some_and(|f| *f == p) {
             return false;
         }
         let mut bp = path.clone();
         bp.apply_affine(transform);
-        let b = bp.bounding_box();
-        let tol = 0.01 * (ink.width() + ink.height()) + 0.01;
-        if ![(b.x0, ink.x0), (b.y0, ink.y0), (b.x1, ink.x1), (b.y1, ink.y1)].iter().all(|(a, c)| (a - c).abs() <= tol) {
+        if !outlines_glyph(&bp, *ink, area) {
             return false;
         }
         let mut st = stroke_layer(p, opacity, props, mean_scale(transform));
@@ -1882,7 +1880,7 @@ impl<'p> Builder<'p> {
             && !ink.elements().is_empty()
         {
             ink.apply_affine(m);
-            line.ink.push(ink.bounding_box());
+            line.add_ink(&ink);
             line.has_painted_ink |= painted;
         }
         true

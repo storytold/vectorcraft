@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use kurbo::{Affine, BezPath, Point, Rect, Vec2};
+use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape, Vec2};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{
     CharStyle, Dash, FileFont, FileFonts, LineCap, LineJoin, Node, NodeId, NodeKind, ParaDirection, TextKind, TextObject, TextRun,
@@ -273,8 +273,10 @@ pub(crate) struct TextLine {
     /// The glyphs make a column (vertical type), each below the last.
     column: bool,
     /// Each glyph's ink box as drawn (document space), in drawing order; glyphs without ink are
-    /// left out.
+    /// left out ([`TextLine::add_ink`]).
     pub ink: Vec<Rect>,
+    /// The area inside each glyph of `ink`.
+    pub ink_areas: Vec<OutlineArea>,
     /// The gaps between adjacent glyphs that may read as spaces ([`finish`](Self::finish)
     /// decides).
     gaps: Vec<Gap>,
@@ -439,11 +441,55 @@ struct PendingStroke {
     overprint: bool,
 }
 
+/// What an outline encloses, each of its parts closed.
+#[derive(Clone, Debug)]
+pub(crate) struct OutlineArea {
+    /// The area of its parts, one that turns the other way (a counter) taken off.
+    net: f64,
+    /// The area of each of its parts, whichever way it turns, the smallest first.
+    parts: Vec<f64>,
+}
+
+impl OutlineArea {
+    pub fn of(path: &BezPath) -> Self {
+        let area = |part: &[PathEl]| {
+            let mut part: BezPath = part.iter().copied().collect();
+            part.close_path();
+            part.area()
+        };
+        let parts = path.elements().chunk_by(|_, next| !matches!(next, PathEl::MoveTo(_))).filter(|part| part.len() > 1);
+        let mut parts: Vec<f64> = parts.map(area).collect();
+        let net = parts.iter().sum::<f64>().abs();
+        parts.iter_mut().for_each(|part| *part = part.abs());
+        parts.sort_by(f64::total_cmp);
+        Self { net, parts }
+    }
+}
+
+/// Whether `path` is the outline of the glyph whose ink box is `ink` and whose area is `area`
+/// ([`TextLine::add_ink`]), all in document space: another shape, such as a frame around the glyph
+/// or a line across it, can have its box. The area may be off by what rounded coordinates make of
+/// it, and be less where the file merges parts of the glyph that overlap, which `area` counts twice.
+/// The parts of a stroked path may turn either way.
+pub(crate) fn outlines_glyph(path: &BezPath, ink: Rect, area: &OutlineArea) -> bool {
+    let b = path.bounding_box();
+    let tol = 0.01 * (ink.width() + ink.height()) + 0.01;
+    if ![(b.x0, ink.x0), (b.y0, ink.y0), (b.x1, ink.x1), (b.y1, ink.y1)].iter().all(|(a, c)| (a - c).abs() <= tol) {
+        return false;
+    }
+    let rounding = 0.02 * (ink.area() + path.perimeter(0.1));
+    let drawn = OutlineArea::of(path);
+    (0.75 * area.net - rounding..=area.net + rounding).contains(&drawn.net)
+        || (drawn.parts.len() == area.parts.len() && drawn.parts.iter().zip(&area.parts).all(|(a, b)| (a - b).abs() <= rounding))
+}
+
 /// What a finished line of type tells beyond its text object (see [`crate::import_lines`]).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LineFacts {
     /// [`TextLine::ink`].
     pub ink: Vec<Rect>,
+    /// [`TextLine::ink_areas`].
+    pub ink_areas: Vec<OutlineArea>,
     /// Horizontal point type: it ended in a space (as a line an editor wrapped in a frame does).
     pub wraps: bool,
     /// Horizontal point type: how long the file set it, from its first glyph's origin to the end
@@ -491,6 +537,7 @@ impl TextLine {
             upright: None,
             column: false,
             ink: vec![],
+            ink_areas: vec![],
             gaps: vec![],
             drawn_spaces: vec![],
             drawn_space: None,
@@ -552,6 +599,12 @@ impl TextLine {
     /// Whether the line holds replacement characters from an ActualText span.
     pub fn has_actual_text(&self) -> bool {
         self.authored.contains(&true)
+    }
+
+    /// Note the ink of the glyph just added, whose `outline` is in document space.
+    pub fn add_ink(&mut self, outline: &BezPath) {
+        self.ink.push(outline.bounding_box());
+        self.ink_areas.push(OutlineArea::of(outline));
     }
 
     /// The paint the last glyph is filled with.
@@ -1071,7 +1124,7 @@ impl TextLine {
     /// The point type object, its opacity and what else the line tells.
     pub fn finish(mut self) -> Option<(TextObject, f32, LineFacts)> {
         self.flush_stroke();
-        let mut facts = LineFacts { ink: std::mem::take(&mut self.ink), ..LineFacts::default() };
+        let mut facts = LineFacts { ink: std::mem::take(&mut self.ink), ink_areas: std::mem::take(&mut self.ink_areas), ..LineFacts::default() };
         // Turned along a curve: type on a path through the glyphs.
         let path = if self.curved() { self.baseline_path() } else { None };
         let actual_advance = if path.is_none() && self.upright.is_none() { self.apply_actual_starts() } else { 0.0 };
@@ -2173,6 +2226,66 @@ mod tests {
         assert_eq!(text.plain_text(), "Aא1");
         assert_eq!(slots[1].map(|slot| (slot.glyph, slot.characters)), Some((1, 2)));
         assert!(slots[2].is_none());
+    }
+
+    /// A glyph of two bars that cross is outlined by the bars, by their merged outline and by that
+    /// outline left open, but not by a frame around it or a line across it, which have the same box.
+    #[test]
+    fn a_glyphs_outline_has_its_area_as_well_as_its_box() {
+        let path = |parts: &[&[(f64, f64)]], close: bool| {
+            let mut path = BezPath::new();
+            for part in parts {
+                for (i, &p) in part.iter().enumerate() {
+                    if i == 0 { path.move_to(p) } else { path.line_to(p) }
+                }
+                if close {
+                    path.close_path();
+                }
+            }
+            path
+        };
+        let bars = path(&[&[(4.0, 0.0), (6.0, 0.0), (6.0, 10.0), (4.0, 10.0)], &[(0.0, 3.0), (10.0, 3.0), (10.0, 5.0), (0.0, 5.0)]], true);
+        let merged: &[(f64, f64)] = &[
+            (4.0, 0.0),
+            (6.0, 0.0),
+            (6.0, 3.0),
+            (10.0, 3.0),
+            (10.0, 5.0),
+            (6.0, 5.0),
+            (6.0, 10.0),
+            (4.0, 10.0),
+            (4.0, 5.0),
+            (0.0, 5.0),
+            (0.0, 3.0),
+            (4.0, 3.0),
+        ];
+        let (ink, area) = (bars.bounding_box(), OutlineArea::of(&bars));
+        assert!((area.net - 40.0).abs() < 1e-9, "{area:?}");
+        // A ring whose counter turns the other way, and one whose counter turns the same way.
+        let outer: &[(f64, f64)] = &[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+        let ring = path(&[outer, &[(2.0, 2.0), (2.0, 8.0), (8.0, 8.0), (8.0, 2.0)]], true);
+        let turned = path(&[outer, &[(2.0, 2.0), (8.0, 2.0), (8.0, 8.0), (2.0, 8.0)]], true);
+        let ring_area = OutlineArea::of(&ring);
+        assert!((ring_area.net - 64.0).abs() < 1e-9, "{ring_area:?}");
+        assert!(outlines_glyph(&turned, ink, &ring_area));
+        assert!(!outlines_glyph(&ink.to_path(0.1), ink, &ring_area), "a frame");
+        // A frame with a line across it has two parts, of 100 and 0; a ring with two corners cut off
+        // has two that add up to as much, 91 and 9.
+        let crossed = path(&[outer, &[(0.0, 0.0), (10.0, 10.0)]], true);
+        let cut: &[(f64, f64)] = &[(3.0, 0.0), (10.0, 0.0), (10.0, 7.0), (7.0, 10.0), (0.0, 10.0), (0.0, 3.0)];
+        let cut = path(&[cut, &[(4.0, 4.0), (4.0, 7.0), (7.0, 7.0), (7.0, 4.0)]], true);
+        assert!(!outlines_glyph(&crossed, ink, &OutlineArea::of(&cut)), "a crossed frame");
+        let away = Affine::translate((300.0, 200.0));
+        for (name, shape, same) in [
+            ("bars", bars.clone(), true),
+            ("merged", path(&[merged], true), true),
+            ("merged, open", path(&[merged], false), true),
+            ("frame", ink.to_path(0.1), false),
+            ("line", path(&[&[(0.0, 0.0), (10.0, 10.0)]], false), false),
+        ] {
+            assert_eq!(outlines_glyph(&shape, ink, &area), same, "{name}");
+            assert_eq!(outlines_glyph(&(away * shape), ink + Vec2::new(300.0, 200.0), &area), same, "{name}, away from the origin");
+        }
     }
 
     /// The spacing of `t`, drawn with a glyph for each character, on a line of no known length.

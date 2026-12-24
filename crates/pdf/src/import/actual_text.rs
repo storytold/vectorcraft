@@ -2,7 +2,7 @@
 
 use super::builder::glyph_run;
 use super::state::{Builder, HeldStroke};
-use super::{Affine, Look, Paint, Placement, Shape, StrokeProps, TextLine, Upright};
+use super::{Affine, Look, Paint, Placement, StrokeProps, TextLine, Upright};
 use crate::import_text::TextContent;
 use vectorcraft_text::FileGlyph;
 
@@ -307,7 +307,7 @@ impl Builder<'_> {
             && !ink.elements().is_empty()
         {
             ink.apply_affine(m);
-            line.ink.push(ink.bounding_box());
+            line.add_ink(&ink);
             line.has_painted_ink |= painted;
         }
         true
