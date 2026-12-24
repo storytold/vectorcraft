@@ -1,9 +1,9 @@
 //! Distort & Transform effects.
 
-use craft_geom::kurbo::ParamCurveArclen;
-use craft_geom::{Affine, Anchor, ParamCurve, PathData, Point, Rect, SubPath, Vec2};
+use craft_geom::{Affine, Anchor, ParamCurve, PathData, PathSeg, Point, Rect, SubPath, Vec2};
 use craft_pathops::addons::pathtools::insert_at;
 use serde_json::Value;
+use vectorcraft_doc::segment_length::{segment_length, segment_param};
 
 use crate::util::{
     catmull_rom, fit_piece, flag, map_handles_within, map_nonlinear_within, mean_size, noise, normal_at, num, pieces, seed, seg_cubic, smooth_points,
@@ -90,7 +90,8 @@ pub fn roughen(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
     let detail = num(p, "detail", 10.0).clamp(0.0, 100.0);
     let spacing = if detail > 0.0 { 72.0 / detail } else { f64::INFINITY };
     // A segment of k points adds k - 1 anchors to the path.
-    let lens: Vec<f64> = path.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(|i| sp.segment(i).arclen(0.1))).collect();
+    let lens: Vec<f64> =
+        path.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(|i| segment_length(&PathSeg::Cubic(sp.segment(i)), 0.1))).collect();
     let spacing = fit_piece(&lens, spacing, MAX_ROUGHEN_POINTS, max.saturating_sub(path.anchor_count()));
     let mut lens = lens.iter();
     if amp == 0.0 {
@@ -103,10 +104,10 @@ pub fn roughen(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
                 if k <= 1 {
                     continue;
                 }
-                let c = sp.segment(i);
-                let len = c.arclen(ROUGHEN_ARCLEN_ACCURACY);
-                if len > 1e-9 && len.is_finite() {
-                    places.extend((1..k).map(|j| (i, c.inv_arclen(len * j as f64 / k as f64, ROUGHEN_ARCLEN_ACCURACY))));
+                let c = PathSeg::Cubic(sp.segment(i));
+                let len = segment_length(&c, ROUGHEN_ARCLEN_ACCURACY);
+                if len > 1e-9 {
+                    places.extend((1..k).map(|j| (i, segment_param(&c, len, len * j as f64 / k as f64, ROUGHEN_ARCLEN_ACCURACY))));
                 }
             }
             subs.push(insert_at(sp, &places).0);
@@ -418,18 +419,19 @@ pub fn zig_zag(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
     let mut subs = vec![];
     for sp in &path.subpaths {
         let segs = sp.segment_count();
-        let gap = |i: usize| sp.segment(i).arclen(ZIGZAG_ARCLEN_ACCURACY) / (ridges + 1) as f64;
+        let length = |i: usize| segment_length(&PathSeg::Cubic(sp.segment(i)), ZIGZAG_ARCLEN_ACCURACY);
+        let gap = |i: usize| length(i) / (ridges + 1) as f64;
         let mut pts: Vec<Ridge> = vec![];
         let mut k = 0usize;
         for i in 0..segs {
             let c = sp.segment(i);
             // Ridges are spaced by length, not by `t`: a line's retracted handles bunch `t` up
             // near the anchors, and so does any uneven curve.
-            let len = c.arclen(ZIGZAG_ARCLEN_ACCURACY);
+            let len = length(i);
             let step = len / (ridges + 1) as f64;
             for j in 0..=ridges {
                 let s = j as f64 / (ridges + 1) as f64;
-                let t = if j > 0 && len > 1e-9 { c.inv_arclen(s * len, ZIGZAG_ARCLEN_ACCURACY).clamp(0.0, 1.0) } else { s };
+                let t = if j > 0 && len > 1e-9 { segment_param(&PathSeg::Cubic(c), len, s * len, ZIGZAG_ARCLEN_ACCURACY) } else { s };
                 let mut gap_in = step;
                 let nrm = if j == 0 {
                     // Average the normals of the segments meeting at the anchor.

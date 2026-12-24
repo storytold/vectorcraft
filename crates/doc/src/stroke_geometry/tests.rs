@@ -388,6 +388,24 @@ fn dashes_follow_arc_length_and_join_across_the_start_of_closed_paths() {
     assert!(dash(&line(0.0, 1e6), &dashed(&[0.001, 0.001], 0.0)).is_none());
 }
 
+/// kurbo's search for the end of the dash never ends on a curve this long.
+#[test]
+fn a_far_curve_is_dashed_by_its_length() {
+    let mut curve = BezPath::new();
+    curve.move_to((0.0, 0.0));
+    curve.curve_to((4e13, 0.0), (8e13, 0.0), (4e14, 0.0));
+    let d = dash(&curve, &dashed(&[2e14, 3e14], 0.0)).unwrap();
+    assert_eq!(moves(&d.path), 1);
+    let end = d.path.segments().last().unwrap().end();
+    assert!(near(end.x / 2e14, 1.0, 1e-9), "{end:?}");
+    // A coordinate that is not finite leaves the whole line solid.
+    curve.curve_to((f64::NAN, 0.0), (5e14, 0.0), (6e14, 0.0));
+    assert!(dash(&curve, &dashed(&[2e14, 3e14], 0.0)).is_none());
+    // With coordinates whose squares overflow, a pattern in points is far too fine to draw.
+    let huge = kurbo::Affine::scale(1e200) * kurbo::Circle::new(Point::ZERO, 1.0).to_path(0.1);
+    assert!(dash(&huge, &dashed(&[12.0], 0.0)).is_none());
+}
+
 /// The dashes of `d` as (start x, end x), for dashes along the x axis.
 fn spans_x(d: &Dashed) -> Vec<(f64, f64)> {
     let mut out = vec![];

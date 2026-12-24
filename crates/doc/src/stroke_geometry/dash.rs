@@ -7,8 +7,9 @@
 //! whole number of periods, stretched or squeezed to fit, starting and ending in the middle of the
 //! first dash, so a dash is centred on every corner and on both ends of an open path.
 
+use crate::segment_length::{segment_length, segment_param};
 use crate::{Dash, LineCap};
-use kurbo::{BezPath, ParamCurve, ParamCurveArclen, PathSeg, Point, Shape, Vec2};
+use kurbo::{BezPath, ParamCurve, PathSeg, Point, Shape, Vec2};
 
 use super::{ARCLEN_ACCURACY, kink, push_seg, segments, subpaths, tangent};
 
@@ -59,8 +60,8 @@ thread_local! {
 }
 
 /// Apply dash pattern `d` to `bp`. `None` when the pattern is invalid (a negative or non-finite
-/// entry, as in SVG and PDF) or has no positive length (the line is solid), or is too fine to draw
-/// (then the line is drawn solid too).
+/// entry, as in SVG and PDF) or has no positive length (the line is solid), or is too fine to draw,
+/// or `bp` has a coordinate that is not finite (then the line is drawn solid too).
 pub fn dash(bp: &BezPath, d: &Dash) -> Option<Dashed> {
     dash_kept(bp, d, &|_| true)
 }
@@ -86,13 +87,17 @@ pub fn dash_kept(bp: &BezPath, d: &Dash, keep: &dyn Fn(&PathSeg) -> bool) -> Opt
     if !period.is_finite() {
         return None;
     }
+    // A segment without a finite length has no place in the pattern.
+    if !bp.is_finite() {
+        return None;
+    }
     #[cfg(test)]
     DASH_BUILDS.with(|builds| builds.set(builds.get() + 1));
     let plans: Vec<Plan> = subpaths(bp)
         .into_iter()
         .map(|(r, closed)| {
             let segs = segments(&bp.elements()[r]);
-            let lens = segs.iter().map(|s| s.arclen(ARCLEN_ACCURACY)).collect();
+            let lens = segs.iter().map(|s| segment_length(s, ARCLEN_ACCURACY)).collect();
             if d.align_corners { Plan::fitted(segs, lens, closed, period) } else { Plan::exact(segs, lens, closed, period) }
         })
         .collect();
@@ -351,15 +356,7 @@ fn write(out: &mut BezPath, segs: &[PathSeg]) {
 
 /// Curve parameter at arc length `s` along `seg` (of total length `len`).
 fn param(seg: &PathSeg, len: f64, s: f64) -> f64 {
-    if s <= 0.0 {
-        0.0
-    } else if s >= len {
-        1.0
-    } else if let PathSeg::Line(_) = seg {
-        s / len
-    } else {
-        seg.inv_arclen(s, ARCLEN_ACCURACY)
-    }
+    segment_param(seg, len, s, ARCLEN_ACCURACY)
 }
 
 /// The part of `seg` between arc lengths `s0` and `s1`.

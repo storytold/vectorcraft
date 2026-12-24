@@ -13,8 +13,9 @@ use std::borrow::Cow;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 
 use craft_geom::bez::{segments, subpaths, tangent, unit};
-use kurbo::{Affine, BezPath, ParamCurve, ParamCurveArclen, PathSeg, Point, Shape, Vec2};
+use kurbo::{Affine, BezPath, ParamCurve, PathSeg, Point, Shape, Vec2};
 
+use crate::segment_length::{segment_length, segment_param};
 use crate::{ArrowAlign, Arrowhead, LineCap, StrokeLayer};
 
 const ARCLEN_ACCURACY: f64 = 1e-6;
@@ -147,7 +148,7 @@ fn pieces<'a>(bp: &'a BezPath, st: &StrokeLayer) -> StrokePieces<'a> {
 
 /// The end point of a subpath and the unit direction pointing out of it there.
 fn end_of(segs: &[PathSeg], at_start: bool) -> (Point, Vec2) {
-    let long = |s: &&PathSeg| s.arclen(ARCLEN_ACCURACY) > 1e-9;
+    let long = |s: &&PathSeg| segment_length(s, ARCLEN_ACCURACY) > 1e-9;
     if at_start {
         let p = segs.first().map_or(Point::ORIGIN, |s| s.start());
         let d = segs.iter().find(long).map_or(Vec2::new(-1.0, 0.0), |s| -tangent(s, 0.0));
@@ -169,9 +170,9 @@ fn cut_point(segs: &[PathSeg], from_start: bool, dist: f64) -> Option<Point> {
 fn cut_from_start(segs: &[PathSeg], dist: f64) -> Option<(usize, f64)> {
     let mut acc = 0.0;
     for (i, s) in segs.iter().enumerate() {
-        let len = s.arclen(ARCLEN_ACCURACY);
+        let len = segment_length(s, ARCLEN_ACCURACY);
         if acc + len >= dist {
-            return Some((i, if len > 0.0 { s.inv_arclen(dist - acc, ARCLEN_ACCURACY) } else { 0.0 }));
+            return Some((i, if len > 0.0 { segment_param(s, len, dist - acc, ARCLEN_ACCURACY) } else { 0.0 }));
         }
         acc += len;
     }
@@ -182,9 +183,9 @@ fn cut_from_start(segs: &[PathSeg], dist: f64) -> Option<(usize, f64)> {
 fn cut_from_end(segs: &[PathSeg], dist: f64) -> Option<(usize, f64)> {
     let mut acc = 0.0;
     for (i, s) in segs.iter().enumerate().rev() {
-        let len = s.arclen(ARCLEN_ACCURACY);
+        let len = segment_length(s, ARCLEN_ACCURACY);
         if acc + len >= dist {
-            return Some((i, if len > 0.0 { s.inv_arclen(len - (dist - acc), ARCLEN_ACCURACY) } else { 1.0 }));
+            return Some((i, if len > 0.0 { segment_param(s, len, len - (dist - acc), ARCLEN_ACCURACY) } else { 1.0 }));
         }
         acc += len;
     }

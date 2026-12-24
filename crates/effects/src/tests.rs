@@ -1800,6 +1800,26 @@ fn zigzag_spaces_ridges_by_length_on_an_uneven_curve() {
     }
 }
 
+/// Segments as long as Free Distort can make them are divided by their length too: kurbo's search
+/// for the points never ends on them.
+#[test]
+fn zigzag_and_roughen_divide_a_far_segment_by_its_length() {
+    use craft_geom::Anchor;
+    let (a, b) = (Point::ZERO, Point::new(4e17, 0.0));
+    let uneven = vec![Anchor::with_handles(a, a, Point::new(4e16, 0.0)), Anchor::with_handles(b, Point::new(8e16, 0.0), b)];
+    // Roughen makes two pieces, as each may be 2.5e17 pt long.
+    let zig_zag = json!({"ridges": 1, "points": "corner", "size": 0});
+    let roughen = json!({"size": 0, "detail": 72.0 / 2.5e17});
+    for ends in [uneven, vec![Anchor::corner(a), Anchor::corner(b)]] {
+        let path = PathData::single(SubPath::new(ends, false));
+        for (id, params) in [("distort.zigZag", &zig_zag), ("distort.roughen", &roughen)] {
+            let out = run(id, params.clone(), &path);
+            let xs: Vec<f64> = out.subpaths[0].anchors.iter().map(|q| q.p.x / 4e17).collect();
+            assert!(matches!(xs[..], [x0, x1, x2] if x0 == 0.0 && close(x1, 0.5, 1e-9) && x2 == 1.0), "{id}: {xs:?}");
+        }
+    }
+}
+
 #[test]
 fn offset_path_grows_and_shrinks() {
     let grow = run("path.offsetPath", json!({"offset": 10, "joins": "miter"}), &square()).bounds().unwrap();

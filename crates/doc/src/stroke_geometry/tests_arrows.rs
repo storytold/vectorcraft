@@ -3,7 +3,7 @@
 //! without self-intersections, and covering the end of the stroke under it.
 
 use crate::{ArrowAlign, Arrowhead, LineCap, StrokeLayer};
-use kurbo::{BezPath, PathEl, Point, Shape};
+use kurbo::{BezPath, ParamCurve, PathEl, Point, Shape};
 use vectorcraft_color::{Color, Paint};
 
 use super::{line_outline, stroke_pieces};
@@ -155,6 +155,26 @@ fn the_line_under_the_notched_arrow_stays_inside_it_in_front_of_the_notch() {
             }
         }
         assert!(covered > 500, "{cap:?}: the line reaches under the head ({covered} samples)");
+    }
+}
+
+/// kurbo's search for the end of the trimmed line never ends on a curve this long.
+#[test]
+fn a_far_curve_is_trimmed_by_its_length() {
+    let mut curve = BezPath::new();
+    curve.move_to((0.0, 0.0));
+    curve.curve_to((4e13, 0.0), (8e13, 0.0), (4e14, 0.0));
+    // A solid head's inset is twice the weight, half the length of the curve.
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 1e14);
+    (st.arrow_align, st.cap) = (ArrowAlign::Tip, LineCap::Butt);
+    for at_start in [true, false] {
+        let kind = Some(Arrowhead::Triangle);
+        (st.start_arrow, st.end_arrow) = if at_start { (kind, None) } else { (None, kind) };
+        let p = stroke_pieces(&curve, &st);
+        assert!((p.heads[0].inset / 2e14 - 1.0).abs() < 1e-9, "inset {}", p.heads[0].inset);
+        let seg = p.line.segments().next().unwrap();
+        let cut = if at_start { seg.start() } else { seg.end() };
+        assert!((cut.x / 2e14 - 1.0).abs() < 1e-9, "at start {at_start}: {cut:?}");
     }
 }
 
