@@ -207,44 +207,33 @@ fn native_attachment(doc: &Document) -> Vec<u8> {
 
 /// The page of an SVG of `doc` without an artboard: what its visible art draws, brush art and
 /// effects included ([`super::export_art_bounds`]), and with `hidden` the hidden art the file keeps,
-/// measured as if it were shown. Each object is measured without the hidden objects in it too: a
-/// hidden member of a Pathfinder effect would cut the result when shown. Type is measured in the
+/// measured as if it were shown. The hidden members of compound shapes and Pathfinder effects do not
+/// count: the file holds the results, which are made without them. Type is measured in the
 /// document's own composite fonts, as the writer draws it. `None` when there is no such art.
 pub(crate) fn art_page_bounds(doc: &Document, hidden: bool) -> Option<craft_geom::Rect> {
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
-    let mut page = super::export_art_bounds(doc, "svg");
+    let page = super::export_art_bounds(doc, "svg");
     let is_hidden = |n: &Node| !n.visible;
     if !hidden || !doc.any_node(is_hidden) {
         return page;
     }
     let mut shown = doc.clone();
-    while show_outermost(&mut shown.layers) {
-        page = craft_geom::union_opt(page, super::export_art_bounds(&shown, "svg"));
-    }
-    // The hidden objects left are in the art of symbols, patterns and opacity masks.
-    if shown.any_node(is_hidden) {
-        shown.edit_nodes_where(is_hidden, |n| n.visible = true);
-        page = craft_geom::union_opt(page, super::export_art_bounds(&shown, "svg"));
-    }
-    page
+    shown.edit_nodes_where(crate::cmd::pathops::cuts_members, drop_hidden_members);
+    shown.edit_nodes_where(is_hidden, |n| n.visible = true);
+    craft_geom::union_opt(page, super::export_art_bounds(&shown, "svg"))
 }
 
-/// Shows the hidden objects of `art` and in it that no hidden object holds. Whether there were any.
-fn show_outermost(art: &mut [Arc<Node>]) -> bool {
-    let mut any = false;
-    for n in art {
-        if !n.visible {
-            Arc::make_mut(n).visible = true;
-            any = true;
-            continue;
-        }
-        let mut hides = false;
-        n.walk(&mut |c| hides |= !c.visible);
-        if hides && let Some(children) = Arc::make_mut(n).children_mut() {
-            any |= show_outermost(children);
-        }
+/// Takes the hidden members out of `n` and of the groups and sublayers in it. A clipping group or
+/// layer keeps its members, so that its clipping path stays the first.
+fn drop_hidden_members(n: &mut Node) {
+    if n.clips() {
+        return;
     }
-    any
+    let Some(children) = n.children_mut() else { return };
+    children.retain(|c| c.visible);
+    for c in children.iter_mut().filter(|c| matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })) {
+        drop_hidden_members(Arc::make_mut(c));
+    }
 }
 
 /// Encode `doc` as SVG (or gzipped, SVGZ): one file per chosen artboard, with the images they
@@ -358,10 +347,17 @@ fn encode_flattening(
         }
     };
     let observer = links.then_some(&observe as &vectorcraft_svg::ImageSourceObserver<'_>);
+    // SVG Tiny leaves out the raster effects that are not images by now, so its page has no room for them.
+    let unfiltered = (!filters && boards.contains(&None)).then(|| {
+        let mut d = doc.clone();
+        d.edit_nodes_where(|n| !crate::cmd::rasterfx::raster_fx(n).is_empty(), |n| crate::cmd::rasterfx::strip_raster(n, false));
+        d
+    });
+    let measured = unfiltered.as_ref().unwrap_or(doc);
     for artboard in boards {
         // A chosen artboard's file holds the art over it (#550) and is named after it (#3544).
         let over = artboard.filter(|_| chosen).and_then(|b| doc.artboards.get(b)).map(|a| super::export::art_over(doc, a.rect, &mut renderer));
-        let art_bounds = if artboard.is_none() { without_lobe_fallback(|| art_page_bounds(doc, opts.hidden_layers)) } else { None };
+        let art_bounds = if artboard.is_none() { without_lobe_fallback(|| art_page_bounds(measured, opts.hidden_layers)) } else { None };
         let file = ExportOptions { artboard, art_bounds, artboard_title: chosen, ..opts.clone() };
         let mut out = vectorcraft_svg::export_full_observing_image_sources(over.as_ref().unwrap_or(doc), &file, native.as_deref(), observer);
         let bytes = out.take_bytes();

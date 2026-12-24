@@ -102,7 +102,8 @@ fn view_size(svg: &str) -> (f64, f64) {
 }
 
 /// An SVG of the art's bounds, an SVG of a document without artboards and the SVG of copied objects
-/// are the size of the brush art. A drop shadow's reach counts too.
+/// are the size of the brush art. A drop shadow's reach counts too, except in SVG Tiny, which leaves
+/// the shadow out.
 #[test]
 fn an_svg_of_the_art_holds_its_brush_art() {
     let (mut s, id, _) = nib_session();
@@ -128,6 +129,8 @@ fn an_svg_of_the_art_holds_its_brush_art() {
     doc.node_mut(id).unwrap().appearance.effects.push(shadow);
     let (w, h) = export(&mut s, &bounds_only);
     assert!(w > 48.0 && h > 39.0, "with a shadow 30 pt to the right: {w} × {h}");
+    let size = export(&mut s, &json!({"format": "svg", "useArtboards": false, "profile": "tiny12"}));
+    assert!(is_nib(size), "SVG Tiny without the shadow: {size:?}");
 }
 
 /// Hidden art counts toward an SVG of the art's bounds when the file keeps it, and not otherwise.
@@ -147,34 +150,38 @@ fn an_svg_of_the_art_holds_the_hidden_art_it_keeps() {
     }
 }
 
-/// With `hiddenLayers`, the page holds the visible result of an Intersect effect at its full size,
-/// although the hidden member of the group would cut it to 10 × 10 pt when shown, and so when the
-/// group is hidden as well. The group has a fill of its own, so it is measured by that result and
-/// not by its members too.
+/// With `hiddenLayers`, the page is the size of the result of a Pathfinder effect, shown or hidden:
+/// the file has nothing of a hidden member. Shown, the one here would cut the result of Intersect to
+/// 10 × 10 pt, and Add would take it in, 50 pt to the right. The group has a fill of its own, so it is
+/// measured by that result and not by its members too.
 #[test]
 fn an_svg_of_the_art_holds_a_pathfinder_result_beside_a_hidden_member() {
-    let mut s = Session::new();
-    let mut doc = Document::new(200.0, 200.0);
-    let at = doc.artboards[0].rect.origin();
-    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
-    let mut square = |side: f64, visible: bool| {
-        let mut n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::from_origin_size(at, (side, side))), look.clone());
-        n.visible = visible;
-        Arc::new(n)
-    };
-    let members = vec![square(100.0, true), square(100.0, true), square(10.0, false)];
-    let mut group = Node::group(doc.alloc_id(), members);
-    group.appearance = look.into();
-    group.appearance.effects.push(Effect { id: "pathfinder.intersect".into(), params: json!({}), visible: true });
-    let layer = doc.layers[0].id;
-    let group = doc.insert(Some(layer), 0, group).unwrap();
-    s.add_document(doc, None);
-    for (group_shown, keep) in [(true, false), (true, true), (false, true)] {
-        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-        doc.node_mut(group).unwrap().visible = group_shown;
-        let r = s.execute("document.export", &json!({"format": "svg", "useArtboards": false, "hiddenLayers": keep})).unwrap();
-        let (w, h) = view_size(std::str::from_utf8(&b64(&r)).unwrap());
-        assert!((w - 100.0).abs() <= 1.0 && (h - 100.0).abs() <= 1.0, "group shown {group_shown}, hiddenLayers {keep}: {w} × {h}");
+    for (effect, right) in [("pathfinder.intersect", 0.0), ("pathfinder.add", 150.0)] {
+        let mut s = Session::new();
+        let mut doc = Document::new(200.0, 200.0);
+        let at = doc.artboards[0].rect.origin();
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut square = |x: f64, side: f64, visible: bool| {
+            let origin = Point::new(at.x + x, at.y);
+            let mut n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::from_origin_size(origin, (side, side))), look.clone());
+            n.visible = visible;
+            Arc::new(n)
+        };
+        let members = vec![square(0.0, 100.0, true), square(0.0, 100.0, true), square(right, 10.0, false)];
+        let mut group = Node::group(doc.alloc_id(), members);
+        group.appearance = look.into();
+        group.appearance.effects.push(Effect { id: effect.into(), params: json!({}), visible: true });
+        let layer = doc.layers[0].id;
+        let group = doc.insert(Some(layer), 0, group).unwrap();
+        s.add_document(doc, None);
+        for (group_shown, keep) in [(true, false), (true, true), (false, true)] {
+            let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            doc.node_mut(group).unwrap().visible = group_shown;
+            let r = s.execute("document.export", &json!({"format": "svg", "useArtboards": false, "hiddenLayers": keep})).unwrap();
+            let (w, h) = view_size(std::str::from_utf8(&b64(&r)).unwrap());
+            let square = (w - 100.0).abs() <= 1.0 && (h - 100.0).abs() <= 1.0;
+            assert!(square, "{effect}, group shown {group_shown}, hiddenLayers {keep}: {w} × {h}");
+        }
     }
 }
 
