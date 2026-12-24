@@ -454,6 +454,34 @@ pub fn replace_plain(t: &mut TextObject, start: usize, end: usize, insert: &str,
     caret
 }
 
+/// [`replace_plain`] of each of the byte ranges `edits` of `t`'s text, in ascending order. They go
+/// in that order so that characters joined to an earlier paragraph follow its style from their own
+/// one. From the last edit back they would pass through the styles of the paragraphs between, and an
+/// override equal to one of those would be taken for the style's value. The inserted texts hold no
+/// paragraph break: after one, each edit would hand the first paragraph's style on to the next.
+pub fn replace_plain_each(t: &mut TextObject, edits: &[(usize, usize, &str)], styles: &TypeStyles) {
+    let plain = t.plain_text();
+    let mut done = 0;
+    let mut places = Vec::with_capacity(edits.len());
+    for &(start, end, insert) in edits {
+        // Bytes an earlier range already took are not there to replace.
+        let a = floor_char(&plain, start).max(done);
+        done = floor_char(&plain, end).max(a);
+        places.push((a, done, insert));
+    }
+    // Text left empty keeps the look of its first character, as after one deletion of all of it.
+    if places.iter().all(|p| p.2.is_empty()) && places.iter().map(|(a, b, _)| b - a).sum::<usize>() == plain.len() {
+        replace_plain(t, 0, plain.len(), "", styles);
+        return;
+    }
+    let (mut removed, mut added) = (0, 0);
+    for (a, b, insert) in places {
+        replace_plain(t, a - removed + added, b - removed + added, insert, styles);
+        removed += b - a;
+        added += insert.len();
+    }
+}
+
 // ---------- navigation on plain text ----------
 
 pub fn prev_char(s: &str, i: usize) -> usize {
