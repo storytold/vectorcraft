@@ -608,7 +608,9 @@ fn compound_shape_area_in(doc: Option<&Document>, n: &Node, hook: Option<Outline
         let (before, emptied) = (all.len(), nodes.emptied());
         leaves(doc, c, hook, nodes, &mut all);
         // A member left without a shape because the live-effect plug-in of a path or compound shape
-        // returned no pieces to paint has no area, and its shape mode counts.
+        // returned no pieces to paint has no area, and its shape mode counts. Inside a group or symbol
+        // instance with geometry effects of its own, such a shape is not counted: the art of that
+        // object no longer holds it ([`members_as_drawn`]).
         if all.len() == before && nodes.emptied() > emptied {
             all.push(Node::path(c.id, PathData::default(), Appearance::default()));
         }

@@ -270,8 +270,9 @@ fn a_compound_shape_without_an_area_adds_nothing_with_effects_of_its_own() {
 }
 
 /// A path or compound shape whose painting plug-in returns no pieces is still a member of the compound
-/// shape around it, without an area: Intersect with it leaves nothing, and Subtract takes nothing. In
-/// front in a group it does not give Add its paint.
+/// shape around it, without an area: Intersect with it leaves nothing, and Subtract takes nothing. So
+/// it is in a group and in a symbol, without effects of their own. In front in a group it does not give
+/// Add its paint.
 #[test]
 fn a_painted_effect_without_pieces_keeps_its_place_in_a_compound_shape() {
     let id = "test.effects.compoundnopieces";
@@ -288,6 +289,14 @@ fn a_painted_effect_without_pieces_keeps_its_place_in_a_compound_shape() {
             group.extras_mut().shape_mode = mode;
             let outer = compound_shape_of(5, vec![Node::path(NodeId(4), square_at(0.0), Appearance::default()), group]);
             assert_eq!(crate::compound_shape_area(None, &outer, None).unwrap().is_empty(), empty, "{what} in a group, {mode:?}");
+            let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
+            let art = Node::group(NodeId(3), vec![n.clone().into()]);
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "shape".into(), art: art.into() });
+            let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+            let mut instance = Node::new(NodeId(7), NodeKind::SymbolInstance { symbol: "shape".into(), xf: craft_geom::Affine::IDENTITY });
+            instance.extras_mut().shape_mode = mode;
+            let outer = compound_shape_of(5, vec![Node::path(NodeId(4), square_at(0.0), Appearance::default()), instance]);
+            assert_eq!(crate::compound_shape_area(Some(&doc), &outer, Some(&hook)).unwrap().is_empty(), empty, "{what} in a symbol, {mode:?}");
         }
         let black = Node::path(NodeId(4), square_at(0.0), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
         let inner = Node::group(NodeId(6), vec![black.into(), n.into()]);
