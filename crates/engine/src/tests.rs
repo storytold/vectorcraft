@@ -290,6 +290,7 @@ mod transform_again_history;
 mod transformfx;
 mod transparencygrid;
 mod trap;
+mod trap_groups;
 mod turn_direction;
 mod turnedkeys;
 mod typearea;

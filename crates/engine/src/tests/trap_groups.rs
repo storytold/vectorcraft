@@ -1,0 +1,304 @@
+//! Pathfinder panel › Trap on groups that change how their members are drawn: the traps between
+//! members go inside the group, so its clipping path and opacity apply to them.
+
+use craft_geom::Rect;
+use serde_json::json;
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
+use vectorcraft_doc::{Effect, Knockout, Node};
+
+use super::clip::{id_of, render, select, session};
+use super::history;
+use crate::*;
+
+const YELLOW: Color = Color::Cmyk { c: 0.0, m: 0.0, y: 1.0, k: 0.0 };
+const RED: Color = Color::Cmyk { c: 0.0, m: 1.0, y: 1.0, k: 0.0 };
+const BLUE: Color = Color::Cmyk { c: 1.0, m: 0.6, y: 0.0, k: 0.0 };
+
+/// How far the tests' traps reach, in points.
+const REACH: f64 = 4.0;
+
+/// A filled rectangle without a stroke.
+fn rect(s: &mut Session, r: Rect, c: Color) -> NodeId {
+    let p = json!({"x": r.x0, "y": r.y0, "width": r.width(), "height": r.height()});
+    let id = id_of(&s.execute("shape.rectangle", &p).unwrap());
+    change(s, id, |n| {
+        n.appearance.items.clear();
+        n.appearance.set_fill(Paint::solid(c));
+    });
+    id
+}
+
+/// `cmd` (Group, Make Clipping Mask, …) of `ids`: the object it makes.
+fn made(s: &mut Session, cmd: &str, ids: &[NodeId]) -> NodeId {
+    select(s, ids);
+    id_of(&s.execute(cmd, &json!({})).unwrap())
+}
+
+fn change(s: &mut Session, id: NodeId, f: impl FnOnce(&mut Node)) {
+    s.edit("Change", |d, _| {
+        f(d.node_mut(id).unwrap());
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn node(s: &Session, id: NodeId) -> &Node {
+    s.doc().unwrap().doc.node(id).unwrap()
+}
+
+fn members(s: &Session, id: NodeId) -> Vec<NodeId> {
+    node(s, id).children().unwrap().iter().map(|c| c.id).collect()
+}
+
+/// The ids of the objects directly in the first layer, bottom first.
+fn top(s: &Session) -> Vec<NodeId> {
+    members(s, s.doc().unwrap().doc.layers[0].id)
+}
+
+/// Trap of `ids` at full tint: the new groups, which are selected.
+fn trap(s: &mut Session, ids: &[NodeId]) -> Vec<NodeId> {
+    select(s, ids);
+    let r = s.execute("object.pathfinder.trap", &json!({"thickness": REACH, "tintReduction": 100})).unwrap();
+    let new: Vec<_> = r["ids"].as_array().unwrap().iter().map(|id| NodeId(id.as_u64().unwrap())).collect();
+    assert_eq!(s.doc().unwrap().selection.objects, new);
+    new
+}
+
+/// The traps of `group`, a group the command made.
+fn traps(s: &Session, group: NodeId) -> Vec<Node> {
+    node(s, group).children().unwrap().iter().map(|c| (**c).clone()).collect()
+}
+
+/// A yellow rectangle (20..50) next to a blue one (50..80), both from 20 to 80 down.
+fn pair(s: &mut Session) -> [NodeId; 2] {
+    [rect(s, Rect::new(20.0, 20.0, 50.0, 80.0), YELLOW), rect(s, Rect::new(50.0, 20.0, 80.0, 80.0), BLUE)]
+}
+
+/// The clipping path the tests use, across the edge of [`pair`].
+const MASK: Rect = Rect::new(40.0, 40.0, 60.0, 60.0);
+
+/// `art` clipped by a [`MASK`] on top of it, in a group at 50% opacity: the clipping path and the
+/// group.
+fn clipped(s: &mut Session, art: &[NodeId]) -> [NodeId; 2] {
+    let mask = rect(s, MASK, RED);
+    let ids: Vec<_> = art.iter().copied().chain([mask]).collect();
+    let group = made(s, "object.clippingMask.make", &ids);
+    change(s, group, |g| g.opacity = 0.5);
+    [mask, group]
+}
+
+/// The traps of a clip group show only inside its clipping path, as see-through as its members. One
+/// undo takes them away.
+#[test]
+fn the_traps_of_a_clip_group_are_clipped_and_as_see_through_as_the_group() {
+    let mut s = session();
+    let [yellow, blue] = pair(&mut s);
+    let [mask, group] = clipped(&mut s, &[yellow, blue]);
+    let (before, undo) = (render(&s), history(&s).0);
+
+    let new = trap(&mut s, &[group]);
+    assert_eq!(top(&s), [group], "nothing is added outside the clip group");
+    assert_eq!(members(&s, group), [mask, yellow, blue, new[0]], "above the topmost member");
+    let strip = traps(&s, new[0]);
+    assert_eq!(strip.len(), 1);
+    assert_eq!(strip[0].opacity, 1.0, "the group's opacity applies once");
+    assert!(strip[0].geometric_bounds().unwrap().height() > MASK.height(), "whole, so it follows an edit of the clipping path");
+    assert_eq!(history(&s).0, undo + 1);
+    let after = render(&s);
+    assert_eq!(after.pixel(52, 30)[3], 0, "the trap reaches past the clipping path, where it is hidden");
+    assert_eq!(after.pixel(52, 50), before.pixel(45, 50), "the trap looks as the yellow does in the group");
+    assert_ne!(after.pixel(52, 50), before.pixel(52, 50));
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(members(&s, group), [mask, yellow, blue]);
+}
+
+/// Members selected on their own get their traps in the clip group too, and above the see-through
+/// group that one of them is in. The trap takes the opacity of that group, whose color it spreads.
+#[test]
+fn traps_of_selected_members_go_in_the_clip_group_around_them() {
+    let mut s = session();
+    let blue = rect(&mut s, Rect::new(50.0, 20.0, 80.0, 80.0), BLUE);
+    let yellow = rect(&mut s, Rect::new(20.0, 20.0, 50.0, 80.0), YELLOW);
+    let faint = made(&mut s, "object.group", &[yellow]);
+    change(&mut s, faint, |g| g.opacity = 0.25);
+    let [mask, group] = clipped(&mut s, &[blue, faint]);
+
+    let new = trap(&mut s, &[yellow, blue]);
+    assert_eq!(top(&s), [group]);
+    assert_eq!(members(&s, group), [mask, blue, faint, new[0]]);
+    assert_eq!(members(&s, faint), [yellow]);
+    assert_eq!(traps(&s, new[0])[0].opacity, 0.25);
+}
+
+/// Traps between a clip group's members go inside it, and those between a member and the art below
+/// the group go above both: they follow the clipping path's edge and take the group's opacity.
+#[test]
+fn traps_across_the_edge_of_a_clip_group_follow_its_clipping_path() {
+    let mut s = session();
+    let ground = rect(&mut s, Rect::new(10.0, 10.0, 90.0, 90.0), BLUE);
+    let yellow = rect(&mut s, Rect::new(20.0, 20.0, 50.0, 80.0), YELLOW);
+    let red = rect(&mut s, Rect::new(50.0, 20.0, 80.0, 80.0), RED);
+    let [mask, group] = clipped(&mut s, &[yellow, red]);
+    let undo = history(&s).0;
+
+    let new = trap(&mut s, &[ground, group]);
+    assert_eq!(new.len(), 2, "one group of traps inside the clip group and one above it");
+    assert_eq!(members(&s, group), [mask, yellow, red, new[0]]);
+    assert_eq!(top(&s), [ground, group, new[1]]);
+    assert_eq!(history(&s).0, undo + 1);
+    let around = traps(&s, new[1]);
+    assert_eq!(around.len(), 2, "the yellow and the red each spread into the blue");
+    let reach = MASK.inflate(REACH + 0.02, REACH + 0.02);
+    for t in &around {
+        assert_eq!(t.opacity, 0.5);
+        let b = t.geometric_bounds().unwrap();
+        assert_eq!(b.union(reach), reach, "within the trap's reach of the clipping path: {b:?}");
+        assert!(b.y0 < MASK.y0 && b.y1 > MASK.y1, "outside the clipping path: {b:?}");
+    }
+}
+
+/// A change to a group's settings.
+type Look = fn(&mut Node);
+
+fn effect(g: &mut Node, id: &str, params: serde_json::Value) {
+    g.appearance.effects.push(Effect { id: id.into(), params, visible: true });
+}
+
+/// A pair in a group at 50% opacity with `look`, in a plain group: the pair and the two groups.
+fn nested(s: &mut Session, look: Look) -> ([NodeId; 2], NodeId, NodeId) {
+    let art = pair(s);
+    let group = made(s, "object.group", &art);
+    let outer = made(s, "object.group", &[group]);
+    change(s, group, |g| {
+        g.opacity = 0.5;
+        look(g);
+    });
+    (art, group, outer)
+}
+
+/// A group whose own stroke would be drawn round the traps, whose effect would trap or reshape them
+/// or whose knockout would clear the color under them keeps its members, as does a locked one. Their
+/// traps go above the selected object at the group's opacity.
+#[test]
+fn traps_stay_out_of_a_group_that_would_draw_them_wrongly() {
+    let looks: [(&str, Look); 5] = [
+        ("stroke", |g| g.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(RED), 1.0)))),
+        ("trap effect", |g| effect(g, "pathfinder.trap", json!({}))),
+        ("reshaping effect", |g| effect(g, "path.offsetPath", json!({"offset": 5}))),
+        ("knockout", |g| g.knockout = Knockout::On),
+        ("locked", |g| g.locked = true),
+    ];
+    for (name, look) in looks {
+        let mut s = session();
+        let (art, group, outer) = nested(&mut s, look);
+        let new = trap(&mut s, &[outer]);
+        assert_eq!(members(&s, group), art, "{name}");
+        assert_eq!(top(&s), [outer, new[0]], "{name}");
+        assert_eq!(traps(&s, new[0])[0].opacity, 0.5, "{name}");
+    }
+}
+
+/// Traps that stay out of the isolated group end isolation mode; those that go inside it don't.
+#[test]
+fn traps_above_the_isolated_group_end_isolation_mode() {
+    let looks: [(&str, Look, bool); 2] = [("knockout", |g| g.knockout = Knockout::On, false), ("see-through", |_| (), true)];
+    for (name, look, stays) in looks {
+        let mut s = session();
+        let (art, group, _) = nested(&mut s, look);
+        s.doc_mut().unwrap().choose_isolation(Some(group));
+        let new = trap(&mut s, &art);
+        assert_eq!(members(&s, group).contains(&new[0]), stays, "{name}");
+        assert_eq!(s.doc().unwrap().isolation, stays.then_some(group), "{name}");
+    }
+}
+
+/// A Transform effect moves a trap with the members, and a raster effect is drawn for them together,
+/// so the traps go inside a group with either.
+#[test]
+fn traps_go_inside_a_group_with_a_transform_or_raster_effect() {
+    let looks: [(&str, Look); 2] = [
+        ("transform", |g| effect(g, "distort.transform", json!({"moveH": 5}))),
+        ("raster effect", |g| effect(g, "stylize.dropShadow", json!({"x": 2, "y": 2, "blur": 1}))),
+    ];
+    for (name, look) in looks {
+        let mut s = session();
+        let (art, group, outer) = nested(&mut s, look);
+        let new = trap(&mut s, &[outer]);
+        assert_eq!(top(&s), [outer], "{name}");
+        assert_eq!(members(&s, group), [art[0], art[1], new[0]], "{name}");
+        assert_eq!(traps(&s, new[0])[0].opacity, 1.0, "{name}");
+    }
+}
+
+/// A compound path that clips has no traps, though it has a fill, nor have the source shapes of a
+/// Shaper Group: with one shape left there is nothing to trap.
+#[test]
+fn clipping_compound_paths_and_shaper_sources_make_no_traps() {
+    let mut s = session();
+    let [yellow, blue] = pair(&mut s);
+    let far = rect(&mut s, Rect::new(0.0, 0.0, 10.0, 10.0), BLUE);
+    let mask = made(&mut s, "object.compoundPath.make", &[blue, far]);
+    let clip = made(&mut s, "object.clippingMask.make", &[yellow, mask]);
+    change(&mut s, mask, |n| n.appearance.set_fill(Paint::solid(BLUE)));
+
+    let mut shaper = session();
+    let [source, drawn] = pair(&mut shaper);
+    let group = made(&mut shaper, "object.group", &[source, drawn]);
+    change(&mut shaper, group, |g| g.extras_mut().shaper = Some(Box::default()));
+
+    for (name, mut s, id) in [("clipping path", s, clip), ("shaper source", shaper, group)] {
+        select(&mut s, &[id]);
+        let undo = history(&s).0;
+        let e = s.execute("object.pathfinder.trap", &json!({"thickness": REACH})).unwrap_err().to_string();
+        assert!(e.contains("two or more objects"), "{name}: {e}");
+        assert_eq!(history(&s).0, undo, "{name}");
+    }
+}
+
+/// A blue square in the back layer and a yellow one, smaller, above it in a front layer with
+/// `look`: the layer and the two squares.
+fn layers(s: &mut Session, look: impl FnOnce(&mut Session, NodeId)) -> [NodeId; 3] {
+    let blue = rect(s, Rect::new(10.0, 10.0, 90.0, 90.0), BLUE);
+    let front = id_of(&s.execute("layer.new", &json!({})).unwrap());
+    let yellow = rect(s, Rect::new(20.0, 20.0, 80.0, 80.0), YELLOW);
+    look(s, front);
+    [front, blue, yellow]
+}
+
+/// Traps between two plain layers go above the topmost selected object, in the front layer.
+#[test]
+fn traps_between_plain_layers_go_in_the_front_one() {
+    let mut s = session();
+    let [front, blue, yellow] = layers(&mut s, |_, _| ());
+    let new = trap(&mut s, &[blue, yellow]);
+    assert_eq!(top(&s), [blue]);
+    assert_eq!(members(&s, front), [yellow, new[0]]);
+}
+
+/// A trap round what a clipping layer shows goes in the layer of the art it lies on, where the
+/// clipping path doesn't hide it, at the clipping layer's opacity.
+#[test]
+fn a_trap_round_a_clipping_layer_goes_in_the_layer_below() {
+    let mut s = session();
+    let [front, blue, yellow] = layers(&mut s, |s, front| {
+        let mask = rect(s, MASK, RED);
+        change(s, front, |l| {
+            l.children_mut().unwrap().rotate_right(1);
+            l.set_clips(true);
+            l.opacity = 0.5;
+        });
+        assert_eq!(members(s, front)[0], mask);
+    });
+    let before = render(&s);
+    let new = trap(&mut s, &[blue, yellow]);
+    assert_eq!(top(&s), [blue, new[0]]);
+    assert_eq!(members(&s, front).last(), Some(&yellow));
+    assert_eq!(traps(&s, new[0])[0].opacity, 0.5);
+    let after = render(&s);
+    let (strip, art) = (after.pixel(38, 50), before.pixel(50, 50));
+    // The layer's opacity and the trap's round apart.
+    assert!(strip.iter().zip(art).all(|(a, b)| a.abs_diff(b) <= 2), "the trap shows as the yellow does in its layer: {strip:?}, {art:?}");
+    assert_eq!(after.pixel(50, 50), before.pixel(50, 50));
+}
