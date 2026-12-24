@@ -11052,8 +11052,10 @@ file as it was, the session keeps the library as it was, and its next change wri
 first library's file is damaged this way leaves the items in both libraries. A library file that is written whole but
 whose folder can't be flushed counts as saved, except that a move doesn't take the items out of their library before the
 file of `to` is flushed: when its folder can't be, the error says that the items were not moved, the file they are in is
-not written and the new items are taken out of `to` again. If that fails too, both libraries keep them; `library.get`
-with `to` as `library` shows whether it does. Like the other library edits, they are not document undo steps. `library.removeItem` and `library.moveItem` take several items too, as `items: [{kind, item}]` in place of `kind`
+not written and the new items are taken out of `to` again. If that fails too, both libraries keep them. In both cases
+that is what the session holds: `library.get` with `to` as `library` shows whether `to` kept the items there, and does
+not read its file, which the failed second save can leave damaged. The error then names the copies to restore the file
+from. Like the other library edits, they are not document undo steps. `library.removeItem` and `library.moveItem` take several items too, as `items: [{kind, item}]` in place of `kind`
 and `item`; with `before` or `after` those are of one kind and land next to each other in the order given. In the
 panel, Shift-click and Ctrl/Cmd-click select several items without using them, and a right-click on one of them offers
 Copy To and Move To (submenus of the other libraries), Move to Group and Delete for the whole selection; the first two

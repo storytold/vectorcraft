@@ -1150,8 +1150,8 @@ fn the_keys_at_the_press_decide_a_click() {
         let (mut panel, id) = color_rows();
         let before = fill_of(&panel, id);
         let at = |panel: &Harness, name: &str| {
-            let picture = panel.part_rect_role(name, Role::LIST_BOX_OPTION, ThumbTarget::First.part()).expect("a row has a picture");
-            if on_picture { picture.center() } else { panel.rect_role(name, Role::LIST_BOX_OPTION).center() }
+            let picture = panel.part_rect_role(name, Role::LIST_ITEM, ThumbTarget::First.part()).expect("a row has a picture");
+            if on_picture { picture.center() } else { panel.rect_role(name, Role::LIST_ITEM).center() }
         };
         for name in ["Red", "Blue"] {
             let row = at(&panel, name);

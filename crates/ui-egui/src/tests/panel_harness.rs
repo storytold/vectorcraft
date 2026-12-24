@@ -305,11 +305,12 @@ impl Panel {
         self.after();
     }
 
-    /// Clicks the item named `name` of the open menu, where a control of the panel may have the same name. A
-    /// picker's list (`ComboBox`, `Select`) shows its rows as list box options, so those are taken as menu items too.
+    /// Clicks the item named `name` of the open menu, plain or with a check or radio mark, where a control of the panel
+    /// may have the same name. A picker's list (`ComboBox`, `Select`) shows its rows as list box options, so those are
+    /// taken as menu items too.
     pub(crate) fn click_menu_item(&mut self, name: &str) {
         let tree = self.fixture.tree();
-        let item = [Role::MENU_ITEM, Role::LIST_BOX_OPTION]
+        let item = [Role::MENU_ITEM, Role::MENU_ITEM_CHECK_BOX, Role::MENU_ITEM_RADIO, Role::LIST_BOX_OPTION]
             .into_iter()
             .flat_map(|role| self.fixture.by_role(role))
             .find(|t| tree.name_of(t.node) == Some(name));
