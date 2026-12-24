@@ -25256,10 +25256,12 @@ The tool (`smartPen`), option `next`: `"straight"` (default) or `"curved"`, the 
 - Drawing: a click adds the next anchor with a straight segment into it (the previous anchor's handle on it retracted)
   or a curved one (the previous anchor gets a handle if it has none: in line with its other handle, or, after a straight
   segment, along it, so the curve leaves tangent). A drag makes a smooth anchor; Alt breaks the outgoing handle off,
-  Shift keeps it to 45° steps, Space moves the anchor. Tab switches the segment into the anchor being placed, or the
-  last segment drawn, between straight and curved. A rubber band shows the next segment. A press on the first anchor
-  closes the path; on an end of another open path it joins the two (`path.join`); with no path being drawn, a click on
-  an end of an open path draws on from it. Enter or Esc ends the path.
+  Cmd/Ctrl pressed during the drag changes its length alone (the incoming handle stays, and the two stay in line, also
+  with Shift held; pressed before the drag has pulled a handle out, it leaves the two mirroring each other until it is let
+  go and pressed again), otherwise Shift keeps it to 45° steps, Space moves the anchor. Tab switches the segment into
+  the anchor being placed, or the last segment drawn, between straight and curved. A rubber band shows the next segment.
+  A press on the first anchor closes the path; on an end of another open path it joins the two (`path.join`); with no
+  path being drawn, a click on an end of an open path draws on from it. Enter or Esc ends the path.
 - Points of the shown (selected) paths: a click selects one (`select.anchors`; Shift adds or removes it), and on an end
   of an open path draws on from there; a drag moves it (`path.moveAnchor`, Shift: 45°); Alt-drag pulls out its outgoing
   handle (`path.setHandle`); Alt-click removes it keeping the shape and Shift+Alt-click deletes it with the handles
