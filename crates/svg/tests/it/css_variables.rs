@@ -271,6 +271,37 @@ fn kerning_mask_type_and_paint_order_read_variables() {
     assert_eq!(order("var(--no, normal)"), "blue");
 }
 
+/// Where the only text of the SVG with `sheet` and `body` has its baseline.
+fn baseline(sheet: &str, body: &str) -> f64 {
+    let (doc, _) = import_with_report(&svg(sheet, body)).unwrap();
+    let mut found = vec![];
+    doc.walk(|n| {
+        if let vectorcraft_doc::NodeKind::Text(t) = &n.kind {
+            found.push(t.xf.translation().y);
+        }
+    });
+    assert_eq!(found.len(), 1, "{body}");
+    found[0]
+}
+
+/// `dominant-baseline` is inherited when its `var()` has no value, and `alignment-baseline` isn't.
+#[test]
+fn type_is_placed_by_a_baseline_a_variable_names() {
+    let text = |attributes: &str| format!(r#"<text y="30" {attributes}>H</text>"#);
+    let plain = baseline("", &text(""));
+    let hanging = baseline("", &text(r#"dominant-baseline="hanging""#));
+    assert!(hanging > plain + 1.0, "{hanging} {plain}");
+    let root = ":root{--b:hanging}";
+    for (name, without) in [("dominant-baseline", hanging), ("alignment-baseline", plain)] {
+        assert_eq!(baseline(&format!("{root}text{{{name}:var(--b)}}"), &text("")), hanging, "{name} in a style sheet");
+        assert_eq!(baseline(root, &text(&format!(r#"style="{name}:var(--b)""#))), hanging, "{name} in a style attribute");
+        assert_eq!(baseline(root, &text(&format!(r#"{name}="var(--b)""#))), hanging, "{name} in an attribute of its own");
+        let inside = |value: &str| format!(r#"<g {name}="hanging">{}</g>"#, text(&format!(r#"style="{name}:{value}""#)));
+        assert_eq!(baseline("", &inside("var(--no)")), without, "{name} without a value");
+        assert_eq!(baseline("", &inside("var(--no, initial)")), plain, "{name} with its initial value");
+    }
+}
+
 #[test]
 fn rules_in_an_xml_comment_are_not_read_and_root_is_in_any_case() {
     assert_eq!(drawn(":root{fill:red}<!-- :root{fill:blue} -->", &format!("{RECT}/>")).0, "red");

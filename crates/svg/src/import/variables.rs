@@ -50,7 +50,8 @@ const MAX_AT_USES: usize = 4 << 20;
 const NAME_LEN: usize = 60;
 
 /// The properties import reads, each with its value when it counts as not set.
-const PROPERTIES: [(&str, &str); 57] = [
+const PROPERTIES: [(&str, &str); 59] = [
+    ("alignment-baseline", "baseline"),
     ("baseline-shift", "baseline"),
     ("clip-path", "none"),
     ("clip-rule", "inherit"),
@@ -59,6 +60,7 @@ const PROPERTIES: [(&str, &str); 57] = [
     ("color-interpolation-filters", "inherit"),
     ("direction", "inherit"),
     ("display", "inline"),
+    ("dominant-baseline", "inherit"),
     ("fill", "inherit"),
     ("fill-opacity", "inherit"),
     ("fill-rule", "inherit"),
