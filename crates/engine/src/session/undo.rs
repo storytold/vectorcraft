@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use crate::history::RepeatBaseline;
-use crate::interaction::{BatchUndoStep, HistoryMove, JoinedScope, MovedState};
+use crate::interaction::{BatchUndoStep, HistoryMove, JoinedScope, MovedState, NewTypeStart};
 use crate::{BatchStepGroups, History, HistoryEntry, swatch_state::Delivery};
 
 use super::{Arc, BatchSteps, Document, Selection, Session, UndoGroup, UndoScope, Value, cmd, deselect_hidden};
@@ -12,7 +12,7 @@ impl UndoGroup {
         self.redo.iter().chain(&self.earlier_redo)
     }
 
-    fn has_undo_step(&self, history: &History) -> bool {
+    pub(crate) fn has_undo_step(&self, history: &History) -> bool {
         self.first.as_ref().is_some_and(|first| history.undo.last().is_some_and(|e| Arc::ptr_eq(&e.doc, first)))
     }
 
@@ -59,7 +59,9 @@ impl Session {
     pub fn begin_named_undo_group(&mut self, label: Option<String>) {
         let paint = self.paint.clone();
         let gradient_marks = self.gradient_marks();
-        if let Some(st) = self.active_mut()
+        let new_type = self.active().map(|st| NewTypeStart::of(st, self.held_interaction.as_ref()));
+        if let Some(new_type) = new_type
+            && let Some(st) = self.active_mut()
             && st.undo_group.is_none()
         {
             let isolation = st.isolation;
@@ -84,6 +86,7 @@ impl Session {
                 isolation,
                 isolation_changes,
                 transform_again,
+                new_type,
             });
         }
     }
@@ -102,6 +105,7 @@ impl Session {
                 let isolation = st.isolation;
                 let isolation_changes = st.isolation_changes;
                 let transform_again = RepeatBaseline::capture(st);
+                let new_type = NewTypeStart::of(st, self.held_interaction.as_ref());
                 st.undo_group = Some(UndoGroup {
                     id: Arc::new(()),
                     first: None,
@@ -121,6 +125,7 @@ impl Session {
                     isolation,
                     isolation_changes,
                     transform_again,
+                    new_type,
                 });
             }
         }
@@ -191,6 +196,55 @@ impl Session {
         }
     }
 
+    /// Open an undo group that continues the active document's newest undo step: until
+    /// [`Session::end_extended_undo_step`], edits add to it instead of recording a step of their own. For
+    /// a caller that makes many edits over time as one step (a running script) and knows nothing
+    /// else changed the document since its last one. Without an undo step, or while another group
+    /// is open, it does nothing and edits record as usual. Returns whether it opened the group.
+    pub fn extend_newest_undo_step(&mut self) -> bool {
+        let (paint, gradient_marks) = (self.paint.clone(), self.gradient_marks());
+        let new_type = self.active().map(|st| NewTypeStart::of(st, self.held_interaction.as_ref()));
+        let (Some(new_type), Some(st)) = (new_type, self.active_mut().filter(|st| st.undo_group.is_none())) else {
+            return false;
+        };
+        let transform_again = RepeatBaseline::capture(st);
+        let Some(newest) = st.history.undo.last() else {
+            return false;
+        };
+        // The paints from before the step's first command: a colour-mode step kept them.
+        let paint = newest.color_mode_paints.as_ref().map_or(paint, |(before, _)| before.clone());
+        st.undo_group = Some(UndoGroup {
+            id: Arc::new(()),
+            first: Some(newest.doc.clone()),
+            redo: vec![],
+            earlier_redo: vec![],
+            symbol_edit_return: st.history.symbol_edit_return.clone(),
+            undone_target: None,
+            reselect_changed: false,
+            journal: vec![],
+            steps: vec![],
+            history_moves: vec![],
+            joined_scopes: vec![],
+            moved_states: vec![],
+            label: Some(newest.label.clone()),
+            paint,
+            gradient_marks: newest.gradient_marks.unwrap_or(gradient_marks),
+            isolation: st.isolation,
+            isolation_changes: st.isolation_changes,
+            transform_again,
+            new_type,
+        });
+        true
+    }
+
+    /// Close the group [`Session::extend_newest_undo_step`] opened, leaving other documents' groups
+    /// and one begun with `edit.undoGroup.begin` open.
+    pub fn end_extended_undo_step(&mut self) {
+        if let Some(uid) = self.active().map(|st| st.uid) {
+            self.close_undo_groups(false, Some(uid), None);
+        }
+    }
+
     /// Close the open undo groups: their edits stay one undo step or, `cancel`led (Escape), are
     /// undone and dropped from the journal. A group begun with `edit.undoGroup.begin` ends too, so
     /// documents opened after this open no undo group.
@@ -203,9 +257,15 @@ impl Session {
     /// document with [`DocState::uid`] `only` alone when given. The groups that stay open follow the
     /// journal entries and batch steps of theirs that a cancel renumbers. A cancel restores gradient marks with their
     /// document and keeps other documents' default-paint marks only when their fill or stroke stays unchanged.
+    /// It puts back the character settings for new type also when the group has no undo step.
     fn close_undo_groups(&mut self, cancel: bool, only: Option<u64>, scope_item: Option<Option<crate::cmd::appearance::ActiveItem>>) {
         if cancel {
             cmd::repeater::last::refresh(self);
+            let canceled = self.docs.iter().filter(|st| only.is_none_or(|uid| uid == st.uid));
+            let settings: Vec<_> = canceled.filter_map(|st| Some((st.uid, st.undo_group.as_ref()?.new_type.clone()))).collect();
+            for (uid, start) in settings {
+                self.restore_new_type_attrs(uid, 0, &start);
+            }
         }
         let mut journal: Vec<(usize, Option<usize>)> = vec![];
         let mut steps: Vec<BatchSteps> = vec![];
@@ -297,6 +357,7 @@ impl Session {
                 }
                 if st.discard_interaction().is_some() {
                     self.pending_paint = None;
+                    st.new_type_attrs.clone_from(&g.new_type.chosen);
                 }
                 st.selection = Arc::unwrap_or_clone(e.selection);
                 st.selections = st.selections.wrapping_add(1);
@@ -468,6 +529,7 @@ impl Session {
         let _ = self.finish_tool_edit_later();
         let journal = self.journal.len();
         let paint = self.paint.clone();
+        let new_type = NewTypeStart::of(self.active()?, self.held_interaction.as_ref());
         let st = self.active_mut()?;
         let uid = st.uid;
         let color_mode_paints = st
@@ -521,6 +583,7 @@ impl Session {
             uid,
             id,
             outer_scopes,
+            new_type,
             appearance_item,
             row_metadata,
             row_remaps,
@@ -650,6 +713,8 @@ impl Session {
     /// undo step that the scope's first edit recorded goes too. An Undo or Redo in the scope of a step
     /// from before the group stays when the scope recorded the group's step; the document is then put
     /// back as that Undo or Redo left it. A scope whose group has closed since, opened or joined, does nothing.
+    /// The character settings for new type ([`crate::DocState::new_type_attrs`]) have no undo step: `cancel` puts
+    /// back those the scope began with, whatever the group's step, and the journal drops their entries.
     pub fn end_undo_scope(&mut self, mut scope: UndoScope, cancel: bool) {
         let (uid, id) = (scope.uid, scope.id.clone());
         let Some(group) = self.document_mut(uid).and_then(|st| st.undo_group.as_ref()) else { return };
@@ -662,6 +727,9 @@ impl Session {
         let Some(own) = group.joined_scopes.iter().find(|j| Arc::ptr_eq(&j.id, &id)) else { return };
         let kept = own.kept.clone();
         scope.journal = own.journal;
+        if cancel {
+            self.restore_new_type_attrs(uid, scope.journal, &scope.new_type);
+        }
         self.end_joined_scope(scope, joined, kept, cancel);
         if let Some(g) = self.document_mut(uid).and_then(|st| st.undo_group.as_mut()) {
             g.joined_scopes.retain(|j| !Arc::ptr_eq(&j.id, &id));
@@ -669,6 +737,48 @@ impl Session {
                 g.moved_states = vec![];
             }
         }
+    }
+
+    /// Puts back the character settings for new type `start` in document `uid`, ends a preview of others
+    /// made since, and removes the entries and batch steps that chose others from the interaction in
+    /// progress and from its undo group's part of the journal, from entry `from` on.
+    fn restore_new_type_attrs(&mut self, uid: u64, from: usize, start: &NewTypeStart) {
+        let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
+        // A preview over a step of the group, or with commands run in it, is left to the group's cancel
+        // or its own.
+        let stepped = st.undo_group.as_ref().is_some_and(|g| g.has_undo_step(&st.history));
+        let alone = |it: &crate::Interaction| {
+            it.previews_new_type() && !start.began_in(it) && it.preview_commands.is_empty() && Arc::ptr_eq(&it.doc, &st.doc)
+        };
+        if !stepped && st.interaction.as_ref().is_some_and(alone) {
+            st.discard_interaction();
+        }
+        st.new_type_attrs.clone_from(&start.chosen);
+        if let Some(it) = &mut st.interaction {
+            st.new_type_attrs = it.cancel_new_type(start);
+        }
+        // One set aside for the command that cancels goes on from the same settings, which it shows
+        // again once the command is done.
+        if let Some(held) = self.held_interaction.as_mut().filter(|held| held.uid == uid) {
+            held.new_type_shown = held.interaction.cancel_new_type(start);
+            held.state.new_type_attrs.clone_from(&start.chosen);
+        }
+        let Some(g) = &st.undo_group else { return };
+        let (mut entries, mut steps) = (vec![], vec![]);
+        for &(n, index) in g.journal.iter().filter(|&&(n, _)| n >= from) {
+            let Some((id, params)) = self.journal.get(n) else { continue };
+            let chose = cmd::newtype::choosing_steps(id, params);
+            // The steps of a batch that a kept preview made are not noted: they are all the group's.
+            let own: Vec<_> = match g.steps.iter().find(|(e, _)| *e == n) {
+                Some((_, own)) => own.iter().copied().filter(|(i, _)| chose.contains(i)).collect(),
+                None => chose.into_iter().map(|i| (i, BatchUndoStep::Command(None))).collect(),
+            };
+            if id == cmd::newtype::ID || !own.is_empty() {
+                entries.push((n, index));
+                steps.push((n, own));
+            }
+        }
+        self.remove_undo_group_journal(entries, &steps, None);
     }
 
     /// [`Session::end_undo_scope`] for a scope that joined the open undo group: `joined` is its
@@ -780,6 +890,9 @@ impl Session {
         // A joined scope restores its own baseline, just as a canceled group does.
         let interaction = st.discard_interaction();
         let discarded_preview = interaction.is_some();
+        if discarded_preview {
+            st.new_type_attrs.clone_from(&scope.new_type.chosen);
+        }
         let preview_item = interaction.as_ref().and_then(|it| it.active_appearance_item.clone());
         let canceled_paint = interaction.and_then(|it| it.canceled_paint(tool_paints, new_art_basic));
         st.selection = selection;
