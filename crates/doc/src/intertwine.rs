@@ -64,27 +64,34 @@ pub fn without_raised_copies(n: &Node) -> Cow<'_, Node> {
     Cow::Owned(n)
 }
 
-/// Take the mark off the copies of raised members ([`crate::NodeExtras::raised_copy`]) in `n`, opacity
-/// masks included, for art that goes into a document: the copies are clip groups like others there.
-pub fn clear_raised_marks(n: &mut Node) {
+/// Make evaluated art `n` art of a document, which has no marks on the copies of raised members
+/// ([`crate::NodeExtras::raised_copy`]). An object that `takes_shapes` says takes its members as shapes
+/// loses the copies in it. Any other object keeps them, without their marks: it draws them, and they
+/// are clip groups like others in a document. Opacity masks are settled as art of their own.
+pub fn settle_raised_copies(n: &mut Node, takes_shapes: fn(&Node) -> bool) {
     fn marked(n: &Node) -> bool {
         n.extras().raised_copy || n.extras().mask.as_deref().is_some_and(|m| marked(&m.art)) || n.children().into_iter().flatten().any(|c| marked(c))
     }
-    fn clear(n: &mut Node) {
+    fn settle(n: &mut Node, takes_shapes: fn(&Node) -> bool) {
         if n.extras().raised_copy {
             n.extras_mut().raised_copy = false;
+        }
+        if takes_shapes(n)
+            && let Cow::Owned(without) = without_raised_copies(n)
+        {
+            *n = without;
         }
         if n.extras().mask.as_deref().is_some_and(|m| marked(&m.art))
             && let Some(mask) = n.extras_mut().mask.as_mut()
         {
-            clear(Arc::make_mut(&mut mask.art));
+            settle(Arc::make_mut(&mut mask.art), takes_shapes);
         }
         for c in n.children_mut().into_iter().flatten().filter(|c| marked(c)) {
-            clear(Arc::make_mut(c));
+            settle(Arc::make_mut(c), takes_shapes);
         }
     }
     if marked(n) {
-        clear(n);
+        settle(n, takes_shapes);
     }
 }
 
@@ -270,7 +277,11 @@ mod tests {
         assert_eq!(count(&n), (14, 2));
         // The mask is not part of the art that shapes are taken from.
         assert_eq!(count(&without_raised_copies(&n)), (11, 1));
-        clear_raised_marks(&mut n);
+        // An object that takes shapes loses the clip group in it, and the mask keeps its own.
+        let mut taken = n.clone();
+        settle_raised_copies(&mut taken, |n| n.id == NodeId(4));
+        assert_eq!(count(&taken), (11, 0));
+        settle_raised_copies(&mut n, |_| false);
         assert_eq!(count(&n), (14, 0));
         assert!(matches!(without_raised_copies(&n), Cow::Borrowed(_)));
     }

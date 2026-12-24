@@ -1823,10 +1823,10 @@ pub fn bake_art(doc: &mut Document, n: &Node) -> Option<Node> {
 }
 
 /// [`bake_node`] for a whole object of a document, whose art keeps no marks of evaluation on the
-/// copies of raised members ([`vectorcraft_doc::intertwine::clear_raised_marks`]).
+/// copies of raised members ([`crate::settle_raised_copies`]).
 fn bake_whole(d: &mut Document, n: &Node) -> Option<Node> {
     let mut art = bake_node(d, n)?;
-    vectorcraft_doc::intertwine::clear_raised_marks(&mut art);
+    crate::settle_raised_copies(&mut art);
     Some(art)
 }
 

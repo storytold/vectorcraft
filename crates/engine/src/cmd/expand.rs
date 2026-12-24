@@ -1216,7 +1216,8 @@ fn expand_live_with_transparent_image_patterns(
         let Some(n) = d.node(*id) else { continue };
         // Random Transform effects take their seed from the ids: bake them first ([`bake_seeded`]),
         // and leave the object live when that can't be done.
-        let Some(mut g) = bake_seeded(d, &vectorcraft_render::effects::expand_live_deep(Some(d), n)) else { continue };
+        let art = super::intertwine::evaluated_for(d, *id, || Ok(vectorcraft_render::effects::expand_live_deep(Some(d), n)))?;
+        let Some(mut g) = bake_seeded(d, &art) else { continue };
         // An object whose art would take the expanded art past the budget stays live.
         let size = g.count_with_masks();
         if size > budget - made.get() {

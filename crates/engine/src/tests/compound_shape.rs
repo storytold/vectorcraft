@@ -174,6 +174,97 @@ fn an_intertwine_in_a_group_gives_its_area_and_paint() {
     assert!((area(&drawn) - 25_000.0).abs() < 0.5, "{}", area(&drawn));
 }
 
+/// A 200 pt square and, in front of it, a group of an Intertwine of two 100 pt squares that cover 150 by
+/// 100 pt of it: `(square, group)`. When `raise` is set, the back one is raised in an area that reaches
+/// 50 pt past both above and below.
+fn square_and_woven(s: &mut Session, raise: bool) -> (NodeId, NodeId) {
+    run(s, "file.new", json!({"width": 400, "height": 300}));
+    let base = NodeId(run(s, "shape.rectangle", json!({"x": 0, "y": -50, "width": 200, "height": 200}))["id"].as_u64().unwrap());
+    let members = [square(s, 0.0, "#ff0000"), square(s, 50.0, "#0000ff")];
+    // Without strokes, which Expand would outline with Distort Appearance on.
+    run(s, "paint.setStroke", json!({"ids": [base.0, members[0].0, members[1].0], "none": true}));
+    run(s, "select.set", json!({"ids": members.map(|id| id.0)}));
+    run(s, "object.intertwine.make", json!({}));
+    let group = NodeId(run(s, "object.group", json!({}))["id"].as_u64().unwrap());
+    if raise {
+        let raised = craft_geom::shapes::rectangle(craft_geom::Rect::new(50.0, -50.0, 100.0, 150.0));
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.node_mut(members[0]).unwrap().extras_mut().intertwine = Some(Box::new(raised));
+    }
+    (base, group)
+}
+
+/// The area of compound shape `n`, and how many clip groups and marked copies of raised members are in it.
+fn area_and_copies(n: &Node) -> (f64, usize, usize) {
+    let (mut clips, mut marked) = (0, 0);
+    n.walk(&mut |c| {
+        clips += usize::from(c.clips());
+        marked += usize::from(c.extras().raised_copy);
+    });
+    (area(&effects::compound_shape_area(None, n, None).unwrap()), clips, marked)
+}
+
+/// Expand of an Intertwine, and of an envelope around one, in a compound shape leaves the area of the
+/// shape as it was: the area where a member is raised does not become a shape.
+#[test]
+fn expanding_an_intertwine_in_a_compound_shape_keeps_the_area() {
+    for bent in [false, true] {
+        let mut s = Session::new();
+        let (base, mut front) = square_and_woven(&mut s, true);
+        if bent {
+            run(&mut s, "select.set", json!({"ids": [front.0]}));
+            front = NodeId(run(&mut s, "object.envelope.makeWithWarp", json!({"style": "arc", "bend": 20}))["id"].as_u64().unwrap());
+        }
+        run(&mut s, "select.set", json!({"ids": [base.0, front.0]}));
+        let id = NodeId(run(&mut s, "object.compoundShape.make", json!({"mode": "subtract"}))["id"].as_u64().unwrap());
+        let before = area_and_copies(&node(&s, id)).0;
+        assert!(bent || (before - 25_000.0).abs() < 0.5, "{before}");
+        run(&mut s, "select.set", json!({"ids": [front.0]}));
+        if bent {
+            run(&mut s, "object.envelope.expand", json!({}));
+        } else {
+            run(&mut s, "object.expand", json!({"fill": false, "stroke": false}));
+        }
+        let shape = node(&s, id);
+        assert!(shape.is_compound_shape(), "bent {bent}");
+        let mut live = 0;
+        shape.walk(&mut |n| live += usize::from(vectorcraft_doc::live::is_live(n)));
+        assert_eq!(live, 0, "bent {bent}: expanded");
+        let (after, clips, marked) = area_and_copies(&shape);
+        assert!((after - before).abs() < 0.5, "bent {bent}: {after}, not {before}");
+        assert_eq!((clips, marked), (0, 0), "bent {bent}");
+    }
+}
+
+/// Expand of an envelope around a compound shape with an Intertwine gives a compound shape of the area
+/// that the envelope draws, which is the one it draws when no member is raised.
+#[test]
+fn expanding_an_envelope_around_a_compound_shape_leaves_raised_areas_out() {
+    let areas = [true, false].map(|raised| {
+        let mut s = Session::new();
+        let (base, front) = square_and_woven(&mut s, raised);
+        run(&mut s, "select.set", json!({"ids": [base.0, front.0]}));
+        let shape = run(&mut s, "object.compoundShape.make", json!({"mode": "subtract"}))["id"].as_u64().unwrap();
+        run(&mut s, "select.set", json!({"ids": [shape]}));
+        let id = NodeId(run(&mut s, "object.envelope.makeWithWarp", json!({"style": "arc", "bend": 20}))["id"].as_u64().unwrap());
+        let drawn = effects::expand_live_for_drawing(None, &node(&s, id));
+        assert_eq!(drawn.len(), 1);
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        run(&mut s, "object.envelope.expand", json!({}));
+        // The generated pieces may get new ids, so the shape is taken from the group in place of the envelope.
+        let expanded = (*node(&s, id).children().unwrap()[0]).clone();
+        assert!(expanded.is_compound_shape());
+        let (after, clips, marked) = area_and_copies(&expanded);
+        assert_eq!((clips, marked), (0, 0), "raised {raised}");
+        [area_and_copies(&drawn[0]).0, after]
+    });
+    let want = areas[1][1];
+    assert!(want > 0.0);
+    for (what, got) in [("drawn", areas[0][0]), ("expanded", areas[0][1]), ("drawn without a raised member", areas[1][0])] {
+        assert!((got - want).abs() < 0.5, "{what}: {got}, not {want}");
+    }
+}
+
 /// A hidden object in a group gives a compound shape no paint, as it adds no area.
 #[test]
 fn a_hidden_object_in_a_group_gives_no_paint() {

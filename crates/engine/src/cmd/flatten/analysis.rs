@@ -449,6 +449,7 @@ impl Scratch {
             if generation_refusals() != before {
                 return None;
             }
+            effects::settle_raised_copies(&mut art);
             if in_file.is_some() || sc.in_placed {
                 let place = |art: &mut Node| {
                     if in_file.is_some() {
@@ -481,6 +482,7 @@ impl Scratch {
                 clipping: true,
                 visible_appearance_only: true,
                 without_masks: true,
+                takes_shapes: Some(effects::has_pathfinder),
                 ..Default::default()
             };
             let art = expanded_group_charged(n, hooks, &mut left);
@@ -1140,7 +1142,7 @@ pub(crate) fn instance_group(d: &Document, n: &Node) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     let art = d.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n));
     art.and_then(|a| effects::outline_art(Some(d), n, Some(&a))).map(|mut g| {
-        vectorcraft_doc::intertwine::clear_raised_marks(&mut g);
+        effects::settle_raised_copies(&mut g);
         carry(n, g)
     })
 }
@@ -1161,7 +1163,7 @@ pub(super) fn instance_group_as_drawn(d: &Document, n: &Node) -> Option<Node> {
 /// its transparency, opacity mask and raster effects.
 fn drawn_in_perspective(d: &Document, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
     effects::reshape(Some(d), n, symbol_art).map(|mut g| {
-        vectorcraft_doc::intertwine::clear_raised_marks(&mut g);
+        effects::settle_raised_copies(&mut g);
         g.set_clipping_path(n.is_clipping_path());
         g
     })

@@ -107,6 +107,10 @@ pub struct Hooks<'a> {
     /// [`Self::live_member`] gives as art. What it returns is dropped once the object's members
     /// are evaluated.
     pub enter_member: Option<EnterMemberHook<'a>>,
+    /// Does something take the members of this group or layer as shapes, as a compound shape does?
+    /// While they are evaluated, the copies of raised members of the Intertwine groups in them are
+    /// marked ([`crate::intertwine::MarkRaised`]), also in the contents of an envelope.
+    pub takes_shapes: Option<fn(&Node) -> bool>,
     /// Asked when evaluation reaches art that does not draw: an object that draws nothing
     /// ([`Node::draws_nothing`]) outside a clipping path and a compound path, or an opacity mask
     /// that is disabled or masks such an object. What it
@@ -156,6 +160,12 @@ impl Hooks<'_> {
     /// still shapes the art it clips.
     fn enter_if_hidden(&self, n: &Node) -> Option<Box<dyn std::any::Any>> {
         (!self.clipping && n.draws_nothing()).then_some(self.enter_hidden).flatten().map(|enter| enter())
+    }
+
+    /// Mark the copies of raised members while the members of `n` are evaluated, when
+    /// [`Self::takes_shapes`] says so.
+    fn mark_raised_in(&self, n: &Node) -> Option<crate::intertwine::MarkRaised> {
+        self.takes_shapes.is_some_and(|takes| takes(n)).then(crate::intertwine::MarkRaised::enter)
     }
 
     /// The hooks for the members of `n`. A hidden contour of a compound path still shapes it.
@@ -469,6 +479,7 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
             // In a clipping path, a clip group gives only its first member's region.
             let visible_only = w.hooks.visible_appearance_only || w.hooks.geometry_only;
             let region_only = visible_only && w.hooks.clipping && matches!(n.kind, NodeKind::Group { clip: true, .. });
+            let _raised = w.hooks.mark_raised_in(n);
             for (index, c) in children.iter_mut().enumerate() {
                 let hidden =
                     w.hidden || (index >= geometry_children && (region_only || w.hooks.skips(c) || (w.hooks.reserve.is_some() && !c.visible)));
@@ -1274,6 +1285,7 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
     };
     let geometry_children = geometry_children(&out);
     let clips = out.clips();
+    let _raised = hooks.mark_raised_in(&out);
     if let Some(ch) = out.children_mut() {
         for (index, c) in ch.iter_mut().enumerate() {
             if hooks.reserve.is_some() && index >= geometry_children && !c.visible {
@@ -1850,6 +1862,36 @@ mod tests {
             let mut found = vec![];
             modes(&expand_deep_hooks(&n, Hooks { live_member: Some(&own), ..Default::default() }), &mut found);
             assert_eq!(found, want, "{what}");
+        }
+    }
+
+    /// The copies of raised members are marked in a group that takes the shapes of its members, and not in
+    /// one that does not, also when an envelope bends both.
+    #[test]
+    fn raised_copies_are_marked_where_a_group_takes_shapes() {
+        use craft_geom::shapes::rectangle;
+        let square = |id| Node::path(NodeId(id), rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let group_with_raised = |id: u64| {
+            let mut back = square(id + 1);
+            back.extras_mut().intertwine = Some(Box::new(rectangle(Rect::new(5.0, -5.0, 10.0, 15.0))));
+            let woven = Node::new(NodeId(id + 2), NodeKind::Intertwine { children: vec![Arc::new(back), Arc::new(square(id + 3))] });
+            Arc::new(Node::group(NodeId(id), vec![Arc::new(woven)]))
+        };
+        let both = Node::group(NodeId(1), vec![group_with_raised(10), group_with_raised(20)]);
+        let version = crate::live::WARP_NET;
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(both.clone())],
+            kind: Box::new(crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version }),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+        };
+        for (what, n) in [("the groups", both), ("an envelope around them", Node::new(NodeId(2), envelope))] {
+            let art = expand_deep_hooks(&n, Hooks { takes_shapes: Some(|n| n.id == NodeId(10)), ..Default::default() });
+            let mut marks = vec![];
+            art.walk(&mut |c| marks.extend(c.clips().then_some(c.extras().raised_copy)));
+            assert_eq!(marks, [true, false], "{what}");
         }
     }
 

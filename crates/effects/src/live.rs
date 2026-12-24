@@ -94,6 +94,7 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
         separate_clip_paint: Some(&crate::reshape::separate_clip),
         pattern: Some(&tiles),
         symbols: doc,
+        takes_shapes: Some(crate::has_pathfinder),
         ..Default::default()
     })
 }
@@ -132,6 +133,7 @@ pub(crate) fn with_distort_hooks<R>(doc: Option<&Document>, reserve: Option<&dyn
         clip_appearance: Some(&clip_appearance),
         separate_clip_paint: Some(&separate_clip_paint),
         pattern: if crate::reshape::marks_strokes() { None } else { Some(&tiles) },
+        takes_shapes: Some(crate::has_pathfinder),
         enter_hidden: Some(&|| Box::new(crate::HiddenArt::enter())),
         ..Default::default()
     })

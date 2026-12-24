@@ -1865,7 +1865,7 @@ fn expand_node_except(
     if let Some(mut m) = m {
         // Art made from type takes its emoji's pixels into the document.
         d.adopt_pixels(&mut m);
-        vectorcraft_doc::intertwine::clear_raised_marks(&mut m);
+        effects::settle_raised_copies(&mut m);
         if let Some(slot) = d.node_mut(at) {
             *slot = m;
         }

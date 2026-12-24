@@ -145,8 +145,15 @@ pub fn has_pathfinder(n: &Node) -> bool {
 
 /// Does a Pathfinder operation replace the members of `n`: is it a compound shape, or a group or layer
 /// with a visible Pathfinder effect other than Trap, which only adds traps over its members?
-pub(crate) fn cuts_members(n: &Node) -> bool {
+pub fn cuts_members(n: &Node) -> bool {
     n.is_compound_shape() || (has_pathfinder(n) && n.appearance.effects.iter().any(|e| e.visible && op_of(&e.id).is_some()))
+}
+
+/// Make evaluated art `n` art of a document, which has no marks on the copies of raised members
+/// ([`MarkRaised`]): an object that [`cuts_members`] loses the copies, whose areas would become shapes
+/// of the operation, and any other object, one with Trap included, keeps them, as it draws them.
+pub fn settle_raised_copies(n: &mut Node) {
+    vectorcraft_doc::intertwine::settle_raised_copies(n, cuts_members);
 }
 
 /// Converts objects that aren't paths (e.g. text) to outline art, if possible. The paths and

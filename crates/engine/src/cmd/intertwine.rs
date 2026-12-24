@@ -274,13 +274,35 @@ pub(crate) fn settle_members(d: &mut Document, placed: &[(NodeId, Option<NodeId>
 
 // ---------- Expand ----------
 
+/// The art that `evaluate` makes for object `id` of `d`, as art of the document. When a compound shape
+/// or a Pathfinder operation around `id` takes its shapes, the areas where an Intertwine in it raises
+/// one member over another stay out of them, as they do while the Intertwine is live.
+pub(super) fn evaluated_for(d: &Document, id: NodeId, evaluate: impl FnOnce() -> Result<Node>) -> Result<Node> {
+    use vectorcraft_doc::intertwine::{MarkRaised, without_raised_copies};
+    use vectorcraft_render::effects::{cuts_members, settle_raised_copies};
+    let around = d.ancestry(id).unwrap_or_default();
+    let taken = around.iter().any(|a| *a != id && d.node(*a).is_some_and(cuts_members));
+    let marks = taken.then(MarkRaised::enter);
+    let mut art = evaluate()?;
+    drop(marks);
+    if taken {
+        art = without_raised_copies(&art).into_owned();
+    }
+    settle_raised_copies(&mut art);
+    Ok(art)
+}
+
 /// Replace Intertwine group `id` by a plain group of the art it draws
 /// ([`vectorcraft_doc::intertwine::expand`]: its objects, then each part drawn over the others as a
 /// clip group), keeping everything about the group itself; the generated art gets ids of its own.
+/// In a compound shape or a Pathfinder operation, it is a group of the objects alone ([`evaluated_for`]).
 fn expand_group(d: &mut Document, id: NodeId) -> Result<()> {
-    let Some(mut g) = d.node(id).cloned() else { return Ok(()) };
+    let Some(g) = d.node(id).cloned() else { return Ok(()) };
     let NodeKind::Intertwine { children } = &g.kind else { return Ok(()) };
-    g.kind = NodeKind::Group { children: vectorcraft_doc::intertwine::expand(children).into_iter().map(Arc::new).collect(), clip: false };
+    let mut g = evaluated_for(d, id, || {
+        let art = vectorcraft_doc::intertwine::expand(children).into_iter().map(Arc::new).collect();
+        Ok(Node { kind: NodeKind::Group { children: art, clip: false }, ..g.clone() })
+    })?;
     super::live::fix_ids(d, &mut g);
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
     Ok(())

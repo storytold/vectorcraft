@@ -3175,6 +3175,62 @@ fn an_intertwine_in_other_art_takes_part_as_its_members() {
     }
 }
 
+/// A compound shape that subtracts an Intertwine from a square, and a group that divides both, give the
+/// same shapes in an envelope with a raised member in the Intertwine as without one, on the canvas and
+/// for export. The raised area reaches past the members, over the square.
+#[test]
+fn an_operation_in_an_envelope_leaves_raised_areas_out() {
+    use vectorcraft_doc::{EnvelopeKind, live};
+    let base = Node::path(NodeId(40), shapes::rectangle(Rect::new(0.0, -10.0, 20.0, 20.0)), black());
+    let bent = |operation: &str, raised: bool| {
+        let mut woven = raised_squares();
+        if !raised {
+            Arc::make_mut(&mut woven.children_mut().unwrap()[0]).extras_mut().intertwine = None;
+        }
+        let mut g = Node::group(NodeId(41), vec![Arc::new(base.clone())]);
+        if operation == "subtract" {
+            woven.extras_mut().shape_mode = ShapeMode::Subtract;
+            g.extras_mut().compound_shape = true;
+            g.appearance = black().into();
+        } else {
+            g = with_effect(g, effect("pathfinder.divide", serde_json::json!({})));
+        }
+        g.children_mut().unwrap().push(Arc::new(woven));
+        let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: live::WARP_NET };
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(g)],
+            kind: Box::new(warp),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+        };
+        let envelope = Node::new(NodeId(42), envelope);
+        let deep = crate::expand_live_deep(None, &envelope);
+        [crate::expand_live_for_drawing(None, &envelope).remove(0), (*deep.children().unwrap()[0]).clone()]
+    };
+    let outlines = |g: &Node| {
+        let mut out = vec![];
+        for piece in pathfinder_children(None, g, None).unwrap() {
+            piece.walk(&mut |c| out.extend(c.path_data().cloned()));
+        }
+        out
+    };
+    for operation in ["subtract", "divide"] {
+        let (with, without) = (bent(operation, true), bent(operation, false));
+        for (way, (with, without)) in ["canvas", "export"].into_iter().zip(with.iter().zip(&without)) {
+            // The copy stays in the bent art, for effects to measure.
+            assert_eq!((clips_and_raised(with), clips_and_raised(without)), ((1, 1), (0, 0)), "{operation}, {way}");
+            let want = outlines(without);
+            assert!(!want.is_empty(), "{operation}, {way}");
+            assert_eq!(outlines(with), want, "{operation}, {way}");
+        }
+        let mut settled = with[0].clone();
+        crate::settle_raised_copies(&mut settled);
+        assert_eq!(clips_and_raised(&settled), (0, 0), "{operation}, in a document");
+    }
+}
+
 /// An Intertwine takes part as its members in their stacking order, without the area where one is
 /// raised, and its opacity and blend mode reach them, in a symbol as well.
 #[test]
