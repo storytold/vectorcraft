@@ -457,6 +457,10 @@ pub struct Session {
     /// `links.relink` refuses a file that holds no image before the document changes, setting it to
     /// `Some(false)`; `None` otherwise.
     pub(crate) image_only: std::cell::Cell<Option<bool>>,
+    /// While a script places a file as a group of vector art: `Some(true)`, and `file.place` refuses
+    /// a file before the document changes when it holds an image or text, setting this to
+    /// `Some(false)`, or when its first page or artboard shows no art; `None` otherwise.
+    pub(crate) vector_only: std::cell::Cell<Option<bool>>,
     /// While [`Session::place_queue_read`] runs `file.place.queue`: the files read for it, which
     /// the command loads the place cursor with instead of reading them; `None` otherwise.
     pub(crate) queue_hand_off: Option<cmd::place::QueueRead>,

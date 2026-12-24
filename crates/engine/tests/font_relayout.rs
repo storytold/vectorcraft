@@ -408,6 +408,280 @@ fn type_measured_again_ends_as_in_the_face_from_the_start() {
     assert_eq!(b.cached_bounds, fb.cached_bounds);
 }
 
+/// Type copied before its font arrived pastes measured in the face, as the document's own type is:
+/// point type, and area type whose Auto Size frame takes another height.
+#[test]
+fn type_copied_before_the_fonts_changed_pastes_measured_in_the_fonts_now() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Copy Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let point = point_type(&mut s, 40.0, FAMILY);
+    let area = json!({"width": 170, "height": 40, "fit": "autoHeight"});
+    let p = json!({"x": 10, "y": 100, "text": "word ".repeat(40), "font": FAMILY, "size": 13, "area": area});
+    let auto = id_of(&s.execute("text.create", &p).unwrap());
+    let fallback = [point, auto].map(|id| text(&s, id).cached_bounds);
+    s.execute("select.set", &json!({"ids": [point, auto]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    install(&mut s, FAMILY);
+    let r = s.execute("edit.pasteInPlace", &json!({})).unwrap();
+    let pasted: Vec<TextObject> = r["ids"].as_array().unwrap().iter().map(|id| text(&s, id.as_u64().unwrap())).collect();
+    assert_eq!(pasted.len(), 2, "{r}");
+    for (id, fallback) in [point, auto].into_iter().zip(fallback) {
+        let own = text(&s, id);
+        assert_ne!(own.cached_bounds, fallback, "the face measures otherwise than the fallback");
+        let copy = pasted.iter().find(|t| t.plain_text() == own.plain_text()).expect("a copy of each");
+        assert_eq!(copy.cached_bounds, own.cached_bounds, "pasted with the bounds measured in the fallback");
+        assert!(measured_now(copy));
+    }
+}
+
+/// A session that changed no fonts itself, and whose copy outlives every open document, measures the
+/// copied type before the next command.
+#[test]
+fn copied_type_follows_another_sessions_font_change_with_no_document_open() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Copy Other Sans";
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let id = point_type(&mut other, 40.0, FAMILY);
+    let fallback = width(&text(&other, id));
+    other.execute("select.set", &json!({"ids": [id]})).unwrap();
+    other.execute("edit.copy", &json!({})).unwrap();
+    assert!(other.close_document(0));
+    install(&mut Session::new(), FAMILY);
+    assert!(!other.poll_fonts(), "nothing waits");
+    // Measured once: polling again lays nothing out.
+    let layouts = layouts_on_this_thread();
+    assert!(!other.poll_fonts());
+    assert_eq!(layouts_on_this_thread(), layouts, "measured again");
+    other.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let r = other.execute("edit.paste", &json!({})).unwrap();
+    let pasted = text(&other, r["ids"][0].as_u64().unwrap());
+    assert!(measured_now(&pasted) && width(&pasted) > fallback, "pasted with the bounds measured in the fallback");
+}
+
+/// The type in the art of a symbol copied with its instance is measured in the fonts now as well.
+#[test]
+fn a_copied_symbols_type_pastes_measured_in_the_fonts_now() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Copy Symbol Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let id = point_type(&mut s, 40.0, FAMILY);
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Mark"})).unwrap();
+    let fallback = s.doc().unwrap().doc.symbol_art_bounds("Mark").unwrap().width();
+    s.execute("select.all", &json!({})).unwrap();
+    let r = s.execute("edit.copy", &json!({})).unwrap();
+    assert_eq!(r["copied"], 1, "the instance: {r}");
+    install(&mut s, FAMILY);
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    s.execute("edit.paste", &json!({})).unwrap();
+    let pasted = s.doc().unwrap().doc.symbol_art_bounds("Mark").expect("the symbol came with its instance").width();
+    assert!(pasted > fallback, "the pasted symbol is {pasted} wide, {fallback} in the fallback");
+}
+
+/// Copied type is measured in the composite fonts copied with it, not in those of the front
+/// document, which defines one of the same name otherwise.
+#[test]
+fn copied_type_is_measured_in_the_composite_fonts_copied_with_it() {
+    let _serial = serial();
+    const NAME: &str = "Relayout Copy Composite";
+    let font = |roman: u32| {
+        json!({"name": NAME, "parts": {
+            "kanji": {"font": "Source Sans 3"},
+            "roman": {"font": "JetBrains Mono", "size": roman},
+            "numerals": {"font": "Inter"},
+        }})
+    };
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    s.execute("type.compositeFonts.set", &json!({"fonts": [font(100)]})).unwrap();
+    let id = id_of(&s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Ab12", "size": 20, "font": NAME})).unwrap());
+    let own = width(&text(&s, id));
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    // Bounds that only a measuring replaces.
+    let NodeKind::Text(t) = &mut s.clipboard.nodes[0].kind else { panic!("type was copied") };
+    t.cached_bounds = Some(craft_geom::Rect::new(0.0, 0.0, 1.0, 1.0));
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("type.compositeFonts.set", &json!({"fonts": [font(50)]})).unwrap();
+    install(&mut s, "Relayout Copy Back Sans");
+    let NodeKind::Text(t) = &s.clipboard.nodes[0].kind else { panic!("type was copied") };
+    assert!((width(t) - own).abs() < 1e-6, "{} vs {own}", width(t));
+}
+
+/// An Auto Size frame copied from an infinite canvas grows past a standard canvas's coordinate limit
+/// when it is measured again on the clipboard, as it does in its document.
+#[test]
+fn a_copied_auto_size_frame_grows_within_its_own_canvass_limit() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Copy Far Sans";
+    const ROOM: f64 = 50.0;
+    let height = |t: &TextObject| match &t.kind {
+        TextKind::Area { frame } => frame.bounds().expect("a frame").height(),
+        _ => panic!("area type"),
+    };
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200, "canvas": "infinite"})).unwrap();
+    let area = json!({"width": 170, "height": 40, "fit": "autoHeight"});
+    let p = json!({"x": 10, "y": 10, "text": "word ".repeat(40), "font": FAMILY, "size": 13, "area": area});
+    let id = id_of(&s.execute("text.create", &p).unwrap());
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    // The frame starts `ROOM` above the standard limit, less than its text needs.
+    let y = vectorcraft_doc::MAX_COORD - ROOM;
+    let NodeKind::Text(t) = &mut s.clipboard.nodes[0].kind else { panic!("type was copied") };
+    let near = craft_geom::Rect::new(0.0, y, 170.0, y + ROOM / 2.0);
+    t.kind = TextKind::Area { frame: craft_geom::PathData::from_bezpath(&craft_geom::Shape::to_path(&near, 0.1)) };
+    install(&mut s, FAMILY);
+    let own = height(&text(&s, id));
+    assert!(own > ROOM, "the text needs more than {ROOM} pt: {own}");
+    let NodeKind::Text(t) = &s.clipboard.nodes[0].kind else { panic!("type was copied") };
+    assert!((height(t) - own).abs() < 0.1, "{} pt high on the clipboard, {own} in the document", height(t));
+}
+
+/// Plain text loaded into the clipboard is set in the front document's [Normal Character Style]. When
+/// that names a composite font of the document, the text (alone and in a table) is measured in it
+/// again when the fonts change, and pastes in it under its own name.
+#[test]
+fn imported_text_keeps_the_composite_font_of_the_normal_style() {
+    let _serial = serial();
+    const NAME: &str = "Relayout Import Composite";
+    let parts = json!({
+        "kanji": {"font": "Source Sans 3"},
+        "roman": {"font": "JetBrains Mono", "size": 200},
+        "numerals": {"font": "Inter"},
+    });
+    for (at, imported) in ["Abcd", "Abcd\tEfgh\nIj\tKl"].into_iter().enumerate() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        s.execute("type.compositeFonts.set", &json!({"fonts": [{"name": NAME, "parts": parts}]})).unwrap();
+        let id = id_of(&s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Ab", "size": 20, "font": NAME})).unwrap());
+        s.execute("charStyle.redefine", &json!({"name": "[Normal Character Style]", "id": id})).unwrap();
+        s.execute("clipboard.importText", &json!({"text": imported})).unwrap();
+        let own = s.clipboard.bounds().expect("text was loaded");
+        install(&mut s, &format!("Relayout Import Other Sans {at}"));
+        let now = s.clipboard.bounds().expect("text was loaded");
+        assert!((now.width() - own.width()).abs() < 1e-6, "measured outside its composite font: {now:?} vs {own:?}");
+        s.execute("edit.paste", &json!({"center": [200, 200]})).unwrap();
+        let st = s.doc().unwrap();
+        assert_eq!(st.doc.composite_fonts.len(), 1, "the document's own font is used");
+        let mut families = vec![];
+        for id in &st.selection.objects {
+            st.doc.node(*id).unwrap().walk(&mut |n| {
+                if let NodeKind::Text(t) = &n.kind {
+                    families.extend(t.runs.iter().map(|r| r.style.font_family.clone()));
+                }
+            });
+        }
+        assert!(!families.is_empty() && families.iter().all(|f| f == NAME), "{families:?}");
+    }
+}
+
+/// Type read for the clipboard from a file or copy that stores no bounds for it is measured, so the
+/// clipboard is centered on the type and not on an estimate of it.
+#[test]
+fn type_read_for_the_clipboard_is_measured() {
+    let _serial = serial();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let id = id_of(&s.execute("text.create", &json!({"x": 10, "y": 50, "text": "iiiiiiiiii", "size": 20})).unwrap());
+    let own = width(&text(&s, id));
+    let ai = s.execute("document.export", &json!({"format": "ai"})).unwrap()["dataBase64"].clone();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let private = vectorcraft_engine::Clipboard::from_private(&s.clipboard.to_private()).unwrap();
+    let measured = |clip: &vectorcraft_engine::Clipboard, from: &str| {
+        let mut widths = vec![];
+        for n in &clip.nodes {
+            n.walk(&mut |n| {
+                if let NodeKind::Text(t) = &n.kind {
+                    widths.push(t.cached_bounds.map(|b| b.width()));
+                }
+            });
+        }
+        let [Some(width)] = widths.as_slice() else { panic!("{from}: type with no bounds: {widths:?}") };
+        *width
+    };
+    assert!((measured(&private, "a copy of another process") - own).abs() < 1e-6);
+    s.execute("clipboard.importPdf", &json!({"dataBase64": ai, "editingData": true})).unwrap();
+    assert!((measured(&s.clipboard, "importPdf") - own).abs() < 1e-6);
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400"><text x="10" y="50" font-size="20">iiiiiiiiii</text></svg>"#;
+    s.execute("clipboard.importSvg", &json!({ "svg": svg })).unwrap();
+    assert!(measured(&s.clipboard, "importSvg") > 0.0);
+}
+
+/// Area type copied with a wrap object that holds type wraps around that type as measured in the
+/// fonts now, before it is pasted. So does the type of a file loaded into the clipboard, which moves
+/// it to the center given.
+#[test]
+fn copied_text_wrap_follows_type_measured_again() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Copy Wrap Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let p = json!({"x": 0, "y": 0, "text": "word ".repeat(200), "size": 12, "area": {"width": 400, "height": 400}});
+    let area = id_of(&s.execute("text.create", &p).unwrap());
+    let label = id_of(&s.execute("text.create", &json!({"x": 10, "y": 60, "text": "Wide words wide", "font": FAMILY, "size": 24})).unwrap());
+    s.execute("select.set", &json!({"ids": [label]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("object.textWrap.make", &json!({})).unwrap();
+    let fallback = text(&s, area).wrap;
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let ai = s.execute("document.export", &json!({"format": "ai"})).unwrap()["dataBase64"].clone();
+    let mut loaded = Session::new();
+    loaded.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    loaded.execute("clipboard.importPdf", &json!({"dataBase64": ai, "editingData": true, "center": [123.456, 78.9]})).unwrap();
+    install(&mut s, FAMILY);
+    assert!(!loaded.poll_fonts(), "nothing waits");
+    let own = text(&s, area);
+    assert!(!own.wrap.is_empty() && own.wrap != fallback, "the face changes the wrap shape");
+    let area_type = |s: &Session| {
+        let copied = s.clipboard.nodes.iter().find_map(|n| match &n.kind {
+            NodeKind::Text(t) => Some((**t).clone()),
+            _ => None,
+        });
+        copied.expect("the area type is on the clipboard")
+    };
+    assert_eq!(area_type(&s).wrap, own.wrap, "wrapped around the type as the fallback measured it");
+    let (read, own) = (area_type(&loaded).wrap[0].path.bounds().unwrap(), own.wrap[0].path.bounds().unwrap());
+    assert!((read.width() - own.width()).abs() < 1e-6 && (read.x0 - own.x0).abs() < 1e-6, "loaded: {read:?} vs {own:?}");
+}
+
+/// Area type copied with a wrap object of the layer above it, which it does not wrap around in its
+/// document, does not wrap on the clipboard either: neither measured again nor read back from the
+/// private flavour.
+#[test]
+fn copied_type_does_not_wrap_around_another_layers_object() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Copy Layers Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let p = json!({"x": 0, "y": 0, "text": "word ".repeat(200), "font": FAMILY, "size": 12, "area": {"width": 400, "height": 400}});
+    let area = id_of(&s.execute("text.create", &p).unwrap());
+    s.execute("layer.new", &json!({"top": true})).unwrap();
+    let square = id_of(&s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 80})).unwrap());
+    s.execute("select.set", &json!({"ids": [square]})).unwrap();
+    s.execute("object.textWrap.make", &json!({})).unwrap();
+    assert!(text(&s, area).wrap.is_empty(), "the object is in another layer");
+    s.execute("select.all", &json!({})).unwrap();
+    assert_eq!(s.execute("edit.copy", &json!({})).unwrap()["copied"], 2);
+    install(&mut s, FAMILY);
+    let read = vectorcraft_engine::Clipboard::from_private(&s.clipboard.to_private()).unwrap();
+    for (from, clip) in [("measured again", &s.clipboard), ("read back", &read)] {
+        let copied = clip.nodes.iter().find_map(|n| match &n.kind {
+            NodeKind::Text(t) => Some(t),
+            _ => None,
+        });
+        let copied = copied.expect("the area type was copied");
+        assert!(copied.wrap.is_empty(), "{from}: wrapped around the object of the other layer");
+        assert!(measured_now(copied), "{from}");
+    }
+}
+
 /// Type in a graph design's art is measured too.
 #[test]
 fn graph_design_type_is_measured_in_the_fonts_now() {

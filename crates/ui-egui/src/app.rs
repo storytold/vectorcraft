@@ -293,6 +293,7 @@ impl VectorcraftApp {
             trace_runs: Default::default(),
             concept_runs: Default::default(),
             retype_runs: Default::default(),
+            document_fonts: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             language_packs: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -302,6 +303,7 @@ impl VectorcraftApp {
             autosave: Default::default(),
             recovery: Default::default(),
             closing: None,
+            close_waits: Default::default(),
             prefs: None,
             applied_prefs: None,
             menus: Default::default(),
@@ -640,12 +642,18 @@ impl VectorcraftApp {
     }
 
     /// What the window's close button (or the system quitting the app) does, from `embed::logic`:
-    /// it waits for a running script to be asked and for a file dialog's sheet, and asks about
-    /// unsaved documents, once the saves running in the background are done and a Shape Builder
-    /// merge being computed is applied. With nothing to ask, the window closes and no recovery
-    /// copies are left behind.
+    /// it waits for a running script to be asked and for a file dialog's sheet. While files are being
+    /// written in the background the window stays, and Quit goes on in a later frame
+    /// ([`unsaved::pump_waiting`]). It then applies a Shape Builder merge being computed and asks
+    /// about unsaved documents. With nothing to ask, the window closes and no recovery copies are
+    /// left behind. After Quit Without Waiting it closes at once and the copies stay.
     pub fn close_decision(&mut self) -> CloseDecision {
-        unsaved::finish_pending(self);
+        if self.close_waits.quit_now() {
+            return CloseDecision::Close;
+        }
+        if self.close_waits.unseen() {
+            return CloseDecision::Hold;
+        }
         if self.session.script_running() {
             dialogs::script_run::ask_to_close(self);
             return CloseDecision::Hold;
@@ -654,6 +662,10 @@ impl VectorcraftApp {
             self.status(file_asks::busy());
             return CloseDecision::Hold;
         }
+        if unsaved::quit_waits(self) {
+            return CloseDecision::Hold;
+        }
+        unsaved::finish_tool_edit(self);
         if unsaved::any_dirty(self) {
             if let Err(e) = unsaved::close_all(self, "quit") {
                 self.status(e);
@@ -758,6 +770,9 @@ impl VectorcraftApp {
                 ctx.request_repaint();
             }
         }
+        if ctx.current_pass_index() == 0 {
+            unsaved::pump_waiting(self, ctx);
+        }
         // A panel's, a dialog's or the text input's commit journaled in the frame before.
         crate::panels::actions::after_journaled_edit(self);
         // A change to the document the Home screen covers, made by work that finished this frame or outside a command
@@ -796,7 +811,8 @@ impl VectorcraftApp {
         if self.session.mark_missing_links_in_place() {
             ctx.request_repaint();
         }
-        if !self.background.jobs.is_empty()
+        if !self.background.idle()
+            || self.close_waits.any()
             || self.background.looking_up()
             || !self.opening.pending.is_empty()
             || !self.opening.converting.is_empty()

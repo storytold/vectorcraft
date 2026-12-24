@@ -232,9 +232,9 @@ impl App {
             });
         }
         if self.graphics_lost && ctx.input(|i| i.viewport().close_requested()) {
-            // The window can't show the Save Changes question: it closes, and the next launch
-            // offers the changes back.
-            vectorcraft_ui_egui::background::wait_all(&mut self.app);
+            // The window can't show the Save Changes question: it closes once the files being
+            // written are done, and the next launch offers the changes back.
+            self.app.close_without_questions();
             return;
         }
         // An app that stays in Safe Mode leaves later launches to start their own app with plug-ins.
@@ -281,7 +281,7 @@ impl App {
         // A hidden window runs the control channel's commands here, without a UI pass.
         #[cfg(windows)]
         self.explorer_icons_tick(ctx);
-        if self.app.ui.status == "quit" {
+        if self.app.quits() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }

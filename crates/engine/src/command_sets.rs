@@ -181,6 +181,7 @@ const WAIT_FOR_TOOL_EDIT: &[&str] = &[
     "prefs.reset",
     "prefs.import",
     "text.addFontFiles",
+    "text.useDocumentFonts",
 ];
 
 /// Does command `id`, run on its own, first apply the edit the active tool is computing on

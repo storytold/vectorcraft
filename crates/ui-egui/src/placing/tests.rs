@@ -2864,6 +2864,12 @@ fn place_progress_waits_for_a_live_dimension_preview() {
     progress(&mut app, &ctx); // The first frame measures the new window.
     assert_eq!(progress(&mut app, &ctx), "", "Place progress must leave the Dimension click available");
     assert!(!app.any_dialog_open());
+    // Over the Home screen its window, with Cancel only, would keep the user from the document.
+    crate::menus::invoke(&mut app, "app.home", json!({}));
+    assert!(crate::menus::home_covers_document(&app) && app.session.in_interaction());
+    progress(&mut app, &ctx);
+    assert_eq!(progress(&mut app, &ctx), "", "the way back to the preview stays open");
+    app.ui.home = None;
 
     click(&mut app, 50.0, 60.0);
     assert!(!app.session.in_interaction());

@@ -94,9 +94,7 @@ impl GeneratedArt {
     /// Its art transformed by `a`, with what `sc` says scales besides its geometry.
     pub fn transform(&mut self, a: Affine, sc: &Scaling) {
         self.transform = a * self.transform;
-        if let Some(k) = Scaling::factor(a)
-            && sc.strokes
-        {
+        if let Some(k) = sc.stroke_factor(a) {
             self.stroke_scale *= k;
             if sc.effects.is_some() {
                 self.effect_scale *= k;
