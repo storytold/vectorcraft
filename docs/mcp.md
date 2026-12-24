@@ -17388,10 +17388,13 @@ justified with `both` has none. Table cells
 are separated by tabs and each row is a paragraph. A paragraph in a list, or in a style that puts it in one, takes the
 list level's indents and its number. Numbers written with a period after them in Arabic digits, letters, roman numerals
 or two or three digits, and bullets that are a dot, circle, square or dash, place as a list (`list`, with its `start`
-where the list would count to another number); every other marker, such as `1)` or `2.1`, places as text at the start of
-the paragraph, and so do all markers inside a table, where a list doesn't indent its row. A marker placed as text keeps
-the formatting its list level gives the number; a list draws its marker in the formatting of the paragraph's first
-character. A tab after a marker placed as text is a space in a table and in a right-aligned or right-to-left paragraph.
+where the list would count to another number) when a tab follows them, as it does unless the level's `w:suff` says
+otherwise, and when the number is from 1 to 999,999,999; every other marker, such as `1)`, `2.1` or `0.`, and one
+followed by a space or by nothing, places as text at the start of the paragraph, without `list`, and so do all markers
+inside a table, where a list doesn't indent its row. An empty paragraph outside a table shows no marker, but its number
+is counted, so the next marker is one further on. A marker placed as text keeps the formatting its list level gives the
+number; a list draws its marker in the formatting of the paragraph's first character. A tab after a marker placed as
+text is a space in a table and in a right-aligned or right-to-left paragraph.
 The marker of a paragraph that starts with a line break is on the first line with text. A right-aligned marker followed
 by a tab, as a third level's often is, ends where the document starts the first line. With a hanging indent it starts at
 least 18 pt before the text, which is at the start indent; without one the text is at the next tab stop. A marker too
@@ -17404,24 +17407,36 @@ other format is written in Arabic digits, and a symbol font's bullet with no lis
 whose mark is hidden or deleted goes on in the next one; the next one's marker is left out when it would be text in the
 middle of that line. A level that a list skips counts as used once: after `1` and `1.1.1`, the next number of the second
 level is `1.2`, and in a list that starts at `1.1`, the next number of the first level is `2`. Hidden and deleted text,
-table rows and cells deleted with Track Changes, field instructions, shapes, text boxes, charts, headers, footers and
-notes are left out. A package with more than 10,000 files, an XML part that unpacks to more than 16 MiB or nests elements
-more than 256 deep, and a document with more than 4 MiB of text or 100,000 paragraphs or runs are refused, except that a
-document whose numbering part is too large, nested too deep or damaged is placed without its lists, with a warning. List
-definitions past 16 MiB of them are ignored, and a marker is cut to 256 bytes. `file.place` answers `format: "docx"`.
+table rows and cells deleted with Track Changes, field instructions, shapes, charts, headers, footers and notes are left
+out. A package with more than 10,000 files, an XML part that unpacks to more than 16 MiB or nests elements more than 256
+deep, and a document with more than 4 MiB of text, 100,000 paragraphs or runs (those of its text boxes and blank ones
+that are left out included) or 10,000 text boxes are refused, except that a document whose numbering part is too large,
+nested too deep or damaged is placed without its lists, with a warning. List definitions past 16 MiB of them are
+ignored, and a marker is cut to 256 bytes. `file.place` answers `format: "docx"`.
+
+The text of a Word document's text boxes, those in groups and drawing canvases included, is placed after the main text
+with its formatting, in the order of their anchors: each text box starts a new paragraph, a text box inside another
+comes right after it, and blank paragraphs at its end are left out. Where the text goes is VectorCraft's own rule, and
+`warnings` says that text boxes were placed after the text. A text box anchored in hidden or deleted text or in a
+field's instructions is left out with that text, and so is a hidden one. A text box or picture that the file holds in two
+forms (`mc:AlternateContent`) is placed once.
 
 Each picture in a Word document, inline or anchored, is an inline graphic (see
 [Inline graphics in type](#inline-graphics-in-type)) where the picture or its anchor is in the text, and shows a symbol
 named `Picture`, `Picture 2` and so on. The symbol holds the image, embedded, at the size the document gives it, with its
-crop, turn and flip; its outline, effects and recoloring are not read. The picture stands on the baseline, its line's
-leading makes room for it, and a picture larger than the frame has room for is scaled down. A picture shown several times
-is one symbol, and pictures of one file share its image. PNG, JPEG, GIF, WebP, BMP, TIFF and the other raster images
-File › Place reads whose header gives their size are placed, and so are EMF, WMF and PICT pictures, as vector art. These
-pictures are left out, each kind with a warning: one linked to a file outside the document, which is never read; one in
-another format; one that is missing or damaged; and one inside a shape, a group or a drawing canvas. So are pictures past
-the limits: 1,000 pictures, 64 MB in a picture's file, and for all of them together (the files, their decoded pixels and
-the objects of vector art) 2 GB on the desktop and 512 MB on the web. A photo's camera orientation is not applied: the
-size, crop and turn in the document are those of its pixels as they are stored.
+crop, turn and flip; its outline, effects and recoloring are not read. Each picture in a group or a drawing canvas is an
+inline graphic of its own, with the size, turn and flip its groups give it; where it is in its group is not read. The
+picture stands on the baseline, its line's leading makes room for it, and a picture larger than the frame, or the
+largest leading (5,000 pt), has room for is scaled down without a warning. Of a drawing with several frames, only the
+last one's pictures and text boxes are placed. A picture shown several times is one symbol, and pictures of one file
+share its image. PNG, JPEG, GIF, WebP, BMP, TIFF and the other raster images File › Place reads whose header gives their
+size are placed, and so are EMF, WMF and PICT pictures, as vector art. These pictures are left out, each kind with a
+warning: one linked to a file outside the document, which is never read; one in another format; and one that is missing
+or damaged. So are pictures past the limits: 1,000 pictures, 64 MB in a picture's file, and for all of them together
+(the files, their decoded pixels and the objects of vector art) 2 GB on the desktop and 512 MB on the web. Hidden and
+deleted pictures, and ones whose crop leaves less than a thousandth of the image's width or height, are left out without
+a warning. A photo's camera orientation is not applied: the size, crop and turn in the document are those of its pixels
+as they are stored.
 
 A compressed metafile (`.emz`, `.wmz`) in a Word document places as the EMF or WMF file in it. What it unpacks to counts
 towards the total and can be 64 MB at most. The decoded pixels of a damaged picture, and what a compressed file that is
@@ -17434,8 +17449,8 @@ read, and one without a preview picture is left out.
 
 A Word 97-2003 document (a compound file named `.doc`, or one that holds a `WordDocument` stream; an RTF file named
 `.doc` is placed as RTF) is placed the same way and keeps the same formatting, taken from the style sheet's default
-font, the paragraph style and the character style (and the styles each is based on) and direct formatting. Its main
-text is read; table cells are separated by tabs and each row is a paragraph, and a field places as its result. Hidden
+font, the paragraph style and the character style (and the styles each is based on) and direct formatting, but its list
+numbers and bullets are left out. Its main text is read; table cells are separated by tabs and each row is a paragraph, and a field places as its result. Hidden
 and deleted text, field instructions, pictures and embedded objects, headers, footers, notes, comments and text boxes
 are left out, and `warnings` names each kind of content left out or changed once (pictures and objects, fields,
 tracked changes, tables, and the other stories the document has); a field with no result is left out with its own
