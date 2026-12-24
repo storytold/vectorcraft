@@ -12,8 +12,8 @@ use vectorcraft_doc::{Document, Effect, ExportAsset, NodeId};
 use super::edit::{refuse_symbol_part, roots_of, selected_roots};
 use super::fileio::{
     DEFAULT_FORMAT_3D, FORMATS_3D, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, TextureReads, check_files_not_lossy_overwrite,
-    check_screen_settings, create_dir, export_crop, export_screens, image_maps, lossy_source, mesh_file_names, mesh_files_in, replaced,
-    replaces_reply, safe_file_name, screen_file_names_of, store_screen_settings, textures, with_screen_export_preset,
+    check_screen_settings, create_dir, export_crop, export_screens, image_maps, lossy_source, mesh_file_names, mesh_files_in, pictures_meet,
+    replaced, replaces_reply, safe_file_name, screen_file_names_of, store_screen_settings, textures, with_screen_export_preset,
 };
 use super::{CommandSpec, EngineError, Result, Session, bad, bool_or, checked_ids_param, cmd, has_doc, ok, str_param, switch_or, text_param};
 
@@ -329,15 +329,21 @@ pub fn maps_graphics(d: &Document, a: &ExportAsset) -> bool {
         .any(|n| n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects())).any(maps))
 }
 
-/// How many files `assets.export3D` writes for 3D asset `a` of `d`. The mesh is built and its textures are drawn, at the
-/// smallest `textureSize`, only when the format keeps them in files of their own and the asset maps graphics; the
-/// answer is then the export's error when that fails.
+/// How many files `assets.export3D` writes for 3D asset `a` of `d` at the default `textureSize`. The mesh is built and its
+/// textures are drawn only when the format keeps them in files of their own and the asset maps graphics; the answer is
+/// then the export's error when that fails. They are drawn at the smallest `textureSize`, and again at the default one when
+/// different graphics look the same at the smallest: the export writes one file for those that also match at its own size.
 pub fn mesh_file_count(d: &Document, a: &ExportAsset) -> std::result::Result<usize, String> {
     let format = a.format_3d.as_deref().unwrap_or(DEFAULT_FORMAT_3D);
     let mut images = vec![];
     if matches!(format, "obj" | "usda") && maps_graphics(d, a) {
         let parts = vectorcraft_render::effects::three_d_meshes_of_in(Some(d), a.nodes.iter().filter_map(|id| d.node(*id)))?;
-        images = image_maps(&textures(d, &parts, TEXTURE_SIZES.0, &mut 0, &mut TextureReads::default())?);
+        let drawn = |size: u32| textures(d, &parts, size, &mut 0, &mut TextureReads::default());
+        let mut pictures = drawn(TEXTURE_SIZES.0)?;
+        if pictures_meet(&pictures) {
+            pictures = drawn(TEXTURE_SIZE)?;
+        }
+        images = image_maps(&pictures);
     }
     Ok(mesh_file_names(&a.name, format, &images)?.len())
 }

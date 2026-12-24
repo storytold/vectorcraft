@@ -1512,6 +1512,8 @@ pub struct ScreenExportSettings {
     reverts: u64,
     order: u64,
     settings: Map<String, Value>,
+    /// `settings` go over what the document remembers by then, and do not replace it.
+    over: bool,
 }
 
 impl ScreenExportSettings {
@@ -1523,29 +1525,33 @@ impl ScreenExportSettings {
         remove_passwords(&mut settings);
         let st = s.active_mut()?;
         st.exports_started += 1;
-        Some(Self { uid: st.uid, reverts: st.reverts, order: st.exports_started, settings })
+        Some(Self { uid: st.uid, reverts: st.reverts, order: st.exports_started, settings, over: false })
     }
 
-    /// The settings of the active document with `folder` and Open Location after Export changed alone, for an export of 3D
-    /// assets without pictures. Create Sub-folders stays on in a document without settings, as it is there by default.
+    /// `folder` and Open Location after Export alone, for an export of 3D assets without pictures: the active document keeps
+    /// its other settings, as they are when the files are written. Create Sub-folders stays on in a document without
+    /// settings, as it is there by default.
     pub fn with_folder(s: &mut Session, folder: &str, open_location: bool) -> Option<Self> {
-        let mut settings = s.active()?.doc.export_settings.clone();
-        if settings.is_empty() {
-            settings.insert("subfolders".into(), json!(true));
-            settings.insert("folders".into(), json!("rows"));
-        }
-        settings.insert("folder".into(), json!(folder));
-        settings.insert("openLocation".into(), json!(open_location));
-        Self::prepare(s, &Value::Object(settings))
+        let changed = Self::prepare(s, &json!({ "folder": folder, "openLocation": open_location }))?;
+        Some(Self { over: true, ..changed })
     }
 
     /// Remember for the owning document unless it was closed, reverted, or a newer export completed.
-    pub fn remember(self, s: &mut Session) {
+    pub fn remember(mut self, s: &mut Session) {
         let Some(st) = s.document_mut(self.uid) else { return };
         if st.reverts != self.reverts || st.exports_remembered >= self.order {
             return;
         }
         st.exports_remembered = self.order;
+        if self.over {
+            let mut settings = st.doc.export_settings.clone();
+            if settings.is_empty() {
+                settings.insert("subfolders".into(), json!(true));
+                settings.insert("folders".into(), json!("rows"));
+            }
+            settings.append(&mut self.settings);
+            self.settings = settings;
+        }
         if st.doc.export_settings != self.settings {
             Arc::make_mut(&mut st.doc).export_settings = self.settings;
             st.revision += 1;

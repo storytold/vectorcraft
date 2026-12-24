@@ -24,7 +24,7 @@
 //! the menu rows are the `ui.assetExport.*` commands ([`menu_rows`], [`menu_states`], [`run`]).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft::behavior::{DisplayOrder, GesturePhase, IconId, ItemSource, Mixed, Selection};
@@ -284,14 +284,20 @@ fn writes_textures(doc: &Document, asset: &ExportAsset) -> bool {
 /// Assets `ids` of `doc` as (the 3D assets, which `assets.export3D` writes as mesh files; the others, exported as
 /// pictures), each in the order given.
 pub(crate) fn split_3d(doc: &Document, ids: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
-    ids.into_iter().partition(|id| doc.asset(*id).is_some_and(|a| a.format_3d.is_some()))
+    let solids = ids_3d(doc);
+    ids.into_iter().partition(|id| solids.contains(id))
+}
+
+/// The ids of `doc`'s 3D assets.
+fn ids_3d(doc: &Document) -> HashSet<u64> {
+    doc.assets.iter().filter(|a| a.format_3d.is_some()).map(|a| a.id).collect()
 }
 
 /// Whether assets `ids` of `doc` (all its assets when `ids` is empty) are 3D assets alone: the picture format rows then
 /// apply to none of them. False without assets.
 pub(crate) fn only_3d(doc: &Document, ids: &[u64]) -> bool {
-    let is_3d = |a: &ExportAsset| a.format_3d.is_some();
-    if ids.is_empty() { !doc.assets.is_empty() && doc.assets.iter().all(is_3d) } else { ids.iter().all(|id| doc.asset(*id).is_some_and(is_3d)) }
+    let solids = ids_3d(doc);
+    if ids.is_empty() { !solids.is_empty() && solids.len() == doc.assets.len() } else { ids.iter().all(|id| solids.contains(id)) }
 }
 
 /// Why the picture format rows are off for 3D assets alone.

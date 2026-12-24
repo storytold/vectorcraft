@@ -545,6 +545,39 @@ fn the_mesh_file_count_is_the_number_of_files_the_export_writes() {
     assert!(opaque > 2 && count(&s, asset).unwrap() > opaque, "{opaque}");
 }
 
+/// Two graphics that look the same at 128 pixels and differ at the default texture size are two files, and the count says
+/// so. One graphic on both caps is one file at every size.
+#[test]
+fn the_mesh_file_count_tells_graphics_apart_that_only_differ_at_the_export_size() {
+    let mut s = session();
+    let mark = |s: &mut Session, name: &str, dot: bool| {
+        let red = run(s, "path.create", json!({"d": "M300 300L310 300L310 320L300 320Z"}))["id"].clone();
+        run(s, "paint.setFill", json!({"color": "#ff0000"}));
+        let mut ids = json!([red]);
+        if dot {
+            // 0.05 pt wide in the middle: a few hundredths of a 128-pixel texture's pixel, half a pixel at 1024.
+            let green = run(s, "path.create", json!({"d": "M304.975 309.975L305.025 309.975L305.025 310.025L304.975 310.025Z"}))["id"].clone();
+            run(s, "paint.setFill", json!({"color": "#00ff00"}));
+            ids = json!([red, green]);
+        }
+        run(s, "threeD.addGraphic", json!({"name": name, "ids": ids}));
+    };
+    mark(&mut s, "Plain", false);
+    mark(&mut s, "Dotted", true);
+    let id = run(&mut s, "path.create", json!({"d": "M100 100L200 100L200 200L100 200Z"}))["id"].as_u64().unwrap();
+    run(&mut s, "paint.setFill", json!({"color": "#0000ff"}));
+    run(&mut s, "effect.apply", json!({"effect": "threeD.extrude", "params": {"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0, "depth": 20.0}}));
+    let asset = run(&mut s, "assets.add3D", json!({"ids": [id], "format": "usda"}))["assets"][0].as_u64().unwrap();
+    for (back, small, full) in [("Plain", 2, 2), ("Dotted", 2, 3)] {
+        let graphics = json!([{"symbol": "Plain"}, {"symbol": back, "face": "back"}]);
+        run(&mut s, "effect.setParams", json!({"ids": [id], "index": 0, "params": {"graphics": graphics}}));
+        assert_eq!(files(&run(&mut s, "assets.export3D", json!({"textureSize": 128}))).len(), small, "{back} at 128");
+        assert_eq!(files(&run(&mut s, "assets.export3D", json!({}))).len(), full, "{back} at the default size");
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(crate::cmd::mesh_file_count(d, d.asset(asset).unwrap()), Ok(full), "{back}");
+    }
+}
+
 #[test]
 fn three_d_assets_round_trip_through_the_native_format() {
     let mut s = session();

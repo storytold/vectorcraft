@@ -19723,8 +19723,8 @@ asset's `format3D` (null for a picture asset).
 The Assets tab of Export for Screens lists the 3D assets with the others, marked 3D with their mesh format. Its OK
 writes the checked ones as mesh files, and its file total counts them. On the desktop they go into the export folder
 itself, beside the pictures. On the web the mesh files download first and then the pictures, each group as one ZIP when
-it holds several files; when either group cannot be made, nothing downloads. The prefix, filename pattern, sub-folders
-and format rows apply to the pictures. While only 3D assets are checked, these settings and Format Settings are off, and
+it holds several files (the pictures' ZIP gets a `Pictures-` prefix when both would have one name); when either group
+cannot be made, nothing downloads. The prefix, filename pattern, sub-folders and format rows apply to the pictures. While only 3D assets are checked, these settings and Format Settings are off, and
 OK runs `assets.export3D` alone; on the desktop `document.exportSettings` then remembers the folder and Open Location
 and keeps its other settings. `document.exportForScreens` refuses a 3D asset in its `assets`.
 

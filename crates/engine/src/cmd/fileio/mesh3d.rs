@@ -136,6 +136,21 @@ fn images(parts: usize, textures: &[Option<Texture>]) -> (Vec<Picture>, Vec<Opti
     (out, index)
 }
 
+/// Whether two of `textures` were drawn from different graphics and came out the same. At a larger size they may differ.
+pub(crate) fn pictures_meet(textures: &[Option<Texture>]) -> bool {
+    let mut seen: Vec<&Arc<Vec<u8>>> = vec![];
+    for png in textures.iter().flatten().map(|t| &t.png) {
+        if seen.iter().any(|p| Arc::ptr_eq(p, png)) {
+            continue;
+        }
+        if seen.contains(&png) {
+            return true;
+        }
+        seen.push(png);
+    }
+    false
+}
+
 /// For each distinct picture of `textures`, whether it has an opacity map ([`mesh_file_names`]).
 pub(crate) fn image_maps(textures: &[Option<Texture>]) -> Vec<bool> {
     images(textures.len(), textures).0.iter().map(|(_, map)| map.is_some()).collect()

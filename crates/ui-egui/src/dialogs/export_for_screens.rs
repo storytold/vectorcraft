@@ -63,7 +63,7 @@ use craft::ui::tile_grid::{Tile, TileGrid, TilePartEvent};
 use egui::{Context, TextureHandle, Ui};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::Document;
+use vectorcraft_doc::{Document, ExportAsset, Node, Symbol};
 use vectorcraft_engine::cmd::FlattenerPreset;
 use vectorcraft_engine::cmd::fileio::{self, ArtboardPick, pdf};
 use vectorcraft_engine::cmd::params::drop_unread_row_options;
@@ -253,7 +253,7 @@ pub fn open(app: &mut VectorcraftApp) {
         files: None,
         files_computed_at: None,
         mesh_files: 0,
-        mesh_counts: (None, HashMap::new()),
+        mesh_counts: MeshCounts::default(),
         pending: None,
         focus_preset_name: false,
         renaming_in: None,
@@ -736,8 +736,8 @@ pub(crate) struct ExportForScreensDialog {
     files_computed_at: Option<f64>,
     /// How many mesh files the checked 3D assets write, from the pump.
     mesh_files: usize,
-    /// The mesh files each 3D asset counted so far writes, for one document uid and revision.
-    mesh_counts: (Option<(u64, u64)>, HashMap<u64, usize>),
+    /// The mesh files each 3D asset counted so far writes.
+    mesh_counts: MeshCounts,
     /// What the format presets menu asked for, for the pump to run.
     pending: Option<PresetPick>,
     /// Whether the preset's Name field should take keyboard focus when it next appears.
@@ -790,6 +790,60 @@ pub(crate) struct ExportForScreensDialog {
     pub(super) example_computations: usize,
 }
 
+/// How many mesh files 3D assets write. Counting can build an asset's mesh and draw its textures, so the counts stay until
+/// the art they were made from changes: renaming an asset or an artboard in the dialog counts nothing again.
+#[derive(Default)]
+pub(super) struct MeshCounts {
+    /// The document uid and revision the counts were last checked against.
+    document: Option<(u64, u64)>,
+    layers: Vec<Arc<Node>>,
+    symbols: Vec<Symbol>,
+    /// Each counted asset, as it was then, with its files.
+    assets: HashMap<u64, (ExportAsset, usize)>,
+    #[cfg(test)]
+    pub(super) counted: usize,
+}
+
+impl MeshCounts {
+    /// How many files the 3D assets `ids` of `doc`, at `document`, write together.
+    pub(super) fn files(&mut self, document: (u64, u64), doc: &Document, ids: Vec<u64>) -> usize {
+        if self.document != Some(document) {
+            if self.document.is_none_or(|(uid, _)| uid != document.0) || !self.same_art(doc) {
+                self.assets.clear();
+                self.layers.clone_from(&doc.layers);
+                self.symbols.clone_from(&doc.symbols);
+            }
+            self.document = Some(document);
+        }
+        let ids: HashSet<u64> = ids.into_iter().collect();
+        let mut files = 0;
+        for a in doc.assets.iter().filter(|a| ids.contains(&a.id)) {
+            files += match self.assets.get(&a.id) {
+                Some((counted, n)) if counted.nodes == a.nodes && counted.format_3d == a.format_3d => *n,
+                _ => {
+                    #[cfg(test)]
+                    {
+                        self.counted += 1;
+                    }
+                    let n = vectorcraft_engine::cmd::mesh_file_count(doc, a).unwrap_or(0);
+                    self.assets.insert(a.id, (a.clone(), n));
+                    n
+                }
+            };
+        }
+        files
+    }
+
+    /// Whether `doc` still holds the layers and symbols the counts were made from.
+    fn same_art(&self, doc: &Document) -> bool {
+        let same_symbol = |a: &Symbol, b: &Symbol| Arc::ptr_eq(&a.art, &b.art) && a.name == b.name && a.dynamic == b.dynamic;
+        self.layers.len() == doc.layers.len()
+            && self.symbols.len() == doc.symbols.len()
+            && self.layers.iter().zip(&doc.layers).all(|(a, b)| Arc::ptr_eq(a, b))
+            && self.symbols.iter().zip(&doc.symbols).all(|(a, b)| same_symbol(a, b))
+    }
+}
+
 impl ExportForScreensDialog {
     /// Whether the format whose Format Settings show writes CMYK colors.
     pub(crate) fn settings_write_cmyk(&self) -> bool {
@@ -799,20 +853,13 @@ impl ExportForScreensDialog {
     /// Counts the files the export writes when the export settings, the document or the export
     /// inputs changed since the last count, and shows the new count. If counting fails for settings
     /// with a PDF row, requests a repaint after a second and retries when at least a second has passed.
-    /// A 3D asset's mesh files are counted once per revision of the document (0 when its textures can't be drawn).
+    /// A 3D asset's mesh files are counted again only when the art changed (0 when its textures can't be drawn).
     fn update_file_count(&mut self, session: &vectorcraft_engine::Session, ctx: &Context) {
         let active = session.active();
         let (settings, meshes) =
             selection_params(active.map(|st| &*st.doc), &self.fields).map_or((None, vec![]), |chosen| (chosen.pictures, chosen.meshes));
         let document = active.map(|st| (st.uid, st.revision));
-        if self.mesh_counts.0 != document {
-            self.mesh_counts = (document, HashMap::new());
-        }
-        let counts = &mut self.mesh_counts.1;
-        let mesh_files = active.map_or(0, |st| {
-            let assets = meshes.iter().filter_map(|id| st.doc.asset(*id));
-            assets.map(|a| *counts.entry(a.id).or_insert_with(|| vectorcraft_engine::cmd::mesh_file_count(&st.doc, a).unwrap_or(0))).sum()
-        });
+        let mesh_files = active.map_or(0, |st| self.mesh_counts.files((st.uid, st.revision), &st.doc, meshes));
         if self.mesh_files != mesh_files {
             self.mesh_files = mesh_files;
             ctx.request_repaint();
