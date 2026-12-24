@@ -1529,6 +1529,8 @@ impl Room<'_> {
             }
             Room::Objects { left, doc, known } => {
                 // Every anchor of a piece of any size, where [`anchors_of`] gives up past [`MAX_WALK`] nodes.
+                // The mask of an instance that is left out later is one of them: it was made for the
+                // piece too, and only its objects come off the room for copies.
                 vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
                     if let NodeKind::Path { path, .. } = &n.kind {
                         left.points = left.points.saturating_sub(path_anchors(path));

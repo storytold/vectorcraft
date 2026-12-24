@@ -1534,7 +1534,9 @@ pub struct PieceRoom {
     /// Objects of the brush's art copied to make the pieces, whether or not a piece keeps them.
     pub copied: usize,
     /// Anchors of the pieces' paths, and the points of the meshes and envelopes, the bytes of type
-    /// ([`type_size`]) and the anchors of type paths and blend spines in the art copied.
+    /// ([`type_size`]) and the anchors of type paths and blend spines in the art copied. The masks of
+    /// instances that a piece leaves out for drawing a brushed stroke count, as they are copied and
+    /// moved with the piece before that.
     pub points: usize,
 }
 

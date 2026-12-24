@@ -4680,6 +4680,35 @@ fn points_of_brush_pieces_stop_at_their_own_limit() {
     assert_eq!(within(&scatter, 13), (3, 0), "{name}");
 }
 
+/// The mask of an instance that brush pieces leave out is copied and moved for each piece, so its
+/// anchors come off the points, though the piece keeps neither.
+#[test]
+fn masks_of_left_out_instances_take_points() {
+    let mut doc = Document::new(1.0, 1.0);
+    let mut brushed = rect_art(10.0, 4.0);
+    brushed.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+    brushed.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    doc.symbols.push(vectorcraft_doc::Symbol { name: "Brushed".into(), art: Arc::new(brushed), dynamic: false });
+    let mut again = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Brushed".into(), xf: Affine::IDENTITY });
+    again.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(rect_art(10.0, 4.0), true)));
+    let art = Node::group(NodeId(0), vec![Arc::new(rect_art(10.0, 4.0)), Arc::new(again)]);
+    let [_, (_, scatter), _] = brushes_of(&art);
+    let within = |points: usize| {
+        let mut left = PieceRoom { points, ..AMPLE };
+        let made = stroke_pieces_within_objects(&doc, &scatter, &five_lines(), &stroke(1.0), &mut left, &mut Known::new());
+        // A piece keeps the group and the square.
+        assert!(made.iter().all(|n| n.count_with_masks() == 2));
+        assert_eq!(AMPLE.objects - left.objects, 2 * made.len());
+        (made.len(), left.points)
+    };
+    // The four anchors of the square and the four of the mask for each piece.
+    assert_eq!(within(24), (3, 0));
+    assert_eq!(within(16), (2, 0));
+    let (all, left) = within(AMPLE.points);
+    assert!(all > 3, "{all} pieces");
+    assert_eq!(AMPLE.points - left, 8 * all);
+}
+
 /// What brush pieces leave out for drawing a brushed stroke doesn't count, in an opacity mask's art
 /// either. No art is copied for a brush whose art is left out whole.
 #[test]

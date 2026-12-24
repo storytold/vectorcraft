@@ -985,9 +985,9 @@ pub(in crate::ai_editing) const MAX_TILE_CHECKS: u64 = 20_000;
 /// out included, ends the check of the tile.
 const MAX_TILE_COPIED: usize = 200_000;
 
-/// Pieces with this many anchors, together with the mesh points and bytes of type copied for them
-/// ([`PieceRoom::points`]), end the check of a tile. One stroke of a scatter or pattern brush stops at
-/// 2,000,000 anchors.
+/// Pieces with this many anchors, those of the masks of instances they leave out included, together with
+/// the mesh points and bytes of type copied for them ([`PieceRoom::points`]), end the check of a tile.
+/// One stroke of a scatter or pattern brush stops at 2,000,000 anchors.
 const MAX_TILE_POINTS: usize = 5_000_000;
 
 /// The room a check starts with: [`MAX_TILE_CHECKS`], [`MAX_TILE_COPIED`] and [`MAX_TILE_POINTS`].
