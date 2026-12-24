@@ -362,7 +362,8 @@ private editing data. VectorCraft:
   text object then opens in the direction of its first visible character, with a warning. Horizontal type, in a Kumi
   block or not, whose only vertical characters are in Kumi blocks opens horizontal, with the same warning. A
   character with no width, such as a soft hyphen or a variation selector, sets no direction and, away from Kumi
-  blocks, ends no horizontal block. Font names are read up to 256 bytes. These limits are VectorCraft's own. Vertical
+  blocks, ends no horizontal block. Font names are read up to 256 bytes, a composite font's without its CMap. These
+  limits are VectorCraft's own. Vertical
   point type starts at the origin of `Tp`'s matrix on the column's center line, which is VectorCraft's own placement. Its Kumi
   blocks (`Ty`, and `TY` in horizontal type) open as Tate-chu-yoko runs, which is VectorCraft's own mapping. A `TY`
   block in vertical type opens unmarked, and two blocks with nothing between them open as one block. Its upright
