@@ -11292,6 +11292,10 @@ Its em box is its run's, whatever its scale: Character Alignment moves it with i
 the line's largest characters only when its run's size is), and Top-to-Top leading spaces its line by its run's
 em box (Roman leading by its run's leading). In right-to-left text it is a bidi neutral (U+FFFC): it takes the
 direction of the text around it and the line's reordering places it.
+Strokes and dashes in the art scale with the graphic: they have the symbol's own weights where the type draws the art
+at the size an instance of the symbol is placed at, and half of them at half that size. Strokes of symbol instances in
+the art keep their weights. The size and advance count strokes stretched with the art from the symbol's 20 × 20 pt
+square, so a thick stroke around art smaller than that reaches past the graphic's room in the line.
 The canvas draws the art inside the type's transparency (its opacity and blend mode apply). SVG keeps the text live
 (the text after a graphic is positioned after it) and writes each graphic as a `<use>` of the symbol's `<symbol>`
 def (or a copy of its art); type on a path with graphics is written as outlines. PDF draws the art as vector paths
