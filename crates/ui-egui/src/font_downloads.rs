@@ -584,11 +584,17 @@ impl Runtime {
     /// Waits for the threads running to end; the next [`Self::index`] and [`Self::take_end`] take what they left.
     #[cfg(test)]
     pub(crate) fn join(&mut self) {
+        self.join_list();
+        self.job = self.job.take().map(|job| Job { worker: job.worker.joined(), ..job });
+    }
+
+    /// Waits only for the font list being read, not for a download, which a test may be holding.
+    #[cfg(test)]
+    pub(crate) fn join_list(&mut self) {
         self.list = match std::mem::take(&mut self.list) {
             List::Reading(worker) => List::Reading(worker.joined()),
             list => list,
         };
-        self.job = self.job.take().map(|job| Job { worker: job.worker.joined(), ..job });
     }
 }
 

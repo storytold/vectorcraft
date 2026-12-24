@@ -679,9 +679,7 @@ fn text_fonts_list_and_assign_fonts_by_name() {
     let _fonts = db.lend_document_composite_fonts(&[]);
     let listed: Vec<(String, String)> = db.menu_family_list().iter().flat_map(|f| db.styles(f).into_iter().map(move |st| (f.clone(), st))).collect();
     let covers = |(f, st): &&(String, String)| db.face(f, st).is_some_and(|face| "abc".chars().all(|c| face.covers(c)));
-    let Some((position, (family, style))) = listed.iter().enumerate().rev().find(|(_, face)| covers(face)) else {
-        return; // No installed font draws "abc".
-    };
+    let (position, (family, style)) = listed.iter().enumerate().rev().find(|(_, face)| covers(face)).expect("the bundled fonts draw \"abc\"");
     // Inserting a newly registered family can shift indices, but it cannot reverse the
     // relative order of two distinct existing physical families.
     let earlier = listed[..position].iter().find(|face| face.0 != *family && covers(face));
@@ -892,9 +890,8 @@ fn text_added_after_half_a_character_goes_after_it() {
 
 #[test]
 fn text_fonts_find_a_bundled_face_by_its_postscript_name() {
-    let Some(face) = vectorcraft_text::FontDb::global().loaded_faces().into_iter().find(|f| f.family == "Source Sans 3") else {
-        return; // Built without the bundled fonts.
-    };
+    let loaded = vectorcraft_text::FontDb::global().loaded_faces();
+    let face = loaded.into_iter().find(|f| f.family == "Source Sans 3").expect("Source Sans 3 is bundled");
     let ps = face.postscript_name();
     let (mut s, _) = doc_with("abc");
     let out = log(&mut s, &format!("var f = app.textFonts.getByName('{ps}'); vc.log([f.family, f.style, f.name]);"));

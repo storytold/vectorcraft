@@ -498,7 +498,10 @@ impl Node {
     pub(crate) fn geometric(&self, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
         let union = |nodes: &[Arc<Node>]| nodes.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.geometric(symbols)));
         match &self.kind {
-            NodeKind::Path { path, .. } => path.bounds(),
+            NodeKind::Path { path, .. } => {
+                let cut = if symbols.is_some_and(SymbolBoxes::measures_frames) { self.extras().slicing_box } else { None };
+                cut.or_else(|| path.bounds())
+            }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                 children.first().and_then(|c| c.clip_box(symbols))
             }
@@ -810,8 +813,9 @@ impl Node {
     }
 
     /// Moves what `a` moves in the node's extras: a dimension's measurement, a flare's center and
-    /// end point, the place a generator's art is drawn again at, with what `sc` scales, and the axes
-    /// a graph's art is drawn square to.
+    /// end point, the place a generator's art is drawn again at, with what `sc` scales, the axes a
+    /// graph's art is drawn square to, and the boxes a path stands for between 9-slice guides and in
+    /// a repeat.
     fn transform_extras(&mut self, a: Affine, sc: &Scaling) {
         let Some(e) = self.extras_if_any() else { return };
         if let Some(graph) = &mut e.graph {
@@ -825,6 +829,9 @@ impl Node {
         }
         if let Some(generated) = &mut e.generated {
             generated.transform(a, sc);
+        }
+        for b in [&mut e.slicing_box, &mut e.layout_box].into_iter().flatten() {
+            *b = a.transform_rect_bbox(*b);
         }
     }
 

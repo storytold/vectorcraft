@@ -991,6 +991,7 @@ fn arb_svg_attr() -> impl Strategy<Value = String> {
         "preserveAspectRatio",
         "overflow",
         "data-vc-blend",
+        "data-vc-face",
         // SVG Interactivity: event attributes, kept as text.
         "onclick",
         "onload",
@@ -7276,6 +7277,8 @@ fn arb_ai_token() -> impl Strategy<Value = String> {
             "\n%_",
             "\n%AI5_BeginRaster\n",
             "\n%AI5_EndRaster\n",
+            "\n%_%AI5_BeginRaster\n",
+            "\n%_%AI5_EndRaster\n",
             "\n%%BeginData: 12\rXI\n",
             // Image operands past 2^25 pixels, of odd 1-bit rows, and past the hard limits: as
             // many pixels as a u32 side allows, more samples than the bytes allowed, sizes that

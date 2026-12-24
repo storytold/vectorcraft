@@ -122,6 +122,7 @@ impl Document {
             inline_cycles: _,
             mounted_art: _,
             prepared_placed: _,
+            editable_read: _,
             placed_preview_keys: _,
             placed_preview_read_limit: _,
             image_preview_read_limit: _,
@@ -374,6 +375,7 @@ impl Document {
             inline_cycles: Default::default(),
             mounted_art: vec![],
             prepared_placed: Default::default(),
+            editable_read: None,
             placed_preview_keys: Default::default(),
             placed_preview_read_limit: Default::default(),
             image_preview_read_limit: Default::default(),
@@ -733,27 +735,32 @@ impl Document {
     /// below the layer's ruler guides and a ruler guide among them ([`Node::insert_index`]). A
     /// node that is or holds a dimension (a pasted one) sets [`Document::dimensions`].
     pub fn insert(&mut self, parent: Option<NodeId>, index: usize, node: Node) -> Result<NodeId, DocError> {
+        let id = node.id;
+        self.check_ruler_guide_place(&node, parent)?;
+        let index = if parent.and_then(|p| self.node(p)).is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some())) {
+            index.min(self.children(parent).map_or(0, |c| c.len().saturating_sub(1)))
+        } else {
+            index
+        };
+        let node = Arc::new(node);
+        let ch = self.children_mut(parent)?;
+        let i = Node::insert_index(ch, index, &node);
+        ch.insert(i, node.clone());
+        self.note_links(&node);
+        Ok(id)
+    }
+
+    /// Sets [`Document::dimensions`] and [`Document::connectors`] when `node`, which goes into the
+    /// document, is or holds one, so edits keep it up to date.
+    pub fn note_links(&mut self, node: &Node) {
         fn holds_dimension(n: &Node) -> bool {
             n.extras().dimension.is_some() || n.children().into_iter().flatten().any(|c| holds_dimension(c))
         }
         fn holds_connector(n: &Node) -> bool {
             n.extras().connector.is_some() || n.children().into_iter().flatten().any(|c| holds_connector(c))
         }
-        let id = node.id;
-        self.check_ruler_guide_place(&node, parent)?;
-        let dimension = !self.dimensions && holds_dimension(&node);
-        let connector = !self.connectors && holds_connector(&node);
-        let index = if parent.and_then(|p| self.node(p)).is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some())) {
-            index.min(self.children(parent).map_or(0, |c| c.len().saturating_sub(1)))
-        } else {
-            index
-        };
-        let ch = self.children_mut(parent)?;
-        let i = Node::insert_index(ch, index, &node);
-        ch.insert(i, Arc::new(node));
-        self.dimensions |= dimension;
-        self.connectors |= connector;
-        Ok(id)
+        self.dimensions = self.dimensions || holds_dimension(node);
+        self.connectors = self.connectors || holds_connector(node);
     }
 
     /// Remove a node and return it.

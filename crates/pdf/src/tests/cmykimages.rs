@@ -2058,6 +2058,35 @@ fn dithered_and_perceptual_gradients_of_cmyk_stops_are_written_as_cmyk_images() 
     assert_ne!(w[0].space, "DeviceCMYK", "converted to RGB");
 }
 
+/// The image of a dithered or contour gradient between two spot inks shows them printed over each
+/// other, as the canvas draws it; with a process color at one end the two mix evenly.
+#[test]
+fn an_image_of_a_gradient_between_two_spot_inks_prints_them_over_each_other() {
+    let colors = [("Warm", Color::rgb(1.0, 0.3, 0.0)), ("Ink", Color::BLACK)];
+    let halfway = |kind: GradientKind, spot: bool| {
+        let stops = colors.iter().zip([0.0, 1.0]).map(|((name, c), at)| GradientStop { swatch: Some((*name).into()), ..GradientStop::new(at, *c) });
+        let mut d = gradient_doc(ColorMode::Rgb, Gradient { dither: kind == GradientKind::Linear, ..Gradient::new(kind, stops.collect()) });
+        d.raster_effects_ppi = 144.0;
+        for (name, color) in colors {
+            d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: spot || name == "Warm" });
+        }
+        let back = import(&export_with_report(&d, &opts(json!({}))).unwrap().bytes).unwrap();
+        let image = craft_image_codecs::decode(&all_images(&back)[0].bytes).unwrap();
+        let (w, h) = (image.width() as usize, image.height() as usize);
+        assert_eq!((w, h), (200, 200), "{kind:?}");
+        // Halfway across, or halfway from the edge to the contour's 12 points.
+        let x = if kind == GradientKind::Contour { 12 } else { w / 2 };
+        image.to_rgba8()[(h / 2 * w + x) * 4..][..3].to_vec()
+    };
+    for kind in [GradientKind::Linear, GradientKind::Contour] {
+        // Half of each ink lets half of the red through, 0.65 × 0.5 of the green and 0.5 × 0.5 of
+        // the blue.
+        let (over, even) = (halfway(kind, true), halfway(kind, false));
+        assert!(close(&over, &[128, 83, 64], 8), "{kind:?} between spot inks: {over:?}");
+        assert!(close(&even, &[128, 38, 0], 8), "{kind:?} to a process color: {even:?}");
+    }
+}
+
 /// The colors between two stops mixed around the hue wheel are not mixes of the stops' inks: a
 /// gradient of CMYK stops mixed that way is an RGB image, in a linear, radial, conic or diamond
 /// gradient.

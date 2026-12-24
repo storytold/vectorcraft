@@ -94,6 +94,9 @@ pub enum Activity {
     /// A menu of the system menu bar is open, which waits for the user ([`Sample::busy`]). The
     /// host sets it on the sample it reads; the interface thread does not mark it.
     Menu = 4,
+    /// The system is opening a file dialog that does not wait for the user in line (on macOS), so
+    /// a long one is a stall.
+    DialogOpening = 5,
 }
 
 impl Activity {
@@ -103,6 +106,7 @@ impl Activity {
             2 => Activity::ClipboardWrite,
             3 => Activity::Dialog,
             4 => Activity::Menu,
+            5 => Activity::DialogOpening,
             _ => Activity::None,
         }
     }
@@ -120,6 +124,7 @@ impl Activity {
             Activity::ClipboardWrite => Some("writing to the system clipboard"),
             Activity::Dialog => Some("a system file dialog, waiting for the user"),
             Activity::Menu => Some("a menu of the system menu bar, waiting for the user"),
+            Activity::DialogOpening => Some("the system, which is opening a file dialog"),
         }
     }
 }

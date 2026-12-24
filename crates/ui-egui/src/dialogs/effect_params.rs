@@ -1,8 +1,11 @@
 //! The rows of an effect's dialog: [`effect_params`] dispatches to the effect's own builder or to
 //! [`generic`], and the tables of the values the rows pick from live here.
 
+use std::ops::RangeInclusive;
+
 use craft::ui::patterns::form_dialogs::{DialogFields, Param, ParamKind};
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
+use craft::ui::value_drag::SliderScale;
 use serde_json::{Map, Value};
 use vectorcraft_color::Color;
 
@@ -215,6 +218,8 @@ fn generic_row(cx: &EffectCx, key: &str, default: &Value, relative: bool) -> Opt
                 Param::number(key, label, n, 1.0, 2).length(cx.lengths)
             } else if let Some(range) = vectorcraft_effects::raster_px_range(id, key) {
                 Param::number(key, label, n, 1.0, 0).bounds(Some(*range.start()), Some(*range.end())).unit(UnitKind::Pixels)
+            } else if let Some(track) = vectorcraft_effects::texture_surface_range(id, key) {
+                texture_surface_row(key, label, n, &track)
             } else if default.is_i64() || default.is_u64() {
                 Param::new(key, label, ParamKind::int(None, None, n as i64))
             } else {
@@ -235,6 +240,16 @@ fn generic_row(cx: &EffectCx, key: &str, default: &Value, relative: bool) -> Opt
         Value::Object(_) => Param::new(key, label, ParamKind::color(color_numbers(default))),
         _ => return None,
     })
+}
+
+/// The Scaling or Relief row of a texture surface: a slider over `track`, the range the effect draws, and a number field
+/// that also shows and takes the numbers outside it, which the effect stores.
+fn texture_surface_row(key: &str, label: String, default: f64, track: &RangeInclusive<f64>) -> Param {
+    let row = Param::new(key, label, ParamKind::range(*track.start(), *track.end(), default, SliderScale::Linear))
+        .decimals(2)
+        .arrow_step(1.0)
+        .numeric_range(f64::MIN..=f64::MAX);
+    if key == "scaling" { row.unit(UnitKind::Percent) } else { row }
 }
 
 /// The RGB numbers a color row holds for the parameter `value`. A row writes its numbers as `#rrggbb`, so hex text and

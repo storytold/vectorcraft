@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
 
+use craft_geom::SubPath;
+use vectorcraft_doc::handles::{handle_factor, scale_handles, scaled_by};
 use vectorcraft_doc::live::{BlendPairMatches, BlendSpineMode};
 
 use super::common::{
@@ -221,14 +223,15 @@ fn pinned_segment(mut seg: usize, mut t: f64, splits: &[(usize, f64, bool)]) -> 
 }
 
 /// The blend `id` (default: the first selected), its spine pinned to its keys (see
-/// [`live::pin_spine`]) and given to `f` with the key anchors and the keys; the result is stored
-/// as the blend's spine, one undo step.
+/// [`vectorcraft_doc::blend::pin_spine_for_edit`]) and given to `f` with the key anchors, the keys,
+/// the splits that pinned it and the outline displayed before them; the result is stored as the
+/// blend's spine, one undo step.
 fn edit_spine<T>(
     s: &mut Session,
     p: &Value,
     cmd: &str,
     label: &str,
-    f: impl FnOnce(&mut craft_geom::SubPath, &mut Vec<usize>, &mut [Arc<Node>], &[(usize, f64, bool)], usize, usize) -> Result<T>,
+    f: impl FnOnce(&mut SubPath, &mut Vec<usize>, &mut [Arc<Node>], &[(usize, f64, bool)], &SubPath) -> Result<T>,
 ) -> Result<T> {
     let id = match crate::cmd::object_param(p, "id", cmd)? {
         Some(id) => id,
@@ -237,10 +240,10 @@ fn edit_spine<T>(
     let c = cmd.to_string();
     s.edit(label, move |d, _| {
         let Some(NodeKind::Blend { children, spec }) = d.node_mut(id).map(|n| &mut n.kind) else { return Err(bad(&c, "not a blend")) };
-        let vectorcraft_doc::blend::EditableSpine { mut path, mut anchors, splits, anchor_count, segment_count } =
+        let vectorcraft_doc::blend::EditableSpine { mut path, mut anchors, splits, displayed } =
             vectorcraft_doc::blend::pin_spine_for_edit(children, spec).ok_or_else(|| bad(&c, "the blend has no spine"))?;
         let sp = path.subpaths.first_mut().ok_or_else(|| bad(&c, "the blend has no spine"))?;
-        let out = f(sp, &mut anchors, children, &splits, anchor_count, segment_count)?;
+        let out = f(sp, &mut anchors, children, &splits, &displayed)?;
         spec.key_anchors = anchors.iter().map(|a| u32::try_from(*a).unwrap_or(u32::MAX)).collect();
         spec.spine = Some(path);
         Ok(out)
@@ -264,28 +267,19 @@ fn spine_points_param(p: &Value, cmd: &str) -> Result<Vec<usize>> {
     list.iter().map(|i| i.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(wrong)).collect()
 }
 
-/// Whether linking handle `out` of spine point `index` at `q` would leave the blend's spine as it
-/// is (false when the blend or the point is not there, for the edit to report it).
-fn spine_link_unchanged(s: &Session, p: &Value, cmd: &str, index: usize, out: bool, q: Point) -> Result<bool> {
+/// Whether `edit`, given the blend's spine and its point `index` as they are displayed, would leave
+/// that point as it is (false when the blend or the point is not there or `edit` gives None, for the
+/// edit to report it). Pinning the spine can shorten the point's handles, so the pinned point does
+/// not tell.
+fn spine_point_unchanged(s: &Session, p: &Value, cmd: &str, index: usize, edit: impl Fn(&SubPath, Anchor) -> Option<Anchor>) -> Result<bool> {
     let id = match crate::cmd::object_param(p, "id", cmd)? {
         Some(id) => Some(id),
         None => selected_of(s, is_blend).first().copied(),
     };
     let d = &s.doc()?.doc;
     let Some(NodeKind::Blend { children, spec }) = id.and_then(|id| d.node(id)).map(|n| &n.kind) else { return Ok(false) };
-    let Some(edit) = vectorcraft_doc::blend::pin_spine_for_edit(children, spec) else { return Ok(false) };
-    if index >= edit.anchor_count {
-        return Ok(false);
-    }
-    let index = vectorcraft_doc::blend::pinned_anchor(index, &edit.splits);
-    let path = edit.path;
-    Ok(path.subpaths.first().is_some_and(|sp| {
-        sp.anchors.get(index).is_some_and(|a| {
-            let mut linked = *a;
-            linked.link_handle(out, q, sp.has_segment(index, !out));
-            linked == *a
-        })
-    }))
+    let Some(spine) = vectorcraft_doc::blend::pin_spine_for_edit(children, spec) else { return Ok(false) };
+    Ok(spine.displayed.anchors.get(index).is_some_and(|a| edit(&spine.displayed, *a) == Some(*a)))
 }
 
 pub(super) fn spine_move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
@@ -321,23 +315,45 @@ pub(super) fn spine_move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     if link && handle.is_none() {
         return Err(bad(C, "`link` places a handle: give `handle`"));
     }
-    if link && let Some(out) = handle {
-        // A spine point the linked handles would leave as it is records no undo step.
-        if spine_link_unchanged(s, p, C, index, out, q)? {
+    let proportional = crate::cmd::path::is_proportional(p, q, C)?;
+    if proportional && handle.is_none() {
+        return Err(bad(C, "`proportional` places a handle: give `handle`"));
+    }
+    if (link || proportional)
+        && let Some(out) = handle
+    {
+        // A spine point whose linked or scaled handles would be as they are records no undo step.
+        let unchanged = spine_point_unchanged(s, p, C, index, |sp, mut a| {
+            if proportional {
+                return scale_handles(a, out, q);
+            }
+            a.link_handle(out, q, sp.has_segment(index, !out));
+            Some(a)
+        })?;
+        if unchanged {
             return ok();
         }
     }
-    edit_spine(s, p, C, "Reshape Spine", |sp, anchors, keys, splits, count, _| {
-        if index >= count || with.iter().any(|&i| i >= count) {
+    edit_spine(s, p, C, "Reshape Spine", |sp, anchors, keys, splits, displayed| {
+        let shown = *displayed.anchors.get(index).ok_or_else(|| bad(C, "no such spine point"))?;
+        if with.iter().any(|&i| i >= displayed.anchors.len()) {
             return Err(bad(C, "no such spine point"));
         }
+        let pull_out = handle.is_some_and(|out| displayed.has_segment(index, !out));
+        // Pinning a closed spine opens it at its first point and puts a copy of that point at the
+        // end, whose incoming handle shapes the closing segment.
+        let copied = index == 0 && displayed.closed && !sp.closed;
         let index = vectorcraft_doc::blend::pinned_anchor(index, splits);
-        let pull_out = handle.is_some_and(|out| sp.has_segment(index, !out));
         // At an open end of the spine the handle moves as it would without `symmetric`.
         let symmetric = symmetric && pull_out;
         let a = sp.anchors.get_mut(index).ok_or_else(|| bad(C, "no such spine point"))?;
         if let Some(out) = handle {
-            if link {
+            if proportional {
+                // (x, y) is about the handle as displayed. Pinning can have shortened it by splitting
+                // its segment, so the factor comes from the displayed handle.
+                let scaled = handle_factor(shown, out, q).and_then(|factor| scaled_by(*a, factor));
+                *a = scaled.ok_or_else(|| crate::cmd::path::no_handle_to_scale(C))?;
+            } else if link {
                 a.link_handle(out, q, pull_out);
             } else {
                 a.set_handle(out, q, independent);
@@ -345,6 +361,15 @@ pub(super) fn spine_move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
             if symmetric {
                 let opposite = a.p - (q - a.p);
                 if out { a.h_in = opposite } else { a.h_out = opposite }
+            }
+            let edited = *a;
+            if let Some(end) = sp.anchors.last_mut().filter(|_| copied) {
+                *end = edited;
+            }
+            // The other handle can go much farther than the point given, and a blend that is not
+            // selected is not checked after the edit.
+            if proportional && !PathData::single(sp.clone()).bounds().is_none_or(crate::sanity::rect_in_range) {
+                return Err(crate::cmd::path::out_of_range(C));
             }
             return Ok(());
         }
@@ -378,8 +403,8 @@ pub(super) fn spine_convert_anchor(s: &mut Session, p: &Value) -> Result<Value> 
         (Some(_), Some(_)) => Some(finite_point(p, C)?),
         _ => return Err(bad(C, "x and y must be given together")),
     };
-    edit_spine(s, p, C, "Convert Anchor Point", |sp, _, _, splits, count, _| {
-        if index >= count {
+    edit_spine(s, p, C, "Convert Anchor Point", |sp, _, _, splits, displayed| {
+        if index >= displayed.anchors.len() {
             return Err(bad(C, "no such spine point"));
         }
         let index = vectorcraft_doc::blend::pinned_anchor(index, splits);
@@ -410,8 +435,8 @@ pub(super) fn spine_reshape_segment(s: &mut Session, p: &Value) -> Result<Value>
     }
     let perpendicular = switch_or(p, "perpendicular", false, C)?;
     let keep_angles = crate::cmd::path::keeps_handle_angles(s, p, C)?;
-    edit_spine(s, p, C, "Reshape Spine", |sp, _, _, splits, _, count| {
-        if seg >= count {
+    edit_spine(s, p, C, "Reshape Spine", |sp, _, _, splits, displayed| {
+        if seg >= displayed.segment_count() {
             return Err(bad(C, "no such spine segment"));
         }
         let (seg, t, divided) = pinned_segment(seg, t, splits);
@@ -439,7 +464,7 @@ pub(super) fn spine_reshape_segment(s: &mut Session, p: &Value) -> Result<Value>
 pub(super) fn spine_add_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.blend.spine.addAnchor";
     let q = finite_point(p, C)?;
-    let index = edit_spine(s, p, C, "Add Spine Point", |sp, anchors, _, _, _, _| {
+    let index = edit_spine(s, p, C, "Add Spine Point", |sp, anchors, _, _, _| {
         let (_, seg, t, _, _) = PathData::single(sp.clone()).nearest(q).ok_or_else(|| bad(C, "the spine has no segments"))?;
         let i = sp.insert_anchor(seg, t.clamp(1e-3, 1.0 - 1e-3));
         for a in anchors.iter_mut().filter(|a| **a >= i) {
@@ -453,8 +478,8 @@ pub(super) fn spine_add_anchor(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn spine_remove_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.blend.spine.removeAnchor";
     let index = index_param(p, "anchor", C)?;
-    edit_spine(s, p, C, "Delete Spine Point", |sp, anchors, _, splits, count, _| {
-        if index >= count {
+    edit_spine(s, p, C, "Delete Spine Point", |sp, anchors, _, splits, displayed| {
+        if index >= displayed.anchors.len() {
             return Err(bad(C, "no such spine point"));
         }
         let index = vectorcraft_doc::blend::pinned_anchor(index, splits);

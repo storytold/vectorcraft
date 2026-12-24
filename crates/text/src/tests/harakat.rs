@@ -733,6 +733,7 @@ fn duplicate_authored_glyphs_keep_occurrence_order() {
         gid: 7,
         xf: Affine::IDENTITY,
         rtl: true,
+        upright: false,
         scale: 1.0,
         image: None,
         colour: None,

@@ -431,7 +431,7 @@ fn character_paint_opacity_round_trips_through_craft_objects() {
         fill_opacity: 0.3,
         stroke: stroke.clone(),
         stroke_width: 2.0,
-        stroke_opacity: 0.3,
+        stroke_opacity: 0.6,
         ..Default::default()
     };
     let point = TextObject::point(Point::new(200.0, 100.0), "Label", style);
@@ -440,7 +440,7 @@ fn character_paint_opacity_round_trips_through_craft_objects() {
     assert!(!report.dropped().contains(&Feature::Opacity), "{:?}", report.dropped());
     let st = &text_of(&back.nodes[0]).runs[0].style;
     assert_eq!((&st.fill, &st.stroke, st.stroke_width), (&fill, &stroke, 2.0));
-    assert_eq!((st.fill_opacity, st.stroke_opacity), (0.3, 0.3));
+    assert_eq!((st.fill_opacity, st.stroke_opacity), (0.3, 0.6));
 }
 
 /// Area frames keep their shared story and its order through the clipboard, even when their

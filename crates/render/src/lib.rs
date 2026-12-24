@@ -21,7 +21,7 @@ mod images;
 pub use images::{image_cached, image_decodable, image_known_decodable, keep_decoded_image, physical_memory};
 mod ink;
 pub use ink::display_inks;
-pub use renderer::RegionSample;
+pub use renderer::{RegionCoverage, RegionSample};
 mod live;
 mod lru;
 mod paint;
@@ -76,8 +76,8 @@ pub fn color_settings_key(cms: &vectorcraft_color::cms::Cms) -> u64 {
 }
 
 /// Art made to measure an object ([`Renderer::measured`]): the object, its art, and the key of
-/// what the art read from outside the object (`None`: nothing), with any stroke lobe fallback.
-type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>, bool);
+/// what the art read from outside the object (`None`: nothing), with its warnings.
+type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>, frame::FxArtWarnings);
 
 /// A 3D effect's art ([`Renderer::three_d_bounds`]), held weakly, and its bounds once measured at a
 /// raster effects resolution (its bits) with a brush library (its key).
@@ -274,7 +274,8 @@ pub struct Renderer {
     /// Set while the CMY and K passes are drawn again: kept rasters draw only at the current
     /// sampling phase, as in an exact frame, and the rasters made are stored as the frame's own.
     ink_retry: bool,
-    /// Set while a transparent Bitmap effect paints its paired ink passes.
+    /// Set while an effect that reads whole colors, such as a transparent Bitmap, paints its paired
+    /// ink passes.
     bitmap_ink_pass: bool,
     /// Type drawn with an anti-aliasing method other than Sharp, per object and ink (see
     /// [`Self::draw_type_edges`]).

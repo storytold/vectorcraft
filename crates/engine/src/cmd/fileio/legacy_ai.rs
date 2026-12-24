@@ -46,20 +46,51 @@ use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
 use super::super::{Affine, EngineError, NodeId, Result, bad};
 use super::{ArtboardPick, Encoded, Format};
 
-/// Does `p` ask a save in `f` for a legacy `.ai` file of version 7 (`aiVersion: "7"`)? An unknown
-/// version is an error, and so is version 7 for a `.ait` template, which is never a legacy file.
-pub(super) fn wanted(cmd: &str, f: &Format, p: &Value) -> Result<bool> {
-    let legacy = match p.get("aiVersion") {
-        None | Some(Value::Null) => false,
-        Some(Value::String(v)) if v.trim().is_empty() || v.eq_ignore_ascii_case("pdf") => false,
-        Some(Value::String(v)) if v.trim() == "7" => true,
-        Some(Value::Number(n)) if n.as_f64() == Some(7.0) => true,
-        Some(v) => return Err(bad(cmd, format!("aiVersion {v}: \"pdf\" (PDF-compatible, the default) or \"7\" (legacy .ai, version 7)"))),
+/// The versions `aiVersion` names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Version {
+    /// `"pdf"`, the default: PDF-compatible, with the newest editing data.
+    Pdf,
+    /// `"14"`: PDF-compatible, with the editing data of version 14 files.
+    V14,
+    /// `"7"`: a legacy file.
+    V7,
+}
+
+/// The version `p` asks a save in `f` for. An unknown version is an error, and so is an older one
+/// for a `.ait` template.
+fn version(cmd: &str, f: &Format, p: &Value) -> Result<Version> {
+    let version = match p.get("aiVersion") {
+        None | Some(Value::Null) => Version::Pdf,
+        Some(Value::String(v)) if v.trim().is_empty() || v.eq_ignore_ascii_case("pdf") => Version::Pdf,
+        Some(Value::String(v)) if v.trim() == "14" => Version::V14,
+        Some(Value::Number(n)) if n.as_f64() == Some(14.0) => Version::V14,
+        Some(Value::String(v)) if v.trim() == "7" => Version::V7,
+        Some(Value::Number(n)) if n.as_f64() == Some(7.0) => Version::V7,
+        Some(v) => {
+            return Err(bad(
+                cmd,
+                format!("aiVersion {v}: \"pdf\" (PDF-compatible, the default), \"14\" (PDF-compatible, version 14) or \"7\" (legacy .ai, version 7)"),
+            ));
+        }
     };
-    if legacy && f.id == "ait" {
-        return Err(bad(cmd, "aiVersion 7 writes legacy .ai files, not .ait templates"));
+    match version {
+        Version::V7 if f.id == "ait" => Err(bad(cmd, "aiVersion 7 writes legacy .ai files, not .ait templates")),
+        Version::V14 if f.id == "ait" => Err(bad(cmd, "aiVersion 14 writes .ai files, not .ait templates")),
+        version => Ok(version),
     }
-    Ok(legacy)
+}
+
+/// Does `p` ask a save in `f` for a legacy `.ai` file of version 7 (`aiVersion: "7"`)? An unknown
+/// version is an error, and so is an older one for a `.ait` template ([`version`]).
+pub(super) fn wanted(cmd: &str, f: &Format, p: &Value) -> Result<bool> {
+    Ok(version(cmd, f, p)? == Version::V7)
+}
+
+/// The form of the editing data that a PDF-compatible save in `f` with options `p` carries for
+/// other apps: version 14's with `aiVersion: "14"`, else the newest.
+pub(super) fn editing_version(cmd: &str, f: &Format, p: &Value) -> Result<vectorcraft_eps::AiVersion> {
+    Ok(if version(cmd, f, p)? == Version::V14 { vectorcraft_eps::AiVersion::V14 } else { vectorcraft_eps::AiVersion::Current })
 }
 
 /// `f` (the `.ai` format, whose label names the PDF-compatible file) named, in its errors, as the
@@ -142,6 +173,8 @@ fn save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<(See
 /// Encode `doc` as legacy `.ai` files of version 7: one per chosen artboard (`artboard`, `artboards` or
 /// `range`; default all).
 pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<Encoded> {
+    use super::super::rasterfx::{rasterize_band_warning, uncut_strokes_warning};
+
     let (mode, hidden, outline_text, boards) = save_options(cmd, f, doc, p)?;
     let mut enc = Encoded { warnings: vec![FIDELITY.to_string()], ..Encoded::default() };
     if boards.len() > 1 {
@@ -150,6 +183,7 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
     let created = vectorcraft_doc::metadata::output_time();
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     for b in boards {
         let one = super::save::artboard_doc(doc, b);
         let (full, placed) = crate::cmd::place::document::full_documents(&one);
@@ -200,7 +234,7 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
     if let Some(w) = super::super::rasterfx::undecoded_warning(failed) {
         note(&mut enc.warnings, w);
     }
-    if let Some(w) = super::super::rasterfx::rasterize_band_warning(band_fallbacks) {
+    for w in rasterize_band_warning(band_fallbacks).into_iter().chain(uncut_strokes_warning(uncut_before)) {
         note(&mut enc.warnings, w);
     }
     Ok(enc)

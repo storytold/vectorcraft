@@ -27,6 +27,7 @@ fn synthetic_glyphs(specs: &[(usize, usize, f64, char)]) -> Vec<SGlyph> {
             sx: 1.0,
             sy: 1.0,
             spacing_em: face.units_per_em(),
+            spacing: 0.0,
             bshift: 0.0,
             rotation: 0.0,
             ascent: 8.0,
@@ -47,6 +48,7 @@ fn synthetic_glyphs(specs: &[(usize, usize, f64, char)]) -> Vec<SGlyph> {
             level: unicode_bidi::Level::ltr(),
             no_break: false,
             vertical_roman: false,
+            upright: false,
             cursive: false,
             hyphen_language: crate::hyphen::Language::English,
         })
@@ -249,45 +251,46 @@ fn greedy_wrap_keeps_an_oversized_cluster_after_a_line_start_atomic() {
     assert_eq!(glyphs.get(second_end).map(|g| g.byte), Some(8));
 }
 
+/// An Arabic word longer than its line breaks between two letters, each kept with its mark, where
+/// the line's end falls inside a letter. Needs a font with Arabic (skipped without one).
 #[test]
 fn narrow_arabic_area_wrap_keeps_base_and_mark_together_when_supported() {
     let db = FontDb::global();
     let Some(face) = db.face_covering('ب').filter(|face| face.covers('َ')) else {
-        // Arabic integration coverage depends on an installed font; synthetic tests above are
-        // the font-independent regression oracle.
+        assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "Noto Sans Arabic is required");
+        eprintln!("SKIPPED: narrow_arabic_area_wrap_keeps_base_and_mark_together_when_supported; no font covers Arabic");
         return;
     };
-    let text = "بَت";
+    let text = &"بَ".repeat(30);
     let style = CharStyle { font_family: face.family.clone(), font_style: face.style.clone(), size: 20.0, ..CharStyle::default() };
     let bidi = para_bidi(text, None);
     let levels = bidi.as_ref().map_or(&[][..], |info| &info.levels);
     let mut shaped = Vec::new();
     shape_range(db, text, 0..text.len(), &[(0..text.len(), &style)], &[], &OtFeatures::default(), levels, &mut shaped);
-    let first = shaped.first().expect("the text shapes to glyphs");
-    let first_end = shaped.iter().take_while(|g| g.byte == first.byte).count();
-    assert_eq!(first.byte, 0, "{}: the first cluster starts the text: {shaped:?}", face.family);
-    assert!(first_end >= 2 && first_end < shaped.len(), "{}: the base and its mark are one cluster of two glyphs: {shaped:?}", face.family);
-    // Pick a narrow width that fits glyphs before one positive-advance glyph but not that next
-    // glyph. This ensures the old per-glyph loop would have returned inside the first cluster.
-    let mut prefix = shaped.first().map_or(0.0, |g| g.adv);
-    let width = (1..first_end).find_map(|k| {
-        let advance = shaped.get(k)?.adv;
-        if prefix > EPS && advance > EPS {
-            Some(prefix)
-        } else {
-            prefix += advance;
-            None
-        }
+    // Each letter's first byte, how many glyphs draw it with its mark, and their advance.
+    let letters: Vec<(usize, usize, f64)> =
+        shaped.chunk_by(|a, b| a.byte == b.byte).map(|c| (c[0].byte, c.len(), c.iter().map(|g| g.adv).sum())).collect();
+    assert_eq!(letters.len(), 30, "{}: a letter and its mark are one cluster: {letters:?}", face.family);
+    assert!(letters.iter().all(|&(_, glyphs, _)| glyphs >= 2), "{}: a letter and its mark are two glyphs: {letters:?}", face.family);
+    // A line that ends in the middle of the letter that takes the word past 60 points.
+    let mut width = 0.0;
+    let cut = letters.iter().position(|&(_, _, advance)| {
+        width += advance;
+        width > 60.0
     });
-    // A face whose mark has no advance gives no width that splits the cluster.
-    let Some(width) = width else { return };
+    let cut = cut.expect("the word is wider than 60 points");
+    let (cut_byte, _, cut_advance) = letters[cut];
+    width -= cut_advance / 2.0;
 
-    let mut object = TextObject::point(Point::ZERO, text, style);
+    let mut object = TextObject::point(Point::ZERO, text.as_str(), style);
     object.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, width, 100.0).to_path(0.1)) };
     let result = layout_with(db, &object, &LayoutOptions::default());
 
-    let next_cluster_byte = shaped.get(first_end).map(|g| g.byte);
-    assert_eq!(result.lines.first().map(|line| line.end), next_cluster_byte);
+    assert_eq!(result.lines.first().map(|line| line.end), Some(cut_byte), "{letters:?}");
+    // No glyph of the letter that is cut stays on the first line, its mark included.
+    let last = result.glyphs.iter().filter(|g| g.line == 0).map(|g| g.byte).max();
+    let next = result.glyphs.iter().filter(|g| g.line > 0).map(|g| g.byte).min();
+    assert_eq!((last, next), (Some(letters[cut - 1].0), Some(cut_byte)));
 }
 
 /// No Break keeps the marked characters on one line, including across a space, and moves a
@@ -531,6 +534,12 @@ fn kinsoku_shori_type_counts_the_gaps_that_close() {
         break_line(tall, &glyphs, 0, 50.0, &[], 36.0, 0.0, None, Burasagari::None, Kinsoku::Hard, ty, false, false, &[], None).0
     };
     assert_eq!(tall_end(PushInFirst), 4, "Vertical Scale does not widen the gaps: 五 is pushed out with 」");
+    // Standing upright in a column, they close by a tenth of the em at the Vertical Scale: 10 pt.
+    let column_end = |ty: KinsokuShoriType| {
+        break_line(tall, &glyphs, 0, 50.0, &[], 36.0, 0.0, None, Burasagari::None, Kinsoku::Hard, ty, false, true, &[], None).0
+    };
+    assert_eq!(column_end(PushInFirst), 6, "」 is pushed in");
+    assert_eq!(column_end(PushOutOnly), 4);
 
     // No gap closes inside a shaped cluster. 二 is two glyphs here, so the line has five gaps to
     // close by 5 pt, short of the 6 pt it overflows by.
@@ -543,6 +552,34 @@ fn kinsoku_shori_type_counts_the_gaps_that_close() {
     };
     assert_eq!(split_end(54.0), 5, "五 is pushed out with 」");
     assert_eq!(split_end(55.0), 7, "five gaps close by 5 pt: 」 is pushed in");
+}
+
+/// The half and quarter ems Mojikumi takes off punctuation are of the em along the line: at the
+/// Horizontal Scale in a row, and at the Vertical Scale for a mark standing upright in a column.
+#[test]
+fn mojikumi_halves_the_em_along_the_line() {
+    let mut glyphs = full_width("」「・");
+    for g in &mut glyphs {
+        // A glyph an em wide, standing for the font's vertical form of the mark.
+        let em = g.face.units_per_em();
+        g.gid = (1..5000).find(|&gid| (g.face.advance(gid) - em).abs() <= em * 0.1).expect("a full-width glyph");
+        g.sy = g.sx * 2.0;
+    }
+    for (vertical, em) in [(false, 10.0), (true, 20.0)] {
+        let half = |i: usize, kind| super::vertical::punct_half(&glyphs[i], kind, vertical).expect("full-width punctuation");
+        let quarter = super::vertical::dot_quarter(&glyphs[2], vertical).expect("a full-width dot");
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(near(half(0, Punct::Closing), em * 0.5) && near(half(1, Punct::Opening), em * 0.5), "vertical {vertical}");
+        assert!(near(quarter, em * 0.25), "vertical {vertical}: {quarter}");
+        let mut halved = glyphs.clone();
+        assert_eq!(super::vertical::halve_punctuation(&mut halved, vertical), [true, false, true]);
+        for g in &halved {
+            assert!(near(g.adv, 10.0 - em * 0.5), "vertical {vertical}, {}: {}", g.ch, g.adv);
+        }
+        let mut shared = glyphs.clone();
+        assert_eq!(super::vertical::compress_punctuation(&mut shared, vertical), [true, false, false]);
+        assert!(near(shared[0].adv, 10.0 - em * 0.5), "」 before 「 loses its half: {}", shared[0].adv);
+    }
 }
 
 /// A zero-width joiner between two CJK characters takes no gap of its own: the layout closes the

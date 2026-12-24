@@ -1,16 +1,24 @@
-//! Color Effects' Vector Halftone: the art sampled as the dots read it ([`sample`], which Object ›
-//! Vector Halftone uses too), and the art of an object with the live effect ([`art`]), which the
+//! Color Effects' Vector Halftone: the art read for its dots ([`read`], which Object › Vector
+//! Halftone uses too), and the art of an object with the live effect ([`art`]), which the
 //! renderer draws, and the exporters and Expand Appearance write, in its place.
 //!
 //! The art is kept by the object's content and what it reads from the document (its symbols,
-//! patterns, fonts and colour settings, as the live cache finds them): drawing, measuring or
+//! patterns, fonts and colour settings, as the live cache finds them, and its brushes): drawing, measuring or
 //! exporting an object that hasn't changed takes the dots made before instead of sampling it again.
 
+use std::cell::Cell;
+use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use craft_geom::Rect;
-use vectorcraft_doc::{Document, LayerColor, Node, NodeId};
-use vectorcraft_effects::addons::halftone::{Halftone, Samples, art_outline, dot_nodes, split};
+use craft_geom::{BezPath, FillRule, PathData, Rect};
+use vectorcraft_brush::serde_json::Value;
+use vectorcraft_brush::{BrushKind, BrushLookup, Colorization};
+use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_doc::placed_document::PlacedBrushIdentity;
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, LayerColor, Node, NodeId, NodeKind, StrokeLayer};
+use vectorcraft_effects::addons::halftone::{
+    Halftone, Rules, Samples, Unstroked, art_outline, dot_nodes, paint_bounds, split, without_white_strokes,
+};
 
 use crate::effects::stroke::{note_lobe_fallback, trim_key, with_lobe_fallback};
 use crate::live::Found;
@@ -22,12 +30,34 @@ const KEPT: usize = 8;
 
 /// A halftone art kept: the object it was made for, what that read from the document, whether its
 /// 3D effects were sampled at Low quality ([`RenderOptions::three_d_draft`]), and the art (`None`:
-/// the object draws as it is), with the trimming key and whether sampling reported a stroke lobe fallback.
+/// the object draws as it is), with the trimming key, whether sampling reported a stroke lobe fallback
+/// or left white strokes in the dots, and the local and mounted brush libraries.
 /// Art sampled around the gray of a pattern nested too deep also has the number of pattern tiles it
 /// was sampled inside ([`crate::pattern::serves_depth`]).
-type Kept = (Node, Found, bool, Option<Node>, u64, bool, Option<u32>);
+type Kept = (Node, Found, bool, Option<Node>, u64, bool, bool, Option<Value>, Option<PlacedBrushIdentity>, Option<u32>);
 
 static CACHE: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+
+/// Warning when white strokes stay in the sampled art.
+pub const UNCUT_STROKES_WARNING: &str = "The white strokes were halftoned with the art: they could not be cut apart from the objects over them";
+
+thread_local! {
+    static UNCUT_STROKES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Counts live halftone evaluations and cache hits with white strokes left in the dots.
+pub fn uncut_strokes() -> u64 {
+    UNCUT_STROKES.with(Cell::get)
+}
+
+/// Puts [`uncut_strokes`] back to an earlier `count`, for evaluations whose art is not written.
+pub fn restore_uncut_strokes(count: u64) {
+    UNCUT_STROKES.with(|c| c.set(count));
+}
+
+pub(crate) fn add_uncut_strokes(n: u64) {
+    UNCUT_STROKES.with(|count| count.set(count.get().wrapping_add(n)));
+}
 
 #[cfg(test)]
 thread_local! {
@@ -42,14 +72,133 @@ pub fn sample(doc: &Document, nodes: Vec<Node>, region: Rect, scale: f64, mono: 
     sample_drafted(doc, nodes, region, scale, mono, invert, false)
 }
 
-/// [`sample`], with the 3D effects' rendered images made at Low quality when `draft` is set.
-fn sample_drafted(doc: &Document, nodes: Vec<Node>, region: Rect, scale: f64, mono: bool, invert: bool, draft: bool) -> Option<Samples> {
+/// `doc` with only `nodes` as its art, bottom to top.
+fn holding(doc: &Document, nodes: Vec<Node>) -> Document {
     let mut tmp = doc.clone();
     let mut layer = Node::layer(NodeId(u64::MAX), "halftone", LayerColor::Preset(0));
     if let Some(ch) = layer.children_mut() {
         *ch = nodes.into_iter().map(Arc::new).collect();
     }
     tmp.layers = vec![Arc::new(layer)];
+    tmp
+}
+
+/// Art read for its halftone ([`read`]).
+pub struct Read {
+    /// What the dots are made from.
+    pub samples: Samples,
+    /// The outline Clip to Art clips the dots to.
+    pub outline: Option<(BezPath, FillRule)>,
+    /// White strokes to draw below the dots, bottom to top.
+    pub below: Vec<Node>,
+    /// White strokes to draw above the dots, bottom to top.
+    pub above: Vec<Node>,
+    /// Whether the art is nothing but white strokes.
+    pub only_strokes: bool,
+    /// Whether the strokes could not be cut apart from the art over them, and so stay in the art.
+    pub uncut: bool,
+}
+
+impl Read {
+    /// The screens of dots `ht` makes of the art over `bounds`, and how many dots there are
+    /// ([`Halftone::layers`]). Art with only white strokes gives no dots.
+    pub fn layers(&self, ht: &Halftone, bounds: Rect) -> (Vec<(PathData, Color)>, usize) {
+        if self.only_strokes {
+            return (vec![], 0);
+        }
+        ht.layers(&self.samples, bounds, self.outline.as_ref())
+    }
+}
+
+/// `nodes` from `doc` read over `region` at `scale` pixels per point ([`Halftone::plan`]) for the
+/// halftone `ht`: the white strokes taken out ([`without_white_strokes`]), what is left sampled
+/// ([`sample`]), and with Clip to Art, the paper taken out of the pixels on its outline
+/// ([`Samples::within`]). `draft` samples 3D effects at Low quality.
+pub fn read(doc: &Document, nodes: Vec<Node>, ht: &Halftone, region: Rect, scale: f64, draft: bool) -> Option<Read> {
+    // Inverted dots that are not clipped fill the paper too, so no stroke can go below them.
+    let brushes = BrushLookup::default();
+    let rules = Rules {
+        below: ht.clip || !ht.invert,
+        fills_clips: ht.invert,
+        dot_reach: ht.dot_reach(),
+        shadows: !ht.clip,
+        whole: &|s| draws_whole(doc, &brushes, s),
+        brush_reach: &brush_reach,
+    };
+    let original = ht.clip.then(|| nodes.clone());
+    let mut separated = without_white_strokes(doc, nodes, &rules);
+    let outline = if ht.clip { art_outline(separated.shape.as_ref().unwrap_or(&separated.art)) } else { None };
+    if let Some(nodes) = original
+        && outline.is_none()
+        && !separated.art.is_empty()
+    {
+        let unclipped = Rules { below: !ht.invert, dot_reach: ht.unclipped_dot_reach(), shadows: true, ..rules };
+        separated = without_white_strokes(doc, nodes, &unclipped);
+    }
+    let Unstroked { art, below, above, uncut, .. } = separated;
+    let only_strokes = art.is_empty();
+    let paints = if outline.is_some() { paint_bounds(doc, &art) } else { vec![] };
+    let mut samples = sample_drafted(doc, art, region, scale, ht.mono, ht.invert, draft)?;
+    if let Some(outline) = &outline {
+        samples = samples.within(&coverage(doc, outline, region, scale), &paints)?;
+    }
+    Some(Read { samples, outline, below, above, only_strokes, uncut })
+}
+
+/// Whether stroke `s` paints all it draws in its own color: a brush, with the settings the stroke
+/// has for it, may paint in the colors of its art instead.
+fn draws_whole(doc: &Document, brushes: &BrushLookup, s: &StrokeLayer) -> bool {
+    let Some(brush) = brushes.stroke(doc, s) else { return true };
+    let own = brush.with_stroke_options(&s.brush_options);
+    let brush = own.as_ref().unwrap_or(&brush);
+    if matches!(&brush.kind, BrushKind::Scatter(scatter) if scatter.brightness_jitter != 0.0) {
+        return false;
+    }
+    matches!(&brush.kind, BrushKind::Calligraphic(_) | BrushKind::Bristle(_))
+        || (brush.kind.colorization() == Colorization::Tints && brush.art().into_iter().all(tints_art))
+}
+
+fn tints_art(art: &Node) -> bool {
+    let tints_paint = |paint: &Paint| matches!(paint, Paint::None | Paint::Solid { .. });
+    let keeps_color = |effect: &vectorcraft_doc::Effect| !effect.visible || vectorcraft_effects::is_geometry_only(&effect.id);
+    let tints_item = |item: &AppearanceItem| item.blend() == BlendMode::Normal && tints_paint(item.paint()) && item.effects().iter().all(keeps_color);
+    art.try_walk(&mut |n| {
+        let tints_kind = match &n.kind {
+            NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Path { .. } | NodeKind::Compound { .. } => true,
+            NodeKind::Text(t) => {
+                t.runs.iter().all(|r| r.inline.is_none() && tints_paint(&r.style.fill) && tints_paint(&r.style.stroke))
+                    && t.type_path_appearance().is_none()
+            }
+            _ => false,
+        };
+        if tints_kind && n.blend == BlendMode::Normal && n.appearance.items.iter().all(tints_item) && n.appearance.effects.iter().all(keeps_color) {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    })
+    .is_continue()
+}
+
+fn brush_reach(stroke: &StrokeLayer) -> f64 {
+    let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke.clone())], ..Default::default() };
+    vectorcraft_brush::reach(&Node::path(NodeId(0), PathData::default(), appearance))
+}
+
+/// How much of each pixel over `region` the area in `outline` covers, as a byte.
+fn coverage(doc: &Document, outline: &(BezPath, FillRule), region: Rect, scale: f64) -> Vec<u8> {
+    let mut area =
+        Node::path(NodeId(u64::MAX - 1), PathData::from_bezpath(&outline.0), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    if let NodeKind::Path { rule, .. } = &mut area.kind {
+        *rule = outline.1;
+    }
+    let px = Renderer::new().render_region_with(&holding(doc, vec![area]), region, scale, &RenderOptions::default()).pixels;
+    px.as_chunks::<4>().0.iter().map(|p| p[3]).collect()
+}
+
+/// [`sample`], with the 3D effects' rendered images made at Low quality when `draft` is set.
+fn sample_drafted(doc: &Document, nodes: Vec<Node>, region: Rect, scale: f64, mono: bool, invert: bool, draft: bool) -> Option<Samples> {
+    let tmp = holding(doc, nodes);
     let mut r = Renderer::new();
     let (w, h) = region_pixels(region, scale);
     let px = if mono {
@@ -82,24 +231,39 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     let found = Renderer::new().live_found(&doc.symbol_boxes(), &Arc::new(n.clone()));
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     let trim = trim_key();
+    let brushes = doc.unknown.get(vectorcraft_brush::DOC_KEY);
+    let mounted = doc.mounted_brush_identity();
     let depth = tile_depth();
-    if let Some(at) = cache.iter().position(|(node, was, drafted, _, key, _, nested_at)| {
-        was.0 == found.0 && *drafted == draft && *key == trim && serves_depth(*nested_at, depth) && node == n
-    }) {
+    let same = |(node, was, drafted, _, key, _, _, stored, mounts, nested_at): &Kept| {
+        was.0 == found.0
+            && *drafted == draft
+            && *key == trim
+            && serves_depth(*nested_at, depth)
+            && node == n
+            && stored.as_ref() == brushes
+            && *mounts == mounted
+    };
+    if let Some(at) = cache.iter().position(same) {
         let kept = cache.remove(at);
-        let art = kept.3.clone();
-        if kept.5 {
+        let (_, _, _, art, _, fallback, uncut, _, _, nested_at) = &kept;
+        if *fallback {
             note_lobe_fallback();
         }
-        note_nesting_gray(kept.6.is_some());
+        if *uncut {
+            add_uncut_strokes(1);
+        }
+        note_nesting_gray(nested_at.is_some());
+        let art = art.clone();
         cache.insert(0, kept);
         return art;
     }
     // Sampling draws other objects that may have the effect: not under the lock.
     drop(cache);
     let stills = crate::pattern::stills_in_draft();
+    let uncut_before = uncut_strokes();
     let grays = nesting_grays();
     let (art, fallback) = with_lobe_fallback(|| make(doc, n, &ht, draft));
+    let uncut = uncut_strokes() != uncut_before;
     // Dots sampled around a pattern tile kept at stored quality, or grey, are not what later
     // drafts sample: they are not kept.
     if crate::pattern::stills_in_draft() != stills {
@@ -107,25 +271,44 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     }
     let nested_at = (nesting_grays() != grays).then_some(depth);
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    cache.insert(0, (n.clone(), found, draft, art.clone(), trim, fallback, nested_at));
+    cache.insert(0, (n.clone(), found, draft, art.clone(), trim, fallback, uncut, brushes.cloned(), mounted, nested_at));
     cache.truncate(KEPT);
     art
 }
 
-/// [`drafted_art`] made: `n` sampled and its dots built.
+/// [`drafted_art`] made: `n` sampled, its dots built and its white strokes put around them.
 fn make(doc: &Document, n: &Node, ht: &Halftone, draft: bool) -> Option<Node> {
     #[cfg(test)]
     SAMPLED.with(|c| c.set(c.get() + 1));
     let (object, mut group) = split(n);
     let bounds = crate::drawn_bounds(doc, &object)?;
     let (region, scale) = ht.plan(bounds)?;
-    let outline = if ht.clip { art_outline(std::slice::from_ref(&object)) } else { None };
-    let samples = sample_drafted(doc, vec![object], region, scale, ht.mono, ht.invert, draft)?;
-    let (layers, _) = ht.layers(&samples, bounds, outline.as_ref());
+    let read = read(doc, vec![object], ht, region, scale, draft)?;
+    if read.uncut {
+        add_uncut_strokes(1);
+    }
+    let (layers, _) = read.layers(ht, bounds);
     if let Some(ch) = group.children_mut() {
-        *ch = dot_nodes(layers, ht.mono, &mut || n.id);
+        let kept = |mut stroke| {
+            use_source_id(&mut stroke, n.id);
+            Arc::new(stroke)
+        };
+        ch.extend(read.below.into_iter().map(kept));
+        ch.extend(dot_nodes(layers, ht.mono, &mut || n.id));
+        ch.extend(read.above.into_iter().map(kept));
     }
     Some(group)
+}
+
+/// Give each stroke piece the source ID while preserving live effect seeds.
+fn use_source_id(n: &mut Node, id: NodeId) {
+    let mut effects = n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(AppearanceItem::effects));
+    if !effects.any(vectorcraft_effects::is_id_seeded) {
+        n.id = id;
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        use_source_id(Arc::make_mut(child), id);
+    }
 }
 
 #[cfg(test)]

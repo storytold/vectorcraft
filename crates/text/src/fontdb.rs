@@ -22,6 +22,7 @@ mod alternates;
 mod build;
 mod cache;
 mod composite;
+mod css_face;
 mod db;
 mod dirs;
 mod face;
@@ -44,12 +45,13 @@ pub(crate) use added::recently_added_of;
 pub use added::{RECENTLY_ADDED_WITHIN, RecentlyAdded};
 pub use alternates::GlyphAlternate;
 pub(crate) use alternates::listed;
-pub use build::style_weight;
+pub use build::{css_style_name, style_weight};
 #[cfg(test)]
 use cache::GlyphCache;
 use cache::{CanonicalNames, GlyphColours, GlyphImages};
 pub use composite::{CompositeCoverage, LentCompositeFonts, with_deep_stack};
 use craft::font_catalog::Catalog;
+pub use css_face::{CssFace, CssFaceGap};
 pub use dirs::{
     PlatformFontFiles, app_font_dir, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete, set_user_font_dirs,
     set_user_font_dirs_confined, system_font_dirs, user_font_dirs,
@@ -85,7 +87,8 @@ pub use traits::{FontClass, FontLikeness, FontMatch, FontTraits, GENERIC_FAMILIE
 #[cfg(test)]
 pub(crate) use traits::{alias_lists, face_styles, on_faces_published};
 pub use unavailable::{
-    CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, UnavailableFonts, for_each_text,
+    CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, LACKING_GLYPHS_NOTE, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, UnavailableFonts,
+    for_each_text,
 };
 pub use wanted::{WantedFont, WantedFonts};
 
@@ -120,6 +123,8 @@ pub struct FontDb {
     /// Keeps [`FontDb::canonical`]'s answers for names other than the loaded and installed
     /// families until fonts are added or rescanned.
     canonical_cache: Mutex<CanonicalNames>,
+    /// Non-empty axis ranges of cataloged font faces.
+    file_axes: Mutex<css_face::FileAxes>,
     /// Families (lowercased) whose installed files were all loaded to find other versions of their
     /// faces (see [`FontDb::versions`]), or a face nearer a style than a loaded one standing in for
     /// it; a rescan forgets them.

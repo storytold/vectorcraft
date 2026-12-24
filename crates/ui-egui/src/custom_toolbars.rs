@@ -995,7 +995,7 @@ fn command_button(app: &VectorcraftApp, ui: &mut egui::Ui, bar: &str, look: &Com
                     Some(on) => button.selected(on),
                     None => button,
                 };
-                response = Some(button.tooltip(tip.clone()).show(ui).response);
+                response = Some(crate::toolbar::with_rail_size(ui, |ui| button.tooltip(tip.clone()).show(ui).response));
                 return;
             }
             let button = match command {
@@ -1099,7 +1099,8 @@ pub(crate) fn add_menu(app: &mut VectorcraftApp, ui: &mut egui::Ui, id: u32, col
     let measuring = measured || craft::ui::runtime::measure::active(ui.ctx());
     let looks = command_looks(app, ui, id);
     command_buttons(app, ui, &name, &looks, columns, measuring);
-    let plus = IconButton::new(IconId::new("plus")).label(tl!("Add Tool…")).popup(PopupKind::Menu).show(ui).response;
+    let plus = IconButton::new(IconId::new("plus")).label(tl!("Add Tool…")).popup(PopupKind::Menu);
+    let plus = crate::toolbar::with_rail_size(ui, |ui| plus.show(ui).response);
     // The rail measures its footer too: the menu opens from the button the rail shows.
     if measuring {
         return;

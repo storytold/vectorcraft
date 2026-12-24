@@ -36,7 +36,8 @@ pub(super) fn unique_name(base: &str, next: &mut HashMap<String, usize>, taken: 
 }
 
 /// The stops our export added for midpoints (`data-vc-midpoint`), by gradient id: for each stop,
-/// the midpoint it stands for.
+/// the midpoint it stands for. A stop whose mark is not a number (`NaN` parses as one) is an
+/// ordinary stop.
 pub(super) fn midpoint_stops(xml: &roxmltree::Document) -> HashMap<String, Vec<Option<f32>>> {
     xml.descendants()
         .filter(|n| matches!(n.tag_name().name(), "linearGradient" | "radialGradient"))
@@ -45,7 +46,7 @@ pub(super) fn midpoint_stops(xml: &roxmltree::Document) -> HashMap<String, Vec<O
             let marks: Vec<Option<f32>> = g
                 .children()
                 .filter(|c| c.tag_name().name() == "stop")
-                .map(|c| c.attribute("data-vc-midpoint").and_then(|v| v.parse().ok()))
+                .map(|c| c.attribute("data-vc-midpoint").and_then(|v| v.parse().ok()).filter(|m: &f32| !m.is_nan()))
                 .collect();
             marks.iter().any(Option::is_some).then(|| (id.to_string(), marks))
         })

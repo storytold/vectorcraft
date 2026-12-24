@@ -426,7 +426,7 @@ fn native_composite_limit_errors_are_atomic_for_place_embed_and_async_replace() 
         let before = snapshot(&session);
         let registry = registered_fonts();
         let error = session.execute(command, &params).expect_err("REGRESSION: the prospective document exceeds its real composite-font cap");
-        assert!(error.to_string().contains("256") && error.to_string().contains("composite"), "the intended cap error: {error}");
+        assert!(error.to_string().contains("at most 256 composite fonts"), "the intended cap error: {error}");
         assert_eq!(snapshot(&session), before, "failed adoption preserves art, resources, selection, history and journal");
         assert_eq!(registered_fonts(), registry);
     }
@@ -443,7 +443,7 @@ fn native_composite_limit_errors_are_atomic_for_place_embed_and_async_replace() 
     let (view, options) = select_type_range(&mut session, b);
     let before = snapshot(&session);
     let error = session.place_read(read).expect_err("CONTROL: prepared bytes reach the same prospective-font cap");
-    assert!(error.to_string().contains("256") && error.to_string().contains("composite"));
+    assert!(error.to_string().contains("at most 256 composite fonts"), "{error}");
     assert_eq!(snapshot(&session), before, "failed completion restores the later selection and original replay journal");
     assert_eq!(session.tool_id(), "type");
     assert_eq!(session.tool_options(), options, "provisional reselection must not end the actual Type range/caret");
