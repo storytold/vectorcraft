@@ -147,17 +147,17 @@ impl PulledHandles {
     /// went down, and the outgoing one stays in line with it at the length the pointer gives along that
     /// line, retracted while the pointer is on the incoming side. Shift has no effect on that length.
     /// With no incoming handle out when the key went down, there is no line to keep: the two go on
-    /// mirroring each other until it is pressed again.
+    /// mirroring each other until it is pressed again, also once Alt was held along with it.
     pub(crate) fn drag(&mut self, anchor: Point, pos: Point, turned: Point, mods: Mods) -> Point {
-        if mods.alt {
+        if !mods.cmd {
             self.release_cmd();
+        }
+        if mods.alt {
             return turned;
         }
         let line = anchor - self.incoming;
         let len = line.x.hypot(line.y);
-        if !mods.cmd {
-            self.release_cmd();
-        } else if *self.keeps.get_or_insert(len > 1e-9) {
+        if mods.cmd && *self.keeps.get_or_insert(len > 1e-9) {
             let dir = line / len;
             return anchor + dir * (pos - anchor).dot(dir).max(0.0);
         }

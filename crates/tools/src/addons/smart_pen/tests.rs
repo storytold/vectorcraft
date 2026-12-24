@@ -175,6 +175,25 @@ fn cmd_pressed_again_between_two_drags_keeps_the_incoming_handle() {
     assert_eq!((params["in"].clone(), params["out"].clone()), (json!([280.0, 200.0]), json!([360.0, 200.0])));
 }
 
+/// Alt pressed and let go while Cmd/Ctrl stays down is no new press of Cmd/Ctrl: the handles that
+/// mirrored each other because none was out go on doing so.
+#[test]
+fn alt_let_go_while_cmd_stays_down_keeps_the_handles_mirrored() {
+    let (d, _, s) = doc(line());
+    let p = paint();
+    let cx = plain(&d, &s, &p);
+    let mut t = drawing(&cx, Point::new(200.0, 100.0));
+    let cmd = Mods { cmd: true, ..NO };
+    t.pointer(&cx, &ev(PointerKind::Down, 300.0, 200.0, NO));
+    let mut handles = |x: f64, y: f64, m: Mods| {
+        let (_, params) = preview(&t.pointer(&cx, &ev(PointerKind::Drag, x, y, m)));
+        (params["in"].clone(), params["out"].clone())
+    };
+    assert_eq!(handles(320.0, 200.0, cmd), (json!([280.0, 200.0]), json!([320.0, 200.0])));
+    assert_eq!(handles(300.0, 240.0, Mods { alt: true, ..cmd }), (json!([280.0, 200.0]), json!([300.0, 240.0])));
+    assert_eq!(handles(300.0, 260.0, cmd), (json!([300.0, 140.0]), json!([300.0, 260.0])), "still mirrored");
+}
+
 #[test]
 fn tab_switches_the_segment_being_placed_and_the_last_one_drawn() {
     let (d, id, s) = doc(line());

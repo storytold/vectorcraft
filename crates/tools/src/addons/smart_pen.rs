@@ -4,10 +4,10 @@
 //! Drawing: a click adds the next anchor with a straight or a curved segment into it, as the
 //! `next` option says (the Smart Pen panel's choice; a curve after a straight segment leaves it
 //! tangent); a drag makes a smooth anchor (Alt held breaks the outgoing handle off,
-//! Cmd/Ctrl pressed during the drag changes its length alone, Shift keeps it to 45° steps, Space
-//! moves the anchor); Tab switches the segment into the anchor being placed, or
-//! the last one drawn, between straight and curved. A rubber band shows the next segment. A click
-//! on the first anchor closes the path (a drag from it shapes the closing segment as the Pen's
+//! Cmd/Ctrl pressed once the drag has pulled the handles out changes its length alone, whatever
+//! Shift says, otherwise Shift keeps it to 45° steps, Space moves the anchor); Tab
+//! switches the segment into the anchor being placed, or the last one drawn, between
+//! straight and curved. A rubber band shows the next segment. A click on the first anchor closes the path (a drag from it shapes the closing segment as the Pen's
 //! closing drag does), on an end of another open path joins the two, and away
 //! from paths, with no path being drawn, starts a new one. Enter or Esc ends the path.
 //!

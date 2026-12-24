@@ -873,6 +873,27 @@ fn cmd_pressed_again_between_two_drags_keeps_the_incoming_handle() {
     assert_eq!(placed_handles(&acts), (Point::new(180.0, 200.0), Point::new(260.0, 200.0)));
 }
 
+/// Alt pressed and let go while Cmd/Ctrl stays down is no new press of Cmd/Ctrl: handles that mirrored
+/// each other because none was out go on doing so, until Cmd/Ctrl itself is let go, with Alt held or not.
+#[test]
+fn alt_let_go_while_cmd_stays_down_keeps_the_handles_mirrored() {
+    let (d, s, p) = (vectorcraft_doc::Document::new(500.0, 500.0), Selection::default(), paint());
+    let cx = plain(&d, &s, &p);
+    let mut t = PenTool::default();
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 200.0, 200.0));
+    let mut drag = |x: f64, y: f64, m: Mods| placed_handles(&t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, x, y).with_mods(m)));
+    let alt = Mods { alt: true, ..Mods::default() };
+    let both = Mods { alt: true, ..CMD };
+    let incoming = Point::new(180.0, 200.0);
+    assert_eq!(drag(220.0, 200.0, CMD), (incoming, Point::new(220.0, 200.0)), "no handle was out");
+    assert_eq!(drag(200.0, 240.0, both), (incoming, Point::new(200.0, 240.0)), "Alt keeps the incoming handle");
+    assert_eq!(drag(200.0, 260.0, CMD), (Point::new(200.0, 140.0), Point::new(200.0, 260.0)), "still mirrored");
+    // Cmd/Ctrl let go and pressed again under Alt is a new press: the incoming handle stays.
+    assert_eq!(drag(200.0, 260.0, both), (Point::new(200.0, 140.0), Point::new(200.0, 260.0)));
+    assert_eq!(drag(200.0, 260.0, alt), (Point::new(200.0, 140.0), Point::new(200.0, 260.0)));
+    assert_eq!(drag(240.0, 280.0, CMD), (Point::new(200.0, 140.0), Point::new(200.0, 280.0)));
+}
+
 /// Space with Cmd/Ctrl held moves the anchor with both handles, their lengths kept.
 #[test]
 fn space_moves_an_anchor_with_handles_of_unequal_length() {
