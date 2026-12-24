@@ -654,8 +654,10 @@ impl Interp<'_> {
         let (name, code) = match glyph {
             Glyph::Code(c) => (encoding_name(encoding.as_ref(), c), Some(c)),
             Glyph::Name(n) => {
+                // Of the name as given: the standard encodings are all `.notdef` here, so its code
+                // there says nothing.
                 let code = encoding_code(encoding.as_ref(), &n);
-                (n, code)
+                (if too_long(&n) { Rc::from(".notdef") } else { n }, code)
             }
         };
         let arg = match (build_glyph, build_char, code) {
@@ -726,11 +728,11 @@ impl Interp<'_> {
             None => self.predefined_split(&text),
         };
         if let Some((cid_font, cmap)) = split {
-            // The descendant's name is a copy too.
-            self.alloc(cid_font.len())?;
             let cmap = self.find_cmap(&Obj::name(cmap))?;
-            let dep = self.find_cid_font(&Obj::name(cid_font))?;
-            return Ok(self.composed(key, cmap, vec![Obj::Dict(dep)]));
+            // As a string, so that a descendant made here counts its copy of the name, and one the
+            // program defined counts none.
+            let dep = self.find_cid_font(&Obj::string(cid_font.as_bytes().to_vec()))?;
+            return self.composed(key, cmap, vec![Obj::Dict(dep)]);
         }
         // Kept for each name asked for: five entries, the 256 names of the encoding, the four
         // numbers of the box and the six of the matrix.
@@ -2088,11 +2090,18 @@ fn glyph_name(f: &Dict, code: u8) -> Rc<str> {
 
 /// Most bytes a name has (PLRM 3rd ed., appendix B, table B.1). Glyph names are read for each
 /// character shown: a longer one is not copied, hashed or compared, and names no glyph.
-pub(super) const MAX_NAME: usize = 127;
+const MAX_NAME: usize = 127;
+
+/// Is `name` longer than [`MAX_NAME`]? A byte that isn't UTF-8 is a U+FFFD of three bytes in the
+/// text of a name (`cvn`), and counts as the one byte it was.
+pub(super) fn too_long(name: &str) -> bool {
+    let given = || name.chars().map(|c| if c == char::REPLACEMENT_CHARACTER { 1 } else { c.len_utf8() }).sum::<usize>();
+    name.len() > MAX_NAME && (name.len() > 3 * MAX_NAME || given() > MAX_NAME)
+}
 
 /// The code encoding array `encoding` gives glyph name `name`, if any, read in place.
 fn encoding_code(encoding: Option<&Obj>, name: &str) -> Option<u8> {
-    let items = encoding?.items().filter(|_| name.len() <= MAX_NAME)?.borrow();
+    let items = encoding?.items().filter(|_| !too_long(name))?.borrow();
     // A code is a byte: only the first 256 entries have one.
     items.iter().take(256).position(|o| o.is(name)).and_then(|i| u8::try_from(i).ok())
 }
@@ -2101,7 +2110,10 @@ fn encoding_code(encoding: Option<&Obj>, name: &str) -> Option<u8> {
 fn encoding_name(encoding: Option<&Obj>, code: u8) -> Rc<str> {
     encoding
         .and_then(|e| e.items()?.get(usize::from(code)))
-        .filter(|o| o.text_len() <= MAX_NAME)
+        .filter(|o| match o {
+            Obj::Name(n) | Obj::Exec(n) => !too_long(n),
+            o => o.text_len() <= MAX_NAME,
+        })
         .and_then(|o| o.text())
         .unwrap_or_else(|| Rc::from(".notdef"))
 }

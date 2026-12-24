@@ -13,7 +13,7 @@ use vectorcraft_doc::Document;
 use super::graphics::{GState, Out};
 use super::interp::Interp;
 use super::lex::Lexer;
-use super::obj::{Obj, Op, PsError, Res, Shared, VALUES_COPIED};
+use super::obj::{Key, Obj, Op, PsError, Res, Shared, VALUES_COPIED};
 
 /// An interpreter that has run `src`, with the operands it left.
 fn after(src: &[u8]) -> Interp<'_> {
@@ -373,6 +373,9 @@ fn string_keys_count_against_the_memory_budget_only_when_kept() {
         ("s findfont pop s", Op::FindFont, 0),
         // The composite font's name, and its descendant's without the CMap's.
         ("70000 string dup 69985 (-UniJIS-UTF16-H) putinterval", Op::FindFont, 2),
+        // Only the composite font's name when its descendant is defined, as a CIDFont or as a font.
+        ("70000 string dup 69985 (-UniJIS-UTF16-H) putinterval dup 0 69985 getinterval 1 dict /CIDFont defineresource pop", Op::FindFont, 1),
+        ("70000 string dup 69985 (-UniJIS-UTF16-H) putinterval dup 0 69985 getinterval 1 dict definefont pop", Op::FindFont, 1),
         ("s 1 dict", Op::DefineFont, 1),
         ("s findfont pop s 1 dict", Op::DefineFont, 1),
         ("s findfont pop s 1 dict dup /FontName /F put", Op::DefineFont, 0),
@@ -391,6 +394,26 @@ fn string_keys_count_against_the_memory_budget_only_when_kept() {
         let taken = left - memory_left(&mut it);
         // What else the operators make is smaller than one copy.
         assert_eq!(taken / once, copies, "{operands} {op:?}: {taken} bytes");
+        it.release();
+    }
+}
+
+/// A composite font counts the dictionary it is, its place among the fonts and the predefined CMap
+/// made for it, so making fonts in a loop runs out of the memory budget.
+#[test]
+fn composite_fonts_count_their_dictionaries() {
+    let defined = "/D 1 dict /CIDFont defineresource pop";
+    let made = "/F /UniJIS-UTF16-H [/D]";
+    // Nine entries for the font, and three for the CMap where it is made.
+    for (operands, op, entries) in [("/F 1 dict [/D]", Op::ComposeFont, 9), (made, Op::ComposeFont, 12), ("/D-UniJIS-UTF16-H", Op::FindFont, 12)] {
+        let src = format!("{defined} {operands}");
+        let mut it = after(src.as_bytes());
+        let left = memory_left(&mut it);
+        assert_eq!(it.op(op), Ok(()), "{operands} {op:?}");
+        let taken = left - memory_left(&mut it);
+        // And the six numbers of the matrix.
+        let least = entries * std::mem::size_of::<(Key, Obj)>() + 6 * std::mem::size_of::<Obj>();
+        assert!(taken >= least, "{operands} {op:?}: {taken} bytes, not {least}");
         it.release();
     }
 }
@@ -425,16 +448,21 @@ fn eq_compares_strings_by_their_bytes() {
 }
 
 /// A Type 3 font's glyph name is at most 127 bytes long (PLRM 3rd ed., appendix B, table B.1): a
-/// longer one in its `Encoding` is `.notdef`, and is not copied for each character shown.
+/// longer one in its `Encoding`, or given to `glyphshow`, is `.notdef`, and is not copied for each
+/// character shown. A byte that isn't UTF-8 counts as one, not as the three of the U+FFFD it becomes.
 #[test]
 fn a_glyph_name_too_long_for_a_name_is_notdef() {
-    for (length, given) in [(127, 127), (128, ".notdef".len())] {
-        super::tests::check(&format!(
-            "8 dict begin /FontName /T3 def /FontType 3 def /FontMatrix [0.001 0 0 0.001 0 0] def /FontBBox [0 0 1000 1000] def\n\
-             /Encoding 256 array def 0 1 255 {{ Encoding exch /.notdef put }} for Encoding 1 {length} string cvn put\n\
-             /BuildGlyph {{ userdict /got 3 -1 roll put pop 600 0 setcharwidth }} def FontName currentdict end definefont pop\n\
-             /T3 findfont 50 scalefont setfont (\\001) stringwidth pop pop got length {given} eq"
-        ));
+    let high = |n: usize| format!("({})", "\\377".repeat(n));
+    let notdef = ".notdef".len();
+    for (name, given) in [("127 string".to_string(), 127), ("128 string".to_string(), notdef), (high(127), 3 * 127), (high(128), notdef)] {
+        for show in ["(\\001) stringwidth pop pop".to_string(), format!("0 0 moveto {name} cvn glyphshow")] {
+            super::tests::check(&format!(
+                "8 dict begin /FontName /T3 def /FontType 3 def /FontMatrix [0.001 0 0 0.001 0 0] def /FontBBox [0 0 1000 1000] def\n\
+                 /Encoding 256 array def 0 1 255 {{ Encoding exch /.notdef put }} for Encoding 1 {name} cvn put\n\
+                 /BuildGlyph {{ userdict /got 3 -1 roll put pop 600 0 setcharwidth }} def FontName currentdict end definefont pop\n\
+                 /T3 findfont 50 scalefont setfont {show} got length {given} eq"
+            ));
+        }
     }
 }
 

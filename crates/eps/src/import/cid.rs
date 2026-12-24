@@ -192,7 +192,7 @@ fn base_of_leaf(dst: &Obj, k: u32) -> Option<Base> {
             let last = u32::from(s.len().checked_sub(1).and_then(|i| s.get(i))?).checked_add(k)?;
             Some(Base::Code(u8::try_from(last).ok()?))
         }
-        Obj::Name(n) if k == 0 && n.len() <= super::text::MAX_NAME => Some(Base::Name(n.clone())),
+        Obj::Name(n) if k == 0 && !super::text::too_long(n) => Some(Base::Name(n.clone())),
         _ => None,
     }
 }
@@ -380,6 +380,8 @@ impl Interp<'_> {
         let predefined = super::predefined_cmap::known(&text).then(|| super::predefined_cmap::vertical(&text));
         match predefined {
             Some(vertical) => {
+                // Made again each time it is named: three entries and the name.
+                self.alloc(3 * std::mem::size_of::<(Key, Obj)>() + text.len())?;
                 let mut d = Dict::new();
                 d.insert(Key::name("CMapName"), Obj::name(&text));
                 d.insert(Key::name("CMapType"), Obj::Int(1));
@@ -435,13 +437,16 @@ impl Interp<'_> {
         for n in &names {
             deps.push(Obj::Dict(self.find_cid_font(n)?));
         }
-        let font = self.composed(key, cmap, deps);
+        let font = self.composed(key, cmap, deps)?;
         self.push(Obj::Dict(font))
     }
 
     /// The Type 0 font `key` with `FMapType` 9 over CMap `cmap` and descendants `deps`, defined
     /// as a font.
-    pub(super) fn composed(&mut self, key: Key, cmap: DictRef, deps: Vec<Obj>) -> DictRef {
+    pub(super) fn composed(&mut self, key: Key, cmap: DictRef, deps: Vec<Obj>) -> Res<DictRef> {
+        // Kept for each font made: eight entries, its own entry among the fonts, and the six
+        // numbers of the matrix.
+        self.alloc(9 * std::mem::size_of::<(Key, Obj)>() + 6 * std::mem::size_of::<Obj>())?;
         let mut d = Dict::new();
         d.insert(Key::name("FontName"), key.obj());
         d.insert(Key::name("FontType"), Obj::Int(0));
@@ -455,7 +460,7 @@ impl Interp<'_> {
         d.insert(Key::name("CMap"), Obj::Dict(cmap));
         let font = DictRef::new(d);
         self.fonts.borrow_mut().insert(key, Obj::Dict(font.clone()));
-        font
+        Ok(font)
     }
 
     /// `StartData`: `(Binary) n StartData` in a Type 0 CIDFont file reads its binary data section
