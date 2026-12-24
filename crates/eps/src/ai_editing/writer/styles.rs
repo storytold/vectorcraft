@@ -1622,8 +1622,7 @@ fn may_lose_strokes(n: &Node) -> bool {
 /// the pieces of art with no fill, as the filter's `ExtractUnpainted` is on, the value the reader
 /// reads. Type takes any style without Pathfinder effects that has a fill, a stroke or an effect
 /// and no gradient on a stroke whose place the drawn look can't tell, with its characters where the
-/// style has them.
-/// `parsed` holds the texts already parsed.
+/// style has them. `parsed` holds the texts already parsed.
 fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
     let Some(st) = parsed.get(text) else { return false };
     // The object is painted with its gradient fill, wherever in the stack it is ([`Writer::styled_outline`]);

@@ -9763,7 +9763,43 @@ fn type_keeps_gradient_fills_and_strokes_of_its_own() {
         assert_type_appearance(got, want, want.name.as_deref().unwrap_or_default());
     }
     // Type without a gradient of its own has no gradient instance in its style.
-    assert!(!program(&type_with_appearances()).contains("Bb\n"));
+    assert!(text.contains(" 1 Bg\n"), "{text}");
+    assert!(!program(&type_with_appearances()).contains(" 1 Bg\n"));
+}
+
+/// Type with a conic gradient on a fill and a diamond gradient on a stroke of its own stays type:
+/// they come back as the linear and the radial gradient the data holds for them, with the same stops
+/// where the type draws them, and the save has the warning of each.
+#[test]
+fn type_with_conic_and_diamond_gradients_stays_type() {
+    let stops = [(0.0, Color::rgb(1.0, 0.0, 0.0), 1.0, 0.5), (0.6, SKY, 1.0, 0.5), (1.0, Color::rgb(0.0, 0.0, 1.0), 1.0, 0.5)];
+    let mut bounds = Rect::ZERO;
+    let (got, warnings, _) = read_one(|doc| {
+        let mut n = label(doc, 20.0, 60.0, "Swept");
+        let NodeKind::Text(t) = &n.kind else { panic!("type") };
+        bounds = t.xf.transform_rect_bbox(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+        let items = vec![graded_fill(ramp(GradientKind::Conic, &stops)), graded_stroke(ramp(GradientKind::Diamond, &stops), 2.0)];
+        n.appearance = Appearance { items, ..Appearance::default() }.into();
+        n
+    });
+    for kind in ["conic gradients are written as linear gradients", "diamond gradients are written as radial gradients"] {
+        assert!(warnings.iter().any(|w| w.contains(kind)), "{kind}: {warnings:?}");
+    }
+    assert!(!warnings.iter().any(|w| w == writer::TYPE), "{warnings:?}");
+    assert!(matches!(got.kind, NodeKind::Text(_)), "{got:?}");
+    let [AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)] = got.appearance.items.as_slice() else { panic!("{:?}", got.appearance) };
+    let read = [(&fill.paint, GradientKind::Linear, GradientKind::Conic), (&stroke.paint, GradientKind::Radial, GradientKind::Diamond)];
+    for (paint, kind, drawn) in read {
+        let Paint::Gradient(g) = paint else { panic!("{drawn:?}: {paint:?}") };
+        assert_eq!(g.gradient.kind, kind);
+        let colors = |g: &Gradient| g.stops.iter().map(|s| (r3(f64::from(s.offset)), s.color.to_hex())).collect::<Vec<_>>();
+        assert_eq!(colors(&g.gradient), colors(&ramp(drawn, &stops)), "{drawn:?}");
+        let on = if drawn == GradientKind::Diamond { stroke.paint_bounds(bounds) } else { bounds };
+        let (at, want) = (g.geom.expect("placed"), vectorcraft_color::GradientGeom::fit(drawn, on, 0.0));
+        assert!(at.start.distance(want.start) < 0.05 && (at.length() - want.length()).abs() < 0.05, "{drawn:?}: {at:?} {want:?}");
+        // The end of a circle's radius may lie anywhere around it.
+        assert!(kind == GradientKind::Radial || at.end.distance(want.end) < 0.05, "{drawn:?}: {at:?} {want:?}");
+    }
 }
 
 /// A gradient of type that a swatch of the document names comes back linked to that swatch, on a fill
@@ -9914,12 +9950,13 @@ fn type_with_an_effect_keeps_its_variable() {
 }
 
 /// Type is still written as its outlines, with the warning, where its appearance is one the reader
-/// wouldn't read back (a freeform gradient, one that repeats, one on a fill and a stroke, one that an
-/// effect moves, a pattern fill, a Warp, a brush, dashes aligned to corners),
-/// its story leaves out what it paints (an underline, its type path's fill, a character's pattern that
-/// can't be written as a pattern), it is in a thread with a frame whose appearance is one of these, or
-/// it is somewhere a style isn't written on type (in perspective, an opacity mask's art, a symbol, a
-/// large canvas, a clipping object). Neither its story nor a style of its own is left behind.
+/// wouldn't read back (a freeform or contour gradient, one of too many stops or no length, one that
+/// repeats, one along a stroke, one on a fill and a stroke, one that an effect moves, a hidden one
+/// placed by hand, a pattern fill, a Warp, a brush, dashes aligned to corners), its story leaves
+/// out what it paints (an underline, its type path's fill, a character's pattern that can't be written
+/// as a pattern), it is in a thread with a frame whose appearance is one of these, or it is somewhere a
+/// style isn't written on type (in perspective, an opacity mask's art, a symbol, a large canvas, a
+/// clipping object). Neither its story nor a style of its own is left behind.
 #[test]
 fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
     type Make = fn(&mut Document);
@@ -9928,7 +9965,7 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
         n.appearance = Appearance { items, effects, contents_index: None }.into();
         n
     }
-    let cases: [(&str, Make); 17] = [
+    let cases: [(&str, Make); 22] = [
         ("characters with a pattern in rows like bricks", |doc| {
             *doc = named_patterns(&["Dots"], vec![]);
             for def in doc.patterns.iter_mut() {
@@ -9969,6 +10006,34 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
         }),
         ("a freeform gradient fill", |doc| {
             let n = with(doc, vec![graded_fill(Gradient { kind: GradientKind::Freeform, ..sunset() })], vec![]);
+            put(doc, n);
+        }),
+        ("a contour gradient fill", |doc| {
+            let n = with(doc, vec![graded_fill(Gradient { kind: GradientKind::Contour, ..sunset() })], vec![]);
+            put(doc, n);
+        }),
+        ("a gradient of more stops than the reader reads", |doc| {
+            let last = crate::import::MAX_GRADIENT_STOPS;
+            let stops: Vec<_> = (0..=last).map(|i| (i as f32 / last as f32, if i % 2 == 0 { SKY } else { Color::WHITE }, 1.0, 0.5)).collect();
+            let n = with(doc, vec![graded_fill(ramp(GradientKind::Linear, &stops))], vec![]);
+            put(doc, n);
+        }),
+        ("a gradient of no length", |doc| {
+            let point = craft_geom::Point::new(50.0, 50.0);
+            let geom = vectorcraft_color::GradientGeom { start: point, end: point, aspect: 1.0, focal: None };
+            let n = with(doc, vec![AppearanceItem::Fill(FillLayer::new(gradient_paint(sunset(), Some(geom), None)))], vec![]);
+            put(doc, n);
+        }),
+        ("a gradient along a stroke", |doc| {
+            let paint = gradient_paint(sunset(), None, None);
+            let along = StrokeLayer { gradient_mode: vectorcraft_doc::StrokeGradientMode::Along, ..StrokeLayer::new(paint, 2.0) };
+            let n = with(doc, vec![AppearanceItem::Stroke(along)], vec![]);
+            put(doc, n);
+        }),
+        ("a hidden gradient placed by hand", |doc| {
+            let geom = vectorcraft_color::GradientGeom { start: (30.0, 60.0).into(), end: (60.0, 50.0).into(), aspect: 1.0, focal: None };
+            let hidden = FillLayer { visible: false, ..FillLayer::new(gradient_paint(sunset(), Some(geom), None)) };
+            let n = with(doc, vec![AppearanceItem::Fill(hidden), AppearanceItem::Fill(FillLayer::new(solid(SKY)))], vec![]);
             put(doc, n);
         }),
         ("a gradient that repeats", |doc| {

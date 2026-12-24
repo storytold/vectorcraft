@@ -288,7 +288,10 @@ private editing data. VectorCraft:
   type with inline graphics, ruby or gradient paint, pattern-painted type in a symbol's definition or an envelope's
   contents or with a pattern that isn't written as a pattern, type with fills, strokes or effects of its own that
   is in perspective, a graph, an envelope, a symbol or on a large canvas or whose fills, strokes or effects an art style doesn't hold (patterns,
-  brushes, dashes aligned to corners, Warps, and gradients that are freeform, repeat, reflect, run along or across a stroke, paint a stroke and another fill or stroke or lie at more than one place among them) or that has attributes the text document leaves out (underlines and a painted
+  brushes, dashes aligned to corners, Warps, gradients on strokes in version 14 data, and gradients that are freeform or
+  contour gradients, have no stops, more than 256 stops or no length, repeat, reflect, run along or across a stroke, paint
+  a stroke and another fill or stroke, lie at more than one place, are moved by an effect or are hidden and placed by hand
+  among them) or that has attributes the text document leaves out (underlines and a painted
   type path among them), every frame of a thread with such a frame, other patterns, other clipping objects and other live
   objects (placed documents included) are written as plain filled and stroked paths, and freeform gradients, gradients along
   or across a stroke and gradients without stops, with more than 256 stops or without extent as their average
