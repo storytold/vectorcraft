@@ -478,8 +478,9 @@ struct Importer {
     links: HashMap<String, String>,
     /// Texts read from the XML, by placeholder ([`text`]).
     slots: TextSlots,
-    /// Pattern swatch made for each usvg pattern.
-    patterns: HashMap<usize, String>,
+    /// Pattern swatch made for each usvg pattern: `None` for one without any art, which isn't read
+    /// again either.
+    patterns: HashMap<usize, Option<String>>,
     /// Midpoint stops by gradient id (see [`midpoint_stops`]).
     midpoints: HashMap<String, Vec<Option<f32>>>,
     /// Ids of the gradients mixed in linear light (see [`linear_rgb::linear_rgb_ids`]).

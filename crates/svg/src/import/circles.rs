@@ -41,9 +41,10 @@
 //! aren't all `userSpaceOnUse` is copied at each use.
 //! Both are counted here without converting anything ([`Reuse`]): the elements made
 //! converting resources, copies included, and the elements read in them at each use. Each part's
-//! uses are added up once, after those of all the parts that lead to it. An element with a long
-//! value counts as one for every [`ELEMENT_BYTES`] the value may take once read. An SVG past the
-//! limits of [`Cost`] is refused.
+//! uses are added up once, after those of all the parts that lead to it. The import makes a pattern
+//! usvg keeps once, so the elements read again in one count for less when they use no resource
+//! ([`LISTED_READS`]). An element with a long value counts as one for every [`ELEMENT_BYTES`] the
+//! value may take once read. An SVG past the limits of [`Cost`] is refused.
 
 use std::collections::{HashMap, HashSet};
 
@@ -95,6 +96,11 @@ const FILTER_ELEMENTS: u64 = ELEMENT_BYTES / 512;
 /// The bytes of a value each function in a `filter` counts as: usvg makes a filter of about 500
 /// bytes for it.
 const FUNCTION_BYTES: usize = 512 / VALUE_BYTES as usize;
+
+/// How many reads of an element in a simple pattern usvg keeps ([`Reader::is_simple`]) count as one,
+/// after the first: VectorCraft's own number. usvg goes over the element four times to list
+/// resources, and makes nothing of it.
+const LISTED_READS: u64 = 4;
 
 /// How many of [`PROPS`], from the first, pass to the elements inside.
 const INHERITED: usize = 5;
@@ -201,6 +207,9 @@ pub(super) struct Reuse {
     converted: u64,
     /// The elements read in them, at each use.
     walked: u64,
+    /// Those of `walked` read again in simple patterns usvg keeps ([`Reader::is_simple`]), which the
+    /// import reads once: only usvg goes over them, to list the resources of its tree.
+    listed: u64,
     /// What usvg does with an image inside them, by its `href`, besides what it does with it each
     /// time it asks for it.
     images: HashMap<String, Usage>,
@@ -211,7 +220,8 @@ impl Reuse {
     /// uses as `usage` tells.
     pub(super) fn cost(&self, elements: u64, usage: Usage) -> Cost {
         let of = |times: u64, resources: u64| resources.saturating_mul(times).saturating_add(elements.saturating_mul(times.saturating_sub(1)));
-        Cost { converted: of(usage.copies, self.converted), walked: of(usage.reads, self.walked), ..Cost::default() }
+        let walked = self.walked.saturating_sub(self.listed).saturating_add(self.listed.div_ceil(LISTED_READS));
+        Cost { converted: of(usage.copies, self.converted), walked: of(usage.reads, walked), ..Cost::default() }
     }
 
     /// What usvg does with the images of the SVG, itself used as `usage` tells.
@@ -308,6 +318,10 @@ struct Reader<'a, 'i, 'm> {
     filled: Vec<bool>,
     /// The same of the content of each resource looked at for it.
     plain_in: HashMap<roxmltree::NodeId, bool>,
+    /// Whether each part read is a pattern whose elements use no resource ([`Reader::is_simple`]).
+    simple: Vec<bool>,
+    /// The same of the content of each pattern looked at for it.
+    simple_in: HashMap<roxmltree::NodeId, bool>,
     /// Whether nothing but an element itself and those around it can drop it from what is drawn.
     plain: bool,
     /// In the part being read, what gives a property around an element, or a copy of it, that gives
@@ -362,6 +376,8 @@ pub(super) fn measure(xml: &roxmltree::Document) -> Option<Reuse> {
         longest_at,
         filled: vec![],
         plain_in: HashMap::new(),
+        simple: vec![],
+        simple_in: HashMap::new(),
         // Markers may be painted in place of a shape without paints.
         plain: !markers && !moves,
         outer: HashMap::new(),
@@ -711,6 +727,8 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         self.heights.push(height);
         let filled = self.is_filled(part);
         self.filled.push(filled);
+        let simple = filled && self.is_simple(part);
+        self.simple.push(simple);
         // Values are read again by the import, which keeps patterns, and by usvg converting a pattern
         // that comes out empty.
         if part.shown || svg_name(part.node) != Some("pattern") || !filled {
@@ -1064,6 +1082,7 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
                 let size = self.sizes.get(at).copied().unwrap_or_default();
                 reuse.converted = reuse.converted.saturating_add(part.made.saturating_sub(1).saturating_mul(size.made));
                 reuse.walked = reuse.walked.saturating_add(part.read.max(part.inside).saturating_mul(size.read));
+                reuse.listed = reuse.listed.saturating_add(part.listed.saturating_mul(size.read));
                 for (image, times) in self.images.get(at).into_iter().flatten() {
                     let usage = images.entry(*image).or_insert(Usage::ONCE);
                     usage.copies = usage.copies.saturating_add(part.made.saturating_sub(part.asked).saturating_mul(*times));
@@ -1089,12 +1108,43 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         let once = |keeps: bool, n: u64| if keeps { n.min(1) } else { n };
         let keeps = self.keeps(at);
         let filled = self.filled.get(at).copied().unwrap_or(false);
+        let simple = self.simple.get(at).copied().unwrap_or(false);
         Uses {
             made: once(keeps, uses.made),
             asked: once(keeps || pattern, uses.asked),
             inside: once(filled && (keeps || pattern), uses.inside),
+            listed: if simple && keeps { uses.read.saturating_sub(1) } else { 0 },
             ..uses
         }
+    }
+
+    /// Is `part` a pattern whose elements have no paint server, clip path (as a nested `<svg>` has),
+    /// mask, filter or image, nor show others? usvg looks each of those up among all it found so far,
+    /// so reading them again takes longer than reading a shape.
+    fn is_simple(&mut self, part: Part<'a, 'i>) -> bool {
+        if part.shown || svg_name(part.node) != Some("pattern") {
+            return false;
+        }
+        let Some(holder) = self.holder(part.node) else { return false };
+        if let Some(found) = self.simple_in.get(&holder.id()) {
+            return *found;
+        }
+        let painted = |own: &[Own]| {
+            own.iter().take(PAINTS).filter_map(|o| o.value).any(|v| {
+                matches!(
+                    svgtypes::Paint::from_str(v),
+                    Ok(svgtypes::Paint::FuncIRI(..) | svgtypes::Paint::ContextFill | svgtypes::Paint::ContextStroke)
+                )
+            })
+        };
+        let given = |o: &Own| o.inherits || o.value.is_some_and(|v| v != "none");
+        let found = !holder.ancestors().filter(|n| n.is_element()).any(|n| painted(&self.own(n)))
+            && !elements(holder).into_iter().skip(1).any(|n| {
+                let own = self.own(n);
+                matches!(svg_name(n), Some("use" | "image" | "svg")) || painted(&own) || own[CLIP..=FILTER].iter().any(given)
+            });
+        self.simple_in.insert(holder.id(), found);
+        found
     }
 
     /// Is `part` a pattern, mask or clip path that never comes out empty where usvg converts its
@@ -1210,12 +1260,14 @@ struct Uses {
     /// How many times it may convert the part, with what the part uses: at each use, also when it
     /// keeps the part, as it doesn't keep one that comes out empty.
     inside: u64,
+    /// How many of `read` only go over a simple pattern usvg keeps again ([`Reuse::listed`]).
+    listed: u64,
 }
 
 impl Uses {
     /// Those of the document's root.
-    const ONCE: Uses = Uses { made: 1, asked: 1, read: 1, inside: 1 };
-    const ENDLESS: Uses = Uses { made: u64::MAX, asked: u64::MAX, read: u64::MAX, inside: u64::MAX };
+    const ONCE: Uses = Uses { made: 1, asked: 1, read: 1, inside: 1, listed: 0 };
+    const ENDLESS: Uses = Uses { made: u64::MAX, asked: u64::MAX, read: u64::MAX, inside: u64::MAX, listed: 0 };
 
     fn add(self, other: Uses) -> Uses {
         Uses {
@@ -1223,6 +1275,7 @@ impl Uses {
             asked: self.asked.saturating_add(other.asked),
             read: self.read.saturating_add(other.read),
             inside: self.inside.saturating_add(other.inside),
+            listed: self.listed.saturating_add(other.listed),
         }
     }
 
@@ -1239,6 +1292,8 @@ impl Uses {
             asked: self.asked.saturating_mul(times.used),
             read: self.read.saturating_mul(times.used),
             inside: self.inside.saturating_mul(times.used.saturating_add(times.looked_up)),
+            // A pattern reads the content it takes from another as often as itself.
+            listed: if link.kind == Kind::Content { self.listed.saturating_mul(times.used) } else { 0 },
         }
     }
 }
@@ -1715,6 +1770,47 @@ mod tests {
         assert_eq!(counted(&format!("{}{masked}", layers(1, "mask", "maskUnits='userSpaceOnUse'", "mask"))), (0, 3000));
     }
 
+    /// The import reads a pattern usvg keeps once, so its other reads count for less, up to a limit.
+    #[test]
+    fn more_shapes_may_share_a_kept_pattern_than_other_resources() {
+        let cost = |body: &str| measured(body).unwrap().cost(0, Usage::ONCE);
+        let own = "patternUnits='userSpaceOnUse' maskUnits='userSpaceOnUse'";
+        let shared = |name: &str, units: &str, prop: &str, inside: &str, shapes: &str| {
+            format!("<{name} id='r' width='4' height='4' {units}>{inside}</{name}><defs><rect id='u' {prop}='url(#r)'/></defs>{shapes}")
+        };
+        let dot = "<circle r='1'/>";
+        // The pattern and its dot are read once, and sixteen more times as four.
+        let (nine, seventeen) = ("<use href='#u'/>".repeat(9), "<use href='#u'/>".repeat(17));
+        assert_eq!(cost(&shared("pattern", own, "fill", dot, &seventeen)).walked, 2 + 16 * 2 / LISTED_READS);
+        assert_eq!(cost(&shared("mask", own, "mask", dot, &nine)).walked, 9 * 2);
+        // The import reads each copy of a pattern usvg copies, and usvg converts one that comes out
+        // empty again.
+        assert_eq!(cost(&shared("pattern", "", "fill", dot, &nine)).walked, 9 * 2);
+        assert_eq!(cost(&shared("pattern", own, "fill", "<circle/>", &nine)).walked, 9 * 2);
+        // So do those with a resource, which usvg looks up again at each read.
+        for painted in ["fill='url(#g)'", "style='stroke:url(#g)'", "clip-path='url(#g)'", "filter='blur(1)'"] {
+            let inside = format!("{dot}<circle r='1' {painted}/>");
+            assert_eq!(cost(&shared("pattern", own, "fill", &inside, &nine)).walked, 9 * 3, "{painted}");
+        }
+        let nested = format!("{dot}<svg width='1' height='1'/>");
+        assert_eq!(cost(&shared("pattern", own, "fill", &nested, &nine)).walked, 9 * 3);
+        assert_eq!(cost(&format!("<g stroke='url(#g)'>{}</g>", shared("pattern", own, "fill", dot, &nine))).walked, 9 * 2);
+        // The units of the pattern that takes the content of another tell whether usvg keeps it.
+        let linked = |units: &str, content: &str, shapes: &str| {
+            cost(&format!("<pattern id='b' {content}>{dot}</pattern>{}", shared("pattern", &format!("{units} href='#b'"), "fill", "", shapes))).walked
+        };
+        assert_eq!(linked(own, "", &seventeen), 3 + 16 * 3 / LISTED_READS);
+        assert_eq!(linked("patternUnits='objectBoundingBox'", own, &nine), 9 * 3);
+
+        // 524,288 shapes.
+        let double = |i: usize| format!("<g id='u{}'><use href='#u{i}'/><use href='#u{i}'/></g>", i + 1);
+        let shapes = format!("<defs><g id='u0'><use href='#u'/></g>{}</defs><use href='#u19'/>", (0..19).map(double).collect::<String>());
+        let opens = |name: &str, prop: &str, dots: usize| cost(&shared(name, own, prop, &dot.repeat(dots), &shapes)).conversions_within(None).is_ok();
+        assert!(opens("pattern", "fill", 100));
+        assert!(!opens("pattern", "fill", 400));
+        assert!(!opens("mask", "mask", 100));
+    }
+
     /// usvg doesn't keep a mask that comes out empty, but keeps the masks it converted in it, again
     /// at each use.
     #[test]
@@ -1924,7 +2020,7 @@ mod tests {
         assert_eq!((images.ask("a.svg"), images.ask("b.svg")), (Usage { copies: 1, reads: 5 }, Usage::ONCE));
 
         // What an SVG image costs when it is itself copied and read again.
-        let reuse = Reuse { converted: 10, walked: 20, images: [("a.svg".into(), Usage { copies: 2, reads: 3 })].into() };
+        let reuse = Reuse { converted: 10, walked: 20, listed: 0, images: [("a.svg".into(), Usage { copies: 2, reads: 3 })].into() };
         let shown = Usage { copies: 4, reads: 5 };
         let cost = reuse.cost(100, shown);
         assert_eq!((cost.elements, cost.converted, cost.walked), (0, 4 * 10 + 3 * 100, 5 * 20 + 4 * 100));

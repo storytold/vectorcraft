@@ -944,14 +944,15 @@ impl Importer {
         let xf = m * aff(pt.transform()) * Affine::translate((r.x() as f64, r.y() as f64));
         let key = Arc::as_ptr(pt) as usize;
         self.uneven.place_pattern(key, xf);
-        if let Some(name) = self.patterns.get(&key) {
-            return Paint::Pattern { pattern: name.clone(), xf };
+        if let Some(made) = self.patterns.get(&key) {
+            return made.clone().map_or(Paint::None, |pattern| Paint::Pattern { pattern, xf });
         }
         let tile = Rect::new(0.0, 0.0, r.width() as f64, r.height() as f64);
         let outer = self.uneven.enter_pattern(key);
         let content = self.shared_children(pt.root(), aff(pt.root().transform()));
         self.uneven.leave(outer);
         if content.is_empty() {
+            self.patterns.insert(key, None);
             return Paint::None;
         }
         let clip =
@@ -967,7 +968,7 @@ impl Importer {
         let mut def = PatternDef::new(&name, vec![Arc::new(art)]);
         def.tile = tile;
         self.doc.patterns.push(def);
-        self.patterns.insert(key, name.clone());
+        self.patterns.insert(key, Some(name.clone()));
         Paint::Pattern { pattern: name, xf }
     }
 
