@@ -16069,6 +16069,17 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   not drag draws a dot at the press (`path.freehand` with `dot: true`) with the current stroke, as one undo step, while
   no named brush is applied; with a named brush the click still draws nothing. A gesture whose pointer stays within
   one screen pixel of the press, so that it adds no stroke sample, counts as a click. Drags, and Pencil clicks, draw as before. Off, a Paintbrush click draws nothing.
+- `cornerToolUsesLastRadius` (General › Corner Tool Uses Last Corner Radius, off by default): on, while the Corner Tool
+  is active, a corner radius or kind committed in the Control bar, the Properties or Transform panel, the Contextual
+  Task Bar or the Corners pop-up also becomes the tool's `radius` or `kind`, so its next click on a sharp corner cuts
+  with it, and a drag that sizes a corner leaves its final radius in the tool. A press on the canvas commits a value
+  still being typed or picked first, so a click on a sharp corner already cuts with it; a press on a cut corner's marker
+  loads that corner's values instead. A radius of 0, a canceled edit, a radius field left blank, which puts its corners
+  back as they were, and an edit the command refuses leave the tool's values alone, and so do the Corners and Set Corners
+  dialogs and `object.setLiveShape` run as a command. When an edit in another field, or the field's own removal, ends a
+  radius field that was cleared but not yet entered, its corners keep the last radius typed, and so does the tool
+  unless that radius is 0. Setting the tool's values adds no undo step. Off, the tool's values change only through
+  `tool.setOption`, the Anchor Inspector panel's Corners section, or a press on a cut corner's marker.
 - `repeatOptionsOnMake` (General › Repeat › Open Repeat Options After Making a Repeat, off by default): on, Object ›
   Repeat › Radial, Grid and Mirror (including the Nest Repeat submenu), make the repeat and then open Repeat Options on
   it, and their menu labels end in "…". After a standalone make, OK applies changed values as a second undo step;
@@ -25949,8 +25960,10 @@ Tools:
   cuts corners on every anchor in the marquee, replacing those there; a plain marquee selects the corners inside (Shift
   toggles), and a click away deselects. The panel section sets `radius` and `kind`, counts the selected corners and has
   Apply to Selected Anchors. Canceling a Radius edit or Corner menu choice restores its opening tool value;
-  accepting keeps the new setting without editing the document or adding Undo. A double-click on the tool
-  (`tool.options {tool: "cornerTool"}`) shows the Anchor Inspector panel and, with a document open, scrolls
+  accepting keeps the new setting without editing the document or adding Undo. With the `cornerToolUsesLastRadius`
+  preference on, the tool also takes over a corner radius or kind set in the bars, panels and pop-up that the
+  preference lists while it is active, and the radius above 0 that a drag leaves on its corner. A double-click on the
+  tool (`tool.options {tool: "cornerTool"}`) shows the Anchor Inspector panel and, with a document open, scrolls
   to its Corners section and puts the keyboard focus on Radius with its value selected;
   `addon.pathtools.cornerTool` does not move the focus to Radius.
 - **Slide Anchor Along Path** (`slideAnchor`): a drag on an anchor runs `addon.pathtools.slideAnchor`, previewed while

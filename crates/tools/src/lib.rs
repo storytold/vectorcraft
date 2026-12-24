@@ -1003,6 +1003,7 @@ pub(crate) mod testutil {
             double_click_isolate: true,
             double_click_adds_anchor: false,
             paintbrush_click_dot: false,
+            corner_tool_last_radius: false,
             select_behind: true,
             behind_armed: false,
             highlight_anchors: true,

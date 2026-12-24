@@ -343,6 +343,8 @@ pub struct VectorcraftApp {
     /// The undo step each value gesture in progress edits under: a scrub or a slider drag is one
     /// step however many values it sets.
     pub(crate) edit_scopes: HashMap<GestureId, edits::OpenScope>,
+    /// What the latest gesture in progress of a corner field has set on its corners.
+    pub(crate) corner_edit: Option<panels::CornerEdit>,
     /// The engine interaction each preview gesture in progress opened with its first preview.
     pub(crate) edit_previews: HashMap<GestureId, edits::OpenPreview>,
     /// The next command on the text the Type tool edits is the preview of a field's gesture
