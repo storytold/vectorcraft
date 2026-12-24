@@ -396,6 +396,12 @@ pub(crate) fn open_replace_files(app: &VectorcraftApp) -> Option<Vec<String>> {
     app.dialogs()?.with(|host| host.get::<ReplaceFilesPrompt>().and_then(|q| q.0.tag_as::<ReplaceFiles>().map(|tag| tag.files.clone())))
 }
 
+/// The text under the question about replacing files as shown, while it is open.
+#[cfg(test)]
+pub(crate) fn open_replace_note(app: &VectorcraftApp) -> Option<String> {
+    app.dialogs()?.with(|host| Some(host.get::<ReplaceFilesPrompt>()?.0.shown_paragraphs(&app.host).join("\n")))
+}
+
 /// Whether the open question about replacing files runs its command confined to automation roots,
 /// and whether as automation, while it is open.
 #[cfg(test)]

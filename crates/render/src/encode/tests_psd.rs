@@ -602,6 +602,9 @@ fn type_a_type_layer_cant_draw_stays_pixels() {
     // Drawn partly with a fallback font: the bundled fonts have no 縦.
     let fallback = type_node(&mut b, (40.0, 58.0), "A縦", |_| {});
     b.add(fallback);
+    // Drawn wholly with a fallback font: its own isn't available.
+    let missing = type_node(&mut b, (70.0, 20.0), "Ab", |t| t.runs[0].style.font_family = "Nonexistent Sans Probe".into());
+    b.add(missing);
     let mut doc = b.build();
     let with = |o: PsdOptions| export(&doc, &opts(o));
     assert_eq!(with(PsdOptions { preserve_text: true, ..PsdOptions::default() }), with(PsdOptions::default()), "one pixel layer either way");
