@@ -1379,6 +1379,34 @@ fn a_nested_groups_own_fill_adds_nothing_to_a_pathfinder_clip_region() {
     }
 }
 
+/// Divide with Remove Unpainted Artwork on a nested group in such a clipping path keeps the piece of a
+/// member without a fill when the group has a fill of its own, at any depth of groups. Without a fill
+/// of the group, the piece adds nothing to the region.
+#[test]
+fn a_nested_divide_keeps_the_pieces_its_groups_own_fill_paints_in_a_clip_region() {
+    let NodeKind::Group { children, .. } = overlapping_squares().kind else { panic!("a group") };
+    let [back, front] = children.as_slice() else { panic!("two squares") };
+    let mut unfilled = (**front).clone();
+    unfilled.appearance.items.clear();
+    for own_fill in [true, false] {
+        let mut divided = Node::group(NodeId(5), vec![Arc::new(unfilled.clone())]);
+        if own_fill {
+            divided.appearance = Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0).into();
+        }
+        divided.appearance.effects.push(fx("pathfinder.divide", json!({"removeUnpainted": true})));
+        let deeper = Node::group(NodeId(6), vec![Arc::new(divided.clone())]);
+        for n in [divided, deeper] {
+            let mut clip = Node::group(NodeId(2), vec![back.clone(), Arc::new(n)]);
+            clip.appearance.effects.push(fx("pathfinder.add", json!({})));
+            // The squares from (50, 50) to (150, 150) and from (100, 50) to (200, 150), or the first one.
+            let right = if own_fill { 200.0 } else { 150.0 };
+            let want = (Rect::new(50.0, 50.0, right, 150.0), (right - 50.0) * 100.0);
+            assert_extent(extent(&clip), want, &format!("on the canvas, own fill {own_fill}"));
+            assert_extent(extent(&exported_clip(&clip).1), want, &format!("exported, own fill {own_fill}"));
+        }
+    }
+}
+
 /// A Pathfinder operation that leaves nothing leaves nothing to clip by.
 #[test]
 fn an_empty_pathfinder_result_clips_everything_away() {

@@ -12034,7 +12034,7 @@ instance is a member of a compound shape in the nested group, whose whole area t
 unplaced gradient spans the whole nested group. The area of a compound shape takes only the paths of a member group
 without a Pathfinder effect, not where such a fill paints. The region that a clipping path with a Pathfinder effect clips
 to takes only the members' shapes too, so with `removeUnpainted` it leaves out the pieces that only a nested group's fill
-paints.
+paints. A Divide effect of the nested group itself keeps them there, as elsewhere.
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"params":{"precision":1,"removeRedundantPoints":true}}}}

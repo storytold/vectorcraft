@@ -22,6 +22,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Rect, SubPath};
@@ -179,7 +180,7 @@ pub fn member_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>
 /// [`member_leaves`], where the shapes that the Pathfinder effects of a compound shape leave have only
 /// the compound shape's own fills and strokes, without the stroke that Outline gives them, and an
 /// unplaced gradient in those stays unplaced. A compound shape in a group or layer with a Pathfinder
-/// effect takes part in that effect as it is drawn.
+/// effect takes part in that effect as it is drawn, also when the effect is past its budget.
 pub fn member_leaves_in_own_paint(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Vec<Node> {
     member_leaves_in(doc, n, hook, &SymbolNodes::own_paint())
 }
@@ -368,6 +369,22 @@ struct OwnShape {
     leaves: Vec<usize>,
 }
 
+/// A hash of every anchor and handle of `p`, by which [`add_own_paint`] looks a path up: equal paths
+/// have equal keys, and different ones rarely do.
+fn shape_key(p: &PathData) -> u64 {
+    let mut h = DefaultHasher::new();
+    for sp in &p.subpaths {
+        (sp.anchors.len(), sp.closed).hash(&mut h);
+        for a in sp.anchors.iter() {
+            for v in [a.p, a.h_in, a.h_out].iter().flat_map(|q| [q.x, q.y]) {
+                // Adding 0 makes a negative zero positive.
+                (v + 0.0).to_bits().hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
 /// `members`, the [`leaves`] of the members of `n`, a group or layer with fills and strokes of its
 /// own, with those fills and strokes, back to front. They paint the shapes that the canvas paints
 /// with them ([`member_shapes`]): the members' own paths, before the members' geometry and
@@ -400,13 +417,6 @@ fn add_own_paint(doc: Option<&Document>, n: &Node, members: Vec<(usize, Node)>, 
     const BELOW: u8 = 0;
     const CONTENTS: u8 = 1;
     const ABOVE: u8 = 2;
-    // Equal paths have equal keys: the number of anchors, and the first and last one.
-    fn key(p: &PathData) -> (usize, [u64; 4]) {
-        let first = p.subpaths.first().and_then(|sp| sp.anchors.first()).map_or((0.0, 0.0), |a| (a.p.x, a.p.y));
-        let last = p.subpaths.last().and_then(|sp| sp.anchors.last()).map_or((0.0, 0.0), |a| (a.p.x, a.p.y));
-        // Adding 0 makes a negative zero positive.
-        (p.subpaths.iter().map(|sp| sp.anchors.len()).sum(), [first.0, first.1, last.0, last.1].map(|v| (v + 0.0).to_bits()))
-    }
     let mut own = Appearance { items: n.appearance.items.clone(), contents_index: n.appearance.contents_index, ..Default::default() };
     if let Some(b) = crate::reshape::clip_bounds(n) {
         own.pin_gradients(b);
@@ -416,12 +426,12 @@ fn add_own_paint(doc: Option<&Document>, n: &Node, members: Vec<(usize, Node)>, 
     let (below, above) = (painting(below), painting(above));
 
     let mut shapes: Vec<OwnShape> = vec![];
-    let mut by_key: HashMap<(usize, [u64; 4]), Vec<usize>> = HashMap::new();
+    let mut by_key: HashMap<u64, Vec<usize>> = HashMap::new();
     for (path, rule) in shapes_in(doc, n, Some(nodes)) {
         if path.is_empty() {
             continue;
         }
-        let same = by_key.entry(key(&path)).or_default();
+        let same = by_key.entry(shape_key(&path)).or_default();
         match same.iter().copied().find(|&i| shapes[i].rule == rule && shapes[i].path == path) {
             Some(i) => shapes[i].times += 1,
             None => {
@@ -432,7 +442,7 @@ fn add_own_paint(doc: Option<&Document>, n: &Node, members: Vec<(usize, Node)>, 
     }
     let shape_of = |shapes: &[OwnShape], l: &Node| -> Option<usize> {
         let (path, rule) = geometry(l)?;
-        by_key.get(&key(&path))?.iter().copied().find(|&i| shapes[i].rule == rule && shapes[i].path == path)
+        by_key.get(&shape_key(&path))?.iter().copied().find(|&i| shapes[i].rule == rule && shapes[i].path == path)
     };
     let mut stack: Vec<Stacked> = Vec::with_capacity(members.len());
     for (order, mut l) in members {
@@ -1366,10 +1376,11 @@ fn pathfinder_pieces(
     let past_budget = |shapes: Vec<Node>, members: Option<Vec<Node>>, nodes: &SymbolNodes| {
         crate::note_incomplete_effect();
         // The shapes of a mix are not for an operation around it that is none: that one takes them
-        // with their transparency on their own fills and strokes ([`add_group_paint`]).
+        // with their transparency on their own fills and strokes ([`add_group_paint`]). A compound
+        // shape among them is painted as it is drawn ([`member_leaves_in_own_paint`]).
         if shared.is_some() && MIXING.get() && !for_mix && !nodes.spent() && !group.is_compound_shape() {
             let _drawn = Mixing(MIXING.replace(false));
-            let nodes = if nodes.takes_own_paint() { SymbolNodes::own_paint() } else { SymbolNodes::default() };
+            let nodes = SymbolNodes::default();
             let (mut lv, paint) = (vec![], OwnPaint::default());
             for c in group.children().into_iter().flatten() {
                 leaves(doc, c, hook, &nodes, Some(&paint), &mut lv);
@@ -1663,7 +1674,7 @@ pub fn draws_effects(n: &Node, item: &AppearanceItem) -> bool {
 }
 
 /// Has `n` a visible fill that paints, as the Pathfinder panel's Remove Unpainted Artwork counts it?
-fn has_visible_fill(n: &Node) -> bool {
+pub(crate) fn has_visible_fill(n: &Node) -> bool {
     n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.visible && !f.paint.is_none()))
 }
 
