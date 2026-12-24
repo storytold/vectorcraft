@@ -1944,7 +1944,8 @@ click does. It requires a type path selection and no `ids` or `id`; an invalid o
 `paint.setFill`, `paint.setStroke`, `stroke.set` and `object.setOverprint` accept `typePaths: true` with `ids` or `id`:
 they then paint the type paths of the named area type and type on a path instead of the characters, whatever is
 selected. Without `item`, `object.setOverprint` edits every row of the kind, and the others edit the topmost one. An
-id that has no type path is refused.
+id that has no type path is refused, and so is type that is hidden or locked, in a hidden or locked layer or group, or
+on a locked artboard.
 In Outline view (`view.outline`), an area type frame or a type on a path's path draws as a black hairline whether or
 not it has paint of its own; type in perspective draws neither.
 The Gradient tool skips art regenerated from a graph design. Editable series paths can still show their gradients.
@@ -20522,7 +20523,9 @@ Pressing Escape while dragging out a new type frame cancels the drag and keeps t
 As in the reference app, dragging a bounding-box handle of area type resizes its type area instead of scaling the
 type: the Selection tool sends `object.transform {matrix, typeAreas: true}`, which reshapes the frame of each area
 type object it transforms (other objects, type inside groups and point type transform as usual) and reflows the
-text at its size, through its thread too. `text.reshapeArea {id, anchors: [[subpath, anchor]…], dx, dy}` moves
+text at its size, through its thread too. The document's coordinate limit applies to the frame as it is on the page,
+also when the type is scaled. A frame of type scaled down so far that its points lie more than 1,000,000,000 points
+out in the type's own space is refused too, because no text is laid out there. `text.reshapeArea {id, anchors: [[subpath, anchor]…], dx, dy}` moves
 frame anchors with their handles (Direct Selection dragging a corner, an edge's two ends or the frame anchors its
 marquee selected, and the arrow keys nudging those); `{items: [{id, anchors}…], dx, dy}` moves the anchors of several
 frames in one step, and
