@@ -6,7 +6,7 @@ use super::march::{area2, contours};
 use super::outline::{Stats, Style, fit_outline};
 use super::palette::{WHITE_MIN, auto_palette, flat_fraction, fold_tones, parse_hex, unexplained_colours};
 use super::restore::RestoreParams;
-use super::thin::thin_colours;
+use super::thin::{beside_strokes, thin_colours};
 use super::unmix::{Px, Switched, count_ambiguous, unmix, unmix_flat_areas};
 use crate::{Raster, TraceError, TraceParams, TraceResult, TracedPath};
 use craft_geom::{Anchor, AnchorKind, PathData, Point, SubPath};
@@ -492,7 +492,9 @@ pub(crate) fn trace_logo(img: &Raster, params: &TraceParams, max_anchors: usize)
             soften = strokes == 0 || is_aliased(&planes, &switched, w, h);
             classes = classes_for(&palette, own_white);
             let (mut planes, _, switched) = unmix(&pix, w, h, &classes);
-            unmix_flat_areas(&mut planes, &pix, (w, h), &classes, palette.len() - strokes..palette.len());
+            let (known, thin) = palette.split_at(palette.len() - strokes);
+            let beside = beside_strokes(&pix, w, h, known, thin);
+            unmix_flat_areas(&mut planes, &pix, (w, h), &classes, known.len()..palette.len(), beside.as_deref());
             (planes, switched)
         } else {
             (planes, switched)

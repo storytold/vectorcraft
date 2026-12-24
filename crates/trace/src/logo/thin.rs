@@ -31,6 +31,17 @@ const BESIDE: usize = 4;
 /// How far (in RGB) sharpening can push the edge of a color past it, away from the ground.
 const OVERSHOOT: f64 = 60.0;
 
+/// How far a JPEG can push the brightness of a color past itself beside an edge, as a share of the step
+/// in brightness at the edge.
+const RINGING: f64 = 0.25;
+
+/// The most of a pixel's hue that a JPEG can take from the colors beside it, when it keeps the hue of
+/// four pixels as one.
+const SMEARED: f64 = 0.5;
+
+/// About how many pixels of a color are looked at for ringing.
+const RINGS: usize = 200;
+
 /// How far apart (in RGB) the pixels of one stroke color may be.
 const ONE_COLOR: f64 = 32.0;
 
@@ -49,6 +60,12 @@ const LEAST_SHARE: f64 = 0.001;
 
 /// A stroke this many pixels from a gradient or nearer can be a part of it.
 const AWAY: usize = 12;
+
+/// How far from a stroke its color reaches, in pixels.
+const NEAR_STROKE: usize = 2;
+
+/// The least share of its color that a stroke's middle holds.
+const THINNEST: f64 = 0.2;
 
 /// The most noise, in RGB steps, that is allowed for.
 const MAX_NOISE: f64 = 16.0;
@@ -120,14 +137,16 @@ fn mix_of_three(c: Rgb, colors: &[Rgb], off2: f64) -> bool {
     })
 }
 
+/// The brightness of `c`, and how far each channel lies from it (the hue).
+fn split(c: Rgb) -> (f64, Rgb) {
+    let y = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+    (y, c.map(|k| k - y))
+}
+
 /// The squared distance from `c` to a mix of `a` and `b` whose brightness and hue are blended each on
 /// its own, as where a JPEG keeps the hue of four pixels as one. A mix past black or full strength is
 /// cut off there.
 fn off_smear2(c: Rgb, a: Rgb, b: Rgb) -> f64 {
-    let split = |v: Rgb| {
-        let y = 0.299 * v[0] + 0.587 * v[1] + 0.114 * v[2];
-        (y, v.map(|k| k - y))
-    };
     let ((yc, hc), (ya, ha), (yb, hb)) = (split(c), split(a), split(b));
     let (low, high) = (ya.min(yb), ya.max(yb));
     let dark = yc - yc.clamp(low, high);
@@ -142,6 +161,26 @@ fn off_smear2(c: Rgb, a: Rgb, b: Rgb) -> f64 {
         dist2(c, hue.map(|h| (h + y.clamp(low, high)).clamp(0.0, 255.0)))
     });
     cut.fold(whole, f64::min)
+}
+
+/// The squared distance from `c` to what a JPEG makes of the color `q` beside the colors `around`: its
+/// brightness rings past itself, away from theirs, by up to [`RINGING`] of the step between them, and up
+/// to [`SMEARED`] of its hue is theirs. A color past black or full strength is cut off there.
+fn off_ring2(c: Rgb, q: Rgb, around: &[Rgb]) -> f64 {
+    let (y, hue) = split(q);
+    // How far `q` lies above the darkest color around, and below the brightest.
+    let (up, down) = around.iter().map(|o| y - split(*o).0).fold((0.0f64, 0.0f64), |(up, down), d| (up.max(d), down.min(d)));
+    let mixes = around.iter().flat_map(|o| {
+        let other = split(*o).1;
+        (0..=4).map(move |i| [0, 1, 2].map(|k| hue[k] + SMEARED * f64::from(i) / 4.0 * (other[k] - hue[k])))
+    });
+    let rung = mixes.flat_map(|mix| {
+        (0..=16).map(move |i| {
+            let y = y + RINGING * (down + f64::from(i) / 16.0 * (up - down));
+            mix.map(|k| (k + y).clamp(0.0, 255.0))
+        })
+    });
+    rung.map(|r| dist2(c, r)).fold(f64::MAX, f64::min)
 }
 
 /// Every pair of `colors`.
@@ -186,7 +225,16 @@ struct Image<'a> {
     known: Vec<u8>,
 }
 
-impl Image<'_> {
+impl<'a> Image<'a> {
+    fn new(pix: &'a [Px], w: usize, h: usize, palette: &[Rgb]) -> Self {
+        let closest = |p: &Px| {
+            let c = opaque_color(p);
+            let (i, d) = palette.iter().enumerate().map(|(i, q)| (i, dist2(c, *q))).min_by(|a, b| a.1.total_cmp(&b.1))?;
+            (d < KNOWN_APART.powi(2)).then_some(i as u8)
+        };
+        Image { pix, w, h, known: pix.iter().map(|p| if p[3] > 0.98 { closest(p).unwrap_or(u8::MAX) } else { u8::MAX }).collect() }
+    }
+
     /// The color of the pixel at (`x`, `y`), `None` where it is not opaque.
     fn at(&self, x: usize, y: usize) -> Option<Rgb> {
         self.pix.get(y * self.w + x).filter(|p| p[3] > 0.98).map(opaque_color)
@@ -331,16 +379,12 @@ impl Image<'_> {
 /// Its middle pixels count for a new color unless their color is close to a known one, or is one that
 /// known colors leave there: a blend of two or three known colors beside it, or a known color thinned
 /// by the ground, tinted by subpixel smoothing, or sharpened past itself. The margins widen with the
-/// image's noise, and in a noisy image a color needs the share of the pixels that solid colors need.
+/// image's noise, and in a noisy image a color needs the share of the pixels that solid colors need, and
+/// is left out when most of its pixels can be a known color that rings beside an edge ([`off_ring2`]).
 pub(crate) fn thin_colours(pix: &[Px], w: usize, h: usize, known: &[[u8; 3]], most: usize) -> Vec<[u8; 3]> {
     let mut palette: Vec<Rgb> = known.iter().map(|c| c.map(f64::from)).collect();
     palette.push([255.0; 3]);
-    let closest = |p: &Px| {
-        let c = opaque_color(p);
-        let (i, d) = palette.iter().enumerate().map(|(i, q)| (i, dist2(c, *q))).min_by(|a, b| a.1.total_cmp(&b.1))?;
-        (d < KNOWN_APART.powi(2)).then_some(i as u8)
-    };
-    let img = Image { pix, w, h, known: pix.iter().map(|p| if p[3] > 0.98 { closest(p).unwrap_or(u8::MAX) } else { u8::MAX }).collect() };
+    let img = Image::new(pix, w, h, &palette);
     let noise = img.noise();
     let off2 = (BLEND_OFF + noise).powi(2);
     let one2 = (ONE_COLOR + noise).powi(2);
@@ -403,6 +447,18 @@ pub(crate) fn thin_colours(pix: &[Px], w: usize, h: usize, known: &[[u8; 3]], mo
         if thinned || found.iter().any(|q| dist2(*q, color) < apart2) {
             continue;
         }
+        // A known color that rings past itself along an edge is no color of its own.
+        if noise >= 1.0 {
+            let looked_at = cores.iter().filter(of).step_by(count / RINGS + 1);
+            let (rings, all) = looked_at.fold((0, 0), |(rings, all), c| {
+                let mut around = img.beside(c.x, c.y, &palette);
+                around.push(c.ground);
+                (rings + usize::from(palette.iter().any(|q| off_ring2(c.color, *q, &around) < BLEND_OFF.powi(2))), all + 1)
+            });
+            if 2 * rings > all {
+                continue;
+            }
+        }
         // The corner of a gradient is narrow as well, but most of its color lies in wide areas, and too
         // little of it lies away from them to make a color.
         let shaded = img.shaded_areas(color, one2);
@@ -417,6 +473,46 @@ pub(crate) fn thin_colours(pix: &[Px], w: usize, h: usize, known: &[[u8; 3]], mo
         }
     }
     found.into_iter().take(most).map(|c| c.map(|v| v.round().clamp(0.0, 255.0) as u8)).collect()
+}
+
+/// Which pixels can hold one of the colors `thin` of strokes in an uneven image: those within
+/// [`NEAR_STROKE`] of a stroke that one of them left, or of a pixel closer to one of them than to every
+/// color in `known`, unless they are close to a known color themselves. `None` in an even image, where
+/// speckle leaves no color that a mix with a stroke's could come near.
+pub(crate) fn beside_strokes(pix: &[Px], w: usize, h: usize, known: &[[u8; 3]], thin: &[[u8; 3]]) -> Option<Vec<bool>> {
+    let mut palette: Vec<Rgb> = known.iter().map(|c| c.map(f64::from)).collect();
+    palette.push([255.0; 3]);
+    let thin: Vec<Rgb> = thin.iter().map(|c| c.map(f64::from)).collect();
+    let img = Image::new(pix, w, h, &palette);
+    let noise = img.noise();
+    if noise < 1.0 || thin.is_empty() {
+        return None;
+    }
+    let off2 = (BLEND_OFF + noise).powi(2);
+    let nearest = |c: Rgb, of: &[Rgb]| of.iter().map(|q| dist2(c, *q)).fold(f64::MAX, f64::min);
+    // Whether a stroke with pixel `c` in its middle can be a color of `thin` that the ground has thinned.
+    let left_by = |c: Rgb, a: &Across| {
+        let blends = |g: Rgb, q: Rgb| along(c, g, q).0 > THINNEST && off_any_blend2(c, g, q) < off2;
+        thin.iter().any(|q| [a.ground, a.sides[0], a.sides[1]].into_iter().any(|g| blends(g, *q)))
+    };
+    let mut near = vec![false; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            // (A pixel that is not opaque can hold any color.)
+            let of_stroke =
+                img.at(x, y).is_none_or(|c| nearest(c, &thin) < nearest(c, &palette) || img.across(x, y, c, true).is_some_and(|a| left_by(c, &a)));
+            if of_stroke {
+                for row in near.chunks_mut(w).skip(y.saturating_sub(NEAR_STROKE)).take(y.min(NEAR_STROKE) + NEAR_STROKE + 1) {
+                    row.iter_mut().skip(x.saturating_sub(NEAR_STROKE)).take(x.min(NEAR_STROKE) + NEAR_STROKE + 1).for_each(|n| *n = true);
+                }
+            }
+        }
+    }
+    let of_known2 = (KNOWN_APART + noise).powi(2);
+    for (n, p) in near.iter_mut().zip(pix) {
+        *n &= p[3] <= 0.98 || nearest(opaque_color(p), &palette) >= of_known2;
+    }
+    Some(near)
 }
 
 /// The `cores` with at least two more of their color within two pixels.
@@ -508,6 +604,45 @@ mod tests {
         assert!(thin_colours(&line(green, [154, 105, 61], 0), 60, 40, &[red, green], 8).is_empty(), "light");
         let vivid = [230, 0, 18];
         assert!(thin_colours(&line(vivid, [255, 181, 71], 2), 60, 40, &[vivid, yellow], 8).is_empty(), "smear");
+    }
+
+    /// A JPEG pushes a navy outline between orange and white darker and smears the orange's hue into it.
+    /// The dark red it leaves is no color of its own. It is one in an even image, and where no orange
+    /// lies beside it.
+    #[test]
+    fn a_known_color_that_rings_beside_an_edge_is_no_color() {
+        let (navy, orange, dark) = ([43, 45, 66], [224, 122, 31], [36, 0, 0]);
+        let outline = |fill: [u8; 3], uneven: u8| {
+            image(|x, y| match x {
+                0..8 => navy,
+                20..30 => fill,
+                30 | 31 => dark,
+                _ => [255 - uneven * ((x + y) % 2) as u8; 3],
+            })
+        };
+        let found = |fill: [u8; 3], uneven: u8| thin_colours(&outline(fill, uneven), 60, 40, &[navy, orange], 8);
+        assert_eq!(found(orange, 2), Vec::<[u8; 3]>::new());
+        assert_eq!(found(orange, 0), vec![dark], "an even image");
+        assert_eq!(found([255; 3], 2), vec![dark], "no orange beside it");
+    }
+
+    /// Only the pixels beside a stroke can hold its color in an uneven image, and not those close to a
+    /// known color. In an even image nothing is said.
+    #[test]
+    fn a_stroke_color_reaches_only_the_pixels_beside_the_stroke() {
+        let (dark, shade) = ([98, 6, 0], [150, 160, 210]);
+        let art = |uneven: u8| {
+            image(|x, y| match x {
+                20 | 21 => dark,
+                22 | 40..46 => shade,
+                _ => [255 - uneven * ((x + y) % 2) as u8; 3],
+            })
+        };
+        let beside = beside_strokes(&art(2), 60, 40, &[INK], &[dark]).unwrap_or_default();
+        let row: Vec<usize> = (0..60).filter(|x| beside.get(20 * 60 + x) == Some(&true)).collect();
+        assert_eq!(row, vec![20, 21, 22]);
+        assert_eq!(beside_strokes(&art(0), 60, 40, &[INK], &[dark]), None);
+        assert_eq!(beside_strokes(&art(2), 60, 40, &[INK], &[]), None);
     }
 
     /// A black line whose strength changes every five pixels, on transparency and as squares of an
