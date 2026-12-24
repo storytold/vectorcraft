@@ -1601,20 +1601,22 @@ fn a_change_case_key_changes_the_characters_the_type_tool_selects() {
     assert_eq!(text_and_layers(&mut app, id).0, "One two", "{}", app.ui.status);
 }
 
-/// A saved set can write the params of a Change Case entry its own way: its Alt chord still runs while the Type tool
-/// types.
+/// A saved set can write the params of a Change Case entry its own way, or name the scope of its shortcut: its Alt chord
+/// still runs while the Type tool types.
 #[test]
 fn a_change_case_key_spelled_another_way_in_the_set_runs_while_typing() {
-    let mut app = new_app();
-    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "One Two"})).unwrap()["id"].as_u64().unwrap();
-    let mut set = craft::keymap::Overrides::new();
-    assert!(set.insert(r#"type.changeCase { "case": "upper" }"#, vec!["Alt+K".to_string()]));
-    app.shortcut_overrides = std::sync::Arc::new(set);
-    let ctx = ready(&mut app);
-    edit(&mut app, 4, 7);
-    key_frame(&mut app, &ctx, vec![]);
-    key_frame(&mut app, &ctx, tap(Key::K, Modifiers::ALT));
-    assert_eq!(text_and_layers(&mut app, id).0, "One TWO", "{}", app.ui.status);
+    for (key, shortcut) in [(r#"type.changeCase { "case": "upper" }"#, "Alt+K"), (r#"type.changeCase {"case":"upper"}"#, "Application: Alt+K")] {
+        let mut app = new_app();
+        let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "One Two"})).unwrap()["id"].as_u64().unwrap();
+        let mut set = craft::keymap::Overrides::new();
+        assert!(set.insert(key, vec![shortcut.to_string()]));
+        app.shortcut_overrides = std::sync::Arc::new(set);
+        let ctx = ready(&mut app);
+        edit(&mut app, 4, 7);
+        key_frame(&mut app, &ctx, vec![]);
+        key_frame(&mut app, &ctx, tap(Key::K, Modifiers::ALT));
+        assert_eq!(text_and_layers(&mut app, id).0, "One TWO", "{key} {shortcut}: {}", app.ui.status);
+    }
 }
 
 /// A letter given to a Change Case item types while the Type tool types, and runs the item on the selected type object
