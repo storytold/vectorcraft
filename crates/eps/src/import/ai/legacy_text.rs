@@ -15,6 +15,7 @@
 //! (else `name`). Strings in a composite font named `base-CMap` (CJK type) whose `TZ` gives no
 //! encoding pairs are decoded by that predefined CMap instead, and the font is `base`.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use craft_geom::AnchorKind;
@@ -39,7 +40,7 @@ const MAX_SIZE: f64 = 1e4;
 /// Most re-encoded fonts read in one file, for their names and for their encodings each.
 const MAX_FONTS: usize = 4096;
 /// Most bytes read of a font's name, since each run of type in the font holds a copy of it. A
-/// PostScript name has up to 127.
+/// PostScript name has up to 127. Longer names of re-encoded fonts stay apart ([`font_alias`]).
 const MAX_FONT_NAME: usize = 256;
 /// Most tab stops read in one tab definition.
 const MAX_TABS: usize = 1024;
@@ -382,8 +383,10 @@ fn half_widths(c: char) -> usize {
 /// Type set all in one direction keeps it. With both directions the type opens vertical and its
 /// horizontal characters are marked Tate-chu-yoko: §15.3.4 gives a Kumi block of vertical type and
 /// type set with `0 TV` the same orientation. A horizontal block ends at a vertical character, a
-/// tab or a paragraph's end, and the spaces around it stay in the column. A Kumi block it touches
-/// is part of it, since the layout sets the two as one block, and one across a space is not.
+/// tab, a forced line break (U+2028) or a paragraph's end, and the spaces around it stay in the
+/// column. Another control character draws nothing and ends no block, whatever its direction. A Kumi
+/// block that a horizontal block touches is part of it, since the layout sets the two as one block,
+/// and one across a space or a control character is not.
 ///
 /// Horizontal type, in a Kumi block or not, whose only vertical characters are in Kumi blocks has no
 /// column, and stays horizontal.
@@ -470,6 +473,7 @@ fn horizontal_blocks(runs: &[TextRun], directions: &[(bool, usize)]) -> Directio
             }
             continue;
         }
+        // A control character counts as one: the layout draws nothing for it but keeps its advance.
         width += half_widths(c);
         if shows(c) {
             out.first_shown.get_or_insert(vertical);
@@ -477,7 +481,7 @@ fn horizontal_blocks(runs: &[TextRun], directions: &[(bool, usize)]) -> Directio
             in_column |= vertical;
             out.any_column |= vertical && !kumi;
         }
-        if (vertical && !kumi) || matches!(c, '\n' | '\t') {
+        if matches!(c, '\n' | '\t' | '\u{2028}') || (vertical && !kumi && !c.is_control()) {
             open = false;
         } else if !shows(c) {
             gap |= !kumi;
@@ -702,9 +706,9 @@ impl TypeState {
 
     /// Re-encoded font `new` is font `old`. The first statement for a name is used.
     fn font_names(&mut self, new: &str, old: &str) {
-        let (new, old) = (font_name(new), font_name(old));
-        if self.fonts.len() < MAX_FONTS && !self.fonts.iter().any(|(n, _)| n == new) {
-            self.fonts.push((new.to_string(), old.to_string()));
+        let new = font_alias(new);
+        if self.fonts.len() < MAX_FONTS && !self.fonts.iter().any(|(n, _)| *n == new) {
+            self.fonts.push((new.into_owned(), font_name(old).to_string()));
         }
     }
 
@@ -742,6 +746,19 @@ impl TypeState {
 /// The font name `name` as it is read: its first [`MAX_FONT_NAME`] bytes, to the end of a character.
 fn font_name(name: &str) -> &str {
     name.get(..name.floor_char_boundary(MAX_FONT_NAME)).unwrap_or(name)
+}
+
+/// The name `name` of a re-encoded font as the reader looks it up: past [`MAX_FONT_NAME`] bytes, the
+/// part of it that is read and a hash of all of it, so that two long names that start alike stay
+/// apart and comparing names takes a bounded time.
+fn font_alias(name: &str) -> Cow<'_, str> {
+    use std::hash::{Hash, Hasher};
+    if name.len() <= MAX_FONT_NAME {
+        return Cow::Borrowed(name);
+    }
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    name.hash(&mut hash);
+    Cow::Owned(format!("{} {:016x}", font_name(name), hash.finish()))
 }
 
 /// Encoding pairs (§3.3.1): codes, each followed by the glyph names from it on, into `table`.
@@ -808,10 +825,10 @@ impl Reader<'_> {
             return;
         }
         let te = !matches!(numbers.last(), Some(V::Num(n)) if *n == 0.0);
-        let new = font_name(new);
         let st = &mut self.type_state;
         st.font_names(new, old);
-        if st.font_encodings.iter().any(|(n, _, _)| n == new) || st.font_encodings.len() >= MAX_FONTS {
+        let new = font_alias(new);
+        if st.font_encodings.iter().any(|(n, _, _)| *n == new) || st.font_encodings.len() >= MAX_FONTS {
             return;
         }
         // The pairs start after the `[` that opens them.
@@ -822,7 +839,7 @@ impl Reader<'_> {
         if pairs.iter().any(|v| matches!(v, V::Name(_))) {
             st.paired_fonts.push(new.to_string());
         }
-        st.font_encodings.push((new.to_string(), table, te));
+        st.font_encodings.push((new.into_owned(), table, te));
     }
 
     /// What is between `%AI3_BeginEncoding` and `%AI3_EndEncoding` (§3.3): its `TZ` is read, and
@@ -1016,13 +1033,16 @@ impl Reader<'_> {
                 // `/name size Tf`, or `/name size ascent descent Tf`.
                 let Some(at) = vals.iter().position(|v| matches!(v, V::Name(_))) else { return };
                 if let Some(V::Name(name)) = vals.get(at) {
-                    let name = font_name(name);
-                    st.font = Some(name.to_string());
-                    let full =
-                        st.fonts.iter().find(|(new, _)| new == name).map_or_else(|| name.trim_start_matches('_').to_string(), |(_, old)| old.clone());
+                    let alias = font_alias(name);
+                    st.font = Some(alias.to_string());
+                    let full = st
+                        .fonts
+                        .iter()
+                        .find(|(new, _)| *new == alias)
+                        .map_or_else(|| font_name(name).trim_start_matches('_').to_string(), |(_, old)| old.clone());
                     // A font whose `TZ` gives encoding pairs is re-encoded, which a composite font
                     // can't be; a `TZ` without pairs only names the font.
-                    let reencoded = st.paired_fonts.iter().any(|new| new == name);
+                    let reencoded = st.paired_fonts.iter().any(|new| *new == alias);
                     let (name, cmap) = match composite_font(&full).filter(|_| !reencoded) {
                         Some((base, cmap)) => (base, st.cmap_codes(cmap)),
                         None => (full.as_str(), None),

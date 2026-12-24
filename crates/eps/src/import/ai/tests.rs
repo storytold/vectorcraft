@@ -5970,8 +5970,8 @@ fn a_re_encoded_fonts_own_encoding_pairs_decode_only_its_strings() {
     assert_eq!(texts[0].runs[0].style.font_family, "Courier");
 }
 
-/// A font's name is read up to 256 bytes, in `Tf`, `TZ` and the comment that begins an encoding, so
-/// a re-encoded font with a longer name is still the font it was made from, with its own encoding.
+/// A font's name is read up to 256 bytes, in `Tf`, `TZ` and the comment that begins an encoding. A
+/// re-encoded font with a longer name is still the font it was made from, with its own encoding.
 #[test]
 fn legacy_font_names_are_read_up_to_256_bytes() {
     let (new, old) = (format!("_{}", "n".repeat(1000)), "x".repeat(1000));
@@ -5987,6 +5987,23 @@ fn legacy_font_names_are_read_up_to_256_bytes() {
             assert_eq!((texts[0].plain_text().as_str(), &texts[0].runs[0].style.font_family), ("é", &family));
         }
     }
+}
+
+/// Two re-encoded fonts whose names differ only past the 256 bytes read of a font's name keep an
+/// encoding and an original font each.
+#[test]
+fn re_encoded_fonts_with_long_names_alike_keep_their_own_encodings() {
+    let names = ["a", "b"].map(|end| format!("_{}{end}", "n".repeat(300)));
+    let [a, b] = &names;
+    let setup = format!(
+        "%AI3_BeginEncoding: {a} Courier\n[ 65/eacute\n/{a}/Courier 0 0 1 TZ\n%AI3_EndEncoding AdobeType\n\
+         %AI3_BeginEncoding: {b} Orig\n[ 65/ntilde\n/{b}/Orig 0 0 1 TZ\n%AI3_EndEncoding AdobeType\n"
+    );
+    let art: String = names.iter().map(|n| point_type("", "A").replace("_Helvetica", n)).collect();
+    let data = type_stream7(&art).replace("%%BeginSetup\n%%EndSetup", &format!("%%BeginSetup\n{setup}%%EndSetup"));
+    let texts = art_texts(&read(data.as_bytes()).unwrap().doc);
+    let got: Vec<_> = texts.iter().map(|t| (t.plain_text(), t.runs[0].style.font_family.clone())).collect();
+    assert_eq!(got, [("é".to_string(), "Courier".to_string()), ("ñ".to_string(), "Orig".to_string())]);
 }
 
 /// The reader does not use the pairs of a `TZ` whose font names aren't the last two operands, or
@@ -6614,6 +6631,45 @@ fn legacy_discretionary_hyphens_set_no_writing_direction() {
     assert_eq!(runs, [run("co\u{ad}op", false)]);
     let (_, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV\n(12/3) Tx\nT+", "1/98", false);
     assert_eq!(runs, [run("A", false), run("12/3\u{ad}1/98", true)]);
+}
+
+/// A control character other than a tab or a break ends no horizontal block, whichever direction it
+/// is set in, and one after a Kumi block parts it from the block after it.
+#[test]
+fn legacy_control_characters_end_no_horizontal_block() {
+    let run = |text: &str, kumi: bool| (text.to_string(), kumi);
+    for (code, c) in [("\\003", '\u{3}'), ("\\013", '\u{b}')] {
+        for tv in ["0 TV", "1 TV"] {
+            // The digits on both sides are one block, nine half-width characters with the control.
+            let (long, runs) = mixed_directions(&format!("0 TV\n(1234) Tx\n{tv}\n({code}) Tx\n0 TV\n(5678) Tx\n1 TV"), "A", true);
+            assert!(!long.vertical, "{code} {tv}");
+            assert_eq!(runs, [run(&format!("1234{c}5678A"), false)], "{code} {tv}");
+            let (short, runs) = mixed_directions(&format!("1 TV\n(A) Tx\n0 TV\n(12) Tx\n{tv}\n({code}) Tx\n0 TV\n(34) Tx\n1 TV"), "B", false);
+            assert!(short.vertical, "{code} {tv}");
+            assert_eq!(runs, [run("A", false), run(&format!("12{c}34"), true), run("B", false)], "{code} {tv}");
+            let kumi = format!("1 TV\n1 Ty\n(1234) Tx\n0 Ty\n{tv}\n({code}) Tx\n0 TV\n(56789) Tx\n1 TV");
+            let (_, runs) = mixed_directions(&kumi, "B", false);
+            assert_eq!(runs, [run("1234", true), run(&c.to_string(), false), run("56789", true), run("B", false)], "{code} {tv}");
+        }
+    }
+}
+
+/// A forced line break (U+2028) ends a horizontal block, as the layout sets no block across one.
+#[test]
+fn legacy_forced_line_breaks_end_a_horizontal_block() {
+    let run = |text: &str, kumi: bool| (text.to_string(), kumi);
+    // U+2028 in UTF-8.
+    let (font, brk) = ("/_HeiseiMin-W3-UniJIS-UTF8-H 12 Tf", "\\342\\200\\250");
+    for tv in ["0 TV", "1 TV"] {
+        let attrs = format!("{font}\n1 TV\n(A) Tx\n0 TV\n(1234) Tx\n{tv}\n({brk}) Tx\n0 TV\n(5678) Tx\n1 TV");
+        let (column, runs) = mixed_directions(&attrs, "B", false);
+        assert!(column.vertical, "{tv}");
+        assert_eq!(runs, [run("A", false), run("1234", true), run("\u{2028}", false), run("5678", true), run("B", false)], "{tv}");
+    }
+    // A break marked as part of a Kumi block ends that block as well.
+    let attrs = format!("{font}\n1 TV\n1 Ty\n(1234{brk}) Tx\n0 Ty\n0 TV\n(56789) Tx\n1 TV");
+    let (_, runs) = mixed_directions(&attrs, "B", false);
+    assert_eq!(runs, [run("1234\u{2028}56789", true), run("B", false)]);
 }
 
 /// A horizontal block that touches a Kumi block is one block with it, as the layout sets them, and
