@@ -19800,9 +19800,13 @@ gray for a pattern. These rules are VectorCraft's own:
   on surfaces that the view hides counts too, and a file can leave out art that the canvas draws. `warnings` says when
   mapped art is left out past these limits. With Invisible Geometry the faces are not written in place of that art, also
   where the canvas draws them, and an object with nothing left to write is refused.
-- On a facet of a bevel or of Revolve's side whose opposite edges differ in length, the mapped art can lie a little away
-  from where the canvas draws it. The file stretches the texture over each of the facet's two triangles by itself, and
-  the canvas stretches the art over the whole facet. The corners match.
+- On a facet of a bevel whose opposite edges differ in length, the canvas stretches the art over the whole facet, and a
+  texture over two triangles would not match it. The export divides such facets, into up to 64 cells along an edge, so
+  that the art lies within about a quarter of a point of its place on the canvas. The cells put corners along the
+  facet's edges that the surfaces beside it do not have. This adds at most 65,536 triangles to an asset, and none past
+  the limit on its triangles below. On a facet that would need more cells, in an asset with no more triangles to add, and
+  on a facet at a sharp corner whose four corners are not in one plane, which is not divided, the art can lie farther
+  away.
 - Mapped art counts toward the limits on textures as graphics do.
 
 The layouts follow glTF 2.0, UsdPreviewSurface (<https://openusd.org/release/spec_usdpreviewsurface.html>)

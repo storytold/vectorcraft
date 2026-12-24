@@ -642,6 +642,137 @@ fn each_mapped_surface_is_a_mesh_of_its_own() {
     assert_eq!(hollow[1].graphics.as_ref().map(|g| g.face), Some(PlanarFace::Side));
 }
 
+/// How far, at most, the triangles of the mapped surfaces in `meshes` hold their middles from where the
+/// canvas places the same point of the surface: by the maps of the cells of `facets`.
+fn strays(meshes: &[crate::SolidMesh], facets: &[Facet]) -> f64 {
+    let cells: Vec<_> = facets.iter().filter_map(|f| f.cell.as_deref()).flat_map(|c| regions(c).into_iter().map(|r| (c.surface + 1, r))).collect();
+    let (mut most, mut found) = (0.0f64, 0);
+    for m in meshes {
+        let Some((g, map)) = m.graphics.as_ref().and_then(|g| Some((g, g.map.as_ref()?))) else { continue };
+        for t in &m.mesh.triangles {
+            let [a, b, c] = t.map(|i| (m.mesh.positions[i as usize], g.art[i as usize].to_vec2()));
+            let flat = ((a.1 + b.1 + c.1) / 3.0).to_point();
+            let on = |surface: usize, window: &[Point]| surface == map.surface && beyond(window, flat, &|_, _| true) <= 1e-9;
+            let Some((_, (_, mapper))) = cells.iter().find(|(surface, (window, _))| on(*surface, window)) else { continue };
+            let page = m.projection.unwrap().project([0, 1, 2].map(|k| (a.0[k] + b.0[k] + c.0[k]) / 3.0));
+            most = most.max(page.distance(mapper.at(flat)));
+            found += 1;
+        }
+    }
+    assert!(found > 0);
+    most
+}
+
+/// [`crate::divide_mapped`] for `meshes`, all of them with a picture whose places are twice the points
+/// of the surface.
+fn divided(mut meshes: Vec<crate::SolidMesh>) -> Vec<crate::SolidMesh> {
+    let twice = |m: &crate::SolidMesh| m.graphics.as_ref().map(|g| g.art.iter().map(|p| [p.x * 2.0, p.y * 2.0]).collect::<Vec<_>>());
+    let mut places: Vec<_> = meshes.iter().map(twice).collect();
+    crate::divide_mapped(&mut meshes, places.iter_mut().map(Option::as_mut));
+    for (m, places) in meshes.iter().zip(places) {
+        let Some(expected) = twice(m) else { continue };
+        let places = places.unwrap();
+        assert!(m.mesh.is_consistent() && places.len() == m.mesh.positions.len() && places.len() == expected.len());
+        assert!(places.iter().flatten().zip(expected.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-6));
+    }
+    meshes
+}
+
+/// The opposite edges of a bevel's facet differ in length. The art on it lies in the file where the
+/// canvas draws it, at any turn and perspective, once its facet is divided. A wall's facet and one of
+/// Revolve's side, a cone here, keep their triangles, which match the canvas as they are.
+#[test]
+fn art_on_a_bevel_is_exported_where_the_canvas_draws_it() {
+    let params = |n: &Node| crate::merged_params(&n.appearance.effects[0].id, &n.appearance.effects[0].params);
+    let count = |list: &[crate::SolidMesh]| list.iter().map(|m| m.mesh.triangles.len()).collect::<Vec<_>>();
+    let turned = json!({"rotationX": 20, "rotationY": -15, "rotationZ": 10, "perspectiveAngle": 60});
+    for view in [json!({}), turned] {
+        let with = |more: Value| {
+            let mut p = view.clone();
+            p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            p
+        };
+        let n = object(CLASSIC_EXTRUDE, with(json!({"bevel": "classic", "bevelHeight": 10, "mapArt": corners_on(&[3, 7, 8, 9, 10])})));
+        let (p, path) = (params(&n), n.path_data().unwrap());
+        let (options, view) = (crate::solids::classic_extrude_options(&p), crate::solids::view_options(&p));
+        let facets = vectorcraft_three_d::extrude(path, FillRule::NonZero, path.bounds().unwrap(), options, view).unwrap();
+        let whole = meshes(&n);
+        assert!(strays(&whole, &facets) > 1.0);
+        let cut = divided(whole.clone());
+        assert!(strays(&cut, &facets) < 0.4, "{} away", strays(&cut, &facets));
+        assert_eq!(count(&whole)[1..], [2; 5]);
+        assert_eq!(count(&cut)[..2], count(&whole)[..2], "the plain part and the wall");
+        assert_eq!(count(&cut)[2..].iter().filter(|n| **n > 2).count(), 4, "the four bevels");
+    }
+    let mut slope = BezPath::new();
+    slope.move_to((20.0, 0.0));
+    slope.line_to((60.0, 100.0));
+    let mut n = object(CLASSIC_REVOLVE, json!({"rotationX": 20, "offset": 10, "mapArt": corners_on(&[1])}));
+    n.kind = Node::path(NodeId(7), PathData::from_bezpath(&slope), Appearance::default()).kind;
+    let (p, path) = (params(&n), n.path_data().unwrap());
+    let options = vectorcraft_three_d::Revolve { map_surface: true, ..crate::revolve_options(&p) };
+    let facets = vectorcraft_three_d::revolve_facets(path, path.bounds().unwrap(), options).unwrap();
+    let whole = meshes(&n);
+    assert!(strays(&whole, &facets) < 1e-6);
+    assert_eq!(count(&divided(whole.clone())), count(&whole));
+}
+
+/// A facet with parallel edges of 100 pt and 60 pt is divided into cells that cover it, face the same
+/// way and cut its slanted edges into equal lengths, within the triangles left for it. A facet with
+/// equal edges or a corner off the plane of the others keeps its two triangles, and so does any facet
+/// when none are left.
+#[test]
+fn an_uneven_facet_is_divided_within_the_triangles_left() {
+    use crate::solids::map_cells;
+    // The facet, 50 pt high with its far edge between the two given places, and the points of the
+    // surface its corners show.
+    let facet = |far: [f64; 2]| {
+        let (at, flat) = ([[0.0, 0.0], [100.0, 0.0], [far[1], 50.0], [far[0], 50.0]], [(0.0, 0.0), (100.0, 0.0), (100.0, 50.0), (0.0, 50.0)]);
+        let (mut mesh, mut art) = (vectorcraft_three_d::Mesh::default(), vec![]);
+        for half in [[0, 1, 2], [0, 2, 3]] {
+            let base = mesh.positions.len() as u32;
+            for i in half {
+                mesh.positions.push([at[i][0], at[i][1], 0.0]);
+                mesh.normals.push([0.0, 0.0, 1.0]);
+                mesh.uvs.push([0.5; 2]);
+                art.push(Point::from(flat[i]));
+            }
+            mesh.triangles.push([base, base + 1, base + 2]);
+            mesh.parts.push(vectorcraft_three_d::MeshPart::FrontBevel);
+        }
+        let places = vec![[0.5; 2]; art.len()];
+        (mesh, art, places)
+    };
+    let area = |mesh: &vectorcraft_three_d::Mesh| {
+        let part = |t: &[u32; 3]| {
+            let [a, b, c] = t.map(|i| Point::new(mesh.positions[i as usize][0], mesh.positions[i as usize][1]));
+            (b - a).cross(c - a) / 2.0
+        };
+        assert!(mesh.triangles.iter().all(|t| part(t) > 0.0), "a triangle faces away");
+        mesh.triangles.iter().map(part).sum::<f64>()
+    };
+    let (mesh, art, places) = facet([0.0, 60.0]);
+    let mut before = usize::MAX;
+    for room in [1000, 20, 2] {
+        let mut spare = room;
+        let (cut, points, _) = map_cells::divided(&mesh, &art, &places, &mut spare).unwrap();
+        let count = cut.triangles.len();
+        assert!(cut.is_consistent() && points.len() == cut.positions.len());
+        assert!(count > 2 && count < before, "{count} triangles with {room} to add");
+        assert_eq!(room - spare, count - 2);
+        assert!((area(&cut) - 4000.0).abs() < 1e-6);
+        let rows = count as f64 / 2.0;
+        assert!(cut.positions.iter().map(|p| p[1] * rows / 50.0).all(|row| (row - row.round()).abs() < 1e-6));
+        before = count;
+    }
+    assert!(map_cells::divided(&mesh, &art, &places, &mut 0).is_none());
+    let mut bent = mesh.clone();
+    bent.positions[5][2] = 5.0;
+    assert!(map_cells::divided(&bent, &art, &places, &mut 1000).is_none(), "a corner 5 pt off the plane of the others");
+    let (even, art, places) = facet([0.0, 100.0]);
+    assert!(map_cells::divided(&even, &art, &places, &mut 1000).is_none());
+}
+
 /// The numbers run on from one solid of the object to the next.
 #[test]
 fn the_meshes_of_a_group_count_their_surfaces_together() {

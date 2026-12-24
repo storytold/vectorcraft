@@ -53,6 +53,8 @@ pub mod rendered;
 
 pub(crate) mod material;
 pub use material::MATERIAL;
+mod map_cells;
+pub use map_cells::divide_mapped;
 mod material_textures;
 mod mesh_paint;
 pub use mesh_paint::MeshPaint;
