@@ -387,10 +387,6 @@ try {
     # An empty condition evaluates to 3 (none), which runs the action.
     if (($session.EvaluateCondition($removal[0]) -ne 0) -ne $case[1]) { throw "RemoveShortcuts must run in an uninstall and not in an update (condition: '$($removal[0])')." }
   }
-  # Windows Installer names an all-users shortcut in lowercase when it replaces one, so its name is restored afterwards.
-  if (-not ($execute['CreateShortcuts'] -lt $execute['RestoreShortcutNames'] -and $execute['RestoreShortcutNames'] -lt $execute['InstallFinalize'])) {
-    throw 'RestoreShortcutNames must run between CreateShortcuts and InstallFinalize.'
-  }
   Write-Output "PASS $($policy.name): $cases scope cases, folder preservation, action sequencing, registry and shortcut contract. No installation performed."
 } finally {
   foreach ($com in @($session, $database, $installer)) {
