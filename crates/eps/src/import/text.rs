@@ -843,6 +843,7 @@ impl Interp<'_> {
         // (measured), so `{ (a) stringwidth pop pop } loop` or `cshow` on a long string ends
         // within the budget like any other loop instead of running for minutes.
         self.spend((text.len() as u64).saturating_mul(64).saturating_add(300))?;
+        self.spend_bytes(super::graphics::paint_bytes(&self.g.paint))?;
         let (name, f1) = self.font()?;
         // Text space (y down, `size` points an em) onto the document.
         let m = self.xf() * Affine::translate(at.to_vec2()) * f1;
@@ -1075,6 +1076,8 @@ impl Interp<'_> {
         // Nothing shows on the null device (`nulldevice`, a Type 3 glyph only measured);
         // `charpath` adds the outlines there too.
         let painted = draw == Draw::Path || (!self.g.paint.is_none() && !self.g.null);
+        // What the copy of its paint that each run of a type object has takes.
+        let paint_of_run = |t: &TextObject| t.runs.first().map_or(0, |r| super::graphics::paint_bytes(&r.style.fill));
         if across {
             // Moves across the baseline (`yshow`, `xyshow`): each character where the file puts it.
             let mut pen = at;
@@ -1089,7 +1092,12 @@ impl Interp<'_> {
                         if kept {
                             super::file_fonts::mark(&mut t);
                         }
-                        self.push_type(t);
+                        // `kshow`'s procedure can have changed the paint.
+                        let bytes = paint_of_run(&t);
+                        self.keep(bytes)?;
+                        if !self.push_type(t) {
+                            self.unalloc(bytes);
+                        }
                     }
                 }
                 pen += *d;
@@ -1118,6 +1126,9 @@ impl Interp<'_> {
                 // Hundredths of a thousandth of an em: no drift along a line, no noise in the panels.
                 .map(|(want, has)| (((want - has) / size * 1000.0).clamp(-1000.0, 10000.0) * 100.0).round() / 100.0)
                 .collect();
+            let copied = paint_of_run(&t);
+            self.keep(copied)?;
+            let mut kept_bytes = copied;
             if tracking.iter().any(|t| *t != 0.0)
                 && let Some(run) = t.runs.first().cloned()
             {
@@ -1125,14 +1136,22 @@ impl Interp<'_> {
                 for (c, tr) in text.chars().zip(&tracking) {
                     match runs.last_mut() {
                         Some(last) if last.style.tracking == *tr => last.text.push(c),
-                        _ => runs.push(vectorcraft_doc::TextRun {
-                            text: c.to_string(),
-                            style: CharStyle { tracking: *tr, ..run.style.clone() },
-                            inline: run.inline.clone(),
-                        }),
+                        _ => {
+                            self.keep(copied)?;
+                            self.spend_bytes(copied)?;
+                            kept_bytes += copied;
+                            runs.push(vectorcraft_doc::TextRun {
+                                text: c.to_string(),
+                                style: CharStyle { tracking: *tr, ..run.style.clone() },
+                                inline: run.inline.clone(),
+                            });
+                        }
                     }
                 }
                 t.runs = runs;
+                // The run they replace no longer counts.
+                self.unalloc(copied);
+                kept_bytes -= copied;
                 t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
             }
             if lead != Vec2::ZERO {
@@ -1140,13 +1159,15 @@ impl Interp<'_> {
             }
             if draw == Draw::Path {
                 self.type_path(&t)?;
+                // The path has only the outlines of the type.
+                self.unalloc(kept_bytes);
             } else {
                 if kept {
                     super::file_fonts::mark(&mut t);
                 }
-                if self.push_type(t)
-                    && let Some(after) = self.out.drawn.get_mut(start..)
-                {
+                if !self.push_type(t) {
+                    self.unalloc(kept_bytes);
+                } else if let Some(after) = self.out.drawn.get_mut(start..) {
                     after.rotate_right(1);
                 }
             }

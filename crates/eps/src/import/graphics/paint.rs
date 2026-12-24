@@ -146,7 +146,8 @@ impl Interp<'_> {
     pub(super) fn set_comps(&mut self, comps: Vec<f64>) -> Res {
         let space = self.g.space.clone();
         (self.g.mesh, self.g.shading) = (None, None);
-        self.g.paint = self.paint_of(&space, &comps)?;
+        let paint = self.paint_of(&space, &comps)?;
+        self.g.set_paint(paint);
         self.g.comps = comps;
         Ok(())
     }
@@ -180,6 +181,7 @@ impl Interp<'_> {
                                 c
                             }
                         };
+                        self.spend_bytes(one.len())?;
                         Paint::Solid { color: full.tinted(t), swatch: Some(one.to_string()), tint: t }
                     }
                     _ => Paint::solid(self.tint_color(alt, tint, comps)?),
@@ -195,6 +197,12 @@ impl Interp<'_> {
             Space::Pattern(_) => Paint::None,
             s => Paint::solid(process(s, comps).unwrap_or(Color::BLACK)),
         })
+    }
+
+    /// Count `bytes` that a paint or a type style takes ([`super::paint_bytes`]) in the art drawn.
+    /// Most take none, and are drawn also when an image left out has used up the memory.
+    pub fn keep(&mut self, bytes: usize) -> Res {
+        if bytes == 0 { Ok(()) } else { self.alloc(bytes) }
     }
 
     /// The alternate colour of inks at `comps`, through the tint transform.
@@ -232,7 +240,8 @@ impl Interp<'_> {
             None => None,
         };
         (self.g.mesh, self.g.shading) = (None, None);
-        self.g.paint = self.pattern_paint(&d, under)?;
+        let paint = self.pattern_paint(&d, under)?;
+        self.g.set_paint(paint);
         Ok(())
     }
 
@@ -338,7 +347,7 @@ impl Interp<'_> {
         }
         let art = self.draw_apart(Rect::new(x0, y0, x1, y1).abs(), |it| {
             if let Some(p) = paint {
-                it.g.paint = p;
+                it.g.set_paint(p);
             }
             it.push(Obj::Dict(d.clone()))?;
             it.call(proc)
@@ -434,8 +443,18 @@ impl Interp<'_> {
         Ok(nodes)
     }
 
-    /// An axial or radial shading as a gradient, `m` mapping its space onto the document.
+    /// An axial or radial shading as a gradient, `m` mapping its space onto the document. What it
+    /// takes counts only while it is made: the caller counts it for as long as it keeps it.
     pub(super) fn gradient(&mut self, sh: &DictRef, m: Affine) -> Res<Option<GradientPaint>> {
+        let mut names = 0;
+        let g = self.make_gradient(sh, m, &mut names);
+        self.unalloc(names);
+        g
+    }
+
+    /// [`Self::gradient`], which counts the names of the inks of its stops as it copies them and adds
+    /// the bytes counted to `names`.
+    fn make_gradient(&mut self, sh: &DictRef, m: Affine, names: &mut usize) -> Res<Option<GradientPaint>> {
         let get = |k: &str| sh.borrow().get(&Key::name(k)).cloned();
         let kind = get("ShadingType").and_then(|o| o.as_num()).unwrap_or(0.0);
         if !is_gradient(sh) {
@@ -534,8 +553,13 @@ impl Interp<'_> {
                 }
             }
             last = Some((t, after.color));
+            // Each stop has a copy of its ink's name. (Those between two stops have none.)
+            let kept = stops.len();
             stops.extend(before);
             stops.push(after);
+            let copied = super::state::stop_names(stops.get(kept..).unwrap_or_default());
+            self.keep(copied)?;
+            *names += copied;
         }
         // A decreasing shading (`r0 > r1`) has its end at the inner circle: its stops, the pairs at
         // hard color changes included, are turned around to run outwards.
