@@ -34,7 +34,8 @@
 #![cfg_attr(any(not(windows), target_vendor = "win7"), allow(dead_code))]
 
 use std::cell::RefCell;
-use std::time::Duration;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 use craft::behavior::PointerSample;
 use craft::ui::runtime::pen::PenSource;
@@ -46,8 +47,8 @@ const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const MK_LBUTTON: usize = 0x0001;
 
 /// For how long from its first frame a press waits for the pen's touch, with the pen's last reading
-/// above the tablet in the source, and a release for the pen's lift: a frame can come before the
-/// tablet's next report. VectorCraft's own value.
+/// above the tablet in the source, and for how long after a release the pen's lift is waited for: a
+/// frame can come before the tablet's next report. VectorCraft's own value.
 const TOUCH_WAIT: Duration = Duration::from_millis(50);
 
 /// The tablet driver's Wintab context, as [`Router`] uses it.
@@ -72,8 +73,10 @@ enum Route {
 }
 
 /// A press of the left mouse button.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct Press {
+    /// When it began.
+    began: Duration,
     /// The pen touched the tablet during it, so it is the pen's.
     contact: bool,
     /// It began while the press before it waited for its lift, so a touch is its own only once
@@ -86,13 +89,18 @@ struct Press {
 }
 
 /// The pen's lift at the end of a press, from the button's release until it is read or for
-/// [`TOUCH_WAIT`]: the press's last touches can be read after its release.
-#[derive(Clone, Copy, Debug, Default)]
+/// [`TOUCH_WAIT`], and at least through the frame that draws the release: the press's last touches
+/// can be read after its release.
+#[derive(Clone, Copy, Debug)]
 struct Lift {
-    /// When its first frame ran, once it has.
-    since: Option<Duration>,
+    /// When the button was released.
+    since: Duration,
+    /// When the frame that draws the release ran, once it has.
+    drawn: Option<Duration>,
     /// The last touch read since the release.
     touch: Option<PointerSample>,
+    /// The source holds the press's last reading with its pressure set to 0, for the next press.
+    lightened: bool,
 }
 
 #[derive(Debug, Default)]
@@ -124,24 +132,26 @@ struct Router {
 }
 
 impl Router {
-    /// A mouse message that Windows did not make from a pen or a touch.
-    fn mouse_message(&mut self, message: u32, wparam: usize) {
+    /// A mouse message that Windows did not make from a pen or a touch. `now` is the time on the clock
+    /// of [`Router::frame`].
+    fn mouse_message(&mut self, message: u32, wparam: usize, now: Duration) {
         self.mouse = true;
         self.moved = true;
         if matches!(message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
             // The pen's touch can be read before its press.
             let after_lift = self.lift.is_some();
-            self.press = Some(Press { contact: self.touching && !after_lift, after_lift, ..Press::default() });
+            self.press = Some(Press { began: now, contact: self.touching && !after_lift, after_lift, since: None, released: false });
         } else if wparam & MK_LBUTTON == 0
-            && let Some(press) = &mut self.press
+            && let Some(press) = self.press.as_mut().filter(|press| !press.released)
         {
+            // The first message without the button is the release; the cursor's moves follow it.
             press.released = true;
             // One that began before the lift of the press before it waits for that lift.
             press.after_lift &= self.lift.is_some();
             if !press.after_lift {
                 // A short tap can end before any of its touches has been read.
                 let unread = self.route == Route::Wintab && (self.touching || !press.contact);
-                self.lift = unread.then(Lift::default);
+                self.lift = unread.then_some(Lift { since: now, drawn: None, touch: None, lightened: false });
             }
         }
     }
@@ -239,7 +249,7 @@ impl Router {
                 self.lift = None;
             } else if let Some(lift) = &mut self.lift {
                 lift.touch = sample;
-                if lift.since.is_some() {
+                if lift.drawn.is_some() {
                     // The press is drawn, and the source would keep the touch for the next one.
                     continue;
                 }
@@ -255,31 +265,42 @@ impl Router {
                 pen.set(sample);
             }
         }
-        // Until the lift, the press starts at a pressure of 0 as beside a resting pen, and not at the
-        // one that the press before it ended with.
-        if self.lift.is_some()
-            && self.press.is_some_and(|press| press.after_lift)
-            && let Some(mut light) = pen.current().filter(|sample| sample.pressure > 0.0)
-        {
-            light.pressure = 0.0;
-            pen.set(Some(light));
-        }
-        if let Some(lift) = &mut self.lift
-            && now.saturating_sub(*lift.since.get_or_insert(now)) >= TOUCH_WAIT
-        {
-            // A driver can end a press at a pressure above 0, and then no lift comes between two
-            // presses of the pen: a touch that lasts through the wait is the new press's own.
-            if lift.touch.is_some() && self.press.is_some_and(|press| press.after_lift) {
-                contact = true;
-                pen.set(lift.touch);
-            } else if lift.touch.is_none() && pen.current().is_some_and(|sample| sample.pressure > 0.0) {
-                // Neither a touch nor the lift came: the pen is gone, and the next press would start
-                // at the pressure this one ended with. A pen that comes back reports above the
-                // tablet before it touches.
-                pen.set(None);
+        if let Some(mut lift) = self.lift {
+            let next = self.press.filter(|press| press.after_lift);
+            // The next press began when the wait was over already, so it does not wait for the lift.
+            let late = next.is_some_and(|press| press.began.saturating_sub(lift.since) >= TOUCH_WAIT);
+            // The frame that draws the release needs the press's last reading, however late it runs. A
+            // touch that it read can be the press's last one, and the lift comes a little after it.
+            let over = lift.drawn.is_some_and(|drawn| {
+                let from = if lift.touch.is_some() { drawn } else { lift.since };
+                now.saturating_sub(from) >= TOUCH_WAIT
+            });
+            lift.drawn.get_or_insert(now);
+            // Until the lift, the press starts at a pressure of 0 as beside a resting pen, and not at
+            // the one that the press before it ended with.
+            if next.is_some()
+                && !(over && late)
+                && let Some(mut light) = pen.current().filter(|sample| sample.pressure > 0.0)
+            {
+                light.pressure = 0.0;
+                pen.set(Some(light));
+                lift.lightened = true;
             }
-            self.touching = lift.touch.is_some();
-            self.lift = None;
+            if over {
+                // A driver can end a press at a pressure above 0, and then no lift comes between two
+                // presses of the pen: a touch that lasts through the wait is the new press's own.
+                if lift.touch.is_some() && next.is_some() {
+                    contact = true;
+                    pen.set(lift.touch);
+                } else if lift.touch.is_none() && ((late && lift.lightened) || pen.current().is_some_and(|sample| sample.pressure > 0.0)) {
+                    // Neither a touch nor the lift came: the pen is gone, and the next press would
+                    // start at the pressure this one ended with. A pen that comes back reports above
+                    // the tablet before it touches.
+                    pen.set(None);
+                }
+                self.touching = lift.touch.is_some();
+            }
+            self.lift = (!over).then_some(lift);
         }
         if let Some(press) = &mut self.press {
             press.contact = contact;
@@ -345,9 +366,15 @@ pub fn set_used(used: bool) {
     with_host(|host| host.router.used = used);
 }
 
+/// The time on the clock of the router's waits, which never goes back.
+fn now() -> Duration {
+    static CLOCK: LazyLock<Instant> = LazyLock::new(Instant::now);
+    CLOCK.elapsed()
+}
+
 /// A mouse message that Windows did not make from a pen or a touch, from winit's message hook.
 pub fn mouse_message(message: u32, wparam: usize) {
-    with_host(|host| host.router.mouse_message(message, wparam));
+    with_host(|host| host.router.mouse_message(message, wparam, now()));
 }
 
 /// A pointer message of a pen, from winit's message hook ([`Router::pen_message`]).
@@ -363,13 +390,11 @@ pub fn writes() -> bool {
 /// Before each frame reads its input ([`Router::frame`]).
 #[cfg(all(windows, not(target_vendor = "win7")))]
 pub fn frame(raw: &egui::RawInput) {
-    static CLOCK: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
-    let now = CLOCK.elapsed();
     with_host(|host| {
         if let Some(touched) = refocused(&raw.events) {
             host.router.came_back(touched);
         }
-        host.router.frame(crate::windows_wintab::is_active(), now, host.driver.as_mut(), &host.pen);
+        host.router.frame(crate::windows_wintab::is_active(), now(), host.driver.as_mut(), &host.pen);
     });
 }
 
@@ -515,15 +540,15 @@ mod tests {
         }
 
         fn moved(&mut self, held: bool) {
-            self.router.mouse_message(WM_MOUSEMOVE, usize::from(held));
+            self.router.mouse_message(WM_MOUSEMOVE, usize::from(held), self.now);
         }
 
         fn down(&mut self) {
-            self.router.mouse_message(WM_LBUTTONDOWN, MK_LBUTTON);
+            self.router.mouse_message(WM_LBUTTONDOWN, MK_LBUTTON, self.now);
         }
 
         fn up(&mut self) {
-            self.router.mouse_message(WM_LBUTTONUP, 0);
+            self.router.mouse_message(WM_LBUTTONUP, 0, self.now);
         }
 
         /// A frame before which the driver queued pen readings at `pressures`; returns the pressure the
@@ -697,6 +722,79 @@ mod tests {
         rig.down();
         assert_eq!(rig.frame(&[]), Some(0.0), "so its press starts light");
         assert_eq!(rig.frame(&[0.4]), Some(0.4));
+    }
+
+    #[test]
+    fn the_wait_for_a_pens_lift_runs_from_its_release() {
+        // The release of a pen's stroke, which no frame has drawn yet.
+        let released = || {
+            let mut rig = Rig::reading();
+            rig.down();
+            rig.frame(&[0.5]);
+            rig.up();
+            rig
+        };
+        let mut rig = released();
+        rig.wait();
+        rig.down();
+        assert_eq!(rig.frame(&[]), Some(0.0), "this frame draws the stroke's end too");
+        assert_eq!(rig.frame(&[]), None, "the wait was over before the press");
+
+        let mut rig = released();
+        rig.now += TOUCH_WAIT / 2;
+        assert_eq!(rig.frame(&[]), Some(0.5), "this frame draws the release");
+        rig.now += TOUCH_WAIT / 2;
+        rig.down();
+        assert_eq!(rig.frame(&[]), None, "50 ms after the release, not after its frame");
+
+        let mut rig = released();
+        assert_eq!(rig.frame(&[]), Some(0.5));
+        rig.wait();
+        rig.down();
+        assert_eq!(rig.frame(&[]), None, "no frame ran as the wait ended");
+
+        let mut rig = released();
+        rig.wait();
+        assert_eq!(rig.frame(&[]), Some(0.5), "a slow frame still draws the release with the stroke's pressure");
+        assert_eq!(rig.frame(&[]), None, "the pen is gone");
+
+        let mut rig = released();
+        rig.now += TOUCH_WAIT / 2;
+        rig.moved(false);
+        assert_eq!(rig.frame(&[]), Some(0.5));
+        rig.now += TOUCH_WAIT / 2;
+        rig.down();
+        assert_eq!(rig.frame(&[]), None, "a move after the release does not start the wait again");
+    }
+
+    #[test]
+    fn a_press_within_the_wait_for_a_pens_lift_starts_light_for_its_own_wait() {
+        let mut rig = Rig::reading();
+        rig.down();
+        rig.frame(&[0.5]);
+        rig.up();
+        rig.frame(&[]);
+        rig.now += TOUCH_WAIT / 2;
+        rig.down();
+        assert_eq!(rig.frame(&[]), Some(0.0));
+        rig.now += TOUCH_WAIT / 2;
+        assert_eq!(rig.frame(&[]), Some(0.0), "50 ms after the release, the press may still be the pen's");
+        assert_eq!(rig.frame(&[0.3]), Some(0.3), "and it is");
+    }
+
+    #[test]
+    fn a_strokes_last_touch_read_by_a_slow_frame_waits_for_its_lift() {
+        let mut rig = Rig::reading();
+        rig.down();
+        rig.frame(&[0.5]);
+        rig.up();
+        rig.down();
+        rig.wait();
+        assert_eq!(rig.frame(&[0.4]), Some(0.0), "the stroke's last touch");
+        assert_eq!(rig.frame(&[]), Some(0.0), "its lift has not been read yet");
+        assert_eq!(rig.frame(&[0.0]), Some(0.0), "the lift");
+        rig.wait();
+        assert_eq!(rig.frame(&[]), None, "the mouse draws");
     }
 
     #[test]
