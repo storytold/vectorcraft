@@ -476,7 +476,7 @@ impl Files {
         // Read from its own handle: the text stays borrowed while `svg` may be given back.
         let text = svg.text.clone();
         let Ok(xml) = super::parse(&text) else { return Outcome::shown(Source::Svg(svg)) };
-        // Measured before the style cascade of `depth::height`, as an SVG image is when usvg
+        // Measured before `depth::height` matches the rules, as an SVG image is when usvg
         // reads it ([`Files::svg_tree`]), which then refuses one past the limits, within what the
         // linked SVG files measured before it left: past it, its links aren't read, and the
         // selector tests it made still count.
@@ -807,8 +807,8 @@ impl Files {
             return leave_out(&self.too_deep, true);
         }
         let xml = super::parse(text).ok()?;
-        // What usvg would make of it, measured as the SVG holding it is (`import`), before the
-        // style cascade of `depth::height`. Its elements and copied styles count while usvg reads
+        // What usvg would make of it, measured as the SVG holding it is (`import`), before
+        // `depth::height` matches its rules. Its elements and copied styles count while usvg reads
         // it and stay counted when it decodes. An image that is too deep is left out. An image
         // past the other limits causes the whole SVG to be refused. Selector tests count whether
         // or not the image is shown.

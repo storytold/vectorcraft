@@ -415,6 +415,25 @@ fn ids_repeated_in_a_text_hide_no_deep_masks() {
     assert!(matches!(result, Err(SvgError::TooDeep(cap)) if cap == most), "{:?}", result.err());
 }
 
+/// Masks chained under nested groups past the depth cap are found from a rule usvg drops (the import
+/// writes what it sets in the element's `style`), and from one a later rule doesn't override in usvg.
+/// Neither the masks nor the groups are too deep alone.
+#[test]
+fn links_set_by_rules_hide_no_deep_masks() {
+    let most = vectorcraft_svg::MAX_ELEMENT_DEPTH;
+    let file = |sheet: &str, n: usize| {
+        let masks: String = (0..n).map(|i| format!("<mask id='m{i}' mask='url(#m{})'/>", i + 1)).collect();
+        let (open, close) = ("<g>".repeat(n), "</g>".repeat(n));
+        svg(&format!("<style>{sheet}</style>{masks}{open}<rect class='a' width='9' height='9'/>{close}"))
+    };
+    assert!(import_with_report(&file(".b { mask: url(#m0) }", most / 2)).is_ok());
+    for sheet in [".a:not(.b) { mask: url(#m0) }", ".a { mask: url(#m0) !important } .a { mask: none !important }"] {
+        assert!(import_with_report(&file(sheet, 3)).is_ok(), "{sheet}");
+        let result = import_with_report(&file(sheet, most / 2));
+        assert!(matches!(result, Err(SvgError::TooDeep(cap)) if cap == most), "{sheet} {:?}", result.err());
+    }
+}
+
 const SVG_NS: &str = r#"xmlns="http://www.w3.org/2000/svg""#;
 
 /// An image showing `svg`, from a base64 data URL of type `mime` (none when empty).
