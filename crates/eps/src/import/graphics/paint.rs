@@ -184,7 +184,8 @@ impl Interp<'_> {
                 let n = base.n();
                 let i = comps.first().copied().unwrap_or(0.0).round().max(0.0) as usize;
                 let c = table.color(i, n).ok_or(PsError::Ps("rangecheck", "setcolor".into()))?;
-                Paint::solid(process(base, &c).unwrap_or(Color::BLACK))
+                // The base may be inks (PLRM 3rd ed., §4.8.4), whose color comes from their tint transform.
+                self.paint_of(base, &c)?
             }
             Space::Pattern(_) => Paint::None,
             s => Paint::solid(process(s, comps).unwrap_or(Color::BLACK)),

@@ -101,6 +101,37 @@ fn indexed_colors_come_from_a_string_or_a_procedure() {
     }
 }
 
+/// Over a Separation or DeviceN base the table holds tints (PLRM 3rd ed., §4.8.4): one ink links to
+/// its spot swatch, several take the color of the tint transform.
+#[test]
+fn indexed_colors_over_inks_go_through_the_tint_transform() {
+    let gold = "[/Separation (Gold) /DeviceCMYK { dup 0 exch 0.5 mul 0 }]";
+    for lookup in ["<00ff>", "{}"] {
+        let r = read(&format!("[/Indexed {gold} 1 {lookup}] setcolorspace 1 setcolor 0 0 9 9 rectfill"));
+        let full = Color::cmyk(1.0, 0.0, 0.5, 0.0);
+        let want = Paint::Solid { color: full, swatch: Some("Gold".into()), tint: 1.0 };
+        assert_eq!(fill(&objects(&r.document)[0]), Some(&want), "{lookup}");
+        let swatch = r.document.swatch("Gold").unwrap();
+        assert!(swatch.spot && swatch.paint.color() == Some(full), "{lookup}: {swatch:?}");
+    }
+    let r = read(
+        "[/Indexed [/DeviceN [/Cyan /Black] /DeviceCMYK { 0 0 3 -1 roll }] 1 <ff0000ff>] setcolorspace \
+         0 0 9 9 rectfill 1 setcolor 0 0 9 9 rectfill",
+    );
+    let fills: Vec<Paint> = objects(&r.document).iter().map(|n| fill(n).unwrap().clone()).collect();
+    assert_eq!(fills, [Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 1.0)].map(Paint::solid));
+}
+
+/// A tint transform that leaves too few values is the same error in an indexed space as in the inks'
+/// own.
+#[test]
+fn a_broken_tint_transform_is_an_error_under_an_indexed_space_too() {
+    let inks = "[/Separation (Gold) /DeviceCMYK { pop }]";
+    for space in [inks.to_string(), format!("[/Indexed {inks} 0 <ff>]")] {
+        assert_eq!(select(&space).0, Some("stackunderflow"), "{space}");
+    }
+}
+
 /// An index past the end of the table is a `rangecheck`, one too large to multiply included.
 #[test]
 fn an_index_past_the_table_is_refused() {
