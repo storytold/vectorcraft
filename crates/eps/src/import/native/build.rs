@@ -132,8 +132,20 @@ pub(super) fn build_on_page(data: &[u8], page: (f64, f64), unit: f64, names: ai:
     let in_units = |r: Option<Rect>, k: f64| k.is_finite() && k > 1.0 && fits(r, k) && !fits(r, 1.0);
     let scale = [unit, structure.canvas_scale].into_iter().find(|&k| in_units(board, k) || (!fits(board, 1.0) && in_units(art, k)));
     let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
-    let (mut doc, notes) =
-        build_weighing(structure, data, None, None, Page::Artboard, false, false, 1.0, &mut None, &mut ReadText::default(), &mut false, &mut false)?;
+    let (mut doc, notes) = build_weighing(
+        structure,
+        data,
+        None,
+        None,
+        Page::Artboard,
+        false,
+        false,
+        scale.unwrap_or(1.0),
+        &mut None,
+        &mut ReadText::default(),
+        &mut false,
+        &mut false,
+    )?;
     if let Some(k) = scale {
         // The graphic styles read from the file are drawn in its units too.
         scale_read_document(&mut doc, k, styles, own_size);
@@ -166,7 +178,7 @@ pub(super) fn build_without_page(
         return Err(structure);
     };
     let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
-    let built = build_weighing(structure, data, None, fonts, Page::Artboard, false, false, 1.0, &mut None, text, &mut false, &mut false).map(
+    let built = build_weighing(structure, data, None, fonts, Page::Artboard, false, false, scale, &mut None, text, &mut false, &mut false).map(
         |(mut doc, notes)| {
             if scale != 1.0 {
                 // The graphic styles read from the file are drawn in its units too.
@@ -443,6 +455,14 @@ impl<'a> SlotFonts<'a> {
     }
 }
 
+/// The scale of the text styles no type links, and of the Normal ones, in a document drawn `unit`
+/// times as large as its data: beside its page `visible` when that was scaled down to `small`, and
+/// without a page by the caller. The type keeps its lengths and is scaled by its matrix, so the named
+/// styles it links stay in the data's units; these are at the document's size.
+fn unlinked_scale(visible: Option<&Document>, small: Option<&Document>, unit: f64) -> f64 {
+    if visible.is_none() || small.is_some() { unit } else { 1.0 }
+}
+
 /// [`build_from`]. When the layers with their live envelopes don't draw as the page, and don't with
 /// the drawn art of every live envelope put back either, `free` is set to the envelopes of type
 /// (by their place among them, as read) that opened live and that the page doesn't hold against
@@ -452,7 +472,8 @@ impl<'a> SlotFonts<'a> {
 /// `visible` carries (see [`SlotFonts::make`]). `page_inks` is set when the page's notes on mixed
 /// inks can hold for the document: some of it is the page's type or art, the layers' own art
 /// loses inks that its colors mix ([`Structure::mixed_inks`]), or a placed file shows only its
-/// preview, which may lack mixed inks.
+/// preview, which may lack mixed inks. Without a page (`visible`), `unit` is the scale the caller
+/// draws the document at afterwards, which only the text styles take here.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_weighing(
     structure: Box<Structure>,
@@ -865,8 +886,9 @@ pub(super) fn build_weighing(
         });
         let character_scales = crate::import::ate::linked_own_scales(kept.clone().chain(in_symbols.clone()), true);
         let own_scales = crate::import::ate::linked_own_scales(kept.chain(in_symbols), false);
-        doc.char_styles = texts.character_style_defs(scale, &character_scales).into();
-        doc.para_styles = texts.paragraph_style_defs(scale, &own_scales).into();
+        let unlinked = unlinked_scale(visible, small.as_deref(), unit);
+        doc.char_styles = texts.character_style_defs(scale, &character_scales, unlinked).into();
+        doc.para_styles = texts.paragraph_style_defs(scale, &own_scales, unlinked).into();
     }
     // Once the page has had its say (an envelope may get its drawn art and hidden type back), the
     // assets follow the live envelopes left, and their type. Other steps take objects out (a blank

@@ -519,7 +519,10 @@ fn export_held_inner(
     w.unbaked_blends = unbaked_blends;
     w.own_meshes = own_meshes;
     w.symbol_doc = symbol_doc;
-    w.texts.canvas_scale = scale;
+    w.texts.set_para_styles(doc, scale);
+    if w.texts.loses_para_styles() {
+        w.warnings.push(writer::PARAGRAPH_STYLES.to_string());
+    }
     w.max_objects = max_objects;
     w.reserve_swatch_gradients();
     if scale == 1.0 {
@@ -535,6 +538,11 @@ fn export_held_inner(
         // solid fills and strokes have the same style both times.
         let held = writer::wraps_held(source, &styled, &mut |n| scale == 1.0 && w.object_style(n, n).is_some());
         w.wraps_held = held;
+    }
+    w.link_type_paints(&[&writer::in_styles(&doc.char_styles)]);
+    w.texts.set_char_styles(doc);
+    if w.texts.loses_char_styles() {
+        w.warnings.push(writer::CHARACTER_STYLES.to_string());
     }
     w.mask_canvas_scale = scale;
     for layer in &doc.layers {
