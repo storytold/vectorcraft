@@ -691,6 +691,9 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     doc.raster_effects.add_around = doc.raster_effects.add_around.clamp(0.0, vectorcraft_doc::rastersettings::MAX_ADD_AROUND);
     let mut depth_notes = vec![];
     doc.limit_depth_noting(&mut depth_notes);
+    if !depth_notes.is_empty() {
+        doc.forget_removed_objects();
+    }
     // Untrusted: ruler guide nodes only directly in layers, above their art (after the depth limit:
     // the walk recurses; before the canvas check, which takes a layer's first member as its
     // clipping path).
