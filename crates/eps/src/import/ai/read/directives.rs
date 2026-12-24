@@ -686,7 +686,6 @@ impl<'a> Reader<'a> {
         sub.subreader_depth = self.subreader_depth + 1;
         sub.symbol = Some(SymbolHead::default());
         sub.template = self.template;
-        sub.symbol_grown = if self.symbols_own_size { 1.0 } else { self.canvas_scale };
         // The gradients, art styles and patterns defined so far and the names given, lent.
         sub.gradients = std::mem::take(&mut self.gradients);
         sub.global_names = std::mem::take(&mut self.global_names);
@@ -738,7 +737,15 @@ impl<'a> Reader<'a> {
             && !sub.images_incomplete
             && sub.unread.is_empty()
             && sub.hidden_unread.is_empty()
-            && (head.pattern_space || !kids.iter().any(|n| paints_pattern(n, 0)));
+            && (head.pattern_space || !kids.iter().any(|n| paints_pattern(n, 0)))
+            // The steps a blend becomes at the scale the file declares are the symbol's art too.
+            && !kids.iter().any(|kid| {
+                sub.drawn_steps.at_scale(kid, self.declared_symbol_scale()).is_some_and(|n| {
+                    (holds_text_slot(&n, 0) && !holds_text_slot(kid, 0))
+                        || masks_with_text_slot(&n, 0)
+                        || (!head.pattern_space && paints_pattern(&n, 0))
+                })
+            });
         if !whole {
             let boxes = self.doc.symbol_boxes();
             let bounds = kids.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.visual_bounds_with(&boxes)));
@@ -762,7 +769,7 @@ impl<'a> Reader<'a> {
         let read_art = art;
         let mut art = self.doc.reid(&read_art);
         self.reid_masks(&mut art, 0);
-        self.remap_symbol_slots_and_styles(&read_art, &art, &mut sub);
+        self.remap_symbol_ids(&read_art, &art, &mut sub, head.pattern_space);
         let named = self.unique_symbol_name(if name.is_empty() { "Symbol" } else { &name });
         self.doc.symbols.push(Symbol { name: named.clone(), art: Arc::new(art), dynamic });
         if let Some(reg) = registration.and_then(symbol_registration) {
@@ -784,6 +791,12 @@ impl<'a> Reader<'a> {
         for w in &sub.warnings {
             self.warn(w);
         }
+    }
+
+    /// How many times as large the symbols' art is by the scale the file declares, which isn't always
+    /// the one its page is at.
+    pub(super) fn declared_symbol_scale(&self) -> f64 {
+        if self.symbols_own_size { 1.0 } else { self.canvas_scale }
     }
 
     /// Takes out the symbols read whose art holds type that a large canvas scale leaves unscaled
@@ -811,14 +824,31 @@ impl<'a> Reader<'a> {
         self.symbol_scale().is_some() && self.doc.symbols.iter().any(|s| holds_text_slot(&s.art, 0))
     }
 
-    /// Keeps a symbol's text slot names and frames and its graphic style links under their ids in the
-    /// document.
-    fn remap_symbol_slots_and_styles(&mut self, read_art: &Node, art: &Node, sub: &mut Reader<'_>) {
-        if sub.style_links.is_empty() && sub.slot_names.is_empty() && sub.slot_frames.is_empty() {
+    /// Keeps a symbol's text slot names and frames, the drawn steps of its live blends and its graphic
+    /// style links under their ids in the document. Drawn steps that a symbol's art couldn't have
+    /// ([`Self::define_symbol`]: a text slot, or a pattern without `pattern_space`) aren't kept.
+    fn remap_symbol_ids(&mut self, read_art: &Node, art: &Node, sub: &mut Reader<'_>, pattern_space: bool) {
+        if sub.style_links.is_empty() && sub.slot_names.is_empty() && sub.slot_frames.is_empty() && sub.drawn_steps.is_empty() {
             return;
         }
         let mut ids = HashMap::new();
         pair_ids(read_art, art, &mut ids, 0);
+        for (blend, steps) in std::mem::take(&mut sub.drawn_steps).into_last_read_first() {
+            let Some(blend) = ids.get(&blend).copied() else { continue };
+            if steps.iter().any(|n| holds_text_slot(n, 0) || masks_with_text_slot(n, 0) || (!pattern_space && paints_pattern(n, 0))) {
+                continue;
+            }
+            let copies = steps
+                .iter()
+                .map(|step| {
+                    let mut copy = self.doc.reid(step);
+                    self.reid_masks(&mut copy, 0);
+                    pair_ids(step, &copy, &mut ids, 0);
+                    Arc::new(copy)
+                })
+                .collect();
+            self.drawn_steps.insert(blend, copies);
+        }
         self.slot_names.extend(sub.slot_names.drain().filter_map(|(id, name)| Some((*ids.get(&id)?, name))));
         self.slot_frames.extend(sub.slot_frames.drain().filter_map(|(id, path)| Some((*ids.get(&id)?, path))));
         let room = MAX_NODES.saturating_sub(self.style_links.len());

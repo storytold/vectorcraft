@@ -931,17 +931,16 @@ fn use_symbols(
     if !doc.symbols.is_empty() {
         return;
     }
-    let Some(ai::Symbols { symbols, images, swatches, canvas_scale, own_size, mut blends_drawn }) = ai::symbols(data, doc, names) else { return };
-    let (mut symbols, registrations): (Vec<_>, Vec<_>) = symbols.into_iter().unzip();
-    let k = match page {
-        _ if own_size => None,
-        LibraryPage::Eps(_) => Some(canvas_scale),
-        LibraryPage::Pdf { unit, boards, trim } => data_scale(doc, unit, canvas_scale, boards, trim.and_then(|t| t.sizes.as_deref())),
+    let page_scale = |canvas: f64| match page {
+        LibraryPage::Eps(_) => Some(canvas),
+        LibraryPage::Pdf { unit, boards, trim } => data_scale(doc, unit, canvas, boards, trim.and_then(|t| t.sizes.as_deref())),
     };
-    if let Some(k) = k {
+    let Some(ai::Symbols { symbols, images, swatches, scale, mut blends_drawn }) = ai::symbols(data, doc, names, page_scale) else { return };
+    let (mut symbols, registrations): (Vec<_>, Vec<_>) = symbols.into_iter().unzip();
+    if let Some(k) = scale {
         let mut left = ai::MAX_RESCALED_OBJECTS;
         for symbol in &mut symbols {
-            // The art takes new ids below.
+            // A blend whose drawn steps weren't kept. The art takes new ids below.
             blends_drawn |= ai::keep_rescaled_steps(&mut symbol.art, k, &mut left, &mut Node::clone);
         }
         scale_symbol_art(&mut symbols, k);

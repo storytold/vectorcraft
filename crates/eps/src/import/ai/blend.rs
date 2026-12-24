@@ -169,9 +169,15 @@ pub(crate) fn same_steps_scaled(blend: &NodeKind, k: f64) -> bool {
     if k == 1.0 || matches!(spec.spacing, BlendSpacing::Steps(_)) {
         return true;
     }
+    steps_scaled(blend, k) == blend_steps(keys, spec)
+}
+
+/// The steps `blend` makes between each pair of its keys when it is drawn `k` times as large; none
+/// for another kind of object.
+fn steps_scaled(blend: &NodeKind, k: f64) -> Vec<usize> {
     let mut scaled = Node::new(NodeId(0), blend.clone());
     crate::import::scale_art(&mut scaled, k);
-    matches!(&scaled.kind, NodeKind::Blend { children, spec: at } if blend_steps(children, at) == blend_steps(keys, spec))
+    if let NodeKind::Blend { children, spec } = &scaled.kind { blend_steps(children, spec) } else { vec![] }
 }
 
 /// Make each live blend in `n` (opacity masks included) that would make another number of steps when
@@ -401,6 +407,29 @@ impl DrawnSteps {
         }
     }
 
+    /// Are there none?
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Remember `steps` for the live blend `blend`.
+    pub(super) fn insert(&mut self, blend: NodeId, steps: Vec<Arc<Node>>) {
+        self.0.insert(blend, steps);
+    }
+
+    /// The blends with their steps, the last one read first: a blend that is in the steps of another
+    /// was read before it, so it comes after it.
+    pub(super) fn into_last_read_first(self) -> Vec<(NodeId, Vec<Arc<Node>>)> {
+        let mut all: Vec<_> = self.0.into_iter().collect();
+        all.sort_unstable_by_key(|(blend, _)| std::cmp::Reverse(*blend));
+        all
+    }
+
+    /// Forget the steps of the blends that `keep` turns down.
+    pub(super) fn retain(&mut self, keep: impl Fn(&[Arc<Node>]) -> bool) {
+        self.0.retain(|_, steps| keep(steps));
+    }
+
     /// The remembered steps: what is done to the document's objects once they are all read is done to
     /// these too.
     pub(super) fn objects(&self) -> impl Iterator<Item = &Arc<Node>> {
@@ -412,20 +441,34 @@ impl DrawnSteps {
         self.0.values_mut().flatten()
     }
 
+    /// `n`, art of a symbol, with the steps its blends become when it is drawn `k` times as large
+    /// ([`Self::put_back`]); `None` when none does.
+    pub(super) fn at_scale(&self, n: &Node, k: f64) -> Option<Arc<Node>> {
+        if self.0.is_empty() || k == 1.0 {
+            return None;
+        }
+        let mut art = Arc::new(n.clone());
+        self.put_back([&mut art], k, false).then_some(art)
+    }
+
     /// The blends of `art` that would make another number of steps when it is drawn `k` times as
     /// large ([`same_steps_scaled`]) are their drawn steps again, under their ids; to be called
-    /// before it is drawn so. With `own_size` (data VectorCraft wrote), the art of a mask that doesn't
-    /// move with its object is at its size already, unless it is marked as compact. Is there one? The
-    /// steps are as the file nests them: the caller holds the document to its caps after.
+    /// before it is drawn so. So is a blend whose count changes with its keys, when a blend among them
+    /// is its steps again. With `own_size` (the layers of data VectorCraft wrote), the art of a mask
+    /// that doesn't move with its object is at its size already, unless it is marked as compact. Is
+    /// there one? The steps are as the file nests them: the caller holds the document to its caps after.
     pub(crate) fn put_back<'a>(&self, art: impl IntoIterator<Item = &'a mut Arc<Node>>, k: f64, own_size: bool) -> bool {
-        // `at`: how many times as large `n` is drawn; `k`: the layers and the masks that scale.
+        fn walk_children(n: &mut Node, steps: &HashMap<NodeId, Vec<Arc<Node>>>, at: f64, all: (f64, bool)) -> bool {
+            let mut back = false;
+            for c in n.children_mut().into_iter().flatten() {
+                back |= walk(c, steps, at, all);
+            }
+            back
+        }
+        // `at`: how many times as large `n` is drawn; `k`: the art and the masks that scale.
         fn walk(n: &mut Arc<Node>, steps: &HashMap<NodeId, Vec<Arc<Node>>>, at: f64, (k, own_size): (f64, bool)) -> bool {
             let n = Arc::make_mut(n);
-            let drawn = steps.get(&n.id).filter(|_| !same_steps_scaled(&n.kind, at));
-            let mut back = drawn.is_some();
-            if let Some(children) = drawn {
-                n.kind = NodeKind::Group { children: children.clone(), clip: false };
-            }
+            let mut back = false;
             if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
                 let at = match mask.linked {
                     true => at,
@@ -434,12 +477,23 @@ impl DrawnSteps {
                 };
                 back |= walk(&mut mask.art, steps, at, (k, own_size));
             }
-            for c in n.children_mut().into_iter().flatten() {
-                back |= walk(c, steps, at, (k, own_size));
+            let drawn = steps.get(&n.id).filter(|_| matches!(n.kind, NodeKind::Blend { .. }));
+            let Some(drawn) = drawn else { return walk_children(n, steps, at, (k, own_size)) || back };
+            if same_steps_scaled(&n.kind, at) {
+                let between = steps_scaled(&n.kind, 1.0);
+                if !walk_children(n, steps, at, (k, own_size)) {
+                    return back;
+                }
+                // With its new keys it still makes the steps drawn, between each pair and at both sizes.
+                if steps_scaled(&n.kind, 1.0) == between && steps_scaled(&n.kind, at) == between {
+                    return true;
+                }
             }
-            back
+            n.kind = NodeKind::Group { children: drawn.clone(), clip: false };
+            walk_children(n, steps, at, (k, own_size));
+            true
         }
-        if self.0.is_empty() || k == 1.0 {
+        if self.0.is_empty() || k == 1.0 || !(k.is_finite() && k > 0.0) {
             return false;
         }
         let mut back = false;

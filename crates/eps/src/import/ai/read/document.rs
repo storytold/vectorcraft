@@ -669,10 +669,8 @@ pub struct Symbols {
     /// The global and spot colors the symbols' art is linked to, as swatches, as [`read`] adds
     /// them to a document read from the layers.
     pub swatches: Vec<Swatch>,
-    /// The data's declared large canvas scale (1 when it declares none), not applied to the art.
-    pub canvas_scale: f64,
-    /// [`Structure::symbols_own_size`].
-    pub own_size: bool,
+    /// How many times as large the art is to be drawn, which it isn't yet; `None`: it is at its size.
+    pub scale: Option<f64>,
     /// A symbol holds a blend that kept its drawn steps.
     pub blends_drawn: bool,
 }
@@ -681,8 +679,11 @@ pub struct Symbols {
 /// has none), as [`read`] makes them: in the symbol list's order, without those that hold an
 /// instance of a symbol the data doesn't define, and with links to graphic styles kept in `visible`.
 /// The symbols are those defined before reading stops and before the first layer; `None` when there
-/// are none. `names` reads their names and keeps the notes on those it brings in.
-pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Option<Symbols> {
+/// are none. `names` reads their names and keeps the notes on those it brings in. `scale`: how many
+/// times as large their art is to be drawn, from the data's declared large canvas scale (1 when it
+/// declares none); their blends that would then make another number of steps are their drawn steps.
+/// It isn't asked for data VectorCraft wrote, whose symbols are at their own size.
+pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names, scale: impl FnOnce(f64) -> Option<f64>) -> Option<Symbols> {
     crate::import::ai::find(data, b"BeginSymbol")?;
     let mut r = Reader::with_names(data, names.encoding);
     r.defs_only = true;
@@ -693,6 +694,8 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
     if r.doc.symbols.is_empty() {
         return None;
     }
+    let scale = if r.symbols_own_size { None } else { scale(r.canvas_scale) };
+    let steps_back = scale.is_some_and(|k| r.drawn_steps.put_back(r.doc.symbols.iter_mut().map(|s| &mut s.art), k, false));
     let space = r.ensure_space();
     let (styles, mut ids, _) = r.graphic_styles(space);
     ids.retain(|name, id| visible.graphic_style_by_id(*id).is_some_and(|style| style.name == *name));
@@ -733,8 +736,8 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
         .chain(art_names(symbols.iter().map(|(s, _)| &*s.art)))
         .collect();
     names.absorb_among(std::mem::take(&mut r.names), &used);
-    let blends_drawn = symbols.iter().any(|(s, _)| r.symbol_blends_drawn.contains(&s.name));
-    Some(Symbols { symbols, images, swatches, canvas_scale: r.canvas_scale, own_size: r.symbols_own_size, blends_drawn })
+    let blends_drawn = steps_back || symbols.iter().any(|(s, _)| r.symbol_blends_drawn.contains(&s.name));
+    Some(Symbols { symbols, images, swatches, scale, blends_drawn })
 }
 
 impl Reader<'_> {
@@ -1273,9 +1276,11 @@ impl<'a> Reader<'a> {
     }
 
     /// Draw the symbols of `doc` `k` times as large, their instances staying as large as they were
-    /// ([`crate::import::scale_read_symbols`]), those in the remembered drawn steps of blends too.
+    /// ([`crate::import::scale_read_symbols`]), those in the remembered drawn steps of blends too. The
+    /// blends of the symbols that would then make another number of steps are their drawn steps again.
     fn scale_symbols(&mut self, doc: &mut Document, k: f64) {
-        if crate::import::scale_read_symbols(doc, k) {
+        let back = self.drawn_steps.put_back(doc.symbols.iter_mut().map(|s| &mut s.art), k, false);
+        if crate::import::scale_read_symbols(doc, k) || back {
             self.warn(crate::import::ai::blend::DRAWN);
         }
         for step in self.drawn_steps.objects_mut() {
