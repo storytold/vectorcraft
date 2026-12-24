@@ -1042,7 +1042,15 @@ the suite) keep the agent to the folders you give it:
   Home screen's Recent Files list.
 - `ui.menu.list` lists Type › Recent Fonts with one `type.recentFontN` row for each font in the recent list, at most
   Preferences › Type › Number of Recent Fonts (`recentFontsCount`), and no rows for the unused slots. While the list is
-  empty, the submenu holds one disabled `No Recent Fonts` row that runs no command.
+  empty, the submenu holds one disabled `No Recent Fonts` row that runs no command. A font given to `text.setStyle`,
+  `text.setRangeStyle` or `text.keepFont` joins the list only when some characters take it, which the reply's
+  `fontChanged` tells. It is false when they are already set in that family, whatever their style. It is also false when
+  Missing Glyph Protection keeps characters in their earlier font and the new font draws none of the others, such as
+  spaces, line breaks and characters that neither font has. Empty text set in another family counts as taking the font,
+  since text typed there is then set in it, unless the protection kept characters of other type the same command styles
+  and the font draws none of them. A font given to `text.newTypeStyle` joins the list when new type was set in another
+  family. The steps of a `command.batch` follow the same rules in the order they ran, except with `discard: true`, which
+  lists no font. Fonts set by a script, a panel plug-in or `action.batch` do not join the list.
 - `ui_inspect` (the control channel's `ui.inspect`) leaves out the paths outside the read roots: in `opening`, the
   documents still being read; in `ui.recent_files`, the recent files; a library panel's `path` in `ui.library_panels`;
   in a recorded action's steps in `ui.action_sets`, also in a batch step's commands, the `path`, `paths`, `file`,

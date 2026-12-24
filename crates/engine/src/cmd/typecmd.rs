@@ -145,7 +145,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Character",
             [],
             None,
-            "{ids?|id?, font?, style? (font alone: the style is kept when the new family has it, else its closest), size?: pt 0.1..1296 (outside it: an error), leading?: pt|\"auto\", keepLineGap?: bool = false (true: Dynamic Text (Block) keeps the frame's line gap, as Reset Panel does), tracking?: 1/1000 em, justify?: \"auto\" (the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyLeft\"|\"justifyCenter\"|\"justifyRight\"|\"justifyAll\", keepPosition?: bool = false (with justify, true: point type moves so the longest of all its lines stays where it is, instead of staying on its anchor; the other attributes of the call change the type about its anchor first; area type and type on a path are only aligned; the keepPointTypeInPlace preference is not read here), fill?: colour|\"none\", stroke?: colour|\"none\" (characters without a stroke weight get 1 pt; #rrggbbaa and #rgba are refused in both), keepModel?: bool (fill and stroke, as paint.setFill), strokeWidth?: pt (the character stroke's weight, in document points as stroke.set), features?: [\"dlig\", \"-liga\", \"salt=2\", …] OpenType (swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom and aalt take the font's alternate number as `tag=N`, N 0–65535: \"salt=2\" draws the second alternate of each glyph that has one, \"salt\" is \"salt=1\", \"-salt\" and \"salt=0\" are off; \"hkna\" is H or V Style, kana in the font's forms for the writing direction, shaped as `vkna` in vertical type, and \"ital\" is Roman Italics, half-width alphanumerics in the font's italic forms, both on or off only), featureChanges?: [\"tnum\", \"-onum\", \"salt=2\", …] (OpenType features turned on, or with - off, on top of each character's own, a value replacing the feature's last one; its other features are kept), start?: byte, end?: byte} (size/leading are document points after object scaling; on area type with Dynamic Text (Block) on, a leading change sets the frame's line gap (text.areaOptions lineGap) to the new leading less the size of the first character changed, within -1296..1296 pt, so every line spreads or tightens by the change, unless keepLineGap is true; with a range: the character attributes style that range and justify the paragraphs it touches; without: all the text; no undo step when no character, paragraph or graph label style changes) → {ids, overflow?: [id…] (area type and type on a path whose text no longer fits; left out when all fits), warning?: text (the font or style set isn't available: its type is drawn in the fallback font or the family's closest style)}",
+            "{ids?|id?, font?, style? (font alone: the style is kept when the new family has it, else its closest), size?: pt 0.1..1296 (outside it: an error), leading?: pt|\"auto\", keepLineGap?: bool = false (true: Dynamic Text (Block) keeps the frame's line gap, as Reset Panel does), tracking?: 1/1000 em, justify?: \"auto\" (the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyLeft\"|\"justifyCenter\"|\"justifyRight\"|\"justifyAll\", keepPosition?: bool = false (with justify, true: point type moves so the longest of all its lines stays where it is, instead of staying on its anchor; the other attributes of the call change the type about its anchor first; area type and type on a path are only aligned; the keepPointTypeInPlace preference is not read here), fill?: colour|\"none\", stroke?: colour|\"none\" (characters without a stroke weight get 1 pt; #rrggbbaa and #rgba are refused in both), keepModel?: bool (fill and stroke, as paint.setFill), strokeWidth?: pt (the character stroke's weight, in document points as stroke.set), features?: [\"dlig\", \"-liga\", \"salt=2\", …] OpenType (swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom and aalt take the font's alternate number as `tag=N`, N 0–65535: \"salt=2\" draws the second alternate of each glyph that has one, \"salt\" is \"salt=1\", \"-salt\" and \"salt=0\" are off; \"hkna\" is H or V Style, kana in the font's forms for the writing direction, shaped as `vkna` in vertical type, and \"ital\" is Roman Italics, half-width alphanumerics in the font's italic forms, both on or off only), featureChanges?: [\"tnum\", \"-onum\", \"salt=2\", …] (OpenType features turned on, or with - off, on top of each character's own, a value replacing the feature's last one; its other features are kept), start?: byte, end?: byte} (size/leading are document points after object scaling; on area type with Dynamic Text (Block) on, a leading change sets the frame's line gap (text.areaOptions lineGap) to the new leading less the size of the first character changed, within -1296..1296 pt, so every line spreads or tightens by the change, unless keepLineGap is true; with a range: the character attributes style that range and justify the paragraphs it touches; without: all the text; no undo step when no character, paragraph or graph label style changes) → {ids, overflow?: [id…] (area type and type on a path whose text no longer fits; left out when all fits), fontChanged?: bool (with font: whether any characters, or empty text, took that family; false when they had it already, whatever their style, or when Missing Glyph Protection kept some in their earlier font and the new font draws none of the others), warning?: text (the font or style set isn't available: its type is drawn in the fallback font or the family's closest style)}",
             has_doc,
             set_style
         ),
@@ -1607,6 +1607,7 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
     let protect = s.prefs.missing_glyph_protection && (font.is_some() || style.is_some());
     // The fonts the styled characters are set in, for the warning.
     let mut set = std::collections::BTreeSet::new();
+    let mut taken = super::textedit::FamilyTaken::default();
     // Attributes the characters already have are no undo step.
     edit_if_nodes_changed(s, "Character", &ids, |d| {
         for id in &ids {
@@ -1615,7 +1616,7 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
             let leading = leading.map(|v| v.map(|v| local_type_value(t, v, (0.1, 5000.0), false, C)).transpose()).transpose()?;
             // The stroke weight is in document points, as stroke.set gives it; the character stroke is drawn in text space.
             let k = stroke_weight.char_scale(t, C)?;
-            let before = protect.then(|| t.as_ref().clone());
+            let before = (font.is_some() || style.is_some()).then(|| t.as_ref().clone());
             style_chars(t, range, |st| {
                 change_font(st, font.as_deref(), style.as_deref());
                 if let Some(v) = size {
@@ -1647,8 +1648,9 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
                     st.features = super::textedit::change_features(&st.features, c);
                 }
             });
-            let kept = before.map(|before| super::textedit::protect_missing_glyphs(&before, t)).unwrap_or_default();
-            if font.is_some() || style.is_some() {
+            if let Some(before) = before {
+                let kept = if protect { super::textedit::protect_missing_glyphs(&before, t) } else { Vec::new() };
+                taken.add(&before.runs, t, &kept);
                 // All the text: every run, the one run of empty text included. Characters that kept their font aren't the
                 // command's.
                 let styled = match range {
@@ -1732,6 +1734,9 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(((), labels_changed))
     })?;
     let mut out = with_overflow(s, &ids, json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }));
+    if font.is_some() {
+        out["fontChanged"] = json!(taken.any());
+    }
     if let Some(w) = super::fonts::set_font_warning(set) {
         out["warning"] = json!(w);
     }
