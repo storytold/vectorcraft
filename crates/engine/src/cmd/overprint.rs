@@ -272,8 +272,8 @@ fn keep_on_graphs(d: &mut Document, fill: bool, on: bool, written: &[(NodeId, us
 
 /// Run `run` on `d` over `roots`, an edit that sets the overprint of fills and strokes by their paint (it returns how many
 /// objects it changed), then store on their graphs the overprint it changed on the series marks, graph lines and graph
-/// labels among `roots` and inside them. Only what shows the paint its graph keeps counts: a mark that still shows an
-/// older paint would give its overprint to a paint the edit did not look at.
+/// labels among `roots` and inside them. Only a fill or stroke that shows the paint its graph keeps counts: one that still
+/// shows an older paint would give its overprint to a paint the edit did not look at.
 pub(super) fn keeping_graph_overprint(d: &mut Document, roots: &[NodeId], run: impl FnOnce(&mut Document) -> usize) -> usize {
     let marks = super::graph::series_marks_in(d, roots);
     let labels = super::graph::labels_in(d, roots);
@@ -283,9 +283,7 @@ pub(super) fn keeping_graph_overprint(d: &mut Document, roots: &[NodeId], run: i
         let marks = super::appearance::series_children_in_paint_order(d, &marks);
         let rows = super::graph::rows_showing_series_paint(d, super::appearance::top_overprint_changed(&before, d, &marks));
         super::graph::capture_series_overprint(d, &rows);
-        let labels = super::graph::labels_showing_kept_paint(d, &labels);
-        super::graph::capture_label_changes(&before, d, &labels, false, None);
-        super::graph::capture_label_overprint(d, &super::appearance::top_overprint_changed(&before, d, &labels));
+        super::graph::capture_label_overprint_changes(before, d, &labels);
     }
     n
 }

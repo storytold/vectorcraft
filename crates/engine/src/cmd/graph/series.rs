@@ -1606,7 +1606,10 @@ fn keep_rows(kept: vectorcraft_doc::LabelRows, shown: vectorcraft_doc::LabelRows
 /// taken from the line: `None` when that is how the graph draws them with no kept rows.
 fn line_rows_after(slot: Option<&vectorcraft_doc::LabelRows>, line: Line, n: &Node, keep: Keep) -> Option<vectorcraft_doc::LabelRows> {
     let shown = label_rows(n).unwrap_or_default();
-    let rows = keep_rows(slot.cloned().unwrap_or_else(|| line.default_rows()), shown, keep);
+    let mut rows = keep_rows(slot.cloned().unwrap_or_else(|| line.default_rows()), shown, keep);
+    if keep != Keep::Object {
+        drop_unpainted_overprint(&mut rows.paint);
+    }
     (rows != line.default_rows()).then_some(rows)
 }
 
@@ -1823,7 +1826,7 @@ fn first_paint(kept: &Option<Paint>, new: &Option<Paint>) -> bool {
     kept.as_ref().is_none_or(Paint::is_none) && new.as_ref().is_some_and(|p| !p.is_none())
 }
 
-/// Keep no overprint for a kept graph line row that has no paint: no edit of the overprint would reach it.
+/// Keep no overprint for a kept graph label or line row that has no paint: no edit of the overprint would reach it.
 fn drop_unpainted_overprint(kept: &mut vectorcraft_doc::SeriesPaint) {
     kept.fill_overprint &= kept.fill.as_ref().is_some_and(|p| !p.is_none());
     kept.stroke_overprint &= kept.stroke.as_ref().is_some_and(|p| !p.is_none());
@@ -1899,7 +1902,9 @@ pub(crate) fn capture_label_overprint(doc: &mut Document, edited: &[(NodeId, boo
         };
         let Some(kept) = slot.as_mut().map(|rows| &mut rows.paint) else { continue };
         let (row, flag) = if fill { (&kept.fill, &mut kept.fill_overprint) } else { (&kept.stroke, &mut kept.stroke_overprint) };
-        if row.is_some() && *flag != on {
+        // The overprint of a row without paint is not kept ([`drop_unpainted_overprint`]).
+        let on = on && row.as_ref().is_some_and(|p| !p.is_none());
+        if *flag != on {
             *flag = on;
             changed = true;
         }
@@ -1909,21 +1914,23 @@ pub(crate) fn capture_label_overprint(doc: &mut Document, edited: &[(NodeId, boo
 
 /// Whether `shown`, a paint on graph art, is the paint `kept` that its graph keeps for it, gradients without their
 /// placement, which follows the art's box. The default black and grays a graph draws with are RGB in every document, and
-/// Document Color Mode converts only the shown ones to CMYK: those count as the same paint ([`is_converted`]).
+/// Document Color Mode and Convert to Grayscale convert only the shown ones: those count as the same paint
+/// ([`is_converted`]).
 fn is_kept_paint(kept: &Paint, shown: &Paint) -> bool {
     crate::cmd::gradient::unplaced(kept) == crate::cmd::gradient::unplaced(shown) || is_converted(kept, shown)
 }
 
-/// Is `shown` the RGB color `kept` converted to CMYK, through the CMYK profile or on the black plate only?
+/// Is `shown` the RGB color `kept` converted to CMYK, through the CMYK profile or on the black plate only, or to grayscale?
 fn is_converted(kept: &Paint, shown: &Paint) -> bool {
     use vectorcraft_color::cms::{self, Model};
     // The black ink of a black converted by a color profile is below 100%.
     const MIN_K: f32 = 0.85;
-    let (Paint::Solid { color: kept @ Color::Rgb { .. }, swatch: None, .. }, Paint::Solid { color: shown @ Color::Cmyk { .. }, swatch: None, .. }) =
-        (kept, shown)
-    else {
+    let (Paint::Solid { color: kept @ Color::Rgb { .. }, swatch: None, .. }, Paint::Solid { color: shown, swatch: None, .. }) = (kept, shown) else {
         return false;
     };
+    if let Color::Gray { k } = shown {
+        return matches!(kept.in_model(Model::Gray), Color::Gray { k: converted } if (k - converted).abs() < 0.005);
+    }
     if *kept == Color::BLACK && vectorcraft_doc::overprint::is_black_ink(shown, MIN_K, true) {
         return true;
     }
@@ -1965,43 +1972,97 @@ pub(crate) fn rows_showing_series_paint(doc: &Document, mut rows: Vec<(NodeId, b
     rows
 }
 
-/// The graph labels and graph lines among `ids` that show the paints their kind keeps, on the characters and on the object
-/// rows; a kind that keeps none shows its default ones. On a graph that colors its legend labels itself
-/// ([`picks_legend_fill`]), the ones it paints white are left out: they never overprint.
-pub(crate) fn labels_showing_kept_paint(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
-    let same =
-        |kept: &Option<Paint>, shown: &Option<Paint>| is_kept_paint(kept.as_ref().unwrap_or(&Paint::None), shown.as_ref().unwrap_or(&Paint::None));
-    let same_rows = |kept: Option<&vectorcraft_doc::LabelRows>, n: &Node| {
-        kept.is_none_or(|kept| {
-            let shown = label_rows(n).unwrap_or_default().paint;
-            same(&kept.paint.fill, &shown.fill) && same(&kept.paint.stroke, &shown.stroke)
-        })
-    };
+/// The paints of a graph label or graph line that are not the ones its kind keeps ([`stale_paints`]), the fill and then the
+/// stroke.
+#[derive(Default)]
+struct StalePaints {
+    /// The paint of the topmost visible object row of that kind.
+    rows: [bool; 2],
+    /// The paint of the characters, when any of them shows another one. The white that a graph gives a legend label itself
+    /// ([`picks_legend_fill`]) counts as another fill.
+    characters: [bool; 2],
+}
+
+/// Which paints of graph label or graph line `id` its kind does not keep; a kind that keeps none is drawn with its default
+/// ones. `None`: neither a graph label nor a graph line. `own` holds the labels of the graphs looked at so far.
+fn stale_paints(doc: &Document, id: NodeId, own: &mut HashMap<NodeId, HashMap<NodeId, Role>>) -> Option<StalePaints> {
+    let n = doc.node(id)?;
     let spec = |graph: NodeId| doc.node(graph).and_then(|g| g.extras().graph.as_deref());
-    let mut own = HashMap::new();
-    let mut shows_kept = |id: NodeId| -> Option<bool> {
-        let n = doc.node(id)?;
-        if let Some((graph, line)) = graph_line(doc, id) {
-            return Some(same_rows(kept_line_rows(&spec(graph)?.label_styles, line), n));
-        }
-        let (graph, role) = graph_label_of(doc, id, &mut own)?;
-        let g = spec(graph)?;
-        let NodeKind::Text(t) = &n.kind else { return None };
-        let l = &g.label_styles;
-        let (style, rows) = match role {
-            Role::Value => (&l.values, &l.values_rows),
-            Role::Category => (&l.categories, &l.categories_rows),
-            Role::Legend => (&l.legend, &l.legend_rows),
-        };
-        // White in any color mode: Document Color Mode converts the white the graph gave them.
-        let white = |fill: &Paint| vectorcraft_doc::overprint::is_paper_white(fill, &std::collections::BTreeSet::new());
-        let whitened = role == Role::Legend && picks_legend_fill(g) && t.runs.iter().any(|r| white(&r.style.fill));
-        let characters = style
-            .as_ref()
-            .is_none_or(|kept| t.runs.iter().all(|r| is_kept_paint(&kept.fill, &r.style.fill) && is_kept_paint(&kept.stroke, &r.style.stroke)));
-        Some(!whitened && characters && same_rows(rows.as_ref(), n))
+    let stale_rows = |kept: vectorcraft_doc::LabelRows| {
+        let shown = label_rows(n).unwrap_or_default().paint;
+        [(kept.paint.fill, shown.fill), (kept.paint.stroke, shown.stroke)]
+            .map(|(kept, shown)| !is_kept_paint(kept.as_ref().unwrap_or(&Paint::None), shown.as_ref().unwrap_or(&Paint::None)))
     };
-    ids.iter().copied().filter(|id| shows_kept(*id) == Some(true)).collect()
+    if let Some((graph, line)) = graph_line(doc, id) {
+        let kept = kept_line_rows(&spec(graph)?.label_styles, line).cloned().unwrap_or_else(|| line.default_rows());
+        return Some(StalePaints { rows: stale_rows(kept), ..Default::default() });
+    }
+    let (graph, role) = graph_label_of(doc, id, own)?;
+    let g = spec(graph)?;
+    let NodeKind::Text(t) = &n.kind else { return None };
+    let l = &g.label_styles;
+    let rows = match role {
+        Role::Value => &l.values_rows,
+        Role::Category => &l.categories_rows,
+        Role::Legend => &l.legend_rows,
+    };
+    let style = label_style(l, role);
+    // White in any color mode: Document Color Mode converts the white the graph gave them.
+    let white = |fill: &Paint| vectorcraft_doc::overprint::is_paper_white(fill, &std::collections::BTreeSet::new());
+    let whitens = role == Role::Legend && picks_legend_fill(g);
+    let characters = [
+        t.runs.iter().any(|r| !is_kept_paint(&style.fill, &r.style.fill) || (whitens && white(&r.style.fill))),
+        t.runs.iter().any(|r| !is_kept_paint(&style.stroke, &r.style.stroke)),
+    ];
+    Some(StalePaints { rows: stale_rows(rows.clone().unwrap_or_default()), characters })
+}
+
+/// Keep for every graph label and graph line of their kind the overprint that an edit changed on those among `ids`
+/// (`before`: the document before the edit, which set overprint only). Each fill and stroke, on the characters and on the
+/// object rows, counts only when it shows the paint its kind keeps: another one, left from before the kind took its paint,
+/// would give its overprint to a paint the edit did not look at. On a graph that colors its legend labels itself
+/// ([`picks_legend_fill`]), the fill of the ones it paints white does not count either: those never overprint.
+pub(crate) fn capture_label_overprint_changes(mut before: Document, doc: &mut Document, ids: &[NodeId]) {
+    let mut own = HashMap::new();
+    // The fill of a pie's legend labels is kept only when those of one call have one fill, so each form of the kept fill
+    // (converted or not) goes by itself, and so do the lines and the labels with another fill (`None`).
+    let mut calls: Vec<(Option<Paint>, Vec<NodeId>)> = vec![(None, vec![])];
+    for id in ids {
+        let Some(stale) = stale_paints(doc, *id, &mut own) else { continue };
+        let fill = match doc.node(*id).map(|n| &n.kind) {
+            Some(NodeKind::Text(t)) if !stale.characters[0] => t.runs.first().map(|r| r.style.fill.clone()),
+            _ => None,
+        };
+        match calls.iter_mut().find(|(with, _)| *with == fill) {
+            Some((_, labels)) => labels.push(*id),
+            None => calls.push((fill, vec![*id])),
+        }
+        // An overprint that `before` has as well is one the edit left alone.
+        let (true, Some(now)) = (stale.rows.contains(&true) || stale.characters.contains(&true), doc.node(*id)) else { continue };
+        let Some(was) = before.node_mut(*id) else { continue };
+        for (fill, _) in [true, false].into_iter().zip(stale.rows).filter(|(_, stale)| *stale) {
+            let top = |n: &Node| n.appearance.items.iter().rposition(|it| it.is_fill() == fill && it.visible());
+            if let (Some(row), Some(at)) = (top(now).and_then(|i| now.appearance.items.get(i)), top(was))
+                && let Some(kept) = was.appearance.items.get_mut(at)
+            {
+                *kept.overprint_mut() = row.overprint();
+            }
+        }
+        let (NodeKind::Text(now), NodeKind::Text(was)) = (&now.kind, &mut was.kind) else { continue };
+        let Some(now) = now.runs.first().map(|r| &r.style) else { continue };
+        for run in &mut was.runs {
+            if stale.characters[0] {
+                run.style.overprint_fill = now.overprint_fill;
+            }
+            if stale.characters[1] {
+                run.style.overprint_stroke = now.overprint_stroke;
+            }
+        }
+    }
+    for (_, labels) in &calls {
+        capture_label_changes(&before, doc, labels, false, None);
+    }
+    capture_label_overprint(doc, &crate::cmd::appearance::top_overprint_changed(&before, doc, ids));
 }
 
 /// Would [`capture_label_object_opacity`] change what a graph keeps for labels `ids`? Reads the document without copying
@@ -2042,10 +2103,10 @@ fn kept_label_rows(
     rows: Option<vectorcraft_doc::LabelRows>,
     keep: Keep,
 ) -> Option<vectorcraft_doc::LabelRows> {
-    if keep == Keep::All {
-        return rows;
+    let mut kept = keep_rows(slot.clone().unwrap_or_default(), rows.unwrap_or_default(), keep);
+    if keep != Keep::Object {
+        drop_unpainted_overprint(&mut kept.paint);
     }
-    let kept = keep_rows(slot.clone().unwrap_or_default(), rows.unwrap_or_default(), keep);
     (kept != vectorcraft_doc::LabelRows::default()).then_some(kept)
 }
 

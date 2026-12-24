@@ -12310,6 +12310,133 @@ fn overprint_on_a_label_keeps_the_paint_its_kind_keeps() {
     }
 }
 
+/// A label's fill row without paint keeps no overprint, whichever command sets it, and the color given to the row afterwards
+/// brings the overprint along.
+#[test]
+fn a_label_row_without_paint_keeps_no_overprint() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let label = text_id(&s, id, "Axes", "Q1");
+    s.execute("appearance.addFill", &json!({"ids": [label.0]})).unwrap();
+    s.execute("object.setOverprint", &json!({"ids": [label.0], "item": 0, "fill": true})).unwrap();
+    let kept = |s: &Session| {
+        let rows = spec(s, id).label_styles.categories_rows.expect("the added row");
+        (rows.paint.fill.is_some_and(|p| !p.is_none()), rows.paint.fill_overprint)
+    };
+    assert_eq!(kept(&s), (true, true), "the added row");
+    s.execute("appearance.setItem", &json!({"ids": [label.0], "index": 0, "none": true})).unwrap();
+    assert_eq!(kept(&s), (false, false), "no paint");
+    assert_eq!(overprints([&label_node(&s, id, "Axes", "Q1")]), [(true, false)], "the label's own row");
+    s.execute("object.setOverprint", &json!({"ids": [label.0], "item": 0, "fill": true})).unwrap();
+    assert_eq!(kept(&s), (false, false), "Overprint Fill on it");
+    s.execute("appearance.setItem", &json!({"ids": [label.0], "index": 0, "color": "#ff0000"})).unwrap();
+    assert_eq!(kept(&s), (true, true), "painted again");
+}
+
+/// Overprint Black on an axis line whose fill is not the one its kind keeps is still kept for the stroke, whose paint is: the
+/// fill takes no overprint. The same goes for the characters of a label with another stroke, and with another fill only the
+/// stroke keeps it.
+#[test]
+fn overprint_black_is_kept_for_each_paint_by_itself() {
+    let black = json!({"c": 0, "m": 0, "y": 0, "k": 100});
+    for (command, params) in [("edit.colors.overprintBlack", json!({})), ("addon.color.printFixes", json!({"overprintBlack": 100}))] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "cmyk"})).unwrap();
+        let id = graph(&mut s, "column");
+        let run = |s: &mut Session, on: NodeId| {
+            let mut p = params.clone();
+            p["ids"] = json!([on.0]);
+            s.execute(command, &p).unwrap();
+        };
+        let lines: Vec<u64> = line_nodes(&s, id).iter().map(|n| n.id.0).collect();
+        s.execute("paint.setStroke", &json!({"ids": lines, "color": black})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [lines[0]], "color": black})).unwrap();
+        run(&mut s, NodeId(lines[1]));
+        let rows = spec(&s, id).label_styles.axis_rows.unwrap().paint;
+        assert_eq!((rows.fill_overprint, rows.stroke_overprint), (false, true), "{command}: a line without the kept fill");
+
+        let texts = |s: &Session, grp: &str, names: [&str; 2]| names.map(|name| text_id(s, id, grp, name).0);
+        let categories = texts(&s, "Axes", ["Q1", "Q2"]);
+        s.execute("paint.setFill", &json!({"ids": categories, "color": black})).unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [categories[0]], "color": black})).unwrap();
+        run(&mut s, NodeId(categories[1]));
+        let legend = texts(&s, "Legend", ["2024", "2025"]);
+        s.execute("paint.setStroke", &json!({"ids": legend, "color": black})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": legend, "color": black})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [legend[0]], "color": "#0000ff"})).unwrap();
+        run(&mut s, NodeId(legend[1]));
+        s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,-2,6"})).unwrap();
+        for (grp, name, overprint) in [("Axes", "Q3", (true, false)), ("Legend", "2025", (false, true))] {
+            let st = label_run_style(&s, id, grp, name);
+            assert_eq!((st.overprint_fill, st.overprint_stroke), overprint, "{command}: {name}");
+        }
+    }
+}
+
+/// Overprint Black on an axis line that shows an older gray, light or nearly black, stores nothing for the default black
+/// lines the graph went back to.
+#[test]
+fn overprint_black_on_an_older_gray_leaves_the_default_lines() {
+    for gray in ["#666666", "#1a1a1a"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "column");
+        let lines: Vec<u64> = line_nodes(&s, id).iter().map(|n| n.id.0).collect();
+        s.execute("paint.setStroke", &json!({"ids": [lines[0]], "color": gray})).unwrap();
+        s.execute("edit.colors.toGrayscale", &json!({"ids": [lines[0]]})).unwrap();
+        for color in ["#ff0000", "#000000"] {
+            s.execute("paint.setStroke", &json!({"ids": [lines[1]], "color": color})).unwrap();
+        }
+        assert_eq!(spec(&s, id).label_styles.axis_rows, None, "{gray}: the default lines again");
+        s.execute("edit.colors.overprintBlack", &json!({"ids": [lines[0]], "percentage": 40})).unwrap();
+        assert_eq!(overprints([s.doc().unwrap().doc.node(NodeId(lines[0])).unwrap()]), [(false, true)], "{gray}: the line itself");
+        assert_eq!(spec(&s, id).label_styles.axis_rows, None, "{gray}: the black lines");
+    }
+}
+
+/// The characters of a legend label that a pie paints white knock out, and Overprint Black on it is still kept for their
+/// stroke. On the whole graph it is kept for the fill of the black labels too, also beside a label with a red letter.
+#[test]
+fn overprint_black_is_kept_for_the_stroke_of_a_white_legend_label() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = make(&mut s, "pie", ",a,b,cc\nP1,1,2,2");
+    s.execute("graph.setType", &json!({"id": id.0, "pieLegend": "wedges"})).unwrap();
+    let labels = ["a", "b", "cc"].map(|name| text_id(&s, id, "Legend", name).0);
+    s.execute("paint.setStroke", &json!({"ids": labels, "color": "#000000"})).unwrap();
+    s.execute("select.set", &json!({"ids": [labels[2]]})).unwrap();
+    s.execute("text.setStyle", &json!({"fill": "#ff0000", "start": 0, "end": 1})).unwrap();
+    s.execute("file.documentColorMode", &json!({"mode": "cmyk", "grays": "black"})).unwrap();
+    for (ids, kept) in [(json!([labels[0]]), (false, true)), (json!([id.0]), (true, true))] {
+        s.execute("edit.colors.overprintBlack", &json!({"ids": ids})).unwrap();
+        let st = spec(&s, id).label_styles.legend.unwrap();
+        assert_eq!((st.overprint_fill, st.overprint_stroke), kept, "on {ids}");
+    }
+}
+
+/// Overprint Black is kept for the black legend labels of a pie that Convert to Grayscale turned into black ink, all of them
+/// or some beside CMYK black ones.
+#[test]
+fn overprint_black_is_kept_for_legend_labels_converted_to_grayscale() {
+    for some in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = make(&mut s, "pie", ",a,b,c\nP1,1,2,2");
+        s.execute("graph.setType", &json!({"id": id.0, "pieLegend": "wedges"})).unwrap();
+        s.execute("file.documentColorMode", &json!({"mode": "cmyk", "grays": "black"})).unwrap();
+        // The white label too, so that the graph keeps no fill of its own.
+        let some_labels = ["a", "b"].map(|name| text_id(&s, id, "Legend", name).0);
+        let ids = if some { json!(some_labels) } else { json!([id.0]) };
+        s.execute("edit.colors.toGrayscale", &json!({"ids": ids})).unwrap();
+        s.execute("edit.colors.overprintBlack", &json!({"ids": [id.0]})).unwrap();
+        for name in ["b", "c"] {
+            assert!(label_run_style(&s, id, "Legend", name).overprint_fill, "{name}, some: {some}");
+        }
+        assert!(spec(&s, id).label_styles.legend.is_some_and(|st| st.overprint_fill), "their kind, some: {some}");
+    }
+}
+
 /// The line of a line graph has no fill: Overprint Fill on it leaves the overprint its series keeps for the fill of its markers,
 /// on or off.
 #[test]

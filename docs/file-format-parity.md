@@ -399,7 +399,9 @@ private editing data. VectorCraft:
   `.ai`, in either form, writes these records around its art when the reader above reads them back as the same graph,
   so the file opens again with its data and settings; any other graph is written as its art, with a warning. The records
   do not hold the overprint of labels and axis lines: the saved art shows it, and the opened graph draws them without it
-  the next time it is drawn again. A
+  the next time it is drawn again. Nor do they hold the empty stroke that a type change set aside for a series: when the
+  opened graph changes to another type, its columns take the stroke of the line the art showed, and a series whose line
+  was empty before it became columns gets the graph's own line. A
   legend swatch the graph tools draw has the stroke of its series' marks, so a drawn stacked column or area graph
   is written with its records.
   Legacy `.ai` patterns in the version 7 form (a list of `@` and `&` layers, `_ &` for the tile's background)

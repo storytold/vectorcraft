@@ -9833,9 +9833,10 @@ Black objects in the document get the flags on load. On a graph, `object.setOver
 every axis line and tick mark or every radar ring, and for the characters and rows of every label of a kind, so it is
 there when the graph is drawn again; this rule is VectorCraft's own. With `item` on a hidden row, or on a row under the
 topmost visible one of its kind, the graph stores nothing, and neither does it for a row without paint, such as the fill
-of a line. `edit.colors.overprintBlack` and `addon.color.printFixes` store the overprint only from marks, lines and
-labels that show the paint the graph stores for them. The legend labels a pie paints white on its dark wedges
-(`pieLegend: "wedges"`) knock out.
+of a line. `edit.colors.overprintBlack` and `addon.color.printFixes` store the overprint they change on a mark's,
+line's or label's fill or stroke, and only when that fill or stroke shows the paint the graph stores for it or draws by
+default, whatever the other one shows. The legend labels a pie paints white on its dark wedges (`pieLegend: "wedges"`)
+have a fill that knocks out.
 PDF export writes them with `advanced.overprint: "preserve"` (the default): each overprinting fill and stroke sets a
 graphics state with `/OP true /op true /OPM 1` (`/OPM 0` in PDF/A). With `discardWhiteOverprint` (`document.setup`, on by
 default) paper white ones knock out instead; `"discard"` writes none. Paper white is solid white that is not a spot
