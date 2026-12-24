@@ -55,7 +55,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Scale Text Attributes",
             ["Type"],
             None,
-            "{ids?|id?} bake each selected type object's transform scale into its character sizes (leading, baseline shift and horizontal scale included), leaving rotation and position in the affine. The strokes, pattern tiles and placed gradients of characters keep the size they are drawn at; under an uneven scale a stroke takes the mean of the two scales, and a placed conic, diamond or freeform gradient takes the nearest placement, as object.scale gives an object's own. Under an uneven scale a gradient fitted to the type gets a placement of its own where it is drawn if fitting it again would reshape it, and later text edits do not refit it; on type that draws nothing, such as empty type, it stays fitted. A bake that cannot preserve a character contour is refused for that object → {ids, changed, skipped?: [{id, reason}], warning?}",
+            "{ids?|id?} bake each selected type object's transform scale into its character sizes (leading, baseline shift and horizontal scale included), its paragraphs' indents, tab stops and spacing, and its area or path options, leaving rotation and position in the affine. Type on a path, area type with an inset and type with inline graphics keep an uneven stretch in the affine. The strokes, pattern tiles and placed gradients of characters keep the size they are drawn at; under an uneven scale a stroke takes the mean of the two scales, and a placed conic, diamond or freeform gradient takes the nearest placement, as object.scale gives an object's own. Under an uneven scale a gradient fitted to the type gets a placement of its own where it is drawn if fitting it again would reshape it, and later text edits do not refit it; on type that draws nothing, such as empty type, it stays fitted. A bake that cannot preserve a character contour is refused for that object → {ids, changed, skipped?: [{id, reason}], warning?}",
             scale_text_attributes_enabled,
             scale_text_attributes
         ),
@@ -127,7 +127,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Type Path Handle",
             [],
             None,
-            "{id, subpath?, anchor, which: \"in\"|\"out\", x, y, independent?: bool, symmetric?: bool, drawn?: bool (false; true: as in path.moveAnchor)} move a direction handle of an anchor of type on a path's path to (x, y), as path.setHandle moves a path's (independent: that side only, the anchor becomes a corner; symmetric: mirror the other handle about the anchor without changing its kind, except at an open end of the path; independent and symmetric cannot both be true; both default false); the start and end brackets keep their fractions of the path and the text reflows along it (what Direct Selection does dragging a handle of the path); no undo step when the handle is already there and the path does not change",
+            "{id, subpath?, anchor, which: \"in\"|\"out\", x, y, independent?: bool, symmetric?: bool, proportional?: bool, drawn?: bool (false; true: as in path.moveAnchor)} move a direction handle of an anchor of type on a path's path to (x, y), as path.setHandle moves a path's (independent: that side only, the anchor becomes a corner; symmetric: mirror the other handle about the anchor without changing its kind, except at an open end of the path; proportional: keep the handle on its line, at the point nearest (x, y), and scale the other along its own by the same factor; no two of the three can be true; all default false); the start and end brackets keep their fractions of the path and the text reflows along it (what Direct Selection does dragging a handle of the path); no undo step when the handle is already there and the path does not change",
             has_doc,
             |s, p| on_canvas(s, p, "text.setPathHandle", set_path_handle)
         ),
@@ -747,7 +747,8 @@ fn scale_text_attributes(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         if n == 0 {
-            let reason = skipped.first().map_or("Scale Text Attributes: selected type has no scale to bake", |(_, reason)| *reason);
+            let reason =
+                skipped.first().map_or("Scale Text Attributes: selected type has no scale that its attributes can take", |(_, reason)| *reason);
             return Err(EngineError::Other(reason.into()));
         }
         Ok((n, skipped))
@@ -832,7 +833,13 @@ fn outlines_on_plane(d: &mut Document, n: &Node, outlines: &Node) -> Result<Node
             let at = children.len() - usize::from(upper);
             children.splice(at..at, instances);
             let placed = effects::reshape_type_checked(Some(d), n, &runs).ok_or_else(incomplete)?;
-            take_instances(&mut letters, &placed);
+            if letters.geometric_bounds().is_none() && effects::outer_effects(n).len() != n.appearance.effects.len() {
+                // Without letters, only the graphics have copies, which carry raster effects of
+                // their own.
+                letters = placed;
+            } else {
+                take_instances(&mut letters, &placed);
+            }
         }
         letters
     } else {
@@ -1607,7 +1614,7 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
             let size = size.map(|v| local_type_value(t, v, (0.1, 1296.0), false, C)).transpose()?;
             let leading = leading.map(|v| v.map(|v| local_type_value(t, v, (0.1, 5000.0), false, C)).transpose()).transpose()?;
             // The stroke weight is in document points, as stroke.set gives it; the character stroke is drawn in text space.
-            let k = vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12).unwrap_or(1.0);
+            let k = stroke_weight.char_scale(t, C)?;
             let before = protect.then(|| t.as_ref().clone());
             style_chars(t, range, |st| {
                 change_font(st, font.as_deref(), style.as_deref());
@@ -2116,24 +2123,37 @@ fn set_path_handle(s: &mut Session, p: &Value) -> Result<Value> {
     if symmetric && independent {
         return Err(bad(C, "`independent` and `symmetric` cannot both be true"));
     }
+    let proportional = super::path::is_proportional(p, pos, C)?;
     let node = s.doc()?.doc.node(id);
     let on_path = matches!(node.map(|n| &n.kind), Some(NodeKind::Text(t)) if matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. }));
     if !on_path || node.is_some_and(|n| n.extras().perspective.is_some()) {
         return Err(bad(C, "not type on a path outside perspective"));
     }
+    if proportional
+        && let Some(path) = node.and_then(|n| n.anchor_path())
+        && let Some(a) = path.subpaths.get(si).and_then(|sp| sp.anchors.get(ai))
+        && !(if out { a.has_out() } else { a.has_in() })
+    {
+        return Err(super::path::no_handle_to_scale(C));
+    }
     // A handle moved to where it is is no undo step.
     edit_if_nodes_changed(s, "Reshape Type Path", &[id], |doc| {
         let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
-        let before = t.kind.clone();
         let within = |t: &TextObject| {
             t.type_path().and_then(|p| p.bounds()).is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::coord_limit()))
         };
-        if !(t.set_path_handle_with_symmetry((si, ai), out, pos, independent, symmetric) && within(t)) {
-            t.kind = before;
-            return Err(bad(C, "no such path anchor, or the path would reach past the canvas"));
+        let placed = if proportional {
+            t.scale_path_handles((si, ai), out, pos)
+        } else {
+            t.set_path_handle_with_symmetry((si, ai), out, pos, independent, symmetric)
+        };
+        if placed && within(t) {
+            refresh_bounds(t);
+            if crate::sanity::objects_in_range(doc, &[id]) {
+                return Ok(((), false));
+            }
         }
-        refresh_bounds(t);
-        Ok(((), false))
+        Err(bad(C, "no such path anchor, or the path would reach past the canvas"))
     })?;
     ok()
 }
@@ -2434,21 +2454,33 @@ mod ruby_tests {
     #[test]
     fn ruby_reaches_svg_and_pdf_exports() {
         let (mut s, _) = session_with_text();
-        let export = |s: &mut Session, format: &str| -> Vec<u8> {
-            let r = s.execute("document.export", &json!({"format": format})).unwrap();
+        let export = |s: &mut Session, params: Value| -> Vec<u8> {
+            let r = s.execute("document.export", &params).unwrap();
             vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap()
         };
+        let svg = |s: &mut Session| String::from_utf8(export(s, json!({"format": "svg"}))).unwrap();
+        // The lines of the PDF without its dates and file ID, and without the editing data, which
+        // hold the ruby whether the page draws it or not.
+        let pdf = |s: &mut Session| -> Vec<String> {
+            let file = export(s, json!({"format": "pdf", "compression": {"compressText": false}, "preserveEditing": false}));
+            let text = String::from_utf8_lossy(&file);
+            text.lines().filter(|line| !line.contains("Date") && !line.contains("/ID[")).map(str::to_owned).collect()
+        };
         s.execute("type.ruby", &json!({"text": "かんじ", "start": 0, "end": 6})).unwrap();
-        let svg_ruby = String::from_utf8(export(&mut s, "svg")).unwrap();
-        let pdf_ruby = export(&mut s, "pdf");
+        let (svg_ruby, pdf_ruby) = (svg(&mut s), pdf(&mut s));
         assert!(!svg_ruby.contains("<text"), "ruby type is outlined: {svg_ruby}");
         assert!(!pdf_ruby.is_empty());
         s.execute("type.ruby", &json!({"remove": true})).unwrap();
-        let svg_plain = String::from_utf8(export(&mut s, "svg")).unwrap();
-        let pdf_plain = export(&mut s, "pdf");
+        let (svg_plain, pdf_plain) = (svg(&mut s), pdf(&mut s));
         assert!(svg_plain.contains("<text"), "without ruby the type stays live text: {svg_plain}");
         assert_ne!(svg_ruby, svg_plain, "the SVG carries the ruby");
         assert_ne!(pdf_ruby, pdf_plain, "the PDF carries the ruby");
+        // Both files have outlined base text, so only the glyphs of the readings can differ.
+        let mut read = |ruby: &str| {
+            s.execute("type.ruby", &json!({"text": ruby, "start": 0, "end": 6})).unwrap();
+            pdf(&mut s)
+        };
+        assert_ne!(read("abc"), read("xyz"), "the PDF draws the ruby");
     }
 
     #[test]

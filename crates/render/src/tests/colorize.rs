@@ -1554,6 +1554,74 @@ fn solo_plate_cached_nested_blended_guides_keep_their_color() {
     assert_eq!(renderer.render(&doc, 40, 20, Affine::IDENTITY, &opts).pixels, first.pixels, "a hidden frame does not poison reuse");
 }
 
+/// Symbol instances and inline graphics draw art whose root is hidden, and its guides keep their
+/// color as they do in art whose root is visible.
+#[test]
+fn solo_plate_guides_in_symbol_art_whose_root_is_hidden_keep_their_color() {
+    use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
+    use vectorcraft_doc::{Effect, Symbol};
+    let page = |case: &str, visible: bool| {
+        let mut doc = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+        let layer = Some(doc.layers[0].id);
+        let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(5.5, 4.5, 23.5, 15.5)), Appearance::default());
+        if let NodeKind::Path { guide, .. } = &mut art.kind {
+            *guide = true;
+        }
+        if case != "path" {
+            art = Node::group(doc.alloc_id(), vec![Arc::new(art)]);
+        }
+        art.visible = visible;
+        if case == "blended text" {
+            art.blend = vectorcraft_color::BlendMode::Multiply;
+        }
+        doc.symbols.push(Symbol { dynamic: false, name: "Marks".into(), art: Arc::new(art) });
+        let instance = |id, name: &str| Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+        let shown = if case.ends_with("text") {
+            let mut text = TextObject::point(craft_geom::Point::new(5.0, 18.0), "", CharStyle::default());
+            text.runs[0] = TextRun::inline(InlineArt::new("Marks"), CharStyle::default());
+            Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)))
+        } else if case == "nested" {
+            let mut outer = instance(doc.alloc_id(), "Marks");
+            outer.visible = visible;
+            doc.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(outer) });
+            instance(doc.alloc_id(), "Outer")
+        } else {
+            instance(doc.alloc_id(), "Marks")
+        };
+        if case == "blended text" {
+            let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+            let ink = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), Appearance::basic(cyan, Paint::None, 0.0));
+            doc.insert(layer, 0, ink).unwrap();
+            doc.insert(layer, 1, shown).unwrap();
+        } else {
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(shown)]);
+            group.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 0.1}), visible: true });
+            doc.insert(layer, 0, group).unwrap();
+        }
+        doc.resolve_inline_art_with(&mut |t| t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds));
+        doc
+    };
+    let opts = RenderOptions { artboards: true, color_single_plate: true, guide: ([0; 3], false), ..separations(&["Cyan"]) };
+    let white = RenderOptions { guide: ([255; 3], false), ..opts.clone() };
+    for case in ["path", "group", "nested", "text", "blended text"] {
+        let visible = page(case, true);
+        let expected = Renderer::new().render(&visible, 40, 20, Affine::IDENTITY, &opts).pixels;
+        let unmarked = Renderer::new().render(&visible, 40, 20, Affine::IDENTITY, &white).pixels;
+        assert!(expected != unmarked, "{case}: the black guide shows");
+        if case != "blended text" {
+            for p in expected.as_chunks::<4>().0 {
+                assert!(p[0] == p[1] && p[1] == p[2], "{case}: the guide takes no ink color");
+            }
+        }
+        let hidden = page(case, false);
+        let mut renderer = Renderer::new();
+        for frame in ["first", "cached"] {
+            let shown = renderer.render(&hidden, 40, 20, Affine::IDENTITY, &opts).pixels;
+            assert!(shown == expected, "{case}: the guide of the hidden root keeps its color in the {frame} frame");
+        }
+    }
+}
+
 #[test]
 fn solo_plate_screen_black_guides_leave_ink_unchanged() {
     let mut doc = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);

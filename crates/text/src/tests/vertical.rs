@@ -1244,6 +1244,15 @@ fn an_upright_cff2_glyph_takes_its_origin_from_its_top_at_the_instance() {
     }
 }
 
+/// Whether no font draws full-width Japanese, from the advance of such a character in 20-point type.
+/// The test's log says so. The Japanese faces of craft-fonts are full width.
+pub(super) fn no_full_width_japanese_fonts(advance: f64) -> bool {
+    let missing = (advance - 20.0).abs() > 2.0;
+    // Without the faces of craft-fonts, `japanese_fonts` prints the reason.
+    assert!(!missing || !super::japanese_fonts(), "a Japanese character of the craft-fonts faces is {advance} wide in 20-point type");
+    missing
+}
+
 /// Mojikumi (JLREQ 3.1): with Line-end Punctuation Half Width, a closing mark ending a line is set
 /// half width, a closing mark followed by punctuation loses the space after it, and an opening
 /// bracket after another loses the space before it; vertical type the same way down the column.
@@ -1259,8 +1268,8 @@ fn mojikumi_halves_line_end_and_consecutive_punctuation() {
         layout(FontDb::global(), &t)
     };
     let solid = lay("一。", Mojikumi::None, false);
-    if (solid.glyphs[1].advance - 20.0).abs() > 2.0 {
-        return; // no font with full-width punctuation here
+    if no_full_width_japanese_fonts(solid.glyphs[1].advance) {
+        return;
     }
     for vertical_type in [false, true] {
         let adv = |text: &str, m| lay(text, m, vertical_type).glyphs.iter().map(|g| g.advance).collect::<Vec<_>>();
@@ -1299,8 +1308,8 @@ fn mojikumi_spaces_japanese_from_latin_by_a_quarter_em() {
         t.para.mojikumi = m;
         layout(FontDb::global(), &t)
     };
-    if (lay("雅", Mojikumi::None, false).glyphs[0].advance - 20.0).abs() > 2.0 {
-        return; // no font with full-width Japanese here
+    if no_full_width_japanese_fonts(lay("雅", Mojikumi::None, false).glyphs[0].advance) {
+        return;
     }
     for vertical_type in [false, true] {
         let extra = |text: &str| -> Vec<f64> {
@@ -1439,8 +1448,8 @@ fn mojikumi_sets_an_opening_bracket_flush_at_the_start_of_a_wrapped_line() {
         t.kind = TextKind::Area { frame: PathData::from_bezpath(&frame.to_path(0.1)) };
         layout(FontDb::global(), &t)
     };
-    if (lay("一「", Mojikumi::None, false).glyphs[1].advance - 20.0).abs() > 2.0 {
-        return; // no font with full-width punctuation here
+    if no_full_width_japanese_fonts(lay("一「", Mojikumi::None, false).glyphs[1].advance) {
+        return;
     }
     for vertical_type in [false, true] {
         let along = |r: Rect| if vertical_type { r.y0 } else { r.x0 };
@@ -1900,8 +1909,8 @@ fn burasagari_hangs_a_comma_or_full_stop_outside_the_line() {
         t.kind = TextKind::Area { frame: PathData::from_bezpath(&frame.to_path(0.1)) };
         layout(FontDb::global(), &t)
     };
-    if (lay("一、二", Burasagari::None, false).glyphs[1].advance - 20.0).abs() > 2.0 {
-        return; // no font with full-width punctuation here
+    if no_full_width_japanese_fonts(lay("一、二", Burasagari::None, false).glyphs[1].advance) {
+        return;
     }
     let advances = |l: &TextLayout, n: usize| l.glyphs.iter().take(n).map(|g| (g.advance * 100.0).round() / 100.0).collect::<Vec<_>>();
     for vertical_type in [false, true] {
@@ -1957,8 +1966,8 @@ fn kinsoku_set_decides_whether_a_small_kana_may_start_a_line() {
         t.kind = TextKind::Area { frame: PathData::from_bezpath(&frame.to_path(0.1)) };
         layout(FontDb::global(), &t)
     };
-    if (lay("雅", Kinsoku::Hard, false).glyphs[0].advance - 20.0).abs() > 2.0 {
-        return; // no font with full-width Japanese here
+    if no_full_width_japanese_fonts(lay("雅", Kinsoku::Hard, false).glyphs[0].advance) {
+        return;
     }
     for vertical_type in [false, true] {
         let lines = |k| lay("あカッ", k, vertical_type).glyphs.iter().map(|g| g.line).collect::<Vec<_>>();
@@ -1990,8 +1999,8 @@ fn kinsoku_shori_type_pushes_a_closing_bracket_in_or_out() {
         t.kind = TextKind::Area { frame: PathData::from_bezpath(&frame.to_path(0.1)) };
         layout(FontDb::global(), &t)
     };
-    if (lay(KinsokuShoriType::PushOutOnly, Justify::Left, false).glyphs[0].advance - 20.0).abs() > 2.0 {
-        return; // no font with full-width Japanese here
+    if no_full_width_japanese_fonts(lay(KinsokuShoriType::PushOutOnly, Justify::Left, false).glyphs[0].advance) {
+        return;
     }
     for vertical_type in [false, true] {
         let lines = |ty| lay(ty, Justify::Left, vertical_type).glyphs.iter().map(|g| g.line).collect::<Vec<_>>();
