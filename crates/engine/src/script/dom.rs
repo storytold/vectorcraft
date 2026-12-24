@@ -108,10 +108,12 @@ use crate::{DocState, Document, NodeId, NodeKind, Session, WindowView};
 mod clipboard;
 mod colors;
 mod defaults;
+mod gradients;
 mod images;
 pub(super) mod layers;
 mod matrix;
 mod paths;
+mod patterns;
 mod perspective;
 pub mod preferences;
 mod print;
@@ -136,12 +138,13 @@ pub(crate) use print::postscript_name;
 #[cfg(test)]
 pub(crate) use save_open::with_extension;
 
-pub(super) use resources::{Kind as ResourceKind, gone as resources_gone, held as holds_resources};
+pub(super) use resources::{Gone as ResourceGone, gone as resources_gone, held as holds_resources};
 pub use variables::{MAX_HANDLES, STALE_DATASET, STALE_VARIABLE};
 
-/// Resources a command's steps removed or renamed (a document's uid, the kind and the name), and
-/// the names the steps compared.
-type GoneResources = (HashSet<(u64, ResourceKind, String)>, u64);
+/// Resources a command's steps removed or renamed and gradients whose stops they changed (a
+/// document's uid, which of these the step did, and the name), and the names and stops the steps
+/// compared.
+type GoneResources = (HashSet<(u64, ResourceGone, String)>, u64);
 
 /// What [`after_command`] compares with, taken before each command a script runs
 /// ([`variables::before_command`]). The resources earlier commands removed stay noted until the
@@ -233,7 +236,7 @@ thread_local! {
 /// answers of which objects are on a locked artboard for the last [`ITEM_LISTS`] documents read,
 /// each kept while its document is unchanged, the lists of paths, the point changes of a path not
 /// written yet, how many times each path's points went stale and each path as the run last saw its
-/// points, the swatches, symbols, styles and brushes the run's objects name, whether a call's own
+/// points, the swatches, patterns, symbols, styles and brushes the run's objects name, whether a call's own
 /// savepoint ([`atomically`]) is open, the settings of each
 /// `DocumentPreset` the run made, with the size of the values they hold now and the most they may
 /// hold (the run's heap), the `Variable` and `Dataset` objects it gave out, the lists of art and
@@ -270,7 +273,7 @@ pub(super) struct State {
     /// resource object or [`forget_removed`] marks stale, and how many names the last command's
     /// steps compared, which [`charge_scanned`] charges when the command ends.
     resources_gone: RefCell<GoneResources>,
-    /// The swatches, symbols, styles and brushes the run's objects name ([`resources`]).
+    /// The swatches, patterns, symbols, styles and brushes the run's objects name ([`resources`]).
     resources: RefCell<resources::Table>,
     saving: Cell<bool>,
     /// The last [`layers::ART_LISTS`] lists of art [`layers`]' collections gave, least recently

@@ -944,8 +944,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 ## G6 Automation and scripting
 
-- **Missing:** the members of the document object model that still report "not available yet" (`Document.gradients`,
-  `Document.patterns`, `loadAction` and members of the page item, text and layer classes among them); AppleScript and
+- **Missing:** the members of the document object model that still report "not available yet" (the
+  `loadAction` method and members of the page item, text and layer classes among them); AppleScript and
   VBScript hosts; most steps with values, and recorded menu items, of action sets loaded from `.aia` files; Toggle
   Dialog On/Off in the Actions panel; and Batch's Place Object in Same Document and Log Errors To File. The
   `#engine` script directive (#1183) is not counted as a gap. Scripts have `app`, the open documents, new documents, each document's

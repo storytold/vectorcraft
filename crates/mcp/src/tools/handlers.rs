@@ -35,7 +35,7 @@ fn paint_params(v: &Value) -> Result<Value, String> {
         Value::Null => json!({"none": true}),
         Value::String(s) if s.eq_ignore_ascii_case("none") => json!({"none": true}),
         Value::String(_) | Value::Array(_) => json!({"color": v}),
-        Value::Object(o) if ["color", "none", "swatch", "gradient"].iter().any(|k| o.contains_key(*k)) => v.clone(),
+        Value::Object(o) if ["color", "none", "swatch", "pattern", "gradient"].iter().any(|k| o.contains_key(*k)) => v.clone(),
         Value::Object(_) => json!({"color": v}),
         other => return Err(format!("unsupported paint value {other}")),
     })
@@ -75,18 +75,44 @@ fn paint_steps(a: &Args) -> Result<(Vec<Step<'static>>, Map<String, Value>), Str
     Ok((steps, applied))
 }
 
-/// Sets the paint `a` gives on `ids` (default: the selection) and as the default for new art.
+/// Runs `steps` as one `command.batch`, one undo step named `label` → the result of each step. A step
+/// the engine refuses rolls the whole batch back. The engine names the failed step of its batch; the
+/// caller sent no batch, so the error is the step's own. With `standalone`, each step updates the paints
+/// for new art and the recent colors as a command run on its own does.
+fn exec_batch(b: &mut dyn Backend, label: &str, steps: Vec<Step<'_>>, standalone: bool) -> Result<Vec<Value>, String> {
+    let mut commands: Vec<Value> = steps.into_iter().map(|(cmd, p)| json!({"command": cmd, "params": p})).collect();
+    if standalone {
+        for step in &mut commands {
+            step["standalonePaints"] = json!(true);
+        }
+    }
+    let r = exec(b, "command.batch", json!({"label": label, "commands": commands})).map_err(|e| match e.split_once(" failed: ") {
+        Some((step, error)) if step.starts_with("batch step ") => error.to_string(),
+        _ => e,
+    })?;
+    r.get("results").and_then(Value::as_array).cloned().ok_or_else(|| "command.batch returned no results".into())
+}
+
+/// Sets the paint `a` gives on `ids` (default: the selection) and as the default for new art, as one
+/// undo step: when the engine refuses one of the edits, none of them is kept.
 /// Returns the paint applied, the most objects one of its edits painted (the `objects` of the
 /// `paint.setFill`, `paint.setStroke` and `stroke.set` replies) and the commands among them that
 /// painted no object.
 pub(super) fn apply_paint(b: &mut dyn Backend, a: &Args, ids: Option<Value>) -> Result<(Value, u64, Vec<&'static str>), String> {
-    let (steps, applied) = paint_steps(a)?;
-    let (mut objects, mut unpainted) = (0, vec![]);
-    for (cmd, mut p) in steps {
-        if let Some(ids) = &ids {
+    let (mut steps, applied) = paint_steps(a)?;
+    if let Some(ids) = &ids {
+        for (_, p) in &mut steps {
             p["ids"] = ids.clone();
         }
-        let r = exec(b, cmd, p)?;
+    }
+    let commands: Vec<&'static str> = steps.iter().map(|(cmd, _)| *cmd).collect();
+    let results = if steps.len() > 1 {
+        exec_batch(b, "Set Paint", steps, true)?
+    } else {
+        steps.into_iter().map(|(cmd, p)| exec(b, cmd, p)).collect::<Result<_, _>>()?
+    };
+    let (mut objects, mut unpainted) = (0, vec![]);
+    for (cmd, r) in commands.into_iter().zip(&results) {
         let n = r.get("objects").and_then(Value::as_u64).unwrap_or(0);
         if n == 0 {
             unpainted.push(cmd);
@@ -170,22 +196,12 @@ fn draw(b: &mut dyn Backend, a: &Args, label: &str, create: Step<'_>, mut made: 
     for e in effects {
         steps.push(("effect.apply", json!({"effect": e.get("effect"), "params": e.get("params").cloned().unwrap_or(json!({}))})));
     }
-    let commands: Vec<Value> = steps
-        .into_iter()
-        .map(|(cmd, mut p)| {
-            if matches!(cmd, "paint.setFill" | "paint.setStroke" | "stroke.set" | "effect.apply") {
-                p["item"] = Value::Null;
-            }
-            json!({"command": cmd, "params": p})
-        })
-        .collect();
-    // The engine names the failed step of its batch; the caller sent no batch, so the reply gives
-    // the step's own error.
-    let r = exec(b, "command.batch", json!({"label": label, "commands": commands})).map_err(|e| match e.split_once(" failed: ") {
-        Some((step, error)) if step.starts_with("batch step ") => error.to_string(),
-        _ => e,
-    })?;
-    let results = r.get("results").and_then(Value::as_array).ok_or("command.batch returned no results")?;
+    for (cmd, p) in &mut steps {
+        if matches!(*cmd, "paint.setFill" | "paint.setStroke" | "stroke.set" | "effect.apply") {
+            p["item"] = Value::Null;
+        }
+    }
+    let results = exec_batch(b, label, steps, false)?;
     made["id"] = results.first().and_then(|r| r.get("id")).cloned().unwrap_or(Value::Null);
     made["paint"] = Value::Object(applied);
     if !effects.is_empty() {

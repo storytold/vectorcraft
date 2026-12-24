@@ -2339,22 +2339,115 @@ fn scaling_an_empty_path_with_line_widths_scales_its_stroke() {
     assert_eq!(undo_steps(&s), steps + 1, "one undo step");
 }
 
+/// New art's pattern keeps its own placement on a path that `filled` or `stroked` paints with it.
 #[test]
-fn filled_true_throws_for_a_new_art_pattern_it_cannot_give() {
+fn filled_true_gives_the_new_art_pattern_where_new_art_places_it() {
     let placed = Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::scale(2.0) };
     for fill in [true, false] {
-        let (mut s, _) = doc_with_paints();
+        let (mut s, a) = doc_with_paints();
         if fill {
             s.paint.fill = placed.clone();
         } else {
             (s.paint.stroke, s.paint.stroke_width) = (placed.clone(), 1.0);
         }
-        let (before, steps) = (art(&s), undo_steps(&s));
-        let e =
-            failure(&mut s, if fill { "app.activeDocument.pathItems[0].filled = true;" } else { "app.activeDocument.pathItems[0].stroked = true;" });
-        assert!(e.contains("placement of its own"), "{e}");
-        assert_eq!((art(&s), undo_steps(&s)), (before, steps), "nothing changes");
+        log(&mut s, if fill { "app.activeDocument.pathItems[0].filled = true;" } else { "app.activeDocument.pathItems[0].stroked = true;" });
+        let look = node(&s, a).appearance;
+        assert_eq!(if fill { look.fill_paint() } else { look.stroke_paint() }, placed);
     }
+}
+
+/// A `PatternColor` paints a fill and a stroke with its pattern where its matrix puts it, about the
+/// bottom-left corner of the first artboard, and reads back with the same matrix.
+#[test]
+fn a_pattern_color_paints_a_path_and_reads_back() {
+    for (member, fill) in [("fillColor", true), ("strokeColor", false)] {
+        let (mut s, a) = doc_with_paints();
+        let steps = undo_steps(&s);
+        let source = format!(
+            "var d = app.activeDocument, p = d.pathItems[0], c = new PatternColor();\
+             vc.log([c.typename, c.pattern === undefined, c.matrix.typename, c.matrix.mValueA, c.reflect, c.rotation, c.scaleFactor[1]]);\
+             c.pattern = d.patterns.getByName('Dots');\
+             c.matrix.mValueA = 2; c.matrix.mValueD = 2; c.matrix.mValueTX = 5; c.matrix.mValueTY = 7;\
+             p.{member} = c; var r = p.{member}, m = r.matrix;\
+             vc.log([r.typename, r.pattern.typename, r.pattern.name, r.shiftDistance]);\
+             vc.log([m.mValueA, m.mValueB, m.mValueC, m.mValueD, m.mValueTX, m.mValueTY]);"
+        );
+        assert_eq!(
+            log(&mut s, &source),
+            vec![json!(["PatternColor", true, "Matrix", 1, false, 0, 100]), json!(["PatternColor", "Pattern", "Dots", 0]), json!([2, 0, 0, 2, 5, 7])],
+            "{member}"
+        );
+        let look = node(&s, a).appearance;
+        let got = if fill { look.fill_paint() } else { look.stroke_paint() };
+        // On the 300 pt tall page, Y up 2Y + 7 is Y down 2y - 307.
+        assert_eq!(got, Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::new([2.0, 0.0, 0.0, 2.0, 5.0, -307.0]) }, "{member}");
+        assert_eq!(undo_steps(&s), steps + 1, "{member}: a run is one undo step");
+        // The color read from the path, and one with the matrix it was given, change nothing.
+        log(&mut s, &format!("var p = app.activeDocument.pathItems[0]; p.{member} = p.{member};"));
+        log(
+            &mut s,
+            &format!(
+                "var d = app.activeDocument; d.pathItems[0].{member} = {{typename: 'PatternColor', pattern: d.patterns[0], matrix: app.concatenateTranslationMatrix(app.getScaleMatrix(200, 200), 5, 7)}};"
+            ),
+        );
+        assert_eq!(undo_steps(&s), steps + 1, "{member}: no step for the paint the path has");
+        // Without a matrix the pattern goes back to where it was drawn.
+        log(&mut s, &format!("var d = app.activeDocument, c = new PatternColor(); c.pattern = d.patterns[0]; d.pathItems[0].{member} = c;"));
+        let look = node(&s, a).appearance;
+        let got = if fill { look.fill_paint() } else { look.stroke_paint() };
+        assert_eq!(got, vectorcraft_doc::pattern::pattern_paint("Dots"), "{member}");
+    }
+}
+
+/// A turned and skewed pattern placed by other code reads back as a matrix that leaves it in place.
+#[test]
+fn a_pattern_placed_by_other_code_keeps_its_place_when_assigned_back() {
+    let (mut s, a) = doc_with_paints();
+    let xf = [0.8, 0.6, -0.5, 0.9, 13.0, -4.5];
+    s.execute("paint.setFill", &json!({"ids": [a.0], "pattern": "Dots", "patternMatrix": xf})).unwrap();
+    let (before, steps) = (art(&s), undo_steps(&s));
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems[0], m = p.fillColor.matrix; p.fillColor = p.fillColor; vc.log([m.mValueA, m.mValueB, m.mValueC, m.mValueD]);",
+    );
+    assert_eq!(out, vec![json!([0.8, -0.6, 0.5, 0.9])], "Y runs up in a script");
+    assert_eq!((art(&s), undo_steps(&s)), (before, steps));
+}
+
+#[test]
+fn bad_pattern_colors_throw_and_change_nothing() {
+    let (mut s, _) = doc_with_paints();
+    let (before, steps) = (art(&s), undo_steps(&s));
+    for (set, part) in [
+        ("c.pattern = 'Dots';", "PatternColor.pattern must be a Pattern"),
+        ("c.pattern = d.swatches[0];", "PatternColor.pattern must be a Pattern"),
+        ("c.pattern = null;", "PatternColor.pattern is null"),
+        ("c.matrix = 5;", "PatternColor.matrix must be a Matrix"),
+        ("c.matrix = null;", "PatternColor.matrix must be a Matrix"),
+        ("c.matrix.mValueA = 0;", "PatternColor.matrix cannot be undone"),
+        ("c.reflect = true;", "PatternColor.reflect is not available yet"),
+        ("c.reflectAngle = 1;", "PatternColor.reflectAngle is not available yet"),
+        ("c.rotation = 0.5;", "PatternColor.rotation is not available yet"),
+        ("c.scaleFactor = [50, 50];", "PatternColor.scaleFactor is not available yet"),
+        ("c.shearAngle = 1;", "PatternColor.shearAngle is not available yet"),
+        ("c.shearAxis = 1;", "PatternColor.shearAxis is not available yet"),
+        ("c.shiftAngle = 1;", "PatternColor.shiftAngle is not available yet"),
+        ("c.shiftDistance = 1;", "PatternColor.shiftDistance is not available yet"),
+    ] {
+        let e = failure(
+            &mut s,
+            &format!("var d = app.activeDocument, c = new PatternColor(); c.pattern = d.patterns[0]; {set} d.pathItems[0].fillColor = c;"),
+        );
+        assert!(e.contains(part), "{set}: {e}");
+    }
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let e = failure(
+        &mut s,
+        "var c = new PatternColor(), d = app.activeDocument; c.pattern = app.documents[1].patterns[0]; d.pathItems.rectangle(9, 9, 9, 9).fillColor = c;",
+    );
+    assert!(e.contains("Cross-document"), "{e}");
+    s.set_active(0);
+    assert_eq!((art(&s), undo_steps(&s)), (before, steps));
 }
 
 /// New art has a pattern of the document in front, which the document of the path lacks.
@@ -2416,6 +2509,36 @@ fn stroke_options_map_to_stroke_set() {
 }
 
 #[test]
+fn a_path_takes_a_gradient_and_reads_it_back() {
+    let (mut s, _, _) = doc();
+    let steps = |s: &Session| s.active().unwrap().history.undo.len();
+    let ramp = json!({"kind": "radial", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]});
+    s.execute("swatch.new", &json!({"name": "Dawn", "gradient": ramp})).unwrap();
+    let before = steps(&s);
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, p = d.pathItems[0], c = new GradientColor(); c.gradient = d.gradients.getByName('Dawn');\
+         p.fillColor = c; p.strokeColor = c; vc.log(p.fillColor.typename); vc.log(p.fillColor.gradient.name); vc.log(p.strokeColor.gradient.name);",
+    );
+    assert_eq!(out, vec![json!("GradientColor"), json!("Dawn"), json!("Dawn")]);
+    assert_eq!(steps(&s), before + 1, "a run is one undo step");
+    // Assigning what the path has, here its own color read back, runs no command.
+    log(&mut s, "var p = app.activeDocument.pathItems[0]; p.fillColor = p.fillColor; p.strokeColor = p.strokeColor;");
+    assert_eq!(steps(&s), before + 1);
+    // Renaming the gradient keeps the link of the art painted with it.
+    let out = log(&mut s, "var d = app.activeDocument; d.gradients.getByName('Dawn').name = 'Dusk'; vc.log(d.pathItems[0].fillColor.gradient.name);");
+    assert_eq!(out, vec![json!("Dusk")]);
+    // The default gradient is no swatch of the document.
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems[0]; p.fillColor = new GradientColor(); vc.log(p.fillColor.typename); vc.log(p.fillColor.gradient);",
+    );
+    assert_eq!(out, vec![json!("GradientColor"), json!(null)]);
+    let e = failure(&mut s, "var p = app.activeDocument.pathItems[0]; p.fillColor = p.fillColor;");
+    assert!(e.contains("GradientColor.gradient is null"), "{e}");
+}
+
+#[test]
 fn bad_color_components_throw_and_change_nothing() {
     let (mut s, _, _) = doc();
     let before = art(&s);
@@ -2427,7 +2550,10 @@ fn bad_color_components_throw_and_change_nothing() {
         ("var c = new LabColor(); c.a = 200; app.activeDocument.pathItems[0].strokeColor = c;", "LabColor.a"),
         ("app.activeDocument.pathItems[0].fillColor = {typename: 'Foo'};", "color object"),
         ("app.activeDocument.pathItems[0].fillColor = 5;", "color object"),
-        ("app.activeDocument.pathItems[0].fillColor = new GradientColor();", "not available yet"),
+        ("app.activeDocument.pathItems[0].fillColor = new PatternColor();", "PatternColor.pattern must be a Pattern"),
+        ("app.activeDocument.pathItems[0].fillColor = {typename: 'PatternColor', pattern: null};", "PatternColor.pattern is null"),
+        ("app.activeDocument.pathItems[0].fillColor = {typename: 'GradientColor', gradient: null};", "GradientColor.gradient is null"),
+        ("app.activeDocument.pathItems[0].strokeColor = {typename: 'GradientColor', gradient: 'Sky'};", "must be a Gradient"),
         ("app.activeDocument.pathItems[0].strokeColor = new SpotColor();", "SpotColor.spot must be a Spot; a color read"),
     ] {
         let e = failure(&mut s, source);

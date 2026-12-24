@@ -487,7 +487,7 @@ pub(crate) enum BatchUndoStep {
     Selection,
 }
 
-/// What a running `command.batch` keeps for an error to bring back ([`Session::batch_stash`]).
+/// What a running `command.batch` keeps for its end, or for an error to bring back ([`Session::batch_stash`]).
 #[derive(Debug, Default)]
 pub(crate) struct BatchStash {
     /// The documents its steps closed or replaced (Revert).
@@ -495,6 +495,10 @@ pub(crate) struct BatchStash {
     /// The journal as it was before the first `edit.undoGroup.end {cancel: true}` step that took entries out of it.
     /// `None` until then, so other batches copy nothing.
     pub(crate) journal: Option<crate::Journal>,
+    /// The paints its `standalonePaints` steps applied, oldest first, remembered once the batch is kept.
+    pub(crate) paints: Vec<crate::Paint>,
+    /// It replays a kept preview, which remembered only its last paint, so `paints` stays empty.
+    pub(crate) last_paint_only: bool,
 }
 
 /// One undo step begun with [`Session::begin_undo_scope`], which [`Session::end_undo_scope`] ends.

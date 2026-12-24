@@ -2388,6 +2388,10 @@ impl Session {
         if repeat_preview_transform && entry.0 == "command.batch" {
             entry.1[cmd::fileio::REPEAT_COMMITTED_TRANSFORM] = Value::Bool(true);
         }
+        if entry.0 == "command.batch" && entry.1["commands"].as_array().is_some_and(|steps| steps.iter().any(|step| step["standalonePaints"] == true))
+        {
+            entry.1[cmd::fileio::KEPT_PREVIEW] = Value::Bool(true);
+        }
         let deselected = entry.0 == "select.none"
             || (entry.0 == "command.batch"
                 && entry.1["commands"].as_array().is_some_and(|steps| steps.iter().any(|step| step["command"] == "select.none")));

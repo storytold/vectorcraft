@@ -46,7 +46,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Pattern Art",
             [],
             None,
-            "{name, ids?} make copies of the selected art the tile art of pattern `name`, as Alt-dragging (Option-dragging on macOS) art onto its swatch in the Swatches panel does; the pattern keeps its name, swatch and options; an unpainted rectangle at the back of the art (or at the back of one selected group, as pattern.placeArt places it) becomes the tile and is left out of the tile art, otherwise the tile keeps its size and moves as far as the art's bounds moved from the old tile art's (with Size Tile to Art on, the tile fits the new art); every fill and stroke painted with it draws the new tile, and the art stays on the canvas, selected; one undo step, none when the art and tile match the pattern's already; refused while a pattern is edited, with nothing selected, for an id that names no object, and for art painted with the pattern itself → {name}",
+            "{name, ids?} make copies of the selected art the tile art of pattern `name`, as Alt-dragging (Option-dragging on macOS) art onto its swatch in the Swatches panel does; the pattern keeps its name, swatch and options; an unpainted rectangle at the back of the art (or at the back of one selected group, as pattern.placeArt places it) becomes the tile and is left out of the tile art, otherwise the tile keeps its size and moves as far as the art's bounds moved from the old tile art's, and a pattern as pattern.new makes it takes the art's bounds as its tile unless they have no width or no height (with Size Tile to Art on, the tile fits the new art); every fill and stroke painted with it draws the new tile, and the art stays on the canvas, selected; one undo step, none when the art and tile match the pattern's already; refused while a pattern is edited, with nothing selected, for an id that names no object, and for art painted with the pattern itself → {name}",
             can_replace_pattern_art,
             pattern_replace_art
         ),
@@ -109,11 +109,20 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Pattern",
             [],
             None,
-            "{name} delete a pattern and its swatches; every paint of it, new art's fill and stroke included, becomes none → {unpainted: the number of document paints cleared}",
+            "{name|names: [names]} delete a pattern, or several in one undo step, and their swatches; every paint of them, new art's fill and stroke included, becomes none; a name that is no pattern and a pattern that is being edited are refused with nothing deleted → {unpainted: the number of document paints cleared}",
             has_doc,
             pattern_delete
         ),
         cmd!(query "pattern.list", "List Patterns", [], None, "{} → {patterns: [{name, tileType, width, height, ...}], editing?}", has_doc, pattern_list),
+        cmd!(
+            "pattern.new",
+            "New Empty Pattern",
+            [],
+            None,
+            "{name? (trimmed; blank: New Pattern N; a taken name gets a number)} make a pattern with no art, a 10 × 10 pt grid tile and a swatch; it draws nothing until object.pattern.replaceArt or object.pattern.edit gives it art → {name}",
+            has_doc,
+            pattern_new
+        ),
         cmd!(
             "pattern.transform",
             "Transform Patterns",
@@ -473,6 +482,20 @@ fn pattern_make(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "name": name }))
 }
 
+/// `pattern.new`: a pattern with no art and its swatch, as one undo step.
+fn pattern_new(s: &mut Session, p: &Value) -> Result<Value> {
+    let wanted = text_param(p, "name", "pattern.new")?.map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
+    let name = s.edit("New Pattern", |d, _| {
+        let name = match &wanted {
+            Some(n) => unique_pattern_name(d, n),
+            None => next_pattern_name(d),
+        };
+        add_pattern(d, PatternDef::new(&name, vec![]));
+        Ok(name)
+    })?;
+    Ok(json!({ "name": name }))
+}
+
 fn pattern_edit(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.pattern.edit";
     let name = match text_param(p, "name", C)? {
@@ -534,7 +557,8 @@ pub(crate) fn finish_edit(d: &mut Document, sel: &mut Selection) -> Result<Strin
 /// undo step (`object.pattern.replaceArt`). The pattern keeps its name, swatch and options. An
 /// unpainted rectangle at the back of the art becomes the tile ([`tile_and_art`]); without one the
 /// tile keeps its size and moves as far as the art's bounds moved from the old tile art's, so art
-/// drawn anywhere stays in its tile. With Size Tile to Art on, the tile fits the new art. Paints
+/// drawn anywhere stays in its tile. The tile of a pattern with no art that still has the tile
+/// `pattern.new` gives becomes the art's bounds. With Size Tile to Art on, the tile fits the new art. Paints
 /// refer to a pattern by name, so every fill and stroke of it draws the new tile. The art stays
 /// where it is, selected as before. Art and a tile that match the pattern's already record nothing.
 fn pattern_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
@@ -554,6 +578,8 @@ fn pattern_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
     next.tile = match (marked, vectorcraft_doc::live::nodes_bounds(&def.art), vectorcraft_doc::live::nodes_bounds(&src)) {
         (Some(tile), ..) => tile,
         (None, Some(was), Some(now)) => def.tile + (now.origin() - was.origin()),
+        // A pattern as `pattern.new` makes it, whose tile was never set.
+        (None, None, Some(now)) if def.tile == PatternDef::new(&name, vec![]).tile && now.area() > 0.0 => now,
         (None, ..) => def.tile,
     };
     next.art = src.clone();
@@ -692,7 +718,7 @@ fn paints_pattern(d: &Document, art: &[Arc<Node>], name: &str) -> bool {
 /// pattern gets its definition back, its name included when Pattern Options renamed it while it was
 /// edited and no other pattern, swatch or color group has taken that name since. A new pattern is
 /// removed with its swatches, and every paint of it left in the document and in the fill, stroke
-/// and appearance new art takes becomes no paint ([`forget_pattern`]).
+/// and appearance new art takes becomes no paint ([`forget_patterns`]).
 fn pattern_cancel(s: &mut Session, _: &Value) -> Result<Value> {
     let changed = s.edit("Cancel Pattern Editing", |d, sel| {
         let (pe, _) = leave_edit(d, sel)?;
@@ -711,7 +737,7 @@ fn pattern_cancel(s: &mut Session, _: &Value) -> Result<Value> {
                 Ok(back.map(|old| (pe.pattern, Some(old))))
             }
             None => {
-                forget_pattern(d, &pe.pattern);
+                forget_patterns(d, std::slice::from_ref(&pe.pattern));
                 Ok(Some((pe.pattern, None)))
             }
         }
@@ -735,18 +761,24 @@ fn pattern_paints<'a>(name: &'a str, to: Option<&'a str>) -> impl FnMut(&Paint) 
     }
 }
 
-/// Remove pattern `name` from `d`: its definition and every swatch, grouped or not, whose paint is
-/// the pattern. Every paint of the pattern left anywhere in the document (the art, opacity masks,
+/// A [`PaintFn`] that puts no paint in place of each paint of the patterns `names`.
+fn no_pattern_paints(names: &HashSet<&str>) -> impl FnMut(&Paint) -> Option<Paint> {
+    move |p| matches!(p, Paint::Pattern { pattern, .. } if names.contains(pattern.as_str())).then_some(Paint::None)
+}
+
+/// Remove the patterns `names` from `d`: their definitions and every swatch, grouped or not, whose
+/// paint is one of them. Every paint of them left anywhere in the document (the art, opacity masks,
 /// type, symbol definitions, graph designs, graphs' stored series and label paints, other patterns'
 /// tiles, graphic and character styles and the art of brushes) becomes no paint. Returns the number of such paints.
-fn forget_pattern(d: &mut Document, name: &str) -> usize {
-    d.patterns.retain(|p| p.name != name);
-    let is_it = |sw: &vectorcraft_color::Swatch| matches!(&sw.paint, Paint::Pattern { pattern, .. } if pattern == name);
-    d.swatches.retain(|sw| !is_it(sw));
+fn forget_patterns(d: &mut Document, names: &[String]) -> usize {
+    let names: HashSet<&str> = names.iter().map(String::as_str).collect();
+    d.patterns.retain(|p| !names.contains(p.name.as_str()));
+    let is_one = |sw: &vectorcraft_color::Swatch| matches!(&sw.paint, Paint::Pattern { pattern, .. } if names.contains(pattern.as_str()));
+    d.swatches.retain(|sw| !is_one(sw));
     for g in &mut d.swatch_groups {
-        g.swatches.retain(|sw| !is_it(sw));
+        g.swatches.retain(|sw| !is_one(sw));
     }
-    super::swatch::map_all_paints(d, &mut pattern_paints(name, None))
+    super::swatch::map_all_paints(d, &mut no_pattern_paints(&names))
 }
 
 /// Apply `f` to the fill and stroke new art takes and to the paints of its template appearance. A
@@ -982,7 +1014,7 @@ fn swatch_name_clash(d: &Document, old: &str, new: &str) -> bool {
 }
 
 /// Rename a pattern in swatches, paints and the edit record. Of the swatches named `old`, only the
-/// pattern's own take the new name. The paints are renamed wherever [`forget_pattern`] clears them.
+/// pattern's own take the new name. The paints are renamed wherever [`forget_patterns`] clears them.
 pub(crate) fn rename_pattern_uses(d: &mut Document, old: &str, new: &str) {
     for sw in d.swatches_iter_mut() {
         if sw.name == old && pattern_name(&sw.paint).is_some_and(|p| p == old) {
@@ -999,15 +1031,17 @@ pub(crate) fn rename_pattern_uses(d: &mut Document, old: &str, new: &str) {
 
 fn pattern_delete(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "pattern.delete";
-    let name = text_param(p, "name", C)?.ok_or_else(|| bad(C, "missing name"))?.to_string();
-    if s.doc()?.doc.pattern(&name).is_none() {
+    let names = super::swatch::names_param(p, C)?;
+    let d = &s.doc()?.doc;
+    let held: HashSet<&str> = d.patterns.iter().map(|x| x.name.as_str()).collect();
+    if let Some(name) = names.iter().find(|n| !held.contains(n.as_str())) {
         return Err(bad(C, format!("no pattern `{name}`")));
     }
-    if editing(s).is_some_and(|e| e.pattern == name) {
+    if editing(s).is_some_and(|e| names.contains(&e.pattern)) {
         return Err(bad(C, "finish editing the pattern first"));
     }
-    let n = s.edit("Delete Pattern", |d, _| Ok(forget_pattern(d, &name)))?;
-    map_new_art_paints(s, &mut pattern_paints(&name, None))?;
+    let n = s.edit("Delete Pattern", |d, _| Ok(forget_patterns(d, &names)))?;
+    map_new_art_paints(s, &mut no_pattern_paints(&names.iter().map(String::as_str).collect()))?;
     Ok(json!({ "unpainted": n }))
 }
 

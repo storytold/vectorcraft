@@ -35,6 +35,9 @@ pub(crate) const PREVIEW_KEPT_ART: &str = "previewKeptArt";
 
 /// Journal metadata for a kept transform preview followed by commands run directly inside it.
 pub(crate) const REPEAT_COMMITTED_TRANSFORM: &str = "repeatCommittedTransform";
+/// Journal metadata for a kept preview with `standalonePaints` steps. The live interaction remembered only the last
+/// paint, so a replay does too. Only a replay reads it.
+pub(crate) const KEPT_PREVIEW: &str = "keptPreview";
 
 /// The selection commands emitted when recording a restored selection.
 pub(crate) fn restores_selection(id: &str) -> bool {
@@ -234,7 +237,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     // A rollback puts back the swatch renames recorded before the batch, including any its steps pushed out of the record.
     let swatch_renames = s.swatch_renames.clone();
     let opens = s.plugin_events_mark();
-    s.batch_stash = Some(BatchStash::default());
+    s.batch_stash = Some(BatchStash { last_paint_only: s.replaying && p[KEPT_PREVIEW] == true, ..Default::default() });
     let mut grouped = Vec::new();
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
     s.notify_text_tool("batch.begin");
@@ -308,6 +311,9 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         if discarded {
             s.pending_paint = None;
         } else {
+            for paint in &stash.paints {
+                s.remember_paint_now(paint);
+            }
             s.remember_pending_paint();
         }
         // The document whose history a discarded preview puts back: its undo tip keeps the paints it recorded.
@@ -819,6 +825,14 @@ fn run_steps(
             // The enclosing batch inherits after its last step, so use the restored source.
             s.note_defaults_only();
         } else if standalone_paints {
+            // A later step's paint takes the place of the pending one, so Recent Colors gets this one
+            // from the stash. A preview, live or replayed, remembers only its last paint.
+            if !s.previewing
+                && let Some(stash) = &mut s.batch_stash
+                && !stash.last_paint_only
+            {
+                stash.paints.extend(s.pending_paint.take());
+            }
             s.inherit_new_art();
             if selection.is_some_and(|was| s.active().is_some_and(|d| d.selection != was)) {
                 s.load_selection_paints();

@@ -530,6 +530,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "path.split",
     "pattern.delete",
     "pattern.list",
+    "pattern.new",
     "pattern.options",
     "pattern.placeArt",
     "pattern.transform",
