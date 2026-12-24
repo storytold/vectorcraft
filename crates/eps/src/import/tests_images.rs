@@ -752,7 +752,7 @@ fn art_after_an_image_left_out_for_memory_still_opens() {
     let r = read(&format!(
         "250 {{ 4194304 string pop }} repeat\n\
          10000 10000 8 [1 0 0 1 0 0] currentfile /ASCII85Decode filter /FlateDecode filter image\n{packed}\n\
-         0 0 1 setrgbcolor /X 10 def X X 80 80 rectfill"
+         1 dict 1 dict copy {{ pop pop }} forall 0 0 1 setrgbcolor /X 10 def X X 80 80 rectfill"
     ));
     assert!(r.warnings.iter().any(|w| w.contains("too large to read")), "{:?}", r.warnings);
     assert!(!r.warnings.iter().any(|w| w.contains("too much memory")), "{:?}", r.warnings);

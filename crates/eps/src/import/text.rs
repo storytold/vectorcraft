@@ -751,15 +751,16 @@ impl Interp<'_> {
         d.insert(Key::name("FontBBox"), Obj::array(vec![Obj::Int(0), Obj::Int(-250), Obj::Int(1000), Obj::Int(1000)]));
         d.insert(Key::name("Encoding"), Obj::array(vec![Obj::name(".notdef"); 256]));
         d.insert(Key::name("CharStrings"), Obj::Dict(self.char_strings(&text)?));
-        let font = DictRef::new(d);
-        self.fonts.borrow_mut().insert(key, Obj::Dict(font.clone()));
         // Finding the font is counted as laying out type in it is (`set_text_in`), and this
         // dictionary against the memory (the encoding is counted above).
         self.spend(300)?;
         self.spend_bytes(text.len())?;
         // The names in it are copies of the font's.
         self.alloc(text.len().saturating_mul(8).saturating_add(1024))?;
-        font.borrow_mut().insert(Key::name("FontInfo"), Obj::dict(super::font_info::entries(&text)));
+        d.insert(Key::name("FontInfo"), Obj::dict(super::font_info::entries(&text)));
+        // Found again only once it is whole.
+        let font = DictRef::new(d);
+        self.fonts.borrow_mut().insert(key, Obj::Dict(font.clone()));
         Ok(font)
     }
 

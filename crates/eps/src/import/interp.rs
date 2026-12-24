@@ -1748,7 +1748,7 @@ impl<'a> Interp<'a> {
             Obj::Dict(d) => {
                 let from = self.pop_dict()?;
                 self.spend_entries(&from)?;
-                self.alloc(self.table_on_spare(&from))?;
+                self.keep(self.table_on_spare(&from))?;
                 let from = from.borrow().clone();
                 for (k, v) in from {
                     // `d` reads all of a name to find its place.
@@ -1805,7 +1805,7 @@ impl<'a> Interp<'a> {
                 self.spend_entries(&d)?;
                 let entries = d.borrow().len().saturating_mul(std::mem::size_of::<(Key, Obj)>());
                 let held = entries.max(self.table_on_spare(&d));
-                self.alloc(held)?;
+                self.keep(held)?;
                 let pairs: Vec<(Key, Obj)> = d.borrow().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                 let r = self.each_entry(pairs, &p);
                 self.give_back(held);
