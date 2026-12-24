@@ -1785,6 +1785,26 @@ fn the_masks_of_a_groups_images_count_toward_their_total() {
     assert_eq!(left(before + 1, vec![copied, plain()]), [2, 1], "the copies in the mask pass the total");
 }
 
+/// An image or path whose mask is not drawn, with no more members to visit, keeps its own effect with
+/// the one in the mask: with visits left for both, both run first, and with one fewer neither does.
+#[test]
+fn a_member_whose_mask_runs_out_of_visits_keeps_its_own_effect() {
+    let doc = Document::new(400.0, 400.0);
+    for member in [image_node(1), square_at_100()] {
+        let member = masked_by(with_effect(member, offset_10()), with_effect(white_square(4), offset_10()), true);
+        let g = with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), scaled(50.0));
+        let left = |visits: u64| {
+            let art = with_members_left(visits, || evaluate_container(Some(&doc), &g)).unwrap();
+            let mut effects = 0;
+            for c in art.children().unwrap() {
+                vectorcraft_doc::swatches::walk_with_masks(c, &mut |c| effects += crate::reshape::geometry_effects(c).len());
+            }
+            effects
+        };
+        assert_eq!((left(2), left(1)), (0, 2));
+    }
+}
+
 /// An image whose linked mask holds an image keeps its own effect, as that mask cannot take a group's
 /// Offset Path, and the path beside it takes the group's effect, also one after a Transform effect
 /// that makes copies.
@@ -1810,7 +1830,7 @@ fn an_image_whose_mask_holds_an_image_leaves_the_path_beside_it_its_groups_effec
 
 /// A symbol instance whose fill turns into a rectangle paints it with the fill of an image in the
 /// symbol, which keeps its fill and its own effects under the instance's Transform. An image without
-/// a fill runs its own effects first.
+/// a fill, a stroke on it included, runs its own effects first.
 #[test]
 fn an_instances_fill_effects_reach_the_fill_of_an_image_with_its_own_effect() {
     let doc = Document::new(100.0, 100.0);
@@ -1820,11 +1840,11 @@ fn an_instances_fill_effects_reach_the_fill_of_an_image_with_its_own_effect() {
     let mut fill = FillLayer::new(Paint::None);
     fill.effects = vec![rectangle()];
     instance.appearance.items = vec![AppearanceItem::Fill(fill)];
-    for filled in [true, false] {
+    let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
+    let stroke = AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 2.0));
+    for (items, kept) in [(vec![fill], (1, 1)), (vec![], (0, 0)), (vec![stroke], (0, 0))] {
         let mut image = with_effect(image_node(1), offset_10());
-        if filled {
-            image.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)))];
-        }
+        image.appearance.items = items.clone();
         let art = Node::group(NodeId(20), vec![Arc::new(image)]);
         let drawn = crate::reshape(Some(&doc), &instance, Some(&art)).unwrap();
         let mut images = vec![];
@@ -1834,7 +1854,7 @@ fn an_instances_fill_effects_reach_the_fill_of_an_image_with_its_own_effect() {
                 images.push((shaped, crate::reshape::geometry_effects(c).len()));
             }
         });
-        assert_eq!(images, [if filled { (1, 1) } else { (0, 0) }], "filled: {filled}");
+        assert_eq!(images, [kept], "{items:?}");
     }
 }
 

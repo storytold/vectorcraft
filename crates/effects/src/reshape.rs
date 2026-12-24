@@ -856,16 +856,19 @@ fn gives_shape(e: &Effect) -> bool {
     e.gives_image_shape()
 }
 
-/// Is `n` a symbol instance whose active fill or stroke has an effect that gives the images in its art
-/// a shape to paint ([`gives_shape`])?
-pub(crate) fn instance_shapes_images(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::SymbolInstance { .. })
-        && (active_fill(n).is_some_and(|f| gives_image_shape(&f.effects)) || active_stroke(n).is_some_and(|s| gives_image_shape(&s.effects)))
+/// Is `n` a symbol instance whose active fill, and whose active stroke, has an effect that gives the
+/// fills, and the strokes, of the images in its art a shape to paint ([`gives_shape`])?
+pub(crate) fn instance_shapes_images(n: &Node) -> (bool, bool) {
+    if !matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        return (false, false);
+    }
+    (active_fill(n).is_some_and(|f| gives_image_shape(&f.effects)), active_stroke(n).is_some_and(|s| gives_image_shape(&s.effects)))
 }
 
-/// Does image `n` have a fill or stroke that paints without a shape of its own ([`shapes_image`])?
-pub(crate) fn has_shapeless_row(n: &Node) -> bool {
-    n.appearance.items.iter().any(|i| crate::paints(i) && !shapes_image(i))
+/// Does image `n` have a fill, with `fills` on, or a stroke, with `strokes` on, that paints without a
+/// shape of its own ([`shapes_image`])?
+pub(crate) fn has_shapeless_row(n: &Node, (fills, strokes): (bool, bool)) -> bool {
+    n.appearance.items.iter().any(|i| if i.is_fill() { fills } else { strokes } && crate::paints(i) && !shapes_image(i))
 }
 
 /// Does `item`, a fill or stroke of an image, paint something: does it paint and carry an effect
