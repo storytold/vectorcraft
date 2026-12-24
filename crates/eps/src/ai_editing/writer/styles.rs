@@ -1068,8 +1068,10 @@ impl Writer<'_> {
 
     /// Writes object `n` (as baking left it; `orig` before baking) with an art style, when there is
     /// one that the reader reads as its appearance ([`Self::object_style`]). False, writing nothing,
-    /// when there isn't. Type is written so on the layers only, outside symbols' art, opacity masks
-    /// and the art of a graph written as a graph, and only when the text document holds its story
+    /// when there isn't, or the type's look or stub is cut short at the object limit
+    /// ([`Styling::Cut`]); another object cut short so is written here as its drawn look. Type is
+    /// written with a style on the layers only, outside symbols' art, opacity masks and the art
+    /// of a graph written as a graph, and only when the text document holds its story
     /// ([`Self::styled_type`]), which is taken out again when it isn't written with a style. A style
     /// is looked for once: the outlines the type is written as without one have its id. Type that
     /// baking made into its outlines warns here when it is written as them. Other objects of a graph
@@ -1080,7 +1082,16 @@ impl Writer<'_> {
                 return false;
             }
             let Some(name) = self.object_style(n, orig) else { return false };
-            self.styled_object(n, orig, &name, None);
+            if self.styled_object(n, orig, &name, None) == Styling::Cut {
+                // Its drawn look, which may hold an object with its id, has no style.
+                let entry = self.styled.remove(&orig.id);
+                self.node(n);
+                // A styled group around the mask it is in may be cut too and write it once more, with
+                // more room. Each mask deeper would double the work.
+                if self.nest <= MAX_RETRY_NEST {
+                    self.styled.extend(entry.map(|e| (orig.id, e)));
+                }
+            }
             return true;
         };
         self.styled.remove(&orig.id);
@@ -1089,15 +1100,19 @@ impl Writer<'_> {
         if on_layers && type_style_reads(orig) {
             #[cfg(test)]
             TYPE_STYLES_TRIED.set(TYPE_STYLES_TRIED.get() + 1);
-            let before = self.texts.written();
+            let (before, defined) = (self.texts.written(), self.defined_symbols.len());
             let typed = self.styled_type(orig.id, t);
             name = typed.as_ref().and_then(|_| self.object_style(n, orig));
-            let written = match (&name, &typed) {
-                (Some(name), Some(typed)) => self.styled_object(n, orig, name, Some(typed)),
-                _ => false,
+            let styling = match (&name, &typed) {
+                (Some(name), Some(typed)) => Some(self.styled_object(n, orig, name, Some(typed))),
+                _ => None,
             };
-            if !written {
+            // A symbol defined for the look stays, and may name stories written after the type's.
+            if styling != Some(Styling::Written) && self.defined_symbols.len() == defined {
                 self.texts.take_back(before);
+            }
+            if styling == Some(Styling::Cut) {
+                name = None;
             }
         }
         if name.is_none() && !holds_type(n) {
@@ -1141,18 +1156,22 @@ impl Writer<'_> {
     /// `typed`), its name, opacity mask and visibility variables and, for type, text variables; then
     /// `1 (name) XW`.
     /// The look's group and the object itself are counted first ([`Self::take_objects`]): without
-    /// room for them, nothing is written (false), and the object counts neither as written with its
-    /// graphic style nor as written with a brush on its stroke. An image written as an image takes
+    /// room for them, nothing is written, and the object counts neither as written with its
+    /// graphic style nor as written with a brush on its stroke. So too when some of the look's art or
+    /// of the object is left out for the object limit after that ([`Styling::Cut`]): what was written
+    /// is taken out again, with what it counted. An image written as an image takes
     /// one of the reader's checks ([`Self::check_left`]).
-    fn styled_object(&mut self, n: &Node, orig: &Node, name: &str, typed: Option<&StyledType>) -> bool {
+    fn styled_object(&mut self, n: &Node, orig: &Node, name: &str, typed: Option<&StyledType>) -> Styling {
         let own = match &orig.kind {
             NodeKind::Path { path, .. } => super::object_count(path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
             NodeKind::Compound { .. } => super::object_count(compound_path(orig).subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
             NodeKind::Group { .. } | NodeKind::Image(_) => 1,
             _ => typed.map_or(0, |typed| texts::stub_objects(&typed.text)),
         };
+        let (start, state, gs, charges) = (self.body.len(), self.state, self.gs, self.charges());
+        let (bindings, assets) = (self.bound.len(), self.asset_order.len());
         if !self.take_objects(1 + own) {
-            return false;
+            return Styling::NoRoom;
         }
         // Type's dictionary finds its own variables, text variables among them ([`Self::bound_type`]).
         let bound = typed.is_none().then(|| self.bound_variables(n, false, false));
@@ -1205,15 +1224,14 @@ impl Writer<'_> {
         if !matches!(orig.kind, NodeKind::Group { .. } | NodeKind::Text(_)) {
             self.objects -= own;
         }
+        let mut checks = 0;
         match &orig.kind {
             NodeKind::Path { path, rule, .. } => self.styled_outline(orig, path, *rule, fit, xy),
             NodeKind::Compound { rule, .. } => self.styled_outline(orig, &compound_path(orig), *rule, fit, xy),
             // The reader checks the object only when it is an image, not its gray outline.
             NodeKind::Image(im) => {
                 let was = std::mem::replace(&mut self.styled_copy, on_layers);
-                if self.image(orig, &self.doc.shown_image(orig, im), xy) {
-                    self.checks_left = self.checks_left.saturating_sub(1);
-                }
+                checks = usize::from(self.image(orig, &self.doc.shown_image(orig, im), xy));
                 self.styled_copy = was;
             }
             NodeKind::Group { children, .. } => {
@@ -1231,6 +1249,20 @@ impl Writer<'_> {
                 }
             }
         }
+        if self.art_left_out_since(charges) {
+            // The dictionary, which takes these, isn't written.
+            (self.bound_type, self.typed, self.placed) = (None, false, false);
+            self.hidden -= 1;
+            self.shown = shown_by;
+            let object = std::mem::replace(&mut self.body, saved);
+            let lines = self.body.split_off(start) + &object;
+            self.give_back(charges, &lines);
+            self.bound.truncate(bindings);
+            self.assets_back(assets);
+            (self.state, self.gs, self.block_end) = (state, gs, usize::MAX);
+            return Styling::Cut;
+        }
+        self.checks_left = self.checks_left.saturating_sub(checks);
         self.lent_bound = bound.map(|names| (orig.id, names));
         self.dictionary(orig);
         self.bound_type = None;
@@ -1240,7 +1272,7 @@ impl Writer<'_> {
         hide(&part, &mut self.body);
         self.block_end = usize::MAX;
         let _ = writeln!(self.body, "1 {} XW", ps::bytes(name.as_bytes()));
-        true
+        Styling::Written
     }
 
     /// The text object of type written with an art style ([`texts::stub`]), and the warning
@@ -1277,10 +1309,24 @@ impl Writer<'_> {
     /// `%AI9_EndArtStyles`.
     /// A style that only holds a paint of type is written when the text document names it: type
     /// whose story isn't written (written as its outlines instead) leaves none behind.
+    ///
+    /// So is an object's own style, once art was left out for the object limit, only when an object
+    /// in the definitions `s` holds or on the layers names it: an object taken out again
+    /// ([`Styling::Cut`]) leaves none behind, which may name a brush that isn't written.
     pub(in crate::ai_editing) fn art_styles(&self, s: &mut String) {
         let named = self.texts.named_styles();
-        let written: Vec<&(String, String)> =
-            self.styles.known.iter().filter(|(name, _)| !self.styles.type_paints.contains(name) || named.contains(name.as_str())).collect();
+        let used: Option<HashSet<&str>> = (self.left_out > 0).then(|| {
+            let lines = s.lines().chain(self.body.lines()).map(|l| l.trim_start_matches("%_"));
+            lines.filter(|l| l.starts_with("1 (") && l.ends_with(") XW")).collect()
+        });
+        let keeps = |name: &String| {
+            if named.contains(name.as_str()) {
+                return true;
+            }
+            let marked = || used.as_ref().is_none_or(|u| u.contains(format!("1 {} XW", ps::bytes(name.as_bytes())).as_str()));
+            !self.styles.type_paints.contains(name) && (self.styles.listed.contains(name) || marked())
+        };
+        let written: Vec<&(String, String)> = self.styles.known.iter().filter(|(name, _)| keeps(name)).collect();
         if written.is_empty() {
             return;
         }
@@ -1304,6 +1350,22 @@ impl Writer<'_> {
         }
         s.push_str("%AI9_EndArtStyleList\n%AI5_End_NonPrinting--\n");
     }
+}
+
+/// The deepest opacity mask whose objects are tried with their art styles again after a cut
+/// ([`Writer::with_style`]).
+const MAX_RETRY_NEST: u32 = 2;
+
+/// What [`Writer::styled_object`] did with an object.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Styling {
+    /// Written with its style.
+    Written,
+    /// Left out: no room for its look's group and the object ([`Writer::take_objects`]).
+    NoRoom,
+    /// Taken out again, as some of its look or of the object had no room: it is written as its drawn
+    /// look, without its style.
+    Cut,
 }
 
 /// Type to be written with an art style ([`Writer::styled_type`]).

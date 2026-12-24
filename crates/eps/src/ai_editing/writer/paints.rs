@@ -721,6 +721,7 @@ impl Writer<'_> {
         let in_symbol = std::mem::take(&mut self.in_symbol);
         if !self.take_objects(1) {
             self.in_symbol = in_symbol;
+            self.leave_undefined(before);
             return false;
         }
         self.defining.push(name.to_string());
@@ -773,6 +774,7 @@ impl Writer<'_> {
             self.give_back(before, &art);
             self.bound.truncate(bound);
             self.assets_back(assets);
+            self.leave_undefined(before);
             return false;
         }
         self.keep_since(before);

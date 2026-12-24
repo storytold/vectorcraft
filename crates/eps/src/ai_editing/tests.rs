@@ -13816,6 +13816,194 @@ fn a_linked_object_past_the_object_limit_warns_that_its_link_is_left_out() {
     }
 }
 
+/// `p` as text with LF line ends, and whether an object in it is written with an art style: a line
+/// `1 (name) XW`, in an opacity mask's art on a `%_` line.
+fn with_a_style(p: &[u8]) -> (String, bool) {
+    let text = String::from_utf8_lossy(p).replace("\r\n", "\n");
+    let styled = text.lines().map(|l| l.trim_start_matches("%_")).any(|l| l.starts_with("1 (") && l.ends_with(") XW"));
+    (text, styled)
+}
+
+/// The paths of the document `p` opens as, and the visible fills on them.
+fn paths_and_fills(p: &[u8]) -> (Vec<Node>, usize) {
+    let doc = crate::ai_alone(p).unwrap().0;
+    let mut out = vec![];
+    paths(doc.layers[0].children().unwrap(), &mut out);
+    let fills = out.iter().flat_map(|n| &n.appearance.items).filter(|i| i.is_fill() && i.visible() && !i.paint().is_none()).count();
+    (out, fills)
+}
+
+/// A path of two fills linked to a graphic style, whose drawn look the object limit cuts short, is
+/// written as its drawn look without the style: at every limit under the objects it takes, no object
+/// has the style, the export warns that the link is lost, and with one object too few for the style
+/// both fills are drawn.
+#[test]
+fn a_linked_object_whose_look_the_object_limit_cuts_is_its_drawn_look() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let (_, ap) = opaque_stacks().swap_remove(0);
+    let mut g = vectorcraft_doc::GraphicStyle::new("Stack", ap.clone());
+    g.id = 9;
+    doc.graphic_styles.push(g);
+    let mut n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), ap);
+    n.extras_mut().graphic_style = Some(9);
+    put(&mut doc, n);
+    let all = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(with_a_style(&all.program).1);
+    assert!(!all.warnings.iter().any(|w| w == writer::OBJECT_LIMIT || w == writer::STYLE_LINKS), "{:?}", all.warnings);
+    let read = crate::import::objects_read(&all.program).unwrap();
+    for max in 1..read {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        let (text, styled) = with_a_style(&out.program);
+        assert!(!styled, "room for {max}: {text}");
+        for w in [writer::OBJECT_LIMIT, writer::STYLE_LINKS] {
+            assert!(out.warnings.iter().any(|x| x == w), "room for {max}, {w}: {:?}", out.warnings);
+        }
+        assert!(crate::import::objects_read(&out.program).unwrap() <= max, "room for {max}: {text}");
+        if max == read - 1 {
+            let (drawn, fills) = paths_and_fills(&out.program);
+            assert_eq!(fills, 2, "{drawn:?}");
+            assert!(drawn.iter().all(|n| n.extras().graphic_style.is_none()), "{drawn:?}");
+        }
+    }
+}
+
+/// A group with a drop shadow, some of whose drawn look or of whose own members have no room, is
+/// written without its style, with both its members when one object is missing.
+#[test]
+fn a_styled_group_the_object_limit_cuts_is_its_drawn_look() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let g = squares_with(&mut doc, 0.0, vec![drop_shadow()]);
+    put(&mut doc, g);
+    let all = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(with_a_style(&all.program).1);
+    let read = crate::import::objects_read(&all.program).unwrap();
+    for max in 1..read {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        let (text, styled) = with_a_style(&out.program);
+        assert!(!styled, "room for {max}: {text}");
+        assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "room for {max}: {:?}", out.warnings);
+        if max == read - 1 {
+            let (drawn, fills) = paths_and_fills(&out.program);
+            assert_eq!((drawn.len(), fills), (2, 2), "{drawn:?}");
+        }
+    }
+}
+
+/// Type with a drop shadow whose drawn look the object limit cuts short is written without its
+/// style, and its story is in the text document only when a text object names it.
+#[test]
+fn styled_type_the_object_limit_cuts_leaves_no_story_behind() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let mut n = label(&mut doc, 10.0, 40.0, "Words");
+    n.appearance = Appearance { effects: vec![drop_shadow()], ..Appearance::basic(Paint::None, solid(SKY), 1.0) }.into();
+    put(&mut doc, n);
+    let all = export_ai_editing(&doc, &opts()).unwrap();
+    let (text, styled) = with_a_style(&all.program);
+    assert!(styled && text_document(&text).contains("Words"), "{text}");
+    let read = crate::import::objects_read(&all.program).unwrap();
+    for max in 1..read {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        let (text, styled) = with_a_style(&out.program);
+        assert!(!styled, "room for {max}: {text}");
+        let stubs = text.matches("/AI11Text :").count();
+        let decoded = text_document(&text);
+        assert!(decoded.matches("Words").count() <= stubs.min(1), "room for {max}: {stubs} stubs, {decoded}");
+        assert!(crate::import::objects_read(&out.program).unwrap() <= max, "room for {max}: {text}");
+    }
+}
+
+/// A document without brushes of its own holds the brush manager only where an object is written
+/// with a brush on its stroke: neither a brushed path nor an opacity mask's art with one that the
+/// object limit takes out again counts.
+#[test]
+fn a_brushed_path_the_object_limit_takes_out_writes_no_brushes() {
+    for masked in [false, true] {
+        let mut doc = Document::new(300.0, 200.0);
+        brushed(&mut doc, "3 pt. Round", (20.0, 50.0), (280.0, 60.0), 1.0);
+        if masked {
+            let layer = doc.layers[0].id;
+            let line = doc.layers[0].children().unwrap()[0].clone();
+            doc.remove(line.id).unwrap();
+            let mut art = vec![(*line).clone()];
+            for i in 0..4 {
+                let x = 20.0 + 20.0 * f64::from(i);
+                art.push(square(&mut doc, Rect::new(x, 80.0, x + 10.0, 90.0), Color::WHITE));
+            }
+            let art = group(&mut doc, art, false);
+            let sq = masked_square(&mut doc, art);
+            doc.insert(Some(layer), usize::MAX, sq).unwrap();
+        }
+        let all = export_ai_editing(&doc, &opts()).unwrap();
+        let (text, styled) = with_a_style(&all.program);
+        assert!(styled && text.contains("%AI8_BeginPluginObject"), "masked: {masked}: {text}");
+        let read = crate::import::objects_read(&all.program).unwrap();
+        let mut unstyled = 0;
+        for max in 1..read {
+            let out = export_within(&doc, &opts(), max).unwrap();
+            let (text, styled) = with_a_style(&out.program);
+            unstyled += usize::from(!styled);
+            assert_eq!(text.contains("%AI8_BeginPluginObject"), styled, "masked: {masked}, room for {max}: {text}");
+            // No style names a brush either.
+            assert!(styled || !text.contains("/GObjRef"), "masked: {masked}, room for {max}: {text}");
+        }
+        assert!(unstyled > 0, "masked: {masked}");
+    }
+}
+
+/// A group with a drop shadow keeps it when only the pattern its members paint with has no room
+/// for its definition: the members paint gray, with a warning, and none is left out.
+#[test]
+fn a_styled_group_keeps_its_style_without_room_for_a_pattern() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let mut dots = vec![];
+    for i in 0..40 {
+        let (x, y) = (10.0 * f64::from(i % 8), 10.0 * f64::from(i / 8));
+        dots.push(Arc::new(square(&mut doc, Rect::new(x + 1.0, y + 1.0, x + 6.0, y + 6.0), SKY)));
+    }
+    doc.patterns.push(vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 80.0, 50.0), ..vectorcraft_doc::PatternDef::new("Dots", dots) });
+    let mut filled = |x: f64| {
+        let fill = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+        Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 10.0, x + 40.0, 50.0)), Appearance::basic(fill, Paint::None, 0.0))
+    };
+    let members = vec![filled(10.0), filled(60.0)];
+    let mut g = group(&mut doc, members, false);
+    g.appearance.effects = vec![drop_shadow()];
+    put(&mut doc, g);
+    let all = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(with_a_style(&all.program).1 && !all.warnings.iter().any(|w| w == writer::PATTERNS), "{:?}", all.warnings);
+    let out = export_within(&doc, &opts(), 20).unwrap();
+    let (text, styled) = with_a_style(&out.program);
+    assert!(styled, "{text}");
+    for w in [writer::OBJECT_LIMIT, writer::PATTERNS] {
+        assert!(out.warnings.iter().any(|x| x == w), "{w}: {:?}", out.warnings);
+    }
+}
+
+/// An object in the opacity mask of a styled group's member keeps its own style when the group is
+/// written without its style and there is room for the object's.
+#[test]
+fn mask_art_keeps_its_style_when_the_group_around_it_is_cut() {
+    let make = |effects: Vec<vectorcraft_doc::Effect>| {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let mut art = square(&mut doc, Rect::new(20.0, 20.0, 40.0, 40.0), Color::WHITE);
+        art.appearance.effects = vec![drop_shadow()];
+        let member = masked_square(&mut doc, art);
+        let mut g = group(&mut doc, vec![member], false);
+        g.appearance.effects = effects;
+        put(&mut doc, g);
+        doc
+    };
+    let read = |doc: &Document| crate::import::objects_read(&export_ai_editing(doc, &opts()).unwrap().program).unwrap();
+    let doc = make(vec![drop_shadow()]);
+    let (bare, all) = (read(&make(vec![])), read(&doc));
+    assert!(bare < all, "{bare} {all}");
+    for max in bare..all {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        let (text, styled) = with_a_style(&out.program);
+        assert!(styled, "room for {max} of {all}: {text}");
+    }
+}
+
 /// A link to a graphic style with Twist is kept where the reader reads Twist: on a curve, a curved
 /// compound path or a group with nothing stroked up to a quarter turn, and on a path or compound path
 /// with straight segments up to half a turn. A stroked curve, a group with a stroked member or a

@@ -173,10 +173,14 @@ struct Charges {
     kept_objects: usize,
     kept_symbol_nodes: u64,
     left_out: usize,
+    undefined: usize,
     /// The objects written with the graphic style they are linked to, and those of them in the
     /// definitions written.
     links: usize,
     kept_links: usize,
+    /// The same for the objects written with a brush on their stroke.
+    brushed: usize,
+    kept_brushed: usize,
     /// [`Writer::painted`], and the Repeaters written without their distortion with those of them in
     /// the definitions written.
     painted: usize,
@@ -242,6 +246,8 @@ pub(super) struct Writer<'a> {
     undistorted_groups: bool,
     /// How many times art was left out for [`Self::max_objects`].
     left_out: usize,
+    /// How many of those times were in pattern and symbol definitions that aren't written for it.
+    undefined: usize,
     /// The objects of the pattern and symbol definitions written so far, which stay written when
     /// the art that first used them is not ([`Self::give_back`]).
     definition_objects: usize,
@@ -249,6 +255,8 @@ pub(super) struct Writer<'a> {
     definition_symbol_nodes: u64,
     /// The objects in those definitions written with the graphic style they are linked to.
     definition_links: usize,
+    /// The objects in those definitions written with a brush on their stroke.
+    definition_brushed: usize,
     /// The Repeaters in those definitions written without their distortion ([`Self::undistorted`]).
     definition_undistorted: usize,
     /// The most objects written ([`Self::take_objects`]): the most the reader reads,
@@ -525,8 +533,10 @@ impl<'a> Writer<'a> {
             undistorted: 0,
             undistorted_groups: false,
             left_out: 0,
+            undefined: 0,
             definition_objects: 0,
             definition_links: 0,
+            definition_brushed: 0,
             definition_undistorted: 0,
             definition_symbol_nodes: 0,
             max_objects: crate::import::MAX_EDITING_OBJECTS,
@@ -601,8 +611,11 @@ impl<'a> Writer<'a> {
             kept_objects: self.definition_objects,
             kept_symbol_nodes: self.definition_symbol_nodes,
             left_out: self.left_out,
+            undefined: self.undefined,
             links: self.styles.links_written,
             kept_links: self.definition_links,
+            brushed: self.brush_set.live_written,
+            kept_brushed: self.definition_brushed,
             painted: self.painted,
             undistorted: self.undistorted,
             kept_undistorted: self.definition_undistorted,
@@ -614,12 +627,24 @@ impl<'a> Writer<'a> {
         self.left_out != c.left_out
     }
 
+    /// The same for art other than that of definitions without room ([`Self::undefined`]).
+    fn art_left_out_since(&self, c: Charges) -> bool {
+        self.left_out - c.left_out != self.undefined - c.undefined
+    }
+
+    /// A definition that started at `c` has no room for all its art and isn't written: what uses it
+    /// is written another way.
+    fn leave_undefined(&mut self, c: Charges) {
+        self.undefined = c.undefined + (self.left_out - c.left_out);
+    }
+
     /// A definition that started at `c` is written: what was charged since stays charged when the
     /// art that first used it is given back ([`Self::give_back`]).
     fn keep_since(&mut self, c: Charges) {
         self.definition_objects = c.kept_objects + (self.objects - c.objects);
         self.definition_symbol_nodes = c.kept_symbol_nodes + (self.symbol_nodes - c.symbol_nodes);
         self.definition_links = c.kept_links + (self.styles.links_written - c.links);
+        self.definition_brushed = c.kept_brushed + (self.brush_set.live_written - c.brushed);
         self.definition_undistorted = c.kept_undistorted + (self.undistorted - c.undistorted);
         self.painted = c.painted;
     }
@@ -634,6 +659,7 @@ impl<'a> Writer<'a> {
         self.objects = c.objects + (self.definition_objects - c.kept_objects);
         self.symbol_nodes = c.symbol_nodes + (self.definition_symbol_nodes - c.kept_symbol_nodes);
         self.styles.links_written = c.links + (self.definition_links - c.kept_links);
+        self.brush_set.live_written = c.brushed + (self.definition_brushed - c.kept_brushed);
         self.undistorted = c.undistorted + (self.definition_undistorted - c.kept_undistorted);
         self.painted = c.painted;
         if self.undistorted == 0 {

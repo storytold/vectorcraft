@@ -393,6 +393,7 @@ impl Writer<'_> {
         let (texts, defined) = (self.texts.written(), self.defined_symbols.len());
         if !self.take_objects(1) {
             self.defining_symbols.pop();
+            self.leave_undefined(before);
             self.keep_since(before);
             (self.in_look, self.drawn) = (in_look, drawn);
             return false;
@@ -493,6 +494,7 @@ impl Writer<'_> {
             if self.defined_symbols.len() == defined {
                 self.texts.take_back(texts);
             }
+            self.leave_undefined(before);
             self.keep_since(before);
             return false;
         }
