@@ -59,11 +59,8 @@ pub(super) fn brush_get(s: &mut Session, p: &Value) -> Result<Value> {
 /// The art `brush.new` takes from `ids` or `id`, else from the selection ([`selection_art`]), with
 /// each clipping path first, as a brush keeps its art ([`brush::store`]).
 pub(super) fn brush_selection_art(s: &mut Session, p: &Value) -> Result<Value> {
-    let art = selection_art(s, p, "brush.selectionArt")?.map(|mut n| {
-        n.put_clipping_paths(ClippingPathAt::First);
-        serde_json::to_value(&n).unwrap_or_default()
-    });
-    Ok(json!({ "art": art }))
+    let art = selection_art(s, p, "brush.selectionArt")?;
+    Ok(json!({ "art": art.map(brush::art_json) }))
 }
 
 /// The stroke paint a brush gives paths without one: the current stroke colour, else black.
@@ -304,14 +301,11 @@ pub(super) fn brush_new(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(k) = art_key
         && v.get(k).is_none()
     {
-        let mut art = selection_art(s, p, C)?.ok_or_else(|| bad(C, format!("{ty} brushes need selected art (or params.{k})")))?;
+        let art = selection_art(s, p, C)?.ok_or_else(|| bad(C, format!("{ty} brushes need selected art (or params.{k})")))?;
         if !has_width(&art, &s.doc()?.doc.symbol_boxes()) {
             return Err(bad(C, "the selected art has no width"));
         }
-        // As a brush keeps its art ([`brush::store`]): a clipping path first, found there without
-        // the mark of a compound path or type, which JSON doesn't keep.
-        art.put_clipping_paths(ClippingPathAt::First);
-        v[k] = serde_json::to_value(&art).unwrap_or_default();
+        v[k] = brush::art_json(art);
     }
     lib.push(parse_brush(C, v)?);
     save_library(s, "New Brush", lib, &[])?;
@@ -554,9 +548,8 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 } else {
                     let pattern = s.doc()?.doc.pattern(choice).ok_or_else(|| bad(C, format!("no pattern named `{choice}`")))?;
-                    let mut copy = Node::new(NodeId(0), NodeKind::Group { children: pattern.art.clone(), clip: false });
-                    copy.put_clipping_paths(ClippingPathAt::First);
-                    v[art] = serde_json::to_value(copy).unwrap_or_default();
+                    let copy = Node::new(NodeId(0), NodeKind::Group { children: pattern.art.clone(), clip: false });
+                    v[art] = brush::art_json(copy);
                     v[frame.as_str()] = serde_json::to_value(pattern.tile).unwrap_or_default();
                     v[swatch.as_str()] = json!(choice);
                     if art.ends_with("corner") {

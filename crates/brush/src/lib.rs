@@ -1331,18 +1331,49 @@ fn number_repeated_names(lib: &mut [Brush]) {
     }
 }
 
+/// `art`, from an open document, as the JSON a brush definition holds: the clipping path of each clip
+/// in it comes first, where [`Brush::from_json`] finds it.
+pub fn art_json(mut art: Node) -> serde_json::Value {
+    art.put_clipping_paths(vectorcraft_doc::ClippingPathAt::First);
+    serde_json::to_value(&art).unwrap_or_default()
+}
+
+/// `brushes` as a document stores them: with the clipping path of each clip in their art first.
+fn to_store(brushes: &[Brush]) -> Vec<Brush> {
+    let mut stored = brushes.to_vec();
+    for art in stored.iter_mut().flat_map(Brush::art_mut) {
+        art.put_clipping_paths(vectorcraft_doc::ClippingPathAt::First);
+    }
+    stored
+}
+
 /// Store `lib` as the document's brush library. When the art of a brush holds images or placed
 /// documents, each object in that art whose id is 0 or repeats another object's is given a new
 /// id ([`stored_art::StoredArt::persist_ids`]), so the Links panel lists it by the same id until it
 /// changes. A clip's clipping path is stored first among its members, where [`Brush::from_json`]
 /// finds it.
 pub fn store(doc: &mut Document, lib: &[Brush]) {
-    let mut stored = lib.to_vec();
-    for art in stored.iter_mut().flat_map(Brush::art_mut) {
-        art.put_clipping_paths(vectorcraft_doc::ClippingPathAt::First);
-    }
-    doc.unknown.insert(DOC_KEY.into(), serde_json::to_value(&stored).unwrap_or_default());
+    doc.unknown.insert(DOC_KEY.into(), serde_json::to_value(to_store(lib)).unwrap_or_default());
     if lib.iter().any(|b| b.art().into_iter().any(stored_art::holds_files)) {
+        stored_art::StoredArt::persist_ids(doc);
+    }
+}
+
+/// Add `added` at the end of the document's brush library, which starts from the default brushes
+/// when `doc` stores none. The stored entries stay as they are, those that can't be read as
+/// brushes included. The names are the caller's to keep free. Art in `added` that holds images or
+/// placed documents is given ids, and its clipping paths are placed, as [`store`] does it.
+pub fn append(doc: &mut Document, added: &[Brush]) {
+    if added.is_empty() {
+        return;
+    }
+    let Some(stored) = doc.unknown.get_mut(DOC_KEY).and_then(serde_json::Value::as_array_mut) else {
+        let mut lib = library(doc);
+        lib.extend_from_slice(added);
+        return store(doc, &lib);
+    };
+    stored.extend(to_store(added).iter().filter_map(|b| serde_json::to_value(b).ok()));
+    if added.iter().any(|b| b.art().into_iter().any(stored_art::holds_files)) {
         stored_art::StoredArt::persist_ids(doc);
     }
 }

@@ -548,6 +548,55 @@ fn selection_art_is_the_art_new_brush_takes() {
     assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "only brush.new is an undo step");
 }
 
+/// A clip whose marked clipping path lies above its art goes on clipping by that path in the brushes
+/// made from it: from the selection, from the art `brush.selectionArt` gives, as the new art of a
+/// brush, and as a pattern swatch's tile.
+#[test]
+fn brushes_made_from_a_clip_keep_its_marked_clipping_path() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, PatternDef};
+
+    /// The bounds of the clipping path of the first clip in `n`.
+    fn clipped_to(n: &Node) -> Option<Rect> {
+        match n.clipping_path() {
+            Some(path) => path.geometric_bounds(),
+            None => n.children()?.iter().find_map(|c| clipped_to(c)),
+        }
+    }
+
+    let mut s = session();
+    let window = Rect::new(10.0, 2.0, 20.0, 6.0);
+    let clip = s
+        .edit("Clip", |d, _| {
+            let art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 8.0)), Appearance::default_art());
+            let mut mask = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(window), Appearance::default());
+            mask.set_clipping_path(true);
+            let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(art), Arc::new(mask)], clip: true });
+            let (layer, id) = (d.default_layer(), clip.id);
+            d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 30.0, 8.0), ..PatternDef::new("Clipped", vec![Arc::new(clip.clone())]) });
+            d.insert(layer, usize::MAX, clip)?;
+            Ok(id)
+        })
+        .unwrap();
+    let saved = |s: &mut Session, name: &str, key: &str| -> Node {
+        serde_json::from_value(s.execute("brush.get", &json!({"name": name})).unwrap()[key].clone()).unwrap()
+    };
+    for (ty, key) in [("art", "art"), ("scatter", "art"), ("pattern", "side")] {
+        s.execute("brush.new", &json!({"type": ty, "name": format!("Selected {ty}"), "ids": [clip.0]})).unwrap();
+        assert_eq!(clipped_to(&saved(&mut s, &format!("Selected {ty}"), key)), Some(window), "{ty} from the objects");
+        let art = art_json(&mut s, clip);
+        s.execute("brush.new", &json!({"type": ty, "name": format!("Given {ty}"), "params": {key: art}})).unwrap();
+        assert_eq!(clipped_to(&saved(&mut s, &format!("Given {ty}"), key)), Some(window), "{ty} from the art given");
+    }
+    let plain = rect(&mut s, 0.0, 40.0, 30.0, 8.0);
+    s.execute("brush.new", &json!({"type": "art", "name": "Plain", "ids": [plain.0]})).unwrap();
+    s.execute("brush.replaceArt", &json!({"name": "Plain", "ids": [clip.0]})).unwrap();
+    assert_eq!(clipped_to(&saved(&mut s, "Plain", "art")), Some(window), "replaced art");
+    s.execute("brush.new", &json!({"type": "pattern", "name": "Tiled", "ids": [plain.0]})).unwrap();
+    s.execute("brush.options", &json!({"name": "Tiled", "params": {"side_tile": "Clipped"}})).unwrap();
+    assert_eq!(clipped_to(&saved(&mut s, "Tiled", "side")), Some(window), "a pattern swatch's tile");
+}
+
 fn undo_steps(s: &Session) -> usize {
     s.doc().unwrap().history.undo.len()
 }
@@ -3324,6 +3373,87 @@ fn symbol_options_that_change_nothing_record_no_undo_step() {
     assert_eq!(state(&s), before, "setting the options again changes nothing");
     s.execute("symbol.options", &json!({"name": "Box", "newName": "Logo"})).unwrap();
     assert_eq!(undo_steps(&s), before.2 + 1, "a rename is one undo step");
+}
+
+/// The names of the symbols that the objects of `n`, opacity masks included, show: as an instance, as
+/// an inline graphic of type, or as a graphic of a type path's or their own 3D effect.
+fn shown_symbols(n: &Node) -> Vec<String> {
+    use vectorcraft_render::effects::{appearance_graphic_symbols, graphic_symbols};
+    let mut out = vec![];
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
+        match &m.kind {
+            NodeKind::SymbolInstance { symbol, .. } => out.push(symbol.clone()),
+            NodeKind::Text(t) => {
+                out.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|inline| inline.symbol.clone()));
+                out.extend(t.type_path_paint.as_deref().into_iter().flat_map(appearance_graphic_symbols));
+            }
+            _ => {}
+        }
+        out.extend(graphic_symbols(m));
+    });
+    out
+}
+
+/// Renaming a symbol renames it in instances, inline graphics, and the graphics of 3D objects and
+/// type paths, wherever the document keeps art, as one undo step.
+#[test]
+fn a_rename_reaches_everything_that_shows_the_symbol() {
+    let mut s = session();
+    let (instance, _, _) = make_symbol(&mut s);
+    let area = json!({"x": 20, "y": 120, "area": {"width": 160, "height": 120}, "text": "Ink"});
+    let text = NodeId(s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap());
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 1, "symbol": "Box"})).unwrap();
+    let solid = rect(&mut s, 200.0, 50.0, 60.0, 60.0);
+    s.execute("effect.apply", &json!({"effect": "threeD.extrude", "item": null})).unwrap();
+    s.execute("threeD.mapGraphic", &json!({"symbol": "Box"})).unwrap();
+    let extruded = (*node(&s, solid).appearance).clone();
+    // The same three objects in a symbol, a pattern tile, a graph design, a brush and an opacity mask.
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Text(t) = &mut d.node_mut(text).unwrap().kind else { panic!("not text") };
+    t.type_path_paint = Some(Box::new(extruded));
+    let objects = [instance, text, solid].map(|id| std::sync::Arc::new(d.node(id).unwrap().clone()));
+    let group = Node::group(d.alloc_id(), Vec::from(objects));
+    let [symbol, tile, design, mut scatter, mask] = std::array::from_fn(|_| d.reid(&group));
+    scatter.extras_mut().auto_layer_name = Some(1);
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Holder".into(), art: std::sync::Arc::new(symbol), dynamic: false });
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![std::sync::Arc::new(tile)]));
+    d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Bars".into(), art: std::sync::Arc::new(design) });
+    let mut lib = vectorcraft_brush::library(d);
+    *lib.iter_mut().find(|b| b.has_art()).unwrap().art_mut()[0] = scatter;
+    vectorcraft_brush::store(d, &lib);
+    let stored = d.unknown.get_mut(vectorcraft_brush::DOC_KEY).unwrap().as_array_mut().unwrap();
+    // The brush's art has its automatic layer name under the key that older files use.
+    let art = stored.iter_mut().flat_map(|b| b.as_object_mut().unwrap().values_mut()).find(|v| v["auto_layer_name"] == json!(1));
+    let art = art.unwrap().as_object_mut().unwrap();
+    let number = art.remove("auto_layer_name").unwrap();
+    art.insert("eps_page_layer".into(), number);
+    // An entry that no brush can be read from stays in the stored library.
+    let unread = json!({"name": "Later", "type": "later"});
+    stored.push(unread.clone());
+    d.node_mut(solid).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+
+    let check = |s: &Session, name: &str| {
+        let d = &s.doc().unwrap().doc;
+        let holder = d.symbols.iter().find(|x| x.name == "Holder").unwrap();
+        let library = vectorcraft_brush::library(d);
+        let brush = library.iter().find(|b| b.has_art()).unwrap().art()[0];
+        let tile = &d.patterns.iter().find(|p| p.name == "Tile").unwrap().art[0];
+        let design = &d.graph_designs.iter().find(|g| g.name == "Bars").unwrap().art;
+        // An instance, an inline graphic, a graphic on a type path and one on a 3D object.
+        assert_eq!(shown_symbols(&holder.art), [name; 4], "the art of a symbol");
+        assert_eq!(shown_symbols(tile), [name; 4], "a pattern tile");
+        assert_eq!(shown_symbols(design), [name; 4], "a graph design");
+        assert_eq!(shown_symbols(brush), [name; 4], "the art of a brush");
+        assert_eq!(d.unknown[vectorcraft_brush::DOC_KEY].as_array().unwrap().last(), Some(&unread));
+        assert_eq!(shown_symbols(&d.layers[0]), [name; 8], "the layer and the opacity mask");
+    };
+    check(&s, "Box");
+    let undo = undo_steps(&s);
+    s.execute("symbol.options", &json!({"name": "Box", "newName": "Label"})).unwrap();
+    check(&s, "Label");
+    assert_eq!(undo_steps(&s), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    check(&s, "Box");
 }
 
 /// `symbol.replace` with the symbol the instances already show changes neither the document nor
