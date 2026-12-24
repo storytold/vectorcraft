@@ -27,8 +27,8 @@ use vectorcraft_doc::overprint::{DiscardWhite, image_rows_overprint};
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::placed_document::FileArt;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, Effect, ImageObject, InlineBounds, Node, NodeId, NodeKind, ObjectAttributes, PerspectiveAttachment,
-    SymbolBoxes, TextObject,
+    Appearance, AppearanceItem, Document, Effect, ImageObject, InlineBounds, InlinePlacement, Node, NodeId, NodeKind, ObjectAttributes,
+    PerspectiveAttachment, SymbolBoxes, TextObject,
 };
 
 use crate::{Budget, GeomContext, OutlineHook, apply_one, is_geometry, merged_params};
@@ -161,10 +161,9 @@ fn follows_row_raster(item: &AppearanceItem) -> bool {
 /// copies (an earlier one that makes copies included) for which a visible raster effect that
 /// follows a Transform effect ([`crate::raster::follows`]) is listed before it, every other visible
 /// effect before it is a geometry effect or such a raster effect, and no Transform effect before it
-/// that makes copies or moves at random holds those raster effects back
-/// ([`crate::raster::held_back`]). `None` otherwise, and when a raster effect is listed after it
-/// and before a later Transform effect that makes copies or moves at random, which would apply to
-/// the art that raster effect paints.
+/// that makes copies holds those raster effects back ([`crate::raster::held_back`]). `None`
+/// otherwise, and when a raster effect is listed after it and before a later Transform effect that
+/// makes copies, which would apply to the art that raster effect paints.
 fn copied_row_raster_at(fx: &[Effect]) -> Option<usize> {
     let copying =
         |e: &Effect| e.visible && e.id == "distort.transform" && crate::distort::transform_map(Rect::ZERO, &merged_params(&e.id, &e.params), 0).1 > 0;
@@ -295,7 +294,7 @@ pub(crate) fn copied_container_art(doc: Option<&Document>, n: &Node, t: usize, p
                     // its map from their values on the original instead.
                     let copy = Arc::make_mut(c);
                     copy.appearance.effects = own.clone();
-                    crate::raster::follow_contents(&mut copy.appearance.effects, a, Affine::IDENTITY);
+                    crate::raster::follow_contents(&mut copy.appearance.effects, a, Affine::IDENTITY, n.id.0);
                     follow_carried(copy, &original, n.id, a);
                 }
             }
@@ -307,7 +306,7 @@ pub(crate) fn copied_container_art(doc: Option<&Document>, n: &Node, t: usize, p
     if carry.skipped() {
         carry.hide_skipped(&mut ran);
     }
-    let effects = crate::raster::without_geometry(ran.get(t..).unwrap_or_default());
+    let effects = crate::raster::without_geometry(ran.get(t..).unwrap_or_default(), n.id.0);
     (art, effects)
 }
 
@@ -320,7 +319,7 @@ fn follow_carried(copy: &mut Node, original: &Node, id: NodeId, a: Affine) {
     for (c, w) in ch.iter_mut().zip(was).filter(|(c, w)| w.id == id && c.id == id) {
         let c = Arc::make_mut(c);
         c.appearance.effects = w.appearance.effects.clone();
-        crate::raster::follow_contents(&mut c.appearance.effects, a, Affine::IDENTITY);
+        crate::raster::follow_contents(&mut c.appearance.effects, a, Affine::IDENTITY, id.0);
         follow_carried(c, w, id, a);
     }
 }
@@ -1056,13 +1055,13 @@ pub(crate) fn outline_text_with_frame(n: &Node, include_frame: bool) -> Option<N
 fn outline_text_as_drawn(doc: &Document, n: &Node, frame: &InlineFrame) -> Option<Node> {
     let NodeKind::Text(t) = &n.kind else { return None };
     let symbols = doc.symbol_boxes().quick();
-    let place = |symbol: &vectorcraft_doc::Symbol, xf| Ok(placed_inline(&symbols, n.id, symbol, xf, frame).map(Arc::new));
+    let place = |symbol: &vectorcraft_doc::Symbol, placement| Ok(placed_inline(&symbols, n.id, symbol, placement, frame).map(Arc::new));
     let rows = InstanceRowEffects::default();
     outline_text_art(Some(&symbols), n, &doc.inline_resolved(t), (true, false), &rows, |_| Ok::<_, Infallible>(()), place).ok().flatten()
 }
 
-/// The art of `symbol` that an inline graphic of type `id` shows, placed by `xf` with its
-/// strokes scaled, as a group of plain art marked [`vectorcraft_doc::NodeExtras::inline_art`]: the
+/// The art of `symbol` that an inline graphic of type `id` shows, placed by `placement`, as a
+/// group of plain art marked [`vectorcraft_doc::NodeExtras::inline_art`]: the
 /// symbol instances and live objects in it given as their art ([`inline_member_art`], the live
 /// objects reshaped by their own geometry effects), the type in it outlined and its members' own
 /// geometry effects applied. Remove cycle edges back to `symbol`, preserving clipping paths.
@@ -1079,7 +1078,13 @@ fn outline_text_as_drawn(doc: &Document, n: &Node, frame: &InlineFrame) -> Optio
 /// [`vectorcraft_doc::depth::MAX_DEPTH`] symbols deep below `symbol`. Type at the inline depth limit
 /// keeps its glyph outlines. Artwork left out by any of these limits records a dropped graphic
 /// ([`INLINES_DROPPED`]).
-fn placed_inline(symbols: &SymbolBoxes, id: NodeId, symbol: &vectorcraft_doc::Symbol, xf: Affine, frame: &InlineFrame) -> Option<Node> {
+fn placed_inline(
+    symbols: &SymbolBoxes,
+    id: NodeId,
+    symbol: &vectorcraft_doc::Symbol,
+    placement: InlinePlacement,
+    frame: &InlineFrame,
+) -> Option<Node> {
     let doc = Some(symbols.document());
     let art = &*symbol.art;
     // A spent frame takes nothing more, so the art is not counted for it.
@@ -1092,7 +1097,7 @@ fn placed_inline(symbols: &SymbolBoxes, id: NodeId, symbol: &vectorcraft_doc::Sy
     let mut placed = art.clone();
     // The canvas draws an inline graphic whatever the visibility of its symbol's art.
     placed.visible = true;
-    placed.transform(xf, true);
+    placement.place(&mut placed);
     let nodes = SymbolNodes::default();
     // `shown` starts with the graphic's own symbol, which finds the cycles back to it. The depth
     // limit counts the symbols nested in it, so the names given to `resolved` leave it out.
@@ -1613,7 +1618,7 @@ impl Drop for InlineFrame {
 }
 
 /// Outline type with its painted frame and give each inline graphic to `place_inline`,
-/// with the text renderer's transform. Share the symbol lookup and inline bounds across placements.
+/// with the text renderer's placement. Share the symbol lookup and inline bounds across placements.
 /// Reserve generated artwork before retaining it. Stop on a reservation or placement error.
 pub fn outline_text_with_inlines<E>(
     symbols: &SymbolBoxes,
@@ -1621,10 +1626,10 @@ pub fn outline_text_with_inlines<E>(
     n: &Node,
     rows: &InstanceRowEffects,
     reserve: impl Fn(usize) -> Result<(), E>,
-    mut place_inline: impl FnMut(&Node, Affine) -> Result<Option<Arc<Node>>, E>,
+    mut place_inline: impl FnMut(&Node, InlinePlacement) -> Result<Option<Arc<Node>>, E>,
 ) -> Result<Option<Node>, E> {
     let NodeKind::Text(t) = &n.kind else { return Ok(None) };
-    outline_text_art(Some(symbols), n, &bounds.resolve(t), (true, true), rows, reserve, |symbol, xf| place_inline(&symbol.art, xf))
+    outline_text_art(Some(symbols), n, &bounds.resolve(t), (true, true), rows, reserve, |symbol, placement| place_inline(&symbol.art, placement))
 }
 
 /// The outlines of type `n`, laid out as `t`, with its inline graphics from `place_inline` when
@@ -1638,7 +1643,7 @@ fn outline_text_art<E>(
     (include_frame, print): (bool, bool),
     rows: &InstanceRowEffects,
     reserve: impl Fn(usize) -> Result<(), E>,
-    mut place_inline: impl FnMut(&vectorcraft_doc::Symbol, Affine) -> Result<Option<Arc<Node>>, E>,
+    mut place_inline: impl FnMut(&vectorcraft_doc::Symbol, InlinePlacement) -> Result<Option<Arc<Node>>, E>,
 ) -> Result<Option<Node>, E> {
     reserve(1)?;
     let doc = symbols.map(SymbolBoxes::document);
@@ -1694,10 +1699,10 @@ fn outline_text_art<E>(
         let placements = layout.inlines.iter().filter_map(|inline| {
             let art = t.runs.get(inline.run)?.inline.as_ref()?;
             let symbol = symbols.symbol(&art.symbol)?;
-            Some((symbol, t.xf * inline.xf * doc.symbol_natural_xf(&art.symbol)))
+            Some((symbol, doc.inline_placement(&art.symbol, t.xf * inline.xf)))
         });
-        for (symbol, xf) in placements {
-            children.extend(place_inline(symbol, xf)?);
+        for (symbol, placement) in placements {
+            children.extend(place_inline(symbol, placement)?);
         }
     }
     if !all.elements().is_empty() && !above.is_empty() {
@@ -2682,7 +2687,7 @@ pub(crate) fn dressed(mut art: Node, n: &Node) -> Node {
     if n.extras().graph_design_art {
         art.extras_mut().graph_design_art = true;
     }
-    art.appearance.effects = crate::raster::without_geometry(&n.appearance.effects);
+    art.appearance.effects = crate::raster::without_geometry(&n.appearance.effects, n.id.0);
     art
 }
 
@@ -2755,7 +2760,7 @@ fn copied_raster_art(
             if carry.skipped() {
                 carry.hide_skipped(&mut ran);
             }
-            art.appearance.effects = crate::raster::without_geometry(&ran);
+            art.appearance.effects = crate::raster::without_geometry(&ran, n.id.0);
             art
         }
     };
@@ -2801,7 +2806,7 @@ fn copied_raster_art(
     if carry.skipped() {
         carry.hide_skipped(&mut ran);
     }
-    art.appearance.effects = crate::raster::without_geometry(ran.get(t..).unwrap_or_default());
+    art.appearance.effects = crate::raster::without_geometry(ran.get(t..).unwrap_or_default(), n.id.0);
     Some(art)
 }
 
@@ -2868,7 +2873,7 @@ pub(crate) fn own_effects_art(doc: Option<&Document>, n: &Node) -> Option<Node> 
     if carry.skipped() {
         let mut ran = n.appearance.effects.clone();
         carry.hide_skipped(&mut ran);
-        art.appearance.effects = crate::raster::without_geometry(&ran);
+        art.appearance.effects = crate::raster::without_geometry(&ran, n.id.0);
     }
     Some(art)
 }
@@ -3569,8 +3574,8 @@ fn reshape_linked_leaves(
     }
     let mut warped = WarpedImages::new();
     // The raster effects of what the art holds follow each Transform effect that moves it once,
-    // whatever its options, unless one of the effects makes copies or moves at random
-    // ([`crate::raster::contents_step`], [`follow_art`]).
+    // whatever its options, unless one of the effects makes copies ([`crate::raster::contents_step`],
+    // [`follow_art`]).
     let held = listed.iter().any(|e| crate::raster::holds_back(e));
     for e in fx {
         let letters = if letters_box { letter_bounds(art, |letters| warped.bounds(letters)) } else { None };
@@ -3849,7 +3854,7 @@ impl Step<'_> {
             (m, copies, options, crate::distort::transform_affine(bounds, params, seed))
         });
         // What the effect does to the raster effects in the art, when they follow it.
-        let raster_map = if self.held { None } else { crate::raster::contents_step(std::slice::from_ref(e)) };
+        let raster_map = if self.held { None } else { crate::raster::contents_step(std::slice::from_ref(e), seed) };
         // In a mask's art, images and symbol instances take only a Transform effect
         // ([`transform_placed`]): a mask's art that holds one can't take another effect as the art
         // it masks does.
@@ -4312,12 +4317,12 @@ fn scale_unfollowed(e: &mut Effect, s: f64) {
 /// strokes'), the art's own effects excepted (`up` is `None` for the art itself). A path that kept
 /// its shape (in `kept`), and a group with such a path under it, keep their own and their fills'
 /// and strokes'. `up` is what the Transform effects of the groups between an object and the art do
-/// to the object's effects. A Transform effect of an object's own that makes copies or moves at
-/// random leaves the effects it holds back as they are, so those follow `a` and the groups' maps
-/// alone. The linked opacity mask of a leaf that takes the effect as an object ([`moved_as_leaf`]),
-/// or of an image or symbol instance, moves with it, so the raster effects in the mask's art follow
-/// `a` as those of a mask that takes the effect as art do ([`Step::reshape_masks`]); `moved` is
-/// `None` inside such a mask's art, where every linked mask moved. The walk reaches the groups and
+/// to the object's effects. A Transform effect of an object's own that makes copies leaves the
+/// effects it holds back as they are, so those follow `a` and the groups' maps alone. The linked
+/// opacity mask of a leaf that takes the effect as an object ([`moved_as_leaf`]), or of an image or
+/// symbol instance, moves with it, so the raster effects in the mask's art follow `a` as those of a
+/// mask that takes the effect as art do ([`Step::reshape_masks`]); `moved` is `None` inside such a
+/// mask's art, where every linked mask moved. The walk reaches the groups and
 /// layers that [`for_each_leaf`] made the art's own, so it copies nothing. Returns whether a path in
 /// `kept` is under `n`.
 fn follow_art(n: &mut Node, a: Affine, kept: &HashSet<NodeId>, moved: Option<&HashSet<NodeId>>, up: Option<Affine>, depth: usize) -> bool {
@@ -4327,10 +4332,11 @@ fn follow_art(n: &mut Node, a: Affine, kept: &HashSet<NodeId>, moved: Option<&Ha
     if moved.is_none_or(|moved| moved_as_leaf(n, moved)) || is_placed(n) {
         follow_moved_mask(n, a, depth);
     }
+    let seed = n.id.0;
     // What the object's own Transform effects then do to its fills' and strokes' effects and its
     // members' (nothing when one of them holds those back); the art's own effects are the ones
     // being applied.
-    let below = up.map_or(Affine::IDENTITY, |up| crate::raster::contents_step(&n.appearance.effects).map_or(up, |s| up * s));
+    let below = up.map_or(Affine::IDENTITY, |up| crate::raster::contents_step(&n.appearance.effects, seed).map_or(up, |s| up * s));
     let keeps = match &mut n.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => kept.contains(&n.id),
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
@@ -4346,11 +4352,11 @@ fn follow_art(n: &mut Node, a: Affine, kept: &HashSet<NodeId>, moved: Option<&Ha
         if let Some(up) = up
             && contents_raster(&n.appearance.effects)
         {
-            crate::raster::follow_contents(&mut n.appearance.effects, a, up);
+            crate::raster::follow_contents(&mut n.appearance.effects, a, up, seed);
         }
         if n.appearance.items.iter().any(|i| contents_raster(i.effects())) {
             for item in &mut n.appearance.items {
-                crate::raster::follow_contents(item.effects_mut(), a, below);
+                crate::raster::follow_contents(item.effects_mut(), a, below, seed);
             }
         }
     }
@@ -4742,7 +4748,8 @@ pub(crate) fn dress_piece(one: &mut Node, look: &vectorcraft_plugins::painted::L
         // The raster effects before a Transform effect follow it, as an object's do once its
         // geometry effects are applied ([`crate::raster::without_geometry`]); hidden records stay
         // as they are.
-        one.appearance.effects.extend(crate::raster::followed(&look.effects).iter().filter(|e| !(e.visible && is_geometry(&e.id))).cloned());
+        let followed = crate::raster::followed(&look.effects, Some(one.id.0));
+        one.appearance.effects.extend(followed.iter().filter(|e| !(e.visible && is_geometry(&e.id))).cloned());
         if !shape.is_empty() {
             let before = art_cost(one);
             let mut art = one_piece(one);
@@ -4991,8 +4998,8 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
         let params = merged_params(&fx[at].id, &fx[at].params);
         // Where each effect the piece keeps sits among the item's effects.
         let kept: Vec<usize> = (0..at).filter(|&k| !is_geometry(&fx[k].id)).chain(at + 1..fx.len()).collect();
-        // A Transform effect after this one that makes copies or moves at random holds the raster
-        // effects before this one back from every Transform effect ([`crate::raster::followed`]).
+        // A Transform effect after this one that makes copies holds the raster effects before this
+        // one back from every Transform effect ([`crate::raster::followed`]).
         let held_later = fx.get(at + 1..).unwrap_or_default().iter().any(crate::raster::holds_back);
         // The effects before the Transform effect that it keeps, each raster effect following the
         // geometry effects before it that moved the geometry ([`crate::raster::without_geometry`],
@@ -5002,7 +5009,7 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
             carry.hide_skipped(ran.to_mut());
         }
         let kept_before: Vec<Effect> =
-            if held_later { before.iter().filter(|e| !is_geometry(&e.id)).cloned().collect() } else { crate::without_geometry(&ran) };
+            if held_later { before.iter().filter(|e| !is_geometry(&e.id)).cloned().collect() } else { crate::without_geometry(&ran, ctx.seed) };
         if let Some(plugin) = painted_plugin(&fx[at]) {
             let mut it = item.clone();
             let rest: Vec<Effect> = kept_before.iter().chain(&fx[at + 1..]).cloned().collect();
@@ -5091,7 +5098,7 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
         if moved && copied {
             follow_copies(&mut p, map, Some(0..after));
         } else if moved && !held_later {
-            follow_piece(&mut p, kept_before.get(from..).unwrap_or_default(), from, &fx[at]);
+            follow_piece(&mut p, kept_before.get(from..).unwrap_or_default(), from, &fx[at], ctx.seed);
         }
         transform_piece(&mut p, (ctx.seed, i, &kept), crate::raster::held_back(&fx[..=at]), false, limit, used, doc);
         // Without Transform Patterns and Scale Strokes & Effects, the raster effects after the
@@ -5128,8 +5135,8 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
 /// would pass the budget leaves that fill or stroke on the path as it was, which fails an evaluation
 /// that requires whole effects ([`crate::try_whole_effects`]). The raster effects
 /// before a Transform effect follow it ([`follow_piece`]), except the first `held` effects, which
-/// a Transform effect before the piece's effects that makes copies or moves at random holds back,
-/// and the effects before such a Transform effect among the piece's effects. The geometry effects then
+/// a Transform effect before the piece's effects that makes copies holds back, and the effects
+/// before such a Transform effect among the piece's effects. The geometry effects then
 /// leave the fills and strokes; their other effects stay. The paths keep to `max` together with
 /// the rest of the art (`used`), and the swatches and patterns painted pieces name must be in
 /// `doc`. `(seed, source, kept)`: the object's seed, the index in the object's appearance of the
@@ -5152,8 +5159,8 @@ fn transform_piece(
         }
     });
     let outer = held;
-    // The effects before a Transform effect among the piece's effects that makes copies or moves at
-    // random are held back from the Transform effects before it too.
+    // The effects before a Transform effect among the piece's effects that makes copies are held back
+    // from the Transform effects before it too.
     let mut held = held;
     for_each_leaf(p, &mut |l| {
         for item in &l.appearance.items {
@@ -5485,7 +5492,7 @@ fn piece_stage(leaf: &mut Node, e: &Effect, at: &PieceStage, (appearance, index)
                 }
             }
         } else if moved {
-            follow_piece(leaf, was, at.from, e);
+            follow_piece(leaf, was, at.from, e, at.seed);
         }
         return Some(made);
     }
@@ -5506,7 +5513,7 @@ fn piece_stage(leaf: &mut Node, e: &Effect, at: &PieceStage, (appearance, index)
     set_geometry(leaf, out, rule);
     // A Transform effect left out (past the budget) leaves the path and its raster effects as they were.
     if !carry.skipped() {
-        follow_piece(leaf, was, at.from, e);
+        follow_piece(leaf, was, at.from, e, at.seed);
     }
     Some(made)
 }
@@ -5516,11 +5523,11 @@ fn piece_stage(leaf: &mut Node, e: &Effect, at: &PieceStage, (appearance, index)
 /// map ([`follow_copies`]), as the copies of the piece's first Transform effect do
 /// ([`transform_item_leaf`])? It does when it makes copies with Transform Objects on, a visible
 /// raster effect that follows a Transform effect ([`crate::raster::follows`]) is listed before it,
-/// and no Transform effect that makes copies or moves at random holds those raster effects back:
-/// none before the piece's effects, none listed before it after such a raster effect, and none
-/// after it. Without Transform Patterns and Scale Strokes & Effects, every other visible effect
-/// before it must also be a geometry effect or such a raster effect, and no visible raster effect
-/// may be listed after it, as for [`copied_row_raster_at`].
+/// and no other Transform effect that makes copies holds those raster effects back: none before the
+/// piece's effects, none listed before it after such a raster effect, and none after it. Without
+/// Transform Patterns and Scale Strokes & Effects, every other visible effect before it must also be
+/// a geometry effect or such a raster effect, and no visible raster effect may be listed after it,
+/// as for [`copied_row_raster_at`].
 fn copies_carry(fx: &[Effect], e: &Effect, at: &PieceStage) -> bool {
     if !e.visible || e.id != "distort.transform" || at.outer > 0 {
         return false;
@@ -5592,15 +5599,15 @@ fn keep_listed(p: &mut Node, kept: Kept) {
 }
 
 /// Make the raster effects of each of `leaf`'s fills and strokes from index `from` on follow
-/// Transform effect `t`, listed after them, once `t` has moved the leaf
+/// Transform effect `t` of the object `seed` names, listed after them, once `t` has moved the leaf
 /// ([`crate::raster::follow_one`]). The fills and strokes are copies of one fill or stroke (those a
 /// painted plug-in returns, [`vectorcraft_plugins::painted::items`]), with the same effects. `was`
 /// holds those effects of the first one as they were before `t` was applied: each one that
 /// follows takes the value [`crate::raster::followed`] gives it, in place of what Scale Strokes &
 /// Effects made of it, and the others keep theirs.
-fn follow_piece(leaf: &mut Node, was: &[Effect], from: usize, t: &Effect) {
+fn follow_piece(leaf: &mut Node, was: &[Effect], from: usize, t: &Effect, seed: u64) {
     let mut follow = was.to_vec();
-    if !crate::raster::follow_one(&mut follow, t) {
+    if !crate::raster::follow_one(&mut follow, t, seed) {
         return;
     }
     for item in &mut leaf.appearance.items {
@@ -5621,6 +5628,7 @@ fn follow_piece(leaf: &mut Node, was: &[Effect], from: usize, t: &Effect) {
 /// given, is which of each fill's or stroke's effects follow; the others keep their values.
 fn follow_copies(leaf: &mut Node, m: Affine, range: Option<std::ops::Range<usize>>) {
     let step = m.with_translation(craft_geom::Vec2::ZERO);
+    let seed = leaf.id.0;
     let Some(children) = leaf.children_mut() else { return };
     let mut a = Affine::IDENTITY;
     for c in children.iter_mut().rev().skip(1) {
@@ -5631,7 +5639,7 @@ fn follow_copies(leaf: &mut Node, m: Affine, range: Option<std::ops::Range<usize
                 Some(r) => fx.get_mut(r.clone()).unwrap_or_default(),
                 None => fx.as_mut_slice(),
             };
-            crate::raster::follow_contents(fx, a, Affine::IDENTITY);
+            crate::raster::follow_contents(fx, a, Affine::IDENTITY, seed);
         }
     }
 }
