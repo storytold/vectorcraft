@@ -732,6 +732,39 @@ fn a_render_keeps_what_all_its_tiles_used() {
     assert!(newest && kept <= 4, "{kept} objects kept");
 }
 
+/// A panic while a tile is drawn drops the kept renderer. The one made in its place keeps what the
+/// tiles of a render used as long as the first one did, also when the same render goes on with it.
+#[test]
+fn a_tile_renderer_made_after_a_panic_keeps_the_last_renders_too() {
+    type Draw = fn(&mut Renderer, &Document);
+    let page: Draw = |r, d| drop(frame(r, d, 1.0));
+    let swatch: Draw = |_, d| drop(render_pattern_swatch(d, "Checks", 20));
+    for (name, draw) in [("page", page), ("swatch", swatch)] {
+        let is_swatch = name == "swatch";
+        let mut d = doc_with_pattern(TileType::Grid);
+        let mut r = Renderer::new();
+        for _ in 0..8 {
+            draw(&mut r, &d);
+            move_tile_art(&mut d);
+        }
+        // The page's tiles are drawn inside a render, swatches outside one.
+        let render = (!is_swatch).then(TileFrame::begin);
+        assert!(std::panic::catch_unwind(|| with_tile_renderer(|_| panic!("tile boom"))).is_err());
+        let first = d.patterns[0].art[0].clone();
+        draw(&mut r, &d);
+        drop(render);
+        for later in 1..=3 {
+            move_tile_art(&mut d);
+            draw(&mut r, &d);
+            assert!(tile_geometry(is_swatch, &first).1, "{name}: the first art stays after {later} later renders");
+        }
+        move_tile_art(&mut d);
+        draw(&mut r, &d);
+        let (kept, stays) = tile_geometry(is_swatch, &first);
+        assert!(!stays && kept <= 4, "{name}: the fourth later render lets the first art go, {kept} objects kept");
+    }
+}
+
 #[test]
 fn kept_tiles_draw_what_a_new_renderer_draws() {
     // A new renderer on a thread of its own starts with no tiles.

@@ -156,15 +156,32 @@ struct TileEntry {
 #[derive(Default)]
 struct KeptRenderer {
     renderer: Option<Box<Renderer>>,
-    /// The stamps `renderer` had at the first tile of each of the last three renders that drew any
-    /// with it, latest first.
+    /// The stamp of the last tile. A renderer made anew after a panic counts on from it, so that
+    /// `starts` and the first stamp of a render still drawing hold for that one too.
+    stamp: u64,
+    /// The stamps of the first tile of each of the last three renders that drew any, latest first.
     starts: [u64; 3],
 }
 
 impl KeptRenderer {
     /// The stamp of the next tile.
     fn next(&self) -> u64 {
-        self.renderer.as_ref().map_or(0, |r| r.stamp) + 1
+        self.stamp + 1
+    }
+
+    /// Take the renderer to draw a tile with it.
+    fn take(&mut self) -> Box<Renderer> {
+        self.renderer.take().unwrap_or_else(|| {
+            let mut r = tile_renderer();
+            r.stamp = self.stamp;
+            r
+        })
+    }
+
+    /// Keep `r`, taken with [`Self::take`], for the next tile.
+    fn put_back(&mut self, r: Box<Renderer>) {
+        self.stamp = r.stamp;
+        self.renderer = Some(r);
     }
 
     /// End the frames that the tiles of one render started, from stamp `first` on. What the tiles of
@@ -174,9 +191,15 @@ impl KeptRenderer {
         let Some(r) = self.renderer.as_mut().filter(|r| r.stamp >= first) else { return };
         let [last, before, oldest] = self.starts;
         self.starts = [first, last, before];
-        // A renderer made anew after a panic counts its frames from 1 again.
-        r.end_frames_since(oldest.min(first));
+        r.end_frames_since(oldest);
     }
+}
+
+/// A new renderer for tiles.
+fn tile_renderer() -> Box<Renderer> {
+    let mut r = Renderer::new();
+    r.threads = 0;
+    Box::new(r)
 }
 
 struct PatternCache {
@@ -566,13 +589,8 @@ fn with_tile_renderer<T>(f: impl FnOnce(&mut Renderer) -> T) -> Option<T> {
         }
         // Outside a render, no [`TileFrame`] is open.
         let swatch = c.frame_has_fallbacks.is_none();
-        let kept = if keep && c.depth == 0 { c.kept(swatch).renderer.take() } else { None };
+        let r = if keep && c.depth == 0 { c.kept(swatch).take() } else { tile_renderer() };
         c.depth += 1;
-        let r = kept.unwrap_or_else(|| {
-            let mut r = Renderer::new();
-            r.threads = 0;
-            Box::new(r)
-        });
         Some((r, swatch))
     })?;
     let mut r = r;
@@ -591,7 +609,7 @@ fn with_tile_renderer<T>(f: impl FnOnce(&mut Renderer) -> T) -> Option<T> {
         let mut c = c.borrow_mut();
         if keep && c.depth == 0 {
             let kept = c.kept(swatch);
-            kept.renderer = Some(r);
+            kept.put_back(r);
             // The tiles of a render end with it ([`TileFrame`]).
             if swatch {
                 kept.end_render(first);
