@@ -892,6 +892,11 @@ impl Renderer {
                 } else {
                     match rasterizes.then(|| self.three_d_art_bounds(f.symbols, art)).flatten() {
                         Some(b) => b,
+                        // Finding the area that inverted dots fill unites the outlines of the art, so the
+                        // box is kept from frame to frame.
+                        None if rasterizes && holds_view_items(f.symbols, a, ViewItems::EXPORT) => {
+                            self.shown_bounds(f.symbols, a, art, undrawn, keeps_box)
+                        }
                         None => rasterize_bounds(f.symbols, a, &rfx),
                     }
                 };

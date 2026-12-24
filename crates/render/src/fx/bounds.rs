@@ -460,8 +460,18 @@ pub(crate) fn holds_view_items(symbols: &SymbolBoxes, n: &Node, items: ViewItems
 /// piece of a live object or of symbol art ([`piece_bounds`]): type in it is measured by its
 /// letters as well ([`own_drawn_box`]), and in an envelope the type in the art of its symbol
 /// instances as outlines ([`TypeArt::Bent`]). An object that draws the dots of a Vector Halftone is
-/// measured by the art they are made from ([`halftoned_bounds`]).
+/// measured by the art they are made from ([`halftoned_bounds`]), and by the blank paper that inverted
+/// dots fill ([`inverted_dots`]).
 fn drawn_bounds_ran(symbols: &SymbolBoxes, n: &Node, ran: Option<&Node>, piece: Option<TypeArt>) -> Option<Rect> {
+    match inverted_dots(symbols, n, false) {
+        Some(InvertedDots::Everywhere(area)) => Some(area),
+        Some(InvertedDots::InOutline(area)) => craft_geom::union_opt(drawn_art_bounds(symbols, n, ran, piece), Some(area)),
+        None => drawn_art_bounds(symbols, n, ran, piece),
+    }
+}
+
+/// [`drawn_bounds_ran`] without the paper that inverted dots fill.
+fn drawn_art_bounds(symbols: &SymbolBoxes, n: &Node, ran: Option<&Node>, piece: Option<TypeArt>) -> Option<Rect> {
     if let Some(b) = halftoned_bounds(symbols, n, piece) {
         return b;
     }
@@ -498,14 +508,52 @@ fn drawn_bounds_ran(symbols: &SymbolBoxes, n: &Node, ran: Option<&Node>, piece: 
     )
 }
 
-/// [`drawn_bounds_ran`] of `n` as an export draws it, when `n` has a Vector Halftone that makes dots and
+/// The area in which an inverted Vector Halftone of an object fills blank paper with dots
+/// ([`inverted_dots`]).
+enum InvertedDots {
+    /// All of the area the art is sampled over, which holds all the art drawn.
+    Everywhere(Rect),
+    /// The outline of the art, which Clip to Art keeps the dots in.
+    InOutline(Rect),
+}
+
+/// Where the inverted Vector Halftone of `n`, which holds a guide or a template layer, puts its dots.
+/// They are made without those items, over an area that counts them
+/// ([`crate::addons::halftone::source_bounds`]), and an outline they are clipped to holds the template
+/// layers ([`crate::addons::halftone::inverted_paper`]). The raster effects of `n` itself, which are in
+/// that area, are left out of the box unless `own_reach`. As for other halftones, the box does not hold
+/// the reach of the dots past the area. `None` for any other object, in outline, and when the halftone
+/// makes no dots or its area would take too many cells, so that `n` draws without it.
+fn inverted_dots(symbols: &SymbolBoxes, n: &Node, own_reach: bool) -> Option<InvertedDots> {
+    use crate::addons::halftone::{InvertedPaper, inverted_paper, source_bounds};
+    let halftone = effects::addons::halftone::Halftone::of(n).filter(|h| h.invert)?;
+    if draws_in_outline() || !holds_view_items(symbols, n, ViewItems::EXPORT) {
+        return None;
+    }
+    let doc = symbols.document();
+    let mut object = effects::addons::halftone::split(n).0;
+    let area = source_bounds(doc, &object)?;
+    halftone.plan(area)?;
+    let paper = effects::stroke::without_lobe_fallback(|| inverted_paper(doc, object.clone(), &halftone))?;
+    if let InvertedPaper::Clipped(outline) = paper {
+        return Some(InvertedDots::InOutline(outline));
+    }
+    let raster = |e: &Effect| !effects::raster_effects(std::slice::from_ref(e)).is_empty();
+    if own_reach || !object.appearance.effects.iter().any(raster) {
+        return Some(InvertedDots::Everywhere(area));
+    }
+    object.appearance.effects.retain(|e| !raster(e));
+    source_bounds(doc, &object).map(InvertedDots::Everywhere)
+}
+
+/// [`drawn_art_bounds`] of `n` as an export draws it, when `n` has a Vector Halftone that makes dots and
 /// holds a layer whose Preview is off, in a frame that shows such a layer in outline, or holds a guide
 /// or a template layer: the dots are made from the art an export draws
 /// ([`crate::addons::halftone::source_bounds`]), without guides and template layers. `Some(None)` when
 /// that leaves nothing to make dots from. `None` for any other object, and when the halftone would take
 /// too many cells, so that `n` draws without it.
 fn halftoned_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Option<Option<Rect>> {
-    measured_as_dots(symbols, n, |symbols| drawn_bounds_ran(symbols, n, None, piece))
+    measured_as_dots(symbols, n, |symbols| drawn_art_bounds(symbols, n, None, piece))
 }
 
 /// What `measure` returns for `n` as an export draws it, when [`halftoned_bounds`] measures `n` that way.
@@ -1237,9 +1285,18 @@ fn measured_cull_bounds_in(
         // The object Vector Halftone samples, and as far as its dots reach past it.
         _ if effects::addons::halftone::has_halftone(n) => {
             let reach = effects::addons::halftone::reach(n);
+            let inverted = match work.drawn.then(|| inverted_dots(symbols, n, true)).flatten() {
+                Some(InvertedDots::Everywhere(area)) => {
+                    let reach = effects::addons::halftone::Halftone::of(n).map_or(reach, |h| h.unclipped_dot_reach());
+                    return Some(area.inflate(reach, reach));
+                }
+                Some(InvertedDots::InOutline(area)) => Some(area),
+                None => None,
+            };
             let art = effects::addons::halftone::split(n).0;
             let dots = work.drawn.then(|| measured_as_dots(symbols, n, |symbols| unspiked_bounds(symbols, &art))).flatten();
-            dots.unwrap_or_else(|| held(&art)).map(|b| b.inflate(reach, reach))
+            let b = dots.unwrap_or_else(|| held(&art)).map(|b| b.inflate(reach, reach));
+            craft_geom::union_opt(b, inverted)
         }
         // A 3D effect's art, as the renderer draws it, and the raster effects' reach: the solid of
         // type or of a group's members reaches past the letters or members the arms below measure.
@@ -3002,6 +3059,140 @@ mod tests {
                 assert!((b.x1 - 50.0).abs() < 0.01, "{what} {view}: it ends at {}, not 50", b.x1);
             }
         }
+    }
+
+    /// Inverted dots fill blank paper, also where a guide or a template layer is left out of the art they
+    /// are made from, so the box of a Rasterize image holds them. Clip to Art keeps them to the outline of
+    /// the art, which a guide is not part of: beside other art, the dots end at that art.
+    #[test]
+    fn inverted_halftone_dots_over_view_items_are_in_the_rasterize_box() {
+        let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        let doc = Document::new(600.0, 200.0);
+        let symbols = doc.symbol_boxes();
+        for (what, item, hidden) in far_view_items() {
+            for (clip, beside) in [(false, false), (false, true), (true, false), (true, true)] {
+                let square = || Arc::new(Node::path(NodeId(68), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), look.clone()));
+                let dots = inverted_halftone(69, beside.then(square).into_iter().chain([Arc::new(item.clone())]).collect(), clip);
+                let drawn = crate::addons::halftone::art(&doc, &dots).unwrap().visual_bounds();
+                let group = Node::group(NodeId(70), vec![square(), Arc::new(dots)]);
+                let _screen = crate::placed_document::LayerMode { options: true, outline: false, images: false }.enter();
+                let views = [
+                    ("shown", drawn_bounds(&symbols, &group)),
+                    ("hidden", drawn_bounds_without(&symbols, &group, hidden)),
+                    ("export", drawn_bounds_without(&symbols, &group, ViewItems::EXPORT)),
+                ];
+                for (view, b) in views {
+                    let (b, what) = (b.unwrap(), format!("{what} {view}, clip {clip}, beside a square {beside}"));
+                    // Dots reach past the art by up to two cells of 3.6 pt, which no box holds.
+                    let room = b.inflate(7.21, 7.21);
+                    assert!(drawn.is_some_and(|d| room.union(d) == room), "{what}: {b:?} without the dots in {drawn:?}");
+                    if clip && beside && hidden.guides {
+                        assert!((b.x1 - 50.0).abs() < 0.01, "{what}: it ends at {}, not 50", b.x1);
+                    } else {
+                        assert!(b.x1 > 549.9, "{what}: it ends at {}, before the dots", b.x1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `children` in a group with an inverted Vector Halftone that Clip to Art clips when `clip`.
+    fn inverted_halftone(id: u64, children: Vec<Arc<Node>>, clip: bool) -> Node {
+        let mut dots = Node::group(NodeId(id), children);
+        let params = json!({"frequency": 20, "invert": true, "clip": clip});
+        dots.appearance.effects.push(Effect { id: effects::addons::halftone::HALFTONE.into(), params, visible: true });
+        dots
+    }
+
+    /// Clip to Art does not clip inverted dots when only a white stroke, which is drawn above them, has
+    /// an outline: the dots fill the area of the art, out to a guide that an export leaves out.
+    #[test]
+    fn inverted_dots_that_only_a_white_stroke_could_clip_are_in_the_rasterize_box() {
+        let [(_, guide, _), _] = far_view_items();
+        let square = |id, look| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), look);
+        let color = vectorcraft_color::Paint::solid;
+        let mark = square(68, Appearance::basic(color(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0));
+        let white = square(69, Appearance::basic(vectorcraft_color::Paint::None, color(vectorcraft_color::Color::WHITE), 1.0));
+        let mut doc = Document::new(600.0, 200.0);
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "Mark".into(), dynamic: false, art: Arc::new(mark) });
+        let placed = Node::new(NodeId(70), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+        let dots = inverted_halftone(71, vec![Arc::new(white), Arc::new(placed), Arc::new(guide)], true);
+        let b = drawn_bounds_without(&doc.symbol_boxes(), &Node::group(NodeId(72), vec![Arc::new(dots)]), ViewItems::EXPORT).unwrap();
+        assert!(b.x1 > 549.9, "it ends at {}, before the dots", b.x1);
+    }
+
+    /// The dots of an object with a shadow 60 pt below it are made from the shadow too: the box leaves
+    /// room for it once.
+    #[test]
+    fn the_shadow_that_inverted_dots_are_made_from_is_in_the_rasterize_box_once() {
+        let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        let [(_, guide, _), _] = far_view_items();
+        let square = Node::path(NodeId(68), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), look);
+        let mut dots = inverted_halftone(69, vec![Arc::new(square), Arc::new(guide)], false);
+        let below = Effect { id: "stylize.dropShadow".into(), params: json!({"x": 0, "y": 60, "blur": 0}), visible: true };
+        dots.appearance.effects.insert(0, below);
+        let doc = Document::new(600.0, 200.0);
+        let b = drawn_bounds_without(&doc.symbol_boxes(), &Node::group(NodeId(70), vec![Arc::new(dots)]), ViewItems::EXPORT).unwrap();
+        assert!(b.y1 > 109.9 && b.y1 < 125.0, "it ends at {}, not a little below the shadow at 110", b.y1);
+    }
+
+    /// The halftones in an inverted one ask for each other's areas again, and each is kept: ten nested ones
+    /// around a guide take tens of measurements, not thousands, with Clip to Art and also when their
+    /// area takes too many cells for dots.
+    #[test]
+    fn the_areas_of_nested_inverted_halftones_are_kept_while_the_outer_one_is_measured() {
+        use crate::addons::halftone::MEASURED;
+        let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        let [(_, guide, _), _] = far_view_items();
+        let doc = Document::new(600.0, 200.0);
+        let _screen = crate::placed_document::LayerMode { options: true, outline: false, images: false }.enter();
+        for (clip, frequency) in [(false, 20), (true, 20), (false, 300)] {
+            let square = Node::path(NodeId(68), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), look.clone());
+            let inner = Node::group(NodeId(69), vec![Arc::new(square), Arc::new(guide.clone())]);
+            let nested = (70..80).fold(inner, |art, id| {
+                let mut dots = inverted_halftone(id, vec![Arc::new(art)], clip);
+                dots.appearance.effects[0].params["frequency"] = json!(frequency);
+                dots
+            });
+            let group = Node::group(NodeId(80), vec![Arc::new(nested)]);
+            for b in [drawn_bounds, |symbols: &SymbolBoxes, n: &Node| drawn_bounds_without(symbols, n, ViewItems::EXPORT)] {
+                let before = MEASURED.get();
+                assert!(b(&doc.symbol_boxes(), &group).is_some());
+                let measured = MEASURED.get() - before;
+                assert!(measured <= 200, "{measured} measurements, clip {clip}, {frequency} lpi");
+            }
+        }
+    }
+
+    /// An inverted halftone that would take too many cells makes no dots, so a template layer in its
+    /// outline that an export leaves out does not enlarge the box.
+    #[test]
+    fn an_inverted_halftone_of_too_many_cells_leaves_view_items_out_of_the_rasterize_box() {
+        let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        let doc = Document::new(600.0, 200.0);
+        for (what, item, _) in far_view_items() {
+            let square = Node::path(NodeId(68), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), look.clone());
+            let mut dots = inverted_halftone(69, vec![Arc::new(square), Arc::new(item)], true);
+            dots.appearance.effects[0].params["frequency"] = json!(300);
+            let b = drawn_bounds_without(&doc.symbol_boxes(), &Node::group(NodeId(70), vec![Arc::new(dots)]), ViewItems::EXPORT).unwrap();
+            assert!((b.x1 - 50.0).abs() < 0.01, "{what}: it ends at {}, not 50", b.x1);
+        }
+    }
+
+    /// An outline that is one anchor point has no area for dots: the box does not reach to the origin.
+    #[test]
+    fn inverted_dots_in_an_outline_without_area_add_nothing_to_the_rasterize_box() {
+        let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        let [(_, guide, _), _] = far_view_items();
+        let mut point = craft_geom::BezPath::new();
+        point.move_to((400.0, 30.0));
+        let point = Node::path(NodeId(68), craft_geom::PathData::from_bezpath(&point), look.clone());
+        let dots = inverted_halftone(69, vec![Arc::new(point), Arc::new(guide)], true);
+        let square = Node::path(NodeId(70), shapes::rectangle(Rect::new(300.0, 0.0, 350.0, 50.0)), look);
+        let doc = Document::new(600.0, 200.0);
+        let group = Node::group(NodeId(71), vec![Arc::new(square), Arc::new(dots)]);
+        let b = drawn_bounds_without(&doc.symbol_boxes(), &group, ViewItems::EXPORT).unwrap();
+        assert!((b.x0 - 300.0).abs() < 0.01, "it starts at {}, not 300", b.x0);
     }
 
     /// Symbol art with halftone dots that are not clipped is measured with the room the dots need. An

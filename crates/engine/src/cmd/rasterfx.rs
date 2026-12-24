@@ -684,7 +684,8 @@ pub(crate) fn raster_pixels(d: &Document, n: &Node, below: bool, members: bool) 
         .map_or(0, |(r, scale)| ((r.width() * scale).round() * (r.height() * scale).round()) as u64)
 }
 
-/// Does `whole` hold only guides and template layers, which an image of it leaves out?
+/// Does `whole` draw only guides and template layers, which an image of it leaves out? The dots that an
+/// inverted Vector Halftone fills their area with are other art.
 fn draws_view_items_alone(d: &Document, whole: &Node) -> bool {
     effects::stroke::without_lobe_fallback(|| {
         vectorcraft_render::rasterize_bounds(d, whole).is_none() && vectorcraft_render::drawn_bounds(d, whole).is_some()

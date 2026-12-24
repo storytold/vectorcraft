@@ -17648,7 +17648,8 @@ clipping path (give the clip group's id instead), a clipped layer's clipping pat
 in a locked layer or group or on a locked artboard, and an object that is hidden or in a hidden layer or group, are
 refused, and nothing changes. The nearest clip group or clipped layer around each object must be the same one, or
 none for all of them; objects clipped differently are refused, and nothing changes. `clipBounds: [x0, y0, x1, y1]` (points, y down)
-keeps only the part of the art's area inside that rectangle; a rectangle that misses the art is refused.
+keeps only the part of the art's area inside that rectangle; a rectangle that misses the art is refused, also when it
+holds a guide or a template layer and the objects have other art.
 Dimensions within floating-point error of a whole pixel use that whole pixel count; other fractional dimensions
 round up. The result's
 `imageId` is the image, which is `id` itself unless `clippingMask` put the image in a clip group.
@@ -17665,7 +17666,8 @@ paths, type and other art stay editable. It takes the options of Object › Rast
 its first pixel at their top-left corner. Guides and template layers in the object that the view or an
 export leaves out do not count in those bounds, and `object.rasterize` always leaves them out. When there is no
 other art, the effect draws no image, and `object.rasterize` makes a blank image the size of those guides and template
-layers with the room around them. Both `object.rasterize` and the effect measure the art as drawn: with its
+layers with the room around them. The dots that an inverted Vector Halftone fills blank paper with are other art, also
+over those items. Both `object.rasterize` and the effect measure the art as drawn: with its
 geometry effects, its brush art and its raster effects. The effects above Rasterize in the stack, shadows included,
 are part of the image, and the shadows and glows below it are cast by the image. The canvas and raster exports (PNG,
 JPEG and the others) draw an image of up to 8.4 million pixels, at most 32,768 a side, on its own grid and then at the

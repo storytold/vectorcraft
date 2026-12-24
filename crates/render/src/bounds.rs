@@ -324,9 +324,9 @@ pub fn drawn_bounds(doc: &Document, n: &Node) -> Option<Rect> {
 }
 
 /// [`drawn_bounds`] of `n` without the template layers and the paths made into guides in it, which an
-/// export leaves out: what Object › Rasterize makes its image over. `None` when `n` holds nothing else.
+/// export leaves out: what Object › Rasterize makes its image over. `None` when `n` draws nothing else.
 pub fn rasterize_bounds(doc: &Document, n: &Node) -> Option<Rect> {
-    fx::painted_reach_without(&doc.symbol_boxes(), n, crate::view_items::ViewItems::EXPORT)
+    as_drawn(doc, n, |symbols, n| fx::painted_reach_without(symbols, n, crate::view_items::ViewItems::EXPORT))
 }
 
 /// [`drawn_bounds`] with symbol instances measured by their art in `symbols` (made with
