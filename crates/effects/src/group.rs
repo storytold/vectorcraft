@@ -433,10 +433,12 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
             None => {
                 // The members' raster effects then follow the group's own Transform effects as well.
                 let later = crate::raster::LaterGroups::enter(n);
+                // What the live members draw and the other members share one total of placed art.
+                let total = PlacedTotal::enter();
                 let mut m = crate::reshape::outlined_members_with(None, doc, n, &|m: &Node| art_with_rows(doc, m, outline, nodes), nodes);
                 // The members' own effects run first, as on the canvas.
                 counted_in(nodes, || members_as_drawn(doc, &mut m));
-                drop(later);
+                drop((total, later));
                 let carry = crate::reshape::reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, doc);
                 // The group's own fills and strokes follow the effects as its members do.
                 if carry.moves(&m.appearance) {
@@ -454,11 +456,13 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
         NodeKind::SymbolInstance { .. } if !fx.is_empty() => {
             // The raster effects in the art then follow the instance's own Transform effects as well.
             let later = crate::raster::LaterGroups::enter(n);
+            // What the live objects in the art draw and its other members share one total of placed art.
+            let total = PlacedTotal::enter();
             let mut art = instance_art(doc, n, hook?, nodes)?;
             crate::reshape::outline_nested_text(doc, &mut art, false);
             counted_in(nodes, || instance_members_as_drawn(doc, n, &mut art));
             crate::reshape::add_instance_row_effects(doc, n, &mut art);
-            drop(later);
+            drop((total, later));
             let nested = SHOWN.with_borrow(|shown| !shown.is_empty());
             let copied = nested.then(|| {
                 let count = art.count_with_masks() as u64;

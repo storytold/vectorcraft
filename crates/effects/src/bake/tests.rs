@@ -1932,6 +1932,59 @@ fn distorted_repeater(id: u64) -> Node {
     Node::new(NodeId(id), NodeKind::Repeat(spec))
 }
 
+/// On export, the group that a distorted Repeater becomes holds its live objects as they are, and the
+/// images in them share one total when the boundary's effects are applied: with room for the art of one
+/// image, the others keep their own effect.
+#[test]
+fn the_images_in_the_live_members_of_an_exported_distorted_repeater_share_one_total() {
+    let d = Document::new(400.0, 400.0);
+    let image = |id: u64| {
+        let pixels = vectorcraft_doc::ImageObject {
+            key: "k".into(),
+            width: 10,
+            height: 10,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut n = Node::new(NodeId(id), NodeKind::Image(Box::new(pixels)));
+        n.appearance.effects.push(fx("path.offsetPath", json!({"offset": 1.0})));
+        n
+    };
+    let repeat = |id: u64| {
+        let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(image(id + 1))], 0.0, 0.0);
+        if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind {
+            (*rows, *cols) = (1, 1);
+        }
+        let mut n = Node::new(NodeId(id), NodeKind::Repeat(spec));
+        n.appearance.effects.push(fx("distort.transform", json!({"scaleH": 50, "scaleV": 50})));
+        Arc::new(n)
+    };
+    let mut repeater = distorted_repeater(900);
+    let NodeKind::Repeat(spec) = &mut repeater.kind else { panic!("a Repeater") };
+    spec.source[0] = Arc::new(Node::group(NodeId(901), vec![repeat(910), repeat(920)]));
+    let group = crate::expanded_live_group(Some(&d), &repeater);
+    let mut live = 0;
+    group.walk(&mut |c| live += usize::from(matches!(c.kind, NodeKind::Repeat(_))));
+    assert!(live >= 2, "{live} live objects in the copies");
+    // How many images are drawn, and how many geometry effects are left on objects.
+    let left = |room: u64| {
+        let art = crate::group::starting_with_placed_room(room, || evaluate_container(Some(&d), &group)).expect("the boundary's effects");
+        let (mut images, mut effects) = (0, 0);
+        art.walk(&mut |c| {
+            images += usize::from(matches!(c.kind, NodeKind::Image(_)));
+            effects += crate::reshape::geometry_effects(c).len();
+        });
+        (images, effects)
+    };
+    let nodes = crate::reshape::image_art_nodes(&image(1));
+    let made = crate::reshape::own_effects_art(Some(&d), &image(1)).unwrap().count_with_masks() as u64;
+    assert!(nodes > 0);
+    assert_eq!(left(crate::SYMBOL_ART_MAX_NODES), (live, 0), "room for all");
+    assert_eq!(left(made.max(nodes) + nodes - 1), (live, live - 1), "room for one");
+}
+
 /// The distorted Repeaters of one bake share the objects they may generate, whichever effects of
 /// their own they have: with room for one of them, the second stays live.
 #[test]

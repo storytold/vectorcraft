@@ -616,11 +616,13 @@ fn row_member_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     if reserve(growth) { art } else { empty() }
 }
 
-/// For a live object `n` with geometry effects, one total of the art of images and symbol instances for
-/// what the live objects in `n` draw and the other objects in it ([`crate::group::PlacedTotal`]).
-/// Held from before `n` is evaluated until the effects of the objects in it are applied.
+/// For a live object `n` with geometry effects, or a Repeater whose boundary's effects distort its
+/// copies, one total of the art of images and symbol instances for what the live objects in `n` draw and
+/// the other objects in it ([`crate::group::PlacedTotal`]). Held from before `n` is evaluated until the
+/// effects of the objects in it are applied.
 fn live_total(n: &Node) -> Option<crate::group::PlacedTotal> {
-    if vectorcraft_doc::live::is_live(n) && !geometry_effects(n).is_empty() { crate::group::PlacedTotal::enter() } else { None }
+    let distorted = matches!(&n.kind, NodeKind::Repeat(r) if r.distorted());
+    if distorted || vectorcraft_doc::live::is_live(n) && !geometry_effects(n).is_empty() { crate::group::PlacedTotal::enter() } else { None }
 }
 
 /// [`Hooks::enter_member`] for `n`: [`later_effects_of`], and while the live objects in a group or
@@ -1980,6 +1982,8 @@ fn outline_art_with(
     // boundary's effects on a distorted Repeater's copies.
     let _later = own_later_effects(n);
     let boundary = boundary_later_effects(n);
+    // Held until the effects of what `n` holds are applied, those the boundary's effects follow included.
+    let _total = live_total(n);
     let mut art = match &n.kind {
         NodeKind::Text(_) => match symbol_art {
             Some(outlines) => {
@@ -8701,16 +8705,29 @@ mod inline_member_tests {
         if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
             (*rows, *cols) = (1, 1);
         }
-        let mut repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(grid));
-        repeat.appearance.effects.push(arc());
+        // A Repeater whose boundary's effects distort its copies takes those effects before its Warp.
+        let mut distorted = vectorcraft_doc::RepeatSpec::repeater(grid.source.clone(), square(&mut doc, 0.0));
+        let vectorcraft_doc::RepeatKind::Repeater(spec) = &mut distorted.kind else { panic!("a Repeater") };
+        spec.distorted = true;
+        let moved = Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 20}), visible: true };
+        spec.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects: vec![moved] }));
 
-        let frame = InlineFrame::enter().unwrap();
-        INLINES_DROPPED.set(false);
-        let _total = crate::group::PlacedTotal::enter();
-        let (before, _) = crate::group::PlacedTotal::placed();
-        assert!(live_effects_as_drawn(Some(&doc), &mut repeat, &outline_text, &SymbolNodes::default(), &frame, true));
-        assert!(INLINES_DROPPED.replace(false), "the Warp cannot bend the mask");
-        assert_eq!(crate::group::PlacedTotal::placed().0 - before, made);
+        for (what, spec) in [("grid", grid), ("distorted Repeater", distorted)] {
+            let mut repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
+            // Each copy holds both images.
+            let mut images = 0_u64;
+            crate::expanded_live_group(Some(&doc), &repeat).walk(&mut |c| images += u64::from(matches!(c.kind, NodeKind::Image(_))));
+            assert!(images >= 2, "{what}: {images} images");
+            repeat.appearance.effects.push(arc());
+
+            let frame = InlineFrame::enter().unwrap();
+            INLINES_DROPPED.set(false);
+            let _total = crate::group::PlacedTotal::enter();
+            let (before, _) = crate::group::PlacedTotal::placed();
+            assert!(live_effects_as_drawn(Some(&doc), &mut repeat, &outline_text, &SymbolNodes::default(), &frame, true), "{what}");
+            assert!(INLINES_DROPPED.replace(false), "{what}: the Warp cannot bend the mask");
+            assert_eq!(crate::group::PlacedTotal::placed().0 - before, images / 2 * made, "{what}");
+        }
     }
 
     /// The opacity mask art of a nested symbol counts against the allowance of the graphic that
