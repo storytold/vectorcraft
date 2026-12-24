@@ -33,7 +33,7 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 use std::fmt::Write;
 
 use craft_geom::{Affine, Rect, SubPath};
-use kurbo::{ParamCurve, PathSeg, Point, Vec2};
+use kurbo::{ParamCurve, PathSeg, Point, Shape, Vec2};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, DEFAULT_FILLED_LINE_WIDTH, FILLED_LINE_OUTLINE_WIDTH, FillLayer, GraphKind, GraphSpec, LabelRows, LabelStyles,
@@ -352,14 +352,12 @@ impl Edges {
 
     /// Those of these edges of plot `plot`, along which path `n` has a line, whose line `window` doesn't hide
     /// whole ([`members`]).
-    pub(crate) fn shown(self, n: &Node, plot: Rect, window: Option<Rect>) -> Self {
-        if self == Self::default() || window.is_none_or(|w| w == UNCLIPPED) {
+    pub(crate) fn shown(self, n: &Node, plot: Rect, window: Rect) -> Self {
+        if self == Self::default() || window == UNCLIPPED {
             return self;
         }
-        // How far the stroke reaches past the path, on the side where it reaches the farthest.
-        let past = |(v, g): (Rect, Rect)| [g.x0 - v.x0, g.y0 - v.y0, v.x1 - g.x1, v.y1 - g.y1].into_iter().fold(EDGE, f64::max);
-        let reach = n.visual_bounds().zip(n.geometric_bounds()).map_or(EDGE, past);
-        let line = |x0: f64, y0: f64, x1: f64, y1: f64| in_window(Rect::new(x0, y0, x1, y1).inflate(reach, reach), window);
+        let shows = shows_in(n, window);
+        let line = |x0: f64, y0: f64, x1: f64, y1: f64| shows(Rect::new(x0, y0, x1, y1));
         Self {
             left: self.left && line(plot.x0, plot.y0, plot.x0, plot.y1),
             right: self.right && line(plot.x1, plot.y0, plot.x1, plot.y1),
@@ -371,29 +369,42 @@ impl Edges {
 /// The window of art that no clip group cuts ([`members`]).
 pub(crate) const UNCLIPPED: Rect = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
 
+/// Whether the strokes of path `n` paint something inside `window` along a level or upright line of it, given by
+/// its box: as far beside the line as they are wide, and no farther than they paint past the whole path.
+fn shows_in(n: &Node, window: Rect) -> impl Fn(Rect) -> bool {
+    let wide = |s: &StrokeLayer| (s.body(true).0.max(s.body(false).0) * s.profile_max()).max(s.arrow_reach()) + s.paint.contour_outset();
+    let reach = n.appearance.painted_strokes().map(wide).fold(EDGE, f64::max);
+    let painted = n.visual_bounds();
+    move |line| {
+        let line = line.inflate(reach, reach);
+        in_window(painted.map_or(line, |p| line.intersect(p)), window)
+    }
+}
+
 /// The members of `n`, itself shown inside `window`, each with the box it is shown inside: for the art of a
-/// clip group, the part of `window` in the box of its clipping path, whatever the path's outline. `None`
-/// inside a clip group with a clipping object that isn't a path, whose art counts as shown.
-pub(crate) fn members(n: &Node, window: Option<Rect>) -> impl Iterator<Item = (&Node, Option<Rect>)> {
+/// clip group, the part of `window` in the box of the region its clipping path gives, whatever the region's
+/// outline, and an empty box when it gives none. A clipping object that isn't a path cuts nothing off `window`
+/// here.
+pub(crate) fn members(n: &Node, window: Rect) -> impl Iterator<Item = (&Node, Rect)> {
     let children = n.children().map(Vec::as_slice).unwrap_or_default();
     let clip = match &n.kind {
         NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => children.first(),
         _ => None,
     };
-    let inside = match clip {
-        None => window,
-        Some(c) if matches!(c.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) => {
-            window.zip(c.clip_box(None)).map(|(w, b)| w.intersect(b))
-        }
-        Some(_) => None,
+    let region = |c: &Node| match vectorcraft_effects::reshaped_clip_outline(c) {
+        // The path's live effects reshape the region.
+        Some(outline) => outline.filter(|(path, _)| !path.elements().is_empty()).map(|(path, _)| path.bounding_box()),
+        None => c.clip_box(None),
     };
+    let path = clip.filter(|c| matches!(c.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }));
+    let inside = path.map_or(window, |c| region(c).map_or(Rect::ZERO, |b| window.intersect(b)));
     // The clipping path isn't cut by itself.
     children.iter().enumerate().map(move |(i, c)| (&**c, if i == 0 && clip.is_some() { window } else { inside }))
 }
 
-/// Whether some of box `b` is inside `window`, or `window` isn't known ([`members`]).
-fn in_window(b: Rect, window: Option<Rect>) -> bool {
-    window.is_none_or(|w| b.x0.max(w.x0) < b.x1.min(w.x1) && b.y0.max(w.y0) < b.y1.min(w.y1))
+/// Whether some of box `b` is inside `window` ([`members`]).
+fn in_window(b: Rect, window: Rect) -> bool {
+    b.x0.max(window.x0) < b.x1.min(window.x1) && b.y0.max(window.y0) < b.y1.min(window.y1)
 }
 
 /// The plot edges the art of graph `g` of `series` series has axis lines on for the reader to keep the graph:
@@ -433,7 +444,7 @@ pub(crate) fn draws_any(art: &Node, plot: Rect, unwanted: Edges, series: &dyn Fn
     if unwanted == Edges::default() {
         return false;
     }
-    let mut stack: Vec<(&Node, Option<Rect>)> = members(art, Some(UNCLIPPED)).filter(|(c, _)| !series(c)).collect();
+    let mut stack: Vec<(&Node, Rect)> = members(art, UNCLIPPED).filter(|(c, _)| !series(c)).collect();
     while let Some((n, window)) = stack.pop() {
         if !n.visible || n.opacity <= 0.0 {
             continue;
@@ -483,7 +494,7 @@ pub(crate) fn axis_stroke(
     series: &dyn Fn(&Node) -> bool,
     counts: &dyn Fn(&Node) -> bool,
 ) -> Option<(Paint, f64)> {
-    let mut stack: Vec<(&Node, Option<Rect>)> = members(art, Some(UNCLIPPED)).filter(|(c, _)| !series(c)).collect();
+    let mut stack: Vec<(&Node, Rect)> = members(art, UNCLIPPED).filter(|(c, _)| !series(c)).collect();
     let mut edges = Edges::default();
     let mut stroke = None;
     while let Some((n, window)) = stack.pop() {
@@ -492,13 +503,18 @@ pub(crate) fn axis_stroke(
         }
         stack.extend(members(n, window));
         let NodeKind::Path { path, guide: false, .. } = &n.kind else { continue };
-        if window.is_some_and(|w| w != UNCLIPPED) && n.visual_bounds().is_some_and(|b| !in_window(b, window)) {
-            continue;
-        }
+        let path = path.to_bezpath();
         let level = |s: PathSeg| matches!(s, PathSeg::Line(l) if (l.p0.x - l.p1.x).abs() <= EDGE || (l.p0.y - l.p1.y).abs() <= EDGE);
         let filled = n.appearance.items.iter().any(|it| it.is_fill() && it.visible() && !it.paint().is_none());
-        if filled || !path.to_bezpath().segments().all(level) {
+        if filled || !path.segments().all(level) {
             continue;
+        }
+        if window != UNCLIPPED {
+            // Two lines of a path may go around the window, so each is looked at by itself.
+            let shows = shows_in(n, window);
+            if !path.segments().any(|s| shows(s.bounding_box())) {
+                continue;
+            }
         }
         let (_, line) = plain_layers(n)?;
         let Some(line) = line else { continue };
@@ -1982,6 +1998,62 @@ mod tests {
             let r = super::records(&n, Affine::IDENTITY, &mut Designs::new(&doc), false).unwrap_or_else(|| panic!("{case}: records"));
             assert_eq!(r.paint_left_out, left_out, "{case}: {paint:?}");
         }
+    }
+
+    /// A line on a plot's edge that clip groups hide whole isn't drawn, also inside a clip group of its own whose
+    /// clipping object isn't a path. The clipping path's region is the one its live effect makes, larger or none.
+    /// A strip of a wide line that shows is drawn, also when a line across it gives the path's box, and a tick
+    /// that ends where the region starts isn't.
+    #[test]
+    fn a_line_counts_as_drawn_when_the_region_of_its_clip_groups_shows_it() {
+        use craft_geom::shapes;
+        let mut doc = vectorcraft_doc::Document::new(400.0, 300.0);
+        let plot = Rect::new(100.0, 100.0, 300.0, 250.0);
+        let [black, red] = [vectorcraft_color::Color::BLACK, vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)].map(Paint::solid);
+        let mut path = |p, stroke, width| Node::path(doc.alloc_id(), p, Appearance::basic(Paint::None, stroke, width));
+        let line = path(shapes::line(Point::new(300.0, 100.0), Point::new(300.0, 250.0)), black.clone(), 1.0);
+        let tick = path(shapes::line(Point::new(150.0, 250.0), Point::new(150.0, 255.0)), black.clone(), 1.0);
+        let axis = path(shapes::line(Point::new(100.0, 250.0), Point::new(300.0, 250.0)), red.clone(), 1.0);
+        let mut crossed = kurbo::BezPath::new();
+        for (from, to) in [((300.0, 100.0), (300.0, 250.0)), ((290.0, 175.0), (310.0, 175.0))] {
+            crossed.move_to(from);
+            crossed.line_to(to);
+        }
+        let crossed = path(craft_geom::PathData::from_bezpath(&crossed), black, 10.0);
+        let mut window = |r| path(shapes::rectangle(r), Paint::None, 1.0);
+        let inside = window(Rect::new(120.0, 120.0, 180.0, 180.0));
+        let around = window(Rect::new(250.0, 120.0, 320.0, 180.0));
+        let beside = window(Rect::new(303.0, 100.0, 320.0, 150.0));
+        let on_plot = window(plot);
+        let offset = |n: &Node, by: i32| {
+            let mut n = n.clone();
+            let params = serde_json::json!({ "offset": by });
+            n.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
+            n
+        };
+        let mut group = |children: Vec<&Node>, clip| {
+            let children = children.into_iter().map(|c| std::sync::Arc::new(c.clone())).collect();
+            Node::new(doc.alloc_id(), NodeKind::Group { children, clip })
+        };
+        let by_group = group(vec![&around], false);
+        let own = group(vec![&by_group, &line], true);
+        let cases = [
+            ("no clip group", group(vec![&line], false), true),
+            ("a path around a part of it", group(vec![&around, &line], true), true),
+            ("a path beside it", group(vec![&inside, &line], true), false),
+            ("a path beside a clip group of its own", group(vec![&inside, &own], true), false),
+            ("a path enlarged by an effect", group(vec![&offset(&inside, 130), &line], true), true),
+            ("a path around it that an effect shrinks to nothing", group(vec![&offset(&around, -40), &line], true), false),
+            ("a path around a strip of a wide line", group(vec![&beside, &crossed], true), true),
+        ];
+        let right = Edges { right: true, ..Edges::default() };
+        for (what, art, drawn) in &cases {
+            let art = group(vec![art], false);
+            assert_eq!(draws_any(&art, plot, right, &|_| false), *drawn, "{what}");
+        }
+        let hidden = group(vec![&on_plot, &tick], true);
+        let art = group(vec![&axis, &hidden], false);
+        assert_eq!(axis_stroke(&art, (plot, Edges::default()), &|_| false, &|_| true), Some((red, 1.0)), "a tick outside the region");
     }
 
     /// A series of another type and one beside it on the right axis get a graph style of their own (`Gy`, `2 1 Gx`),

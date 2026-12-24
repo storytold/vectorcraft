@@ -16048,6 +16048,11 @@ fn painted_axis_lines_keep_the_stroke_their_art_has() {
     // A miter limit of 4 leaves the lines' right angle as pointed as the graph's own limit does.
     let g = one_live_graph(&stroked_axes(&format!("{paint}%_2 Gi\n%_17 0 Gx\n%_GX\n"), "0.5 0 0 0 K\n2 w\n4 M"));
     assert!(g.label_styles.axis_rows.is_some());
+    // Black lines around a clip group's window, all hidden, aren't among the axis lines.
+    let hidden = clipped_ops((150.0, 120.0, 200.0, 180.0), &format!("0 0 0 1 K\n1 w\n{RIGHT_EDGE}"));
+    let text = stroked_axes(&format!("{paint}%_2 Gi\n%_17 0 Gx\n%_GX\n"), "0.5 0 0 0 K\n2 w");
+    let g = one_live_graph(&with_edges(&text, &format!("{LEFT_EDGE}{hidden}")));
+    assert_eq!(g.label_styles.axis_rows.map(|r| (r.paint.stroke, r.paint.stroke_width)), Some((Some(cyan), Some(2.0))));
 }
 
 /// A graph whose customized series or parts the model can't hold keeps its drawn art as plain objects,
