@@ -822,7 +822,7 @@ fn shadow_start(mut shown: [f32; RAMP]) -> Option<f32> {
     // Both forms are the same number: each is exact where the other subtracts nearly equal ones,
     // and the first holds for a straight line too.
     let start = if b >= 0.0 { -2.0 * c / (b + root) } else { (root - b) / (2.0 * a) };
-    start.is_finite().then(|| (start * 100.0).clamp(0.0, 50.0) as f32)
+    Some(start).filter(|start| start.is_finite()).map(|start| (start * 100.0).clamp(0.0, 50.0) as f32)
 }
 
 /// Ramps whose lightness starts to rise at a known gray.
