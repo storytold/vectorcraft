@@ -2,7 +2,8 @@
 //! (<https://extendscript.docsforadobe.dev/scripting-xmp/xmpscript-object-reference/>).
 //!
 //! VectorCraft's own rules: the indents apply to the elements and the comments of a packet and not
-//! to its wrapper, and padding goes between the last element and the wrapper's trailer.
+//! to its wrapper, padding goes between the last element and the wrapper's trailer, and a read-only
+//! packet has only the padding asked for.
 
 use std::collections::HashSet;
 
@@ -15,6 +16,9 @@ pub(crate) const MAX_SPACING: usize = 64;
 pub(crate) const MAX_BASE_INDENT: usize = 1000;
 /// The bytes of padding that leave space for a thumbnail.
 pub(crate) const THUMBNAIL_BYTES: usize = 10_000;
+/// The padding of a writable packet when none is asked for, the amount XMP Specification Part 1, 7.2,
+/// calls reasonable.
+pub(crate) const DEFAULT_PADDING: usize = 2000;
 /// The characters of a line of padding, its newline included (XMP Specification Part 1, 7.2).
 const PADDING_LINE: usize = 100;
 /// The level of the items of an array, the deepest a packet has.
@@ -23,6 +27,9 @@ const ITEM_LEVEL: usize = 5;
 /// The whitespace before a packet's trailer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Padding {
+    /// [`DEFAULT_PADDING`] in a writable packet, or as much of it as [`MAX_BYTES`] leaves room for, and
+    /// none in a read-only one.
+    Default,
     /// This many characters.
     Add(usize),
     /// As many as make the packet this many bytes long in UTF-8.
@@ -59,7 +66,7 @@ impl Default for Layout {
             compact: false,
             thumbnail_pad: false,
             alias_comments: false,
-            padding: Padding::Add(0),
+            padding: Padding::Default,
             indent: "  ".into(),
             newline: "\n".into(),
             base_indent: 0,
@@ -68,6 +75,11 @@ impl Default for Layout {
 }
 
 impl Layout {
+    /// The characters [`Padding::Default`] stands for.
+    fn default_padding(&self) -> usize {
+        if self.wrapper && !self.read_only { DEFAULT_PADDING } else { 0 }
+    }
+
     /// The most bytes the indents, the newlines, the comments and the padding add to the packet of
     /// `meta`, up to [`MAX_BYTES`], where writing stops.
     pub(crate) fn bytes(&self, meta: &Meta, aliases: &Aliases) -> usize {
@@ -81,6 +93,7 @@ impl Layout {
         // length and a space at every hyphen.
         let comments = if self.alias_comments { aliases.bytes().saturating_mul(4) } else { 0 };
         let padding = match self.padding {
+            Padding::Default => self.default_padding(),
             Padding::Add(n) | Padding::Fill(n) => n,
         };
         let thumbnail = if self.thumbnail_pad { THUMBNAIL_BYTES } else { 0 };
@@ -278,18 +291,15 @@ pub(crate) fn write(meta: &Meta, registry: &Registry, aliases: &Aliases, layout:
     if layout.wrapper {
         w.end()?;
         let trailer = if layout.read_only { "<?xpacket end=\"r\"?>" } else { "<?xpacket end=\"w\"?>" };
-        let mut padding = match layout.padding {
-            Padding::Add(count) => count,
-            Padding::Fill(length) => {
-                let needed = w.out.0.len() + trailer.len();
-                length.checked_sub(needed).ok_or(XmpError::Length(needed))?
-            }
-        };
+        let needed = w.out.0.len() + trailer.len();
         let has_thumbnail = || meta.find(XMP, "Thumbnails").or_else(|| meta.find(XMP, "Thumbnail")).is_some();
-        if layout.thumbnail_pad && !has_thumbnail() {
-            padding = padding.saturating_add(THUMBNAIL_BYTES);
-        }
-        w.pad(padding)?;
+        let thumbnail = if layout.thumbnail_pad && !has_thumbnail() { THUMBNAIL_BYTES } else { 0 };
+        let padding = match layout.padding {
+            Padding::Default => layout.default_padding().min(MAX_BYTES.saturating_sub(needed.saturating_add(thumbnail))),
+            Padding::Add(count) => count,
+            Padding::Fill(length) => length.checked_sub(needed).ok_or(XmpError::Length(needed))?,
+        };
+        w.pad(padding.saturating_add(thumbnail))?;
         w.out.push(trailer)?;
     }
     Ok(w.out.0)

@@ -2,7 +2,7 @@
 
 use super::{PACKET, realm, string, thrown, truth};
 use crate::xmp::alias::{Alias, AliasForm, Aliases};
-use crate::xmp::write::{Layout, Padding, THUMBNAIL_BYTES, write};
+use crate::xmp::write::{DEFAULT_PADDING, Layout, Padding, THUMBNAIL_BYTES, write};
 use crate::xmp::{self, Meta, PACKET_BYTES_WRITTEN, Prop, Registry, Value, XmpError};
 use crate::{JsValue, LimitKind, Limits, RunErrorKind};
 
@@ -99,10 +99,10 @@ fn indents_and_newlines_are_those_asked_for() {
     assert_eq!(text(&format!("{start}m.serialize(OMIT, 0, '\\t', '\\r\\n', 2)")), laid_out("\t", "\r\n", "\t\t"));
     assert_eq!(text(&format!("{start}m.serialize(OMIT, 0, '', '')")), laid_out("", "", ""));
     // The wrapper is no element, so the base indent leaves it at the start of its lines.
-    let wrapped = text(&format!("{start}m.serialize(0, 0, ' ', '\\n', 3)"));
+    let wrapped = text(&format!("{start}m.serialize(READ, 0, ' ', '\\n', 3)"));
     let inside = wrapped
         .strip_prefix("<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n")
-        .and_then(|s| s.strip_suffix("\n<?xpacket end=\"w\"?>"));
+        .and_then(|s| s.strip_suffix("\n<?xpacket end=\"r\"?>"));
     assert_eq!(inside, Some(laid_out(" ", "\n", "   ").as_str()));
     holds(&format!(
         "{start}String.fromCharCode.apply(null, m.serializeToArray(OMIT, 0, '\\t', '\\r\\n', 2)) === m.serialize(OMIT, 0, '\\t', '\\r\\n', 2)"
@@ -138,20 +138,60 @@ fn a_compact_packet_keeps_to_the_attributes_an_element_may_have() {
 #[test]
 fn padding_is_added_before_the_trailer() {
     for (newline, line) in [("'\\n'", format!("{}\n", " ".repeat(99))), ("'\\r\\n'", format!("{}\r\n", " ".repeat(98))), ("''", " ".repeat(100))] {
-        let packets =
-            text(&format!("m.setProperty(DC, 'format', 'f'); [m.serialize(0, 0, '', {newline}), m.serialize(0, 250, '', {newline})].join('|')"));
+        let packets = text(&format!(
+            "m.setProperty(DC, 'format', 'f'); [m.serialize(READ, 0, '', {newline}), m.serialize(READ, 250, '', {newline})].join('|')"
+        ));
         let (plain, padded) = packets.split_once('|').unwrap();
         let (body, trailer) = plain.split_at(plain.rfind("<?xpacket").unwrap());
         assert_eq!(padded, format!("{body}{line}{line}{}{trailer}", " ".repeat(50)), "{newline}");
     }
-    holds("m.serializeToArray(0, 7).length === m.serializeToArray().length + 7");
+    holds("m.serializeToArray(0, 7).length === m.serializeToArray(READ).length + 7");
     assert!(text("m.serialize(READ, 3)").ends_with("</x:xmpmeta>\n   <?xpacket end=\"r\"?>"));
+}
+
+/// A padding of 0 is the default amount in a writable packet, and none in a read-only one.
+#[test]
+fn a_writable_packet_has_padding_by_default() {
+    let padding = format!("{}\n", " ".repeat(99)).repeat(DEFAULT_PADDING / 100);
+    for args in ["", "0", "0, 0", "0, null", "0, undefined, '  '", "0, 2000"] {
+        let out = text(&format!("m.serialize({args})"));
+        assert!(out.ends_with(&format!("</x:xmpmeta>\n{padding}<?xpacket end=\"w\"?>")), "{args}: {out}");
+    }
+    for args in ["READ", "READ, 0"] {
+        assert!(text(&format!("m.serialize({args})")).ends_with("</x:xmpmeta>\n<?xpacket end=\"r\"?>"), "{args}");
+    }
+    holds("m.serializeToArray().length === m.serializeToArray(READ).length + 2000");
+}
+
+/// The default padding never makes a packet longer than one may be; other padding is refused then.
+#[test]
+fn the_default_padding_leaves_a_long_packet_within_the_limit() {
+    let mut registry = Registry::default();
+    registry.register("http://n/", "n").unwrap();
+    let of_length = |n: usize| {
+        let value = Value::Simple { text: "x".repeat(n), uri: false };
+        Meta { props: vec![Prop { ns: "http://n/".into(), name: "p".into(), value }], ..Meta::default() }
+    };
+    let written = |meta: &Meta, layout: Layout| write(meta, &registry, &Aliases::default(), &layout).map(|out| out.len());
+    let around = written(&of_length(0), Layout { padding: Padding::Add(0), ..Layout::default() }).unwrap();
+    for (room, want) in [(0, 0), (500, 500), (DEFAULT_PADDING + 1, DEFAULT_PADDING)] {
+        let meta = of_length(xmp::MAX_BYTES - around - room);
+        assert_eq!(written(&meta, Layout::default()), Ok(xmp::MAX_BYTES - room + want), "{room} bytes left");
+        let over = Layout { padding: Padding::Add(room + 1), ..Layout::default() };
+        assert_eq!(written(&meta, over), Err(XmpError::TooLarge), "{room} bytes left");
+    }
+    // The space for a thumbnail comes first, and the default padding takes what is left.
+    let thumbnail = || Layout { thumbnail_pad: true, ..Layout::default() };
+    let meta = of_length(xmp::MAX_BYTES - around - THUMBNAIL_BYTES - 500);
+    assert_eq!(written(&meta, thumbnail()), Ok(xmp::MAX_BYTES));
+    let meta = of_length(xmp::MAX_BYTES - around - THUMBNAIL_BYTES + 1);
+    assert_eq!(written(&meta, thumbnail()), Err(XmpError::TooLarge));
 }
 
 /// The exact length counts the packet's bytes in UTF-8.
 #[test]
 fn an_exact_length_is_met_with_padding_or_refused() {
-    let start = "m.setProperty(DC, 'format', 'caf\\u00E9'); var least = m.serializeToArray().length; ";
+    let start = "m.setProperty(DC, 'format', 'caf\\u00E9'); var least = m.serializeToArray(READ).length; ";
     holds(&format!(
         "{start} var lengths = [least, least + 1, least + 1234].map(function (n) {{ return m.serializeToArray(EXACT, n).length - n; }}); lengths.join() === '0,0,0'"
     ));
@@ -165,8 +205,9 @@ fn an_exact_length_is_met_with_padding_or_refused() {
 
 #[test]
 fn space_for_a_thumbnail_is_added_without_one() {
-    let added = |start: &str, args: &str| text(&format!("{start}; String(m.serialize({args}).length - m.serialize().length)"));
-    assert_eq!(added("", "THUMB"), THUMBNAIL_BYTES.to_string());
+    let added = |start: &str, args: &str| text(&format!("{start}; String(m.serialize({args}).length - m.serialize(READ).length)"));
+    assert_eq!(added("", "THUMB"), (DEFAULT_PADDING + THUMBNAIL_BYTES).to_string());
+    assert_eq!(added("", "THUMB | READ"), THUMBNAIL_BYTES.to_string());
     assert_eq!(added("", "THUMB, 5"), (THUMBNAIL_BYTES + 5).to_string());
     for name in ["Thumbnail", "Thumbnails"] {
         let start = format!("m.appendArrayItem(XMPConst.NS_XMP, '{name}', 0, 'x', XMPConst.PROP_IS_ARRAY)");
@@ -284,10 +325,11 @@ fn a_layout_counts_at_least_what_it_adds() {
         aliases.add("u:".into(), from, alias, growth);
     }
     let meta = Meta { props, ..Meta::default() };
-    let bare = Layout { indent: String::new(), newline: String::new(), ..Layout::default() };
+    let bare = Layout { padding: Padding::Add(0), indent: String::new(), newline: String::new(), ..Layout::default() };
     let least = write(&meta, &registry, &aliases, &bare).unwrap().len();
     for layout in [
         Layout { alias_comments: true, ..bare.clone() },
+        Layout { padding: Padding::Default, ..bare.clone() },
         Layout { alias_comments: true, thumbnail_pad: true, padding: Padding::Add(77), base_indent: 9, ..Layout::default() },
         Layout { indent: "\t\t".into(), newline: "\r\n".into(), base_indent: 40, ..Layout::default() },
     ] {

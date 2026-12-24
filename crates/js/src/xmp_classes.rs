@@ -28,10 +28,12 @@
 //! `putXMP` keeps the packet and `closeFile` writes it.
 //!
 //! `serialize` and `serializeToArray` take the options, the padding, the indent, the newline and the
-//! base indent of a packet ([`crate::xmp::write`]). VectorCraft's own rules for them: an argument of
-//! `null` is one left out; an argument of another type or out of range throws; no padding is added
-//! unless it is asked for; and an exact length counts the bytes of the packet in UTF-8, as
-//! `getPacketInfo().length` gives them. The reference gives no numbers for the options.
+//! base indent of a packet ([`crate::xmp::write`]). A padding of 0, the default, means the appropriate
+//! amount. VectorCraft's own rules for them: that amount is [`write::DEFAULT_PADDING`] characters in a
+//! writable packet, which `putXMP` of an `XMPMeta` writes too, and none in a read-only one; an
+//! argument of `null` is one left out; an argument of another type or out of range throws; and an
+//! exact length counts the bytes of the packet in UTF-8, as `getPacketInfo().length` gives them. The
+//! reference gives no numbers for the options.
 //!
 //! VectorCraft's own rules: only a `.xmp` file opened with `OPEN_FOR_UPDATE` takes `putXMP`;
 //! `closeFile` always replaces the file through a temporary one when the folder may hold one, and
@@ -1249,7 +1251,11 @@ fn layout_of(i: &mut Interp, args: &[Value], what: &str) -> JsResult<Layout> {
         compact: has(SERIALIZE_USE_COMPACT_FORMAT),
         thumbnail_pad: has(SERIALIZE_INCLUDE_THUMBNAIL_PAD),
         alias_comments: has(SERIALIZE_WRITE_ALIAS_COMMENTS),
-        padding: if has(SERIALIZE_EXACT_PACKET_LENGTH) { Padding::Fill(padding) } else { Padding::Add(padding) },
+        padding: match padding {
+            n if has(SERIALIZE_EXACT_PACKET_LENGTH) => Padding::Fill(n),
+            0 => Padding::Default,
+            n => Padding::Add(n),
+        },
         indent: indent.unwrap_or(default.indent),
         newline: newline.unwrap_or(default.newline),
         base_indent,

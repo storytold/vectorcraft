@@ -6876,13 +6876,14 @@ rules for these objects:
   each level, with a line feed after each, unless `indent` and `newline` give other text. `''` gives no indents or no line
   ends. Each holds at most 64 spaces, tabs, carriage returns and line feeds. `baseIndent`, a whole number from 0 to 1,000,
   is the level of `x:xmpmeta`; the packet wrapper is not indented. `padding` is the number of whitespace characters to add
-  before the wrapper's trailer, from 0 to 8,388,608, in lines of 100; without it none are added. An argument of `null` is
-  one left out, and an argument of another type or out of range throws. Indents, padding and comments count toward the
-  script's fuel and heap limits before the packet is written, and the packet holds at most 8 MiB.
+  before the wrapper's trailer, from 0 to 8,388,608, in lines of 100. Without it, or with 0, a writable packet gets 2,000,
+  or as many as fit in 8 MiB, and a read-only packet gets none. `putXMP(meta)` writes the packet `meta.serialize()` gives.
+  An argument of `null` is one left out, and an argument of another type or out of range throws. Indents, padding and
+  comments count toward the script's fuel and heap limits before the packet is written, and the packet holds at most 8 MiB.
 - The `XMPConst.SERIALIZE_…` options combine with `|`. `OMIT_PACKET_WRAPPER` gives `x:xmpmeta` alone. `READ_ONLY_PACKET` ends
   the wrapper with `end="r"`. `USE_COMPACT_FORMAT` writes simple values that are not URIs as attributes of
   `rdf:Description`, up to 1,024 attributes with the declarations, so they come before the other properties when the
-  packet is read. `INCLUDE_THUMBNAIL_PAD` adds 10,000 characters of padding when there is no `xmp:Thumbnails` or
+  packet is read. `INCLUDE_THUMBNAIL_PAD` adds 10,000 characters to the padding when there is no `xmp:Thumbnails` or
   `xmp:Thumbnail` property. `EXACT_PACKET_LENGTH` makes `padding` the length of the whole packet in UTF-8 bytes, as
   `getPacketInfo().length` gives it, and throws `… the packet takes N bytes without padding` when that is more.
   `WRITE_ALIAS_COMMENTS` names each alias whose property has a value in an XML comment. `OMIT_PACKET_WRAPPER` with

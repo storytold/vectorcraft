@@ -198,16 +198,17 @@ fn a_packet_of_an_exact_length_reads_back_from_its_file() {
         &format!(
             "var p = Folder.userData.fsName + '/a.xmp'; var f = new File(p); f.encoding = 'UTF-8'; f.open('w'); f.write({PACKET:?}); f.close();\n\
              var x = new XMPFile(p, XMPConst.FILE_UNKNOWN, XMPConst.OPEN_FOR_UPDATE); var m = x.getXMP(); m.setProperty(XMPConst.NS_DC, 'format', 'caf\\u00E9');\n\
-             var least = m.serializeToArray().length;\n\
+             var least = m.serializeToArray(XMPConst.SERIALIZE_READ_ONLY_PACKET).length;\n\
              x.putXMP(m.serialize(XMPConst.SERIALIZE_EXACT_PACKET_LENGTH | XMPConst.SERIALIZE_READ_ONLY_PACKET, 3000)); x.closeFile();\n\
              var y = new XMPFile(p, XMPConst.FILE_UNKNOWN, XMPConst.OPEN_FOR_READ), i = y.getPacketInfo();\n\
              vc.log([i.length, i.padSize - (3000 - least), i.writeable, y.getXMP().getProperty(XMPConst.NS_DC, 'format').value]); y.closeFile();\n\
              var z = new XMPFile(p, XMPConst.FILE_UNKNOWN, XMPConst.OPEN_FOR_UPDATE); vc.log(z.canPutXMP(m)); z.putXMP(m); z.closeFile();\n\
-             var w = new XMPFile(p, XMPConst.FILE_UNKNOWN, XMPConst.OPEN_FOR_READ); vc.log(w.getPacketInfo().writeable);"
+             var w = new XMPFile(p, XMPConst.FILE_UNKNOWN, XMPConst.OPEN_FOR_READ); i = w.getPacketInfo(); vc.log([i.writeable, i.padSize]);"
         ),
     );
-    // The newline before the trailer counts as padding when a packet is read.
-    assert_eq!(log, json!([[3000, 1, false, "caf\u{e9}"], true, true]));
+    // The newline after the last element counts as padding when a packet is read. The packet
+    // `putXMP(m)` writes has the default padding.
+    assert_eq!(log, json!([[3000, 1, false, "caf\u{e9}"], true, [true, 2001]]));
     let _ = std::fs::remove_dir_all(base);
 }
 
