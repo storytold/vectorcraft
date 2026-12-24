@@ -1768,8 +1768,8 @@ fn zigzag_smooth_is_a_wave() {
     }
 }
 
-/// The ridge on a corner stands square to the line between the points one step before and after it:
-/// on a 100 by 50 pt rectangle it leans toward the short side.
+/// The ridge on a corner between straight sides stands square to the line between the points one step
+/// before and after it: on a 100 by 50 pt rectangle it leans toward the short side.
 #[test]
 fn zigzag_on_a_corner_stands_square_to_the_steps_beside_it() {
     let rect = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0));
@@ -1779,6 +1779,7 @@ fn zigzag_on_a_corner_stands_square_to_the_steps_beside_it() {
         let sp = &out.subpaths[0];
         assert_eq!(sp.anchors.len(), 20, "{points}");
         let unit = 1.0 / 5f64.sqrt();
+        let mut before = 0.0;
         for (side, corner) in rect.subpaths[0].anchors.iter().enumerate() {
             let a = &sp.anchors[side * 5];
             let out_x = if corner.p.x > 50.0 { 1.0 } else { -1.0 };
@@ -1787,6 +1788,9 @@ fn zigzag_on_a_corner_stands_square_to_the_steps_beside_it() {
             // The steps are 20 pt along the long sides and 10 pt along the short ones.
             assert!(close(off.x.abs(), 2.0 * unit, 1e-3) && close(off.y.abs(), 4.0 * unit, 1e-3), "{points}: corner {side} moved by {off:?}");
             assert!(off.x * out_x * off.y * out_y > 0.0, "{points}: corner {side} moves straight out or in: {off:?}");
+            let outward = off.x * out_x + off.y * out_y;
+            assert!(side == 0 || outward * before < 0.0, "{points}: corner {side} moves the same way as the one before: {off:?}");
+            before = outward;
             if points == "smooth" {
                 // Its handles run along that line, half a step long each.
                 let (h_in, h_out) = ((a.h_in - a.p).hypot(), (a.h_out - a.p).hypot());
@@ -1794,6 +1798,41 @@ fn zigzag_on_a_corner_stands_square_to_the_steps_beside_it() {
                 assert!(close(short, 5.0, 1e-3) && close(long, 10.0, 1e-3), "corner {side}: handles of {h_in} and {h_out}");
                 assert!((a.h_out - a.p).dot(off).abs() < 1e-3 && (a.h_in - a.p).dot(off).abs() < 1e-3, "corner {side}: {a:?}");
             }
+        }
+    }
+}
+
+/// The ridge on a smooth point stands square to the path, not to the line between the points beside
+/// it, where a straight side runs into a curve. A size of 0 then leaves the path as it is.
+#[test]
+fn zigzag_on_a_smooth_point_stands_square_to_the_path() {
+    use craft_geom::Anchor;
+    use craft_geom::kurbo::{ParamCurve, ParamCurveNearest};
+    // 40 pt along the x axis, then a quarter of a circle of 20 pt that turns down the page.
+    let (a, joint, b) = (Point::new(0.0, 0.0), Point::new(40.0, 0.0), Point::new(60.0, 20.0));
+    let path = PathData::single(SubPath::new(
+        vec![
+            Anchor::with_handles(a, a, a),
+            Anchor::with_handles(joint, joint, Point::new(51.046, 0.0)),
+            Anchor::with_handles(b, Point::new(60.0, 8.954), b),
+        ],
+        false,
+    ));
+    for points in ["corner", "smooth"] {
+        let out = run("distort.zigZag", json!({"ridges": 4, "points": points, "size": 6}), &path);
+        assert_eq!(out.anchor_count(), 11, "{points}");
+        let off = out.subpaths[0].anchors[5].p - joint;
+        assert!(close(off.x, 0.0, 2e-3) && close(off.y.abs(), 6.0, 1e-3), "{points}: moved by {off:?}");
+    }
+    let out = run("distort.zigZag", json!({"ridges": 4, "points": "smooth", "size": 0}), &path);
+    let sp = &out.subpaths[0];
+    assert_eq!(sp.segment_count(), 10);
+    for i in 0..sp.segment_count() {
+        let (piece, whole) = (sp.segment(i), path.subpaths[0].segment(i / 5));
+        for k in 0..=10 {
+            let q = piece.eval(k as f64 / 10.0);
+            let off = whole.nearest(q, 1e-9).distance_sq.sqrt();
+            assert!(off < 2e-3, "piece {i}: {q:?} lies {off} pt off the path");
         }
     }
 }

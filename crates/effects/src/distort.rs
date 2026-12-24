@@ -425,14 +425,16 @@ struct Ridge {
 }
 
 /// Zig Zag: `ridges` extra points per segment, evenly spaced along its length and alternately
-/// displaced along the normal. The ridge on a corner stands square to the line between the points
-/// one step before and after it, so it leans toward the segment with the shorter steps. Corner
-/// points join the ridges with straight lines. Smooth points make a wave: every peak and valley is
-/// a smooth point whose handles run along the path, whatever the size of the ridges (#2343). On a
-/// straight segment they reach halfway to the next ridge; on a curve they are as long as those of
-/// the piece of it between the two ridges, and at least a sixth of the step, so ridges of no size
-/// leave a curve as it is except next to a short handle. Where `ridges` would make more than `max`
-/// anchors, each segment gets as many as fit (stacked Zig Zags multiply their points, #3578).
+/// displaced along the normal. The ridge on a corner between straight segments stands square to the
+/// line between the points one step before and after it, so it leans toward the segment with the
+/// shorter steps. A curved segment counts with its direction at the corner instead, so the ridge on
+/// a smooth point stands square to the path, however uneven the curves beside it are. Corner points
+/// join the ridges with straight lines. Smooth points make a wave: every peak and valley is a smooth
+/// point whose handles run along the path, whatever the size of the ridges (#2343). On a straight
+/// segment they reach halfway to the next ridge; on a curve they are as long as those of the piece
+/// of it between the two ridges, and at least a sixth of the step, so ridges of no size leave a
+/// curve as it is except next to a short handle. Where `ridges` would make more than `max` anchors,
+/// each segment gets as many as fit (stacked Zig Zags multiply their points, #3578).
 pub fn zig_zag(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
     let size = num(p, "size", 10.0).clamp(-1e4, 1e4);
     let amp = if flag(p, "relative", false) { size / 100.0 * mean_size(b) } else { size };
