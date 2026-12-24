@@ -820,7 +820,8 @@ fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomCont
         _ if id.starts_with(crate::addons::path::PREFIX) => crate::addons::path::apply(id, p, path, max),
         _ => match id.strip_prefix("warp.").and_then(WarpStyle::from_id) {
             Some(style) => warp::warp(path, b, style, p, max),
-            None => path.clone(),
+            // Don't Fill Open Paths draws a path's open and closed subpaths apart.
+            None => vectorcraft_doc::open_fills::parts(id, path).unwrap_or_else(|| path.clone()),
         },
     }
 }

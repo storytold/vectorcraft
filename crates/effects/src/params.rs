@@ -389,7 +389,9 @@ pub fn is_geometry(id: &str) -> bool {
         && id != CROP_MARKS
         && id != crate::addons::halftone::HALFTONE
         && !is_three_d(id)
-        && (catalog_index().contains_key(id) || vectorcraft_plugins::effect::plugin_id(id).is_some())
+        && (catalog_index().contains_key(id)
+            || vectorcraft_plugins::effect::plugin_id(id).is_some()
+            || vectorcraft_doc::open_fills::is_part_effect(id))
 }
 
 /// Does this effect reshape geometry without supplying painted result pieces of its own?
