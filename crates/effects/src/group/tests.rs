@@ -2429,6 +2429,61 @@ fn a_nested_pathfinder_effect_applies_before_the_one_around_it() {
     }
 }
 
+/// A clip group's own Pathfinder effect does nothing: its clipping path and the art it clips take
+/// part whole in the operation around it.
+#[test]
+fn a_nested_clip_groups_own_pathfinder_effect_does_nothing() {
+    let mut nested = nested_subtract();
+    nested.kind = NodeKind::Group { children: nested.children().unwrap().clone(), clip: true };
+    assert!(!has_pathfinder(&nested));
+    let (got, _) = combined(vec![Arc::new(nested), sq(3, 3.0, Color::BLACK)], "pathfinder.add");
+    // 0 to 15. Its Subtract would leave 0 to 5, which makes 130 with the square from 3 to 13.
+    assert!((got - 150.0).abs() < 0.01, "{got}");
+}
+
+/// A clip group whose clipping type has a stroke becomes a plain group of the clip and the stroke
+/// when its geometry effects are evaluated: its own Pathfinder effect does not run there either.
+#[test]
+fn a_nested_clip_group_with_stroked_type_does_not_run_its_pathfinder_effect() {
+    let nested = |subtract: bool| {
+        let mut text = type_h();
+        let NodeKind::Text(t) = &mut text.kind else { panic!("text fixture") };
+        for r in &mut t.runs {
+            (r.style.stroke, r.style.stroke_width) = (Paint::solid(Color::BLACK), 2.0);
+        }
+        let art = Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), black());
+        let mut clip = Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(text), Arc::new(art)], clip: true });
+        clip.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 20})));
+        if subtract {
+            clip.appearance.effects.push(effect("pathfinder.subtract", serde_json::json!({})));
+        }
+        clip
+    };
+    let mut painted = nested(true);
+    crate::reshape::paint_type_clip(None, &mut painted);
+    assert!(crate::reshape::painted_clip_inner(&painted).is_some(), "the stroke is art beside the clip");
+    assert!(!has_pathfinder(&painted));
+    for subtract in [false, true] {
+        // The whole rectangle, which holds the letter and its stroke. The Subtract would leave less.
+        let (got, _) = combined(vec![Arc::new(nested(subtract))], "pathfinder.add");
+        assert!((got - 20_000.0).abs() < 0.5, "subtract {subtract}: {got}");
+    }
+}
+
+/// Past the limits of a live Pathfinder, the members of a nested group with an effect take part
+/// with their own shapes.
+#[test]
+fn a_nested_pathfinder_effect_past_its_limits_takes_part_as_its_members() {
+    let within = member_leaves(None, &crossing_bars(4, "pathfinder.subtract"), None);
+    // The back bar, 2 by 16, less the four bars that cross it.
+    let left: f64 = within.iter().map(area).sum();
+    assert!((left - 16.0).abs() < 0.01, "{left}");
+    let bars = crossing_bars(130, "pathfinder.subtract");
+    let past = member_leaves(None, &bars, None);
+    assert_eq!(past.len(), 260);
+    assert!(past.iter().zip(bars.children().unwrap()).all(|(a, b)| a.path_data() == b.path_data()));
+}
+
 /// The nested operation runs before the geometry effects of its group: the effect moves what the
 /// operation leaves.
 #[test]
