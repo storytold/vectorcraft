@@ -366,7 +366,8 @@ fn image_brush_stamps_draw_and_carry_their_pixels_when_added_and_saved() {
 #[test]
 fn a_loaded_library_named_artistic_keeps_its_name_ahead_of_the_builtin_alias() {
     let mut file = vectorcraft_doc::Document::new(100.0, 100.0);
-    vectorcraft_brush::store(&mut file, &[vectorcraft_brush::defaults()[0].clone()]);
+    let round = vectorcraft_brush::find(&file, "3 pt. Round").unwrap();
+    vectorcraft_brush::store(&mut file, &[round]);
     let b64 = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(&file));
     let mut s = session();
     let loaded = run(&mut s, "brush.loadLibrary", json!({"dataBase64": b64, "name": "Artistic.vectorcraft"}));
