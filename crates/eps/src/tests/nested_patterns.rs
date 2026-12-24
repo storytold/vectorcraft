@@ -94,7 +94,7 @@ fn an_eps_draws_a_pattern_in_a_tile_where_the_canvas_does() {
 #[test]
 fn editing_data_draws_a_pattern_in_a_tile_where_the_canvas_does() {
     for (name, art) in ARTS {
-        let options = AiEditingOptions { title: "Sample".into(), created: Some(0) };
+        let options = AiEditingOptions { title: "Sample".into(), created: Some(0), ..Default::default() };
         let (data, _) = ai_private_data(&striped(art), &options).unwrap();
         let back = ai_alone(&data.data).unwrap().0;
         assert!(back.pattern("Wrap").is_some(), "{name}: {:?}", back.patterns);
