@@ -33,6 +33,11 @@ fn sym_ex(font: &str, char: &str) -> String {
     format!(r#"<w16se:symEx w16se:font="{font}" w16se:char="{char}"/>"#)
 }
 
+/// A run of hidden text holding `inside`.
+fn hidden(inside: &str) -> String {
+    run(&format!("<w:rPr><w:vanish/></w:rPr>{inside}"))
+}
+
 /// The type placed from a document of `body` with a red picture, `rId1`, and the parts `parts`, and the
 /// warnings.
 fn placed(body: &str, parts: &[(&str, &[u8])]) -> (TextObject, Vec<String>) {
@@ -116,8 +121,7 @@ fn the_first_form_whose_namespaces_are_read_is_taken() {
         let (t, warnings) = placed(&body, &[]);
         assert_eq!((t.plain_text(), warnings), (format!("({taken})"), vec![]), "{case}");
         // Hidden text has no forms placed either.
-        let hidden = run(&format!("<w:rPr><w:vanish/></w:rPr>{forms}"));
-        let (t, warnings) = placed(&paragraph(&[words("("), hidden, words(")")].concat()), &[]);
+        let (t, warnings) = placed(&paragraph(&[words("("), hidden(&forms), words(")")].concat()), &[]);
         assert_eq!((t.plain_text().as_str(), warnings), ("()", vec![]), "{case}");
     }
 }
@@ -148,6 +152,9 @@ fn text_and_drawings_are_placed_from_one_form() {
     let damaged = inline("rIdMissing", (60, 30));
     let vml = r#"<w:pict><v:shape style="width:30pt;height:15pt"><v:imagedata r:id="rId1"/></v:shape></w:pict>"#;
     let [a, b] = ["A", "B"].map(text);
+    // Elements that a run places nothing for.
+    let unread = r#"<w:commentReference w:id="1"/><w:delText>C</w:delText><w:instrText>D</w:instrText><new:mark/>"#;
+    let ruby = format!(r#"<w:ruby><w:rubyBase>{}</w:rubyBase></w:ruby><new:mark style="visibility:hidden"/>"#, run(&picture));
     let left_out = "1 picture in the Word document was left out: missing from the document or damaged".to_string();
     let cases = [
         (alternate(&[choice("wps", &[&a[..], &picture].concat()), fallback(&[&b[..], vml].concat())]), format!("A{ART}"), vec![]),
@@ -156,7 +163,7 @@ fn text_and_drawings_are_placed_from_one_form() {
         (alternate(&[choice("wps", &damaged), fallback(&b)]), "B".to_string(), vec![]),
         (alternate(&[choice("new", &damaged), fallback(vml)]), ART.to_string(), vec![]),
         (alternate(&[choice("wps", &damaged), fallback("")]), String::new(), vec![left_out.clone()]),
-        (alternate(&[choice("wps", &[&a[..], &damaged].concat()), fallback(vml)]), "A".to_string(), vec![left_out]),
+        (alternate(&[choice("wps", &[&a[..], &damaged].concat()), fallback(vml)]), "A".to_string(), vec![left_out.clone()]),
         // What places nothing doesn't keep a form of a damaged picture, nor leave out one of a picture.
         (
             alternate(&[choice("new", &[r#"<w:lastRenderedPageBreak/><w:t/><w:br w:type="page"/>"#, &picture].concat()), fallback("")]),
@@ -164,6 +171,14 @@ fn text_and_drawings_are_placed_from_one_form() {
             vec![],
         ),
         (alternate(&[choice("wps", &["<w:lastRenderedPageBreak/><w:t/>", &damaged].concat()), fallback(vml)]), ART.to_string(), vec![]),
+        (alternate(&[choice("new", &[unread, &picture].concat())]), ART.to_string(), vec![]),
+        (alternate(&[choice("new", &[unread, &damaged].concat()), fallback("")]), String::new(), vec![left_out]),
+        (alternate(&[choice("new", unread), fallback(&b)]), "B".to_string(), vec![]),
+        // A picture inside an element that isn't read isn't the form's, nor does that element hide it.
+        (alternate(&[choice("new", &[&ruby[..], &damaged].concat()), fallback(&b)]), "B".to_string(), vec![]),
+        (alternate(&[choice("new", &alternate(&[choice("new", &[&ruby[..], &damaged].concat())])), fallback(&b)]), "B".to_string(), vec![]),
+        // The mark of a note counts as text does.
+        (alternate(&[choice("new", &["<w:footnoteRef/>", &picture].concat()), fallback(&b)]), "B".to_string(), vec![]),
         // Text in a form of a form counts.
         (
             alternate(&[choice("new", &alternate(&[choice("wps", &[&a[..], &picture].concat())])), fallback(&[vml, &b[..]].concat())]),
@@ -174,10 +189,19 @@ fn text_and_drawings_are_placed_from_one_form() {
     for (i, (forms, expected, told)) in cases.into_iter().enumerate() {
         let (t, warnings) = placed(&paragraph(&run(&["<w:t>.</w:t>", &forms].concat())), &[]);
         assert_eq!((t.plain_text(), warnings), (format!(".{expected}"), told), "case {i}");
+        // The drawings of hidden text are neither placed nor reported.
+        let (t, warnings) = placed(&paragraph(&[words("."), hidden(&forms)].concat()), &[]);
+        assert_eq!((t.plain_text().as_str(), warnings), (".", vec![]), "case {i}, hidden");
     }
-    let form = [a, boxed(&paragraph(&words("Box")))].concat();
+    let text_box = boxed(&paragraph(&words("Box")));
+    let form = [&a[..], &text_box].concat();
     let (t, warnings) = placed(&paragraph(&run(&alternate(&[choice("wps", &form), fallback(&form)]))), &[]);
     assert_eq!((t.plain_text().as_str(), warnings), ("A\nBox", vec![BOXES.to_string()]));
+    for (prefix, form) in [("new", &text_box), ("wps", &form)] {
+        let forms = alternate(&[choice(prefix, form), fallback(form)]);
+        let (t, warnings) = placed(&paragraph(&[words("."), hidden(&forms)].concat()), &[]);
+        assert_eq!((t.plain_text().as_str(), warnings), (".", vec![]), "{prefix}");
+    }
 }
 
 /// Forms of runs, paragraphs, table rows and cells are read as those in a run are, in text boxes and

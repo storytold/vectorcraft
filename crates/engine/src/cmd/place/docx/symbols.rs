@@ -20,8 +20,8 @@
 //!
 //! An extended symbol (`w16se:symEx`, [MS-DOCX] §2.7.1.1,
 //! <https://learn.microsoft.com/en-us/openspecs/office_standards/ms-docx/c2aa01cb-206d-4875-afef-5feabb8f124d>)
-//! is read as a symbol whose code can have eight digits, for the characters past U+FFFF. Emoji are
-//! mostly held so, with their text as another form ([`super::alternate`]).
+//! is read as a symbol whose code can have eight digits, for the characters past U+FFFF. An emoji can
+//! be held so, with its text as another form ([`super::alternate`]).
 
 use std::collections::HashSet;
 

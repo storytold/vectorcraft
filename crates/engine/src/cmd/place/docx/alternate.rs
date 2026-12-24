@@ -12,7 +12,8 @@
 //! - A form that holds only drawings or symbols none of which can be read isn't taken, so that the
 //!   next one can be. When none is taken, what is left out is that of the first such form.
 //! - A Choice of other namespaces that holds only drawings is taken when one of them can be read.
-//! - Elements that place nothing, such as a page break or empty text, don't count in either.
+//! - Elements that aren't read, such as a page break, empty text or the mark of a comment, don't count
+//!   in either. Field characters and the marks of notes do.
 
 use craft_xml::Scope;
 
@@ -48,7 +49,7 @@ fn is_alternate(n: &El) -> bool {
 }
 
 /// The forms of the alternate content `n`, in the file's order.
-fn forms(n: &El) -> impl Iterator<Item = &El> {
+pub(super) fn forms(n: &El) -> impl Iterator<Item = &El> {
     n.elements().filter(|c| matches!(c.name.as_str(), "mc:Choice" | "mc:Fallback"))
 }
 
@@ -127,15 +128,16 @@ impl<'a> Reader<'a> {
 }
 
 /// How many drawings `form` holds, those in the forms of alternate content in it included; None when
-/// it holds anything else but elements that place nothing.
+/// it holds anything else that [`Reader::run_content`] reads.
 fn drawings(form: &El) -> Option<usize> {
     form.elements().try_fold(0, |n, c| match c.name.as_str() {
         "w:drawing" | "w:pict" | "w:object" => Some(n + 1),
         "mc:AlternateContent" => forms(c).try_fold(n, |n, form| Some(n + drawings(form)?)),
-        "w:rPr" | "w:lastRenderedPageBreak" => Some(n),
         "w:t" => c.text().is_empty().then_some(n),
-        "w:br" => matches!(attr(c, "type"), Some("page" | "column")).then_some(n),
-        _ => None,
+        "w:br" => (!matches!(attr(c, "type"), None | Some("textWrapping"))).then_some(n),
+        "w:tab" | "w:ptab" | "w:noBreakHyphen" | "w:softHyphen" | "w:sym" | "w16se:symEx" | "w:cr" | "w:fldChar" => None,
+        "w:footnoteReference" | "w:endnoteReference" | "w:footnoteRef" | "w:endnoteRef" => None,
+        _ => Some(n),
     })
 }
 

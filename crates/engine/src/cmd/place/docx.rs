@@ -1066,8 +1066,8 @@ impl<'a> Reader<'a> {
         held
     }
 
-    /// The pictures and text boxes of the drawing `n`, or of a form that holds only drawings, in a run
-    /// in formatting `chars`.
+    /// The pictures and text boxes of the drawing `n`, or of the drawings of the form `n`, in a run in
+    /// formatting `chars`.
     fn drawing(&mut self, n: &'a El, chars: Chars) -> Held {
         let found = self.pictures.read(n);
         let held = if found.unread() { Held::Unread } else { Held::Read };

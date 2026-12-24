@@ -200,13 +200,29 @@ impl<'a> Drawings<'a> {
         self.targets = self.package.and_then(|zip| targets(zip, source, cmd).ok()).unwrap_or_default();
     }
 
-    /// What the drawing `n` (`w:drawing`, `w:pict` or `w:object`), or a form (`mc:Choice`) that holds
-    /// only drawings, holds. The pictures that are left out are counted.
+    /// What the drawing `n` (`w:drawing`, `w:pict` or `w:object`), or the drawings of the form `n`
+    /// (`mc:Choice`) of what is in a run, hold. The pictures that are left out are counted.
     pub(super) fn read<'e>(&mut self, n: &'e El) -> Found<'e> {
         let mut found = Found::default();
-        self.shape(n, Space::DRAWING, &mut found);
+        if n.name == "mc:Choice" {
+            self.form(n, &mut found);
+        } else {
+            self.shape(n, Space::DRAWING, &mut found);
+        }
         add(&mut self.left_out, found.left_out);
         found
+    }
+
+    /// Adds what the drawings of `form`, a form of what is in a run, hold to `found`: those a run can
+    /// hold, not those inside its other elements.
+    fn form<'e>(&mut self, form: &'e El, found: &mut Found<'e>) {
+        for c in form.elements() {
+            match c.name.as_str() {
+                "w:drawing" | "w:pict" | "w:object" => self.shape(c, Space::DRAWING, found),
+                "mc:AlternateContent" => self.first(super::alternate::forms(c), |d, form, held| d.form(form, held), found),
+                _ => {}
+            }
+        }
     }
 
     /// Adds what the drawing, group, canvas or shape `n` in `space` holds to `found`. The text of a
@@ -215,8 +231,7 @@ impl<'a> Drawings<'a> {
         match n.name.as_str() {
             "w:txbxContent" => found.boxes.push(n),
             "mc:AlternateContent" => {
-                let forms = n.elements().filter(|c| matches!(c.name.as_str(), "mc:Choice" | "mc:Fallback"));
-                self.first(forms, |d, form, held| d.shapes(form, space, held), found);
+                self.first(super::alternate::forms(n), |d, form, held| d.shapes(form, space, held), found);
             }
             "w:object" => {
                 // The VML shapes are the parts of one form.

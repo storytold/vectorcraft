@@ -17425,7 +17425,7 @@ available). The number of a list paragraph whose line starts with a character at
 Symbol, Wingdings, Wingdings 2, Wingdings 3 or Webdings, is text. A symbol without a font, or whose code isn't one to
 four hexadecimal digits or is a control character or half of a surrogate pair, is left out, and `warnings` says so; it
 also says when the font table was needed and can't be read. These rules are VectorCraft's own. An extended symbol
-(`w16se:symEx`), which emoji are mostly held as, places in the same way, and its code can have eight digits.
+(`w16se:symEx`), which an emoji can be held as, places in the same way, and its code can have eight digits.
 
 Of content that a Word document holds in several forms (`mc:AlternateContent`), among its paragraphs, table rows and
 cells, runs, run properties or what a run holds, one form is read, in the formatting around it: the first `mc:Choice`
