@@ -17403,7 +17403,12 @@ of such markers in the document, and is an em for each character of the ones aft
 as text is at the frame's edge when the start indent is before it. A marker of spaces only is left out. A paragraph with
 a marker and no `w:bidi` is left to right. A paragraph that names a list without a level keeps the level of its style,
 or takes the first level of a list that doesn't have that one. Two changes are named in `warnings`: a number in any
-other format is written in Arabic digits, and a symbol font's bullet with no list bullet like it is a dot. A paragraph
+other format is written in Arabic digits, and a symbol font's bullet with no list bullet like it is a dot. A picture
+bullet (`w:lvlPicBulletId`) is an inline graphic, as the pictures below are, for each character of the level's marker, at
+the size the document's list part gives it, or scaled down to the marker's type size when it is taller than that. Its
+paragraph has no `list`, and a right-aligned one starts where the first line does. Picture bullets count apart from the
+other pictures, up to 1,000 characters replaced. When the picture is linked to a file outside the document, missing,
+damaged, hidden, in another format or past the limits, the marker is the one the level's text gives, and `warnings` says so once, with the reason for the first one. A paragraph
 whose mark is hidden or deleted goes on in the next one; the next one's marker is left out when it would be text in the
 middle of that line. A level that a list skips counts as used once: after `1` and `1.1.1`, the next number of the second
 level is `1.2`, and in a list that starts at `1.1`, the next number of the first level is `2`. Hidden and deleted text,
@@ -17459,13 +17464,18 @@ first one was: its part is missing, damaged, holds something else or doesn't fit
 parts before it (the main text's, the notes', the document's settings and the other headers and footers) leave of the
 16 MiB. When the settings can't be read, even pages have none of their own.
 
+The page background of a Word document (`w:background`), a color, a picture or another fill, is left out, since placed
+type has no pages. `warnings` says so when the document's settings show it on the pages (`w:displayBackgroundShape`) and
+it isn't plain white, and also when those settings can't be read.
+
 Each picture in a Word document, inline or anchored, is an inline graphic (see
 [Inline graphics in type](#inline-graphics-in-type)) where the picture or its anchor is in the text, and shows a symbol
 named `Picture`, `Picture 2` and so on. The symbol holds the image, embedded, at the size the document gives it, with its
 crop, turn and flip, and the transparency of the picture in the document (`a:alphaModFix`) is the opacity of the
 symbol's art: one below 0% or above 100% is read as 0% or 100%, and a picture at 0% is placed and takes its room. Its
-outline, its other effects, those on its transparency included, and its recoloring are not read. Each picture in a group or a drawing canvas is an
-inline graphic of its own, with the size, turn and flip its groups give it; where it is in its group is not read. The
+outline, its other effects, those on its transparency included, and its recoloring are not read. Each picture
+in a group, a drawing canvas or a locked canvas is an inline graphic of its own, with the size, turn and flip its groups
+give it; where it is in its group is not read. The
 picture stands on the baseline, its line's leading makes room for it, and a picture larger than the frame, or the
 largest leading (5,000 pt), has room for is scaled down without a warning. A picture that fits a line of its own but not
 the rest of the line it is on, such as the line of a list marker, goes to the next line. Of a drawing with several
@@ -17482,8 +17492,9 @@ as they are stored.
 
 A picture that is stretched to fill a shape or a drawing canvas in a Word document places in the same way, with the
 shape's size, turn and flip, at the place in the text where the shape is anchored; the shape's own text follows with that
-of the other text boxes. The shape itself is not placed, and its outline doesn't cut the picture, whatever its geometry;
-its opacity is read as that of the other pictures is, and in VML it is the `opacity` of the fill, or else of the shape.
+of the other text boxes. A shape without a fill of its own can have a picture of the document's theme (`a:fillRef`). The
+shape itself is not placed, and its outline doesn't cut the picture, whatever its geometry; its opacity is read as that
+of the other pictures is, and in VML it is the `opacity` of the fill, or else of the shape.
 The part of the picture that the shape shows is placed (`a:srcRect`, `a:fillRect`), and one with a margin around it has the
 size it covers. These have a warning instead: a picture repeated as tiles, one that a group shares among its shapes, one
 that doesn't turn with its shape, one behind another picture, one whose shape has no size or shows less than a thousandth of

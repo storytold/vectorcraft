@@ -6,6 +6,10 @@
 //! a period after it, or a dot, circle, square or dash bullet, followed by a tab. Every other
 //! marker (`1)`, `2.1`, `Step 4:`) is placed as text at the start of the paragraph, at most
 //! [`MAX_MARKER`] bytes of it. The definitions kept stop at [`MAX_LISTS`] bytes.
+//!
+//! The marker of a level with a picture bullet (`w:lvlPicBulletId`, §17.9.9) is the text that its
+//! picture replaces, a picture for each character of it. [`Reader::marker`] places the pictures, or
+//! that text when the picture can't be placed.
 
 use std::collections::HashMap;
 
@@ -40,6 +44,8 @@ struct Level {
     format: Format,
     /// The marker, `%1` to `%9` standing for the numbers of levels 1 to 9.
     text: String,
+    /// The number of the picture bullet that replaces each character of the marker.
+    picture: Option<u32>,
     /// What is between the marker and the paragraph's text: a tab, a space or nothing.
     suffix: &'static str,
     /// The marker ends at the first line's start instead of starting there.
@@ -103,6 +109,9 @@ pub(super) struct Marker {
     /// paragraph's number.
     pub(super) list: Option<ParaList>,
     pub(super) text: String,
+    /// The number of the picture bullet that replaces the marker's characters, and how many it
+    /// replaces.
+    pub(super) picture: Option<(u32, usize)>,
     /// What is between the marker and the paragraph's text.
     pub(super) suffix: &'static str,
     /// The marker ends at the first line's start instead of starting there.
@@ -205,12 +214,16 @@ impl Lists {
         let level = self.level(num, index)?;
         let mut run = level.run;
         if run.hidden == Some(true) {
-            return Some(Marker { list: None, text: String::new(), suffix: level.suffix, right: false, run, not_in_mark_font: false });
+            let (suffix, text) = (level.suffix, String::new());
+            return Some(Marker { list: None, text, picture: None, suffix, right: false, run, not_in_mark_font: false });
         }
+        let replaced = |text: &str| level.picture.zip(Some(text.chars().count())).filter(|(_, n)| *n > 0);
         let list_level = u8::try_from(index + 1).ok()?;
         let (mut other_number, mut other_bullet) = (false, false);
         let name = |font: Option<usize>| font.and_then(|i| fonts.get(i)).map_or("", String::as_str);
+        let picture;
         let (list, text) = if level.format == Format::Bullet {
+            picture = replaced(&level.text);
             match bullet(&level.text, name(run.font.or(mark))) {
                 _ if blank(&level.text) => (None, String::new()),
                 Some((b, alike)) => {
@@ -224,6 +237,7 @@ impl Lists {
         } else {
             let (text, other) = self.number_text(num, level, index, number);
             other_number = other;
+            picture = replaced(&text);
             let style = match level.format {
                 Format::Number(style) if !level.legal => style,
                 _ => NumberStyle::Arabic,
@@ -237,9 +251,10 @@ impl Lists {
         let symbols = text.chars().all(|c| matches!(c, '\0'..='\u{FF}' | '\u{F000}'..='\u{F0FF}'));
         run.font = run.font.filter(|_| symbols || symbol_font(name(run.font)).is_none());
         let not_in_mark_font = !symbols && symbol_font(name(mark)).is_some();
-        let marker = Marker { list, text, suffix: level.suffix, right: level.right, run, not_in_mark_font };
-        self.other_numbers |= other_number;
-        self.other_bullets |= other_bullet;
+        let marker = Marker { list, text, picture, suffix: level.suffix, right: level.right, run, not_in_mark_font };
+        // The characters that a picture replaces are placed only with a warning of their own.
+        self.other_numbers |= other_number && picture.is_none();
+        self.other_bullets |= other_bullet && picture.is_none();
         Some(marker)
     }
 
@@ -442,6 +457,7 @@ impl Reader<'_> {
                 start: number(lvl, "start").unwrap_or(0),
                 format: format(lvl),
                 text,
+                picture: number(lvl, "lvlPicBulletId"),
                 suffix: match child(lvl, "suff").and_then(|s| attr(s, "val")) {
                     Some("space") => " ",
                     Some("nothing") => "",

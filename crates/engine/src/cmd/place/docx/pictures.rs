@@ -20,6 +20,12 @@
 //!   a group shares among its shapes or that doesn't turn with its shape is left out with a warning.
 //!   The image of a VML pattern (`type="pattern"`) only tells where the fill's two colors go, so it
 //!   is left out with the shape like the other fills that are not pictures.
+//! - A shape without a fill of its own has the theme's fill that its style names (`a:fillRef`,
+//!   §20.1.4.2.10), which can be a picture too. The theme's fills that are not pictures are left out
+//!   with the shape.
+//! - A locked canvas (`lc:lockedCanvas`, §20.3.2.1) is a group whose pictures are `a:pic`.
+//! - A picture bullet (`w:numPicBullet`, §17.9.20) is the first picture of its drawing, at the size
+//!   it has there ([`Drawings::bullet`]).
 //! - `mc:AlternateContent` holds one drawing in several forms (ECMA-376 Part 3): the first form with
 //!   a text box or a picture that can be read is the one placed, and a form with something hidden, or
 //!   shown in a way that isn't placed, is not replaced by another. When its only pictures fill
@@ -48,7 +54,7 @@ use vectorcraft_doc::{MAX_RASTER_ALLOC, cancel};
 use super::super::pictures::{Picture, Pictures, Source};
 use super::super::symbols::copied_bytes;
 use super::super::{Affine, Art, Loaded, Rect, on_artboard, pt_per_px};
-use super::{Archive, El, Result, fileio, font_name, measure, parse, rels_part, resolve, sized_part};
+use super::{Archive, El, Result, Room, attr, fileio, font_name, local, measure, parse, rels_part, resolve, sized_part};
 use crate::cmd::links;
 
 /// The most bytes one picture's part may unpack to, and the most the gzip data in it may.
@@ -66,7 +72,8 @@ const EMU: f64 = 12_700.0;
 /// The most a document's pictures may take.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Limits {
-    /// The most pictures placed, and the most of the package's parts read for them.
+    /// The most pictures placed, the most picture bullets besides them, and the most of the package's
+    /// parts read for them all.
     pub(super) pictures: usize,
     /// The most bytes the parts read and their decoded pixels take together.
     pub(super) bytes: u64,
@@ -94,6 +101,23 @@ pub(super) enum LeftOut {
 
 impl LeftOut {
     const ALL: [Self; 6] = [Self::Linked, Self::Format, Self::Tiled, Self::Fitted, Self::Unreadable, Self::Limit];
+
+    /// What the picture is, for a warning. It is within `limits` unless it is past them.
+    fn reason(self, limits: Limits) -> String {
+        match self {
+            Self::Linked => "linked to a file outside the document".to_string(),
+            Self::Format => "in a format that isn't placed from a Word document".to_string(),
+            Self::Tiled => "repeated as tiles to fill a shape".to_string(),
+            Self::Fitted => "filling a shape in a way that isn't placed, such as without turning with it".to_string(),
+            Self::Unreadable => "missing from the document or damaged".to_string(),
+            Self::Limit => format!(
+                "past the limits for a Word document (at most {} pictures, {} MB in a picture's file and {} MB in all of them unpacked)",
+                limits.pictures,
+                MAX_PICTURE >> 20,
+                limits.bytes >> 20
+            ),
+        }
+    }
 }
 
 /// How a picture shows its image, the number of its art not known yet, or why it isn't placed.
@@ -216,10 +240,37 @@ struct Target {
     art: Option<std::result::Result<usize, LeftOut>>,
 }
 
+/// The folder and the relationships of a part whose pictures are shown in other parts, as
+/// [`Drawings::folder`] and [`Drawings::targets`] are those of the part being read.
+#[derive(Default)]
+struct Aside {
+    folder: String,
+    targets: HashMap<String, Target>,
+}
+
+/// A picture bullet (`w:numPicBullet`), and the number of its picture, or why it has none, once a
+/// paragraph has asked for it.
+struct Bullet<'a> {
+    /// Its definition, or the forms of it in alternate content.
+    forms: Vec<&'a El>,
+    picture: Option<std::result::Result<usize, LeftOut>>,
+}
+
 /// The pictures read from a document so far.
 #[derive(Default)]
 pub(super) struct Drawings<'a> {
     package: Option<&'a Archive<'a>>,
+    /// The picture bullets by their numbers, and the numbering part they are in.
+    bullets: HashMap<u32, Bullet<'a>>,
+    numbering: Aside,
+    /// The picture bullets placed. They count apart from the other pictures, so that a long list
+    /// doesn't keep those out.
+    bullet_count: usize,
+    /// Why the first of the picture bullets placed as characters isn't a picture.
+    bullet_unplaced: Option<LeftOut>,
+    /// The fills and the background fills of the theme, and the theme part when one is a picture.
+    theme_fills: [Vec<&'a El>; 2],
+    theme: Aside,
     /// The folder of the part being read (`""` or ending in `/`), and its relationships by id.
     folder: String,
     targets: HashMap<String, Target>,
@@ -256,6 +307,112 @@ impl<'a> Drawings<'a> {
     pub(super) fn enter(&mut self, source: &str, cmd: &str) {
         self.folder = rels_part(source).0.to_string();
         self.targets = self.package.and_then(|zip| targets(zip, source, cmd).ok()).unwrap_or_default();
+    }
+
+    /// The relationships of the part `source`, whose pictures are shown in other parts. When they
+    /// don't fit in `room` or can't be read, there are none.
+    fn aside(&self, source: &str, room: &mut Room, cmd: &str) -> Aside {
+        let targets = self.package.filter(|zip| room.take_rels(zip, source)).and_then(|zip| targets(zip, source, cmd).ok());
+        Aside { folder: rels_part(source).0.to_string(), targets: targets.unwrap_or_default() }
+    }
+
+    /// What `read` gives with the folder and the relationships of `part` in place of those of the part
+    /// being read.
+    fn with<T>(&mut self, part: fn(&mut Self) -> &mut Aside, read: impl FnOnce(&mut Self) -> T) -> T {
+        let mut aside = std::mem::take(part(self));
+        let mut swap = |d: &mut Self| {
+            std::mem::swap(&mut d.folder, &mut aside.folder);
+            std::mem::swap(&mut d.targets, &mut aside.targets);
+        };
+        swap(self);
+        let out = read(self);
+        swap(self);
+        *part(self) = aside;
+        out
+    }
+
+    /// Reads which picture bullets the numbering part `name`, parsed as `doc`, has: the first of each
+    /// number. Alternate content can hold a bullet in several forms.
+    pub(super) fn bullets(&mut self, doc: &'a El, name: &str, room: &mut Room, cmd: &str) {
+        let is_bullet = |n: &&El| local(n) == Some("numPicBullet");
+        for n in doc.elements() {
+            let forms: Vec<&'a El> = if n.name == "mc:AlternateContent" {
+                let forms = n.elements().filter(|c| matches!(c.name.as_str(), "mc:Choice" | "mc:Fallback"));
+                forms.flat_map(El::elements).filter(is_bullet).collect()
+            } else {
+                Some(n).into_iter().filter(is_bullet).collect()
+            };
+            let mut held: HashMap<u32, Vec<&'a El>> = HashMap::new();
+            for form in forms {
+                if let Some(id) = attr(form, "numPicBulletId").and_then(|v| v.trim().parse().ok()) {
+                    held.entry(id).or_default().push(form);
+                }
+            }
+            for (id, forms) in held {
+                self.bullets.entry(id).or_insert(Bullet { forms, picture: None });
+            }
+        }
+        if !self.bullets.is_empty() {
+            self.numbering = self.aside(name, room, cmd);
+        }
+    }
+
+    /// Reads the fills of the theme part `name`, parsed as `doc`.
+    pub(super) fn theme(&mut self, doc: &'a El, name: &str, room: &mut Room, cmd: &str) {
+        let Some(formats) = get(doc, "a:themeElements").and_then(|n| get(n, "a:fmtScheme")) else { return };
+        self.theme_fills = ["a:fillStyleLst", "a:bgFillStyleLst"].map(|list| get(formats, list).into_iter().flat_map(El::elements).collect());
+        if self.theme_fills.iter().flatten().any(|fill| fill.name == "a:blipFill") {
+            self.theme = self.aside(name, room, cmd);
+        }
+    }
+
+    /// The number of the picture that is the picture bullet `id`, when it can be placed `times` times
+    /// in the marker of a paragraph. The picture is read the first time a paragraph has it.
+    ///
+    /// <https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.levelpicturebulletid>
+    pub(super) fn bullet(&mut self, id: u32, times: usize) -> Option<usize> {
+        // A picture read here is placed, so that each symbol made is shown.
+        let count = self.bullet_count.saturating_add(times);
+        let placed = if count > self.limits.pictures { Err(LeftOut::Limit) } else { self.bullet_picture(id) };
+        match placed {
+            Ok(picture) => {
+                self.bullet_count = count;
+                Some(picture)
+            }
+            Err(why) => {
+                self.bullet_unplaced.get_or_insert(why);
+                None
+            }
+        }
+    }
+
+    /// The number of the picture of the picture bullet `id`, or why it has none.
+    fn bullet_picture(&mut self, id: u32) -> std::result::Result<usize, LeftOut> {
+        let Some(bullet) = self.bullets.get_mut(&id) else { return Err(LeftOut::Unreadable) };
+        if let Some(picture) = bullet.picture {
+            return picture;
+        }
+        let forms = std::mem::take(&mut bullet.forms);
+        // It counts each time a paragraph has it, apart from the pictures in the text.
+        let (count, pictures) = (std::mem::take(&mut self.count), self.found.pictures.len());
+        let mut found = Found::default();
+        self.with(
+            |d| &mut d.numbering,
+            |d| {
+                let drawings = |form: &'a El| form.elements().filter(|n| matches!(n.name.as_str(), "w:drawing" | "w:pict" | "mc:AlternateContent"));
+                d.first(forms.into_iter(), |d, form, held| drawings(form).for_each(|n| d.shape(n, Space::DRAWING, held)), &mut found);
+            },
+        );
+        self.count = count;
+        // Other pictures in its drawing aren't placed.
+        let first = found.pictures.first().copied();
+        self.found.pictures.truncate(first.map_or(pictures, |i| pictures.max(i + 1)));
+        let why = found.left_out.into_iter().zip(LeftOut::ALL).find_map(|(n, why)| (n > 0).then_some(why));
+        let picture = first.ok_or(why.unwrap_or(LeftOut::Unreadable));
+        if let Some(bullet) = self.bullets.get_mut(&id) {
+            bullet.picture = Some(picture);
+        }
+        picture
     }
 
     /// Reads which of the VML shape types in `doc`, a part or a piece of one, are filled: a shape can
@@ -314,7 +471,7 @@ impl<'a> Drawings<'a> {
             // The definition of a shape that others are made from.
             "v:shapetype" => {}
             _ if hidden(n) => found.unseen = true,
-            "pic:pic" => {
+            "pic:pic" | "a:pic" => {
                 if self.reads == Reads::All {
                     found.pictured = true;
                     let picture = self.drawing(n, space);
@@ -413,6 +570,12 @@ impl<'a> Drawings<'a> {
                 stretched(fill, sides, size.filter(|_| !behind)).and_then(|shown| self.blip(fill, shown))
             } else if space.group_fill && get(props, "a:grpFill").is_some() {
                 Some(Err(LeftOut::Fitted))
+            } else if !behind
+                && !has_fill(props)
+                && let Some(fill) = theme_fill(&self.theme_fills, n).filter(|fill| fill.name == "a:blipFill")
+            {
+                let (sides, size) = sides(get(props, "a:xfrm"), space);
+                stretched(fill, sides, size).and_then(|shown| self.with(|d| &mut d.theme, |d| d.blip(fill, shown)))
             } else {
                 return;
             }
@@ -442,10 +605,11 @@ impl<'a> Drawings<'a> {
         self.filled.get(kind).copied().unwrap_or(kind != "_x0000_t75")
     }
 
-    /// The picture of a `pic:pic` in `space`.
+    /// The picture of a `pic:pic`, or an `a:pic` of a locked canvas, in `space`.
     fn drawing(&mut self, pic: &El, space: Space) -> Option<std::result::Result<usize, LeftOut>> {
-        let Some(fill) = get(pic, "pic:blipFill") else { return Some(Err(LeftOut::Unreadable)) };
-        let (sides, size) = sides(get(pic, "pic:spPr").and_then(|p| get(p, "a:xfrm")), space);
+        let part = |name: &str| pic.elements().find(|c| c.local() == name);
+        let Some(fill) = part("blipFill") else { return Some(Err(LeftOut::Unreadable)) };
+        let (sides, size) = sides(part("spPr").and_then(|p| get(p, "a:xfrm")), space);
         let crop = offsets(get(fill, "a:srcRect"));
         self.blip(fill, Ok(Picture { art: 0, size, crop, turn: sides.turn, flip: sides.flip, opacity: 1.0 }))
     }
@@ -689,25 +853,34 @@ impl<'a> Drawings<'a> {
 
     /// What was left out, and the notes on the pictures' own files.
     pub(super) fn warnings(&self) -> impl Iterator<Item = String> {
-        let Limits { pictures, bytes } = self.limits;
+        let limits = self.limits;
+        let bullets = self
+            .bullet_unplaced
+            .map(|why| format!("picture bullets in the Word document were placed as characters: the first of them is {}", why.reason(limits)));
         let left_out = self.left_out.into_iter().zip(LeftOut::ALL).filter(|&(n, _)| n > 0).map(move |(n, why)| {
-            let why = match why {
-                LeftOut::Linked => "linked to a file outside the document".to_string(),
-                LeftOut::Format => "in a format that isn't placed from a Word document".to_string(),
-                LeftOut::Tiled => "repeated as tiles to fill a shape".to_string(),
-                LeftOut::Fitted => "filling a shape in a way that isn't placed, such as without turning with it".to_string(),
-                LeftOut::Unreadable => "missing from the document or damaged".to_string(),
-                LeftOut::Limit => format!(
-                    "past the limits for a Word document (at most {pictures} pictures, {} MB in a picture's file and {} MB in all of them unpacked)",
-                    MAX_PICTURE >> 20,
-                    bytes >> 20
-                ),
-            };
             let (pictures, were) = if n == 1 { ("picture", "was") } else { ("pictures", "were") };
-            format!("{n} {pictures} in the Word document {were} left out: {why}")
+            format!("{n} {pictures} in the Word document {were} left out: {}", why.reason(limits))
         });
-        left_out.chain(self.notes.clone())
+        bullets.into_iter().chain(left_out).chain(self.notes.clone())
     }
+}
+
+/// The theme's fill that the style of the shape `n` names, of the theme's fills and its background
+/// fills in `lists`: an index from 1 on is one of the first, an index from 1001 on one of the second,
+/// and 0 and 1000 are no fill.
+///
+/// <https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.drawing.fillreference>
+fn theme_fill<'a>(lists: &[Vec<&'a El>; 2], n: &El) -> Option<&'a El> {
+    let style = n.elements().find(|c| c.local() == "style")?;
+    let index = get(style, "a:fillRef")?.attr("idx")?.trim().parse::<usize>().ok()?;
+    let [fills, backgrounds] = lists;
+    let (list, index) = if index > 1000 { (backgrounds, index - 1000) } else { (fills, index) };
+    list.get(index.checked_sub(1)?).copied()
+}
+
+/// Do the shape properties `props` say how the shape is filled?
+fn has_fill(props: &El) -> bool {
+    props.elements().any(|c| matches!(c.name.as_str(), "a:noFill" | "a:solidFill" | "a:gradFill" | "a:blipFill" | "a:pattFill" | "a:grpFill"))
 }
 
 /// The bytes unpacked of the EMF or WMF file in the gzip data `packed`, and why the file can't be
@@ -925,7 +1098,7 @@ fn opacity(v: Option<f64>) -> f32 {
 }
 
 /// Is a DrawingML or VML attribute that can be on or off there, and off?
-fn off(v: Option<&str>) -> bool {
+pub(super) fn off(v: Option<&str>) -> bool {
     v.is_some_and(|v| ["f", "false", "0", "off"].iter().any(|off| v.trim().eq_ignore_ascii_case(off)))
 }
 
@@ -1131,6 +1304,43 @@ mod tests {
         let (read, shown, warnings) = placed(&filled(&["a.png", "b.png"], "<a:tile/>"), limits(1));
         assert_eq!((read, shown), (1, vec![0]));
         assert_eq!(warnings, ["1 picture in the Word document was left out: repeated as tiles to fill a shape"]);
+    }
+
+    /// Picture bullets count apart from the pictures in the text, one for each character they replace,
+    /// and the ones past the limit are characters, whose picture isn't read. Only the first picture of
+    /// a bullet's drawing is kept, once however many paragraphs have it.
+    #[test]
+    fn picture_bullets_have_a_limit_of_their_own() {
+        let [image, other] = [[9, 9, 9], [7, 7, 7]].map(|color| png(4, 4, color));
+        let mut files = files(&[("a.png", image.as_slice()), ("b.png", other.as_slice())], &["b.png"; 2]);
+        let item = r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Text</w:t></w:r></w:p>"#;
+        let main = String::from_utf8(files[0].1.clone()).unwrap();
+        files[0].1 = main.replacen("<w:body>", &format!("<w:body>{}", item.repeat(3)), 1).into_bytes();
+        let image = |part: &str| format!(r#"<v:shape><v:imagedata r:id="{part}"/></v:shape>"#);
+        let numbering = format!(
+            r#"<w:numbering xmlns:w="{}" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:numPicBullet w:numPicBulletId="0"><w:pict>{}{}</w:pict></w:numPicBullet><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/><w:lvlText w:val="==" /><w:lvlPicBulletId w:val="0"/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#,
+            super::super::W[0],
+            image("a.png"),
+            image("b.png")
+        );
+        let rels = files[1].1.clone();
+        files.extend([("word/numbering.xml".to_string(), numbering.into_bytes()), ("word/_rels/numbering.xml.rels".to_string(), rels)]);
+        let zip = zip::store(&files).unwrap();
+        // Two of the three markers, of two pictures each, are within the limit, and so are both pictures
+        // in the text.
+        let limits = Limits { pictures: 5, ..Limits::default() };
+        let (story, warnings) = super::super::import_within(&zip, limits, "file.place").unwrap();
+        let text: Vec<&str> = story.runs.iter().filter(|r| r.inline.is_none()).map(|r| r.text.trim_start()).collect();
+        assert_eq!(text, ["Text\n", "Text\n==\tText\n"]);
+        assert_eq!(story.pictures.shown, [0, 0, 0, 0, 1, 1]);
+        assert_eq!(story.pictures.pictures.len(), 2);
+        assert_eq!(warnings.len(), 1);
+        let start = "picture bullets in the Word document were placed as characters: the first of them is past the limits";
+        assert!(warnings[0].starts_with(start), "{}", warnings[0]);
+        // With no room for the first marker, the bullet's picture makes no symbol.
+        let (story, warnings) = super::super::import_within(&zip, Limits { pictures: 1, ..Limits::default() }, "file.place").unwrap();
+        assert_eq!((story.pictures.shown, story.pictures.pictures.len(), story.pictures.art.len()), (vec![0], 1, 1));
+        assert!(warnings[0].starts_with(start), "{warnings:?}");
     }
 
     #[test]

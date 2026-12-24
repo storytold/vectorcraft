@@ -71,6 +71,7 @@ proptest! {
         footnotes in arb_docx_notes("footnote"),
         endnotes in arb_docx_notes("endnote"),
         (sections, header, footer, settings) in arb_docx_headers(),
+        (bullets, background, theme_fill) in arb_docx_bullets(),
         changes in prop_oneof![
             3 => Just(vec![]),
             1 => prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..3),
@@ -79,13 +80,18 @@ proptest! {
     ) {
         vectorcraft_text::FontDb::global().set_system_fallback(false);
         let w = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"";
-        let document = format!("<w:document {w} {DOCX_PICTURE_NS}><w:body>{}{sections}</w:body></w:document>", body.concat());
+        let document = format!("<w:document {w} {DOCX_PICTURE_NS}>{background}<w:body>{}{sections}</w:body></w:document>", body.concat());
         let document_rels = DOCX_PICTURE_RELS.replace("</Relationships>", &format!("{DOCX_HEADER_RELS}</Relationships>"));
+        let theme_rels = DOCX_PICTURE_RELS.replace("media/", "../media/");
         let header = format!("<w:hdr {w} {DOCX_PICTURE_NS}>{header}</w:hdr>");
         let footer = format!("<w:ftr {w} {DOCX_PICTURE_NS}>{footer}</w:ftr>");
         let settings = format!("<w:settings {w}>{settings}</w:settings>");
         let styles = format!("<w:styles {w}>{}</w:styles>", styles.concat());
-        let numbering = format!("<w:numbering {w}>{}</w:numbering>", numbering.concat());
+        let numbering = format!("<w:numbering {w} {DOCX_PICTURE_NS}>{bullets}{}</w:numbering>", numbering.concat());
+        let theme = format!(
+            "<a:theme {DOCX_PICTURE_NS}><a:themeElements><a:fmtScheme><a:fillStyleLst><a:solidFill/>{theme_fill}</a:fillStyleLst>\
+             <a:bgFillStyleLst>{theme_fill}</a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>"
+        );
         let footnotes = format!("<w:footnotes {w} {DOCX_PICTURE_NS}>{footnotes}</w:footnotes>");
         let endnotes = format!("<w:endnotes {w} {DOCX_PICTURE_NS}>{endnotes}</w:endnotes>");
         let page = craft_geom::Rect::new(0.0, 0.0, 20.0, 10.0);
@@ -103,6 +109,9 @@ proptest! {
             ("word/settings.xml", settings.as_bytes()),
             ("word/styles.xml", styles.as_bytes()),
             ("word/numbering.xml", numbering.as_bytes()),
+            ("word/_rels/numbering.xml.rels", DOCX_PICTURE_RELS.as_bytes()),
+            ("word/theme/theme1.xml", theme.as_bytes()),
+            ("word/theme/_rels/theme1.xml.rels", theme_rels.as_bytes()),
             ("word/footnotes.xml", footnotes.as_bytes()),
             ("word/_rels/footnotes.xml.rels", DOCX_PICTURE_RELS.as_bytes()),
             ("word/endnotes.xml", endnotes.as_bytes()),
@@ -579,8 +588,45 @@ fn arb_docx_headers() -> impl Strategy<Value = (String, String, String, &'static
             6 => prop::collection::vec(arb_docx_paragraph(), 0..3).prop_map(|v| v.concat()),
         ]
     };
-    let settings = prop::sample::select(vec!["", "<w:evenAndOddHeaders/>", "<w:evenAndOddHeaders w:val=\"off\"/>", "<w:evenAndOddHeaders>"]);
+    let settings = prop::sample::select(vec![
+        "",
+        "<w:evenAndOddHeaders/>",
+        "<w:evenAndOddHeaders w:val=\"off\"/>",
+        "<w:evenAndOddHeaders>",
+        "<w:displayBackgroundShape/>",
+        "<w:displayBackgroundShape/><w:evenAndOddHeaders/>",
+    ]);
     (sections, inside(), inside(), settings)
+}
+
+/// Up to three picture bullets, whose numbers can be the same; a page background of a color, a VML fill
+/// or a drawing; and a fill of the theme: none, or a picture stretched or in tiles.
+fn arb_docx_bullets() -> impl Strategy<Value = (String, String, String)> {
+    let number = prop::sample::select(vec!["0", "1", "2", "4294967295", "-1", "x"]);
+    let bullet = (number, arb_docx_picture(), any::<bool>()).prop_map(|(n, p, alternate)| {
+        let bullet = format!("<w:numPicBullet w:numPicBulletId=\"{n}\">{p}</w:numPicBullet>");
+        if alternate {
+            format!("<mc:AlternateContent><mc:Choice>{bullet}</mc:Choice><mc:Fallback>{bullet}</mc:Fallback></mc:AlternateContent>")
+        } else {
+            bullet
+        }
+    });
+    let color = || prop::sample::select(vec!["", "FFFFFF", "C0504D", "auto", "white [3212]", "#", "\u{E9}"]);
+    let inside = prop_oneof![
+        Just(String::new()),
+        arb_docx_picture(),
+        (color(), prop::sample::select(vec!["", "solid", "frame", "x"]))
+            .prop_map(|(color, kind)| format!("<v:background fillcolor=\"{color}\"><v:fill r:id=\"rId1\" type=\"{kind}\"/></v:background>")),
+    ];
+    let background = prop_oneof![
+        1 => Just(String::new()),
+        3 => (color(), color(), inside)
+            .prop_map(|(color, theme, inside)| format!("<w:background w:color=\"{color}\" w:themeColor=\"{theme}\">{inside}</w:background>")),
+    ];
+    let mode = prop::sample::select(vec!["", "<a:stretch/>", "<a:tile/>"]);
+    let theme = (prop::sample::select(vec!["rId1", "rId2", "rId3", "none", ""]), mode)
+        .prop_map(|(id, mode)| if id.is_empty() { String::new() } else { format!("<a:blipFill><a:blip r:embed=\"{id}\"/>{mode}</a:blipFill>") });
+    (prop::collection::vec(bullet, 0..4).prop_map(|b| b.concat()), background, theme)
 }
 
 /// The relationships of the parts that [`arb_docx_headers`] refers to.
@@ -639,15 +685,16 @@ fn arb_docx_picture() -> impl Strategy<Value = String> {
     let filled = (image(), (length(), length()), rect(), rect(), mode, turn, any::<(bool, bool, bool)>()).prop_map(
         |(image, (cx, cy), source, rect, mode, turn, (fixed, own, text))| {
             let mode = if mode.is_empty() { String::new() } else { format!("<a:{mode}><a:fillRect {rect}/></a:{mode}>") };
-            let fill = if own {
-                format!("<a:blipFill rotWithShape=\"{fixed}\">{image}<a:srcRect {source}/>{mode}</a:blipFill>")
-            } else {
-                "<a:grpFill/>".to_string()
+            // One without a fill of its own has the theme's.
+            let (fill, style) = match (own, fixed) {
+                (true, _) => (format!("<a:blipFill rotWithShape=\"{fixed}\">{image}<a:srcRect {source}/>{mode}</a:blipFill>"), ""),
+                (false, true) => ("<a:grpFill/>".to_string(), ""),
+                (false, false) => (String::new(), "<wps:style><a:fillRef idx=\"1001\"/></wps:style>"),
             };
             let text = if text { "<wps:txbx><w:txbxContent><w:p><w:r><w:t>text</w:t></w:r></w:p></w:txbxContent></wps:txbx>" } else { "" };
             format!(
                 "<w:drawing><wp:inline><wp:extent cx=\"{cx}\" cy=\"{cy}\"/><a:graphic><a:graphicData><wps:wsp><wps:spPr><a:xfrm rot=\"{turn}\">\
-                 <a:ext cx=\"{cy}\" cy=\"{cx}\"/></a:xfrm>{fill}</wps:spPr>{text}</wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing>"
+                 <a:ext cx=\"{cy}\" cy=\"{cx}\"/></a:xfrm>{fill}</wps:spPr>{style}{text}</wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing>"
             )
         },
     );
@@ -679,8 +726,8 @@ fn arb_docx_picture() -> impl Strategy<Value = String> {
     ]
 }
 
-/// Pictures and text boxes in up to four levels of DrawingML or VML groups, embedded objects or text
-/// boxes in the text of text boxes, the groups' sizes, units, turns and flips in or out of range.
+/// Pictures and text boxes in up to four levels of DrawingML or VML groups, locked canvases, embedded
+/// objects or text boxes in the text of text boxes, the groups' sizes, units, turns and flips in or out of range.
 fn arb_docx_group() -> impl Strategy<Value = String> {
     let leaves = (arb_docx_leaf(), arb_docx_leaf(), arb_docx_leaf());
     let text = leaves.prop_map(|(ppr, rpr, t)| {
@@ -691,7 +738,7 @@ fn arb_docx_group() -> impl Strategy<Value = String> {
         let turn = prop::sample::select(vec!["0", "5400000", "-99999999999999", "1e308"]);
         let units = prop::sample::select(vec!["1000,1000", "21600", "0,-1", "1e-300,1e300", "x"]);
         let shapes = prop::collection::vec(inside, 1..3).prop_map(|s| s.concat());
-        (0..4, (length(), length(), length(), length()), turn, any::<bool>(), units, shapes).prop_map(
+        (0..5, (length(), length(), length(), length()), turn, any::<bool>(), units, shapes).prop_map(
             |(kind, (cx, cy, across, down), turn, flip, units, shapes)| match kind {
                 0 => format!(
                     "<w:drawing><wp:anchor><a:graphic><a:graphicData><wpg:wgp><wpg:grpSpPr><a:xfrm rot=\"{turn}\" flipV=\"{flip}\"><a:ext cx=\"{cx}\" cy=\"{cy}\"/>\
@@ -699,6 +746,12 @@ fn arb_docx_group() -> impl Strategy<Value = String> {
                 ),
                 1 => format!("<w:pict><v:group style=\"width:{cx};height:{cy};rotation:{turn};flip:y\" coordsize=\"{units}\">{shapes}</v:group></w:pict>"),
                 2 => format!("<w:object>{shapes}</w:object>"),
+                3 => format!(
+                    "<w:drawing><wp:inline><a:graphic><a:graphicData><lc:lockedCanvas xmlns:lc=\"http://schemas.openxmlformats.org/drawingml/2006/lockedCanvas\">\
+                     <a:grpSpPr><a:xfrm rot=\"{turn}\"><a:ext cx=\"{cx}\" cy=\"{cy}\"/><a:chExt cx=\"{across}\" cy=\"{down}\"/></a:xfrm></a:grpSpPr>\
+                     <a:pic><a:blipFill><a:blip r:embed=\"rId1\"/></a:blipFill><a:spPr><a:xfrm><a:ext cx=\"{cy}\" cy=\"{cx}\"/></a:xfrm></a:spPr></a:pic>\
+                     {shapes}</lc:lockedCanvas></a:graphicData></a:graphic></wp:inline></w:drawing>"
+                ),
                 _ => format!("<w:pict><v:shape><v:textbox><w:txbxContent><w:p><w:r>{shapes}</w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict>"),
             },
         )
@@ -736,12 +789,14 @@ fn arb_docx_list() -> impl Strategy<Value = String> {
     let text = prop::sample::select(vec!["%1.", "%2.", "%1.%2.%3", "%9%0%", "", "o", "\u{F0B7}", "&#10;%1)&#9;", "\u{2713}"]);
     let suffix = prop::sample::select(vec!["tab", "space", "nothing"]);
     let leaves = || prop::collection::vec(arb_docx_leaf(), 0..3).prop_map(|l| l.concat());
-    let level = ((value(), value(), value()), format, text, suffix, any::<bool>(), leaves(), leaves()).prop_map(
-        |((index, start, restart), format, text, suffix, legal, ppr, rpr)| {
+    let bullet = prop::option::of(value());
+    let level = ((value(), value(), value()), format, text, (suffix, bullet), any::<bool>(), leaves(), leaves()).prop_map(
+        |((index, start, restart), format, text, (suffix, bullet), legal, ppr, rpr)| {
+            let bullet = bullet.map(|n| format!("<w:lvlPicBulletId w:val=\"{n}\"/>")).unwrap_or_default();
             let legal = if legal { "<w:isLgl/><w:lvlJc w:val=\"right\"/>" } else { "" };
             format!(
                 "<w:lvl w:ilvl=\"{index}\"><w:start w:val=\"{start}\"/><w:numFmt w:val=\"{format}\"/><w:lvlRestart w:val=\"{restart}\"/>\
-                 <w:pStyle w:val=\"S\"/>{legal}<w:suff w:val=\"{suffix}\"/><w:lvlText w:val=\"{text}\"/><w:pPr>{ppr}</w:pPr><w:rPr>{rpr}</w:rPr></w:lvl>"
+                 <w:pStyle w:val=\"S\"/>{legal}<w:suff w:val=\"{suffix}\"/><w:lvlText w:val=\"{text}\"/>{bullet}<w:pPr>{ppr}</w:pPr><w:rPr>{rpr}</w:rPr></w:lvl>"
             )
         },
     );

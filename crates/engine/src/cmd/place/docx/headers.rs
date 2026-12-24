@@ -24,7 +24,7 @@
 use std::collections::HashSet;
 
 use super::pictures::Drawings;
-use super::{Archive, El, MAX_DEPTH, MAX_FILES, Reader, Room, attr, child, local, on, reason, relationship};
+use super::{Archive, El, MAX_DEPTH, MAX_FILES, Reader, Room, attr, child, local, on};
 
 /// The headers and the footers of a section, each for the first page, odd pages and even pages, in
 /// the order they are placed.
@@ -124,8 +124,8 @@ pub(super) fn read(zip: &Archive, (main, doc): (&str, &El), drawings: &Drawings,
     // The settings are read when a section has a header or footer for even pages.
     let mut even_pages = false;
     if sections.iter().filter_map(|(section, _)| *section).flat_map(El::elements).filter_map(slot).any(|slot| slot % PAGES == EVEN) {
-        match even_and_odd(zip, main, room, cmd) {
-            Ok(different) => even_pages = different,
+        match room.settings(zip, main, cmd) {
+            Ok(settings) => even_pages = settings.even_and_odd,
             Err(why) => out.unread = Some(why),
         }
     }
@@ -214,24 +214,6 @@ pub(super) fn read(zip: &Archive, (main, doc): (&str, &El), drawings: &Drawings,
         }
     }
     out
-}
-
-/// Do the document's settings give even pages headers and footers of their own? An error is why the
-/// settings can't be read.
-fn even_and_odd(zip: &Archive, main: &str, room: &mut Room, cmd: &str) -> Result<bool, String> {
-    let name = match relationship(zip, main, "settings", cmd).map_err(reason)? {
-        Some(name) => name,
-        None => {
-            let folder = main.rfind('/').and_then(|i| main.get(..=i)).unwrap_or_default();
-            let name = format!("{folder}settings.xml");
-            if !zip.contains(&name) {
-                return Ok(false);
-            }
-            name
-        }
-    };
-    let settings = room.read(zip, &name, &["settings"], "the document's settings", cmd)?;
-    Ok(child(&settings, "evenAndOddHeaders").is_some_and(on))
 }
 
 /// Does the header or footer `doc` have text or a picture?

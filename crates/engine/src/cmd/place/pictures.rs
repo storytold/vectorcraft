@@ -12,6 +12,7 @@
 //! - A picture larger than the frame leaves room for (its width less the paragraph's indents, which
 //!   a line's height must stay under as well, and its height) is scaled down to fit, and so is one
 //!   taller than the largest leading makes room for.
+//! - One that is the marker of a list is scaled down to the marker's type size when it is taller.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -70,6 +71,8 @@ pub(super) struct Pictures {
     pub(super) pictures: Vec<Picture>,
     /// The number in `pictures` of the picture each inline graphic of the text shows, in order.
     pub(super) shown: Vec<usize>,
+    /// The places in `shown` of the ones that are the marker of a list.
+    pub(super) markers: HashSet<usize>,
 }
 
 impl Pictures {
@@ -105,20 +108,23 @@ impl Pictures {
         }
         let bounds = d.inline_art_bounds_for(names.iter().map(String::as_str));
         let descents = descents(runs, &d.setup);
-        let (mut shown, mut para) = (self.shown.into_iter(), 0);
+        let (mut shown, mut para) = (self.shown.into_iter().enumerate(), 0);
         for run in runs {
             let Some(inline) = &mut run.inline else {
                 para += run.text.matches('\n').count();
                 continue;
             };
-            let Some(i) = shown.next() else { break };
+            let Some((nth, i)) = shown.next() else { break };
             if let (Some(name), Some(&bounds), Some(&reduced)) = (names.get(i), bounds.get(i), scales.get(i)) {
                 inline.symbol.clone_from(name);
                 inline.bounds = bounds;
                 let indents = paras.get(para).map_or(0.0, indents);
                 let descent = |para: Option<usize>| para.and_then(|p| descents.get(p)).copied().unwrap_or_default();
                 let (own, before) = (descent(Some(para)), descent(para.checked_sub(1)));
-                let Some(size) = bounds.map(|b| b.size() / reduced) else { continue };
+                let Some(mut size) = bounds.map(|b| b.size() / reduced) else { continue };
+                if self.markers.contains(&nth) && size.height > run.style.size {
+                    size = size * (run.style.size / size.height);
+                }
                 stand_on_baseline(inline, size, &mut run.style, (frame.width() - indents, frame.height()), (own, own.max(before)));
             }
         }

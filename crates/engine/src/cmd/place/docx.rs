@@ -31,7 +31,9 @@
 //!   list level's paragraph formatting and its number or bullet: as a paragraph of a VectorCraft
 //!   list when that draws the same marker, else as text. In a table the marker is always text, with
 //!   a space after it, since a row is one paragraph. The marker goes before the paragraph's first
-//!   character, so a paragraph without text has none outside a table, but is counted.
+//!   character, so a paragraph without text has none outside a table, but is counted. A picture
+//!   bullet is an inline graphic for each character it replaces, or those characters when the picture
+//!   can't be placed, with a warning.
 //! - Pictures ([`pictures`]): each one, inline or anchored, is an inline graphic where it is in the
 //!   text, or where its anchor is. An embedded object is its preview picture.
 //! - Text boxes (`w:txbxContent`, of a DrawingML or a VML shape, in groups and drawing canvases
@@ -46,19 +48,21 @@
 //! Hidden text (`w:vanish`), deleted text, table rows and cells, and field instructions, with the
 //! pictures and text boxes anchored in them and the notes referred to only in them, hidden shapes,
 //! the shapes themselves, charts, objects without a preview picture, symbol characters (`w:sym`),
-//! comments and their references are left out, and so are headers and footers that no page shows,
-//! with a warning. A package with more than [`MAX_FILES`] files, an XML part that unpacks to more
-//! than [`MAX_PART`] bytes or nests elements more than [`MAX_NESTING`] deep, and a document with more
-//! than [`MAX_BOXES`] text boxes, or whose main text, text boxes, notes, headers and footers together
-//! have more than [`MAX_PARAGRAPHS`] paragraphs, [`MAX_RUNS`] runs of one formatting or
-//! [`text::MAX_TEXT`] bytes of text (list markers placed as text and note marks included; a marker
-//! that a list draws is not text) are refused. A document is placed without its lists, notes, headers
-//! or footers when their parts can't be read, with a warning. The main part, the footnotes, the
-//! endnotes, the settings and the headers and footers share [`MAX_PART`] bytes unpacked ([`Room`]), in
-//! that order, and a part that doesn't fit in what the ones before it leave can't be read. A document
-//! whose package lacks the numbering, styles or theme part that a relationship names is placed without
-//! what that part holds, with a warning. Tables, content controls and other containers nested more
-//! than [`MAX_DEPTH`] deep are skipped, and so are fields nested deeper.
+//! comments and their references are left out, and so are headers and footers that no page shows and
+//! the page background ([`background`]), with a warning. A package with more than [`MAX_FILES`]
+//! files, an XML part that unpacks to more than [`MAX_PART`] bytes or nests elements more than
+//! [`MAX_NESTING`] deep, and a document with more than [`MAX_BOXES`] text boxes, or whose main text,
+//! text boxes, notes, headers and footers together have more than [`MAX_PARAGRAPHS`] paragraphs,
+//! [`MAX_RUNS`] runs of one formatting or [`text::MAX_TEXT`] bytes of text (list markers placed as
+//! text and note marks included; a marker that a list draws is not text) are refused. A document is
+//! placed without its lists, notes, headers or footers when their parts can't be read, with a
+//! warning. The main part, the footnotes, the endnotes, the settings, the headers and footers, and the
+//! relationships of the theme and the numbering part that name their pictures share [`MAX_PART`] bytes
+//! unpacked ([`Room`]), in that order, and a part that doesn't fit in what the ones before it leave
+//! can't be read. A document whose package lacks the numbering, styles or theme part that a
+//! relationship names is placed without what that part holds, with a warning. Tables, content controls
+//! and other containers nested more than [`MAX_DEPTH`] deep are skipped, and so are fields nested
+//! deeper.
 
 use std::collections::HashMap;
 
@@ -70,6 +74,7 @@ use super::text::{self, Story};
 use super::{EngineError, Paint, Result, bad, fileio};
 use crate::cmd::fileio::zip::{self, Archive, ReadError};
 
+mod background;
 mod headers;
 mod lists;
 mod notes;
@@ -164,6 +169,9 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
     let mut room = Room::after(&zip, &main, MAX_PART);
     let notes = notes::read(&zip, &main, &doc, &mut room, cmd);
     let headers = headers::read(&zip, (&main, &doc), &drawings, &mut room, cmd);
+    let background = background::warning(&zip, (&main, &doc), &mut room, cmd);
+    // The theme and the numbering part, whose drawings the reader refers to.
+    let (mut theme_doc, mut numbering_doc) = (None, None);
     let mut r = Reader { pictures: drawings, notes: notes::Notes::new(&notes), ..Reader::default() };
     // What is left out because the package lacks a part that a relationship names.
     let mut missing = vec![];
@@ -177,7 +185,9 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
     };
     let theme = named("theme", "theme/theme1.xml", "theme fonts")?;
     if let Some(xml) = part(&zip, &theme, cmd)? {
-        r.theme_fonts(&parse(&xml, &theme, cmd)?);
+        let doc = &*theme_doc.insert(parse(&xml, &theme, cmd)?);
+        r.theme_fonts(doc);
+        r.pictures.theme(doc, &theme, &mut room, cmd);
     }
     // Read before the styles, which name its lists. A document whose numbering part can't be read
     // is placed without its lists.
@@ -185,7 +195,11 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
     let numbering = named("numbering", "numbering.xml", lists)?;
     let mut unread = None;
     match part(&zip, &numbering, cmd).and_then(|xml| xml.map(|xml| parse(&xml, &numbering, cmd)).transpose()) {
-        Ok(Some(doc)) => r.numbering(&doc),
+        Ok(Some(doc)) => {
+            let doc = &*numbering_doc.insert(doc);
+            r.numbering(doc);
+            r.pictures.bullets(doc, &numbering, &mut room, cmd);
+        }
         Ok(None) => {}
         Err(e) => unread = Some(format!("the Word document's {lists} were left out: {}", reason(e))),
     }
@@ -206,7 +220,7 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
     let boxes = r.boxes_placed.then(|| "the Word document's text boxes were placed after its text".to_string());
     let after = r.notes.warnings().into_iter().chain(headers.warnings(headers_placed));
     let changed = r.lists.warnings().into_iter().chain(boxes).chain(after).chain(r.pictures.warnings());
-    let warnings = missing.into_iter().chain(unread).chain(changed).collect();
+    let warnings = missing.into_iter().chain(unread).chain(changed).chain(background).collect();
     Ok((r.finish(cmd)?, warnings))
 }
 
@@ -265,17 +279,61 @@ fn text_of(read: std::result::Result<Option<Vec<u8>>, ReadError>, name: &str, cm
     text.map(Some).map_err(|_| bad(cmd, format!("`{name}` in the Word document is not UTF-8 or UTF-16 text")))
 }
 
+/// What the settings part (§17.15.1.78) says of how the document's pages look.
+#[derive(Clone, Copy, Default)]
+struct Settings {
+    /// Even pages have headers and footers of their own (`w:evenAndOddHeaders`, §17.10.1).
+    even_and_odd: bool,
+    /// The pages show the document's background (`w:displayBackgroundShape`, §17.15.1.25).
+    background: bool,
+}
+
 /// How much the parts that hold a document's text can unpack to together.
 struct Room {
     /// The bytes for all of them, and the ones left.
     most: usize,
     left: usize,
+    /// The settings, or why they can't be read, once they have been asked for.
+    settings: Option<std::result::Result<Settings, String>>,
 }
 
 impl Room {
     /// What the main part `main` leaves of `most` bytes.
     fn after(zip: &Archive, main: &str, most: usize) -> Self {
-        Self { most, left: most.saturating_sub(zip.size(main).unwrap_or_default()) }
+        Self { most, left: most.saturating_sub(zip.size(main).unwrap_or_default()), settings: None }
+    }
+
+    /// Takes the bytes of the relationships of the part `source`; false when they don't fit.
+    fn take_rels(&mut self, zip: &Archive, source: &str) -> bool {
+        let size = zip.work(&rels_part(source).1).unwrap_or_default();
+        self.left.checked_sub(size).map(|left| self.left = left).is_some()
+    }
+
+    /// The settings of the document whose main part is `main`, read the first time they are asked
+    /// for. An error is why they can't be read.
+    fn settings(&mut self, zip: &Archive, main: &str, cmd: &str) -> std::result::Result<Settings, String> {
+        if let Some(settings) = &self.settings {
+            return settings.clone();
+        }
+        let settings = self.read_settings(zip, main, cmd);
+        self.settings = Some(settings.clone());
+        settings
+    }
+
+    fn read_settings(&mut self, zip: &Archive, main: &str, cmd: &str) -> std::result::Result<Settings, String> {
+        let name = match relationship(zip, main, "settings", cmd).map_err(reason)? {
+            Some(name) => name,
+            None => {
+                let name = format!("{}settings.xml", rels_part(main).0);
+                if !zip.contains(&name) {
+                    return Ok(Settings::default());
+                }
+                name
+            }
+        };
+        let settings = self.read(zip, &name, &["settings"], "the document's settings", cmd)?;
+        let is_on = |name: &str| child(&settings, name).is_some_and(on);
+        Ok(Settings { even_and_odd: is_on("evenAndOddHeaders"), background: is_on("displayBackgroundShape") })
     }
 
     /// The XML of the part `name`, which holds `what` when its root is one of the WordprocessingML
@@ -445,6 +503,8 @@ struct Chars {
     color: Option<[u8; 3]>,
     /// The number of the picture that the one character with this formatting is.
     picture: Option<usize>,
+    /// That picture is the marker of a list.
+    marker: bool,
 }
 
 impl Chars {
@@ -936,9 +996,24 @@ impl<'a> Reader<'a> {
     /// marker that would be text in the middle of a line, after a hidden paragraph mark, is left out.
     fn marker(&mut self, empty: bool) {
         let Some((num, level)) = self.numbered.take() else { return };
-        let Some(m) = self.lists.marker(num, level, self.mark.font, &self.fonts) else { return };
+        let Some(mut m) = self.lists.marker(num, level, self.mark.font, &self.fonts) else { return };
         let in_table = self.tables > 0;
         self.marked = true;
+        let mut picture = None;
+        if let Some((bullet, characters)) = m.picture {
+            if self.in_line() || (empty && !in_table) {
+                // The marker isn't placed, and no list draws one like it.
+                m.list = None;
+            } else {
+                picture = self.pictures.bullet(bullet, characters);
+            }
+            if picture.is_some() {
+                // How wide a picture is isn't known here, so its marker starts where the first line
+                // does, whichever side of that its level puts it on.
+                (m.list, m.right) = (None, false);
+                m.text = std::iter::repeat_n(INLINE_CHAR, characters).collect();
+            }
+        }
         if m.text.is_empty() {
             // The tab after a blank marker takes the first line's text to the start indent.
             if !in_table && m.suffix == "\t" {
@@ -996,7 +1071,10 @@ impl<'a> Reader<'a> {
             "\t" if spaced => " ",
             s => s,
         };
-        for c in m.text.chars().chain(suffix.chars()) {
+        for c in m.text.chars() {
+            self.push(c, Chars { picture, marker: picture.is_some(), ..chars });
+        }
+        for c in suffix.chars() {
             self.push(c, chars);
         }
     }
@@ -1352,6 +1430,9 @@ impl<'a> Reader<'a> {
                 let plain = CharPosition::Normal;
                 let style = CharStyle { baseline_shift: 0.0, underline: false, strikethrough: false, small_caps: None, position: plain, ..style };
                 runs.push(TextRun::inline(art, style));
+                if chars.marker {
+                    pictures.markers.insert(pictures.shown.len());
+                }
                 pictures.shown.push(picture);
                 continue;
             }
