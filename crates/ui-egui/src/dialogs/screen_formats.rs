@@ -122,24 +122,22 @@ pub(crate) enum PresetPick {
 }
 
 /// The format presets (the ☰ by iOS and Android) over `presets` (the rows of
-/// `document.exportPresets.list`): the built-in and saved ones to apply, Save Preset… (which sets
-/// `__savePreset`, shown by [`save_preset_row`]) and Delete Preset (the saved one applied last) → the
-/// pick to act on with [`preset_pick`].
+/// `document.exportPresets.list`): Custom (checked while no preset is applied), the built-in and saved
+/// ones to apply, Save Preset… (which sets `__savePreset`, shown by [`save_preset_row`]) and Delete
+/// Preset (the saved one applied last) → the pick to act on with [`preset_pick`]. Custom, and the
+/// checked preset picked again, clear `exportPreset` and leave the settings as they are.
 pub(crate) fn preset_menu_of(presets: &[Value], ui: &mut Ui, fields: &mut Map<String, Value>) -> Option<PresetPick> {
     let current = text(fields, "exportPreset").to_string();
     let saved = presets.iter().any(|p| p["name"] == current.as_str() && p["builtIn"] == false);
     let name = Label::from(tl!("Format Presets"));
     let opener = IconButton::new(IconId::new("menu")).label(name.clone()).tooltip(name.clone()).id_salt("efs-presets").show(ui);
-    let mut entries: Vec<Entry<usize>> = presets
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let n = p["name"].as_str().unwrap_or_default();
-            Entry::new(i, n.to_string()).checked(n == current)
-        })
-        .collect();
-    // The rows after the presets: Save Preset… and Delete Preset, by their place past the presets.
-    let (save_at, delete_at) = (presets.len(), presets.len() + 1);
+    let applied = presets.iter().position(|p| p["name"] == current.as_str());
+    // The rows that are no preset's, numbered past the presets.
+    let (save_at, delete_at, custom_at) = (presets.len(), presets.len() + 1, presets.len() + 2);
+    let mut entries = vec![Entry::new(custom_at, tl!("Custom")).checked(applied.is_none())];
+    entries.extend(
+        presets.iter().enumerate().map(|(i, p)| Entry::new(i, p["name"].as_str().unwrap_or_default().to_string()).checked(applied == Some(i))),
+    );
     entries.push(Entry::separator());
     entries.push(Entry::new(save_at, tl!("Save Preset…")));
     entries.push(Entry::new(delete_at, tl!("Delete Preset")).enabled(saved));
@@ -149,6 +147,9 @@ pub(crate) fn preset_menu_of(presets: &[Value], ui: &mut Ui, fields: &mut Map<St
         None
     } else if picked == delete_at {
         Some(PresetPick::Delete(current))
+    } else if picked == custom_at || applied == Some(picked) {
+        fields.insert("exportPreset".into(), json!(""));
+        None
     } else {
         presets.get(picked).cloned().map(PresetPick::Apply)
     }

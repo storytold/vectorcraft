@@ -416,6 +416,8 @@ impl VectorcraftApp {
         let touch_workspace = self.session.prefs.touch_workspace;
         // A `prefs.reset` that ran straight on the session applies before this command can switch workspaces.
         crate::prefs_dialog::apply_prefs_resets(self);
+        // As does an export preset's deletion, before this command can apply a preset saved under its name.
+        panels::asset_export::drop_deleted_presets(self);
         let guard = crate::addons::dialogs::artboard_deletion_guard(self);
         let previous_guard = std::mem::replace(&mut self.session.artboard_deletion_guard, guard);
         let saving_draft = (id == "file.save" || fileio::SaveMode::of(id).is_some())
@@ -443,6 +445,7 @@ impl VectorcraftApp {
         if id == "prefs.import" && result.is_ok() {
             crate::prefs_dialog::imported(self, touch_workspace);
         }
+        panels::asset_export::drop_deleted_presets(self);
         if let Ok(r) = &result {
             crate::plugin_runs::show_notice(self, id, r);
         }

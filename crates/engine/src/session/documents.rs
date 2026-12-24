@@ -124,6 +124,7 @@ impl Session {
             replaying: false,
             shape_drawn: false,
             prefs_resets: Vec::new(),
+            deleted_export_presets: Default::default(),
             saved_files: Vec::new(),
             tool_panic: None,
             tool_resets: 0,
