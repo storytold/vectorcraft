@@ -1214,7 +1214,10 @@ impl<'p> Builder<'p> {
 
     /// Tiling pattern `t` as a pattern swatch's paint (the swatch made the first time).
     fn tiling(&mut self, t: &TilingPattern<'_>, stroke: bool) -> Option<Paint> {
-        let key = (t.cache_key(), stroke);
+        // Inside an alpha mask only what the cell paints counts: a white swatch of its own, as uses
+        // outside the mask keep the colours.
+        let white = self.white_images;
+        let key = (t.cache_key(), stroke, white);
         let tile = Rect::from_origin_size(t.bbox.origin(), (t.x_step.abs().max(1e-3) as f64, t.y_step.abs().max(1e-3) as f64));
         let xf = t.matrix * Affine::translate(tile.origin().to_vec2());
         // An uncoloured pattern draws in the current colour: read it again unless it always
@@ -1225,16 +1228,15 @@ impl<'p> Builder<'p> {
         {
             return Some(Paint::Pattern { pattern: name.clone(), xf });
         }
-        // A swatch is shared with uses outside an alpha mask, and pattern paints keep their
-        // colours there: its images are read as they are.
-        let white = std::mem::take(&mut self.white_images);
         let scope = crate::import_scan::ImageScope::Pattern(t.cache_key());
         let art = self.nested(Rect::ZERO, BlendMode::Normal, Some(scope), |b| {
             // A cell whose content can't be decoded is empty.
             let _ = t.interpret(b, Affine::IDENTITY, stroke);
         });
-        self.white_images = white;
-        let art = art?;
+        let mut art = art?;
+        if white {
+            art.iter_mut().for_each(|n| vectorcraft_doc::node::whiten(Arc::make_mut(n)));
+        }
         let sig = paints(&art);
         let entry = self.pattern_keys.entry(key).or_default();
         entry.0 += 1;

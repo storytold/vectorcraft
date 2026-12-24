@@ -202,9 +202,9 @@ pub(super) struct Builder<'p> {
     pub(super) mask: Option<Arc<MaskSpec>>,
     pub(super) masked: Vec<Arc<Node>>,
     pub(super) masks: HashMap<u128, Arc<MaskSpec>>,
-    /// Pattern swatches made, and per (pattern, stroke) the art signatures read and their names.
+    /// Pattern swatches made, and per (pattern, stroke, white) the art signatures read and their names.
     pub(super) patterns: Vec<PatternDef>,
-    pub(super) pattern_keys: HashMap<(u128, bool), PatternReadings>,
+    pub(super) pattern_keys: HashMap<(u128, bool, bool), PatternReadings>,
     /// Per function-based shading (and the inks it paints with): what it comes in as, read once.
     pub(super) function_paints: HashMap<(u128, Option<Vec<String>>), Paint>,
     /// What is left of the import's function evaluations for those shadings.
@@ -228,9 +228,9 @@ pub(super) struct Builder<'p> {
     pub(super) nested: u32,
     /// The active resource scope for diagnostics while importing nested artwork.
     pub(super) image_scope: Option<ImageScope>,
-    /// Reading an alpha soft mask's art: images are read white with their own alpha, so the
-    /// mask's luminance is their alpha, as whitened vector art's is (cairo, and so Inkscape,
-    /// rasterizes masks into such images).
+    /// Reading an alpha soft mask's art: images are read white with their own alpha and patterns
+    /// as white swatches of their own, so the mask's luminance is their alpha, as whitened vector
+    /// art's is (cairo, and so Inkscape, rasterizes masks into such images).
     pub(super) white_images: bool,
     /// The last filled path: its node and its outline (a stroke of the same outline joins it).
     pub(super) last_fill: Option<(NodeId, BezPath)>,

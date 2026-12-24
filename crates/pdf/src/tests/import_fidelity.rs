@@ -552,6 +552,53 @@ fn patterns_nested_too_deeply_stop_with_a_warning() {
     assert_eq!(fallback_opacities, [0.375], "the flat grey fallback retains the opacity of the pattern it replaces");
 }
 
+/// A tiling pattern in an alpha mask counts by what it paints and how opaque that is, whatever its
+/// colors, also those of its images and of the pattern in it. The same pattern on the page keeps
+/// its colors (#14503).
+#[test]
+fn a_pattern_in_an_alpha_mask_is_white_there_alone() {
+    let g = first_extra(1);
+    let cell = |more: &str, content: &str| {
+        let cell = "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 20 20] /XStep 20 /YStep 20";
+        stream(&format!("{cell} /Resources << /Pattern << /P1 {} 0 R >> {more} >>", g + 2), content)
+    };
+    let half = "/ExtGState << /Half << /ca 0.5 >> >>";
+    let image = "q 5 0 0 5 10 0 cm BI /W 1 /H 1 /CS /RGB /BPC 8 /F /AHx ID 0000FF> EI Q";
+    let outer = cell(half, &format!("0 g 0 0 10 10 re f {image} /Pattern cs /P1 scn 0 10 5 5 re f /Half gs 1 0 0 rg 10 10 10 10 re f"));
+    let inner = cell("", "0 0 1 rg 0 0 3 3 re f");
+    let group = stream(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >> /Resources << /Pattern << /P0 {} 0 R >> >>",
+            g + 1
+        ),
+        "/Pattern cs /P0 scn 0 0 100 100 re f",
+    );
+    let resources = format!("/Pattern << /P0 {} 0 R >> /ExtGState << /GS0 << /SMask << /Type /Mask /S /Alpha /G {g} 0 R >> >> >>", g + 1);
+    let d = open(&one_page("/Pattern cs /P0 scn 0 0 50 50 re f /GS0 gs 1 0 0 rg 0 0 100 100 re f", &resources, &[&group, &outer, &inner]));
+    let swatch = |n: &Node| match n.appearance.fill().map(|f| f.paint.clone()) {
+        Some(Paint::Pattern { pattern, .. }) => d.patterns.iter().find(|p| p.name == pattern).expect("its swatch"),
+        paint => panic!("{paint:?}"),
+    };
+    let pixels = |n: &Node| match &n.kind {
+        NodeKind::Image(im) => d.images[&im.key].sample(0.5, 0.5, 1),
+        kind => panic!("{kind:?}"),
+    };
+    let on_page = all(&d).into_iter().find(|n| n.extras().mask.is_none() && n.path_data().is_some()).unwrap();
+    let (on_page, in_mask) = (swatch(&on_page), swatch(&the_mask(&d).1.art));
+    let white = Color::rgb(1.0, 1.0, 1.0);
+    for (cell, black, red) in [(on_page, Color::BLACK, Color::rgb(1.0, 0.0, 0.0)), (in_mask, white, white)] {
+        let [solid, image, nested, half] = cell.art.as_slice() else { panic!("{:?}", cell.art) };
+        let rgb = |n: &Node| fill_color(n).unwrap().to_rgb();
+        assert_eq!((rgb(solid), rgb(half)), (black.to_rgb(), red.to_rgb()));
+        assert!(near(solid.geometric_bounds().unwrap(), on_page.art[0].geometric_bounds().unwrap()), "the gaps stay");
+        assert!((half.appearance.fill().unwrap().opacity * half.opacity - 0.5).abs() < 0.01);
+        let blue = if black == white { white } else { Color::rgb(0.0, 0.0, 1.0) };
+        assert_eq!(fill_color(&swatch(nested).art[0]).unwrap().to_rgb(), blue.to_rgb());
+        let shown = pixels(image);
+        assert!(shown.is_some_and(|c| c[0] > 128) == (black == white), "{shown:?}");
+    }
+}
+
 /// Soft masks whose groups draw through the next mask are read only so many levels deep: a chain
 /// of them opens, with a warning.
 #[test]

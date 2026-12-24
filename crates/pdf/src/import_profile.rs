@@ -241,15 +241,18 @@ impl Probe {
             Paint::Pattern(p) => match p.as_ref() {
                 Pattern::Shading(sp) => self.found = is_icc_cmyk(&sp.shading.color_space),
                 Pattern::Tiling(t) => {
-                    // A cell keeps its colours in an alpha mask too, as in an import.
-                    let outer = std::mem::take(&mut self.white_images);
                     let setting = setting(paint);
-                    let key = Nested { art: t.cache_key(), paint: (0, false), setting, stroke: stroke && setting.is_some(), white_images: false };
+                    let key = Nested {
+                        art: t.cache_key(),
+                        paint: (0, false),
+                        setting,
+                        stroke: stroke && setting.is_some(),
+                        white_images: self.white_images,
+                    };
                     // A cell whose content can't be decoded is empty.
                     self.nested(key, |p| {
                         let _ = t.interpret(p, Affine::IDENTITY, stroke);
                     });
-                    self.white_images = outer;
                 }
             },
         }
