@@ -448,17 +448,20 @@ fn text_knockout_turned_off_ends_with_the_graphics_state() {
 }
 
 /// See-through text with text knockout on and off, with no path painted between, can't be told
-/// apart by glyph: all of it knocks out, with a warning.
+/// apart by glyph: all of it knocks out, with a warning. A stroke that draws nothing is no path
+/// between them.
 #[test]
 fn text_knockout_that_changes_between_two_paths_is_on_with_a_warning() {
     let text = |id: &dyn Fn(char) -> String| format!("{} Tj {} Tj {} Tj", id(KA), id(KA), id(SIGN_I));
-    let ops = |id: &dyn Fn(char) -> String| format!("ET /A gs {BEGIN} {} ET /G gs BT /F1 40 Tf 20 40 Td {}", text(id), text(id));
     let warned = |r: &ImportReport| r.warnings.iter().any(|w| w.contains("text knockout"));
-    for (tk, paths) in [("false", 1 + 1), ("true", 1 + 1)] {
-        let state = format!("/ExtGState << /A << /ca 0.5 /TK {tk} >> /G << /ca 0.5 /TK true >> >>");
-        let report = open(&page_with(ops, &state, &[], None));
-        assert_eq!(outlines(&report.document), paths, "{tk}");
-        assert_eq!(warned(&report), tk == "false", "{tk}: {:?}", report.warnings);
+    for between in ["", "S", "200 10 m h S"] {
+        let ops = |id: &dyn Fn(char) -> String| format!("ET /A gs {BEGIN} {} ET {between} /G gs BT /F1 40 Tf 20 40 Td {}", text(id), text(id));
+        for (tk, paths) in [("false", 1 + 1), ("true", 1 + 1)] {
+            let state = format!("/ExtGState << /A << /ca 0.5 /TK {tk} >> /G << /ca 0.5 /TK true >> >>");
+            let report = open(&page_with(ops, &state, &[], None));
+            assert_eq!(outlines(&report.document), paths, "{tk} {between}");
+            assert_eq!(warned(&report), tk == "false", "{tk} {between}: {:?}", report.warnings);
+        }
     }
 }
 

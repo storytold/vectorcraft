@@ -524,6 +524,26 @@ fn lines_filled_with_a_tiling_pattern_stay_lines() {
     assert_eq!(t.iter().filter(|t| matches!(t.first_style().fill, Paint::Pattern { .. })).count(), 2);
 }
 
+/// The cell read for the second letter of a line leaves the object that the line itself needs.
+#[test]
+fn a_pattern_cell_leaves_the_open_line_its_object() {
+    let p = first_extra(1);
+    let cell = crate::tests_import_fidelity::stream(
+        "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << >>",
+        "1 0 0 rg 0 0 5 5 re f",
+    );
+    let content = "BT /Pattern cs /P0 scn /F1 10 Tf 20 60 Td (HH) Tj ET";
+    let page = PdfPage { resources: format!("/Pattern << /P0 {p} 0 R >> {SOURCE_SANS_H}"), ..PdfPage::new(100.0, 100.0, content) };
+    let bytes = vectorcraft_testkit::pdf::pdf_with(&[page], &[&cell], None);
+    // The cell read for the first letter takes one of the two objects.
+    let old = crate::import::TEST_MAX_OBJECTS.replace(2);
+    let r = import_with_report(&bytes, &ImportOptions::default());
+    crate::import::TEST_MAX_OBJECTS.set(old);
+    let r = r.unwrap();
+    assert!(plain(&texts(&r.document)).first().is_some_and(|t| t.starts_with('H')), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains("left out")), "{:?}", r.warnings);
+}
+
 #[test]
 fn unwrapped_lines_stay_lines_when_unpainted_or_painted_in_different_ways() {
     for (first, second) in [(3, 3), (0, 1)] {
