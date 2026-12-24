@@ -625,6 +625,49 @@ fn a_script_makes_art_in_another_container_while_the_editing_layer_is_locked() {
     assert_eq!(st.history.undo.len(), steps + 1);
 }
 
+/// While a symbol made from a compound path, a compound shape or a clip group is edited, the paths a
+/// script makes in that object go into it, and the object stays the symbol's art instead of being
+/// put in a group. A second, locked artboard is in the document, so the group is one the script
+/// takes past `parent`.
+#[test]
+fn a_symbol_keeps_the_object_it_is_made_of_when_a_script_adds_paths_to_it() {
+    fn kind(n: &Node) -> &'static str {
+        match &n.kind {
+            NodeKind::Compound { .. } => "object.compoundPath.make",
+            NodeKind::Group { clip: true, .. } => "object.clippingMask.make",
+            NodeKind::Group { .. } if n.is_compound_shape() => "object.compoundShape.make",
+            _ => "other",
+        }
+    }
+    for make in ["object.compoundPath.make", "object.compoundShape.make", "object.clippingMask.make"] {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+        run(&mut s, "artboard.new", json!({"x": 1000, "y": 0, "width": 400, "height": 300}));
+        run(&mut s, "artboard.setProps", json!({"index": 1, "locked": true}));
+        let a = id(&run(&mut s, "shape.rectangle", json!({"x": 100, "y": 50, "width": 80, "height": 40})));
+        let b = id(&run(&mut s, "shape.rectangle", json!({"x": 110, "y": 60, "width": 20, "height": 10})));
+        run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+        run(&mut s, make, json!({}));
+        let made = s.doc().unwrap().doc.parent_of(a).unwrap();
+        let instance = id(&run(&mut s, "symbol.new", json!({"name": "Box", "ids": [made.0]})));
+        run(&mut s, "symbol.edit", json!({"id": instance.0}));
+        let on_layer = layer_art(&s);
+        assert_eq!(on_layer.len(), 1, "{make}");
+        let art = |s: &Session| s.doc().unwrap().doc.symbols.iter().find(|x| x.name == "Box").unwrap().art.clone();
+        assert_eq!((kind(&art(&s)), art(&s).children().unwrap().len()), (make, 2));
+        let steps = s.doc().unwrap().history.undo.len();
+        let script = "var o = app.activeDocument.activeLayer.pageItems[0], c = o.pathItems, n = c.length, b = o.geometricBounds;\
+                      c.rectangle(b[1], b[0], 10, 10); c.ellipse(b[1], b[0], 10, 10, true); c.add(); vc.log(c.length - n);";
+        let out = run(&mut s, "script.run", json!({"source": script, "name": "t.js"}));
+        assert_eq!(out["log"], json!([3]), "{make}");
+        assert_eq!((kind(&art(&s)), art(&s).children().unwrap().len()), (make, 5));
+        assert_eq!(layer_art(&s), on_layer, "{make}");
+        let st = s.doc().unwrap();
+        assert!(!st.doc.symbol_edit.as_ref().unwrap().group, "{make}");
+        assert_eq!(st.history.undo.len(), steps + 1, "{make}");
+    }
+}
+
 #[test]
 fn redefining_the_symbol_being_edited_leaves_symbol_editing_mode_in_the_same_step() {
     let (mut s, first, second) = two_instances();

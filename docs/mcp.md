@@ -4325,7 +4325,8 @@ they were. An explicit null is refused; omit the key to keep its default.
 
 These commands refuse a string, a number or another value that is not true or false with
 `` `closed` must be true or false ``, naming the key, and leave the document and its undo history as they were:
-`clockwise` in `shape.spiral`; `closed` in `shape.arc` and `path.create`; `vertical` and `placeholder` in `text.create`
+`clockwise` in `shape.spiral`; `closed` in `shape.arc` and `path.create`; `keepUnpainted` in `path.create`; `reversed` in
+`shape.rectangle`, `shape.ellipse`, `shape.polygon`, `shape.star` and `path.create`; `vertical` and `placeholder` in `text.create`
 and `text.createInPath`; `underline`, `strikethrough`, `allCaps`, `proportionalMetrics`, `tateChuYoko`, `standardVerticalRoman` and `noBreak`
 in `text.setRangeStyle` and `text.setFormat`, which also checks `hyphenate`, `hyphenateCapitalized` and
 `romanHangingPunctuation`; `effective` and `story` in `text.getRange`; `story` in `text.setRangeStyle`; `independent`, `symmetric` and `proportional` in `text.setPathHandle`; `on` in `type.opticalMarginAlignment`, `type.dynamicText`, `type.systemLayout`
@@ -5633,7 +5634,7 @@ through `$`:
   verticalRadius = 20, reversed?)`, `ellipse(top = 100, left = 100, width = 50, height = 100, reversed?, inscribed?)`,
   `polygon(centerX = 200, centerY = 300, radius = 50, sides = 8, reversed?)` and `star(centerX = 200, centerY = 300,
   radius = 50, innerRadius = 20, points = 5, reversed?)`, which run `shape.rectangle`, `path.create`,
-  `shape.ellipse`, `shape.polygon` and `shape.star` (and `path.reverse` for `reversed`) and paint the new path as new
+  `shape.ellipse`, `shape.polygon` and `shape.star` (with their `reversed` for `reversed`) and paint the new path as new
   art is painted. `add()` and the shape creators put the new path on top of the active layer whatever the drawing
   mode, which stays as it was. For ordinary layer placement, when the active layer is locked or hidden, the new
   path goes on the topmost shown, unlocked layer. While an opacity mask, pattern or symbol is being edited, the
@@ -5643,14 +5644,21 @@ through `$`:
   record this placement for replay. A null `onLayer` draws normally on the active layer. They also take `parent`, the
   id of a shown, unlocked layer or group, instead of `onLayer`: the new path goes on top of that layer's or group's
   contents in every drawing mode, whatever is isolated or being edited. `parent` with `onLayer` is an error, and so is
-  a `parent` that takes no new art, as `object.newGroup` above describes. A layer's and a group's `pathItems`
+  a `parent` that takes no new art, as `object.newGroup` above describes. `memberOf`, given without `parent` and
+  `onLayer`, is the id of a shown, unlocked compound path, compound shape or group: the command puts the new path on top
+  of its contents in one edit, with the paint and pixel alignment `node.move` gives a path there. A group on a locked
+  artboard takes the path, and a compound path on one refuses it. `memberOf` also refuses the groups that `parent`
+  refuses, except a compound shape and a group inside one. `reversed: true` makes a plain path that runs the other way,
+  as `path.reverse` does. `path.create` gives an open path a black stroke when new art has no fill and no stroke, and
+  `keepUnpainted: true` leaves the path without one. A layer's and a group's `pathItems`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Layer/, https://ai-scripting.docsforadobe.dev/jsobjref/GroupItem/)
   have the same members, and their `parent` is that layer or group. Their `add()` and shape creators put the new path
   on top of that layer's or group's contents, with the current layer left as it was: the creation command makes the
   path there with `parent`, so an isolated group, or the layer of an opacity mask, pattern or symbol being edited, does
   not get the path first. A path made by the `pathItems` of a compound path, of a compound shape or a group inside one,
-  or of a group while an artboard is locked, is made on the layer that holds them and moved in with `node.move`, in the
-  run's one undo step. In a compound shape it becomes a member, or a part of the member it goes in.
+  or of a group while an artboard is locked, is made there with `memberOf`, so a symbol being edited whose art is that
+  compound path or compound shape keeps it as its art. In a compound shape the path becomes a member, or a part of the
+  member it goes in.
   VectorCraft's own rules: a layer's or group's `pathItems` list the paths directly in it, topmost first, leaving out
   paths in its groups, compound paths and sublayers; a layer or group that is hidden or locked, or that is in a
   hidden or locked layer or group, throws `Cannot add a path to a hidden or locked layer or group` and no path is made.
