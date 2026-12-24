@@ -5,6 +5,7 @@ use serde_json::Value;
 use vectorcraft_doc::text::{LIST_HANGING_INDENT, MAX_PARA_DISTANCE};
 
 use super::super::{text_param, utf16_order_without_mark};
+use super::pictures::Pictures;
 use super::{Point, Rect, Result, bad, fileio, shapes, switch_or};
 
 /// Text files as `file.place` reports them (not a format `document.open` reads).
@@ -268,12 +269,19 @@ pub(super) struct Story {
     /// The list markers that end where their paragraph's first line starts in the file, each with
     /// the index of its paragraph and in the formatting it is drawn in.
     pub(super) right_markers: Vec<(usize, vectorcraft_doc::TextRun)>,
+    /// The pictures that the inline graphics in `runs` show.
+    pub(super) pictures: Pictures,
 }
 
 impl Story {
     /// `text` in the default character and paragraph attributes.
     pub(super) fn plain(text: String) -> Self {
-        Self { runs: vec![vectorcraft_doc::TextRun::new(text, vectorcraft_doc::CharStyle::default())], paras: vec![], right_markers: vec![] }
+        Self {
+            runs: vec![vectorcraft_doc::TextRun::new(text, vectorcraft_doc::CharStyle::default())],
+            paras: vec![],
+            right_markers: vec![],
+            pictures: Pictures::default(),
+        }
     }
 
     /// The text without its formatting.

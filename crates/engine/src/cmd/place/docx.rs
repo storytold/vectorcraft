@@ -32,28 +32,31 @@
 //!   list when that draws the same marker, else as text. In a table the marker is always text, with
 //!   a space after it, since a row is one paragraph. The marker goes before the paragraph's first
 //!   character, so a paragraph without text has none outside a table, but is counted.
+//! - Pictures ([`pictures`]): each one, inline or anchored, is an inline graphic where it is in the
+//!   text, or where its anchor is.
 //!
-//! Hidden text (`w:vanish`), deleted text, table rows and cells, field instructions, drawings,
-//! pictures, objects, symbol characters (`w:sym`), note and comment references, headers, footers,
-//! notes and comments are left out. A package with more than [`MAX_FILES`] files, a part that
-//! unpacks to more than [`MAX_PART`] bytes or nests elements more than [`MAX_NESTING`] deep, and a
-//! document with more than [`MAX_PARAGRAPHS`] paragraphs, [`MAX_RUNS`] runs of one formatting or
-//! [`text::MAX_TEXT`] bytes of text (list markers placed as text included) are refused; a document
-//! whose numbering part can't be read is placed without its lists, with a warning. Tables, content
-//! controls and other containers nested more than [`MAX_DEPTH`] deep are skipped, and so are fields
-//! nested deeper.
+//! Hidden text (`w:vanish`), deleted text, table rows and cells, field instructions, shapes, text
+//! boxes, charts, objects, symbol characters (`w:sym`), note and comment references, headers,
+//! footers, notes and comments are left out. A package with more than [`MAX_FILES`] files, an XML
+//! part that unpacks to more than [`MAX_PART`] bytes or nests elements more than [`MAX_NESTING`]
+//! deep, and a document with more than [`MAX_PARAGRAPHS`] paragraphs, [`MAX_RUNS`] runs of one
+//! formatting or [`text::MAX_TEXT`] bytes of text (list markers placed as text included) are
+//! refused; a document whose numbering part can't be read is placed without its lists, with a
+//! warning. Tables, content controls and other containers nested more than [`MAX_DEPTH`] deep are
+//! skipped, and so are fields nested deeper.
 
 use std::collections::HashMap;
 
 use craft_xml::{Canonical, Doctype, El, Limits, Names, Options};
-use vectorcraft_doc::text::{Kashida, ListCounts, ParaList};
-use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TabAlign, TabStop, TextRun};
+use vectorcraft_doc::text::{INLINE_CHAR, Kashida, ListCounts, ParaList};
+use vectorcraft_doc::{CharPosition, CharStyle, InlineArt, Justify, ParaDirection, ParaStyle, ScriptMetrics, TabAlign, TabStop, TextRun};
 
 use super::text::{self, Story};
 use super::{EngineError, Paint, Result, bad, fileio};
 use crate::cmd::fileio::zip::{self, Archive, ReadError};
 
 mod lists;
+mod pictures;
 
 /// Word documents as `file.place` reports them (not a format `document.open` reads).
 pub(super) const FORMAT: fileio::Format = fileio::Format {
@@ -97,7 +100,22 @@ const MAX_RUNS: usize = 100_000;
 
 /// WordprocessingML's namespaces: Transitional, then Strict.
 const W: [&str; 2] = ["http://schemas.openxmlformats.org/wordprocessingml/2006/main", "http://purl.oclc.org/ooxml/wordprocessingml/main"];
-const DOCX_NS: Canonical<'static> = Canonical::new(&[("w", W[0]), ("w", W[1])]);
+/// The namespaces read: WordprocessingML's, and those of the pictures in it, each Transitional,
+/// then Strict.
+const DOCX_NS: Canonical<'static> = Canonical::new(&[
+    ("w", W[0]),
+    ("w", W[1]),
+    ("wp", "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"),
+    ("wp", "http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing"),
+    ("a", "http://schemas.openxmlformats.org/drawingml/2006/main"),
+    ("a", "http://purl.oclc.org/ooxml/drawingml/main"),
+    ("pic", "http://schemas.openxmlformats.org/drawingml/2006/picture"),
+    ("pic", "http://purl.oclc.org/ooxml/drawingml/picture"),
+    ("r", "http://schemas.openxmlformats.org/officeDocument/2006/relationships"),
+    ("r", "http://purl.oclc.org/ooxml/officeDocument/relationships"),
+    ("mc", "http://schemas.openxmlformats.org/markup-compatibility/2006"),
+    ("v", "urn:schemas-microsoft-com:vml"),
+]);
 
 /// Is the file `name` with `bytes` a Word document: a ZIP archive named `.docx`, or one that holds
 /// `word/document.xml`?
@@ -108,8 +126,13 @@ pub(super) fn is_docx(name: &str, bytes: &[u8]) -> bool {
 }
 
 /// The text of a Word document's `bytes` (a ZIP package) with its character and paragraph
-/// formatting, and warnings about what it changed.
+/// formatting and its pictures, and warnings about what it changed.
 pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
+    import_within(bytes, pictures::Limits::default(), cmd)
+}
+
+/// [`import`], with its pictures within `limits`.
+fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(Story, Vec<String>)> {
     let zip = Archive::open(bytes, MAX_FILES).map_err(|e| package_error(cmd, e))?;
     let main = relationship(&zip, "", "officeDocument", cmd)?.unwrap_or_else(|| "word/document.xml".into());
     let Some(xml) = part(&zip, &main, cmd)? else { return Err(bad(cmd, "not a Word document: its package has no main document part")) };
@@ -118,7 +141,7 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
         return Err(bad(cmd, "not a Word document: its main part is not a WordprocessingML document"));
     }
     let folder = main.rfind('/').and_then(|i| main.get(..=i)).unwrap_or_default();
-    let mut r = Reader::default();
+    let mut r = Reader { pictures: pictures::Drawings::new(&zip, &main, limits, cmd)?, ..Reader::default() };
     let theme = relationship(&zip, &main, "theme", cmd)?.unwrap_or_else(|| format!("{folder}theme/theme1.xml"));
     if let Some(xml) = part(&zip, &theme, cmd)? {
         r.theme_fonts(&parse(&xml, &theme, cmd)?);
@@ -142,7 +165,9 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     if let Some(body) = child(&doc, "body") {
         r.block(body, 0);
     }
-    let warnings = unread.into_iter().chain(r.lists.warnings()).collect();
+    // Pictures aren't read after Cancel.
+    vectorcraft_doc::cancel::check()?;
+    let warnings = unread.into_iter().chain(r.lists.warnings()).chain(r.pictures.warnings()).collect();
     Ok((r.finish(cmd)?, warnings))
 }
 
@@ -200,8 +225,7 @@ fn parse(xml: &str, name: &str, cmd: &str) -> Result<El> {
 /// `/{kind}` points to; None when the package has no relationships part for `source` or it names
 /// no such part.
 fn relationship(zip: &Archive, source: &str, kind: &str, cmd: &str) -> Result<Option<String>> {
-    let (folder, file) = source.rfind('/').map_or(("", source), |i| (source.get(..=i).unwrap_or_default(), source.get(i + 1..).unwrap_or_default()));
-    let rels = format!("{folder}_rels/{file}.rels");
+    let (folder, rels) = rels_part(source);
     let Some(xml) = part(zip, &rels, cmd)? else { return Ok(None) };
     let doc = parse(&xml, &rels, cmd)?;
     let target = doc
@@ -210,6 +234,12 @@ fn relationship(zip: &Archive, source: &str, kind: &str, cmd: &str) -> Result<Op
         .find(|n| n.attr("Type").is_some_and(|t| t.rsplit('/').next() == Some(kind)))
         .and_then(|n| n.attr("Target"));
     Ok(target.map(|t| resolve(folder, t)))
+}
+
+/// The folder of part `source` (`""` or ending in `/`), and the name of its relationships part.
+fn rels_part(source: &str) -> (&str, String) {
+    let (folder, file) = source.rfind('/').map_or(("", source), |i| (source.get(..=i).unwrap_or_default(), source.get(i + 1..).unwrap_or_default()));
+    (folder, format!("{folder}_rels/{file}.rels"))
 }
 
 /// The part name `target` gives, relative to the folder `folder` (`""` or ending in `/`).
@@ -319,6 +349,8 @@ struct Chars {
     script: Script,
     shift: f64,
     color: Option<[u8; 3]>,
+    /// The number of the picture that the one character with this formatting is.
+    picture: Option<usize>,
 }
 
 impl Chars {
@@ -430,13 +462,14 @@ struct Style {
 }
 
 #[derive(Default)]
-struct Reader {
+struct Reader<'a> {
     /// The theme's major and minor Latin fonts.
     theme: [Option<String>; 2],
     fonts: Vec<String>,
     font_numbers: HashMap<String, usize>,
     styles: HashMap<String, Style>,
     lists: lists::Lists,
+    pictures: pictures::Drawings<'a>,
     default_run: RunProps,
     default_para: ParaProps,
     /// The default paragraph style's id.
@@ -478,7 +511,7 @@ struct Reader {
     full: bool,
 }
 
-impl Reader {
+impl Reader<'_> {
     /// The major and minor fonts of a theme part's font scheme.
     fn theme_fonts(&mut self, doc: &El) {
         for (slot, scheme) in self.theme.iter_mut().zip(["majorFont", "minorFont"]) {
@@ -900,6 +933,12 @@ impl Reader {
                     }
                     _ => {}
                 },
+                // A hidden picture's file isn't read.
+                Some("drawing" | "pict") | None if !self.skipped(&chars) => {
+                    if let Some(picture) = self.pictures.read(c) {
+                        self.put(INLINE_CHAR, Chars { picture: Some(picture), ..chars });
+                    }
+                }
                 _ => {}
             }
         }
@@ -918,7 +957,7 @@ impl Reader {
         self.flush();
         self.marker(false);
         if std::mem::take(&mut self.cell_tab) {
-            self.push('\t', chars);
+            self.push('\t', Chars { picture: None, ..chars });
         }
         self.push(c, chars);
     }
@@ -960,7 +999,7 @@ impl Reader {
         }
         let runs = self.spans.len();
         match self.spans.last_mut() {
-            Some((s, f)) if *f == chars => s.push(c),
+            Some((s, f)) if *f == chars && chars.picture.is_none() => s.push(c),
             _ if runs >= MAX_RUNS => self.full = true,
             _ => self.spans.push((c.to_string(), chars)),
         }
@@ -1057,6 +1096,7 @@ impl Reader {
             let list = self.paras.get(i).is_some_and(|p| p.list.is_some());
             right_markers.push((i, TextRun::new(text, if list { ParaList::marker_style(&style) } else { style })));
         }
+        let mut pictures = std::mem::take(&mut self.pictures.found);
         let mut keep = all.len();
         let mut runs: Vec<TextRun> = vec![];
         for (s, chars) in &self.spans {
@@ -1066,8 +1106,17 @@ impl Reader {
                 continue;
             }
             let style = self.style(chars);
+            if let Some(picture) = chars.picture {
+                // Its size and symbol are known when it is placed.
+                let art = InlineArt { baseline_shift: style.baseline_shift, ..InlineArt::new("") };
+                let plain = CharPosition::Normal;
+                let style = CharStyle { baseline_shift: 0.0, underline: false, strikethrough: false, small_caps: None, position: plain, ..style };
+                runs.push(TextRun::inline(art, style));
+                pictures.shown.push(picture);
+                continue;
+            }
             match runs.last_mut() {
-                Some(r) if r.style == style => r.text.push_str(piece),
+                Some(r) if r.style == style && r.inline.is_none() => r.text.push_str(piece),
                 _ => runs.push(TextRun::new(piece, style)),
             }
         }
@@ -1113,7 +1162,7 @@ impl Reader {
                 }
             })
             .collect();
-        Ok(Story { runs, paras, right_markers })
+        Ok(Story { runs, paras, right_markers, pictures })
     }
 }
 
