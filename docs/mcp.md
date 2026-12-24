@@ -21895,10 +21895,13 @@ or RLE stood before it and a PDF after it: `leftToRight` keeps a date written wi
 order inside a right-to-left paragraph, and `rightToLeft` sets a Hebrew or Arabic word and the punctuation after it right
 to left inside a left-to-right paragraph. Characters keep their own strong direction inside an embedding: Latin letters
 set Right to Left still read left to right. `default` leaves the characters to the bidi algorithm. The paragraph's own
-direction is unchanged. SVG export writes type with a character drawn right to left, or with a run set Right to Left,
-as outlines; live SVG text writes `direction="ltr"` and `unicode-bidi="embed"` on each run set Left to Right. Character
-Direction is Default until set and is saved only when set, and character styles captured from type carry it. Each
-command is one undo step.
+direction is unchanged. Live SVG text writes `direction` (`ltr` or `rtl`) and `unicode-bidi="embed"` on each run with a
+direction, and `direction="rtl"` on the `<text>` of right-to-left type. SVG export writes bidirectional type as outlines,
+with a warning, when it is on a path, justified, holds a tab or an inline graphic, has letter spacing or manual kerning on
+right-to-left characters, is kerned optically, advances by whole points (Fractional Widths off, System Layout), uses a
+Standard composer, or has lines that no single base direction puts in order. With `embedFonts`, type whose
+right-to-left characters are drawn joined, combined, mirrored or kerned is outlined too. Character Direction is Default
+until set and is saved only when set, and character styles captured from type carry it. Each command is one undo step.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.setRangeStyle","params":{"id":12,"start":9,"end":19,"charDirection":"leftToRight"}}}

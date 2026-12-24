@@ -243,8 +243,8 @@ fn writer_cases() -> Vec<(&'static str, Document, crate::ExportOptions, u64, u64
         ("point type with a fill", doc_of(point("Filled type"), red_fill()), opts(), 1, 2),
         ("type on a path", doc_of(on_path("Type on a path", style()), vec![]), opts(), 1, 2),
         ("type on a path with a fill", doc_of(on_path("Filled path type", style()), red_fill()), opts(), 1, 3),
-        ("bidirectional type", doc_of(point("abc \u{5D0}\u{5D1}\u{5D2} def"), vec![]), opts(), 1, 2),
-        ("a run set right to left", doc_of(rtl_run, vec![]), opts(), 1, 2),
+        ("bidirectional type", doc_of(point("abc \u{5D0}\u{5D1}\u{5D2} def"), vec![]), opts(), 1, 1),
+        ("a run set right to left", doc_of(rtl_run, vec![]), opts(), 1, 1),
         ("bidirectional type on a path", doc_of(on_path("abc \u{5D0}\u{5D1}\u{5D2}", style()), vec![]), opts(), 1, 2),
         ("type on a path with Skew", doc_of(skewed, vec![]), opts(), 1, 2),
         ("type on a path that may hang", doc_of(hanging, vec![]), opts(), 2, 3),
@@ -505,6 +505,28 @@ fn svg_source_does_not_mark_synthetic_text_paths_as_editable() {
     let source = crate::source::project(&doc).source;
     assert_eq!(source.matches("<path ").count(), 2, "{source}");
     assert!(!source.contains(crate::source::PATH_KEY), "{source}");
+}
+
+/// An embedded subset draws right-to-left characters that are set as their own glyphs at their own
+/// widths, and not kerned or replaced ones.
+#[test]
+fn embedded_fonts_draw_only_plain_right_to_left_glyphs() {
+    use vectorcraft_text::test_fonts::{RIGHT_TO_LEFT_OPTICAL_FAMILY, right_to_left_optical_font};
+    let db = FontDb::global();
+    db.add_font(right_to_left_optical_font().unwrap());
+    let style = CharStyle { font_family: RIGHT_TO_LEFT_OPTICAL_FAMILY.into(), ..CharStyle::default() };
+    let t = TextObject::point(Point::new(20.0, 20.0), "\u{5D0}\u{5D1}", style);
+    let lay = vectorcraft_text::layout(db, &t);
+    assert!(lay.glyphs.len() == 2 && lay.glyphs.iter().all(|g| g.rtl));
+    assert!(embedded_fonts_draw_rtl(&t, &lay));
+    for (name, advance, placement, gid) in [("kerned", -0.5, 0.0, 0), ("placed", 0.0, 0.5, 0), ("replaced", 0.0, 0.0, 1)] {
+        let mut lay = lay.clone();
+        let g = &mut lay.glyphs[0];
+        g.advance += advance;
+        g.width_start += placement;
+        g.gid += gid;
+        assert!(!embedded_fonts_draw_rtl(&t, &lay), "{name}");
+    }
 }
 
 /// Pattern definitions keep independent artwork attributes when first used by a frame.

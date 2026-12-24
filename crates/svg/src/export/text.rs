@@ -1,8 +1,8 @@
 use super::output::{xml_attr_escape, xml_text};
 use super::{
-    Affine, AppearanceItem, Arc, BTreeSet, BezPath, BlendMode, CharStyle, FillRule, FontDb, FontFace, GradientKind, HashMap, ImageTag, Justify, Node,
-    NodeId, NodeKind, Paint, PathData, Props, Rect, StrokeAlign, StrokeSpace, Styling, TextKind, TextObject, Writer, base64_encode, css, css_string,
-    fmt_num,
+    Affine, AppearanceItem, Arc, BTreeMap, BTreeSet, BezPath, BlendMode, CharStyle, FillRule, FontDb, FontFace, GradientKind, HashMap, ImageTag,
+    Justify, Node, NodeId, NodeKind, Paint, PathData, Props, Rect, StrokeAlign, StrokeSpace, Styling, TextKind, TextObject, Writer, base64_encode,
+    css, css_string, fmt_num,
 };
 
 use crate::import::FACE;
@@ -353,16 +353,23 @@ impl Writer<'_> {
     /// differs; other lines are placed where each style run (and, justified, each word) starts.
     /// `lay` is the layout of `t`.
     fn text(&mut self, n: &Node, t: &TextObject, lay: &vectorcraft_text::TextLayout) {
-        // Live SVG text is written in logical order from left-aligned pieces: bidirectional text
-        // (and right-to-left paragraphs) keep their look as outlines until it is written with
-        // `direction`/`unicode-bidi`. So do runs set Right to Left (Character Direction), whose
-        // `direction="rtl"` would anchor their pieces at the right end.
         let mut again = None;
         let lay = handed(t, lay, &mut again);
+        // Bidirectional text (a character drawn right to left, a right-to-left paragraph, or a run
+        // set Right to Left) is live where a reader's bidi algorithm draws each line as the layout
+        // does ([`bidi_lines`]). Otherwise, and on a path, it keeps its look as outlines.
         let rtl_runs = t.runs.iter().any(|r| r.style.char_direction == Some(vectorcraft_doc::ParaDirection::RightToLeft));
         if lay.glyphs.iter().any(|g| g.rtl) || lay.lines.iter().any(|l| l.rtl) || rtl_runs {
-            self.warn("bidirectional text is outlined to preserve shaping and visual order");
-            return self.text_outlines(n, t, lay);
+            let embedded = self.opts.embed_fonts && !self.tiny();
+            let Some((rtl, lines)) = bidi_lines(t, lay).filter(|_| !embedded || embedded_fonts_draw_rtl(t, lay)) else {
+                self.warn("bidirectional text is outlined to preserve shaping and visual order");
+                return self.text_outlines(n, t, lay);
+            };
+            if let Some(why) = self.carried_font_outlines(FontDb::global(), t, lay) {
+                self.warn(why);
+                return self.text_outlines(n, t, lay);
+            }
+            return self.bidi_text(n, t, lay, rtl, &lines);
         }
         let on_path = if let TextKind::OnPath { path, start, end } = &t.kind {
             // A reader lays a `<textPath>`'s glyphs straight: joined glyphs bent along the path
@@ -487,19 +494,8 @@ impl Writer<'_> {
         if let Some((a, _)) = uniform {
             props.push(("text-anchor", a.into()));
         }
-        props.extend(css::transparency(n));
-        let id = self.id_attr(n);
-        let a = self.attrs(&props);
-        let m = self.xf * t.xf;
-        let tr = if m == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(m)) };
         let starts: Vec<Option<(f64, f64)>> = lines.iter().zip(&anchors).map(|(l, a)| line_start(&l.segs, a.map(|a| a.1))).collect();
-        // The `<text>` carries the first line's position too, so readers that place text by its
-        // own x/y start where the first line does.
-        let at = match starts.iter().flatten().next() {
-            Some((x, y)) => format!(" x=\"{}\" y=\"{}\"", self.num(*x), self.num(*y)),
-            None => String::new(),
-        };
-        let mut s = format!("<text{id}{tr}{at} xml:space=\"preserve\"{a}>");
+        let mut s = self.text_tag(n, t, props, starts.iter().flatten().next().copied());
         for ((line, start), anchor) in lines.iter().zip(starts).zip(&anchors) {
             let Some(start) = start else { continue };
             match anchor.filter(|_| uniform.is_none()) {
@@ -512,6 +508,61 @@ impl Writer<'_> {
                 }
                 None => self.text_line(&mut s, drawn, &line.segs, start, &base, true),
             }
+        }
+        s.push_str("</text>");
+        self.line(&s);
+        self.aligned_char_strokes(t, lay);
+    }
+
+    /// The start tag of the `<text>` of type `t` with the properties `props` and the object's
+    /// transparency. It carries the first line's position `at` too, so readers that place text by
+    /// its own x/y start where the first line does.
+    fn text_tag(&mut self, n: &Node, t: &TextObject, mut props: Props, at: Option<(f64, f64)>) -> String {
+        props.extend(css::transparency(n));
+        let id = self.id_attr(n);
+        let a = self.attrs(&props);
+        let m = self.xf * t.xf;
+        let tr = if m == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(m)) };
+        let at = match at {
+            Some((x, y)) => format!(" x=\"{}\" y=\"{}\"", self.num(x), self.num(y)),
+            None => String::new(),
+        };
+        format!("<text{id}{tr}{at} xml:space=\"preserve\"{a}>")
+    }
+
+    /// Bidirectional point and area type `t`, laid out as `lay`: its `lines` ([`bidi_lines`]) in
+    /// logical order, each a `<tspan>` placed once, with its runs nested in it. The `<text>` has
+    /// the base direction (`rtl`) and each run its Character Direction ([`direction_props`]), from
+    /// which a reader puts the characters in visual order
+    /// (https://www.w3.org/TR/SVG11/text.html#RelationshipWithBi-directionality).
+    fn bidi_text(&mut self, n: &Node, t: &TextObject, lay: &vectorcraft_text::TextLayout, rtl: bool, lines: &[BidiLine]) {
+        self.note_fonts(t, lay);
+        // As for left-to-right text: the styles the layout draws, in text space, without decorations
+        // on the `<text>`.
+        let fitted = (lay.fit_scale != 1.0).then(|| vectorcraft_text::scaled(t, lay.fit_scale));
+        let drawn = fitted.as_ref().unwrap_or(t);
+        let space = (lay.bounds, Affine::IDENTITY);
+        let Some(first_line) = lines.first() else { return };
+        let Some(first) = first_line.segs.first().and_then(|seg| drawn.runs.get(seg.run)) else { return };
+        let mut base_props = self.char_props(&first.style, space);
+        base_props.retain(|(k, _)| *k != "text-decoration");
+        let mut props = base_props.clone();
+        if rtl {
+            props.push(("direction", "rtl".into()));
+        }
+        // Lines anchored alike: the <text> carries the anchor.
+        let uniform = lines.iter().all(|l| l.anchor == first_line.anchor);
+        if uniform && first_line.anchor != "start" {
+            props.push(("text-anchor", first_line.anchor.into()));
+        }
+        let base = TextBase { props: base_props, space, anchored: true };
+        let mut s = self.text_tag(n, t, props, Some(first_line.at));
+        for line in lines {
+            let (x, y) = line.at;
+            let anchor = if uniform { String::new() } else { format!(" text-anchor=\"{}\"", line.anchor) };
+            s.push_str(&format!("<tspan x=\"{}\" y=\"{}\"{anchor}>", self.num(x), self.num(y)));
+            self.text_line(&mut s, drawn, &line.segs, line.at, &base, false);
+            s.push_str("</tspan>");
         }
         s.push_str("</text>");
         self.line(&s);
@@ -963,8 +1014,8 @@ fn hangs_on_path(t: &TextObject, lay: &vectorcraft_text::TextLayout) -> bool {
 
 /// The `direction` and `unicode-bidi` of a `<tspan>` of characters in style `st`: an embedding in
 /// its Character Direction, and nothing without one. Each `<tspan>` of characters with a direction
-/// carries them, and the `<text>` does not. Type with a run set Right to Left is written as
-/// outlines ([`Writer::text`]), so live text writes `direction="ltr"` only.
+/// carries them. The `<text>` carries only the base direction of right-to-left type
+/// ([`Writer::bidi_text`]).
 fn direction_props(st: &CharStyle) -> Props {
     let Some(d) = st.char_direction else { return Props::new() };
     let direction = if d == vectorcraft_doc::ParaDirection::RightToLeft { "rtl" } else { "ltr" };
@@ -1302,6 +1353,259 @@ fn reader_advances(t: &TextObject, lay: &vectorcraft_text::TextLayout, kerning: 
         *advance += g.advance * lay.fit_scale;
     }
     out
+}
+
+/// One line of bidirectional type, written as one text chunk.
+struct BidiLine {
+    /// The line's runs in logical order.
+    segs: Vec<Segment>,
+    /// The point the line is anchored at (text space; the baseline).
+    at: (f64, f64),
+    /// Its `text-anchor`.
+    anchor: &'static str,
+}
+
+/// A line of bidirectional type as the layout sets it, in logical order.
+struct BidiSource {
+    /// Each character a reader draws: its byte offset, its run and what it is drawn as.
+    chars: Vec<(usize, usize, String)>,
+    /// Each cluster that takes room: its byte offset, its left edge, its advance and whether it is
+    /// drawn right to left.
+    clusters: Vec<(usize, f64, f64, bool)>,
+    /// The baseline.
+    y: f64,
+    /// The side it is anchored at: its paragraph's alignment, with [`Justify::Auto`] resolved by the
+    /// direction of the line, or the right for a right-to-left line that ends in spaces.
+    justify: Justify,
+}
+
+/// The lines of bidirectional type `t`, laid out as `lay`, for a `<text>` whose base direction is
+/// right to left (true) or left to right. `None` for type on a path, and when a reader would draw a
+/// line differently: in type that is justified, spaced, optically kerned or scaled in ways SVG text
+/// has no form for on such a line, that places something inside it (a tab, an inline graphic, a list
+/// marker), or that a reader's bidi algorithm would put in another order.
+fn bidi_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout) -> Option<(bool, Vec<BidiLine>)> {
+    // On a path each character has its own place and angle, and whole-point advances are the layout's.
+    if matches!(t.kind, TextKind::OnPath { .. }) || !t.fractional_widths || t.system_layout {
+        return None;
+    }
+    let plain = t.plain_text();
+    if lay.vertical || !lay.markers.is_empty() || !lay.repeat_marks.is_empty() || plain.contains('\t') || lay.mojikumi_applies(&plain) {
+        return None;
+    }
+    let placed = |r: &vectorcraft_doc::TextRun| {
+        let st = &r.style;
+        r.inline.is_some()
+            || st.optical_kerning
+            || uneven_scale(st)
+            || [st.rotation, st.kerning_before, st.aki_left, st.aki_right, st.tsume].iter().any(|v| *v != 0.0)
+    };
+    // A Standard composer sets complex scripts without the joining and marks a reader gives them.
+    let composed = |p: &vectorcraft_doc::ParaStyle| {
+        matches!(p.justify, Justify::Auto | Justify::Left | Justify::Center | Justify::Right)
+            && p.composer.shapes_complex_scripts()
+            && t.layout_justification(p).desired_is_default()
+    };
+    if t.runs.iter().any(|r| !r.text.is_empty() && placed(r)) || !(0..t.paragraph_count()).all(|i| composed(t.para_at(i))) {
+        return None;
+    }
+    // Readers differ in the side of a right-to-left character its letter spacing goes to.
+    let tracked = |st: &CharStyle| st.tracking != 0.0 || st.kerning.is_some_and(|k| k != 0.0);
+    let spaced = |g: &vectorcraft_text::PositionedGlyph| g.rtl && t.runs.get(g.run).is_some_and(|r| tracked(&r.style));
+    if lay.glyphs.iter().any(spaced) {
+        return None;
+    }
+    let mut starts = Vec::with_capacity(t.runs.len());
+    let mut end = 0;
+    for r in &t.runs {
+        starts.push(end);
+        end += r.text.len();
+    }
+    let mut lines = Vec::with_capacity(lay.lines.len());
+    for line in &lay.lines {
+        let source = bidi_source(t, lay, &plain, &starts, line)?;
+        if !source.chars.is_empty() {
+            lines.push(source);
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    // Some readers resolve the whole <text> as one paragraph and others each line on its own: both
+    // have to draw every line as the layout does.
+    let drawn =
+        |rtl: bool| reader_draws(t, &lines, rtl) && (lines.len() == 1 || lines.iter().all(|line| reader_draws(t, std::slice::from_ref(line), rtl)));
+    let rtl = [true, false].into_iter().filter(|&rtl| !rtl || lay.lines.iter().any(|l| l.rtl)).find(|&rtl| drawn(rtl))?;
+    Some((rtl, lines.into_iter().map(|line| bidi_line(t, line, rtl)).collect()))
+}
+
+/// Line `line` of the layout `lay` of `t`, whose text is `plain` and whose runs start at the bytes
+/// `starts`. `None` when its glyphs don't share a baseline, or one stands for no character of the
+/// text (a hyphen the layout adds) or takes room for a character SVG text can't hold.
+fn bidi_source(
+    t: &TextObject,
+    lay: &vectorcraft_text::TextLayout,
+    plain: &str,
+    starts: &[usize],
+    line: &vectorcraft_text::LineInfo,
+) -> Option<BidiSource> {
+    let mut text = plain.get(line.start..line.end)?;
+    // Spaces where the line wrapped (it doesn't end its paragraph) don't belong to the line.
+    if plain.get(line.end..).is_some_and(|rest| !rest.is_empty() && !rest.starts_with('\n')) {
+        text = text.trim_end();
+    }
+    let end = line.start + text.len();
+    let mut chars: Vec<(usize, usize, String)> = Vec::with_capacity(text.len());
+    for (i, c) in text.char_indices() {
+        let byte = line.start + i;
+        // The last run that starts at or before the character holds it: empty runs start earlier.
+        let run = starts.partition_point(|&s| s <= byte).checked_sub(1)?;
+        let mut shown = shown_text(c.encode_utf8(&mut [0; 4]), &t.runs.get(run)?.style);
+        shown.retain(craft_xml::is_xml_char);
+        if !shown.is_empty() {
+            chars.push((byte, run, shown));
+        }
+    }
+    let mut y = None;
+    let mut clusters: BTreeMap<usize, (f64, f64, bool)> = BTreeMap::new();
+    for g in lay.glyphs.get(line.glyph_start..line.glyph_end)? {
+        if g.len == 0 {
+            return None;
+        }
+        if g.byte >= end {
+            continue;
+        }
+        if (g.origin.y - *y.get_or_insert(g.origin.y)).abs() > PLACE_TOLERANCE {
+            return None;
+        }
+        let (left, advance, _) = clusters.entry(g.byte).or_insert((g.origin.x, 0.0, g.rtl));
+        *left = left.min(g.origin.x);
+        *advance += g.advance;
+    }
+    let clusters: Vec<_> =
+        clusters.into_iter().filter(|(_, (_, advance, _))| *advance != 0.0).map(|(byte, (left, advance, rtl))| (byte, left, advance, rtl)).collect();
+    if clusters.iter().any(|c| chars.binary_search_by_key(&c.0, |ch| ch.0).is_err()) {
+        return None;
+    }
+    let para = plain.as_bytes().get(..line.start).map_or(0, |b| b.iter().filter(|&&c| c == b'\n').count());
+    // The layout aligns a right-to-left line without the spaces typed at its end, which it draws left
+    // of the line, and a reader anchors the line with them. Only the line's right end is the same.
+    let hangs = line.rtl && text.ends_with(char::is_whitespace);
+    let justify = match t.para_at(para).justify {
+        _ if hangs => Justify::Right,
+        Justify::Auto if line.rtl => Justify::Right,
+        Justify::Auto => Justify::Left,
+        justify => justify,
+    };
+    Some(BidiSource { chars, clusters, y: y.unwrap_or(line.baseline), justify })
+}
+
+/// Whether a reader that takes `lines` of `t` as one paragraph with the base direction `rtl` draws
+/// each cluster where the layout does: the clusters of each line one after the other from its left
+/// edge, in the order the bidi algorithm gives them (UAX #9 L1-L2), each in its own direction and
+/// with no other line's between them.
+fn reader_draws(t: &TextObject, lines: &[BidiSource], rtl: bool) -> bool {
+    use unicode_bidi::{BidiInfo, Level};
+    // The text as a reader sees it, a run's `unicode-bidi="embed"` as the embedding controls it
+    // stands for, and where each character is in it.
+    let mut text = String::new();
+    let mut at: HashMap<usize, usize> = HashMap::new();
+    for run in lines.iter().flat_map(|line| line.chars.chunk_by(|a, b| a.1 == b.1)) {
+        let direction = run.first().and_then(|c| t.runs.get(c.1)).and_then(|r| r.style.char_direction);
+        match direction {
+            Some(vectorcraft_doc::ParaDirection::RightToLeft) => text.push('\u{202B}'),
+            Some(vectorcraft_doc::ParaDirection::LeftToRight) => text.push('\u{202A}'),
+            None => {}
+        }
+        for (byte, _, shown) in run {
+            at.insert(*byte, text.len());
+            text.push_str(shown);
+        }
+        if direction.is_some() {
+            text.push('\u{202C}');
+        }
+    }
+    let info = BidiInfo::new(&text, Some(if rtl { Level::rtl() } else { Level::ltr() }));
+    let [para] = info.paragraphs.as_slice() else { return false };
+    let levels = info.reordered_levels(para, para.range.clone());
+    let clusters: Vec<_> = lines.iter().enumerate().flat_map(|(line, source)| source.clusters.iter().map(move |c| (line, c))).collect();
+    let level = |c: &(usize, &(usize, f64, f64, bool))| levels.get(*at.get(&c.1.0)?).copied();
+    let Some(levels) = clusters.iter().map(level).collect::<Option<Vec<Level>>>() else { return false };
+    // Where each line's next cluster goes, once the line has started.
+    let mut pens: Vec<Option<f64>> = vec![None; lines.len()];
+    let mut last = None;
+    BidiInfo::reorder_visual(&levels).into_iter().all(|i| {
+        let (Some(&(line, &(_, left, advance, rtl))), Some(level)) = (clusters.get(i), levels.get(i)) else { return false };
+        let Some(pen) = pens.get_mut(line) else { return false };
+        let from = match (*pen, last == Some(line)) {
+            (Some(pen), true) => pen,
+            // The line's first cluster is its leftmost.
+            (None, _) => lines.get(line).into_iter().flat_map(|l| &l.clusters).map(|c| c.1).fold(left, f64::min),
+            // Characters of another line lie between this line's: a reader leaves their room empty.
+            (Some(_), false) => return false,
+        };
+        *pen = Some(from + advance);
+        last = Some(line);
+        (left - from).abs() <= PLACE_TOLERANCE && rtl == level.is_rtl()
+    })
+}
+
+/// Line `line` of `t` as the text chunk to write in a `<text>` whose base direction is `rtl`. SVG
+/// anchors a chunk at its start or end in the direction of its first character's element, which is
+/// at the right of right-to-left text (https://www.w3.org/TR/SVG2/text.html#TextAnchorProperty).
+fn bidi_line(t: &TextObject, line: BidiSource, rtl: bool) -> BidiLine {
+    let left = line.clusters.iter().map(|c| c.1).reduce(f64::min).unwrap_or(0.0);
+    let width: f64 = line.clusters.iter().map(|c| c.2).sum();
+    let first_rtl = line
+        .chars
+        .first()
+        .and_then(|c| t.runs.get(c.1))
+        .and_then(|r| r.style.char_direction)
+        .map_or(rtl, |d| d == vectorcraft_doc::ParaDirection::RightToLeft);
+    let (x, anchor) = match line.justify {
+        Justify::Center => (left + width / 2.0, "middle"),
+        Justify::Right => (left + width, if first_rtl { "start" } else { "end" }),
+        _ => (left, if first_rtl { "end" } else { "start" }),
+    };
+    let segs = line
+        .chars
+        .chunk_by(|a, b| a.1 == b.1)
+        .filter_map(|run| {
+            let text = run.iter().map(|c| c.2.as_str()).collect();
+            Some(Segment { run: run.first()?.1, x, y: line.y, text, advance: 0.0, brk: false, scale: 1.0, repeat_widen: 0.0, marker: false })
+        })
+        .collect();
+    BidiLine { segs, at: (x, line.y), anchor }
+}
+
+/// Whether the fonts embedded for type `t`, laid out as `lay`, draw its right-to-left characters as
+/// the layout does. A subset holds each character's own glyph and none of the font's layout features
+/// ([`FontFace::embed`]), so it has no joined, mirrored or combined forms and no kerning.
+fn embedded_fonts_draw_rtl(t: &TextObject, lay: &vectorcraft_text::TextLayout) -> bool {
+    use vectorcraft_text::embed::Embedding;
+    let db = FontDb::global();
+    let plain = t.plain_text();
+    // The face of the glyph before, and whether it is embedded without its layout features.
+    let mut last: Option<(Arc<FontFace>, bool)> = None;
+    // Color glyphs are not embedded.
+    lay.glyphs.iter().filter(|g| g.rtl && g.image.is_none() && g.colour.is_none()).all(|g| {
+        if last.as_ref().is_none_or(|(face, _)| face.id() != g.font_id) {
+            last = db.face_by_id(g.font_id).map(|face| {
+                let bare = match face.embedding() {
+                    Embedding::Subset => true,
+                    Embedding::Whole => !face.variations().is_empty(),
+                    Embedding::Forbidden => false,
+                };
+                (face, bare)
+            });
+        }
+        let Some((face, _)) = last.as_ref().filter(|(_, bare)| *bare) else { return true };
+        let digits = t.runs.get(g.run).map(|r| r.style.digits).unwrap_or_default();
+        let mut chars = plain.get(g.byte..g.byte + g.len).unwrap_or("").chars();
+        // Kerning is in the advance after the glyph's own width, or moves the glyph along it.
+        let unkerned = (g.advance - g.width).abs() <= PLACE_TOLERANCE && g.width_start.abs() <= PLACE_TOLERANCE;
+        unkerned && chars.next().is_some_and(|c| chars.next().is_none() && face.glyph_for(digits.map(c)) == g.gid)
+    })
 }
 
 /// Where a line of segments starts: where its first segment starts or, `anchor`ed (0.5: center, 1:

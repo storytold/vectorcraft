@@ -441,8 +441,10 @@ fn only_live_type_drawn_in_a_carried_font_is_outlined_for_it() {
     let vertical = carried_doc(carried_blocks(None), &[("abab", carried.clone())], |t| t.vertical = true);
     let mut rtl = carried.clone();
     rtl.char_direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
-    let rtl = carried_doc(carried_blocks(None), &[("abab", rtl)], |_| {});
     let line = shapes::line(Point::new(0.0, 0.0), Point::new(200.0, 40.0));
+    let rtl = carried_doc(carried_blocks(None), &[("abab", rtl)], |t| {
+        t.kind = vectorcraft_doc::TextKind::OnPath { path: line.clone(), start: 0.0, end: None };
+    });
     let bracketed = carried_doc(carried_blocks(None), &[("abab", carried)], |t| {
         t.kind = vectorcraft_doc::TextKind::OnPath { path: line, start: 0.0, end: Some(0.9) };
     });
