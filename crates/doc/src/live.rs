@@ -70,9 +70,8 @@ pub use expand::{
     expanded_repeat_group_drawing, generation_refusals, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image,
     reserve_copy_work, reserve_placement_work, subtree_has_live, with_generation_budget, with_inner_placement_work, with_placement_work,
 };
-pub(crate) use expand::{
-    blend_step_room, max_char_reach, max_outset, max_outset_enveloped, max_outset_reshaped, max_outset_turned, warp_image_pieces,
-};
+pub(crate) use expand::{blend_step_room, max_outset_reshaped};
+pub(crate) use expand::{expanded_clip_group, max_char_reach, max_outset, max_outset_enveloped, max_outset_turned, warp_image_pieces};
 #[cfg(test)]
 use mesh::grid_eval;
 pub use mesh::{

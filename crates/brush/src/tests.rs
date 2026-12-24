@@ -2378,8 +2378,9 @@ fn pen_driven_nib_outline_follows_the_curve_between_vertices() {
         all_points(n, &mut pts);
     }
     // Away from the round caps at the two ends, every outline point is `half` from the curve.
-    let middle = pts.iter().filter(|p| ((p.y - c.y).atan2(p.x - c.x).abs() - std::f64::consts::FRAC_PI_2).abs() <= 1.2);
-    let worst = middle.map(|p| ((p.distance(c) - (r + half)).abs()).min((p.distance(c) - (r - half)).abs())).fold(0.0, f64::max);
+    let middle: Vec<&Point> = pts.iter().filter(|p| ((p.y - c.y).atan2(p.x - c.x).abs() - std::f64::consts::FRAC_PI_2).abs() <= 1.2).collect();
+    assert!(!middle.is_empty(), "no outline between the caps, of {} points", pts.len());
+    let worst = middle.iter().map(|p| ((p.distance(c) - (r + half)).abs()).min((p.distance(c) - (r - half)).abs())).fold(0.0, f64::max);
     assert!(worst < 0.05, "an outline point strays {worst:.4} pt from the nib's reach");
 }
 
