@@ -605,6 +605,25 @@ fn layer_move_clears_areas_when_member_leaves() {
     assert!(red(&render(&s), 50, 30));
 }
 
+/// Collect in New Layer takes a member out of its Intertwine group as a row drag does: the member
+/// drops its areas, and the group left with one member is replaced by it.
+#[test]
+fn collecting_a_member_in_a_new_layer_settles_the_intertwine_it_leaves() {
+    let mut s = session();
+    let (g, a, b) = intertwined(&mut s);
+    arrange(&mut s, json!({"at": [50, 30]}));
+    assert!(has_areas(&s, a));
+    let layer = parent(&s, g).unwrap();
+    let undo = undo_len(&s);
+    let col = id_of(&s.execute("layer.collectInNew", &json!({"ids": [a.0]})).unwrap());
+    assert_eq!((kids(&s, layer), kids(&s, col)), (vec![b, col], vec![a]));
+    assert!(!has_areas(&s, a), "ordinary art again");
+    assert_eq!(undo_len(&s), undo + 1, "one undo step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(kids(&s, g), [a, b]);
+    assert!(has_areas(&s, a));
+}
+
 #[test]
 fn layer_move_between_intertwines_drops_old_areas() {
     let mut s = session();

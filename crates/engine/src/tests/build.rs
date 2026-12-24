@@ -7693,6 +7693,27 @@ fn layers_drag_out_of_a_live_paint_group_makes_its_faces_again() {
     assert_eq!(faces(&node(&s, g)).len(), 1);
 }
 
+/// Collect in New Layer makes a Live Paint group's faces again when one of its paths leaves, and
+/// refuses the group that holds those paths, as a row drag does.
+#[test]
+fn collecting_a_live_paint_path_in_a_new_layer_makes_the_faces_again() {
+    use vectorcraft_tools::builder::{faces, sources};
+    let mut s = session();
+    let g = live(&mut s);
+    let held = sources(&node(&s, g)).unwrap().clone();
+    let paths: Vec<NodeId> = held.children().unwrap().iter().map(|c| c.id).collect();
+    assert_eq!(faces(&node(&s, g)).len(), 3);
+    let before = s.doc().unwrap().doc.clone();
+    assert!(!crate::cmd::can_collect_in_new(s.doc().unwrap(), &[held.id]));
+    assert!(s.execute("layer.collectInNew", &json!({"ids": [held.id.0]})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    assert!(crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
+    let r = s.execute("layer.collectInNew", &json!({"ids": [paths[1].0]})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(paths[1]).map(|p| json!(p.0)), Some(r["id"].clone()));
+    assert_eq!(faces(&node(&s, g)).len(), 1, "one path bounds one face");
+}
+
 /// A path dragged from a Live Paint group's sources into the group itself stays among its paths,
 /// and the faces it bounds keep their paint, also when it is the group's only path.
 #[test]

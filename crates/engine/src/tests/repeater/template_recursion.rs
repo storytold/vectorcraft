@@ -291,6 +291,28 @@ fn commands_that_take_a_templates_only_source_into_a_new_object_are_refused() {
     assert!(!spec(&s, outer).expand(Some(doc)).is_empty());
 }
 
+/// The Layers panel does not offer Collect in New Layer for the row `layer.collectInNew` refuses: a
+/// Template Repeater's only source. It does once the Repeater has another source, and asking changes
+/// nothing.
+#[test]
+fn collect_in_new_layer_is_not_offered_for_a_templates_only_source() {
+    let mut s = session();
+    let [spare, art] = [50.0, 10.0].map(|side| rect(&mut s, 200.0, 0.0, side, side));
+    name(&mut s, art, "Tile");
+    tile_repeater(&mut s, &[spare, art]);
+    let before = s.doc().unwrap().doc.clone();
+    let offered = |s: &Session, id: NodeId| crate::cmd::can_collect_in_new(s.doc().unwrap(), &[id]);
+    assert!(!offered(&s, art));
+    assert!(offered(&s, spare), "the shape is not a source");
+    assert!(!crate::cmd::can_collect_in_new(s.doc().unwrap(), &[]), "no row");
+    assert_eq!(s.doc().unwrap().doc, before);
+    refused_by_template(&mut s, "layer.collectInNew", &json!({"ids": [art.0]}));
+
+    name(&mut s, spare, "Tile");
+    assert!(offered(&s, art));
+    s.execute("layer.collectInNew", &json!({"ids": [art.0]})).unwrap();
+}
+
 /// Taking the last original shape out of a Shaper Group removes the group once the edit is done, so
 /// the source goes with it.
 #[test]
@@ -311,6 +333,7 @@ fn taking_the_last_original_of_a_shaper_source_is_refused() {
     assert!(!spec(&s, outer).expand(Some(&s.doc().unwrap().doc)).is_empty());
 
     refused_by_template(&mut s, "layer.collectInNew", &json!({"ids": [second.0]}));
+    assert!(!crate::cmd::can_collect_in_new(s.doc().unwrap(), &[second]), "nor does the Layers panel offer it");
     refused_by_template(&mut s, "object.group", &json!({"ids": [second.0, outside.0]}));
     // The original is the top object, which leaves its place to become the mask or the envelope.
     refused_by_template(&mut s, "transparency.makeOpacityMask", &json!({"ids": [below.0, second.0]}));
