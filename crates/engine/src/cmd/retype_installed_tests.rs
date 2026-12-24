@@ -752,6 +752,27 @@ fn a_script_limits_the_installed_fonts_read_and_the_characters_compared() {
     assert_eq!((families, read, skipped), (vec![latin, TWO_SCRIPT_FAMILY.to_string()], 2, 0));
 }
 
+/// A family whose installed Regular has a Japanese name, and whose Bold, a Latin face without one,
+/// is loaded: a Japanese search still reads the Regular.
+#[test]
+fn a_loaded_latin_face_does_not_keep_a_japanese_one_of_its_family_out() {
+    use vectorcraft_text::test_fonts::{localized_font, named_copy};
+    const FAMILY: &str = "Retype Half Loaded";
+    let dir = vectorcraft_testkit::temp_dir("retype-installed-half-loaded");
+    let regular = localized_font(FAMILY, "半分ゴシック", "Regular", "RetypeHalfLoaded-Regular").unwrap();
+    std::fs::write(dir.join("RetypeHalfLoaded-Regular.ttf"), regular).unwrap();
+    let db = FontDb::with_font_dirs(vec![dir]);
+    let bold = named_copy(false, (FAMILY, "Bold", "Version 1.000", "RetypeHalfLoaded-Bold")).unwrap();
+    assert!(db.add_font(bold) > 0);
+    assert!(!db.loaded_faces().iter().any(|f| f.family == FAMILY && Script::Japanese.compares(f)));
+    // Both scripts have §.
+    let shapes = glyphs(&db, "§");
+    let refs: Vec<&BezPath> = shapes.iter().collect();
+    let found = super::search_listed(&db, &refs, 96, Some(Script::Japanese), &|_| true).unwrap();
+    let faces: Vec<(&str, &str)> = found.faces.iter().map(|f| (f.family.as_str(), f.style.as_str())).collect();
+    assert_eq!((faces, found.read, found.skipped), (vec![(FAMILY, "Regular")], 1, 0));
+}
+
 #[test]
 fn a_cancel_stops_the_search_between_files() {
     let (db, _) = installed("cancel-between", &["Retype Copy U", "Retype Copy V", "Retype Copy W"]);
@@ -841,7 +862,10 @@ fn what_a_search_found_is_handed_to_the_next_command_in_its_document() {
     let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
     s.execute("select.set", &json!({"ids": [id]})).unwrap();
     let uid = s.doc().unwrap().uid;
-    let handed = |doc| super::RetypeFound { traced: None, doc, installed: super::Installed { read: 7, skipped: 3, ..Default::default() } };
+    let handed = |doc| {
+        let installed = super::Installed { read: 7, skipped: 3, ..Default::default() };
+        super::RetypeFound { traced: None, doc, script: None, installed }
+    };
     // Taken instead of a search of the installed fonts, also with installed false.
     handed(uid).hand_in(&mut s);
     let r = s.execute("type.retypeFonts", &json!({"installed": false})).unwrap();
@@ -858,6 +882,34 @@ fn what_a_search_found_is_handed_to_the_next_command_in_its_document() {
     handed(uid).hand_in(&mut s);
     let _ = s.execute("type.retype", &json!({"installed": false}));
     assert!(s.retype_hand_off.is_none());
+}
+
+/// The installed fonts a search for one script reads are not those another one reads, so a command
+/// for another script takes the result handed in and does not use it.
+#[test]
+fn what_a_search_for_another_script_found_is_not_used() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let doc = s.doc().unwrap().uid;
+    let scripts = [(None, "all"), (Some(Script::Roman), "roman"), (Some(Script::Japanese), "japanese")];
+    for (searched, _) in scripts {
+        let hand_in = |s: &mut Session| {
+            let installed = super::Installed { read: 7, skipped: 3, ..Default::default() };
+            super::RetypeFound { traced: None, doc, script: searched, installed }.hand_in(s);
+        };
+        for (wanted, name) in scripts {
+            hand_in(&mut s);
+            let r = s.execute("type.retypeFonts", &json!({"installed": false, "script": name})).unwrap();
+            let expected = if searched == wanted { json!({"read": 7, "skipped": 3}) } else { json!({"read": 0, "skipped": 0}) };
+            assert_eq!(r["installed"], expected, "{searched:?} handed to {name}");
+            assert!(s.retype_hand_off.is_none(), "{searched:?} handed to {name}: taken");
+        }
+        // type.retype compares every script.
+        hand_in(&mut s);
+        assert_eq!(super::handed(&mut s, None).is_some(), searched.is_none(), "{searched:?}");
+    }
 }
 
 #[test]
@@ -1295,7 +1347,7 @@ fn what_is_handed_in_and_not_taken_can_be_dropped() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
     let doc = s.doc().unwrap().uid;
-    super::RetypeFound { traced: None, doc, installed: super::Installed::default() }.hand_in(&mut s);
+    super::RetypeFound { traced: None, doc, script: None, installed: super::Installed::default() }.hand_in(&mut s);
     assert!(s.retype_hand_off.is_some());
     super::RetypeFound::drop_handed(&mut s);
     assert!(s.retype_hand_off.is_none());

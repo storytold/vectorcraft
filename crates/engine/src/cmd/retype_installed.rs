@@ -733,13 +733,16 @@ struct Traced {
 pub struct RetypeFound {
     traced: Option<Traced>,
     doc: u64,
+    /// The script the search was limited to ([`RetypeSearch`]'s).
+    script: Option<Script>,
     installed: Installed,
 }
 
 impl RetypeFound {
     /// Hand its traced pieces and fonts to the next `type.retype` or `type.retypeFonts`, which compares the faces found as
-    /// its own search of the installed fonts would, in the document the search was made for. Any
-    /// such command takes it; one in another document compares only what is loaded.
+    /// its own search of the installed fonts would, in the document and for the script the search
+    /// was made for. Any such command takes it; one in another document or for another script
+    /// drops the fonts and searches as if nothing was handed in.
     pub fn hand_in(self, s: &mut Session) {
         s.retype_hand_off = Some(self);
     }
@@ -756,12 +759,13 @@ impl RetypeFound {
     }
 }
 
-/// What a search found for the active document of `s`, handed in for this command ([`RetypeFound`]).
-/// It is taken whatever the document, so it is used once.
-pub(super) fn handed(s: &mut Session) -> Option<Installed> {
+/// What a search limited to `script` (none for every one) found for the active document of `s`,
+/// handed in for this command ([`RetypeFound`]). A search for another script read other fonts, so
+/// its result is not used. It is taken whatever the document and script, so it is used once.
+pub(super) fn handed(s: &mut Session, script: Option<Script>) -> Option<Installed> {
     let found = s.retype_hand_off.take()?;
     let doc = s.doc().ok()?.uid;
-    (found.doc == doc).then_some(found.installed)
+    (found.doc == doc && found.script == script).then_some(found.installed)
 }
 
 /// Take traced shapes only for the same content, selection and threshold. A later command
@@ -905,7 +909,7 @@ impl RetypeSearch {
             })
             .transpose()?;
         if self.images.as_ref().is_some_and(|work| !work.installed) {
-            return Ok(RetypeFound { traced, doc: self.doc, installed: Installed::default() });
+            return Ok(RetypeFound { traced, doc: self.doc, script: self.script, installed: Installed::default() });
         }
         let picked = self.faces.get(db, self.script);
         let installed = if self.command == "type.retypeFonts" {
@@ -969,7 +973,7 @@ impl RetypeSearch {
             found.scanned = scanned;
             found
         };
-        Ok(RetypeFound { traced, doc: self.doc, installed })
+        Ok(RetypeFound { traced, doc: self.doc, script: self.script, installed })
     }
 }
 

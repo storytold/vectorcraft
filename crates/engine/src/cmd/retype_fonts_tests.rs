@@ -154,25 +154,6 @@ fn a_script_limits_the_fonts_and_the_characters_compared() {
     }
 }
 
-/// A search made for another script can hand in a font of that script. It is dropped, even for a
-/// shape that both scripts have: § here, which Source Sans 3 draws.
-#[test]
-fn handed_in_faces_of_another_script_are_not_listed() {
-    use vectorcraft_text::retype::Script;
-    let db = bundled();
-    let face = db.face("Source Sans 3", "Regular").unwrap();
-    assert!(Script::Roman.has('§') && Script::Japanese.has('§'));
-    let shape = db.outline(&face, face.glyph_for('§'));
-    let ranked = |script: Option<Script>| {
-        let handed = super::Installed { faces: vec![face.clone()], ..Default::default() };
-        let (ranked, found) = super::rank_fonts(db, vec![], &[&*shape], &[], script, false, Some(handed)).unwrap();
-        (ranked.iter().map(|r| r.face.id()).collect::<Vec<_>>(), found.faces.len())
-    };
-    assert_eq!(ranked(None), (vec![face.id()], 1));
-    assert_eq!(ranked(Some(Script::Roman)), (vec![face.id()], 1));
-    assert_eq!(ranked(Some(Script::Japanese)), (vec![], 0));
-}
-
 /// The families named first are one Latin family of as many styles as Retype compares faces, then a
 /// Japanese family. The fonts craft-fonts supplies for Japanese can follow it.
 #[test]

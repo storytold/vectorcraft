@@ -150,8 +150,8 @@ pub(super) fn listed_faces(db: &FontDb, d: &Document, script: Option<Script>) ->
 
 /// The fonts of `faces` whose glyphs match the outlined `shapes` and traced `letters`, unranked. With `search_installed` those of
 /// the installed fonts not loaded yet that match the outlines, for the places left of [`MAX_COUNT`] (loading the ones that
-/// match), with what that search read. With `handed` (what a search made off the UI thread found,
-/// [`super::installed::RetypeFound`]) its faces are ranked instead, and the installed fonts are not
+/// match), with what that search read. With `handed` (what a search for `script` made off the UI
+/// thread found, [`super::installed::RetypeFound`]) its faces are ranked instead, and the installed fonts are not
 /// read again. With `script`, only its characters are matched, in `faces` (already those of the
 /// script, [`listed_faces`]) and in the fonts of the script among the others.
 pub(super) fn rank_fonts(
@@ -161,12 +161,8 @@ pub(super) fn rank_fonts(
     letters: &[&BezPath],
     script: Option<Script>,
     search_installed: bool,
-    mut handed: Option<Installed>,
+    handed: Option<Installed>,
 ) -> Result<(Vec<Ranked>, Installed)> {
-    // A search for another command or script can hand in faces of other scripts.
-    if let (Some(script), Some(handed)) = (script, &mut handed) {
-        handed.faces.retain(|f| script.compares(f));
-    }
     // Whole outlined shapes keep exact matching. Traced letters use the same bounded near keys
     // and tolerance as Retype's image conversion.
     let wanted: BTreeSet<u64> = shapes.iter().chain(letters).filter_map(|s| shape_key(s)).collect();
@@ -291,7 +287,7 @@ fn retype_fonts_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
     let roots = super::selected_roots(s)?;
     let threshold = super::image::threshold_param(C, &Value::Null)?;
     let traced = super::installed::traced(s, &roots, threshold);
-    let handed = super::installed::handed(s);
+    let handed = super::installed::handed(s, script);
     let d = &s.doc()?.doc;
     let (pieces, truncated) = match traced {
         Some((pieces, truncated, _)) => (pieces, truncated),
