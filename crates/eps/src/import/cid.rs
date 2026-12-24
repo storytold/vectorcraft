@@ -43,6 +43,9 @@ const BASES: &str = "BFRange";
 
 /// The entries that hold a CIDFont's glyphs.
 const GLYPHS: [&str; 4] = ["GlyphData", "GlyphDirectory", "sfnts", "BuildGlyph"];
+/// The entry of a CIDFont from a FontSet that stands for its Compact Font Format data: a dictionary
+/// of its own, which scaled copies of the CIDFont share ([`Interp::cff`]).
+const CFF_DATA: &str = "CFFData";
 /// Longest registry or ordering string of a character collection that is read.
 const MAX_COLLECTION_NAME: usize = 64;
 /// Most names of CIDFonts looked for among the installed fonts for their character collection.
@@ -474,7 +477,7 @@ impl Interp<'_> {
             let name = f.get(&Key::name("CIDFontName")).or_else(|| f.get(&Key::name("FontName"))).and_then(super::text::font_name);
             (f.get(&Key::name("CIDSystemInfo")).and_then(collection), name)
         };
-        if self.cff.iter().any(|(k, _)| k.same(font)) {
+        if self.cff_of(font).is_some() {
             return Ok(None);
         }
         let table = match own {
@@ -649,11 +652,20 @@ impl Interp<'_> {
             d.insert(Key::name("CIDFontType"), Obj::Int(0));
             d.insert(Key::name("FontType"), Obj::Int(9));
             d.insert(Key::name("FontMatrix"), matrix_obj(craft_geom::Affine::scale(1.0 / upem)));
-            let d = DictRef::new(d);
-            self.instances(&Obj::name("CIDFont"))?.borrow_mut().insert(Key::name(&name), Obj::Dict(d.clone()));
-            self.cff.push((d, Rc::new(Cff::new(data.clone(), index))));
+            let key = DictRef::new(Dict::new());
+            d.insert(Key::name(CFF_DATA), Obj::Dict(key.clone()));
+            self.instances(&Obj::name("CIDFont"))?.borrow_mut().insert(Key::name(&name), Obj::Dict(DictRef::new(d)));
+            self.cff.push((key, Rc::new(Cff::new(data.clone(), index))));
         }
         Ok(())
+    }
+
+    /// The Compact Font Format data of CIDFont `font`, when it is from a FontSet or is a copy of
+    /// one that is.
+    fn cff_of(&self, font: &DictRef) -> Option<Rc<Cff>> {
+        let f = font.borrow();
+        let Some(Obj::Dict(key)) = f.get(&Key::name(CFF_DATA)) else { return None };
+        self.cff.iter().find(|(k, _)| k.same(key)).map(|(_, c)| c.clone())
     }
 
     /// The mappings of CMap dictionary `d` (read once while it stays the same).
@@ -761,7 +773,7 @@ impl Interp<'_> {
     /// FDArray dictionary's `Private` dictionary, in the FDArray dictionary's glyph space under
     /// the CIDFont's; its width in the CIDFont's glyph space.
     fn cid_type0(&mut self, font: &DictRef, cid: u32) -> Res<Option<(BezPath, f64)>> {
-        if let Some(cff) = self.cff.iter().find(|(k, _)| k.same(font)).map(|(_, c)| c.clone()) {
+        if let Some(cff) = self.cff_of(font) {
             self.spend(64)?;
             let read = cff.gids_read().is_some();
             let glyph = cff.glyph(cid);

@@ -378,7 +378,8 @@ impl Interp<'_> {
                     self.pop_matrix()?
                 };
                 let font = self.pop_dict()?;
-                self.push(Obj::Dict(transformed(&font, m)))?;
+                let scaled = self.transformed(&font, m)?;
+                self.push(Obj::Dict(scaled))?;
             }
             SetFont => {
                 let font = self.pop_dict()?;
@@ -391,7 +392,7 @@ impl Interp<'_> {
                 };
                 let k = self.pop()?;
                 let font = self.find_font(&k)?;
-                self.g.font = Some(transformed(&font, m));
+                self.g.font = Some(self.transformed(&font, m)?);
             }
             CurrentFont => {
                 let font = match self.g.font.clone() {
@@ -1773,15 +1774,18 @@ impl Interp<'_> {
     }
 
     /// `cshow`'s procedure `proc` run for each code of type `named` in composite font `root`, with
-    /// the code's last byte and its width (PLRM 3rd ed., `cshow`). While it runs the CIDFont is the
-    /// current font and `rootfont` gives `root`; a show operator in the CIDFont shows the code's
-    /// character, whatever its string (see [`Self::named_cid_type`]). The current font is restored
-    /// when the procedure completes.
+    /// the code's last byte and its width (PLRM 3rd ed., `cshow`). While it runs the CIDFont, at the
+    /// size the composite font sets it, is the current font and `rootfont` gives `root`; a show
+    /// operator in the CIDFont shows the code's character (see [`Self::named_cid_type`]). The
+    /// current font is restored when the procedure completes.
     fn named_cshow(&mut self, named: NamedCid, proc: &Obj, root: Option<DictRef>) -> Res {
         let Some(composite) = root.clone() else { return Ok(()) };
         let dep = named.font.borrow().get(&Key::name("FDepVector")).and_then(|v| v.items()?.get(0));
         let selected = match dep {
-            Some(Obj::Dict(d)) => d,
+            Some(Obj::Dict(d)) => {
+                let outer = font_matrix(&named.font.borrow(), 1.0);
+                self.transformed(&d, outer)?
+            }
             _ => named.font.clone(),
         };
         let mut chars = named.codes.text.chars();
@@ -1814,19 +1818,7 @@ impl Interp<'_> {
             self.push(Obj::Int(i64::from(g.last())))?;
             self.push_num(v.x)?;
             self.push_num(v.y)?;
-            // Scaling the descendant copies its dictionary for every character: charged by its
-            // size, so a huge font dictionary in a loop runs out of the budget.
-            let entries = g.font.borrow().len();
-            self.spend(entries as u64)?;
-            // Without a matrix, a Type 42 font or a Type 2 CIDFont is in ems, as `composite_glyph`
-            // and `cid_glyph_at` draw it.
-            let selected = {
-                let f = g.font.borrow();
-                let default = if units(&f) == 1.0 { 1.0 } else { 0.001 };
-                let mut d = f.clone();
-                d.insert(Key::name("FontMatrix"), matrix_obj(g.outer * font_matrix(&f, default)));
-                DictRef::new(d)
-            };
+            let selected = self.transformed(&g.font, g.outer)?;
             self.cshow = Some(CShowFont { selected: selected.clone(), root: composite.clone(), code: None, mapped: Some(g.clone()) });
             self.g.font = Some(selected);
             let go = self.body(proc);
@@ -1836,6 +1828,23 @@ impl Interp<'_> {
             }
         }
         Ok(())
+    }
+
+    /// A copy of `font` scaled or transformed by `m`: what `scalefont` and `makefont` make, and a
+    /// composite font's descendant at the size a composite font of matrix `m` sets it.
+    fn transformed(&mut self, font: &DictRef, m: Affine) -> Res<DictRef> {
+        // The program may scale a font for every string or character and keep each copy: charged
+        // by the dictionary's size, so a huge one in a loop runs out of the budgets.
+        let entries = font.borrow().len();
+        self.spend(entries as u64)?;
+        self.alloc(font_bytes(font))?;
+        let f = font.borrow();
+        // Without a matrix, a Type 42 font or a Type 2 CIDFont is in ems, as `composite_glyph` and
+        // `cid_glyph_at` draw it.
+        let default = if units(&f) == 1.0 { 1.0 } else { 0.001 };
+        let mut d = f.clone();
+        d.insert(Key::name("FontMatrix"), matrix_obj(m * font_matrix(&f, default)));
+        Ok(DictRef::new(d))
     }
 
     /// How far codes `codes` of type `named` move the current point (user space) when
@@ -1967,11 +1976,9 @@ impl Interp<'_> {
         // Set as type in the descendant's font, under the composite font's matrix.
         let c = g.name.as_deref().map_or_else(|| code_char(&g.font.borrow(), g.code), |n| named_char(0, n).unwrap_or('\u{2022}'));
         let Ok(byte) = u8::try_from(u32::from(c)) else { return Ok(Vec2::ZERO) };
-        // Scaling the descendant copies its dictionary for every character: charged by its size,
-        // so a huge font dictionary shown in a loop runs out of the budget.
-        let entries = g.font.borrow().len();
-        self.spend(entries as u64)?;
-        let saved = self.g.font.replace(transformed(&g.font, g.outer));
+        let sized = self.transformed(&g.font, g.outer)?;
+        let held = font_bytes(&g.font);
+        let saved = self.g.font.replace(sized);
         let r = match paint {
             Draw::Fill => {
                 self.g.cur = Some(self.xf() * at);
@@ -1984,6 +1991,8 @@ impl Interp<'_> {
             Draw::No => self.set_type(&[byte], at).map(|t| t.2),
         };
         self.g.font = saved;
+        // The copy goes with the character.
+        self.unalloc(held);
         r
     }
 
@@ -2404,12 +2413,9 @@ pub(super) fn named_char(code: u8, name: &str) -> Option<char> {
     crate::latin::glyph(code, name)
 }
 
-/// A font scaled or transformed by `m` (`scalefont`, `makefont`).
-fn transformed(font: &DictRef, m: Affine) -> DictRef {
-    let mut d = font.borrow().clone();
-    let fm = d.get(&Key::name("FontMatrix")).and_then(|o| o.items().and_then(|i| matrix_of(&i.borrow()))).unwrap_or(Affine::scale(0.001));
-    d.insert(Key::name("FontMatrix"), matrix_obj(m * fm));
-    DictRef::new(d)
+/// The memory a copy of font dictionary `font` takes.
+fn font_bytes(font: &DictRef) -> usize {
+    font.borrow().len().saturating_mul(std::mem::size_of::<(Key, Obj)>())
 }
 
 /// The character a glyph name stands for (`A`, `space`, `uni20AC`), else a bullet.

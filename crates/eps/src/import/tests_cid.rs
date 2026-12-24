@@ -456,6 +456,31 @@ fn cff_fontsets_draw_their_cidfonts_glyphs() {
     assert!((tri.x0 - 40.0).abs() < 0.01 && (tri.width() - 25.0).abs() < 0.01 && (tri.height() - 20.0).abs() < 0.01, "{tri:?}");
 }
 
+/// A scaled copy of a CIDFont from a FontSet keeps its glyphs: one `scalefont` makes, and the
+/// current font of a `cshow` procedure, over a CMap with CIDs and over a predefined one.
+#[test]
+fn scaled_copies_of_a_cff_cidfont_keep_its_glyphs() {
+    let data = cid_cff();
+    let set = [
+        b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n".to_vec(),
+        format!("/FontSetInit /ProcSet findresource begin\n/CffCID {} StartData ", data.len()).into_bytes(),
+        data,
+        b"\nend\n".to_vec(),
+    ]
+    .concat();
+    let again = "pop pop pop /Y /Identity-H [currentfont] composefont 50 scalefont setfont 10 20 moveto <0001> show";
+    for body in [
+        "/X /Identity-H [/CffCID /CIDFont findresource 50 scalefont] composefont setfont 10 20 moveto <0001> show".to_string(),
+        format!("/X /Identity-H [/CffCID] composefont setfont {{{again}}} <0007> cshow"),
+        format!("/X /90ms-RKSJ-H [/CffCID] composefont setfont {{{again}}} <41> cshow"),
+    ] {
+        let r = import(&[set.clone(), format!("{body}\nshowpage\n%%EOF\n").into_bytes()].concat()).unwrap();
+        let p = paths(&r);
+        assert_eq!(p.len(), 1, "{body}: {p:?} {:?}", r.warnings);
+        assert!((p[0].x0 - 15.0).abs() < 0.01 && (p[0].width() - 20.0).abs() < 0.01 && (p[0].height() - 25.0).abs() < 0.01, "{body}: {p:?}");
+    }
+}
+
 /// Damaged FontSet data (each byte of the CFF data changed, in turn) is read as fonts or as
 /// nothing, never a crash.
 #[test]
@@ -1062,6 +1087,40 @@ fn missing_cidfonts_take_every_show_operator() {
     check(&format!("{set} [ {{pop pop}} <0cd40022> cshow ] dup length 2 eq exch dup 0 get 16#d4 eq exch 1 get 16#22 eq and and"));
     let r = super::tests::read(&format!("{set} 10 20 moveto {{pop pop ( ) dup 0 4 -1 roll put show}} <0cd40e8a> cshow"));
     assert_eq!(plain_texts(&r).concat(), "日本");
+}
+
+/// A `cshow` procedure sees a CIDFont the file only names at the size the composite font sets it,
+/// over an Identity CMap and a predefined one, and a show in it still sets type of that size.
+#[test]
+fn cshow_over_a_missing_cidfont_sees_it_at_its_drawn_scale() {
+    for (cmap, code, byte) in [("Identity-H", "0cd4", "d4"), ("90ms-RKSJ-H", "93fa", "fa")] {
+        let set = format!("/X /{cmap} [/Ryumin-Light] composefont 20 scalefont setfont");
+        check(&format!("{set} {{pop pop pop currentfont /FontMatrix get 0 get /m exch def}} <{code}> cshow m 0.02 sub abs 0.0001 lt"));
+        // The descendant itself keeps its matrix.
+        check(&format!("{set} {{pop pop pop}} <{code}> cshow currentfont /FDepVector get 0 get /FontMatrix get 0 get 0.001 sub abs 0.00001 lt"));
+        let r = super::tests::read(&format!("{set} 10 20 moveto {{pop pop pop <{byte}> show}} <{code}> cshow"));
+        assert_eq!(plain_texts(&r), ["日"], "{cmap}");
+        let size = texts(&r)[0].runs[0].style.size;
+        assert!((size - 20.0).abs() < 0.01, "{cmap}: {size}");
+    }
+}
+
+/// The copy of a font's dictionary that scaling it makes counts as memory, for `scalefont`,
+/// `makefont` and `selectfont` and for the current font of a `cshow` procedure: here all but 4 MiB
+/// of the memory budget is used first, which the program without the copies stays within.
+#[test]
+fn scaled_copies_of_a_font_count_against_the_memory_budget() {
+    let set = "/F 4010 dict def F begin /FontType 9 def /CIDFontType 0 def /CIDFontName /Ryumin-Light def /FontMatrix [0.001 0 0 0.001 0 0] def end \
+               0 1 3999 { F exch dup put } for /Big F definefont pop /X /Identity-H [F] composefont setfont \
+               255 { 4194304 string pop } repeat";
+    let full = |body: &str| {
+        let r = super::tests::read(&format!("0 0 10 10 rectfill {set} 100 {{ {body} }} repeat"));
+        r.warnings.iter().any(|w| w.contains("too much memory"))
+    };
+    assert!(!full("F pop"));
+    for body in ["F 2 scalefont pop", "F [2 0 0 2 0 0] makefont pop", "/Big 2 selectfont", "/X findfont setfont {pop pop pop} <0022> cshow"] {
+        assert!(full(body), "{body}");
+    }
 }
 
 /// A composite font over a CIDFont the file carries and one it only names: each character in its
