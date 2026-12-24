@@ -328,10 +328,12 @@ fn quit_without_waiting_does_not_cut_a_font_write_short() {
         background::wait_awaited_within(&mut app, std::time::Duration::ZERO);
         let waited = background::ON_WAIT.take().is_none();
         assert_eq!((waited, app.background.idle()), (writes, writes), "the quit waits for the write only");
-        if !writes {
+        if writes {
+            assert_eq!(reported.try_recv(), Ok(true), "the write ended before the quit went on");
+        } else {
             release.send(()).unwrap();
+            assert_eq!(reported.recv(), Ok(false), "the font store is not written");
         }
-        assert_eq!(reported.recv(), Ok(writes), "whether the font store is written");
     }
 }
 
