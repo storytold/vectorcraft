@@ -1,9 +1,9 @@
 //! Tests for Pathfinder panel › Trap (`object.pathfinder.trap`).
 
-use craft_geom::Rect;
+use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
-use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Node, NodeKind};
+use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::{AppearanceItem, CharStyle, FillLayer, Node, NodeKind, TextObject};
 
 use crate::*;
 
@@ -201,6 +201,92 @@ fn hidden_objects_inside_a_selected_group_make_no_traps() {
     s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
     let r = s.execute("object.pathfinder.trap", &json!({"thickness": 4, "tintReduction": 100})).unwrap();
     assert_eq!(traps(&s, &r).len(), 1);
+}
+
+fn set_fill(s: &mut Session, id: NodeId, paint: Paint) {
+    s.edit("fill", |d, _| {
+        if let Some(n) = d.node_mut(id) {
+            n.appearance.set_fill(paint);
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A gradient from a light yellow to yellow, fitted to its object on each render.
+fn light_ramp() -> GradientPaint {
+    let stops = vec![GradientStop::new(0.0, Color::cmyk(0.0, 0.0, 0.4, 0.0)), GradientStop::new(1.0, YELLOW)];
+    GradientPaint::new(Gradient::new(GradientKind::Linear, stops))
+}
+
+#[test]
+fn a_gradient_goes_on_into_the_trap_at_its_place_in_the_object() {
+    let (mut s, a, _) = abutting();
+    let ramp = light_ramp();
+    set_fill(&mut s, a, Paint::Gradient(Box::new(ramp.clone())));
+    let before = s.doc().unwrap().doc.clone();
+    let r = s.execute("object.pathfinder.trap", &json!({"thickness": 2, "tintReduction": 100})).unwrap();
+    let t = traps(&s, &r);
+    assert_eq!(t.len(), 1);
+    let bb = t[0].geometric_bounds().unwrap();
+    assert!(near(bb.x0, 50.0) && near(bb.x1, 52.0), "2 pt into the blue: {bb:?}");
+    let want = GradientPaint { geom: Some(ramp.resolve(Rect::new(0.0, 0.0, 50.0, 40.0))), ..ramp };
+    assert_eq!(t[0].appearance.fill_paint(), Paint::Gradient(Box::new(want)));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+#[test]
+fn a_gradient_on_type_goes_on_where_the_type_shows_it() {
+    let (mut s, _, b) = abutting();
+    let ramp = light_ramp();
+    let style = CharStyle { fill: Paint::Gradient(Box::new(ramp.clone())), stroke: Paint::None, size: 24.0, ..Default::default() };
+    let text = TextObject::point(Point::new(70.0, 30.0), "H", style);
+    let id = s
+        .edit("type", |d, _| {
+            let id = d.alloc_id();
+            d.insert_beside(vec![(b, vec![Node::new(id, NodeKind::Text(Box::new(text)))])], false)?;
+            Ok(id)
+        })
+        .unwrap();
+    s.execute("select.set", &json!({"ids": [b.0, id.0]})).unwrap();
+    let r = s.execute("object.pathfinder.trap", &json!({"thickness": 1, "tintReduction": 100})).unwrap();
+    let t = traps(&s, &r);
+    assert_eq!(t.len(), 1);
+    let NodeKind::Text(text) = node(&s, id).kind else { panic!("type stays type") };
+    let mut want = ramp;
+    want.pin(text.local_bounds());
+    want.transform(text.xf);
+    assert_eq!(t[0].appearance.fill_paint(), Paint::Gradient(Box::new(want)), "placed in the document, not in the type's own space");
+}
+
+#[test]
+fn a_pattern_goes_on_into_the_trap_at_the_tint_as_its_opacity() {
+    let (mut s, _, b) = abutting();
+    let fill = Paint::Pattern { pattern: "Dots".into(), xf: Affine::translate((3.0, 4.0)) };
+    set_fill(&mut s, b, fill.clone());
+    let r = s.execute("object.pathfinder.trap", &json!({"thickness": 2, "tintReduction": 25})).unwrap();
+    let t = traps(&s, &r);
+    assert_eq!(t.len(), 1);
+    let bb = t[0].geometric_bounds().unwrap();
+    assert!(near(bb.x0, 48.0) && near(bb.x1, 50.0), "2 pt into the yellow: {bb:?}");
+    let made = t[0].appearance.fill().unwrap();
+    assert_eq!((&made.paint, made.opacity, made.overprint), (&fill, 0.25, true));
+}
+
+#[test]
+fn a_hidden_fill_on_top_is_not_the_one_that_spreads() {
+    let (mut s, a, _) = abutting();
+    s.edit("hidden fill", |d, _| {
+        if let Some(n) = d.node_mut(a) {
+            let hidden = FillLayer { visible: false, ..FillLayer::new(Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY }) };
+            n.appearance.items.push(AppearanceItem::Fill(hidden));
+        }
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute("object.pathfinder.trap", &json!({"thickness": 2, "tintReduction": 100})).unwrap();
+    assert_eq!(traps(&s, &r)[0].appearance.fill_paint().color(), Some(YELLOW));
 }
 
 #[test]

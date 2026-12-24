@@ -122,7 +122,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Trap…",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), thickness?: pt 0.01..5000 (0.25; how far the lighter colour reaches into the darker one across vertical edges), heightWidth?: % 1..1000 (100; the reach across horizontal edges as a percentage of the vertical one), tintReduction?: % 0..100 (40; the trap paints the lighter colour at this percentage of its tint), trapsWithProcessColor?: bool (false; a swatch (spot) colour's trap is painted with its CMYK process equivalent), reverseTraps?: bool (false; the darker colour spreads into the lighter one, except a rich black), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} adds overprinting traps where the selected objects' visible areas of different solid colours meet (a compound shape as its area; a group, layer or compound shape with a live Pathfinder effect as the shapes the effect leaves), grouped directly above the topmost selected object and selected; the objects stay as they are → {ids, warning?: a stroke outline was too complex to trim}",
+            "{ids?: [id…] (selected first; default: the selection), thickness?: pt 0.01..5000 (0.25; how far the lighter colour reaches into the darker one across vertical edges), heightWidth?: % 1..1000 (100; the reach across horizontal edges as a percentage of the vertical one), tintReduction?: % 0..100 (40; the trap paints the lighter colour at this percentage of its tint), trapsWithProcessColor?: bool (false; a swatch (spot) colour's trap is painted with its CMYK process equivalent), reverseTraps?: bool (false; the darker colour spreads into the lighter one, except a rich black), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} adds overprinting traps where the selected objects' visible areas of different fills meet (solid colours, gradients, which count as their average color along the shared edge, and patterns, which spread into the color or gradient next to them; not freeform or contour gradients; a compound shape as its area; a group, layer or compound shape with a live Pathfinder effect as the shapes the effect leaves), grouped directly above the topmost selected object and selected; the objects stay as they are → {ids, warning?: a stroke outline was too complex to trim}",
             has_selection,
             trap
         ),
@@ -1847,9 +1847,30 @@ fn trap(s: &mut Session, p: &Value) -> Result<Value> {
     with_trim_param(s, p, "object.pathfinder.trap", |s| trap_with_trim(s, p))
 }
 
+/// The fill of leaf `n` as Trap takes it: its top one that paints, in document space (type keeps the
+/// place of its gradients and patterns in its own).
+fn trap_fill(n: &Node) -> Paint {
+    let painting = |i: &AppearanceItem| match i {
+        AppearanceItem::Fill(f) if f.visible && !f.paint.is_none() => Some(f.paint.clone()),
+        _ => None,
+    };
+    let mut paint = style_of(n).appearance.items.iter().rev().find_map(painting).unwrap_or(Paint::None);
+    if let NodeKind::Text(t) = &n.kind {
+        match &mut paint {
+            Paint::Gradient(g) => {
+                g.pin(t.local_bounds());
+                g.transform(t.xf);
+            }
+            Paint::Pattern { xf, .. } => *xf = t.xf * *xf,
+            Paint::None | Paint::Solid { .. } => {}
+        }
+    }
+    paint
+}
+
 /// [`trap`] using the current trimming setting for the shapes that live effects draw.
 fn trap_with_trim(s: &mut Session, p: &Value) -> Result<Value> {
-    use vectorcraft_render::effects::trap::{TRAP_LABEL, TrapOptions, TrapSource, trap_appearance, try_traps};
+    use vectorcraft_render::effects::trap::{TRAP_LABEL, TrapOptions, TrapSource, can_trap, trap_appearance, try_traps};
     const ID: &str = "object.pathfinder.trap";
     let mut q = p.clone();
     if let Some(t) = length_given(p, "thickness", ID)? {
@@ -1880,14 +1901,14 @@ fn trap_with_trim(s: &mut Session, p: &Value) -> Result<Value> {
         for id in &roots {
             shown_pf_leaves(d, d.node(*id).ok_or(EngineError::NoNode(*id))?, &mut leaves);
         }
-        let shape = |l: &Node| node_path(l).map(|(path, rule)| TrapSource { path, rule, fill: style_of(l).appearance.fill_paint() });
+        let shape = |l: &Node| node_path(l).map(|(path, rule)| TrapSource { path, rule, fill: trap_fill(l) });
         let sources: Vec<TrapSource> = leaves.iter().filter_map(shape).collect();
         if sources.is_empty() && roots.iter().any(|id| d.node(*id).is_some_and(|n| effect_leaves_nothing(d, n))) {
             let label = "Trap";
             return Err(EngineError::Other(format!("{label}: the Pathfinder effects of the selected art leave nothing")));
         }
-        if sources.iter().filter(|s| s.fill.color().is_some()).count() < 2 {
-            return Err(EngineError::Other("Trap: select two or more objects filled with solid colours".into()));
+        if sources.iter().filter(|s| can_trap(&s.fill)).count() < 2 {
+            return Err(EngineError::Other("Trap: select two or more objects filled with colors, gradients or patterns".into()));
         }
         let Some(made) = try_traps(&sources, &options) else {
             return Err(EngineError::Other(format!(
@@ -1901,7 +1922,7 @@ fn trap_with_trim(s: &mut Session, p: &Value) -> Result<Value> {
         let mut children = Vec::with_capacity(made.len());
         for piece in made {
             let mut n = shape_node(d, piece.path, None);
-            n.appearance = trap_appearance(piece.paint).into();
+            n.appearance = trap_appearance(piece.paint, piece.opacity).into();
             children.push(Arc::new(n));
         }
         let gid = d.alloc_id();

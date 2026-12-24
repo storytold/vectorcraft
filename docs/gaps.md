@@ -1156,8 +1156,9 @@ objects' visible areas of different solid colours meet, an overprinting strip of
 darker one (Reverse Traps: the other way, but not a rich black), with Thickness, Height/Width, Tint Reduction and
 Traps with Process Color, and in the effect Precision and Remove Redundant Points. The panel's Trap is one undo
 step and groups the traps above the topmost selected object. Effect › Pathfinder is complete (13/13); the Live
-vector effects missing list no longer names Hard Mix, Soft Mix or Trap. Left: gradient and pattern fills don't
-trap, and the defaults (0.25 pt, 100%, 40%) are VectorCraft's own, the pages give none. Tests:
+vector effects missing list no longer names Hard Mix, Soft Mix or Trap. Gradient and pattern fills trap too, by
+VectorCraft's own rules (`docs/mcp.md`). Left: freeform and contour gradients don't trap, and
+the defaults (0.25 pt, 100%, 40%) are VectorCraft's own, the pages give none. Tests:
 `crates/engine/src/tests/trap.rs`, `crates/effects/src/trap.rs`, craft-libs' `crates/pathops/src/trap.rs`.
 
 ## Revision history

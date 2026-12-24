@@ -71,6 +71,26 @@ fn trap_effect_adds_an_overprinting_strip_above_the_members() {
     assert_eq!(fill.paint.color(), Some(yellow));
 }
 
+/// A member filled with a gradient traps too: the strip is painted with the gradient as it is
+/// placed on the member.
+#[test]
+fn trap_effect_spreads_a_gradient_from_its_member() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let stops = vec![GradientStop::new(0.0, Color::cmyk(0.0, 0.0, 0.4, 0.0)), GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 1.0, 0.0))];
+    let paint = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+    let mut light = (*sq(1, 0.0, Color::WHITE)).clone();
+    light.appearance.set_fill(Paint::Gradient(Box::new(paint.clone())));
+    let mut g = Node::group(NodeId(10), vec![Arc::new(light), sq(2, 10.0, Color::cmyk(1.0, 0.6, 0.0, 0.0))]);
+    let params = serde_json::json!({"thickness": 1.0, "tintReduction": 100});
+    g.appearance.effects.push(Effect { id: crate::trap::TRAP.into(), params, visible: true });
+    let out = pathfinder_children(None, &g, None).unwrap();
+    assert_eq!(out.len(), 3, "both squares and one trap");
+    let fill = out[2].appearance.fill().unwrap();
+    assert!(fill.overprint);
+    let want = GradientPaint { geom: Some(paint.resolve(Rect::new(0.0, 0.0, 10.0, 10.0))), ..paint };
+    assert_eq!(fill.paint, Paint::Gradient(Box::new(want)));
+}
+
 /// Trap takes each member's top fill that paints: a hidden fill on top is skipped, and a member
 /// whose only fill is hidden does not take part.
 #[test]
