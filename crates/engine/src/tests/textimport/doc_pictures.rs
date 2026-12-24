@@ -345,9 +345,9 @@ fn pictures_of_a_doc_that_cant_be_read_are_left_out() {
     assert_eq!((t.plain_text(), warnings), (format!("a{ART}b"), vec![]));
 }
 
-/// A picture that is cropped away shows nothing in the document, so it is left out without a warning
-/// whether its file is in the document, linked or missing. A linked or missing one that shows any
-/// part has the warning.
+/// A picture whose crop leaves less than a thousandth of its image is left out without a warning,
+/// whether its file is in the document, linked or missing. With a larger part left, a linked or
+/// missing one has its warning.
 #[test]
 fn a_picture_of_a_doc_cropped_away_is_left_out_without_a_warning() {
     // Half of the picture is cut from its top, and `bottom` from its bottom.
@@ -362,8 +362,11 @@ fn a_picture_of_a_doc_cropped_away_is_left_out_without_a_warning() {
         (linked, "ab".to_string(), vec![LINKED.to_string()]),
         (missing, "ab".to_string(), vec![DAMAGED.to_string()]),
     ] {
-        let (t, none) = place(&mut s, &letter("a\u{1}b\r", &[picture(0x8000)]));
-        assert_eq!((t.plain_text().as_str(), none), ("ab", vec![]));
+        // Nothing is left of its height, or 0.05% is.
+        for bottom in [0x8000, 0x7FE0] {
+            let (t, none) = place(&mut s, &letter("a\u{1}b\r", &[picture(bottom)]));
+            assert_eq!((t.plain_text().as_str(), none), ("ab", vec![]), "{bottom:#x}");
+        }
         let (t, found) = place(&mut s, &letter("a\u{1}b\r", &[picture(0x4000)]));
         assert_eq!((t.plain_text(), found), (part, warnings));
     }

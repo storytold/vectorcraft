@@ -29,7 +29,7 @@ use craft_cfb::CompoundFile;
 use flate2::read::ZlibDecoder;
 use vectorcraft_doc::cancel;
 
-use super::super::docx::pictures::{Drawings, LeftOut, Limits, MAX_PICTURE, kept_crop};
+use super::super::docx::pictures::{Drawings, LeftOut, Limits, MAX_PICTURE, unless_cropped};
 use super::super::pictures::{Picture, Pictures, Source};
 use super::{bytes_at, u16_at, u32_at};
 
@@ -73,7 +73,7 @@ const GROUP_SHAPE_BOOLEANS: u16 = 0x03BF;
 const BLIP_PROPERTIES: [u16; 8] = [PIB, 0x010F, 0x0186, 0x01C5, 0x0545, 0x0585, 0x05C5, 0x0605];
 
 /// What a picture character shows: the number of its picture, or why it is left out. None: nothing
-/// is missed (a hidden picture, or one that is all cropped away), or it is a drawn shape.
+/// is missed (a hidden picture, or one that is cropped away), or it is a drawn shape.
 type Found = Option<Result<usize, LeftOut>>;
 
 /// The inline pictures read from a document so far.
@@ -144,9 +144,7 @@ impl<'a> Inline<'a> {
             return None;
         }
         let Some(blip) = shape.blip else {
-            // One that is cropped away shows nothing in the document, so it has no warning.
-            let why = if shape.linked { LeftOut::Linked } else { LeftOut::Unreadable };
-            return kept_crop(shape.picture.crop).map(|_| Err(why));
+            return unless_cropped(shape.picture.crop, if shape.linked { LeftOut::Linked } else { LeftOut::Unreadable });
         };
         // The name its notes give it.
         let name = format!("image{}", self.found.len() + 1);

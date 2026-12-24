@@ -17467,7 +17467,7 @@ after it can still be placed. An `.emz` or `.wmz` file in a picture follows the 
 is placed from its embedded copy. A hidden picture, or one in hidden or deleted text or in a field's instructions, is
 left out without a warning of its own. A picture whose shape has more than 256 records is left out as damaged, whatever
 its size. So is one whose file is past the first 256 after the shape, except that one that is linked as well is left out
-as linked. A document last saved with fast save places as it was
+as linked, and one whose crop leaves less than a thousandth of the image has no warning. A document last saved with fast save places as it was
 last saved, with the formatting its piece table gives the changed text. Documents saved by Word 6.0 or Word 95 and encrypted or password-protected documents
 are refused, and so are a stream of text or formatting larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
 16,384 pages of properties, 100,000 runs of character or of paragraph properties, 16 MiB of properties in its styles,
