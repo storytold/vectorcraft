@@ -42,6 +42,11 @@ pub(super) fn too_large((w, h): (u32, u32)) -> String {
 /// The warning for an image whose placement cannot be written.
 pub(super) const UNWRITABLE_IMAGE: &str = "an image couldn't be written and is missing from the picture";
 
+/// The warning for opacity mask art past [`MAX_COORD`]: the masked object is left out, as the mask
+/// without that art would hide other parts of it.
+pub(super) const UNWRITABLE_MASK_ART: &str =
+    "art in an opacity mask is too large or too far away to write, and the object with that mask is missing from the picture";
+
 impl<'a> Exporter<'a> {
     /// An exporter of `doc` writing images as `set` says; layers whose Print option is off are
     /// left out.

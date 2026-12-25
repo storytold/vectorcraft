@@ -73,7 +73,8 @@ pub(crate) struct Exporter<'a> {
     warnings: Vec<String>,
     /// The images made so far (`None`: left out), by what they were made from.
     images: HashMap<images::ImageKey, Option<Image>>,
-    /// `Some` while opacity mask art is written: whether an image in it was left out.
+    /// `Some` while opacity mask art is written: whether an image in it was left out, or other art
+    /// past the coordinates a file holds ([`Exporter::past_limits`]).
     image_left_out: Option<bool>,
     /// While a part a clipping path paints is drawn: the opacity masks its parts share
     /// ([`vectorcraft_doc::OpacityMask::shared_by`]). Empty while mask art is drawn.

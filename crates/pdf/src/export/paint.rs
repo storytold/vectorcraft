@@ -3,11 +3,11 @@ use std::borrow::Cow;
 use vectorcraft_effects::contour::ContourRaster;
 
 use super::entry::MAX_PDF14_REAL;
-use super::exporter::{MAX_COORD, MAX_FIELD_PX, MAX_GRADIENT_PX, blend, color, ctm, in_range, norm, q, to_path, writable, xf};
+use super::exporter::{MAX_COORD, MAX_FIELD_PX, MAX_GRADIENT_PX, UNWRITABLE_MASK_ART, blend, color, ctm, in_range, norm, q, to_path, writable, xf};
 use super::nodes::PaintOverprint;
 use super::{
-    Affine, BlendMode, Color, Exporter, GradientKind, LinearGradient, Paint, RadialGradient, Rect, SepColor, SeparationColorant, SeparationSpace,
-    Shape, Size, SpreadMethod, Stop, Surface, SweepGradient, SymbolBoxes, Vec2, cmyk, krilla, rgb,
+    Affine, AppearanceItem, BezPath, BlendMode, Color, Exporter, GradientKind, LinearGradient, Paint, Path, RadialGradient, Rect, SepColor,
+    SeparationColorant, SeparationSpace, Shape, Size, SpreadMethod, Stop, Surface, SweepGradient, SymbolBoxes, Vec2, cmyk, krilla, rgb,
 };
 
 /// Most stops a conic gradient's sweep shading holds: past this the PDF writer keeps only some
@@ -23,6 +23,27 @@ thread_local! {
 
 pub(super) fn clear_contour(g: &vectorcraft_color::GradientPaint, opacity: f32) -> bool {
     opacity <= 0.0 || g.has_only_transparent_stops()
+}
+
+/// Whether paint `p` at `opacity` shows anything: it isn't clear or a gradient of clear stops. A
+/// freeform gradient, colored by its points, counts as shown.
+pub(super) fn paint_shows(p: &Paint, opacity: f32) -> bool {
+    opacity > 0.0
+        && match p {
+            Paint::None => false,
+            Paint::Gradient(g) => g.gradient.kind == GradientKind::Freeform || g.gradient.stops.iter().any(|stop| stop.opacity > 0.0),
+            _ => true,
+        }
+}
+
+/// Whether fill or stroke `item` shows anything where its path is. Brush art can have colors of its
+/// own, whatever the stops of the stroke's gradient.
+pub(super) fn item_shows(item: &AppearanceItem) -> bool {
+    let (brushed, drawn) = match item {
+        AppearanceItem::Fill(_) => (false, true),
+        AppearanceItem::Stroke(st) => (st.brush.is_some(), st.width > 0.0),
+    };
+    item.visible() && drawn && (paint_shows(item.paint(), item.opacity()) || (brushed && !item.paint().is_none() && item.opacity() > 0.0))
 }
 
 /// Whether pattern `def`, placed by `at`, is written as a PDF tiling pattern. One with a period or
@@ -524,6 +545,49 @@ impl Exporter<'_> {
         if !self.warnings.contains(&w) {
             self.warnings.push(w);
         }
+    }
+
+    /// Note that art painting in `painted` is not written, as a coordinate of it is past
+    /// [`super::exporter::MAX_COORD`]. In opacity mask art, the mask then can't be drawn whole.
+    /// Elsewhere, and where `shown` (what the page shows, `None` for art that is clear) shows none of
+    /// it, nothing is noted. Art that only touches the edge of `shown` shows nothing.
+    #[inline(never)]
+    pub(super) fn past_limits(&mut self, painted: Rect, shown: Option<Rect>) {
+        let shows = |page: Rect| painted.x0 < page.x1 && page.x0 < painted.x1 && painted.y0 < page.y1 && page.y0 < painted.y1;
+        if let Some(incomplete) = &mut self.image_left_out
+            && shown.is_some_and(shows)
+        {
+            *incomplete = true;
+            self.warn(UNWRITABLE_MASK_ART);
+        }
+    }
+
+    /// [`Self::past_limits`] for paint `p` over `painted`, which [`Self::paint`] gave no paint for.
+    #[inline(never)]
+    pub(super) fn paint_past_limits(&mut self, p: &Paint, painted: Rect, shown: Option<Rect>) {
+        if paint_shows(p, 1.0) {
+            self.past_limits(painted, shown);
+        }
+    }
+
+    /// [`Self::past_limits`] for outline `bp`, painted up to `reach` around it, when `s` can't hold
+    /// it. An empty outline is not noted.
+    #[inline(never)]
+    pub(super) fn outline_past_limits(&mut self, s: &Surface, bp: &BezPath, reach: f64, shown: Option<Rect>) {
+        let b = bp.control_box();
+        if self.image_left_out.is_some() && !bp.elements().is_empty() && !writable(s, Affine::IDENTITY, b) {
+            self.past_limits(b.inflate(reach, reach), shown);
+        }
+    }
+
+    /// [`to_path`] of outline `bp`, which paints up to `reach` around it. One that can't be written is
+    /// noted ([`Self::outline_past_limits`]).
+    pub(super) fn art_path(&mut self, s: &Surface, bp: &BezPath, reach: f64, shown: Option<Rect>) -> Option<Path> {
+        let path = to_path(s, bp);
+        if path.is_none() {
+            self.outline_past_limits(s, bp, reach, shown);
+        }
+        path
     }
 
     /// Convert a paint to draw on `s`. `bounds` resolves unset gradient geometry (like the

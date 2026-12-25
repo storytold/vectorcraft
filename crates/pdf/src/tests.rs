@@ -1524,14 +1524,172 @@ fn image_mask_report(colorized: bool, available: bool, nested: bool, unwritable:
         outer_art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, false)));
         art = outer_art;
     }
+    mask_report(d, art, &PdfOptions::uncompressed())
+}
+
+/// The warnings and path count after exporting `d` with a rectangle in an unclipped opacity mask of
+/// `art` and a separate rectangle.
+fn mask_report(mut d: Document, art: Node, options: &PdfOptions) -> (Vec<String>, usize) {
     let mut masked = rect_node(Rect::new(10.0, 10.0, 50.0, 30.0), Color::rgb(1.0, 0.0, 0.0));
     masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, false)));
     add(&mut d, masked);
     add(&mut d, rect_node(Rect::new(60.0, 60.0, 80.0, 80.0), Color::BLACK));
-    let report = export_with_report(&d, &PdfOptions::uncompressed()).expect("export");
+    let report = export_with_report(&d, options).expect("export");
     let imported = import(&report.bytes).expect("import");
     let paths = leaves(&imported).into_iter().filter(|n| n.path_data().is_some()).count();
     (report.warnings, paths)
+}
+
+/// A rectangle over the page filled with a linear gradient that starts 10^10 points away, its stops
+/// `opacity` opaque.
+fn far_gradient(opacity: f32) -> Node {
+    let mut n = rect_node(Rect::new(0.0, 0.0, 100.0, 100.0), Color::BLACK);
+    let mut gradient = Gradient::default();
+    for stop in &mut gradient.stops {
+        stop.opacity = opacity;
+    }
+    let geom = GradientGeom { start: Point::new(-1e10, 0.0), end: Point::new(90.0, 0.0), aspect: 1.0, focal: None };
+    n.appearance.set_fill(Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..GradientPaint::new(gradient) })));
+    n
+}
+
+/// Type over the page, in a text space 10^10 times as large as the page's. `change` changes its
+/// characters' style.
+fn far_type(change: impl FnOnce(&mut CharStyle)) -> Node {
+    let mut style = CharStyle { size: 24.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+    change(&mut style);
+    let mut t = TextObject::point(Point::ZERO, "H", style);
+    t.xf = Affine::scale(1e10) * Affine::translate((-10.0, 10.0));
+    Node::new(NodeId(0), NodeKind::Text(Box::new(t)))
+}
+
+/// Opacity mask art past the coordinates a file holds can't be written, and the mask without it
+/// would hide another part of the object: the object is left out, with a warning.
+#[test]
+fn unwritable_art_in_unclipped_masks_omits_masked_objects() {
+    let far = Rect::new(-1e10, 0.0, 90.0, 90.0);
+    let wide = Node::path(NodeId(0), line(20.0), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1e10));
+    let clip = Node::path(NodeId(0), shapes::rectangle(far), Appearance::basic(Paint::None, Paint::None, 0.0));
+    let near = rect_node(Rect::new(10.0, 10.0, 30.0, 30.0), Color::BLACK);
+    let mut clipped = Node::group(NodeId(0), vec![Arc::new(clip), Arc::new(near.clone())]);
+    clipped.set_clips(true);
+    // Only the stroke of this clipping path reaches the page.
+    let stroked = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 40.0);
+    let stroked = Node::path(NodeId(0), shapes::rectangle(Rect::new(-1e10, 0.0, -5.0, 90.0)), stroked);
+    let mut stroked_clip = Node::group(NodeId(0), vec![Arc::new(stroked), Arc::new(near.clone())]);
+    stroked_clip.set_clips(true);
+    let nested = near.clone().with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(rect_node(far, Color::BLACK), false))));
+    // A clear element of a knockout group knocks out what is below it.
+    let mut hole = rect_node(far, Color::BLACK);
+    hole.opacity = 0.0;
+    let mut knockout = Node::group(NodeId(0), vec![Arc::new(near), Arc::new(hole)]);
+    knockout.knockout = vectorcraft_doc::Knockout::On;
+    let mut own_fill = far_type(|style| style.fill = Paint::None);
+    own_fill.appearance.set_fill(Paint::solid(Color::BLACK));
+    let real = PdfOptions::uncompressed();
+    let mut outlined = PdfOptions::uncompressed();
+    outlined.settings.advanced.outline_text = true;
+    for (what, art, options) in [
+        ("path", rect_node(far, Color::BLACK), &real),
+        ("gradient", far_gradient(1.0), &real),
+        ("stroke", wide, &real),
+        ("clipping path", clipped, &real),
+        ("stroke of a clipping path", stroked_clip, &real),
+        ("nested mask", nested, &real),
+        ("clear path in a knockout group", knockout, &real),
+        ("type", far_type(|_| {}), &real),
+        ("outlined type", far_type(|_| {}), &outlined),
+        ("type with a fill of its own", own_fill, &real),
+        (
+            "stroked type",
+            far_type(|style| {
+                style.fill = Paint::None;
+                (style.stroke, style.stroke_width) = (Paint::solid(Color::BLACK), 1.0);
+            }),
+            &real,
+        ),
+    ] {
+        let (warnings, paths) = mask_report(doc(100.0, 100.0), art, options);
+        assert!(warnings.iter().any(|w| w.contains("art in an opacity mask is too large or too far away")), "{what}: {warnings:?}");
+        assert_eq!(paths, 1, "{what}");
+    }
+}
+
+/// Mask art past those coordinates that would show nothing on the page leaves the mask as it is.
+#[test]
+fn unwritable_mask_art_that_shows_nothing_keeps_masked_objects() {
+    let far = Rect::new(-1e10, 0.0, 90.0, 90.0);
+    let mut clear = rect_node(far, Color::BLACK);
+    clear.appearance.fill_mut().unwrap().opacity = 0.0;
+    let mut clear_gradient = rect_node(far, Color::BLACK);
+    clear_gradient.appearance = far_gradient(0.0).appearance;
+    let mut clear_group = Node::group(NodeId(0), vec![Arc::new(rect_node(far, Color::BLACK))]);
+    clear_group.opacity = 0.0;
+    // A clear element with nothing below it knocks nothing out.
+    let mut lowest = rect_node(far, Color::BLACK);
+    lowest.opacity = 0.0;
+    let near = rect_node(Rect::new(10.0, 10.0, 30.0, 30.0), Color::BLACK);
+    let mut knockout = Node::group(NodeId(0), vec![Arc::new(lowest), Arc::new(near)]);
+    knockout.knockout = vectorcraft_doc::Knockout::On;
+    // The clipping path ends left of the art in it.
+    let clip = shapes::rectangle(Rect::new(-1e10, 0.0, 10.0, 90.0));
+    let clip = Node::path(NodeId(0), clip, Appearance::basic(Paint::None, Paint::None, 0.0));
+    let mut clipped_away = Node::group(NodeId(0), vec![Arc::new(clip), Arc::new(rect_node(Rect::new(50.0, 50.0, 90.0, 90.0), Color::BLACK))]);
+    clipped_away.set_clips(true);
+    // This clipping path holds only a clear fill.
+    let clip = Node::path(NodeId(0), shapes::rectangle(far), Appearance::basic(Paint::None, Paint::None, 0.0));
+    let mut near_clear = rect_node(Rect::new(10.0, 10.0, 30.0, 30.0), Color::BLACK);
+    near_clear.appearance.fill_mut().unwrap().opacity = 0.0;
+    let mut clear_member = Node::group(NodeId(0), vec![Arc::new(clip), Arc::new(near_clear)]);
+    clear_member.set_clips(true);
+    // This clipping path can be written, and the art in it lies below it.
+    let clip = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+    let clip = Node::path(NodeId(0), clip, Appearance::basic(Paint::None, Paint::None, 0.0));
+    let below = rect_node(Rect::new(-1e10, 50.0, 90.0, 90.0), Color::BLACK);
+    let mut outside_clip = Node::group(NodeId(0), vec![Arc::new(clip), Arc::new(below)]);
+    outside_clip.set_clips(true);
+    for (what, art) in [
+        ("off the page", rect_node(Rect::new(-1e10, 0.0, -10.0, 90.0), Color::BLACK)),
+        ("clear path", clear),
+        ("unpainted path", Node::path(NodeId(0), shapes::rectangle(far), Appearance::basic(Paint::None, Paint::None, 0.0))),
+        ("clear gradient placed far away", far_gradient(0.0)),
+        ("path with a clear gradient", clear_gradient),
+        ("ending at the edge of the page", rect_node(Rect::new(-1e10, 0.0, 0.0, 90.0), Color::BLACK)),
+        ("clear group", clear_group),
+        ("lowest element of a knockout group", knockout),
+        ("clipping path with nothing in it", clipped_away),
+        ("clipping path of clear art", clear_member),
+        ("art outside its clipping path", outside_clip),
+    ] {
+        let (warnings, paths) = mask_report(doc(100.0, 100.0), art, &PdfOptions::uncompressed());
+        assert!(!warnings.iter().any(|w| w.contains("opacity mask")), "{what}: {warnings:?}");
+        assert_eq!(paths, 2, "{what}");
+    }
+}
+
+/// Pattern and brush art past those coordinates counts where the fill or stroke it paints shows.
+#[test]
+fn unwritable_pattern_and_brush_art_in_masks_counts_where_its_paint_shows() {
+    let mut d = doc(100.0, 100.0);
+    let art = far_gradient(1.0);
+    let tile = Rect::new(0.0, 0.0, 100.0, 100.0);
+    d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Far", vec![Arc::new(art.clone())]) });
+    let scatter = vectorcraft_brush::BrushKind::Scatter(vectorcraft_brush::Scatter { art, ..Default::default() });
+    vectorcraft_brush::store(&mut d, &[vectorcraft_brush::Brush { name: "Far".into(), kind: scatter }]);
+    for (opacity, paths) in [(1.0, 1), (0.0, 2)] {
+        let mut tiled = rect_node(tile, Color::BLACK);
+        tiled.appearance.set_fill(Paint::Pattern { pattern: "Far".into(), xf: Affine::IDENTITY });
+        tiled.appearance.fill_mut().unwrap().opacity = opacity;
+        let mut stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        let row = stroke.stroke_mut().unwrap();
+        (row.brush, row.opacity) = (Some("Far".into()), opacity);
+        let brushed = Node::path(NodeId(0), shapes::line((0.0, 50.0).into(), (100.0, 50.0).into()), stroke);
+        for (what, art) in [("pattern", tiled), ("brush", brushed)] {
+            let (warnings, written) = mask_report(d.clone(), art, &PdfOptions::uncompressed());
+            let noted = warnings.iter().any(|w| w.contains("art in an opacity mask is too large or too far away"));
+            assert_eq!((noted, written), (paths == 1, paths), "{what} at {opacity}: {warnings:?}");
+        }
+    }
 }
 
 #[test]
