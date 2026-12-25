@@ -162,25 +162,32 @@ fn symbols_place_in_tables_text_boxes_and_notes() {
     assert_eq!(warnings, [BOXES, "the Word document's footnotes were placed after its text"]);
 }
 
-/// Symbols place in headers, with the font table of the document.
+/// Symbols place in headers, with the font table of the document. A header with only symbols that no
+/// page shows is left out with a warning, as one with text is.
 #[test]
 fn symbols_place_in_headers() {
     let table = font_table(r#"<w:font w:name="Marks"><w:charset w:val="02"/></w:font>"#);
-    let section = r#"<w:sectPr><w:headerReference w:type="default" r:id="h1"/></w:sectPr>"#;
-    let main = main_part(&[paragraph(&words("Text")).as_str(), section].concat());
     let rels = format!(r#"<Relationships><Relationship Id="h1" Type="{}/header" Target="header1.xml"/></Relationships>"#, TRANSITIONAL[2]);
     let header = notes_part("hdr", &paragraph(&run(&[sym("Wingdings", "F0A7"), sym("Marks", "61")].concat())));
-    let files = [
-        ("word/document.xml", main.as_str()),
-        ("word/_rels/document.xml.rels", &rels),
-        ("word/fontTable.xml", &table),
-        ("word/header1.xml", &header),
-    ];
-    let (t, warnings) = place(&mut session(), &crate::cmd::fileio::zip::store(&files).unwrap());
+    let placed = |page: &str| {
+        let section = format!(r#"<w:sectPr><w:headerReference w:type="{page}" r:id="h1"/></w:sectPr>"#);
+        let main = main_part(&[paragraph(&words("Text")), section].concat());
+        let files = [
+            ("word/document.xml", main.as_str()),
+            ("word/_rels/document.xml.rels", &rels),
+            ("word/fontTable.xml", &table),
+            ("word/header1.xml", &header),
+        ];
+        place(&mut session(), &crate::cmd::fileio::zip::store(&files).unwrap())
+    };
+    let (t, warnings) = placed("default");
     assert_eq!(t.plain_text(), "Text\n\u{F0A7}\u{F061}");
     let last: Vec<_> = runs(&t).into_iter().rev().take(2).collect();
     assert_eq!(last, [("\u{F061}", "Marks"), ("\u{F0A7}", "Wingdings")]);
     assert_eq!(warnings, ["the Word document's headers and footers were placed after its text, each one once"]);
+    let (t, warnings) = placed("first");
+    assert_eq!(t.plain_text(), "Text");
+    assert_eq!(warnings, ["the Word document's headers and footers for first or even pages that no section uses were left out"]);
 }
 
 /// The type placed from a document of `body` with a numbered list, 1, and a bulleted one, 2, and the
