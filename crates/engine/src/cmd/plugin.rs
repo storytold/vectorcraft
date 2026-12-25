@@ -79,7 +79,7 @@ mod context;
 mod mapped_art;
 pub use context::{CONTEXT_FUEL_PER_ITEM, MAX_CONTEXT_BYTES, MAX_CONTEXT_ITEMS};
 #[cfg(test)]
-pub(crate) use mapped_art::GEOMETRY_LIMIT;
+pub(crate) use mapped_art::GeometryLimit;
 pub(crate) use mapped_art::MappedArt;
 
 /// What a plug-in error looks like to the user. A run the caller cancelled changed nothing.

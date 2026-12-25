@@ -17,17 +17,38 @@ use vectorcraft_render::effects;
 const MAX_WORK: u64 = 64_000_000;
 
 /// The most work the 3D effects of one output take together to build their solids and surfaces, in
-/// steps ([`effects::geometry_work`]), each counted before it is taken. One beveled letter takes
-/// about 70,000 steps and an inflated one about 1,000,000, so this holds about ten thousand of the
-/// first or a thousand of the second. The first effect is let through whatever it takes: on its own
-/// it has the limits of one 3D effect.
+/// steps ([`effects::geometry_work`]). Most stages of a build count their steps before they run; a
+/// few count them when they end, so a build may pass this by one stage, which has a limit of its
+/// own. One beveled letter takes about 70,000 steps and an inflated one about 1,000,000, so this
+/// holds about ten thousand of the first or a thousand of the second. The first effect is let
+/// through whatever it takes: on its own it has the limits of one 3D effect.
 const MAX_GEOMETRY: u64 = 1_000_000_000;
 
 #[cfg(test)]
 thread_local! {
     /// The limit [`geometry_limit`] gives on this thread: [`MAX_GEOMETRY`] unless a test sets a lower
-    /// one, so that a test of the limit builds small solids.
-    pub(crate) static GEOMETRY_LIMIT: Cell<u64> = const { Cell::new(MAX_GEOMETRY) };
+    /// one ([`GeometryLimit`]), so that a test of the limit builds small solids.
+    static GEOMETRY_LIMIT: Cell<u64> = const { Cell::new(MAX_GEOMETRY) };
+}
+
+/// A lower limit on the geometry of one output, for the tests on this thread until it is dropped:
+/// the limit is [`MAX_GEOMETRY`] again then, also when the test fails.
+#[cfg(test)]
+pub(crate) struct GeometryLimit(());
+
+#[cfg(test)]
+impl GeometryLimit {
+    pub(crate) fn new(steps: u64) -> Self {
+        GEOMETRY_LIMIT.set(steps);
+        Self(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for GeometryLimit {
+    fn drop(&mut self) {
+        GEOMETRY_LIMIT.set(MAX_GEOMETRY);
+    }
 }
 
 /// The most steps the 3D effects of one output take together: [`MAX_GEOMETRY`].
@@ -37,7 +58,7 @@ fn geometry_limit() -> u64 {
 }
 
 /// The most steps the 3D effects of one output take together: [`MAX_GEOMETRY`], or the lower limit
-/// a test set in [`GEOMETRY_LIMIT`].
+/// a test set with [`GeometryLimit`].
 #[cfg(test)]
 fn geometry_limit() -> u64 {
     GEOMETRY_LIMIT.get()
@@ -102,8 +123,8 @@ impl MappedArt {
 
     /// `check` of one 3D effect, with the steps of geometry the output has left
     /// ([`effects::within_geometry_work`]): any number for its first effect. An error when the
-    /// output takes more than [`MAX_GEOMETRY`] with this effect, whose build then stopped before the
-    /// stage that would pass them.
+    /// output takes more than [`MAX_GEOMETRY`] with this effect, whose build then stopped as
+    /// [`effects::within_geometry_work`] stops it.
     pub(super) fn within_geometry<T>(&self, check: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         let taken = self.geometry.get();
         let left = if taken == 0 { u64::MAX } else { geometry_limit().saturating_sub(taken) };
@@ -172,7 +193,7 @@ mod tests {
     /// build of the effect past it is stopped. The first effect has only the limits of one effect.
     #[test]
     fn the_geometry_of_an_output_has_a_limit_after_its_first_effect() {
-        GEOMETRY_LIMIT.set(100);
+        let limit = GeometryLimit::new(100);
         let step = |steps: usize| move || Ok::<_, String>(vectorcraft_three_d::spend_geometry_work(steps));
         let art = MappedArt::default();
         assert_eq!(art.within_geometry(step(60)), Ok(true));
@@ -194,7 +215,9 @@ mod tests {
         assert!(art.within_geometry(step(1)).is_err());
         // The limit ends with the check.
         assert!(vectorcraft_three_d::spend_geometry_work(1_000));
-        GEOMETRY_LIMIT.set(MAX_GEOMETRY);
+        // The lower limit of a test ends with it.
+        drop(limit);
+        assert_eq!(geometry_limit(), MAX_GEOMETRY);
     }
 
     #[test]

@@ -1,8 +1,9 @@
-//! How much work building 3D geometry takes. Each stage of a surface counts its steps from sizes
-//! known before it is built (the outline's points, its edges, the bands and slices of a solid, the
-//! steps of a sweep), so a caller that builds many surfaces can bound them together
-//! ([`within_geometry_work`]) as well as each by its own limits. A step is one edge of an outline
-//! looked at.
+//! How much work building 3D geometry takes. Most stages of a surface count their steps before they
+//! run, from sizes known by then (the outline's points, its edges, the bands and slices of a solid,
+//! the steps of a sweep). A stage whose steps show only as it runs, such as a search or the copies
+//! an effect makes, counts them when it ends and has a limit of its own. With these counts a caller
+//! that builds many surfaces can bound them together ([`within_geometry_work`]) as well as each by
+//! its own limits. A step is one edge of an outline looked at.
 
 use std::cell::Cell;
 
@@ -34,9 +35,10 @@ pub fn geometry_work() -> u64 {
     WORK.get()
 }
 
-/// `build`, with at most `steps` steps of 3D geometry. A build that needs more stops before the
-/// stage that would pass them and gives an error or an incomplete result; [`geometry_work`] then
-/// counts more than `steps` for it, which tells the caller that it did not fit.
+/// `build`, with at most `steps` steps of 3D geometry. A build that needs more stops at the count
+/// that passes them, or at the next one, and gives an error or an incomplete result: before the
+/// stage that would pass them, or after it where the stage is counted when it ends.
+/// [`geometry_work`] then counts more than `steps` for it, which tells the caller that it did not fit.
 pub fn within_geometry_work<T>(steps: u64, build: impl FnOnce() -> T) -> T {
     struct Restore(u64);
     impl Drop for Restore {
@@ -50,8 +52,9 @@ pub fn within_geometry_work<T>(steps: u64, build: impl FnOnce() -> T) -> T {
     build()
 }
 
-/// Counts `steps` before they are taken. `false` when they do not fit the enclosing
-/// [`within_geometry_work`]: they are not to be taken then.
+/// Counts `steps`, before they are taken where their number is known by then. `false` when they do
+/// not fit the enclosing [`within_geometry_work`]: no more are to be taken then, and every later
+/// count in it gives `false` too.
 pub fn spend_geometry_work(steps: usize) -> bool {
     let work = WORK.get().saturating_add(u64::try_from(steps).unwrap_or(u64::MAX));
     WORK.set(work);
