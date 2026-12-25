@@ -12,7 +12,7 @@ use craft_geom::{Affine, Point, Vec2};
 use kurbo::BezPath;
 
 use super::curve;
-use super::entity::{Converter, Geom, InsertItem, Item, Lines, Lw, Props, Shade, TextItem, line, multiline, polygon};
+use super::entity::{Converter, Geom, InsertItem, Item, Lines, Lw, Props, Shade, TextItem, line, multiline, multiline_as, polygon};
 use super::reader::point;
 use super::refs::{Attribute, NO_ARROW, Refs, stored_width};
 
@@ -284,17 +284,22 @@ impl Converter {
                     continue;
                 }
             };
-            let text = super::text::plain(value);
-            if text.trim().is_empty() || !seen.insert(*handle) {
+            // As the block's own art on a hidden layer is.
+            if !self.shows_in_block(&def.props.layer) {
                 continue;
             }
+            let set = match &def.multiline {
+                Some(m) => multiline_as(m, value),
+                None => Some(TextItem { text: super::text::plain(value), ..def.text.clone() }).filter(|t| !t.text.trim().is_empty()),
+            };
+            let Some(set) = set.filter(|_| seen.insert(*handle)) else { continue };
             if self.leader_attribs >= MAX_LEADER_ATTRIBS {
                 self.warn(MANY_LEADER_ATTRIBS);
                 break;
             }
             self.leader_attribs += 1;
-            let xf = cell * Affine::translate(-def.base.to_vec2()) * def.text.xf;
-            attribs.extend(self.attribute(&def.props, TextItem { text, xf, ..def.text.clone() }));
+            let xf = cell * Affine::translate(-def.base.to_vec2()) * set.xf;
+            attribs.extend(self.attribute(&def.props, TextItem { xf, ..set }));
         }
         let props = Props { color: own.color.of_part(more.block_color), ..own.clone() };
         Some(Item::new(&props, Geom::Insert(InsertItem { block: block.clone(), cells: vec![cell], attribs })))

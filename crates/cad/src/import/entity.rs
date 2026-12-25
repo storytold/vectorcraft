@@ -1101,16 +1101,37 @@ fn attribute_text(a: &model::Attrib, tags: &[craft_dxf::Tag], ocs: Affine) -> Op
     if a.flags & 1 != 0 {
         return None;
     }
-    let embedded = model::text::split_embedded(tags).1;
-    match a.multiline.as_ref().zip(embedded).filter(|(m, _)| !m.contents.is_empty()) {
-        Some((m, embedded)) => {
-            let t = mtext(m, embedded)?;
-            // Without a style of its own the text takes the attribute's.
-            let style = if embedded.iter().any(|t| t.code == 7) { t.style } else { a.text.style.to_uppercase() };
-            Some(TextItem { style, ..t })
-        }
+    match embedded_text(a, tags).filter(|(m, _)| !m.contents.is_empty()) {
+        Some((m, embedded)) => mtext(&m, embedded),
         None => text(&a.text, &Groups(tags), true, ocs),
     }
+}
+
+/// The embedded multiline text of `a`, an ATTRIB or ATTDEF with the groups `tags`, and its groups.
+/// It takes the attribute's place, angle, style and height where it has none.
+fn embedded_text<'t>(a: &model::Attrib, tags: &'t [craft_dxf::Tag]) -> Option<(model::MText, &'t [craft_dxf::Tag])> {
+    let embedded = model::text::split_embedded(tags).1?;
+    let mut m = a.multiline.clone()?;
+    let has = |code: i32| embedded.iter().any(|t| t.code == code);
+    if !has(10) {
+        m.insert = a.text.insert;
+    }
+    if !has(11) && !has(50) {
+        m.rotation = a.text.rotation;
+    }
+    if embedded.iter().find(|t| t.code == 7).is_none_or(|t| t.str().trim().is_empty()) {
+        m.style.clone_from(&a.text.style);
+    }
+    if m.height <= 0.0 {
+        m.height = a.text.height;
+    }
+    Some((m, embedded))
+}
+
+/// How the text of the attributes of ATTDEF `e` is set when it has several lines.
+pub(super) fn attribute_lines(e: &EntityRecord<'_>) -> Option<model::MText> {
+    let (m, _) = embedded_text(&model::Attrib::read("ATTDEF", e.tags), e.tags)?;
+    Some(model::MText { contents: String::new(), ..m })
 }
 
 /// The properties of an ATTDEF, and where and how the text of its attributes goes (the text itself
@@ -1172,9 +1193,14 @@ pub(super) fn mtext(t: &model::MText, tags: &[craft_dxf::Tag]) -> Option<TextIte
     let (own, _) = model::text::split_embedded(tags);
     let g = Groups(own);
     let raw: String = own.iter().filter(|t| t.code == 3).map(craft_dxf::Tag::str).chain(g.s(1)).collect();
+    multiline_as(t, &raw)
+}
+
+/// The multiline text value `raw` set as `t`.
+pub(super) fn multiline_as(t: &model::MText, raw: &str) -> Option<TextItem> {
     let lines =
         Lines { height: t.height, spacing: t.line_spacing, attach: i64::from(t.attach), at: point(t.insert), angle: t.angle(), style: &t.style };
-    multiline(&raw, &lines)
+    multiline(raw, &lines)
 }
 
 /// How multiline text is set.

@@ -821,10 +821,13 @@ fn attributes_the_block_does_not_show_stay_the_inserts() {
     let (tables, blocks) = tag_block(1);
     let off = [(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Off"), (70, "0"), (62, "-1"), (6, "CONTINUOUS"), (0, "ENDTAB")];
     let tables: OwnedTags = tables.into_iter().chain(off.map(|(c, v)| (c, v.to_string()))).collect();
-    // The definition is not constant, is invisible, or is constant on a layer that is off.
-    let mut on_off = with_flags(&blocks, "2");
+    let mut on_off = blocks.clone();
     let at = on_off.iter().position(|t| t.1 == "ATTDEF").unwrap();
     on_off[at + 1].1 = "Off".to_string();
+    // A multileader's value is on the definition's layer.
+    assert!(texts(&owned_drawing(&tables, &on_off, &block_note(1)).document).is_empty());
+    // The definition is not constant, is invisible, or is constant on a layer that is off.
+    let on_off = with_flags(&on_off, "2");
     for blocks in [blocks.clone(), with_flags(&blocks, "3"), on_off] {
         let r = owned_drawing(&tables, &blocks, &tag_insert("default"));
         assert!(symbol_words(&r).is_empty());
@@ -851,6 +854,22 @@ fn multiline_attributes_keep_their_lines() {
     let mut blank = constant.clone();
     blank.iter_mut().filter(|t| t.0 == 1).for_each(|t| t.1 = "{\\fArial|b0|i0;}".to_string());
     assert!(symbol_words(&owned_drawing(&tables, &blank, &tag_insert(""))).is_empty());
+    // Of a multileader: its value, set as the definition's lines.
+    let mut lines = blocks.clone();
+    lines.splice(lines.len() - 1..lines.len() - 1, embedded.clone());
+    let mut note = block_note(1);
+    note.last_mut().unwrap().1 = "one\\Ptwo".to_string();
+    let r = owned_drawing(&tables, &lines, &note);
+    assert_eq!(words(&texts(&r.document)), ["one\ntwo"]);
+    // Lines without a place and a height take the attribute's: (62, 50), 2 high from the top down.
+    let mut bare = tag_insert("LINE A\\PLINE B");
+    bare.splice(bare.len() - 1..bare.len() - 1, embedded.iter().filter(|t| ![10, 20, 40].contains(&t.0)).cloned());
+    let r = owned_drawing(&tables, &blocks, &bare);
+    let found = texts(&r.document);
+    let NodeKind::Text(t) = &found[0].kind else { panic!() };
+    assert_eq!(t.plain_text(), "LINE A\nLINE B");
+    let h = r.document.artboards[0].rect.height();
+    assert!((t.xf * Point::ZERO).distance(Point::new(62.0, h - 48.0)) < 1e-6, "{:?}", t.xf);
     // Of an insert, in the attribute's own style: its lines name none.
     let style = [(0, "TABLE"), (2, "STYLE"), (0, "STYLE"), (2, "Notes"), (3, "DejaVuSans.ttf"), (0, "ENDTAB")];
     let tables: OwnedTags = tables.into_iter().chain(style.map(|(c, v)| (c, v.to_string()))).collect();
