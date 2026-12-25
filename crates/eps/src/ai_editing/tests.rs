@@ -18393,7 +18393,19 @@ fn a_shadowed_image_written_again_with_its_mask_leaves_the_others_their_shadows(
             let [below, above] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}, {limit}: {:#?}", lines(&back)) };
             let effects = (below.appearance.effects.len(), above.appearance.effects.len());
             assert_eq!(effects, (1, usize::from(fits)), "{what}, {limit}: {below:?} {above:?}");
-            assert_eq!(above.extras().mask.as_ref().map(|m| images_under(&m.art).len()), Some(1), "{what}, {limit}: {above:?}");
+            let mask = above.extras().mask.as_ref().expect("the opacity mask");
+            assert_eq!(images_under(&mask.art).len(), 1, "{what}, {limit}: {above:?}");
+            // The symbol in the mask is still an instance there, and still defined.
+            let mut placed = vec![];
+            mask.art.walk(&mut |n| {
+                if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                    placed.push(symbol.clone());
+                }
+            });
+            let defined: Vec<String> = back.symbols.iter().map(|s| s.name.clone()).collect();
+            let want = if symbol { vec!["Dot"] } else { vec![] };
+            assert_eq!(placed, want, "{what}, {limit}: {:?}", mask.art);
+            assert_eq!(defined, want, "{what}, {limit}: {:?}", back.symbols);
         }
     }
 }
