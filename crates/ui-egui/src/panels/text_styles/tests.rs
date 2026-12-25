@@ -203,8 +203,8 @@ fn a_whole_number_in_a_style_is_no_override() {
     let id = app.run("text.create", json!({"x": 10, "y": 40, "text": "Hi", "size": 20})).unwrap()["id"].clone();
     app.run("select.set", json!({"ids": [id]})).unwrap();
     for (size, expected) in [(20, false), (21, true)] {
-        let attrs = json!({ "size": size });
-        assert_eq!(has_overrides(&app, Kind::Char, attrs.as_object().unwrap()), expected, "{size}");
+        let style = textstyles::StyleAttrs { attrs: json!({ "size": size }).as_object().unwrap().clone(), ..Default::default() };
+        assert_eq!(has_overrides(&app, Kind::Char, &style), expected, "{size}");
     }
 }
 
