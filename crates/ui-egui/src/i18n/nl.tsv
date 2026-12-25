@@ -3613,9 +3613,9 @@ digits	Malayalam	Malayalam
 	Auto-Rotate (turn the paper to each artboard)	Automatisch draaien (draai het papier naar elk tekenbord)
 	Automatic flatness	Automatische vlakheid
 	Can't print these settings: see the Summary	Deze instellingen kunnen niet worden afgedrukt: zie het overzicht
-	CMYK colours print with their own values; off, they go through the colour settings too.	CMYK-kleuren drukken af met hun eigen waarden; uitgeschakeld gaan ze ook door de kleurinstellingen.
+	CMYK colors print with their own values; off, they go through the color settings too.	CMYK-kleuren drukken af met hun eigen waarden; uitgeschakeld gaan ze ook door de kleurinstellingen.
 	Collate	Sorteren
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	Composietkleuren worden ernaar geconverteerd; separaties worden ermee gescheiden als het een CMYK-profiel is.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	Composietkleuren worden ernaar geconverteerd; separaties worden ermee gescheiden als het een CMYK-profiel is.
 	Convert All Spot Colors to Process	Alle spotkleuren omzetten naar proceskleuren
 	Convert {name} to process	{name} omzetten naar proceskleur
 	Keep {name} as spot	{name} als spotkleur behouden
@@ -3630,7 +3630,7 @@ digits	Malayalam	Malayalam
 	Flatness:	Vlakheid:
 	Frequencies and angles are the output device's to apply.	Frequenties en hoeken worden door het uitvoerapparaat toegepast.
 	General › Placement › X	Algemeen › Plaatsing › X
-	How colours outside the press's gamut are separated.	Hoe kleuren buiten het gamut van de drukpers worden gescheiden.
+	How colors outside the press's gamut are separated.	Hoe kleuren buiten het gamut van de drukpers worden gescheiden.
 	Ignore Artboards (all the art as one page)	Tekenborden negeren (alle artwork als één pagina)
 	Image:	Afbeelding:
 	Marks and Bleed	Drukkerstekens en afrulling
@@ -5029,6 +5029,176 @@ effect	Points	Punten
 	Difference	Verschil
 	Flatten Transparency	Transparantie afvlakken
 	Fonts	Lettertypen
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	{style} toepassen
+	Available to all apps	Beschikbaar voor alle apps
+	Cancel the download	Download annuleren
+	Cancel the download of {style}	Download van {style} annuleren
+	Couldn't save where this family should be available: {error}	Kon niet opslaan waar deze familie beschikbaar moet zijn: {error}
+	Left in your system's fonts folder because the copies changed: {files}	In de lettertypemap van je systeem gelaten omdat de kopieën zijn gewijzigd: {files}
+	Couldn't copy to your system's fonts folder: {error}	Kon niet naar de lettertypemap van je systeem kopiëren: {error}
+	Not copied to your system's fonts folder: {file} is in the way	Niet naar de lettertypemap van je systeem gekopieerd: {file} staat er al
+	Not copied to your system's fonts folder: {file} already has the font name {name}	Niet naar de lettertypemap van je systeem gekopieerd: {file} heeft al de lettertypenaam {name}
+	Couldn't download	Downloaden mislukt
+	Couldn't install	Installeren mislukt
+	Couldn't remove	Verwijderen mislukt
+	Couldn't update system fonts	Bijwerken van systeemlettertypen mislukt
+	Designed by {designer}	Ontworpen door {designer}
+	Downloading	Downloaden
+	Install All	Alles installeren
+	Install for All Apps	Installeren voor alle apps
+	More Install All options	Meer opties voor „Alles installeren”
+	Install for Craft Apps Only	Alleen voor Craft-apps installeren
+	Install {style}	{style} installeren
+	Installed on this system	Op dit systeem geïnstalleerd
+	Installing	Installeren
+	Keep in Craft apps only	Alleen in Craft-apps houden
+	Kept in Craft apps only	Alleen in Craft-apps beschikbaar
+	Languages · {n}	Talen · {n}
+	{list} and {n} more	{list} en nog {n}
+	License	Licentie
+	License text	Licentietekst
+	Loading…	Laden…
+	Make available to all apps	Beschikbaar maken voor alle apps
+	No styles	Geen stijlen
+	Not curated	Niet beoordeeld
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	Deze familie komt uit een bron die je zelf hebt toegevoegd ({url}). Craft beoordeelt de lettertypen en licenties ervan niet.
+	Select a font to see its styles.	Selecteer een lettertype om de stijlen ervan te zien.
+	Notice	Juridische vermelding
+	Only in Craft apps: {reason}	Alleen in Craft-apps: {reason}
+	Preview downloads this font ({size}) for this session without installing it.	„Voorbeeld” downloadt dit lettertype ({size}) voor deze sessie, zonder het te installeren.
+	{what} {percent}	{what} {percent}
+	{what}…	{what}…
+	Remove All	Alles verwijderen
+	Remove {style}	{style} verwijderen
+	Removing	Verwijderen
+	Retry	Opnieuw proberen
+	Show License Text	Licentietekst tonen
+	Show Notice	Juridische vermelding tonen
+@plural	{n} style|{n} styles	{n} stijl|{n} stijlen
+	{styles}, {size}	{styles}, {size}
+@plural	{n} style installed|{n} styles installed	{n} stijl geïnstalleerd|{n} stijlen geïnstalleerd
+	Some styles haven't been copied to your system's fonts folder yet	Sommige stijlen zijn nog niet naar de lettertypemap van je systeem gekopieerd
+	System fonts are removed with your system's own font tools.	Systeemlettertypen verwijder je met de lettertypehulpmiddelen van je systeem zelf.
+	Remove it with your system's font tools	Verwijder het met de lettertypehulpmiddelen van je systeem
+	Updating system fonts	Systeemlettertypen bijwerken
+	Upstream: {url}	Oorspronkelijk project: {url}
+	Couldn't remove copies from your system's fonts folder: {error}	Kon de kopieën niet uit de lettertypemap van je systeem verwijderen: {error}
+	Preview of {family} unavailable	Voorbeeld van {family} niet beschikbaar
+	Unavailable	Niet beschikbaar
+	Add a source	Een bron toevoegen
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	Een bron die je toevoegt, wordt niet beoordeeld: voeg alleen indexen toe die je vertrouwt. Elk lettertype wordt vóór gebruik nog wel met zijn index vergeleken.
+	Added. It downloads once downloads are allowed.	Toegevoegd. De bron wordt gedownload zodra downloads zijn toegestaan.
+	Allow downloads to update	Sta downloads toe om bij te werken
+	Changed since added	Gewijzigd sinds toevoegen
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	De index op dit adres is niet meer de index die er het eerst is gedownload. Controleer de bron voordat je er iets uit installeert.
+	The source couldn't be added: {error}	Kon de bron niet toevoegen: {error}
+	The source couldn't be removed: {error}	Kon de bron niet verwijderen: {error}
+	Downloading the sources…	Bronnen downloaden…
+@plural	{n} family|{n} families	{n} familie|{n} families
+	Index address	Adres van index
+	Font list from {date}	Lettertypelijst van {date}
+	Remove {source}	{source} verwijderen
+	Font sources	Lettertypebronnen
+	Update sources	Bronnen bijwerken
+	All categories	Alle categorieën
+	All sources	Alle bronnen
+	Allow Downloads	Downloads toestaan
+	Allow font downloads	Downloaden van lettertypen toestaan
+	Alphabet	Alfabet
+	Answer the question about downloads first.	Beantwoord eerst de vraag over downloads.
+	Any language	Elke taal
+	Any script	Elk schrift
+	Apply {family}	{family} toepassen
+	Cancel the download of {family}	Download van {family} annuleren
+	Families	Lettertypefamilies
+	Clear Filters	Filters wissen
+	Clear Search	Zoekopdracht wissen
+	Keep fonts in Craft apps only	Lettertypen alleen in Craft-apps houden
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	Uit: „Installeren” kopieert lettertypen ook naar de lettertypemap van je systeem, voor alle apps. Lettertypen die al geïnstalleerd zijn, houden hun eigen instelling.
+	From each font's source, only when you install or preview a font.	Van de bron van elk lettertype, en alleen als je een lettertype installeert of er een voorbeeld van bekijkt.
+	Downloads are off	Downloads staan uit
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	Lettertypen die niet geïnstalleerd zijn, tonen een voorbeeldtekst zodra je er een voorbeeld van bekijkt. Er wordt niets gedownload totdat je dat toestaat.
+	{what}: {error}	{what}: {error}
+	Filters are narrowing the list. Clear them to search every font.	Filters beperken de lijst. Wis ze om in alle lettertypen te zoeken.
+@plural	Filters: {n} on|Filters: {n} on	Filters: {n} aan|Filters: {n} aan
+	Hide installed fonts	Geïnstalleerde lettertypen verbergen
+	The font indexes can't be read: {error}	De lettertype-indexen kunnen niet worden gelezen: {error}
+	Install {family}	{family} installeren
+	Fonts you install from Browse go here, for every Craft app.	Lettertypen die je via „Bladeren” installeert, komen hier te staan, voor elke Craft-app.
+	Installed from {source}	Geïnstalleerd uit {source}
+	The {source} family of this name is installed. Install offers to replace it.	De familie met deze naam uit {source} is geïnstalleerd. Met „Installeren” kun je die vervangen.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	Elke Craft-app gebruikt de lettertypen in de lettertypeopslag. Systeemlettertypen voeg je toe en verwijder je met de lettertypehulpmiddelen van je systeem zelf.
+	Nothing is installed until you allow downloads.	Er wordt niets geïnstalleerd totdat je downloads toestaat.
+	Can't open the font list	Kan de lettertypelijst niet openen
+	The list on this computer is damaged. Your installed fonts still work.	De lijst op deze computer is beschadigd. Je geïnstalleerde lettertypen werken nog wel.
+	A newer font list couldn't be used in full, so the list in use stays.	Een nieuwere lettertypelijst kon niet volledig worden gebruikt, dus de huidige lijst blijft in gebruik.
+	A newer font list needs an app update.	Voor een nieuwere lettertypelijst is een update van de app nodig.
+	A newer font list failed its check, so it wasn't used.	Een nieuwere lettertypelijst is niet door de controle gekomen en wordt daarom niet gebruikt.
+	The font list offered is older than the one in use, so it wasn't used.	De aangeboden lettertypelijst is ouder dan de huidige en wordt daarom niet gebruikt.
+	Couldn't check for a newer font list. Showing the built-in list.	Kon niet controleren of er een nieuwere lettertypelijst is. De ingebouwde lijst wordt getoond.
+	Couldn't check for a newer font list. Showing the list from {date}.	Kon niet controleren of er een nieuwere lettertypelijst is. De lijst van {date} wordt getoond.
+	Loading fonts…	Lettertypen laden…
+	Looking for installed fonts…	Geïnstalleerde lettertypen zoeken…
+	More options for {family}	Meer opties voor {family}
+	{shown} of {total} families	{shown} van {total} families
+	No installed fonts match	Geen overeenkomende geïnstalleerde lettertypen
+	No fonts match	Geen overeenkomende lettertypen
+	No fonts match “{text}”	Geen lettertypen gevonden voor „{text}”
+	This family comes from a source you added. Craft doesn't review it.	Deze familie komt uit een bron die je zelf hebt toegevoegd. Craft beoordeelt deze familie niet.
+	You're offline	Je bent offline
+	Samples load when you reconnect.	Voorbeeldteksten worden geladen zodra je weer verbinding hebt.
+	Font previews are unavailable	Voorbeelden van lettertypen zijn niet beschikbaar
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	Kan de voorbeeldserver {server} niet bereiken: {error}. Controleer het adres in Instellingen → Geavanceerd.
+	{what} {percent} %	{what} {percent}%
+	{what}, {percent}% of {size}	{what}, {percent}% van {size}
+	Remove…	Verwijderen…
+	Try {family} again	{family} opnieuw proberen
+	Same name installed	Zelfde naam al geïnstalleerd
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Een lettertype dat buiten de lettertypeopslag is geïnstalleerd, heeft deze naam. Verwijder dat met de lettertypehulpmiddelen van je systeem om dit lettertype te installeren.
+	Sample Text	Voorbeeldtekst
+@id	fontsBrowse.script	Schrift
+	Search fonts	Lettertypen zoeken
+	Search installed fonts	Geïnstalleerde lettertypen zoeken
+	Selected text	Geselecteerde tekst
+	Sentence	Zin
+	Show Details	Details tonen
+	Show Installed	Geïnstalleerde tonen
+	{source}: {error}	{source}: {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	{n} lettertypebron kon niet worden geladen|{n} lettertypebronnen konden niet worden geladen
+	Try Again	Opnieuw proberen
+	Try another name.	Probeer een andere naam.
+	Your text	Je eigen tekst
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	{family} is {size} en komt van {source}. Je antwoord geldt voor elke ArtCraft-app.
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	{family} is {size} en komt van {host}, de server van {source}, een bron die je zelf hebt toegevoegd. Je antwoord geldt voor elke ArtCraft-app.
+	Allow font downloads?	Downloaden van lettertypen toestaan?
+	Downloads stay allowed until you turn them off.	Downloads blijven toegestaan totdat je ze uitschakelt.
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Craft Font Manager downloadt {family} ({size}) van {source} en controleert elk bestand vóór gebruik.
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Craft Font Manager downloadt {family} ({size}) van {host}, de server van {source}, een bron die je zelf hebt toegevoegd, en controleert elk bestand vóór gebruik.
+	Download from {source}?	Downloaden van {source}?
+	The Craft apps only setting couldn't be applied: {error}	Kon de instelling „Alleen in Craft-apps” niet toepassen: {error}
+	Download canceled.	Download geannuleerd.
+	{family} is installed.	{family} is geïnstalleerd.
+	Font store	Lettertypeopslag
+	Handwriting	Handschrift
+	Monospace	Monospace
+	There are no font files to remove.	Er zijn geen lettertypebestanden om te verwijderen.
+	Not Now	Niet nu
+	Only you can make this change, with your own click or key press. An automation client can't.	Alleen jijzelf kunt deze wijziging doorvoeren, met een klik of toetsaanslag. Een automatiseringsclient kan dat niet.
+	{family} couldn't be removed: {error}	Kon {family} niet verwijderen: {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	Craft-apps gebruiken dit lettertype dan niet meer. Documenten die het gebruiken, tonen in plaats daarvan een ander lettertype.
+	Remove {family}?	{family} verwijderen?
+	{family} is already installed from {installed}. Replace it with the {source} version?	{family} is al geïnstalleerd uit {installed}. Vervangen door de versie uit {source}?
+	Replace {family}?	{family} vervangen?
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	{family} uit {installed} wordt nu geïnstalleerd. Zodra dat klaar is, kun je het lettertype vervangen door de versie uit {source}.
+	A font from {installed} is being removed. Try again when that finishes.	Er wordt een lettertype uit {installed} verwijderd. Probeer het opnieuw zodra dat klaar is.
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	Een lettertype dat buiten de lettertypeopslag is geïnstalleerd, heeft al de naam van {family} of van een van de stijlen ervan, en de lettertypeopslag kan het niet vervangen. Verwijder dat lettertype eerst met de lettertypehulpmiddelen van je systeem om de versie uit {source} te installeren.
+	{family} can't be installed	{family} kan niet worden geïnstalleerd
+	Sans serif	Schreefloos
+	Serif	Schreef
+	The download setting couldn't be saved: {error}	Kon de downloadinstelling niet opslaan: {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	De lettertypen voor {families} konden niet worden bijgewerkt in de lettertypemap van je systeem. Open een familie om te zien waarom.
+	Your system's fonts folder couldn't be updated: {error}	Kon de lettertypemap van je systeem niet bijwerken: {error}
 	Off	Uit
 	above	boven
 	Square	Vierkant

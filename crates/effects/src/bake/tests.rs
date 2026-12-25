@@ -2499,6 +2499,41 @@ fn distorted_repeaters_with_effects_of_their_own_share_the_allowance() {
     }
 }
 
+/// The copies of a distorted Repeater whose 3D effect builds nothing, as each copy holds an image,
+/// stay apart under its Pathfinder effect too.
+#[test]
+fn a_distorted_repeater_without_3d_faces_is_not_combined_by_its_pathfinder_effect() {
+    let picture = vectorcraft_doc::ImageObject {
+        key: "picture".into(),
+        width: 5,
+        height: 5,
+        xf: Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let picture = Arc::new(Node::new(NodeId(904), NodeKind::Image(Box::new(picture))));
+    let drawn = |effects: Vec<Effect>| {
+        let mut n = distorted_repeater(900);
+        let source = n.children_mut().expect("a source");
+        source[0] = Arc::new(Node::group(NodeId(903), vec![source[0].clone(), picture.clone()]));
+        n.appearance.effects = effects;
+        let out = bake(&doc_with(n), None).unwrap();
+        let (mut paths, mut listed) = (0, vec![]);
+        out.node(NodeId(900)).expect("the baked Repeater").walk(&mut |n| {
+            paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+            listed.extend(n.appearance.effects.iter().map(|e| e.id.clone()));
+            assert!(!n.extras().object_pieces);
+            assert!(!matches!(n.kind, NodeKind::Repeat(_)), "the Repeater is baked");
+        });
+        (paths, listed)
+    };
+    let extrude = || fx("threeD.extrude", json!({}));
+    let plain = drawn(vec![extrude()]);
+    assert!(plain.0 > 1, "{plain:?}");
+    assert_eq!(drawn(vec![extrude(), fx("pathfinder.intersect", json!({}))]), plain);
+}
+
 /// The distorted Repeaters of placed documents in a clipping path share the objects that a bake lets
 /// them generate too: with room for one of them, the second stays live.
 #[test]
@@ -3636,11 +3671,13 @@ fn a_writer_finds_distorted_repeaters_only_in_the_art_it_draws() {
     for (name, art) in [("Tiled", tiled.clone()), ("Plain", square())] {
         d.symbols.push(vectorcraft_doc::Symbol { name: name.into(), dynamic: true, art: Arc::new(art) });
     }
-    // At 0% opacity, also as a blend's key, whose steps can show it.
+    // At 0% opacity, also as a blend's key, which the steps can show when there is another key.
     let clear = || vec![Arc::new(Node { opacity: 0.0, ..Node::group(NodeId(890), vec![Arc::new(distorted_repeater(900))]) })];
     let grid = NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(clear(), 0.0, 0.0));
-    let blend = NodeKind::Blend { children: clear(), spec: Default::default() };
-    for (what, kind, left_out) in [("a Grid Repeat", grid, false), ("a blend", blend, true)] {
+    let lone = NodeKind::Blend { children: clear(), spec: Default::default() };
+    let keys = clear().into_iter().chain([Arc::new(square())]).collect();
+    let blend = NodeKind::Blend { children: keys, spec: Default::default() };
+    for (what, kind, left_out) in [("a Grid Repeat", grid, false), ("a blend with one key", lone, false), ("a blend", blend, true)] {
         let n = Node::new(NodeId(800), kind);
         assert!(holds_distorted_repeater(&d, &n, shown), "at 0% opacity in {what}");
         let opaque = WrittenArt { clear: false, ..shown };

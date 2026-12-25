@@ -6,7 +6,7 @@ use std::fmt::Write;
 
 use craft_geom::Affine;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{AppearanceItem, Knockout, Node, NodeId, NodeKind, StrokeLayer, Symbol, SymbolExportType};
+use vectorcraft_doc::{AppearanceItem, Document, Knockout, Node, NodeId, NodeKind, StrokeLayer, Symbol, SymbolExportType};
 
 use super::copies::{SHORT_TEXT, long_text};
 use super::gradient_art::holds_gradient_art;
@@ -21,6 +21,8 @@ pub(in crate::ai_editing) const SYMBOL_CHANGES: &str =
     "the changes of dynamic symbol instances are kept in dictionary entries of their own, which other apps leave out";
 pub(crate) const DYNAMIC_KEY: &str = "VectorCraftDynamicSymbol";
 pub(crate) const OVERRIDES_KEY: &str = "VectorCraftSymbolOverrides";
+/// What makes a symbol the base symbol's art with nested symbols replaced ([`vectorcraft_doc::SymbolVariant`]).
+pub(crate) const VARIANT_KEY: &str = "VectorCraftSymbolVariant";
 /// Version 1 declares that pattern matrices in this definition use its art coordinates.
 /// Foreign definitions without that declaration retain the reader's conservative fallback.
 pub(crate) const PATTERN_SPACE_KEY: &str = "VectorCraftSymbolPatternSpace";
@@ -170,26 +172,8 @@ fn serialized(overrides: &[vectorcraft_doc::SymbolOverride], most: usize) -> Opt
 /// Whether the targets of the changes `overrides` to `art` remain safe after import. `v14`: the data
 /// is version 14's.
 fn changes_kept(art: &Node, overrides: &[vectorcraft_doc::SymbolOverride], omissions: &mut HashMap<*const Node, OmissionFacts>, v14: bool) -> bool {
-    fn group_kids(n: &Node) -> Option<&Vec<std::sync::Arc<Node>>> {
-        n.children().filter(|_| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }))
-    }
     for o in overrides {
-        if omissions.entry(std::ptr::from_ref(art)).or_insert_with(|| OmissionFacts::of(art)).root_collapses {
-            return false;
-        }
-        let mut n = art;
-        for &i in o.path.iter().take(vectorcraft_doc::symbol_overrides::MAX_PATH_DEPTH) {
-            let Some(kids) = group_kids(n) else { break };
-            if n.clips() && !o.is_empty() && kids.first().is_some_and(|first| moved_in_clip(first, i as usize, kids.len(), v14)) {
-                return false;
-            }
-            let Some(c) = kids.get(i as usize) else { break };
-            let facts = omissions.entry(std::ptr::from_ref(n)).or_insert_with(|| OmissionFacts::of(n));
-            if facts.first.is_some_and(|f| f <= i as usize) {
-                return false;
-            }
-            n = c;
-        }
+        let Some(n) = kept_part(art, &o.path, !o.is_empty(), omissions, v14) else { return false };
         // A part written as several objects is a group, and one with a stroke alone written as its
         // outline is a filled path: it takes a change of its opacity or blending mode, but none of its
         // fill or stroke, and a path past the part names an object in the group. A single fill's or
@@ -216,6 +200,137 @@ fn changes_kept(art: &Node, overrides: &[vectorcraft_doc::SymbolOverride], omiss
         }
     }
     true
+}
+
+/// What the document's brushes and placed documents draw ([`Writer::resource_symbols`]).
+#[derive(Default)]
+pub(super) struct ResourceSymbols<'d> {
+    /// What the art of each brush places, by the brush's name. A brush whose art places no symbol is
+    /// left out, and so are the symbols that a brush doesn't draw ([`vectorcraft_brush::draws_brushed`]).
+    pub(super) brushes: HashMap<String, PlacedSymbols<'d>>,
+    /// The art of a brush holds type.
+    pub(super) typed: bool,
+    /// The document whose reads the art of placed documents comes from.
+    pub(super) doc: Option<&'d Document>,
+    /// The names of the document's symbols, those of its placed documents included.
+    pub(super) names: HashSet<&'d str>,
+}
+
+/// The symbols that art, looked through on its own, places, each once in the order they come.
+#[derive(Default)]
+pub(super) struct PlacedSymbols<'d> {
+    /// Those whose definitions it asks for: those of its instances.
+    pub(super) asked: Vec<&'d str>,
+    /// Those whose art is always written in its place: inline graphics in type.
+    pub(super) drawn: Vec<&'d str>,
+}
+
+impl<'d> PlacedSymbols<'d> {
+    /// Those of `art`, those of the art of the brushes in `resources` that strokes of `art` or of its
+    /// type's frames and paths name included. A stroke without paint counts, as a dynamic symbol's
+    /// instance can paint it. A document placed in `art` is looked through as the art it shows.
+    ///
+    /// Every instance asks for its symbol's definition, also one written as the symbol's art: the
+    /// definition writes those of the symbols in that art first ([`Writer::define_symbol`]), and an
+    /// instance there can be live with the state and the matrix it takes from the one it is in.
+    pub(super) fn of(art: &'d Node, resources: &ResourceSymbols<'d>) -> Self {
+        let (mut asked, mut drawn) = (vec![], vec![]);
+        let (mut seen_asked, mut seen_drawn) = (HashSet::new(), HashSet::new());
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+            if !resources.brushes.is_empty() {
+                let frame = match &n.kind {
+                    NodeKind::Text(t) => t.type_path_paint.as_deref(),
+                    _ => None,
+                };
+                let items = n.appearance.items.iter().chain(frame.into_iter().flat_map(|a| &a.items));
+                let named = items.filter_map(|i| match i {
+                    AppearanceItem::Stroke(s) if s.visible => resources.brushes.get(s.brush.as_deref()?),
+                    _ => None,
+                });
+                for brush in named {
+                    asked.extend(brush.asked.iter().copied().filter(|s| seen_asked.insert(*s)));
+                    drawn.extend(brush.drawn.iter().copied().filter(|s| seen_drawn.insert(*s)));
+                }
+            }
+            match &n.kind {
+                NodeKind::SymbolInstance { symbol, .. } => {
+                    if seen_asked.insert(symbol.as_str()) {
+                        asked.push(symbol.as_str());
+                    }
+                }
+                NodeKind::Text(t) => {
+                    let inline = t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.as_str());
+                    drawn.extend(inline.filter(|s| seen_drawn.insert(*s)));
+                }
+                NodeKind::PlacedDocument(p) if !resources.names.is_empty() => {
+                    for shown in p.art_in(n, resources.doc) {
+                        let own = PlacedSymbols::of(&shown, resources);
+                        let known = |s: &str| resources.names.get(s).copied();
+                        asked.extend(own.asked.into_iter().filter_map(known).filter(|s| seen_asked.insert(*s)));
+                        drawn.extend(own.drawn.into_iter().filter_map(known).filter(|s| seen_drawn.insert(*s)));
+                    }
+                }
+                _ => {}
+            }
+        });
+        Self { asked, drawn }
+    }
+}
+
+/// The symbols whose definitions are asked for where `art` is written, each once: those of its
+/// instances, those that its brushes and placed documents in `resources` place, and those that the art
+/// of `doc`'s symbols asks for where it is written in place of inline graphics in type. `known` keeps
+/// what the art of each of those symbols places, so that it is looked through once.
+pub(super) fn asked_symbols<'a: 'd, 'd>(
+    doc: &'a Document,
+    art: &'d Node,
+    resources: &ResourceSymbols<'a>,
+    known: &mut HashMap<&'a str, PlacedSymbols<'a>>,
+) -> Vec<&'d str> {
+    let PlacedSymbols { mut asked, drawn: mut todo } = PlacedSymbols::of(art, resources);
+    let mut seen: HashSet<&str> = asked.iter().copied().collect();
+    let mut expanded = HashSet::new();
+    while let Some(name) = todo.pop() {
+        if !expanded.insert(name) {
+            continue;
+        }
+        if !known.contains_key(name)
+            && let Some(sym) = doc.symbols.iter().find(|s| s.name == name)
+        {
+            known.insert(&sym.name, PlacedSymbols::of(&sym.art, resources));
+        }
+        if let Some(placed) = known.get(name) {
+            asked.extend(placed.asked.iter().copied().filter(|s| seen.insert(*s)));
+            todo.extend(&placed.drawn);
+        }
+    }
+    asked
+}
+
+/// The object of `art` that `path` names, or the last one on the way to it; `None` when the path
+/// names another object once the editing data is read back. `used`: something is kept for the object,
+/// so its place in a clipping group counts ([`moved_in_clip`]). `v14`: the data is version 14's.
+fn kept_part<'n>(art: &'n Node, path: &[u32], used: bool, omissions: &mut HashMap<*const Node, OmissionFacts>, v14: bool) -> Option<&'n Node> {
+    fn group_kids(n: &Node) -> Option<&Vec<std::sync::Arc<Node>>> {
+        n.children().filter(|_| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }))
+    }
+    if omissions.entry(std::ptr::from_ref(art)).or_insert_with(|| OmissionFacts::of(art)).root_collapses {
+        return None;
+    }
+    let mut n = art;
+    for &i in path.iter().take(vectorcraft_doc::symbol_overrides::MAX_PATH_DEPTH) {
+        let Some(kids) = group_kids(n) else { break };
+        if n.clips() && used && kids.first().is_some_and(|first| moved_in_clip(first, i as usize, kids.len(), v14)) {
+            return None;
+        }
+        let Some(c) = kids.get(i as usize) else { break };
+        let facts = omissions.entry(std::ptr::from_ref(n)).or_insert_with(|| OmissionFacts::of(n));
+        if facts.first.is_some_and(|f| f <= i as usize) {
+            return None;
+        }
+        n = c;
+    }
+    Some(n)
 }
 
 /// Does `xf` scale evenly, by quarter turns and mirrors at most? A freeform gradient mixes its
@@ -264,26 +379,10 @@ impl Writer<'_> {
                 || (serialized(overrides, MAX_OVERRIDES_BYTES).is_some() && changes_kept(&sym.art, overrides, &mut self.symbol_omissions, self.v14)))
     }
 
-    /// The part of [`Self::live_instance`] that needs no definition: what instance `n` of `symbol`,
-    /// placed by `xf`, holds of its own, where it lies and its symbol's options.
+    /// The part of [`Self::live_instance`] that needs no definition: where instance `n` of `symbol`,
+    /// placed by `xf`, lies, and whether it asks for the definition ([`Self::needs_definition`]).
     fn placed_as_instance(&self, n: &Node, symbol: &str, xf: Affine) -> bool {
-        let dynamic = self.symbol_doc.symbols.iter().any(|s| s.name == symbol && s.dynamic);
-        let overrides = &n.extras().symbol_overrides;
-        let own = vectorcraft_brush::stain(n).is_some()
-            || n.extras().repeater_color.is_some()
-            || vectorcraft_doc::symbol_overrides::scales_art_strokes(n)
-            || (!dynamic && !overrides.is_empty());
-        let group_state = n.isolate || n.knockout != Knockout::Neutral || n.knockout_shape;
-        // The matrix as written (to ten decimals) must still keep the art's area.
-        let m = Affine::new((self.instance_space * xf).as_coeffs().map(|v| (v * 1e10).round() / 1e10));
-        (self.symbols_live || self.in_symbol)
-            && self.defining.is_empty()
-            && self.clip.is_none()
-            && !own
-            && !group_state
-            && self.doc.symbol_nine_slice(symbol).is_none()
-            && m.as_coeffs().iter().all(|v| v.is_finite())
-            && m.determinant().abs() >= 1e-12
+        (self.symbols_live || self.in_symbol) && self.defining.is_empty() && self.clip.is_none() && self.needs_definition(n, symbol, xf)
     }
 
     /// Whether the texts that live instance `id` of symbol `sym` is written with are kept: the symbol's
@@ -317,6 +416,35 @@ impl Writer<'_> {
             self.copied_anchors += charged;
         }
         true
+    }
+
+    /// Whether instance `n` of symbol `symbol`, placed by `xf`, asks for the symbol's definition where
+    /// instances are written live ([`Self::live_instance`]): its own state, the symbol's lack of
+    /// 9-slice guides and its matrix allow an instance.
+    fn needs_definition(&self, n: &Node, symbol: &str, xf: Affine) -> bool {
+        let dynamic = self.symbol_doc.symbols.iter().find(|s| s.name == symbol).is_some_and(|s| s.dynamic);
+        let own = vectorcraft_brush::stain(n).is_some()
+            || n.extras().repeater_color.is_some()
+            || vectorcraft_doc::symbol_overrides::scales_art_strokes(n)
+            || (!dynamic && !n.extras().symbol_overrides.is_empty());
+        let group_state = n.isolate || n.knockout != Knockout::Neutral || n.knockout_shape;
+        // The matrix as written (to ten decimals) must still keep the art's area.
+        let m = Affine::new((self.instance_space * xf).as_coeffs().map(|v| (v * 1e10).round() / 1e10));
+        !own && !group_state
+            && self.doc.symbol_nine_slice(symbol).is_none()
+            && m.as_coeffs().iter().all(|v| v.is_finite())
+            && m.determinant().abs() >= 1e-12
+    }
+
+    /// What makes symbol `name` a variant, as its dictionary keeps it; `None` for an ordinary symbol,
+    /// and when its replacements would name other objects of the base symbol's art once read back.
+    fn variant_kept(&mut self, name: &str) -> Option<Vec<u8>> {
+        let doc = self.symbol_doc;
+        let v = doc.symbol_variant(name)?;
+        let base = doc.symbols.iter().find(|s| s.name == v.of)?;
+        let json = serde_json::to_vec(&v).ok()?;
+        let kept = v.swaps.iter().all(|s| kept_part(&base.art, &s.path, true, &mut self.symbol_omissions, self.v14).is_some());
+        (kept && json.len() <= MAX_OVERRIDES_BYTES).then_some(json)
     }
 
     /// Whether instance matrix `xf` places symbol `symbol`'s definition as the canvas draws the
@@ -502,15 +630,7 @@ impl Writer<'_> {
         self.defining_symbols.push(name.to_string());
         // The objects of this definition and of those it defines first.
         let before = self.charges();
-        let mut used = vec![];
-        vectorcraft_doc::swatches::walk_with_masks(&sym.art, &mut |m| {
-            if let NodeKind::SymbolInstance { symbol, .. } = &m.kind {
-                used.push(symbol.as_str());
-            }
-        });
-        for u in used {
-            self.define_symbol(u);
-        }
+        self.define_placed_symbols(&sym.art);
         if self.symbol_defs.len() + self.defining_symbols.len() > MAX_SYMBOLS {
             self.defining_symbols.pop();
             self.keep_since(before);
@@ -564,6 +684,9 @@ impl Writer<'_> {
         let mut entries = format!("%_{registration} /Int (AI13PatternRegistrationType) ,\n");
         if sym.dynamic {
             let _ = writeln!(entries, "%_1 /Int ({DYNAMIC_KEY}) ,");
+        }
+        if let Some(json) = self.variant_kept(name) {
+            let _ = writeln!(entries, "%_{} /String ({VARIANT_KEY}) ,", ps::bytes(hex_encode(&json).as_bytes()));
         }
         // The canvas draws a symbol's art even when its root is hidden, so the root is written shown.
         let shown;

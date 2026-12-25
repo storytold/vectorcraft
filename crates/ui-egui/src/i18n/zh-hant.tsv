@@ -523,7 +523,7 @@ font-technology	Variable	可變
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	CMYK 色彩
-	CMYK colours print with their own values; off, they go through the colour settings too.	CMYK 顏色以其本身的數值列印；關閉時，也會經過色彩設定處理。
+	CMYK colors print with their own values; off, they go through the color settings too.	CMYK 顏色以其本身的數值列印；關閉時，也會經過色彩設定處理。
 	Collapse Panels to Icons	將面板收合為圖示
 	Collapse to Icons	收合為圖示
 	Collate	逐份列印
@@ -611,7 +611,7 @@ font-technology	Variable	可變
 	Compatible Gradient and Gradient Mesh Printing	相容的漸層與漸層網格列印
 	Complement	互補色
 	Complexity:	複雜度：
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	複合顏色會轉換為此描述檔；其為 CMYK 描述檔時，分色也會使用它。
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	複合顏色會轉換為此描述檔；其為 CMYK 描述檔時，分色也會使用它。
 	Compound Path	複合路徑
 	Compound Shape	複合形狀
 	Compress (RLE)	壓縮 (RLE)
@@ -1504,6 +1504,176 @@ file-filter	Templates	範本
 	Variable Font	可變字體
 	Font:	字體：
 	Fonts	字體
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	套用 {style}
+	Available to all apps	所有應用程式皆可使用
+	Cancel the download	取消下載
+	Cancel the download of {style}	取消下載 {style}
+	Couldn't save where this family should be available: {error}	無法儲存此字型家族的可用範圍：{error}
+	Left in your system's fonts folder because the copies changed: {files}	複本已遭變更，因此保留在系統的字型資料夾中：{files}
+	Couldn't copy to your system's fonts folder: {error}	無法複製到系統的字型資料夾：{error}
+	Not copied to your system's fonts folder: {file} is in the way	未複製到系統的字型資料夾：已有同名檔案 {file}
+	Not copied to your system's fonts folder: {file} already has the font name {name}	未複製到系統的字型資料夾：{file} 已使用字型名稱 {name}
+	Couldn't download	無法下載
+	Couldn't install	無法安裝
+	Couldn't remove	無法移除
+	Couldn't update system fonts	無法更新系統字型
+	Designed by {designer}	設計者：{designer}
+	Downloading	正在下載
+	Install All	全部安裝
+	Install for All Apps	安裝供所有應用程式使用
+	More Install All options	「全部安裝」的更多選項
+	Install for Craft Apps Only	安裝僅供 Craft 應用程式使用
+	Install {style}	安裝 {style}
+	Installed on this system	已安裝在此系統
+	Installing	正在安裝
+	Keep in Craft apps only	設為僅限 Craft 應用程式使用
+	Kept in Craft apps only	僅限 Craft 應用程式使用
+	Languages · {n}	語言 · {n}
+	{list} and {n} more	{list} 和另外 {n} 種
+	License	授權
+	License text	授權條款全文
+	Loading…	正在載入…
+	Make available to all apps	讓所有應用程式皆可使用
+	No styles	沒有樣式
+	Not curated	未經審核
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	此字型家族來自您新增的來源（{url}）。Craft 不會審核其中的字型或授權。
+	Select a font to see its styles.	選取字型即可查看其樣式。
+	Notice	聲明
+	Only in Craft apps: {reason}	僅限 Craft 應用程式：{reason}
+	Preview downloads this font ({size}) for this session without installing it.	預覽會在此工作階段中下載此字型（{size}），但不會安裝。
+	{what} {percent}	{what} {percent}
+	{what}…	{what}…
+	Remove All	全部移除
+	Remove {style}	移除 {style}
+	Removing	正在移除
+	Retry	重試
+	Show License Text	顯示授權條款全文
+	Show Notice	顯示聲明
+@plural	{n} style|{n} styles	{n} 個樣式
+	{styles}, {size}	{styles}，{size}
+@plural	{n} style installed|{n} styles installed	已安裝 {n} 個樣式
+	Some styles haven't been copied to your system's fonts folder yet	部分樣式尚未複製到系統的字型資料夾
+	System fonts are removed with your system's own font tools.	系統字型須以系統本身的字型工具移除。
+	Remove it with your system's font tools	請使用系統的字型工具移除
+	Updating system fonts	正在更新系統字型
+	Upstream: {url}	上游專案：{url}
+	Couldn't remove copies from your system's fonts folder: {error}	無法從系統的字型資料夾移除複本：{error}
+	Preview of {family} unavailable	無法預覽 {family}
+	Unavailable	無法使用
+	Add a source	新增來源
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	您新增的來源未經審核，請只新增您信任的索引。每個字型在使用前仍會依其索引進行檢查。
+	Added. It downloads once downloads are allowed.	已新增。允許下載後，就會下載此來源。
+	Allow downloads to update	若要更新，請先允許下載
+	Changed since added	新增後已變更
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	此位址的索引與最初下載的索引不同。從這裡安裝之前，請先檢查此來源。
+	The source couldn't be added: {error}	無法新增來源：{error}
+	The source couldn't be removed: {error}	無法移除來源：{error}
+	Downloading the sources…	正在下載來源…
+@plural	{n} family|{n} families	{n} 個字型家族
+	Index address	索引位址
+	Font list from {date}	{date} 的字型清單
+	Remove {source}	移除 {source}
+	Font sources	字型來源
+	Update sources	更新來源
+	All categories	所有類別
+	All sources	所有來源
+	Allow Downloads	允許下載
+	Allow font downloads	允許下載字型
+	Alphabet	字母表
+	Answer the question about downloads first.	請先回答有關下載的問題。
+	Any language	任何語言
+	Any script	任何書寫系統
+	Apply {family}	套用 {family}
+	Cancel the download of {family}	取消下載 {family}
+	Families	字型家族
+	Clear Filters	清除篩選
+	Clear Search	清除搜尋
+	Keep fonts in Craft apps only	字型僅限 Craft 應用程式使用
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	關閉時：安裝字型也會將其複製到系統的字型資料夾，供所有應用程式使用。已安裝的字型維持各自的設定。
+	From each font's source, only when you install or preview a font.	僅在您安裝或預覽字型時，從各字型的來源下載。
+	Downloads are off	下載已關閉
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	尚未安裝的字型在預覽後會顯示範例。在您允許之前，不會下載任何內容。
+	{what}: {error}	{what}：{error}
+	Filters are narrowing the list. Clear them to search every font.	篩選條件縮小了清單範圍。清除篩選即可搜尋所有字型。
+@plural	Filters: {n} on|Filters: {n} on	篩選條件：已啟用 {n} 個
+	Hide installed fonts	隱藏已安裝的字型
+	The font indexes can't be read: {error}	無法讀取字型索引：{error}
+	Install {family}	安裝 {family}
+	Fonts you install from Browse go here, for every Craft app.	從「瀏覽」安裝的字型會顯示在這裡，供每個 Craft 應用程式使用。
+	Installed from {source}	已從 {source} 安裝
+	The {source} family of this name is installed. Install offers to replace it.	已安裝來自 {source} 的同名字型家族。按「安裝」時會詢問是否取代。
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	每個 Craft 應用程式都使用字型存放區中的字型。系統字型須以系統本身的字型工具新增與移除。
+	Nothing is installed until you allow downloads.	在您允許下載之前，不會安裝任何內容。
+	Can't open the font list	無法開啟字型清單
+	The list on this computer is damaged. Your installed fonts still work.	這部電腦上的清單已損毀。已安裝的字型仍可使用。
+	A newer font list couldn't be used in full, so the list in use stays.	較新的字型清單無法完整使用，因此繼續使用目前的清單。
+	A newer font list needs an app update.	必須更新應用程式，才能使用較新的字型清單。
+	A newer font list failed its check, so it wasn't used.	較新的字型清單未通過檢查，因此未使用。
+	The font list offered is older than the one in use, so it wasn't used.	所提供的字型清單比目前使用的清單舊，因此未使用。
+	Couldn't check for a newer font list. Showing the built-in list.	無法檢查是否有較新的字型清單。目前顯示內建清單。
+	Couldn't check for a newer font list. Showing the list from {date}.	無法檢查是否有較新的字型清單。目前顯示 {date} 的清單。
+	Loading fonts…	正在載入字型…
+	Looking for installed fonts…	正在尋找已安裝的字型…
+	More options for {family}	{family} 的更多選項
+	{shown} of {total} families	顯示 {shown} 個字型家族，共 {total} 個
+	No installed fonts match	沒有符合的已安裝字型
+	No fonts match	沒有符合的字型
+	No fonts match “{text}”	沒有符合「{text}」的字型
+	This family comes from a source you added. Craft doesn't review it.	此字型家族來自您新增的來源。Craft 不會審核它。
+	You're offline	您目前離線
+	Samples load when you reconnect.	重新連線後就會載入範例。
+	Font previews are unavailable	無法使用字型預覽
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	無法連線到預覽伺服器 {server}：{error}。請檢查「設定 → 進階」中的位址。
+	{what} {percent} %	{what} {percent}%
+	{what}, {percent}% of {size}	{what}，已完成 {percent}%（共 {size}）
+	Remove…	移除…
+	Try {family} again	重試 {family}
+	Same name installed	已安裝同名字型
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	在字型存放區以外安裝的字型已使用此名稱。若要安裝此字型，請先使用系統的字型工具移除該字型。
+	Sample Text	範例文字
+@id	fontsBrowse.script	書寫系統
+	Search fonts	搜尋字型
+	Search installed fonts	搜尋已安裝的字型
+	Selected text	選取的文字
+	Sentence	句子
+	Show Details	顯示詳細資訊
+	Show Installed	顯示已安裝的字型
+	{source}: {error}	{source}：{error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	無法載入 {n} 個字型來源
+	Try Again	重試
+	Try another name.	請試試其他名稱。
+	Your text	您的文字
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	即將從 {source} 下載 {family}（{size}）。您的選擇會套用到每個 ArtCraft 應用程式。
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	即將從 {host}（您新增的來源 {source} 的伺服器）下載 {family}（{size}）。您的選擇會套用到每個 ArtCraft 應用程式。
+	Allow font downloads?	要允許下載字型嗎？
+	Downloads stay allowed until you turn them off.	在您關閉之前，下載會一直保持允許。
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Craft Font Manager 會從 {source} 下載 {family}（{size}），並在使用前檢查每個檔案。
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Craft Font Manager 會從 {host}（您新增的來源 {source} 的伺服器）下載 {family}（{size}），並在使用前檢查每個檔案。
+	Download from {source}?	要從 {source} 下載嗎？
+	The Craft apps only setting couldn't be applied: {error}	無法套用「僅限 Craft 應用程式使用」設定：{error}
+	Download canceled.	已取消下載。
+	{family} is installed.	已安裝 {family}。
+	Font store	字型存放區
+	Handwriting	手寫
+	Monospace	等寬
+	There are no font files to remove.	沒有可移除的字型檔案。
+	Not Now	暫時不要
+	Only you can make this change, with your own click or key press. An automation client can't.	只有您親自按一下或按鍵才能進行這項變更，自動化用戶端無法執行。
+	{family} couldn't be removed: {error}	無法移除 {family}：{error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	Craft 應用程式將不再使用此字型。使用此字型的文件會改以其他字型顯示。
+	Remove {family}?	要移除 {family} 嗎？
+	{family} is already installed from {installed}. Replace it with the {source} version?	已從 {installed} 安裝 {family}。要以 {source} 的版本取代嗎？
+	Replace {family}?	要取代 {family} 嗎？
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	正在安裝來自 {installed} 的 {family}。安裝完成後，您可以用 {source} 的版本取代。
+	A font from {installed} is being removed. Try again when that finishes.	正在移除來自 {installed} 的字型。請在移除完成後再試一次。
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	在字型存放區以外安裝的字型已使用 {family} 或其某個樣式的名稱，字型存放區無法取代該字型。若要安裝 {source} 的版本，請先使用系統的字型工具移除該字型。
+	{family} can't be installed	無法安裝 {family}
+	Sans serif	無襯線
+	Serif	襯線
+	The download setting couldn't be saved: {error}	無法儲存下載設定：{error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	無法在系統的字型資料夾中更新下列字型家族：{families}。開啟該字型家族即可查看原因。
+	Your system's fonts folder couldn't be updated: {error}	無法更新系統的字型資料夾：{error}
 	Fonts in Document	文件中的字體
 	Fonts in Document: {count}	文件中的字體：{count}
 	Fonts whose licence doesn't allow embedding are not copied.	授權不允許嵌入的字體不會複製。
@@ -1899,7 +2069,7 @@ file-filter	Templates	範本
 	Horizontal Plane	水平面
 	Horizontal Scale %	水平縮放 %
 	Horizontal:	水平：
-	How colours outside the press's gamut are separated.	印刷機色域以外的顏色如何分色。
+	How colors outside the press's gamut are separated.	印刷機色域以外的顏色如何分色。
 	Hue	色相
 	Hue/Saturation…	色相/飽和度…
 	Hyphenate	使用連字號

@@ -2,9 +2,14 @@
 //! the mesh file (USDA by default, USDZ, glTF or OBJ), and `assets.export3D` writes them, apart from
 //! the picture assets `assets.export` writes.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
+use vectorcraft_doc::cancel::{self, CancelToken};
 
+use crate::cmd::MeshExport;
 use crate::cmd::fileio::TextureBudget;
 use crate::*;
 
@@ -651,6 +656,65 @@ fn invisible_geometry_exports_the_mapped_art_on_clear_faces() {
     assert!(e.contains("Invisible Geometry"), "{e}");
 }
 
+/// Give symbol "Mark" more straight sides than the Map Art of one object may draw.
+fn crowd(s: &mut Session) {
+    use vectorcraft_doc::{Appearance, Node, NodeId};
+    let mut path = craft_geom::BezPath::new();
+    path.move_to((0.0, 0.0));
+    for i in 1..=400_000 {
+        path.line_to((f64::from(i) * 0.0001, f64::from(i % 2)));
+    }
+    let red = Appearance::basic(Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let art = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&path), red);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.symbols.iter_mut().find(|m| m.name == "Mark").unwrap().art = std::sync::Arc::new(art);
+}
+
+/// Map Art that an export leaves out past its drawing limits is one warning of the export, however
+/// many objects lose theirs. A canceled export gives none, and neither does a missing symbol.
+#[test]
+fn map_art_past_its_limits_is_one_warning_of_the_export() {
+    let maps = json!({"mapArt": [{"surface": 3, "symbol": "Mark"}]});
+    let (mut s, _) = classic("usda", maps.clone());
+    let other = run(&mut s, "path.create", json!({"d": "M250 100L300 100L300 150L250 150Z"}))["id"].clone();
+    run(&mut s, "effect.apply", json!({"effect": "threeD.classicExtrude", "params": maps}));
+    run(&mut s, "layer.setProps", json!({"id": other, "name": "Lid"}));
+    run(&mut s, "assets.add3D", json!({"ids": [other], "format": "usda"}));
+    let made = |s: &mut Session| {
+        let r = run(s, "assets.export3D", json!({"textureSize": 128}));
+        (files(&r).into_iter().map(|(name, _)| name).collect::<Vec<_>>(), r["warnings"].clone())
+    };
+    let (names, warnings) = made(&mut s);
+    assert_eq!((names.len(), warnings), (4, Value::Null), "{names:?}");
+    crowd(&mut s);
+    let (names, warnings) = made(&mut s);
+    assert_eq!(names, ["Box.usda", "Lid.usda"]);
+    assert_eq!(warnings, json!(["Map Art past an object's drawing limits is left out: simplify the symbols' art or map fewer surfaces"]));
+    // Canceled once the first object's art is left out.
+    let export = s.prepare_mesh_export(&json!({})).unwrap();
+    let token = CancelToken::new();
+    let canceled = token.clone();
+    let sink: cancel::ProgressSink = Rc::new(move |done, _, _| {
+        if done == 1 {
+            canceled.cancel();
+        }
+    });
+    let r = cancel::scope(&token, Some(sink), || write_prepared(&export));
+    assert!(matches!(r, Err(EngineError::Cancelled)), "{r:?}");
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).symbols.clear();
+    assert_eq!(made(&mut s), (vec!["Box.usda".to_string(), "Lid.usda".to_string()], Value::Null));
+}
+
+/// With Invisible Geometry, an object whose Map Art is past its drawing limits is refused: the solid
+/// it hides is not written in the art's place.
+#[test]
+fn invisible_geometry_with_map_art_past_its_limits_is_refused() {
+    let (mut s, _) = classic("usda", json!({"mapInvisible": true, "mapArt": [{"surface": 1, "symbol": "Mark"}]}));
+    crowd(&mut s);
+    let e = s.execute("assets.export3D", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("Box can't be exported in 3D") && e.contains("its mapped art is past the drawing limits"), "{e}");
+}
+
 /// The transparent stops of a gradient apply to a face and the art mapped onto it together, as on
 /// the canvas.
 #[test]
@@ -1056,6 +1120,193 @@ fn a_gradients_picture_past_the_limits_leaves_its_one_color() {
         Err::<(), _>("no solid")
     });
     assert_eq!((refused.err(), tries), (Some("no solid"), 1));
+    // Nor is one that was canceled, and it keeps no picture.
+    let token = CancelToken::new();
+    let mut tries = 0;
+    let stopped = cancel::scope(&token, None, || {
+        TextureBudget::export(|budget| {
+            tries += 1;
+            assert_eq!(make(budget), 1);
+            token.cancel();
+            Err::<(), _>("cancelled")
+        })
+    });
+    assert_eq!((stopped.err(), tries), (Some("cancelled"), 1));
+    let none = cancel::scope(&token, None, || {
+        crate::cmd::fileio::textures(d, &parts, 128, &mut TextureBudget::default(), &mut crate::cmd::fileio::TextureReads::default()).err()
+    });
+    assert_eq!(none.as_deref(), Some("cancelled"));
+}
+
+/// `(path, bytes)` of each file an export makes.
+type Made = Vec<(String, Vec<u8>)>;
+
+/// What a prepared export replies, and the files it makes.
+fn write_prepared(export: &MeshExport) -> Result<(Value, Made)> {
+    let mut made = vec![];
+    let reply = export.write(&mut |path, bytes| {
+        made.push((path.to_string(), bytes.to_vec()));
+        Ok(())
+    })?;
+    Ok((reply, made))
+}
+
+/// A prepared export gives the reply and the files of the command without writing any, and holds the
+/// document as it was when it was prepared.
+#[test]
+fn a_prepared_3d_export_holds_the_document_as_it_was() {
+    let dir = vectorcraft_testkit::TempDir::new("prepared-3d-export");
+    for zip in [false, true] {
+        let mut s = session();
+        let a = extruded(&mut s, 10.0, "Box");
+        run(&mut s, "assets.add3D", json!({"ids": [a], "format": "obj"}));
+        let out = dir.join(if zip { "zipped" } else { "loose" });
+        let p = json!({"folder": out.to_string_lossy().replace('\\', "/"), "zip": zip});
+        let prepared = s.prepare_mesh_export(&p).unwrap();
+        assert!(s.mesh_hand_off.is_none());
+        let (reply, made) = write_prepared(&prepared).unwrap();
+        assert_eq!(made.len(), if zip { 1 } else { 2 });
+        assert!(!out.exists(), "the caller writes the files");
+        assert_eq!(run(&mut s, "assets.export3D", p.clone()), reply);
+        for (path, bytes) in &made {
+            assert_eq!(&std::fs::read(path).unwrap(), bytes, "{path}");
+        }
+        run(&mut s, "select.set", json!({"ids": [a]}));
+        run(&mut s, "object.move", json!({"dx": 5, "dy": 0}));
+        run(&mut s, "effect.setParams", json!({"index": 0, "params": {"depth": 60}}));
+        assert_ne!(write_prepared(&s.prepare_mesh_export(&p).unwrap()).unwrap().1, made, "the edit changes the files");
+        assert_eq!(write_prepared(&prepared).unwrap(), (reply, made));
+        // A refused one leaves commands writing as before.
+        assert!(s.prepare_mesh_export(&json!({"assets": [999]})).is_err());
+        assert!(s.mesh_hand_off.is_none());
+    }
+}
+
+/// A prepared export keeps its document's profiles and composite fonts when another document's are
+/// in use by the time it is written.
+#[test]
+fn a_prepared_3d_export_keeps_its_colors_and_composite_fonts() {
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    use vectorcraft_doc::{CompositeFont, CompositePart, CompositeParts, Node, NodeKind};
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session();
+    let a = extruded(&mut s, 10.0, "Box");
+    run(&mut s, "paint.setFill", json!({"color": "#336699"}));
+    run(&mut s, "assets.add3D", json!({"ids": [a]}));
+    let wide = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+    let wide = std::sync::Arc::new(cms::Cms::new(&wide).unwrap());
+    let (want, prepared) = cms::with_active(wide, || {
+        let want = write_prepared(&s.prepare_mesh_export(&json!({})).unwrap()).unwrap();
+        (want, s.prepare_mesh_export(&json!({})).unwrap())
+    });
+    let plain = cms::Cms::new(&cms::ColorSettings::default()).unwrap();
+    cms::with_active(std::sync::Arc::new(plain), || {
+        assert_ne!(write_prepared(&s.prepare_mesh_export(&json!({})).unwrap()).unwrap(), want, "the profiles change the files");
+        assert_eq!(write_prepared(&prepared).unwrap(), want);
+    });
+
+    let mut s = session();
+    let mut part = CompositePart::new(vectorcraft_text::FALLBACK_FAMILY, "Regular");
+    part.size = 50.0;
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.composite_fonts.push(CompositeFont { name: "Half size".into(), parts: CompositeParts::all(part), custom: Vec::new() });
+    let style = CharStyle { font_family: "Half size".into(), size: 36.0, ..Default::default() };
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(10.0, 60.0), "HH", style))));
+    let (layer, id) = (d.layers[0].id, text.id.0);
+    d.insert(Some(layer), 0, text).unwrap();
+    run(&mut s, "select.set", json!({"ids": [id]}));
+    run(&mut s, "effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20.0}}));
+    run(&mut s, "assets.add3D", json!({"ids": [id]}));
+    let half = write_prepared(&s.prepare_mesh_export(&json!({})).unwrap()).unwrap();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).composite_fonts.clear();
+    let missing = write_prepared(&s.prepare_mesh_export(&json!({})).unwrap()).unwrap();
+    assert_ne!(half, missing, "the document's own composite font sets the type");
+}
+
+/// A cancel stops an export of 3D assets before its next asset, with none of its files given.
+#[test]
+fn a_canceled_3d_export_gives_no_file() {
+    let mut s = session();
+    let ids = [10.0, 100.0].map(|x| extruded(&mut s, x, "Box"));
+    run(&mut s, "assets.add3D", json!({"ids": ids}));
+    let export = s.prepare_mesh_export(&json!({})).unwrap();
+    assert_eq!(write_prepared(&export).unwrap().1.len(), 2);
+    for stop in [0, 1] {
+        let token = CancelToken::new();
+        let steps = Rc::new(RefCell::new(vec![]));
+        let (canceled, seen) = (token.clone(), steps.clone());
+        let sink: cancel::ProgressSink = Rc::new(move |done, total, what| {
+            seen.borrow_mut().push((done, total, what.to_string()));
+            if done == stop {
+                canceled.cancel();
+            }
+        });
+        let mut given = 0;
+        let r = cancel::scope(&token, Some(sink), || {
+            export.write(&mut |_, _| {
+                given += 1;
+                Ok(())
+            })
+        });
+        assert!(matches!(r, Err(EngineError::Cancelled)), "{r:?}");
+        assert_eq!(given, 0);
+        let want: Vec<_> = (0..=stop).map(|done| (done, 2, crate::cmd::ASSET_STEP.to_string())).collect();
+        assert_eq!(*steps.borrow(), want);
+    }
+}
+
+/// A cancel that comes once the meshes are made, while the command looks for files to replace,
+/// leaves no file and no folder.
+#[test]
+fn a_3d_export_canceled_before_its_first_write_leaves_no_file() {
+    let mut s = session();
+    let ids = [10.0, 100.0].map(|x| extruded(&mut s, x, "Box"));
+    run(&mut s, "assets.add3D", json!({"ids": ids}));
+    let dir = vectorcraft_testkit::TempDir::new("mesh-late-cancel");
+    let out = dir.join("new");
+    let token = CancelToken::new();
+    let canceled = token.clone();
+    s.replace_check = Some(std::sync::Arc::new(move |_| {
+        canceled.cancel();
+        false
+    }));
+    let r = cancel::scope(&token, None, || s.execute("assets.export3D", &json!({"folder": out.to_str().unwrap()})));
+    assert!(token.is_cancelled(), "the files are looked for once their names are known");
+    assert!(matches!(r, Err(EngineError::Cancelled)), "{r:?}");
+    assert!(!out.exists(), "a canceled export makes no folder");
+}
+
+/// A cancel that comes while the first file is written, here when the command asks once more whether
+/// to replace the one at its path, keeps every file that is there.
+#[test]
+fn a_3d_export_canceled_during_its_first_write_keeps_the_files_there() {
+    let mut s = session();
+    let ids = [10.0, 100.0].map(|x| extruded(&mut s, x, "Box"));
+    run(&mut s, "assets.add3D", json!({"ids": ids}));
+    let dir = vectorcraft_testkit::TempDir::new("mesh-write-cancel");
+    let params = json!({"folder": dir.to_str().unwrap()});
+    let r = run(&mut s, "assets.export3D", params.clone());
+    let paths: Vec<_> = r["files"].as_array().unwrap().iter().map(|p| p.as_str().unwrap().to_string()).collect();
+    assert!(paths.len() > 1, "{paths:?}");
+    for path in &paths {
+        std::fs::write(path, b"before").unwrap();
+    }
+    let token = CancelToken::new();
+    let (canceled, asked) = (token.clone(), std::sync::Mutex::new(vec![]));
+    s.replace_check = Some(std::sync::Arc::new(move |path| {
+        let mut asked = asked.lock().unwrap();
+        if asked.iter().any(|p| p == path) {
+            canceled.cancel();
+        }
+        asked.push(path.to_string());
+        false
+    }));
+    let r = cancel::scope(&token, None, || s.execute("assets.export3D", &params));
+    assert!(matches!(r, Err(EngineError::Cancelled)), "{r:?}");
+    for path in &paths {
+        assert_eq!(std::fs::read(path).unwrap(), b"before", "{path}");
+    }
 }
 
 #[test]
