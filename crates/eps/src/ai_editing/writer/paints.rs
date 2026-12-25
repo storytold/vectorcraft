@@ -18,8 +18,7 @@ use crate::ai_ops::{self, average, unit};
 use crate::gradient_key::gradient_key;
 use crate::ps;
 
-pub(in crate::ai_editing) const GRADIENTS: &str =
-    "freeform gradients, and gradients along or across strokes, are written as their average color in the editing data for other apps";
+pub(in crate::ai_editing) const GRADIENTS: &str = "freeform gradients on a large canvas, in art cut to a clipping object and on brushed strokes, those that overprint, those with a see-through point in version 14 files and those past 262,144 mesh patches, gradients along or across brushed strokes or strokes whose pieces are too many or show too many stops, and both kinds on clipping paths with an opacity mask and in pattern tiles, live envelopes and blends are written as their average color in the editing data for other apps";
 pub(in crate::ai_editing) const GRADIENT_SHAPES: &str = "gradients without stops or with more than 256, gradients whose ramp has no length and radial gradients flattened to a line are written as their average color in the editing data for other apps";
 pub(in crate::ai_editing) const SWATCH_PLACEMENT: &str =
     "the placement of pattern swatches that move, turn or scale their pattern is left out of the editing data for other apps";
@@ -263,7 +262,7 @@ pub(super) fn writable_gradient(g: &Gradient) -> bool {
 /// its curve in process colors ([`Gradient::as_classic_curve`]), no more than the `.ai` reader
 /// reads when it pads ([`GRADIENT_PERCEPTUAL`], [`GRADIENT_HUE`]); a classic one, and one the
 /// data can't hold as a gradient ([`writable_gradient`]), as it is.
-fn curve_as_stops(g: &Gradient) -> std::borrow::Cow<'_, Gradient> {
+pub(super) fn curve_as_stops(g: &Gradient) -> std::borrow::Cow<'_, Gradient> {
     use std::borrow::Cow;
     if g.method.is_classic() || !writable_gradient(g) {
         return Cow::Borrowed(g);
@@ -407,7 +406,7 @@ impl Writer<'_> {
     /// written as the stops on its curve ([`curve_as_stops`]): [`GRADIENT_PERCEPTUAL`] or
     /// [`GRADIENT_HUE`], and [`STOP_LINKS`] when one of its stops is linked to a global process
     /// color (the stops on the curve hold no links).
-    fn warn_curve(&mut self, g: &Gradient) {
+    pub(super) fn warn_curve(&mut self, g: &Gradient) {
         self.warn(if g.method.is_hue() { GRADIENT_HUE } else { GRADIENT_PERCEPTUAL });
         let doc = self.doc;
         if g.stops.iter().any(|s| links_global_process(doc, s)) {
@@ -418,16 +417,22 @@ impl Writer<'_> {
     /// The fills and strokes of `n` that paint (outline `bp`), their gradients placed
     /// ([`Self::placed`]): a fill's on the shape's bounds, a stroke's on what it paints, the stops
     /// of one that repeats or reflects repeated over the box the stroke paints, miter spikes
-    /// included ([`StrokeLayer::bounds_on`]). A gradient along or across a stroke is its average
-    /// color (the stroke is written as its outline).
+    /// included ([`StrokeLayer::bounds_on`]). A freeform gradient that can be written as a mesh keeps
+    /// its points ([`Self::freeform_kept`]), and a gradient along or across a stroke stays for
+    /// [`Self::stroke_gradient_art`]. On a brushed stroke, and where [`Self::flat_gradients`] is on,
+    /// both are their average color.
     pub(super) fn items(&mut self, n: &vectorcraft_doc::Node, bp: &BezPath) -> Vec<AppearanceItem> {
         let bounds = bp.bounding_box();
         super::visible_items(n)
             .into_iter()
             .map(|i| match i {
-                AppearanceItem::Fill(f) => AppearanceItem::Fill(FillLayer { paint: self.placed(&f.paint, bounds), ..f.clone() }),
+                AppearanceItem::Fill(f) => {
+                    let paint = self.freeform_kept(&f.paint, f.overprint, bounds).unwrap_or_else(|| self.placed(&f.paint, bounds));
+                    AppearanceItem::Fill(FillLayer { paint, ..f.clone() })
+                }
                 AppearanceItem::Stroke(s) => {
                     let paint = match s.path_gradient() {
+                        Some(_) if s.brush.is_none() && !self.flat_gradients => s.paint.clone(),
                         Some(g) => {
                             self.warn(GRADIENTS);
                             Paint::solid(average(&g.gradient))
@@ -435,7 +440,9 @@ impl Writer<'_> {
                         None => {
                             let spread = matches!(&s.paint, Paint::Gradient(g) if g.gradient.is_spread());
                             let reach = if spread { s.bounds_on(bp, bounds) } else { bounds };
-                            self.placed_over(&s.paint, s.paint_bounds(bounds), reach)
+                            let on = s.paint_bounds(bounds);
+                            let kept = if s.brush.is_none() { self.freeform_kept(&s.paint, s.overprint, on) } else { None };
+                            kept.unwrap_or_else(|| self.placed_over(&s.paint, on, reach))
                         }
                     };
                     AppearanceItem::Stroke(StrokeLayer { paint, ..s.clone() })
@@ -456,9 +463,10 @@ impl Writer<'_> {
     }
 
     /// Does a plain line of `s`'s paint draw it ([`Self::direct`], and the line style operators can
-    /// write it)? A gradient on a stroke is newer than version 14 files.
+    /// write it)? A gradient on a stroke is newer than version 14 files, and one along or across the
+    /// stroke is written as pieces of it ([`Self::stroke_gradient_art`]).
     pub(super) fn direct_stroke(&self, s: &StrokeLayer) -> bool {
-        if self.v14 && matches!(s.paint, Paint::Gradient(_)) {
+        if (self.v14 && matches!(s.paint, Paint::Gradient(_))) || s.path_gradient().is_some() {
             return false;
         }
         let [a, b, c, d, ..] = self.to_art.as_coeffs();
@@ -774,11 +782,13 @@ impl Writer<'_> {
         self.nest += 1;
         self.hidden += 1;
         // The tile's effects are its own, not those of a drawn look that first uses it.
-        let in_look = std::mem::take(&mut self.in_look);
+        let (in_look, rebound) = (std::mem::take(&mut self.in_look), self.on_path.rebound);
+        let flat = std::mem::replace(&mut self.flat_gradients, true);
         for a in folded.as_ref().unwrap_or(&def.art) {
             self.node(a);
         }
-        self.in_look = in_look;
+        self.flat_gradients = flat;
+        (self.in_look, self.on_path.rebound) = (in_look, rebound);
         self.hidden -= 1;
         self.nest -= 1;
         let art;

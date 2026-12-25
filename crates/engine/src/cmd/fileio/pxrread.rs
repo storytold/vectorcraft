@@ -122,8 +122,7 @@ pub(super) fn decode(bytes: &[u8], max_alloc: u64) -> Result<image::RgbaImage, S
     }
     let stored: Vec<usize> = CHANNELS.iter().enumerate().filter(|(_, bit)| format & **bit != 0).map(|(i, _)| i).collect();
     let wide = storage % 2 == 1;
-    let layout =
-        Layout { gray: only_red(format), matted: alpha_mode == 0, alpha: format & 1 != 0, sample: if wide { 2 } else { 1 }, wide, stored };
+    let layout = Layout { gray: only_red(format), matted: alpha_mode == 0, alpha: format & 1 != 0, sample: if wide { 2 } else { 1 }, wide, stored };
     let (across, down) = (w.div_ceil(tile_w), h.div_ceil(tile_h));
     // A table end past the largest address is past the end of the file too.
     let table_end = across.checked_mul(down).and_then(|n| n.checked_mul(8)).and_then(|n| n.checked_add(HEADER)).ok_or(TRUNCATED)?;

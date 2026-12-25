@@ -314,7 +314,8 @@ impl ImagePolicies {
     /// back as it is. An error when the work is canceled.
     pub(crate) fn embedded(&self, img: RasterImage) -> Result<(RasterImage, Option<String>)> {
         let mut bpc_skipped = false;
-        let unusable = |space: &str, why: &str| format!("the {space} profile the image embeds can't be used ({why}), so its colors were not converted");
+        let unusable =
+            |space: &str, why: &str| format!("the {space} profile the image embeds can't be used ({why}), so its colors were not converted");
         let (space, made) = match self.plan(&img.blob) {
             Plan::Keep => {
                 let note = self.left_out_note(img.icc_left_out, img.blob.is_cmyk());

@@ -732,6 +732,28 @@ fn a_recolor_maps_the_key_color_through_the_image_profile() {
     assert_eq!((drawn(d, id, 1, 1)[3], drawn(d, id, 4, 4)[3]), (0, 255));
 }
 
+/// Convert to Grayscale and Convert to Indexed Color read a tagged image's pixels through its
+/// profile, and the key color with them.
+#[test]
+fn a_gray_conversion_maps_the_key_color_through_the_image_profile() {
+    for (command, params) in [("edit.colors.toGrayscale", json!({})), ("edit.colors.toIndexed", json!({"reduction": "gray", "dither": "none"}))] {
+        let gray = |icc: Option<Vec<u8>>| {
+            let mut img = craft_image_codecs::decode(&png(on_color([20, 200, 60]))).unwrap();
+            img.icc = icc;
+            let file = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+            let (mut s, id) = open(&file);
+            s.execute(COLOR_MASK, &json!({"background": "colors", "colors": "#14c83c", "tolerance": 0, "softness": 0})).unwrap();
+            s.execute(command, &params).unwrap();
+            let d = doc(&s);
+            let [r, g, b, _] = own_pixel(d, id, 1, 1);
+            assert_eq!(mask_of(d, id).unwrap().colors, [[r, g, b]], "{command}: the key color is the pixels' new color");
+            r
+        };
+        let wide = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+        assert_ne!(gray(Some(wide)), gray(None), "{command}: the profile changes the gray");
+    }
+}
+
 /// The mask of a CMYK image hides nothing. Once a recolor or Crop Image makes the image RGB, it
 /// hides its colors again.
 #[test]

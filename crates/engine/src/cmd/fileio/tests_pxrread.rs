@@ -104,7 +104,9 @@ const R: u16 = 8;
 #[test]
 fn only_a_color_picture_is_missing_a_profile() {
     use super::imagepolicy::ImageProfile;
-    for (format, data, missing) in [(RGB, &[1u8, 2, 3][..], true), (0b0110, &[9, 8][..], true), (R, &[128][..], false), (R | 1, &[128, 255][..], false)] {
+    for (format, data, missing) in
+        [(RGB, &[1u8, 2, 3][..], true), (0b0110, &[9, 8][..], true), (R, &[128][..], false), (R | 1, &[128, 255][..], false)]
+    {
         let file = one(head(1, 1, format, 2), data);
         let loaded = super::load::load_with("art.pxr", &file, &super::pdfimport::LoadOptions::default()).unwrap();
         let says = loaded.image_profile.unwrap();

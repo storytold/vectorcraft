@@ -929,7 +929,8 @@ const MAX_SHOWN_PROFILE_NAME: usize = 120;
 /// characters and marks that change the direction of text, and at most
 /// [`MAX_SHOWN_PROFILE_NAME`] characters long.
 fn shown_profile_name(name: &str) -> String {
-    let mark = |c: &char| matches!(c, '\u{061C}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}');
+    let mark =
+        |c: &char| matches!(c, '\u{061C}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}');
     let mut shown = String::new();
     let mut count = 0_usize;
     for c in name.chars().filter(|c| !mark(c)) {

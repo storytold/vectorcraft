@@ -4,7 +4,7 @@ The other three 3D types of **Effect › 3D and Materials** next to [Revolve](re
 live effect: the source path stays editable, the effect draws shaded vector faces, and SVG/PDF export, native
 saves and **Object › Expand Appearance** use the same evaluator.
 
-Select a path, compound path, type, clipping group, blend, symbol instance, or a group or layer of them, then choose
+Select a path, compound path, type, clipping group, blend, envelope, repeat, symbol instance, or a group or layer of them, then choose
 **Effect › 3D and Materials › Extrude & Bevel…**, **Inflate…** or
 **Rotate…**. The options dialog opens beside the artboard with tabs:
 
@@ -139,7 +139,7 @@ pages describe it.
   is saved with the effect. The status bar and the command result's `warning` field report when the shaded faces
   are drawn instead. The lighting follows the same lights as the shaded faces but in linear light, so lit
   areas differ from the shaded faces' colors. Ambient Light keeps its full range from 0 to 200%;
-  at 100% with no directional light, the image keeps the paint's colors.
+  at 100% with no directional light, the image in the Studio [environment](#environment) keeps the paint's colors.
 - Below them are the Object, Rotation and Lighting tabs of the effect's options dialog, with the same controls
   and ranges, showing the 3D effect of the first selected object (its own effects first, then those of its fills
   and strokes). A changed setting goes to the 3D effect of each selected object whose effect takes that setting;
@@ -415,13 +415,15 @@ them all. The members stay editable: moving or editing one reshapes the solids. 
   when a solid is transparent.
 - When every solid is opaque, all members' faces are drawn in one back-to-front order; otherwise each solid is drawn
   on its own, the backmost member's first.
-- Hidden members and guides are left out. A group holding a live object other than a blend (an envelope, a mesh, a
-  repeat) is refused with a message saying what to release or expand; so is one with more than 4,096 shapes.
+- Hidden members and guides are left out. A group holding a gradient mesh, a placed document or an
+  Intertwine is refused with a message saying what to release or expand; so is one with more than 4,096 shapes.
 
-## Clipping groups, blends and symbol instances
+<a id="clipping-groups-blends-and-symbol-instances"></a>
+
+## Clipping groups, blends, envelopes, repeats and symbol instances
 
 Every 3D effect (Extrude & Bevel, Extrude & Bevel (Classic), Inflate, Rotate, Rotate (Classic), Revolve and Revolve (Classic)) also applies to a clipping
-group, a blend or a symbol instance, alone or inside a group or layer. The help page says that effects apply to
+group, a blend, an envelope, a repeat or a symbol instance, alone or inside a group or layer. The help page says that effects apply to
 objects, groups or layers ([Apply and modify effects](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/apply-filter-effects/apply-and-modify-effects.html)),
 that a clipping mask hides everything outside its shape ([Clipping masks](https://helpx.adobe.com/illustrator/using/clipping-masks.html)),
 and that a blend is treated as one object ([Blending objects](https://helpx.adobe.com/illustrator/using/blending-objects.html)).
@@ -433,12 +435,15 @@ solids are ([Groups](#groups)), turned about one shared axis.
   draws no solid. A clipping group inside another keeps what both clips show. A clip that shows none of the art
   leaves nothing to build, and the effect is refused.
 - A blend builds from its key objects and its steps, each in its own paint, in their order.
+- An envelope builds from its bent art, and a repeat (grid, radial, mirror or Repeater) from its copies, cut to the
+  boundary of a clipped Repeater. Expanding either leaves the effect on a group of that art, a clipping group for a
+  clipped Repeater, which draws the same solid. Releasing either leaves the effect on a group of the source art, so the solid is that of the source.
 - A symbol instance builds from its symbol's art where the instance places it. Redefining the symbol reshapes the
   solid. An instance of a symbol that is not in the document, a symbol that holds an instance of itself, or art
   nested more than 64 levels deep is refused.
-- Inside a 3D group, the geometry effects of a clipping group, a blend or a symbol instance reshape the art it shows,
+- Inside a 3D group, the geometry effects of a clipping group, a live object or a symbol instance reshape the art it shows,
   as a group's do. Inside a clipping group, a group's geometry effects reshape its members before the clip cuts them.
-- Art whose symbol instances, blends and clipping groups take more than 262,144 objects to go through (counting
+- Art whose symbol instances, blends, envelopes, repeats and clipping groups take more than 262,144 objects to go through (counting
   hidden objects, and a symbol's art once for each instance that shows it) is refused.
 - The objects stay live: editing the clipping path, the blend's keys or the symbol reshapes the solid.
 - An image is refused, alone or in a group: trace it first with Object › Image Trace › Make. The help page routes
@@ -540,7 +545,7 @@ Existing documents keep their appearance unless a preset is chosen.
 
 ### Lighting widget
 
-On the 3D and Materials panel's Lighting tab, above the list of lights, a sphere shows every light of the
+On the 3D and Materials panel's Lighting tab, below the list of lights, a sphere shows every light of the
 effect where it shines from, as the public
 [3D and Materials panel options](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/3d-materials-panel-options.html)
 page describes for dragging light sources around the object. The sphere is seen from the front: a light's
@@ -553,7 +558,8 @@ is drawn larger, above the others.
   down and is one undo step when it is released.
 - **Move Light to Back** moves the selected light behind the object, and **Move Light to Front** moves it back
   in front, as the page's "Move selected light to the back/front of object" does. It sets the same
-  `lightBehind` (or a list light's `behind`) as the **Light behind the object** checkbox.
+  `lightBehind` (or a list light's `behind`) as the **Light behind the object** checkbox. In the panel the button
+  is on the line of **Add Light** (plus icon) and **Delete Light** (trash icon), above the sphere.
 - Each light takes the keyboard focus. Left and Right turn the focused light around the object by 1°
   (counterclockwise and clockwise), Up and Down raise and lower it by 1°, and Shift makes each step 15°. Each
   press changes only the setting it moves and is one undo step. A
@@ -579,7 +585,7 @@ One to ten directional lights. **Lights** selects the light whose settings and a
 
 | Option | |
 |---|---|
-| Color | Opaque RGB light color, white by default. In the panel and the effect dialog, click **OK** in the Color Picker to apply the light color. |
+| Color | Opaque RGB light color, white by default. The panel shows the swatch beside the list of lights. In the panel and the effect dialog, click **OK** in the Color Picker to apply the light color. |
 | Intensity | 0–100 %, default 80 %: the light's brightness. |
 | Rotation | −180° to 180°: round the object on the page. Our reading: 0° is on the object's right, counterclockwise, as Illustrator's other angles. |
 | Height | 0° to 90°: from beside the object (0°) to straight in front of it (90°). |
@@ -595,6 +601,33 @@ The documentation gives no numeric defaults; ours keep the earlier light: Rotati
 the default light had (45° left of the eye and 45° up). Effects saved before (and scripts) give the light by
 `lightAzimuth` and `lightElevation`; those are read as the Rotation, Height and side of the same direction, so the
 shading is exactly as before.
+
+### Environment
+
+Below Ambient Light, the Lighting tab of Revolve, Extrude & Bevel, Inflate and Rotate sets the surroundings the
+surface reflects. The environments, their names, the ranges and the defaults are VectorCraft's own. Every environment
+is computed; none is an image file. In the 3D and Materials panel the three settings stand in a frame of their own.
+
+| Option | |
+|---|---|
+| Environment | **Studio** (the default, a dim gray studio), **Studio Soft**, **Studio Contrast**, **Overcast**, **Sunset**, **Warehouse** or **Night**. |
+| Environment Rotation | −180° to 180°, default 0°: turns the environment about the page's vertical axis, counterclockwise seen from above, so what is on the right goes to the back. |
+| Environment Intensity | 0–200 %, default 100 %: the brightness of the reflections. |
+
+- The reflections scale with Ambient Light, so at 0 % Ambient Light the surface reflects no environment. The ambient
+  light on the paint itself stays even and neutral in every environment. While Ambient Light or Environment Intensity
+  is 0 %, the default material's shaded faces are drawn as in the default environment.
+- A low Roughness or a high Metallic ([Material properties](#material-properties)) shows the most of the environment. At
+  Roughness 1 and Metallic 0 the reflections are faint.
+- With the three default settings, only a material other than the default reflects the studio in the shaded faces. Any
+  other setting is reflected by every material while Ambient Light and Environment Intensity are both above 0 %.
+- Render Settings › Rendered draws Studio as even ambient light without reflections, at any rotation and intensity. It
+  reflects the other environments, and a metal then takes its ambient light from the reflections alone. When a material
+  with a Metallic above 0 has a metallic map, the image's ambient light on the paint is slightly dimmer,
+  most where the surface is seen at a grazing angle.
+- With Shading off the three settings are unavailable and draw nothing. Wireframe draws the same edges in every
+  environment. A lighting preset leaves the environment unchanged, and Reset all puts it back to the default.
+  Export 3D Object does not write it. The 3D (Classic) effects have none.
 
 ## Shadows
 
@@ -650,13 +683,14 @@ The 3D (Classic) effects have no material.
 
 These rules are VectorCraft's own:
 
-- The defaults are Roughness 1 and Metallic 0. With them the surface is drawn exactly as before Roughness and
-  Metallic existed.
+- The defaults are Roughness 1 and Metallic 0. With them and the default environment the surface is drawn exactly as
+  before Roughness and Metallic existed.
 - Any other material is shaded with the metallic-roughness BRDF of
   [glTF 2.0](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html) (Appendix B) for each
-  light, and with the split-sum approximation of the same BRDF for a gray studio environment, scaled by Ambient
-  Light. A lower Roughness makes a smaller, brighter highlight. A higher Metallic tints the reflected light with
-  the paint and takes away the diffuse light, so a metal of Metallic 1 shows only reflected light.
+  light, and with the split-sum approximation of the same BRDF for the effect's [environment](#environment), scaled by
+  Ambient Light. An environment other than the default shades the default material this way too while Ambient Light and
+  Environment Intensity are both above 0 %. A lower Roughness makes a smaller, brighter highlight. A higher Metallic tints the reflected light with the paint and takes
+  away the diffuse light, so a metal of Metallic 1 shows only reflected light.
 - The light the surface reflects is screened over each face as a vector gradient ramp (one gray ramp, or one ramp
   per color channel under colored lights). The paint itself is shaded in RGB, as under colored lights. On a
   bevel whose bands turn by less than 60 degrees, the highlight takes the normals the bands share at their edges,
@@ -941,6 +975,10 @@ default), `wireframe` or `rendered`, with `quality` (`low`, `medium` or `high`, 
 (`null`, the default, or 1..2400 ppi) and `background` (`transparent`, the default, or `white`). A `render` that is
 not an object, another key, another value, and `render` on the 3D (Classic) effects are rejected before editing; a
 file whose `render` breaks these rules draws the shaded faces.
+All four take `environment` (`studio`, the default, `studioSoft`, `studioContrast`, `overcast`, `sunset`, `warehouse`
+or `night`), `environmentRotation` (-180..180 degrees, 0) and `environmentIntensity` (0..200%, 100)
+([Environment](#environment)). Another name, a value out of range or of another type, and any of them on the 3D
+(Classic) effects are rejected before editing; a loaded file's value that breaks these rules is read as its default.
 All four take `material` ([Material properties](#material-properties)): an object with `roughness` (0..1, default
 1) and `metallic` (0..1, default 0); a key left out takes its default. A `material` that is not an object, another
 key, a value that is not a number from 0 to 1, and `material` on the 3D (Classic) effects are rejected before
@@ -969,8 +1007,8 @@ out, perspective). No Adobe software, assets, presets or bevel shapes were used.
   drawn in pieces about as long as a wall slice is wide (fewer near the limit of 32,768 facets). The piece drawn
   on top can still lie a few points behind another nearby piece.
 - Extrude & Bevel and Rotate retain planar shading. Colored Inflate uses smooth vector lighting; white-light Inflate keeps its original polygon shading; bounded cell triangulation leaves a cell flat when it contains a complete hole or an unusually complex/degenerate contour. Its geometric silhouette is still a polygon approximation.
-- Paths, compound paths, type, clipping groups, blends, symbol instances and groups or layers of them (see
-  [Groups](#groups) and [Clipping groups, blends and symbol instances](#clipping-groups-blends-and-symbol-instances));
+- Paths, compound paths, type, clipping groups, blends, envelopes, repeats, symbol instances and groups or layers of them (see
+  [Groups](#groups) and [Clipping groups, blends, envelopes, repeats and symbol instances](#clipping-groups-blends-and-symbol-instances));
   images have to be traced first, and other live objects expanded. Revolve on a group sweeps its members about one
   axis ([revolve.md](revolve.md)). One 3D effect per object.
 - Curves are followed within 1/2000 of the shape's size (at least 0.05 pt), so a small curve takes a few points

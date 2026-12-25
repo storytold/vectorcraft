@@ -36,6 +36,9 @@ pub mod addons;
 /// the ArtCraft Launcher's switch (desktop).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
+/// Apple events from other programs, for the macOS app (AppleScript).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod apple_events;
 pub mod autosave;
 pub mod background;
 mod brand;
@@ -217,6 +220,8 @@ pub struct VectorcraftApp {
     pub(crate) held_before: control::Hiding,
     /// The confirms whose replies wait for the app's answer to a dialog's held OK.
     pub(crate) held_confirms: Vec<control::HeldConfirm>,
+    /// What the control requests left to the dialog pumps ([`Self::with_dialog_origin`]).
+    dialog_work: app::DialogWork,
     /// Where a control-channel Rotate View drag began, kept between its requests.
     pub(crate) control_rotate_press: Option<control::RotateViewPress>,
     /// The `ui.pointer` replies that wait for the edit their gesture started on another thread.
@@ -430,6 +435,9 @@ pub struct VectorcraftApp {
     /// ArtCraft Launcher's switch may let agents in ([`Self::with_agents`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) agents: Option<Box<agents::Agents>>,
+    /// The Apple events other programs sent and those not answered yet ([`Self::with_apple_events`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) apple_events: apple_events::AppleEvents,
     /// The plug-in install the approval dialog asks about, kept out of the dialog's fields, which
     /// `ui.dialog.set` writes.
     pub(crate) pending_plugin_install: Option<dialogs::plugin::PendingInstall>,

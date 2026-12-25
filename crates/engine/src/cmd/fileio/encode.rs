@@ -1775,12 +1775,12 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
         return encode_files(&art, f, &q, base);
     }
     let bytes = match f.id {
-        "vectorcraft" => super::native::encode(C, f, doc, p)?,
+        "vectorcraft" => return super::native::encode(C, f, doc, p),
         // A native file flagged so opening it starts a new untitled document.
         "template" => {
             let mut d = doc.clone();
             d.template = true;
-            super::native::encode(C, f, &d, p)?
+            return super::native::encode(C, f, &d, p);
         }
         "txt" => super::text::encode(doc, p)?,
         "svg" | "svgz" => return super::svg::encode(doc, p, f.id == "svgz", base).map_err(|e| bad(C, e)),
@@ -1836,7 +1836,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             let doc = &*filled;
             let mut enc = Encoded::default();
             // File Info as an XMP packet (PNG and PNG-8 take text chunks instead, below).
-            if matches!(format, RasterFormat::Jpeg | RasterFormat::Tiff | RasterFormat::WebP) {
+            if matches!(format, RasterFormat::Jpeg | RasterFormat::Tiff | RasterFormat::WebP | RasterFormat::Psd) {
                 settings.xmp = xmp_packet(doc.info_title(), &doc.metadata);
                 if format == RasterFormat::Jpeg && settings.xmp.as_deref().is_some_and(|xmp| !fits_jpeg(xmp)) {
                     settings.xmp = None;
@@ -1848,6 +1848,8 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             let (mut lost_blends, mut seen_blends) = (vec![], HashSet::new());
             // The fonts of the type in the PSD files.
             let mut psd_fonts = BTreeSet::new();
+            // An image map leaves out an object because of its URL.
+            let mut links_left_out = false;
             let total = chosen.len() as u64;
             // `ppi`, else `scale`, asking for more than the limit (`width` and `height` win over both).
             let over_limit = match (size, o.ppi, o.scale) {
@@ -1889,7 +1891,9 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                         b + 1
                     )]);
                 }
-                enc.maps.extend(imagemap::build(doc, region, scale, map, enc.files.len()));
+                let (image_map, left_out) = imagemap::build(doc, region, scale, map, enc.files.len());
+                enc.maps.extend(image_map);
+                links_left_out |= left_out;
                 let bytes = if format == RasterFormat::Psd {
                     let (bytes, report) = renderer.export_psd(doc, region, &settings).map_err(EngineError::Other)?;
                     psd_fonts.extend(crate::cmd::fonts::psd_fonts(doc, region, &report.art));
@@ -1914,6 +1918,9 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             }
             let regions: Vec<Rect> = enc.files.iter().filter_map(|(b, _)| b.and_then(|b| doc.artboards.get(b))).map(|a| a.rect).collect();
             enc.warnings.extend(crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, Some(&regions)));
+            if links_left_out {
+                enc.warnings.push(imagemap::LINKS_LEFT_OUT.into());
+            }
             if !lost_blends.is_empty() {
                 // On one line, whatever the names hold.
                 let names: Vec<String> = lost_blends
