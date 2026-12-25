@@ -187,6 +187,8 @@ struct Charges {
     left_out: usize,
     left_out_anchors: usize,
     missing_anchors: usize,
+    /// [`Writer::depth_refusals`].
+    depth_refusals: usize,
     /// The objects written with the graphic style they are linked to, and those of them in the
     /// definitions written.
     links: usize,
@@ -288,6 +290,9 @@ pub(super) struct Writer<'a> {
     /// definitions, live blends and live envelopes that something else is written in place of
     /// ([`Self::replaced_since`]): the art missing from the copies written ([`Self::copy_whole`]).
     missing_anchors: usize,
+    /// How many times a symbol wasn't defined because [`MAX_NEST`] others were being defined, or
+    /// because it fell short for that ([`Self::still_short`]).
+    depth_refusals: usize,
     /// The objects of the pattern and symbol definitions written so far, which stay written when
     /// the art that first used them is not ([`Self::give_back`]).
     definition_objects: usize,
@@ -627,6 +632,7 @@ impl<'a> Writer<'a> {
             left_out: 0,
             left_out_anchors: 0,
             missing_anchors: 0,
+            depth_refusals: 0,
             definition_objects: 0,
             definition_links: 0,
             definition_undistorted: 0,
@@ -718,6 +724,7 @@ impl<'a> Writer<'a> {
             left_out: self.left_out,
             left_out_anchors: self.left_out_anchors,
             missing_anchors: self.missing_anchors,
+            depth_refusals: self.depth_refusals,
             links: self.styles.links_written,
             kept_links: self.definition_links,
             painted: self.painted,

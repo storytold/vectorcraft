@@ -346,14 +346,19 @@ impl Writer<'_> {
     /// through more than [`MAX_NEST`] definitions being written, the definitions written and
     /// being written leave no place under [`MAX_SYMBOLS`], or its art doesn't all fit within the
     /// limits ([`Self::take_art`]). Art that didn't fit is written again only when there is more room
-    /// than there was for it, or another definition has been written since ([`Self::still_short`]).
+    /// than there was for it, another definition has been written since, or fewer definitions are being
+    /// written, so that symbols in it that were too deep can be defined ([`Self::still_short`]).
     pub(super) fn define_symbol(&mut self, name: &str) -> bool {
         if self.defined_symbols.contains(name) {
             return true;
         }
         let doc = self.symbol_doc;
         let Some(sym) = doc.symbols.iter().find(|s| s.name == name) else { return false };
-        if self.defining_symbols.iter().any(|d| d == name) || self.defining_symbols.len() >= MAX_NEST as usize {
+        if self.defining_symbols.iter().any(|d| d == name) {
+            return false;
+        }
+        if self.defining_symbols.len() >= MAX_NEST as usize {
+            self.depth_refusals += 1;
             return false;
         }
         // Art that didn't fit is written again only when it may fit now.
@@ -401,7 +406,9 @@ impl Writer<'_> {
         }
         // The group that holds the art is an object of the definition ([`Self::take_objects`]);
         // without room for it, or for all the art, there is no definition.
-        let (art_start, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
+        // The symbols of its art that weren't defined for their depth count from the first of them.
+        let art_start = super::Charges { depth_refusals: before.depth_refusals, ..self.charges() };
+        let (bound, assets) = (self.bound.len(), self.asset_order.len());
         let (texts, typed) = (self.texts.written(), self.typed_definitions);
         if !self.take_objects(1) {
             self.defining_symbols.pop();

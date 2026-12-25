@@ -693,6 +693,34 @@ fn a_symbol_is_written_again_once_one_it_uses_is_defined() {
     assert!(both > 0);
 }
 
+/// A symbol that doesn't fit because the one in it was nested too deep to be defined is defined once it
+/// is asked for with fewer symbols around it.
+#[test]
+fn a_symbol_is_written_again_once_one_it_uses_is_less_deep() {
+    // GUARDS: the room at the first try alone counted, so `Outer` was never defined.
+    let mut doc = Document::new(400.0, 100.0);
+    // Each of seven symbols holds the next, and the last one `Outer`, so `Inner` is the ninth.
+    for i in 0..7 {
+        let next = if i == 6 { "Outer".to_string() } else { format!("Wrap {}", i + 1) };
+        let next = instance(&mut doc, &next, Affine::IDENTITY);
+        let art = group(&mut doc, vec![next], false);
+        add_symbol(&mut doc, &format!("Wrap {i}"), art);
+    }
+    let mut parts: Vec<Node> = (0..3).map(|_| squares(&mut doc)).collect();
+    parts.extend([0.0, 50.0].map(|x| instance(&mut doc, "Inner", Affine::translate((x, 0.0)))));
+    let outer = group(&mut doc, parts, false);
+    add_symbol(&mut doc, "Outer", outer);
+    let parts = (0..2).map(|_| squares(&mut doc)).collect();
+    let inner = group(&mut doc, parts, false);
+    add_symbol(&mut doc, "Inner", inner);
+    // `Inner` holds 43 objects, and `Outer` 66 with two instances of it, or about 150 with its art twice.
+    for objects in [120, 130, 140] {
+        let out = export_within(&doc, &opts(), objects).unwrap();
+        let defined = |name: &str| String::from_utf8_lossy(&out.program).replace("\r\n", "\n").contains(&format!("%AI14_BeginSymbol\n({name}"));
+        assert!(defined("Inner") && defined("Outer"), "with room for {objects} objects");
+    }
+}
+
 /// A gradient mesh holds no anchors that count, so a copy of one is written when the copies of a path
 /// have taken all the room for anchors.
 #[test]

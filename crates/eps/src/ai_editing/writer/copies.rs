@@ -68,6 +68,9 @@ pub(super) struct Shortfall {
     /// The objects of the definitions written by then ([`Writer::definition_objects`]). A definition
     /// takes less room once one it uses is written.
     defined: usize,
+    /// How many definitions were being written around it when a symbol in its art was too deep to be
+    /// defined ([`Writer::depth_refusals`]), so its art was written instead.
+    deep: Option<usize>,
     /// How many times its art was written.
     tries: u32,
 }
@@ -599,15 +602,18 @@ impl Writer<'_> {
     }
 
     /// Whether a definition that fell short as `short` still can't fit: there is no more room than
-    /// there was then, and no other definition has been written since (or its art was already written
-    /// [`MAX_TRIES`] times). Its art then counts as left out again, without being written.
+    /// there was then, no other definition has been written since, and no symbol in it that was too deep
+    /// to be defined is less deep now (or its art was already written [`MAX_TRIES`] times). Its art then
+    /// counts as left out again, without being written.
     pub(super) fn still_short(&mut self, short: Option<Shortfall>) -> bool {
-        let Some(Shortfall { objects, anchors, defined, tries }) = short else { return false };
+        let Some(Shortfall { objects, anchors, defined, deep, tries }) = short else { return false };
         let objects = objects.is_some_and(|room| self.object_room() <= room);
         let anchors = anchors.is_some_and(|room| self.copied_anchor_room() <= room);
-        if (!objects && !anchors) || (self.definition_objects != defined && tries < MAX_TRIES) {
+        let changed = self.definition_objects != defined || deep.is_some_and(|deep| self.defining_symbols.len() < deep);
+        if (!objects && !anchors) || (changed && tries < MAX_TRIES) {
             return false;
         }
+        self.depth_refusals += usize::from(deep.is_some());
         let before = self.charges();
         self.leave_out(!objects);
         self.replaced_since(before);
@@ -626,6 +632,7 @@ impl Writer<'_> {
             objects: if objects > 0 { Some(self.object_room()) } else { earlier.objects },
             anchors: if anchors > 0 { Some(self.copied_anchor_room()) } else { earlier.anchors },
             defined: self.definition_objects,
+            deep: (self.depth_refusals != c.depth_refusals).then_some(self.defining_symbols.len()),
             tries: earlier.tries + 1,
         }
     }
