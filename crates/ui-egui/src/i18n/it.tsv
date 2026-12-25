@@ -561,7 +561,7 @@ font-technology	Variable	Variabili
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	Colore CMYK
-	CMYK colours print with their own values; off, they go through the colour settings too.	I colori CMYK vengono stampati con i propri valori; se disattivato, passano anche per le impostazioni colore.
+	CMYK colors print with their own values; off, they go through the color settings too.	I colori CMYK vengono stampati con i propri valori; se disattivato, passano anche per le impostazioni colore.
 	Collapse Panels to Icons	Comprimi pannelli in icone
 	Collapse to Icons	Comprimi in icone
 	Collate	Fascicola
@@ -649,7 +649,7 @@ font-technology	Variable	Variabili
 	Compatible Gradient and Gradient Mesh Printing	Stampa compatibile di sfumature e trame sfumatura
 	Complement	Complementare
 	Complexity:	Complessità:
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	I colori compositi vengono convertiti in questo profilo; le separazioni lo usano quando è un profilo CMYK.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	I colori compositi vengono convertiti in questo profilo; le separazioni lo usano quando è un profilo CMYK.
 	Compound Path	Tracciato composto
 	Compound Shape	Forma composta
 	Compress (RLE)	Comprimi (RLE)
@@ -1934,7 +1934,7 @@ file-filter	Templates	Modelli
 	Horizontal Plane	Piano orizzontale
 	Horizontal Scale %	% scala orizzontale
 	Horizontal:	Orizzontale:
-	How colours outside the press's gamut are separated.	Modalità di separazione dei colori fuori dalla gamma della macchina da stampa.
+	How colors outside the press's gamut are separated.	Modalità di separazione dei colori fuori dalla gamma della macchina da stampa.
 	Hue	Tonalità
 	Hue/Saturation…	Tonalità/saturazione…
 	Hyphenate	Sillaba

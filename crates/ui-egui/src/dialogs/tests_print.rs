@@ -2956,7 +2956,7 @@ fn a_note_starts_at_the_controls_of_its_section() {
     let intent = panel.value_role("Rendering intent", Role::COMBO_BOX).expect("the menu's value");
     let menu = panel.painted(&intent);
     let menu = menu.first().unwrap_or_else(|| panic!("the menu's {intent:?} is painted: {:?}", panel.texts()));
-    let note = panel.painted("How colours outside the press's gamut are separated.");
+    let note = panel.painted("How colors outside the press's gamut are separated.");
     let note = note.first().unwrap_or_else(|| panic!("the note is painted: {:?}", panel.texts()));
     assert!((note.left() - menu.left()).abs() <= 1.0, "the note {note:?} starts at the menu's text {menu:?}");
 }

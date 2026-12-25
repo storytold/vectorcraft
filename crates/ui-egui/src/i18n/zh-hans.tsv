@@ -508,7 +508,7 @@ antiAlias	Sharp	锐利
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	CMYK 颜色
-	CMYK colours print with their own values; off, they go through the colour settings too.	CMYK 颜色以其本身的数值打印；关闭时，也会经过色彩设置处理。
+	CMYK colors print with their own values; off, they go through the color settings too.	CMYK 颜色以其本身的数值打印；关闭时，也会经过色彩设置处理。
 	Collate	逐份打印
 	Collect for Export	收集以导出
 	Collect in New Layer	收集到新图层
@@ -594,7 +594,7 @@ antiAlias	Sharp	锐利
 	Compatible Gradient and Gradient Mesh Printing	兼容渐变和渐变网格打印
 	Complement	反选
 	Complexity:	复杂度：
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	复合颜色会转换为此配置文件；其为 CMYK 配置文件时，分色也会使用它。
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	复合颜色会转换为此配置文件；其为 CMYK 配置文件时，分色也会使用它。
 	Compound Path	复合路径
 	Compound Shape	复合形状
 	Compress (RLE)	压缩 (RLE)
@@ -1851,7 +1851,7 @@ file-filter	Templates	模板
 	Horizontal Plane	水平面
 	Horizontal Scale %	水平缩放 %
 	Horizontal:	水平：
-	How colours outside the press's gamut are separated.	印刷机色域以外的颜色如何分色。
+	How colors outside the press's gamut are separated.	印刷机色域以外的颜色如何分色。
 	Hue	色相
 	Hue/Saturation…	色相/饱和度…
 	Hyphenate	连字
