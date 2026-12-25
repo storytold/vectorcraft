@@ -856,6 +856,30 @@ fn docx_list_markers_the_lists_have_no_like_of_place_with_warnings() {
 }
 
 #[test]
+fn docx_list_markers_that_are_left_out_give_no_warnings() {
+    let space = r#"<w:suff w:val="space"/>"#;
+    let numbering = list_definition(1, &[lvl(0, "chineseCounting", "%1)", space), lvl(1, "chineseCounting", "%2.", "")].concat());
+    let hidden = format!("<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr>{}</w:p>", word_run("plain "));
+    let after = format!("<w:p>{}</w:p>", word_run("after"));
+    let empty = |level: usize| list_para(1, level, "", "");
+    let joined = |level: usize| hidden.clone() + &list_para(1, level, "", &word_run("joined"));
+    let cell = format!("<w:tbl><w:tr><w:tc>{}</w:tc></w:tr></w:tbl>", empty(0));
+    for (body, text, told) in [
+        (empty(0), "\nafter", false),
+        (empty(1), "\nafter", false),
+        (joined(0), "plain joined\nafter", false),
+        // A list draws its number before the line, and an empty cell has its number as text.
+        (joined(1), "plain joined\nafter", true),
+        (cell, "1)\nafter", true),
+        (empty(0) + &list_para(1, 0, "", &word_run("x")), "\n2) x\nafter", true),
+    ] {
+        let (t, warnings) = placed_lists(&(body + &after), "", &numbering);
+        assert_eq!(t.plain_text(), text);
+        assert_eq!(warnings.to_string().contains("Arabic digits"), told, "{text:?}: {warnings}");
+    }
+}
+
+#[test]
 fn docx_symbol_bullets_are_read_in_the_font_of_their_level_or_paragraph_mark() {
     let symbol = r#"<w:rPr><w:rFonts w:ascii="Symbol"/></w:rPr>"#;
     let numbering = list_definition(1, &[lvl(0, "bullet", "\u{F0A7}", ""), lvl(1, "bullet", "\u{F0A7}", symbol)].concat());

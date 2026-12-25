@@ -1010,9 +1010,13 @@ impl Reader {
             }
             marker = self.lists.lists.marker(list.num, list.level, font, &self.lists.font_names).filter(is_drawn)?;
         }
-        // Where the text in the file is placed instead, nothing in it changed.
-        self.lists.lists.tell(marker.changed);
         Some(marker)
+    }
+
+    /// Marker `m` of a level of kind `kind` is shown, with what its text changed.
+    fn tell(&mut self, kind: Kind, m: &docx::Marker) {
+        self.lists.lists.tell(m.changed);
+        self.lists.picture_bullets |= kind == Kind::Picture;
     }
 
     /// Makes `pn` its level of list instance `num`, which starts again when the level was another.
@@ -1229,8 +1233,11 @@ impl Reader {
             self.insert(drawn);
             return (para, marked);
         };
-        self.lists.picture_bullets |= kind == Kind::Picture;
         if m.text.is_empty() {
+            // The characters of a picture bullet can be blank, and the picture is missing.
+            if m.run.hidden != Some(true) && !self.flow.line.unmarked && self.first_chars().is_some() {
+                self.lists.picture_bullets |= kind == Kind::Picture;
+            }
             // The tab after a blank marker takes the first line's text to the start indent.
             if !table && m.suffix == "\t" {
                 para.first = indented;
@@ -1244,6 +1251,10 @@ impl Reader {
         // text starts in, so that its marker is on that side.
         let direction = para.rtl.or(Some(false));
         if !table && m.list.is_some() && !in_symbols {
+            // A list draws no marker in a line without text.
+            if text_font.is_some() {
+                self.tell(kind, &m);
+            }
             (para.rtl, para.list, para.right_marker) = (direction, m.list, m.right);
             return (para, true);
         }
@@ -1266,6 +1277,7 @@ impl Reader {
                 para.first = indented;
             }
         }
+        self.tell(kind, &m);
         let mut chars = mark;
         if m.not_in_mark_font {
             chars.font = text_font.flatten().filter(|&f| !self.draws_symbols(Some(f)));
@@ -1762,6 +1774,48 @@ mod tests {
         let (story, warnings) = read(&file(&[], "", &[levels, &level(1, "1st."), &level(2, "1st.1.")].concat()));
         assert_eq!(shown(&story), ["- 1st.\tx", "- 1st.1.\tx"]);
         assert_eq!(warnings, Vec::<String>::new());
+    }
+
+    /// A marker that isn't shown is counted, and gives no warning about what its text changed.
+    #[test]
+    fn a_marker_that_is_left_out_gives_no_warning() {
+        let changed = "the RTF file's list numbers in a format VectorCraft doesn't have were written in Arabic digits";
+        let picture = "the RTF file's picture bullets were left out, and the characters it has for them were placed";
+        let lists = [
+            level(r"\levelnfcn5", "", r"\'02\'00)"),
+            level(r"\levelnfcn5", "", r"\'02\'00."),
+            level(r"\levelnfcn23\levelpicture0", r"\f1", r"\'01\'b7"),
+            level(r"\levelnfcn23\levelpicture0", "", r"\'01 "),
+        ];
+        let read = |body: &str| read(&file(&lists, "", body));
+        // An empty paragraph shows neither a marker placed as text nor one that a list draws.
+        for (ls, next, warning) in [(1, "- 2)\tx", changed), (2, "2. x", changed), (3, "\u{2022} x", picture)] {
+            let empty = para(ls, 0, "");
+            let (story, warnings) = read(&(empty.clone() + r"\pard text\par"));
+            assert_eq!(shown(&story), ["- ", "- text"], "list {ls}");
+            assert_eq!(warnings, Vec::<String>::new(), "list {ls}");
+            let (story, warnings) = read(&(empty + &para(ls, 0, "x")));
+            assert_eq!(shown(&story), ["- ", next], "list {ls}");
+            assert_eq!(warnings, [warning], "list {ls}");
+        }
+        // The picture of a bullet is missing also where its character is blank.
+        let (story, warnings) = read(&para(4, 0, "x"));
+        assert_eq!(shown(&story), ["- x"]);
+        assert_eq!(warnings, [picture]);
+        let (_, warnings) = read(r"\pard{\*\pn\pnlvlbody\pnord}\par\pard text\par");
+        assert_eq!(warnings, Vec::<String>::new());
+        // After a hidden paragraph mark, a marker that would be text in the middle of the line is left
+        // out, and a list draws its own before the line, as in a `.docx` document.
+        let joined = |ls: usize| format!(r"\pard plain {{\v\par}}\pard\ls{ls} joined\par ");
+        let (story, warnings) = read(&joined(1));
+        assert_eq!(shown(&story), ["- plain joined"]);
+        assert_eq!(warnings, Vec::<String>::new());
+        let (story, warnings) = read(&(joined(1) + &para(1, 0, "x")));
+        assert_eq!(shown(&story), ["- plain joined", "- 2)\tx"]);
+        assert_eq!(warnings, [changed]);
+        let (story, warnings) = read(&joined(2));
+        assert_eq!(shown(&story), ["1. plain joined"]);
+        assert_eq!(warnings, [changed]);
     }
 
     #[test]
