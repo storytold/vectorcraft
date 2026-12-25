@@ -1494,6 +1494,15 @@ fn sample_inks(inks: &Inks, x: f64, y: f64, size: u32) -> Option<[u8; 4]> {
 /// The ink amounts of a four-component JPEG (its samples inverted back; YCCK converted to CMYK
 /// first, as JPEG readers do). An error when there isn't enough memory for them.
 fn jpeg_inks(bytes: &[u8]) -> Option<Result<Inks, TooLarge>> {
+    jpeg_inks_from(bytes, craft_image_codecs::jpeg_inks::decode_jpeg_inks)
+}
+
+/// [`jpeg_inks`], with the samples `decode` reads. A decoder can need more memory than the inks take:
+/// a progressive JPEG's coefficients are held beside them.
+fn jpeg_inks_from(
+    bytes: &[u8],
+    decode: impl FnOnce(&[u8], &craft_image_codecs::Limits) -> Result<craft_image_codecs::Image, craft_image_codecs::CodecError>,
+) -> Option<Result<Inks, TooLarge>> {
     if jpeg_components(bytes) == Some(4)
         && let Some(size) = craft_image_codecs::jpeg_inks::jpeg_dimensions(bytes)
         && let Err(e) = room_for_inks(size, 1)
@@ -1502,7 +1511,11 @@ fn jpeg_inks(bytes: &[u8]) -> Option<Result<Inks, TooLarge>> {
     }
     let limits =
         craft_image_codecs::Limits { max_pixels: MAX_CMYK_PIXELS, max_alloc: crate::MAX_RASTER_ALLOC, ..craft_image_codecs::Limits::default() };
-    let image = craft_image_codecs::jpeg_inks::decode_jpeg_inks(bytes, &limits).ok()?;
+    let image = match decode(bytes, &limits) {
+        Ok(image) => image,
+        Err(e) if refused_memory(&e) => return Some(Err(TooLarge)),
+        Err(_) => return None,
+    };
     let (w, h) = image.dimensions();
     Inks::new(w, h, image.into_data()).map(Ok)
 }
@@ -1970,6 +1983,21 @@ mod tests {
         assert!(limit("cannot allocate 12 bytes for the image"));
         assert!(!limit("a 300000000 byte strip or tile"));
         assert!(!refused_memory(&craft_image_codecs::CodecError::InvalidImage("cannot allocate".into())));
+    }
+
+    /// A CMYK JPEG whose inks fit but whose decoder is refused memory of its own is too large, not a
+    /// file without inks. One past the decoder's limits has no inks to give, as a damaged one.
+    #[test]
+    fn a_cmyk_jpeg_whose_decoder_is_refused_memory_is_an_error() {
+        use craft_image_codecs::CodecError::{InvalidImage, LimitExceeded};
+        let mut jpg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpg, 100).encode(&[10; 16 * 8 * 4], 16, 8, jpeg_encoder::ColorType::Cmyk).unwrap();
+        let read = |e| with_image_room(16 * 8 * 4, || jpeg_inks_from(&jpg, |_, _| Err(e)));
+        assert_eq!(read(LimitExceeded("cannot allocate 1024 elements for the image".into())), Some(Err(TooLarge)));
+        assert_eq!(read(LimitExceeded("1024 bytes exceed max_alloc 512".into())), None, "a limit");
+        assert_eq!(read(InvalidImage("JPEG inks: no size".into())), None, "damaged");
+        let inks = with_image_room(16 * 8 * 4, || jpeg_inks(&jpg)).unwrap().unwrap();
+        assert_eq!((inks.width, inks.height, inks.data.len()), (16, 8, 16 * 8 * 4));
     }
 
     /// 16-bit inks take twice the memory, as read and as written.
