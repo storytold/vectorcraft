@@ -11,6 +11,7 @@ use vectorcraft_doc::{Node, NodeKind};
 use crate::*;
 
 mod boxes;
+mod drawing;
 mod keys;
 
 fn session() -> Session {

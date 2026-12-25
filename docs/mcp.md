@@ -14483,7 +14483,7 @@ unless the edit also changes the direction of the spine at the key. One call mov
 by the same canvas offset, in one undo step. `drawn` is accepted by `path.moveAnchor`, `path.moveAnchors`,
 `path.setHandle`, `path.moveHandles`, `path.appendAnchor`, `path.close`, `path.convertAnchor`, `path.reshapeSegment`,
 `path.curvatureEdit`, `path.quickPen`, `path.quickPenLength`, `addon.pen.append`, `addon.pen.close`, `addon.pen.reshape`,
-`text.reshapeArea`, `text.reshapePath`,
+`path.curvature` with `id`, `text.reshapeArea`, `text.reshapePath`,
 `text.setPathHandle`, `object.mesh.movePoint`, `object.mesh.movePoints` and `object.mesh.slidePoint`. On an object that
 no blend turns, the result is the same with and without it, and a value that is not true or false is refused. On
 the canvas the Direct Selection, Mesh, Pen, Smart Pen, Quick Pen, Curvature and Anchor Point tools send `drawn`. The Smooth, Path
@@ -14500,6 +14500,15 @@ direction of the spine at the key. Pattern tiles that move with the art move by 
 pixel-aligned object is snapped to the pixel grid after the move, so it can end up a fraction of a point from the
 offset; when pattern tiles move with the art, they follow the snap as the canvas shows it. Objects that a blend draws
 level with others keep their order.
+
+The `shape.*` commands that make a new object, `path.create`, `text.create`, `path.freehand`, and `path.curvature` and
+`path.quickPen` without `id` take the coordinates of new art as canvas places, so art drawn while a group in a turned key
+is isolated shows where it was sent, and the key's other art stays in place unless the new art changes the direction of
+the spine at the key. With `parent` or `memberOf`, the coordinates are those of that container's stored contents.
+`shape.curvatureCircle` without `drawn` puts the circle beside the stored path when the blend turns that path. New art
+that is pixel-aligned is snapped to the pixel grid where it is stored, as an edit of it is, so it can end up a fraction
+of a point from where it was drawn, and it can move the key's other art as little when it makes the key larger.
+
 `object.nudge` moves selected anchors by the canvas offset. `object.transformAgain` repeats such a move of anchors by
 the same canvas offset. `path.join` takes no `drawn`: it always joins the ends where the canvas shows the paths. It
 joins the ends that `ends` names, or the direct-selected ends when there is neither `ends` nor `ids`, and otherwise the

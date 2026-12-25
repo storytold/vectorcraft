@@ -1,3 +1,6 @@
+use vectorcraft_doc::hit::drawn_transform;
+
+use crate::cmd::oncanvas::holding;
 use crate::history::Holds;
 
 use super::{
@@ -762,21 +765,37 @@ fn draw_on_plane(s: &mut Session, req: DrawRequest) -> Result<Value> {
     let unselected = !s.doc()?.selection.objects.contains(&id);
     let before = s.doc()?.doc.clone();
     let symbols = before.symbol_boxes();
-    let res = s.edit_with_unselected_geometry(
-        "Draw in Perspective",
-        |d, _| {
-            // A dragged shape keeps the two corners it was dragged between; with `snap`, a corner
-            // within a quarter cell of a gridline moves onto it.
-            let map = match map {
-                Some(m) => m,
-                None => g.attach_homography(plane, bounds_of(d, &symbols, id)?, snap).ok_or_else(object_beyond_horizon)?,
-            };
-            attach_in(d, &symbols, &mut g, id, plane, Some(map))?;
-            store_grid(d, &g);
-            Ok(())
-        },
-        |_| unselected.then_some(id),
-    );
+    // The plane lies on the canvas: a shape in a blend key that the blend turns goes on it where the
+    // canvas shows it, and then back to where the key stores it. With `parent` or `memberOf` the
+    // coordinates are stored ones, and the plane takes the shape there.
+    let named = ["parent", "memberOf"].iter().any(|key| params.get(*key).is_some_and(|v| !v.is_null()));
+    let shown = if named { Affine::IDENTITY } else { drawn_transform(&before, id) };
+    let place = |d: &mut Document, m: Affine| {
+        if m != Affine::IDENTITY
+            && let Some(n) = d.node_mut(id)
+        {
+            n.transform(m, false);
+        }
+    };
+    let res = holding(s, (!named).then_some(id), |s| {
+        s.edit_with_unselected_geometry(
+            "Draw in Perspective",
+            |d, _| {
+                place(d, shown);
+                // A dragged shape keeps the two corners it was dragged between; with `snap`, a corner
+                // within a quarter cell of a gridline moves onto it.
+                let map = match map {
+                    Some(m) => m,
+                    None => g.attach_homography(plane, bounds_of(d, &symbols, id)?, snap).ok_or_else(object_beyond_horizon)?,
+                };
+                attach_in(d, &symbols, &mut g, id, plane, Some(map))?;
+                place(d, shown.inverse());
+                store_grid(d, &g);
+                Ok(())
+            },
+            |_| unselected.then_some(id),
+        )
+    });
     // One undo step for the whole gesture.
     let st = s.doc_mut()?;
     if st.interaction.is_none() && st.history.undo.len() > undo_before + 1 {
