@@ -2318,7 +2318,7 @@ fn change_case_from_the_menu_stops_when_the_fonts_move_the_characters_out_of_rea
         invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
         assert!(case_text(&app, c).plain_text().contains(&word), "{word} flowed into the third frame");
         assert_eq!(joined(&app, &frames), story, "no character changes");
-        assert_eq!(app.ui.status, "The selected characters moved to another frame when the fonts changed. Select them again.");
+        assert_eq!(app.ui.status, "The selected characters moved to another frame when the type was laid out again. Select them again.");
     }
 }
 
