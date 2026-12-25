@@ -1170,6 +1170,27 @@ fn grow_stroke(o: &mut StrokeLayer, y: &StrokeLayer, t: f64, closure: StrokeClos
     }
 }
 
+/// The key that every fill and stroke of the steps comes from, when the other key's are all hidden,
+/// have no paint, or are strokes of the back key `a` that its steps leave out
+/// ([`painted_against_none`]).
+fn only_painter(a: &Appearance, b: &Appearance) -> Option<Side> {
+    let shows = |i: &AppearanceItem| i.visible() && !item_source(i).is_none();
+    // Strokes pair row by row in stacks that match, and only the top ones in others.
+    let matching = appearance_stacks_match(a, b);
+    let top = |ap: &Appearance| ap.items.iter().rposition(|i| !i.is_fill());
+    let (top_a, top_b) = (top(a), top(b));
+    let left_out = |row: usize, stroke: &AppearanceItem| {
+        let against = if matching { Some(row) } else { top_b }.and_then(|i| b.items.get(i));
+        (matching || top_a == Some(row)) && painted_against_none(item_source(stroke), against.map_or(&Paint::None, item_source), 0.5) == Some(Side::A)
+    };
+    let from_a = a.items.iter().enumerate().any(|(row, i)| shows(i) && (i.is_fill() || !left_out(row, i)));
+    match (from_a, b.items.iter().any(shows)) {
+        (true, false) => Some(Side::A),
+        (false, true) => Some(Side::B),
+        _ => None,
+    }
+}
+
 /// Whether appearance row `item` draws in the composite: it is visible, above 0% opacity and has
 /// a source paint, and a stroke has a weight.
 fn row_draws(item: &AppearanceItem) -> bool {
@@ -4069,6 +4090,9 @@ pub struct Lerp {
     shape: Shape,
     /// Use this key's contours for both arrowhead ends when the other key is a single point.
     heads_from: Option<Side>,
+    /// The key that all the fills and strokes of path steps come from, if only one gives them any
+    /// ([`only_painter`]); a single point gives those of its own that [`paint_like`] keeps.
+    painted_by: Option<Side>,
     profiles: Vec<Option<PreparedProfile>>,
     /// The keys' boxes, when either has a gradient ([`needs_boxes`]).
     boxes: Option<(Rect, Rect)>,
@@ -5217,6 +5241,7 @@ impl Lerp {
             .flatten();
         let mut closure = (StrokeClosure::of(&a), StrokeClosure::of(&b));
         let mut heads_from = None;
+        let mut painted_by = only_painter(&a.appearance, &b.appearance);
         let mut fold_profiles = None;
         if let Shape::Path { pair, rules, members } = &mut shape {
             pair.keep_dashes(&a, &b);
@@ -5235,6 +5260,7 @@ impl Lerp {
                     if closure.0 == StrokeClosure::Open {
                         clear_profile_start(&mut a.appearance);
                     }
+                    painted_by = point_paint_pairs(&a.appearance, &b.appearance, paints_in_composite).next().is_none().then_some(Side::B);
                     paint_like(&mut a.appearance, &b.appearance, boxes.map(|(a, b)| (b, a)));
                     closure.0 = closure.1;
                     rules.0 = rules.1;
@@ -5244,6 +5270,7 @@ impl Lerp {
                     if closure.1 == StrokeClosure::Open {
                         clear_profile_start(&mut b.appearance);
                     }
+                    painted_by = point_paint_pairs(&b.appearance, &a.appearance, paints_in_composite).next().is_none().then_some(Side::A);
                     paint_like(&mut b.appearance, &a.appearance, boxes);
                     closure.1 = closure.0;
                     rules.1 = rules.0;
@@ -5254,7 +5281,7 @@ impl Lerp {
         }
         let profiles = fold_profiles
             .unwrap_or_else(|| prepare_appearance_profiles(&a.appearance, &b.appearance, |x, y, _| prepare_stroke_profile(x, y, closure)));
-        Self { a, b, closure, shape, heads_from, profiles, boxes, rings: None, stroke_edges: false }
+        Self { a, b, closure, shape, heads_from, painted_by, profiles, boxes, rings: None, stroke_edges: false }
     }
 
     /// With `on`, a stroke of a step between two closed paths or compound paths whose strokes have
@@ -5426,6 +5453,22 @@ impl Lerp {
         self.step(t, tc, false)
     }
 
+    /// The key whose isolation and knockout settings the step at `t` and `tc` has. A path or live
+    /// rectangle isolates its own fills and strokes, so it has the settings of the only key that
+    /// paints the steps, or else of the key nearer in color. Other steps have the settings of the
+    /// key nearer in shape.
+    fn settings_key(&self, t: f64, tc: f64) -> &Node {
+        let side = match (&self.shape, self.painted_by) {
+            // A ring has the blend mode of the key nearer in color, whichever key has the fill.
+            (Shape::Path { .. } | Shape::LiveRect(_), Some(side)) if self.rings.is_none() => side,
+            (Shape::Path { .. } | Shape::LiveRect(_), _) if tc < 0.5 => Side::A,
+            (Shape::Path { .. } | Shape::LiveRect(_), _) => Side::B,
+            _ if t < 0.5 => Side::A,
+            _ => Side::B,
+        };
+        if side == Side::A { &self.a } else { &self.b }
+    }
+
     /// The object of [`Self::at_eased`], with its ids 0 or, with `keep_ids`, with the ids of the
     /// objects of the keys it is made from: of the nearer one where two are paired.
     fn step(&self, t: f64, tc: f64, keep_ids: bool) -> Node {
@@ -5436,10 +5479,7 @@ impl Lerp {
         let mut n = match &self.shape {
             Shape::Group { children, clip } => {
                 let children = children.iter().map(|c| Arc::new(c.step(t, tc, keep_ids))).collect();
-                let mut g = Node::new(NodeId(0), NodeKind::Group { children, clip: *clip });
-                g.isolate = base.isolate;
-                g.knockout = base.knockout;
-                g
+                Node::new(NodeId(0), NodeKind::Group { children, clip: *clip })
             }
             Shape::Mesh => {
                 let mut n = base.clone();
@@ -5586,6 +5626,8 @@ impl Lerp {
         n.appearance = appearance.into();
         n.opacity = lerp_f32(a.opacity, b.opacity, tc as f32);
         n.blend = base.blend;
+        let key = self.settings_key(t, tc);
+        (n.isolate, n.knockout, n.knockout_shape) = (key.isolate, key.knockout, key.knockout_shape);
         n.visible = true;
         n.locked = false;
         n.name = None;
@@ -8298,6 +8340,7 @@ mod tests {
     use super::*;
     use crate::appearance::Arrowhead;
     use crate::live::BlendSplit;
+    use crate::node::Knockout;
     use craft_geom::{Rect, shapes};
 
     #[test]
@@ -17889,6 +17932,143 @@ mod tests {
         assert_eq!(members.len(), 2);
         let contours = |m: &Arc<Node>| node_path(m).map(|(p, ..)| p.subpaths.len());
         assert!(members.iter().all(|m| contours(m) == Some(2)), "each member keeps both of the compound path's contours");
+    }
+
+    /// Each step has the Isolate Blending, Knockout Group and Knockout Shape settings of its nearer
+    /// key, the second one halfway, whatever kind of object the keys are.
+    #[test]
+    fn steps_have_the_isolation_and_knockout_of_their_nearer_key() {
+        let compound = |x: f64| {
+            let children = vec![Arc::new(filled_square(x, 0.0, 40.0)), Arc::new(filled_square(x + 10.0, 10.0, 20.0))];
+            Node::new(NodeId(1), NodeKind::Compound { children, rule: FillRule::EvenOdd })
+        };
+        let group = |x: f64| group_of(vec![filled_square(x, 0.0, 40.0), filled_square(x + 60.0, 0.0, 40.0)]);
+        let settings = |n: &Node| (n.isolate, n.knockout, n.knockout_shape);
+        let (on, off) = ((true, Knockout::On, true), (false, Knockout::Off, false));
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() };
+        for (what, a, b) in [
+            ("paths", filled_square(0.0, 0.0, 40.0), filled_square(200.0, 0.0, 20.0)),
+            ("live rectangles", rounded(0.0, 100.0, 100.0, 10.0), rounded(300.0, 200.0, 60.0, 30.0)),
+            ("compound paths", compound(0.0), compound(200.0)),
+            ("groups", group(0.0), group(300.0)),
+        ] {
+            for (first, last) in [(on, off), (off, on)] {
+                let (mut a, mut b) = (a.clone(), b.clone());
+                (a.isolate, a.knockout, a.knockout_shape) = first;
+                (b.isolate, b.knockout, b.knockout_shape) = last;
+                let drawn = blend_expand(&[Arc::new(a.clone()), Arc::new(b)], &spec);
+                let kind = std::mem::discriminant(&a.kind);
+                assert_eq!(drawn.iter().map(|n| std::mem::discriminant(&n.kind)).collect::<Vec<_>>(), [kind; 5], "{what}");
+                assert_eq!(drawn.iter().filter(|n| n.live_shape().is_some()).count(), if a.live_shape().is_some() { 5 } else { 0 }, "{what}");
+                assert_eq!(drawn.iter().map(settings).collect::<Vec<_>>(), [first, first, last, last, last], "{what}");
+            }
+        }
+    }
+
+    /// Where the colors of a step are nearer to the other key than its shape is, a path has the
+    /// settings of the key its fill's blend mode comes from, and type and groups have those of the
+    /// key nearer in shape.
+    #[test]
+    fn the_isolation_of_a_path_step_with_shifted_colors_follows_its_fill() {
+        let text = |x: f64| {
+            let hi = crate::TextObject::point(Point::new(x, 50.0), "Hi", crate::CharStyle::default());
+            let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(hi)));
+            n.appearance = filled_square(0.0, 0.0, 10.0).appearance;
+            n
+        };
+        let group = |x: f64| group_of(vec![filled_square(x, 0.0, 40.0)]);
+        // The settings of the keys, by whether the step has those of the first.
+        let settings = |first: bool| (first, if first { Knockout::On } else { Knockout::Off }, first);
+        for (what, mut a, mut b, by_color) in [
+            ("paths", filled_square(0.0, 0.0, 40.0), filled_square(200.0, 0.0, 20.0), true),
+            ("type", text(0.0), text(200.0), false),
+            ("groups", group(0.0), group(200.0), false),
+        ] {
+            (a.isolate, a.knockout, a.knockout_shape) = settings(true);
+            if let Some(fill) = a.appearance.fill_mut() {
+                fill.blend = vectorcraft_color::BlendMode::Multiply;
+            }
+            (b.isolate, b.knockout, b.knockout_shape) = settings(false);
+            let blend = Lerp::new(&a, &b, (None, None));
+            for (t, tc) in [(0.6, 0.4), (0.4, 0.6)] {
+                let step = blend.at_eased(t, tc);
+                let first = if by_color { tc < 0.5 } else { t < 0.5 };
+                assert_eq!((step.isolate, step.knockout, step.knockout_shape), settings(first), "{what} at {t}, colors at {tc}");
+                if by_color {
+                    let multiplies = step.appearance.fill().map(|f| f.blend == vectorcraft_color::BlendMode::Multiply);
+                    assert_eq!(multiplies, Some(first), "the fill of {what} at {t}, colors at {tc}");
+                }
+            }
+        }
+    }
+
+    /// Next to a path that gives the steps no paint (its fills and strokes are hidden or unpainted,
+    /// or it is a back key with a stroke that the front key lacks), and next to a point that paints
+    /// nothing itself, every step has the settings of the other key. When both keys paint the
+    /// steps, each has those of its nearer key.
+    #[test]
+    fn steps_painted_by_one_key_have_its_isolation() {
+        use vectorcraft_color::BlendMode;
+
+        let filled = |x: f64| {
+            let mut n = filled_square(x, 0.0, 40.0);
+            n.appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
+            n
+        };
+        let painted = |mut n: Node, fill: Paint, stroke: Paint| {
+            n.appearance = Appearance::basic(fill, stroke, 2.0).into();
+            n
+        };
+        let black = || Paint::solid(Color::BLACK);
+        let point = |x: f64| {
+            let anchor = Anchor::corner(Point::new(x, 20.0));
+            Node::path(NodeId(1), PathData::single(SubPath::new(vec![anchor], false)), Appearance::default())
+        };
+        let mut hidden = filled(0.0);
+        if let Some(fill) = hidden.appearance.fill_mut() {
+            fill.visible = false;
+        }
+        // Without its fill row, its rows do not match those of the filled path.
+        let mut only_stroke = painted(filled_square(0.0, 0.0, 40.0), Paint::None, black());
+        only_stroke.appearance.items.remove(0);
+        // The keys, then whether the first one paints the steps, if only one does.
+        for (what, a, b, first) in [
+            ("only a stroke, then fill", only_stroke, filled(200.0), Some(false)),
+            ("hidden fill, then fill", hidden, filled(200.0), Some(false)),
+            ("stroke, then fill", painted(filled_square(0.0, 0.0, 40.0), Paint::None, black()), filled(200.0), Some(false)),
+            ("fill, then no paint", filled(0.0), painted(filled_square(200.0, 0.0, 40.0), Paint::None, Paint::None), Some(true)),
+            ("fill, then stroke", filled(0.0), painted(filled_square(200.0, 0.0, 40.0), Paint::None, black()), None),
+            ("unpainted point, then fill", point(0.0), filled(200.0), Some(false)),
+            ("fill, then unpainted point", filled(0.0), point(200.0), Some(true)),
+            ("filled point, then fill", painted(point(0.0), black(), Paint::None), filled(200.0), None),
+        ] {
+            for isolates in [true, false] {
+                let (mut a, mut b) = (a.clone(), b.clone());
+                (a.isolate, b.isolate) = (isolates, !isolates);
+                let blend = Lerp::new(&a, &b, (None, None));
+                for t in [0.25, 0.75] {
+                    let from_first = first.unwrap_or(t < 0.5);
+                    assert_eq!(blend.at(t).isolate, from_first == isolates, "{what} at {t}, the first key isolating: {isolates}");
+                }
+            }
+        }
+    }
+
+    /// A path blended to a group is a member of the steps' groups, so the member next to the path
+    /// has the path's settings and the group around it has none of them.
+    #[test]
+    fn a_member_of_a_step_has_the_isolation_of_the_path_it_is_made_from() {
+        let mut path = filled_square(0.0, 0.0, 40.0);
+        (path.isolate, path.knockout_shape) = (true, true);
+        let mut group = group_of(vec![filled_square(200.0, 0.0, 40.0), filled_square(260.0, 0.0, 40.0)]);
+        group.isolate = true;
+        let blend = Lerp::new(&path, &group, (None, None));
+        let settings = |n: &Node| (n.isolate, n.knockout_shape);
+        for (t, own, members) in [(0.25, (false, false), (true, true)), (0.75, (true, false), (false, false))] {
+            let step = blend.at(t);
+            assert_eq!(settings(&step), own, "the group at {t}");
+            assert_eq!(step_members(&step).iter().map(|m| settings(m)).collect::<Vec<_>>(), [members; 2], "its members at {t}");
+        }
     }
 
     /// Smooth Color between a group and a path counts the color change between the group's
