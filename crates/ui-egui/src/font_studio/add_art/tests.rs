@@ -127,6 +127,41 @@ fn it_works_on_the_document_it_was_opened_on() {
     assert_eq!(app.ui.status, "Add Selection as Characters works on the document it was opened on");
 }
 
+/// OK pressed before the values were checked shows the dialog again with what was typed when they turn out wrong.
+#[test]
+fn what_was_typed_is_kept_when_the_art_cannot_be_added() {
+    let (mut app, ids) = app();
+    app.run(CMD, json!({})).unwrap();
+    set(&app, "characters", json!("V")).unwrap();
+    set(&app, "art", json!("copy")).unwrap();
+    ok(&mut app);
+    assert!(app.ui.status.starts_with("Enter one character for each object. Objects: 2, characters: 1."), "{}", app.ui.status);
+    assert_eq!(boards(&app).len(), 1);
+    assert_eq!(fields(&app), json!({"characters": "V", "art": "copy", "scale": null}));
+    assert_eq!(listed(&app), ids);
+}
+
+/// A sequence in the Characters field maps the artboards in order, so one more would leave it short.
+#[test]
+fn a_character_sequence_in_the_window_is_refused() {
+    let (app, _) = app();
+    let mut panel = Panel::new(app, super::super::show);
+    panel.room(egui::vec2(900., 1000.));
+    panel.app().run("type.createFont", json!({})).unwrap();
+    panel.frame();
+    panel.app().ui.font_studio.as_mut().unwrap().sequence = "A".into();
+    panel.frame();
+    assert_eq!(panel.app().run(CMD, json!({})).unwrap_err(), ARTBOARD_NAME_MAPPING_GUIDANCE);
+    panel.click("Add Selection as Characters…");
+    panel.frame();
+    assert!(open_id(&panel.app()).is_none());
+    assert_eq!(panel.app().ui.font_studio.as_ref().unwrap().error, ARTBOARD_NAME_MAPPING_GUIDANCE);
+
+    panel.app().ui.font_studio.as_mut().unwrap().sequence.clear();
+    panel.app().run(CMD, json!({})).unwrap();
+    assert!(open_id(&panel.app()).is_some());
+}
+
 /// The art stands on the baseline the window shows, also before Save Settings.
 #[test]
 fn unsaved_font_settings_place_the_art() {

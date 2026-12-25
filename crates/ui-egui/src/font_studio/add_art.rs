@@ -27,6 +27,7 @@ use egui::{Context, Ui};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeId};
 use vectorcraft_engine::cmd::fontfromart::{ADD, ArtItem, SCALES, art_in_reading_order, check, typed_characters};
+use vectorcraft_engine::font_export::{ARTBOARD_NAME_MAPPING_GUIDANCE, require_saved_artboard_name_mapping};
 
 use crate::VectorcraftApp;
 use crate::panel_drag::PanelDrag;
@@ -148,6 +149,10 @@ impl AddArtDialog {
 pub(crate) fn open(app: &mut VectorcraftApp, ids: Option<&[NodeId]>) -> Result<Value, String> {
     let items = art_in_reading_order(&app.session, ids).map_err(|error| message(&error.to_string()))?;
     let st = app.session.active().ok_or(tl!("No document is open"))?;
+    require_saved_artboard_name_mapping(&st.doc)?;
+    if let Some(studio) = app.ui.font_studio.as_ref().filter(|studio| studio.uid == Some(st.uid)) {
+        require_artboard_names(studio)?;
+    }
     let dialog = AddArtDialog {
         id: dialog_id(CMD),
         open: true,
@@ -160,6 +165,12 @@ pub(crate) fn open(app: &mut VectorcraftApp, ids: Option<&[NodeId]>) -> Result<V
     let dialogs = app.dialogs().ok_or(tl!("No window is open"))?;
     dialogs.with(|host| host.open(dialog));
     Ok(json!({"dialog": CMD}))
+}
+
+/// Refuses a window whose Characters field holds a sequence, saved or not: another artboard would leave it one
+/// character short.
+fn require_artboard_names(studio: &super::Studio) -> Result<(), &'static str> {
+    if studio.sequence.is_empty() { Ok(()) } else { Err(ARTBOARD_NAME_MAPPING_GUIDANCE) }
 }
 
 /// The engine's message without the name of the command.
@@ -189,7 +200,8 @@ pub(super) fn asked(app: &mut VectorcraftApp, studio: &mut super::Studio, ctx: &
     }
     studio.error.clear();
     studio.outline_error = None;
-    if let Err(error) = open(app, dropped) {
+    // The window's settings are in `studio` and not in `app` while it shows.
+    if let Err(error) = require_artboard_names(studio).map_err(str::to_owned).and_then(|()| open(app, dropped)) {
         studio.fail(error);
     }
     ctx.request_repaint();
@@ -312,7 +324,10 @@ impl StackDialog for AddArtDialog {
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     let Some(dialogs) = app.dialogs() else { return };
     if let Some(DialogResult::Ok(request)) = dialogs.with(|host| host.take::<AddArtDialog>()) {
-        let said = add(app, &request).unwrap_or_else(|error| message(&error));
+        let said = add(app, &request).unwrap_or_else(|error| {
+            open_again(app, &request);
+            message(&error)
+        });
         announce(ctx, said.clone(), Politeness::Polite);
         app.status(said);
         ctx.request_repaint();
@@ -339,6 +354,20 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
         }
     });
     ctx.request_repaint();
+}
+
+/// Shows the dialog of a `request` that could not be done with the values typed, so that they can be corrected. It stays
+/// closed when its drawing is no longer in front or its art can't be added at all.
+fn open_again(app: &mut VectorcraftApp, request: &Request) {
+    if request.wrong_drawing(app).is_some() || open(app, Some(&request.ids)).is_err() {
+        return;
+    }
+    let Some(dialogs) = app.dialogs() else { return };
+    dialogs.with(|host| {
+        if let Some(dialog) = host.get_mut_by_id::<AddArtDialog>(dialog_id(CMD)) {
+            dialog.values = request.values.clone();
+        }
+    });
 }
 
 /// Runs the command, goes to the first new artboard and returns what the status bar says.

@@ -79,6 +79,86 @@ fn art_is_read_in_rows_from_the_left() {
     assert_eq!(steps(&s), undo);
 }
 
+/// The rows of `ids`, by the object.
+fn rows(s: &mut Session, ids: &[u64]) -> Vec<(u64, u64)> {
+    let order = s.execute(ORDER, &json!({"ids": ids})).unwrap();
+    let mut rows: Vec<_> = order["objects"].as_array().unwrap().iter().map(|o| (o["id"].as_u64().unwrap(), o["row"].as_u64().unwrap())).collect();
+    rows.sort_unstable();
+    rows
+}
+
+/// Small art close under a row of tall letters is a row of its own; a mark beside the letters belongs to their row.
+#[test]
+fn small_art_under_tall_letters_is_its_own_row() {
+    let mut s = session(600., 400.);
+    let tall = [0., 100.].map(|x| rectangle(&mut s, x, 0., 80., 200.));
+    let small = [0., 50., 100.].map(|x| rectangle(&mut s, x, 205., 30., 40.));
+    let mut expected: Vec<_> = tall.iter().map(|id| (*id, 0)).chain(small.iter().map(|id| (*id, 1))).collect();
+    expected.sort_unstable();
+    assert_eq!(rows(&mut s, &[tall, [small[0], small[1]]].concat())[..], expected[..4]);
+    assert_eq!(rows(&mut s, &[&tall[..], &small[..]].concat()), expected);
+
+    let underscore = rectangle(&mut s, 200., 210., 60., 10.);
+    assert_eq!(rows(&mut s, &[tall[0], tall[1], underscore]), [(tall[0], 0), (tall[1], 0), (underscore, 0)]);
+}
+
+/// The bottom of the letter that stands on the baseline is the row's, also when most letters go below it.
+#[test]
+fn letters_of_other_scripts_stand_on_the_baseline() {
+    for (characters, standing) in [("рус", 2), ("ηρα", 2), ("ţęé", 2)] {
+        let mut s = session(600., 400.);
+        let ids: Vec<u64> = (0..3)
+            .map(|n| {
+                let below = if n == standing { 0. } else { 30. };
+                rectangle(&mut s, 80. * n as f64, 0., 60., 100. + below)
+            })
+            .collect();
+        let reply = s.execute(ADD, &json!({"characters": characters, "ids": ids})).unwrap();
+        let (id, board) = placed(&s, &reply, characters.chars().nth(standing).unwrap());
+        assert!(close(bounds(&s, id).y1, board.y0 + 0.8 * board.height()), "{characters}");
+    }
+}
+
+/// Hidden art and guides in a group do not count, as export leaves them out.
+#[test]
+fn hidden_art_in_a_group_does_not_move_the_letter() {
+    let mut s = session(600., 400.);
+    let letter = rectangle(&mut s, 100., 100., 60., 100.);
+    let sketch = rectangle(&mut s, 0., 0., 300., 300.);
+    let line = rectangle(&mut s, 50., 50., 200., 300.);
+    select(&mut s, &[letter, sketch, line]);
+    s.execute("object.group", &json!({})).unwrap();
+    let group = s.doc().unwrap().selection.objects[0].0;
+    s.execute("object.setProps", &json!({"ids": [sketch], "visible": false})).unwrap();
+    s.edit("Guide", |d, _| {
+        if let Some(NodeKind::Path { guide, .. }) = d.node_mut(NodeId(line)).map(|node| &mut node.kind) {
+            *guide = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let reply = s.execute(ADD, &json!({"characters": "A", "ids": [group]})).unwrap();
+    let (_, board) = placed(&s, &reply, 'A');
+    let art = bounds(&s, letter);
+    assert!(close(art.y1, board.y0 + 0.8 * board.height()), "{art:?} on {board:?}");
+    assert!(close(art.x0 - board.x0, board.x1 - art.x1), "{art:?} is centered on {board:?}");
+}
+
+/// Live type stands on the baseline by its letters, so that it still does after Create Outlines.
+#[test]
+fn live_type_is_measured_by_its_letters() {
+    let mut s = session(600., 400.);
+    let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "H", "size": 100})).unwrap()["id"].as_u64().unwrap();
+    let reply = s.execute(ADD, &json!({"characters": "H", "ids": [id]})).unwrap();
+    let (_, board) = placed(&s, &reply, 'H');
+    let node = doc(&s).node(NodeId(id)).unwrap();
+    let NodeKind::Text(text) = &node.kind else { panic!("{:?} is type", node.kind) };
+    let letters = text.xf.transform_rect_bbox(text.ink().unwrap().unwrap());
+    let layout = node.geometric_bounds().unwrap();
+    assert!(layout.y1 > letters.y1 + 1., "the layout box goes below the letter");
+    assert!((letters.y1 - (board.y0 + 0.8 * board.height())).abs() < 0.01, "{letters:?} on {board:?}");
+}
+
 #[test]
 fn selected_art_becomes_characters_on_one_baseline() {
     let mut s = session(600., 400.);

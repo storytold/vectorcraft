@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
-use vectorcraft_doc::{ARTBOARD_GAP, Document, Node, NodeId, NodeKind, Scaling};
+use unicode_normalization::char::{canonical_combining_class, decompose_canonical};
+use vectorcraft_doc::{ARTBOARD_GAP, Document, Node, NodeId, NodeKind, Scaling, SymbolBoxes};
 
 use super::object::{choice, transform_node};
 use super::{CommandSpec, bad, checked_ids_param, cmd, edit, given, has_doc, newdoc, number_or, switch_or, text_param};
@@ -49,7 +50,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             "Add Selection as Characters",
             [],
             None,
-            "{characters, ids?, art?: move|copy, scale?: percent, baseline?, margin?, autoSpace?} makes each selected object or group a character of the font, in one undo step. characters has one character for each object, in the order document.selectionCharacterOrder lists them; with ids the characters go to those objects in the order given. Whitespace between the characters is skipped. Each character gets an artboard named by its U+ code, with the margin on both sides, and the artboards go clearof the other artboards and art. The art of a row stands on one baseline: the middle one of the bottoms of its capitals, digits and lowercase letters without a descender, or of all its art when it has none of those. All art takes one scale, strokes and effects included. In a drawing without characters the artboards get a height that fits the art; otherwise they have the height of the artboard of the first mapped character, and art that does not fit is made smaller when scale is omitted. scale is from 1 to 10,000. baseline is 0 to 1,000 units from the top of an artboard, margin is 0 to 500 units, and autoSpace is the spacing issues are checked with; when omitted, they are the saved font settings, or 800, 50 and false. Align to Pixel Grid is turned off for the placed art, so that it stays on the baseline. move (the default) moves the art, copy leaves it and places copies. The placed art is selected. At most 1,000 objects at a time. An error, with nothing changed, when the counts differ, a character is given twice, is unsupported or already has an artboard, an object is locked, hidden, a guide, a layer or part of a clipping group, masked art, a template layer or a live object, the art at this scale does not fit, or the font uses a saved character sequence → {characters: [{character, index, id}], scale, issues: [{character, index, message, detail}], warning?}. issues lists what document.auditFontOutlines finds in the new characters, such as open paths, strokes without a fill and live type; warning says why the new characters could not be checked.",
+            "{characters, ids?, art?: move|copy, scale?: percent, baseline?, margin?, autoSpace?} makes each selected object or group a character of the font, in one undo step. characters has one character for each object, in the order document.selectionCharacterOrder lists them; with ids the characters go to those objects in the order given. Whitespace between the characters is skipped. Each character gets an artboard named by its U+ code, with the margin on both sides, and the artboards go clearof the other artboards and art. The art of a row stands on one baseline: the middle one of the bottoms of its digits and its Latin, Greek and Cyrillic letters without a descender or a mark below, or of all its art when it has none of those. Hidden objects and guides in a group do not count, and type is measured by its letters. All art takes one scale, strokes and effects included. In a drawing without characters the artboards get a height that fits the art; otherwise they have the height of the artboard of the first mapped character, and art that does not fit is made smaller when scale is omitted. scale is from 1 to 10,000. baseline is 0 to 1,000 units from the top of an artboard, margin is 0 to 500 units, and autoSpace is the spacing issues are checked with; when omitted, they are the saved font settings, or 800, 50 and false. Align to Pixel Grid is turned off for the placed art, so that it stays on the baseline. move (the default) moves the art, copy leaves it and places copies. The placed art is selected. At most 1,000 objects at a time. An error, with nothing changed, when the counts differ, a character is given twice, is unsupported or already has an artboard, an object is locked, hidden, a guide, a layer or part of a clipping group, masked art, a template layer or a live object, the art at this scale does not fit, or the font uses a saved character sequence → {characters: [{character, index, id}], scale, issues: [{character, index, message, detail}], warning?}. issues lists what document.auditFontOutlines finds in the new characters, such as open paths, strokes without a fill and live type; warning says why the new characters could not be checked.",
             has_doc,
             add_command
         ),
@@ -337,8 +338,7 @@ fn characters_of(session: &Session, ids: Vec<NodeId>, cmd: &str) -> Result<Vec<A
         if !up.iter().filter(|up| **up != id).filter_map(|up| doc.node(*up)).all(holds_loose_art) {
             return Err(refuse("is part of a clipping group, masked art, a template layer or a live object. Release that first."));
         }
-        let bounds = node
-            .geometric_bounds_with(&symbols)
+        let bounds = drawn_box(node, &symbols)
             .filter(|bounds| bounds.is_finite() && bounds.width().max(bounds.height()) > 0.)
             .ok_or_else(|| refuse("has no size."))?;
         items.push(ArtItem { id, name: node.display_name(), bounds, row: 0 });
@@ -356,6 +356,23 @@ fn holds_loose_art(parent: &Node) -> bool {
         && parent.extras().mask.as_ref().is_none_or(|mask| mask.disabled)
 }
 
+/// The box of what `node` draws, without its strokes. As in font export, hidden objects and guides in a group do not
+/// count. Type is measured by its letters, so that it stands on the baseline once it is converted to paths.
+fn drawn_box(node: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
+    let geometric = node.geometric_bounds_with(symbols);
+    match &node.kind {
+        NodeKind::Group { clip: false, .. } => node
+            .drawn_children()
+            .filter(|child| child.opacity > 0. && !child.is_guide())
+            .fold(None, |all, child| craft_geom::union_opt(all, drawn_box(child, symbols))),
+        // Type in perspective keeps its projected box.
+        NodeKind::Text(text) if text.bounds() == geometric => {
+            text.ink().map_or(geometric, |letters| letters.map(|letters| text.xf.transform_rect_bbox(letters)))
+        }
+        _ => geometric,
+    }
+}
+
 /// A row of characters: the top and bottom of its tallest object, and the objects.
 struct ArtRow {
     top: f64,
@@ -363,27 +380,56 @@ struct ArtRow {
     items: Vec<ArtItem>,
 }
 
+impl ArtRow {
+    fn center(&self) -> f64 {
+        f64::midpoint(self.top, self.bottom)
+    }
+
+    /// Whether `item` is centered in the row, `slack` above and below included.
+    fn centers(&self, item: &ArtItem, slack: f64) -> bool {
+        let center = item.bounds.center().y;
+        center >= self.top - slack && center <= self.bottom + slack
+    }
+
+    /// Whether half of `item` or more is level with the row.
+    fn covers_half(&self, item: &ArtItem) -> bool {
+        let covered = item.bounds.y1.min(self.bottom) - item.bounds.y0.max(self.top);
+        covered > 0. && covered >= item.bounds.height() / 2.
+    }
+
+    /// Whether `other`, a row of shorter objects, holds marks beside this row's letters, such as an underscore: they are centered
+    /// close above or below the row, and none is over or under a letter as in a row of its own.
+    fn takes_marks(&self, other: &ArtRow) -> bool {
+        let slack = (self.bottom - self.top) / 4.;
+        let beside = |mark: &ArtItem| self.items.iter().all(|item| item.bounds.x1.min(mark.bounds.x1) <= item.bounds.x0.max(mark.bounds.x0));
+        other.items.iter().all(|mark| self.centers(mark, slack)) && other.items.iter().all(beside)
+    }
+}
+
 /// `items` in rows from top to bottom and from left to right in a row, each with its row.
 ///
-/// The tallest object of a row starts it, and an object joins the row it is centered in, a quarter of the row's height
-/// above and below included, or the one that covers half of it. Punctuation, accents and descenders so stay with the
-/// letters beside them.
+/// The tallest object of a row starts it, and an object joins the row it is centered in or that covers half of it, the
+/// nearest one of several. Marks beside the letters of a taller row, up to a quarter of its height above or below it,
+/// join it afterwards ([`ArtRow::takes_marks`]).
 fn reading_order(mut items: Vec<ArtItem>) -> Vec<ArtItem> {
     items.sort_by(|a, b| b.bounds.height().total_cmp(&a.bounds.height()));
-    let mut rows: Vec<ArtRow> = Vec::new();
+    let mut found: Vec<ArtRow> = Vec::new();
     for item in items {
-        let (top, bottom) = (item.bounds.y0, item.bounds.y1);
-        let center = f64::midpoint(top, bottom);
-        let near = |row: &ArtRow| {
-            let slack = (row.bottom - row.top) / 4.;
-            let covered = bottom.min(row.bottom) - top.max(row.top);
-            (center >= row.top - slack && center <= row.bottom + slack) || (covered > 0. && covered >= (bottom - top) / 2.)
-        };
-        let distance = |row: &ArtRow| (f64::midpoint(row.top, row.bottom) - center).abs();
-        let row = rows.iter_mut().filter(|row| near(row)).min_by(|a, b| distance(a).total_cmp(&distance(b)));
+        let distance = |row: &ArtRow| (row.center() - item.bounds.center().y).abs();
+        let level = |row: &ArtRow| row.centers(&item, 0.) || row.covers_half(&item);
+        let row = found.iter_mut().filter(|row| level(row)).min_by(|a, b| distance(a).total_cmp(&distance(b)));
         match row {
             Some(row) => row.items.push(item),
-            None => rows.push(ArtRow { top, bottom, items: vec![item] }),
+            None => found.push(ArtRow { top: item.bounds.y0, bottom: item.bounds.y1, items: vec![item] }),
+        }
+    }
+    // Taller rows come first.
+    let mut rows: Vec<ArtRow> = Vec::new();
+    for row in found {
+        let distance = |taller: &ArtRow| (taller.center() - row.center()).abs();
+        match rows.iter_mut().filter(|taller| taller.takes_marks(&row)).min_by(|a, b| distance(a).total_cmp(&distance(b))) {
+            Some(taller) => taller.items.extend(row.items),
+            None => rows.push(row),
         }
     }
     rows.sort_by(|a, b| a.top.total_cmp(&b.top));
@@ -396,12 +442,27 @@ fn reading_order(mut items: Vec<ArtItem>) -> Vec<ArtItem> {
     ordered
 }
 
-/// Whether `ch` stands on the baseline in most typefaces, without a part below it.
+/// Whether `ch` is a digit, a Latin, Greek or Cyrillic letter or punctuation that stands on the baseline in most
+/// typefaces, without a part or a mark below it.
 fn stands_on_baseline(ch: char) -> bool {
-    match ch {
-        'Q' | 'J' | 'g' | 'j' | 'p' | 'q' | 'y' => false,
+    let (mut letter, mut marked_below) = (ch, false);
+    decompose_canonical(ch, |part| match canonical_combining_class(part) {
+        0 => letter = part,
+        // A cedilla, an ogonek or another mark below the letter.
+        202 | 220 => marked_below = true,
+        _ => {}
+    });
+    if marked_below {
+        return false;
+    }
+    match letter {
+        'Q' | 'J' | 'g' | 'j' | 'p' | 'q' | 'y' | 'þ' | 'ŋ' | 'ĳ' | 'Ĳ' | 'ƒ' => false,
+        'β' | 'γ' | 'ζ' | 'η' | 'μ' | 'ξ' | 'ρ' | 'ς' | 'φ' | 'χ' | 'ψ' => false,
+        'Д' | 'Ц' | 'Щ' | 'Џ' | 'д' | 'р' | 'у' | 'ф' | 'ц' | 'щ' | 'ђ' | 'ј' | 'џ' => false,
         '.' | '!' | '?' | ':' => true,
-        _ => ch.is_ascii_alphanumeric(),
+        // The Latin supplements, Greek and Cyrillic.
+        '\u{C0}'..='\u{17F}' | '\u{391}'..='\u{3C9}' | '\u{400}'..='\u{45F}' => letter.is_alphabetic(),
+        _ => letter.is_ascii_alphanumeric(),
     }
 }
 
