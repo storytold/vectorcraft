@@ -51,6 +51,7 @@ fn halftone_options() {
     let g = node(&s, NodeId(r["id"].as_u64().unwrap()));
     let inks: Vec<String> = g.children().unwrap().iter().map(|c| fill_hex(c)).collect();
     assert_eq!(inks.len(), 2, "{inks:?}");
+    // test-lint: allow all-unguarded inks, asserted above, holds the fill of each of the two children
     assert!(g.children().unwrap().iter().all(|c| c.blend == vectorcraft_color::BlendMode::Multiply));
     // Light art gets no dots; inverted, it does.
     let mut s = session();
@@ -212,7 +213,7 @@ fn exports_warn_about_white_strokes_in_the_dots_only_for_the_art_they_show() {
     // A halftone whose white stroke is separated.
     s.execute("shape.rectangle", &json!({"x": 1020, "y": 20, "width": 40, "height": 40})).unwrap();
     s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
-    s.execute("paint.setStroke", &json!({"color": "#ffffff", "width": 4})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#ffffff"})).unwrap();
     s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"frequency": 18}})).unwrap();
     // A brush whose art has no halftone.
     s.execute("shape.rectangle", &json!({"x": 1100, "y": 100, "width": 40, "height": 40})).unwrap();
@@ -224,6 +225,331 @@ fn exports_warn_about_white_strokes_in_the_dots_only_for_the_art_they_show() {
             assert_eq!(warned, warns, "{format}, artboard {artboard}: {}", result["warnings"]);
         }
     }
+}
+
+/// Whether `command` with `params` warns about white strokes left in halftone dots.
+fn warns_uncut(s: &mut Session, command: &str, params: serde_json::Value) -> bool {
+    use vectorcraft_render::addons::halftone::UNCUT_STROKES_WARNING;
+
+    let result = s.execute(command, &params).unwrap();
+    result["warnings"].as_array().is_some_and(|w| w.contains(&json!(UNCUT_STROKES_WARNING)))
+}
+
+/// [`halftone_over_the_stroke_cut_limit`] with a second artboard at x 1000, whose square has a
+/// Radial Blur: an SVG export then prepares the effects of the whole document. With the halftone's id.
+fn halftone_beside_a_blur() -> (Session, NodeId) {
+    let mut s = halftone_over_the_stroke_cut_limit();
+    let id = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
+    s.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 200, "height": 200})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 1050, "y": 50, "width": 20, "height": 20})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "blur.radial", "params": {"amount": 4, "quality": "draft"}})).unwrap();
+    (s, id)
+}
+
+#[test]
+fn an_svg_whose_effects_are_prepared_warns_about_white_strokes_only_for_the_art_it_writes() {
+    let (mut s, id) = halftone_beside_a_blur();
+    for (artboard, warns) in [(0, true), (1, false)] {
+        assert_eq!(warns_uncut(&mut s, "document.export", json!({"format": "svg", "artboard": artboard})), warns, "artboard {artboard}");
+    }
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().visible = false;
+    for hidden in [true, false] {
+        assert_eq!(warns_uncut(&mut s, "document.export", json!({"format": "svg", "hiddenLayers": hidden})), hidden, "hiddenLayers {hidden}");
+    }
+}
+
+#[test]
+fn an_svg_warns_about_white_strokes_in_a_symbol_only_when_it_is_placed() {
+    use vectorcraft_doc::{Effect, NodeKind, Symbol};
+
+    for placed in [true, false] {
+        let mut s = halftone_over_the_stroke_cut_limit();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let id = doc.layers[0].children().unwrap()[0].id;
+        // The blur makes an image of the dots. It is on a group around them: on the object itself it
+        // would be part of the art that the dots are made from, whose white strokes are never cut out.
+        let dots = doc.remove(id).unwrap();
+        let mut art = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![dots], clip: false });
+        art.appearance.effects.push(Effect { id: "blur.radial".into(), params: json!({"amount": 4, "quality": "draft"}), visible: true });
+        doc.symbols.push(Symbol { name: "Dots".into(), art: std::sync::Arc::new(art), dynamic: false });
+        if placed {
+            let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Dots".into(), xf: craft_geom::Affine::IDENTITY });
+            doc.insert(Some(doc.layers[0].id), 0, instance).unwrap();
+        }
+        assert_eq!(warns_uncut(&mut s, "document.export", json!({"format": "svg"})), placed, "placed {placed}");
+    }
+}
+
+#[test]
+fn a_legacy_ai_warns_about_white_strokes_only_for_the_objects_it_writes() {
+    let mut s = halftone_over_the_stroke_cut_limit();
+    let (layer, id) = {
+        let layer = &s.doc().unwrap().doc.layers[0];
+        (layer.id, layer.children().unwrap()[0].id)
+    };
+    let set = |s: &mut Session, id: NodeId, visible: bool, opacity: f32| {
+        let node = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+        (node.visible, node.opacity) = (visible, opacity);
+    };
+    let warned = |s: &mut Session, hidden: &str| warns_uncut(s, "file.saveCopy", json!({"format": "ai", "aiVersion": "7", "hiddenObjects": hidden}));
+    assert!(warned(&mut s, "omit"), "a visible object");
+    set(&mut s, id, false, 1.0);
+    for (hidden, warns) in [("layer", true), ("visible", true), ("omit", false)] {
+        assert_eq!(warned(&mut s, hidden), warns, "hiddenObjects {hidden}");
+    }
+    // A hidden layer is written with its hidden objects.
+    set(&mut s, layer, false, 1.0);
+    assert!(warned(&mut s, "omit"), "a hidden layer");
+    // An object at opacity 0 is not written.
+    set(&mut s, layer, true, 1.0);
+    set(&mut s, id, true, 0.0);
+    assert!(!warned(&mut s, "layer"), "opacity 0");
+    // The effect of a group does not draw its hidden members.
+    s.execute("shape.rectangle", &json!({"x": 60, "y": 60, "width": 20, "height": 20})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow"})).unwrap();
+    for (visible, warns) in [(true, true), (false, false)] {
+        set(&mut s, id, visible, 1.0);
+        assert_eq!(warned(&mut s, "omit"), warns, "in a group with an effect, visible {visible}");
+    }
+}
+
+#[test]
+fn exports_ignore_white_strokes_in_the_dots_of_a_hidden_clipping_path() {
+    use vectorcraft_doc::NodeKind;
+
+    let (mut s, id) = halftone_beside_a_blur();
+    let square = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 8, "height": 8})).unwrap();
+    let square = NodeId(square["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut dots = doc.remove(id).unwrap();
+    std::sync::Arc::make_mut(&mut dots).visible = false;
+    let square = doc.remove(square).unwrap();
+    let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![dots, square], clip: true });
+    doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+    assert!(!warns_uncut(&mut s, "document.export", json!({"format": "svg", "hiddenLayers": false})), "svg");
+    assert!(!warns_uncut(&mut s, "file.saveCopy", json!({"format": "ai", "aiVersion": "7", "hiddenObjects": "omit"})), "ai");
+}
+
+#[test]
+fn exports_ignore_white_strokes_in_the_inline_graphics_of_hidden_clipping_type() {
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    let (mut s, id) = halftone_beside_a_blur();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let dots = std::sync::Arc::new(doc.node(id).unwrap().clone());
+    doc.symbols.push(Symbol { name: "Dots".into(), art: dots, dynamic: false });
+    // The dots of this hidden object are made for every export and written by none.
+    doc.node_mut(id).unwrap().visible = false;
+    let text = NodeId(s.execute("text.create", &json!({"x": 20, "y": 60, "text": "Clip", "size": 20})).unwrap()["id"].as_u64().unwrap());
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 0, "symbol": "Dots"})).unwrap();
+    let square = NodeId(s.execute("shape.rectangle", &json!({"x": 20, "y": 40, "width": 40, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let members = vec![doc.remove(text).unwrap(), doc.remove(square).unwrap()];
+    let group = Node::new(doc.alloc_id(), NodeKind::Group { children: members, clip: true });
+    doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+    for visible in [true, false] {
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(text).unwrap().visible = visible;
+        assert_eq!(warns_uncut(&mut s, "document.export", json!({"format": "svg", "hiddenLayers": false})), visible, "svg, visible {visible}");
+        let ai = json!({"format": "ai", "aiVersion": "7", "hiddenObjects": "omit"});
+        assert_eq!(warns_uncut(&mut s, "file.saveCopy", ai), visible, "ai, visible {visible}");
+    }
+}
+
+#[test]
+fn a_kept_clip_outline_is_a_plain_path_of_the_region() {
+    use craft_geom::{Affine, Rect, Shape, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Effect, ImageObject, NodeKind, StrokeLayer};
+    use vectorcraft_render::effects::clip_outline;
+
+    // The stroke's own effect makes the region wider than the square.
+    let mut stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::WHITE), 1.0));
+    stroke.effects_mut().push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true });
+    let mut square = Node::path(NodeId(1), shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0)), Appearance::default());
+    square.appearance.items.push(stroke);
+    let xf = Affine::translate((25.0, 25.0));
+    let image = ImageObject { key: "photo".into(), width: 10, height: 5, xf, link: None, placement: Default::default(), pixels: None };
+    let image = Node::new(NodeId(2), NodeKind::Image(Box::new(image)));
+    let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Dots".into(), xf });
+    let mut clip = Node::group(NodeId(4), [square, image, instance.clone()].map(std::sync::Arc::new).to_vec());
+    // The 3D effect draws a symbol on its front and leaves the region as it is.
+    let graphics = json!({"graphics": [{"symbol": "Dots", "face": "front"}]});
+    clip.appearance.effects.push(Effect { id: "threeD.extrude".into(), params: graphics, visible: true });
+    clip.visible = false;
+
+    let bounds = |n: &Node| clip_outline(n).unwrap().0.bounding_box();
+    let before = bounds(&clip);
+    assert!(before.width() > 21.0, "{before:?}");
+    crate::cmd::fileio::keep_clip_outline(&mut clip);
+    let after = bounds(&clip);
+    assert!((after.x0 - before.x0).abs() + (after.y0 - before.y0).abs() + (after.x1 - before.x1).abs() + (after.y1 - before.y1).abs() < 1e-6);
+    assert!(matches!(clip.kind, NodeKind::Path { .. }) && !clip.visible, "{:?}", clip.kind);
+    assert!(clip.appearance.items.is_empty() && clip.appearance.effects.is_empty());
+
+    // A symbol instance clips to nothing.
+    let mut nothing = instance;
+    crate::cmd::fileio::keep_clip_outline(&mut nothing);
+    assert!(nothing.children().is_some_and(|c| c.is_empty()), "{:?}", nothing.kind);
+}
+
+#[test]
+fn the_art_an_svg_writes_keeps_a_hidden_clipping_path_without_its_paint() {
+    use vectorcraft_doc::NodeKind;
+
+    let mut s = session();
+    let ids: Vec<NodeId> = (0..3)
+        .map(|i| {
+            let square = s.execute("shape.rectangle", &json!({"x": 20 + 10 * i, "y": 20, "width": 20, "height": 20})).unwrap();
+            NodeId(square["id"].as_u64().unwrap())
+        })
+        .collect();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut members: Vec<_> = ids.iter().map(|id| doc.remove(*id).unwrap()).collect();
+    // The clipping path and the last member are hidden.
+    for i in [0, 2] {
+        std::sync::Arc::make_mut(&mut members[i]).visible = false;
+    }
+    let group = Node::new(doc.alloc_id(), NodeKind::Group { children: members, clip: true });
+    doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+    let written = crate::cmd::links::svg_written_art(doc, false, false).to_document();
+    let mut kept = vec![];
+    written.walk(|n| {
+        if n.clips() {
+            kept.extend(n.children().unwrap().iter().map(|c| (c.visible, c.appearance.items.is_empty())));
+        }
+    });
+    assert_eq!(kept, [(false, true), (true, false)]);
+}
+
+#[test]
+fn an_svg_tiny_warns_about_white_strokes_in_a_mask_drawn_into_an_image() {
+    use vectorcraft_doc::{Effect, OpacityMask};
+
+    let mut s = halftone_over_the_stroke_cut_limit();
+    let id = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
+    let square = NodeId(s.execute("shape.rectangle", &json!({"x": 16, "y": 16, "width": 16, "height": 16})).unwrap()["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let dots = doc.remove(id).unwrap();
+    let mut masked = doc.remove(square).unwrap();
+    std::sync::Arc::make_mut(&mut masked).extras_mut().mask = Some(Box::new(OpacityMask::new(Node::clone(&dots), false)));
+    let mut group = Node::group(doc.alloc_id(), vec![masked]);
+    group.appearance.effects.push(Effect { id: "blur.radial".into(), params: json!({"amount": 4, "quality": "draft"}), visible: true });
+    doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+    for profile in ["svg11", "tiny12"] {
+        assert!(warns_uncut(&mut s, "document.export", json!({"format": "svg", "profile": profile})), "{profile}");
+    }
+}
+
+#[test]
+fn an_svg_tiny_ignores_white_strokes_in_masks_outside_its_images() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Effect, FillLayer, NodeKind, OpacityMask, Symbol};
+
+    // The dots on the first artboard and the blur on the second are prepared for every export. The
+    // masked square on the second artboard decides.
+    let (mut s, id) = halftone_beside_a_blur();
+    let square = NodeId(s.execute("shape.rectangle", &json!({"x": 1100, "y": 50, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let dots = doc.node(id).unwrap().clone();
+    let mut masked = doc.remove(square).unwrap();
+    std::sync::Arc::make_mut(&mut masked).extras_mut().mask = Some(Box::new(OpacityMask::new(dots, false)));
+    doc.symbols.push(Symbol { name: "Masked".into(), art: masked.clone(), dynamic: false });
+    let layer = doc.layers[0].id;
+    let group = NodeKind::Group { children: vec![masked], clip: false };
+    let instance = NodeKind::SymbolInstance { symbol: "Masked".into(), xf: craft_geom::Affine::IDENTITY };
+    // Only the fill of a group with a blurred fill is an image. Its members are not in it.
+    for (name, kind, blurred) in [
+        ("group", &group, "nothing"),
+        ("group", &group, "object"),
+        ("group", &group, "fill"),
+        ("symbol", &instance, "nothing"),
+        ("symbol", &instance, "object"),
+    ] {
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut art = Node::new(doc.alloc_id(), kind.clone());
+        let blur = Effect { id: "blur.radial".into(), params: json!({"amount": 4, "quality": "draft"}), visible: true };
+        match blurred {
+            "object" => art.appearance.effects.push(blur),
+            "fill" => {
+                let mut fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
+                fill.effects_mut().push(blur);
+                art.appearance.items.push(fill);
+            }
+            _ => {}
+        }
+        let id = art.id;
+        doc.insert(Some(layer), 0, art).unwrap();
+        for (profile, warns) in [("svg11", true), ("tiny12", blurred == "object")] {
+            let params = json!({"format": "svg", "artboard": 1, "profile": profile});
+            assert_eq!(warns_uncut(&mut s, "document.export", params), warns, "{name}, blurred {blurred}, {profile}");
+        }
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).remove(id).unwrap();
+    }
+}
+
+#[test]
+fn an_svg_tiny_checks_a_halftone_with_the_masks_its_dots_are_made_from() {
+    use vectorcraft_doc::OpacityMask;
+
+    let (mut s, id) = halftone_beside_a_blur();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    // A masked member's white strokes are only sampled for the dots of its group, never cut out.
+    let mut member = doc.node(id).unwrap().clone();
+    member.id = doc.alloc_id();
+    member.transform(craft_geom::Affine::translate((1080.0, 0.0)), false);
+    let halftone = std::mem::take(&mut member.appearance.effects);
+    let mut mask = Node::clone(&member);
+    mask.id = doc.alloc_id();
+    mask.appearance.items.truncate(1);
+    member.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, false)));
+    let mut group = Node::group(doc.alloc_id(), vec![std::sync::Arc::new(member)]);
+    group.appearance.effects = halftone;
+    let group_id = group.id;
+    doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+    for masked in [true, false] {
+        if !masked {
+            let group = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(group_id).unwrap();
+            std::sync::Arc::make_mut(&mut group.children_mut().unwrap()[0]).extras_mut().mask = None;
+        }
+        for profile in ["svg11", "tiny12"] {
+            let params = json!({"format": "svg", "artboard": 1, "profile": profile});
+            assert_eq!(warns_uncut(&mut s, "document.export", params), !masked, "masked {masked}, {profile}");
+        }
+    }
+}
+
+#[test]
+fn exports_count_white_strokes_in_enabled_masks_and_hidden_symbol_roots() {
+    use vectorcraft_doc::{NodeKind, OpacityMask, Symbol};
+
+    // The dots on the first artboard are made for every export; the second one's art decides.
+    let (mut s, id) = halftone_beside_a_blur();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut dots = doc.node(id).unwrap().clone();
+    dots.visible = false;
+    doc.symbols.push(Symbol { name: "Dots".into(), art: std::sync::Arc::new(dots.clone()), dynamic: false });
+    dots.visible = true;
+    let blurred = doc.layers[0].children().unwrap().iter().find(|n| n.id != id).unwrap().id;
+    let layer = doc.layers[0].id;
+    for (disabled, warns) in [(true, false), (false, true)] {
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mask = OpacityMask { disabled, ..OpacityMask::new(dots.clone(), false) };
+        doc.node_mut(blurred).unwrap().extras_mut().mask = Some(Box::new(mask));
+        assert_eq!(warns_uncut(&mut s, "document.export", json!({"format": "emf", "artboard": 1})), warns, "disabled {disabled}");
+    }
+    // The dots are a symbol that only a disabled mask places, then one that is drawn.
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let xf = craft_geom::Affine::translate((1000.0, 0.0));
+    let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Dots".into(), xf });
+    let mask = OpacityMask { disabled: true, ..OpacityMask::new(instance.clone(), false) };
+    doc.node_mut(blurred).unwrap().extras_mut().mask = Some(Box::new(mask));
+    assert!(!warns_uncut(&mut s, "document.export", json!({"format": "emf", "artboard": 1})), "symbol in a disabled mask");
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(blurred).unwrap().extras_mut().mask = None;
+    doc.insert(Some(layer), 0, instance).unwrap();
+    assert!(warns_uncut(&mut s, "document.export", json!({"format": "emf", "artboard": 1})), "hidden symbol root");
 }
 
 /// PDF 1.4 has no layers, so createLayers doesn't write a hidden layer there, except in a PDF/A file

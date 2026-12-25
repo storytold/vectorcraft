@@ -184,7 +184,7 @@ fn baseline(n: &Node) -> Option<f64> {
     let NodeKind::Text(t) = &n.kind else { return None };
     let [a, b, _, _, e, f] = t.xf.as_coeffs();
     let len = a.hypot(b);
-    (len > 1e-9).then(|| (a * f - b * e) / len)
+    (len > 1e-9).then_some((a * f - b * e) / len)
 }
 
 /// The text objects the page paints, each as the run of nodes that make it up (its text, once for

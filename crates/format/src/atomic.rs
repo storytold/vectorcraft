@@ -28,13 +28,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// It returns false for recovery errors and for errors flushing a directory after a completed write, including PermissionDenied.
 pub fn read_only_location(error: &io::Error) -> bool {
     matches!(error.kind(), io::ErrorKind::ReadOnlyFilesystem | io::ErrorKind::PermissionDenied)
-        && !error.get_ref().is_some_and(|e| e.is::<RecoveryError>() || e.is::<WrittenError>())
+        && !error.get_ref().is_some_and(|e| e.is::<RecoveryError>() || e.is::<OverwriteError>() || e.is::<WrittenError>())
 }
 
 /// Reports whether a write that failed with `error` had already put the file in place: only its
 /// folder could not be flushed afterwards.
 pub fn put_in_place(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|e| e.is::<WrittenError>())
+}
+
+/// Reports whether a write that failed with `error` had already begun to overwrite the file, which
+/// may then hold neither its old content nor the new one. Every other failed write leaves the file
+/// as it was or, by [`put_in_place`], holding the new content.
+pub fn overwrite_cut_short(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|e| e.is::<OverwriteError>())
 }
 
 #[derive(Debug)]
@@ -66,6 +73,19 @@ impl std::fmt::Display for RecoveryError {
 }
 
 impl std::error::Error for RecoveryError {}
+
+/// The recovery message of a write that failed while its content was copied into the file itself
+/// ([`overwrite_cut_short`]).
+#[derive(Debug)]
+pub struct OverwriteError(pub String);
+
+impl std::fmt::Display for OverwriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OverwriteError {}
 
 /// Write `bytes` to `path` atomically (see the module docs).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -559,7 +579,9 @@ fn write_atomic_staged(
 /// writing it is untouched: `tmp` is removed and `refused` returned. When what it holds can't be
 /// copied aside first ([`keep_old`]) it is untouched too: `tmp` stays and the error names it. When
 /// the copy into `target` fails it is damaged: `tmp` and the copy of the old content stay and the
-/// error says where they are. `check` runs again right before `target` is overwritten.
+/// error says where they are. Both stay too when `target` can't be emptied for the copy, which leaves
+/// it as it was ([`overwrite_cut_short`] is `false` then). `check` runs again right before `target` is
+/// overwritten.
 fn write_over(tmp: &Path, target: &Path, refused: io::Error, check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
     let old = tmp.with_extension("old");
     let over = Over {
@@ -638,7 +660,8 @@ fn write_over_in(over: &Over<'_>, refused: io::Error) -> io::Result<()> {
     };
     // Nothing to keep of a file that is new or empty. The copy is read from the file `to` writes
     // into: one put at its name meanwhile is not copied in its place.
-    let kept = to.as_ref().is_some_and(|to| to.metadata().map_or(true, |m| m.len() > 0));
+    let len = to.as_ref().and_then(file_len);
+    let kept = to.is_some() && len != Some(0);
     if kept
         && let Err(e) = (over.open_target)(false).and_then(|mut target| {
             if !to.as_ref().is_some_and(|to| same_file(&target, to)) {
@@ -683,23 +706,31 @@ fn write_over_in(over: &Over<'_>, refused: io::Error) -> io::Result<()> {
             }
         },
     };
-    let copied = to.set_len(0).and_then(|()| io::copy(&mut from, &mut to)).and_then(|_| sync_file(&to));
+    let emptied = to.set_len(0);
+    // A file that could not be emptied and still has its length was not changed. One that this call
+    // created is there now, so it never counts as unchanged.
+    let unchanged = emptied.is_err() && len.is_some() && file_len(&to) == len;
+    let copied = emptied.and_then(|()| io::copy(&mut from, &mut to)).and_then(|_| sync_file(&to));
     drop((from, to));
-    match (copied, kept) {
-        (Ok(()), kept) => {
-            // Best effort: the file is saved, so the copies are no longer needed.
-            (over.remove_tmp)();
-            if kept {
-                (over.remove_old)();
-            }
-            (over.synced)()
+    let Err(e) = copied else {
+        // Best effort: the file is saved, so the copies are no longer needed.
+        (over.remove_tmp)();
+        if kept {
+            (over.remove_old)();
         }
-        (Err(e), true) => Err(io::Error::new(
-            e.kind(),
-            RecoveryError(format!("{e} (the new content is kept in {}, the file as it was in {})", (over.tmp)().display(), (over.old)().display())),
-        )),
-        (Err(e), false) => Err(io::Error::new(e.kind(), RecoveryError(format!("{e} (the new content is kept in {})", (over.tmp)().display())))),
-    }
+        return (over.synced)();
+    };
+    let why = if kept {
+        format!("{e} (the new content is kept in {}, the file as it was in {})", (over.tmp)().display(), (over.old)().display())
+    } else {
+        format!("{e} (the new content is kept in {})", (over.tmp)().display())
+    };
+    Err(if unchanged { io::Error::new(e.kind(), RecoveryError(why)) } else { io::Error::new(e.kind(), OverwriteError(why)) })
+}
+
+/// The length of `file`, when the system tells it.
+fn file_len(file: &File) -> Option<u64> {
+    file.metadata().ok().map(|m| m.len())
 }
 
 /// A flushed copy of what `target` holds, in the file `over.create_old` makes. A copy this call made
@@ -997,6 +1028,9 @@ mod tests {
             assert!(!read_only_location(&recovery), "recovery: {kind:?}");
             assert_eq!(recovery.kind(), kind);
             assert_eq!(recovery.to_string(), "the new content is kept in a.tmp");
+            let overwritten = io::Error::new(kind, OverwriteError("the new content is kept in a.tmp".into()));
+            assert!(!read_only_location(&overwritten), "cut short: {kind:?}");
+            assert_eq!((overwritten.kind(), overwritten.to_string()), (kind, "the new content is kept in a.tmp".to_string()));
         }
     }
 
@@ -1019,6 +1053,7 @@ mod tests {
         std::fs::write(&f, b"old").unwrap();
         if !set_default_acl_for_nobody(&d) {
             let _ = std::fs::remove_dir_all(&d);
+            eprintln!("skipped: the file system has no ACLs");
             return;
         }
         write_atomic(&f, b"new").unwrap();
@@ -1726,6 +1761,7 @@ mod tests {
             Ok(()) => {}
             Err(e) if e == rustix::io::Errno::NOTSUP => {
                 let _ = std::fs::remove_dir_all(d);
+                eprintln!("skipped: the file system has no ACLs");
                 return;
             }
             Err(e) => panic!("setting the ACL: {e}"),
@@ -2149,7 +2185,9 @@ mod tests {
             },
         );
         FLUSHES_LEFT.with(|c| c.set(None));
-        let message = r.unwrap_err().to_string();
+        let e = r.unwrap_err();
+        assert!(overwrite_cut_short(&e) && !put_in_place(&e), "{e:?}");
+        let message = e.to_string();
         let mut left = leftovers(&d, "doc.vectorcraft");
         left.sort();
         let [old, tmp] = left.as_slice() else { panic!("the old content and the new: {left:?}") };
@@ -2164,6 +2202,52 @@ mod tests {
         write_atomic_stepping(&fresh, |f| f.write_all(b"newer"), create_new, |_, _| denied()).unwrap();
         assert_eq!(std::fs::read(&fresh).unwrap(), b"newer");
         assert_eq!(leftovers(&d, "doc.vectorcraft"), ["fresh.vectorcraft"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A refused rename where the file can't be emptied for the copy (here: it is opened for reading
+    /// only): the file is as it was, so the write is not one that was cut short. The new content and
+    /// the copy of the old one stay, and the error names both. A missing file that was created and
+    /// then can't be written is there now, so that write was cut short.
+    #[test]
+    fn a_file_that_cannot_be_emptied_is_as_it_was() {
+        let d = dir("no-rename-no-truncate");
+        let (path, tmp, old) = (d.join("doc.txt"), d.join("doc.tmp"), d.join("doc.old"));
+        for before in [Some(b"original".as_slice()), Some(b"".as_slice()), None] {
+            for file in [&path, &tmp, &old] {
+                let _ = std::fs::remove_file(file);
+            }
+            if let Some(bytes) = before {
+                std::fs::write(&path, bytes).unwrap();
+            }
+            std::fs::write(&tmp, b"new").unwrap();
+            let over = Over {
+                tmp: &|| tmp.clone(),
+                create_old: &|| create_private(&old),
+                old: &|| old.clone(),
+                remove_old: &|| {
+                    let _ = std::fs::remove_file(&old);
+                },
+                open_tmp: &|| File::open(&tmp),
+                remove_tmp: &|| {
+                    let _ = std::fs::remove_file(&tmp);
+                },
+                open_target: &|_| File::open(&path),
+                create_target: &|| create_new(&path).and_then(|_| File::open(&path)),
+                synced: &|| Ok(()),
+                still_allowed: &|| Ok(()),
+            };
+            let e = write_over_in(&over, denied::<()>().unwrap_err()).unwrap_err();
+            assert_eq!(overwrite_cut_short(&e), before.is_none(), "{before:?}: {e:?}");
+            assert!(!put_in_place(&e) && !read_only_location(&e), "{before:?}: {e:?}");
+            assert_eq!(std::fs::read(&path).unwrap(), before.unwrap_or_default(), "{before:?}");
+            assert_eq!(std::fs::read(&tmp).unwrap(), b"new", "{before:?}");
+            let message = e.to_string();
+            assert!(message.contains(&tmp.display().to_string()), "{message}");
+            let copied_aside = before.is_some_and(|bytes| !bytes.is_empty());
+            assert_eq!(std::fs::read(&old).ok().as_deref(), before.filter(|_| copied_aside), "{before:?}");
+            assert_eq!(message.contains(&old.display().to_string()), copied_aside, "{message}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -2215,7 +2299,9 @@ mod tests {
         );
         REFUSE_FULL_SYNC.with(|c| c.set(false));
         PLAIN_FSYNC_FAILS.with(|c| c.set(None));
-        let message = r.unwrap_err().to_string();
+        let e = r.unwrap_err();
+        assert!(!overwrite_cut_short(&e), "{e:?}");
+        let message = e.to_string();
         let left = leftovers(&d, "doc.vectorcraft");
         let [tmp] = left.as_slice() else { panic!("one temporary file: {left:?}") };
         assert!(message.contains(tmp.as_str()), "{message}");
@@ -2287,6 +2373,7 @@ mod tests {
 
     /// Off Unix the check runs again after the file is filled: a refusal at that point keeps the
     /// old file and leaves no temporary file.
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
     #[cfg(not(unix))]
     #[test]
     fn a_checked_write_checks_again_before_the_file_is_put_in_place() {

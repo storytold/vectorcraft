@@ -259,8 +259,8 @@ fn shadows_under_a_groups_or_an_objects_transform_expand_appearance_as_the_canva
 
 /// Each copy of a Transform effect draws the drop shadow listed before the effect under itself,
 /// scaled with it, and Expand Appearance keeps those shadows: the square (20..40) has its shadow
-/// 20 pt to its right, and its copy scaled 200 % and moved 80 pt down (10..50 across, 90..130
-/// down) has its own 40 pt to its right.
+/// 20 pt to its right, and its copy scaled 200 % about the center of the square with its shadow and
+/// moved 80 pt down (0..40 across, 90..130 down) has its own 40 pt to its right.
 #[test]
 fn each_copys_shadow_expands_as_the_canvas_draws_it() {
     let mut s = session();
@@ -280,7 +280,8 @@ fn each_copys_shadow_expands_as_the_canvas_draws_it() {
 
 /// Each copy of a fill's own Transform effect, and each copy of its object's Transform effect,
 /// draws the fill's drop shadow under itself, scaled with it, and Expand Appearance keeps those
-/// shadows: the copy (10..50 across, 90..130 down) has its own shadow 40 pt to its right.
+/// shadows: the copy (0..40 across for the fill's own Transform effect, which has the shadow in its
+/// list, and 10..50 for the object's; 90..130 down) has its own shadow 40 pt to its right.
 #[test]
 fn each_copys_fill_shadow_expands_as_the_canvas_draws_it() {
     let shadow = json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
@@ -294,7 +295,7 @@ fn each_copys_fill_shadow_expands_as_the_canvas_draws_it() {
         let item = if own { json!(0) } else { json!(null) };
         run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": copies, "item": item}));
         let before = render(&s);
-        assert_eq!(before.pixel(80, 110), [0, 255, 0, 255], "own {own}: the copy's shadow");
+        assert_eq!(before.pixel(70, 110), [0, 255, 0, 255], "own {own}: the copy's shadow");
         run(&mut s, "effect.expandAppearance", json!({}));
         let after = render(&s);
         let diff = differing(&before, &after, 64);
@@ -305,14 +306,14 @@ fn each_copys_fill_shadow_expands_as_the_canvas_draws_it() {
 /// Each copy of a group's Transform effect draws the drop shadow listed before the effect under
 /// itself, of both its squares together and scaled with it, and Expand Appearance keeps those
 /// shadows: the squares (20..40 together) have their shadow 20 pt to their right, and their copy
-/// scaled 200 % and moved 80 pt down (10..50 across, 90..130 down) has its own 40 pt to its right.
-/// A copy moved 30 pt right (50..70) lies under the squares' shadow (40..60), which still paints
-/// over it once expanded. The expanded art has no effects left, and each object in it an id of its
-/// own.
+/// scaled 200 % about the center of the squares with their shadow and moved 80 pt down (0..40
+/// across, 90..130 down) has its own 40 pt to its right. A copy moved 30 pt right (50..70) lies
+/// under the squares' shadow (40..60), which still paints over it once expanded. The expanded art
+/// has no effects left, and each object in it an id of its own.
 #[test]
 fn each_copys_shadow_on_a_group_expands_as_the_canvas_draws_it() {
     let cases = [
-        (json!({"scaleH": 200, "scaleV": 200, "moveV": 80, "copies": 1}), (80, 110), "the copy's shadow"),
+        (json!({"scaleH": 200, "scaleV": 200, "moveV": 80, "copies": 1}), (70, 110), "the copy's shadow"),
         (json!({"moveH": 30, "copies": 1}), (55, 30), "the squares' shadow over the copy"),
     ];
     for (params, (x, y), what) in cases {
@@ -1534,6 +1535,92 @@ fn a_random_transform_in_the_tile_art_draws_every_tile_alike() {
     }
 }
 
+/// Expanding a gradient or pattern fill leaves the fill below it, with a shadow and a random
+/// Transform effect of its own, where the canvas drew it: the effect takes its shares from the
+/// object's id, so the fill's new object keeps the outline and the shadow they made, with or
+/// without a Transform effect on the object.
+#[test]
+fn a_fill_with_a_random_transform_stays_put_beside_an_expanded_fill() {
+    use vectorcraft_render::effects::new_effect;
+    for (pattern, turned) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut s = session();
+        let r = Rect::new(80.0, 80.0, 120.0, 120.0);
+        let id = if pattern { pattern_rect(&mut s, r, false) } else { gradient_rect(&mut s, r, white_black(), false) };
+        s.edit("Effects", |d, _| {
+            let n = d.node_mut(id).unwrap();
+            let mut below = vectorcraft_doc::appearance::FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+            below.effects = vec![
+                new_effect("stylize.dropShadow", &json!({"x": 12, "y": 4, "blur": 0, "opacity": 100})).unwrap(),
+                new_effect("distort.transform", &json!({"scaleH": 300, "scaleV": 200, "rotate": 60, "random": true})).unwrap(),
+            ];
+            n.appearance.items.insert(0, AppearanceItem::Fill(below));
+            // The canvas ignores Knockout Group on a path.
+            n.knockout = vectorcraft_doc::Knockout::On;
+            if turned {
+                n.appearance.effects = vec![new_effect("distort.transform", &json!({"scaleV": 150, "rotate": 30})).unwrap()];
+            }
+            Ok(())
+        })
+        .unwrap();
+        let before = render(&s);
+        run(&mut s, "object.expand", json!({"object": false, "stroke": false, "steps": 64}));
+        let what = format!("pattern {pattern}, turned {turned}");
+        selected(&s).walk(&mut |n| {
+            let lists = std::iter::once(&n.appearance.effects).chain(n.appearance.items.iter().map(|i| i.effects()));
+            assert!(lists.flatten().all(|e| e.id != "distort.transform"), "{what}: no copy keeps the random effect under another id");
+            assert!(!n.knocks_out(false), "{what}: the path's pieces do not knock each other out");
+        });
+        let diff = mean_diff(&before, &render(&s));
+        assert!(diff < 1.0, "{what}: mean difference {diff}");
+    }
+}
+
+/// A stroke of no weight over an expanded gradient or pattern fill keeps its white Rasterize
+/// background when its Transform effect has Random on, alone or between two fills.
+#[test]
+fn a_weightless_stroke_with_a_random_transform_keeps_its_background_beside_an_expanded_fill() {
+    use vectorcraft_render::effects::new_effect;
+    for (pattern, between) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut s = session();
+        let r = Rect::new(80.0, 80.0, 120.0, 120.0);
+        let id = if pattern { pattern_rect(&mut s, r, false) } else { gradient_rect(&mut s, r, white_black(), false) };
+        s.edit("Effects", |d, _| {
+            let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 0.0);
+            stroke.effects = vec![
+                new_effect("rasterize", &json!({"background": "white", "addAround": 10})).unwrap(),
+                new_effect("distort.transform", &json!({"scaleH": 50, "scaleV": 50, "moveH": 8, "random": true})).unwrap(),
+            ];
+            let n = d.node_mut(id).unwrap();
+            n.knockout = vectorcraft_doc::Knockout::On;
+            let items = &mut n.appearance.items;
+            let fill = || AppearanceItem::Fill(vectorcraft_doc::appearance::FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
+            if between {
+                items.push(fill());
+            }
+            items.push(AppearanceItem::Stroke(stroke));
+            if between {
+                let mut above = fill();
+                *above.effects_mut() = vec![new_effect("distort.transform", &json!({"scaleH": 10, "scaleV": 10})).unwrap()];
+                items.push(above);
+            }
+            Ok(())
+        })
+        .unwrap();
+        let before = render(&s);
+        run(&mut s, "object.expand", json!({"object": false, "stroke": false, "steps": 64}));
+        let what = format!("pattern {pattern}, between fills {between}");
+        let mut kept = vec![];
+        selected(&s).walk(&mut |n| {
+            let strokes = n.appearance.items.iter().filter(|i| matches!(i, AppearanceItem::Stroke(st) if st.width == 0.0 && !st.paint.is_none()));
+            kept.extend(strokes.map(|i| i.effects().iter().map(|e| e.id.clone()).collect::<Vec<_>>()));
+            assert!(!n.knocks_out(false), "{what}: the path's pieces do not knock each other out");
+        });
+        assert_eq!(kept, [["rasterize"]], "{what}: the stroke stays with its Rasterize effect, its Transform effect applied");
+        let diff = mean_diff(&before, &render(&s));
+        assert!(diff < 1.0, "{what}: mean difference {diff}");
+    }
+}
+
 #[test]
 fn a_random_brush_in_the_tile_art_draws_every_tile_alike() {
     // Confetti scatters its art at random from the path's points; the canvas draws the pattern's
@@ -2622,7 +2709,7 @@ fn object_expand_reaches_meshes_in_repeats_and_envelopes() {
 fn object_expand_without_object_leaves_a_mesh() {
     let mut s = session();
     let path = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 120, "width": 30, "height": 30}))["id"].as_u64().unwrap();
-    run(&mut s, "paint.setStroke", json!({"color": "#ff0000", "width": 4}));
+    run(&mut s, "paint.setStroke", json!({"color": "#ff0000"}));
     let mesh = mesh_square(&mut s, Rect::new(60.0, 100.0, 140.0, 180.0), 1, 1);
     run(&mut s, "select.set", json!({"ids": [path, mesh.0]}));
     let undo = s.doc().unwrap().history.undo.len();

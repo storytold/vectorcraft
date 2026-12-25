@@ -62,6 +62,16 @@ pub(crate) fn frame_draws() -> u64 {
     FRAME_DRAWS.get()
 }
 
+/// [`Document::with_open_fills_hidden`], or `None` when that is `doc` itself. On the heap: drawing a
+/// document can read the files placed in it, which are drawn in turn.
+#[inline(never)]
+fn open_fills_hidden(doc: &Document) -> Option<Box<Document>> {
+    match doc.with_open_fills_hidden() {
+        std::borrow::Cow::Borrowed(_) => None,
+        std::borrow::Cow::Owned(drawn) => Some(Box::new(drawn)),
+    }
+}
+
 /// What [`Renderer::render_as`] returns: screen colors, ink amounts in the working CMYK space
 /// ([`Renderer::render_region_inks`]) or the black coverage of a CMYK document
 /// ([`Renderer::render_region_black_coverage`]). A sample collects the applicable ink buffers
@@ -166,6 +176,7 @@ impl Renderer {
             pass_pieces: PtrMap::default(),
             pass_result_art: PtrMap::default(),
             three_d_bounds: PtrMap::default(),
+            drawn_effects: PtrMap::default(),
             three_d_kept: 0,
             #[cfg(test)]
             three_d_sweeps: 0,
@@ -212,6 +223,8 @@ impl Renderer {
             proof_source_art: None,
             proof_plates: None,
             placed_proof_art: HashMap::new(),
+            mounted_proof_art: None,
+            mounted_proof_source_art: None,
             hairline: 1.0,
             stacks: None,
             stacked: None,
@@ -304,6 +317,8 @@ impl Renderer {
         patch: Option<&std::cell::Cell<bool>>,
     ) -> Rendered<P> {
         let start = now();
+        let drawn = open_fills_hidden(doc);
+        let doc = drawn.as_deref().unwrap_or(doc);
         let adjusted = proof::document_separations(doc, opts);
         let opts = adjusted.as_ref().unwrap_or(opts);
         let exact_pans = exact_pans || opts.supersample;
@@ -341,6 +356,10 @@ impl Renderer {
         self.check_plugins(doc);
         // The document's own symbols: proofing rewrites the colors and blend modes of their art.
         self.check_symbols(doc);
+        if !proof::overprints(opts) {
+            self.mounted_proof_art = None;
+            self.mounted_proof_source_art = None;
+        }
         let source = proof::source_colors(doc, opts, &mut self.proof_source_art);
         let unseparated = source.as_ref().map(|_| doc.symbol_boxes().quick());
         let bitmap_source = source.as_deref().map(|doc| doc.symbol_boxes().quick());
@@ -392,6 +411,7 @@ impl Renderer {
             view,
             visible,
             px,
+            coarser: 1.0,
             opts,
             hidden_inputs,
             ink: screen,
@@ -974,6 +994,9 @@ impl Renderer {
         opts: &RenderOptions,
         display: bool,
     ) -> Option<Rendered<P>> {
+        let drawn = open_fills_hidden(doc);
+        let doc = drawn.as_deref().unwrap_or(doc);
+        let n = &doc.held_with_open_fills_hidden(n);
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         self.check_plugins(doc);
         self.check_symbols(doc);
@@ -1085,6 +1108,7 @@ impl Renderer {
             view,
             visible,
             px,
+            coarser: 1.0,
             opts,
             hidden_inputs,
             ink: Ink::Display,
@@ -1197,6 +1221,9 @@ impl Renderer {
         background: Option<[u8; 4]>,
         opts: &RenderOptions,
     ) -> Option<Rendered<P>> {
+        let drawn = open_fills_hidden(doc);
+        let doc = drawn.as_deref().unwrap_or(doc);
+        let n: &Node = &doc.with_open_fills_hidden_in(n);
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         self.check_plugins(doc);
         self.check_symbols(doc);
