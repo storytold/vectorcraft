@@ -917,7 +917,9 @@ impl<'a> Reader<'a> {
         {
             type_copies = strip_look_type(look);
             // `1 () XW` says that the object has a look, which may draw its type as paths or as an image.
-            let has_look = code == 1.0 && !self.text_looks.contains_key(&look.id) && draws(look, &HashSet::new());
+            // A hidden object's look, hidden with it, draws once the object is shown.
+            let (ids, states) = ((&self.hidden_ids, &self.kept_type), (&self.own_states, &self.joined_hidden));
+            let has_look = code == 1.0 && !self.text_looks.contains_key(&look.id) && draws_once_shown(look, hidden, ids, states);
             drawn_type = (type_copies > 0 || has_look).then_some(object.id);
         }
         // That look draws the frame too, where it shows ([`Reader::text_frame`]): the frame is painted
@@ -1158,8 +1160,11 @@ impl<'a> Reader<'a> {
             // A text object stays the type it is: over what else its look draws, or in place of a
             // look that was only its type. Its transparency is written on its look.
             let empty = look.children().is_some_and(|c| c.is_empty());
-            // As above, for a look with no type.
-            self.painted_frames.remove(&object.id);
+            // A look that draws has the frame already (`drawn_frame` above). One that draws nothing leaves the
+            // object its frame's paint. Type that an outer look draws keeps none of its own.
+            if super::is_look_slot(object.name.as_deref()) {
+                self.painted_frames.remove(&object.id);
+            }
             show_look_members(look, &self.own_states, &self.joined_hidden);
             // The copies of the type its look drew went. One copy beside other art is the
             // characters themselves, under the style's drawing that stays; more copies, or a look

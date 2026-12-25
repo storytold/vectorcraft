@@ -1469,9 +1469,13 @@ impl<'a> Printed<'a> {
             n.kind,
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Mesh(_) | NodeKind::Repeat(_) | NodeKind::Intertwine { .. }
         );
-        // The effects of a container can move its members. Its fills and strokes don't change the region.
+        // The effects of a container can move its members. Its fills, strokes and painted effects, such as a
+        // shadow, don't change the region.
         let container = live || matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-        let moves = |e: &vectorcraft_doc::Effect| e.visible && !vectorcraft_render::effects::is_pathfinder(&e.id);
+        let moves = |e: &vectorcraft_doc::Effect| {
+            use vectorcraft_render::effects::{is_pathfinder, is_raster};
+            e.visible && !is_pathfinder(&e.id) && !is_raster(&e.id)
+        };
         let areas = areas.filter(|_| !container || !n.appearance.effects.iter().any(moves));
         match &n.kind {
             NodeKind::Group { children, clip: true } => {
@@ -2484,13 +2488,18 @@ mod tests {
     }
 
     /// Type of a clipping path counts only where the page shows it, on a template layer too, also
-    /// when the layer has a fill of its own. An effect of the layer can move the type onto the page.
+    /// when the layer has a fill or a shadow of its own. A Transform effect of the layer can move the
+    /// type onto the page.
     #[test]
     fn type_of_a_clipping_path_off_the_page_is_not_drawn() {
         let page = [Rect::new(0.0, 0.0, 100.0, 80.0)];
-        let shift = || vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": -360}), visible: true };
-        for (in_template, filled, moved) in [(true, false, false), (false, false, false), (true, true, false), (true, false, true)] {
-            for (x, drawn) in [(40.0, true), (400.0, moved)] {
+        let effect = |id: &str, params: Value| Some(vectorcraft_doc::Effect { id: id.into(), params, visible: true });
+        let shift = effect("distort.transform", json!({"moveH": -360}));
+        let shadow = effect("stylize.dropShadow", json!({}));
+        for (in_template, filled, own_effect) in
+            [(true, false, &None), (false, false, &None), (true, true, &None), (true, false, &shadow), (true, false, &shift)]
+        {
+            for (x, drawn) in [(40.0, true), (400.0, *own_effect == shift)] {
                 let mut doc = Document::new(100.0, 80.0);
                 let style = CharStyle { font_family: "Region Font".into(), ..Default::default() };
                 let text = TextObject::point(craft_geom::Point::new(x, 40.0), "x", style);
@@ -2503,9 +2512,7 @@ mod tests {
                 if filled {
                     layer.appearance.set_fill(Paint::solid(vectorcraft_color::Color::BLACK));
                 }
-                if moved {
-                    layer.appearance.effects.push(shift());
-                }
+                layer.appearance.effects.extend(own_effect.clone());
                 // The square keeps the region on the page.
                 let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
                 let square = Node::path(doc.alloc_id(), square, Default::default());
@@ -2514,7 +2521,11 @@ mod tests {
 
                 let mut walk = Printed::new(&doc);
                 walk.children(&[Arc::new(set)], Some(&PrintAreas::Sheet(&page)));
-                assert_eq!(!walk.fonts.is_empty(), drawn, "on a template layer: {in_template}, filled: {filled}, moved: {moved}, type at x {x}");
+                assert_eq!(
+                    !walk.fonts.is_empty(),
+                    drawn,
+                    "on a template layer: {in_template}, filled: {filled}, effect: {own_effect:?}, type at x {x}"
+                );
             }
         }
     }

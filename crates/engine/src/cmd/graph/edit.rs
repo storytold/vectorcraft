@@ -8,6 +8,7 @@ use vectorcraft_doc::pattern::MaskScope;
 use super::axis::{MAX_TICK_MARKS, count_given, one_line};
 use super::data::apply_data;
 use super::generate::{calculated_axes, children_bounds, generate};
+use super::labels::defaults_in_mode;
 use super::series::{picked_series, reselect_series};
 use super::{
     Affine, Document, EngineError, GraphKind, GraphSpec, Node, NodeId, Paint, Rect, Result, Session, TickLength, Value, ValueAxisSide, bad, f64_req,
@@ -180,9 +181,10 @@ fn place_design_patterns(n: &mut Node, a: Affine, in_design: bool) {
 /// The art of a graph drawn again from `spec` (whose plot rect has taken any move or scale since the last generation,
 /// [`carry_moves`]) in the frame of the graph's own axes, and turned with the graph onto the page, so a rotated graph
 /// stays rotated; the boxes of the new art stand at the graph's own box angle. `spec` takes the frame's angle, and its
-/// kept bounds become those of the new art in that frame.
+/// kept bounds become those of the new art in that frame. The default colors it keeps become those of `d`'s color mode.
 fn redrawn(d: &mut Document, spec: &mut GraphSpec, frame: &Frame) -> Vec<Arc<Node>> {
     spec.angle = frame.angle;
+    defaults_in_mode(spec, d.color_mode);
     let mut children = generate(d, spec);
     spec.placed = children_bounds(&children);
     spec.placed_art = art_bounds(&children);
@@ -494,6 +496,12 @@ pub(super) fn set_type(s: &mut Session, p: &Value) -> Result<Value> {
             while spec.series_kinds.last().is_some_and(Option::is_none) {
                 spec.series_kinds.pop();
             }
+        }
+        if spec.kind != stored.kind || spec.series_kinds != stored.series_kinds {
+            // The strokes the series keep are defaults of the type they were drawn in, which the redraw no longer sees.
+            let mut drawn = stored.clone();
+            defaults_in_mode(&mut drawn, s.doc()?.doc.color_mode);
+            spec.series_paints = drawn.series_paints;
         }
         draw_new_lines(&stored, &mut spec);
         drop_default_stroke_overprint(&stored, &mut spec);
