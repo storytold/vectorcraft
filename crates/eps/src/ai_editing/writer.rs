@@ -25,6 +25,7 @@ mod envelopes;
 mod folds;
 mod images;
 mod meshes;
+mod on_path;
 mod paints;
 mod styles;
 mod symbols;
@@ -48,6 +49,9 @@ pub(super) use folds::FOLD_LIMIT;
 pub(super) use meshes::own_meshes;
 #[cfg(test)]
 pub(super) use meshes::{MESH_RECORDS, MESHES, REGIONS_CUT};
+#[cfg(test)]
+pub(super) use on_path::ON_PATH;
+pub(super) use on_path::unbaked_on_path;
 pub(super) use styles::{LARGE_CANVAS_STYLES, style_links, styled_definitions, styled_objects};
 #[cfg(test)]
 pub(super) use styles::{OUTLINES_READ, PANEL_EMPTY, PANEL_STYLES, REPARSE, STYLE_LINKS, TYPE_STYLES_TRIED, WARPED_IMAGES, same_appearance};
@@ -67,6 +71,8 @@ pub(super) use paints::{
     GRADIENT_COMPARISONS, GRADIENT_DITHER, GRADIENT_HUE, GRADIENT_PERCEPTUAL, GRADIENT_SHAPES, GRADIENTS, GRADIENTS_UNDONE, MAX_NAME,
     SCANNED_DEFINITIONS, STOP_LINKS, SWATCH_PLACEMENT, free_gradient_name, written_name,
 };
+#[cfg(test)]
+pub(super) use styles::EARLIER_WARPS;
 pub(crate) use symbols::{DYNAMIC_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, hex_decode};
 #[cfg(test)]
 pub(super) use symbols::{MISSING_SYMBOL, OVERRIDE_SERIALIZATIONS, SYMBOL_ART, SYMBOL_CHANGES, SYMBOL_COUNT, SYMBOL_OPTIONS};
@@ -521,6 +527,11 @@ pub(super) struct Writer<'a> {
     lent_bound: Option<(NodeId, Vec<String>)>,
     /// The blends baking left as they are ([`blends::unbaked_blends`]); only these are written live.
     pub(super) unbaked_blends: HashSet<NodeId>,
+    /// The Objects on Path groups whose path baking left as it is, and the objects in them that it
+    /// left as they are ([`on_path::unbaked_on_path`]); only these groups are written live.
+    pub(super) unbaked_on_path: HashSet<NodeId>,
+    /// The Objects on Path groups written ([`on_path`]).
+    on_path: on_path::OnPath,
     /// The id each object an asset holds is written with ([`assets`]).
     asset_ids: HashMap<NodeId, u64>,
     /// The objects of assets written with their id, and the same in the order they were written,
@@ -661,6 +672,8 @@ impl<'a> Writer<'a> {
             blend_role: None,
             lent_bound: None,
             unbaked_blends: HashSet::new(),
+            unbaked_on_path: HashSet::new(),
+            on_path: on_path::OnPath::default(),
         }
     }
 
@@ -1013,6 +1026,19 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// The members `children` of group `n`: of an Objects on Path group with their part in it
+    /// ([`on_path`]), or of a graph written with the records `graph`, each series' group with its tag.
+    fn members(&mut self, n: &Node, children: &[Arc<Node>], graph: Option<&crate::ai_graph::Records>) {
+        self.in_graph |= graph.is_some();
+        if !self.on_path_members(n, children) {
+            for c in children {
+                self.series_tag = graph.and_then(|g| g.tags.get(&c.id).cloned());
+                self.node(c);
+            }
+        }
+        self.in_graph &= graph.is_none();
+    }
+
     /// One object ([`Self::object`]). An object that baking made of a symbol instance is a copy of the
     /// symbol's art ([`Self::copied`]) with the instance's own name and opacity mask, which are no
     /// part of the copy. When the art is left out, they stay on an empty group, as an instance's that
@@ -1095,12 +1121,7 @@ impl<'a> Writer<'a> {
             }
             NodeKind::Group { children, clip: false } => {
                 if self.open_group("u") {
-                    self.in_graph |= graph.is_some();
-                    for c in children {
-                        self.series_tag = graph.as_ref().and_then(|g| g.tags.get(&c.id).cloned());
-                        self.node(c);
-                    }
-                    self.in_graph &= graph.is_none();
+                    self.members(n, children, graph.as_ref());
                     self.end_group("U", xy);
                 }
             }
@@ -1316,6 +1337,7 @@ impl<'a> Writer<'a> {
         if !self.open_group("u") {
             return;
         }
+        self.rebound();
         let state = self.state;
         if let Some(w) = warning {
             self.warn(w);
@@ -1357,6 +1379,8 @@ impl<'a> Writer<'a> {
             return false;
         }
         self.wrap_bounds(n, w);
+        // An instance's rectangle isn't the bounds of its symbol's art.
+        self.rebound();
         if let Some((locked, hidden)) = state {
             self.state(locked, hidden);
         }
@@ -1368,8 +1392,8 @@ impl<'a> Writer<'a> {
     /// gets an XML id and an empty `AIArtName`), has text wrap options ([`Self::text_wrap`]), has an
     /// opacity mask (`AI9_Mask`, see [`Self::mask`]), is a symbol's art (its symbol's entries first,
     /// see [`Self::define_symbol`]), or is a blend's key object (its part and id after the name, see
-    /// [`blends`]). False when `n` has an opacity mask that is left out: nested too deep, or its art
-    /// doesn't fit.
+    /// [`blends`]) or a member of an Objects on Path group ([`on_path`]). False when `n` has an
+    /// opacity mask that is left out: nested too deep, or its art doesn't fit.
     fn dictionary(&mut self, n: &Node) -> bool {
         let name = n.name.as_deref().filter(|s| !s.is_empty());
         let moved = std::mem::take(&mut self.wrap_moved);
@@ -1399,7 +1423,7 @@ impl<'a> Writer<'a> {
         };
         let role = match &self.blend_role {
             Some((id, _)) if *id == n.id => self.blend_role.take().map(|(_, e)| e),
-            _ => None,
+            _ => self.on_path_role(n.id),
         };
         let art_id = self.asset_id(n.id);
         if name.is_none() && mask.is_none() && bound.is_empty() && entries.is_none() && wrap.is_none() && role.is_none() && art_id.is_none() {
@@ -1541,9 +1565,11 @@ impl<'a> Writer<'a> {
         // The art's objects (not those inside its symbols, live objects or pattern tiles, which are
         // deeper) may be written with their art styles.
         let level = self.mask_level.replace((self.hidden, self.nest));
+        let rebound = self.on_path.rebound;
         for c in members {
             self.node(c);
         }
+        self.on_path.rebound = rebound;
         self.mask_level = level;
         self.hidden -= 1;
         self.nest -= 1;
@@ -1594,6 +1620,7 @@ impl<'a> Writer<'a> {
             if self.clip.is_some() && !children.is_empty() {
                 self.warn(CLIPPING);
             }
+            self.rebound();
             if self.open_group("u") {
                 self.clip_contents(children);
                 self.end_group("U", xy);
@@ -1888,6 +1915,7 @@ impl<'a> Writer<'a> {
                     self.warn(STROKES);
                 }
                 self.wrote_fixed = true;
+                self.rebound();
                 if self.brush_art(path, s, xy) {
                     return;
                 }
@@ -2001,6 +2029,7 @@ impl<'a> Writer<'a> {
                     return;
                 }
                 self.wrote_pattern = true;
+                self.rebound();
                 let outer = self.clip.clone();
                 let mut region = self.cut(path, rule);
                 region.transform(inverse);
@@ -2306,6 +2335,7 @@ impl<'a> Writer<'a> {
         if !self.open_group("u") {
             return;
         }
+        self.rebound();
         if !self.in_look {
             self.warn(TYPE);
             // The outlines keep the sizes Dynamic Text draws the type at, but not the setting.

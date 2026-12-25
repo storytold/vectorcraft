@@ -160,6 +160,7 @@ const DEPTH: u8 = 64;
 
 /// Read a FreeHand drawing. `limits` caps the sizes an untrusted file may ask for.
 pub fn read(bytes: &[u8], limits: Limits) -> Result<Document, Error> {
+    let limits = limits.for_file(bytes.len());
     let raw = container::open(bytes, &limits)?;
     let _ = raw.version;
     build(&raw, &limits)
@@ -442,12 +443,34 @@ impl<'a> Builder<'a> {
             Step::Path { style, closed, even_odd } => Ok(self.path_item(id, style, closed, even_odd, matrix)?.into_iter().collect()),
             Step::Shape(shape) => Ok(self.shape_item(&shape, matrix)?.into_iter().collect()),
             Step::Symbol { class, matrix: local } => self.symbol(class, local, matrix),
-            Step::Blend(lists) => {
-                self.note("blend steps were drawn as stored, not regenerated");
-                let mut out = Vec::new();
-                for list in lists {
-                    out.extend(self.children(list, matrix)?);
+            Step::Blend([objects, first, last]) => {
+                self.note("blends were drawn without their steps");
+                let objects = self.list(objects);
+                self.spend_work(objects.len())?;
+                let mut ends = [Vec::new(), Vec::new()];
+                let mut between = Vec::new();
+                for (i, &id) in objects.iter().enumerate() {
+                    let items = self.one(id, matrix)?;
+                    match i {
+                        0 => ends[0] = items,
+                        _ if i + 1 == objects.len() => ends[1] = items,
+                        _ => between.extend(items),
+                    }
                 }
+                // The other lists repeat the paths of the objects at the two ends. They stand in
+                // for an end that was left out.
+                for (end, paths) in ends.iter_mut().zip([first, last]) {
+                    if has_art(end) {
+                        continue;
+                    }
+                    let stand_in = self.children(paths, matrix)?;
+                    if has_art(&stand_in) {
+                        *end = stand_in;
+                    }
+                }
+                let [mut out, last] = ends;
+                out.extend(between);
+                out.extend(last);
                 Ok(out)
             }
             Step::Text(text) => Ok(self.text_item(id, text, matrix)?.into_iter().collect()),
@@ -1685,6 +1708,14 @@ fn poly_line(pts: &[[f64; 2]], closed: bool) -> Subpath {
     Subpath { start, cubics, closed: closed && pts.len() >= 2 }
 }
 
+/// Whether `items` hold anything but groups, painted or not.
+fn has_art(items: &[Item]) -> bool {
+    items.iter().any(|item| match item {
+        Item::Group(kids) | Item::ClipGroup { children: kids, .. } => has_art(kids),
+        _ => true,
+    })
+}
+
 fn has_drawable(items: &[Item]) -> bool {
     items.iter().any(|item| match item {
         Item::Group(kids) | Item::ClipGroup { children: kids, .. } => has_drawable(kids),
@@ -1794,6 +1825,53 @@ mod tests {
         assert_ne!(other.axes, t.axes);
         assert_eq!(builder.frames.len(), 1);
     }
+    #[test]
+    fn a_blend_opens_as_its_objects_or_else_as_the_paths_of_its_ends() {
+        let path = |x| {
+            let node = |a| crate::records::Node3 { a, cin: a, cout: a };
+            Rec::Path { style: 0, closed: false, even_odd: false, nodes: vec![node([x, 0.0]), node([x, 9.0])] }
+        };
+        let file = RawFile {
+            version: 9,
+            names: vec![],
+            block_id: 0,
+            props_id: 0,
+            fallback: None,
+            recs: vec![
+                path(1.0),
+                path(2.0),
+                Rec::List { ids: vec![1] },
+                Rec::List { ids: vec![2] },
+                Rec::List { ids: vec![2, 1] },
+                Rec::Blend { lists: [5, 3, 4] },
+                Rec::Blend { lists: [0, 3, 4] },
+                path(3.0),
+                Rec::Group { style: 0, elements: 0, xform: 0, clip: false },
+                // The first end is an empty group, and the last end is missing.
+                Rec::List { ids: vec![9, 8, 1] },
+                Rec::List { ids: vec![2, 8, 0] },
+                Rec::Blend { lists: [10, 4, 3] },
+                Rec::Blend { lists: [11, 3, 3] },
+                Rec::Blend { lists: [10, 0, 0] },
+            ],
+        };
+        // With no paths to stand in for it, the empty group stays.
+        let kept = Builder::new(&file, &Limits::default()).one(14, IDENTITY).expect("blend");
+        assert!(matches!(kept.as_slice(), [Item::Group(kids), Item::Path(_), Item::Path(_)] if kids.is_empty()), "{kept:?}");
+        let cases = [(6, vec![2.0, 1.0]), (7, vec![1.0, 2.0]), (12, vec![2.0, 3.0, 1.0]), (13, vec![2.0, 3.0, 1.0])];
+        for (blend, expected) in cases {
+            let items = Builder::new(&file, &Limits::default()).one(blend, IDENTITY).expect("blend");
+            let found: Vec<f64> = items
+                .iter()
+                .map(|item| match item {
+                    Item::Path(path) => path.subpaths[0].start[0],
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(found, expected, "record {blend}");
+        }
+    }
+
     #[test]
     fn shared_attributes_cost_work_once_per_uncached_style() {
         let style = || Rec::Graphic { parent: 0, attrs: 1, pairs: vec![] };
