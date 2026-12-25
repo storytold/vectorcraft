@@ -409,7 +409,23 @@ impl Parsed {
     }
 }
 
+/// The style that an object can be written with ([`Writer::found_style`]).
+enum FoundStyle {
+    /// The panel's style of this name, which is written already.
+    Panel(String),
+    /// A style of the object's own with this text, written once it is named ([`Styles::named`]).
+    Own(String),
+}
+
 impl Styles {
+    /// The name of `style`, which is among the styles written from here on.
+    fn named(&mut self, style: FoundStyle) -> String {
+        match style {
+            FoundStyle::Panel(name) => name,
+            FoundStyle::Own(text) => self.object_style(text),
+        }
+    }
+
     /// The name of an object style of `text`: a style with the same text already written, else a
     /// new one named `Anon` and a number no other style has.
     fn object_style(&mut self, text: String) -> String {
@@ -1002,6 +1018,13 @@ impl Writer<'_> {
         }
     }
 
+    /// The name of the style object `orig` (`n` before baking) is written with
+    /// ([`Self::found_style`]), among the styles written from here on.
+    pub(super) fn object_style(&mut self, n: &Node, orig: &Node) -> Option<String> {
+        let style = self.found_style(n, orig)?;
+        Some(self.styles.named(style))
+    }
+
     /// The style object `orig` (`n` before baking) is written with: the graphic style it is linked
     /// to when it has that style's appearance and transparency, the panel's style is written and
     /// the object isn't filled by the even-odd rule (a panel's style fills by the non-zero rule),
@@ -1010,7 +1033,7 @@ impl Writer<'_> {
     /// ([`paint_stack`]) on an outline that the object's effects leave empty has no place in the
     /// drawn look for the reader to take. A style of its own that isn't written leaves no gradient
     /// definition or warning behind.
-    pub(super) fn object_style(&mut self, n: &Node, orig: &Node) -> Option<String> {
+    fn found_style(&mut self, n: &Node, orig: &Node) -> Option<FoundStyle> {
         // An instance's members are its symbol's art, which the reader has from the definition.
         let symbols = self.symbol_doc;
         let members = match &orig.kind {
@@ -1035,7 +1058,7 @@ impl Writer<'_> {
             && !filled_even_odd(orig)
             && object_reads(orig, text, &mut self.styles.parsed)
         {
-            return Some(name.clone());
+            return Some(FoundStyle::Panel(name.clone()));
         }
         let brushed = brushed(orig);
         let styled = !orig.appearance.effects.is_empty() || brushed || paint_stack(orig) || painted_type(orig);
@@ -1066,7 +1089,7 @@ impl Writer<'_> {
             self.warnings.truncate(saved.1);
             return None;
         };
-        Some(self.styles.object_style(text))
+        Some(FoundStyle::Own(text))
     }
 
     /// Is member `m` of a styled group, or of a styled instance's symbol, whose effects change its
@@ -1114,18 +1137,11 @@ impl Writer<'_> {
             if self.in_graph && self.hidden == 0 {
                 return false;
             }
-            if let NodeKind::SymbolInstance { symbol, xf } = &orig.kind
-                && !self.styled_instance(orig, symbol, *xf)
-            {
-                return false;
-            }
-            let Some(name) = self.object_style(n, orig) else {
-                // The entries that [`Self::styled_instance`] prepared.
-                if matches!(orig.kind, NodeKind::SymbolInstance { .. }) {
-                    self.instance_entries = None;
-                }
-                return false;
+            let name = match &orig.kind {
+                NodeKind::SymbolInstance { symbol, xf } => self.styled_instance(n, orig, symbol, *xf),
+                _ => self.object_style(n, orig),
             };
+            let Some(name) = name else { return false };
             let left_out = self.left_out;
             // Without room even for the start of it, the object is left out.
             return self.styled_object(n, orig, &name, None) || self.left_out != left_out;
@@ -1157,27 +1173,58 @@ impl Writer<'_> {
     /// Whether `orig`, an instance of `symbol` placed by `xf`, is written as an instance
     /// ([`Self::live_instance`], which prepares its dictionary's entries) when it is written with an
     /// art style: outside symbols' art, where the reader keeps an instance's drawn look, with
-    /// nothing but its effects that baking changes, and with room for its look's group, the instance
+    /// nothing but its effects that baking changes, with a style that holds them
+    /// ([`Self::found_style`]), and with room for its look's group, the instance
     /// in it and the instance itself ([`STYLED_INSTANCE`]), kept before its symbol's definition is
-    /// written. Without that room it is written without a style, with the limit's warning.
-    fn styled_instance(&mut self, orig: &Node, symbol: &str, xf: Affine) -> bool {
+    /// written. Its style's name (`n` is the instance as baking left it), or `None`. An instance that
+    /// only lacks that room is written without a style, with the limit's warning; without room for
+    /// any object it isn't looked at, and is left out as other objects are.
+    fn styled_instance(&mut self, n: &Node, orig: &Node, symbol: &str, xf: Affine) -> Option<String> {
         let mut plain = orig.clone();
         plain.appearance.effects.clear();
-        if self.in_symbol || vectorcraft_effects::needs_bake(&plain) {
-            return false;
+        if self.in_symbol || self.objects >= self.max_objects || vectorcraft_effects::needs_bake(&plain) {
+            return None;
         }
-        if self.objects.saturating_add(STYLED_INSTANCE) > self.max_objects {
-            self.warn(super::OBJECT_LIMIT);
-            return false;
-        }
+        let style = self.found_style(n, orig)?;
+        let limited = |w: &Self| w.warnings.iter().any(|w| w == super::OBJECT_LIMIT);
+        let warned = limited(self);
         let left_out = self.left_out;
-        self.objects += STYLED_INSTANCE;
-        let live = self.live_instance(orig, symbol, xf);
-        self.objects -= STYLED_INSTANCE;
+        let mut kept = STYLED_INSTANCE.min(self.max_objects - self.objects);
+        // Without a style, an instance that baking made into its art takes no definition, whose objects
+        // would leave its art less room.
+        let baked = !matches!(n.kind, NodeKind::SymbolInstance { .. });
+        if baked && kept < STYLED_INSTANCE {
+            self.warn(super::OBJECT_LIMIT);
+            return None;
+        }
+        let mut live = self.live_instance_beside(kept, orig, symbol, xf);
+        if !live && !baked && !warned && limited(self) && kept > 1 {
+            // The definition may fit beside the instance alone, which tells whether the room is all
+            // that the instance lacks.
+            self.warnings.retain(|w| w != super::OBJECT_LIMIT);
+            kept = 1;
+            live = self.live_instance_beside(kept, orig, symbol, xf);
+        }
         if !live {
             // A definition that doesn't fit is tried again when the instance is written without a style.
             self.left_out = left_out;
+            return None;
         }
+        if kept < STYLED_INSTANCE {
+            self.left_out = left_out;
+            // The instance written without a style prepares its entries again.
+            self.instance_entries = None;
+            self.warn(super::OBJECT_LIMIT);
+            return None;
+        }
+        Some(self.styles.named(style))
+    }
+
+    /// [`Self::live_instance`] with room for `kept` objects kept beside the symbol's definition.
+    fn live_instance_beside(&mut self, kept: usize, orig: &Node, symbol: &str, xf: Affine) -> bool {
+        self.objects += kept;
+        let live = self.live_instance(orig, symbol, xf);
+        self.objects -= kept;
         live
     }
 
