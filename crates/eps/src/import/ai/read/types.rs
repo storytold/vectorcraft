@@ -340,6 +340,8 @@ pub(super) struct AddedParts {
     pub(super) own: Vec<PartState>,
     /// Do they have the container's transparency?
     pub(super) set: bool,
+    /// Does any have an opacity mask without the container's?
+    pub(super) own_mask: bool,
     /// Is the container's opacity mask kept for them ([`Reader::parts_take_mask`])?
     pub(super) masked: bool,
 }

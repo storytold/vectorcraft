@@ -9762,6 +9762,24 @@ fn type_beside_a_compound_paths_paths_keeps_the_opacity_masks_of_its_groups() {
     assert_eq!(texts, [true; 2]);
 }
 
+/// An opacity mask written again for a group of type alone in a compound path replaces the one before, and the type clips.
+#[test]
+fn the_last_opacity_mask_of_a_group_of_type_in_a_compound_path_counts() {
+    let square = rect_path(0.0, 0.0, 100.0, 100.0);
+    let mask = |color: &str| {
+        let art_of_mask = on_hidden_lines(&format!("{color} Xa\n{square}f\n"));
+        format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{art_of_mask}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n")
+    };
+    let (first, last, text) = (mask("0 0 0"), mask("1 1 1"), point_type("4 Tr", "Hi"));
+    let r = legacy_read(&format!("q\n*u\nu\n{text}U\n{first}{last}*U\n1 0 0 Xa\n{square}f\nQ\n"));
+    assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+    let a = art(&r.doc);
+    let (_, clipped) = clip_and_art(&a[0]);
+    let [painted, _square] = clipped else { panic!("the type's fill and the square: {clipped:?}") };
+    let mask = painted.extras().mask.clone().expect("the group's mask");
+    assert_eq!((fill(&mask.art).color(), mask.art.extras().mask.is_some()), (Some(Color::rgb(1.0, 1.0, 1.0)), false));
+}
+
 /// The text objects in `nodes` and the groups and compound paths under them, checking that nothing among them clips.
 #[track_caller]
 fn unclipped_texts(nodes: &[Arc<Node>]) -> usize {

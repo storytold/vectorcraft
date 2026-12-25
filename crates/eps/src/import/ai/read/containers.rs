@@ -304,6 +304,7 @@ impl<'a> Reader<'a> {
         let clips: HashSet<usize> = clips.iter().copied().collect();
         let last = kids.last().map(|n| n.id);
         let own = kids.iter().map(|n| (n.opacity, n.blend, n.isolate, n.knockout_shape)).collect();
+        let own_mask = kids.iter().any(|n| n.extras().mask.is_some());
         for (i, kid) in kids.into_iter().enumerate() {
             if clips.contains(&i)
                 && let Some(parent) = self.frames.last_mut()
@@ -313,7 +314,7 @@ impl<'a> Reader<'a> {
             self.add(kid, hidden)?;
         }
         if let Some(parent) = self.frames.last_mut() {
-            parent.parts = last.map(|last| AddedParts { last, own, set: false, masked: false });
+            parent.parts = last.map(|last| AddedParts { last, own, set: false, own_mask, masked: false });
         }
         self.group_ended = !matches!(kind, Kind::Compound);
         Ok(())
@@ -353,24 +354,28 @@ impl<'a> Reader<'a> {
     /// Is `mask`, an opacity mask written after the last object, that of a container whose parts went to the compound path
     /// around it, and are they several, or one with a mask of its own? It is then kept for them ([`Reader::masked_parts`]):
     /// type doesn't clip with them ([`Self::type_shape`]), and gets the mask beside the paths ([`Self::mask_type_parts`]). A
-    /// disabled one, which hides nothing, is left out. False when the last object can take the mask itself.
+    /// disabled one, which hides nothing, is left out. Either replaces the one written before for the same container. False
+    /// when the last object can take the mask itself, in place of one that it has from the container.
     pub(super) fn parts_take_mask(&mut self, mask: &OpacityMask) -> bool {
         if !self.after_object {
             return false;
         }
         let Some((parts, added)) = self.last_parts() else { return false };
-        if parts.len() < 2 && parts.iter().all(|n| n.extras().mask.is_none()) {
+        if parts.len() < 2 && !added.own_mask {
             return false;
         }
-        if mask.disabled {
-            return true;
-        }
-        let (count, last, again) = (parts.len(), added.last, std::mem::replace(&mut added.masked, true));
-        let masks = self.masked_parts.entry(last).or_default();
+        let (count, last, again) = (parts.len(), added.last, std::mem::replace(&mut added.masked, !mask.disabled));
+        let mut masks = self.masked_parts.remove(&last).unwrap_or_default();
         if again {
             masks.pop();
         }
-        masks.push((count, mask.clone()));
+        if !mask.disabled {
+            masks.push((count, mask.clone()));
+        }
+        // Type clips with parts that have no entry.
+        if !masks.is_empty() {
+            self.masked_parts.insert(last, masks);
+        }
         true
     }
 
@@ -4333,8 +4338,8 @@ mod tests {
     }
 
     /// An opacity mask after a container whose objects are parts of the compound path around it goes to a lone part without
-    /// one. For several parts, or one that has a mask, it is kept, the last one written for the container, and a disabled one
-    /// leaves theirs as they are.
+    /// one, as does one written again for the container. For several parts, or one that has a mask, it is kept, the last one
+    /// written for the container, and a disabled one leaves theirs as they are and takes the place of the one before.
     #[test]
     fn parts_of_a_compound_path_take_one_mask_of_their_container() {
         let part = |id, masked: bool| {
@@ -4350,9 +4355,15 @@ mod tests {
             reader.add_parts(&Kind::Compound, parts, &[0], false).expect("within the limits");
             let mask = |disabled, invert| OpacityMask { disabled, invert, ..OpacityMask::new(part(9, false), true) };
             assert_eq!((reader.parts_take_mask(&mask(true, false)), reader.masked_parts.len()), (!one, 0), "disabled: {last:?}");
-            assert_eq!((reader.parts_take_mask(&mask(false, false)), reader.parts_take_mask(&mask(false, true))), (!one, !one), "{last:?}");
+            assert_eq!(reader.parts_take_mask(&mask(false, false)), !one, "{last:?}");
+            if one {
+                // As the dictionary gives it to the last object.
+                reader.last_object().expect("the part").extras_mut().mask = Some(Box::new(mask(false, false)));
+            }
+            assert_eq!(reader.parts_take_mask(&mask(false, true)), !one, "again: {last:?}");
             let kept = reader.masked_parts.get(&last).map(|m| m.iter().map(|(count, m)| (*count, m.invert)).collect::<Vec<_>>());
             assert_eq!(kept, (!one).then(|| vec![(count, true)]), "{last:?}");
+            assert_eq!((reader.parts_take_mask(&mask(true, false)), reader.masked_parts.len()), (!one, 0), "disabled again: {last:?}");
         }
     }
 
