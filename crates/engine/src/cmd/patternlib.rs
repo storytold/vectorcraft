@@ -134,7 +134,7 @@ pub(crate) fn import(d: &mut Document, lib: &Document, name: &str, reserved: &Re
 }
 
 /// Pattern `name` of `lib` with the resources its art uses, as an object painted with it is copied.
-fn gather(lib: &Document, name: &str) -> Clipboard {
+pub(crate) fn gather(lib: &Document, name: &str) -> Clipboard {
     let user = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::basic(pattern_paint(name), Paint::None, 0.0));
     Clipboard::gather(lib, vec![user])
 }

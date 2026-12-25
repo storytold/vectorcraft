@@ -3,7 +3,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Weak};
 
 use super::{Document, IndexCache, Paint, PanelDrag, REGISTRATION, Swatch, SwatchIndex, Value, VectorcraftApp, json, name_of, swatch_params};
-use crate::panel_drag::SwatchRows;
+use crate::panel_drag::{DraggedPattern, SwatchRows, run_with_pattern};
 use craft::color_ui::ui::SwatchKey;
 use craft::keymap::Mods;
 use craft::ui::contract::{DropAt, ReorderMove};
@@ -32,6 +32,9 @@ pub(super) enum Drop {
     /// nor a tint swatch. With Cmd/Ctrl held (`spot`), a solid color other than Registration
     /// becomes a spot color swatch.
     New { paint: Paint, target: Option<String>, replace: bool, spot: bool },
+    /// Another document's pattern, dragged from a Fill/Stroke proxy, is added with its swatch, or the same
+    /// pattern the document has is used; with Alt held (`replace`) pattern swatch `target` also takes it.
+    Bring { pattern: DraggedPattern, target: Option<String>, replace: bool },
     /// Art dragged off the canvas becomes a pattern swatch made of a copy of it (the art stays);
     /// with Alt held (`replace`) over pattern swatch `target`, a copy of it becomes that pattern's
     /// tile art instead.
@@ -42,9 +45,12 @@ impl Drop {
     /// What releasing `d` on the panel of document `document` (its uid) before or `after` row `target`
     /// (`None`: at the end) with `mods` held does: move the rows it carries (Alt: a swatch grabbed may
     /// replace `target`), make a swatch of a paint dragged from elsewhere (Cmd/Ctrl: a spot color; from
-    /// another document, the colors it shows without links to that document's swatches), or a pattern
-    /// swatch of art dragged off the canvas (appearances: nothing).
+    /// another document, the colors it shows without links to that document's swatches, or its pattern),
+    /// or a pattern swatch of art dragged off the canvas (appearances: nothing).
     fn of(d: &PanelDrag, document: u64, target: Option<String>, after: bool, mods: Mods) -> Option<Self> {
+        if let Some(pattern) = d.pattern_to_bring(Some(document)).filter(|p| p.document != document) {
+            return Some(Drop::Bring { pattern, target, replace: mods.alt });
+        }
         match d {
             PanelDrag::Paint { rows: Some(r), .. } => {
                 let with = (mods.alt && !r.groups).then(|| r.grabbed.clone());
@@ -539,6 +545,18 @@ pub(super) fn apply_drop(app: &mut VectorcraftApp, drop: Drop) {
                 }
             }
             ("swatch.new", p)
+        }
+        // Alt: over a pattern swatch, that swatch takes the pattern and keeps its name and place.
+        Drop::Bring { pattern, target, replace } => {
+            let target = target.filter(|t| replace && swatch_pattern(d, t).is_some());
+            let edit = |app: &mut VectorcraftApp, name: &str, _: &str| match target {
+                Some(t) => app.run("swatch.edit", json!({"name": t, "paint": {"pattern": name}})).map(|_| ()),
+                None => Ok(()),
+            };
+            if let Err(e) = run_with_pattern(app, &pattern, edit) {
+                app.status(e);
+            }
+            return;
         }
         // Alt: over a pattern swatch, the art becomes that pattern's tile art.
         Drop::Pattern { ids, target, replace } => match target.filter(|_| replace).and_then(|t| swatch_pattern(d, &t)) {

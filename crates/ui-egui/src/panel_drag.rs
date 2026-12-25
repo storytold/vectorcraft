@@ -3,6 +3,8 @@
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 
+use crate::VectorcraftApp;
+
 /// What panels drag onto art and onto each other. One payload type, so the canvas has one drop
 /// handler for all of them (`canvas::panel_drop`); a chip of a dragged paint follows the pointer.
 /// Lists whose rows drag their own key (styles, symbols, brushes, libraries) carry a `ListDrag`
@@ -18,7 +20,8 @@ pub enum PanelDrag {
     /// `library`: the Libraries panel colour it is (library id, colour name), which that panel
     /// moves to where it is dropped.
     /// `source`: the uid of the document whose swatches the paint's links name, when it has any; in another
-    /// document the paint drops with its colors and without those links.
+    /// document the paint drops with its colors and without those links, and a pattern is added there
+    /// ([`run_with_pattern`]).
     Paint { paint: Paint, params: serde_json::Value, rows: Option<SwatchRows>, library: Option<(String, String)>, source: Option<u64> },
     /// The Appearance panel's thumbnail: art it is dropped on takes object `0`'s appearance
     /// (`appearance.copyFrom`); the Graphic Styles panel makes a style of it, or with Alt held
@@ -142,6 +145,57 @@ impl PanelDrag {
         let unlinked = source.filter(|s| *s != destination).and_then(|_| unlinked_paint(paint));
         Some(unlinked.unwrap_or_else(|| paint.clone()))
     }
+
+    /// The pattern a drop in document `destination` (its uid) finds or adds there first ([`run_with_pattern`]): a
+    /// pattern paint from a Fill/Stroke proxy, or a pattern swatch dragged from another document's Swatches panel.
+    /// Like a gradient from a proxy, a proxy's pattern carries no placement ([`Self::paint`]); a swatch keeps its own.
+    /// None for the other paints and for the destination's own swatch rows, which apply by name.
+    pub(crate) fn pattern_to_bring(&self, destination: Option<u64>) -> Option<DraggedPattern> {
+        let Self::Paint { paint: Paint::Pattern { pattern, .. }, rows, source, .. } = self else { return None };
+        let destination = destination?;
+        match rows {
+            Some(rows) if rows.document == destination => None,
+            Some(rows) => Some(DraggedPattern { document: rows.document, reverts: Some(rows.reverts), swatch: true, name: rows.grabbed.clone() }),
+            None => Some(DraggedPattern { document: source.unwrap_or(destination), reverts: None, swatch: false, name: pattern.clone() }),
+        }
+    }
+}
+
+/// A dragged pattern of the open document `document` (its uid): pattern `name`, or for swatch rows the pattern
+/// `swatch` of that name, with that document's revert count (`reverts`) when the drag started.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DraggedPattern {
+    pub(crate) document: u64,
+    pub(crate) reverts: Option<u64>,
+    pub(crate) swatch: bool,
+    pub(crate) name: String,
+}
+
+/// Finds `pattern` in the active document, or adds it there with its swatch (`pattern.addFromDocument`), and runs
+/// `apply` with its name and its swatch's name in that document, as one undo step. When either fails, neither changes
+/// the document. Rows of contents File › Revert replaced apply nothing.
+pub(crate) fn run_with_pattern(
+    app: &mut VectorcraftApp,
+    pattern: &DraggedPattern,
+    apply: impl FnOnce(&mut VectorcraftApp, &str, &str) -> Result<(), String>,
+) -> Result<(), String> {
+    let stale = |reverts| app.session.documents().iter().any(|d| d.uid == pattern.document && d.reverts != reverts);
+    if pattern.reverts.is_some_and(stale) {
+        return Ok(());
+    }
+    // Typing in progress is its own undo step, which a refused drop keeps.
+    crate::panels::character::try_end_typing(app)?;
+    let scope = app.session.begin_undo_scope();
+    let key = if pattern.swatch { "swatch" } else { "name" };
+    let added = app.run("pattern.addFromDocument", json!({"sourceDocument": pattern.document, key: pattern.name}));
+    let result = added.and_then(|v| match (v["name"].as_str(), v["swatch"].as_str()) {
+        (Some(name), Some(swatch)) => apply(app, name, swatch),
+        _ => Err("the pattern couldn't be added".into()),
+    });
+    if let Some(scope) = scope {
+        app.session.end_undo_scope(scope, result.is_err());
+    }
+    result
 }
 
 /// The params of `paint` without the swatch links that name the source document's swatches, keeping the colors

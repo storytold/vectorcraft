@@ -1327,7 +1327,7 @@ pub(crate) fn end_typing(app: &mut VectorcraftApp) {
 }
 
 /// [`end_typing`] that also returns the error when the typing can't be kept.
-fn try_end_typing(app: &mut VectorcraftApp) -> Result<(), String> {
+pub(crate) fn try_end_typing(app: &mut VectorcraftApp) -> Result<(), String> {
     if app.session.tool_options().get("typing").and_then(Value::as_bool) == Some(true) {
         if let Err(e) = app.keep_typing() {
             app.status(e.clone());

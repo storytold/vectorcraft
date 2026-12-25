@@ -22,7 +22,7 @@ use super::BodyKind;
 use super::outline::{hit_at, hit_with};
 use crate::VectorcraftApp;
 use crate::doc_windows::Win;
-use crate::panel_drag::PanelDrag;
+use crate::panel_drag::{PanelDrag, run_with_pattern};
 use crate::panels::brushes::BrushKey;
 use crate::panels::brushes::BrushLibraries;
 use crate::panels::graphic_styles::StyleDrag;
@@ -454,10 +454,15 @@ pub(crate) fn apply_drop(app: &mut VectorcraftApp, drop: &Dropped) -> Result<(),
         // Swatch rows of contents File › Revert replaced apply and place nothing.
         Payload::Panel(drag @ PanelDrag::Paint { .. }) if drag.stale_rows(app.session.active().map(|st| (st.uid, st.reverts))) => Ok(()),
         // A pattern swatch from the Swatches panel dropped where there is no art: a copy of its tile art with its tile.
-        Payload::Panel(PanelDrag::Paint { paint: vectorcraft_color::Paint::Pattern { pattern, .. }, rows: Some(_), .. })
+        // Another document's pattern is added with it.
+        Payload::Panel(drag @ PanelDrag::Paint { paint: vectorcraft_color::Paint::Pattern { pattern, .. }, rows: Some(_), .. })
             if hit().is_none() && no_art_at(app, at, zoom) =>
         {
-            run(app, "pattern.placeArt", json!({"name": pattern, "x": at.x, "y": at.y}))
+            let place = |app: &mut VectorcraftApp, name: &str| run(app, "pattern.placeArt", json!({"name": name, "x": at.x, "y": at.y}));
+            match drag.pattern_to_bring(app.session.active().map(|st| st.uid)) {
+                Some(dragged) => run_with_pattern(app, &dragged, |app, name, _| place(app, name)),
+                None => place(app, pattern),
+            }
         }
         Payload::Panel(drag @ PanelDrag::Paint { params, paint, rows, .. }) if !params.is_null() => {
             let destination = app.session.active().map(|st| st.uid);
@@ -490,6 +495,10 @@ pub(crate) fn apply_drop(app: &mut VectorcraftApp, drop: &Dropped) -> Result<(),
                 return run(app, "object.mesh.setPointColor", params);
             }
             let Some(hit) = hit() else { return Ok(()) };
+            if let Some(dragged) = drag.pattern_to_bring(destination) {
+                let (owner, cmd) = (owner(app, &hit)?, crate::panels::proxy_cmd(app, false));
+                return run_with_pattern(app, &dragged, |app, _, swatch| run(app, cmd, json!({"swatch": swatch, "ids": [owner], "focus": false})));
+            }
             let Some(mut params) = drag.paint_drop_params(app.session.active().map(|st| (st.uid, st.reverts))) else { return Ok(()) };
             params["ids"] = json!([owner(app, &hit)?]);
             params["focus"] = json!(false);

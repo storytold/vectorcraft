@@ -15,18 +15,19 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point, Rect};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use vectorcraft_color::Paint;
+use vectorcraft_color::{Paint, Swatch};
 use vectorcraft_doc::pattern::{self, Overlap, PATTERN_EDIT_LAYER, PatternDef, PatternEdit, RepeatKind, RepeatSpec, TileType, pattern_paint};
 use vectorcraft_doc::swatches::{PaintFn, graph_paints, node_paints, override_paints, walk_with_masks};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
 
 use super::brushsym::{InstanceClip, frame_marker};
+use super::clipboard::resources::SwatchChoices;
 use super::edit::{outermost, outermost_once, selected_roots};
 use super::object::transform_character_tiles;
 use super::pathops::Beside;
 use super::{
     CommandSpec, EngineError, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, finite_numbers, has_doc, has_selection, ids_param,
-    matrix_param, ok, switch_or, targets, text_param,
+    matrix_param, ok, patternlib, switch_or, targets, text_param, u64_req,
 };
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -58,6 +59,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{name, x?, y?} place a copy of pattern `name`'s tile art, as dragging its swatch from the Swatches panel onto an empty part of the canvas does: one group with an unpainted rectangle of the tile at its back, centered on (x, y) (default: the center of the first artboard) in the layer new art goes into, and selected; object.pattern.replaceArt reads the rectangle back as the tile; the pattern does not change; one undo step; refused while a pattern is edited and for a pattern with no art → {id}",
             can_replace_pattern_art,
             pattern_place_art
+        ),
+        cmd!(
+            "pattern.addFromDocument",
+            "Add to Swatches",
+            [],
+            None,
+            "{sourceDocument: uid, name?: a pattern of that document, swatch?: in place of name, a pattern swatch of that document, which keeps its placement} add a pattern of another open document, with its swatch and the resources its art uses, as a pattern dragged from that document's Fill or Stroke box or Swatches panel is added: the same pattern the active document already has under its name or a numbered copy of it is used, and one with the same name but other art or options gets a number (\"Dots 2\"), as does a global or spot color of its art whose name has another color here; its colors convert as edit.dropSelection converts them by default; a pattern without a swatch gets one (also a pattern of the active document itself, when sourceDocument is that document); one undo step, and no edit when nothing is added. An error, with no edit, when that document is no longer open or has no such pattern or pattern swatch, and unless exactly one of name and swatch is given → {name: the pattern's name in the active document, swatch: the name of its swatch there, added: whether anything was added}",
+            has_doc,
+            pattern_add_from_document
         ),
         cmd!(
             "object.pattern.edit",
@@ -625,6 +635,71 @@ fn pattern_place_art(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(id)
     })?;
     Ok(json!({ "id": id.0 }))
+}
+
+/// `pattern.addFromDocument`: pattern `name`, or the pattern swatch `swatch`, of the open document
+/// `sourceDocument` in the active document, with the resources its art uses, as a drop of art from
+/// that document brings them (`edit.dropSelection`): its colors stay apart from other colors with
+/// their names, and convert as the color settings say. The pattern and the swatch the document
+/// already has are used. The source document is not changed.
+fn pattern_add_from_document(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "pattern.addFromDocument";
+    let uid = u64_req(p, "sourceDocument", C)?;
+    let given = (text_param(p, "name", C)?, text_param(p, "swatch", C)?);
+    let src = s.documents().iter().find(|d| d.uid == uid).map(|d| Arc::clone(&d.doc));
+    let src = src.ok_or_else(|| bad(C, "the document the pattern came from is no longer open"))?;
+    // The swatch the document gets: the source's, or one named after its pattern.
+    let wanted = match given {
+        (Some(name), None) => Swatch { name: name.to_string(), paint: pattern_paint(name), global: false, spot: false },
+        (None, Some(n)) => src.swatch(n).cloned().ok_or_else(|| bad(C, format!("no swatch `{n}` in the document it came from")))?,
+        _ => return Err(bad(C, "give either name or swatch")),
+    };
+    let Paint::Pattern { pattern: name, xf } = &wanted.paint else {
+        return Err(bad(C, format!("swatch `{}` is not a pattern swatch", wanted.name)));
+    };
+    if src.pattern(name).is_none() {
+        return Err(bad(C, format!("no pattern `{name}` in the document it came from")));
+    }
+    // Typing in progress is its own undo step and is in the document the pattern goes into.
+    super::variablecmds::settle_typing(s)?;
+    let st = s.doc()?;
+    let mut d = (*st.doc).clone();
+    let (target, mut added) = if st.uid == uid {
+        (name.clone(), false)
+    } else {
+        let mut clip = patternlib::gather(&src, name);
+        clip.source_doc = Some(uid);
+        clip.source_profiles = Some(super::colormgmt::effective_profiles(&src));
+        clip.type_measured = src.type_measured.clone();
+        clip.source_canvas = src.canvas;
+        let (converted, _) = super::colormgmt::paste_profiles(&clip, &d, None, true, false);
+        let imported = converted.as_ref().unwrap_or(&clip).import_into(&mut d, &SwatchChoices::add_all(), false)?;
+        (patternlib::imported_name(&imported, name), imported.added != 0)
+    };
+    let paint = Paint::Pattern { pattern: target.clone(), xf: *xf };
+    // The import makes an unplaced swatch with its name for a pattern it adds; one with a placement or a name of its
+    // own takes its place.
+    if (paint != pattern_paint(&target) || wanted.name != *name) && patternlib::pattern_swatch(&st.doc, &target).is_none() {
+        d.swatches.retain(|w| w.paint != pattern_paint(&target));
+    }
+    let swatch = match super::swatchlib::library_pattern_swatch(&d, &wanted, &target) {
+        Some(swatch) => swatch,
+        None => {
+            added = true;
+            let swatch = d.free_swatch_name(if wanted.name == *name { &target } else { &wanted.name });
+            d.swatches.push(Swatch { name: swatch.clone(), paint, ..wanted });
+            swatch
+        }
+    };
+    if added {
+        s.edit("Add to Swatches", |doc, _| {
+            *doc = d;
+            // `edit` cleared these in the document `d` replaces.
+            doc.clear_checked_templates();
+            Ok(())
+        })?;
+    }
+    Ok(json!({ "name": target, "swatch": swatch, "added": added }))
 }
 
 /// What a piece of art uses by name, for [`paints_pattern`].

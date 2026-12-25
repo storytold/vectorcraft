@@ -1002,7 +1002,7 @@ fn picked<'a>(lib: &'a SwatchLibrary, names: &[String], cmd: &str) -> Result<Vec
 /// The swatch of `d` that library pattern swatch `w` stands for once its pattern is `target` in `d`:
 /// one that paints `target` placed as `w` places its pattern, named as `w` or a numbered copy of
 /// that name ("Tiles 2"); for a swatch named after its pattern, under any name.
-fn library_pattern_swatch(d: &vectorcraft_doc::Document, w: &Swatch, target: &str) -> Option<String> {
+pub(crate) fn library_pattern_swatch(d: &vectorcraft_doc::Document, w: &Swatch, target: &str) -> Option<String> {
     let Paint::Pattern { pattern, xf } = &w.paint else { return None };
     let paint = Paint::Pattern { pattern: target.to_string(), xf: *xf };
     let named = |n: &str| {

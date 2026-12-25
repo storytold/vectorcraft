@@ -12467,6 +12467,21 @@ it back onto the swatch
 (<https://help.adobe.com/archive/en_US/illustrator/cs5/illustrator_cs5_help.pdf#page=208>, archived copy). The group,
 its rectangle, the centering and the default position are VectorCraft's own rules.
 
+`pattern.addFromDocument {sourceDocument, name?, swatch?}` (Add to Swatches) adds pattern `name` of the open document
+whose uid is `sourceDocument` to the active document, with its swatch and the resources its art uses, in one undo step,
+and returns `{name, swatch, added}`: the pattern's and its swatch's names there, and whether anything was added. With
+`swatch` in place of `name`, it adds that pattern swatch, which keeps the scale, rotation and offset it paints with. The
+same pattern already there, under its name or a numbered copy of it, is used with no edit. A pattern with the same name
+but other art or options, and a global or spot color of its art with the same name but another color, get a number
+("Dots 2"). Its colors convert as `edit.dropSelection` converts them by default, so RGB colors become CMYK in a CMYK
+document. With the active document's own uid, a pattern that has no swatch gets one. It returns an error, changing
+nothing, when that document is no longer open or has no such pattern or pattern swatch, and unless exactly one of `name`
+and `swatch` is given.
+Plug-ins cannot call it. In the app, a pattern dragged from the Fill or Stroke box of another document, or a pattern
+swatch dragged from another document's Swatches panel, is added this way in the same undo step as the drop. A pattern
+from the Fill or Stroke box applies without the scale, rotation and offset of the object it came from. These are
+VectorCraft's own rules.
+
 ```json
 {"name":"run_command","arguments":{"command":"pattern.options","params":{"showSwatchBounds":true}}}
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"patternTileEdgeColor","value":"#ff4f4f"}}}

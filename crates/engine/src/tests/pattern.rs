@@ -324,6 +324,137 @@ fn place_art_places_the_tile_art_with_its_tile() {
     assert!(doc(&s).node(id).is_none() && doc(&s).node(centered).is_none(), "Undo removes the copies");
 }
 
+/// `pattern.addFromDocument` adds another open document's pattern with its swatch in one undo step, under a numbered
+/// name beside another pattern of its name; the same pattern is used again with no edit; a pattern of the document
+/// itself that has no swatch gets one; a missing pattern, a closed document and bad params are errors with no edit.
+#[test]
+fn another_documents_pattern_is_added_with_its_swatch() {
+    const C: &str = "pattern.addFromDocument";
+    let mut s = session();
+    make_dots(&mut s);
+    let source = s.doc().unwrap().uid;
+    let source_doc = s.doc().unwrap().doc.clone();
+    let red = doc(&s).pattern("Dots").unwrap().art[0].appearance.fill_paint();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    // The new document's own Dots is a wide blue bar.
+    let bar = rect(&mut s, 0.0, 0.0, 30.0, 5.0);
+    s.execute("paint.setFill", &json!({"ids": [bar.0], "color": "#0000ff"})).unwrap();
+    s.execute("object.pattern.make", &json!({"ids": [bar.0], "name": "Dots", "edit": false})).unwrap();
+    let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+    let (own, before) = (doc(&s).pattern("Dots").unwrap().clone(), steps(&s));
+    let p = json!({"sourceDocument": source, "name": "Dots"});
+    let r = s.execute(C, &p).unwrap();
+    assert_eq!((steps(&s), r["added"].as_bool()), (before + 1, Some(true)), "one undo step");
+    let (name, swatch) = (r["name"].as_str().unwrap().to_string(), r["swatch"].as_str().unwrap().to_string());
+    assert_ne!(name, "Dots");
+    assert_eq!(doc(&s).pattern(&name).unwrap().art[0].appearance.fill_paint(), red, "the source's art");
+    assert_eq!(doc(&s).swatch(&swatch).unwrap().paint, pattern_paint(&name));
+    assert_eq!(doc(&s).pattern("Dots").unwrap(), &own, "the document's own pattern stays");
+    let again = s.execute(C, &p).unwrap();
+    assert_eq!(again, json!({"name": name, "swatch": swatch, "added": false}));
+    assert_eq!(steps(&s), before + 1, "the same pattern is used with no edit");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((doc(&s).patterns.len(), doc(&s).swatch(&swatch).is_some()), (1, false), "undo takes both");
+    // The active document's own pattern: its swatch, or a new one when it has none.
+    let active = s.doc().unwrap().uid;
+    let p = json!({"sourceDocument": active, "name": "Dots"});
+    assert_eq!(s.execute(C, &p).unwrap(), json!({"name": "Dots", "swatch": "Dots", "added": false}));
+    s.edit("Test", |d, _| {
+        d.swatches.retain(|w| w.name != "Dots");
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(s.execute(C, &p).unwrap(), json!({"name": "Dots", "swatch": "Dots", "added": true}));
+    // Errors change nothing.
+    let before = (steps(&s), doc(&s).clone());
+    for p in [
+        json!({"sourceDocument": source, "name": "Nope"}),
+        json!({"sourceDocument": source}),
+        json!({"sourceDocument": source, "name": "Dots", "swatch": "Dots"}),
+        json!({"sourceDocument": source, "swatch": "Nope"}),
+        json!({"sourceDocument": source, "swatch": "[Registration]"}),
+        json!({"name": "Dots"}),
+        json!({"sourceDocument": "1", "name": "Dots"}),
+        json!({"sourceDocument": u64::MAX, "name": "Dots"}),
+    ] {
+        assert!(s.execute(C, &p).is_err(), "{p}");
+        assert_eq!((steps(&s), doc(&s)), (before.0, &before.1), "{p}");
+    }
+    assert!(s.set_active(0));
+    assert_eq!(*s.doc().unwrap().doc, *source_doc, "the source document is left as it was");
+}
+
+/// `pattern.addFromDocument` with a pattern swatch keeps the swatch's own placement and name; the global color its art
+/// uses stays apart from another color of that name in the document; in a CMYK document its RGB colors become CMYK.
+/// Added again, each one is found.
+#[test]
+fn another_documents_pattern_keeps_its_placement_and_colors() {
+    const C: &str = "pattern.addFromDocument";
+    let mut s = session();
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#ff0000", "global": true})).unwrap();
+    let r = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    s.execute("paint.setFill", &json!({"ids": [r.0], "swatch": "Ink"})).unwrap();
+    s.execute("object.pattern.make", &json!({"ids": [r.0], "name": "Dots", "edit": false})).unwrap();
+    let xf = Affine::scale(0.5);
+    s.edit("Test", |d, _| {
+        let paint = Paint::Pattern { pattern: "Dots".into(), xf };
+        d.swatches.push(vectorcraft_color::Swatch { name: "Small Dots".into(), paint, global: false, spot: false });
+        d.swatches.push(vectorcraft_color::Swatch { name: "Dots copy".into(), paint: pattern_paint("Dots"), global: false, spot: false });
+        Ok(())
+    })
+    .unwrap();
+    let source = s.doc().unwrap().uid;
+    let p = json!({"sourceDocument": source, "swatch": "Small Dots"});
+    // A document with a blue Ink and the same pattern painted with it.
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#0000ff", "global": true})).unwrap();
+    let r = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    s.execute("paint.setFill", &json!({"ids": [r.0], "swatch": "Ink"})).unwrap();
+    s.execute("object.pattern.make", &json!({"ids": [r.0], "name": "Dots", "edit": false})).unwrap();
+    let color = |s: &Session, name: &str| doc(s).pattern(name).unwrap().art[0].appearance.fill_paint().color().unwrap();
+    let added = s.execute(C, &p).unwrap();
+    let name = added["name"].as_str().unwrap().to_string();
+    assert_ne!(name, "Dots", "the document's Dots shows its own blue Ink");
+    assert_eq!(color(&s, &name).to_hex(), "#ff0000", "the source's Ink");
+    assert_eq!(added["swatch"], json!("Small Dots"));
+    assert_eq!(doc(&s).swatch("Small Dots").unwrap().paint, Paint::Pattern { pattern: name.clone(), xf });
+    assert_eq!(doc(&s).swatches_iter().filter(|w| w.paint == pattern_paint(&name)).count(), 0, "only the placed swatch comes in");
+    assert_eq!(s.execute(C, &p).unwrap(), json!({"name": name, "swatch": "Small Dots", "added": false}));
+    // A CMYK document.
+    s.execute("file.new", &json!({"width": 400, "height": 400, "colorMode": "cmyk"})).unwrap();
+    let added = s.execute(C, &p).unwrap();
+    let name = added["name"].as_str().unwrap().to_string();
+    assert!(matches!(color(&s, &name), vectorcraft_color::Color::Cmyk { .. }), "{:?}", color(&s, &name));
+    assert_eq!(s.execute(C, &p).unwrap()["added"], json!(false));
+    // A swatch with a name of its own comes in alone.
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let added = s.execute(C, &json!({"sourceDocument": source, "swatch": "Dots copy"})).unwrap();
+    assert_eq!(added, json!({"name": "Dots", "swatch": "Dots copy", "added": true}));
+    assert_eq!(doc(&s).swatches_iter().filter(|w| w.paint == pattern_paint("Dots")).count(), 1);
+}
+
+/// Text typed when `pattern.addFromDocument` runs stays, as its own undo step.
+#[test]
+fn adding_another_documents_pattern_keeps_the_text_being_typed() {
+    let mut s = session();
+    make_dots(&mut s);
+    let source = s.doc().unwrap().uid;
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let id = id_of(&s.execute("text.create", &json!({"x": 50, "y": 50, "text": "ab"})).unwrap());
+    s.begin_interaction("Typing").unwrap();
+    // Typing not in the document yet, as with Real-time Drawing off: ending the typing puts it there.
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().preview = Some(("text.setText".into(), json!({"ids": [id.0], "text": "abc"})));
+    assert!(s.typing_in_progress());
+    s.execute("pattern.addFromDocument", &json!({"sourceDocument": source, "name": "Dots"})).unwrap();
+    let text = |s: &Session| {
+        let NodeKind::Text(t) = node(s, id).kind else { panic!("the type") };
+        t.plain_text()
+    };
+    assert_eq!((text(&s), doc(&s).pattern("Dots").is_some()), ("abc".to_string(), true));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((text(&s), doc(&s).pattern("Dots").is_some()), ("abc".to_string(), false), "undo takes only the pattern");
+}
+
 /// The placed copy, edited and given back with Replace Pattern Art, becomes the tile art, and its
 /// rectangle becomes the tile: the art keeps its place in the tile, so the pattern draws the same
 /// arrangement with the new art. Given back unchanged, nothing is recorded.

@@ -1128,6 +1128,40 @@ fn a_linked_paint_dropped_from_another_document_keeps_its_colors() {
     assert_eq!(doc(&app).swatch("Ink").and_then(|w| w.paint.color()).map(|c| c.to_hex()), Some("#0000ff".to_string()));
 }
 
+/// A pattern dragged from the Fill/Stroke proxy of another document onto the panel adds that document's pattern with
+/// its swatch, not a swatch of this document's pattern of the same name; dropped again, it adds nothing; Alt-dropped on
+/// this document's pattern swatch, that swatch takes it.
+#[test]
+fn a_pattern_dropped_from_another_document_brings_its_own_art() {
+    let mut app = app();
+    let make = |app: &mut VectorcraftApp, color: &str| {
+        let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+        app.run("paint.setFill", json!({"ids": [id], "color": color})).unwrap();
+        app.run("object.pattern.make", json!({"ids": [id], "name": "Checks", "edit": false})).unwrap();
+    };
+    make(&mut app, "#ff0000");
+    let source = Some(app.session.active().unwrap().uid);
+    let drag = PanelDrag::paint_from(vectorcraft_doc::pattern::pattern_paint("Checks"), source);
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    make(&mut app, "#0000ff");
+    // The color of the art of the pattern that swatch `w` paints with.
+    let tile = |app: &VectorcraftApp, w: &Swatch| {
+        let Paint::Pattern { pattern, .. } = &w.paint else { panic!("a pattern swatch: {w:?}") };
+        doc(app).pattern(pattern).unwrap().art[0].appearance.fill_paint().color().unwrap().to_hex()
+    };
+    dropped_below(&mut app, drag.clone(), none());
+    let made = newest_swatch(&app);
+    assert_eq!(tile(&app, &made), "#ff0000", "the dragged pattern: {}", app.ui.status);
+    let steps = undo_steps(&app);
+    dropped_below(&mut app, drag.clone(), none());
+    assert_eq!(undo_steps(&app), steps, "the pattern is already there");
+    let own = doc(&app).swatch("Checks").cloned().unwrap();
+    assert_eq!(tile(&app, &own), "#0000ff");
+    dropped(&mut app, drag, "Checks", alt());
+    let own = doc(&app).swatch("Checks").cloned().unwrap();
+    assert_eq!(tile(&app, &own), "#ff0000", "Alt-dropped on this document's Checks: {}", app.ui.status);
+}
+
 #[test]
 fn new_color_group_dialog_makes_a_group_from_swatches_or_artwork() {
     let mut app = app();
