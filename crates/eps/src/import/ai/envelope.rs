@@ -41,7 +41,7 @@ use vectorcraft_doc::{
     PatternDef, StrokeAlign, StrokeLayer,
 };
 
-use super::masked_type::{InMask, fits, objects_in_masks, replace_in_masks};
+use super::masked_type::{InMask, compared_in_masks, fits, objects_in_masks, replace_in_masks, with_looks_in};
 use super::obj::Obj;
 use crate::import::native::compare::{MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE, compare_scale, differ, differ_in_colour, differ_on_black};
 
@@ -1513,29 +1513,33 @@ impl WarpedType {
 
     /// Replace each object of [`Self::masked`] whose differences from its drawn look are more than what
     /// is left of the share of a page it is on, or of the comparisons with pages ([`Spent`],
-    /// [`MAX_PAGE_COMPARISONS`]), with that look, in the order they were read. They are in the opacity
-    /// masks of `doc`'s layers and of the art kept `aside` (each with how deep it would be), whose shown
-    /// art the comparisons with the page see. An object in a mask that doesn't show takes no share, and
-    /// one that another of them holds is compared as part of that one ([`held_by_others`]). One whose
-    /// place takes no other object ([`can_go`]), as where it clips the group around it, stays with
-    /// what it holds, and so does one whose look would nest past the depth limit; what they differ by
-    /// counts all the same. Returns how many were replaced.
+    /// [`MAX_PAGE_COMPARISONS`]), with that look, the deepest first and those as deep in the order they
+    /// were read. They are in the opacity masks of `doc`'s layers and of the art kept `aside` (each with
+    /// how deep it would be), whose shown art the comparisons with the page see. An object in a mask that
+    /// doesn't show takes no share, and one that shows only in others of them is compared as part of those
+    /// ([`compared_in_masks`]). One whose place takes no other object ([`can_go`]), as where it clips the
+    /// group around it, stays with what it holds, and so does one whose look would nest past the depth
+    /// limit; what they differ by counts all the same. Returns how many were replaced.
     pub(crate) fn settle_masked(&mut self, doc: &mut Document, aside: &mut [(usize, &mut Node)]) -> usize {
         let masked = std::mem::take(&mut self.masked);
         if masked.is_empty() || self.pages.is_empty() {
             return 0;
         }
         let mut found = objects_in_masks(&doc.layers, aside, &masked.keys().copied().collect());
-        let held = held_by_others(&found, &masked);
+        let compared = compared_in_masks(&doc.layers, &masked);
         let layer = doc.alloc_id();
         let shared = Shared { patterns: &doc.patterns, images: &doc.images };
         let mut looks = HashMap::new();
         // No more objects are drawn than there can be comparisons, those on no page among them.
         let mut checks = MAX_PAGE_COMPARISONS;
-        for (id, mut look) in masked {
-            let own = found.remove(&id).filter(|f| f.shown && !held.contains(&id));
-            let Some(InMask { node: whole, depth, can_go, .. }) = own else { continue };
-            let (mut live, mut drawn) = (whole.clone(), look.clone());
+        // What an object holds is deeper than it is, and is settled before it.
+        let mut order: Vec<(NodeId, Node)> = masked.into_iter().filter(|(id, _)| compared.contains(id)).collect();
+        order.sort_by_key(|(id, _)| std::cmp::Reverse(found.get(id).map_or(0, |f| f.depth)));
+        for (id, mut look) in order {
+            let Some(InMask { node: whole, depth, can_go, .. }) = found.remove(&id) else { continue };
+            // The objects in it that come in as their looks, as they show outside it too, are those looks here.
+            let placed = with_looks_in(&whole, &mut looks);
+            let (mut live, mut drawn) = (placed.unwrap_or_else(|| whole.clone()), look.clone());
             // The mask would be on either, so what it covers is compared too.
             if mask_for(&whole, &look).is_some() {
                 live.extras_mut().mask = None;
@@ -1556,27 +1560,6 @@ impl WarpedType {
         replace_in_masks(&mut doc.layers, aside, looks, HashSet::new());
         replaced
     }
-}
-
-/// The objects of `found` that another of them that shows holds where that one is compared with its look
-/// in `masked`: in it or in its opacity mask, but not in a mask that the look takes too ([`mask_for`]).
-fn held_by_others(found: &HashMap<NodeId, InMask>, masked: &BTreeMap<NodeId, Node>) -> HashSet<NodeId> {
-    // What an object holds is deeper than it is.
-    let mut outer: Vec<(usize, NodeId)> = found.iter().filter(|(_, f)| f.shown).map(|(id, f)| (f.depth, *id)).collect();
-    outer.sort_unstable();
-    let mut held = HashSet::new();
-    for (_, id) in outer {
-        let (false, Some(object), Some(look)) = (held.contains(&id), found.get(&id), masked.get(&id)) else { continue };
-        let mask = object.node.extras().mask.as_deref().filter(|_| mask_for(&object.node, look).is_none()).map(|m| &m.art);
-        for part in object.node.children().into_iter().flatten().chain(mask) {
-            vectorcraft_doc::swatches::walk_with_masks(part, &mut |n| {
-                if found.contains_key(&n.id) {
-                    held.insert(n.id);
-                }
-            });
-        }
-    }
-    held
 }
 
 /// Is `n`, or an object in it or in its opacity masks, one of `masked`?
@@ -2756,12 +2739,84 @@ mod tests {
         let outer = masked_square(&mut doc, &art);
         let outer_look = Node::group(doc.alloc_id(), vec![Arc::new(square_node(doc.alloc_id().0, None))]);
         warped.masked.extend([(art.id, inner_look), (outer.id, outer_look)]);
-        let (inner_id, outer_id) = (art.id, outer.id);
+        let own = HashSet::from([art.id, outer.id]);
         let object = masked_square(&mut doc, &Arc::new(outer));
-        let wanted = HashSet::from([inner_id, outer_id]);
-        let found = objects_in_masks(&[Arc::new(object)], &[], &wanted);
-        assert_eq!(found.len(), 2);
-        assert_eq!(held_by_others(&found, &warped.masked), HashSet::new());
+        assert_eq!(compared_in_masks(&[Arc::new(object)], &warped.masked), own);
+    }
+
+    /// Mask art that objects share can show both in an object that waits to be compared and outside it. An
+    /// object in that art is compared on its own too then, as its difference shows there as well, but not
+    /// where the art outside is on a hidden object.
+    #[test]
+    fn an_object_that_shows_outside_the_one_that_holds_it_is_compared_too() {
+        for shows in [false, true] {
+            let mut doc = Document::new(100.0, 100.0);
+            let mut warped = WarpedType { pages: vec![Rect::new(0.0, 0.0, 100.0, 100.0)], ..Default::default() };
+            let (inner, inner_look) = square_and_look(&mut doc, 0.0);
+            let art = Arc::new(inner);
+            let member = masked_square(&mut doc, &art);
+            let beside = square_node(doc.alloc_id().0, Some(1.0));
+            let group = Node::group(doc.alloc_id(), vec![Arc::new(member), Arc::new(beside)]);
+            let drawn = square_node(doc.alloc_id().0, Some(1.0));
+            let group_look = Node::group(doc.alloc_id(), vec![Arc::new(drawn)]);
+            let mut own = HashSet::from([group.id]);
+            if shows {
+                own.insert(art.id);
+            }
+            warped.masked.extend([(art.id, inner_look), (group.id, group_look)]);
+            let holder = masked_square(&mut doc, &Arc::new(group));
+            let mut other = masked_square(&mut doc, &art);
+            other.visible = shows;
+            for (at, object) in [holder, other].into_iter().enumerate() {
+                doc.insert(Some(doc.layers[0].id), at, object).unwrap();
+            }
+            assert_eq!(compared_in_masks(&doc.layers, &warped.masked), own, "{shows}");
+            warped.settle_masked(&mut doc, &mut []);
+            assert_eq!(warped.spent.compared, own.len(), "{shows}");
+        }
+    }
+
+    /// An object that shows in another one and outside it comes in as its look in both places once the share
+    /// is spent. The other one is compared with that look in it, which its own look has too, so it stays,
+    /// whichever was read first.
+    #[test]
+    fn an_object_is_compared_with_the_looks_that_come_in_inside_it() {
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let gray = |id: NodeId, end: f64| {
+            let paint = Paint::solid(Color::rgb(0.8, 0.8, 0.8));
+            Node::path(id, craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 50.0, end)), Appearance::basic(paint, Paint::None, 0.0))
+        };
+        let black_masked = |doc: &mut Document, art: &Arc<Node>| {
+            let mut n = masked_square(doc, art);
+            n.appearance = square_node(0, Some(1.0)).appearance;
+            Arc::new(n)
+        };
+        for inner_first in [true, false] {
+            let mut doc = Document::new(100.0, 100.0);
+            let (early, late) = (doc.alloc_id(), doc.alloc_id());
+            let (inner_id, outer_id) = if inner_first { (early, late) } else { (late, early) };
+            let inner = Arc::new(gray(inner_id, 50.0));
+            let half = Arc::new(gray(doc.alloc_id(), 30.0));
+            let inner_look = Node::group(doc.alloc_id(), vec![half]);
+            let outer = Node::group(outer_id, vec![black_masked(&mut doc, &inner)]);
+            let drawn = vec![black_masked(&mut doc, &Arc::new(inner_look.clone()))];
+            let outer_look = Node::group(doc.alloc_id(), drawn);
+            let mut warped = WarpedType { pages: vec![page], ..Default::default() };
+            warped.spent.set(page, MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE);
+            warped.masked.extend([(inner_id, inner_look), (outer_id, outer_look)]);
+            let holder = masked_square(&mut doc, &Arc::new(outer));
+            let other = masked_square(&mut doc, &inner);
+            for (at, object) in [holder, other].into_iter().enumerate() {
+                doc.insert(Some(doc.layers[0].id), at, object).unwrap();
+            }
+            assert_eq!(warped.settle_masked(&mut doc, &mut []), 1, "{inner_first}");
+            assert_eq!(warped.spent.compared, 2, "{inner_first}");
+            let objects = doc.layers[0].children().unwrap();
+            let held = mask_of(&objects[0]);
+            let places = [mask_of(&held.children().unwrap()[0]), mask_of(&objects[1])];
+            assert_eq!(held.id, outer_id, "{inner_first}");
+            assert_eq!(places.map(|n| (n.id, n.children().map(Vec::len))), [(inner_id, Some(1)); 2], "{inner_first}");
+        }
     }
 
     /// The caps of a dashed stroke lengthen its dashes and shorten its gaps, a closed gap or an empty

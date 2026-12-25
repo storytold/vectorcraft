@@ -12967,20 +12967,20 @@ fn an_object_in_an_opacity_mask_of_a_symbol_needs_no_room_for_its_look() {
 }
 
 /// The fills of a compound clipping path whose subpaths paint differently are a compound path of their
-/// own, with a copy of a subpath's mask. The copy has the look of its object too: past what the page
-/// allows, both masks have the look, each with ids of its own.
+/// own, with a copy of a subpath's mask that has ids of its own. Neither mask shows, as each compound path
+/// is drawn as one path: an object in them stays however much it differs from its look.
 #[test]
-fn an_object_in_a_copied_opacity_mask_can_come_in_as_its_look() {
+fn an_object_in_the_opacity_mask_of_a_compound_paths_part_takes_none_of_the_share() {
     let object = tapered_object(&tapered_look(8.0, &TAPER)).replace("%_", "");
     let (a, b) = ("20 20 m\n20 60 L\n60 60 L\n60 20 L\n", "25 25 m\n25 55 L\n70 55 L\n70 25 L\n");
     let (red, blue) = ("0 1 1 0 1 0 0 Xa\n", "1 1 0 0 0 0 1 Xa\n");
-    for (object, live) in [(object.clone(), true), (with_corner_box(&object, 3.0, 3.0), false)] {
+    for object in [object.clone(), with_corner_box(&object, 3.0, 3.0)] {
         let masked = masked_by(&object);
         let mask = masked.strip_prefix(&format!("{}\n", square(20, 20))).unwrap();
         let art = format!("0 Ae\nq\n*u\n{red}{a}h\nW\nf\n{mask}{blue}{b}h\nW\nf\n*U\n{red}{a}f\nQ\n");
         let (masks, notes) = object_masks(&tapered_style(8.0, &TAPER, None), &art);
-        assert_eq!(masks.iter().map(|m| has_appearance(m)).collect::<Vec<_>>(), [live; 2], "{masks:#?}");
-        assert_eq!(notes, masked_looks_noted(if live { 0 } else { 2 }));
+        assert_eq!(masks.iter().map(|m| has_appearance(m)).collect::<Vec<_>>(), [true; 2], "{masks:#?}");
+        assert_eq!(notes, masked_looks_noted(0));
         let mut ids = vec![];
         masks.iter().for_each(|m| vectorcraft_doc::swatches::walk_with_masks(m, &mut |n| ids.push(n.id)));
         let count = ids.len();

@@ -3,12 +3,12 @@
 //! type in masks, type with dashes aligned to corners there, and the other objects there that are checked
 //! against their drawn looks, with these. Mask art that several objects share stays shared.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use vectorcraft_doc::{MAX_DEPTH, Node, NodeId};
+use vectorcraft_doc::{MAX_DEPTH, Node, NodeId, NodeKind};
 
-use super::envelope::can_go;
+use super::envelope::{can_go, mask_for};
 use super::with_parts;
 
 /// An object in the art of an opacity mask ([`objects_in_masks`]).
@@ -85,6 +85,59 @@ impl Find<'_> {
             self.node(art, shown, depth, true);
         }
     }
+}
+
+/// The objects with a drawn look in `looks` that are compared with it on their own: those that show in the
+/// art of an opacity mask on `layers` outside the other such objects. What such an object holds, in it or in
+/// its opacity mask, is compared as part of it there, but for a mask that its look takes too ([`mask_for`]).
+/// The masks on the parts of a compound path don't show: it is drawn as one path.
+pub(super) fn compared_in_masks(layers: &[Arc<Node>], looks: &BTreeMap<NodeId, Node>) -> HashSet<NodeId> {
+    let mut outermost = Outermost { looks, passed: HashSet::new(), found: HashSet::new() };
+    for l in layers.iter().filter(|l| l.visible) {
+        outermost.node(l, false);
+    }
+    outermost.found
+}
+
+/// The search of [`compared_in_masks`].
+struct Outermost<'a> {
+    looks: &'a BTreeMap<NodeId, Node>,
+    /// The mask art passed so far, by its address.
+    passed: HashSet<*const Node>,
+    found: HashSet<NodeId>,
+}
+
+impl Outermost<'_> {
+    /// Looks through `n`, which shows and is part of a mask's art or not (`in_mask`). The canvas draws the
+    /// art's root whether the root is shown or not.
+    fn node(&mut self, n: &Node, in_mask: bool) {
+        let look = self.looks.get(&n.id).filter(|_| in_mask);
+        let apart = look.is_none_or(|look| mask_for(n, look).is_some());
+        if let Some(mask) = n.extras().mask.as_deref().filter(|m| apart && !m.disabled)
+            && self.passed.insert(Arc::as_ptr(&mask.art))
+        {
+            self.node(&mask.art, true);
+        }
+        if look.is_some() {
+            self.found.insert(n.id);
+        } else if !matches!(n.kind, NodeKind::Compound { .. }) {
+            for c in n.children().into_iter().flatten().filter(|c| c.visible) {
+                self.node(c, in_mask);
+            }
+        }
+    }
+}
+
+/// `n`, an object in a mask's art, with `looks` in the place of the objects with their ids that it and its
+/// masks hold; `None` when they hold none.
+pub(super) fn with_looks_in(n: &Node, looks: &mut HashMap<NodeId, Node>) -> Option<Node> {
+    if looks.is_empty() {
+        return None;
+    }
+    let mut replace = Replace { looks: std::mem::take(looks), gone: HashSet::new(), done: HashMap::new() };
+    let placed = replace.parts(n, true);
+    *looks = replace.looks;
+    placed
 }
 
 /// Puts `looks` in the place of the objects with their ids in the art of the opacity masks on
@@ -171,7 +224,7 @@ impl Replace {
 
 #[cfg(test)]
 mod tests {
-    use vectorcraft_doc::{NodeKind, OpacityMask, TextObject};
+    use vectorcraft_doc::{OpacityMask, TextObject};
 
     use super::*;
 

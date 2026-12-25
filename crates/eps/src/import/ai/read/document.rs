@@ -2146,14 +2146,7 @@ impl<'a> Reader<'a> {
                 for pattern in &mut doc.patterns {
                     link_styles(&mut pattern.art, &links, &styles, 0);
                 }
-                for look in self.masked_looks.values_mut() {
-                    if let Some(mask) = look.extras_if_any().and_then(|e| e.mask.as_mut()) {
-                        link_styles(std::slice::from_mut(&mut mask.art), &links, &styles, 0);
-                    }
-                    if let Some(members) = look.children_mut() {
-                        link_styles(members, &links, &styles, 0);
-                    }
-                }
+                link_look_styles(&mut self.masked_looks, &links, &styles);
             }
             self.dashed_type.iter_mut().for_each(|d| {
                 let links = ids.get(&d.style).map(|id| (d.slot, *id)).into_iter().collect();
@@ -2281,6 +2274,19 @@ impl<'a> Reader<'a> {
             unset_black: left_out || self.color_model.is_none() && black_set && (unset > 0 || self.unset_black_dropped),
             warnings,
         })
+    }
+}
+
+/// [`link_styles`] for what each of `looks`, the drawn looks kept for objects in opacity masks
+/// ([`Reader::masked_looks`]), holds.
+fn link_look_styles(looks: &mut std::collections::BTreeMap<NodeId, Node>, links: &HashMap<NodeId, u32>, styles: &[GraphicStyle]) {
+    for look in looks.values_mut() {
+        if let Some(mask) = look.extras_if_any().and_then(|e| e.mask.as_mut()) {
+            link_styles(std::slice::from_mut(&mut mask.art), links, styles, 0);
+        }
+        if let Some(members) = look.children_mut() {
+            link_styles(members, links, styles, 0);
+        }
     }
 }
 
