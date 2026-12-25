@@ -875,7 +875,9 @@ impl<'a> Scene<'a> {
                         }
                     }
                     _ => {
-                        let key = ImageKey::Placed(im.key.clone(), vectorcraft_render::shows_embedded_profile(self.doc, n));
+                        // The profile matters only where a CMYK image is written in RGB.
+                        let embedded = !self.cmyk && vectorcraft_render::shows_embedded_profile(self.doc, n);
+                        let key = ImageKey::Placed(im.key.clone(), embedded);
                         self.image(key, blob, (im.width, im.height), im.xf, n.extras().pixelated);
                     }
                 }
@@ -2892,11 +2894,12 @@ impl<'a> Scene<'a> {
     /// Image `blob` as the operators and data that draw it. A CMYK image keeps its inks where the
     /// file's colors are CMYK, as PDF export keeps them; elsewhere it has the colors the canvas
     /// shows, through the profile it embeds with `embedded`. The ink amounts of a page that the
-    /// output device separates come from [`Self::cmyk_samples`].
+    /// output device separates come from [`Self::cmyk_samples`], and a plate's images are separated.
     fn encode_blob(&mut self, blob: Option<&ImageBlob>, embedded: bool) -> Option<ImageCode> {
         let fits = |b: &&ImageBlob| b.header_size().is_some_and(|(w, h)| u64::from(w) * u64::from(h) <= MAX_IMAGE_PIXELS);
         if self.cmyk
             && !self.in_rip
+            && !self.plate
             && let Some((inks, alpha)) = blob.filter(fits).filter(|b| b.is_cmyk()).and_then(inks_and_alpha)
         {
             let opacity = |i: usize| alpha.as_ref().and_then(|a| a.get(i).copied()).unwrap_or(255);
@@ -2916,7 +2919,7 @@ impl<'a> Scene<'a> {
             return None;
         }
         if let Some(shown) = blob
-            .filter(|_| !self.cmyk)
+            .filter(|_| !self.cmyk && !self.plate)
             .and_then(|b| vectorcraft_render::cmyk_rgba(b, embedded))
             .and_then(|(w, h, rgba)| image::RgbaImage::from_raw(w, h, rgba))
         {
