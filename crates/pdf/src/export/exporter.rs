@@ -8,9 +8,6 @@ use super::{
 
 pub(super) use crate::surface::xf;
 
-/// How deep tiling patterns nest: deeper pattern fills are written as their tiles.
-pub(super) const MAX_PATTERN_DEPTH: u32 = 4;
-
 /// The warning for an image left out because it can't be decoded: the note raster exports give
 /// (`vectorcraft-engine`'s `rasterfx::undecoded_warning`).
 pub(super) const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
@@ -59,6 +56,7 @@ impl<'a> Exporter<'a> {
             piece_image: None,
             mask_alphas: HashMap::new(),
             warp_size: None,
+            tile_placement: craft_geom::Affine::IDENTITY,
             brushes: Default::default(),
             brush_plate: doc.brush_plate.as_ref().filter(|plate| !plate.is_postscript()),
             brush_colors: None,
