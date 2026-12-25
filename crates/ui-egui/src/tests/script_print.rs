@@ -304,29 +304,47 @@ fn the_print_question_opens_over_text_the_run_left_in_edit() {
             assert_eq!(app.session.tool_options()[key], left[key], "{used}: the {key} is where the run left it");
         }
         script_runs::poll(&mut app);
+        assert!(!asking(&app), "{used}: the text takes the frame's input first");
+        let ctx = app.ui_ctx.clone().unwrap();
+        script_run::ask_print_over_text(&mut app, &ctx);
         assert_eq!(asking(&app), used.is_empty(), "{used}");
         assert!(sent.borrow().is_empty());
     }
 }
 
-/// A key, a character or a click in the frame the question could open in goes to the text the run left in
-/// edit: the poll runs before the canvas is drawn, so the question waits for a frame without input, and it
-/// goes on waiting when the input changed the text.
+/// A character typed in the frame the question could open in goes to the text the run left in edit, and the
+/// question waits: the frame draws the canvas before it asks. Input that leaves the text as it was holds
+/// the question back for its own frame, and a window that is minimized asks although it draws no canvas.
 #[test]
 fn input_in_the_frame_the_print_question_could_open_in_goes_to_the_text() {
-    let view = vectorcraft_engine::ViewInfo::default;
-    let press = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
-    let click = egui::Event::PointerButton { pos: Pos2::ZERO, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() };
-    for (event, typed) in [
-        (press(egui::Key::A, true), true),
-        (egui::Event::Text("a".into()), true),
-        (press(egui::Key::A, false), false),
-        (click, false),
-        (egui::Event::Copy, false),
+    let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+    // The input, whether the window is minimized, the text after the frame, and whether the question is open
+    // after that frame and after one without input.
+    for (events, minimized, text, now, next) in [
+        (vec![], false, "one two", true, true),
+        (vec![], true, "one two", true, true),
+        (vec![egui::Event::Text("a".into())], false, "a two", false, false),
+        (vec![key(egui::Key::A, false)], false, "one two", false, true),
+        (vec![key(egui::Key::Escape, true)], false, "one two", false, true),
     ] {
         let (mut app, sent, _) = print_app(true);
+        let ctx = app.ui_ctx.clone().unwrap();
+        let mut time = 0.0;
+        let mut frame = |app: &mut VectorcraftApp, events: Vec<egui::Event>, minimized: bool| {
+            time += 0.1;
+            let rect = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+            let mut raw = egui::RawInput { screen_rect: Some(rect), time: Some(time), events, ..Default::default() };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(minimized);
+            if minimized {
+                crate::testing::part_frame(app, &ctx, raw, |app, ui| app.tick(ui.ctx()));
+            } else {
+                crate::testing::app_frame(app, &ctx, raw);
+            }
+        };
         let id = app.session.execute("text.create", &json!({"x": 20, "y": 80, "text": "one two", "size": 12})).unwrap()["id"].clone();
-        app.session.select_tool("type", view()).unwrap();
+        app.session.select_tool("type", vectorcraft_engine::ViewInfo::default()).unwrap();
+        frame(&mut app, vec![], false);
+        frame(&mut app, vec![], false);
         app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 3}));
         menus::run_ui_command(&mut app, "ui.runScript", &json!({"source": "app.activeDocument.print();", "name": "p.js"})).unwrap().unwrap();
         (0..10_000).find(|_| {
@@ -334,18 +352,13 @@ fn input_in_the_frame_the_print_question_could_open_in_goes_to_the_text() {
             !app.session.script_running()
         });
         assert!(app.session.script_prints_waiting());
-        let ctx = app.ui_ctx.clone().unwrap();
-        let poll_in_a_frame = |app: &mut VectorcraftApp, time: f64, events: Vec<egui::Event>| {
-            let raw = egui::RawInput { time: Some(time), events, ..Default::default() };
-            ctx.run_ui(raw, |_| script_runs::poll(app)).textures_delta.clear();
-        };
-        poll_in_a_frame(&mut app, 1.0, vec![event.clone()]);
-        assert!(!asking(&app), "{event:?}: the text has not taken the input yet");
-        if typed {
-            app.session.tool_text("a", view()).unwrap();
-        }
-        poll_in_a_frame(&mut app, 1.1, vec![]);
-        assert_eq!(asking(&app), !typed, "{event:?}");
+        frame(&mut app, events.clone(), minimized);
+        app.session.keep_typing().unwrap();
+        let st = app.session.active().unwrap();
+        assert_eq!(st.doc.story_text(vectorcraft_doc::NodeId(id.as_u64().unwrap())), text, "{events:?}");
+        assert_eq!(asking(&app), now, "{events:?} {minimized}");
+        frame(&mut app, vec![], minimized);
+        assert_eq!(asking(&app), next, "{events:?} {minimized}");
         assert!(sent.borrow().is_empty());
     }
 }
