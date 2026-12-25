@@ -14522,6 +14522,19 @@ Windows Ink in the tablet settings: the app reads the pen through Windows Ink, o
 through the driver's Wintab interface when Windows Ink is off. The next such stroke that reads pressure clears the message. In Tool Options and Brush Options, a value on a mode other than Fixed with a Variation
 of 0 shows "At a Variation of 0, the value does not change." under its Variation field. These are VectorCraft's own rules.
 
+With the Paintbrush and a Bristle brush, the number keys (`press_key {key: "3"}`, without modifiers) set the brush's
+paint opacity: 1 to 9 set 10% to 90%, and 0 sets 100% ([painting keys](https://web.archive.org/web/20220911143322/https://helpx.adobe.com/pdf/cs6/illustrator_reference.pdf#page=498)).
+The key runs `brush.options {name, params: {opacity}}` on the brush the tool paints with, so strokes that already use
+the brush update too. That is one undo step, and none when the brush already has that opacity. While a stroke
+is being painted, no number key sets the opacity. While the perspective grid shows, 1 to 4 pick its planes, also during
+a stroke, and the other number keys do nothing. In Presentation Mode the number keys do nothing, also with the grid
+shown. The page does not cover those cases, so these are VectorCraft's own rules. With a modifier, a
+number key keeps its shortcut, such as Cmd+3 (Hide Selection), also while the perspective grid shows. While the
+tool is busy with a gesture of its own (a stroke or a move being dragged, or a tool waiting for its next click),
+headless `press_key` gives a number key to the tool whatever modifiers are held, so with the grid shown Cmd+3 picks
+the right plane and does not run Hide Selection. As with the other tools' keys, the tool takes a plain number key
+before a command assigned to it in Keyboard Shortcuts.
+
 `path.eraseRegion {rect: [x, y, width, height]}` takes a rectangle in place of `points` and erases everything inside
 it from the paths (selected, or all), as an Alt-drag with the Eraser does ([Eraser tool
 reference](https://web.archive.org/web/20210601162814/https://helpx.adobe.com/pdf/illustrator_reference.pdf#page=133)).
@@ -19179,17 +19192,22 @@ where the rectangle is the only art. When Rasterize is on a fill or stroke, anot
 on the same object, or its own grid exceeds the size limits, Expand Appearance renders the appearance and
 finishes the resulting image with Document Raster Effects Settings. A coarser grid can retain partial alpha in
 dark pixels before the document's color model and background are applied.
-When only Transform effects follow a path's or compound path's own Rasterize and they make copies, with Random on
-or off, each copy carries the image, copies of copies included, for up to 1,001 places in all with the original.
-Past that, or where the path is drawn through other art (for example, with a 3D effect or Vector Halftone),
-Rasterize makes one image of all the copies. Where each copy carries the image, Expand Appearance makes a group
-with the image in each place if Rasterize is the object's only visible raster effect and the image is within the
-size limits above. The group leaves out a copy that a Transform flattens to a line or a point, such as with
-`scaleH: 0`; when one place is left, the result is that place's image, without a group around it. With
-`clippingMask`, the image in each place is in a clip group of its own with the art's outline, also when one place
-is left. An image that keeps spot inks is a group of images in each place, as described above; with
-`clippingMask`, each image in that group has its own clip group. A path whose Transform effects can't make all
-the copies they ask for stays as it is ([Expand Appearance](#expand-appearance)).
+When only Transform effects follow Rasterize in the object's effects of a path, a compound path, type or an image,
+they move the image that Rasterize makes of the art before them. When they make copies, with Random on or off, each
+copy carries the image, copies of copies included, for up to 1,001 places in all with the original. Past that, or
+where the object is drawn through other art (for example, with a 3D effect or Vector Halftone), Rasterize makes one
+image of the moved art and all its copies. The same holds where an earlier Transform makes copies that carry the
+raster effects listed before it (for example, Drop Shadow, Transform with copies, Rasterize, Transform), for type and
+images in perspective, and for type whose frame has effects, a brush, transparency, more than one fill or stroke, or
+a hidden one. The Transform effects turn and scale type about the box of its letters and its painted frame, without
+its inline graphics.
+Where each copy carries the image, Expand Appearance makes a group with the image in each place if Rasterize is the
+object's only visible raster effect and the image is within the size limits above. The group leaves out a copy that a
+Transform flattens to a line or a point, such as with `scaleH: 0`; when one place is left, the result is that
+place's image, without a group around it. With `clippingMask`, the image in each place is in a clip group of its own
+with the art's outline, also when one place is left. An image that keeps spot inks is a group of images in each
+place, as described above; with `clippingMask`, each image in that group has its own clip group. An object whose
+Transform effects can't make all the copies they ask for stays as it is ([Expand Appearance](#expand-appearance)).
 When only raster effects follow those Transform effects, such as a Drop Shadow, a blur or another Rasterize, they
 paint around the placed images, each on its own pixel grid. Such a list can draw the image up to 4,004 times: once
 in each place, and again in each place for every raster effect after the Transform effects. Past that, Rasterize
@@ -19444,14 +19462,29 @@ margin.
 An RTF file (any file but a `.txt` that starts with `{\rtf`) is placed the same way, without `text` options, and keeps
 its formatting: each run's font, size, bold and italic, underline, strikethrough, all caps, small caps, superscript or
 subscript, baseline shift and color, and each paragraph's alignment, indents, space before and after and direction.
-Table cells are separated by tabs and each row is a paragraph; hidden text, pictures, headers, footers and notes are
-left out. The file's 8-bit text (its bytes and `\'hh` escapes) is read in the code page of the font it is set in, which
+Table cells are separated by tabs and each row is a paragraph; hidden text, deleted text (with a warning) and pictures
+are left out.
+The file's 8-bit text (its bytes and `\'hh` escapes) is read in the code page of the font it is set in, which
 the font table names with `\cpg` or `\fcharset`, or else in the document's (`\ansicpg`, or the page of `\ansi`, `\mac`,
 `\pc` or `\pca`). The code pages read are 874 and 1250 to 1258 (Windows), 437, 737, 850, 852, 857 and 866 (DOS), 10000
 (Mac Roman) and the double-byte 932, 936, 949 and 950; another one counts as not named. When a font names
 no `\cpg` that is read, text in a symbol font (`\fcharset2`) is read as Windows-1252, in a Mac font (`\fcharset77`) as
 Mac Roman, in a Vietnamese font (`\fcharset163`) in 1258 and in a PC or OEM font (`\fcharset254`, `\fcharset255`) in
-437. `file.place` answers `format: "rtf"`.
+437.
+The footnotes and then the endnotes follow the text, each from a new paragraph. A note's automatic number is
+placed as text only where the file marks it (`\chftn`): at the reference, in the note, or in both places. The numbers
+are 1, 2, 3 for footnotes and i, ii, iii for endnotes, counted through the document; a note without an automatic number
+keeps the mark its text has. The footnotes in headers and footers follow the other
+footnotes, and their endnotes the other endnotes. `warnings` says when notes in hidden or deleted text, in other
+notes or in groups nested more than 512 deep were left out, and when the file numbers its notes in another way. The
+headers and footers come last, each from a new paragraph and once, not once for each page: for each section its headers
+and then its footers, those of the first page, of odd pages (every page, when even pages have none of their own) and of
+even pages. One that a section takes from the section before it, or that has the same text and formatting as an earlier
+one, with automatic note numbers in the same places, is not placed again. One that no page shows is left out with a warning, unless it is blank or the same as a placed
+one, and so are one in a note or in another header or footer, and fields, page numbers, section numbers, dates and
+times that the file stores without a result. The limits of 100,000 paragraphs and 100,000 runs of one formatting count
+the notes, headers and footers too, and a file whose automatic numbers take more than 4 MB is refused. `file.place`
+answers `format: "rtf"`.
 
 A Word document (a ZIP package named `.docx`, or one that holds `word/document.xml`, except a `.txt` file) is placed
 the same way and keeps the same formatting, taken from the document defaults, the paragraph style and the character
@@ -19633,18 +19666,33 @@ A Word 97-2003 document (a compound file named `.doc`, or one that holds a `Word
 font, the paragraph style and the character style (and the styles each is based on) and direct formatting, but its list
 numbers and bullets are left out. Its main
 text is read, then the text of its text boxes, each from a new paragraph after the main text, in the order of their
-anchors (text boxes in a group have none of their own and come last); table cells are separated by tabs and each row is
-a paragraph, and a field places as its result. Hidden and deleted text, field instructions, floating pictures and
-shapes, shapes drawn in the text, headers, footers, notes and comments are left out, and so are a text box anchored in text that is left out and
-text boxes that can't be read. A text box whose anchor can't be read is placed after the text boxes with an anchor, among
-the ones in a group in the order the document lists them all, even when it is anchored in hidden or deleted text, and a
-warning says that such text boxes were placed. That holds for every text box when the list of anchors has a wrong size,
-or is missing or empty though the main text has anchors, and otherwise for the text boxes whose own entry gives a position
-that holds no anchor; anchors in placed text that no text box takes count as floating pictures. A text box with only blank text places
-nothing, and no warning says that it was placed. `warnings` names the kinds of content left out or changed (floating
-pictures and drawn shapes, fields, tracked changes, tables, text boxes, and the other stories the document has), each
-warning once; when some text boxes were placed and others were left out, there is a warning for each, and a field with
-no result is left out with its own warning. An inline picture, and the picture
+anchors (text boxes in a group have none of their own and come last), then its footnotes and then its endnotes, each
+from a new paragraph in the order of their references. The reference of an automatically numbered note, and the place of
+the number in the note's text, are placed as numbers counted through the document: 1, 2, 3 for footnotes and i, ii, iii
+for endnotes (in digits past 3,999, as in numbered lists), whatever number format, starting number or restarts the
+document sets. A note whose own text is blank or hidden still counts when its reference is placed. The headers and footers come last, each from a new paragraph and each one once, not once for each page: for each section its headers and then its footers,
+those of the first page, of odd pages (every page, when even pages have none of their own) and of even pages. One that a
+section takes from the section before it is not placed again, a header that several sections each hold a copy of places
+once for each copy, and one for first or even pages that no section uses is left out, with a warning when it has text.
+The text of the text boxes in headers and footers follows them by the same rules as that of the main text's text boxes; a
+text box anchored in a header or footer that is not placed is left out with it, under the warning about that header or
+footer and with none of its own, and one in a group, which has no anchor of its own, is always placed. The headers and
+footers of a section whose text is hidden or deleted are placed like those of any other section. Table cells are separated by tabs and each row is a paragraph, and a field, a page number included,
+places as its result. Hidden and deleted text, field instructions, floating pictures and shapes, shapes drawn in the
+text, symbols that name their own font and comments are left out, and so are a text box anchored in text that is left out, a note referred to in
+such text or at the start of a field with no result, and text boxes, notes, headers and footers that can't be read (one damaged text box leaves out every text box of the main text, or every one of the headers and footers, one damaged note every note of its kind, and one damaged header or footer all headers and footers); the text boxes of headers and footers that
+can't be read are left out with them, and so are the headers and footers of a document with more than 100,000 sections.
+A text box whose anchor can't be read is placed after the text boxes with an anchor, among the ones in a group in the
+order the document lists them all, even when it is anchored in hidden or deleted text or in a header that is not placed,
+and a warning says that such text boxes were placed. That holds for every text box when the list of anchors has a wrong
+size, or is missing or empty though the main text has anchors, and otherwise for the text boxes whose own entry gives a
+position that holds no anchor; the text boxes of headers and footers have a list of their own. Anchors in placed text
+that no text box takes count as floating pictures. A text box, note, header or footer with only blank text places nothing, and no
+warning says that it was placed; an automatic number that shows in a note's own text is not blank.
+`warnings` names the kinds of content left out or changed (floating pictures and drawn shapes, symbols, fields, tracked
+changes, tables, text boxes, footnotes, endnotes, headers and footers, and comments), each warning once; content of one kind
+that was partly placed and partly left out has a warning for each, except the text boxes left out with a header or
+footer that is not placed, and a field with no result is left out with its own warning. An inline picture, and the picture
 an embedded object shows, is an inline graphic as in a `.docx` document, with the same rules, limits and warnings; the
 stream that holds the document's pictures counts towards their 2 GB or 512 MB too. One rule differs: a metafile that the
 document itself holds compressed says what it unpacks to, and takes the larger of that and its compressed size from the
@@ -19657,9 +19705,10 @@ as linked, and one whose crop leaves less than a thousandth of the image has no 
 last saved, with the formatting its piece table gives the changed text. Documents saved by Word 6.0 or Word 95 and encrypted or password-protected documents
 are refused, and so are a stream of text or formatting larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
 16,384 pages of properties, 100,000 runs of character or of paragraph properties, 16 MiB of properties in its styles,
-property runs and piece table (a piece's paragraph properties count once for each paragraph they change, and properties
-that depend on the text's own formatting once for each run), or 100,000 paragraphs (hidden and deleted ones and those in field instructions counted) or runs of
-placed type (in the text and the runs that are placed, blank paragraphs dropped at the end of the main text or of a text box count toward the limits of that one alone; the characters the document stores are added up over the main text and the text boxes before anything is dropped, so a blank text box can still take a document past the most it may store, 4,194,304 UTF-16 code units), one whose 16-bit text holds half of a surrogate pair, one whose structures lie outside their streams, one whose property pages are out of order, listed twice or overlap, one whose
+sections, property runs and piece table (a piece's paragraph properties count once for each paragraph they change, and
+properties that depend on the text's own formatting once for each run), or 100,000 paragraphs (hidden and deleted ones
+and those in field instructions counted) or runs of
+placed type (blank paragraphs dropped at the end of the main text, of a text box, of a note or of a header or footer count toward the paragraphs of the whole document, and toward the placed characters and runs of that one alone; the characters the document stores are added up over all of these before anything is dropped, so a blank one, or a header or footer that no section uses, can still take a document past the most it may store, 4,194,304 UTF-16 code units, but text boxes, footnotes, endnotes, or headers and footers whose own lists are missing or damaged are left out before their characters are counted), one whose main text holds half of a surrogate pair in 16-bit text, one whose structures lie outside their streams (text boxes, footnotes, endnotes, or headers and footers with either fault are left out as ones that can't be read, and the rest is placed with a warning), one whose property pages are out of order, listed twice or overlap, one whose
 style sheet counts 4,094 styles or more or holds fewer styles than it counts, and one whose styles are based on each
 other in a loop.
 `file.place` answers `format: "doc"`.

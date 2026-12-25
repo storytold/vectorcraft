@@ -334,10 +334,17 @@ impl Node {
     /// those pieces into groups: each part is then that group keeping only the pieces of those fills
     /// or strokes.
     pub fn clip_paint(&self) -> ClipPaint {
+        self.clip_paint_on(false)
+    }
+
+    /// [`Self::clip_paint`]. In a document separated for one plate (`plate`), an overprinting fill or
+    /// stroke without a paint counts as one that paints: it puts no ink on that plate
+    /// ([`crate::PatternDef::stand_in_paint`]).
+    pub(crate) fn clip_paint_on(&self, plate: bool) -> ClipPaint {
         use crate::appearance::AppearanceItem;
         let item = |fill: bool, i: &AppearanceItem| match i {
-            AppearanceItem::Fill(f) => fill && f.visible && !f.paint.is_none(),
-            AppearanceItem::Stroke(s) => !fill && s.visible && !s.paint.is_none() && s.width > 0.0,
+            AppearanceItem::Fill(f) => fill && f.visible && (!f.paint.is_none() || (plate && f.overprint)),
+            AppearanceItem::Stroke(s) => !fill && s.visible && (!s.paint.is_none() || (plate && s.overprint)) && s.width > 0.0,
         };
         if matches!(self.kind, NodeKind::Group { clip: false, .. }) && self.extras().clip_pieces {
             let part = |fill: bool| {
