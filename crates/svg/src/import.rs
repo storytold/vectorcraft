@@ -251,6 +251,7 @@ pub(crate) fn import_finding(
     let styled = |m: roxmltree::Node| m.tag_name().name() == "metadata" && m.descendants().any(|n| n.tag_name().name() == "style");
     let original = written.as_ref().unwrap_or(&xml);
     let intact = crate::export::knockouts_intact(original) && !original.descendants().any(styled);
+    let moves = budget::moves(original);
     let (svg, found) = prepass(svg, &scan.markers, &xml, opts, intact)?;
     // In the XML as written: the prepass's edits show the undisplayed objects, and HTML may be painted
     // with a custom property.
@@ -278,6 +279,7 @@ pub(crate) fn import_finding(
     };
     let read = prepared.as_ref().unwrap_or(&xml);
     let spent = if rewritten || prepared.is_some() { budget::check(read, budget::Cost::limits(), usize::MAX)? } else { spent };
+    let spent = spent.add(budget::moves_left_out(moves, read));
     // Before usvg converts them by recursion, each as many times as the SVG makes it.
     let reuse = circles::measure(read).ok_or(SvgError::EndlessLinks)?;
     let once = circles::Usage::ONCE;
