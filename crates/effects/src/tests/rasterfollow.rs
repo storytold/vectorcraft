@@ -103,6 +103,60 @@ fn a_brushed_strokes_blur_draws_with_the_art_of_its_brush() {
     }
 }
 
+/// The fifth of patterns inside one another draws one color, gray where its art is painted with
+/// another pattern, so it draws even when that pattern is empty.
+#[test]
+fn a_pattern_nested_too_deep_draws_as_its_one_color() {
+    for (levels, draws) in [(4, false), (5, true)] {
+        let mut d = Document::new(100.0, 100.0);
+        let patterned = |level: u32| {
+            let mut n = square(1, vec![]);
+            n.appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: level.to_string(), xf: Affine::IDENTITY };
+            n
+        };
+        for level in 1..=levels {
+            d.patterns.push(PatternDef::new(&level.to_string(), vec![Arc::new(patterned(level + 1))]));
+        }
+        d.patterns.push(PatternDef::new(&(levels + 1).to_string(), vec![]));
+        let drawn = art_draws(&d, &patterned(1), false, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None);
+        assert_eq!(drawn, draws, "{levels} patterns inside one another");
+    }
+}
+
+/// The search for the one color of a pattern nested too deep takes the objects of its art off those
+/// left to look at, and the pattern counts as drawing when they are more.
+#[test]
+fn the_color_of_a_pattern_nested_too_deep_is_looked_for_within_the_limit() {
+    let mut d = Document::new(100.0, 100.0);
+    let filled = |paint: Paint| {
+        let mut n = square(1, vec![]);
+        n.appearance.fill_mut().unwrap().paint = paint;
+        Arc::new(n)
+    };
+    let pattern = |level: u32| Paint::Pattern { pattern: level.to_string(), xf: Affine::IDENTITY };
+    for level in 1..=4 {
+        d.patterns.push(PatternDef::new(&level.to_string(), vec![filled(pattern(level + 1))]));
+    }
+    d.patterns.push(PatternDef::new("5", vec![filled(Paint::None); 100]));
+    for (limit, draws) in [(MAX_LOOKED_AT, false), (50, true)] {
+        let mut left = limit;
+        assert_eq!(art_draws(&d, &filled(pattern(1)), false, &mut left, &mut |_, _, _| None), draws, "{limit} objects");
+        assert!(limit - left >= 50, "{left} of {limit} left");
+    }
+}
+
+/// A pattern placed by a transform without an inverse draws nothing, as on the canvas.
+#[test]
+fn a_pattern_placed_without_an_inverse_does_not_draw() {
+    let mut d = Document::new(100.0, 100.0);
+    d.patterns.push(PatternDef::new("Tile", vec![Arc::new(square(1, vec![]))]));
+    for (xf, draws) in [(Affine::IDENTITY, true), (Affine::scale(0.0), false)] {
+        let mut n = square(2, vec![]);
+        n.appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: "Tile".into(), xf };
+        assert_eq!(art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None), draws, "{xf:?}");
+    }
+}
+
 /// Art draws when a fill or stroke of it does, however deep it is in containers, clipping groups,
 /// symbols, patterns and live objects. Art at 0% opacity counts only for a file that holds it.
 #[test]
@@ -1341,6 +1395,29 @@ fn images_of_art_with_many_anchors_are_placed_as_often_as_asked() {
     });
     assert_eq!(evaluated, Err(crate::IncompleteEffect));
     assert!(crate::try_whole_effects(|| crate::stage_maps(&nested, &[3], &geometry, 1)).is_ok());
+}
+
+/// In art that a placement turned, a Transform effect after many places of an image keeps the
+/// reference point it has in the file: a corner of the box of all the places, not of the box around
+/// the turned ones.
+#[test]
+fn a_reference_point_stays_for_the_many_places_of_a_turned_image() {
+    let side = (0..3000).map(|i| Point::new(10.0, 10.0 + 20.0 * f64::from(i) / 2999.0));
+    let corners = [Point::new(30.0, 30.0), Point::new(30.0, 10.0)];
+    let turn = Affine::rotate(0.5);
+    let staged = PathData::single(SubPath::polyline(&side.chain(corners).collect::<Vec<_>>(), true)).transformed(turn);
+    let geometry = |fx: &[Effect]| apply_geometry_carrying(fx, &staged, staged.bounds().unwrap(), &GeomContext::default());
+    let [a, b, c, d, ..] = turn.as_coeffs();
+    let map = [a, b, c, d];
+    let copies = transform(json!({"moveH": 1, "copies": 1000, "moveMap": map}));
+    let grow = transform(json!({"scaleH": 200, "scaleV": 200, "reference": 0, "referenceMap": map}));
+    assert!(staged.anchor_count() * 1001 > crate::distort::MAX_COPY_ANCHORS);
+
+    let maps = crate::stage_maps(&[fx(crate::RASTERIZE, json!({})), copies, grow], &[1, 2], &geometry, 1).unwrap();
+    assert_eq!(maps.len(), 1001);
+    let corner = (turn * Point::new(10.0, 10.0)).to_vec2();
+    let grown = Affine::translate(corner) * Affine::scale(2.0) * Affine::translate(-corner);
+    assert!(same_map(maps[1000], grown), "{:?}, expected {grown:?}", maps[1000]);
 }
 
 /// Art too complex to resolve into one area for all its places is covered by its subpaths in each
@@ -2817,6 +2894,22 @@ fn the_shape_art_of_a_skipped_transform_keeps_its_shadows() {
     assert!(near(&shadows_in(&art), &[(10.0, 5.0), (1.0, 0.5)]), "{:?}", shadows_in(&art));
 }
 
+/// The same goes for a symbol instance, also with a Pathfinder effect listed first, which its art does
+/// not have.
+#[test]
+fn the_shape_art_of_an_instances_skipped_transform_keeps_its_shadow() {
+    let mut d = Document::new(800.0, 800.0);
+    d.symbols.push(Symbol { name: "Wavy".into(), art: Arc::new(path_node(35, wavy(30_000), vec![])), dynamic: false });
+    let hook = |c: &Node| crate::outline_object(Some(&d), c);
+    for first in [vec![], vec![fx("pathfinder.add", json!({}))]] {
+        let mut n = Node::new(NodeId(36), NodeKind::SymbolInstance { symbol: "Wavy".into(), xf: Affine::IDENTITY });
+        n.appearance.effects = [first, vec![shadow(10.0, 5.0, 4.0), thousandfold()]].concat();
+        let art = crate::shape_art(Some(&d), &n, Some(&hook)).unwrap();
+        assert!(near(&shadows_in(&art), &[(10.0, 5.0)]), "{:?}", shadows_in(&art));
+        assert!(!art.appearance.effects.iter().any(|e| e.id == "pathfinder.add"));
+    }
+}
+
 /// A path whose own Transform effect is left out past the budget, in a group whose geometry effect
 /// (a move, which leaves offsets as they are) runs after its members' own, is drawn with its shadow
 /// at its own offset; one within the budget scales the shadow with the path.
@@ -3004,6 +3097,22 @@ fn a_skipped_transform_leaves_the_pathfinder_effect_off_an_instances_art() {
     assert!(close(drawn_shadow(&art.appearance.effects), (10.0, 5.0, 4.0)), "on the art {:?}", drawn_shadow(&art.appearance.effects));
     let drawn = crate::drawn_outer_effects(&n, &art);
     assert!(close(drawn_shadow(&drawn), (10.0, 5.0, 4.0)), "drawn {:?}", drawn_shadow(&drawn));
+}
+
+/// The shadow of a group whose Transform effect is left out past the budget is drawn at its own
+/// offset when the group has a Pathfinder effect too, hidden or not, which its art does not carry.
+#[test]
+fn a_skipped_transform_keeps_the_shadow_of_a_group_with_a_pathfinder_effect() {
+    let add = |visible| Effect { visible, ..fx("pathfinder.add", json!({})) };
+    let with = |visible| group(46, vec![path_node(45, wavy(30_000), vec![])], vec![shadow(10.0, 5.0, 4.0), thousandfold(), add(visible)]);
+    let hidden = with(false);
+    let art = crate::evaluate_container(None, &hidden).unwrap();
+    let ids: Vec<&str> = art.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, ["stylize.dropShadow"]);
+    for (what, n) in [("hidden", hidden), ("visible", with(true))] {
+        let drawn = crate::drawn_outer_effects(&n, &art);
+        assert!(close(drawn_shadow(&drawn), (10.0, 5.0, 4.0)), "{what}: {:?}", drawn_shadow(&drawn));
+    }
 }
 
 /// A fill's own Transform effect left out past the budget, after a Transform effect of that fill
@@ -3681,6 +3790,36 @@ fn each_copy_of_type_an_image_or_a_symbol_instance_carries_its_fills_shadow() {
                 let drawn = drawn.unwrap_or_else(|| panic!("{kind} {params}: {how}"));
                 assert_row_shadows(&drawn, &want, &blurs, &format!("{kind} {params}: {how}"));
             }
+        }
+    }
+}
+
+/// The copies of an object's solids carry its shadow when a Transform effect listed after both the 3D
+/// effect and the shadow makes them, and the object's effects tell what its built solids do.
+#[test]
+fn an_objects_effects_tell_whether_its_copied_solids_carry_its_shadow() {
+    let solid = || fx("threeD.extrude", json!({"depth": 10, "rotationX": 0, "rotationY": 0, "rotationZ": 0}));
+    let cast = || shadow(10.0, 0.0, 0.0);
+    let copied = || transform(json!({"moveH": 50, "copies": 1}));
+    let moved = transform(json!({"moveH": 50}));
+    let image = fx("rasterize", json!({}));
+    for (what, effects, carries) in [
+        ("the shadow after the solid", vec![solid(), cast(), copied()], true),
+        ("the shadow before the solid", vec![cast(), solid(), copied()], true),
+        ("the shadow after the copies", vec![solid(), copied(), cast()], false),
+        ("the solid after the copies", vec![cast(), copied(), solid()], false),
+        ("no copies", vec![solid(), cast(), moved], false),
+        ("an image before the copies", vec![solid(), cast(), image, copied()], false),
+        ("no solid", vec![cast(), copied()], false),
+    ] {
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+        let path = Node::path(NodeId(7), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let group = Node::group(NodeId(8), vec![Arc::new(path.clone())]);
+        for (kind, mut n) in [("a path", path), ("a group", group)] {
+            n.appearance.effects = effects.clone();
+            assert_eq!(crate::solids_may_carry_raster(&n), carries, "{kind}, {what}");
+            let built = crate::solid_art(&n).is_some_and(|art| crate::finish_solids(None, art).1.is_some());
+            assert_eq!(built, carries, "{kind}, {what}: the built solids");
         }
     }
 }

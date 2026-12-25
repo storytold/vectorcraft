@@ -614,6 +614,28 @@ fn live_squares() -> [(&'static str, Node); 4] {
         .map(|(name, kind)| (name, Node::new(NodeId(500), kind)))
 }
 
+/// A Transform effect that doubles a blend, envelope, repeat or Intertwine group scales the shadows of
+/// the objects in it too: a square drawn from x 10 to 50 has its shadow from x 60 to 100, which also
+/// draws in a view that holds only the shadow.
+#[test]
+fn a_scaled_live_object_draws_its_members_shadow_in_a_view_of_it_alone() {
+    let shadow = fx("stylize.dropShadow", json!({"x": 25, "y": 0, "blur": 0, "opacity": 100, "mode": "normal"}));
+    for (name, mut live) in live_squares() {
+        for c in live.children_mut().into_iter().flatten() {
+            Arc::make_mut(c).appearance.effects.push(shadow.clone());
+        }
+        live.appearance.effects.push(fx("distort.transform", json!({"scaleH": 200, "scaleV": 200})));
+        let d = doc_with(Document::new(100.0, 100.0), live);
+        let img = render(&d);
+        assert!(lum(img.pixel(15, 30)) < 100, "{name}: the scaled square is drawn");
+        assert!(lum(img.pixel(90, 30)) < 100, "{name}: its scaled shadow is drawn");
+        // The view holds 85 to 95 points across and 25 to 35 down.
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+        let part = Renderer::new().render(&d, 10, 10, Affine::translate((-85.0, -25.0)), &opts);
+        assert!(lum(part.pixel(5, 5)) < 100, "{name}: the shadow is drawn in a view of it alone");
+    }
+}
+
 /// The effects of a blend, envelope, repeat or Intertwine group in an envelope draw, with Distort
 /// Appearance off and on: a drop shadow 40 points to the right shows, also in a view that holds only
 /// the shadow, where a group's shadow shows as well.
@@ -774,16 +796,12 @@ fn a_narrow_outline_view_draws_a_live_objects_clipped_member_past_the_clip() {
 }
 
 /// The same in Preview for a clipping layer whose own Preview is off, in a live object with and
-/// without a Transform effect that moves the object 20 points right. An Intertwine group draws none
-/// of its own effects.
+/// without a Transform effect that moves the object 20 points right.
 #[test]
 fn a_narrow_view_draws_a_live_objects_outlined_layer_past_its_clip() {
     for (name, live, x) in live_with_far_art(&far_outlined_layer()) {
         let d = doc_with(Document::new(800.0, 100.0), live.clone());
         assert_eq!(draws_edge_at(&d, x, false), (true, true), "{name}: the rectangle's edge at x {x}");
-        if name == "intertwine" {
-            continue;
-        }
         let mut moved = live;
         moved.appearance.effects.push(fx("distort.transform", json!({"moveH": 20})));
         let d = doc_with(Document::new(800.0, 100.0), moved);
@@ -811,9 +829,7 @@ fn a_rasterize_effect_holds_an_outlined_layers_art_past_its_clip() {
     let NodeKind::Layer { children, .. } = &mut layer.kind else { panic!("a layer") };
     children.push(content.clone());
     let containers = [("group", Node::group(NodeId(500), vec![content.clone()]), 500.0), ("layer", layer, 500.0)];
-    // An Intertwine group outside an envelope draws no Rasterize effect of its own.
-    let live = live_with_far_art(&content).into_iter().filter(|(name, ..)| *name != "intertwine");
-    for (name, holder, x) in containers.into_iter().chain(live) {
+    for (name, holder, x) in containers.into_iter().chain(live_with_far_art(&content)) {
         for moved in [0.0, 20.0] {
             let (mut holder, x) = (holder.clone(), x + moved);
             if moved > 0.0 {
@@ -2046,6 +2062,57 @@ fn each_copy_of_a_groups_or_layers_transform_effect_draws_its_own_shadow() {
         let n = if layer { d.layers[0].clone() } else { d.layers[0].children().unwrap()[0].clone() };
         let b = crate::brush_fx::cull_bounds(&d.symbol_boxes(), &n).unwrap();
         assert!((b.x1 - 70.0).abs() < 1e-9, "layer {layer}: {b:?}");
+    }
+}
+
+/// The copies that a Transform effect makes of the solids of a 3D effect each draw the drop shadow
+/// listed before the Transform effect, once: a shadow at half opacity is as dark under the object and
+/// under its copy, 50 pt down, as without the copy, whichever of the 3D effect and the shadow is
+/// listed first. This holds for a path, a group, a symbol instance and type, each in the top half of
+/// the page with its shadow, and in the art written for export.
+#[test]
+fn the_shadow_of_a_copied_solid_is_drawn_once() {
+    let solid = || fx("threeD.extrude", json!({"depth": 10, "rotationX": 0, "rotationY": 0, "rotationZ": 0}));
+    let shadow = || fx("stylize.dropShadow", json!({"x": 40, "y": 0, "blur": 0, "opacity": 50, "mode": "normal", "color": "#000000"}));
+    let copied = || fx("distort.transform", json!({"moveV": 50, "copies": 1}));
+    let square = |id: u64, r: Rect| Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let path = square(0, Rect::new(10.0, 15.0, 30.0, 35.0));
+    let members = [Rect::new(10.0, 15.0, 20.0, 35.0), Rect::new(20.0, 15.0, 30.0, 35.0)];
+    let group = Node::group(NodeId(0), members.into_iter().zip(501u64..).map(|(r, id)| Arc::new(square(id, r))).collect());
+    let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::translate((20.0, 25.0)) });
+    let style = CharStyle { size: 24.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let text = Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(5.0, 35.0), "II", style))));
+    for (what, n) in [("a path", path), ("a group", group), ("an instance", instance), ("type", text)] {
+        let made = |effects: Vec<Effect>| {
+            let mut d = Document::new(100.0, 100.0);
+            d.raise_next_id(1000);
+            let art = square(500, Rect::new(-10.0, -10.0, 10.0, 10.0));
+            d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+            let mut n = n.clone();
+            n.appearance.effects = effects;
+            doc_with(d, n)
+        };
+        for solid_first in [true, false] {
+            let what = format!("{what}, the solid first {solid_first}");
+            let two = if solid_first { [solid(), shadow()] } else { [shadow(), solid()] };
+            let alone = render(&made(two.to_vec()));
+            let with_copy = made(two.into_iter().chain([copied()]).collect());
+            let (canvas, exported) = (render(&with_copy), render(&vectorcraft_effects::bake_document(&with_copy).unwrap()));
+            let mut shaded = 0;
+            for (x, y) in (0..50).flat_map(|y| (0..100).map(move |x| (x, y))) {
+                let want = alone.pixel(x, y);
+                // Half black on the white page, inside the shadow.
+                shaded += usize::from((120..=136).contains(&want[0]));
+                for (drawn, img) in [("the canvas", &canvas), ("the export", &exported)] {
+                    for down in [0, 50] {
+                        let got = img.pixel(x, y + down);
+                        // A second shadow would be 64 levels darker; the edges of type can differ by less.
+                        assert!(got[0].abs_diff(want[0]) <= 32, "{what}, {drawn} at {x}, {}: {got:?}, not {want:?}", y + down);
+                    }
+                }
+            }
+            assert!(shaded >= 20, "{what}: {shaded} pixels in the shadow alone");
+        }
     }
 }
 

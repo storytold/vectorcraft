@@ -32,6 +32,8 @@ struct Harness {
     shapes: Vec<egui::epaint::ClippedShape>,
     /// The window each frame is drawn in.
     screen: Rect,
+    /// Held by a window from [`settled`], whose runs a test counts.
+    _steady: Option<crate::testing::SteadyInputs>,
 }
 
 impl Harness {
@@ -41,7 +43,7 @@ impl Harness {
         app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
         let ctx = crate::testing::ui_context();
         ctx.enable_accesskit();
-        let mut h = Self { app, ctx, time: 0.0, nodes: Vec::new(), focus: None, shapes: Vec::new(), screen: SCREEN };
+        let mut h = Self { app, ctx, time: 0.0, nodes: Vec::new(), focus: None, shapes: Vec::new(), screen: SCREEN, _steady: None };
         h.frames(3);
         h
     }
@@ -710,6 +712,39 @@ fn window_panels_peek_rejects_what_it_cannot_show_and_changes_nothing() {
     h.app.ui.screen_mode = 0;
 }
 
+/// In full screen Shift+Tab shows the docked panels on both sides of the canvas and leaves the Tools panel hidden, with
+/// its place kept. The Tools panel shows while its window edge is revealed, and Tab shows everything.
+#[test]
+fn shift_tab_in_full_screen_shows_the_panels_without_the_tools_panel() {
+    const TOOLS: &str = crate::toolbar::TOOLS;
+    let mut h = Harness::new();
+    h.app.run("window.panel.dock", json!({"panel": "layers", "column": true, "side": "Start"})).unwrap();
+    h.app.run("view.screenMode", json!({"mode": 2})).unwrap();
+    h.frames(3);
+    let layout = h.layout();
+    let canvas = h.canvas();
+    let shown = |h: &Harness| ["layers", "properties", TOOLS].map(|panel| (column_rect(&h.app, panel).is_some(), panel_body_shown(&h.app, panel)));
+    let toggle = |h: &mut Harness, toggle: ChromeToggle| {
+        request_chrome_toggle(&h.ctx, ViewportId::ROOT, toggle);
+        h.frames(3);
+    };
+    assert_eq!(shown(&h), [(false, false); 3], "full screen shows the canvas alone");
+
+    toggle(&mut h, ChromeToggle::PanelsKeepTools);
+    assert_eq!(shown(&h), [(true, true), (true, true), (false, false)], "the panels show and the Tools panel does not");
+    assert_eq!(h.canvas(), canvas, "the panels lie over the canvas");
+    assert_eq!(h.layout(), layout, "the Tools panel keeps its place");
+    toggle(&mut h, ChromeToggle::Reveal(Some(craft::ui::runtime::env::RevealEdge::Start)));
+    assert_eq!(shown(&h), [(true, true); 3], "the revealed edge shows its Tools panel too");
+    toggle(&mut h, ChromeToggle::Reveal(None));
+    assert_eq!(shown(&h), [(true, true), (true, true), (false, false)], "the Tools panel hides again");
+    toggle(&mut h, ChromeToggle::PanelsKeepTools);
+    assert_eq!(shown(&h), [(false, false); 3], "the second Shift+Tab hides the panels");
+
+    toggle(&mut h, ChromeToggle::Panels);
+    assert_eq!(shown(&h), [(true, true); 3], "Tab shows the Tools panel with the others");
+}
+
 #[test]
 fn edge_panels_are_the_docked_panels_on_each_side_of_the_canvas() {
     let layout = default_workspace(&[]).layout().clone();
@@ -860,6 +895,24 @@ fn painted_text(h: &Harness, matches: impl Fn(&str) -> bool) -> Option<(Rect, Re
         egui::Shape::Text(t) if matches(t.galley.text()) => Some((transform * t.galley.rect.translate(t.pos.to_vec2()), clip)),
         _ => None,
     })
+}
+
+/// Where `label` is painted as the caption of a field in the last frame, with the clip it is painted in: the text a colon
+/// follows. The colon is a text of its own.
+fn painted_caption(h: &Harness, label: &str) -> Option<(Rect, Rect)> {
+    let texts: Vec<_> = crate::tests_labels::painted_shapes(&h.shapes)
+        .into_iter()
+        .filter_map(|(shape, transform, clip)| match shape {
+            egui::Shape::Text(t) => Some((t.galley.text().to_owned(), transform * t.galley.rect.translate(t.pos.to_vec2()), clip)),
+            _ => None,
+        })
+        .collect();
+    let colon_after = |caption: &Rect| {
+        texts
+            .iter()
+            .any(|(text, colon, _)| text == ":" && caption.y_range().contains(colon.center().y) && (colon.left() - caption.right()).abs() < 1.0)
+    };
+    texts.iter().find(|(text, rect, _)| text == label && colon_after(rect)).map(|(_, rect, clip)| (*rect, *clip))
 }
 
 /// The Tabs, Paragraph and Links flyouts are tall enough for their empty states. In German, whose messages
@@ -2039,6 +2092,38 @@ fn an_icon_flyout_opened_by_a_click_leaves_the_keys_to_the_canvas() {
     }
 }
 
+/// Each Tab hides or shows the panels while a document is open, also after it closed the flyout of a clicked icon and
+/// after it brought a floating panel back: neither the icon nor the floating panel keeps the key.
+#[test]
+fn every_tab_hides_or_shows_the_panels_after_a_flyout_or_a_floating_panel() {
+    let toggles = |h: &mut Harness, case: &str| {
+        let mut shown = panels_shown(&h.app);
+        assert!(shown, "{case}: the panels show first");
+        for press in 1..=6 {
+            h.press(egui::Key::Tab, egui::Modifiers::NONE);
+            h.frames(3);
+            let now = panels_shown(&h.app);
+            assert_ne!(now, shown, "{case}: Tab {press} hides or shows the panels, with the focus on {:?}", h.focused_node());
+            shown = now;
+        }
+    };
+
+    let mut h = Harness::new();
+    h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
+    h.frames(1);
+    h.click(h.icon("transform").expect("the Transform icon").center());
+    h.frames(3);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("transform"), "the icon opens its flyout");
+    toggles(&mut h, "an open flyout");
+
+    let mut h = Harness::new();
+    h.app.run("window.panel.float", json!({"panel": "swatches"})).unwrap();
+    h.frames(3);
+    h.click(h.tab("swatches").expect("the floating Swatches tab").center());
+    h.frames(3);
+    toggles(&mut h, "a floating panel");
+}
+
 /// A panel the Window menu floats opens tall enough for its content: every control of Asset Export
 /// and Fold Lines, every Image Trace control down to the top of its Advanced section, and every
 /// control 3D and Materials shows for an extruded object, lies between the body's top and bottom,
@@ -2118,22 +2203,25 @@ fn the_three_d_panel_opens_large_enough_for_its_lighting_page() {
     h.click(pos2((tab.x0 + tab.x1) as f32 / 2.0, (tab.y0 + tab.y1) as f32 / 2.0));
     h.frames(3);
     // What is painted, against its clip: the accessibility bounds are clipped to the scroll area.
-    let text = |label: &str| {
-        let (text, clip) = painted_text(&h, |text| text == label).unwrap_or_else(|| panic!("{label} is painted"));
+    let whole = |label: &str, painted: Option<(Rect, Rect)>| {
+        let (text, clip) = painted.unwrap_or_else(|| panic!("{label} is painted"));
         assert!(clip.expand(0.5).contains_rect(text), "{label} at {text:?} is cut off at {clip:?}");
         text
     };
     for label in ["Move Light to Back", "Shadows", "Export 3D Object"] {
-        text(label);
+        whole(label, painted_text(&h, |text| text == label));
     }
+    // Other panels have a Height field too.
+    let window = floating_window(&h.layout(), "threeD").expect("the panel floats").rect;
     for label in ["Intensity", "Rotation", "Height", "Softness", "Ambient Light"] {
-        // With its colon, as the Rotation tab has the same name.
-        let caption = text(&format!("{label}:"));
+        // The caption, as the Rotation tab has the same name.
+        let caption = whole(label, painted_caption(&h, label));
         let field = h
             .nodes
             .iter()
-            .find(|(_, node)| node.role() == egui::accesskit::Role::SpinButton && node.label() == Some(label))
-            .and_then(|(_, node)| node.bounds())
+            .filter(|(_, node)| node.role() == egui::accesskit::Role::SpinButton && node.label() == Some(label))
+            .filter_map(|(_, node)| node.bounds())
+            .find(|field| window.contains(pos2(field.x0 as f32, field.y0 as f32)))
             .unwrap_or_else(|| panic!("{label} has a number field"));
         let line = field.y0 as f32..=field.y1 as f32;
         assert!(line.contains(&caption.center().y), "{label} at {caption:?} is on the line of its field {field:?}");
@@ -3022,12 +3110,10 @@ fn dock_runs_in(h: &mut Harness, frames: impl FnOnce(&mut Harness)) -> [u64; 2] 
 }
 
 /// A window with the default workspace after the installed fonts' scan and its first frames, with nothing left to
-/// settle.
+/// settle. While it lasts, no other test's plug-in or font runs the docked columns ([`crate::testing::steady_inputs`]).
 fn settled() -> Harness {
     let mut h = Harness::new();
-    // The scan of the installed fonts, which the app starts, changes the fonts' generation when it ends, and the docked
-    // columns' versions hold that generation: wait for it, or a counted frame that it ends in runs the columns.
-    vectorcraft_text::FontDb::global().family_list();
+    h._steady = Some(crate::testing::steady_inputs());
     h.frames(10);
     h
 }

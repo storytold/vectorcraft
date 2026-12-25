@@ -82,7 +82,7 @@ pub use context::{
     DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, box_handle_side, in_isolation,
     nudge_step, ordinary_isolation,
 };
-pub use cursor::Cursor;
+pub use cursor::{Cursor, TipRing};
 pub(crate) use input::PressCmd;
 pub use input::{Action, Mods, PenPose, PointerEvent, PointerKind, ToolKey};
 pub use kept_patterns::KeptPatterns;
@@ -173,6 +173,12 @@ pub struct HoverTarget {
 pub trait Tool: Send {
     fn id(&self) -> &'static str;
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action>;
+    /// The press `ev`, made on the document `shown` while an edit the press entered (a length typed in a panel) has
+    /// already made it `now`. The selection tools, Free Transform, Magic Wand and Eyedropper pick from `shown`, where the
+    /// press was aimed, and drag the art as it is `now`. Other tools press on the document as it is now.
+    fn press_shown(&mut self, _shown: &ToolContext, now: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        self.pointer(now, ev)
+    }
     /// Cmd/Ctrl was released during the current press.
     fn pointer_cmd_released(&mut self) {}
     fn key(&mut self, _cx: &ToolContext, _key: ToolKey, _mods: Mods) -> Vec<Action> {
@@ -294,6 +300,11 @@ pub trait Tool: Send {
     /// in (none for a path of one point), while the tool draws one: the Quick Pen toolbar sits
     /// beside it.
     fn drawing_end(&self, _cx: &ToolContext) -> Option<(Point, Option<Vec2>)> {
+        None
+    }
+    /// The outline of the tool's brush tip while its center is at the pointer. The canvas shows it
+    /// as part of the pointer, so the tool does not also draw it in [`Self::overlays`].
+    fn pointer_ring(&self, _cx: &ToolContext) -> Option<TipRing> {
         None
     }
     /// Does the tool want typed text (Type tool editing)? Single-key shortcuts are suppressed.
@@ -1173,6 +1184,12 @@ mod cursor_tests {
             ("symbolScreener", Cursor::SymbolScreener),
             ("symbolStyler", Cursor::SymbolStyler),
             ("mesh", Cursor::MeshAdd),
+            ("lineSegment", Cursor::LineSegment),
+            ("arc", Cursor::Arc),
+            (three_point_arc::ID, Cursor::ThreePointArc),
+            ("spiral", Cursor::Spiral),
+            ("rectangularGrid", Cursor::RectangularGrid),
+            ("polarGrid", Cursor::PolarGrid),
         ] {
             assert_eq!(cursor_of(id), c, "{id}");
             assert_eq!(c.precise(), Cursor::Crosshair, "{id}");

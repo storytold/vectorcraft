@@ -770,6 +770,56 @@ fn a_clipping_paths_copies_scale_their_strokes_alike_on_the_canvas_and_in_an_exp
     }
 }
 
+/// The fill of a clipping path takes the path's 6 pt stroke for an Outline Stroke effect when a
+/// Transform effect with Scale Strokes & Effects on copies it too, and its pieces hold no strokes.
+#[test]
+fn a_clipping_paths_copied_fill_covers_the_region_that_outline_stroke_gives() {
+    for (what, mut clip) in painted_clips() {
+        clip.appearance.stroke_mut().unwrap().width = 6.0;
+        clip.appearance.effects.push(fx("path.outlineStroke", json!({})));
+        clip.appearance.effects.push(fx("distort.transform", json!({"moveH": 200, "copies": 1, "strokes": true})));
+        let region = bounds(&clip);
+        assert!(near_rect(region, Rect::new(47.0, 47.0, 353.0, 153.0)), "{what}: {region:?}");
+        let mut d = Document::new(400.0, 400.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, clip_group(2, clip.clone())).unwrap();
+        let baked = baked_clip(&d);
+        assert!(near_rect(bounds(&baked), region), "{what}: the exported region is {:?}, want {region:?}", bounds(&baked));
+        let fill = baked.clip_paint().fill.unwrap();
+        assert!(stroke_widths(&fill).is_empty(), "{what}: {fill:?}");
+        let fill = fill.geometric_bounds().unwrap();
+        assert!(near_rect(fill, region), "{what}: the fill covers {fill:?}, the region is {region:?}");
+    }
+}
+
+/// The stroke that an Outline Stroke effect on a clipping path's fill takes adds no shape of its own
+/// to the region of a scaled path: the gap between the fill's outline and an inset stroke stays out.
+#[test]
+fn the_stroke_that_a_clipping_paths_fill_outlines_adds_nothing_to_the_region() {
+    for (what, mut clip) in painted_clips() {
+        clip.appearance.effects.push(fx("distort.transform", json!({"scaleH": 200, "scaleV": 200, "strokes": true})));
+        clip.appearance.fill_mut().unwrap().effects.push(fx("path.outlineStroke", json!({})));
+        let stroke = clip.appearance.stroke_mut().unwrap();
+        stroke.width = 6.0;
+        stroke.effects.push(fx("path.offsetPath", json!({"offset": -20})));
+        let (region, rule) = clip_outline(&clip).unwrap();
+        let holds = |x: f64| {
+            let winding = region.winding(craft_geom::Point::new(x, 100.0));
+            if rule == craft_geom::FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 }
+        };
+        // The scaled square's left edge is at 0: the 12 pt outline is around it. Scale Strokes & Effects
+        // doubles the inset as well, so the stroke's path starts at 40.
+        for (x, inside) in [(-9.0, false), (-3.0, true), (3.0, true), (13.0, false), (37.0, false), (43.0, true), (100.0, true)] {
+            assert_eq!(holds(x), inside, "{what}: at {x}");
+        }
+        let mut d = Document::new(400.0, 400.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, clip_group(2, clip)).unwrap();
+        let stroke = baked_clip(&d).clip_paint().stroke.and_then(|n| n.geometric_bounds()).unwrap();
+        assert!(same_box(stroke, Rect::new(40.0, 40.0, 160.0, 160.0)), "{what}: the exported stroke {stroke:?}");
+    }
+}
+
 /// A stroke whose own Transform effect scales it follows the copies that the clipping path's
 /// Transform effect makes to the same places on the canvas and in an export.
 #[test]
@@ -1596,6 +1646,39 @@ fn print_outlines_of_clipping_type_keep_the_stroke_that_outline_stroke_takes() {
             extent(&n)
         });
         assert_extent(art, runs, case);
+    }
+}
+
+/// The fill of clipping type with an Outline Stroke effect without a width covers the region the
+/// type clips to, 6 pt strokes here, or 1 pt for type placed unevenly, on the canvas and in an export.
+#[test]
+fn the_fill_of_clipping_type_covers_the_region_that_outline_stroke_gives() {
+    let mut even = painted_type(4, true, true);
+    if let NodeKind::Text(t) = &mut even.kind {
+        t.runs[0].style.stroke_width = 6.0;
+    }
+    let letters = bounds(&even);
+    even.appearance.effects.push(fx("path.outlineStroke", json!({})));
+    assert!(bounds(&even).width() > letters.width() + 5.0, "the region takes the 6 pt strokes");
+    let mut uneven = even.clone();
+    if let NodeKind::Text(t) = &mut uneven.kind {
+        t.xf = craft_geom::Affine::scale_non_uniform(1.0, 1.5) * t.xf;
+    }
+    for (case, text) in [("even", even), ("uneven", uneven)] {
+        let region = bounds(&text);
+        let fill = text.clip_paint().fill.unwrap();
+        let drawn = crate::reshape::reshape(None, &fill, None).unwrap();
+        assert!(paints(&drawn, true) && !paints(&drawn, false), "{case}: only the fill paints: {drawn:?}");
+        let drawn = drawn.geometric_bounds().unwrap();
+        assert!(near_rect(drawn, region), "{case}: the fill covers {drawn:?}, the region is {region:?}");
+
+        let mut doc = Document::new(400.0, 400.0);
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, clip_group(2, text)).unwrap();
+        let baked = bake_document(&doc).unwrap();
+        let (exported, fill, ..) = painted_clip(&baked.layers[0]).unwrap();
+        assert!(near_rect(exported, region), "{case}: the exported region is {exported:?}, want {region:?}");
+        assert!(near_rect(fill.unwrap(), region), "{case}: the exported fill covers {fill:?}, the region is {region:?}");
     }
 }
 

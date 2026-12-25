@@ -34,6 +34,7 @@ use vectorcraft_doc::{Appearance, CanvasKind, ColorMode, Document, Node, NodeId,
 
 use super::textstyles::StyleAttrs;
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, color_value, has_doc, ids_param, index_opt, ok, point_param, str_param};
+use crate::history::Holds;
 use crate::{Clipboard, DocState};
 
 /// The extension of a library file.
@@ -1300,7 +1301,8 @@ fn put_item(lib: &mut Library, item: Item, given: Option<&str>, place: &Placemen
             let list = if para { &mut lib.para_styles } else { &mut lib.char_styles };
             let chars = if para { &style.chars } else { &style.attrs };
             let same = |o: &&mut LibraryStyle| {
-                let attrs = o.def.attrs == style.attrs && o.def.char_attrs == style.chars;
+                let same_style = super::textstyles::same_style;
+                let attrs = same_style(para, &o.def.attrs, &style.attrs) && same_style(false, &o.def.char_attrs, &style.chars);
                 attrs && (o.data.is_empty() || same_style_patterns(chars, &o.data, &data))
             };
             if let Some(old) = list.iter_mut().find(same) {
@@ -2050,14 +2052,23 @@ fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Resul
 }
 
 /// Run `f`'s commands as one undo step, or as part of the step of an undo group open in the active
-/// document, and undo them together when it fails ([`Session::begin_undo_scope`]).
+/// document, and undo them together when it fails ([`Session::begin_undo_scope`]). The history lets no
+/// step go until the scope has ended, so a failure at the step limit or the memory budget leaves the
+/// oldest steps in place.
 pub(crate) fn in_one_step<T>(s: &mut Session, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
     let scope = s.begin_undo_scope();
-    let r = f(s);
+    let mark = scope.as_ref().and_then(|scope| s.document_mut(scope.uid)).map(|st| (st.uid, st.history.mark()));
+    // A panic ends the scope too, so that later edits do not join its step.
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(s)));
     if let Some(scope) = scope {
-        s.end_undo_scope(scope, r.is_err());
+        s.end_undo_scope(scope, !matches!(r, Ok(Ok(_))));
     }
-    r
+    if let Some((uid, mark)) = mark
+        && let Some(st) = s.document_mut(uid)
+    {
+        st.history.release(&mark, Holds::new(&st.doc, st.interaction.as_ref(), st.undo_group.as_ref()));
+    }
+    r.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 fn remove_item(s: &mut Session, p: &Value) -> Result<Value> {

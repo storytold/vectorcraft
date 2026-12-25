@@ -673,26 +673,30 @@ fn a_cmyk_document_s_flattened_gradient_has_cmyk_stops() {
     assert!(!grads.is_empty());
     assert!(grads.iter().flat_map(|g| &g.gradient.stops).all(|st| matches!(st.color, Color::Cmyk { .. })));
     assert!(changed(&before, &picture(&s)) < 0.01);
-    // Black ink from 0% to 100% at half opacity: every stop is black ink alone.
-    let mut s = Session::new();
-    run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
-    let g = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#000000");
-    let stops = json!([{"offset": 0, "color": {"c": 0, "m": 0, "y": 0, "k": 0}}, {"offset": 1, "color": {"c": 0, "m": 0, "y": 0, "k": 100}}]);
-    run(&mut s, "paint.setFill", json!({"ids": [g], "gradient": {"kind": "linear", "stops": stops}}));
-    run(&mut s, "transparency.set", json!({"ids": [g], "opacity": 50}));
-    let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
-    assert_eq!(rasterized, 0);
-    let [grad] = &region_gradients(&s, ids[0])[..] else { panic!("one gradient region") };
-    assert!(!grad.gradient.stops.is_empty());
-    let (mut smallest, mut largest) = (f32::INFINITY, f32::NEG_INFINITY);
-    for st in &grad.gradient.stops {
-        let Color::Cmyk { c, m, y, k } = st.color else { panic!("a CMYK stop: {:?}", st.color) };
-        assert!(c.max(m).max(y) < 1e-3 && k <= 0.5 + 1e-3, "{:?}", st.color);
-        smallest = smallest.min(k);
-        largest = largest.max(k);
+    // Black ink from 0% to 100% at half opacity: every stop is black ink alone, also around a
+    // midpoint moved off center.
+    for midpoint in [0.5, 0.25] {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
+        let g = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#000000");
+        let (white, black) = (json!({"c": 0, "m": 0, "y": 0, "k": 0}), json!({"c": 0, "m": 0, "y": 0, "k": 100}));
+        let stops = json!([{"offset": 0, "midpoint": midpoint, "color": white}, {"offset": 1, "color": black}]);
+        run(&mut s, "paint.setFill", json!({"ids": [g], "gradient": {"kind": "linear", "stops": stops}}));
+        run(&mut s, "transparency.set", json!({"ids": [g], "opacity": 50}));
+        let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
+        assert_eq!(rasterized, 0);
+        let [grad] = &region_gradients(&s, ids[0])[..] else { panic!("one gradient region") };
+        assert!(!grad.gradient.stops.is_empty());
+        let (mut smallest, mut largest) = (f32::INFINITY, f32::NEG_INFINITY);
+        for st in &grad.gradient.stops {
+            let Color::Cmyk { c, m, y, k } = st.color else { panic!("a CMYK stop: {:?}", st.color) };
+            assert!(c.max(m).max(y) < 1e-3 && k <= 0.5 + 1e-3, "midpoint {midpoint}: {:?}", st.color);
+            smallest = smallest.min(k);
+            largest = largest.max(k);
+        }
+        assert!(largest >= 0.45, "largest K: {largest}");
+        assert!(smallest <= 0.05, "smallest K: {smallest}");
     }
-    assert!(largest >= 0.45, "largest K: {largest}");
-    assert!(smallest <= 0.05, "smallest K: {smallest}");
 }
 
 /// A rasterized area is stored as a PNG written with fast compression: its zlib header (RFC 1950)
@@ -1020,6 +1024,47 @@ fn flattened_areas_that_meet_inside_a_pixel_show_no_paper() {
         for (x, y) in [(18.5, 100.5), (181.5, 100.5), (100.5, 18.5), (100.5, 181.5)] {
             assert_eq!(pixel(&after, Point::new(x, y)), [255, 255, 255], "{what}: outside at {x}, {y}");
         }
+    }
+}
+
+/// A see-through picture flattened at its own resolution keeps its pixels, also where its image
+/// reaches under opaque art to its left or above it.
+#[test]
+fn a_flattened_picture_beside_opaque_art_keeps_its_pixels() {
+    let _settings = settings_lock();
+    // A checkerboard at 150 ppi, partly under the opaque art, which ends at 40 pt.
+    let board = image::RgbImage::from_fn(40, 40, |x, y| image::Rgb([if (x + y) % 2 == 0 { 255 } else { 0 }; 3]));
+    let mut png = std::io::Cursor::new(vec![]);
+    board.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let (at, px, end) = (35.2, 0.48, 40.0);
+    let size = 40.0 * px;
+    for ((w, h), clip) in [(end, 100.0), (100.0, end)].into_iter().flat_map(|cover| [(cover, false), (cover, true)]) {
+        let what = format!("beside {w} by {h}, clip {clip}");
+        let mut s = session();
+        let data = vectorcraft_format::base64_encode(png.get_ref());
+        let placed = run(&mut s, "file.place", json!({"name": "board.png", "dataBase64": data, "rect": [at, at, size, size]}));
+        let picture = placed["ids"][0].as_u64().unwrap();
+        run(&mut s, "transparency.set", json!({"ids": [picture], "opacity": 50}));
+        let cover = rect(&mut s, 0.0, 0.0, w, h, "#2060c0");
+        let options = json!({"ids": [picture, cover], "lineArtPpi": 150, "gradientPpi": 150, "clipComplexRegions": clip});
+        let (ids, vector, rasterized) = flatten(&mut s, options);
+        assert_eq!((ids.len(), vector, rasterized), (1, 1, 1), "{what}");
+        let mut images = vec![];
+        node(&s, ids[0]).walk(&mut |c| {
+            if let NodeKind::Image(im) = &c.kind {
+                images.push((im.key.clone(), im.xf));
+            }
+        });
+        let [(key, xf)] = &images[..] else { panic!("{what}: one image: {images:?}") };
+        let img = image::load_from_memory(&s.doc().unwrap().doc.images[key].bytes).unwrap().to_rgb8();
+        // At half opacity over white, black and white squares are 127 or 128 apart. The pixels on
+        // the edges of the picture and of the opaque art are left out.
+        let inside = Rect::new(end + px, end + px, at + size - px, at + size - px);
+        let shown = |x: u32, y: u32| inside.contains(*xf * Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5)).then(|| img.get_pixel(x, y).0[0]);
+        let pairs = (0..img.height()).flat_map(|y| (1..img.width()).map(move |x| (x, y)));
+        let steps: Vec<u8> = pairs.filter_map(|(x, y)| Some(shown(x - 1, y)?.abs_diff(shown(x, y)?))).collect();
+        assert!(steps.len() > 500, "{what}: {} pairs", steps.len());
+        assert!(steps.iter().all(|step| *step >= 120), "{what}: {:?}", steps.iter().min());
     }
 }
 

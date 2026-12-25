@@ -360,6 +360,9 @@ pub struct Renderer {
     /// Address of the knockout-group element being drawn as its knockout shape: at full object
     /// opacity and without its opacity mask (see [`Self::draw_knockout`]); 0 = none.
     shape_of: usize,
+    /// Address of the knockout-group element being drawn over transparency, where its own blend
+    /// mode has nothing to blend with (see [`Self::knockout_apart`]); 0 = none.
+    apart_of: usize,
     /// The art drawn for objects with effects that apply through it (see `fx::has_object_fx`).
     fx_arts: FrameCache<usize, FxArtEntry>,
     /// Whether the art in `fx_arts` and `measured` was made with [`RenderOptions::three_d_draft`]:
@@ -399,8 +402,10 @@ pub struct Renderer {
     /// allocation (not its contents) alive.
     three_d_bounds: PtrMap<usize, ThreeDArt>,
     /// By the art's address, the art made with one of its object's Transform effects left out past
-    /// the effect budget, held weakly, and the object's raster effects as they are drawn around it
-    /// ([`effects::drawn_outer_effects`]). Entries whose art is gone go when another is added.
+    /// the effect budget, or of a 3D effect whose copies carry the object's raster effects, held
+    /// weakly, and the object's raster effects as they are drawn around it
+    /// ([`effects::drawn_outer_effects`], [`effects::finish_solids`]). Entries whose art is gone go
+    /// when another is added.
     drawn_effects: PtrMap<usize, (std::sync::Weak<Node>, Vec<vectorcraft_doc::Effect>)>,
     /// How many entries `three_d_bounds` kept when it last let go of the art no longer held: it
     /// does so again when it holds twice as many.
@@ -615,8 +620,8 @@ mod view_items;
 
 pub use bounds::{
     drawn_bounds, drawn_bounds_with, drawn_bounds_with_brush_art, drawn_outline, drawn_outlines, effect_bounds, effect_bounds_without_brush_art,
-    effect_source_bounds, output_bounds, painted_bounds, painted_bounds_with, rasterize_bounds, rasterize_bounds_with, rasterize_stage,
-    rasterizes_in,
+    effect_source_bounds, export_bounds, output_bounds, painted_bounds, painted_bounds_with, rasterize_bounds, rasterize_bounds_with,
+    rasterize_stage, rasterizes_in,
 };
 pub use frame::FrameStats;
 use frame::{

@@ -3003,6 +3003,30 @@ fn a_click_on_turned_blend_key_type_puts_the_caret_where_it_is_drawn() {
     }
 }
 
+/// Text dropped on type that is a blend key, drawn a quarter turn from where it is stored, goes in at the character
+/// drawn under the pointer, and its caret lies across the turned line, through the pointer.
+#[test]
+fn text_dropped_on_turned_blend_key_type_goes_in_where_it_is_drawn() {
+    let mut d = Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    let mut t = TextObject::point(Point::new(50.0, 106.0), "Hello", CharStyle { size: 20.0, ..Default::default() });
+    // Centered on (100, 100).
+    t.cached_bounds = Some(Rect::new(0.0, -16.0, 100.0, 4.0));
+    let m = crate::testutil::add_turned_blend_key(&mut d, Node::new(id, NodeKind::Text(Box::new(t))));
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let mut places = TypePlaces::default();
+    for byte in [1, 4] {
+        let at = m * caret_at(&c, id, byte);
+        let place = places.at(&c, at).expect("type under the pointer");
+        assert_eq!((place.id, place.byte), (id, byte));
+        let (top, bottom) = place.caret.expect("the caret is drawn");
+        assert!((top.y - bottom.y).abs() < 1e-3 && (top.x - bottom.x).abs() > 1.0, "a level caret: {top:?} {bottom:?}");
+        assert!(top.midpoint(bottom).distance(at) < 0.2, "the caret of byte {byte} is at the pointer");
+    }
+    assert_eq!(places.at(&c, Point::new(400.0, 400.0)), None, "no type under the pointer");
+}
+
 /// The question a click asked → its token and fields.
 fn asked(acts: &[Action]) -> (u64, Value) {
     match acts {

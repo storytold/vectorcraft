@@ -118,6 +118,18 @@ fn an_object_type_applies_its_effect_then_changes_it_in_place() {
     assert_eq!(undo_len(&app), history);
 }
 
+/// In a panel too narrow for the four object types, the More tabs menu applies the type that does not fit.
+#[test]
+fn the_more_tabs_menu_applies_an_object_type_that_does_not_fit() {
+    let mut app = app();
+    set_type(&mut app, "extrude").unwrap();
+    let history = undo_len(&app);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    panel.pick_hidden_tab("Inflate");
+    assert_eq!(effect(&panel.app()).0, "threeD.inflate");
+    assert_eq!(undo_len(&panel.app()), history + 1);
+}
+
 /// The ids of the effects of objects `ids`, in order.
 fn effect_ids(app: &VectorcraftApp, ids: &[u64]) -> Vec<Vec<String>> {
     let st = app.session.active().unwrap();
@@ -149,6 +161,46 @@ fn an_object_type_reaches_every_selected_object_in_one_undo_step() {
     let history = undo_len(&app);
     set_type(&mut app, "extrude").unwrap();
     assert_eq!(undo_len(&app), history);
+}
+
+/// The strip shows the first selected object's type. While the types differ, a pick of that type, on the strip or in the
+/// More tabs menu, applies it to every selected object as one undo step; once they agree, it records nothing.
+#[test]
+fn a_pick_of_the_type_shown_applies_it_to_a_mixed_selection() {
+    use craft::ui::contract::Role;
+    let mut app = app();
+    let a = app.session.active().unwrap().selection.objects[0].0;
+    set_type(&mut app, "extrude").unwrap();
+    let b = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.revolve", "item": null})).unwrap();
+    let c = app.run("shape.rectangle", json!({"x": 100, "y": 250, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a, b, c]})).unwrap();
+    let mixed = effect_ids(&app, &[a, b, c]);
+    let all = |id: &str| vec![vec![id.to_string()]; 3];
+    let history = undo_len(&app);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    assert_eq!(effect_ids(&panel.app(), &[a, b, c]), mixed, "showing the panel applies nothing");
+    assert_eq!(undo_len(&panel.app()), history);
+
+    panel.click_role("Extrude", Role::TAB);
+    assert_eq!(effect_ids(&panel.app(), &[a, b, c]), all("threeD.extrude"), "a click on the tab shown applies it");
+    assert_eq!(undo_len(&panel.app()), history + 1);
+    panel.click_role("Extrude", Role::TAB);
+    assert_eq!(undo_len(&panel.app()), history + 1, "every object already has the type");
+
+    panel.app().run("edit.undo", json!({})).unwrap();
+    // Narrows the strip until it has a More tabs menu.
+    panel.pick_hidden_tab("Inflate");
+    assert_eq!(effect_ids(&panel.app(), &[a, b, c]), all("threeD.inflate"));
+    panel.app().run("edit.undo", json!({})).unwrap();
+    panel.app().run("select.set", json!({"ids": [a, b, c]})).unwrap();
+    panel.frame();
+    assert_eq!(effect_ids(&panel.app(), &[a, b, c]), mixed);
+    panel.click("More tabs");
+    panel.frame();
+    panel.click_menu_item("Extrude");
+    assert_eq!(effect_ids(&panel.app(), &[a, b, c]), all("threeD.extrude"), "the menu's row of the tab shown applies it");
+    assert_eq!(undo_len(&panel.app()), history + 1);
 }
 
 #[test]
@@ -946,6 +998,151 @@ fn art_can_be_added_as_a_graphic_before_any_3d_effect() {
     let id = app.session.active().unwrap().selection.objects[0];
     assert!(matches!(app.session.active().unwrap().doc.node(id).unwrap().kind, vectorcraft_doc::NodeKind::Path { .. }));
     assert!(painted_text(&mut app, show).contains("Add as Single Graphic"));
+}
+
+fn symbols(app: &VectorcraftApp) -> Vec<String> {
+    app.session.active().unwrap().doc.symbols.iter().map(|symbol| symbol.name.clone()).collect()
+}
+
+/// Answers Yes to the open delete question.
+fn answer_yes(panel: &mut crate::tests::panel_harness::Panel) {
+    let ctx = panel.ctx().clone();
+    {
+        let mut app = panel.app();
+        let host = app.dialogs().expect("a window");
+        let id = host.with(|h| h.open_dialogs()).last().expect("a delete question").id;
+        host.with(|h| {
+            h.set_json_field(&ctx, id, "choice", json!(craft::ui::dialog::PromptChoice::Proceed)).unwrap();
+            h.confirm_by_id(&ctx, id)
+        });
+        crate::dialogs::host::pump(&mut app, &ctx);
+    }
+    panel.frame();
+}
+
+#[test]
+fn delete_graphic_deletes_the_selected_graphic_in_one_undo_step() {
+    let mut app = app();
+    for name in ["Logo", "Badge"] {
+        app.run("threeD.addGraphic", json!({"name": name})).unwrap();
+    }
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 2400.0));
+    panel.frame();
+    assert!(!panel.enabled("Delete Graphic"), "no graphic is selected");
+    panel.click("Logo");
+    let history = undo_len(&panel.app());
+    panel.click("Delete Graphic");
+    assert_eq!(symbols(&panel.app()), ["Logo", "Badge"], "it asks first");
+    answer_yes(&mut panel);
+    assert_eq!(symbols(&panel.app()), ["Badge"]);
+    assert_eq!(undo_len(&panel.app()), history + 1);
+    assert!(!panel.enabled("Delete Graphic"), "the selected graphic is gone");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(symbols(&panel.app()), ["Logo", "Badge"]);
+    // Another document's graphic of the same name is not selected.
+    panel.click("Badge");
+    assert!(panel.enabled("Delete Graphic"));
+    panel.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    panel.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    panel.app().run("threeD.addGraphic", json!({"name": "Badge"})).unwrap();
+    panel.frame();
+    assert!(!panel.enabled("Delete Graphic"));
+}
+
+/// The Delete key in the thumbnails asks about the selected graphic, and art added later under its
+/// name starts unselected.
+#[test]
+fn the_delete_key_deletes_the_selected_graphic() {
+    let mut app = app();
+    for name in ["Logo", "Badge"] {
+        app.run("threeD.addGraphic", json!({"name": name})).unwrap();
+    }
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 2400.0));
+    panel.frame();
+    panel.click("Logo");
+    panel.key(egui::Key::Delete, egui::Modifiers::NONE);
+    answer_yes(&mut panel);
+    assert_eq!(symbols(&panel.app()), ["Badge"]);
+    // Nothing is selected now, so the key asks about no other graphic.
+    panel.key(egui::Key::Delete, egui::Modifiers::NONE);
+    let host = panel.app().dialogs().expect("a window");
+    assert!(host.with(|h| h.open_dialogs()).is_empty());
+    panel.app().run("threeD.addGraphic", json!({"name": "Logo"})).unwrap();
+    panel.frame();
+    assert!(!panel.enabled("Delete Graphic"));
+}
+
+/// Commands can delete the selected graphic and store other art under its name before the panel is
+/// drawn again, as while it is closed. That art starts unselected.
+#[test]
+fn a_graphic_replaced_between_two_frames_starts_unselected() {
+    let mut app = app();
+    app.run("threeD.addGraphic", json!({"name": "Logo"})).unwrap();
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 2400.0));
+    panel.frame();
+    panel.click("Logo");
+    assert!(panel.enabled("Delete Graphic"));
+    // An edit that leaves the graphic alone keeps it selected.
+    panel.app().run("threeD.addGraphic", json!({"name": "Badge"})).unwrap();
+    panel.frame();
+    assert!(panel.enabled("Delete Graphic"), "Logo is still selected");
+    panel.app().run("symbol.delete", json!({"name": "Logo"})).unwrap();
+    panel.app().run("threeD.addGraphic", json!({"name": "Logo"})).unwrap();
+    panel.frame();
+    assert_eq!(symbols(&panel.app()), ["Badge", "Logo"]);
+    assert!(!panel.enabled("Delete Graphic"), "the new Logo is not the graphic that was selected");
+    // Undo takes a graphic away as well.
+    panel.click("Logo");
+    assert!(panel.enabled("Delete Graphic"));
+    panel.app().run("edit.undo", json!({})).unwrap();
+    panel.app().run("threeD.addGraphic", json!({"name": "Logo"})).unwrap();
+    panel.frame();
+    assert_eq!(symbols(&panel.app()), ["Badge", "Logo"]);
+    assert!(!panel.enabled("Delete Graphic"), "the Logo added after Undo is not the graphic that was selected");
+}
+
+#[test]
+fn a_right_click_deletes_a_graphic_without_mapping_it() {
+    let (mut app, _) = materials_app();
+    app.run("threeD.mapGraphic", json!({"symbol": "Graphic"})).unwrap();
+    let mapped = graphics(&app);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 2400.0));
+    panel.frame();
+    let history = undo_len(&panel.app());
+    panel.secondary_click("Graphic");
+    panel.click_menu_item("Delete Graphic");
+    answer_yes(&mut panel);
+    assert_eq!(symbols(&panel.app()), Vec::<String>::new());
+    assert_eq!(undo_len(&panel.app()), history + 1);
+    assert_eq!(graphics(&panel.app()), mapped, "the object keeps its place for the graphic");
+    assert!(panel.enabled("Remove Graphic"));
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(symbols(&panel.app()), ["Graphic"]);
+}
+
+#[test]
+fn switching_documents_dismisses_a_graphics_context_menu() {
+    use craft::ui::contract::Role;
+
+    let mut app = app();
+    app.run("threeD.addGraphic", json!({"name": "Logo"})).unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.run("threeD.addGraphic", json!({"name": "Logo"})).unwrap();
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 2400.0));
+    panel.frame();
+    panel.secondary_click("Logo");
+    assert!(panel.shows_role("Delete Graphic", Role::MENU_ITEM));
+    panel.app().run("window.previousDocument", json!({})).unwrap();
+    panel.frame();
+    panel.frame();
+    assert_eq!(symbols(&panel.app()), ["Logo"]);
+    assert!(!panel.shows_role("Delete Graphic", Role::MENU_ITEM), "the menu was opened on another document's graphic");
 }
 
 #[test]
@@ -1817,6 +2014,36 @@ fn the_intensity_reset_dot_sets_the_default_the_effect_draws_with() {
     assert_eq!(after[1]["intensity"].as_f64(), Some(default), "the default of a light in a list");
     assert_eq!(after[0], before[0], "the other light stays as it is");
     assert_eq!(undo_len(&panel.app()), history + 1);
+}
+
+/// The reset dots beside a light's Rotation and Height set the default the effect draws with, each click one undo step,
+/// and are clear once they have.
+#[test]
+fn the_rotation_and_height_reset_dots_set_the_defaults_the_effect_draws_with() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let mut app = app();
+    let params = json!({"lightRotation": 20.0, "lightHeight": 55.0});
+    app.run("effect.apply", json!({"effect": "threeD.revolve", "item": null, "params": params})).unwrap();
+    app.three_d.page = "lighting".into();
+    let mut panel = Panel::new(app, show);
+    // As tall as a docked panel, so the rows below the sphere are in it.
+    panel.room(crate::tests::panel_harness::ROOM);
+    panel.frame();
+    let defaults = vectorcraft_effects::default_params("threeD.revolve").unwrap();
+    for (name, key) in [("Rotation", "lightRotation"), ("Height", "lightHeight")] {
+        // A label has the reset part only while its value differs from the default.
+        let dot = |panel: &Panel| panel.part_rect_role(name, Role::LABEL, craft::behavior::PartKey::new("reset"));
+        let at = dot(&panel).unwrap_or_else(|| panic!("the {name} reset dot")).center();
+        let history = undo_len(&panel.app());
+        panel.click_at(at);
+        let (id, params) = effect(&panel.app());
+        assert_eq!(vectorcraft_effects::merged_params(&id, &params)[key].as_f64(), defaults[key].as_f64(), "{name}");
+        assert_eq!(undo_len(&panel.app()), history + 1, "{name}: one undo step");
+        panel.frame();
+        assert!(dot(&panel).is_none(), "{name} is at its default");
+    }
 }
 
 /// The rects of the controls named `name` of role `role` in the shown panel, in the tree's order.

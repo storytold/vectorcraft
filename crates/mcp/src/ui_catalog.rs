@@ -637,6 +637,18 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} turn the view about the center of the canvas to the angle the selected objects share (selectionRotation in document.inspect, 0 when they differ), so their bounding box is square to the window; returns {angle}",
     ),
     ("view.rotateReset", "Reset Rotate View", "Cmd+Shift+1", "{}"),
+    (
+        "window.applicationFrame",
+        "Application Frame",
+        "",
+        "{on?: bool} macOS desktop app: true keeps the bars, panels and documents in one window; false leaves the bars and docked panels at the edges of the screen, lets the desktop show between them and puts each document in a window of its own; the documents that floated for it go back under their tabs when it is on again, and one that floated before stays in its window; a full screen mode shows the window until it ends; without `on` it toggles; saved with the preferences; an error on other platforms and when the window is not drawn with Metal; returns the saved setting",
+    ),
+    (
+        "window.applicationBar",
+        "Application Bar",
+        "",
+        "{on?: bool} macOS desktop app: shows or hides the bar at the top of the screen while the Application Frame is off, and is an error while it is on; a full screen mode does not use the setting until it ends; without `on` it toggles; saved with the preferences; returns the saved setting",
+    ),
     ("window.control", "Control", "", "{}"),
     ("window.helpBar", "Help Bar", "", "{} toggle the tool-help strip independently of the status bar; returns the new visibility"),
     (
@@ -856,7 +868,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.panels",
         "Panels Except Tools and Control",
         "Shift+Tab",
-        "{} show/hide the dock and the floating panels (hiding them closes a panel popped out of the icon column), leaving the toolbar and the Control bar as they are; returns whether the panels show",
+        "{} show/hide the dock and the floating panels (hiding them closes a panel popped out of the icon column), leaving the toolbar and the Control bar as they are; in Full Screen Mode, show/hide the docked panels over the canvas, without the toolbar, the Control bar and the floating panels; outside Full Screen Mode, returns whether the panels show",
     ),
     (
         "window.panels.peek",
@@ -1859,7 +1871,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.pdfSummary.save",
         "Save Summary…",
         "",
-        "{path} write the Summary of the open Save PDF dialog (or PDF preset editor) to path as UTF-8 text without a byte order mark, with LF line endings, line for line as the Summary section shows it: Options and each option that differs from the preset (or the line saying none does), a blank line, then Warnings and each warning (or None.). The command reuses the last finished check when the fields, document, saved PDF and flattener presets, loaded color profiles, available fonts and file access (automation read roots) have not changed since. The command waits for a matching check still running in the background and runs its own check if there is no match. It checks again when fonts or color profiles arrive during the check, up to four checks in all, and then fails. Activating another drawing cancels the check. The dialog waits for the canceled check to end before starting another. A check canceled while it is writing pages, by this command, a changed option or a closed dialog, ends before the next one starts, so two checks never run at once. The web downloads the file under path's file name. The Summary section checks the artboards that OK would write: all of them, the range, or one page of the visible art's bounds with useArtboards: false (all the visible art when Export Selection opened the dialog). On the desktop the check runs in a background job, and Warnings lists \"Checking the document…\" until it ends. The web checks the document in line without a background job and shows the result on the next frame. Its Save Summary… button writes the same text, once the check ends, to a file picked in a save panel that suggests `<document> PDF Summary.txt` in the document's folder; the button writes nothing when a frame or an automation request leaves an option changed before the check ends (even when a later one restores it), when a command changes a saved PDF or flattener preset or activates another drawing before then, when the document then has other content than at the press, or when the check fails. The dialog stays open and the document does not change. No such dialog open, a path that is missing, empty or not a string, a path outside the automation write roots and a failed document.pdfSettings are errors that write nothing; a failed write is an error → {path, bytes}",
+        "{path} write the Summary of the open Save PDF dialog (or PDF preset editor) to path as UTF-8 text without a byte order mark, with LF line endings, line for line as the Summary section shows it: Options and each option that differs from the preset (or the line saying none does), a blank line, then Warnings and each warning (or None.). The command reuses the last finished check when the fields, document, saved PDF and flattener presets, color settings, loaded color profiles, available fonts and file access (automation read roots) have not changed since. The command waits for a matching check still running in the background and runs its own check if there is no match. It checks again when fonts or color profiles arrive or the color settings change during the check, up to four checks in all, and then fails. Activating another drawing cancels the check. The dialog waits for the canceled check to end before starting another. A check canceled while it is writing pages, by this command, a changed option or a closed dialog, ends before the next one starts, so two checks never run at once. The web downloads the file under path's file name. The Summary section checks the artboards that OK would write: all of them, the range, or one page of the visible art's bounds with useArtboards: false (all the visible art when Export Selection opened the dialog). On the desktop the check runs in a background job, and Warnings lists \"Checking the document…\" until it ends. The web checks the document in line without a background job and shows the result on the next frame. Its Save Summary… button writes the same text, once the check ends, to a file picked in a save panel that suggests `<document> PDF Summary.txt` in the document's folder; the button writes nothing when a frame or an automation request leaves an option changed before the check ends (even when a later one restores it), when a command changes a saved PDF or flattener preset or activates another drawing before then, when the document then has other content than at the press, or when the check fails. The dialog stays open and the document does not change. No such dialog open, a path that is missing, empty or not a string, a path outside the automation write roots and a failed document.pdfSettings are errors that write nothing; a failed write is an error → {path, bytes}",
     ),
     (
         "file.exportAs",
