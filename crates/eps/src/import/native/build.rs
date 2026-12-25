@@ -879,7 +879,7 @@ pub(super) fn build_weighing(
                         // the placement that draws closer to it. The layers don't draw as the page:
                         // the envelopes of type it holds against them keep their drawn art and their
                         // type, hidden. Where no placement's differing objects can then come in as the
-                        // page's art (an object that holds type isn't replaced), every envelope of type
+                        // page's art (an object whose type shows isn't replaced), every envelope of type
                         // keeps its drawn art, and that is tried again.
                         Err(why) => {
                             let other = other.as_ref().map(|(_, other, unseen)| (&**other, *unseen));
@@ -1238,11 +1238,12 @@ fn to_placed_documents(
 /// hidden text object went for a live envelope's type, the type in the envelope's contents (the
 /// second map). The two don't meet on one slot: a slot bound to a visibility variable doesn't open
 /// as a live envelope's type ([`settle_warped_type`]). An object is bound when it is of the
-/// variable's kind: type for a text variable, a linked image for an image variable, any object for
-/// a visibility variable. Locked and hidden objects, objects in locked or hidden layers and groups,
-/// and objects on locked artboards keep their bindings. Graph variables and variables of unknown
-/// kind bind nothing. Returns how many bindings weren't made, with `skipped` more that the reader left
-/// out, and those that `doc` holds: the objects each binds, and its variable.
+/// variable's kind: type for a text variable, a linked image for an image variable, a graph that
+/// came in with its data for a graph variable, any object or layer for a visibility variable.
+/// Locked and hidden objects, objects in locked or hidden layers and groups, and objects on locked
+/// artboards keep their bindings. Variables of unknown kind bind nothing. Returns how many bindings
+/// weren't made, with `skipped` more that the reader left out, and those that `doc` holds: the
+/// objects each binds, and its variable.
 fn bind_variables<'a>(
     doc: &mut Document,
     bindings: &'a [ai::BindingRef],
@@ -1279,6 +1280,7 @@ fn bind_variables<'a>(
                 (Some(VariableKind::Visibility), _) => true,
                 (Some(VariableKind::Text), NodeKind::Text(_)) => true,
                 (Some(VariableKind::Image), NodeKind::Image(im)) => im.link.is_some(),
+                (Some(VariableKind::Graph), _) => n.extras().graph.is_some(),
                 _ => false,
             })
         };
@@ -2026,10 +2028,11 @@ fn closer_first<T>(
 /// page's art in its bounds, when that makes the two look alike → the document and its notes: the
 /// comparison's, and how many objects were replaced on each layer (by name, in the layers' order).
 /// `None` when only edges or type differ, a difference lies outside every object, more than half
-/// of the objects (or more than [`MAX_DIFFERING`]) hold one, one of them holds type or a wrap
-/// object, the page's art can't replace one of them ([`replace_unread`]), the page's type of a text
-/// object that stays is copied into a replacement, or the two still differ. `shown` is the page's
-/// type drawn by the layers' shown text objects and symbol instances. `reflow` as in [`PageView::difference`].
+/// of the objects (or more than [`MAX_DIFFERING`]) hold one, one of them holds a wrap object, or
+/// type other than what the page leaves out of a group (which stays in it, [`undrawn_in`]), the
+/// page's art can't replace one of them ([`replace_unread`]), the page's type of a text object that
+/// stays is copied into a replacement, or the two still differ. `shown` is the page's type drawn by
+/// the layers' shown text objects and symbol instances. `reflow` as in [`PageView::difference`].
 fn keep_differing(
     doc: &Document,
     frame: &Frame<'_>,
@@ -2086,16 +2089,23 @@ fn keep_differing(
     }
     // A replaced wrap object keeps its wrap options, and the area type is wrapped around the page's
     // art that replaces it. An object inside a replaced group can't keep them, so such a group isn't
-    // replaced. Neither is an object that holds type: the page's art that replaces it would hold
-    // type the page draws for other text objects too.
-    let mut wraps = vec![];
+    // replaced.
+    let (mut wraps, mut type_held) = (vec![], BTreeSet::new());
     for id in &targets {
         let node = doc.node(*id)?;
-        let mut held = matches!(node.kind, NodeKind::Text(_));
-        for child in node.children().into_iter().flatten() {
-            child.walk(&mut |n| held |= n.extras().wrap.is_some() || matches!(n.kind, NodeKind::Text(_)));
+        if matches!(node.kind, NodeKind::Text(_)) {
+            return None;
         }
-        if held {
+        let mut wraps_inside = false;
+        for child in node.children().into_iter().flatten() {
+            child.walk(&mut |n| {
+                wraps_inside |= n.extras().wrap.is_some();
+                if matches!(n.kind, NodeKind::Text(_)) {
+                    type_held.insert(n.id);
+                }
+            });
+        }
+        if wraps_inside {
             return None;
         }
         if let Some(wrap) = node.extras().wrap {
@@ -2106,6 +2116,17 @@ fn keep_differing(
     let replace: Vec<(NodeId, Vec<String>)> = targets.iter().map(|id| (*id, vec![])).collect();
     let mut copied = BTreeSet::new();
     replace_unread(&mut kept, frame, &replace, &[], threaded_frames, &mut copied).ok()?;
+    // An object whose type would go isn't replaced: the page's art that replaces it would hold type
+    // the page draws for other text objects too. Type the page leaves out of a group, as an
+    // envelope's hidden source type, stays in the group.
+    if !type_held.is_empty() {
+        kept.walk(|n| {
+            type_held.remove(&n.id);
+        });
+        if !type_held.is_empty() {
+            return None;
+        }
+    }
     // Text objects and symbol instances that stay draw their page type, so copying it would draw it twice.
     if shown.iter().flatten().any(|n| copied.contains(&n.id)) {
         return None;
@@ -4427,6 +4448,41 @@ mod candidate_tests {
         }
     }
 
+    /// A look that takes the place of warped type takes the type's opacity mask with it, unless it has
+    /// a mask of its own.
+    #[test]
+    fn warped_type_replaced_by_its_look_keeps_its_opacity_mask() {
+        use vectorcraft_color::Color;
+        for own in [false, true] {
+            let mut doc = Document::new(100.0, 100.0);
+            let [on_type, on_look] = [30.0, 60.0].map(|side| {
+                let art = filled_rect(&mut doc, Rect::new(0.0, 0.0, side, side), Color::WHITE);
+                Box::new(vectorcraft_doc::OpacityMask::new(art, true))
+            });
+            let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(50.0, 50.0), "TILT", Default::default());
+            let mut text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+            let mut appearance = vectorcraft_doc::Appearance::default();
+            appearance.effects.push(vectorcraft_doc::Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 40.0}), visible: true });
+            text.appearance = appearance.into();
+            text.extras_mut().mask = Some(on_type);
+            let id = doc.insert(Some(doc.layers[0].id), 0, text).unwrap();
+            let mut look = filled_rect(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+            if own {
+                look.extras_mut().mask = Some(on_look);
+            }
+            let warped = ai::WarpedType::unchecked(vec![(id, look)]);
+            let filled = std::collections::HashMap::from([(id, Filled { text: vec![id], objects: vec![id] })]);
+            let mut notes = vec![];
+            let filled = (&filled, &std::collections::HashMap::new());
+            settle_warped_type(warped, &mut doc, filled, &BTreeSet::new(), [&BTreeSet::new(); 2], &mut vec![], &mut notes).unwrap();
+            assert_eq!(notes, ["warped text objects that came in as drawn art, not as editable type: 1"]);
+            let [n] = doc.layers[0].children().unwrap().as_slice() else { panic!("one object") };
+            assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:?}");
+            let side = n.extras().mask.as_ref().and_then(|m| m.art.geometric_bounds()).map(|b| b.width());
+            assert_eq!(side, Some(if own { 60.0 } else { 30.0 }));
+        }
+    }
+
     /// Area type that wrapped around an object taken out of the layers flows without it.
     #[test]
     fn wrap_shapes_go_with_their_wrap_object() {
@@ -4443,8 +4499,8 @@ mod candidate_tests {
     /// An image variable binds the linked image its XML id names, and not an embedded image or a
     /// path; a text variable binds the type a slot became, and not a slot that became two text
     /// objects; a visibility variable binds every object that took a slot's place and is still in
-    /// the document; a graph variable
-    /// binds nothing. A locked object, one in a hidden group and objects on a locked artboard are
+    /// the document, and a layer; a graph variable binds a graph with its data, and not a path or
+    /// a plain group. A locked object, one in a hidden group and objects on a locked artboard are
     /// bound too. Every binding left out, and those the reader left out, are counted in one note.
     #[test]
     fn variable_bindings_take_objects_of_their_kind() {
@@ -4481,6 +4537,10 @@ mod candidate_tests {
         );
         group.visible = false;
         doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+        let (layer, graph) = (doc.layers[0].id, doc.alloc_id());
+        let mut art = Node::group(graph, vec![]);
+        art.extras_mut().graph = Some(Default::default());
+        doc.insert(Some(layer), 0, art).unwrap();
         doc.artboards[0].locked = true;
         let var = |name: &str, kind| Variable { name: name.into(), kind };
         doc.variables = Variables {
@@ -4501,6 +4561,9 @@ mod candidate_tests {
             ("path", Some(path)),
             ("locked", Some(locked)),
             ("inside", Some(inside)),
+            ("layer", Some(layer)),
+            ("graph", Some(graph)),
+            ("group", Some(hidden)),
             ("slot", Some(slot)),
             ("split", Some(split)),
         ]
@@ -4521,7 +4584,10 @@ mod candidate_tests {
             bind("v_text", "split"),
             bind("v_shown", "split"),
             bind("v_shown", "locked"),
+            bind("v_shown", "layer"),
             bind("v_graph", "path"),
+            bind("v_graph", "group"),
+            bind("v_graph", "graph"),
         ];
         let (skipped, held) = bind_variables(&mut doc, &refs, 3, &ids, &filled, [&Default::default(), &Default::default()]);
         let sorted = |mut v: Vec<NodeId>| {
@@ -4530,9 +4596,9 @@ mod candidate_tests {
         };
         assert_eq!(sorted(doc.variables.objects_of("v_image")), sorted(vec![linked, inside]));
         assert_eq!(doc.variables.objects_of("v_text"), [made]);
-        assert_eq!(sorted(doc.variables.objects_of("v_shown")), sorted(vec![one, two, locked]));
-        assert!(doc.variables.objects_of("v_graph").is_empty());
-        assert_eq!((skipped, held.len()), (4 + 3, 5));
+        assert_eq!(sorted(doc.variables.objects_of("v_shown")), sorted(vec![one, two, locked, layer]));
+        assert_eq!(doc.variables.objects_of("v_graph"), [graph]);
+        assert_eq!((skipped, held.len()), (5 + 3, 7));
         // Of the bindings made, one is lost with its object.
         doc.variables.bindings.remove(&made);
         assert_eq!(held.iter().filter(|b| !is_bound(&doc, b)).map(|(targets, _)| targets.clone()).collect::<Vec<_>>(), [vec![made]]);
@@ -5410,7 +5476,7 @@ mod candidate_tests {
 
     /// Where the objects that draw differently from the page are to come in as its art and the
     /// envelopes of type the page doesn't hold stay live, but one of those holds the difference in
-    /// its box (an object that holds type isn't replaced), every envelope of type gets its drawn art
+    /// its box (an object whose type shows isn't replaced), every envelope of type gets its drawn art
     /// back and that is tried again: the layers are still used.
     #[test]
     fn objects_come_in_as_the_page_art_with_every_envelope_of_type_put_back_where_a_live_one_holds_a_difference() {
@@ -5426,11 +5492,10 @@ mod candidate_tests {
         let layer = doc.layers[0].id;
         let square = filled_rect(&mut doc, other, vectorcraft_color::Color::BLACK);
         doc.insert(Some(layer), 0, square).unwrap();
-        // The stand-in holds type, hidden; its drawn art is the two rectangles.
+        // The stand-in holds shown type with no words, which draws nothing; its drawn art is the two
+        // rectangles.
         let style = vectorcraft_doc::CharStyle::default();
-        let mut text =
-            Node::new(doc.alloc_id(), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(kurbo::Point::new(12.0, 18.0), "A", style))));
-        text.visible = false;
+        let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(kurbo::Point::new(12.0, 18.0), "", style))));
         let parts = vec![
             Arc::new(filled_rect(&mut doc, a, vectorcraft_color::Color::BLACK)),
             Arc::new(filled_rect(&mut doc, b, vectorcraft_color::Color::BLACK)),
@@ -5496,6 +5561,34 @@ mod candidate_tests {
         };
         assert!(notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY) && !n.contains("Over")), "{notes:?}");
         assert_eq!(kept.node(unseen), doc.node(unseen), "the object that draws nothing stays as it was");
+    }
+
+    /// A group that holds type is replaced by the page's art where the type is hidden, as an
+    /// envelope's source type is, and the type stays in it. It isn't where the type shows.
+    #[test]
+    fn a_group_with_hidden_type_comes_in_as_the_page_art_and_keeps_the_type() {
+        for shown in [false, true] {
+            let (page, mut doc, over, _) = page_with_a_dot_under_a_square();
+            doc.node_mut(over).unwrap().visible = false;
+            let group = doc.layers[0].children().unwrap().iter().find(|c| matches!(c.kind, NodeKind::Group { .. })).unwrap().id;
+            // Shown type with no words draws nothing.
+            let words = if shown { "" } else { "A" };
+            let style = vectorcraft_doc::CharStyle::default();
+            let text = vectorcraft_doc::TextObject::point(kurbo::Point::new(12.0, 18.0), words, style);
+            let mut text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+            text.visible = shown;
+            doc.insert(Some(group), 0, text.clone()).unwrap();
+            let frame = frame_of(&page, false);
+            let mut view = PageView::new(&frame);
+            let found = keep_differing(&doc, &frame, &mut view, &BTreeSet::new(), &[], false);
+            if shown {
+                assert!(found.is_none(), "a group with shown type isn't replaced");
+                continue;
+            }
+            let Some((kept, notes)) = found else { panic!("the group comes in as the page's art") };
+            assert!(notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY)), "{notes:?}");
+            assert_eq!(kept.node(text.id), Some(&text), "the hidden type stays");
+        }
     }
 
     /// The same for an object the page leaves out for another reason: hidden, at 0% opacity itself,

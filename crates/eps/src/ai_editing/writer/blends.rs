@@ -314,6 +314,7 @@ impl Writer<'_> {
         let (outlined, texts) = (self.outlined, self.texts.written());
         let outer = std::mem::take(&mut self.body);
         self.hidden += 1;
+        let flat = std::mem::replace(&mut self.flat_gradients, true);
         self.blend_state();
         let opened = self.open_group("u");
         if opened {
@@ -351,6 +352,7 @@ impl Writer<'_> {
             self.line("U");
             self.line("9 () XW");
         }
+        self.flat_gradients = flat;
         // A key or a step of type written as its outlines would open as other art than the other.
         if !opened || !steps || self.outlined != outlined || self.left_out_since(charges) {
             let lines = self.body.split_off(start);
