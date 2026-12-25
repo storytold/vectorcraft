@@ -228,8 +228,8 @@ pub(crate) fn raster_before(n: &Node, t: usize) -> bool {
 /// ([`carried_marks`]), which leaves out raster effects, 3D art, Vector Halftone, the members' own
 /// crop marks and brush art: does one have such an effect or a stroke with a brush, does a symbol
 /// that an instance or type shows have effects or brushes in its art, or is that art changed for the
-/// instance? The path of type counts with its own fills, strokes and object effects when it paints.
-/// The object effects of `n` itself are not looked at.
+/// instance? The path of type counts with its own fills, strokes and object effects. The object
+/// effects of `n` itself are not looked at.
 fn paints_past_marks(symbols: &SymbolBoxes, n: &Node) -> bool {
     let reaches = |effects: &[Effect]| {
         let past =
@@ -237,10 +237,16 @@ fn paints_past_marks(symbols: &SymbolBoxes, n: &Node) -> bool {
         effects.iter().any(|e| e.visible && past(e))
     };
     let symbol_reaches = |name: &str| symbols.has_effects(name) || symbols.brush_width(name).is_some();
-    // A type path without a fill or stroke that paints draws nothing, whatever its effects.
+    // A type path without a fill or stroke that paints draws only what an effect such as a Rasterize
+    // on white paints.
     let type_path_reaches = |path: &Node| {
-        let paints = path.appearance.items.iter().any(crate::paints);
-        paints && (reaches(&path.appearance.effects) || paints_past_marks(symbols, path))
+        let effects = &path.appearance.effects;
+        let object = if path.appearance.items.iter().any(crate::paints) {
+            reaches(effects)
+        } else {
+            crate::preview::needs_extent(&crate::raster_effects(effects))
+        };
+        object || paints_past_marks(symbols, path)
     };
     let shown = match &n.kind {
         NodeKind::SymbolInstance { symbol, .. } => symbol_reaches(symbol) || !n.extras().symbol_overrides.is_empty(),

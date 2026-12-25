@@ -965,15 +965,101 @@ fn hidden_paint_on_copies_past_the_budget_refuses_expanding() {
     assert_eq!(s.doc().unwrap().history.undo.len(), steps);
 }
 
+/// Expand Brush Strokes on a compound shape whose copies do not carry a shadow of their own makes the
+/// brush art around all the copies, draws as before, keeps the shape editable and gives the group the
+/// shadow. With Scale Strokes & Effects on, each copy is an object of its own: the command is refused
+/// while a brushed stroke draws, and leaves the shape as it was. With the Transform effect hidden, or
+/// the stroke at an opacity of 0, it is not refused.
+#[test]
+fn brush_art_goes_around_copies_that_carry_no_shadow_unless_they_scale_strokes() {
+    use vectorcraft_doc::{AppearanceItem, Effect};
+
+    fn ids(effects: &[Effect]) -> Vec<&str> {
+        effects.iter().map(|e| e.id.as_str()).collect()
+    }
+    const SHADOW: &str = "stylize.dropShadow";
+    const TRANSFORM: &str = "distort.transform";
+    for case in ["hidden shadow", "shadow after the copies", "linked opacity mask"] {
+        let (mut s, shape, _, _) = compound_with_unused_paint("object.compoundShape.make");
+        run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
+        let mut stack = [(SHADOW, json!({"x": 5, "y": 40, "blur": 0})), (TRANSFORM, json!({"moveH": 90, "copies": 1}))];
+        match case {
+            "shadow after the copies" => stack.reverse(),
+            "linked opacity mask" => {
+                give_mask(&mut s, shape);
+                assert!(s.doc().unwrap().doc.node(shape).unwrap().extras().mask.as_ref().unwrap().linked);
+            }
+            _ => {}
+        }
+        for (effect, params) in stack {
+            run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "ids": [shape.0], "item": null}));
+        }
+        let edit = |s: &mut Session, change: &dyn Fn(&mut vectorcraft_doc::Appearance)| {
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            change(&mut d.node_mut(shape).unwrap().appearance);
+        };
+        let hide = |ap: &mut vectorcraft_doc::Appearance, id: &str| ap.effects.iter_mut().find(|e| e.id == id).unwrap().visible = false;
+        if case == "hidden shadow" {
+            edit(&mut s, &|ap| hide(ap, SHADOW));
+        }
+        let render = |s: &Session| {
+            let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+            vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 200, 100, craft_geom::Affine::IDENTITY, &opts)
+        };
+        let (plain, drawn) = (s.doc().unwrap().doc.clone(), render(&s));
+        let out = run(&mut s, "object.expandBrush", json!({"ids": [shape.0]}));
+        let group = s.doc().unwrap().doc.node(NodeId(out["ids"][0].as_u64().unwrap())).unwrap();
+        let [kept, art] = group.children().unwrap().as_slice() else { panic!("{case}: the editable shape and the brush art") };
+        assert!(kept.is_compound_shape() && !vectorcraft_brush::has_brush(kept), "{case}");
+        assert_eq!((ids(&kept.appearance.effects), ids(&group.appearance.effects)), (vec![TRANSFORM], vec![SHADOW]), "{case}");
+        let reach = art.geometric_bounds().unwrap();
+        assert!(reach.x0 < 5.0 && reach.x1 > 135.0, "{case}: around both copies, {reach:?}");
+        let far = drawn.pixels.iter().zip(render(&s).pixels.iter()).filter(|(a, b)| a.abs_diff(**b) > 64).count();
+        assert_eq!(far, 0, "{case}: it draws as the shape did");
+        s.doc_mut().unwrap().doc = plain;
+
+        edit(&mut s, &|ap| {
+            let transform = ap.effects.iter_mut().find(|e| e.id == TRANSFORM).unwrap();
+            transform.params["strokes"] = json!(true);
+        });
+        let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+        let e = s.execute("object.expandBrush", &json!({"ids": [shape.0]})).unwrap_err().to_string();
+        assert!(e.contains("turn off the effect that groups"), "{case}: {e}");
+        assert_eq!(s.doc().unwrap().doc, before, "{case}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{case}");
+
+        for silent in [false, true] {
+            edit(&mut s, &|ap| {
+                if silent {
+                    let Some(AppearanceItem::Stroke(st)) = ap.items.iter_mut().find(|i| !i.is_fill()) else { panic!("the brushed stroke") };
+                    st.opacity = 0.0;
+                } else {
+                    hide(ap, TRANSFORM);
+                }
+            });
+            let out = run(&mut s, "object.expandBrush", json!({"ids": [shape.0]}));
+            let group = s.doc().unwrap().doc.node(NodeId(out["ids"][0].as_u64().unwrap())).unwrap();
+            let children = group.children().unwrap();
+            // The editable shape, and with the Transform effect hidden the brush art.
+            assert_eq!(children.len(), if silent { 1 } else { 2 }, "{case}, silent: {silent}");
+            assert!(children[0].is_compound_shape() && !vectorcraft_brush::has_brush(&children[0]), "{case}, silent: {silent}");
+            assert_eq!(ids(&children[0].appearance.effects), [TRANSFORM], "{case}, silent: {silent}");
+            assert_eq!(ids(&group.appearance.effects), [SHADOW], "{case}, silent: {silent}");
+            // Back to the shape as it was refused.
+            s.doc_mut().unwrap().doc = before.clone();
+        }
+    }
+}
+
 /// Expand Brush Strokes on such a shape whose brushed stroke draws nothing, for want of a paint, a
-/// width or painted art above 0% opacity in its brush, keeps the shape editable with its shadow and
-/// its Transform effect.
+/// width, an opacity or painted art in its brush, keeps the shape editable with its shadow and its
+/// Transform effect.
 #[test]
 fn expanding_a_silent_brush_keeps_the_effects_that_a_compounds_copies_carry() {
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Scatter};
     use vectorcraft_doc::Appearance;
 
-    for silent in ["width", "paint", "no art", "art at 0% opacity", "unpainted art"] {
+    for silent in ["width", "paint", "opacity", "no art", "art at 0% opacity", "unpainted art"] {
         let (mut s, shape, _, _) = compound_with_unused_paint("object.compoundShape.make");
         run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
         for (effect, params) in
@@ -992,6 +1078,10 @@ fn expanding_a_silent_brush_keeps_the_effects_that_a_compounds_copies_carry() {
                     }
                     "paint" => {
                         st.paint = Paint::None;
+                        None
+                    }
+                    "opacity" => {
+                        st.opacity = 0.0;
                         None
                     }
                     "no art" => {
@@ -1024,6 +1114,61 @@ fn expanding_a_silent_brush_keeps_the_effects_that_a_compounds_copies_carry() {
         let [kept] = group.children().unwrap().as_slice() else { panic!("{silent}: the group holds the shape alone") };
         assert!(kept.is_compound_shape() && !vectorcraft_brush::has_brush(kept), "{silent}");
         assert_eq!(kept.appearance.effects, effects, "{silent}");
+    }
+}
+
+/// Expand Brush Strokes on such a shape keeps in each copy the art of a scatter brush that only an SVG
+/// filter paints: on a path without a fill or stroke, or on a fill at 0% opacity. With the filter
+/// hidden the brush draws nothing, and the shape stays editable.
+#[test]
+fn expanding_a_brush_whose_art_only_an_svg_filter_paints_keeps_that_art() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_doc::{Appearance, Effect};
+
+    for (on_fill, visible) in [(false, true), (true, true), (false, false), (true, false)] {
+        let (mut s, shape, _, _) = compound_with_unused_paint("object.compoundShape.make");
+        run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
+        for (effect, params) in
+            [("stylize.dropShadow", json!({"x": 5, "y": 40, "blur": 0})), ("distort.transform", json!({"moveH": 90, "copies": 1}))]
+        {
+            run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "ids": [shape.0], "item": null}));
+        }
+        s.edit("Flooded brush art", |d, _| {
+            let xml = r##"<filter id="Flood"><feFlood flood-color="#ff0000"/></filter>"##;
+            let flood = Effect { id: Appearance::SVG_FILTER.into(), params: json!({"name": "Flood", "xml": xml}), visible };
+            let mut appearance = Appearance::default();
+            if on_fill {
+                let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+                fill.opacity = 0.0;
+                fill.effects = vec![flood];
+                appearance.items = vec![vectorcraft_doc::AppearanceItem::Fill(fill)];
+            } else {
+                appearance.effects = vec![flood];
+            }
+            let tile = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 5.0, 5.0));
+            let art = vectorcraft_doc::Node::path(NodeId(0), tile, appearance);
+            vectorcraft_brush::store(d, &[Brush { name: "3 pt. Round".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+            Ok(())
+        })
+        .unwrap();
+        let out = run(&mut s, "object.expandBrush", json!({"ids": [shape.0]}));
+        let group = s.doc().unwrap().doc.node(NodeId(out["ids"][0].as_u64().unwrap())).unwrap();
+        let parts = group.children().unwrap();
+        if !visible {
+            assert_eq!(parts.len(), 1, "on the fill: {on_fill}: the shape alone");
+            assert!(parts[0].is_compound_shape(), "on the fill: {on_fill}");
+            continue;
+        }
+        assert_eq!(parts.len(), 2, "on the fill: {on_fill}: one group per copy");
+        for copy in parts {
+            assert!(!copy.is_compound_shape(), "on the fill: {on_fill}");
+            let mut flooded = 0;
+            copy.walk(&mut |n| {
+                let rows = n.appearance.items.iter().flat_map(|item| item.effects());
+                flooded += n.appearance.effects.iter().chain(rows).filter(|e| e.id == Appearance::SVG_FILTER).count();
+            });
+            assert!(flooded > 0, "on the fill: {on_fill}: the copy keeps its brush art");
+        }
     }
 }
 

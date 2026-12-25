@@ -446,6 +446,7 @@ fn merging_swatches_takes_the_process_plates_of_the_stops_it_relinks() {
         s.paint.fill = doc(&s).node(id).unwrap().appearance.fill_paint();
         let before = merge_test_stops(&s, id);
         let kept = doc(&s).linked_color(doc(&s).swatch("Keep").unwrap().paint.color().unwrap(), spot);
+        assert_eq!(before.len(), 5, "{before:?}");
         assert!(before.iter().all(|(_, st)| st[0].plates == Some([0.3, 0.0, 0.0, 0.0])), "{before:?}");
 
         run(&mut s, "swatch.merge", json!({"names": ["Keep", "Ink"]}));

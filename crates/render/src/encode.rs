@@ -71,6 +71,9 @@ pub struct RasterExportOptions {
     /// Appearance of Black › Printing / Exporting › Output All Blacks as Rich Black: pure CMYK
     /// black (K alone at 100%) becomes RGB black in RGB raster exports (document values unchanged).
     pub rich_black: bool,
+    /// JPEG, TIFF and WebP: an XMP packet to store in the file, at most [`jpeg::MAX_XMP`] bytes in a
+    /// JPEG. The other formats leave it out.
+    pub xmp: Option<String>,
 }
 
 impl Default for RasterExportOptions {
@@ -90,6 +93,7 @@ impl Default for RasterExportOptions {
             tga: tga::TgaOptions::default(),
             psd: psd::PsdOptions::default(),
             rich_black: false,
+            xmp: None,
         }
     }
 }
@@ -131,9 +135,9 @@ impl RasterExportOptions {
                     jpeg::ColorModel::Cmyk => jpeg::separated(img),
                     model => jpeg::screen_pixels(img, model == jpeg::ColorModel::Gray),
                 };
-                jpeg::encode(&px, img.width, img.height, self.quality, Some(self.ppi), &self.jpeg)
+                self.encode_jpeg(&px, img.width, img.height)
             }
-            RasterFormat::WebP => webp(img, (!self.webp_lossless).then_some(self.quality), self.webp_embed_icc),
+            RasterFormat::WebP => webp(img, (!self.webp_lossless).then_some(self.quality), self.webp_embed_icc, self.xmp.as_deref()),
             RasterFormat::Png8 | RasterFormat::Gif => {
                 let ix = quantize::quantize(&img.to_straight(), img.width, img.height, &self.palette);
                 match format {
@@ -141,10 +145,19 @@ impl RasterExportOptions {
                     _ => png::encode_indexed(&ix, &png::PngOptions { ppi: Some(self.ppi), interlaced: self.interlaced }),
                 }
             }
-            RasterFormat::Tiff => tiff::encode(img, self.ppi, &self.tiff),
+            RasterFormat::Tiff => tiff::encode(img, self.ppi, self.xmp.as_deref(), &self.tiff),
             RasterFormat::Bmp => bmp::encode(&img.to_straight(), img.width, img.height, self.ppi, &self.bmp, &self.palette),
             RasterFormat::Tga => tga::encode(&img.to_straight(), img.width, img.height, &self.tga),
             RasterFormat::Psd => psd::encode(img, self.ppi, &self.psd),
+        }
+    }
+
+    /// The samples `px` (see [`jpeg::encode`]) as a JPEG with these settings and [`Self::xmp`].
+    fn encode_jpeg(&self, px: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+        let file = jpeg::encode(px, width, height, self.quality, Some(self.ppi), &self.jpeg)?;
+        match &self.xmp {
+            Some(xmp) => jpeg::with_xmp(file, xmp),
+            None => Ok(file),
         }
     }
 
@@ -159,19 +172,25 @@ impl RasterExportOptions {
 }
 
 impl Renderer {
+    /// [`Self::export_region`] as PSD, with the art its layers hold and the objects whose blending
+    /// with the layers below them the PSD layers don't keep.
+    pub fn export_psd(&mut self, doc: &Document, region: Rect, opts: &RasterExportOptions) -> Result<(Vec<u8>, psd::LayerReport), String> {
+        psd::export(self, doc, region, opts)
+    }
+
     /// Render `region` of `doc` (an artboard or any rect) as exported and encode it as `format`.
     /// Callers check the size first ([`crate::raster_size`]). A CMYK JPEG or TIFF is drawn as ink
-    /// amounts ([`Renderer::render_region_inks`]); a PSD with its layers ([`psd::export`]).
+    /// amounts ([`Renderer::render_region_inks`]); a PSD with its layers ([`Self::export_psd`]).
     pub fn export_region(&mut self, doc: &Document, region: Rect, format: RasterFormat, opts: &RasterExportOptions) -> Result<Vec<u8>, String> {
         if format == RasterFormat::Psd {
-            return psd::export(self, doc, region, opts);
+            return self.export_psd(doc, region, opts).map(|(file, _)| file);
         }
         if opts.cmyk(format) {
             let (w, h) = crate::region_pixels(region, opts.scale());
             let inks = self.render_region_inks(doc, region, opts.scale(), &opts.render_options(format));
             return match format {
-                RasterFormat::Tiff => tiff::encode_samples(&inks, w, h, opts.ppi, &opts.tiff),
-                _ => jpeg::encode(&inks, w, h, opts.quality, Some(opts.ppi), &opts.jpeg),
+                RasterFormat::Tiff => tiff::encode_samples(&inks, w, h, opts.ppi, opts.xmp.as_deref(), &opts.tiff),
+                _ => opts.encode_jpeg(&inks, w, h),
             };
         }
         let img = self.render_region_with(doc, region, opts.scale(), &opts.render_options(format));
@@ -194,14 +213,15 @@ pub fn on_white(p: &[u8; 4]) -> [u8; 3] {
 
 /// WebP: lossless (`VP8L`) when `lossy_quality` is `None`, else lossy (`VP8 `, with an `ALPH`
 /// chunk when some pixels are not opaque) at that quality 0–100. With `embed_icc` the file is
-/// extended (`VP8X`) and holds the sRGB profile in an `ICCP` chunk.
-pub(crate) fn webp(img: &Rendered, lossy_quality: Option<u8>, embed_icc: bool) -> Result<Vec<u8>, String> {
+/// extended (`VP8X`) and holds the sRGB profile in an `ICCP` chunk; with `xmp` it is extended too
+/// and holds that packet in an `XMP ` chunk.
+pub(crate) fn webp(img: &Rendered, lossy_quality: Option<u8>, embed_icc: bool, xmp: Option<&str>) -> Result<Vec<u8>, String> {
     let icc = if embed_icc {
         Some(vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::SRGB).map_err(|e| format!("WebP colour profile: {e}"))?.to_vec())
     } else {
         None
     };
-    let src = craft_image_codecs::Image::from_raw(
+    let mut src = craft_image_codecs::Image::from_raw(
         img.width,
         img.height,
         craft_image_codecs::ChannelLayout::Rgba,
@@ -210,6 +230,7 @@ pub(crate) fn webp(img: &Rendered, lossy_quality: Option<u8>, embed_icc: bool) -
     )
     .map_err(|e| format!("WebP encoding failed: {e}"))?
     .with_icc(icc);
+    src.meta.xmp = xmp.map(str::to_string);
     let opts = craft_image_codecs::EncodeOptions {
         webp_lossless: lossy_quality.is_none(),
         webp_quality: lossy_quality.unwrap_or(100).min(100),
@@ -260,8 +281,9 @@ pub fn art_bounds(doc: &Document) -> Option<Rect> {
 /// [`art_bounds`] of `doc` with the art of its template sublayers, which the effects of the layers
 /// that hold them read: what a file that writes template layers draws.
 pub fn art_bounds_as_held(doc: &Document) -> Option<Rect> {
-    let symbols = doc.symbol_boxes();
-    doc.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, drawn_bounds(&symbols, l)))
+    let drawn = doc.with_open_fills_hidden();
+    let symbols = drawn.symbol_boxes();
+    drawn.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, drawn_bounds(&symbols, l)))
 }
 
 /// The first artboard (else the art, [`art_bounds`]) rendered with a transparent background, its
@@ -315,6 +337,8 @@ impl crate::Renderer {
 }
 
 fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>) -> Option<Rect> {
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     // Art flush with an edge from outside can overlap it by a rounding error (#1295).
     let rect = rect.inflate(-1e-6, -1e-6);
     fn is_placement(n: &Node, parent: vectorcraft_doc::NodeId) -> bool {

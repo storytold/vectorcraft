@@ -365,7 +365,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 - **Done (2026-11-12):** Explicitly requested editing data retains a single artboard larger than a capped 14,400 pt PDF page (#6865); the default import and other size mismatches remain unchanged. Synthetic importer regression; scores unchanged.
 - **Missing:** faithful layer and group structure from the editing data in real files (#951: 109 layers instead
-  of 14), open speed on large files (#758), the live effects that do not come in live, Scatter, Pattern and Bristle brushes on paths (the open pull request [#6009](https://github.com/storytold/vectorcraft/pull/6009) brings simple Pattern brushes into the Brushes panel; `main` leaves them out with a note), the Art
+  of 14), open speed on large files (#758), the live effects that do not come in live, Scatter, Pattern and Bristle brushes on paths, Pattern brushes whose two corner slots differ (they are left out of the Brushes panel with a note), the Art
   brushes listed above as keeping the drawn look, a path's own Calligraphic or Art brush settings, dynamic symbol changes from other apps and graph data in legacy files (#637; Gaussian Blur on objects other than type, gradient strokes in art styles, and groups with their own fill or stroke come in live with the open pull requests [#6071](https://github.com/storytold/vectorcraft/pull/6071), [#6063](https://github.com/storytold/vectorcraft/pull/6063) and [#6059](https://github.com/storytold/vectorcraft/pull/6059), and as their drawn look on `main`; plain art styles read Drop Shadow, Outer Glow and Feather as live effects; pattern fills and global colours are read since #1025, placed (linked) files since #1264). A PDF-compatible `.ai` carries an editing copy of the art in the form
   VectorCraft's reader reads (layers, groups, paths, colors, gradients, patterns, images, transparency, opacity masks,
   clipping, type as text and symbols), with live effects kept only on paths, compound paths and groups that
@@ -550,7 +550,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 ## G4 Advanced type
 
-- **Done (#5514):** the Glyphs panel's Alternates for Current Selection lists the alternates of the glyph the shaper makes for the selected character in its word, and a double-click applies the OpenType feature value that draws one (`salt=2`, `ss03`) to that character alone, in one undo step, so the text stays real Unicode and an Arabic word keeps its joining forms: runs that differ only in their features are shaped as one piece of text. A variant no feature draws there is still drawn as a replacement glyph, which may not join. Show › Entire Font lists the unencoded glyphs by id, with their name and the feature that gives them; a double-click on one applies it to the selected character when the font gives it as that character's alternate in its word (`yehfarsi.fina.alt2` on a final Persian yeh), and a glyph no feature reaches whose name does not belong to another letter (`A.salt`, `s.ss1` in a font with no such feature) is applied to the selected character as a glyph choice, which may not join; any other is drawn dimmed with a tooltip that says why (it belongs to another letter or place in a word, nothing is selected). An Arabic presentation form picked there inserts its letter, so the word still joins. Left: alternates reached through contextual or ligature lookups, and `cv01`–`cv99` and `hist`, which have no style tag; estimate unchanged.
+- **Done (#5514):** the Glyphs panel's Alternates for Current Selection lists the alternates of the glyph the shaper makes for the selected character in its word, and a double-click applies the OpenType feature value that draws one (`salt=2`, `ss03`) to that character alone, in one undo step, so the text stays real Unicode and an Arabic word keeps its joining forms: runs that differ only in their features are shaped as one piece of text. A variant no feature draws there is still drawn as a replacement glyph, which may not join. Show › Entire Font lists the unencoded glyphs by id, with their name and the feature that gives them; a double-click on one applies it to the selected character when the font gives it as that character's alternate in its word (`yehfarsi.fina.alt2` on a final Persian yeh), and a glyph no feature reaches whose name does not belong to another letter (`A.salt`, `s.ss1` in a font with no such feature) is applied to the selected character as a glyph choice, which may not join; any other is drawn dimmed with a tooltip that says why (it belongs to another letter or place in a word, nothing is selected). An Arabic presentation form picked there inserts its letter, so the word still joins. The list also holds the glyphs that the font's ligature and contextual lookups draw for the character in its word with `aalt`, `salt`, a stylistic set, `swsh`, `liga`, `dlig` or `calt` turned on or off: a ligature on its first character, and the separate glyph on each character of a ligature. Left: `cv01`–`cv99` and `hist`, and ligatures of `rlig` and `hlig`, which have no style tag; estimate unchanged.
 
 - **Fixed:** fullwidth `！` / `？` stay upright in vertical point and area type when a font has no vertical alternate. Existing `vert` substitutions and the rotated fallback for brackets and long vowel marks are preserved; the broader CJK gap and estimate are unchanged.
 
@@ -591,7 +591,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   go with the glyph's art; text and scripts are left out, as the table asks. Limit: CPAL palette variables; estimate
   unchanged.
 - **Done:** threading ports (#2572): every selected area type and type on a path shows an in port and an out port,
-  empty, with an arrow where it is threaded or with the red "+" of text that doesn't fit; with the Selection tool a
+  empty, with an arrow where it is threaded or with the red "+" of text that doesn't fit; with the Selection tool or a
+  Type tool ([create text threads](https://helpx.adobe.com/illustrator/desktop/design-with-text/add-manage-text/create-text-threads-between-objects.html)) a
   click on the out port of any of them loads the text to thread on, and a click on the in port threads a new or
   clicked frame before it, so the story starts there (`text.thread.add` `before`). A double-click on a port where the
   frame is threaded breaks the thread there, the story flowing into the frames before the break and the frames after it
@@ -617,8 +618,9 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   fonts, installed fonts not yet loaded included, near matches from loaded fonts, and fonts for readable lettering in
   a placed image; `type.retype` takes near matches within a tolerance and words outlined as one compound path, in
   installed fonts not yet loaded too, and the text in a selected placed image when its letters stand apart, dark on a
-  light background. Glyphs fused into one contour, touching letters in images, light text on dark, compound outlined
-  words in the panel's list, and near matches and image searches against installed fonts that are not loaded remain.
+  light background or light on a dark one. Glyphs fused into one contour, touching letters in images, images with both
+  dark and light text, compound outlined words in the panel's list, and near matches and image searches against
+  installed fonts that are not loaded remain.
 - **Requested, not a documented feature:** optional preservation of font sizes during group scaling (#1034 enhancement).
   Itemized in [type-parity.md](type-parity.md).
 - **Impact:** professional typography and Japanese/Chinese publishing.
@@ -897,7 +899,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   painted with the texture effects, and Paper Cutouts with six original layered-paper styles, two colored cut edges
   and crisp cast shadows; User Defined; Other Library…; `graphicStyle.libraries`,
   `graphicStyle.addFromLibrary`).
-- **Missing:** on-canvas editing of dynamic symbols beyond fill, stroke, opacity and blend, and reading other apps' dynamic symbol records from `.ai` files (VectorCraft writes and reads its own, #8747); brush interpolation in blends, which switch brushes halfway; the Bristle brush warning above 30 strokes and number keys for its paint opacity; and in the Libraries panel Place Linked, text assets, Color Themes, Copy To and Move To another library, editing and renaming graphics, and Add To My Library in New Swatch.
+- **Missing:** on-canvas editing of dynamic symbols beyond fill, stroke, opacity and blend, and reading other apps' dynamic symbol records from `.ai` files (VectorCraft writes and reads its own, #8747); brush interpolation in blends, which switch brushes halfway; the Bristle brush warning above 30 strokes and number keys for its paint opacity; and in the Libraries panel Place Linked, text assets, Copy To and Move To another library, editing and renaming graphics, and Add To My Library in New Swatch.
 - **Not counted as gaps:** more built-in libraries beyond the twenty-one brush, thirteen graphic-style and twenty-two symbol libraries (original, generated in code, never Adobe's).
 - **Estimate:** 2–12 h (estimated).
 
@@ -911,10 +913,10 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   request [#14031](https://github.com/storytold/vectorcraft/pull/14031). On `main`, Remove Graphic takes a mapped graphic off the object.
 - **Missing:** Substance materials and a counterpart to the documented material library,
   ray-traced rendering, exact visibility for intersecting and concave surfaces in the shaded view, Rendered mode for
-  gradients, patterns, mapped graphics and group masks, OBJ, USDA and USDZ export of objects with a library material,
-  and in 3D export gradients (averaged), patterns (gray), graphics on the sides of Extrude & Bevel and Map Art on the
-  Classic effects (graphics on planes and Extrude & Bevel's caps are exported as textures). Turntable is counted
-  under [G18](#g18-generative-ai-features).
+  gradients, patterns, mapped graphics and group masks,
+  and in 3D export some gradients and patterns (exported in one color: the list is under 3D assets in [mcp.md](mcp.md#3d-assets)),
+  graphics on the sides of Extrude & Bevel and Map Art on the Classic effects (graphics on planes and Extrude & Bevel's
+  caps are exported as textures). Turntable is counted under [G18](#g18-generative-ai-features).
 - **Impact:** specialist.
 - **Estimate:** 20–37 h; plan in `plan/` before coding.
 
@@ -945,8 +947,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 - **Missing:** the members of the document object model that still report "not available yet" (`Document.gradients`,
   `Document.patterns`, `loadAction` and members of the page item, text and layer classes among them); AppleScript and
-  VBScript hosts; most steps with values, and recorded menu items, of action sets loaded from `.aia` files; Toggle
-  Dialog On/Off in the Actions panel; and Batch's Place Object in Same Document and Log Errors To File. The
+  VBScript hosts; most steps with values, and recorded menu items, of action sets loaded from `.aia` files;
+  and Batch's Place Object in Same Document and Log Errors To File. The
   `#engine` script directive (#1183) is not counted as a gap. Scripts have `app`, the open documents, new documents, each document's
   selection, its page items, layers, groups, compound paths and artboards, its text frames with their text ranges and
   character and paragraph attributes, their links to each other and the stories they form, its character and

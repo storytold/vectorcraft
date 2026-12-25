@@ -1612,6 +1612,102 @@ fn a_typed_width_can_be_smaller_than_the_bounding_box_drag_floor() {
     assert!((after.width() - 1.0).abs() < 1e-6 && (after.height() - 100.0).abs() < 1e-6, "{after:?}");
 }
 
+/// W stepped down to 0 with the Down arrow, or typed as 0, goes back up, in the Transform panel, the Properties panel
+/// and the Control bar, with the constrain link off and on.
+#[test]
+fn a_width_stepped_or_typed_to_zero_goes_back_up() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    let draws: [(&str, Draw); 3] = [("Transform", show), ("Properties", crate::panels::properties::show), ("Control bar", bar)];
+    for (place, draw) in draws {
+        for (linked, typed) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!("{place}, linked {linked}, typed {typed}");
+            let mut app = new_app();
+            app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 2, "height": 10})).unwrap();
+            set_pref(&mut app, "usePreviewBounds", false);
+            set_pref(&mut app, "constrainProportions", linked);
+            let mut p = Panel::new(app, draw);
+            p.room(egui::vec2(1600.0, 900.0));
+            let size = |p: &Panel| p.app().selection_page_box().unwrap().rect.size();
+            if typed {
+                p.type_into("Width", "0");
+            }
+            p.click_role("Width", Role::SPIN_BUTTON);
+            for _ in 0..4 {
+                if size(&p).width < 0.01 {
+                    break;
+                }
+                p.key(Key::ArrowDown, Modifiers::NONE);
+            }
+            let small = size(&p);
+            assert!(small.width > 0.0 && small.width < 0.01, "{case}: {small:?}");
+            for _ in 0..3 {
+                p.key(Key::ArrowUp, Modifiers::NONE);
+            }
+            let grown = size(&p);
+            assert!(grown.width > 1.0, "{case}: {grown:?}");
+            let height = if linked { 5.0 * grown.width } else { 10.0 };
+            assert!((grown.height - height).abs() < 1e-6, "{case}: {grown:?}");
+        }
+    }
+}
+
+/// The wheel over W takes it down to 0 in one gesture and back up in the next.
+#[test]
+fn a_width_turned_to_zero_with_the_wheel_goes_back_up() {
+    let mut app = new_app();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 2, "height": 10})).unwrap();
+    set_pref(&mut app, "usePreviewBounds", false);
+    set_pref(&mut app, "constrainProportions", false);
+    let mut p = panel(app);
+    let width = |p: &Panel| p.app().selection_page_box().unwrap().rect.width();
+    p.wheel_field("Width", -2);
+    p.end_wheel();
+    let small = width(&p);
+    assert!(small > 0.0 && small < 0.01, "{small}");
+    p.wheel_on("Width", 3);
+    p.end_wheel();
+    assert!(width(&p) > 1.0, "{}", width(&p));
+}
+
+/// A height typed for a horizontal line leaves the line as it is, and the status bar says why.
+#[test]
+fn a_height_typed_for_a_flat_line_is_reported() {
+    let mut app = new_app();
+    app.run("shape.line", json!({"x1": 100, "y1": 100, "x2": 200, "y2": 100})).unwrap();
+    set_pref(&mut app, "usePreviewBounds", false);
+    set_pref(&mut app, "constrainProportions", false);
+    let mut p = panel(app);
+    let depth = undo_depth(&p.app());
+    p.type_into("Height", "30");
+    let app = p.app();
+    assert!(app.ui.status.contains("no height to scale"), "{}", app.ui.status);
+    assert_eq!(undo_depth(&app), depth);
+}
+
+/// The length typed for a line that lies along an axis, whose box has no other side, is the line's new length. The field
+/// of the side it does not have shows 0.
+#[test]
+fn a_length_typed_for_a_flat_line_is_its_new_length() {
+    for (place, draw) in [("Transform", show as Draw), ("Control bar", bar)] {
+        for (typed, other, end) in [("Width", "Height", [200, 100]), ("Height", "Width", [100, 200])] {
+            let case = format!("{place}, {typed}");
+            let mut app = new_app();
+            app.run("shape.line", json!({"x1": 100, "y1": 100, "x2": end[0], "y2": end[1]})).unwrap();
+            set_pref(&mut app, "usePreviewBounds", false);
+            set_pref(&mut app, "constrainProportions", false);
+            let mut p = Panel::new(app, draw);
+            p.room(egui::vec2(1600.0, 900.0));
+            p.type_into(typed, "150");
+            let after = p.app().selection_page_box().unwrap().rect;
+            let (long, short) = if typed == "Width" { (after.width(), after.height()) } else { (after.height(), after.width()) };
+            assert!((long - 150.0).abs() < 1e-6 && short.abs() < 1e-9, "{case}: {after:?}");
+            assert_eq!(p.value(other), Some(pt(0.0)), "{case}");
+        }
+    }
+}
+
 #[test]
 fn a_size_preview_keeps_its_reference_only_for_its_own_interaction() {
     let mut app = new_app();

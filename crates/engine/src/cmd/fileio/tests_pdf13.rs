@@ -21,7 +21,7 @@ fn session() -> Session {
     run(&mut s, "transparency.set", json!({"opacity": 50}));
     run(&mut s, "shape.ellipse", json!({"x": 90, "y": 20, "width": 80, "height": 80}));
     run(&mut s, "paint.setFill", json!({"color": "#20c040"}));
-    run(&mut s, "transparency.set", json!({"blendMode": "multiply"}));
+    run(&mut s, "transparency.set", json!({"blend": "multiply"}));
     let shadowed = run(&mut s, "shape.rectangle", json!({"x": 20, "y": 100, "width": 50, "height": 40}))["id"].clone();
     run(&mut s, "paint.setFill", json!({"color": "#e0c020"}));
     run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "ids": [shadowed]}));
