@@ -1166,7 +1166,7 @@ impl WarpedType {
             let group = grouped.get(&one.slot).copied().filter(|g| doc.parent_of(id) == Some(*g));
             let Ok(look) = doc.remove(one.look) else { continue };
             if shown.contains(&one.look) && shown.contains(&id) {
-                restyled.extend(shown_bounds(&look, None).and_then(|b| clipped_box(doc, id, b)));
+                restyled.extend(shown_bounds(&look, None).and_then(|b| ClipBoxes::new(doc).cut(&doc.index_path(id)?, b)));
             }
             let Some(text) = doc.node_mut(id) else { continue };
             text.appearance = one.styled.appearance.clone();
@@ -1343,16 +1343,66 @@ fn replaceable(doc: &Document, id: NodeId) -> bool {
     })
 }
 
-/// What the boxes of the clipping paths round object `id` of `doc` leave of `bounds`, or `None` when
-/// they leave nothing.
-fn clipped_box(doc: &Document, id: NodeId, bounds: Rect) -> Option<Rect> {
-    let (mut inner, mut left) = (id, bounds);
-    while let Some((Some(outer), at, _)) = doc.position(inner) {
-        let clip = doc.node(outer).filter(|n| at > 0 && n.clips()).and_then(|n| n.children()?.first()?.geometric_bounds());
-        left = clip.map_or(left, |c| left.intersect(c));
-        inner = outer;
+/// Cuts the boxes of a document's objects to the clipping objects round them, measuring each once.
+pub(crate) struct ClipBoxes<'a> {
+    doc: &'a Document,
+    /// The boxes measured, by the clipping object.
+    clips: HashMap<*const Node, Option<Rect>>,
+}
+
+impl<'a> ClipBoxes<'a> {
+    pub(crate) fn new(doc: &'a Document) -> Self {
+        Self { doc, clips: HashMap::new() }
     }
-    (left.area() > 0.0).then_some(left)
+
+    /// What the clipping objects round the object at `path` ([`Document::index_path`]) leave of
+    /// `bounds`: `None` when they leave nothing, or when a layer or group round it is hidden. One whose
+    /// shape its box may not hold leaves all of it: one with live effects, type on a path, whose box is
+    /// the path's, point type that isn't laid out, whose box is a guess, and anything but paths,
+    /// compound paths, other type and groups of these.
+    pub(crate) fn cut(&mut self, path: &[usize], bounds: Rect) -> Option<Rect> {
+        fn plain(n: &Node) -> bool {
+            let measured = match &n.kind {
+                NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. } => true,
+                NodeKind::Text(t) => match t.kind {
+                    vectorcraft_doc::TextKind::Point => t.cached_bounds.is_some(),
+                    vectorcraft_doc::TextKind::OnPath { .. } => false,
+                    _ => true,
+                },
+                _ => false,
+            };
+            measured
+                && !n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(AppearanceItem::effects)).any(|e| e.visible)
+                && n.children().is_none_or(|c| c.iter().all(|c| plain(c)))
+        }
+        let (mut members, mut left) = (self.doc.layers.as_slice(), bounds);
+        for step in path.windows(2) {
+            let &[outer, at] = step else { return None };
+            let outer = members.get(outer).filter(|n| n.visible)?;
+            members = outer.children()?;
+            let Some(clip) = members.first().filter(|_| at > 0 && outer.clips()) else { continue };
+            let measured = self.clips.entry(Arc::as_ptr(clip)).or_insert_with(|| clip.clip_box(None).filter(|_| plain(clip)));
+            if let Some(clip) = *measured {
+                left = left.intersect(clip);
+                if left.area() <= 0.0 {
+                    return None;
+                }
+            }
+        }
+        Some(left)
+    }
+}
+
+/// `looks`, the boxes of drawn looks by the ids of the objects of `doc` that took their places, cut to
+/// what shows of them ([`ClipBoxes::cut`]). One of an object that isn't on the layers stays as it is.
+pub(super) fn clipped_looks(doc: &Document, looks: &[(NodeId, Rect)]) -> HashMap<NodeId, Rect> {
+    if looks.is_empty() {
+        return HashMap::new();
+    }
+    let paths = doc.index_paths(looks.iter().map(|(id, _)| *id));
+    let mut clips = ClipBoxes::new(doc);
+    let shown = |(id, b): &(NodeId, Rect)| Some((*id, paths.get(id).map_or(Some(*b), |p| clips.cut(p, *b))?));
+    looks.iter().filter_map(shown).collect()
 }
 
 /// Put text object `id` of `doc`, all that `group` holds, in the group's place with the group's

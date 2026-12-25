@@ -114,6 +114,12 @@ fn styled_in(nodes: &[Arc<Node>], own: bool) -> StyledMap {
     out
 }
 
+/// Is group `n` a clipping group whose clipping object isn't a path or compound path with points? Its
+/// art is written cut to that object, where effects that change outlines would take the new corners.
+fn cuts_members(n: &Node) -> bool {
+    n.clips() && n.children().and_then(|c| c.first()).is_some_and(|c| clip_path(c).is_none())
+}
+
 /// Does container `n` need baking for what it has itself, whatever its members hold?
 fn bakes_members(n: &Node) -> bool {
     let mut own = n.clone();
@@ -1184,7 +1190,7 @@ impl Writer<'_> {
             // [`pathfinder_changes`] doesn't weigh the paths of an instance's art.
             let instances = || members.iter().any(|c| holds(c, is_instance));
             let pathfinder = orig.appearance.effects.iter().any(|e| e.visible && vectorcraft_effects::is_pathfinder(&e.id));
-            if !members.iter().all(keeps) || pathfinder_changes(orig, members) || (pathfinder && instances()) {
+            if cuts_members(orig) || !members.iter().all(keeps) || pathfinder_changes(orig, members) || (pathfinder && instances()) {
                 return None;
             }
         }
@@ -1249,19 +1255,20 @@ impl Writer<'_> {
     /// Is member `m` of a styled group, or of a styled instance's symbol, whose effects change its
     /// members' outlines (and each of its own members) written on the outline those effects draw on:
     /// every fill and stroke as the object paints it ([`Self::direct`], [`Self::direct_stroke`]), not
-    /// as filled outlines, brush art or pattern tiles, and no gradient that fits its object, which
-    /// the effects would fit to the new outline?
+    /// as filled outlines, brush art or pattern tiles, no gradient that fits its object, which
+    /// the effects would fit to the new outline, and no art cut to a clipping object ([`cuts_members`])?
     fn member_keeps_outline(&self, m: &Node) -> bool {
         self.member_keeps_paint(m) && m.children().is_none_or(|c| c.iter().all(|c| self.member_keeps_outline(c)))
     }
 
     /// Is every fill and stroke of `m` itself, whatever it holds, painted as
-    /// [`Self::member_keeps_outline`] asks?
+    /// [`Self::member_keeps_outline`] asks, and its art not cut to a clipping object?
     fn member_keeps_paint(&self, m: &Node) -> bool {
-        m.appearance.items.iter().all(|i| match i {
-            AppearanceItem::Fill(f) => f.paint.is_none() || self.direct(&f.paint),
-            AppearanceItem::Stroke(s) => s.paint.is_none() || self.direct_stroke(s),
-        })
+        !cuts_members(m)
+            && m.appearance.items.iter().all(|i| match i {
+                AppearanceItem::Fill(f) => f.paint.is_none() || self.direct(&f.paint),
+                AppearanceItem::Stroke(s) => s.paint.is_none() || self.direct_stroke(s),
+            })
     }
 
     /// Whether `orig` may be written with its art style as far as the reader's checks go: an image

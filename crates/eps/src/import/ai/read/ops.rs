@@ -1038,7 +1038,7 @@ impl<'a> Reader<'a> {
             let Some(look) = f.children.pop() else { return };
             let left_out = crate::import::ai::envelope::shown_bounds(&look, None).filter(|_| !hidden && object.visible && look.visible);
             if let Some(b) = left_out {
-                self.restyled.push(b);
+                self.restyled.push((object.id, b));
             }
             note_instance(&mut self.restyled_instances, &object, !hidden && look.visible);
             // Warped type is checked against its look once it is laid out. The look stands in for

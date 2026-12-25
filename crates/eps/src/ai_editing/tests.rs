@@ -13213,17 +13213,24 @@ fn a_graph_with_a_shadowed_group_of_live_art_stays_a_graph() {
 }
 
 /// Round Corners changes the outlines of a group's members: the group keeps it live over an instance
-/// whose symbol's art is written as it is, and not over a gradient mesh, a blend, an envelope or an
-/// instance whose art has a stroke written as its outline.
+/// whose symbol's art is written as it is, and not over a gradient mesh, a blend, an envelope, an
+/// instance whose art has a stroke written as its outline or one whose art a group clips, which is
+/// written cut.
 #[test]
 fn a_group_of_instances_keeps_a_geometry_effect() {
     use vectorcraft_doc::StrokeAlign;
     let rounded = fx("stylize.roundCorners", serde_json::json!({"radius": 2.0}));
-    for at in 0..5 {
+    for at in 0..6 {
         let (mut doc, mut held) = live_group(std::slice::from_ref(&rounded), false);
         let all = std::mem::take(held.children_mut().unwrap());
         let member = if at < 4 {
             all[at].clone()
+        } else if at == 5 {
+            let [clip, shown] = [Rect::new(0.0, 0.0, 20.0, 20.0), Rect::new(10.0, 10.0, 30.0, 30.0)].map(|r| square(&mut doc, r, LEAF));
+            let clip = group(&mut doc, vec![clip], false);
+            let art = group(&mut doc, vec![clip, shown], true);
+            doc.symbols.push(Symbol { dynamic: false, name: "Cut".into(), art: Arc::new(art) });
+            Arc::new(named(instance(&mut doc, "Cut", Affine::translate((20.0, 20.0))), "Cut"))
         } else {
             let mut art = square(&mut doc, Rect::new(0.0, 0.0, 30.0, 30.0), LEAF);
             art.appearance = Appearance::basic(solid(LEAF), black_fill(), 6.0).into();
