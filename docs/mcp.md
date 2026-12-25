@@ -19799,7 +19799,10 @@ Of cells merged into one, only the first gives its text, as in a `.docx` documen
 adds no tab, and one merged into the cell above it, which has the same edges, is blank. Such a cell's text, pictures,
 text boxes, notes and tables are left out without a warning, and a field that begins or ends in it still does. A cell
 that says it is merged but follows no merged cell keeps its text, and so do all cells of a row that has another number of
-them than its table properties define.
+them than its table properties define or whose definitions are damaged, of the rows of tables nested more than 64 deep,
+and of the rows after 64 MiB of the paragraph, row and cell marks' properties. When a row's
+definitions start some sets of cells merged across with the `horzMerge` value 1 and others with 2 or 3, they merge no
+cells across, so these keep their text; the cells that they merge down are still blank.
 `file.place` answers `format: "doc"`.
 
 ## PDF presets

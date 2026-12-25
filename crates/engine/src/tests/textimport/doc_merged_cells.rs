@@ -254,6 +254,18 @@ fn damaged_definitions_merge_no_cells() {
     // It has the edges of fewer cells than it says.
     let few = Row { properties: prls(&[(0xD608, &[4, 0, 2, 0, 0])]), ..merged.clone() };
     assert_places(&[few], "a\tx");
+    // It ends in the third cell's TC80, which can only be missing as a whole.
+    let mut operand = definitions(&[0, 1000, 2000, 3000], &[ACROSS, AFTER, 0]);
+    let three = |operand: &[u8]| Row { cells: vec!["a".into(), "x".into(), "c".into()], properties: prls(&[(0xD608, operand)]) };
+    assert_places(&[three(&operand)], "a\tc");
+    operand.push(0);
+    let size = operand.len() as u16 - 1;
+    operand[..2].copy_from_slice(&size.to_le_bytes());
+    assert_places(&[three(&operand)], "a\tx\tc");
+    // An edge goes back. With a width of 0 for that cell, the next one would have the edges of the cell above.
+    let above = row_at(&[0, 2000], &[(DOWN, "a")]);
+    assert_places(&[above.clone(), row_at(&[0, 0, 2000], &[(0, "b"), (BELOW, "x")])], "a\nb\t");
+    assert_places(&[above, row_at(&[0, -1000, 1000], &[(0, "b"), (BELOW, "x")])], "a\nb\tx");
     // The row has a cell more than definitions.
     assert_places(&[Row { cells: vec!["a".into(), "x".into(), "y".into()], ..merged }], "a\tx\ty");
     // A range of cells past the last one, and one that ends before it starts.
