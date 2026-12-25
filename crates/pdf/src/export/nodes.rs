@@ -954,20 +954,27 @@ impl Exporter<'_> {
     /// The evaluated form of live object or distorted image `n`, and the image its pieces draw
     /// when `masked` has one. A blend object that knocks out has a knockout group.
     #[inline(never)]
-    fn evaluated(&self, n: &Node, masked: Option<Box<MaskedImage>>) -> (Box<Node>, Option<Box<super::images::PieceImage>>) {
+    fn evaluated(&mut self, n: &Node, masked: Option<Box<MaskedImage>>) -> (Box<Node>, Option<Box<super::images::PieceImage>>) {
         let (image, expanded) = masked.map_or((None, None), |i| (i.image, i.expanded));
+        let mut painted = true;
         let expand = if self.knockout { vectorcraft_effects::expand_knockout_blend_mounted } else { vectorcraft_effects::expand_live_deep_mounted };
         let g = expanded.unwrap_or_else(|| {
             vectorcraft_doc::symbol_overrides::with_source_inks(|| {
-                if let Some(source) = &n.extras().mounted_live_source {
+                let mut art = if let Some(source) = &n.extras().mounted_live_source {
                     let mut art = expand(self.doc, source, craft_geom::Vec2::ZERO, self.tile_placement);
                     vectorcraft_doc::placed_document::rebase_mounted_art(&mut art, self.mounted_origin);
                     art
                 } else {
                     expand(self.doc, n, self.mounted_origin, self.tile_placement)
-                }
+                };
+                painted = vectorcraft_effects::paint_groups(Some(self.doc), &mut art);
+                art
             })
         });
+        if !painted {
+            self.mask_art_left_out |= self.in_knockout_mask;
+            self.warn("fills and strokes of groups in live artwork exceeded the live expansion limit");
+        }
         // The pieces draw the image as it is shown, under its color mask's key.
         // The mask's alpha makes the pieces translucent where it is less than opaque.
         let piece = match (&n.kind, image) {
@@ -2219,8 +2226,9 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
             | NodeKind::Intertwine { .. } => {
                 // Each live object is reached once in the art searched (shared art is searched
                 // once); its evaluated art is counted before it is searched.
-                let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
-                !self.spend_tree(&g) || g.children().into_iter().flatten().filter(|c| c.visible).any(|c| self.node(c, true, depth))
+                let mut g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
+                let painted = vectorcraft_doc::live::with_generation_budget(self.left, || vectorcraft_effects::paint_groups(Some(self.doc), &mut g));
+                !painted || !self.spend_tree(&g) || g.children().into_iter().flatten().filter(|c| c.visible).any(|c| self.node(c, true, depth))
             }
             _ => n.children().into_iter().flatten().filter(|c| c.visible).any(|c| self.node(c, true, depth)),
         }

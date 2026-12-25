@@ -44,18 +44,44 @@ fn web_image(b: &ImageBlob) -> Cow<'_, ImageBlob> {
     if matches!(b.mime.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/svg+xml") {
         return Cow::Borrowed(b);
     }
-    let png = vectorcraft_doc::decode::decode_stored(&b.bytes, &Default::default()).ok().and_then(|img| {
-        let raw = craft_image_codecs::Image::from_raw(
-            img.width(),
-            img.height(),
-            craft_image_codecs::ChannelLayout::Rgba,
-            craft_image_codecs::SampleType::U8,
-            img.to_rgba8(),
-        )
-        .ok()?;
+    #[cfg(test)]
+    web_image_tests::CONVERTED.set(web_image_tests::CONVERTED.get() + 1);
+    let png = vectorcraft_doc::decode::decode_stored(&b.bytes, &Default::default()).ok().and_then(|mut img| {
+        let raw = if in_own_profile(&img) {
+            // Only the samples and their profile go into the PNG.
+            img.meta = Default::default();
+            img.cicp = None;
+            img
+        } else {
+            craft_image_codecs::Image::from_raw(
+                img.width(),
+                img.height(),
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U8,
+                img.to_rgba8(),
+            )
+            .ok()?
+        };
         craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok()
     });
     png.map_or(Cow::Borrowed(b), |png| Cow::Owned(ImageBlob::png(png)))
+}
+
+/// Whether the canvas converts the gray or RGB samples of `img` to sRGB from the ICC profile its
+/// file embeds ([`vectorcraft_doc::source_icc::source_profile`]). [`web_image`] writes such an image
+/// with its own samples and that profile, which viewers convert from, as they do for the tagged
+/// PNG and JPEG files it passes on. An sRGB profile, one the canvas can't use, one of another color
+/// space and that of floating-point gray samples, which the canvas draws as RGB numbers, are left
+/// out.
+fn in_own_profile(img: &craft_image_codecs::Image) -> bool {
+    let layout = img.layout();
+    let gray = layout.is_gray() && !img.sample_type().is_float();
+    if !gray && !layout.is_rgb() {
+        return false;
+    }
+    let white: &[f32] = if gray { &[1.0] } else { &[1.0; 3] };
+    vectorcraft_doc::source_icc::source_profile(img.icc.as_deref(), !gray)
+        .is_some_and(|profile| profile.to_srgb(white, vectorcraft_color::cms::Intent::RelativeColorimetric).is_some())
 }
 
 /// The usual file extension of an image MIME type.
@@ -1377,6 +1403,57 @@ mod box_with_type_tests {
             // The spikes reach past the visual box, but not as far as the reach allows for.
             assert!(measured.x1 > visual.x1, "{what}: {measured:?} in {visual:?}");
             assert_eq!(measured != grown, fits, "{what}: {measured:?}, {grown:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod web_image_tests {
+    use super::*;
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
+    use std::sync::Arc;
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::{Appearance, Document, ImageObject, PatternDef};
+
+    thread_local! {
+        /// The images [`web_image`] has converted, or tried to, on this thread.
+        pub(super) static CONVERTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// A TIFF with a profile that is drawn on the page twice and in a pattern tile is converted once
+    /// for the file, embedded or beside it, and every drawing shows the one image with its profile.
+    #[test]
+    fn a_profiled_tiff_drawn_many_times_is_converted_once() {
+        let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+        let img = Image::from_u8(2, 2, ChannelLayout::Rgb, [200, 60, 40].repeat(4)).unwrap().with_icc(Some(icc.clone()));
+        let tiff = craft_image_codecs::encode(&img, Format::Tiff, &EncodeOptions::default()).unwrap();
+        let mut d = Document::new(120.0, 120.0);
+        d.images.insert("tagged".into(), ImageBlob::new("image/tiff", tiff));
+        let picture = |d: &mut Document, x: f64| {
+            let xf = Affine::translate((x, 0.0)) * Affine::scale(10.0);
+            let im = ImageObject { key: "tagged".into(), width: 2, height: 2, xf, link: None, placement: Default::default(), pixels: None };
+            Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)))
+        };
+        let tile = Arc::new(picture(&mut d, 0.0));
+        d.patterns.push(PatternDef::new("Tagged", vec![tile]));
+        let fill = Paint::Pattern { pattern: "Tagged".into(), xf: Affine::IDENTITY };
+        let square = craft_geom::shapes::rectangle(Rect::new(0.0, 40.0, 60.0, 100.0));
+        let square = Node::path(d.alloc_id(), square, Appearance::basic(fill, Paint::None, 0.0));
+        for n in [picture(&mut d, 0.0), picture(&mut d, 60.0), square] {
+            d.insert(d.default_layer(), usize::MAX, n).unwrap();
+        }
+        for images in [ImageMode::Embed, ImageMode::Link] {
+            CONVERTED.set(0);
+            let out = crate::export_full(&d, &crate::ExportOptions { images, ..Default::default() }, None);
+            assert_eq!(CONVERTED.get(), 1, "{images:?}");
+            assert!(out.svg.contains("<pattern") && out.svg.matches("<use").count() >= 3, "{images:?}: {}", out.svg);
+            if images == ImageMode::Embed {
+                assert_eq!(out.svg.matches("data:image/png;base64,").count(), 1, "{}", out.svg);
+            } else {
+                assert_eq!(out.linked.len(), 1);
+                let png = craft_image_codecs::decode_as(Format::Png, &out.linked[0].bytes).unwrap();
+                assert_eq!(png.icc.as_deref(), Some(icc.as_slice()));
+            }
         }
     }
 }
