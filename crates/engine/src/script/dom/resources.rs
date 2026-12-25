@@ -585,6 +585,11 @@ fn coll_index(h: &Host, kind: Kind, a: &[Data]) -> Answer {
     }
 }
 
+/// `collection[key]`: a position, or a name as `getByName` reads it.
+fn coll_key(h: &Host, kind: Kind, a: &[Data]) -> Answer {
+    super::at_key(a, |a| coll_at(h, kind, a), |a| coll_by_name(h, kind, a))
+}
+
 /// The names `removeAll()` deletes from the collection of `kind`.
 fn removable(d: &Document, kind: Kind) -> Vec<String> {
     match kind {
@@ -1137,22 +1142,35 @@ fn sitems_add(h: &Host, _: Kind, a: &[Data]) -> Answer {
     Ok(with_doc(h, doc, |_, st| item_ref(h, st, NodeId(id))))
 }
 
-/// `symbolItems.removeAll()`: deletes every instance in one command; a hidden or locked one stops
-/// it before anything is deleted. The symbols stay.
+/// `symbolItems.removeAll()`: deletes every instance in one command. A hidden or locked one, one in
+/// a hidden or locked layer or group, or one on a locked artboard stops it before anything is
+/// deleted, and so does an image that would be left first in an ordinary group named as a tracing.
+/// The symbols stay.
 fn sitems_remove_all(h: &Host, _: Kind, a: &[Data]) -> Answer {
     if let Some(s) = scoped(a) {
         return s.remove_all(h, a);
     }
     let (doc, ids) = instances_of(h, a)?;
-    let refused: Vec<u64> = with_doc(h, doc, |_, st| ids.iter().filter(|i| !editable(&st.doc, **i)).map(|i| i.0).take(20).collect());
+    let (refused, on_locked) = with_doc(h, doc, |_, st| {
+        let refused: Vec<u64> = ids.iter().filter(|i| !editable(&st.doc, **i)).map(|i| i.0).take(20).collect();
+        let locks = st.doc.locked_artboards();
+        let on_locked: Vec<u64> = ids.iter().filter(|i| locks.holds_id(**i)).map(|i| i.0).take(20).collect();
+        (refused, on_locked)
+    });
     if !refused.is_empty() {
         let list = refused.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
         return Err(HostError::Error(format!("cannot delete hidden or locked symbol instances: {list}")));
     }
-    if !ids.is_empty() {
-        run_on(h, doc, "edit.clear", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()}))?;
+    if !on_locked.is_empty() {
+        let list = on_locked.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+        return Err(HostError::Error(format!("{}: {list}", super::ON_LOCKED_ARTBOARD)));
     }
-    Ok(Data::Undefined)
+    super::delete_items(h, doc, &ids)
+}
+
+/// `symbolItems[key]`: a position, or a name as `getByName` reads it.
+fn sitems_key(h: &Host, kind: Kind, a: &[Data]) -> Answer {
+    super::at_key(a, |a| sitems_at(h, kind, a), |a| sitems_by_name(h, kind, a))
 }
 
 /// The symbol instance `this` names and its symbol's name.
@@ -1343,7 +1361,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             )),
             Kind::Style | Kind::Brush => {}
         }
-        out.push(class(kind.collection(), None, m, Some(kfunction(l, kind, coll_at))));
+        out.push(class(kind.collection(), None, m, Some(kfunction(l, kind, coll_key))));
 
         let mut m = named(vec![("typename", kget(l, kind, res_typename), typed("string")), ("parent", kget(l, kind, res_parent), typed("*"))]);
         if kind == Kind::Brush {
@@ -1389,7 +1407,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             ("add", kmethod(l, k, sitems_add), returns("SymbolItem", &[("symbol", "Symbol")])),
             ("removeAll", kmethod(l, k, sitems_remove_all), returns("undefined", &[])),
         ]),
-        Some(kfunction(l, k, sitems_at)),
+        Some(kfunction(l, k, sitems_key)),
     ));
     out
 }

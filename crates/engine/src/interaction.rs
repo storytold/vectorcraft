@@ -36,6 +36,10 @@ pub struct Interaction {
     pub(crate) appearance_item_baseline: Option<crate::cmd::appearance::ActiveItem>,
     /// A command remapped the baseline rows, even if the user subsequently reselected a row.
     pub(crate) appearance_rows_changed: bool,
+    /// How often previews had been taken back ([`crate::DocState::rollbacks`]) when the interaction was kept, or
+    /// [`Interaction::NOT_KEPT`]. A file read for a layer or group that only a preview has made shares it
+    /// ([`crate::cmd::place::PlaceJob`]), to tell whether that layer or group stayed.
+    pub(crate) kept_rollbacks: Arc<std::sync::atomic::AtomicU64>,
     /// The baseline document's [`crate::DocState::revision`]. Replacing or editing the baseline advances it to the
     /// document's next revision. Previews and save dates keep this value.
     pub revision: u64,
@@ -150,6 +154,9 @@ pub struct Interaction {
 pub(crate) type TextPlace = (NodeId, usize, usize);
 
 impl Interaction {
+    /// [`Interaction::kept_rollbacks`] of an interaction in progress or canceled.
+    pub(crate) const NOT_KEPT: u64 = u64::MAX;
+
     /// Whether the preview on show is of character settings for new type.
     pub(crate) fn previews_new_type(&self) -> bool {
         self.preview.as_ref().is_some_and(|(id, _)| id == crate::cmd::newtype::ID)
@@ -511,6 +518,10 @@ pub struct UndoScope {
     pub(crate) new_type: NewTypeStart,
     /// The active Appearance row when the scope began.
     pub(crate) appearance_item: Option<crate::cmd::appearance::ActiveItem>,
+    /// [`Session::appearance_item_writes`] when the scope began, if the interaction in progress had moved that row. A
+    /// canceled joined scope keeps what the interaction changed by then, so the row goes back to where it was moved
+    /// unless one was chosen since.
+    pub(crate) preview_moved_row: Option<u64>,
     /// Enclosing step metadata, restored when a joined scope is canceled.
     pub(crate) row_metadata: Option<(Option<Option<crate::cmd::appearance::ActiveItem>>, bool)>,
     pub(crate) row_remaps: u64,

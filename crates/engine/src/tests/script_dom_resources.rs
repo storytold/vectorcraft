@@ -814,16 +814,143 @@ fn a_graphic_style_given_its_own_name_keeps_the_spaces_around_it() {
     assert_eq!((resources(&s), undo_steps(&s)), (before, steps));
 }
 
+/// A collection of swatches, spots, color groups, symbols, symbol instances, graphic styles or
+/// brushes read with a name gives what `getByName` gives, and a name nothing has throws as it does,
+/// read or assigned, and is not `in` the collection.
+#[test]
+fn resource_collections_read_with_a_name_give_the_named_resource() {
+    let (mut s, _) = doc();
+    log(
+        &mut s,
+        "var d = app.activeDocument; d.swatches.add().name = 'Ink'; d.spots.add().name = 'Pea'; d.swatchGroups.add().name = 'Set';\
+         d.symbols.add(d.pageItems[0]).name = 'Mark'; d.symbolItems.add(d.symbols[0]).name = 'Stamp';",
+    );
+    let before = resources(&s);
+    let steps = undo_steps(&s);
+    for list in ["swatches", "spots", "swatchGroups", "symbols", "symbolItems", "graphicStyles", "brushes"] {
+        let out = log(
+            &mut s,
+            &format!(
+                "var c = app.activeDocument.{list}, last = c[c.length - 1], n = last.name, m = [];\
+                 vc.log([n.length > 0, c[n].name === n, c[n].typename === last.typename, c.getByName(n).name === n, n in c]);\
+                 vc.log(['no such' in c, '' in c, '1.5' in c, c['1.5'] === undefined, c[c.length] === undefined, c['0'].name === c[0].name]);\
+                 try {{ c['no such']; }} catch (e) {{ m.push(e.message); }}\
+                 try {{ c['']; }} catch (e) {{ m.push(e.message); }}\
+                 try {{ c['no such'] = 1; }} catch (e) {{ m.push(e.message); }}\
+                 vc.log(m);"
+            ),
+        );
+        assert_eq!(
+            out,
+            [json!([true, true, true, true, true]), json!([false, false, false, true, true, true]), json!(["Not found", "Not found", "Not found"])],
+            "{list}"
+        );
+    }
+    assert_eq!(resources(&s), before);
+    assert_eq!(undo_steps(&s), steps);
+}
+
+/// `symbolItems` read with a name gives the topmost instance of that name, whatever characters the
+/// name holds. The text of a number that is not an array index is looked up as a name, and an array
+/// index is a position whatever the instances are named.
+#[test]
+fn symbol_items_read_with_a_name_give_the_topmost_instance_of_that_name() {
+    let (mut s, _) = doc();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, c = d.symbolItems, k = d.symbols.add(d.pageItems[0]);\
+         for (var i = 0; i < 5; i++) c.add(k);\
+         var odd = 'a \"b\"/\\u00fc #1'; c[0].name = 'Twin'; c[1].name = 'Twin'; c[2].name = '-1'; c[3].name = '0'; c[4].name = odd;\
+         vc.log([c['Twin'] === c[0], c['Twin'] === c.getByName('Twin'), c[odd] === c[4], odd in c, 'twin' in c]);\
+         vc.log([c['-1'] === c[2], c[-1] === c[2], '-1' in c, c['0'] === c[0], c.getByName('0') === c[3], c[5] === undefined]);\
+         c['Twin'].name = 'Top'; vc.log([c[0].name, c['Twin'] === c[1]]);\
+         var m = ''; try { c.index(-1); } catch (e) { m = e.message; } vc.log(m);",
+    );
+    assert_eq!(out, [json!([true, true, true, true, false]), json!([true, true, true, true, true, true]), json!(["Top", true]), json!("Not found")]);
+}
+
+/// `symbolItems.removeAll()` deletes nothing when an instance is on a locked artboard, is hidden or
+/// locked, or is in a hidden or locked layer, and deletes them all in one step otherwise.
+#[test]
+fn removing_every_symbol_item_refuses_locked_artboards_layers_and_instances() {
+    let (mut s, a) = doc();
+    log(&mut s, "var d = app.activeDocument; d.symbols.add(d.pageItems[0]).name = 'Mark';");
+    let mut ids = vec![];
+    for x in [100.0, 200.0] {
+        ids.push(NodeId(s.execute("symbol.place", &json!({"name": "Mark", "x": x, "y": 100.0})).unwrap()["id"].as_u64().unwrap()));
+    }
+    let (layer, second) = (s.active().unwrap().doc.layers[0].id, ids[1]);
+    type Set = fn(&mut Document, NodeId, NodeId, bool);
+    let both = format!("cannot delete hidden or locked symbol instances: {}, {}", ids[1].0, ids[0].0);
+    let one = format!("cannot delete hidden or locked symbol instances: {}", second.0);
+    let cases: [(&str, Set, String); 5] = [
+        (
+            "locked artboard",
+            |d, _, _, on| d.artboards[0].locked = on,
+            format!("cannot delete objects on a locked artboard: {}, {}", ids[1].0, ids[0].0),
+        ),
+        ("locked layer", |d, l, _, on| d.node_mut(l).unwrap().locked = on, both.clone()),
+        ("hidden layer", |d, l, _, on| d.node_mut(l).unwrap().visible = !on, both),
+        ("locked instance", |d, _, i, on| d.node_mut(i).unwrap().locked = on, one.clone()),
+        ("hidden instance", |d, _, i, on| d.node_mut(i).unwrap().visible = !on, one),
+    ];
+    for (what, set, message) in cases {
+        let put = |s: &mut Session, on: bool| {
+            s.edit(what, |d, _| {
+                set(d, layer, second, on);
+                Ok(())
+            })
+            .unwrap();
+        };
+        put(&mut s, true);
+        let (before, steps) = (resources(&s), undo_steps(&s));
+        let e = failure(&mut s, "app.activeDocument.symbolItems.removeAll();");
+        assert!(e.contains(&message), "{what}: {e}");
+        assert_eq!(resources(&s), before, "{what}");
+        assert_eq!(undo_steps(&s), steps, "{what}");
+        put(&mut s, false);
+    }
+    let steps = undo_steps(&s);
+    let out =
+        log(&mut s, "var d = app.activeDocument; d.symbolItems.removeAll(); vc.log([d.symbolItems.length, d.symbols.length, d.pageItems.length]);");
+    assert_eq!(out, [json!([0, 1, 1])]);
+    assert_eq!(undo_steps(&s), steps + 1);
+    assert!(s.active().unwrap().doc.node(a).is_some());
+}
+
+/// `symbolItems.removeAll()` releases the mask of a clip group whose clipping path is an instance, so
+/// the art above it is not made the clipping path.
+#[test]
+fn removing_every_symbol_item_releases_the_mask_of_a_clipping_instance() {
+    let (mut s, a) = doc();
+    log(&mut s, "var d = app.activeDocument; d.symbols.add(d.pageItems[0]).name = 'Mark';");
+    let instance = NodeId(s.execute("symbol.place", &json!({"name": "Mark", "x": 100.0, "y": 100.0})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [a.0, instance.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let g = s.active().unwrap().doc.parent_of(instance).unwrap();
+    s.edit("Clip", |d, _| {
+        d.move_node(instance, Some(g), 0)?;
+        d.node_mut(g).unwrap().set_clips(true);
+        Ok(())
+    })
+    .unwrap();
+    let steps = undo_steps(&s);
+    log(&mut s, "app.activeDocument.symbolItems.removeAll();");
+    let group = s.active().unwrap().doc.node(g).unwrap();
+    assert!(!group.clips(), "the mask is released");
+    assert_eq!(group.children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>(), [a]);
+    assert_eq!(undo_steps(&s), steps + 1);
+}
+
 #[test]
 fn brushes_apply_to_paths_only_and_once() {
     let (mut s, a) = doc();
     s.execute("text.create", &json!({"x": 10, "y": 250, "text": "hi"})).unwrap();
     s.execute("select.none", &json!({})).unwrap();
     let first = s.execute("brush.list", &json!({})).unwrap()["brushes"][0]["name"].as_str().unwrap().to_string();
-    let out = log(
-        &mut s,
-        "var b = app.activeDocument.brushes; vc.log(b.typename); vc.log(b[0].typename); vc.log(b[0].name); vc.log(b.removeAll === undefined);",
-    );
+    let out =
+        log(&mut s, "var b = app.activeDocument.brushes; vc.log(b.typename); vc.log(b[0].typename); vc.log(b[0].name); vc.log(!('removeAll' in b));");
     assert_eq!(out, vec![json!("Brushes"), json!("Brush"), json!(first), json!(true)]);
     let before = resources(&s);
     let e = failure(&mut s, "var d = app.activeDocument; d.brushes[0].applyTo(d.pageItems[0]);");

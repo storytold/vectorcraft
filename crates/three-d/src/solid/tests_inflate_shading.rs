@@ -29,6 +29,7 @@ fn explicit_single_lights_match_legacy_controls_and_white_keeps_polygon_shading(
             let (Some(a), Some(b)) = (a.rgb_gradient, b.rgb_gradient) else { continue };
             for p in [a.channels[0].start, a.channels[0].end] {
                 let rgb = a.at(p);
+                // test-lint: allow all-unguarded rgb and b.at(p) are [f64; 3]
                 assert!(rgb.into_iter().zip(b.at(p)).all(|(a, b)| (a - b).abs() < 1e-10), "single light: {rgb:?}, explicit: {:?}", b.at(p));
                 lit |= rgb.into_iter().any(|v| v > view.ambient + 0.1);
             }
@@ -64,17 +65,20 @@ fn an_inflated_disc_has_spherical_lighting_and_continuous_shared_edges() {
         for &p in points {
             let rgb = ramp.at(p);
             if let Some(previous) = vertices.insert(key(p), rgb) {
+                // test-lint: allow all-unguarded rgb and previous are [f64; 3]
                 assert!(rgb.into_iter().zip(previous).all(|(a, b)| (a - b).abs() < 1e-7), "vertex {p:?}");
             }
             let d = p - Point::new(100.0, 100.0);
             if d.hypot() < 35.0 {
                 let normal = V3(d.x, d.y, (2500.0 - d.hypot2()).sqrt()).unit();
                 let expected = crate::illumination(&camera.view, normal, camera.light);
+                // test-lint: allow all-unguarded rgb and expected are [f64; 3]
                 assert!(rgb.into_iter().zip(expected).all(|(a, b)| (a - b).abs() < 0.025), "{p:?}: {rgb:?} vs {expected:?}");
                 checked += 1;
             }
             if (d.hypot() - 50.0).abs() < 0.01 {
                 let expected = crate::illumination(&camera.view, V3(d.x, d.y, 0.0).unit(), camera.light);
+                // test-lint: allow all-unguarded rgb and expected are [f64; 3]
                 assert!(rgb.into_iter().zip(expected).all(|(a, b)| (a - b).abs() < 0.025), "rim normal {p:?}: {rgb:?} vs {expected:?}");
                 rim += 1;
             }
@@ -84,6 +88,7 @@ fn an_inflated_disc_has_spherical_lighting_and_continuous_shared_edges() {
             edge.sort();
             let rgb = ramp.at(a.lerp(*b, 0.5));
             if let Some(previous) = edges.insert(edge, rgb) {
+                // test-lint: allow all-unguarded rgb and previous are [f64; 3]
                 assert!(rgb.into_iter().zip(previous).all(|(a, b)| (a - b).abs() < 1e-7), "edge {edge:?}");
                 shared += 1;
             }

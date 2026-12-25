@@ -18,10 +18,31 @@ pub(crate) enum Space {
     },
     Indexed {
         base: Rc<Space>,
-        table: Rc<Vec<f64>>,
+        table: Table,
     },
     /// Patterns; an uncoloured one paints in a colour of the underlying space.
     Pattern(Option<Rc<Space>>),
+}
+
+/// The color table of an indexed space: the components of each entry's color, one after another.
+#[derive(Clone, Debug)]
+pub(crate) enum Table {
+    /// A lookup string's bytes, 0 to 255 standing for 0 to 1.
+    Bytes(Rc<[u8]>),
+    /// The numbers a lookup procedure left.
+    Nums(Rc<[f64]>),
+}
+
+impl Table {
+    /// The `n` components of entry `i`; `None` past the end of the table.
+    pub(super) fn color(&self, i: usize, n: usize) -> Option<Vec<f64>> {
+        let at = i.checked_mul(n)?;
+        let entry = at..at.checked_add(n)?;
+        match self {
+            Self::Bytes(b) => b.get(entry).map(|c| c.iter().map(|v| f64::from(*v) / 255.0).collect()),
+            Self::Nums(v) => v.get(entry).map(<[f64]>::to_vec),
+        }
+    }
 }
 
 impl Space {

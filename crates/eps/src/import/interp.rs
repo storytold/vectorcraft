@@ -374,6 +374,12 @@ impl<'a> Interp<'a> {
         super::obj::release_tracked(self.made);
     }
 
+    /// The bytes counted against [`MAX_MEMORY`] now.
+    #[cfg(test)]
+    pub(crate) fn allocated(&self) -> usize {
+        self.allocated
+    }
+
     // ---------- the operand stack ----------
 
     pub fn push(&mut self, o: Obj) -> Res {
