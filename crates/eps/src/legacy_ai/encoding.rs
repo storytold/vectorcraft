@@ -284,6 +284,16 @@ pub(super) fn font_of(st: &CharStyle) -> (String, bool, f64, f64) {
     }
 }
 
+/// The `Tf` operator of style `st`, for a graph's customizations: its font ([`font_of`]) at its size, with
+/// the font's ascent and descent there.
+pub(crate) fn font_line(st: &CharStyle) -> String {
+    let (name, _, ascent, descent) = font_of(st);
+    let mut line = format!("/_{name} ");
+    ps::push_nums(&mut line, &[st.size, ascent * st.size, descent * st.size]);
+    line.push_str("Tf\n");
+    line
+}
+
 /// `v`, or `default` when it isn't finite.
 pub(super) fn finite(v: f64, default: f64) -> f64 {
     if v.is_finite() { v } else { default }
