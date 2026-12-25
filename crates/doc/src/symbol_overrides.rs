@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Color, Paint};
 
 use crate::pattern::MaskScope;
-use crate::{AppearanceItem, Node, NodeKind};
+use crate::{AppearanceItem, Effect, Node, NodeKind};
 
 /// Deepest object an override may name: groups nested this deep in the symbol's art.
 pub const MAX_PATH_DEPTH: usize = 64;
@@ -558,6 +558,23 @@ pub fn instance_art(art: &Node, inst: &Node) -> Node {
     a
 }
 
+/// Drop from `effects`, the effects that the group of art standing in for `n` takes from it, the
+/// visible Pathfinder effects of a symbol instance. A Pathfinder effect combines the objects of a
+/// group or layer and does nothing on an instance, but on that group it would combine the symbol's
+/// art. Its hidden Pathfinder effects stay, and so do all the effects of other objects.
+pub fn drop_instance_pathfinder(n: &Node, effects: &mut Vec<Effect>) {
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        effects.retain(|e| !(e.visible && e.id.starts_with("pathfinder.")));
+    }
+}
+
+/// The effects of `n` that the group of art standing in for it keeps ([`drop_instance_pathfinder`]).
+pub fn art_effects(n: &Node) -> Vec<Effect> {
+    let mut effects = n.appearance.effects.clone();
+    drop_instance_pathfinder(n, &mut effects);
+    effects
+}
+
 /// Keep the overrides that name an object of `art` (a symbol's new art), dropping the rest.
 pub fn retain_parts(overrides: &mut Vec<SymbolOverride>, art: &Node) {
     overrides.retain(|o| part(art, &o.path).is_some());
@@ -568,6 +585,20 @@ mod tests {
     use super::*;
     use crate::{Appearance, NodeId};
     use craft_geom::{Rect, shapes};
+
+    /// The art of a symbol instance takes its effects without its visible Pathfinder effects, and
+    /// the art of any other object takes all of them.
+    #[test]
+    fn the_art_of_an_instance_leaves_out_its_visible_pathfinder_effects() {
+        let fx = |id: &str, visible| Effect { id: id.into(), params: serde_json::json!({}), visible };
+        let effects = vec![fx("pathfinder.add", true), fx("stylize.dropShadow", true), fx("pathfinder.divide", false)];
+        let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+        instance.appearance.effects = effects.clone();
+        assert_eq!(art_effects(&instance), effects[1..]);
+        let mut group = Node::group(NodeId(2), vec![]);
+        group.appearance.effects = effects.clone();
+        assert_eq!(art_effects(&group), effects);
+    }
 
     #[test]
     fn enclosing_stain_updates_nested_brush_plate_stain() {

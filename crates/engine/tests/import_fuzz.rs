@@ -841,6 +841,17 @@ proptest! {
         prop_assert!(pdf.is_ok(), "{:?}", pdf.err());
         prop_assert_eq!(lines, if text.is_empty() { vec![] } else { vec![text] });
     }
+
+    // Whatever the placed file holds, the drawing around it opens.
+    #[test]
+    fn freehand_placed_files_render_and_export(file in prop::collection::vec(any::<u8>(), 0..256), bmp in any::<bool>(), version in 8u8..=11) {
+        let mut file = file;
+        if bmp {
+            file.splice(0..0, *b"BM");
+        }
+        let bytes = vectorcraft_freehand::synth::placed_image(&file, version);
+        prop_assert_eq!(freehand_artboards("FreeHand placed file", &bytes)?, Some(1));
+    }
 }
 
 /// Run the same import, render and export checks for every input. Damaged files
@@ -924,7 +935,7 @@ fn freehand_cubics(items: &[vectorcraft_freehand::Item]) -> usize {
             vectorcraft_freehand::Item::Group(kids) => freehand_cubics(kids),
             vectorcraft_freehand::Item::ClipGroup { clip, children } => freehand_path_cubics(clip) + freehand_cubics(children),
             vectorcraft_freehand::Item::Path(path) | vectorcraft_freehand::Item::Compound(path) => freehand_path_cubics(path),
-            vectorcraft_freehand::Item::Text(_) => 0,
+            vectorcraft_freehand::Item::Text(_) | vectorcraft_freehand::Item::Image(_) => 0,
         })
         .sum()
 }
@@ -2380,6 +2391,9 @@ fn arb_aia_token() -> impl Strategy<Value = Vec<u8>> {
             "/value",
             "/key",
             "/type",
+            "/unit",
+            "/useRulersIn1stQuadrant",
+            "/showDialog",
             "/x",
             "/version",
         ])
@@ -2389,7 +2403,8 @@ fn arb_aia_token() -> impl Strategy<Value = Vec<u8>> {
         "[a-z ()\\\\]{0,12}".prop_map(|t| format!("({t})").into_bytes()),
         prop::sample::select(vec!["(", ")", "\\", "[ 2 4142 ]", "[ 3 41 4", "[ 1 zz ]", "[", "]", "< 2 0a0b >", "<", ">", "2.5"])
             .prop_map(|t| t.as_bytes().to_vec()),
-        prop::sample::select(vec!["[ 2 c328 ]", "(ustring)", "(boolean)"]).prop_map(|t| t.as_bytes().to_vec()),
+        prop::sample::select(vec!["-0.5", "1.5e2", "1e999", "inf", "1.2.3", "-"]).prop_map(|t| t.as_bytes().to_vec()),
+        prop::sample::select(vec!["[ 2 c328 ]", "(ustring)", "(boolean)", "(unit real)"]).prop_map(|t| t.as_bytes().to_vec()),
         prop::sample::select(vec!["{", "}", "\r\n", "\r", "\n"]).prop_map(|t| t.as_bytes().to_vec()),
         prop::sample::select(vec![vec![0u8], vec![0xFF, 0xFE], vec![0xC3]]),
     ]
@@ -6075,6 +6090,36 @@ proptest! {
         survive("hostile .ai type beside a page", || Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
     }
 
+    /// A `.ai` whose perspective grid, or the plane its art is on, is damaged or hostile. A grid that
+    /// opens is one the app can draw.
+    #[test]
+    fn ai_perspective_grid_never_panics(
+        kind in prop::sample::select(vec!["1", "2", "3", "0", "1e308", "nan"]),
+        key in prop::sample::select(vec!["StationPoint", "LeftVanishingPoint", "RightVanishingPoint", "LeftPlaneBottomPoint", "LeftPlaneTopPoint", "LeftPlaneCellExtent", "FloorVanishingPoint"]),
+        (x, y) in (prop::sample::select(vec![-1e308, -1e6, 0.0, 30.0, 80.0, 100.0, 1e6, 1e308]), prop::sample::select(vec![-1e308, -1e6, 0.0, 30.0, 80.0, 180.0, 1e6, 1e308])),
+        (length, value) in (prop::sample::select(vec!["LeftFaceAngle", "HorizonHeight", "CellSize", "CellCount", "FloorOffset", "LeftOpacity"]), prop::sample::select(vec!["0", "-1", "1e-300", "45", "1e6", "1e308", "-1e308", "nan"])),
+        moved in prop::sample::select(vec![0.0, 50.0, -50.0, 1e7, 1e308, -1e308]),
+        cut in 0usize..4_000,
+        edits in prop::collection::vec((0usize..4_000, prop::sample::select(vec!['0', '9', '-', ' ', '\n', '(', ')', '/', ':', ';', ',', '%', '_', 'u', 'U'])), 0..8),
+    ) {
+        use vectorcraft_testkit::ai;
+        use vectorcraft_tools::distort::perspective::PerspectiveGrid;
+        let mut grid = ai::two_point_grid();
+        grid.retain(|(k, _)| *k != "Type" && *k != key && *k != length);
+        grid.extend([("Type", format!("{kind} /Int")), (key, ai::grid_point(x, y)), (length, format!("{value} /Real"))]);
+        let square = format!("0 g\n{}f\n", ai::rect(20.0, 20.0, 40.0, 40.0));
+        let art: String = (0..3).map(|plane| format!("u\n{square}{}U\n", ai::on_plane(plane, moved))).collect();
+        let text = mutate_text(&ai::perspective_file(&grid, &art), cut, &edits);
+        let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&text)].concat();
+        let mut invalid = None;
+        survive("hostile .ai perspective grid", || {
+            let doc = vectorcraft_eps::ai_alone(&private).ok().map(|r| r.0);
+            invalid = doc.as_ref().and_then(PerspectiveGrid::from_doc).and_then(|g| g.validate().err());
+            doc
+        })?;
+        prop_assert!(invalid.is_none(), "{invalid:?}");
+    }
+
     /// A `.ai` whose variable library is damaged or hostile: the library is counted for the warning
     /// whether the layers are read or not (an inserted `Z` can make an operator the reader doesn't
     /// handle, and then the layers aren't read).
@@ -7165,8 +7210,51 @@ fn the_linked_areas_fixture_opens_as_threaded_frames() {
     assert_eq!(format!("{first}{second}"), "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen");
 }
 
+/// The linked areas as a mask (rendering mode 7, §5.7) of a square in a clipping group.
+fn linked_mask() -> String {
+    format!("q\n{}0.5 g\n100 0 m\n100 100 L\n200 100 L\n200 0 L\nf\nQ\n", LINKED_AREAS.replace("0 Tr\n", "7 Tr\n"))
+}
+
+/// The linked areas used as a mask open as the clipping path of the square: a group of both frames, with the story flowing
+/// from the first into the second, so the letters in both clip.
+#[test]
+fn linked_areas_used_as_a_mask_open_as_one_clipping_path() {
+    use vectorcraft_doc::NodeKind;
+    let l = vectorcraft_engine::cmd::fileio::load("x.ai", linked_areas_ai(&linked_mask()).as_bytes()).unwrap();
+    let [thread] = &l.doc.text_threads[..] else { panic!("one thread: {:?} {:?}", l.doc.text_threads, l.warnings) };
+    let kids = l.doc.layers[0].children().unwrap();
+    let Some(group) = kids.iter().find(|n| matches!(n.kind, NodeKind::Group { clip: true, .. })) else { panic!("a clipping group: {kids:?}") };
+    let [clip, _square] = group.children().unwrap().as_slice() else { panic!("the type and the square: {group:?}") };
+    let texts: Vec<_> = clip
+        .clip_objects()
+        .into_iter()
+        .rev()
+        .filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some((n.id, t.plain_text())) } else { None })
+        .collect();
+    assert_eq!(texts.iter().map(|(id, _)| *id).collect::<Vec<_>>(), *thread);
+    let [(_, first), (_, second)] = texts.as_slice() else { panic!("two frames: {texts:?}") };
+    assert!(!first.is_empty() && !second.is_empty(), "the story flows on into the second frame: {texts:?}");
+}
+
 proptest! {
     #![proptest_config(config())]
+
+    /// That `.ai` with its mask of linked areas damaged (its groups, text paths, rendering mode and characters): read, with
+    /// the frames of every thread in the document, or refused.
+    #[test]
+    fn ps_form_ai_linked_areas_used_as_a_mask_never_panic(cut in 0usize..500, edits in prop::collection::vec((0usize..500, prop::sample::select(vec!['0', '1', '7', '-', '.', ' ', '\n', '(', ')', '\\', 'T', 'p', 'P', 'O', 'o', 'r', 'x', 'q', 'Q', 'u', 'U', 'W', 'm', 'L', 'n'])), 0..12)) {
+        let text = linked_areas_ai(&mutate_text(&linked_mask(), cut, &edits));
+        let mut threads = vec![];
+        survive("PostScript-form .ai with a damaged mask of linked areas", || {
+            let doc = vectorcraft_engine::cmd::fileio::load("x.ai", text.as_bytes()).ok()?.doc;
+            let is_type = |id| matches!(doc.node(id).map(|n| &n.kind), Some(vectorcraft_doc::NodeKind::Text(_)));
+            threads = doc.text_threads.iter().map(|t| (t.len(), t.iter().filter(|id| is_type(**id)).count())).collect();
+            Some(doc)
+        })?;
+        for (listed, found) in threads {
+            prop_assert!(listed >= 2 && found == listed, "a thread of {listed} frames with {found} in the document");
+        }
+    }
 
     /// That `.ai` with its linked areas damaged (their text paths, frames and characters): read, or
     /// refused.
@@ -7473,6 +7561,15 @@ fn arb_ai_token() -> impl Strategy<Value = String> {
             "\n%_/ArtDictionary :\n%_2 /Int (AI11 PlacedPDFPageIndex) ,\n%_4 /Int (AI11 PlacedPDFCropTo) ,\n%_;\n%_\n",
             "\n%_/ArtDictionary :\n%_-1e308 /Real (AI11 PlacedPDFPageIndex) ,\n%_99 /Int (AI11 PlacedPDFCropTo) ,\n%_;\n%_\n",
             "\n%_/ArtDictionary :\n%_(2) /String (AI11 PlacedPDFPageIndex) ,\n%_5 /Int (AI11 PlacedPDFCropTo) ,\n%_;\n%_\n",
+            // Image Trace objects: a source image on `%_` lines with its options, one with hostile
+            // options, the drawn art's counts, and the plug-in's `XP`.
+            "\n%_u\n%_[1 0 0 1 0 0] 0 0 1 1 1 1 8 3 0 0 0 0 XI\n%FF0000\n%_U\n%_/ArtDictionary :\n%_/Dictionary :\n\
+             %_0 /Int (adobe/vectorize/mode) ,\n%_; (adobe/vectorize/options) ,\n%_;\nu 0 0 m 5 5 L f U\n(Adobe Vectorized Object) 1 0 0 XP\n",
+            "\n%_u\n%_U\n%_/ArtDictionary :\n%_/Dictionary :\n%_1e308 /Int (adobe/vectorize/mode) ,\n%_-1 /Real (adobe/vectorize/ip/PathFidelity) ,\n\
+             %_1 /Bool (adobe/vectorize/output/shouldIgnoreColors) ,\n%_/Array :\n%_/Array :\n%_-1e308 /Int ,\n%_; ,\n%_; (adobe/vectorize/output/ignoreColors) ,\n\
+             %_; (adobe/vectorize/options) ,\n%_;\n",
+            "\n%_/ArtDictionary :\n%_/Dictionary : /NotRecorded ,\n%_1e308 /Int (adobe/vectorize/statistics/pathcount) ,\n%_; (adobe/vectorize/statistics) ,\n%_;\n",
+            "\n(Adobe Vectorized Object) 1 0 0 XP\n",
             "\n%AI28_BeginPlacedRelativePath\n",
             "\n%AI28_BeginPlacedRelativePath\n(src/)\n%AI28_EndPlacedRelativePath\n",
             "\n%AI28_BeginPlacedRelativePath\n(..\\\\..\\\\art\\\\)\n%AI28_EndPlacedRelativePath\n",
@@ -7591,6 +7688,7 @@ fn arb_ai_token() -> impl Strategy<Value = String> {
             "0 /Bool (anch) ,",
             "(Adobe Inner Glow) 1 0 /Filter ,",
             "(Adobe Fuzzy Mask) 1 0 /Filter ,",
+            "(Adobe PSL Gaussian Blur) 1 0 /Filter ,",
             "(Adobe Round Corners) 1 0 /Filter ,",
             "(Adobe Scribble Fill) 1 0 /Filter ,",
             "(Chain Style Filter) 0 0 /Filter ,",

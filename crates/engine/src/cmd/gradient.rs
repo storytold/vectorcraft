@@ -953,7 +953,12 @@ pub(crate) fn parse_gradient(g: &Value) -> Parsed<GradientPaint> {
         gp.geom = Some(g);
     }
     if let Some(f) = g.get("freeform") {
-        gp.freeform = Some(super::freeform::parse_freeform(f)?);
+        let f = super::freeform::parse_freeform(f)?;
+        if kind == GradientKind::Freeform && g.get("stops").is_none() {
+            gp.set_freeform(f);
+        } else {
+            gp.freeform = Some(f);
+        }
     }
     Ok(gp)
 }
@@ -990,11 +995,22 @@ fn no_focal(e: &GeomEdit) -> Parsed<()> {
 
 /// `paint` without the placement it had on the art it came from (a swatch, or the default paint
 /// for new art): a placed gradient keeps its angle and fits each object it lands on (freeform
-/// points are placed afresh, coloured along the stops, which follow the points' colours).
+/// points are placed afresh, coloured along the stops, which are given the points' colours).
 pub(crate) fn unplaced(paint: &Paint) -> Paint {
     match paint {
         Paint::Gradient(g) if g.geom.is_some() || g.freeform.is_some() => {
-            Paint::Gradient(Box::new(GradientPaint { geom: None, freeform: None, ..(**g).clone() }))
+            let mut out = GradientPaint { geom: None, freeform: None, ..(**g).clone() };
+            if let Some(f) = g.freeform.as_ref().filter(|f| g.gradient.kind == GradientKind::Freeform && !f.points.is_empty()) {
+                // A stop with its point's color and opacity keeps its swatch, tint and plates.
+                let mut stops = f.stops();
+                for (new, old) in stops.iter_mut().zip(&g.gradient.stops) {
+                    if (new.color, new.opacity) == (old.color, old.opacity) {
+                        *new = GradientStop { offset: new.offset, ..old.clone() };
+                    }
+                }
+                out.gradient.stops = stops;
+            }
+            Paint::Gradient(Box::new(out))
         }
         _ => paint.clone(),
     }
@@ -1917,6 +1933,26 @@ fn set_gradient_geom(s: &mut Session, p: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use vectorcraft_color::Color;
+
+    /// A freeform gradient taken off the art it was placed on has its points' colors as stops: one
+    /// with its point's color keeps its swatch, another is replaced.
+    #[test]
+    fn an_unplaced_freeform_gradient_keeps_the_swatches_of_its_points() {
+        use vectorcraft_color::freeform::{Freeform, FreeformPoint};
+        let (red, blue, green) = (Color::rgb8(200, 20, 30), Color::rgb8(20, 30, 200), Color::rgb8(20, 200, 30));
+        let points = [red, blue].map(|c| FreeformPoint::new(kurbo::Point::new(10.0, 10.0), c)).to_vec();
+        let linked = |offset, color| GradientStop { swatch: Some("Ink".into()), tint: 0.5, ..GradientStop::new(offset, color) };
+        let mut g = GradientPaint::new(vectorcraft_color::gradient::Gradient {
+            kind: GradientKind::Freeform,
+            stops: vec![linked(0.0, red), linked(1.0, green)],
+            ..Default::default()
+        });
+        g.freeform = Some(Freeform { points, ..Default::default() });
+        let Paint::Gradient(out) = unplaced(&Paint::Gradient(Box::new(g))) else { panic!("a gradient") };
+        assert!(out.freeform.is_none());
+        let stops: Vec<_> = out.gradient.stops.iter().map(|s| (s.color, s.swatch.as_deref(), s.tint)).collect();
+        assert_eq!(stops, [(red, Some("Ink"), 0.5), (blue, None, 1.0)]);
+    }
 
     #[test]
     fn fill_paint_snapshots_follow_text_scope_and_report_missing_targets() {
