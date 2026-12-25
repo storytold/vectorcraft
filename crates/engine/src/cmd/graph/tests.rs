@@ -10204,7 +10204,8 @@ fn nearest_swatch_and_ink_limit_on_a_label_are_kept_for_its_kind() {
         s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "cmyk"})).unwrap();
         let id = graph(&mut s, "column");
         let v = text_id(&s, id, "Axes", "4");
-        s.execute("paint.setFill", &json!({"ids": [v.0], "color": {"c": 90, "m": 80, "y": 70, "k": 60}})).unwrap();
+        // A blue: a swatch of plain black is the labels' default color, which a redraw gives in the document's mode.
+        s.execute("paint.setFill", &json!({"ids": [v.0], "color": {"c": 100, "m": 80, "y": 0, "k": 30}})).unwrap();
         let was = label_run_style(&s, id, "Axes", "4").fill;
         let mut p = params.clone();
         p["ids"] = json!([v.0]);
