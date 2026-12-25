@@ -68,7 +68,8 @@ pub use selection::HoverObjectKey;
 pub(crate) use task_bar::{TASK_BAR_ACTIONS, TASK_BAR_CHIPS, has_colors, is_task_bar_action, read_hidden_task_bar_actions};
 pub use text_highlight::InvertTriangles;
 pub(crate) use tool_adapter::{
-    RotateViewCanvasTool, busy_tool, canvas_has_keys, drop_press, edit_in_progress, end_picks, in_gesture, pose_on_page, tool_enter, view_tool_held,
+    RotateViewCanvasTool, busy_tool, canvas_has_keys, drop_press, edit_in_progress, end_picks, in_gesture, pose_on_page, press_in_progress,
+    tool_enter, view_tool_held,
 };
 pub use tool_adapter::{apply_requests, dispatch, mods};
 
@@ -144,6 +145,10 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         crate::panels::retain_task_bar_paint_popover(app, ui, false, false);
         // No type editor shows to lose the keys: the marked text stays as typed.
         crate::type_editing::keep_marked_text(app);
+        // The canvas is not drawn, so the release of a press it gave the tool never reaches the tool.
+        if app.canvas.grab.is_some() && !ui.input(|i| i.pointer.any_down()) {
+            drop_press(app);
+        }
         home(app, ui, full);
         return;
     }
