@@ -175,6 +175,10 @@ impl App {
         // Plug-ins still loading end before the launch marker does (the macOS exit below skips
         // dropping the app).
         self.app.session.cancel_plugin_loads();
+        // An ArtCraft sign-in nobody confirmed is ended on the server, which takes a request or two.
+        if self.app.finish_artcraft(std::time::Duration::from_secs(3)) {
+            file_access::unconfined(|| save_at_exit(&self.ctx, started_up, &self.app, &self.settings, &mut self.unsaved));
+        }
         end_before_teardown(self.frames);
     }
 }
