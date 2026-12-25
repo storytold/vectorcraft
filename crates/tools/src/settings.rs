@@ -118,7 +118,7 @@ const ROWS: &[Row] = &[
     // The add-ons' tools (`crate::addons`).
     (&[crate::addons::anchor_eraser::ID], None, &["size", "tolerance", "pressure"]),
     (&[crate::addons::extend_path::ID], None, &["mode"]),
-    (&[crate::addons::corner_tool::ID], None, &["radius", "kind"]),
+    (&[crate::addons::corner_tool::ID], None, &["radius", "kind", crate::addons::corner_tool::USE_LAST_RADIUS]),
     (&[crate::addons::shared_edge::ID], None, &["diameter", "tolerance", "together"]),
     (
         &[crate::addons::tangent_circle::ID],

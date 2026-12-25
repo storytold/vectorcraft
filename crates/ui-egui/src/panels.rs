@@ -413,12 +413,12 @@ pub(crate) fn keep_settled_corner_edit(app: &mut VectorcraftApp, id: GestureId) 
     }
 }
 
-/// Before a press on the canvas that the Corner Tool takes, settles the corner field's gesture in
+/// Before a press on the canvas that the Corner Tool takes with Use Last Corner Radius on, settles the corner field's gesture in
 /// progress ([`settle_other_preview`]): a typed field commits only after the press, which already
 /// cuts with the tool's values and can load a cut corner's. A field blank at the press puts its
 /// corners' radii back first, before the press can edit the document, and leaves the tool nothing.
 pub(crate) fn settle_corner_edit_before_press(app: &mut VectorcraftApp) {
-    if !corner_tool_takes_over(app) {
+    if !app.session.corner_tool_uses_last_radius() {
         return;
     }
     if let Some(edit) = app.corner_edit.take_if(|edit| edit.blank) {
@@ -435,19 +435,13 @@ pub(crate) fn keep_corner_kind(app: &mut VectorcraftApp, kind: CornerKind) {
     keep_for_corner_tool(app, "kind", json!(kind));
 }
 
-/// Whether the Corner Tool takes over corner values set in the panels and bars: it is active with
-/// General › Corner Tool Uses Last Corner Radius on.
-fn corner_tool_takes_over(app: &VectorcraftApp) -> bool {
-    app.session.prefs.corner_tool_uses_last_radius && app.session.tool_id() == corner_tool::ID
-}
-
-/// Sets the Corner Tool's option `key` to `value`, set on corners in a panel or bar, when it takes
-/// such values over ([`corner_tool_takes_over`]), so its next click cuts with it. The document and
-/// its undo steps stay as they are. The tool cuts nothing visible with a radius of 0, so it keeps
-/// its radius then, as it does past its range.
+/// Sets the Corner Tool's option `key` to `value`, set on corners in a panel or bar, when it is
+/// active with Use Last Corner Radius on ([`vectorcraft_engine::Session::corner_tool_uses_last_radius`]),
+/// so its next click cuts with it. The document and its undo steps stay as they are. The tool cuts
+/// nothing visible with a radius of 0, so it keeps its radius then, as it does past its range.
 fn keep_for_corner_tool(app: &mut VectorcraftApp, key: &'static str, value: Value) {
     let cuts = key != "radius" || value.as_f64().is_some_and(|r| r > 0.0 && r <= corner_tool::MAX_RADIUS);
-    if cuts && corner_tool_takes_over(app) {
+    if cuts && app.session.corner_tool_uses_last_radius() {
         app.run("tool.setOption", json!({"tool": corner_tool::ID, "key": key, "value": value})).ok();
     }
 }

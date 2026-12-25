@@ -157,7 +157,6 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("easeArcEnds", "General", "Options", "Ease Arc Ends Toward the Chord", bool),
     p!("keepEllipseAnchorsLive", "General", "Options", "Keep Ellipses with Other Anchor Counts Live", bool),
     p!("paintbrushClickDrawsDot", "General", "Options", "Paintbrush Click Draws a Dot", bool),
-    p!("cornerToolUsesLastRadius", "General", "Options", "Corner Tool Uses Last Corner Radius", bool),
     p!("repeatOptionsOnMake", "General", "Repeat", "Open Repeat Options After Making a Repeat", bool),
     p!("repeaterLastSettings", "General", "Repeat", "Start New Repeaters From the Last Settings", bool),
     p!("repeatPreviewRadialMirror", "General", "Repeat", "Preview in Radial and Mirror Repeat Options", bool),
