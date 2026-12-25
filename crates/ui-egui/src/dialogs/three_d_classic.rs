@@ -579,7 +579,7 @@ pub(crate) fn map_art_params(data: &Data, fields: &DialogFields, effect: &str) -
     rows.push(navigator(count, listed.iter().map(|s| s.visible).collect()));
     let maps = maps_of(fields);
     let map = maps.iter().find(|m| m.surface == current).cloned();
-    let names: Vec<String> = data.doc.as_ref().map(|d| d.symbols.iter().map(|s| s.name.clone()).collect()).unwrap_or_default();
+    let names: Vec<String> = data.doc.as_ref().map(|d| d.listed_symbols().map(|s| s.name.clone()).collect()).unwrap_or_default();
     if has_room(&maps, map.is_some()) {
         let entries: Vec<Entry<String>> =
             std::iter::once(Entry::new(String::new(), tl!("None"))).chain(names.into_iter().map(|n| Entry::new(n.clone(), n))).collect();

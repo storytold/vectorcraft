@@ -198,6 +198,7 @@ impl Renderer {
             three_d_kept: 0,
             #[cfg(test)]
             three_d_sweeps: 0,
+            rasterize_bounds: PtrMap::default(),
             shown_bounds: PtrMap::default(),
             shown_kept: 0,
             #[cfg(test)]

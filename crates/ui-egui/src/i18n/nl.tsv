@@ -3613,9 +3613,9 @@ digits	Malayalam	Malayalam
 	Auto-Rotate (turn the paper to each artboard)	Automatisch draaien (draai het papier naar elk tekenbord)
 	Automatic flatness	Automatische vlakheid
 	Can't print these settings: see the Summary	Deze instellingen kunnen niet worden afgedrukt: zie het overzicht
-	CMYK colours print with their own values; off, they go through the colour settings too.	CMYK-kleuren drukken af met hun eigen waarden; uitgeschakeld gaan ze ook door de kleurinstellingen.
+	CMYK colors print with their own values; off, they go through the color settings too.	CMYK-kleuren drukken af met hun eigen waarden; uitgeschakeld gaan ze ook door de kleurinstellingen.
 	Collate	Sorteren
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	Composietkleuren worden ernaar geconverteerd; separaties worden ermee gescheiden als het een CMYK-profiel is.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	Composietkleuren worden ernaar geconverteerd; separaties worden ermee gescheiden als het een CMYK-profiel is.
 	Convert All Spot Colors to Process	Alle spotkleuren omzetten naar proceskleuren
 	Convert {name} to process	{name} omzetten naar proceskleur
 	Keep {name} as spot	{name} als spotkleur behouden
@@ -3630,7 +3630,7 @@ digits	Malayalam	Malayalam
 	Flatness:	Vlakheid:
 	Frequencies and angles are the output device's to apply.	Frequenties en hoeken worden door het uitvoerapparaat toegepast.
 	General › Placement › X	Algemeen › Plaatsing › X
-	How colours outside the press's gamut are separated.	Hoe kleuren buiten het gamut van de drukpers worden gescheiden.
+	How colors outside the press's gamut are separated.	Hoe kleuren buiten het gamut van de drukpers worden gescheiden.
 	Ignore Artboards (all the art as one page)	Tekenborden negeren (alle artwork als één pagina)
 	Image:	Afbeelding:
 	Marks and Bleed	Drukkerstekens en afrulling

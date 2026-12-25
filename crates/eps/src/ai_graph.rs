@@ -37,12 +37,12 @@ use std::fmt::Write;
 
 use craft_geom::{Affine, PathData, Rect, SubPath};
 use kurbo::{ParamCurve, PathSeg, Point, Shape, Vec2};
-use vectorcraft_color::{BlendMode, GradientKind, Paint};
+use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, DEFAULT_FILLED_LINE_WIDTH, Dash, Document, FILLED_LINE_OUTLINE_WIDTH, FillLayer, GraphKind, GraphSpec, LabelRows,
-    LineCap, LineJoin, MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, Node, NodeId, NodeKind, PiePosition, PieSort,
-    SERIES_LINE_WIDTH, SeriesPaint, SeriesStrokeStyle, StrokeAlign, StrokeLayer, TextObject, TickLength, ValueAxisSide, default_series_color,
-    graph::graph_art_without_type,
+    Appearance, AppearanceItem, CharStyle, DEFAULT_FILLED_LINE_WIDTH, Dash, Document, FILLED_LINE_OUTLINE_WIDTH, FillLayer, GraphKind, GraphSpec,
+    LabelRows, LabelStyles, LineCap, LineJoin, MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, Node, NodeId, NodeKind, PiePosition,
+    PieSort, SERIES_LINE_WIDTH, SeriesPaint, SeriesStrokeStyle, StrokeAlign, StrokeLayer, TextObject, TickLength, ValueAxisSide,
+    default_series_color, graph::graph_art_without_type,
 };
 
 pub(crate) use self::designs::{Copies, Designs, definition, draws_design, framed_by};
@@ -196,7 +196,7 @@ pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs, kept_inst
         let placed = n.geometric_bounds()?;
         (r.x0 >= placed.x0 - EDGE && r.y0 >= placed.y0 - EDGE && r.x1 <= placed.x1 + EDGE && r.y1 <= placed.y1 + EDGE).then_some(())?;
     }
-    let axis_line = match &g.label_styles.axis_rows {
+    let axis_line = match g.label_styles.axis_rows.as_ref().filter(|rows| !only_overprints(rows)) {
         None => None,
         Some(rows) => {
             // Art made of an object may hold lines the reader would take for axis lines.
@@ -925,6 +925,34 @@ fn settings_kept(g: &GraphSpec) -> bool {
         && [g.tick_marks, g.right_tick_marks, g.category_tick_marks].iter().all(|m| *m <= MAX_TICK_MARKS)
 }
 
+/// Whether a graph draws labels and axis lines that keep `styles` as it draws those that keep none
+/// (9 pt black type, 0.5 pt black lines), overprint aside. The records have no place for that
+/// overprint: the written art shows it, and the graph read back draws them without it once it is
+/// drawn again.
+fn default_labels(styles: &LabelStyles) -> bool {
+    let mut l = styles.clone();
+    let black = || Paint::solid(Color::BLACK);
+    let text = CharStyle { size: 9.0, fill: black(), ..CharStyle::default() };
+    for slot in [&mut l.values, &mut l.categories, &mut l.legend] {
+        if slot.as_ref().is_some_and(|st| CharStyle { overprint_fill: false, overprint_stroke: false, ..st.clone() } == text) {
+            *slot = None;
+        }
+    }
+    let line = SeriesPaint { fill: Some(Paint::None), stroke: Some(black()), stroke_width: Some(0.5), ..SeriesPaint::default() };
+    if let Some(mut rows) = l.axis_rows.take() {
+        (rows.paint.fill_overprint, rows.paint.stroke_overprint) = (false, false);
+        l.axis_rows = (rows != LabelRows { paint: line, ..LabelRows::default() }).then_some(rows);
+    }
+    l == LabelStyles::default()
+}
+
+/// Whether axis lines that keep `rows` are the ones a graph draws by default but for their overprint
+/// ([`default_labels`]), which no customization gives.
+fn only_overprints(rows: &LabelRows) -> bool {
+    (rows.paint.fill_overprint || rows.paint.stroke_overprint)
+        && default_labels(&LabelStyles { axis_rows: Some(rows.clone()), ..LabelStyles::default() })
+}
+
 /// A value axis' `useManualValues`, lowest and highest value and `betweenValue`: automatic (no tick
 /// count and no values), or a whole number of divisions (1 to [`MAX_DIVISIONS`]) between a lowest
 /// and a higher highest value, which the reader reads back as the same count.
@@ -970,13 +998,22 @@ fn drawn_items(p: &Node) -> impl Iterator<Item = &AppearanceItem> {
     })
 }
 
-/// Whether a series keeps every setting of the fills and strokes that draw path `p`, one of its marks:
-/// no fill overprints, and each stroke is one the series holds ([`SeriesStrokeStyle::holds`]).
+/// Whether a series keeps every setting of the strokes that draw path `p`, one of its marks
+/// ([`SeriesStrokeStyle::holds`]).
 fn held_by_series(p: &Node) -> bool {
     drawn_items(p).all(|item| match item {
-        AppearanceItem::Fill(f) => !f.overprint,
+        AppearanceItem::Fill(_) => true,
         AppearanceItem::Stroke(s) => SeriesStrokeStyle::holds(s),
     })
+}
+
+/// Whether the fills (`fill`) or strokes that draw `marks`, the paths of one series, overprint: the
+/// graph keeps one value for the series, so `None` when some do and others don't. A band's outline
+/// counts as a stroke: the graph draws it with the series' overprint.
+pub(crate) fn series_overprint(marks: &[std::sync::Arc<Node>], fill: bool) -> Option<bool> {
+    let mut rows = marks.iter().flat_map(|p| drawn_items(p)).filter(|item| item.is_fill() == fill).map(AppearanceItem::overprint);
+    let first = rows.next().unwrap_or(false);
+    rows.all(|on| on == first).then_some(first)
 }
 
 /// The visible fill and [`Line`] `p` is written with as one path object ([`plain_layers`]). `None` when it
@@ -1014,9 +1051,9 @@ pub(crate) fn flat(p: &Node) -> bool {
 
 /// The `Go` line of each series' group among `children` of graph `g`: a group whose series index is one
 /// of the series the table has (`right` tells for each whether it is on the right axis), each once, of
-/// paths [`as_drawn`] with one fill and one line alike,
-/// caps, joins, miter limit and dashes included ([`plain_paint`]), without a setting the series would
-/// lose ([`held_by_series`]), every path filled unless the series is drawn as lines, whose lines and
+/// paths [`as_drawn`] with one fill and one line alike, caps, joins, miter limit and dashes included
+/// ([`plain_paint`]), that all overprint or all don't ([`series_overprint`]), without a setting the
+/// series would lose ([`held_by_series`]), every path filled unless the series is drawn as lines, whose lines and
 /// markers may instead have the strokes of a series that keeps none ([`default_strokes`]). With
 /// filled lines, a filled path outlined as [`band_outline`] and [`drawn_line_style`] say is a band, any other
 /// filled path is a [`square`] marker or swatch, and the line of the paths that are not bands is the
@@ -1042,6 +1079,7 @@ fn series_groups(children: &[std::sync::Arc<Node>], g: &GraphSpec, right: &[bool
         *slot = true;
         let NodeKind::Group { children: paths, clip: false } = &c.kind else { return None };
         (as_drawn(c) && *c.appearance == Appearance::default() && !paths.is_empty()).then_some(())?;
+        series_overprint(paths, true).and(series_overprint(paths, false))?;
         let design = draws_design(g, s);
         let (mut paints, mut lines, mut marks) = (vec![], vec![], vec![]);
         for p in paths {
@@ -1069,9 +1107,10 @@ fn series_groups(children: &[std::sync::Arc<Node>], g: &GraphSpec, right: &[bool
         // The reader keeps an empty stroke for a series whose copies no line joins.
         let empty_line = |p: &Paint| line && g.connect_points && !bands && p.is_none();
         left_out |= design
-            && g.series_paints
-                .get(s)
-                .is_some_and(|p| (p.fill.is_some() && fill.is_none()) || (paints.is_empty() && p.stroke.as_ref().is_some_and(|p| !empty_line(p))));
+            && g.series_paints.get(s).is_some_and(|p| {
+                let stroke = p.stroke_overprint || p.stroke.as_ref().is_some_and(|p| !empty_line(p));
+                ((p.fill.is_some() || p.fill_overprint) && fill.is_none()) || (paints.is_empty() && stroke)
+            });
         // A design's copies are groups, which have no line of their own.
         let default = line && paths.iter().all(|p| drawn_line_style(p)) && default_strokes(s, &lines, &marks);
         (default || one_stroke(&lines, &marks).is_some()).then_some(())?;
@@ -2569,17 +2608,18 @@ mod tests {
 
     /// A graph whose first series has marks stroked alike is written with its records, dashes the
     /// writers shorten to a list of six lengths at most included. Marks with other caps have no one
-    /// stroke, and longer dashes are written as filled outlines, which no series is read back from. A
-    /// graph with marks whose fill or stroke overprints is not written so: a series keeps no overprint.
+    /// stroke, and longer dashes are written as filled outlines, which no series is read back from.
+    /// Marks whose fills or strokes all overprint are written so; a series with marks that overprint
+    /// and marks that don't is not.
     #[test]
     fn series_with_one_plain_stroke_are_written() {
         use vectorcraft_doc::{Dash, LineCap, StrokeLayer};
-        let written_with = |strokes: &[StrokeLayer], overprint_fill: bool| {
+        let written_with = |strokes: &[StrokeLayer], overprint_fills: [bool; 3]| {
             let mut n = sample::graph(&mut vectorcraft_doc::Document::new(400.0, 300.0), sample::spec(GraphKind::Column));
             let series = std::sync::Arc::make_mut(&mut n.children_mut().unwrap()[1]);
             let marks = series.children_mut().unwrap();
             assert_eq!(marks.len(), 3);
-            for (mark, stroke) in marks.iter_mut().zip(strokes.iter().cycle()) {
+            for ((mark, stroke), overprint_fill) in marks.iter_mut().zip(strokes.iter().cycle()).zip(overprint_fills) {
                 let mut ap = Appearance::basic(Paint::solid(vectorcraft_color::Color::gray(0.5)), Paint::None, 0.0);
                 ap.items.retain(AppearanceItem::is_fill);
                 assert_eq!(ap.items.len(), 1);
@@ -2589,7 +2629,7 @@ mod tests {
             }
             records(&n, Affine::IDENTITY).is_some()
         };
-        let written = |strokes: &[StrokeLayer]| written_with(strokes, false);
+        let written = |strokes: &[StrokeLayer]| written_with(strokes, [false; 3]);
         let plain = StrokeLayer::new(Paint::solid(vectorcraft_color::Color::BLACK), 2.0);
         let dashed = |pattern: Vec<f64>| StrokeLayer { dash: Some(Dash { pattern, offset: 0.0, align_corners: false }), ..plain.clone() };
         let round = StrokeLayer { cap: LineCap::Round, ..plain.clone() };
@@ -2600,10 +2640,34 @@ mod tests {
         assert!(written(&[dashed([6.0, 3.0].repeat(4))]), "a dash and a gap four times over");
         assert!(!written(&[dashed((1..=8).map(f64::from).collect())]), "eight lengths");
         assert!(written(std::slice::from_ref(&plain)), "a solid stroke");
-        assert!(!written_with(std::slice::from_ref(&plain), true), "an overprinting fill");
-        assert!(!written(&[StrokeLayer { overprint: true, ..plain.clone() }]), "an overprinting stroke");
+        assert!(written_with(std::slice::from_ref(&plain), [true; 3]), "overprinting fills");
+        assert!(!written_with(std::slice::from_ref(&plain), [true, true, false]), "two overprinting fills of three");
+        let over = StrokeLayer { overprint: true, ..plain.clone() };
+        assert!(written(std::slice::from_ref(&over)), "overprinting strokes");
+        assert!(!written(&[over, plain.clone()]), "strokes that overprint and one that doesn't");
         let hidden = StrokeLayer { overprint: true, visible: false, ..plain };
         assert!(written(&[hidden]), "an overprinting stroke that is hidden");
+    }
+
+    /// A graph whose labels and axis lines keep no formatting but overprint is written with its records; one whose labels
+    /// are also set in another size, or whose lines are also heavier, is not.
+    #[test]
+    fn overprint_kept_for_labels_and_axis_lines_does_not_stop_the_records() {
+        let written = |change: &dyn Fn(&mut LabelStyles)| {
+            let mut g = sample::spec(GraphKind::Column);
+            change(&mut g.label_styles);
+            records(&sample::graph(&mut vectorcraft_doc::Document::new(400.0, 300.0), g), Affine::IDENTITY).is_some()
+        };
+        let text = |size: f64| Some(CharStyle { size, fill: Paint::solid(Color::BLACK), overprint_fill: true, ..CharStyle::default() });
+        let line = |width: f64| {
+            let stroke = Some(Paint::solid(Color::BLACK));
+            let paint = SeriesPaint { fill: Some(Paint::None), stroke, stroke_width: Some(width), stroke_overprint: true, ..SeriesPaint::default() };
+            Some(LabelRows { paint, ..LabelRows::default() })
+        };
+        assert!(written(&|l| (l.values, l.categories, l.legend) = (text(9.0), text(9.0), text(9.0))), "overprinting labels");
+        assert!(written(&|l| l.axis_rows = line(0.5)), "overprinting axis lines");
+        assert!(!written(&|l| l.values = text(12.0)), "larger labels");
+        assert!(!written(&|l| l.axis_rows = line(2.0)), "heavier axis lines");
     }
 
     /// A graph whose axis lines overprint is written with its records: only the marks of its series

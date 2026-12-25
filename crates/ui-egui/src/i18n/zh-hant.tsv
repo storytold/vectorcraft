@@ -523,7 +523,7 @@ font-technology	Variable	可變
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	CMYK 色彩
-	CMYK colours print with their own values; off, they go through the colour settings too.	CMYK 顏色以其本身的數值列印；關閉時，也會經過色彩設定處理。
+	CMYK colors print with their own values; off, they go through the color settings too.	CMYK 顏色以其本身的數值列印；關閉時，也會經過色彩設定處理。
 	Collapse Panels to Icons	將面板收合為圖示
 	Collapse to Icons	收合為圖示
 	Collate	逐份列印
@@ -611,7 +611,7 @@ font-technology	Variable	可變
 	Compatible Gradient and Gradient Mesh Printing	相容的漸層與漸層網格列印
 	Complement	互補色
 	Complexity:	複雜度：
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	複合顏色會轉換為此描述檔；其為 CMYK 描述檔時，分色也會使用它。
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	複合顏色會轉換為此描述檔；其為 CMYK 描述檔時，分色也會使用它。
 	Compound Path	複合路徑
 	Compound Shape	複合形狀
 	Compress (RLE)	壓縮 (RLE)
@@ -1899,7 +1899,7 @@ file-filter	Templates	範本
 	Horizontal Plane	水平面
 	Horizontal Scale %	水平縮放 %
 	Horizontal:	水平：
-	How colours outside the press's gamut are separated.	印刷機色域以外的顏色如何分色。
+	How colors outside the press's gamut are separated.	印刷機色域以外的顏色如何分色。
 	Hue	色相
 	Hue/Saturation…	色相/飽和度…
 	Hyphenate	使用連字號

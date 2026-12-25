@@ -11,7 +11,7 @@ use craft_geom::Rect;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{CharStyle, GraphKind, GraphSpec, JustificationOptions, LabelStyles, Node, NodeKind, TextKind, TextObject, ValueAxisSide};
 
-use super::{EDGE, END_CUSTOM, Records, as_drawn, columns_per_series, real};
+use super::{EDGE, END_CUSTOM, Records, as_drawn, columns_per_series, default_labels, real};
 
 /// The kinds of a graph's labels: the numbers on its value axes, the names of its categories, and the
 /// text of its legend.
@@ -38,11 +38,18 @@ pub(super) struct Kept {
     axes: &'static [i64],
 }
 
-/// The label styles graph `n` keeps in its data `g`, `Some(None)` when it keeps none. `None` when the
-/// records can't give them back: label formatting other than a character style, a style the version 7
+/// The label styles graph `n` keeps in its data `g`, `Some(None)` when it keeps none, or none but the ones
+/// a graph draws by default that the records don't give ([`default_labels`]), as when they overprint. `None`
+/// when the records can't give them back ([`given`]).
+pub(super) fn kept(n: &Node, g: &GraphSpec) -> Option<Option<Kept>> {
+    given(n, g).or_else(|| default_labels(&LabelStyles { axis_rows: None, ..g.label_styles.clone() }).then_some(None))
+}
+
+/// The label styles the records of graph `n` with data `g` give, `Some(None)` when it keeps none. `None` when
+/// they can't give one: label formatting other than a character style, a style the version 7
 /// form doesn't hold ([`held`]), a legend whose fill the graph picks for each wedge, or labels that aren't
 /// drawn in the styles the graph keeps ([`drawn_styles`]), as when it draws none of a kind.
-pub(super) fn kept(n: &Node, g: &GraphSpec) -> Option<Option<Kept>> {
+fn given(n: &Node, g: &GraphSpec) -> Option<Option<Kept>> {
     let LabelStyles { values, categories, legend, legend_fill_set, .. } = &g.label_styles;
     let rest = LabelStyles {
         values: None,
