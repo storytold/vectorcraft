@@ -2,7 +2,7 @@
 
 use serde_json::json;
 
-use crate::cmd::params::{UNCHECKED, check_effect_params, check_keys, check_params, doc_keys};
+use crate::cmd::params::{UNCHECKED, accepted_keys, check_effect_params, check_keys, check_params, doc_keys};
 use crate::{EngineError, Session, command_specs, find_command};
 
 fn keys(doc: &str) -> Vec<&str> {
@@ -436,6 +436,101 @@ fn set_live_shape_refuses_an_unknown_key() {
     ] {
         assert!(check_params(ID, &ok).is_ok(), "{ok}");
         assert!(check_params("command.batch", &step(ok.clone())).is_ok(), "{ok}");
+    }
+}
+
+/// The keys of `transparency.set` and `object.setProps`, sorted.
+const TRANSPARENCY_KEYS: [(&str, &[&str]); 2] = [
+    ("transparency.set", &["aligned", "blend", "id", "ids", "isolate", "item", "knockout", "knockoutShape", "opacity", "target"]),
+    ("object.setProps", &["blend", "data", "id", "ids", "isolate", "knockout", "knockoutShape", "locked", "name", "opacity", "visible"]),
+];
+
+/// `transparency.set` and `object.setProps` name every key they read. Each refuses any other key, a
+/// key that only the other one takes included, as a step of a batch too.
+#[test]
+fn transparency_set_and_set_props_refuse_an_unknown_key() {
+    let value = |key: &str| match key {
+        "aligned" | "isolate" | "knockoutShape" | "locked" | "visible" => json!(true),
+        "blend" => json!("Multiply"),
+        "data" => json!({"pivot": "1,2"}),
+        "id" => json!(7),
+        "ids" => json!([7]),
+        "item" => json!(0),
+        "knockout" => json!("on"),
+        "name" => json!("A"),
+        "opacity" => json!(50),
+        "target" => json!("contents"),
+        _ => json!("multiply"),
+    };
+    let step = |id: &str, params| json!({"commands": [{"command": "select.all", "params": {}}, {"command": id, "params": params}]});
+    for (id, takes) in TRANSPARENCY_KEYS {
+        assert!(!UNCHECKED.contains(&id), "{id}");
+        let mut named = accepted_keys(find_command(id).unwrap().params).unwrap();
+        named.sort_unstable();
+        assert_eq!(named, takes, "{id}");
+        let others = TRANSPARENCY_KEYS.iter().flat_map(|(_, keys)| keys.iter().copied());
+        for key in others.chain(["blendMode", "opacityPct"]) {
+            let params = json!({key: value(key)});
+            if takes.contains(&key) {
+                assert!(check_params(id, &params).is_ok(), "{id} {key}");
+                assert!(check_params("command.batch", &step(id, params)).is_ok(), "{id} {key}");
+                continue;
+            }
+            let e = refusal(id, params.clone());
+            assert!(e.starts_with(&format!("unknown parameter `{key}`")), "{id}: {e}");
+            match check_params("command.batch", &step(id, params)) {
+                Err(EngineError::BadParams { cmd, msg }) => assert_eq!((cmd.as_str(), msg), (id, e)),
+                other => panic!("{id} {key}: {other:?}"),
+            }
+        }
+    }
+}
+
+/// An unknown key beside valid ones changes nothing and records no undo step or journal entry. A
+/// saved step with that key still plays, and so does a saved `transparency.set` with a key that only
+/// `object.setProps` takes.
+#[test]
+fn an_unknown_transparency_key_changes_nothing_and_a_saved_step_plays() {
+    use vectorcraft_color::BlendMode;
+    for (id, _) in TRANSPARENCY_KEYS {
+        let (mut s, object) = square();
+        let state = |s: &Session| (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len(), s.journal.len());
+        let node = |s: &Session| s.doc().unwrap().doc.node(crate::NodeId(object)).unwrap().clone();
+        let before = state(&s);
+        let params = json!({"ids": [object], "opacity": 50, "blendMode": "Multiply"});
+        let e = s.execute(id, &params).unwrap_err().to_string();
+        assert!(e.contains("unknown parameter `blendMode`"), "{id}: {e}");
+        assert!(state(&s) == before, "{id}");
+        s.replay(id, &params).unwrap();
+        assert_eq!((node(&s).opacity, node(&s).blend), (0.5, BlendMode::Normal), "{id}");
+        let old = json!({"ids": [object], "opacity": 60, "name": "Old", "aligned": true, "target": "object"});
+        assert!(s.execute(id, &old).is_err(), "{id}");
+        assert_eq!(node(&s).name, None, "{id}");
+        s.replay(id, &old).unwrap();
+        assert_eq!((node(&s).opacity, node(&s).name.as_deref()), (0.6, Some("Old")), "{id}");
+    }
+}
+
+/// `transparency.set` gives `object.setProps` its object-level values without the keys that pick a
+/// row (`item`, `target`, `aligned`), which `object.setProps` refuses.
+#[test]
+fn transparency_set_keeps_its_row_keys_from_object_set_props() {
+    use vectorcraft_doc::Knockout;
+    for row in [
+        json!({"item": null, "target": "object", "aligned": false}),
+        json!({"item": null, "target": "contents", "aligned": true}),
+        json!({"item": 0, "target": "object", "aligned": true}),
+        json!({"item": 0, "target": "contents", "aligned": false}),
+    ] {
+        let (mut s, object) = square();
+        let node = |s: &Session| s.doc().unwrap().doc.node(crate::NodeId(object)).unwrap().clone();
+        let mut params = json!({"id": object, "opacity": 40, "isolate": true, "knockout": "on", "knockoutShape": true});
+        params.as_object_mut().unwrap().extend(row.as_object().unwrap().clone());
+        s.execute("transparency.set", &params).unwrap();
+        let n = node(&s);
+        assert_eq!((n.isolate, n.knockout, n.knockout_shape), (true, Knockout::On, true), "{row}");
+        let given = if row["item"].is_null() { (0.4, 1.0) } else { (1.0, 0.4) };
+        assert_eq!((n.opacity, n.appearance.items[0].opacity()), given, "{row}");
     }
 }
 

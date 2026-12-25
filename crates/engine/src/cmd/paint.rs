@@ -2751,8 +2751,10 @@ fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
     let editing_mask = p.get("ids").is_none() && p.get("id").is_none() && s.doc()?.doc.mask_edit.is_some();
     let item = if editing_mask && p.get("item").is_none() { ItemTarget::Top } else { item_target(s, p, C)? };
     let mut q = p.as_object().cloned().unwrap_or_default();
-    q.remove("item");
-    q.remove("id");
+    // `object.setProps`, which takes the rest, has no rows: it refuses the keys that pick them.
+    for key in ["item", "target", "aligned", "id"] {
+        q.remove(key);
+    }
     q.insert("ids".into(), json!(ids.iter().map(|id| id.0).collect::<Vec<_>>()));
     if matches!(item, ItemTarget::Item { .. }) {
         q.retain(|key, value| !matches!(key.as_str(), "opacity" | "blend") || !value.is_null());
