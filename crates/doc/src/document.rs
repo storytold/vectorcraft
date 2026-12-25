@@ -123,6 +123,7 @@ impl Document {
             open_fills_hidden: _,
             inline_cycles: _,
             mounted_art: _,
+            link_given: _,
             prepared_placed: _,
             editable_read: _,
             placed_preview_keys: _,
@@ -378,6 +379,7 @@ impl Document {
             open_fills_hidden: false,
             inline_cycles: Default::default(),
             mounted_art: vec![],
+            link_given: Default::default(),
             prepared_placed: Default::default(),
             editable_read: None,
             placed_preview_keys: Default::default(),
@@ -398,6 +400,20 @@ impl Document {
         // [`MAX_NEXT_ID`]); saturating so that no counter can overflow.
         self.next_id = self.next_id.saturating_add(1);
         id
+    }
+
+    /// Gives `n`, a copy of an object, a fresh id, not those inside it. A copy that links to a file has
+    /// a new link ([`Self::link_given`]).
+    pub fn set_fresh_id(&mut self, n: &mut Node) {
+        n.id = self.alloc_id();
+        let linked = match &n.kind {
+            NodeKind::Image(im) => im.link.is_some(),
+            NodeKind::PlacedDocument(_) => true,
+            _ => false,
+        };
+        if linked {
+            self.link_given.set(n.id, crate::links::LinkGiven::new());
+        }
     }
 
     pub fn peek_next_id(&self) -> u64 {

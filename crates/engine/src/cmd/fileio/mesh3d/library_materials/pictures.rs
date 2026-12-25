@@ -144,15 +144,17 @@ pub(super) fn cut(image: &mut RgbaImage, alpha: f32, cutoff: f32) {
 }
 
 /// Move the alpha of `image` into a picture of its own as gray levels, when some of it is not opaque.
-pub(super) fn split_alpha(image: &mut RgbaImage) -> Option<GrayImage> {
+/// `drawn` counts that picture before it is made, and `image` stays as it is when it is refused.
+pub(super) fn split_alpha(image: &mut RgbaImage, drawn: &mut Drawn) -> Result<Option<GrayImage>, String> {
     if image.pixels().all(|p| p.0[3] == 255) {
-        return None;
+        return Ok(None);
     }
+    drawn.reserve(u64::from(image.width()) * u64::from(image.height()))?;
     let gray = GrayImage::from_fn(image.width(), image.height(), |x, y| image::Luma([image.get_pixel(x, y).0[3]]));
     for pixel in image.pixels_mut() {
         pixel.0[3] = 255;
     }
-    Some(gray)
+    Ok(Some(gray))
 }
 
 /// One channel of `image`, times `factor`, as gray levels.

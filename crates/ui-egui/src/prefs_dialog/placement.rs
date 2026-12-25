@@ -51,6 +51,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "easeArcEnds",
                     "keepEllipseAnchorsLive",
                     "paintbrushClickDrawsDot",
+                    "cornerToolUsesLastRadius",
                 ],
             ),
             section(
@@ -137,7 +138,6 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "selectBlendsAndEnvelopesByArt",
                     "selectInsideUnfilledShapes",
                     "selectNewlyDrawnObjects",
-                    "scissorsCutWidthProfile",
                     "selectWidthEditedPaths",
                     "widthToolStartArrow",
                     "highlightSimilarObjects",
@@ -147,6 +147,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "zoomToSelection",
                     "reshapeKeepsHandleAngles",
                     "cmdDragScalesHandles",
+                    "altDragKeepsCopy",
                     "selectSameTintPercent",
                 ],
             ),
