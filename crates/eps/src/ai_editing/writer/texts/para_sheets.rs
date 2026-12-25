@@ -4,12 +4,16 @@
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Kinsoku, ParaStyle, TabStop, TextStyleDef};
 
-use super::sheets::{Attributes, Sheets, copy, overlaid};
+use super::sheets::{Attributes, Sheets, copy, overlaid, resource};
 use super::{MAX_LENGTH, TextDoc, V, dict, held_para};
 use crate::import::NORMAL_PARA_STYLE;
 
 /// What the text document leaves out of the document's paragraph styles.
-pub(in crate::ai_editing) const PARAGRAPH_STYLES: &str = "attributes of paragraph styles other than alignment, indents, space before and after, hyphenation on or off, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, and paragraph styles without a name, with the name of an earlier one, with a name longer than 256 bytes or past the 4,095th are left out of the editing data for other apps";
+pub(in crate::ai_editing) const PARAGRAPH_STYLES: &str = "attributes of paragraph styles other than alignment, indents, space before and after, hyphenation on or off, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, and paragraph styles without a name, with the name of an earlier one, with a name longer than 256 bytes, past the 4,095th or past the size the editing data has for styles are left out of the editing data for other apps";
+
+/// The keys of a paragraph style's sheet: its attributes and the sheet it is based on.
+const ATTRIBUTES: u32 = 5;
+const BASED_ON: u32 = 6;
 
 /// The key of right-to-left direction, which a paragraph's attributes hold only when it is on.
 const RIGHT_TO_LEFT: u32 = 33;
@@ -19,25 +23,29 @@ pub(super) struct ParaSheets(pub(super) Sheets);
 
 impl Default for ParaSheets {
     fn default() -> Self {
-        Self::of(&[], |_| 1.0)
+        Self::of(&[], |_| 1.0, |_| true)
     }
 }
 
 impl ParaSheets {
     /// The sheets of the document's paragraph styles `defs`, the lengths of each in units of
-    /// `scale` of its name document points.
-    pub(super) fn of(defs: &[TextStyleDef], scale: impl Fn(&str) -> f64) -> Self {
+    /// `scale` of its name document points. A style whose sheet `room` has no room for
+    /// ([`TextDoc::style_room`]) is left out.
+    pub(super) fn of(defs: &[TextStyleDef], scale: impl Fn(&str) -> f64, mut room: impl FnMut(&V) -> bool) -> Self {
         let mut normals = defs.iter().filter(|d| d.name == NORMAL_PARA_STYLE);
         let at = scale(NORMAL_PARA_STYLE);
         let (normal, _, held) = normals.next().map_or((ParaStyle::default(), Map::new(), true), |d| defined(&ParaStyle::default(), &d.attrs, at));
         let whole = attributes(&normal, &[], at);
         // Left-to-right is the key left out.
-        let own = whole.iter().filter(|(k, v)| *k != RIGHT_TO_LEFT || matches!(v, V::Int(1))).map(copy).collect();
+        let own: Attributes = whole.iter().filter(|(k, v)| *k != RIGHT_TO_LEFT || matches!(v, V::Int(1))).map(copy).collect();
+        // Normal's attributes are a few numbers, the first of the styles' to be counted: they fit.
+        room(&resource(NORMAL_PARA_STYLE, &own, ATTRIBUTES, None));
         let mut sheets = Sheets::normal(NORMAL_PARA_STYLE, own, whole, !held || normals.next().is_some());
         sheets.add(defs.iter().filter(|d| d.name != NORMAL_PARA_STYLE), |d| {
             let at = scale(&d.name);
             let (style, set, held) = defined(&normal, &d.attrs, at);
-            (attributes(&style, &[], at).into_iter().filter(|(k, _)| sets(&set, *k)).collect(), held)
+            let own: Attributes = attributes(&style, &[], at).into_iter().filter(|(k, _)| sets(&set, *k)).collect();
+            room(&resource(&d.name, &own, ATTRIBUTES, Some(BASED_ON))).then_some((own, held))
         });
         Self(sheets)
     }
@@ -63,7 +71,7 @@ impl ParaSheets {
 
     /// The sheets as the resources of the text document.
     pub(super) fn resources(&self) -> Vec<V> {
-        self.0.resources(5, Some(6))
+        self.0.resources(ATTRIBUTES, Some(BASED_ON))
     }
 }
 

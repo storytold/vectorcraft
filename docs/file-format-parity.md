@@ -297,7 +297,8 @@ private editing data. VectorCraft:
   written, the colors with their links to spot colors, global process colors and Registration. Another manual kerning,
   small caps and a position at other proportions than Document Setup's, stroke attributes without a stroke and the
   Normal style's Standard Vertical Roman Alignment are not held. A style without a name, with the name of an earlier one, with a
-  name longer than 256 bytes or past the 4,095th, and attributes of a style that its sheet doesn't hold are left out
+  name longer than 256 bytes, past the 4,095th or past half of the size the reader reads of the text document (counted
+  with the fonts the styles name; VectorCraft's own limit), and attributes of a style that its sheet doesn't hold are left out
   with a warning; an attribute that a character style sets to the value type has without it, such as No Break off, is
   left out without one. A style's gradient or pattern fill or stroke isn't held; type in the style keeps its own
   pattern. A named style opens setting the attributes that its sheet and the sheets it is based on set, those of the

@@ -9911,6 +9911,44 @@ fn character_styles_come_back_without_type() {
     assert_eq!(text_document(&program(&in_character_styles((200.0, 100.0), &[], vec![]))), "");
 }
 
+/// Character styles past the size the text document has for styles, by one font name or by several
+/// together, are left out and reported, and the other styles and the type come back.
+#[test]
+fn styles_too_large_for_the_text_document_are_left_out() {
+    use serde_json::json;
+    let font = |letter: &str, len: usize| json!({"font_family": "Gone", "font_postscript": letter.repeat(len)});
+    let small = json!({"size": 30.0});
+    let paragraphs = in_paragraph_styles((200.0, 100.0), &[("Lead", json!({"left_indent": 4.0}))], &[]).para_styles;
+    let read = |styles: &[(&str, serde_json::Value)], runs: Vec<vectorcraft_doc::CharStyle>| {
+        let mut doc = in_character_styles((200.0, 100.0), styles, runs);
+        doc.para_styles = paragraphs.clone();
+        (export_ai_editing(&doc, &opts()).unwrap().warnings, read_back(&doc))
+    };
+    // Eight million characters are 16 MB of UTF-16, more than the reader reads.
+    let (warnings, back) = read(&[("Huge", font("H", 8_000_000)), ("Small", small.clone())], vec![]);
+    assert_eq!(warnings, [writer::CHARACTER_STYLES]);
+    assert_eq!(character_style_names(&back), [NORMAL_CHARACTER, "Small"]);
+    assert_eq!(character_style_number(&back, "Small", "size"), r3(30.0));
+    assert_eq!(paragraph_style_names(&back), [NORMAL_PARAGRAPH, "Lead"]);
+
+    // Of two names of 4 MB or more the first alone has room, unless its escapes put it past the
+    // size by itself: a parenthesis takes three bytes, another letter two.
+    for (letter, written) in [("H", "First"), ("(", "Second")] {
+        let styles = [("First", font(letter, 2_200_000)), ("Second", font("S", 2_000_000)), ("Small", small.clone())];
+        let (warnings, back) = read(&styles, vec![]);
+        assert_eq!(warnings, [writer::CHARACTER_STYLES], "{letter}");
+        assert_eq!(character_style_names(&back), [NORMAL_CHARACTER, written, "Small"], "{letter}");
+    }
+
+    // Type beside them is written as type, and a Normal style without room for its font is the app's.
+    let run = vectorcraft_doc::CharStyle { style_name: Some("Small".into()), size: 30.0, ..style(12.0, Color::BLACK) };
+    let (warnings, back) = read(&[(NORMAL_CHARACTER, font("H", 8_000_000)), ("Small", small)], vec![run]);
+    assert_eq!(warnings, [writer::CHARACTER_STYLES]);
+    assert_eq!(character_style_names(&back), [NORMAL_CHARACTER, "Small"]);
+    assert_eq!(character_style_number(&back, NORMAL_CHARACTER, "size"), r3(12.0));
+    assert_eq!(first_type(&back).runs[0].style.style_name.as_deref(), Some("Small"));
+}
+
 /// A story longer than the reader reads is written as its outlines.
 #[test]
 fn a_story_longer_than_the_reader_reads_is_written_as_its_outlines() {

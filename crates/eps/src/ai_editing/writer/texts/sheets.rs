@@ -40,16 +40,24 @@ impl Sheets {
     }
 
     /// The sheets of the styles `defs` after Normal's, `sheet` giving the attributes a style sets
-    /// and whether they are all of the style's. Of styles that share a name, the first is written,
-    /// the one the app applies; the reader keeps no style whose name is on two sheets.
-    pub(super) fn add<'d>(&mut self, defs: impl Iterator<Item = &'d TextStyleDef>, mut sheet: impl FnMut(&TextStyleDef) -> (Attributes, bool)) {
+    /// and whether they are all of the style's, or `None` for a style the text document has no room
+    /// for ([`super::TextDoc::style_room`]), which is left out. Of styles that share a name, the first
+    /// is written, the one the app applies; the reader keeps no style whose name is on two sheets.
+    pub(super) fn add<'d>(
+        &mut self,
+        defs: impl Iterator<Item = &'d TextStyleDef>,
+        mut sheet: impl FnMut(&TextStyleDef) -> Option<(Attributes, bool)>,
+    ) {
         for def in defs {
             let named = !def.name.is_empty() && def.name.len() <= MAX_STYLE_NAME_BYTES && !self.places.contains_key(&def.name);
             if !named || self.sheets.len() >= MAX_TEXT_SHEETS {
                 self.lost = true;
                 continue;
             }
-            let (own, held) = sheet(def);
+            let Some((own, held)) = sheet(def) else {
+                self.lost = true;
+                continue;
+            };
             let whole = over(self.sheets.first().map_or(&[], |s| &s.whole), &own);
             self.lost |= !held;
             self.places.insert(def.name.clone(), self.sheets.len());
@@ -96,14 +104,16 @@ impl Sheets {
     /// The sheets as resources of the text document, their attributes in key `attributes` and, with
     /// `based_on`, the sheet they are based on in that key.
     pub(super) fn resources(&self, attributes: u32, based_on: Option<u32>) -> Vec<V> {
-        let sheet = |(i, s): (usize, &Sheet)| {
-            let mut d = vec![(0, V::Str(s.name.clone())), (attributes, dict(s.own.iter().map(copy).collect()))];
-            d.extend(based_on.filter(|_| i > 0).map(|k| (k, V::Int(0))));
-            d.sort_by_key(|(k, _)| *k);
-            dict(d)
-        };
-        self.sheets.iter().enumerate().map(sheet).collect()
+        self.sheets.iter().enumerate().map(|(i, s)| resource(&s.name, &s.own, attributes, based_on.filter(|_| i > 0))).collect()
     }
+}
+
+/// The sheet called `name` that writes `own`, as [`Sheets::resources`] gives it.
+pub(super) fn resource(name: &str, own: &Attributes, attributes: u32, based_on: Option<u32>) -> V {
+    let mut d = vec![(0, V::Str(name.into())), (attributes, dict(own.iter().map(copy).collect()))];
+    d.extend(based_on.map(|k| (k, V::Int(0))));
+    d.sort_by_key(|(k, _)| *k);
+    dict(d)
 }
 
 /// Points of the document to a unit of the canvas for the lengths of its text styles. On a large

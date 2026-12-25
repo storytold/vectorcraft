@@ -7,12 +7,15 @@ use serde_json::{Map, Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{CharStyle, Document, TextObject, TextRun, TextStyleDef};
 
-use super::sheets::{Attributes, Sheets, StyleScales, copy, over, overlaid};
+use super::sheets::{Attributes, Sheets, StyleScales, copy, over, overlaid, resource};
 use super::{TextDoc, V, dict, drawn, held_char, link_key, within_reader};
 use crate::import::NORMAL_CHAR_STYLE;
 
 /// What the text document leaves out of the document's character styles.
-pub(in crate::ai_editing) const CHARACTER_STYLES: &str = "attributes of character styles other than font, size, leading, horizontal and vertical scale, tracking, baseline shift, rotation, kerning of 0 or Optical, All Caps, Small Caps, Superscript and Subscript at the proportions of Document Setup, Standard Vertical Roman Alignment (except in the Normal style), Tate-chu-yoko, Insert Aki, solid fill, solid stroke with its weight, cap, join, miter limit and overprint, swatch links of their colors other than to spot colors, global process colors and Registration, and character styles without a name, with the name of an earlier one, with a name longer than 256 bytes or past the 4,095th are left out of the editing data for other apps";
+pub(in crate::ai_editing) const CHARACTER_STYLES: &str = "attributes of character styles other than font, size, leading, horizontal and vertical scale, tracking, baseline shift, rotation, kerning of 0 or Optical, All Caps, Small Caps, Superscript and Subscript at the proportions of Document Setup, Standard Vertical Roman Alignment (except in the Normal style), Tate-chu-yoko, Insert Aki, solid fill, solid stroke with its weight, cap, join, miter limit and overprint, swatch links of their colors other than to spot colors, global process colors and Registration, and character styles without a name, with the name of an earlier one, with a name longer than 256 bytes, past the 4,095th or, with their fonts, past the size the editing data has for styles are left out of the editing data for other apps";
+
+/// The key of a character style's attributes in its sheet.
+const ATTRIBUTES: u32 = 6;
 
 /// The character styles of a document as the text document's sheets.
 pub(super) struct CharSheets {
@@ -53,7 +56,7 @@ impl CharSheets {
     /// The sheets as the resources of the text document. A named one gives no sheet it is based on:
     /// type in it takes Normal's attributes for those it doesn't set all the same.
     pub(super) fn resources(&self) -> Vec<V> {
-        self.sheets.resources(6, None)
+        self.sheets.resources(ATTRIBUTES, None)
     }
 }
 
@@ -78,19 +81,27 @@ impl TextDoc {
         let mut normals = defs.iter().filter(|d| d.name == NORMAL_CHAR_STYLE);
         let given = normals.next();
         let base = CharStyle::default();
-        let (style, own, mut held) = given.map_or((base.clone(), vec![], true), |d| self.char_defined(&base, &d.attrs, scales.scale(&d.name)));
+        let fonts = self.fonts.len();
+        let (mut style, mut own, mut held) =
+            given.map_or((base.clone(), vec![], true), |d| self.char_defined(&base, &d.attrs, scales.scale(&d.name)));
         // Every Normal sheet has Standard Vertical Roman Alignment, where new type starts
         // ([`TextDoc::normal_char`]): the reader doesn't take it as the style's own.
         held &= !style.standard_vertical_roman;
         // The font new type starts in is the first, whichever Normal has.
         self.font(&style);
+        if !self.style_room(&resource(NORMAL_CHAR_STYLE, &over(&start, &own), ATTRIBUTES, None), fonts) {
+            // Without room for Normal's font, Normal is the app's.
+            (style, own, held) = (base.clone(), vec![], false);
+            self.font(&style);
+            self.style_room(&resource(NORMAL_CHAR_STYLE, &start, ATTRIBUTES, None), fonts);
+        }
         let mut sheets = normal(over(&start, &own), !held || normals.next().is_some());
         sheets.add(defs.iter().filter(|d| d.name != NORMAL_CHAR_STYLE), |d| {
+            let fonts = self.fonts.len();
             let (_, own, held) = self.char_defined(&style, &d.attrs, scales.scale(&d.name));
-            (own, held)
+            self.style_room(&resource(&d.name, &own, ATTRIBUTES, None), fonts).then_some((own, held))
         });
         self.char_sheets = CharSheets { sheets, own_normal: style != base };
-        self.count_sheets(&self.char_sheets.resources());
     }
 
     /// Whether the document's character styles have something the text document leaves out

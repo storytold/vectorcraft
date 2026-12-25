@@ -58,6 +58,14 @@ const HIDDEN_GLYPHS: [(&str, &str); 7] =
 const RESERVE: usize = 1 << 20;
 const RESERVE_VALUES: usize = 1 << 16;
 
+/// Does the reader read a text document of `bytes` bytes and `values` values, with that room kept?
+/// ASCII85 writes five characters for every four bytes, and the reader takes a quarter of
+/// [`crate::import::MAX_TEXT_DOCUMENT`] of them.
+fn within_document(bytes: usize, values: usize) -> bool {
+    bytes.saturating_add(RESERVE).saturating_mul(5) / 4 <= crate::import::MAX_TEXT_DOCUMENT / 4
+        && values.saturating_add(RESERVE_VALUES) <= crate::import::MAX_TEXT_VALUES
+}
+
 /// A value of the text document.
 enum V {
     Int(i64),
@@ -1103,6 +1111,15 @@ struct FontRecord {
     version: String,
 }
 
+impl FontRecord {
+    /// The bytes it takes in the font set: its name and version in UTF-16 with their escapes
+    /// ([`V::write`]), its design vector's numbers and the dictionary round them.
+    fn bytes(&self) -> usize {
+        let text = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).map(|b| if matches!(b, b'(' | b')' | b'\\') { 2 } else { 1 }).sum::<usize>();
+        text(&self.name) + 64 + self.design.len() * 12 + text(&self.version)
+    }
+}
+
 /// The font the font set names for style `st`: the PostScript name the style keeps
 /// ([`CharStyle::font_postscript`]), when it keeps one and has no Variable Font settings; else an installed face's PostScript name, its version
 /// for a variable font or when the name alone gives the reader another installed copy, and for a
@@ -1405,6 +1422,8 @@ pub(in crate::ai_editing) struct TextDoc {
     /// reader counts in them.
     doc_bytes: usize,
     doc_values: usize,
+    /// The bytes of the fonts that the styles added to the font set ([`Self::style_room`]).
+    style_fonts: usize,
     /// The bytes and values of those that are attributes the stories can do without
     /// ([`story_options`]).
     options: (usize, usize),
@@ -1468,18 +1487,25 @@ impl TextDoc {
     pub(in crate::ai_editing) fn set_para_styles(&mut self, doc: &Document, canvas_scale: f64) {
         self.canvas_scale = canvas_scale;
         let scales = StyleScales::of(doc, canvas_scale, false);
-        self.para_sheets = ParaSheets::of(&doc.para_styles, |name| scales.scale(name));
-        self.count_sheets(&self.para_sheets.resources());
+        let fonts = self.fonts.len();
+        self.para_sheets = ParaSheets::of(&doc.para_styles, |name| scales.scale(name), |sheet| self.style_room(sheet, fonts));
     }
 
-    /// Count style sheets into the size of the text document.
-    fn count_sheets(&mut self, sheets: &[V]) {
-        for v in sheets {
-            let mut out = vec![];
-            v.write(&mut out);
-            self.doc_bytes += out.len() + 1;
-            self.doc_values += v.count();
+    /// Whether the text document has room for the sheet `sheet` of a style and the fonts from
+    /// `fonts` on, which the style added: the styles take no more than half of what the reader reads
+    /// ([`within_document`]), and type has the rest. The sheet is counted into the size of the text
+    /// document, or its fonts are taken out again.
+    fn style_room(&mut self, sheet: &V, fonts: usize) -> bool {
+        let mut out = vec![];
+        sheet.write(&mut out);
+        let (bytes, values) = (self.doc_bytes + out.len() + 1, self.doc_values + sheet.count());
+        let font_bytes = self.style_fonts + self.fonts.iter().skip(fonts).map(FontRecord::bytes).sum::<usize>();
+        if !within_document(bytes.saturating_add(font_bytes).saturating_mul(2), values.saturating_mul(2)) {
+            self.fonts.truncate(fonts);
+            return false;
         }
+        (self.doc_bytes, self.doc_values, self.style_fonts) = (bytes, values, font_bytes);
+        true
     }
 
     /// Whether the document's paragraph styles have something the text document leaves out
@@ -2026,15 +2052,8 @@ impl TextDoc {
         }
         let total = bytes.saturating_add(added);
         let total_values = self.doc_values.saturating_add(values);
-        // The font set: each name in UTF-16 with its dictionary round it.
-        // A design vector's numbers and a version string add to it.
-        let fonts: usize =
-            self.fonts.iter().map(|f| f.name.encode_utf16().count() * 2 + 64 + f.design.len() * 12 + f.version.encode_utf16().count() * 2).sum();
-        // ASCII85 writes five characters for every four bytes.
-        let within = |bytes: usize, values: usize| {
-            bytes.saturating_add(RESERVE).saturating_add(fonts).saturating_mul(5) / 4 <= crate::import::MAX_TEXT_DOCUMENT / 4
-                && values.saturating_add(RESERVE_VALUES) <= crate::import::MAX_TEXT_VALUES
-        };
+        let fonts: usize = self.fonts.iter().map(FontRecord::bytes).sum();
+        let within = |bytes: usize, values: usize| within_document(bytes.saturating_add(fonts), values);
         // What the attributes the stories can do without take, in the stories before and in the new.
         let before = self.options;
         let mut new = (0, 0);
