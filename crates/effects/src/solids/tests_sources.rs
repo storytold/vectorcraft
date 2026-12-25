@@ -576,8 +576,9 @@ fn placed_document(id: u64, key: &str) -> Node {
 
 /// Grid, radial and mirror Repeats, a Repeater (plain, clipped to its boundary and distorted by an
 /// effect of its boundary) and an envelope, each showing a rectangle, a gradient mesh of two patches,
-/// one of them graded, an Intertwine with a raised part and a placed document that shows a rectangle.
-fn live_sources() -> Vec<(&'static str, Node)> {
+/// one of them graded, an Intertwine with a raised part and a placed document that shows a rectangle,
+/// read already under `key`.
+fn live_sources(key: &str) -> Vec<(&'static str, Node)> {
     let piece = || Arc::new(rect(21, 100.0, 100.0, 140.0, 130.0, 0.0));
     let repeater = |clipped: bool, effects: Vec<Effect>| {
         let mut spec = RepeatSpec::repeater(vec![piece()], Arc::new(rect(22, 100.0, 100.0, 250.0, 210.0, 0.0)));
@@ -606,7 +607,7 @@ fn live_sources() -> Vec<(&'static str, Node)> {
         ("envelope", Node::new(NodeId(20), envelope)),
         ("gradient mesh", mesh(20, 1, 2, |x| if x < 105.0 { 0.5 + 1.5 / 255.0 } else { 0.5 })),
         ("Intertwine", intertwine(20)),
-        ("placed document", placed_document(20, "solid-live-source")),
+        ("placed document", placed_document(20, key)),
     ]
 }
 
@@ -630,7 +631,7 @@ fn faces(n: &Node) -> Vec<Rect> {
 #[test]
 fn a_live_objects_solid_is_that_of_the_group_expand_makes() {
     let d = document();
-    for (what, live) in live_sources() {
+    for (what, live) in live_sources("solid-live-source") {
         let expanded = crate::expanded_live_group(Some(&d), &live);
         assert!(matches!(expanded.kind, NodeKind::Group { .. }), "{what}: {:?}", expanded.kind);
         assert_eq!(expanded.clips(), what == "clipped Repeater", "{what}");
@@ -1028,7 +1029,7 @@ fn baked_solids_of_live_objects_and_instances_never_knock_each_other_out() {
         n.knockout = Knockout::On;
         crate::bake_appearance(Some(&d), &n).unwrap().knockout
     };
-    let mut sources = live_sources();
+    let mut sources = live_sources("solid-baked-source");
     sources.extend([("blend", blend(20, 3)), ("symbol instance", instance(30, "Box", Affine::IDENTITY))]);
     let group = Node::group(NodeId(40), vec![Arc::new(rect(41, 0.0, 0.0, 50.0, 50.0, 0.0))]);
     for id in TYPES {
