@@ -19706,7 +19706,12 @@ An RTF file (any file but a `.txt` that starts with `{\rtf`) is placed the same 
 its formatting: each run's font, size, bold and italic, underline, strikethrough, all caps, small caps, superscript or
 subscript, baseline shift and color, and each paragraph's alignment, indents, space before and after and direction.
 Table cells are separated by tabs and each row is a paragraph; hidden text, deleted text (with a warning) and pictures
-are left out.
+are left out. Of cells merged into one, only the first gives its text: one that `\clmrg` merges into the cell to its left
+adds no tab, and one that `\clvmrg` merges into the cell above it, which has the same edges, is blank. What such a cell
+holds is left out without a warning, its notes included, and neither its paragraphs count in lists nor its notes in the
+numbers of the others. Some cells keep their text although the file marks them as merged: one that follows no merged
+cell, those of a row that has more or fewer cells than definitions (`\cellx`) or that the file doesn't end, a row's
+cells past the first 1,024, and those of tables nested more than 64 deep. The two limits are VectorCraft's own.
 The file's 8-bit text (its bytes and `\'hh` escapes) is read in the code page of the font it is set in, which
 the font table names with `\cpg` or `\fcharset`, or else in the document's (`\ansicpg`, or the page of `\ansi`, `\mac`,
 `\pc` or `\pca`). The code pages read are 874 and 1250 to 1258 (Windows), 437, 737, 850, 852, 857 and 866 (DOS), 10000

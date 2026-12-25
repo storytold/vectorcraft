@@ -250,7 +250,8 @@ impl Lists {
     }
 
     /// Counts the paragraph last counted at level `index` of list instance `num` next again, to the
-    /// number in `text`, its marker without the spaces around it. False: no number is there.
+    /// number in `text`, its marker without the spaces around it. False: no number in the level's format
+    /// is there, and the count stays.
     pub(in crate::cmd::place) fn count_again(&mut self, num: usize, index: usize, text: &str) -> bool {
         let written = self.level(num, index).and_then(|level| {
             let Format::Number(style) = level.format else { return None };
@@ -480,11 +481,15 @@ pub(in crate::cmd::place) fn marker_stop(marker_tab: bool, first: f64, left: f64
     })
 }
 
-/// The number that `text` is in `style`: digits with any zeros before them, or the letters of
-/// [`NumberStyle::format`] in either case. None: it is none, as with `iiii`.
+/// The number that [`NumberStyle::format`] writes as `text` in `style`, except for its zeros before the
+/// number and the case of its letters. None: it writes none that way ("AB", "IIII", "+7").
 fn number_of(text: &str, style: NumberStyle) -> Option<u32> {
+    if text.is_empty() {
+        return None;
+    }
+    let is_written = |n: &u32| style.format(*n).trim_start_matches('0').eq_ignore_ascii_case(text.trim_start_matches('0'));
     // Large letter and roman numbers are written in Arabic digits.
-    if let Some(number) = text.parse().ok().filter(|&n| style.format(n) == text) {
+    if let Some(number) = text.parse().ok().filter(is_written) {
         return Some(number);
     }
     let digit = |c: char| match c.to_ascii_uppercase() {
@@ -498,7 +503,8 @@ fn number_of(text: &str, style: NumberStyle) -> Option<u32> {
         _ => None,
     };
     let number = match style {
-        NumberStyle::Arabic | NumberStyle::TwoDigits | NumberStyle::ThreeDigits => return text.parse().ok(),
+        // Digits are read above.
+        NumberStyle::Arabic | NumberStyle::TwoDigits | NumberStyle::ThreeDigits => return None,
         NumberStyle::UpperLetters | NumberStyle::LowerLetters => {
             let letter = text.chars().next()?.to_ascii_uppercase();
             let of = u32::from(letter).checked_sub(u32::from('A')).filter(|n| *n < 26)?;
@@ -515,7 +521,7 @@ fn number_of(text: &str, style: NumberStyle) -> Option<u32> {
             number
         }
     };
-    Some(number).filter(|&n| style.format(n).eq_ignore_ascii_case(text))
+    Some(number).filter(is_written)
 }
 
 /// The symbol font that `font` names. Wingdings 2 and 3 are both "Wingdings 2": [`bullet`] knows no
@@ -762,6 +768,16 @@ mod tests {
         // A smaller number in digits is no letter or roman number.
         for style in [NumberStyle::UpperLetters, NumberStyle::LowerLetters, NumberStyle::UpperRoman, NumberStyle::LowerRoman] {
             assert_eq!(number_of("3999", style), None, "{style:?}");
+        }
+        // Neither is a text that is only like a number.
+        let (upper, lower, roman) = (NumberStyle::UpperLetters, NumberStyle::LowerLetters, NumberStyle::UpperRoman);
+        for (style, text) in [(upper, "AB"), (lower, "ab"), (roman, "IC"), (roman, "IIII"), (roman, ""), (NumberStyle::Arabic, "+7")] {
+            assert_eq!(number_of(text, style), None, "{text:?} in {style:?}");
+        }
+        // Zeros before a number and the case of letters make no other number.
+        let others = [(NumberStyle::Arabic, "05"), (NumberStyle::TwoDigits, "5"), (upper, "e"), (lower, "E"), (roman, "v")];
+        for (style, text) in others {
+            assert_eq!(number_of(text, style), Some(5), "{text:?} in {style:?}");
         }
         for (text, style, number) in [
             ("IV", NumberStyle::LowerRoman, Some(4)),
