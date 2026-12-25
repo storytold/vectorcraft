@@ -536,9 +536,11 @@ fn clip_nested_past(n: &Node, levels: usize) -> bool {
     false
 }
 
-/// The members of `n`, none for an object without members.
+/// The members of `n`, none for an object without members. The original shapes a Shaper group keeps
+/// as its first member are left out: they are not drawn, so they make no solid.
 fn kids(n: &Node) -> &[Arc<Node>] {
-    n.children().map_or(&[], Vec::as_slice)
+    let sources = usize::from(n.extras().shaper.is_some() && !n.clips());
+    n.children().and_then(|ch| ch.get(sources..)).unwrap_or_default()
 }
 
 /// A path of `n`'s id on `path`, painted by `items` under `rule`.

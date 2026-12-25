@@ -12481,7 +12481,8 @@ canvas; past those limits it clips the members that take part. Trap also takes a
 paint. The open lines that Outline leaves of a group take part as open paths: the Shape Modes close each one with a
 straight line, as they do with a result of the panel's own Outline, and warn when one encloses no area. Trim, Merge and
 Crop remove their strokes, as they do for any object, which leaves shapes without paint. The result of a Shape Mode
-takes the name of the member whose shape the effect leaves. These are VectorCraft's own rules.
+takes the name of the member whose shape the effect leaves. A Shaper group, with or without an effect, takes part as
+the faces and strokes it draws, without the original shapes it keeps. These are VectorCraft's own rules.
 
 `object.pathfinder.trap` puts its traps in one new group directly above the topmost selected object. Traps between
 shapes in the same clip group go inside that clip group, above the topmost selected art there, so its clipping path and
@@ -12531,7 +12532,8 @@ A Pathfinder effect combines its members as they draw. A group or layer inside i
 its own takes part as the shapes that effect leaves, before the group's geometry effects. Past the limits of a live
 Pathfinder, its members take part with their own shapes instead, which count toward the limits of the effect around it.
 A clip group is the exception: its own Pathfinder effect does not run, and its clipping path and the art it clips take
-part with their own shapes, unclipped. A member's own geometry effects
+part with their own shapes, unclipped. A Shaper group, with the effect itself or inside a group that has it, takes part
+as the faces and strokes it draws, without the original shapes it keeps. A member's own geometry effects
 reshape it first, and so do the geometry effects of its fills and strokes when all those that paint have the same ones
 and draw one shape; the result then no longer keeps those effects. When they differ, such as an Offset Path on a lower
 fill only, when they draw different shapes, such as Outline Stroke on strokes of two weights, or when copies carry their

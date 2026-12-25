@@ -211,6 +211,34 @@ fn a_gradient_on_type_fits_the_layout() {
     }
 }
 
+/// The original shapes of a Shaper group make no solid, hidden or not, when the group holds art that
+/// is resolved first or lies in a clipping group, and the face it draws makes one.
+#[test]
+fn a_resolved_shaper_group_builds_from_what_it_draws() {
+    let d = document();
+    let shaper = |shown: bool, members: Vec<Node>| {
+        let mut originals = Node::group(NodeId(81), vec![Arc::new(rect(82, 0.0, 0.0, 50.0, 50.0, 0.0))]);
+        originals.visible = shown;
+        let mut g = Node::group(NodeId(80), std::iter::once(originals).chain(members).map(Arc::new).collect());
+        g.extras_mut().shaper = Some(Box::default());
+        g
+    };
+    let face = || rect(83, 100.0, 100.0, 150.0, 150.0, 0.0);
+    let clipped = || clip_group(84, Rect::new(200.0, 100.0, 250.0, 150.0), rect(86, 200.0, 100.0, 300.0, 150.0, 0.0));
+    for shown in [true, false] {
+        let resolving = || shaper(shown, vec![face(), clipped()]);
+        let in_clip = clip_group(90, Rect::new(0.0, 0.0, 120.0, 200.0), shaper(shown, vec![face()]));
+        for (case, n, want) in [
+            ("alone", resolving(), Rect::new(100.0, 100.0, 250.0, 150.0)),
+            ("in a group", Node::group(NodeId(91), vec![Arc::new(resolving())]), Rect::new(100.0, 100.0, 250.0, 150.0)),
+            ("in a clipping group", in_clip, Rect::new(100.0, 100.0, 120.0, 150.0)),
+        ] {
+            let got = union_bounds(&members(&resolve(Some(&d), &n, "").unwrap(), "").unwrap()).unwrap();
+            assert!(close(got, want, 0.01), "{case}, originals shown: {shown}: {got:?}");
+        }
+    }
+}
+
 /// A clipping group: `art` inside a rectangular clipping path covering `clip`.
 fn clip_group(id: u64, clip: Rect, art: Node) -> Node {
     Node::new(NodeId(id), NodeKind::Group { children: vec![Arc::new(clipping_path(id + 1, clip)), Arc::new(art)], clip: true })

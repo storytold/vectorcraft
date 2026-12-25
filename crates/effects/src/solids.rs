@@ -767,6 +767,7 @@ pub(crate) fn members(n: &Node, label: &str) -> Result<Vec<Profile>, String> {
     }
     fn walk(n: &Node, opacity: f32, scopes: &[Scope], w: &mut Walk) -> Result<(), String> {
         let label = w.label;
+        // The original shapes of a Shaper group are not drawn, so they make no solid.
         for c in n.editing_children() {
             if !c.visible || c.is_guide() {
                 continue;
