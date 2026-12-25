@@ -235,6 +235,8 @@ pub struct CanvasCache {
     /// The uid of the document a tab rest showed while art carried off the canvas waits over it: only its canvas takes
     /// the art, so a target closed or left by other means carries nothing (`canvas::drops`).
     pub carry_target: Option<u64>,
+    /// Where a library text held over the canvas goes into the type under it (`canvas::drops`).
+    pub(crate) type_places: vectorcraft_tools::text::TypePlaces,
     /// The window with the pane that would take the art carried off the canvas, the main window's frame it was held
     /// over it in, and the cursor that says what a release there does (`canvas::drops`).
     pub carry_cursor: Option<(egui::ViewportId, u64, craft::behavior::CursorIcon)>,
