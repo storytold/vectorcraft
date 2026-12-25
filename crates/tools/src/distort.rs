@@ -19,8 +19,8 @@ mod width;
 
 use std::sync::Arc;
 
-use craft_geom::{Homography, Point};
-use vectorcraft_doc::{Node, NodeKind};
+use craft_geom::{Homography, Point, Rect};
+use vectorcraft_doc::{Node, NodeKind, SymbolBoxes};
 
 use crate::Tool;
 
@@ -46,7 +46,7 @@ pub fn create(id: &str) -> Option<Box<dyn Tool>> {
 /// editable points (text, images, symbols, meshes, live objects) get the approximation at their
 /// centre. Live shapes become plain paths.
 pub fn warp_node_with(n: &mut Node, f: &dyn Fn(Point) -> Point) {
-    warp_node(n, f, None);
+    warp_node(n, f, None, None);
 }
 
 /// [`warp_node_with`] for the projective map `h` (perspective): type and symbol instances keep
@@ -54,10 +54,16 @@ pub fn warp_node_with(n: &mut Node, f: &dyn Fn(Point) -> Point) {
 /// `false`, and leaves `n` as it is, when the projection of a type or symbol instance in `n` would
 /// have an entry that is not finite.
 pub fn project_node(n: &mut Node, h: &Homography) -> bool {
+    project_node_with(n, h, None)
+}
+
+/// [`project_node`] with the symbol instances in `n` measured by their symbols' art from `symbols`:
+/// a live object that holds instances gets the map's approximation at the centre of its art.
+pub fn project_node_with(n: &mut Node, h: &Homography, symbols: Option<&SymbolBoxes>) -> bool {
     if !projects_finitely(n, h) {
         return false;
     }
-    warp_node(n, &|p| h.apply(p).unwrap_or(p), Some(h));
+    warp_node(n, &|p| h.apply(p).unwrap_or(p), Some(h), symbols);
     true
 }
 
@@ -77,7 +83,24 @@ fn projects_finitely(n: &Node, h: &Homography) -> bool {
     }
 }
 
-fn warp_node(n: &mut Node, f: &dyn Fn(Point) -> Point, h: Option<&Homography>) {
+/// The geometric bounds of `n` for an edit in perspective: its symbol instances are measured by their
+/// art from `symbols`, or as [`Node::geometric_bounds`] measures them when the projection of one puts
+/// part of its art behind the viewer.
+pub fn bounds_in_perspective(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
+    let mut behind = false;
+    n.walk(&mut |c| behind |= matches!(c.kind, NodeKind::SymbolInstance { .. }) && c.projected_corners(symbols).is_none());
+    if behind { n.geometric_bounds() } else { n.geometric_bounds_with(symbols) }
+}
+
+/// [`bounds_in_perspective`] when `symbols` is given, else [`Node::geometric_bounds`].
+fn bounds_in(n: &Node, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
+    match symbols {
+        Some(symbols) => bounds_in_perspective(n, symbols),
+        None => n.geometric_bounds(),
+    }
+}
+
+fn warp_node(n: &mut Node, f: &dyn Fn(Point) -> Point, h: Option<&Homography>, symbols: Option<&SymbolBoxes>) {
     if let Some(h) = h
         && matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. })
     {
@@ -89,7 +112,7 @@ fn warp_node(n: &mut Node, f: &dyn Fn(Point) -> Point, h: Option<&Homography>) {
         }
         return;
     }
-    let bounds = n.geometric_bounds();
+    let bounds = bounds_in(n, symbols);
     // Finite-difference step: 5% of the object (at least half a point).
     let eps = bounds.map_or(0.5, |b| (b.width().max(b.height()) * 0.05).max(0.5));
     n.pin_gradients();
@@ -109,7 +132,7 @@ fn warp_node(n: &mut Node, f: &dyn Fn(Point) -> Point, h: Option<&Homography>) {
         | NodeKind::Compound { children, .. }
         | NodeKind::Blend { children, .. } => {
             for c in children.iter_mut() {
-                warp_node(Arc::make_mut(c), f, h);
+                warp_node(Arc::make_mut(c), f, h, symbols);
             }
         }
         _ => {
@@ -126,6 +149,14 @@ pub use vectorcraft_doc::live::affine_near;
 
 /// Every anchor and handle position in `n` (for meshes and bounds).
 pub fn collect_points(n: &Node, out: &mut Vec<Point>) {
+    collect_points_with(n, None, out);
+}
+
+/// [`collect_points`] with symbol instances measured by their symbols' art when `symbols` is given:
+/// the four corners of the box each instance is drawn in ([`Node::projected_corners`]), or the
+/// corners [`collect_points`] gives when the instance's projection puts part of that box behind the
+/// viewer.
+pub fn collect_points_with(n: &Node, symbols: Option<&SymbolBoxes>, out: &mut Vec<Point>) {
     n.walk(&mut |c| match &c.kind {
         NodeKind::Path { path, .. } => {
             for sp in &path.subpaths {
@@ -135,8 +166,15 @@ pub fn collect_points(n: &Node, out: &mut Vec<Point>) {
             }
         }
         NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::Blend { .. } => {}
+        NodeKind::SymbolInstance { .. } => {
+            if let Some(corners) = symbols.and_then(|symbols| c.projected_corners(symbols)) {
+                out.extend(corners);
+            } else if let Some(b) = c.geometric_bounds() {
+                out.extend([Point::new(b.x0, b.y0), Point::new(b.x1, b.y1)]);
+            }
+        }
         _ => {
-            if let Some(b) = c.geometric_bounds() {
+            if let Some(b) = bounds_in(c, symbols) {
                 out.extend([Point::new(b.x0, b.y0), Point::new(b.x1, b.y1)]);
             }
         }
@@ -161,7 +199,7 @@ pub(crate) fn ellipse_path(c: Point, rx: f64, ry: f64, angle_deg: f64) -> craft_
 #[cfg(test)]
 mod tests {
     use super::*;
-    use craft_geom::{Affine, PathData, Rect, shapes};
+    use craft_geom::{Affine, PathData, shapes};
     use vectorcraft_color::{Gradient, GradientPaint, Paint};
     use vectorcraft_doc::Appearance;
 

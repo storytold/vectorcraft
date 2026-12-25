@@ -61,9 +61,10 @@ fn color6_at(r: u16, g: u16, b: u16, version: u8) -> Vec<u8> {
     w.u16(g);
     w.u16(b);
     w.u32(0);
-    w.id(0);
-    // Variant 3's tail is two bytes shorter before FreeHand 10.
-    w.zeros(if version < 10 { 10 } else { 12 });
+    if version >= 10 {
+        w.id(0);
+    }
+    w.zeros(12);
     w.0
 }
 
@@ -378,10 +379,12 @@ fn block_at(layers: u32, current: u32, version: u8) -> Vec<u8> {
         return w.0;
     }
     if version <= 8 {
-        for i in 0..12 {
+        for i in 0..11 {
             w.id(if i == 5 { layers } else { 0 });
         }
-        w.zeros(14);
+        // A negative number, which starts like a four-byte id.
+        w.fixed(-1.0);
+        w.zeros(12);
         return w.0;
     }
     for i in 0..12 {
@@ -690,8 +693,7 @@ fn text_column(story: u32) -> Vec<u8> {
 
 /// One text on a path and, stored after its letter placement, one triangle, in the layout of
 /// FreeHand `version` (8, 9, 10 or 11). The path runs from (20, 50) to (120, 50) and the text's
-/// own transform moves it by (30, 40) on a page of 200 by 200. The placement record is 46 bytes in
-/// every version here, so a version 8 file is only for checking that the reader refuses it.
+/// own transform moves it by (30, 40) on a page of 200 by 200.
 pub fn text_on_path(text: &str, version: u8) -> Vec<u8> {
     path_text(text, version, true)
 }
@@ -709,8 +711,7 @@ fn path_text(text: &str, version: u8, has_path: bool) -> Vec<u8> {
     let block = push(&mut records, "TextBlok", text_blok(text));
     let para = push(&mut records, "Paragraph", paragraph(block));
     let story = push(&mut records, "TString", tstring(&[para]));
-    // No byte is zero, so a reader that takes a different size misreads the next record.
-    let placement = push(&mut records, "PathTextLineInfo", vec![0x5A; 46]);
+    let placement = push(&mut records, "PathTextLineInfo", path_text_line_info(5));
     let moved = push(&mut records, "Xform", xform_at(30.0, 40.0, version));
     let track = push(&mut records, "Path", path(0, 0, &[[20.0, 50.0], [120.0, 50.0]]));
     let line = push(&mut records, "TFOnPath", path_text_object(moved, story, placement, if has_path { track } else { story }));
@@ -723,6 +724,15 @@ fn path_text(text: &str, version: u8, has_path: bool) -> Vec<u8> {
     let props = push(&mut records, "PropLst", prop_list(1, pages));
     let block_id = push(&mut records, "Block", block_at(layers, layer, version));
     pack_at(&records, block_id, props, version)
+}
+
+/// The stored letter placement of a text on a path, with `rows` rows.
+pub(crate) fn path_text_line_info(rows: u16) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    w.u16(rows);
+    // No byte is zero, so a reader that takes a different size misreads the next record.
+    w.0.extend(std::iter::repeat_n(0x5A, 4 + 8 * usize::from(rows)));
+    w.0
 }
 
 /// A path text object with the ids of its letter placement and its path, and no frame.
@@ -1086,17 +1096,19 @@ pub fn far_ids(filler: u32, version: u8) -> Vec<u8> {
     pack_at(&records, block_id, props, version)
 }
 
-fn tint6_at([r, g, b]: [u16; 3], base: u32, version: u8) -> Vec<u8> {
+/// A 100 percent tint of `base` with four ink amounts.
+pub(crate) fn tint6_at([r, g, b]: [u16; 3], base: u32, version: u8) -> Vec<u8> {
     let mut w = Buf(Vec::new());
-    w.u16(0);
+    w.u16(4);
     w.id(0);
     w.u16(r);
     w.u16(g);
     w.u16(b);
-    w.zeros(6);
+    w.zeros(if version >= 10 { 6 } else { 4 });
     w.id(base);
+    w.u16(0xFFFF);
     // No byte is zero, so a reader that takes a different size misreads the next record.
-    w.0.extend(std::iter::repeat_n(0x5A, if version >= 10 { 20 } else { 18 }));
+    w.0.extend(std::iter::repeat_n(0x5A, 2 + 4 * 4));
     w.0
 }
 
@@ -1195,6 +1207,7 @@ pub fn fuzz_seeds() -> Vec<(String, Vec<u8>)> {
         ("far-ids.fh".into(), far_ids(65_300, 9)),
         ("blend-of-groups.fh".into(), blend_of_groups(9)),
         ("cyclic-compound.fh".into(), cyclic_compound()),
+        ("contour-v10.fh".into(), contour_gradient(10)),
         ("arrow-lines.fh".into(), arrow_lines(5, &[[-0.25, 0.5], [1.0, 0.0], [-0.25, -0.5]], 9)),
     ]);
     seeds
@@ -1230,6 +1243,27 @@ fn demo_records(version: u8) -> Vec<(&'static str, Vec<u8>)> {
         ("PropLst", prop_list(3, 24)),                                      // 25
         ("Block", block_at(22, 21, version)),                               // 26
     ]
+}
+
+/// The [`demo_at`] drawing whose oval has a contour gradient, red at the outline and blue at its
+/// center. Versions below 11 store it as FreeHand 10 does, and version 11 as MX does.
+pub fn contour_gradient(version: u8) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let (name, tail) = if version == 11 { ("NewContourFill", 14) } else { ("ContourFill", 2) };
+    let mut fill = Buf(Vec::new());
+    fill.id(5);
+    fill.id(6);
+    fill.fixed(0.25);
+    fill.fixed(0.625);
+    for word in [0, 1, 0, 0] {
+        fill.u16(word);
+    }
+    fill.id(16);
+    // No byte is zero, so a reader that takes a different size misreads the next record.
+    fill.0.extend(std::iter::repeat_n(0x5A, tail));
+    let mut records = demo_records(version);
+    records[16] = (name, fill.0);
+    pack_at(&records, 26, 25, version)
 }
 
 /// The [`demo_at`] drawing with a layer where the block should name the layer list.

@@ -49,6 +49,7 @@ use vectorcraft_doc::{AngleProfile, NodeId, NodeKind};
 
 use super::{FEEDBACK, blob_area, blob_tip, eraser_tip, points_json, polyline};
 use crate::guides::DrawSnap;
+use crate::select::past_mark;
 use crate::{Action, Cursor, Mods, Overlay, PenPose, PointerEvent, PointerKind, TipRing, Tool, ToolContext, ToolKey};
 use area::{AreaKey, AreaPreview, StepTips};
 use line::LinePreview;
@@ -228,6 +229,9 @@ pub struct GestureTool {
     /// Where the pointer went down, before any snap: a straight Knife cut released there cuts
     /// nothing, even when its press snapped elsewhere.
     pressed: Point,
+    /// Where the pointer is, also when Shift keeps the Blob Brush's stroke away from it: the length
+    /// label shows beside it.
+    raw: Point,
     /// Where the Blob Brush's or the Eraser's tip outline shows: the pointer over the canvas,
     /// unless Cmd/Ctrl lends a selection tool or Alt the Smooth tool.
     tip_at: Option<Point>,
@@ -958,6 +962,7 @@ impl GestureTool {
             close_within: 15.0,
             snap: DrawSnap::default(),
             pressed: Point::ZERO,
+            raw: Point::ZERO,
             tip_at: None,
             tip_on_line: false,
             tip_alt: false,
@@ -1921,6 +1926,7 @@ impl Tool for GestureTool {
     }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
+        self.raw = p;
         self.pointer_tip(cx, ev);
         if let Some(out) = self.marquee_pointer(cx, ev) {
             return out;
@@ -2267,9 +2273,7 @@ impl Tool for GestureTool {
             o.push(Overlay::Path { path: polyline(&self.points), color, width: 1.0, dashed: false });
         }
         if cx.measurement_labels && self.id == "blobBrush" && !self.smoothing {
-            let last = self.points[self.points.len() - 1];
-            let length = self.length;
-            o.push(Overlay::Measure { p: last + craft_geom::Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: format!("L: {}", cx.len(length)) });
+            o.push(Overlay::Measure { p: past_mark(cx, self.raw), text: format!("L: {}", cx.len(self.length)) });
         }
         // Over the stroke's footprint, which reaches the tip's edge at the pointer.
         o.extend(self.tip_outline(cx));

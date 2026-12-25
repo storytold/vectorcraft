@@ -544,6 +544,12 @@ fn leaf_appearance(n: &Node, at: Within) -> Option<Appearance> {
     Some(ap)
 }
 
+/// Whether the symbol or pattern named `name` follows this document's Don't Fill Open Paths. The art
+/// a placed document brings follows its own file's setting.
+fn follows_setting(name: &str) -> bool {
+    !name.starts_with(crate::placed_document::RESOURCE_PREFIX)
+}
+
 impl Document {
     /// This document as it is drawn, printed and exported: with Document Setup › Don't Fill Open
     /// Paths on, its open paths without their fills (see [`crate::open_fills`]). The document
@@ -562,12 +568,10 @@ impl Document {
                 }
             };
             let object = Within::default();
-            // The art a placed document brings follows its own file's setting.
-            let own = |name: &str| !name.starts_with(crate::placed_document::RESOURCE_PREFIX);
             d.layers.iter_mut().for_each(|n| settle(n, object));
-            d.symbols.iter_mut().filter(|s| own(&s.name)).for_each(|s| settle(&mut s.art, Within { symbol: true, ..object }));
+            d.symbols.iter_mut().filter(|s| follows_setting(&s.name)).for_each(|s| settle(&mut s.art, Within { symbol: true, ..object }));
             d.graph_designs.iter_mut().for_each(|g| settle(&mut g.art, object));
-            let tiles = d.patterns.iter_mut().filter(|p| own(&p.name)).flat_map(|p| p.art.iter_mut());
+            let tiles = d.patterns.iter_mut().filter(|p| follows_setting(&p.name)).flat_map(|p| p.art.iter_mut());
             tiles.for_each(|n| settle(n, Within { piece: true, ..object }));
         }
         d.open_fills_hidden = true;
@@ -584,6 +588,21 @@ impl Document {
     /// the open paths in it that nothing paints.
     pub fn piece_with_open_fills_hidden<'a>(&self, n: &'a Node) -> Cow<'a, Node> {
         self.drawn_in(n, Within { piece: true, ..Within::default() })
+    }
+
+    /// `art`, the art of the symbol named `name` in this document, as instances draw it, before their
+    /// overrides: the art of the symbol in [`Self::with_open_fills_hidden`].
+    pub(crate) fn symbol_art_with_open_fills_hidden<'a>(&self, name: &str, art: &'a Node) -> Cow<'a, Node> {
+        if self.open_fills_hidden || !follows_setting(name) {
+            return Cow::Borrowed(art);
+        }
+        self.drawn_in(art, Within { symbol: true, ..Within::default() })
+    }
+
+    /// `n`, an object in the tile of the pattern named `name` in this document, as the pattern draws
+    /// it: the object in [`Self::with_open_fills_hidden`].
+    pub(crate) fn tile_with_open_fills_hidden<'a>(&self, name: &str, n: &'a Node) -> Cow<'a, Node> {
+        if follows_setting(name) { self.piece_with_open_fills_hidden(n) } else { Cow::Borrowed(n) }
     }
 
     fn drawn_in<'a>(&self, n: &'a Node, at: Within) -> Cow<'a, Node> {

@@ -54,6 +54,7 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use crate::draw2::FEEDBACK;
 use crate::guides::{DrawSnap, Leave, SnapSettings};
 use crate::pen::{continue_from, end_point, open_end_at};
+use crate::select::past_mark;
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
 use edit::{Edit, Grab};
 use length::EndPiece;
@@ -1754,7 +1755,7 @@ impl Tool for QuickPenTool {
                 && cx.measurement_labels
                 && last.distance(h) > 1e-9
             {
-                o.push(Overlay::Measure { p: h + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: cx.segment_measure_label(last, h) });
+                o.push(Overlay::Measure { p: past_mark(cx, h), text: cx.segment_measure_label(last, h) });
             }
         }
         let n = sp.anchors.len();
