@@ -5,10 +5,17 @@
 //! - Text: `\par`, `\line` and `\sect` start a new paragraph, and so does `\row` (the end of a
 //!   table row, whose cells, ended by `\cell` or `\nestcell`, are separated by tabs). `\tab` is a
 //!   tab, `\uN` a Unicode character (the `\ucN` fallback characters after it are skipped), and
-//!   `\'hh` a byte in Windows-1252, or in Mac Roman after `\mac` or `\ansicpg10000`. Of a `\upr`
-//!   group's ANSI and Unicode (`\*\ud`) groups, the Unicode one is read. The control
-//!   symbols `\~`, `\-` and `\_` and the control words for quotes, dashes, bullets and special
-//!   spaces are their characters.
+//!   `\'hh` a byte in the code page of the font it is set in. Of a `\upr` group's ANSI and
+//!   Unicode (`\*\ud`) groups, the Unicode one is read. The control symbols `\~`, `\-` and `\_`
+//!   and the control words for quotes, dashes, bullets and special spaces are their characters.
+//! - Code pages: a font's is the one its font table entry names with `\cpg`, else the one its
+//!   `\fcharset` stands for. A font that names none uses the document's: `\ansicpg`, else the
+//!   page of `\ansi`, `\mac`, `\pc` or `\pca`, else Windows-1252. `\fcharset0` is Windows-1252,
+//!   except in a Mac Roman document, where it is Mac Roman, and `\fcharset2` (a symbol font) is
+//!   Windows-1252 for the text set in it. A code page VectorCraft has no table for counts as not
+//!   named. In the East Asian code pages (932, 936, 949, 950) a lead byte and its trail byte are
+//!   one character, across two `\'hh` too; a lead byte without its trail byte is U+FFFD in the
+//!   formatting the lead byte has.
 //! - Character formatting, reset by `\plain`: the font table's font (`\f`, else `\deff`), the size
 //!   (`\fs`), bold, italic, underline (every underline style), strikethrough, all caps, small caps,
 //!   superscript and subscript, baseline shift (`\up`, `\dn`) and the color table's color (`\cf`).
@@ -20,12 +27,13 @@
 //!   `\ftnalt`, and starts in the default formatting. The footnotes and then the endnotes are
 //!   placed after the document's text, each from a new paragraph, in their order in the file and
 //!   without the blank paragraphs at their ends. An automatic number (`\chftn`) is placed as text
-//!   before the note's group, where the last one of that paragraph is, and in the note: 1, 2, 3 for
-//!   footnotes and i, ii, iii for endnotes, counted through the document. A note without one keeps
-//!   the mark its text has and is not counted. A note in hidden or deleted text, in another note, or
-//!   in a group nested deeper than [`MAX_GROUPS`] is left out with a warning. The order and the
-//!   numbers are VectorCraft's own; a file that gives its notes a starting number, restarts or
-//!   another number format gets a warning that its own numbering is left out.
+//!   where the file has it: before the note's group, where the last one of that paragraph is, in
+//!   the note, or in both. It is 1, 2, 3 for footnotes and i, ii, iii for endnotes, counted
+//!   through the document. A note without one keeps the mark its text has and is not counted. A
+//!   note in hidden or deleted text, in another note, or in a group nested deeper than
+//!   [`MAX_GROUPS`] is left out with a warning. The order and the numbers are VectorCraft's own; a
+//!   file that gives its notes a starting number, restarts or another number format gets a warning
+//!   that its own numbering is left out.
 //! - Headers and footers: the text of each header and footer that a page of the document can show
 //!   ([`headers`]) is placed once after the notes, each from a new paragraph and starting in the
 //!   default formatting: section after section, first the headers and then the footers, of the first
@@ -54,7 +62,10 @@
 //! refused.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
+use craft_codepage::{MAC_ROMAN_CODE_PAGE, SYMBOL_CODE_PAGE, charset_code_page, is_text_code_page};
+use craft_rtf::TextDecoder;
 use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TextRun};
 
 use super::stories::{NOTE_NAMES, note_number, story_end};
@@ -190,6 +201,11 @@ fn numbered_kind(w: &str, v: i32) -> Option<usize> {
         _ => w.starts_with('n') && w != format,
     };
     other.then_some(kind)
+}
+
+/// The code page a control word names with parameter `n`, when VectorCraft reads it.
+fn readable_page(n: i32) -> Option<u16> {
+    u16::try_from(n).ok().filter(|&page| is_text_code_page(page))
 }
 
 /// What the characters of the current group are part of.
@@ -379,6 +395,15 @@ struct Note {
     joined: bool,
 }
 
+/// The character set a font table entry names for the 8-bit text set in its font.
+#[derive(Clone, Copy, Debug, Default)]
+struct FontSet {
+    /// `\cpg`, when it is a code page VectorCraft reads.
+    cpg: Option<u16>,
+    /// `\fcharset`.
+    charset: Option<i32>,
+}
+
 #[derive(Default)]
 struct Reader {
     group: Group,
@@ -388,10 +413,23 @@ struct Reader {
     /// Those of these groups whose destination is another than that of the group around them, the
     /// innermost last: which of them it is, and the destination that goes on when it ends.
     overflow_dests: Vec<(usize, Dest)>,
-    /// `\'hh` bytes are Mac Roman (else Windows-1252).
-    mac: bool,
+    /// The code page of the document's character set (`\ansi`, `\mac`, `\pc`, `\pca`).
+    charset: Option<u16>,
+    /// The document's code page (`\ansicpg`), when it is one VectorCraft reads.
+    ansicpg: Option<u16>,
+    /// Decodes the text's bytes; it holds a lead byte until its trail byte.
+    decoder: TextDecoder,
+    /// The characters `decoder` gives for a byte (empty between bytes).
+    decoded: String,
+    /// The code page and the character formatting of the last byte read.
+    byte_page: u16,
+    byte_chars: Chars,
+    /// That byte is a lead byte whose trail byte hasn't been read.
+    lead_waits: bool,
     default_font: i32,
     fonts: HashMap<i32, String>,
+    /// The fonts' character sets, which the readers of the headers and footers share.
+    font_sets: Rc<HashMap<i32, FontSet>>,
     /// The font the font table is naming.
     font: i32,
     font_name: String,
@@ -480,7 +518,8 @@ impl Reader {
                         if let Some(slot) = self.header.take() {
                             // The rest of the group is a header or footer.
                             let end = group_end(bytes, i, 1).unwrap_or(bytes.len());
-                            self.headers.add(slot, (i, end), self.mac, self.group.uc);
+                            let page = self.document_page();
+                            self.headers.add(slot, (i, end), page, self.group.uc);
                             i = end;
                         }
                         continue;
@@ -504,7 +543,8 @@ impl Reader {
                         b'~' => self.put('\u{A0}'),
                         b'-' => self.put('\u{AD}'),
                         b'_' => self.put('\u{2011}'),
-                        b'\\' | b'{' | b'}' => self.put(char::from(next)),
+                        // These bytes can be the trail byte of a double-byte character.
+                        b'\\' | b'{' | b'}' => self.byte(next),
                         // Other control symbols (index entries, formula characters) count as one
                         // character of a `\uN` fallback.
                         _ => self.skip = self.skip.saturating_sub(1),
@@ -526,6 +566,7 @@ impl Reader {
     }
 
     fn open(&mut self) {
+        self.finish_bytes();
         self.skip = 0;
         if self.stack.len() >= MAX_GROUPS {
             self.overflow += 1;
@@ -540,6 +581,7 @@ impl Reader {
 
     /// Ends a group; false when it was the outermost one.
     fn close(&mut self) -> bool {
+        self.finish_bytes();
         self.skip = 0;
         let in_fonts = self.group.dest == Dest::Fonts;
         let open = self.leave_group();
@@ -573,8 +615,9 @@ impl Reader {
         }
     }
 
-    /// The rest of the current group is part of `dest`.
+    /// The rest of the current group is part of `dest`; the bytes before it are not.
     fn set_dest(&mut self, dest: Dest) {
+        self.finish_bytes();
         if self.overflow > 0 && self.group.dest != dest && self.overflow_dests.last().is_none_or(|(group, _)| *group != self.overflow) {
             self.overflow_dests.push((self.overflow, self.group.dest));
         }
@@ -596,9 +639,89 @@ impl Reader {
         }
     }
 
-    /// Byte `b` of the file's character set.
+    /// The character set of the font the font table is naming; None once the table is full, and in a
+    /// header or footer.
+    fn font_set(&mut self) -> Option<&mut FontSet> {
+        let sets = Rc::get_mut(&mut self.font_sets)?;
+        if sets.len() >= MAX_TABLE && !sets.contains_key(&self.font) {
+            return None;
+        }
+        Some(sets.entry(self.font).or_default())
+    }
+
+    /// The code page of text whose font names none.
+    fn document_page(&self) -> u16 {
+        self.ansicpg.or(self.charset).unwrap_or(1252)
+    }
+
+    /// The code page of bytes read now: that of the current font (in the font table, the font being
+    /// named), else the document's.
+    fn code_page(&self) -> u16 {
+        let document = self.document_page();
+        let font = match self.group.dest {
+            Dest::Fonts => self.font,
+            _ => self.group.chars.font.unwrap_or(self.default_font),
+        };
+        let set = self.font_sets.get(&font).copied().unwrap_or_default();
+        let named = set.cpg.or_else(|| match set.charset? {
+            0 => (document != MAC_ROMAN_CODE_PAGE).then_some(1252),
+            n => match charset_code_page(n) {
+                // A symbol font's bytes number its glyphs; its name is the document's text.
+                Some(SYMBOL_CODE_PAGE) => (self.group.dest != Dest::Fonts).then_some(1252),
+                page => page,
+            },
+        });
+        named.unwrap_or(document)
+    }
+
+    /// Byte `b` of the file's text: skipped when it is a `\uN` fallback character.
     fn byte(&mut self, b: u8) {
-        self.put(if self.mac { text::mac_roman(b) } else { text::windows_1252(b) });
+        if self.skip > 0 {
+            self.skip -= 1;
+            return;
+        }
+        self.high = None;
+        if self.group.dest == Dest::Skip {
+            return;
+        }
+        let page = self.code_page();
+        if page != self.byte_page {
+            self.finish_bytes();
+        }
+        self.byte_page = page;
+        let lead = std::mem::replace(&mut self.byte_chars, self.group.chars);
+        self.decode(lead, |decoder, out| decoder.byte(b, page, out));
+    }
+
+    /// Ends the bytes read so far: a lead byte still waiting for its trail byte is U+FFFD, in the
+    /// character formatting the lead byte was read in.
+    fn finish_bytes(&mut self) {
+        let chars = std::mem::replace(&mut self.group.chars, self.byte_chars);
+        self.decode(self.byte_chars, TextDecoder::finish);
+        self.group.chars = chars;
+        self.lead_waits = false;
+    }
+
+    /// Adds the characters `read` takes from the decoder to the current destination. When a byte
+    /// is not the trail byte of the lead byte before it, U+FFFD comes first, in the lead byte's
+    /// formatting `lead`, and then the byte's own character, if it has one.
+    fn decode(&mut self, lead: Chars, read: impl FnOnce(&mut TextDecoder, &mut String)) {
+        let mut decoded = std::mem::take(&mut self.decoded);
+        read(&mut self.decoder, &mut decoded);
+        let mut own = decoded.as_str();
+        // A byte that gives no character is a lead byte.
+        let waited = std::mem::replace(&mut self.lead_waits, own.is_empty());
+        if let Some(rest) = own.strip_prefix(char::REPLACEMENT_CHARACTER).filter(|_| waited) {
+            let chars = std::mem::replace(&mut self.group.chars, lead);
+            self.character(char::REPLACEMENT_CHARACTER);
+            self.group.chars = chars;
+            own = rest;
+        }
+        for c in own.chars() {
+            self.character(c);
+        }
+        decoded.clear();
+        self.decoded = decoded;
     }
 
     /// Character `c` read from the file: skipped when it is a `\uN` fallback character.
@@ -611,8 +734,14 @@ impl Reader {
         self.text(c);
     }
 
-    /// Character `c` in the current destination.
+    /// Character `c`, which a control word or symbol stands for, after the bytes before it.
     fn text(&mut self, c: char) {
+        self.finish_bytes();
+        self.character(c);
+    }
+
+    /// Character `c` in the current destination.
+    fn character(&mut self, c: char) {
         let dest = self.group.dest;
         self.items += usize::from(dest == Dest::Body);
         match dest {
@@ -670,6 +799,7 @@ impl Reader {
 
     /// Ends the paragraph being read (unless its mark is hidden or deleted text).
     fn end_paragraph(&mut self) {
+        self.finish_bytes();
         self.items += usize::from(self.group.dest == Dest::Body);
         if self.group.dest != Dest::Body || self.left_out() {
             return;
@@ -689,6 +819,7 @@ impl Reader {
     /// A paragraph mark or the end of a table row. A hidden or deleted one takes the number or bullet
     /// of a list item without other text with it.
     fn paragraph_mark(&mut self) {
+        self.finish_bytes();
         if self.group.dest == Dest::Body && self.left_out() {
             self.joined = true;
             if let Some(m) = self.marker.take() {
@@ -705,6 +836,7 @@ impl Reader {
     /// `\listtext` or `\pntext`: the rest of the group is a list item's number or bullet, which is left
     /// out when it is hidden or deleted and when it is not at the start of a line.
     fn open_marker(&mut self) {
+        self.finish_bytes();
         let last = self.flow.spans.last().map_or("", |(s, _)| s.as_str());
         let inside = self.joined && !self.flow.cell_tab && !last.is_empty() && !last.ends_with('\n');
         let (spans, bytes, cell_tab) = (self.flow.spans.len(), last.len(), self.flow.cell_tab);
@@ -718,6 +850,7 @@ impl Reader {
 
     /// `\footnote`: the rest of the group is a note, in the default formatting.
     fn open_note(&mut self) {
+        self.finish_bytes();
         let hidden = self.left_out();
         let nested = self.note.is_some() || self.overflow > 0;
         self.hidden_notes |= hidden;
@@ -745,6 +878,7 @@ impl Reader {
     /// `\chftn`: the place of a note's automatic number, in the note or in the document's text
     /// before it.
     fn note_mark(&mut self) {
+        self.finish_bytes();
         if self.group.dest != Dest::Body || self.left_out() {
             return;
         }
@@ -808,6 +942,7 @@ impl Reader {
 
     /// Unicode character (or UTF-16 code unit) `n`, a negative `n` standing for `n + 65536`.
     fn unicode(&mut self, n: i32) {
+        self.finish_bytes();
         let unit = n.rem_euclid(0x10000) as u16;
         match (self.high.take(), unit) {
             (Some(high), 0xDC00..=0xDFFF) => {
@@ -824,6 +959,17 @@ impl Reader {
             }
         }
         self.skip = self.group.uc;
+    }
+
+    /// The text after this point is hidden (`\v`) or not, and deleted (`\deleted`) or not. A lead
+    /// byte waiting for its trail byte ends with the text before a change, so no character is part
+    /// left out and part placed.
+    fn set_left_out(&mut self, hidden: bool, deleted: bool) {
+        if (self.group.chars.hidden, self.group.deleted) != (hidden, deleted) {
+            self.finish_bytes();
+            self.group.chars.hidden = hidden;
+            self.group.deleted = deleted;
+        }
     }
 
     /// Control word `w` with parameter `n`; `starred` when `\*` came before it.
@@ -873,6 +1019,7 @@ impl Reader {
             "colortbl" => self.set_dest(Dest::Colors),
             "upr" => self.group.upr = true,
             "field" if self.group.dest == Dest::Body && self.overflow == 0 => {
+                self.finish_bytes();
                 self.group.field = (!self.left_out()).then_some(self.items);
             }
             "footnote" if self.group.dest == Dest::Body => self.open_note(),
@@ -899,15 +1046,31 @@ impl Reader {
             | "footerl" | "footerr" | "footerf" | "footnote" | "annotation" | "fldinst" | "pn" | "listtable" | "listoverridetable" | "revtbl"
             | "rsidtbl" | "filetbl" | "bkmkstart" | "bkmkend" | "xe" | "tc" | "txe" | "template" | "ftnsep" | "ftnsepc" | "ftncn" | "aftnsep"
             | "aftnsepc" | "aftncn" | "nonesttables" => self.set_dest(Dest::Skip),
-            "ansi" | "pc" | "pca" => self.mac = false,
-            "mac" => self.mac = true,
-            "ansicpg" => self.mac = v == 10000,
+            "ansi" => self.charset = Some(1252),
+            "mac" => self.charset = Some(MAC_ROMAN_CODE_PAGE),
+            "pc" => self.charset = Some(437),
+            "pca" => self.charset = Some(850),
+            "ansicpg" => self.ansicpg = readable_page(v).or(self.ansicpg),
             "deff" => self.default_font = v,
             // Destinations of a font that are not its name, also when no `\*` marks them.
             "panose" | "falt" | "fname" | "fontemb" | "fontfile" if self.group.dest == Dest::Fonts => self.set_dest(Dest::Skip),
             "f" if self.group.dest == Dest::Fonts => {
+                self.finish_bytes();
                 self.commit_font();
                 self.font = v;
+                if let Some(sets) = Rc::get_mut(&mut self.font_sets) {
+                    sets.remove(&v);
+                }
+            }
+            "fcharset" if self.group.dest == Dest::Fonts => {
+                if let Some(set) = self.font_set() {
+                    set.charset = Some(v);
+                }
+            }
+            "cpg" if self.group.dest == Dest::Fonts => {
+                if let Some(set) = self.font_set() {
+                    set.cpg = readable_page(v);
+                }
             }
             "f" => c.font = Some(v),
             "red" | "green" | "blue" if self.group.dest == Dest::Colors => {
@@ -933,6 +1096,7 @@ impl Reader {
                 self.paragraph_mark();
             }
             "cell" | "nestcell" if self.group.dest == Dest::Body => {
+                self.finish_bytes();
                 if !self.left_out() {
                     self.marker = None;
                     self.joined = false;
@@ -959,10 +1123,11 @@ impl Reader {
             "ltrmark" => self.text('\u{200E}'),
             "rtlmark" => self.text('\u{200F}'),
             "plain" => {
-                *c = Chars::default();
-                (self.group.deleted, self.group.inserted) = (false, false);
+                self.set_left_out(false, false);
+                self.group.chars = Chars::default();
+                self.group.inserted = false;
             }
-            "deleted" => self.group.deleted = on,
+            "deleted" => self.set_left_out(self.group.chars.hidden, on),
             "revised" => self.group.inserted = on,
             "fs" => c.half_points = n.unwrap_or(24),
             "b" => c.bold = on,
@@ -979,7 +1144,7 @@ impl Reader {
             "up" => c.shift = n.unwrap_or(6),
             "dn" => c.shift = n.unwrap_or(6).saturating_neg(),
             "cf" => c.color = v,
-            "v" => c.hidden = on,
+            "v" => self.set_left_out(on, self.group.deleted),
             "pard" => *p = Para::default(),
             "ql" => p.justify = Justify::Left,
             "qc" => p.justify = Justify::Center,
@@ -1049,6 +1214,7 @@ impl Reader {
             )
         };
         // A file cut short can end inside a note.
+        self.finish_bytes();
         self.end_note();
         let headers = if self.full { Flow::default() } else { self.place_headers(bytes) };
         if self.numbers > text::MAX_TEXT {
@@ -1156,6 +1322,135 @@ mod tests {
         assert_eq!(text_of(&read(r"{\rtf1\uc1\u233\bin1 ?X}")), "éX", "binary data is one fallback character");
         let mac = read(r"{\rtf1\mac \'8e\'ca\'a5\'db\'de}");
         assert_eq!(text_of(&mac), "é\u{a0}•€ﬁ", "Mac Roman");
+    }
+
+    #[test]
+    fn escaped_bytes_read_in_the_documents_code_page() {
+        for (rtf, text) in [
+            (r"{\rtf1\ansi\ansicpg1251 \'c8\'ec\'ff}", "Имя"),
+            (r"{\rtf1\ansi\ansicpg1250 \'a3\'f3\'9f}", "Łóź"),
+            (r"{\rtf1\ansi\ansicpg932 \'93\'fa\'96\'7b A}", "日本 A"),
+            (r"{\rtf1\ansi\ansicpg936 \'d6\'d0\'ce\'c4}", "中文"),
+            (r"{\rtf1\ansi\ansicpg949 \'c7\'d1\'b1\'db}", "한글"),
+            (r"{\rtf1\ansi\ansicpg950 \'a4\'a4\'a4\'e5}", "中文"),
+            (r"{\rtf1\pc \'82}", "é"),
+            (r"{\rtf1\pca \'9b}", "ø"),
+            (r"{\rtf1\mac\ansicpg1252 \'e9}", "é"),
+        ] {
+            assert_eq!(text_of(&read(rtf)), text, "{rtf}");
+        }
+    }
+
+    #[test]
+    fn escaped_bytes_read_in_their_fonts_code_page() {
+        let s = read(concat!(
+            r"{\rtf1\ansi\ansicpg1251\deff0{\fonttbl{\f0\fcharset204 Arial;}{\f1\fcharset0 Times;}{\f2\fcharset238 Pragmatica;}",
+            r"{\f3\fcharset128 \'82\'6c\'82\'72;}{\f4\cpg1253\fcharset204 Greek;}{\f5 Plain;}{\f6\fcharset2 Symbol;}{\f7\fcharset1 Any;}}",
+            r"\'c8{\f1\'e9}{\f2\'a3}{\f3\'93\'fa}{\f4\'c1}{\f5\'c8}{\f6\'b7}{\f7\'c8}\f1\'e9\plain\'c8}"
+        ));
+        assert_eq!(text_of(&s), "ИéŁ日\u{391}И·ИéИ");
+        let name = s.runs.iter().find(|r| r.text == "日").map(|r| r.style.font_family.as_str());
+        assert_eq!(name, Some("ＭＳ"), "a font's name reads in its own code page");
+        // The default font's code page applies without a `\f`, over the document's.
+        assert_eq!(text_of(&read(r"{\rtf1\ansi\ansicpg1252\deff3{\fonttbl{\f3\fcharset161 G;}}\'c1}")), "\u{391}");
+        // Vietnamese (code page 1258) and PC (437) fonts.
+        let s = read(r"{\rtf1\ansi{\fonttbl{\f0\fcharset163 V;}{\f1\fcharset254 P;}}\'d0{\f1\'9b}}");
+        assert_eq!(text_of(&s), "\u{110}\u{A2}");
+        let mac = read(r"{\rtf1\mac{\fonttbl{\f0\fcharset0 Geneva;}{\f1\fcharset77 Monaco;}{\f2\fcharset204 C;}}\'8e{\f1\'8e}{\f2\'c8}}");
+        assert_eq!(text_of(&mac), "ééИ", "a Mac Roman document's western fonts");
+    }
+
+    #[test]
+    fn a_double_byte_character_spans_two_escapes() {
+        for (body, text) in [
+            (r"\'93\'fa", "日"),
+            ("\\'93\r\n\\'fa", "日"),
+            (r"\'93\b\'fa", "日"),
+            // Trail bytes 5C and 7B, as an escape and as an escaped backslash or brace.
+            (r"\'95\'5c\'95\\\'96\{", "表表本"),
+            // A character's two fallback bytes.
+            (r"\uc2\u26085\'93\'fa!", "日!"),
+            // A lead byte that its group, a skipped destination, a paragraph, a cell or another character cuts off.
+            (r"{\'93}A", "\u{FFFD}A"),
+            (r"{\'93\pict 00}A", "\u{FFFD}A"),
+            (r"{\'93\*\zz x}A", "\u{FFFD}A"),
+            (r"\'93\par A", "\u{FFFD}\nA"),
+            (r"\'93\cell A", "\u{FFFD}\tA"),
+            (r"a\cell\'93\row b", "a\t\u{FFFD}\nb"),
+            (r"\'93\tab A", "\u{FFFD}\tA"),
+            (r"\'93\~A", "\u{FFFD}\u{A0}A"),
+            (r"\uc0\'93\u233 A", "\u{FFFD}éA"),
+            // Text that becomes hidden or visible cuts a lead byte off too, and a hidden one is not text.
+            (r"\v\'93\v0 ABC", "ABC"),
+            (r"\v\'93\plain ABC", "ABC"),
+            (r"\'93\v\'fa\v0 A", "\u{FFFD}A"),
+            // `\v0` and `\plain` in visible text do not.
+            (r"\'93\v0\'fa\'93\plain\'fa", "日日"),
+            // Deleted text does as hidden text does.
+            (r"\deleted\'93\deleted0 ABC", "ABC"),
+            (r"\deleted\'93\plain ABC", "ABC"),
+            (r"\'93\deleted\'fa\deleted0 A", "\u{FFFD}A"),
+            (r"\'93\deleted0\'fa", "日"),
+            // A list item's bullet, which its hidden paragraph mark leaves out, and text before one.
+            (r"{\listtext\'93}{\v\par}A", "A"),
+            (r"{\'93\listtext x}{\v\par}A", "\u{FFFD}A"),
+        ] {
+            assert_eq!(text_of(&read(&format!(r"{{\rtf1\ansi\ansicpg932 {body}}}"))), text, "{body}");
+        }
+        assert_eq!(text_of(&read(r"{\rtf1\ansicpg932 A\'93")), "A\u{FFFD}", "the end of the file");
+        // Bytes written as they are, without escapes.
+        let raw = import(b"{\\rtf1\\ansicpg932 \x93\xFA\x96\\'7b}", "file.place").unwrap();
+        assert_eq!(text_of(&raw), "日本");
+    }
+
+    #[test]
+    fn a_cut_off_lead_byte_keeps_its_formatting() {
+        // Fonts J and K are Japanese, W is Western.
+        for (body, runs) in [
+            (r"\'93\f1 A", &[("\u{FFFD}", "J"), ("A", "W")][..]),
+            (r"\'93\f1\'e9", &[("\u{FFFD}", "J"), ("é", "W")]),
+            (r"\'93\f1\par A", &[("\u{FFFD}", "J"), ("\nA", "W")]),
+            (r"{\'93\f1}\f1 A", &[("\u{FFFD}", "J"), ("A", "W")]),
+            (r"\'93\f1", &[("\u{FFFD}", "J")]),
+            // A byte of the same code page that is not a trail byte.
+            (r"\'93\f2 !", &[("\u{FFFD}", "J"), ("!", "K")]),
+            (r"\deff1\f0\'93\plain A", &[("\u{FFFD}", "J"), ("A", "W")]),
+            // The default font is the whole document's.
+            (r"\'93\deff1 A", &[("\u{FFFD}A", "W")]),
+            // A font in the same code page, or none of its bytes, does not cut a lead byte off.
+            (r"\'93\f2\'fa", &[("日", "K")]),
+            (r"\'93\f1\f0\'fa", &[("日", "J")]),
+        ] {
+            let s = read(&format!(r"{{\rtf1\ansi\deff0{{\fonttbl{{\f0\cpg932 J;}}{{\f1\cpg1252 W;}}{{\f2\cpg932 K;}}}}{body}}}"));
+            let read: Vec<_> = s.runs.iter().map(|r| (r.text.as_str(), r.style.font_family.as_str())).collect();
+            assert_eq!(read, runs, "{body}");
+        }
+        for (body, runs) in [
+            (r"932 \'93\b\par A", [("\u{FFFD}", "Regular"), ("\nA", "Bold")]),
+            // In Big5, A4 81 is one U+FFFD, and so is FF, which is no lead byte.
+            (r"950 \'a4\b\'81 X", [("\u{FFFD}", "Regular"), (" X", "Bold")]),
+            (r"950 A\b\'ff X", [("A", "Regular"), ("\u{FFFD} X", "Bold")]),
+        ] {
+            let s = read(&format!(r"{{\rtf1\ansi\ansicpg{body}}}"));
+            let read: Vec<_> = s.runs.iter().map(|r| (r.text.as_str(), r.style.font_style.as_str())).collect();
+            assert_eq!(read, runs, "{body}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_code_page_counts_as_not_named() {
+        for (rtf, text) in [
+            (r"{\rtf1\ansi\ansicpg9999 \'e9}", "é"),
+            (r"{\rtf1\ansi\ansicpg-1252 \'e9}", "é"),
+            (r"{\rtf1\mac\ansicpg9999 \'8e}", "é"),
+            (r"{\rtf1\ansi\ansicpg65001 \'e9}", "é"),
+            (r"{\rtf1\ansi\ansicpg1251{\fonttbl{\f0\fcharset99 A;}}\'c8}", "И"),
+            // Johab, code page 1361.
+            (r"{\rtf1\ansi\ansicpg1251{\fonttbl{\f0\fcharset130 A;}}\'c8}", "И"),
+            (r"{\rtf1\ansi{\fonttbl{\f0\cpg9999\fcharset204 A;}}\'c8}", "И"),
+        ] {
+            assert_eq!(text_of(&read(rtf)), text, "{rtf}");
+        }
     }
 
     #[test]
@@ -1473,6 +1768,24 @@ mod tests {
         assert_eq!(text_of(&read(r"{\rtf1\mac a{\footnote\'8e}}")), "a\né", "Mac Roman");
         let upr = r"a\chftn{\upr{\footnote\chftn  caf?}{\*\ud{\footnote\chftn  caf\u233?}}}b";
         assert_eq!(placed(upr), ("a1b\n1 café".to_string(), vec![]), "the Unicode one of a `\\upr` group's notes");
+    }
+
+    #[test]
+    fn notes_read_in_the_code_page_of_the_document_or_their_font() {
+        for (body, text) in [
+            (r"\ansicpg1251 \'c8{\footnote\'ec\'ff}\'c8", "ИИ\nмя"),
+            (r"\ansicpg932 \'93\'fa\chftn{\footnote\chftn\'96\'7b}", "日1\n1本"),
+            (r"\deff0{\fonttbl{\f0\fcharset204 C;}{\f1\fcharset161 G;}}\'c8{\footnote{\f1\'c1}\'c8}\'c8", "ИИ\n\u{391}И"),
+            // A lead byte that a note, its automatic number or its end cuts off stays where it is.
+            (r"\ansicpg932 a\'93{\footnote\'96\'7b}b", "a\u{FFFD}b\n本"),
+            (r"\ansicpg932 a{\'93\footnote x}b", "a\u{FFFD}b\nx"),
+            (r"\ansicpg932 a\'93\chftn{\footnote x}", "a\u{FFFD}1\nx"),
+            (r"\ansicpg932 a{\footnote\'93\chftn}b", "ab\n\u{FFFD}1"),
+            (r"\ansicpg932 a{\footnote x\'96}\'7b", "a{\nx\u{FFFD}"),
+        ] {
+            assert_eq!(placed(body), (text.to_string(), vec![]), "{body}");
+        }
+        assert_eq!(text_of(&read(r"{\rtf1\ansicpg932 a{\footnote x\'93")), "a\nx\u{FFFD}", "a file cut short in a note");
     }
 
     #[test]

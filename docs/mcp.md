@@ -17763,6 +17763,17 @@ and form a basis with a finite inverse. Keep this key when reapplying parameters
 {"name":"run_command","arguments":{"command":"effect.apply","params":{"effect":"artistic.roughPastels","params":{"relief":12,"textureImage":{"path":"/tmp/texture.png"}}}}}
 ```
 
+A Transform effect (`distort.transform`) scales, rotates and reflects about the `reference` point of a box: the bounds
+of the art, grown by what the visible raster effects listed before it in the same list paint past the art. Rasterize,
+SVG filters and Radial Blur do not grow it, and after a Transform effect that makes copies the earlier effects count at
+their own distances. While the Transform effect stores no `_rasterEffects`, `effect.remove` and hiding a raster effect
+take it out of the box, so the art can move. Where export,
+Object › Expand Appearance or another command keeps what a raster effect paints and takes only the effect out of the list,
+it stores the effect, with the Transform effects between the two, on the Transform effect as
+`_rasterEffects: [{id, params, visible}, …]`, and the art keeps its place. The box then takes in what the stored
+effects paint in place of what the raster effects still listed paint, so removing or hiding a listed one does not change
+the box. Keep this key when reapplying parameters returned by `effect.list`.
+
 ## Linked images
 
 A placed image linked to its file (`file.place {path}`, Link on) records the file's absolute path, its size,
@@ -17902,9 +17913,17 @@ its formatting: each run's font, size, bold and italic, underline, strikethrough
 subscript, baseline shift and color, and each paragraph's alignment, indents, space before and after and direction.
 Table cells are separated by tabs and each row is a paragraph; hidden text, deleted text (with a warning) and pictures
 are left out.
-The footnotes and then the endnotes follow the text, each from a new paragraph. Automatic numbers are placed as text at
-the reference and in the note, 1, 2, 3 for footnotes and i, ii, iii for endnotes, counted through the document; a note
-without an automatic number keeps the mark its text has. The footnotes in headers and footers follow the other
+The file's 8-bit text (its bytes and `\'hh` escapes) is read in the code page of the font it is set in, which
+the font table names with `\cpg` or `\fcharset`, or else in the document's (`\ansicpg`, or the page of `\ansi`, `\mac`,
+`\pc` or `\pca`). The code pages read are 874 and 1250 to 1258 (Windows), 437, 737, 850, 852, 857 and 866 (DOS), 10000
+(Mac Roman) and the double-byte 932, 936, 949 and 950; another one counts as not named. When a font names
+no `\cpg` that is read, text in a symbol font (`\fcharset2`) is read as Windows-1252, in a Mac font (`\fcharset77`) as
+Mac Roman, in a Vietnamese font (`\fcharset163`) in 1258 and in a PC or OEM font (`\fcharset254`, `\fcharset255`) in
+437.
+The footnotes and then the endnotes follow the text, each from a new paragraph. A note's automatic number is
+placed as text only where the file marks it (`\chftn`): at the reference, in the note, or in both places. The numbers
+are 1, 2, 3 for footnotes and i, ii, iii for endnotes, counted through the document; a note without an automatic number
+keeps the mark its text has. The footnotes in headers and footers follow the other
 footnotes, and their endnotes the other endnotes. `warnings` says when notes in hidden or deleted text, in other
 notes or in groups nested more than 512 deep were left out, and when the file numbers its notes in another way. The
 headers and footers come last, each from a new paragraph and once, not once for each page: for each section its headers
@@ -17978,7 +17997,7 @@ are refused, and so are a stream larger than 64 MiB, a document with more than 4
 16,384 pages of properties, 100,000 runs of character or of paragraph properties, 16 MiB of properties in its styles,
 property runs and piece table (a piece's paragraph properties count once for each paragraph they change, and properties
 that depend on the text's own formatting once for each run), or 100,000 paragraphs (hidden and deleted ones and those in field instructions counted) or runs of
-placed type (in the text and the runs that are placed, blank paragraphs dropped at the end of the main text, of a text box or of a note count toward the limits of that one alone; the characters the document stores are added up over the main text, the text boxes and the notes before anything is dropped, so a blank text box or note can still take a document past the most it may store, 4,194,304 UTF-16 code units), one whose 16-bit text holds half of a surrogate pair, one whose structures lie outside their streams, one whose property pages are out of order, listed twice or overlap, one whose
+placed type (in the text and the runs that are placed, blank paragraphs dropped at the end of the main text, of a text box or of a note count toward the limits of that one alone; the characters the document stores are added up over the main text, the text boxes and the notes before anything is dropped, so a blank text box or note can still take a document past the most it may store, 4,194,304 UTF-16 code units, but text boxes, footnotes or endnotes whose own lists are missing or damaged are left out before their characters are counted), one whose main text holds half of a surrogate pair in 16-bit text, one whose structures lie outside their streams (text boxes, footnotes or endnotes with either fault are left out as ones that can't be read, and the rest is placed with a warning), one whose property pages are out of order, listed twice or overlap, one whose
 style sheet counts 4,094 styles or more or holds fewer styles than it counts, and one whose styles are based on each
 other in a loop.
 `file.place` answers `format: "doc"`.

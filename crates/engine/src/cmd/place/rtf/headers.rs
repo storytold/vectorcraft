@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::rc::Rc;
 
 use super::{CharStyle, Chars, Flow, Group, Para, Reader};
 
@@ -38,8 +39,8 @@ struct Header {
     /// The bytes of its text.
     start: usize,
     end: usize,
-    /// The character set and the `\uN` fallback characters of the text around it.
-    mac: bool,
+    /// The document's code page and the `\uN` fallback characters of the text around it.
+    page: u16,
     uc: usize,
     /// It is for a first page, and a section that has one shows it.
     first_page: bool,
@@ -75,13 +76,13 @@ impl Headers {
     }
 
     /// Adds the current section's header or footer `slot`, whose text is the bytes `start` to `end`.
-    pub(super) fn add(&mut self, slot: usize, (start, end): (usize, usize), mac: bool, uc: usize) {
+    pub(super) fn add(&mut self, slot: usize, (start, end): (usize, usize), page: u16, uc: usize) {
         if slot % KINDS == FIRST
             && let Some(first) = self.first.get_mut(slot / KINDS)
         {
             *first = Some(self.list.len());
         }
-        self.list.push(Header { section: self.section, slot, start, end, mac, uc, first_page: false });
+        self.list.push(Header { section: self.section, slot, start, end, page, uc, first_page: false });
     }
 
     /// Ends the current section; the next one takes over what it doesn't set itself.
@@ -188,7 +189,7 @@ impl Reader {
                 left_out.push((h, shown));
                 continue;
             }
-            let r = Self::header(bytes, &h, NO_NOTES);
+            let r = self.header(bytes, &h, NO_NOTES);
             self.hidden_notes |= r.hidden_notes;
             self.nested_notes |= r.nested_notes;
             self.nested_headers |= r.nested_headers;
@@ -204,7 +205,7 @@ impl Reader {
             let numbered = r.counts != NO_NOTES.0;
             add_once(&mut placed, r.content(&same), || {
                 numbered.then(|| {
-                    let r = Self::header(bytes, &h, (self.counts, self.numbers));
+                    let r = self.header(bytes, &h, (self.counts, self.numbers));
                     (self.counts, self.numbers) = (r.counts, r.numbers);
                     self.full |= r.full;
                     r.content(&same)
@@ -220,7 +221,7 @@ impl Reader {
                 continue;
             }
             // One that is blank, or the same as a placed one, is not missed.
-            let content = Self::header(bytes, &h, NO_NOTES).content(&same);
+            let content = self.header(bytes, &h, NO_NOTES).content(&same);
             if !content.is_empty() && !placed.contains_key(&content) {
                 *(if shown == Shown::Unused { &mut self.unused_headers } else { &mut self.replaced_headers }) = true;
             }
@@ -238,12 +239,15 @@ impl Reader {
         out
     }
 
-    /// Header or footer `h` as read from the file's `bytes`, in the default formatting. Its notes are
-    /// numbered after those already counted: `counts` of each kind, whose numbers take `numbers` bytes.
-    fn header(bytes: &[u8], h: &Header, (counts, numbers): ([u32; 2], usize)) -> Reader {
+    /// Header or footer `h` as read from the file's `bytes`, in the default formatting and in the code
+    /// pages of the document and its fonts. Its notes are numbered after those already counted:
+    /// `counts` of each kind, whose numbers take `numbers` bytes.
+    fn header(&self, bytes: &[u8], h: &Header, (counts, numbers): ([u32; 2], usize)) -> Reader {
         let mut r = Reader {
             in_header: true,
-            mac: h.mac,
+            ansicpg: Some(h.page),
+            default_font: self.default_font,
+            font_sets: Rc::clone(&self.font_sets),
             group: Group { uc: h.uc, ..Group::default() },
             stack: vec![Group::default()],
             counts,
@@ -251,6 +255,7 @@ impl Reader {
             ..Reader::default()
         };
         r.read(bytes.get(h.start..h.end).unwrap_or_default());
+        r.finish_bytes();
         r.end_note();
         r
     }
@@ -433,6 +438,30 @@ mod tests {
         check(r"a{\v{\header h}}", "a\nh", &[PLACED]);
         // Text that is blank gives way to it.
         check(r"{\header h}\par", "h", &[PLACED]);
+    }
+
+    #[test]
+    fn headers_are_read_in_the_code_page_of_the_document_or_their_font() {
+        check(r"\ansicpg1251{\header\'c8}a", "a\nИ", &[PLACED]);
+        check(r"\ansicpg932{\header\'93\'fa\'96\'7b{\footnote\'93\'fa}}a", "a\n日\n日本", &[PLACED]);
+        // The page of the text around the header, whatever comes after it.
+        check(r"\pc{\header\'82}a\ansicpg1251\'c8", "aИ\né", &[PLACED]);
+        // Font 0 is the default one and Greek, and font 1 is Cyrillic.
+        let fonts = r"\deff0{\fonttbl{\f0\fcharset161 A;}{\f1\fcharset204 B;}}";
+        check(&format!(r"{fonts}{{\header\'c8{{\f1\'c8}}{{\footnote\'c8{{\f1\'c8}}}}}}a"), "a\nΘИ\nΘИ", &[PLACED]);
+        // A font table in a header doesn't change the file's.
+        check(&format!(r"{fonts}{{\header{{\fonttbl{{\f1\fcharset0 C;}}}}\f1\'c8}}{{\footer\f1\'c8 f}}a"), "a\nИ\nИ f", &[PLACED]);
+        // A lead byte that the end of the header, of its note or of the file cuts off, or that deleted
+        // text follows.
+        check(r"\ansicpg932{\header h\'93}\'fa a", "\u{FFFD} a\nh\u{FFFD}", &[PLACED]);
+        check(r"\ansicpg932{\header h{\footnote n\'93}}a", "a\nn\u{FFFD}\nh", &[PLACED]);
+        check(
+            r"\ansicpg932{\header\'93\deleted\'fa\'93\deleted0 h}a",
+            "a\n\u{FFFD}h",
+            &["the RTF file's tracked changes were accepted: deleted text was left out and inserted text kept", PLACED],
+        );
+        let (story, _) = import(br"{\rtf1\ansicpg932 a{\header h\'93", "file.place").unwrap();
+        assert_eq!(story.runs.iter().map(|r| r.text.as_str()).collect::<String>(), "a\nh\u{FFFD}");
     }
 
     #[test]

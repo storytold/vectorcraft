@@ -740,7 +740,8 @@ fn arb_docx_leaf() -> impl Strategy<Value = String> {
 
 /// Control words the RTF reader knows, and one it doesn't.
 const RTF_WORDS: &str = "par line pard plain b i ul ulnone fs f cf u uc qc qj li fi sb sa rtlpar cell row tab fonttbl colortbl red blue \
-                         pict bin deff super sub up dn scaps caps ansicpg mac stylesheet upr ud footnote ftnalt chftn v header headerl \
+                         pict bin deff super sub up dn scaps caps ansi ansicpg mac pc pca fcharset cpg stylesheet upr ud \
+                         footnote ftnalt chftn v header headerl \
                          headerr headerf footer footerf facingp titlepg sectd sect deleted revised chpgn field fldinst \
                          fldrslt listtext pntext zzunknown";
 
@@ -759,6 +760,9 @@ fn arb_rtf_token() -> impl Strategy<Value = Vec<u8>> {
         Just(b"\\*".to_vec()),
         Just(b";".to_vec()),
         (words, param, any::<bool>()).prop_map(word),
+        // Code pages the reader knows, with lead and trail bytes of the double-byte ones.
+        prop::sample::select(vec!["\\ansicpg932 ", "\\ansicpg1251 ", "\\fcharset128 ", "\\fcharset0 ", "\\cpg950 ", "\\'93", "\\'93\\'fa"])
+            .prop_map(|s| s.as_bytes().to_vec()),
         prop::sample::select(vec!["\\'e9", "\\'9", "\\~", "\\-", "\\_", "\\\\", "\\{", "\\}", "\\\r\n", "\\|"]).prop_map(|s| s.as_bytes().to_vec()),
         "[a-z ]{0,6}".prop_map(String::into_bytes),
         prop::collection::vec(any::<u8>(), 0..4),
