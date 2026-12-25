@@ -23287,7 +23287,8 @@ An unknown language is an error. The characters are shaped in it, so the font us
 Runs are saved with the tag, and English: USA, the default, as no language, so files without languages load and save
 as before. New type takes the document's language. Character styles captured from type carry it, and `charStyle.new` /
 `charStyle.setAttrs` take `attrs: {language}` the same way, as `paraStyle.new` and `paraStyle.setAttrs` take
-`charAttrs: {language}`. One undo step.
+`charAttrs: {language}`. The map given to either `setAttrs` replaces the style's whole map, so include the other
+attributes the style is to keep. One undo step.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.setFormat","params":{"language":"Turkish"}}}
