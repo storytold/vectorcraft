@@ -51,6 +51,8 @@ pub mod rendered;
 pub(crate) mod material;
 pub use material::MATERIAL;
 mod material_textures;
+mod mesh_paint;
+pub use mesh_paint::MeshPaint;
 
 pub const EXTRUDE: &str = "threeD.extrude";
 pub const INFLATE: &str = "threeD.inflate";
@@ -3420,6 +3422,9 @@ pub struct SolidMesh {
     /// The paint's display color (sRGB, 0..1) and its opacity: a gradient's stops averaged, gray
     /// for a pattern.
     pub color: [f32; 4],
+    /// The gradient or pattern the mesh is painted with, over the art it is built from; `None` for
+    /// a solid color or a library surface, and for the side of a Revolve that carries graphics.
+    pub paint: Option<MeshPaint>,
     /// The graphics mapped onto the mesh when it is the part of a solid's planar face that carries
     /// some ([`split_graphics`]); `None` otherwise.
     pub graphics: Option<MeshGraphics>,
@@ -3436,12 +3441,13 @@ pub struct SolidMesh {
 }
 
 impl SolidMesh {
-    /// A mesh painted `color` in Normal blending, with no graphics, in the default material, with no
-    /// projection.
+    /// A mesh painted `color` in Normal blending, with no gradient, pattern or graphics, in the
+    /// default material, with no projection.
     pub fn plain(mesh: Mesh, color: [f32; 4]) -> Self {
         Self {
             mesh,
             color,
+            paint: None,
             graphics: None,
             material: vectorcraft_three_d::Material::DEFAULT,
             surface: None,
@@ -3551,22 +3557,35 @@ fn meshes_for(fx: &Effect, shapes: &[Profile], total: &mut usize, limit: usize, 
     let view = view_options(&p);
     let material = material::of(&fx.id, &p);
     let surface = material::surface(&fx.id, &p).map(Arc::new);
+    let extrude = if fx.id == CLASSIC_EXTRUDE { classic_extrude_options(&p) } else { extrude_options(&p) };
+    // The point of the art each corner of a solid built about `bounds` shows.
+    let art_of = |mesh: &Mesh, bounds: Rect| {
+        if is_plane(&fx.id) {
+            vectorcraft_three_d::plane_mesh_art(mesh, bounds, view)
+        } else if fx.id == INFLATE {
+            vectorcraft_three_d::inflate_mesh_art(mesh, bounds, inflate_options(&p), view)
+        } else {
+            vectorcraft_three_d::extrude_mesh_art(mesh, bounds, extrude, view)
+        }
+    };
     let mut out = vec![];
-    // A solid's parts with and without graphics count together against the limit.
-    let mut keep = |out: &mut Vec<SolidMesh>, (mesh, projection): (Mesh, _), (paint, opacity, blend): (&Paint, f32, BlendMode), bounds: Rect| {
+    // The mesh of `item` on `shape`, built about `bounds`. A solid's parts with and without graphics
+    // count together against the limit.
+    let mut keep = |out: &mut Vec<SolidMesh>, (mesh, projection): (Mesh, _), (item, shape): (&AppearanceItem, &Profile), bounds: Rect| {
+        let (paint, opacity, blend) = paint_of(item, shape.opacity);
         if rendered && !shadow::casts(opacity) {
             return Ok(());
         }
-        split_graphics(&fx.id, &p, bounds, mesh, (mesh_color(paint, opacity), opacity))
-            .into_iter()
-            .try_for_each(|part| keep_mesh(out, total, SolidMesh { material, surface: surface.clone(), projection, blend, ..part }, limit))
+        split_graphics(&fx.id, &p, bounds, mesh, (mesh_color(&paint, opacity), opacity)).into_iter().try_for_each(|part| {
+            let paint = if surface.is_none() { MeshPaint::of(item, shape.path.bounds(), opacity, || art_of(&part.mesh, bounds)) } else { None };
+            keep_mesh(out, total, SolidMesh { paint, material, surface: surface.clone(), projection, blend, ..part }, limit)
+        })
     };
     if is_plane(&fx.id) {
         for s in shapes {
             for item in &s.items {
-                let (paint, opacity, blend) = paint_of(item, s.opacity);
                 let (area, rule) = region(&s.path, s.rule, item);
-                keep(&mut out, vectorcraft_three_d::plane_meshed(&area, rule, b, view)?, (&paint, opacity, blend), b)?;
+                keep(&mut out, vectorcraft_three_d::plane_meshed(&area, rule, b, view)?, (item, s), b)?;
             }
         }
         return Ok(out);
@@ -3579,10 +3598,10 @@ fn meshes_for(fx: &Effect, shapes: &[Profile], total: &mut usize, limit: usize, 
         let shapes: Vec<(&PathData, FillRule)> = parts.iter().map(|(_, _, area, rule, _, _)| (area, *rule)).collect();
         vectorcraft_three_d::inflate_meshed(&shapes, bounds, inflate_options(&p), view)
     });
-    let extrude = if fx.id == CLASSIC_EXTRUDE { classic_extrude_options(&p) } else { extrude_options(&p) };
     let mut kept = 0usize;
-    for (item, member, area, rule, _, _) in &parts {
+    for (item, _, area, rule, _, member) in &parts {
         let item: &AppearanceItem = item;
+        let Some(shape) = shapes.get(*member) else { continue };
         #[cfg(test)]
         SOLIDS_BUILT.with(|n| n.set(n.get() + 1));
         let built = match inflated.as_mut() {
@@ -3602,8 +3621,7 @@ fn meshes_for(fx: &Effect, shapes: &[Profile], total: &mut usize, limit: usize, 
         }
         match solid.mesh() {
             Ok(mesh) => {
-                let (paint, opacity, blend) = paint_of(item, *member);
-                keep(&mut out, (mesh, solid.projection()), (&paint, opacity, blend), bounds)?;
+                keep(&mut out, (mesh, solid.projection()), (item, shape), bounds)?;
             }
             Err(_) if matches!(item, AppearanceItem::Stroke(_)) => {}
             Err(e) => return Err(e),
@@ -3656,7 +3674,7 @@ fn meshes_within(doc: Option<&Document>, n: &Node, total: &mut usize, limit: usi
         return Err("the object has no 3D effect (Extrude & Bevel, Revolve, Inflate or Rotate)".into());
     }
     let label = n.appearance.effects.iter().find(|e| e.visible && is_three_d(&e.id)).map_or("This effect", |e| label_of(&e.id));
-    let n = &*resolve(doc, n, label)?;
+    let n = &*source::resolve_placed(doc, n, label)?;
     let meshes = if crate::has_revolve(n) {
         crate::revolve::revolve_meshes(n, total, limit)?
     } else if !has_solid(n) {
@@ -3699,6 +3717,9 @@ fn meshes_within(doc: Option<&Document>, n: &Node, total: &mut usize, limit: usi
             m.color[3] *= n.opacity.clamp(0.0, 1.0);
             if let Some(g) = &mut m.graphics {
                 g.object *= n.opacity.clamp(0.0, 1.0);
+            }
+            if let Some(p) = &mut m.paint {
+                p.object *= n.opacity.clamp(0.0, 1.0);
             }
             m
         })

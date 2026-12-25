@@ -739,9 +739,14 @@ pub struct MeshGraphics {
 impl MeshGraphics {
     /// The bounds of the art points of the mesh's corners; `None` without corners.
     pub fn art_bounds(&self) -> Option<Rect> {
-        let first = *self.art.first()?;
-        Some(self.art.iter().fold(Rect::from_points(first, first), |r, p| r.union_pt(*p)))
+        points_bounds(&self.art)
     }
+}
+
+/// The bounds of `points`; `None` without any.
+pub(super) fn points_bounds(points: &[Point]) -> Option<Rect> {
+    let first = *points.first()?;
+    Some(points.iter().fold(Rect::from_points(first, first), |r, p| r.union_pt(*p)))
 }
 
 /// The art `graphics` draws on its face, flat in the art's plane, unshaded and unclipped: each
