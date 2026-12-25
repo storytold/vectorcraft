@@ -1744,12 +1744,6 @@ pub(crate) fn bake_appearance_for_effects(doc: Option<&Document>, n: &Node) -> O
     bake_appearance_as(doc, n, Some(outline), false).ok().flatten()
 }
 
-/// [`bake_appearance`] that leaves a stroke at 0% opacity, which does not draw, a stroke.
-pub(crate) fn bake_appearance_showing(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    let outline: OutlineStroke = |path, rule, st| Ok((st.opacity > 0.0).then(|| crate::geometry::live_outline_region(path, rule, st)));
-    bake_appearance_as(doc, n, Some(outline), false).ok().flatten()
-}
-
 /// [`bake_appearance`] with an error if a stroke it outlines is too complex to outline completely.
 pub fn try_bake_appearance(doc: Option<&Document>, n: &Node) -> Result<Option<Node>, TooComplex> {
     crate::try_live_outlines(|| bake_appearance_as(doc, n, Some(|path, rule, st| try_outline_region(path, rule, st).map(Some)), false))?

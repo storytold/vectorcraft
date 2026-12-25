@@ -24038,6 +24038,8 @@ Everything inside bends with the envelope: images as a raster mesh warp (cut int
 image under its own affine map; SVG shares the pixels between the pieces), symbol instances as their symbol's art,
 and with Distort Appearance the strokes of paths (as their filled outlines) and the geometry effects of paths,
 groups, type, symbol instances, blends, envelopes, repeats and placed documents, and a group's own fills and strokes.
+In a group with geometry effects, a stroke with a gradient along or across it in an envelope keeps its weight through
+that envelope and bends as a filled outline only with the envelopes around the group.
 As outside an envelope, geometry effects do not change an Intertwine object, and of the live objects only a blend draws
 with a 3D effect. The own effects of a live object in a clipping path do not change the region it clips to. Without
 Distort Appearance these effects, fills and strokes apply to the bent art, and so do the

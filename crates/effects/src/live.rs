@@ -290,17 +290,18 @@ pub fn expand_live_deep_for_drawing(doc: Option<&Document>, n: &Node) -> Node {
 }
 
 /// [`expand_live_deep`] for a live member of a group or layer being baked, leaving the objects that
-/// do not draw as they are with `visible_only` ([`Hooks::visible_appearance_only`]). A stroke at 0%
-/// opacity stays a stroke, and one too complex to outline in art that does not draw is not reported
-/// ([`crate::HiddenArt`]). A visible live object inside `n` with effects of its own becomes the art
-/// it draws with them ([`crate::reshape::bent_member_art`], which `nodes` limits). In a group or
-/// layer that takes the shapes of its members ([`crate::reshape::PathShapes`]), strokes stay strokes
-/// on the bent paths.
+/// do not draw as they are with `visible_only` ([`Hooks::visible_appearance_only`]). A stroke with a
+/// gradient along or across it stays a stroke on the bent path, which the effects of the group or
+/// layer reshape, and so does one at 0% opacity ([`bake_appearance_for_effects`]). One too complex
+/// to outline in art that does not draw is not reported ([`crate::HiddenArt`]). A visible live
+/// object inside `n` with effects of its own becomes the art it draws with them
+/// ([`crate::reshape::bent_member_art`], which `nodes` limits). In a group or layer that takes the
+/// shapes of its members ([`crate::reshape::PathShapes`]), strokes stay strokes on the bent paths.
 pub(crate) fn expand_live_deep_showing(doc: Option<&Document>, n: &Node, visible_only: bool, nodes: &crate::reshape::SymbolNodes) -> Node {
     let open = || !crate::reshape::PathShapes::on();
     let bake = |bake: &dyn Fn() -> Option<Node>| open().then(|| crate::HiddenArt::bake(bake)).flatten();
     let container = |n: &Node| bake_container_appearance(doc, n, visible_only);
-    let appearance = |n: &Node| bake(&|| crate::bake::bake_appearance_showing(doc, n).or_else(|| container(n)));
+    let appearance = |n: &Node| bake(&|| bake_appearance_for_effects(doc, n).or_else(|| container(n)));
     let type_appearance = |n: &Node| bake(&|| bake_type_appearance(doc, n).or_else(|| container(n)));
     let clip_appearance = |n: &Node| bake(&|| bake_clip_appearance(n));
     let separate_clip_paint = |n: &Node| bake(&|| crate::reshape::separate_clip(n));
