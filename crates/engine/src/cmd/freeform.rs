@@ -51,6 +51,15 @@ pub fn specs() -> Vec<CommandSpec> {
             add_line
         ),
         cmd!(
+            "paint.freeform.connectPoints",
+            "Connect Freeform Points",
+            [],
+            None,
+            "{from: point index, to: point index, ids?|id?, typePath?: selected type path id (only with type paths selected and no ids or id; edits that frame alone), stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} join point `to` to point `from` with a smooth line and select `to`: extend the line that ends or starts at `from`, else start a line from `from`; lines are never merged, so a point on another line is shared and that line stays as it is; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {line}",
+            has_doc,
+            connect_points
+        ),
+        cmd!(
             "paint.freeform.splitLine",
             "Split Freeform Line",
             [],
@@ -527,6 +536,22 @@ fn add_line(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "paint.freeform.addLine";
     let points = p.get("points").and_then(point_indices).ok_or_else(|| bad(C, "`points` must be an array of point indices"))?;
     let line = edit(s, p, C, |f, _| f.add_line(points.clone()))?;
+    Ok(json!({ "line": line }))
+}
+
+fn connect_points(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "paint.freeform.connectPoints";
+    let item = super::gradient::gradient_item_target(s, p, C)?;
+    let stroke = super::gradient::gradient_edits_stroke(s, p, item, C)?;
+    let owner = point_owner(s, p, C, !stroke)?;
+    let from = index_param(p, "from", C)?;
+    let to = index_param(p, "to", C)?;
+    let line = edit(s, p, C, |f, _| {
+        check_index(f, from)?;
+        check_index(f, to)?;
+        f.connect(from, to).ok_or_else(|| "a line can't run from a point to itself".into())
+    })?;
+    s.select_freeform_point(Some(to), owner);
     Ok(json!({ "line": line }))
 }
 

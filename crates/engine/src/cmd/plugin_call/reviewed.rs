@@ -463,6 +463,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "paint.editGradient",
     "paint.freeform.addLine",
     "paint.freeform.addPoint",
+    "paint.freeform.connectPoints",
     "paint.freeform.deletePoint",
     "paint.freeform.get",
     "paint.freeform.selectPoint",

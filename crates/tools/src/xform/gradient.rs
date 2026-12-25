@@ -840,7 +840,7 @@ impl Tool for GradientTool {
         match (ev.kind, &mut self.free) {
             (PointerKind::Down, _) => {
                 if let Some(a) = FreeformAnnotator::of(cx) {
-                    let (out, g) = freeform::press(cx, &a, ev.pos);
+                    let (out, g) = freeform::press(cx, &a, &self.lines, ev.pos);
                     self.free = Some(g);
                     return out;
                 }
