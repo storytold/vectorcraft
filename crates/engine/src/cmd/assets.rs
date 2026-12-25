@@ -7,14 +7,15 @@ use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::{Document, Effect, ExportAsset, NodeId};
+use vectorcraft_doc::{Document, ExportAsset, NodeId};
 use vectorcraft_render::effects::SolidMesh;
 
 use super::edit::{refuse_symbol_part, roots_of, selected_roots};
 use super::fileio::{
-    DEFAULT_FORMAT_3D, FORMATS_3D, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, TextureReads, check_files_not_lossy_overwrite,
-    check_screen_settings, create_dir, export_crop, export_screens, image_maps, lossy_source, may_match_larger, mesh_file_names, mesh_files_in,
-    replaced, replaces_reply, safe_file_name, screen_file_names_of, store_screen_settings, textures, with_screen_export_preset,
+    DEFAULT_FORMAT_3D, FORMATS_3D, LibrarySurfaces, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, Texture, TextureBudget, TextureReads,
+    check_files_not_lossy_overwrite, check_screen_settings, create_dir, export_crop, export_screens, image_maps, lossy_source, may_match_larger,
+    mesh_file_names, mesh_files_in, replaced, replaces_reply, safe_file_name, screen_file_names_of, store_screen_settings, textures,
+    with_screen_export_preset,
 };
 use super::{CommandSpec, EngineError, Result, Session, bad, bool_or, checked_ids_param, cmd, has_doc, ok, str_param, switch_or, text_param};
 
@@ -83,7 +84,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export 3D Assets",
             [],
             None,
-            "{assets?: [asset id…] (default every 3D asset), folder?, zip?, textureSize?: 128…4096 (default 1024: the pixels along the longer side of each face's texture), acknowledgeLoss?: bool (write over the file the document was read from although reading it left things out; without it nothing is written)} each 3D asset's object as a mesh file in its format (assets.set3DFormat), named after the asset: USDA or USDZ, glTF 2.0 (one .gltf, its buffer embedded) or OBJ with its .mtl (whitespace and # in an OBJ's name become _). Every solid of the object (the fill's, each stroke's, a group's members') is a mesh with a material in the color it is painted; faces turned away from the viewer are included, at the object's 3D rotation, y up, about the point it turns about, in points (glTF: meters). The graphics mapped onto a plane or onto Extrude & Bevel's front or back cap (threeD.mapGraphic) are a PNG texture of that face: its color with the graphics drawn over it, flat and unlit, on a mesh of the face's own with texture coordinates; glTF embeds it, USDZ stores it after the layer, and OBJ and USDA write it beside them as <name>-texture-1.png… (whitespace, # and @ become _); a face that is not opaque keeps its opacity in the texture's alpha, and an OBJ also gets <name>-texture-1-opacity.png…, the alpha as gray levels for its map_d. Graphics on Revolve's side (in a group, the side of the member with the longest profile) are a texture of the side unrolled as the canvas lays it out, on a mesh of the side's triangles; its end caps and cut sides stay plain. Library surfaces preserve their PBR maps and UV transforms in glTF; exporting an asset with a library surface as USDA, USDZ or OBJ is refused. Files that would share a name get -2, -3…; an object with a hole that crosses its face's outline or another hole, or with more than 2,000,000 triangles, or textures of more than 67,108,864 pixels in one export, is refused → {files: [path…]} (no folder: {files: [{name, dataBase64}]}, or with zip one zip as {name, dataBase64, files})",
+            "{assets?: [asset id…] (default every 3D asset), folder?, zip?, textureSize?: 128…4096 (default 1024: the pixels along the longer side of each texture), acknowledgeLoss?: bool (write over the file the document was read from although reading it left things out; without it nothing is written)} each 3D asset's object as a mesh file in its format (assets.set3DFormat), named after the asset: USDA or USDZ, glTF 2.0 (one .gltf, its buffer embedded) or OBJ with its .mtl (whitespace and # in an OBJ's name become _). Every solid of the object (the fill's, each stroke's, a group's members') is a mesh with a material in the color it is painted; faces turned away from the viewer are included, at the object's 3D rotation, y up, about the point it turns about, in points (glTF: meters). A solid painted with a gradient or pattern has a PNG texture of that paint as it lies on the art before the 3D effect, flat and unlit, and every face shows the point of the art it is made from; a contour gradient, a gradient along or across a stroke, a freeform gradient on type or clipped art, a gradient on art that a Transform, Free Distort or Warp effect changes before the 3D effect, a pattern that Transform Patterns moves before it, the paint of a Revolve's or an Extrude & Bevel's side that shows graphics, and the paint under a library surface without a base color of its own are the average of the gradient's stops or, for a pattern, gray. The graphics mapped onto a plane or onto Extrude & Bevel's front or back cap (threeD.mapGraphic) are a PNG texture of that face: its paint with the graphics drawn over it, flat and unlit, on a mesh of the face's own with texture coordinates; glTF embeds it, USDZ stores it after the layer, and OBJ and USDA write it beside them as <name>-texture-1.png… (whitespace, # and @ become _); a face that is not opaque keeps its opacity in the texture's alpha, and an OBJ also gets <name>-texture-1-opacity.png…, the alpha as gray levels for its map_d. Graphics on Revolve's side (in a group, the side of the member with the longest profile) are a texture of the side unrolled as the canvas lays it out, on a mesh of the side's triangles; its end caps and cut sides stay plain. Graphics on Extrude & Bevel's side are a texture of its walls and bevels unrolled as the canvas lays them out, on a mesh of their triangles that shows them from both sides (in OBJ, which has no such setting, only in an app that draws both sides of a face), once, around the longest contour that is not a hole of the solid with the longest outline; the walls of its holes and the other solids stay plain. The Map Art of Extrude & Bevel (Classic) and Revolve (Classic) (threeD.mapArt) is a texture of each mapped surface laid out flat, the face's paint (the average of a gradient's stops on a wall, a bevel or Revolve's side that shows it) under the symbol, on a mesh of the surface's own (in glTF, a primitive of the object's one mesh): the opacity of the fill or stroke applies to both together, Shade Artwork is left out with the rest of the lighting, and with Invisible Geometry only the mapped surfaces are written, clear around the art (an object is refused when no map has art that overlaps its surface; art in a hole of a cap, or that draws nothing, does not). Library surfaces keep their PBR maps and UV transforms in every format, the pictures embedded, stored or beside the file as above, each with a -texture-N number of its own (an OBJ's opacity pictures too), at most 128 MiB for one asset, and outside glTF 536,870,912 pixels (a picture that materials share counts once), 2,147,483,648 drawn for them, and 128 MiB of maps prepared for them; what a format has no place for is drawn into a picture or left out, graphics mapped onto such a surface are left out, and warnings names some of those changes, not all; outside glTF, maps with no effect on the surface (all but base color and opacity on an unlit one, emissive when its color is black) are left out without a warning; no format's export warns of the paints averaged or gray as above. Files that would share a name get -2, -3…; an object with a hole that crosses its face's outline or another hole, or with more than 2,000,000 triangles, or as glTF with a library surface of alpha mode Mask on art that is not opaque, or graphics that take the textures of one export past 67,108,864 pixels or 128 MiB (their opacity pictures count toward the bytes only), is refused; gradients and patterns take at most half of each, and past that, or when the rest of the export would otherwise be refused, they are written in one color with a warning → {files: [path…], warnings?: [text…]} (no folder: {files: [{name, dataBase64}]}, or with zip one zip as {name, dataBase64, files})",
             has_doc,
             export_3d
         ),
@@ -320,43 +321,51 @@ fn set_3d_format(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
-/// Whether a visible 3D effect of one of 3D asset `a`'s objects in `d` maps graphics onto its faces: only then can
-/// `assets.export3D` write textures. No mesh is built.
-pub fn maps_graphics(d: &Document, a: &ExportAsset) -> bool {
-    let maps = |e: &Effect| e.visible && !vectorcraft_render::effects::mapped_graphics(&e.params).is_empty();
-    a.nodes
-        .iter()
-        .filter_map(|id| d.node(*id))
-        .any(|n| n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects())).any(maps))
-}
-
-/// How many files `assets.export3D` writes for 3D asset `a` of `d` at the default `textureSize`. The mesh is built and its
-/// textures are drawn only when the format keeps them in files of their own and the asset maps graphics; the answer is
-/// then the export's error when that fails. They are drawn at the smallest `textureSize`, and those whose files the size can
-/// change are drawn again at the default one: textures of about the same shape, which can be the same picture (one file) at
-/// one size alone, and an OBJ's textures over a translucent face, which can need an opacity map at one size alone.
+/// How many files `assets.export3D` writes for 3D asset `a` of `d` alone at the default `textureSize`. The mesh is built,
+/// its textures drawn and its library materials' maps prepared only when the format keeps them in files of their own; the
+/// answer is then the export's error when that fails. The export's limit on the bytes of its textures is not foreseen.
 pub fn mesh_file_count(d: &Document, a: &ExportAsset) -> std::result::Result<usize, String> {
     let format = a.format_3d.as_deref().unwrap_or(DEFAULT_FORMAT_3D);
     let mut images = vec![];
-    if matches!(format, "obj" | "usda") && maps_graphics(d, a) {
+    if matches!(format, "obj" | "usda") {
         let parts = vectorcraft_render::effects::three_d_meshes_of_in(Some(d), a.nodes.iter().filter_map(|id| d.node(*id)))?;
-        let drawn = |parts: &[SolidMesh], size: u32| textures(d, parts, size, &mut 0, &mut TextureReads::default());
-        let small = drawn(&parts, TEXTURE_SIZES.0)?;
-        let may_match = may_match_larger(&small);
-        let (mut pictures, mut again) = (vec![], vec![]);
-        for ((part, texture), may_match) in parts.into_iter().zip(small).zip(may_match) {
-            // A texture over an opaque face is opaque at every size.
-            let may_need_map = format == "obj" && texture.is_some() && part.color[3] < 1.0;
-            if may_match || may_need_map {
-                again.push(part);
-            } else {
-                pictures.push(texture);
-            }
-        }
-        pictures.extend(drawn(&again, TEXTURE_SIZE)?);
-        images = image_maps(&pictures);
+        let count = |budget: &mut TextureBudget| {
+            let pictures = counted_textures(d, format, &parts, budget)?;
+            let library = LibrarySurfaces::new(d, format, &parts, &pictures)?;
+            Ok::<_, String>(library.map_or_else(|| image_maps(&pictures), |library| library.image_maps()))
+        };
+        images = TextureBudget::export(count)?.0;
     }
     Ok(mesh_file_names(&a.name, format, &images)?.len())
+}
+
+/// The textures of `parts` in `format`, for [`mesh_file_count`]. They are drawn at the smallest `textureSize`, counted in
+/// `budget` at the default one, and those whose files the size can change are drawn again at the default one: textures of
+/// about the same shape, which can be the same picture (one file) at one size alone, and an OBJ's textures that can be
+/// translucent, which can need an opacity map at one size alone.
+fn counted_textures(
+    d: &Document,
+    format: &str,
+    parts: &[SolidMesh],
+    budget: &mut TextureBudget,
+) -> std::result::Result<Vec<Option<Texture>>, String> {
+    budget.counted_size = Some(TEXTURE_SIZE);
+    let mut pictures = textures(d, parts, TEXTURE_SIZES.0, budget, &mut TextureReads::default())?;
+    let may_match = may_match_larger(&pictures);
+    // A texture over an opaque color is opaque at every size.
+    let may_be_clear = |part: &SolidMesh| part.color[3] < 1.0 || part.paint.is_some();
+    let (again, slots): (Vec<&SolidMesh>, Vec<&mut Option<Texture>>) = parts
+        .iter()
+        .zip(&mut pictures)
+        .zip(may_match)
+        .filter(|((part, picture), may_match)| picture.is_some() && (*may_match || format == "obj" && may_be_clear(part)))
+        .map(|(drawn, _)| drawn)
+        .unzip();
+    let drawn = textures(d, again, TEXTURE_SIZE, &mut TextureBudget::default(), &mut TextureReads::default())?;
+    for (slot, picture) in slots.into_iter().zip(drawn) {
+        *slot = picture;
+    }
+    Ok(pictures)
 }
 
 fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
@@ -375,40 +384,14 @@ fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
     switch_or(p, "acknowledgeLoss", false, C)?;
     let lossy = lossy_source(s.doc()?, p);
     let size = texture_size_param(p, C)?;
-    let mut pixels = 0u64;
-    let mut reads = TextureReads::default();
-    // Every file's name, compared without case: a later file that would take one gets -2, -3…
-    let mut taken: HashSet<String> = HashSet::new();
-    let mut files: Vec<(String, Vec<u8>)> = vec![];
-    let mut material_warnings = vec![];
-    for id in ids {
-        let Some(a) = d.asset(id) else { continue };
-        let format = a.format_3d.as_deref().unwrap_or(DEFAULT_FORMAT_3D);
-        let nodes =
-            a.nodes.iter().map(|node| d.node(*node).ok_or_else(|| bad(C, format!("no such object {0}", node.0)))).collect::<Result<Vec<_>>>()?;
-        // The asset's objects share one budget of triangles.
-        let what = &a.name;
-        let parts =
-            vectorcraft_render::effects::three_d_meshes_of_in(Some(d), nodes).map_err(|e| bad(C, format!("{what} can't be exported in 3D: {e}")))?;
-        let pictures = textures(d, &parts, size, &mut pixels, &mut reads).map_err(|e| bad(C, format!("{what} can't be exported in 3D: {e}")))?;
-        let images = image_maps(&pictures);
-        let base = Some(safe_file_name(&a.name)).filter(|b| !b.is_empty()).unwrap_or_else(|| "Asset".into());
-        let mut stem = base.clone();
-        let mut k = 1;
-        loop {
-            let names = mesh_file_names(&stem, format, &images).map_err(|e| bad(C, e))?;
-            if names.iter().all(|n| !taken.contains(&n.to_lowercase())) {
-                break;
-            }
-            k += 1;
-            stem = format!("{base}-{k}");
-        }
-        let (made, warnings) = mesh_files_in(d, &stem, format, &parts, &pictures).map_err(|e| bad(C, e))?;
-        material_warnings.extend(warnings);
-        taken.extend(made.iter().map(|(n, _)| n.to_lowercase()));
-        files.extend(made);
-    }
+    let ((files, mut material_warnings), budget) = TextureBudget::export(|budget| meshes_3d(d, &ids, size, budget))?;
     let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+    if budget.plain {
+        material_warnings.push("Some gradients and patterns are exported as one color: their pictures pass the export's size limits".into());
+    }
+    if budget.covered {
+        material_warnings.push("Graphics on a surface with a library material are left out: the surface shows the material's own maps".into());
+    }
     material_warnings.sort();
     material_warnings.dedup();
     let warned = |mut result: Value| {
@@ -466,6 +449,51 @@ fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(warned(json!({ "files": files })))
         }
     }
+}
+
+/// Files as (name, bytes).
+type NamedFiles = Vec<(String, Vec<u8>)>;
+
+/// The files of 3D assets `ids` as `assets.export3D` writes them, with textures of
+/// `size` pixels counted in `budget`, and the warnings of their library materials.
+fn meshes_3d(d: &vectorcraft_doc::Document, ids: &[u64], size: u32, budget: &mut TextureBudget) -> Result<(NamedFiles, Vec<String>)> {
+    const C: &str = "assets.export3D";
+    let mut reads = TextureReads::default();
+    // Every file's name, compared without case: a later file that would take one gets -2, -3…
+    let mut taken: HashSet<String> = HashSet::new();
+    let mut files: Vec<(String, Vec<u8>)> = vec![];
+    let mut material_warnings = vec![];
+    for id in ids {
+        let Some(a) = d.asset(*id) else { continue };
+        let format = a.format_3d.as_deref().unwrap_or(DEFAULT_FORMAT_3D);
+        let nodes =
+            a.nodes.iter().map(|node| d.node(*node).ok_or_else(|| bad(C, format!("no such object {0}", node.0)))).collect::<Result<Vec<_>>>()?;
+        // The asset's objects share one budget of triangles.
+        let what = &a.name;
+        let mut parts =
+            vectorcraft_render::effects::three_d_meshes_of_in(Some(d), nodes).map_err(|e| bad(C, format!("{what} can't be exported in 3D: {e}")))?;
+        let mut pictures = textures(d, &parts, size, budget, &mut reads).map_err(|e| bad(C, format!("{what} can't be exported in 3D: {e}")))?;
+        let on_maps = pictures.iter_mut().map(|p| p.as_mut().filter(|t| t.map_art).map(|t| &mut t.uv));
+        vectorcraft_render::effects::divide_mapped(&mut parts, on_maps);
+        let library = LibrarySurfaces::new(d, format, &parts, &pictures).map_err(|e| bad(C, format!("{what} can't be exported in 3D: {e}")))?;
+        let images = library.as_ref().map_or_else(|| image_maps(&pictures), LibrarySurfaces::image_maps);
+        let base = Some(safe_file_name(&a.name)).filter(|b| !b.is_empty()).unwrap_or_else(|| "Asset".into());
+        let mut stem = base.clone();
+        let mut k = 1;
+        loop {
+            let names = mesh_file_names(&stem, format, &images).map_err(|e| bad(C, e))?;
+            if names.iter().all(|n| !taken.contains(&n.to_lowercase())) {
+                break;
+            }
+            k += 1;
+            stem = format!("{base}-{k}");
+        }
+        let (made, warnings) = mesh_files_in(&stem, format, &parts, &pictures, library).map_err(|e| bad(C, e))?;
+        material_warnings.extend(warnings);
+        taken.extend(made.iter().map(|(n, _)| n.to_lowercase()));
+        files.extend(made);
+    }
+    Ok((files, material_warnings))
 }
 
 /// Param `textureSize` of command `cmd`: the pixels along the longer side of each face's texture,

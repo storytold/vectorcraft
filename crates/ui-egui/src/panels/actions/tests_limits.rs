@@ -1108,6 +1108,26 @@ fn joint_export_capacity(bytes: bool) {
     }
 }
 
+/// A joint export behind an Export for Screens is left out of the action with both its steps, so an
+/// action that has no room for them does not refuse its files.
+#[test]
+fn a_joint_export_left_out_of_a_full_action_is_not_refused() {
+    let (mut app, _) = app_with_three_moves();
+    app.run(START_RECORDING, json!({})).unwrap();
+    for _ in 1..files::MAX_ACTION_STEPS {
+        app.session.journal.push(("object.group".to_string(), json!({})));
+    }
+    let made_at = WriteSnapshot::capture(&app);
+    let folder = json!({"folder": "/out"});
+    let start = app.session.journal.len();
+    WrittenStep::save(&mut app, "document.exportForScreens", folder.clone(), false).unwrap().journal(&mut app);
+    let steps = WrittenStep::together(&mut app, [("assets.export3D", folder.clone()), ("assets.export", folder)], made_at).unwrap();
+    WrittenStep::journal_together(&mut app, steps);
+    let journaled: Vec<&str> = app.session.journal.since(start).iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(journaled, ["document.exportForScreens"]);
+    assert_eq!(app.ui.status, recording::CHANGED_NOT_RECORDED);
+}
+
 /// A joint export still writes its snapshot after an edit, but must explain its omission from playback.
 #[test]
 fn joint_exports_preserve_recording_warning_after_replacement() {

@@ -382,6 +382,27 @@ fn the_dialogs_own_rows_and_settings_get_no_unused_option_notes() {
     assert!(unused.is_empty(), "{unused:?}");
 }
 
+/// A resolution kept in a format's settings, which no file uses, is left out of the dialog, from the
+/// document's settings and from a preset. The format's other settings and the row's resolution stay.
+#[test]
+fn a_resolution_in_kept_format_settings_is_left_out_of_the_dialog() {
+    let (mut app, _) = app(1, true);
+    let kept = json!({"formats": [{"format": "png", "scale": "300ppi"}], "settings": {"png": {"ppi": 150, "interlaced": true}}});
+    app.run("assets.settings.set", kept.clone()).unwrap();
+    app.run("document.exportPresets.save", json!({"name": "Print", "settings": kept})).unwrap();
+    open(&mut app);
+    let opened = values(&app);
+    let mut applied = opened.clone();
+    applied.insert("formats".into(), json!([{"format": "png", "scale": "1x", "suffix": ""}]));
+    applied.insert("settings".into(), json!({}));
+    screen_formats::apply_preset(&mut applied, &preset(&mut app, "Print")).unwrap();
+    for (from, fields) in [("document", &opened), ("preset", &applied)] {
+        let png = &fields["settings"]["png"];
+        assert_eq!((png.get("ppi"), &png["interlaced"]), (None, &json!(true)), "{from}: {png}");
+        assert_eq!(fields["formats"][0]["scale"], "300ppi", "{from}");
+    }
+}
+
 #[test]
 fn checked_artboards_read_as_a_range() {
     let (mut app, _) = app(5, false);
@@ -712,6 +733,35 @@ fn edits_after_ok_do_not_reach_the_files() {
     background::wait_all(&mut app);
     assert_eq!(*files.lock().unwrap(), want, "the document as it was at OK");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two exports written in the background one after the other each journal their step, except an asset
+/// export behind an Export for Screens: it would play with the settings that one leaves in the document.
+#[test]
+fn a_background_export_behind_another_keeps_its_step() {
+    let (screens, assets) = ("document.exportForScreens", "assets.export");
+    for (first, second, kept) in [(screens, screens, true), (assets, screens, true), (assets, assets, true), (screens, assets, false)] {
+        let gate = Gate::default();
+        let (mut app, _, files) = app_with_worker(1, &gate);
+        app.run("select.all", json!({})).unwrap();
+        app.run("assets.add", json!({"multiple": false})).unwrap();
+        background_export(&mut app, true);
+        let dir = temp_folder("two-steps");
+        let folders = ["first", "second"].map(|name| dir.join(name).to_string_lossy().replace('\\', "/"));
+        let start = app.session.journal.len();
+        for (id, folder) in [first, second].into_iter().zip(&folders) {
+            let p = json!({"folder": folder, "formats": [{"format": "svg"}]});
+            assert_eq!(crate::io::export_files(&mut app, id, p).unwrap()["background"], true);
+        }
+        assert_eq!(app.session.journal.len(), start, "no file is finished yet");
+        gate.open();
+        background::wait_all(&mut app);
+        assert_eq!(written(&files).len(), 2, "{first}, {second}");
+        let steps: Vec<_> = app.session.journal.since(start).iter().map(|(id, p)| (id.as_str(), p["folder"].as_str().unwrap())).collect();
+        let want = [(first, folders[0].as_str()), (second, folders[1].as_str())];
+        assert_eq!(steps, want[..if kept { 2 } else { 1 }], "{first}, {second}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// An export into the folder its export preset keeps, with no folder of its own, is written in the
