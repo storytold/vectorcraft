@@ -100,7 +100,7 @@ pub(super) const PATTERN_DETAIL: &str =
     "pattern fills whose tiles would take the editing data for other apps past 10,000,000 objects and points are written there as one color";
 pub(super) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written as one color in the editing data for other apps";
 pub(super) const PATTERN_NESTED: &str = "patterns nested more than 4 deep, or 8 deep in symbols, live objects and pattern tiles together, are written as one color in the editing data for other apps";
-pub(super) const TYPE: &str = "threaded type in opacity masks and type there with attributes the editing data doesn't hold, type in the opacity masks of symbols' art, type in pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), type painted with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint, and type with fills, strokes or effects of the object's own that is in perspective, a thread, a graph, an envelope, an opacity mask, a symbol or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns, brushes, dashes aligned to corners and Warps among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
+pub(super) const TYPE: &str = "threaded type in opacity masks and type there with attributes the editing data doesn't hold, type in the opacity masks of symbols' art, type in pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), type painted with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint, and type with fills, strokes or effects of the object's own that is in perspective, a graph, an envelope, an opacity mask, a symbol or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns, brushes, dashes aligned to corners and Warps among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
 pub(super) const PATTERN_PLACEMENT: &str =
     "pattern fills and strokes whose placement cannot be read are written gray in the editing data for other apps";
 pub(super) const CLIPPING: &str = "clipping groups and clipping layers whose clipping object isn't a path, and the clipping groups inside them, are written as their art cut to that object in the editing data for other apps";
@@ -243,6 +243,10 @@ struct Charges {
     kept_piece_stops: usize,
     /// The length of [`Writer::mesh_order`].
     meshes: usize,
+    /// The reader's checks of Transform's copies left ([`Writer::copies_left`]), and those that the
+    /// definitions written took.
+    copies_left: crate::import::CopyChecks,
+    kept_copies: crate::import::CopyChecks,
 }
 
 #[derive(Clone, Copy)]
@@ -379,6 +383,8 @@ pub(super) struct Writer<'a> {
     /// ([`Self::freeform_patches`], [`Self::piece_stops`]).
     definition_freeform_patches: usize,
     definition_piece_stops: usize,
+    /// The reader's checks of Transform's copies that those definitions take ([`Self::copies_left`]).
+    definition_copies: crate::import::CopyChecks,
     /// The most objects written ([`Self::take_objects`]): the most the reader reads,
     /// [`crate::import::MAX_EDITING_OBJECTS`].
     pub(super) max_objects: usize,
@@ -592,6 +598,12 @@ pub(super) struct Writer<'a> {
     /// How many more envelopes and images with a Warp may be written live: as many as the reader
     /// checks in one file ([`crate::import::ENVELOPE_CHECKS`]), which it spends on both.
     checks_left: usize,
+    /// How many more objects with a Transform that makes copies may be written live, and how much
+    /// those may hold: as much as the reader checks in one file.
+    copies_left: crate::import::CopyChecks,
+    /// How many more such objects may be drawn to see whether their last copy shows, and how much
+    /// they may hold: twice what the reader checks in one file, written or not.
+    copy_draws: crate::import::CopyChecks,
     /// The images read so far and their pixels: an image placed again, and each piece of a warped
     /// image, is read once.
     read_samples: images::SampleCache,
@@ -761,6 +773,8 @@ impl<'a> Writer<'a> {
             mesh_order: vec![],
             deform: false,
             checks_left: crate::import::ENVELOPE_CHECKS,
+            copies_left: crate::import::CopyChecks::ALL,
+            copy_draws: crate::import::CopyChecks::ALL.plus(crate::import::CopyChecks::ALL),
             objects: 0,
             painted: 0,
             undistorted: 0,
@@ -791,6 +805,7 @@ impl<'a> Writer<'a> {
             drawn_warps: 0,
             definition_drawn_warps: 0,
             definition_undistorted: 0,
+            definition_copies: crate::import::CopyChecks::default(),
             definition_symbol_nodes: 0,
             definition_freeform_patches: 0,
             definition_piece_stops: 0,
@@ -926,6 +941,8 @@ impl<'a> Writer<'a> {
             piece_stops: self.piece_stops,
             kept_piece_stops: self.definition_piece_stops,
             meshes: self.mesh_order.len(),
+            copies_left: self.copies_left,
+            kept_copies: self.definition_copies,
         }
     }
 
@@ -954,6 +971,7 @@ impl<'a> Writer<'a> {
         self.definition_undistorted = c.kept_undistorted + (self.undistorted - c.undistorted);
         self.definition_freeform_patches = c.kept_freeform_patches + (c.freeform_patches - self.freeform_patches);
         self.definition_piece_stops = c.kept_piece_stops + (c.piece_stops - self.piece_stops);
+        self.definition_copies = c.kept_copies.plus(c.copies_left.less(self.copies_left));
         self.painted = c.painted;
         self.mesh_order.truncate(c.meshes);
     }
@@ -961,12 +979,13 @@ impl<'a> Writer<'a> {
     /// Art written since `c` as `lines` is not used: the objects, symbol art, pattern tiles and
     /// anchors of copies charged since, the mesh patches and piece stops its gradients used, the
     /// objects counted as written with their graphic style or a brush, the reader's work comparing the
-    /// colors of brushed paths ([`Self::compare_back`]) and its checks ([`Self::checks_left`]), and the
-    /// document's own meshes ([`Self::own_meshes`]) are given back, except those of the definitions
-    /// written since, and the images `lines` marks are emptied (the others keep their indices) and no
-    /// longer count in [`Self::payload_bytes`]. An image whose whole copies are all among them is no
-    /// longer written whole ([`Self::whole_images`]), nor one whose previews are as a placed file
-    /// ([`Self::placed_images`]). The warnings of [`Self::note_undistorted`] and
+    /// colors of brushed paths ([`Self::compare_back`]) and its checks ([`Self::checks_left`],
+    /// [`Self::copies_left`]), and the document's own meshes ([`Self::own_meshes`]) are given back,
+    /// except those of the definitions written since, and the images `lines` marks are emptied (the
+    /// others keep their indices) and no longer count in [`Self::payload_bytes`]. An image whose whole
+    /// copies are all among them is no longer written whole ([`Self::whole_images`]), nor one whose
+    /// previews are as a placed file ([`Self::placed_images`]). The warnings of
+    /// [`Self::note_undistorted`] and
     /// [`Self::check_left`] go when no Repeater or image they are about is left.
     fn give_back(&mut self, c: Charges, lines: &str) {
         self.objects = c.objects + (self.definition_objects - c.kept_objects);
@@ -984,6 +1003,7 @@ impl<'a> Writer<'a> {
         self.undistorted = c.undistorted + (self.definition_undistorted - c.kept_undistorted);
         self.freeform_patches = c.freeform_patches - (self.definition_freeform_patches - c.kept_freeform_patches);
         self.piece_stops = c.piece_stops - (self.definition_piece_stops - c.kept_piece_stops);
+        self.copies_left = c.copies_left.less(self.definition_copies.less(c.kept_copies));
         self.painted = c.painted;
         for (id, place) in self.mesh_order.drain(c.meshes.min(self.mesh_order.len())..) {
             if let Some(left) = self.own_meshes.get_mut(&id).and_then(|l| l.get_mut(place)) {
@@ -2630,8 +2650,9 @@ impl<'a> Writer<'a> {
     /// envelope's contents or in a live blend's key objects, outside pattern tiles, envelopes and
     /// opacity masks in symbols' art, opacity masks in envelopes' art and art cut to a clipping
     /// object; else its outlines ([`Self::outlined_text`]). A frame of threaded area type names the
-    /// story of its thread, which its first frame holds. In a drawn look, type is its outlines: the
-    /// type itself follows the look ([`Self::styled_object`]).
+    /// story of its thread, which its first frame holds ([`Self::placed_in_thread`]); one with an
+    /// art style is written by [`Self::with_style`]. In a drawn look, type is its outlines: the type
+    /// itself follows the look ([`Self::styled_object`]).
     fn text(&mut self, n: &Node, xy: Xy) {
         let NodeKind::Text(t) = &n.kind else { return };
         if self.in_look {
@@ -2642,7 +2663,6 @@ impl<'a> Writer<'a> {
         // that the text document can hold it but for those sizes, and that there is room for it.
         let unfitted = texts::before_fitting(t);
         let wrap_held = self.wraps_held.contains(&n.id);
-        let doc = self.doc;
         // A symbol definition is read as self-contained, single-frame stories.
         let thread = if self.in_symbol { None } else { self.thread_of(n.id) };
         let contents = self.contents_level.filter(|contents| contents.level == (self.hidden, self.nest));
@@ -2689,36 +2709,16 @@ impl<'a> Writer<'a> {
             return self.outlined_text(n, xy);
         }
         // The art styles that hold the swatch links of its colors and its patterns, those of a whole
-        // thread with the first of its frames written. Type with a pattern that no style holds is
-        // written as its outlines.
-        let held = thread.and_then(|thread| self.texts.thread_held(thread)).unwrap_or_else(|| {
-            let members: Vec<&vectorcraft_doc::TextObject> = match thread {
-                Some(thread) => thread
-                    .iter()
-                    .filter_map(|id| match &doc.node(*id)?.kind {
-                        NodeKind::Text(t) => Some(t.as_ref()),
-                        _ => None,
-                    })
-                    .collect(),
-                None => vec![t],
-            };
-            self.link_type_paints(&members);
-            let held = self.texts.patterns_held(&members);
-            if let Some(thread) = thread {
-                self.texts.set_thread_held(thread, held);
-            }
-            held
-        });
-        // Type whose attributes the text document can't all hold (a painted frame, say) would change
-        // what its mask shows.
-        let placed = if !held {
+        // thread with the first of its frames written ([`Self::plan_thread`]). Type with a pattern
+        // that no style holds is written as its outlines.
+        let placed = if let Some(thread) = thread {
+            self.placed_in_thread(thread, n.id)
+        } else if !self.paints_held(&[t]) {
             None
         } else if in_mask {
+            // Type whose attributes the text document can't all hold (a painted frame, say) would
+            // change what its mask shows.
             self.texts.add_whole(t, self.canvas).map(|story| ((story, 0), false))
-        } else if let Some(thread) = thread {
-            // A thread is checked for what it loses, in every frame, when its story is written.
-            let placed = self.texts.thread(doc, thread, n.id, self.canvas, &|id| !cut_to_clipping_object(doc, id), &self.wraps_held);
-            placed.map(|p| (p, self.texts.take_lost()))
         } else {
             self.texts.add(t, self.canvas).map(|story| ((story, 0), self.texts.take_lost() || self.texts.loses(t)))
         };

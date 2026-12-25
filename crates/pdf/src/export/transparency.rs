@@ -63,6 +63,13 @@ impl Exporter<'_> {
     pub(super) fn blends_with_paper(&self, page: Rect, room: u64) -> bool {
         Search::new(self, Sought::Blending, room).layers(page)
     }
+
+    /// Whether blending in `art`, the art of an opacity mask, reaches what the mask draws below it. The
+    /// art counts as visible.
+    pub(super) fn mask_art_blends(&self, art: &Node) -> bool {
+        let room = self.symbol_limit.saturating_sub(self.symbol_nodes);
+        Search::new(self, Sought::Blending, room).root(art, None, At::default())
+    }
 }
 
 /// Whether the object opens an isolated group.
