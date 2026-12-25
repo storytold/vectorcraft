@@ -488,12 +488,18 @@ fn refresh_after_edit(
     inline_resolved: Option<&cmd::inline::Resolved>,
     placed_backdrops: &HashSet<NodeId>,
 ) -> Result<(Option<cmd::inline::Resolved>, bool)> {
+    cmd::refresh_positional_masks(before, Arc::make_mut(doc));
+    // The variants of an edited symbol take its options before their instances go on the pixel grid,
+    // and its art as snapped before anything measures them.
+    let mut wrap = cmd::textwrap::WrapRefreshBudget::new();
+    cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
     let current = Arc::make_mut(doc);
-    cmd::refresh_positional_masks(before, current);
+    cmd::drop_unused_variants(current);
     // Pixel-aligned objects the edit changed go back on the pixel grid.
     let mut snapped = cmd::refresh_pixel_aligned(before, current);
     // Color masks of images whose own pixels the edit replaced are made for the new ones.
     cmd::refresh_color_masks(Some(before), current);
+    cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
     // Objects attached to a path follow it, and dimensions follow the art they measure.
     let mut bound_art = vec![];
     snapped |= refresh_path_attachments(before, before_sel, doc, selection, Some(&mut bound_art));
@@ -501,7 +507,6 @@ fn refresh_after_edit(
     let (rebuilt, rebuilt_snap) = refresh_rebuilt_art(before, Arc::make_mut(doc))?;
     refresh_blend_matches(before, doc);
     snapped |= rebuilt_snap;
-    let mut wrap = cmd::textwrap::WrapRefreshBudget::new();
     let mut resolved = None;
     let synced_art = (|| -> Result<()> {
         if doc.symbol_edit.is_some() && rebuilt && bound_art_changed(doc, &bound_art) {
@@ -538,11 +543,14 @@ fn refresh_after_edit(
         Arc::make_mut(doc).prune_variable_bindings();
     }
     synced_art?;
+    // The steps above can change the art of any symbol.
+    cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
     let before_samples = doc.clone();
     refresh_repeater_dependents(doc, selection, &mut resolved, before, placed_backdrops, &mut wrap, None)?;
     // A connector that follows a new sample can be in a blend key.
     if !Arc::ptr_eq(&before_samples, doc) {
         snapped |= save_blend_matches(&before_samples, doc, &mut wrap)?;
+        cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
     }
     Ok((resolved, snapped))
 }
@@ -590,20 +598,28 @@ impl Session {
             }
             it.delivered_swatch_edits.extend_from_slice(&edits);
         }
+        if let Some(st) = self.document_mut(document) {
+            edits.iter().for_each(|edit| st.follow_swatch_edit(edit));
+        }
         let history = !matches!(delivery, Delivery::Commit);
         for edit in edits {
             self.swatch_renames.push(crate::swatch_state::SwatchChange { document, edit, history });
         }
     }
 
-    /// A group rewrite can remove and recreate a name inside one edit. Its actual removals
-    /// identify replacements that the boundary name sets cannot distinguish.
-    pub(crate) fn record_swatch_replacements(&mut self, removed: &[String]) -> Result<()> {
+    /// A group rewrite can remove and recreate a name inside one edit, and a deletion or a merge can
+    /// leave the name to another swatch that has it too. The actual removals identify replacements
+    /// that the boundary name sets cannot distinguish.
+    pub(crate) fn record_swatch_replacements<'a>(&mut self, removed: impl IntoIterator<Item = &'a String>) -> Result<()> {
+        let mut removed = removed.into_iter().peekable();
+        if removed.peek().is_none() {
+            return Ok(());
+        }
         let st = self.doc_mut()?;
         let uid = st.uid;
+        let left: std::collections::HashSet<&str> = st.doc.swatches_iter().map(|w| w.name.as_str()).collect();
         let edits: Vec<_> = removed
-            .iter()
-            .filter(|name| st.doc.swatch(name).is_some())
+            .filter(|name| left.contains(name.as_str()))
             .flat_map(|name| {
                 [crate::swatch_state::SwatchEdit::presence(name.clone(), false), crate::swatch_state::SwatchEdit::presence(name.clone(), true)]
             })
@@ -1354,6 +1370,8 @@ impl Session {
             return f(self);
         }
         let Some(mut interaction) = st.interaction.take() else { return f(self) };
+        interaction.note_not_kept();
+        let rollbacks = st.rollbacks;
         // The document and selection on show, when a preview changed them.
         let previewed = !Arc::ptr_eq(&st.doc, &interaction.doc) || st.selection != *interaction.selection;
         let shown = previewed.then(|| (st.doc.clone(), st.selection.clone()));
@@ -1417,6 +1435,7 @@ impl Session {
             interaction,
             field_editing,
             shown,
+            rollbacks,
             svg_source_targets,
             state,
             new_type_shown,
@@ -1498,6 +1517,7 @@ impl Session {
             interaction: mut it,
             field_editing,
             shown,
+            rollbacks,
             svg_source_targets,
             state,
             new_type_shown,
@@ -1578,6 +1598,7 @@ impl Session {
             let back = (journaled && active).then(|| selection_steps(&it.selection, &given, &st.doc, st.active_layer, &st.highlighted_rows()));
             if let Some((doc, selection)) = shown {
                 st.doc = doc;
+                it.resumed_rollbacks += st.rollbacks.saturating_sub(rollbacks);
                 st.svg_source_targets.extend(svg_source_targets);
                 st.selection = selection;
                 st.revision += 1;
@@ -1920,6 +1941,8 @@ impl Session {
             active_appearance_item: None,
             appearance_item_baseline,
             appearance_rows_changed: false,
+            resumed_rollbacks: 0,
+            kept_rollbacks: Arc::new(Interaction::NOT_KEPT.into()),
             revision: st.revision,
             preview: None,
             preview_warn_on_snap: false,
@@ -1954,6 +1977,8 @@ impl Session {
             plane_placed: None,
             repeater_last: None,
             copies: None,
+            preview_copied: false,
+            copy_shown: false,
             move_box: std::sync::OnceLock::new(),
             keep_on_switch: false,
             field_preview: false,
@@ -2002,6 +2027,8 @@ impl Session {
     }
 
     fn apply_preview(&mut self, cmd: &str, params: &Value, stored_snap_warning: bool) -> Result<Value> {
+        let copies = previews_copy(cmd, params);
+        let feeds_samples = self.feeds_samples;
         self.preview_count += 1;
         #[cfg(test)]
         PREVIEWS.set(PREVIEWS.get() + 1);
@@ -2171,6 +2198,12 @@ impl Session {
             // Keep this preview's row snapshots independent of the undo baseline.
             it.active_appearance_item = Some(crate::interaction::PreviewAppearanceItem { before: before_item, after: after_item });
             it.used_defaults_only |= ran_defaults_only;
+            // A width point dropped onto the same half of another leaves the profile as it was, and a
+            // perspective plane with no objects on it moves alone: neither shows a copy.
+            it.preview_copied = copies
+                && !Arc::ptr_eq(&st.doc, &it.doc)
+                && r.as_ref().is_ok_and(|reply| cmd != "perspective.plane.move" || reply["ids"].as_array().is_some_and(|ids| !ids.is_empty()));
+            it.copy_shown |= it.preview_copied && !feeds_samples;
             // A failed preview leaves the document at the snapshot, so nothing is left to commit
             // (not even an earlier successful preview, which the reset above already undid).
             it.preview = r.as_ref().ok().filter(|result| !crate::command_sets::svg_source_unchanged(cmd, result)).map(|_| (cmd.to_string(), params));
@@ -2310,6 +2343,7 @@ impl Session {
         let Some(mut it) = st.interaction.take() else { return Ok(()) };
         let mut direct = std::mem::take(&mut it.preview_commands);
         let Some(preview) = it.preview.take().or_else(|| (!direct.is_empty()).then(|| direct.remove(0))) else {
+            it.note_not_kept();
             st.history.follow_current(&st.doc);
             st.history.join_swatch_edits(it.swatch_edits);
             return Ok(());
@@ -2324,22 +2358,18 @@ impl Session {
         let perspective_again = it.perspective_again.take();
         let plane_placed = it.plane_placed;
         let repeater_last = it.repeater_last.take();
-        let copy = preview.1.get("copy").and_then(Value::as_bool).unwrap_or(false);
-        // Alt pressed or released during a move drag (of objects, of ruler guides or in perspective)
-        // turns it into a copy or back: name it for what it did in the end.
-        match (it.label.as_str(), preview.0.as_str(), copy) {
+        // Alt pressed or released during a drag of objects, of objects in perspective, of ruler guides
+        // or of a width point's center turns a move into a copy or back: name it for what it did in
+        // the end.
+        match (it.label.as_str(), preview.0.as_str(), previews_copy(&preview.0, &preview.1)) {
             ("Move", "object.transform", true) => it.label = "Copy".into(),
             ("Copy", "object.transform", false) => it.label = "Move".into(),
-            ("Move Guide", "guide.move", true) => it.label = "Copy Guide".into(),
-            ("Copy Guide", "guide.move", false) => it.label = "Move Guide".into(),
             ("Move in Perspective", "perspective.move", true) => it.label = "Copy in Perspective".into(),
             ("Copy in Perspective", "perspective.move", false) => it.label = "Move in Perspective".into(),
-            _ => {}
-        }
-        // The same for a drag of a width point's center with the Width tool.
-        match (it.label.as_str(), preview.0.as_str()) {
-            ("Width Point", "stroke.widthPoint.copy") => it.label = "Copy Width Point".into(),
-            ("Copy Width Point", "stroke.widthPoint.set") => it.label = "Width Point".into(),
+            ("Move Guide", "guide.move", true) => it.label = "Copy Guide".into(),
+            ("Copy Guide", "guide.move", false) => it.label = "Move Guide".into(),
+            ("Width Point", "stroke.widthPoint.copy", _) => it.label = "Copy Width Point".into(),
+            ("Copy Width Point", "stroke.widthPoint.set", _) => it.label = "Width Point".into(),
             _ => {}
         }
         // A preview that left the document as it was records no Transform Again either (as
@@ -2988,6 +3018,14 @@ fn take_changed_paints(
     if left.inherited != *inherited {
         target.inherited = *inherited;
     }
+}
+
+/// Whether command `id` with `params`, previewed by a drag, leaves what it drags in place and adds a
+/// copy: `copy`, `objects` of a perspective plane's move, or the Width tool's own copy command.
+pub(crate) fn previews_copy(id: &str, params: &Value) -> bool {
+    id == "stroke.widthPoint.copy"
+        || params.get("copy").and_then(Value::as_bool) == Some(true)
+        || (id == "perspective.plane.move" && params.get("objects").and_then(Value::as_str) == Some("copy"))
 }
 
 /// Commands that can run on the drawing on show. Place adds art to the baseline. The `file.save*`

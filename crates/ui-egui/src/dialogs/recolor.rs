@@ -2795,11 +2795,12 @@ fn channels(mode: ColorPanelMode) -> &'static [(&'static str, f64, f64, ChannelU
     }
 }
 
-/// `c`'s values in `mode` (HSB °/%/% and RGB 0 to 255 of the working RGB, CMYK %, Lab L*a*b*).
+/// `c`'s values in `mode` (HSB °/%/% and RGB 0 to 255 of the working RGB, CMYK % through the color settings, Lab
+/// L*a*b*).
 fn values_in(mode: ColorPanelMode, c: &Color) -> Vec<f32> {
     match mode {
         ColorPanelMode::RgbSliders => working_rgb(c).iter().map(|v| (v * 255.0).clamp(0.0, 255.0)).collect(),
-        ColorPanelMode::CmykSliders => c.to_cmyk().iter().map(|v| v * 100.0).collect(),
+        ColorPanelMode::CmykSliders => c.inks().iter().map(|v| v * 100.0).collect(),
         ColorPanelMode::LabSliders => {
             let l = c.to_lab();
             vec![l.l, l.a, l.b]
@@ -3460,7 +3461,7 @@ fn added_color(base: Option<Color>, h: f32, t: f32, segmented: bool, radius: Dis
         DiscRadius::Brightness => [h, s, t],
         _ => [h, t, v],
     };
-    Color::from_display_rgb_in(hsb_to_rgb(hsb), base.map_or(Model::Rgb, |b| b.model()))
+    base.unwrap_or(Color::BLACK).changed_to(hsb_to_rgb(hsb))
 }
 
 /// Add new color `c` as a row with no current colors, marked `added`, after the others. Returns
@@ -3701,7 +3702,7 @@ fn apply_rule(rows: &mut [Value], rule: Harmony, base: usize, b: Color, active: 
     let order = std::iter::once(base).chain(active.iter().copied().filter(|i| *i != base));
     for (n, i) in order.enumerate() {
         let old = to_color(&rows[i]).unwrap_or(b);
-        let c = keep_model(old, colors[n % colors.len()]);
+        let c = colors[n % colors.len()].in_model_separated(old.model());
         if key(&c) != rows[i]["to"] {
             set_to(&mut rows[i], &c);
         }
@@ -4566,6 +4567,22 @@ mod tests {
         let mut r = rows();
         apply_rule(&mut r, Harmony::Triad, 0, Color::rgb(1.0, 0.0, 0.0), &[0, 1, 2]);
         assert_eq!([&r[0]["to"], &r[1]["to"], &r[2]["to"]], ["rgb 255 0 0", "rgb 0 255 0", "rgb 0 0 255"]);
+    }
+
+    /// The CMYK sliders and a harmony rule on a CMYK row give an RGB color the inks of the color settings; a CMYK color
+    /// shows its own.
+    #[test]
+    fn rgb_colors_take_the_inks_of_the_color_settings() {
+        let shown = |c: Color| values_in(ColorPanelMode::CmykSliders, &c);
+        let green = Color::rgb(0.0, 1.0, 0.0);
+        assert_ne!(green.separated(), keep_model(Color::cmyk(0.0, 0.0, 0.0, 1.0), green), "not by the profile-free formula");
+        assert_eq!(shown(green), green.inks().map(|v| v * 100.0));
+        assert_eq!(shown(Color::cmyk(0.5, 0.25, 0.0, 1.0)), [50.0, 25.0, 0.0, 100.0]);
+        let mut r = rows();
+        r[1]["to"] = json!("cmyk 0 0 0 100");
+        apply_rule(&mut r, Harmony::Triad, 0, Color::rgb(1.0, 0.0, 0.0), &[0, 1, 2]);
+        assert_eq!(r[1]["to"], key(&green.separated()));
+        assert_eq!(r[2]["to"], "rgb 0 0 255");
     }
 
     /// The base color is the row marked `base`, else the first row shown; Set As Base Color moves the

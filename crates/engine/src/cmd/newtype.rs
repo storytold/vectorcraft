@@ -5,7 +5,7 @@
 //! [Formatting type](https://web.archive.org/web/20250805212800/https://helpx.adobe.com/illustrator/using/formatting-type.html)).
 //!
 //! A document keeps them while it is open ([`crate::DocState::new_type_attrs`]) as the attributes
-//! that differ from what new type has without them. They are no part of the document: not saved, no
+//! that differed from what new type has without them when they were chosen. They are no part of the document: not saved, no
 //! undo step, and the revision stays. A canceled preview or undo scope puts them back.
 
 use std::sync::Arc;
@@ -35,7 +35,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         "Character Settings for New Type",
         [],
         None,
-        "{reset?: bool = false (first go back to [Normal Character Style]), …character settings of text.setRangeStyle} choose the character settings the Type tools give new type in the active document, what the Character and OpenType panels, the Control panel and the font menus do with no type selected; settings left out stay as chosen, and with none given nothing changes. id, start, end, story, keepLineGap, fill, stroke, keepModel, strokeWidth, strokeOptions, kerningBefore and glyphAlternate are refused. Kept until the document closes: not saved, not undoable. text.create takes them only from its own `attrs` → {attrs: {name: value} (the settings that differ from [Normal Character Style], as text.create and charStyle.new take them), fontChanged?: bool (with font: whether new type was set in another family before), warning?: text (the font or style set isn't available: new type is drawn in the fallback font or the family's closest style)}",
+        "{reset?: bool = false (first go back to [Normal Character Style] with the charAttrs of [Normal Paragraph Style] over it), …character settings of text.setRangeStyle} choose the character settings the Type tools give new type in the active document, what the Character and OpenType panels, the Control panel and the font menus do with no type selected; settings left out stay as chosen, and with none given nothing changes. id, start, end, story, keepLineGap, fill, stroke, keepModel, strokeWidth, strokeOptions, kerningBefore and glyphAlternate are refused. Kept until the document closes: not saved, not undoable. text.create takes them only from its own `attrs` → {attrs: {name: value} (the settings chosen, less a value that those two styles gave already when it was chosen; a setting stays when a style later gives the same value, until another value is chosen for it or `reset`; as text.create and charStyle.new take them), fontChanged?: bool (with font: whether new type was set in another family before), warning?: text (the font or style set isn't available: new type is drawn in the fallback font or the family's closest style)}",
         has_doc,
         set
     )]
@@ -45,7 +45,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
 fn plain(s: &Session) -> Result<CharStyle> {
     let mut style = super::create::new_type_style(s, &json!({}), ID)?;
     if !super::create::normal_sets_char_align(s) {
-        style.char_align = super::create::default_char_align(s);
+        style.char_align = super::create::interface_char_align(s);
     }
     Ok(style)
 }
@@ -70,11 +70,12 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let plain = plain(s)?;
     let before = with_stored_char_attrs(&plain, &chosen, ID)?;
+    let kept = if reset { Arc::default() } else { chosen.clone() };
     let mut style = if reset { plain.clone() } else { before.clone() };
     // New type is made at its own size: its points are the document's.
     change.localize(&TextObject::point(Point::ZERO, "", style.clone()), ID)?;
     change.apply(&mut style);
-    let attrs = differing(&style, &plain);
+    let attrs = settings(&style, &plain, &kept);
     let mut out = json!({ "attrs": attrs });
     if given(p, "font").is_some() {
         out["fontChanged"] = json!(!super::textedit::same_family(&before, &style));
@@ -122,12 +123,15 @@ pub(crate) fn choosing_steps(id: &str, p: &Value) -> Vec<usize> {
     steps.filter(|(_, step)| step.get("command").is_some_and(|c| c == ID)).map(|(i, _)| i).collect()
 }
 
-/// The attributes of `style` that differ from `plain`'s, with the whole face when any of it does.
-fn differing(style: &CharStyle, plain: &CharStyle) -> Map<String, Value> {
+/// The attributes of `style` that differ from `plain`'s, and those that still have the value `chosen`
+/// holds, which a style can have been given since. A face is taken whole.
+fn settings(style: &CharStyle, plain: &CharStyle, chosen: &Map<String, Value>) -> Map<String, Value> {
     let (attrs, plain) = (char_attrs(style), char_attrs(plain));
     let differs = |k: &str| attrs.get(k) != plain.get(k);
-    let face = FACE.iter().any(|k| differs(k));
-    attrs.iter().filter(|(k, _)| differs(k) || (face && FACE.contains(&k.as_str()))).map(|(k, v)| (k.clone(), v.clone())).collect()
+    let stays = |k: &str| chosen.get(k).is_some_and(|v| attrs.get(k) == Some(v));
+    let face = FACE.iter().any(|k| differs(k)) || FACE.iter().all(|k| stays(k));
+    let taken = |k: &str| if FACE.contains(&k) { face } else { differs(k) || stays(k) };
+    attrs.iter().filter(|(k, _)| taken(k)).map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
 impl Session {

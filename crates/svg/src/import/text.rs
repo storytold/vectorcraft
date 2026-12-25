@@ -2150,7 +2150,8 @@ pub(super) fn size_scale(t: &TextObject, xf: Affine) -> f64 {
 
 /// Make text space `k` times larger and the transform `1 / k` times smaller, so the type draws
 /// the same at `k` times its size (and leading, baseline shift, indents, character strokes and
-/// path): the size the Character panel shows is the size it draws at.
+/// path): the size the Character panel shows is the size it draws at. The character strokes'
+/// numbers, now at their last scale, are kept within the ranges a document takes.
 pub(super) fn fold_scale(t: &mut TextObject, k: f64) {
     // The indents that put lines on their own anchors ([`place`], [`keep_reader_anchors`]).
     for p in std::iter::once(&mut t.para).chain(&mut t.paras) {
@@ -2164,6 +2165,7 @@ pub(super) fn fold_scale(t: &mut TextObject, k: f64) {
         st.baseline_shift *= k;
     }
     t.scale_char_strokes(k);
+    t.runs.iter_mut().for_each(|r| r.style.keep_stroke_in_range());
     let up = Affine::scale(k);
     match &mut t.kind {
         TextKind::OnPath { path, .. } | TextKind::Area { frame: path } => path.transform(up),
