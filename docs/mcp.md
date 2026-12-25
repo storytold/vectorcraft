@@ -22739,8 +22739,9 @@ The Type tool and a script's `app.paste()` run `text.paste {id, start?, end?, cl
 of bytes `start` (default 0) to `end` (default the end of the text) of the text of `id`, so without both it replaces
 the whole text, with `clear` as in `text.editRange`, and `swatchConflict` and
 `profileMismatch` as in `edit.paste`. In threaded text, a pasted paragraph also joins the paragraph's part in the frame
-before or after `id`, unless `clear` takes that text out. A recorded step pastes the characters copied last when it
-plays. It is an error when the clipboard holds no characters copied from type.
+before or after `id`, unless `clear` takes that text out. As with `text.editRange`, characters that the paste moves into
+another paragraph take the character attributes (`charAttrs`) of that paragraph's style. A recorded step pastes
+the characters copied last when it plays. It is an error when the clipboard holds no characters copied from type.
 
 `text.editRange` takes the same: `paras`, one saved paragraph style object for each paragraph the new text is in, and
 `ruby`, the object's whole ruby after the edit. Without them, the paragraphs and ruby of the object follow the edit.

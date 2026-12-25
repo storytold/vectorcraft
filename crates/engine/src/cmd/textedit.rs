@@ -420,10 +420,13 @@ fn paste_type(s: &mut Session, p: &Value) -> Result<Value> {
             // included, which are registered once the paste is done.
             let _fonts = (!d.composite_fonts.is_empty()).then(|| FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
             clear_text(d, &clear)?;
+            let type_styles = TypeStyles::of(d);
             let t = text_mut(d, id).ok_or(EngineError::NoNode(id))?;
             t.first_para_continues = first_continues;
             let f = t.fragment_from_document_at(f, if a == b { a.saturating_sub(1) } else { a });
+            let around = edit::ParagraphEdit::of(t, a, b);
             let caret = edit::paste_range(t, a, b, &f, continues);
+            around.follow(t, caret, f.runs.is_empty(), &type_styles);
             added.set(imported.added > 0);
             refresh_bounds(t);
             Ok((caret, imported))
