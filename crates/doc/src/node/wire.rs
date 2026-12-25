@@ -549,6 +549,7 @@ impl From<NodeWire> for Node {
             baked_stroke_lobes: false,
             design_mask_link: None,
             mask_copied_whole: None,
+            drawn_object: false,
             mesh_grid: None,
             expanded_mesh_session: None,
             mask: w.mask,

@@ -1052,6 +1052,15 @@ fn lerp_stroke(
         o.profile = prepare_stroke_profile(x, y, closure).map(|p| p.at(t));
         o.profile_start = 0.0;
     }
+    // A brushed key without a width profile counts as an even one beside a key whose brush follows
+    // its profile, so the brush widens gradually over the steps. One with pen samples doesn't, as its
+    // brush can take its size from them.
+    let keys = [x, y];
+    let sampled = |s: &StrokeLayer| s.pressure.is_some() || s.tilt.is_some() || s.bearing.is_some() || s.rotation.is_some() || s.wheel.is_some();
+    let even = |s: &StrokeLayer| s.profile.is_none() && !sampled(s);
+    if keys.iter().all(|s| s.brush.is_some() && (s.brush_uses_width_profile || even(s))) {
+        o.brush_uses_width_profile = o.profile.is_some() && keys.iter().any(|s| s.brush_uses_width_profile);
+    }
     o.pressure = lerp_pressure(x.pressure.as_ref(), y.pressure.as_ref(), t, fractions);
     o.tilt = lerp_pressure(x.tilt.as_ref(), y.tilt.as_ref(), t, fractions);
     o.bearing = lerp_angle(x.bearing.as_ref(), y.bearing.as_ref(), t, fractions);
@@ -1334,9 +1343,11 @@ fn blends_edges(x: &StrokeLayer, y: &StrokeLayer) -> bool {
 }
 
 /// Whether `ap` or a fill or stroke of it has effects. Those of an object or a fill can read the
-/// object's top stroke, which would be only part of a stroke that a step draws as two.
+/// object's top stroke, which would be only part of a stroke that a step draws as two. The ones that
+/// Don't Fill Open Paths gives a fill ([`crate::open_fills::is_part_effect`]) read no stroke.
 fn has_effects(ap: &Appearance) -> bool {
-    !ap.effects.is_empty() || ap.items.iter().any(|item| !item.effects().is_empty())
+    let reads = |e: &crate::Effect| !crate::open_fills::is_part_effect(&e.id);
+    !ap.effects.is_empty() || ap.items.iter().any(|item| item.effects().iter().any(reads))
 }
 
 /// How far stroke `s` of a closed path reaches inside and outside the path, before its width
@@ -2443,7 +2454,7 @@ fn miter_ratios(sp: &SubPath) -> Vec<Option<f64>> {
         let (back, ahead) = (back?, ahead?);
         // The sine of half the angle between the two sides.
         let sine = ((1.0 - back.dot(ahead) / (back.hypot() * ahead.hypot())) / 2.0).max(0.0).sqrt();
-        (sine > 1e-9).then(|| 1.0 / sine)
+        (sine > 1e-9).then_some(1.0 / sine)
     };
     back.into_iter().zip(ahead).map(ratio).collect()
 }
@@ -4822,15 +4833,16 @@ pub(crate) fn point_pair_pad(a: &Arc<Node>, b: &Arc<Node>, symbols: Option<&crat
     point_pair_reach_with(a, b, symbols, (0.0, false), &Node::geometric_bounds).1
 }
 
-/// Combine measured keys, interpolated point strokes, and a spine in the same measuring frame.
+/// Combine measured keys, interpolated point strokes, and a spine in the same measuring frame. The paint
+/// of the keys reaches `outset` past them there.
 pub(crate) fn visual_bounds(
     keys: &[Arc<Node>],
     spine: Option<Rect>,
     bounds: Option<Rect>,
+    mut outset: f64,
     symbols: Option<&crate::SymbolBoxes>,
     measure: impl Fn(&Node) -> Option<Rect>,
 ) -> Option<Rect> {
-    let mut outset = crate::live::max_outset(keys, symbols);
     let bounds = keys.windows(2).fold(bounds, |acc, pair| {
         let (reach, pad) = point_pair_reach_with(&pair[0], &pair[1], symbols, (0.0, false), &measure);
         outset = outset.max(pad);
@@ -5533,6 +5545,7 @@ impl Lerp {
             keep_contents_sides(&mut appearance, &a.appearance, &b.appearance, tc);
         }
         self.place_stroke_edges(&mut appearance, tc, &n);
+        crate::open_fills::settle_step(&mut appearance, &n);
         n.appearance = appearance.into();
         n.opacity = lerp_f32(a.opacity, b.opacity, tc as f32);
         n.blend = base.blend;
@@ -9606,6 +9619,17 @@ mod tests {
         let pair = Lerp::new(&group, &other, (None, None));
         let plain = pair.at(0.25);
         assert_eq!(pair.with_stroke_edges(true).at(0.25), plain, "a group with an effect follows the plain rule");
+        // Don't Fill Open Paths limits a group's fill to closed subpaths, which reads no stroke.
+        let limited = |n: &Node, id: u64| {
+            let mut group = Node::new(NodeId(id), NodeKind::Group { children: vec![Arc::new(n.clone())], clip: false });
+            group.appearance.set_fill(Paint::solid(Color::WHITE));
+            let closed = crate::Effect { id: crate::open_fills::CLOSED_PARTS.into(), params: serde_json::Value::Null, visible: true };
+            group.appearance.fill_mut().unwrap().effects.push(closed);
+            group
+        };
+        let step = Lerp::new(&limited(&inside, 3), &limited(&outside, 4), (None, None)).with_stroke_edges(true).at(0.25);
+        let rows = stroke_rows(&step.children().unwrap()[0]);
+        assert_eq!(rows, [(StrokeAlign::Inside, 3.0), (StrokeAlign::Center, 4.0)], "groups whose fills paint closed subpaths");
         let shorter = restroked(inside.clone(), |s| s.profile = Some(detailed(128)));
         let step = Lerp::new(&shorter, &outside, (None, None)).with_stroke_edges(true).at(0.25);
         assert_eq!(stroke_rows(&step), [(StrokeAlign::Inside, 3.0), (StrokeAlign::Center, 4.0)], "a width profile of 128 points");
@@ -10601,6 +10625,32 @@ mod tests {
         let key_turn = arc_fraction(&closed.path_data().unwrap().subpaths[0], segments);
         let step_turn = arc_fraction(&step.path_data().unwrap().subpaths[0], segments);
         assert!((rotation.unwrapped_at(step_turn) - degrees * key_turn).abs() < 1.2, "{rotation:?}");
+    }
+
+    /// Every step between a brushed stroke that follows its width profile and one without a profile
+    /// follows the profile it is given; beside a profile the brush leaves unused, or a stroke with pen
+    /// samples, each step does as the nearer key.
+    #[test]
+    fn a_brushs_width_profile_fades_over_the_steps() {
+        let mut wide = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        wide.brush = Some("3 pt. Round".into());
+        let even = wide.clone();
+        wide.set_width_profile(Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 3.0, 3.0), (1.0, 1.0, 1.0)] }));
+        let unused = StrokeLayer { brush_uses_width_profile: false, ..wide.clone() };
+        let pressed = StrokeLayer { pressure: Some(PressureProfile { points: vec![(0.0, 0.0), (1.0, 1.0)] }), ..even.clone() };
+        let step = |x: &StrokeLayer, y: &StrokeLayer, t: f64| {
+            let mut o = if t < 0.5 { x } else { y }.clone();
+            lerp_stroke(&mut o, x, y, t, (StrokeClosure::Open, StrokeClosure::Open), (None, None), None);
+            o
+        };
+        for (t, widest) in [(0.25, 2.5), (0.75, 1.5)] {
+            let o = step(&wide, &even, t);
+            assert!(o.brush_uses_width_profile, "the step at {t}");
+            assert!((o.profile.as_ref().unwrap().at(0.5).0 - widest).abs() < 1e-9, "{:?}", o.profile);
+            for (what, other) in [("an unused profile", &unused), ("pen samples", &pressed)] {
+                assert_eq!(step(&wide, other, t).brush_uses_width_profile, t < 0.5, "beside {what} at {t}");
+            }
+        }
     }
 
     /// A sample on a straight recording in the folded contour can be needed in the step.
@@ -12747,6 +12797,7 @@ mod tests {
         for (b, t) in [(&flipped, 0.5), (&mirror, 0.5), (&mirror, 0.45)] {
             let got = Lerp::new(&a, b, (None, None)).at(t).image_corners().unwrap();
             let near = (if t < 0.5 { &a } else { b }).image_corners().unwrap();
+            // test-lint: allow all-unguarded image_corners gives [Point; 4]
             assert!(got.iter().zip(near).all(|(g, w)| g.distance(w) < 1e-9), "{t}: {got:?} against {near:?}");
         }
         // Toward an image whose transform has no height, neither the step's corners nor the
@@ -13369,6 +13420,7 @@ mod tests {
                 let mut path = spine.clone();
                 assert_eq!(spread_anchors(&mut path, k), None, "closed {closed}, {k} keys");
                 assert_eq!(path, spine);
+                assert_eq!(path.subpaths[0].anchors.len(), 3);
                 assert!(path.subpaths[0].anchors.iter().all(|a| a.p.x.is_finite() && a.h_in.x.is_finite() && a.h_out.x.is_finite()));
             }
         }
@@ -13399,6 +13451,7 @@ mod tests {
                 let e = BlendEase { kind, ramp };
                 assert_eq!((e.apply(0.0), e.apply(1.0)), (0.0, 1.0));
                 let ys: Vec<f64> = (0..=100).map(|i| e.apply(i as f64 / 100.0)).collect();
+                // test-lint: allow all-unguarded ys holds the 101 values of the range above
                 assert!(ys.windows(2).all(|w| w[0] <= w[1]));
                 assert_eq!(e.apply(f64::NAN), 0.0);
                 if ramp == 0.0 {

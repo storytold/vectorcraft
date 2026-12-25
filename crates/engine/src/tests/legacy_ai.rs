@@ -217,6 +217,7 @@ fn transparency_and_appearances_are_written_as_plain_art_and_type_as_text() {
     assert!(!text.contains(" Xy\n"), "{text}");
     s.execute("document.open", &json!({"name": "t.ai", "dataBase64": r["dataBase64"]})).unwrap();
     let d = &s.doc().unwrap().doc;
+    assert_eq!(d.layers.len(), 1);
     assert!(d.layers.iter().all(|l| l.children().is_some_and(|c| !c.is_empty())));
     let mut opaque = true;
     d.walk(|n| opaque &= n.opacity == 1.0);
@@ -293,6 +294,7 @@ fn art_under_transparent_art_stays_in_its_own_layer() {
     s.execute("document.open", &json!({"name": "t.ai", "dataBase64": r["dataBase64"]})).unwrap();
     let d = &s.doc().unwrap().doc;
     assert_eq!(layer_names(d), ["Layer 1", "Shade"]);
+    // test-lint: allow all-unguarded the names of the two layers are asserted above
     assert!(d.layers.iter().all(|l| l.children().is_some_and(|c| c.len() == 1)), "{:?}", d.layers);
 }
 
@@ -879,6 +881,7 @@ fn a_clipped_or_flattened_image_is_written_as_the_specification_shows_it() {
         assert!(lines[at].starts_with("[ ") && lines[at].contains(" ] 0 0 "), "{}", lines[at]);
         let end = at + lines[at..].iter().position(|l| *l == "%AI5_EndRaster").unwrap();
         let (last, full) = lines[at + 1..end].split_last().unwrap();
+        assert!(!full.is_empty(), "{layer}");
         assert!(full.iter().all(|l| l.len() == 61) && (2..=61).contains(&last.len()), "{layer}");
         assert_eq!(lines[end + 1], "F", "{layer}");
         assert!(text.contains("\nW\nn\n%AI5_File:\n") && text.contains("\n%AI5_EndRaster\nF\nQ\nLB\n%AI5_EndLayer--\n"), "{text}");
@@ -1096,6 +1099,7 @@ fn colorized_grayscale_image_pattern_keeps_its_colors_in_legacy_ai() {
     s.execute("document.open", &json!({"name": "t.ai", "dataBase64": r["dataBase64"]})).unwrap();
     let after: Vec<[u8; 3]> = points.iter().map(|&(x, y)| colour_at(&s.doc().unwrap().doc, x, y)).collect();
     for (a, b) in before.iter().zip(&after) {
+        // test-lint: allow all-unguarded `colour_at` gives a `[u8; 3]`, never empty
         assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 3), "before {before:?} after {after:?}");
     }
     // The tile's pixels are black or white: its images are written as image masks, not flattened.
@@ -1140,6 +1144,7 @@ fn an_opaque_image_pattern_is_written_as_its_tiles() {
     s.execute("document.open", &json!({"name": "t.ai", "dataBase64": r["dataBase64"]})).unwrap();
     let after: Vec<[u8; 3]> = points.iter().map(|&(x, y)| colour_at(&s.doc().unwrap().doc, x, y)).collect();
     for (a, b) in before.iter().zip(&after) {
+        // test-lint: allow all-unguarded `colour_at` gives a `[u8; 3]`, never empty
         assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 3), "before {before:?} after {after:?}");
     }
 }
@@ -1183,6 +1188,7 @@ fn only_the_transparent_image_pattern_fill_of_a_shape_is_flattened() {
     s.execute("document.open", &json!({"name": "t.ai", "dataBase64": r["dataBase64"]})).unwrap();
     let after: Vec<[u8; 3]> = points.iter().map(|&(x, y)| colour_at(&s.doc().unwrap().doc, x, y)).collect();
     for (a, b) in before.iter().zip(&after) {
+        // test-lint: allow all-unguarded `colour_at` gives a `[u8; 3]`, never empty
         assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 3), "before {before:?} after {after:?}");
     }
 }
@@ -1290,6 +1296,7 @@ fn pdf13_flattens_see_through_pattern_tile_images() {
     let page = vectorcraft_pdf::import(&bytes).unwrap();
     let after = [colour_at(&page, 72.0, 72.0), colour_at(&page, 88.0, 72.0)];
     for (a, b) in before.iter().zip(after) {
+        // test-lint: allow all-unguarded `colour_at` gives a `[u8; 3]`, never empty
         assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 4), "before {before:?} after {after:?}");
     }
 }
@@ -1303,6 +1310,7 @@ fn pdf13_flattens_colorized_pattern_tile_images() {
     let page = vectorcraft_pdf::import(&bytes).unwrap();
     let after = [colour_at(&page, 72.0, 72.0), colour_at(&page, 88.0, 72.0)];
     for (a, b) in before.iter().zip(after) {
+        // test-lint: allow all-unguarded `colour_at` gives a `[u8; 3]`, never empty
         assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 4), "before {before:?} after {after:?}");
     }
 }
@@ -1316,6 +1324,7 @@ fn eps_level3_writes_see_through_pattern_tile_images() {
     let page = &s.doc().unwrap().doc;
     let after = [colour_at(page, 72.0, 72.0), colour_at(page, 88.0, 72.0)];
     for (a, b) in before.iter().zip(after) {
+        // test-lint: allow all-unguarded `colour_at` gives a `[u8; 3]`, never empty
         assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 4), "before {before:?} after {after:?}");
     }
 }
@@ -1328,6 +1337,7 @@ fn eps_writes_colorized_pattern_tile_images_in_their_colors() {
     s.execute("document.open", &json!({"name": "p.eps", "dataBase64": r["dataBase64"], "editingData": false})).unwrap();
     let after = [colour_at(&s.doc().unwrap().doc, 72.0, 72.0), colour_at(&s.doc().unwrap().doc, 88.0, 72.0)];
     for (a, b) in before.iter().zip(after) {
+        // test-lint: allow all-unguarded `colour_at` gives a `[u8; 3]`, never empty
         assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 4), "before {before:?} after {after:?}");
     }
 }

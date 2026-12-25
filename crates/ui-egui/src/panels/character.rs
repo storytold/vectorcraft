@@ -152,7 +152,7 @@ fn first_selected_text_node(app: &VectorcraftApp) -> Option<&vectorcraft_doc::No
     first_selected_text_node_in(&st.doc, &st.selection)
 }
 
-pub(super) fn first_selected_text_node_in<'a>(doc: &'a Document, selection: &Selection) -> Option<&'a vectorcraft_doc::Node> {
+pub(crate) fn first_selected_text_node_in<'a>(doc: &'a Document, selection: &Selection) -> Option<&'a vectorcraft_doc::Node> {
     for node in selection.objects.iter().filter_map(|id| doc.node(*id)) {
         let mut text = None;
         node.walk(&mut |n| {

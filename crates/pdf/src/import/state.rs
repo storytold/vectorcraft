@@ -19,6 +19,9 @@ pub(super) enum FrameKind {
     /// A clip of a `.ai` page that covers the artboard. Art past the artboard opens there, so the
     /// clip is kept round the art it cuts ([`Builder::pop_covering`]).
     Covering(Box<(BezPath, FillRule)>),
+    /// A clip to the path of the clip right around it, which cuts nothing more. An unpainted path
+    /// when nothing is drawn in it ([`crate::unpainted`]).
+    Repeated(Box<(BezPath, FillRule)>),
     Group {
         opacity: f32,
         blend: BlendMode,
@@ -101,6 +104,7 @@ pub(super) struct Saved {
     pub(super) mask: Option<Arc<MaskSpec>>,
     pub(super) page: Rect,
     pub(super) type3_run: Option<Type3Run>,
+    pub(super) clip_pair: crate::unpainted::ClipPair,
 }
 
 pub(super) struct Builder<'p> {
@@ -116,9 +120,13 @@ pub(super) struct Builder<'p> {
     pub(super) page_boxes: Vec<Rect>,
     /// The area the interpreter draws ([`Builder::place_page`]).
     pub(super) view: Rect,
+    /// The area where the art read now can show: that of the page, or the cell of a pattern.
+    pub(super) seen: Rect,
     /// For each clip open now, the area it and those around it leave of `view`, and whether it is a
     /// clip to one of `page_boxes`, which has no frame.
     pub(super) clips: Vec<(Rect, bool)>,
+    /// Finds the unpainted paths among the clips.
+    pub(super) clip_pair: crate::unpainted::ClipPair,
     /// Several pages are read. Each page of a file with several artboards also draws the art of
     /// its neighbors.
     pub(super) shared_pages: bool,
@@ -145,11 +153,17 @@ pub(super) struct Builder<'p> {
     /// ([`Builder::hold_stroke`]), a boundary of stroke passes ([`Builder::end_fills`]) or
     /// anything else drawn ([`Builder::flush_text`]).
     pub(super) lost: Option<crate::import_text::LostFills>,
+    /// The glyphs filled last, for a see-through stroke pass over them, until anything else is
+    /// drawn ([`Builder::flush_text`]).
+    pub(super) fill_pass: crate::import_text::FillPass,
     pub(super) text_as: TextAs,
     /// Fonts the file embeds are kept (ImportOptions::embedded_fonts).
     pub(super) embedded_fonts: bool,
     pub(super) actual: super::actual_text::ActualText,
     pub(super) images: HashMap<String, ImageBlob>,
+    /// The images made for the transfer functions of masks, and how many functions are left to read.
+    pub(super) mapped_images: crate::import_transfer::MappedImages,
+    pub(super) transfers_left: usize,
     pub(super) image_keys: HashMap<u128, (String, u32, u32)>,
     /// The scale factors of each decoded raster by its key: drawn again, it is placed from them
     /// without its pixels being decoded and converted again.
@@ -177,6 +191,8 @@ pub(super) struct Builder<'p> {
     pub(super) fonts: FontNames,
     pub(super) font_names: HashMap<u128, FontInfo>,
     pub(super) families: Option<Families>,
+    /// Families from loaded and installed fonts, used to interpret embedded font names.
+    pub(super) installed_families: Option<Families>,
     pub(super) missing_fonts: Vec<String>,
     /// The glyphs drawn in fonts the file carries for families that aren't available, for the
     /// fonts kept with the document ([`crate::import_fonts`]).
@@ -236,6 +252,8 @@ pub(super) struct Builder<'p> {
     pub(super) last_fill: Option<(NodeId, BezPath)>,
     /// What each line of type made tells beyond its text object ([`crate::import_lines`]).
     pub(super) lines: HashMap<NodeId, LineFacts>,
+    /// Which page each object is on, and which are clipped to it.
+    pub(super) pages: crate::import_lines::PageArt,
 }
 
 pub(super) fn blend(b: craft::pdf::interpret::BlendMode) -> BlendMode {
@@ -377,11 +395,21 @@ fn dash_in_range(dash: Dash) -> Option<Dash> {
     in_range(&offset).then_some(Dash { pattern, offset, ..dash })
 }
 
-/// The stroke `p` draws type with in `paint` at `scale`: width, cap, join, miter limit and dashes
-/// as [`stroke_layer`] takes them (#7741).
-pub(super) fn type_stroke(paint: Paint, p: &StrokeProps, scale: f64) -> TypeStroke {
-    let st = stroke_layer(paint, 1.0, p, scale);
-    TypeStroke { paint: st.paint, width: st.width, cap: st.cap, join: st.join, miter_limit: st.miter_limit, dash: st.dash }
+/// Does `a` draw a circle as a circle, its axes within a fifth of a percent of each other?
+fn keeps_circles(a: Affine) -> bool {
+    let [a, b, c, d, ..] = a.as_coeffs();
+    // The sum and the difference of the ellipse's axes, in either order.
+    let (p, q) = ((a + d).hypot(b - c), (a - d).hypot(b + c));
+    p.min(q) <= p.max(q) * 1e-3
+}
+
+/// The stroke `p` draws type with in `paint` under `ctm` (user space to the document): width, cap,
+/// join, miter limit and dashes as [`stroke_layer`] takes them (#7741). A hairline has device
+/// width, the same in every direction.
+pub(super) fn type_stroke(paint: Paint, p: &StrokeProps, ctm: Affine) -> TypeStroke {
+    let st = stroke_layer(paint, 1.0, p, mean_scale(ctm));
+    let round_pen = p.line_width == 0.0 || keeps_circles(ctm);
+    TypeStroke { paint: st.paint, width: st.width, cap: st.cap, join: st.join, miter_limit: st.miter_limit, dash: st.dash, round_pen }
 }
 
 /// The most entries of a dash array kept (an even count keeps it a pattern of dashes and gaps).

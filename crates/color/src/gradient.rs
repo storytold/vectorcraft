@@ -1566,6 +1566,29 @@ impl GradientGeom {
         }))
     }
 
+    /// The linear gradient closest to a file's shading between two circles (center and radius, the
+    /// start circle first) on a narrow cone, for one that extends (`extend`: before the start, past
+    /// the end) past the smaller circle, on to the tip of the cone. A radial gradient's focal point
+    /// stays inside its extent, so it would give that tip the color of the larger circle. This one
+    /// runs between the points where the circles' trailing edges cross the line through their
+    /// centers: on that line its colors are the shading's, and away from it they are the further
+    /// off the wider the cone. `None` for any other shading, among them one that doesn't extend
+    /// past its end circle and has the smaller circle at its start: inside the end circle it shows
+    /// the circles' leading edges.
+    pub fn along_cone(start: (Point, f64), end: (Point, f64), extend: [bool; 2]) -> Option<GradientGeom> {
+        // The most the radii may differ, as a part of the distance between the centers: the sides
+        // of the cone then meet at 60 degrees or less.
+        const NARROW: f64 = 0.5;
+        let ((c0, r0), (c1, r1)) = (start, end);
+        let tip = extend[1] && (r0 > r1 || extend[0]);
+        let d = (c1 - c0).hypot();
+        if !tip || r0.min(r1) <= 1e-9 || !d.is_finite() || d < 1e-9 || (r1 - r0).abs() > d * NARROW {
+            return None;
+        }
+        let u = (c1 - c0) / d;
+        Some(GradientGeom { start: c0 - u * r0, end: c1 - u * r1, aspect: 1.0, focal: None })
+    }
+
     /// The map that squashes a radial gradient's circle (centre `start`, radius the vector's
     /// length) into its extent ellipse: by `aspect` across the vector, about the centre.
     pub fn radial_squash(&self) -> Affine {

@@ -200,6 +200,20 @@ fn an_object_its_effect_leaves_nothing_of_is_an_operand_without_area() {
     assert_area(area_of(&mut s, "unite"), 10_000.0);
 }
 
+/// A group with a Pathfinder effect around a Shaper group that has one too and shows no face draws
+/// nothing: Intersect leaves it out, original shapes included.
+#[test]
+fn a_shaper_group_without_a_face_takes_no_part() {
+    let mut s = session();
+    let originals = bar(&mut s, 0.0, 100.0, red());
+    let shaper = group(&mut s, &[originals], "pathfinder.add");
+    edit(&mut s, shaper, |n| n.extras_mut().shaper = Some(Box::default()));
+    let around = group(&mut s, &[shaper], "pathfinder.add");
+    let (a, b) = (bar(&mut s, 100.0, 200.0, yellow()), bar(&mut s, 150.0, 250.0, yellow()));
+    select(&mut s, &[around, a, b]);
+    assert_area(area_of(&mut s, "intersect"), 5_000.0);
+}
+
 /// A compound shape's pieces have its fill, opacity and blend mode: with Outline, the outlines of a
 /// ring take part filled, the hole included, as on the canvas.
 #[test]

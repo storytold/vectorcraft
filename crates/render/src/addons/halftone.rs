@@ -8,7 +8,7 @@
 
 use std::cell::Cell;
 use std::ops::ControlFlow;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use craft_geom::{BezPath, FillRule, PathData, Rect};
 use vectorcraft_brush::serde_json::Value;
@@ -31,12 +31,33 @@ const KEPT: usize = 8;
 /// A halftone art kept: the object it was made for, what that read from the document, whether its
 /// 3D effects were sampled at Low quality ([`RenderOptions::three_d_draft`]), and the art (`None`:
 /// the object draws as it is), with the trimming key, whether sampling reported a stroke lobe fallback
-/// or left white strokes in the dots, and the local and mounted brush libraries.
+/// or left white strokes in the dots, and the local and mounted brush libraries, with whether open
+/// paths draw without their fills in the local one and in the object.
 /// Art sampled around the gray of a pattern nested too deep also has the number of pattern tiles it
 /// was sampled inside ([`crate::pattern::serves_depth`]).
-type Kept = (Node, Found, bool, Option<Node>, u64, bool, bool, Option<Value>, Option<PlacedBrushIdentity>, Option<u32>);
+type Kept = (Node, Found, bool, Option<Node>, u64, bool, bool, (Option<Value>, bool, bool), Option<PlacedBrushIdentity>, Option<u32>);
 
-static CACHE: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+#[cfg(not(test))]
+static CACHE: std::sync::Mutex<Vec<Kept>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+thread_local! {
+    /// Each test thread keeps its own halftone arts, so a test's count of [`SAMPLED`] doesn't depend
+    /// on what other tests drew.
+    static CACHE: std::cell::RefCell<Vec<Kept>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` on the halftone arts kept. `f` must not make halftone art, which reads them too.
+fn with_cache<T>(f: impl FnOnce(&mut Vec<Kept>) -> T) -> T {
+    #[cfg(not(test))]
+    {
+        f(&mut CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+    #[cfg(test)]
+    {
+        CACHE.with_borrow_mut(f)
+    }
+}
 
 /// Warning when white strokes stay in the sampled art.
 pub const UNCUT_STROKES_WARNING: &str = "The white strokes were halftoned with the art: they could not be cut apart from the objects over them";
@@ -236,21 +257,23 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
         return make(doc, n, &ht, draft);
     }
     let found = Renderer::new().live_found(&doc.symbol_boxes(), &Arc::new(n.clone()));
-    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     let trim = trim_key();
-    let brushes = doc.unknown.get(vectorcraft_brush::DOC_KEY);
+    // The library, whether its open paths draw without their fills, and whether those of the object
+    // do: an object of a document made ready to draw has the marks for them already.
+    let brushes = (doc.unknown.get(vectorcraft_brush::DOC_KEY), doc.hides_open_fills(), doc.setup.dont_fill_open_paths);
     let mounted = doc.mounted_brush_identity();
     let depth = tile_depth();
-    let same = |(node, was, drafted, _, key, _, _, stored, mounts, nested_at): &Kept| {
+    let same = |(node, was, drafted, _, key, _, _, (stored, hidden, unfilled), mounts, nested_at): &Kept| {
         was.0 == found.0
             && *drafted == draft
             && *key == trim
             && serves_depth(*nested_at, depth)
             && node == n
-            && stored.as_ref() == brushes
+            && (stored.as_ref(), *hidden, *unfilled) == brushes
             && *mounts == mounted
     };
-    if let Some(at) = cache.iter().position(same) {
+    let found_art = with_cache(|cache| {
+        let at = cache.iter().position(same)?;
         let kept = cache.remove(at);
         let (_, _, _, art, _, fallback, uncut, _, _, nested_at) = &kept;
         if *fallback {
@@ -262,10 +285,12 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
         note_nesting_gray(nested_at.is_some());
         let art = art.clone();
         cache.insert(0, kept);
+        Some(art)
+    });
+    if let Some(art) = found_art {
         return art;
     }
-    // Sampling draws other objects that may have the effect: not under the lock.
-    drop(cache);
+    // Sampling draws other objects that may have the effect: not inside `with_cache`.
     let stills = crate::pattern::stills_in_draft();
     let uncut_before = uncut_strokes();
     let grays = nesting_grays();
@@ -277,9 +302,11 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
         return art;
     }
     let nested_at = (nesting_grays() != grays).then_some(depth);
-    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    cache.insert(0, (n.clone(), found, draft, art.clone(), trim, fallback, uncut, brushes.cloned(), mounted, nested_at));
-    cache.truncate(KEPT);
+    let brushes = (brushes.0.cloned(), brushes.1, brushes.2);
+    with_cache(|cache| {
+        cache.insert(0, (n.clone(), found, draft, art.clone(), trim, fallback, uncut, brushes, mounted, nested_at));
+        cache.truncate(KEPT);
+    });
     art
 }
 
