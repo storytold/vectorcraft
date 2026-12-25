@@ -33,9 +33,10 @@ pub use craft_objects::{Report, model::Feature};
 pub use flavours::OBJECTS;
 pub use flavours::{
     AI, BITMAP, COPIES, DWG, DXF, EMF, EPS, FILE_HEAD, Flavour, HPGL, PASTE_ORDER, PDF, PNG, PUBLIC_ORDER, SVG, TEXT, file_flavour, is_address,
-    names_a_picture,
+    names_a_picture, table_before_picture,
 };
-pub use flavours::{ImageRead, read_image, read_pixels};
+pub use flavours::{ImageRead, ImageWork, ImportedImage, read_image, read_pixels};
+pub use flavours::{MadeFlavour, put_metafile_after_picture};
 pub use private::PRIVATE;
 pub(crate) use resources::SwatchChoices;
 pub use resources::{ArtResources, SymbolOptions, art_resources};
@@ -161,16 +162,50 @@ pub struct Clipboard {
     /// The units of the document the objects came from. The clipboard's SVG writes its size in
     /// them, as Save As SVG writes that document's.
     pub units: vectorcraft_doc::Unit,
+    /// Document Setup › Don't Fill Open Paths of the document the objects came from: what Copy
+    /// offers other apps draws their open paths without fills. The objects keep the fills, and a
+    /// paste follows the setting of the document it goes to.
+    pub dont_fill_open_paths: bool,
     /// The type a Copy or Cut in the Type tool took, at its size in the document, for a paste
     /// into type being edited; none for copied objects. [`Self::nodes`] then holds it as point
     /// type.
     pub type_range: Option<Arc<TypeFragment>>,
+    /// The bitmap another app copied that [`Self::nodes`] show, as `clipboard.importImage` read it.
+    pub imported: Option<Arc<ImportedImage>>,
     /// When the copied type was measured, as [`Document::type_measured`] says it of a document's:
     /// type measured before the fonts last changed is measured again ([`Session::poll_fonts`]).
     pub type_measured: vectorcraft_doc::TypeMeasured,
     /// The canvas of the document the objects came from: its coordinate limit bounds the Auto Size
     /// frames measured again here.
     pub source_canvas: vectorcraft_doc::CanvasKind,
+    /// The `clipboard.import*` command that put the objects here; none for a copy.
+    pub import: ImportStamp,
+}
+
+/// Names the `clipboard.import*` command that filled a [`Clipboard`], so a host with a system
+/// clipboard can tell a new import from the last one it saw. Each import in the process gets a
+/// larger number. A note about the clipboard, not its content: two clipboards are equal whatever
+/// it holds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ImportStamp(u64);
+
+impl ImportStamp {
+    /// A stamp for the import running now.
+    fn next() -> Self {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self(LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
+    }
+
+    /// The import's number; `None` when no import filled the clipboard.
+    pub fn number(self) -> Option<u64> {
+        (self.0 != 0).then_some(self.0)
+    }
+}
+
+impl PartialEq for ImportStamp {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// The layer an object was copied from, as Paste Remembers Layers finds it again: the top-level
@@ -489,6 +524,7 @@ impl Clipboard {
     /// A standalone document holding the objects and their resources (SVG export).
     pub fn to_document(&self) -> Document {
         let mut d = Document::new(100.0, 100.0);
+        d.setup.dont_fill_open_paths = self.dont_fill_open_paths;
         d.images = self.images.clone();
         d.symbols = self.symbols.clone();
         d.patterns = self.patterns.clone();
@@ -584,9 +620,12 @@ impl Clipboard {
             colors_converted: self.colors_converted,
             unformatted: self.unformatted,
             units: self.units,
+            dont_fill_open_paths: self.dont_fill_open_paths,
             type_range: self.type_range.clone(),
+            imported: self.imported.clone(),
             type_measured: self.type_measured.clone(),
             source_canvas: self.source_canvas,
+            import: self.import,
         }
     }
 
@@ -635,6 +674,7 @@ impl Clipboard {
         // documents keep bare numbers: they are pixels to web consumers too.
         d.svg_size_in_points = self.units == vectorcraft_doc::Unit::Points;
         let d = &*d.without_template_sublayers();
+        let d = &*d.with_open_fills_hidden();
         // SVG has no filters for the Photoshop-style effects: their objects go in as images.
         let flat = super::rasterfx::flatten_pixel_effects(d);
         Some(vectorcraft_svg::export(

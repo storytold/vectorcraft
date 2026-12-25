@@ -745,6 +745,12 @@ fn preview_lists_pages_tiles_inks_and_warnings() {
     );
     assert!(v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("RGB")), "{}", v["warnings"]);
     assert_eq!(v["settings"]["copies"], 2);
+    // In-RIP Separations: a page a sheet, with the plates the device makes in `inks`.
+    let v = s.execute("print.preview", &json!({"settings": {"output": {"mode": "inRipSeparations"}, "copies": 2}, "format": "postscript"})).unwrap();
+    assert_eq!((v["pages"].clone(), v["sheets"].as_array().unwrap().len(), v["sheets"][0]["ink"].clone()), (json!(2), 1, Value::Null));
+    let names = |list: &Value| list.as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(names(&v["inks"]), ["Cyan", "Magenta", "Yellow", "Black"]);
+    assert_eq!(names(&v["documentInks"]), names(&v["inks"]));
     let v = s.execute("print.preview", &json!({"settings": {"scaling": "tileFull", "scale": {"width": 400, "height": 400}}})).unwrap();
     let tiles = &v["tiles"][0];
     assert_eq!((tiles["columns"].clone(), tiles["rows"].clone()), (json!(2), json!(2)), "{v}");
@@ -1065,6 +1071,49 @@ fn for_a_queue_that_makes_the_copies_the_pdf_holds_one() {
         [json!({"spoolerCopies": true, "path": "job.pdf"}), json!({"spoolerCopies": true, "format": "postscript"}), json!({"spoolerCopies": "yes"})]
     {
         assert!(matches!(s.execute("file.print", &p), Err(EngineError::BadParams { .. })), "{p}");
+    }
+}
+
+#[test]
+fn a_cmyk_document_prints_its_colors_as_document_colors_says() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200, "colorMode": "cmyk"})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [id], "color": {"c": 0, "m": 0, "y": 0, "k": 100}})).unwrap();
+    // The fill as the PDF reads back, and whether the file holds an ICC profile.
+    let fill = |s: &mut Session, p: Value| {
+        let (pdf, _) = print(s, p);
+        let doc = vectorcraft_pdf::import(&pdf).unwrap();
+        let mut found = None;
+        doc.walk(|n| {
+            if let Some(Paint::Solid { color, .. }) = n.appearance.fill().map(|f| &f.paint) {
+                found = Some(*color);
+            }
+        });
+        (found.unwrap(), String::from_utf8_lossy(&pdf).contains("/ICCBased"))
+    };
+    let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    let tagged = fill(&mut s, json!({}));
+    assert_eq!(tagged, (black, true), "tagged by default");
+    assert_eq!(fill(&mut s, json!({"documentColors": "profile"})), tagged);
+    assert_eq!(fill(&mut s, json!({"documentColors": "device"})), (black, false));
+    // Appearance of Black › Printing / Exporting applies where the colors are converted.
+    let rgb = |s: &mut Session| match fill(s, json!({"documentColors": "srgb"})) {
+        (Color::Rgb { r, g, b }, false) => [r, g, b],
+        other => panic!("{other:?}"),
+    };
+    let [r, g, b] = rgb(&mut s);
+    assert!(r > 0.05 && g > 0.05 && b > 0.05, "black ink as its profile shows it: {r} {g} {b}");
+    s.execute("prefs.set", &json!({"key": "blackOutput", "value": "rich"})).unwrap();
+    assert_eq!(rgb(&mut s), [0.0; 3]);
+    for (p, says) in [
+        (json!({"documentColors": "cmyk"}), "profile, device or srgb"),
+        (json!({"documentColors": true}), "profile, device or srgb"),
+        (json!({"documentColors": "srgb", "format": "postscript"}), "documentColors is for a PDF"),
+    ] {
+        let e = s.execute("file.print", &p).unwrap_err();
+        assert!(matches!(e, EngineError::BadParams { .. }) && e.to_string().contains(says), "{p}: {e}");
     }
 }
 

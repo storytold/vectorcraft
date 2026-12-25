@@ -691,7 +691,9 @@ fn a_nine_slice_instance_with_a_guide_outside_its_art_is_written_as_drawn() {
     assert!(back.unknown.get(vectorcraft_doc::SYMBOL_NINE_SLICE).is_none());
     let mut boxes = vec![];
     back.walk(|n| {
-        if let NodeKind::Path { path, .. } = &n.kind {
+        if let NodeKind::Path { path, .. } = &n.kind
+            && n.appearance.has_drawn_fill()
+        {
             boxes.extend(path.bounds());
         }
     });
@@ -1741,7 +1743,9 @@ fn a_mask_in_a_scaled_instance_covers_the_strokes_at_their_weight() {
     // The stroke runs 10 either side of the 20 × 20 square's edge at (50, 50).
     for (x, y) in [(43, 60), (77, 60), (60, 43), (60, 77)] {
         let (c, w) = (canvas.over_white(x, y), written.over_white(x, y));
+        // test-lint: allow all-unguarded c is [u8; 3]
         assert!(c.iter().all(|v| *v < 60), "the stroke shows on the canvas at {x},{y}: {c:?}");
+        // test-lint: allow all-unguarded c and w are [u8; 3]
         assert!(c.iter().zip(w).all(|(a, b)| (*a as i32 - b as i32).abs() <= 8), "at {x},{y}: canvas {c:?}, svg {w:?}\n{svg}");
     }
 }

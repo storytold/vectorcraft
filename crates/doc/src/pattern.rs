@@ -445,15 +445,18 @@ impl PatternDef {
         let mut out = vec![];
         for o in offsets {
             let m = paint_xf * self.instance_xf(o);
-            for a in &self.art {
-                let mut n = (**a).clone();
-                place_art(&mut n, m, scaling);
-                zero_ids(&mut n);
-                out.push(n);
-            }
+            out.extend(self.art.iter().map(|a| placed_copy(a, m, scaling)));
         }
         Some(out)
     }
+}
+
+/// A copy of pattern art `a` placed by `m` with `scaling` ([`place_art`]), without ids (id 0).
+pub fn placed_copy(a: &Node, m: Affine, scaling: impl Into<crate::node::Scaling>) -> Node {
+    let mut n = a.clone();
+    place_art(&mut n, m, scaling);
+    zero_ids(&mut n);
+    n
 }
 
 /// Transform pattern art `n` by `m` with `scaling`, as a pattern places its art: the opacity masks
@@ -2184,6 +2187,20 @@ impl RepeatSpec {
     }
     pub fn template_layout(&self) -> bool {
         matches!(&self.kind, RepeatKind::Repeater(grid) if grid.geometry == RepeaterGeometry::Template)
+    }
+
+    /// Whether this is a Repeater that draws one source in each copy: a Template, or a Repeater that
+    /// draws one of several sources in each cell.
+    pub fn draws_sources_apart(&self) -> bool {
+        self.template_layout() || self.individual_grid().is_some()
+    }
+
+    /// Whether this is a Repeater that places its copies by a box of its sources in which a symbol
+    /// instance has the box of its symbol's art: one that draws one source in each copy
+    /// ([`Self::draws_sources_apart`]), or one whose cell fits the art of symbols, as a hex grid's
+    /// does ([`RepeaterGrid::fits_symbol_art`]).
+    pub fn places_sources_by_box(&self) -> bool {
+        self.draws_sources_apart() || self.fits_symbol_art()
     }
 
     /// Whether this is a Template Repeater with a source that one of its areas can place: art with
@@ -5290,7 +5307,7 @@ mod tests {
         let n = def.instances_in(Affine::translate((3.0, 0.0)), Rect::new(0.0, 0.0, 20.0, 10.0));
         let xs: Vec<f64> = n.iter().filter_map(|n| n.geometric_bounds()).map(|b| b.x0).collect();
         assert!(xs.contains(&3.0) && xs.contains(&-7.0) && xs.contains(&13.0), "{xs:?}");
-        assert!(n.iter().all(|n| n.id == NodeId(0)));
+        assert!(!n.is_empty() && n.iter().all(|n| n.id == NodeId(0)));
     }
 
     #[test]
