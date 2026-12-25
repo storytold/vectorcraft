@@ -25,7 +25,7 @@ use craft::ui::sections::{DialogButtonLook, QuietTitleRow};
 use craft::ui::shell::embed::CloseDecision;
 use craft::ui::shell::{AppShell, CanvasPanel, Slot, SlotSize};
 use craft::ui::style::{ModalBackdrop, TrackFill};
-use craft::ui::tabs::{DocumentTabLook, TabCloseLook, TabTitleWidth};
+use craft::ui::tabs::{DocumentTabHeight, DocumentTabLook, TabCloseLook, TabTitleWidth};
 use craft::ui::text::{NumberLook, NumberPrecision, NumberWheelSteps};
 use vectorcraft_engine::cmd::clipboard::PASTE_ORDER;
 use vectorcraft_engine::cmd::toast::Level;
@@ -1256,7 +1256,7 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(DrawingCursorLook::Monochrome);
     // At the framework's compact size: about as tall as the system's arrow, with whole-pixel lines at every display scale.
     root.values.set(ToolCursorSize::Compact);
-    root.sizes = theme::app_sizes();
+    root.sizes = theme::app_sizes_for(prefs.compact_tabs);
     root.values.set(view::zoom_scheme(print, native_ppp, vectorcraft_engine::doc::CanvasKind::Standard));
     root.values.set(if prefs.scrub_numeric_fields { ScrubDrags::LabelOnly } else { ScrubDrags::Off });
     // Number fields as production drew them: the value and its unit one run at the start ("720 pt"), percentages
@@ -1321,6 +1321,7 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     // Standard-size tab titles use the condensed tab-title face where available. They use the label's semibold face
     // otherwise or with Regular-Width Tab Titles on. The `*` uses the title's face.
     root.values.set(DocumentTabLook::Semibold);
+    root.values.set(if prefs.compact_tabs { DocumentTabHeight::Compact } else { DocumentTabHeight::Standard });
     root.values.set(if prefs.regular_width_tab_titles { TabTitleWidth::Regular } else { TabTitleWidth::Condensed });
     // A document tab's × is a small glyph that brightens under the pointer, with no fill, as production drew it.
     root.values.set(TabCloseLook::Glyph);

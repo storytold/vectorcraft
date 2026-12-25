@@ -538,6 +538,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("toolIconSize", "User Interface", "", "Tool Icon Size", choice(&[("regular", "Regular"), ("large", "Large"), ("extraLarge", "Extra Large")])),
     p!("openDocumentsAsTabs", "User Interface", "", "Open Documents As Tabs", bool),
     p!("largeTabs", "User Interface", "", "Large Tabs", bool),
+    p!("compactTabs", "User Interface", "", "Compact Tabs", bool),
     p!("regularWidthTabTitles", "User Interface", "", "Regular-Width Tab Titles", bool),
     p!("menuToggleCheckmarks", "User Interface", "Menus", "Use Checkmarks for Menu Toggles", bool),
     p!("systemTitleBar", "User Interface", "", "System Title Bar", bool),

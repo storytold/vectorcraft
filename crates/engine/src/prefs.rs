@@ -506,6 +506,9 @@ pub struct Prefs {
     pub tool_icon_size: String,
     pub open_documents_as_tabs: bool,
     pub large_tabs: bool,
+    /// User Interface › Document Tabs › Compact Tabs. Off by default. Makes standard-size document tabs and panel tabs
+    /// shorter to save vertical space; Large Tabs keep their height.
+    pub compact_tabs: bool,
     /// User Interface › Document Tabs › Regular-Width Tab Titles. Off by default. This changes standard-size tab titles
     /// to the semibold label face on builds that embed the condensed tab-title face.
     pub regular_width_tab_titles: bool,
@@ -1199,6 +1202,7 @@ impl Default for Prefs {
             tool_icon_size: s("regular"),
             open_documents_as_tabs: true,
             large_tabs: false,
+            compact_tabs: false,
             regular_width_tab_titles: false,
             menu_toggle_checkmarks: false,
             ui_scaling: 1.0,

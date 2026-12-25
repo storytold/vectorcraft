@@ -5511,3 +5511,32 @@ fn regular_width_tab_titles_widens_the_document_tabs() {
     assert_eq!(fallback, without_face, "both settings use the label face when the condensed face is absent");
     assert_eq!(fallback, regular, "the fallback widths match the regular-width titles");
 }
+
+/// User Interface › Compact Tabs shrinks standard document tabs while leaving Large Tabs at their own height.
+#[test]
+fn compact_tabs_shrinks_standard_document_tabs_but_not_large_tabs() {
+    use craft::ui::contract::Role;
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100, "name": "Poster draft one"})).unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100, "name": "Second sheet"})).unwrap();
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 200.0), tabs_with_views);
+    let heights = |bar: &mut Shown, key: &str, on: bool| -> Vec<f32> {
+        bar.app().run("prefs.set", json!({"key": key, "value": on})).unwrap();
+        bar.settle();
+        bar.fixture.by_role(Role::TAB).iter().map(|tab| tab.rect.height()).collect()
+    };
+    let standard = heights(&mut bar, "compactTabs", false);
+    let compact = heights(&mut bar, "compactTabs", true);
+    assert_eq!(standard.len(), 2, "both document tabs are shown: {standard:?}");
+    assert_eq!(compact.len(), 2, "both compact tabs are shown: {compact:?}");
+    for at in 0..2 {
+        assert!(compact[at] < standard[at], "tab {at} shrinks when compactTabs is on: {compact:?} vs {standard:?}");
+    }
+    let large_compact = heights(&mut bar, "largeTabs", true);
+    let large_standard = heights(&mut bar, "compactTabs", false);
+    assert_eq!(large_compact.len(), 2, "both large tabs are shown: {large_compact:?}");
+    for at in 0..2 {
+        assert!((large_compact[at] - large_standard[at]).abs() < 0.01, "large tab {at} keeps its height: {large_compact:?} vs {large_standard:?}");
+    }
+}
