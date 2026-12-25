@@ -10,8 +10,9 @@ use craft_objects::model::{
 };
 use craft_objects::{Payload, model::Paint as CoPaint};
 use serde_json::json;
-use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint, cms};
+use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint, Swatch, cms};
 use vectorcraft_doc::appearance::{AppearanceItem, LineCap, LineJoin, StrokeAlign, StrokeGradientMode, StrokeLayer};
+use vectorcraft_doc::text::TypeStyles;
 use vectorcraft_doc::{Appearance, Document, Knockout, Node, NodeKind, Scaling};
 
 use super::super::Clipboard;
@@ -87,6 +88,8 @@ pub(super) struct Writer<'a> {
     pub(super) clip: &'a Clipboard,
     /// The objects' resources (swatches, symbols, patterns, images, brushes) as a document.
     pub(super) doc: Document,
+    /// The objects' text styles, over the Normal ones they were copied with.
+    pub(super) styles: TypeStyles,
     pub(super) payload: Payload,
     next_id: u32,
     text_frames: HashMap<vectorcraft_doc::NodeId, (co::NodeId, co::StoryId)>,
@@ -111,6 +114,7 @@ impl<'a> Writer<'a> {
         let mut w = Self {
             clip,
             doc: clip.to_document(),
+            styles: text::type_styles(clip),
             payload: Payload::new(generator),
             next_id: 0,
             text_frames: HashMap::new(),
@@ -144,7 +148,9 @@ impl<'a> Writer<'a> {
         self.payload.page = self.clip.source_artboard.map(|r| r.size());
         let mut roots = Vec::new();
         let mut bounds: Option<Rect> = None;
-        for n in &self.clip.nodes {
+        // As [`Self::doc`] holds them: the payload keeps no links of the variants of a symbol.
+        let clip = self.clip.with_template_names();
+        for n in &clip.nodes {
             let mut n = n.clone();
             if origin != Point::ZERO {
                 n.transform(to_page, false);
@@ -548,7 +554,7 @@ impl<'a> Writer<'a> {
             Paint::None => CoPaint::None,
             Paint::Solid { color, swatch, tint } => {
                 let linked = swatch.as_deref().and_then(|s| self.swatch(s));
-                let spot = swatch.as_deref().filter(|s| self.clip.swatches.iter().any(|w| w.spot && w.name == *s));
+                let spot = swatch.as_deref().filter(|s| carried(self.clip, s).is_some_and(|w| w.spot));
                 let mut colour = self.colour(color);
                 colour.spot = spot.map(String::from);
                 CoPaint::Solid(Solid { colour, opacity, swatch: linked, tint: linked.map(|_| f64::from(*tint)) })
@@ -632,7 +638,7 @@ impl<'a> Writer<'a> {
         if let Some(id) = self.swatches.get(name) {
             return *id;
         }
-        let Some(sw) = self.clip.swatches.iter().find(|s| s.name == name) else {
+        let Some(sw) = carried(self.clip, name) else {
             self.swatches.insert(name.to_string(), None);
             return None;
         };
@@ -765,18 +771,21 @@ impl<'a> Writer<'a> {
     }
 
     /// A PNG of `n` as its fallback, at up to [`FALLBACK_SCALE`] pixels a point on the page
-    /// (`unit`: the points one unit of `n`'s space covers).
+    /// (`unit`: the points one unit of `n`'s space covers). It covers all the node draws, its brush
+    /// art and the reach of its effects included. When that is too large for a PNG, it covers the
+    /// node's [`vectorcraft_render::drawn_bounds`].
     fn rendered(&mut self, n: Node, unit: f64) -> Option<Fallback> {
         if self.over_offer_limit() {
             return None;
         }
-        // The PNG covers all the node draws, its effects' reach included.
-        let b = vectorcraft_render::drawn_bounds(&self.doc, &n).filter(|b| b.width() > 0.0 && b.height() > 0.0)?;
+        let sized = |b: Option<Rect>| {
+            let b = b.filter(|b| b.width() > 0.0 && b.height() > 0.0)?;
+            let scale = (FALLBACK_SCALE * unit).min(FALLBACK_SIDE / b.width().max(b.height()));
+            (scale >= MIN_FALLBACK_SCALE).then_some((b, scale))
+        };
+        let (b, scale) = sized(vectorcraft_render::drawn_bounds_with_brush_art(&self.doc, &n))
+            .or_else(|| sized(vectorcraft_render::drawn_bounds(&self.doc, &n)))?;
         let one = Clipboard { nodes: vec![n], ..self.clip.clone() };
-        let scale = (FALLBACK_SCALE * unit).min(FALLBACK_SIDE / b.width().max(b.height()));
-        if scale < MIN_FALLBACK_SCALE {
-            return None;
-        }
         let (png, w, h, _) = one.png_over(b, scale).ok()?;
         let asset = self.store_image("image/png".into(), png)?;
         Some(Fallback::Image { asset, transform: Affine::new([b.width() / f64::from(w), 0.0, 0.0, b.height() / f64::from(h), b.x0, b.y0]) })
@@ -838,6 +847,12 @@ pub(super) fn on_plane(doc: &Document, n: &Node) -> Option<Node> {
     let mut plain = n.clone();
     plain.appearance.effects.clear();
     vectorcraft_render::effects::reshape_with_complete_inlines(Some(doc), &plain, art.as_ref())
+}
+
+/// The swatch `name` that `clip` carries for its objects or for the Normal styles its text styles
+/// lie over.
+fn carried<'a>(clip: &'a Clipboard, name: &str) -> Option<&'a Swatch> {
+    clip.swatches.iter().chain(&clip.normal_type.swatches).find(|s| s.name == name)
 }
 
 /// `n` without its own opacity, blending, visibility and lock, which the node of a fallback keeps.

@@ -838,10 +838,19 @@ fn transparent_bitmap_preserves_white_character_overprints_in_source_colors() {
 #[test]
 fn darkness_shadow_uses_the_finished_transparent_bitmap_coverage() {
     let options = RenderOptions { background: None, artboards: false, ..Default::default() };
-    for (source, alpha) in [(Color::rgb(0.75, 0.75, 0.75), 0), (Color::rgb(0.25, 0.25, 0.25), 255)] {
+    let (light, dark) = (Color::rgb(0.75, 0.75, 0.75), Color::rgb(0.25, 0.25, 0.25));
+    // Also with a Transform effect between the two that moves the finished Bitmap by 5 pt.
+    for (source, alpha, moved) in [(light, 0, false), (dark, 255, false), (light, 0, true), (dark, 255, true)] {
         let mut document = Document::new_with_mode(100.0, 50.0, ColorMode::Rgb);
         let mut art = rect(&mut document, Rect::new(10.0, 10.0, 30.0, 30.0), source);
         art.appearance.effects.push(transparent_bitmap());
+        if moved {
+            art.appearance.effects.push(vectorcraft_doc::Effect {
+                id: "distort.transform".into(),
+                visible: true,
+                params: serde_json::json!({"moveH": 5}),
+            });
+        }
         art.appearance.effects.push(vectorcraft_doc::Effect {
             id: "stylize.dropShadow".into(),
             visible: true,
@@ -849,8 +858,8 @@ fn darkness_shadow_uses_the_finished_transparent_bitmap_coverage() {
         });
         add(&mut document, art);
         let raster = Renderer::new().render(&document, 100, 50, Affine::IDENTITY, &options);
-        assert_eq!(raster.pixel(20, 20)[3], alpha, "Bitmap coverage for {source:?}");
-        assert_eq!(raster.pixel(60, 20)[3], alpha, "Darkness must use the finished Bitmap alpha for {source:?}");
+        assert_eq!(raster.pixel(20, 20)[3], alpha, "Bitmap coverage for {source:?}, moved: {moved}");
+        assert_eq!(raster.pixel(60, 20)[3], alpha, "Darkness must use the finished Bitmap alpha for {source:?}, moved: {moved}");
     }
 }
 

@@ -1,9 +1,10 @@
 //! The art a 3D effect builds its solids from when its object, or a member of its group, shows art
 //! it does not hold as paths: a symbol instance its symbol's art placed by the instance, a blend its
-//! key objects and steps, an envelope its bent art, a repeat its copies, a clipping group (or a
-//! layer with a clipping mask) its art inside the clipping path. Each becomes a plain group of that
-//! art, keeping its transparency, so the solids build from what the object shows. Images build no
-//! solid: they are traced first.
+//! key objects and steps, an envelope its bent art, a repeat its copies, a gradient mesh the
+//! flat-colored pieces Expand cuts it into, an Intertwine its members with the parts raised over
+//! others, a clipping group (or a layer with a clipping mask) its art inside the clipping path. Each
+//! becomes a plain group of that art, keeping its transparency, so the solids build from what the
+//! object shows. Images build no solid: they are traced first.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use craft_pathops as po;
 use vectorcraft_doc::{Appearance, AppearanceItem, BlendSpacing, Document, FillLayer, Node, NodeKind, RepeatKind};
 use vectorcraft_three_d::{spend_boolean_work, spend_face_work, spend_geometry_work};
 
-use super::{MAX_MEMBERS, Scope, geometry, is_container, members, mesh_paint, profile, region, reshape_members, solid_paints};
+use super::{MAX_MEMBERS, Scope, bent_type, geometry, is_container, members, mesh_paint, profile, region, reshape_members, solid_paints};
 use crate::geometry::ANCHOR_WORK;
 use crate::{GeomContext, is_geometry, is_pathfinder};
 
@@ -22,7 +23,8 @@ const MAX_DEPTH: usize = 64;
 
 /// The most objects resolving one 3D effect's art may visit or make: every object listed (hidden
 /// ones and guides included), every object resolved ([`resolves`]), every blend step, bent object of
-/// an envelope and copy of a repeat made, and every object cut to a clipping path. A symbol that
+/// an envelope, copy of a repeat, piece of a gradient mesh and member of an Intertwine made (with the
+/// copies of members it raises), and every object cut to a clipping path. A symbol that
 /// holds instances of another repeats that symbol's art at every level, so art with few visible
 /// objects can still take this many steps.
 pub(super) const MAX_WORK: usize = 1 << 18;
@@ -45,13 +47,16 @@ pub(crate) fn image_refusal(label: &str) -> String {
     format!("{label} can't build a solid from an image: trace it first with Object › Image Trace › Make.")
 }
 
-/// Is `n` a live object whose evaluated art a 3D effect builds solids from: a blend, an envelope or
-/// a repeat? The others, a gradient mesh, a placed document and an Intertwine, draw flat with one.
+/// The quads each side of a gradient mesh's patch is cut into for its pieces, as Expand cuts it.
+const MESH_SUBDIVISION: usize = 8;
+
+/// Is `n` a live object whose evaluated art a 3D effect builds solids from: a blend, an envelope, a
+/// repeat, a gradient mesh or an Intertwine? A placed document draws flat with one.
 pub(crate) fn resolves_live(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_))
+    matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Mesh(_) | NodeKind::Intertwine { .. })
 }
 
-/// Is `n` a symbol instance, a blend, an envelope, a repeat or a clipping group or layer?
+/// Is `n` a symbol instance, a live object [`resolves_live`] takes or a clipping group or layer?
 pub(crate) fn resolves(n: &Node) -> bool {
     matches!(n.kind, NodeKind::SymbolInstance { .. }) || resolves_live(n) || n.clips()
 }
@@ -110,7 +115,9 @@ fn fewest_of(doc: Option<&Document>, n: &Node, depth: usize, placed: bool) -> us
             }
             vectorcraft_doc::blend::blend_steps(children, spec).into_iter().fold(keys, usize::saturating_add)
         }
-        NodeKind::Envelope { content, .. } => inside(content, placed).0,
+        // Each patch gives at least one piece.
+        NodeKind::Mesh(m) if m.is_valid() => (m.rows as usize).saturating_mul(m.cols as usize),
+        NodeKind::Envelope { content: members, .. } | NodeKind::Intertwine { children: members } => inside(members, placed).0,
         _ if n.clips() => inside(kids(n).get(1..).unwrap_or_default(), placed).0,
         // A Shaper group's original shapes are not drawn.
         NodeKind::Group { .. } | NodeKind::Layer { .. } => inside(n.editing_children(), placed).0,
@@ -147,7 +154,17 @@ pub(super) fn resolve_placed<'a>(doc: Option<&Document>, n: &'a Node, label: &st
     Ok(mesh_paint::settled(&resolved).map_or(resolved, Cow::Owned))
 }
 
+/// [`resolve_for`], with the gradients of art a clipping path cuts placed before the cut when `place`
+/// is set. Type in it that an envelope has bent is joined into one object first
+/// ([`bent_type::joined`]), as [`Resolver::content`] joins the type that the envelopes in it bend.
 fn resolve_with<'a>(doc: Option<&Document>, n: &'a Node, label: &str, every_fill: bool, place: bool) -> Result<Cow<'a, Node>, String> {
+    match bent_type::joined(n) {
+        Some(joined) => resolve_plain(doc, &joined, label, every_fill, place).map(|art| Cow::Owned(art.into_owned())),
+        None => resolve_plain(doc, n, label, every_fill, place),
+    }
+}
+
+fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, every_fill: bool, place: bool) -> Result<Cow<'a, Node>, String> {
     if !needs(n) {
         return Ok(without_originals(n));
     }
@@ -243,10 +260,7 @@ impl Resolver<'_> {
     }
 
     fn too_much_work(&self) -> String {
-        format!(
-            "{} can't build solids from this art: its symbol instances, blends, envelopes, repeats and clipping groups hold too many objects",
-            self.label
-        )
+        format!("{} can't build solids from this art: its symbol instances, live objects and clipping groups hold too many objects", self.label)
     }
 
     /// `f` run on the art of `c`. The effects of an object or group can move its art into a clip,
@@ -299,7 +313,9 @@ impl Resolver<'_> {
     }
 
     /// The art `n`, an object that [`resolves`] takes or a group holding one, shows, as the members
-    /// of a plain group.
+    /// of a plain group. Type that an envelope bends is one object in it ([`bent_type::joined`]). The
+    /// copies of a blend and of a repeat hold their envelopes as they are, and each is bent when it is
+    /// listed.
     fn content(&mut self, n: &Node, depth: usize) -> Result<Vec<Arc<Node>>, String> {
         let label = self.label;
         if depth > MAX_DEPTH {
@@ -337,7 +353,21 @@ impl Resolver<'_> {
                 self.spend_anchors(anchors_of(&steps))?;
                 Ok(self.list(&steps, depth + 1)?.0)
             }
-            NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
+            NodeKind::Mesh(m) => {
+                // Each piece builds a solid of its own, so a mesh of more pieces than are left is
+                // refused before they are all cut. The quads they are cut from count before that among
+                // the steps left for all 3D geometry.
+                let room = MAX_MEMBERS.saturating_sub(self.leaves);
+                let patches = (m.rows as usize).saturating_mul(m.cols as usize).min(room);
+                if !spend_face_work(patches.saturating_mul(MESH_SUBDIVISION * MESH_SUBDIVISION)) {
+                    return Err(self.too_much_work());
+                }
+                let pieces = m.pieces_within(MESH_SUBDIVISION, room).ok_or_else(|| self.too_many())?;
+                self.spend(pieces.len())?;
+                let pieces: Vec<Arc<Node>> = vectorcraft_doc::live::mesh_piece_nodes(m, pieces).into_iter().map(Arc::new).collect();
+                Ok(self.list(&pieces, depth + 1)?.0)
+            }
+            NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
                 // Counted before the copies are made, as a blend's steps are. An envelope makes those
                 // of the repeats and blends in it as it bends them.
                 let made = match &n.kind {
@@ -353,7 +383,8 @@ impl Resolver<'_> {
                 let art = crate::live::expand_live_charged(self.doc, n, &mut left);
                 spend_face_work((MAX_WORK - left).saturating_sub(self.work));
                 self.work = MAX_WORK - left;
-                let art: Vec<Arc<Node>> = art.ok_or_else(|| self.too_much_work())?.into_iter().map(Arc::new).collect();
+                let art = art.ok_or_else(|| self.too_much_work())?.into_iter();
+                let art: Vec<Arc<Node>> = art.map(|n| Arc::new(bent_type::joined(&n).unwrap_or(n))).collect();
                 self.spend_anchors(anchors_of(&art))?;
                 Ok(self.list(&art, depth + 1)?.0)
             }

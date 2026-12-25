@@ -404,9 +404,12 @@ pub(crate) fn facet_paths(fx: &Effect, shapes: &[Profile], strokes: WireStrokes)
     let label = label_of(&fx.id);
     let b = union_bounds(shapes).ok_or_else(|| format!("{label} requires a shape with at least two anchors"))?;
     let mut p = crate::merged_params(&fx.id, &fx.params);
-    // The edges are those of the faces the default material builds, whatever the effect's material.
-    if let Some(material) = p.get_mut(super::MATERIAL) {
-        *material = Value::Object(serde_json::Map::new());
+    // The edges are those of the faces the default material builds in the default environment,
+    // whatever the effect's own.
+    if let Some(p) = p.as_object_mut() {
+        for key in super::environment::KEYS.into_iter().chain([super::MATERIAL]) {
+            p.remove(key);
+        }
     }
     let classic = fx.id == CLASSIC_EXTRUDE || fx.id == CLASSIC_ROTATE;
     let face = |f: &Facet| WireFace { path: f.path(), stroke: if classic { super::classic::stroke_width(f, &p) } else { super::seam_width(f) } };

@@ -6,6 +6,7 @@ use super::*;
 
 mod clipfx;
 mod envelopefx;
+mod envelopeimages;
 mod imageoutline;
 mod loneanchor;
 mod maskart;
@@ -165,6 +166,43 @@ fn geometry_effects_are_deterministic() {
         let a = run(id, params.clone(), &sq);
         let b = run(id, params, &sq);
         assert_eq!(a, b, "{id} is not deterministic");
+    }
+}
+
+/// #14834: with Bevel joins, a live Offset Path that insets a shape with inward corners leaves what
+/// Round joins leave, plus the part between the arc at each of those corners and its flat cut.
+#[test]
+fn a_live_bevel_inset_keeps_a_shape_with_inward_corners() {
+    let corners = [
+        (0.0, 0.0),
+        (50.0, 0.0),
+        (100.0, 90.0),
+        (150.0, 0.0),
+        (200.0, 0.0),
+        (200.0, 200.0),
+        (150.0, 200.0),
+        (150.0, 130.0),
+        (100.0, 190.0),
+        (50.0, 130.0),
+        (50.0, 200.0),
+        (0.0, 200.0),
+    ]
+    .map(Point::from);
+    let letter_m = PathData::single(SubPath::polyline(&corners, true));
+    let area = |p: &PathData| craft_pathops::area(p, craft_geom::FillRule::NonZero);
+    // The angle that the outline turns by at each inward corner.
+    let turns = [2, 7, 9].map(|i| {
+        let (a, b) = ((corners[i] - corners[i - 1]).normalize(), (corners[i + 1] - corners[i]).normalize());
+        a.dot(b).acos()
+    });
+    for d in [11.0, 20.0, 23.0] {
+        let inset = |joins: &str| run("path.offsetPath", json!({"offset": -d, "joins": joins}), &letter_m);
+        let (round, bevel) = (inset("round"), inset("bevel"));
+        // The part of a circle of radius `d` between an arc of `turn` and the arc's chord.
+        let cuts: f64 = turns.iter().map(|turn| d * d / 2.0 * (turn - turn.sin())).sum();
+        let (kept, more) = (area(&round), area(&bevel) - area(&round));
+        assert!(kept > 0.0, "inset by {d}: Round joins leave the shape");
+        assert!(close(more, cuts, 0.02 * cuts), "inset by {d}: Bevel joins leave {more} more than Round joins, not {cuts}");
     }
 }
 
@@ -401,7 +439,8 @@ fn stacked_transform_copies_stay_within_the_image_budget() {
         crate::reshape::transform_placed_within(&mut art, m, 1000, 100);
         counts.push(count(&art));
     }
-    assert_eq!(counts, [100, 100, 100], "99 copies, then no room for a copy of them");
+    // The art's group, the group of the copies and 98 images.
+    assert_eq!(counts, [98, 98, 98], "97 copies, then no room for a copy of them");
     // Within the budget every copy is made, and the effect's own budget takes a thousand copies.
     let mut art = Node::group(id, vec![Arc::new(image())]);
     crate::reshape::transform_placed_within(&mut art, m, 24, 100);
@@ -416,6 +455,20 @@ fn warp_test_image(id: u64) -> std::sync::Arc<Node> {
     use vectorcraft_doc::{ImageObject, NodeId};
     let im = ImageObject { key: "k".into(), width: 40, height: 40, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
     std::sync::Arc::new(Node::new(NodeId(id), NodeKind::Image(Box::new(im))))
+}
+
+/// [`warp_test_image`] with its top right corner moved out.
+fn distorted_warp_test_image(id: u64) -> std::sync::Arc<Node> {
+    let mut image = (*warp_test_image(id)).clone();
+    let corners = [(0.0, 0.0), (50.0, 0.0), (40.0, 40.0), (0.0, 40.0)];
+    image.extras_mut().image_quad = Some(Box::new(corners.map(|(x, y)| Point::new(x, y))));
+    std::sync::Arc::new(image)
+}
+
+/// A square path under the image of [`warp_test_image`].
+fn warp_test_square(id: u64) -> std::sync::Arc<Node> {
+    let path = shapes::rectangle(Rect::new(0.0, 60.0, 40.0, 100.0));
+    std::sync::Arc::new(Node::path(vectorcraft_doc::NodeId(id), path, vectorcraft_doc::Appearance::default()))
 }
 
 /// How many images `art` holds, and the keys they have.
@@ -460,6 +513,48 @@ fn warped_images_stay_within_the_object_budget() {
     let max = art.count() + 2 * cost;
     assert!(crate::reshape::cut_warped_images_within(&mut art, &warped, max));
     assert_eq!(warp_test_images(&art), (400, k()));
+    // A limit on the work takes the pieces of both before they are made, or refuses them.
+    for (room, images) in [(2 * cost - 1, 2), (2 * cost, 400)] {
+        let mut art = Node::group(NodeId(1), vec![warp_test_image(2), warp_test_image(3)]);
+        let warped = warp(&mut art, 1);
+        let mut left = room;
+        let cut = || (crate::reshape::cut_warped_images_within(&mut art, &warped, usize::MAX), 0);
+        let made = vectorcraft_doc::live::with_inner_placement_work(&mut left, cut);
+        assert_eq!(made, (images == 400).then_some((true, 0)), "room for {room} objects");
+        assert_eq!(warp_test_images(&art), (images, k()), "room for {room} objects");
+        assert!(images == 2 || left == 0, "{left} of {room} objects left");
+    }
+    // An image squashed to no height is not cut, so it takes no room from the image beside it:
+    // undistorted and squashed between two warps, or distorted and squashed after one.
+    for (distorted, after) in [(false, true), (true, false)] {
+        let squashed = if distorted { distorted_warp_test_image(2) } else { warp_test_image(2) };
+        let mut art = Node::group(NodeId(1), vec![squashed, warp_test_image(3)]);
+        let mut warped = warp(&mut art, 1);
+        if let Some(NodeKind::Image(im)) = art.children_mut().map(|c| &mut Arc::make_mut(&mut c[0]).kind) {
+            im.xf = Affine::scale_non_uniform(1.0, 0.0) * im.xf;
+        }
+        if after {
+            crate::reshape::mark_warped_images(&mut art, &lift, &none, false, &mut 0, &mut warped);
+        }
+        let mut left = cost;
+        let max = art.count() + cost;
+        let cut = || (crate::reshape::cut_warped_images_within(&mut art, &warped, max), 0);
+        let made = vectorcraft_doc::live::with_inner_placement_work(&mut left, cut);
+        assert_eq!((made, left), (Some((true, 0)), 0), "distorted: {distorted}");
+        assert_eq!(warp_test_images(&art), (201, k()), "distorted: {distorted}");
+    }
+    // A distorted image that a Warp bends and a Transform then flattens is not cut. A limit without
+    // room to measure it bent still refuses the art, as the Transform is placed by those bounds.
+    let (arc, flat) = (fx("warp.arc", json!({"bend": 50})), fx("distort.transform", json!({"scaleV": 0})));
+    let run = || {
+        let mut art = Node::group(NodeId(1), vec![distorted_warp_test_image(2), warp_test_square(3)]);
+        crate::reshape::reshape_leaves_within(&mut art, &[&arc, &flat], Budget::EFFECTS, None);
+        (art.children().and_then(|c| c[1].geometric_bounds()), 0)
+    };
+    let placed = run();
+    for (mut left, room) in [(cost - 1, false), (2 * cost, true)] {
+        assert_eq!(vectorcraft_doc::live::with_inner_placement_work(&mut left, run), room.then_some(placed), "room to measure: {room}");
+    }
     // Images clipped by their frames: the second frame (the second path) kept its shape, so its
     // image stays whole, and the first is cut. The third's frame is a group of two paths, the
     // second of them kept, with an image after them, and its image sits in a group of its own:
@@ -734,6 +829,56 @@ fn effects_after_a_warp_reshape_an_images_frame_and_not_its_pieces() {
             assert!((piece.xf * p).distance(want) < 1e-6, "{p:?}: {:?} {want:?}", piece.xf * p);
         }
     }
+}
+
+/// The pieces an image's own Warp cuts it into take the effects of the group around it after that
+/// Warp: a Warp or Transform effect moves the corners of each piece, and the other effects leave the
+/// pieces as they are and reshape the image's frame.
+#[test]
+fn a_groups_effects_move_the_pieces_of_an_image_warped_by_its_own() {
+    use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+    let doc = Document::new(200.0, 200.0);
+    let arc = fx("warp.arc", json!({"bend": 50, "version": 1}));
+    let mut image = (*warp_test_image(1)).clone();
+    image.appearance.effects = vec![arc.clone()];
+    let in_group = |e: &Effect| {
+        let mut g = Node::group(NodeId(10), vec![std::sync::Arc::new(image.clone())]);
+        g.appearance.effects = vec![e.clone()];
+        crate::evaluate_container(Some(&doc), &g).unwrap()
+    };
+    let f1 = crate::warp::warp_map(Rect::new(0.0, 0.0, 40.0, 40.0), crate::warp::WarpStyle::Arc, &merged_params("warp.arc", &arc.params));
+    let bounds = crate::reshape::reshape(None, &image, None).unwrap().geometric_bounds().unwrap();
+    let flag = fx("warp.flag", json!({"bend": 30, "version": 1}));
+    let f2 = crate::warp::warp_map(bounds, crate::warp::WarpStyle::Flag, &merged_params("warp.flag", &flag.params));
+    let moved = |p: Point| p + craft_geom::Vec2::new(100.0, 0.0);
+    let stays = |p: Point| p;
+    let cases: [(Effect, &dyn Fn(Point) -> Point); 4] = [
+        (flag, &f2),
+        (fx("distort.transform", json!({"moveH": 100})), &moved),
+        (fx("path.offsetPath", json!({"offset": -2})), &stays),
+        (fx("distort.roughen", json!({"size": 5, "detail": 10})), &stays),
+    ];
+    for (e, f) in cases {
+        let art = in_group(&e);
+        let mut pieces = vec![];
+        art.walk(&mut |c| pieces.extend(vectorcraft_doc::live::warp_piece_corners(c).zip(c.warp_piece_image().cloned())));
+        assert_eq!(pieces.len(), 200, "{}: the image is cut once", e.id);
+        // Two pieces a cell of 4 by 4 pixels, by rows: the image of each stands where the maps take the
+        // pixels at its corners, and its triangle reaches at most half a point past them.
+        for (at, (corners, piece)) in pieces.iter().enumerate() {
+            let (x, y) = (4.0 * (at / 2 % 10) as f64, 4.0 * (at / 20) as f64);
+            let pixels = if at % 2 == 0 { [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0)] } else { [(0.0, 0.0), (4.0, 4.0), (0.0, 4.0)] };
+            let NodeKind::Image(piece) = &piece.kind else { panic!("{}: an image", e.id) };
+            for (corner, (dx, dy)) in corners.iter().zip(pixels) {
+                let p = Point::new(x + dx, y + dy);
+                let want = f(f1(p));
+                assert!((piece.xf * p).distance(want) < 1e-6, "{} piece {at}: {:?} {want:?}", e.id, piece.xf * p);
+                assert!(corner.distance(want) < 0.5 + 1e-6, "{} piece {at}: {corner:?} {want:?}", e.id);
+            }
+        }
+    }
+    let copied = in_group(&fx("distort.transform", json!({"moveH": 100, "copies": 2})));
+    assert_eq!(warp_test_images(&copied).0, 600, "each copy has the pieces");
 }
 
 /// A warp with no version (VectorCraft's earlier map) bends an image's pixels with that map, as it
@@ -1564,8 +1709,9 @@ fn images_and_symbol_instances_share_the_copy_budget() {
     let (mut images, mut instances) = (vec![], vec![]);
     image_xs(&art, &mut images);
     instance_xs(&art, &mut instances);
-    // The image takes the 98 copies there is room for; none is left for the instance.
-    assert_eq!((images.len(), instances.len()), (99, 1));
+    // Beside the art's group, the instance and the group of the copies, there is room for the image
+    // and 96 copies of it; none is left for the instance.
+    assert_eq!((images.len(), instances.len()), (97, 1));
 }
 
 /// As a path's do, a Transform effect's copies of an image stop before one reaches further than
@@ -2073,8 +2219,8 @@ fn zigzag_keeps_the_normals_and_handles_of_a_short_line_far_out() {
         let anchors = &out.subpaths[0].anchors;
         let ys: Vec<f64> = anchors.iter().map(|q| q.p.y).collect();
         assert!(matches!(ys[..], [y0, y1, y2] if y0 == 0.0 && close(y1, 50.0, 1e-3) && y2 == 100.0), "{x:e}: {ys:?}");
-        // A third of the 50 pt to the next ridge.
-        assert!(close(anchors[1].h_out.y - ys[1], 50.0 / 3.0, 1e-3), "{x:e}: {:?}", anchors[1]);
+        // Half of the 50 pt to the next ridge, as on any straight segment.
+        assert!(close(anchors[1].h_out.y - ys[1], 25.0, 1e-3), "{x:e}: {:?}", anchors[1]);
     }
 }
 

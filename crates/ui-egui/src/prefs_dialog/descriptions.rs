@@ -282,6 +282,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("zoomToSelection", "Zoom In and Zoom Out bring the center of the selection to the middle of the view."),
     (
+        "arrowKeysNudgeAfterLayersClick",
+        "After any click on a row of the Layers panel, the arrow keys nudge the selected art. Off, they do so after a click that selects art, and after other clicks they move the highlight through the rows. After a click that selects art, a click on the selection square or target circle of a row with no art to select leaves the arrow keys as they are.",
+    ),
+    (
         "moveLockedWithArtboard",
         "Locked and hidden artwork inside an artboard moves, scales and is copied with the artboard, as the other artwork does.",
     ),
@@ -512,11 +516,8 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "openDocumentsAsTabs",
         "From now on, documents you open or create open as tabs; off, each opens in a floating window. Documents already open stay where they are.",
     ),
-    ("largeTabs", "Makes the document tabs taller and their names larger."),
-    (
-        "regularWidthTabTitles",
-        "Shows document tab names in the regular semibold interface face instead of the narrower condensed face. Large Tabs are not affected.",
-    ),
+    ("largeTabs", "Makes the document tabs taller. Their names keep their size."),
+    ("regularWidthTabTitles", "Shows document tab names in the regular semibold interface face instead of the narrower condensed face."),
     (
         "systemTitleBar",
         "From the next start, the system draws the window's title bar where VectorCraft would otherwise draw its own; on Linux and the BSDs, the VECTORCRAFT_TITLEBAR variable takes precedence.",
@@ -570,7 +571,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("backgroundSave", "On the desktop, a save to a file is written in the background while you keep editing; off, you wait until it is written."),
     (
         "backgroundExport",
-        "On the desktop, exports to files and packages are written in the background while you keep editing, except 3D exports; off, you wait for them.",
+        "On the desktop, exports to files and packages are written in the background while you keep editing; off, you wait for them.",
     ),
     ("exportAsRasterOptions", "Shows raster format settings in Export As before you choose a destination."),
     (

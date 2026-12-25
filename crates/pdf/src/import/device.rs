@@ -98,6 +98,30 @@ impl Builder<'_> {
         self.clips.last().map_or(self.view, |(area, _)| *area)
     }
 
+    /// The innermost clip ends.
+    fn close_clip(&mut self) {
+        let to_box = self.clips.pop().is_some_and(|(_, to_box)| to_box);
+        // Text waiting since the inner clip of a pair ended is art of the outer one, which then holds
+        // no unpainted path.
+        if !to_box || self.clip_pair.ended_empty() {
+            self.flush();
+        }
+        if !to_box && matches!(self.stack.last(), Some(Frame { kind: FrameKind::Repeated(_), .. })) {
+            // The inner clip of a pair: the outer one closes next.
+            self.pop_frame();
+            return;
+        }
+        let unpainted = self.clip_pair.closes(self.frame_len());
+        if !to_box {
+            self.pop_frame();
+        }
+        if let Some((path, rule)) = unpainted {
+            let path = PathData::from_bezpath(&path);
+            let id = self.id();
+            self.push_node(Node::new(id, NodeKind::Path { path, rule, live: None, clipping: false, guide: false }));
+        }
+    }
+
     /// `sh` fills the area the clips leave of what the interpreter draws. On a `.ai` page that is
     /// far wider than the artboard ([`Builder::place_page`]): the area `path` of an `sh`, its open
     /// sides moved to the artboard's. A side is open when nothing bounds it but a form's box past
@@ -320,6 +344,11 @@ impl<'a> Device<'a> for Builder<'_> {
     }
 
     fn push_clip_path(&mut self, clip_path: &ClipPath) {
+        if self.open_groups.begins_layerless() {
+            let clips = self.clips.len();
+            self.open_groups.layerless.push(clips);
+            self.push_transparency_group(1.0, None, craft::pdf::interpret::BlendMode::Normal);
+        }
         let path = &clip_path.path;
         // Clips that contain the whole page do nothing visible; don't create groups for them. Only
         // a polygon that really covers it counts: a diamond touching the page edges has the page
@@ -361,6 +390,7 @@ impl<'a> Device<'a> for Builder<'_> {
         self.flush();
         let mask = mask.map(|m| self.soft_mask(&m));
         let opacity = opacity_in_range(opacity);
+        self.open_groups.push();
         self.stack.push(Frame::new(FrameKind::Group { opacity, blend: blend(blend_mode), mask, isolate: false, knockout: false }));
         // Blend mode applies to the group as a whole, not to its children.
         self.blend = BlendMode::Normal;
@@ -651,33 +681,25 @@ impl<'a> Device<'a> for Builder<'_> {
     }
 
     fn pop_clip_path(&mut self) {
-        let to_box = self.clips.pop().is_some_and(|(_, to_box)| to_box);
-        // Text waiting since the inner clip of a pair ended is art of the outer one, which then holds
-        // no unpainted path.
-        if !to_box || self.clip_pair.ended_empty() {
-            self.flush();
-        }
-        if !to_box && matches!(self.stack.last(), Some(Frame { kind: FrameKind::Repeated(_), .. })) {
-            // The inner clip of a pair: the outer one closes next.
-            self.pop_frame();
-            return;
-        }
-        let unpainted = self.clip_pair.closes(self.frame_len());
-        if !to_box {
-            self.pop_frame();
-        }
-        if let Some((path, rule)) = unpainted {
-            let path = PathData::from_bezpath(&path);
-            let id = self.id();
-            self.push_node(Node::new(id, NodeKind::Path { path, rule, live: None, clipping: false, guide: false }));
+        self.close_clip();
+        if self.open_groups.layerless.last() == Some(&self.clips.len()) {
+            self.open_groups.layerless.pop();
+            self.pop_transparency_group();
         }
     }
 
-    // The interpreter tells the flags of a form's group right after pushing it. (It draws a group
-    // that adds nothing straight onto its parent, without pushing it.)
+    // The interpreter draws a group that adds nothing to the page straight onto its parent, without
+    // pushing it. In a knockout group it is one element all the same, so it gets a frame of its own.
+    fn knockout_erase_wanted(&mut self) -> bool {
+        self.open_groups.ask();
+        false
+    }
+
+    // The interpreter tells the flags of a form's group right after pushing it.
     fn set_knockout(&mut self) {
         if let Some(Frame { kind: FrameKind::Group { knockout, .. }, .. }) = self.stack.last_mut() {
             *knockout = true;
+            self.open_groups.set_knockout();
         }
     }
 
