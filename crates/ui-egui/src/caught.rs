@@ -338,6 +338,7 @@ fn stopped_window(app: &mut VectorcraftApp, ui: &mut Ui, error: &str) {
     );
     if again {
         app.caught.window = None;
+        application_frame::reopen_documents(app);
         ctx.request_repaint();
     }
     app.pump_dialogs(&ctx);

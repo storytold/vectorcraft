@@ -214,11 +214,11 @@ fn documents_get_their_windows_while_home_shows() {
 fn home_keeps_the_keys_when_the_documents_get_their_windows() {
     let mut window = Window::new(2);
     let with_keys = std::rc::Rc::new(std::cell::RefCell::new(None::<ViewportId>));
-    let opened = std::cell::RefCell::new(std::collections::HashSet::new());
-    let keys = std::rc::Rc::clone(&with_keys);
+    let opened = std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashSet::new()));
+    let (keys, known) = (std::rc::Rc::clone(&with_keys), std::rc::Rc::clone(&opened));
     egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
         let id = viewport.ids.this;
-        if opened.borrow_mut().insert(id) {
+        if known.borrow_mut().insert(id) {
             *keys.borrow_mut() = Some(id);
         }
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(500.0, 400.0));
@@ -232,18 +232,28 @@ fn home_keeps_the_keys_when_the_documents_get_their_windows() {
     window.run("app.home", json!({})).unwrap();
     window.settle();
     window.run(FRAME, json!({ "on": false })).unwrap();
-    let mut asked = 0;
-    for _ in 0..8 {
-        let out = window.frame(vec![]);
-        if out.viewport_output[&ViewportId::ROOT].commands.contains(&egui::ViewportCommand::Focus) {
-            asked += 1;
-            *with_keys.borrow_mut() = None;
+    let stays_open = |window: &mut Window, when: &str| {
+        let mut asked = 0;
+        for _ in 0..8 {
+            let out = window.frame(vec![]);
+            if out.viewport_output[&ViewportId::ROOT].commands.contains(&egui::ViewportCommand::Focus) {
+                asked += 1;
+                *with_keys.borrow_mut() = None;
+            }
         }
-    }
-    assert_eq!(window.app.document_windows().len(), 2, "each document has an OS window");
-    assert!(asked > 0, "the main window asks for the keys back");
-    assert_eq!(*with_keys.borrow(), None);
-    assert!(crate::menus::home_showing(&window.app), "Home stays open");
+        assert_eq!(window.app.document_windows().len(), 2, "each document has an OS window {when}");
+        assert!(asked > 0, "the main window asks for the keys back {when}");
+        assert_eq!(*with_keys.borrow(), None, "{when}");
+        assert!(crate::menus::home_showing(&window.app), "Home stays open {when}");
+    };
+    stays_open(&mut window, "as the frame goes");
+
+    // A stopped window draws no document windows: they close, and open again with Try Again.
+    window.app.stop_window("the window failed");
+    let out = window.settle();
+    opened.borrow_mut().clear();
+    window.click(center_of(&out, "Try Again"));
+    stays_open(&mut window, "after Try Again");
 }
 
 /// Tile ends with the last document while the frame is off too, and no pane is known then.

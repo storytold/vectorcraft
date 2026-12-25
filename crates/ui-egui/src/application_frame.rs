@@ -374,6 +374,15 @@ pub(crate) fn float_documents(app: &mut VectorcraftApp, ui: &egui::Ui) {
     app.frame.floated.extend(opened);
 }
 
+/// Readies the documents' windows to open again after passes that drew none of them ([`crate::caught`]): the
+/// current one comes to the front, and Home stays open over them.
+pub(crate) fn reopen_documents(app: &mut VectorcraftApp) {
+    crate::doc_windows::raise_current(app);
+    if home_covers(app) {
+        app.frame.under_home = app.ui.floating.iter().map(|window| window.number).collect();
+    }
+}
+
 /// Whether Home covers the document windows, as it does while the frame is off.
 pub(crate) fn home_covers(app: &VectorcraftApp) -> bool {
     see_through(app) && crate::menus::home_showing(app)
