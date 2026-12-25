@@ -12320,7 +12320,9 @@ group, place or thumbnail, or to another item, is overwritten, and a library fil
 file, the library and the document as they are. When the file can't be written, Save is an error too, the
 library keeps what it had, and the document can be saved to it again. When the write fails after it began to
 overwrite the library's file, the error names the copies that are kept: put the file back from the one of the file as
-it was before saving to the library again, or save the document to a file of its own. A library whose file was deleted is written again. Deleting the item or its library in VectorCraft makes the
+it was before saving to the library again, or save the document to a file of its own. A library whose file was deleted is written again.
+When that write fails partway, there is no file as it was to put back, and the error names only the copy of the new content: remove the partial
+library file before saving to the library again, or save the document to a file of its own. Deleting the item or its library in VectorCraft makes the
 document one that was never saved, as for a graphic. Copies placed before stay as they are. A double click on a text item in the panel,
 or Edit in its context menu, runs the command. Scripts and plug-ins can't run it. A version of
 VectorCraft without text items shows a library's other items, and the file loses the text items when that version saves it.
