@@ -25066,7 +25066,10 @@ and editing an envelope keeps its version. `version` (0 or 1) on `object.envelop
 `warp.twist`) take the same map through the same `version` param: `effect.apply` gives a new Warp `version` 1 unless
 `params.version` is 0, the built-in graphic styles' Warps have 1, and Effect › Warp edits keep each Warp's own version.
 These commands refuse any other value with `` `version` must be 0 or 1 ``; `1.0` counts as 1. An `.ai` file holds a
-warp's settings and not its version, so a `version` 0 warp saved to `.ai` and opened again draws with `version` 1.
+warp's settings and not its version, so a graphic style's `version` 0 Warp saved to `.ai` and opened again draws with
+`version` 1. A `version` 0 warp envelope, or image with a `version` 0 Warp that bends or distorts it, is saved to the
+editing data as its drawn art, without the warp, with a warning. An image that can't be decoded or has more than
+33,554,432 pixels is written as its outline filled mid gray instead, as without a Warp, with the warning for such images.
 These patches are VectorCraft's own rules; the styles and the ranges of Bend and the distortions are those of the Warp
 options (https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/distort-and-transform-effects-in-illustrator.html).
 `object.envelope.info` reads the selected envelope's settings (`type`, the warp's or mesh's values, `fidelity` and
