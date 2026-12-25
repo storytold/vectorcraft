@@ -1091,7 +1091,8 @@ another message has replaced the Copy or Cut's meanwhile), and every Paste comma
 `importPdf`, `importEps`, `importEmf`, `importFreeHand`, `importText` or `importImage`, centred in the view; the desktop app reads PDF and EPS
 from the Windows clipboard and, with SVG, from the macOS pasteboard, legacy `.ai` paths and FreeHand clipboard data from the Windows clipboard, and an `.eps` file, or a `.ai` or `.ait` file that holds a PDF or PostScript, copied in a file manager anywhere; a copied `.ai` or `.ait` file that holds a PDF loads with `importPdf {editingData: true}`, which reads its editing data). FreeHand clipboard data, legacy
 `.ai` paths or an EPS that can't be read gives way to another format on the clipboard, as `docs/mcp.md` describes: with unreadable FreeHand
-clipboard data beside a PNG, the PNG pastes and the status bar shows "Pasted as a picture: the copied vector art couldn't be read". When another
+clipboard data beside a PNG, the PNG pastes and the status bar shows "Pasted as a picture: the copied vector art couldn't be read". What reading the
+art left out or changed is otherwise in the Paste's `warnings` and the status bar. When another
 app copies something else while Paste looks for that other format, the Paste answers with an error that the system clipboard
 changed and pastes nothing. When none
 of them can be read, or the import of the format chosen fails, the Paste answers with that error

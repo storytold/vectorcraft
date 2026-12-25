@@ -446,6 +446,91 @@ fn corners_of_a_non_square_rectangle_are_alike_circles() {
     assert_spans(&s, id, [8.0; 4]);
 }
 
+/// A circle 100 pt across around (100, 100), and a rectangle whose left edge runs through its
+/// center.
+fn circle_and_rectangle() -> (Session, [NodeId; 2]) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let ids = [
+        ("shape.ellipse", json!({"x": 50, "y": 50, "width": 100, "height": 100})),
+        ("shape.rectangle", json!({"x": 100, "y": 30, "width": 80, "height": 140})),
+    ]
+    .map(|(command, params)| NodeId(s.execute(command, &params).unwrap()["id"].as_u64().unwrap()));
+    (s, ids)
+}
+
+/// #14836: the half circle that Minus Front leaves has one anchor at each end of its straight side,
+/// so the Round Corners effect and a corner radius round both corners.
+#[test]
+fn a_half_circle_from_minus_front_rounds_at_both_corners() {
+    let (mut s, ids) = circle_and_rectangle();
+    s.execute("select.set", &json!({"ids": ids.map(|id| id.0)})).unwrap();
+    let made = s.execute("object.pathfinder.minusFront", &json!({})).unwrap();
+    let id = NodeId(made["ids"][0].as_u64().unwrap());
+    let half = node_path(&s, id).0;
+    assert_eq!(half.anchor_count(), 3, "{half:?}");
+
+    let check = |what: &str, rounded: &craft_geom::PathData| {
+        let outline = &rounded.subpaths[0];
+        // Each cut starts 15 pt from the corner along the straight side, and the corner is gone.
+        for (corner, cut) in [(50.0, 65.0), (150.0, 135.0)] {
+            let (corner, cut) = (Point::new(100.0, corner), Point::new(100.0, cut));
+            assert!(outline.anchors.iter().all(|a| a.p.distance(corner) > 10.0), "{what}: {corner:?} is still sharp: {rounded:?}");
+            // The segment from the cut to the arc bulges toward the corner: a straight chamfer does not.
+            let rounding = (0..outline.segment_count())
+                .map(|i| outline.segment(i))
+                .find(|c| [(c.p0, c.p3), (c.p3, c.p0)].iter().any(|(a, b)| a.distance(cut) < 0.01 && b.x < 99.0))
+                .unwrap_or_else(|| panic!("{what}: no rounding from {cut:?}: {rounded:?}"));
+            let bulge = rounding.p0.midpoint(rounding.p3).distance(corner) - rounding.eval(0.5).distance(corner);
+            assert!(bulge > 3.0, "{what}: the cut at {corner:?} bulges {bulge} pt: {rounded:?}");
+        }
+    };
+    s.execute("effect.apply", &json!({"effect": "stylize.roundCorners", "item": null, "params": {"radius": 15}})).unwrap();
+    let effects = s.doc().unwrap().doc.node(id).unwrap().appearance.effects.clone();
+    check("Round Corners", &vectorcraft_render::effects::apply_geometry(&effects, &half, half.bounds().unwrap()));
+    s.execute("edit.undo", &json!({})).unwrap();
+    run(&mut s, json!({"ids": [id.0], "radius": 15}));
+    check("a corner radius", &node_path(&s, id).0);
+}
+
+/// #14836: Divide, the Shape Builder, Line Cut and the Knife leave one anchor where the cut crosses
+/// the circle, in each piece.
+#[test]
+fn cuts_through_a_circle_leave_one_anchor_at_each_crossing() {
+    // The areas of the half circle, the whole rectangle and the rectangle without its half circle.
+    let half = std::f64::consts::PI * 50.0 * 50.0 / 2.0;
+    let whole = 80.0 * 140.0;
+    let rest = whole - half;
+    // Both shapes are selected, or the circle alone for a cut along a line. The areas of the pieces
+    // are in ascending order, and the rectangle left alone counts as a piece.
+    for (command, params, selected, areas) in [
+        ("object.pathfinder.divide", json!({}), 2, vec![half, half, rest]),
+        ("shapeBuilder.merge", json!({"points": [[125, 100]], "erase": true}), 2, vec![half, rest]),
+        ("path.lineCut", json!({"from": [100, 20], "to": [100, 180]}), 1, vec![half, half, whole]),
+        ("path.knife", json!({"points": [[100, 20], [100, 180]]}), 1, vec![half, half, whole]),
+    ] {
+        let (mut s, ids) = circle_and_rectangle();
+        s.execute("select.set", &json!({"ids": ids[..selected].iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+        s.execute(command, &params).unwrap();
+        let mut outlines = vec![];
+        s.doc().unwrap().doc.walk(|n| {
+            if let NodeKind::Path { path, .. } = &n.kind {
+                outlines.extend(path.subpaths.iter().cloned());
+            }
+        });
+        let mut got: Vec<f64> = outlines.iter().map(|o| o.signed_area().abs()).collect();
+        got.sort_by(f64::total_cmp);
+        let cut = got.len() == areas.len() && got.iter().zip(&areas).all(|(a, b)| (a - b).abs() < 5.0);
+        assert!(cut, "{command}: pieces of {got:?} pt², want {areas:?}: {outlines:?}");
+        for outline in &outlines {
+            for (i, a) in outline.anchors.iter().enumerate() {
+                let near = outline.anchors.iter().skip(i + 1).find(|b| a.p.distance(b.p) < 1.0);
+                assert!(near.is_none(), "{command}: two anchors on one spot, {a:?} and {near:?}");
+            }
+        }
+    }
+}
+
 /// A selected five-pointed live star at (200, 200) of radii 60 and 30.
 fn star(s: &mut Session) -> NodeId {
     NodeId(s.execute("shape.star", &json!({"cx": 200, "cy": 200, "radius1": 60, "radius2": 30})).unwrap()["id"].as_u64().unwrap())
