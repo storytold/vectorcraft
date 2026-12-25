@@ -266,6 +266,21 @@ fn damaged_definitions_merge_no_cells() {
     let above = row_at(&[0, 2000], &[(DOWN, "a")]);
     assert_places(&[above.clone(), row_at(&[0, 0, 2000], &[(0, "b"), (BELOW, "x")])], "a\nb\t");
     assert_places(&[above, row_at(&[0, -1000, 1000], &[(0, "b"), (BELOW, "x")])], "a\nb\tx");
+    // Properties after damaged definitions define no cells in their place: edges that go back, and an
+    // operand that ends in a TC80. Without them, the same properties do, and so do definitions that follow.
+    let back = definitions(&[1000, 0, 1000], &[0, 0]);
+    let mut cut = definitions(&[0, 1000, 2000], &[ACROSS, AFTER]);
+    cut.pop();
+    let size = cut.len() as u16 - 1;
+    cut[..2].copy_from_slice(&size.to_le_bytes());
+    let inserted: [(u16, &[u8]); 2] = [(0x7621, &[0, 2, 0xE8, 0x03]), (0x5624, &[0, 2])];
+    let after = |properties: Vec<u8>| Row { properties, ..merged.clone() };
+    assert_places(&[after(prls(&inserted))], "a");
+    for damaged in [&back, &cut] {
+        let damaged = prls(&[(0xD608, damaged)]);
+        assert_places(&[after([damaged.clone(), prls(&inserted)].concat())], "a\tx");
+        assert_places(&[after([damaged, merged.properties.clone()].concat())], "a");
+    }
     // The row has a cell more than definitions.
     assert_places(&[Row { cells: vec!["a".into(), "x".into(), "y".into()], ..merged }], "a\tx\ty");
     // A range of cells past the last one, and one that ends before it starts.

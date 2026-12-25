@@ -21,7 +21,8 @@
 //! - A cell whose mark is deleted starts no set. A row whose mark is deleted is no row of its table: the
 //!   cells above and below it are next to each other.
 //! - The cells of a row merge only when it has as many of them as definitions. A definition whose
-//!   operand is damaged, or that names a cell the row doesn't have, is not read.
+//!   operand is damaged, or that names a cell the row doesn't have, is not read. After a damaged
+//!   `sprmTDefTable`, no property but another `sprmTDefTable` defines cells.
 //! - `sprmTDxaLeft` is not read: a row without `sprmTDefTable` starts at 0, so its cells can have other
 //!   edges than the ones above, and keep their text.
 //! - The definitions that `sprmPTableProps` or `sprmPHugePapx` puts in the `Data` stream are not read.
@@ -87,6 +88,9 @@ struct Row {
     /// The left edge of the first cell.
     left: i32,
     cells: Vec<Cell>,
+    /// The last `sprmTDefTable` is damaged. The row then has no cells, and the properties that change
+    /// cells add none.
+    damaged: bool,
 }
 
 impl Row {
@@ -119,7 +123,7 @@ impl Row {
             }
             cells.push(Cell { width, across, down: vertical((tcgrf >> 5) & 3) });
         }
-        Some(Self { left: edge(0)?, cells })
+        Some(Self { left: edge(0)?, cells, damaged: false })
     }
 
     /// The cells an ItcFirstLim names; None when the row doesn't have them.
@@ -131,7 +135,8 @@ impl Row {
     /// Applies the table property `sprm` with operand `op`.
     fn set(&mut self, sprm: u16, op: &[u8]) {
         match (sprm, op) {
-            (0xD608, _) => *self = Self::of(op).unwrap_or_default(),
+            (0xD608, _) => *self = Self::of(op).unwrap_or_else(|| Self { damaged: true, ..Self::default() }),
+            _ if self.damaged => {}
             // sprmTInsert.
             (0x7621, &[first, count, low, high]) => {
                 let (at, count) = (usize::from(first), usize::from(count));
