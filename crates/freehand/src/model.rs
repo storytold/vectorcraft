@@ -255,8 +255,9 @@ struct Builder<'a> {
     /// Objects left out so far, except those of tiles. An envelope that loses art is fitted to the box
     /// of the rest.
     lost: usize,
-    /// Perspective envelopes around the object that is read now.
-    envelopes: usize,
+    /// Perspective envelopes and content fills around the object that is read now. Text with a place of
+    /// its own on the page waits in `page_text` until the outermost one is read.
+    holders: usize,
     /// Segments that envelopes may still add to their curves. Starts at `Limits::max_geometry`.
     halvings: usize,
     /// Segments added that way so far, except in tiles and in content fills that were not drawn.
@@ -264,7 +265,8 @@ struct Builder<'a> {
     /// Objects and segments that envelopes may still project. Art that is in several envelopes
     /// counts for each one. Starts at twice what a drawing can hold.
     projected: usize,
-    /// Text of those envelopes that already has its place on the page, and text that a tile leaves out.
+    /// Text of envelopes and content fills that already has its place on the page, and text that a tile
+    /// leaves out.
     page_text: Vec<Item>,
     notes: BTreeMap<String, usize>,
     // Cache only local data by source record. Parent transforms and style overrides
@@ -325,7 +327,7 @@ impl<'a> Builder<'a> {
             step_art: limits.max_geometry,
             blends: 0,
             lost: 0,
-            envelopes: 0,
+            holders: 0,
             halvings: limits.max_geometry,
             added: 0,
             projected: limits.max_geometry.saturating_add(limits.max_items).saturating_mul(2),
@@ -698,17 +700,25 @@ impl<'a> Builder<'a> {
     /// The art of a perspective envelope, drawn so that the corners of its box are at the corners of
     /// the envelope.
     fn perspective(&mut self, envelope: PerspectiveRec, matrix: Matrix) -> Result<Vec<Item>, Error> {
-        self.envelopes += 1;
+        self.holders += 1;
         let items = self.in_perspective(envelope, matrix);
-        self.envelopes -= 1;
+        self.holders -= 1;
         let mut items = items?;
-        if self.envelopes == 0 && self.corner.is_some() {
-            for text in std::mem::take(&mut self.page_text) {
-                self.note_text(PATHLESS_TEXT);
-                items.push(text);
-            }
-        }
+        items.extend(self.placed_page_text());
         Ok(items)
+    }
+
+    /// The text that goes to the page now, with its warning. There is none inside an envelope, a
+    /// content fill or a tile.
+    fn placed_page_text(&mut self) -> Vec<Item> {
+        if self.holders > 0 || self.corner.is_none() {
+            return Vec::new();
+        }
+        let texts = std::mem::take(&mut self.page_text);
+        for _ in &texts {
+            self.note_text(PATHLESS_TEXT);
+        }
+        texts
     }
 
     fn in_perspective(&mut self, envelope: PerspectiveRec, matrix: Matrix) -> Result<Vec<Item>, Error> {
@@ -929,7 +939,11 @@ impl<'a> Builder<'a> {
         }
         let before = (self.lost, self.blends, self.added);
         let texts = self.page_text.len();
-        let art = self.one(content, matrix)?;
+        // Text that goes to the page is no part of the fill.
+        self.holders += 1;
+        let art = self.one(content, matrix);
+        self.holders -= 1;
+        let art = art?;
         if !has_drawable(&art) {
             // Only the fill is missing. The shape itself is whole, and what the fill held does not
             // count. Its text does not go to the page. The work it took stays spent.
@@ -945,11 +959,10 @@ impl<'a> Builder<'a> {
         } else {
             None
         };
-        let clipped = Item::ClipGroup { clip, children: art };
-        Ok(match outline {
-            Some(path) => Item::Group(vec![clipped, plain(path)]),
-            None => clipped,
-        })
+        let mut parts = vec![Item::ClipGroup { clip, children: art }];
+        parts.extend(outline.map(plain));
+        parts.extend(self.placed_page_text());
+        Ok(one_item(parts))
     }
 
     fn symbol(&mut self, class: u32, local: Matrix, matrix: Matrix) -> Result<Vec<Item>, Error> {
@@ -1147,10 +1160,10 @@ impl<'a> Builder<'a> {
         let size = runs.iter().map(|r| r.size).fold(0.0, f64::max);
         let [x, y] = self.corner.unwrap_or_default();
         let item = Item::Text(Text { x, y: y + size, width: 0.0, height: 0.0, axes: [1.0, 0.0, 0.0, 1.0], runs, path: None });
-        if self.envelopes > 0 || self.corner.is_none() {
-            // The envelope would move the text off this place. The outermost envelope adds it to the
-            // page with its warning, unless the art that holds it is not drawn. A tile has no such
-            // place, and leaves the text out with a warning of its own.
+        if self.holders > 0 || self.corner.is_none() {
+            // An envelope would move the text off this place, and a content fill would hide it. The
+            // outermost one adds it to the page with its warning, unless the art that holds it is not
+            // drawn. A tile has no such place, and leaves the text out with a warning of its own.
             self.page_text.push(item);
             self.lost += 1;
             return None;
@@ -3293,6 +3306,63 @@ mod tests {
             assert!(matches!(items.as_slice(), [Item::Path(_) | Item::Group(_)]), "{id}: {items:?}");
             assert!(builder.notes.contains_key(warning), "{id}: {:?}", builder.notes);
             assert!(!builder.notes.contains_key(PATHLESS_TEXT), "{id}: {:?}", builder.notes);
+        }
+    }
+
+    #[test]
+    fn page_text_in_a_content_fill_is_not_the_fill() {
+        let corners = Some([[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]]);
+        let envelope = |art| Rec::Perspective(PerspectiveRec { style: 0, art, corners, plain: true });
+        let group = |elements| Rec::Group { style: 0, elements, xform: 0, clip: false };
+        let shape = |style| Rec::Shape(ShapeRec::Rect { style, xform: 0, b: [0.0, 0.0, 10.0, 10.0], rx: 0.0, ry: 0.0 });
+        // The square 21 is filled with the art, and has the solid fill 7 as well.
+        for (what, art, drawn) in [
+            ("the text", 5, false),
+            ("an envelope of the text", 11, false),
+            ("a group with an envelope of the text", 13, false),
+            ("the text and a square", 16, true),
+            ("an envelope of the text and a square", 17, true),
+            ("a group with an envelope of the text, and a square", 19, true),
+        ] {
+            let mut file = path_text_file(Rec::Str("contents".into()));
+            // Record 2 names the fill, and is the string of the text as well.
+            file.names[0] = "MName".into();
+            file.names[1] = "MName".into();
+            file.recs[1] = Rec::Str("fill".into());
+            file.recs.extend([
+                Rec::Text(on_line(vec![])),
+                Rec::Color(ColorRec::Rgb(1.0, 0.0, 0.0)),
+                Rec::Fill(FillRec::Solid(6)),
+                Rec::Pairs { parent: 0, pairs: vec![(2, 7)] },
+                Rec::List { ids: vec![5] },
+                group(9),
+                envelope(10),
+                Rec::List { ids: vec![11] },
+                group(12),
+                shape(8),
+                Rec::List { ids: vec![5, 14] },
+                group(15),
+                envelope(16),
+                Rec::List { ids: vec![11, 14] },
+                group(18),
+                Rec::Pairs { parent: 0, pairs: vec![(1, art), (2, 7)] },
+                shape(20),
+            ]);
+            let mut builder = Builder::new(&file, &Limits::default());
+            builder.corner = Some([300.0, 50.0]);
+            let items = builder.one(21, IDENTITY).expect("within the budgets");
+            assert_eq!(builder.notes.contains_key(PATHLESS_TEXT), drawn, "{what}: {:?}", builder.notes);
+            assert_eq!(builder.notes.contains_key("content fills were left unfilled"), !drawn, "{what}: {:?}", builder.notes);
+            assert!(builder.page_text.is_empty(), "{what}: {:?}", builder.page_text);
+            if drawn {
+                let [Item::Group(parts)] = items.as_slice() else { panic!("{what}: {items:?}") };
+                let [Item::ClipGroup { children, .. }, Item::Text(text)] = parts.as_slice() else { panic!("{what}: {parts:?}") };
+                assert!(has_drawable(children) && !has_unsized_text(children), "{what}: {children:?}");
+                assert_eq!([text.x, text.y], [300.0, 50.0 + text.runs[0].size], "{what}");
+            } else {
+                let [Item::Path(path)] = items.as_slice() else { panic!("{what}: {items:?}") };
+                assert_eq!(path.fill, Fill::Solid(Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }), "{what}");
+            }
         }
     }
 

@@ -88,7 +88,9 @@ the left of its direction. Several lines of text on one path are joined into one
 warning. The path itself is not drawn. When the record names no path, names a shape that is not a
 plain path, or names a path with no length, the text is placed at the frame the record stores,
 and a missing left or top counts as 0. A record with neither a left nor a top is placed at the
-top left of the first page. Both cases give a warning.
+top left of the first page. Both cases give a warning. Text that goes to the top left of the page is
+not part of a content fill that holds it: a shape filled with nothing else keeps its own fill, and
+the text is left out.
 `PathTextLineInfo`, stored for text on a path, is skipped by its row count, 6 bytes and 8 for each
 row, in every version. The files that were checked all store five rows, 46 bytes.
 A file whose layers cannot be found opens with empty pages and a warning.

@@ -787,6 +787,7 @@ mod tests {
         let (items, notes) = bend(&turned, vec![with(xf)]);
         let found = made(&items);
         let wanted = [0.0, -1.0, 1.0, 0.0, 20.0, 40.0];
+        assert_eq!(found.len(), wanted.len());
         assert!(found.iter().zip(wanted).all(|(a, b)| (a - b).abs() < 1e-6), "{found:?}");
         assert!(notes.is_empty(), "{notes:?}");
 
