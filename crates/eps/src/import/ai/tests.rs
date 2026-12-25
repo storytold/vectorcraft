@@ -11579,6 +11579,40 @@ fn a_placed_pdfs_separated_image_fits_the_number_of_a_long_ink_name() {
     assert_eq!(plates, [*second]);
 }
 
+/// A separated image whose ink is past the most spot inks kept names its plate apart from the spot
+/// swatch that has the ink's name in another color: on a layer, and in a symbol read for a file that
+/// opens from its page.
+#[test]
+fn a_placed_pdfs_separated_image_past_the_most_inks_takes_no_swatch() {
+    const MOST: usize = 1024;
+    let tint = "<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >>";
+    let spaces: String = (0..MOST).map(|i| format!("/CS{i} [/Separation /Ink{i} /DeviceCMYK {tint}] ")).collect();
+    let squares: String = (0..MOST).map(|i| format!("/CS{i} cs 1 scn 1 2 4 6 re f ")).collect();
+    let most = patterned_pdf(&[], &format!("/ColorSpace << {spaces}>>"), &squares);
+    let both = |x: f64, y: f64| placed_pdf(&most, x, y) + &placed_pdf(&separated_image_pdf(), x, y);
+    let plates = |image: &vectorcraft_doc::ImageBlob| image.spot_plates().into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+
+    let r = read(stream_with_header("%%CMYKCustomColor: 1 0 0 0 (Harbor)\n", &layer(&both(0.0, 50.0))).as_bytes()).unwrap();
+    let spots = spot_names(&r.doc);
+    assert_eq!((spots.len(), spots.contains(&"Harbor"), spots.contains(&"Harbor 2")), (MOST + 1, true, false));
+    let mut shown = vec![];
+    r.doc.visit_images(|_, image| shown.push(plates(&r.doc.images[&image.key])));
+    assert_eq!(shown, [["Harbor 2"]]);
+
+    let data = stream(&with_placed_symbol(&both(-8104.0, 8257.0), ""));
+    let mut page = Document::new(100.0, 100.0);
+    page.swatches.push(Swatch { name: "Harbor".into(), paint: Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), global: true, spot: true });
+    let read = super::symbols(data.as_bytes(), &page, &mut Names::default()).expect("the symbol");
+    assert_eq!((read.swatches.len(), read.swatches.iter().any(|s| s.name.starts_with("Harbor"))), (MOST, false));
+    let mut shown = vec![];
+    vectorcraft_doc::swatches::walk_with_masks(&read.symbols[0].0.art, &mut |n| {
+        if let NodeKind::Image(image) = &n.kind {
+            shown.push(plates(&read.images[&image.key]));
+        }
+    });
+    assert_eq!(shown, [["Harbor 2"]]);
+}
+
 /// The objects in the tiles of a placed PDF's patterns count toward the objects an import reads,
 /// once for a tile that several placed PDFs have.
 #[test]

@@ -65,6 +65,25 @@ pub(crate) fn free_swatch_name(taken: &mut std::collections::HashSet<String>, ne
     name
 }
 
+/// The names that a new swatch of `doc` can't have: those of its swatches and color groups, and the
+/// registration color's. The name of a spot swatch comes with its color.
+fn swatch_names(doc: &Document) -> HashMap<String, Option<vectorcraft_color::Color>> {
+    let others = doc.swatch_groups.iter().map(|g| g.name.clone()).chain([vectorcraft_color::swatch::REGISTRATION.to_string()]);
+    let mut names: HashMap<_, _> = others.map(|name| (name, None)).collect();
+    // A link takes the first swatch of its name, so that one's color counts.
+    let mut seen = std::collections::HashSet::new();
+    names.extend(doc.swatches_iter().filter(|s| seen.insert(&s.name)).map(|s| (s.name.clone(), spot_color(s))));
+    names
+}
+
+/// The color of `swatch` when it is a spot ink's.
+fn spot_color(swatch: &Swatch) -> Option<vectorcraft_color::Color> {
+    match &swatch.paint {
+        Paint::Solid { color, .. } if swatch.spot => Some(*color),
+        _ => None,
+    }
+}
+
 /// An artboard of the `/Document`'s `ArtboardArray`: its name, its rect in art space and its
 /// display options.
 #[derive(Clone, Debug)]
@@ -1001,6 +1020,7 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
     inks.swatch_groups.clear();
     // The names of the swatches that are kept.
     let mut linked = std::collections::HashSet::new();
+    let mut names_by_link = HashMap::new();
     if !placed_inks.is_empty() {
         // The swatches of the file's colors and those inks, and the names the inks got. An ink that
         // only an image has a plate for has no paint linked to its swatch.
@@ -1011,14 +1031,8 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
             *link = Some(new.clone());
             true
         });
-        plates::show_in(&mut shown, &parts.name_plates(&renamed, &mut r.doc.images));
+        names_by_link = renamed;
     }
-    let mut images = std::collections::BTreeMap::new();
-    shown.visit_images(|_, im| {
-        if let Some(blob) = r.doc.images.get(&im.key) {
-            images.insert(im.key.clone(), blob.clone());
-        }
-    });
     // The colors the art is linked to that the file defines, once each.
     let art = shown.symbols.iter_mut().map(|s| &mut s.art).chain(shown.patterns.iter_mut().flat_map(|p| &mut p.art));
     for n in art {
@@ -1032,6 +1046,17 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
     } else {
         inks.swatches.iter().filter(|s| linked.contains(&s.name)).cloned().collect()
     };
+    // These colors count before those of `visible`: where the two differ they get other names there,
+    // and the plates of their names with them.
+    let mut taken = swatch_names(visible);
+    taken.extend(swatches.iter().map(|s| (s.name.clone(), spot_color(s))));
+    plates::show_in(&mut shown, &parts.name_plates(&names_by_link, &taken, &mut r.doc.images));
+    let mut images = std::collections::BTreeMap::new();
+    shown.visit_images(|_, im| {
+        if let Some(blob) = r.doc.images.get(&im.key) {
+            images.insert(im.key.clone(), blob.clone());
+        }
+    });
     let patterns = std::mem::take(&mut shown.patterns);
     let symbols = std::mem::take(&mut shown.symbols)
         .into_iter()
@@ -1804,9 +1829,7 @@ impl<'a> Reader<'a> {
         }
         // Every color and pattern name now has a swatch, so a numbered name takes none of them. The
         // names taken and the patterns painted with are looked up rather than scanned for each one.
-        let mut taken: std::collections::HashSet<String> = doc.swatches_iter().map(|s| s.name.clone()).collect();
-        taken.extend(doc.swatch_groups.iter().map(|g| g.name.clone()));
-        taken.insert(vectorcraft_color::swatch::REGISTRATION.to_string());
+        let mut taken: std::collections::HashSet<String> = swatch_names(doc).into_keys().collect();
         let mut painted: std::collections::HashSet<String> = doc
             .swatches_iter()
             .filter_map(|s| match &s.paint {
@@ -2028,8 +2051,7 @@ impl<'a> Reader<'a> {
         doc: &mut Document,
         brushes: Option<&mut Vec<vectorcraft_brush::Brush>>,
     ) {
-        // An image is under a new key only when its ink got another name.
-        if renamed.is_empty() {
+        if renamed.is_empty() && keys.is_empty() {
             return;
         }
         let mut follow = |_: &mut vectorcraft_color::Color, link: &mut Option<String>, _: &mut f32| {
@@ -2283,8 +2305,8 @@ impl<'a> Reader<'a> {
             self.warnings.push(STYLES_UNREAD.to_string());
         }
         // The colors linked to a color that took a free name follow it, and so do the plates of images
-        // with such an ink.
-        let keys = parts.name_plates(&renamed, &mut doc.images);
+        // with such an ink. The plates of inks that aren't kept take no other color's name.
+        let keys = parts.name_plates(&renamed, &swatch_names(&doc), &mut doc.images);
         self.follow_names(&renamed, &keys, &mut doc, brushes.as_mut().map(|(lib, _)| lib));
         let mut warnings = self.warnings;
         if let Some((lib, notes)) = brushes {

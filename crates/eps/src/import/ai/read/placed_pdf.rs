@@ -43,8 +43,13 @@ impl PlacedInk {
 
     /// Is `color` this ink's color, but for rounding?
     pub(super) fn is(&self, color: &Color) -> bool {
-        ColorKey::of(color).near(&ColorKey::of(&self.color))
+        same_color(color, &self.color)
     }
+}
+
+/// Are `a` and `b` one color, but for rounding?
+fn same_color(a: &Color, b: &Color) -> bool {
+    ColorKey::of(a).near(&ColorKey::of(b))
 }
 
 /// The patterns and spot inks kept from the placed PDFs of one import.
@@ -59,9 +64,20 @@ pub(super) struct PlacedParts {
     inks: Vec<PlacedInk>,
     /// The links of `inks`.
     links: HashSet<String>,
-    /// The inks that separated images have plates for, by the images' keys: a plate's name and the
-    /// link of its ink.
-    image_links: HashMap<String, Vec<(String, String)>>,
+    /// The inks that separated images have plates for, by the images' keys.
+    image_links: HashMap<String, Vec<PlateInk>>,
+}
+
+/// The name of a separated image's plate, and its ink.
+type PlateInk = (String, InkOf);
+
+/// The ink of a plate.
+#[derive(Clone, Debug)]
+enum InkOf {
+    /// One kept, by its link.
+    Kept(String),
+    /// One past [`MAX_INKS`], by its color.
+    LeftOut(Color),
 }
 
 /// How one placed PDF's art takes the patterns and inks kept: the names they have here by those in
@@ -72,7 +88,7 @@ pub(super) struct Brought {
     links: HashMap<String, String>,
     added: Vec<(u64, PatternDef)>,
     inks: Vec<PlacedInk>,
-    image_links: HashMap<String, Vec<(String, String)>>,
+    image_links: HashMap<String, Vec<PlateInk>>,
     /// Every spot ink of the PDF is kept.
     pub(super) all_inks: bool,
     /// A pattern of the PDF isn't kept: the import has [`MAX_PATTERNS`].
@@ -130,12 +146,14 @@ impl PlacedParts {
     /// takes none of the room for the patterns and inks of the others.
     pub(super) fn read(&self, pdf: &Document, names: &mut ShownNames) -> Brought {
         let mut brought = Brought { all_inks: true, ..Brought::default() };
+        let mut inks_left_out: HashMap<String, Color> = HashMap::new();
         for swatch in pdf.swatches.iter().filter(|s| s.spot) {
             let Paint::Solid { color, .. } = &swatch.paint else { continue };
             let link = format!("{}\n{}", swatch.name, ColorKey::of(color));
             if !self.links.contains(&link) && brought.links.get(&swatch.name) != Some(&link) {
                 if self.inks.len() + brought.inks.len() >= MAX_INKS {
                     brought.all_inks = false;
+                    inks_left_out.insert(swatch.name.clone(), *color);
                     continue;
                 }
                 // Shortened as the names of the file's own colors are.
@@ -144,10 +162,14 @@ impl PlacedParts {
             }
             brought.links.insert(swatch.name.clone(), link);
         }
-        if !brought.links.is_empty() {
+        if !(brought.links.is_empty() && inks_left_out.is_empty()) {
             for (key, image) in &pdf.images {
-                let plates = image.spot_plates().into_iter();
-                let links: Vec<_> = plates.filter_map(|(name, _)| brought.links.get(&name).cloned().map(|link| (name, link))).collect();
+                let plates = image.spot_plates().into_iter().filter_map(|(name, _)| {
+                    let kept = brought.links.get(&name).cloned().map(InkOf::Kept);
+                    let ink = kept.or_else(|| inks_left_out.get(&name).copied().map(InkOf::LeftOut))?;
+                    Some((name, ink))
+                });
+                let links: Vec<PlateInk> = plates.collect();
                 if !links.is_empty() {
                     brought.image_links.insert(key.clone(), links);
                 }
@@ -218,17 +240,39 @@ impl PlacedParts {
 
     /// The inks kept that `used` paints with or has separated images of, in the order they were read.
     pub(super) fn inks_in(&self, used: &PaintsUsed) -> Vec<&PlacedInk> {
-        let plates: HashSet<&String> = used.images.iter().filter_map(|key| self.image_links.get(key)).flatten().map(|(_, link)| link).collect();
+        let plates = used.images.iter().filter_map(|key| self.image_links.get(key)).flatten();
+        let plates: HashSet<&String> = plates.filter_map(|(_, ink)| if let InkOf::Kept(link) = ink { Some(link) } else { None }).collect();
         self.inks.iter().filter(|ink| used.links.contains(&ink.link) || plates.contains(&ink.link)).collect()
     }
 
     /// Names the plates of the separated images in `images` after the swatches of their inks, which
-    /// `swatches` has by the inks' links. The result is the new keys of the images renamed, by their
-    /// old ones ([`plates::rename`]).
-    pub(super) fn name_plates(&self, swatches: &HashMap<String, String>, images: &mut BTreeMap<String, ImageBlob>) -> HashMap<String, String> {
+    /// `swatches` has by the inks' links. The plate of an ink past [`MAX_INKS`] keeps its name when the
+    /// spot swatch of that name has the ink's color. It gets a number when the name is another color's
+    /// or a color group's, since the image would show it in that color. `taken` has the names in use,
+    /// each with its color when it is a spot swatch's. The result is the new keys of the images
+    /// renamed, by their old ones ([`plates::rename`]).
+    pub(super) fn name_plates(
+        &self,
+        swatches: &HashMap<String, String>,
+        taken: &HashMap<String, Option<Color>>,
+        images: &mut BTreeMap<String, ImageBlob>,
+    ) -> HashMap<String, String> {
         let names = self.image_links.iter().map(|(key, inks)| {
-            let new = inks.iter().filter_map(|(plate, link)| Some((plate.clone(), swatches.get(link).filter(|name| *name != plate)?.clone())));
-            (key.clone(), new.collect())
+            let mut new: HashMap<String, String> = HashMap::new();
+            for (plate, ink) in inks {
+                let name = match ink {
+                    InkOf::Kept(link) => swatches.get(link).cloned(),
+                    InkOf::LeftOut(color) if taken.get(plate).copied().flatten().is_some_and(|have| same_color(&have, color)) => None,
+                    // Not the name of another plate of the image either, which needs one for each.
+                    InkOf::LeftOut(_) => Some(plates::free_name(plate, |name| {
+                        taken.contains_key(name) || new.values().any(|n| n == name) || inks.iter().any(|(n, _)| n == name && n != plate)
+                    })),
+                };
+                if let Some(name) = name.filter(|name| name != plate) {
+                    new.insert(plate.clone(), name);
+                }
+            }
+            (key.clone(), new)
         });
         plates::rename(images, names)
     }
@@ -450,5 +494,50 @@ mod tests {
         assert_eq!((link(&past, "Ink 0"), link(&past, "Late")), (own, None));
         parts.keep(past);
         assert_eq!(parts.inks.len(), MAX_INKS);
+    }
+
+    /// The plate of an ink past the most gets a number when a swatch of another color has its name, and
+    /// not the name of another plate of the image. It keeps its name when no swatch has it, or a spot
+    /// swatch in its color does.
+    #[test]
+    fn the_plate_of_an_ink_past_the_most_takes_no_other_colors_name() {
+        use vectorcraft_doc::separated::{InkPlate, Separated};
+
+        let spot = |name: &str| Swatch { name: name.into(), paint: Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), global: true, spot: true };
+        let with_inks = |swatches: Vec<Swatch>| {
+            let mut doc = Document::new(10.0, 10.0);
+            doc.swatches = swatches.into();
+            doc
+        };
+        let (mut parts, mut names) = (PlacedParts::default(), ShownNames::default());
+        let most = with_inks((0..MAX_INKS).map(|i| spot(&format!("Ink {i}"))).collect());
+        let brought = parts.read(&most, &mut names);
+        parts.keep(brought);
+
+        let inks = ["Ink 0", "Late", "Late 2"];
+        let plates = inks.iter().map(|name| InkPlate { name: (*name).into(), cmyk: [0.0, 1.0, 0.0, 0.0], data: vec![100] }).collect();
+        let image = ImageBlob::separated_tiff(&Separated::new(1, 1, plates).unwrap(), None, &[]).unwrap();
+        let key = image.content_key();
+        let mut past = with_inks(inks.map(spot).to_vec());
+        past.images.insert(key.clone(), image);
+        let brought = parts.read(&past, &mut names);
+        assert!(!brought.all_inks);
+        parts.keep(brought);
+
+        // The swatch of "Ink 0" got a number.
+        let link = parts.inks[0].link.clone();
+        let swatches = HashMap::from([(link, "Ink 0 2".to_string())]);
+        let (cyan, magenta) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 1.0, 0.0, 0.0));
+        let shown = |late: &[(&str, Option<Color>)]| {
+            let mut images = past.images.clone();
+            let own = [("Ink 0", Some(cyan)), ("Ink 0 2", Some(magenta))];
+            let taken: HashMap<String, Option<Color>> = own.iter().chain(late).map(|(name, color)| ((*name).to_string(), *color)).collect();
+            let keys = parts.name_plates(&swatches, &taken, &mut images);
+            images[&keys[&key]].spot_plates().into_iter().map(|(name, _)| name).collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&[]), ["Ink 0 2", "Late", "Late 2"]);
+        assert_eq!(shown(&[("Late", Some(magenta))]), ["Ink 0 2", "Late", "Late 2"], "a spot swatch in the ink's color");
+        assert_eq!(shown(&[("Late", Some(cyan))]), ["Ink 0 2", "Late 3", "Late 2"], "one in another color");
+        assert_eq!(shown(&[("Late", None)]), ["Ink 0 2", "Late 3", "Late 2"], "no spot swatch");
     }
 }
