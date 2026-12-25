@@ -802,7 +802,9 @@ pub(crate) fn expands_as_drawn(inst: &Node) -> bool {
 /// plane or with effects on its fills and strokes, the art drawn for it
 /// ([`crate::cmd::flatten::instance_group_as_drawn`]). The estimate of what it makes
 /// ([`expanded_bound`]) comes off `left`, and so do the objects drawn art has past it: the copies of
-/// a Repeat and the outlines of type. → whether it was replaced; `None` when it does not fit.
+/// a Repeat and the outlines of type. The copies of raised members in drawn art keep their marks inside
+/// a compound shape or a Pathfinder effect ([`crate::cmd::intertwine::marks_around`]). → whether it was
+/// replaced; `None` when it does not fit.
 pub(crate) fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64) -> Result<Option<bool>> {
     let Some(inst) = d.node(id).cloned() else { return Ok(Some(false)) };
     let bound = expanded_bound(d, &inst);
@@ -811,7 +813,9 @@ pub(crate) fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64
     if !expands_as_drawn(&inst) {
         return expand_in_place(d, id).map(Some);
     }
-    let Some(art) = crate::cmd::flatten::instance_group_as_drawn(d, &inst) else { return Ok(Some(false)) };
+    let faces = crate::cmd::flatten::shows_faces(d, &inst);
+    let _marks = crate::cmd::intertwine::marks_around(d, id);
+    let Some(art) = crate::cmd::flatten::instance_group_as_drawn(d, &inst, faces) else { return Ok(Some(false)) };
     let Some(rest) = left.checked_sub((art.count_with_masks() as u64).saturating_sub(bound)) else { return Ok(None) };
     *left = rest;
     let art = Node { id, visible: inst.visible, locked: inst.locked, ..d.reid(&art) };
@@ -2066,6 +2070,44 @@ mod tests {
 
     fn instance(id: u64) -> Arc<Node> {
         Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY }))
+    }
+
+    /// An instance with an effect on its fill, whose symbol holds the marked copy of a raised member,
+    /// becomes art that keeps the mark in a compound shape, which takes no shape from it, and loses it
+    /// in a plain group.
+    #[test]
+    fn a_drawn_instance_keeps_the_marks_of_raised_copies_in_a_compound_shape() {
+        let look = || vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        for (compound, marks) in [(true, 1), (false, 0)] {
+            let mut d = Document::new(200.0, 200.0);
+            let mut square = |x: f64| {
+                let rect = craft_geom::Rect::new(x, 50.0, x + 20.0, 70.0);
+                Arc::new(Node::path(d.alloc_id(), craft_geom::shapes::rectangle(rect), look()))
+            };
+            let (member, area, copied) = (square(50.0), square(60.0), square(50.0));
+            let mut copy = Node::group(d.alloc_id(), vec![area, copied]);
+            if let NodeKind::Group { clip, .. } = &mut copy.kind {
+                *clip = true;
+            }
+            copy.extras_mut().raised_copy = true;
+            let art = Arc::new(Node::group(d.alloc_id(), vec![member, Arc::new(copy)]));
+            d.symbols.push(Symbol { name: "Raised".into(), art, dynamic: false });
+            let id = d.alloc_id();
+            let mut inst = Node::new(id, NodeKind::SymbolInstance { symbol: "Raised".into(), xf: Affine::IDENTITY });
+            inst.appearance = look();
+            let moved = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true };
+            inst.appearance.items.first_mut().unwrap().effects_mut().push(moved);
+            let mut holder = Node::group(d.alloc_id(), vec![Arc::new(inst)]);
+            holder.extras_mut().compound_shape = compound;
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, holder).unwrap();
+
+            assert_eq!(expand_drawn_instance(&mut d, id, &mut 1_000).unwrap(), Some(true));
+
+            let mut found = 0;
+            d.node(id).unwrap().walk(&mut |n| found += usize::from(n.extras().raised_copy));
+            assert_eq!(found, marks, "in a compound shape: {compound}");
+        }
     }
 
     /// The instances come out in the order a search of the list built so far gives: nested

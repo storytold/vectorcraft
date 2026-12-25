@@ -3185,9 +3185,9 @@ impl KeyOutline {
         if self.path.segments().any(|segment| matches!(segment, PathSeg::Line(_)) && close(&segment, piece.p0) && close(&segment, piece.p1)) {
             return Some(true);
         }
-        // Not capped: `work` ends the loop.
         let steps = (piece.p0.distance(piece.p1) / near).ceil().max(2.0);
         let mut step = 0.0;
+        #[allow(clippy::while_float, reason = "each pass takes from `work`, which ends the loop")]
         while step <= steps {
             *work = work.checked_sub(elements)?;
             let p = piece.eval(step / steps);

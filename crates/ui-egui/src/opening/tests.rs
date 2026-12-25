@@ -254,7 +254,7 @@ fn files_picked_together_wait_for_deferred_text_options() {
             progress(&mut app, &ctx);
             assert!(app.any_dialog_open() && !app.asking_dialog_open());
             open_ready(&mut app);
-            assert_eq!(app.ui.text_opens.len(), 1, "text options wait behind progress");
+            assert_eq!(app.import_opens.len(), 1, "text options wait behind progress");
             assert_eq!(app.opening.queued.len(), 2, "later files wait for the deferred text options");
             assert!(crate::dialogs::confirm::open_message(&app).is_none());
             progress(&mut app, &ctx);
@@ -293,7 +293,7 @@ fn deferred_text_options_supersede_progress_for_independent_reads() {
         progress(&mut app, &ctx);
         assert!(app.any_dialog_open() && !app.asking_dialog_open());
         crate::io::open_bytes(&mut app, "/art/notes.txt", b"one two", Some("/art/notes.txt".into())).unwrap();
-        assert_eq!(app.ui.text_opens.len(), 1);
+        assert_eq!(app.import_opens.len(), 1);
         poll(&mut app);
         assert_eq!(app.opening.pending.len(), 2, "the reads wait for text options");
         progress(&mut app, &ctx);
@@ -1354,7 +1354,7 @@ fn a_text_file_opened_while_a_panel_shows_in_its_flyout_asks_for_its_options() {
     let open = |app: &mut VectorcraftApp| crate::io::open_bytes(app, "/art/notes.txt", b"one two", Some("/art/notes.txt".into())).unwrap();
     open(&mut app);
     assert_eq!(dialog_keys(&app), [crate::dialogs::text_import::KIND], "Text Import Options asks at once");
-    assert!(app.ui.text_opens.is_empty(), "the file does not wait");
+    assert!(app.import_opens.is_empty(), "the file does not wait");
     assert_eq!(app.session.documents().len(), before, "nothing opens before the answer");
     let options = open_dialogs(&app).pop().expect("Text Import Options").id;
     cancel_dialog(&mut app, options);
@@ -1364,12 +1364,12 @@ fn a_text_file_opened_while_a_panel_shows_in_its_flyout_asks_for_its_options() {
     let question = show_question(&mut app);
     frame(&mut app);
     open(&mut app);
-    assert_eq!(app.ui.text_opens.len(), 1, "the file waits for the question");
+    assert_eq!(app.import_opens.len(), 1, "the file waits for the question");
     assert!(app.dialogs().unwrap().with(|h| h.cancel_by_id(&ctx, question)), "the question closed");
     frame(&mut app);
     frame(&mut app);
     assert_eq!(dialog_keys(&app), [crate::dialogs::text_import::KIND], "Text Import Options asks once the question is answered");
-    assert!(app.ui.text_opens.is_empty());
+    assert!(app.import_opens.is_empty());
     assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
     let options = open_dialogs(&app).pop().expect("Text Import Options").id;
     crate::tests::picks::answer_dialog(&mut app, options, &[], true);
