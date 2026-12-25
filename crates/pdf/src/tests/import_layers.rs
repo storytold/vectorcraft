@@ -1128,6 +1128,7 @@ fn a_gradient_filled_shape_past_an_ai_files_artboard_keeps_its_size() {
         let mut widths = vec![];
         open_trimmed(&[page.clone(), page], &[], "").walk(|n| {
             if matches!(n.kind, NodeKind::Path { .. }) {
+                assert!(n.appearance.has_drawn_fill(), "{content}: the gradient fills the shape");
                 widths.push(n.geometric_bounds().unwrap().width().round());
             }
         });
@@ -1394,6 +1395,7 @@ fn an_ai_files_sh_gradient_fills_its_clip_or_the_artboard() {
         let mut sizes = vec![];
         open_trimmed(&[page], &[&form], "").walk(|n| {
             if matches!(n.kind, NodeKind::Path { clipping: false, .. }) {
+                assert!(n.appearance.has_drawn_fill(), "{bbox}: the gradient fills the box");
                 let b = n.geometric_bounds().unwrap();
                 sizes.push((b.width().round(), b.height().round()));
             }
@@ -1409,6 +1411,7 @@ fn an_ai_files_sh_gradient_fills_its_clip_or_the_artboard() {
         let mut widths = vec![];
         open_trimmed(&pages, &[], "").walk(|n| {
             if matches!(n.kind, NodeKind::Path { .. }) {
+                assert!(n.appearance.has_drawn_fill(), "{before:?}: the gradient fills the artboard's part");
                 widths.push(n.geometric_bounds().unwrap().width().round());
             }
         });

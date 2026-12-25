@@ -93,6 +93,11 @@ pub struct Hooks<'a> {
     /// Mark the groups that hold the copies of distorted Repeaters
     /// ([`crate::NodeExtras::repeater_copies`]).
     pub mark_repeater_copies: bool,
+    /// For [`expand_deep_hooks`] and [`expand_deep_mounted_hooks`]: whether the members of the group
+    /// around the object knock each other out. Each live object then becomes one element of the group
+    /// around it, as the canvas draws it: a blend object's group knocks out where its steps do, and
+    /// the group of any other live object does not. `None` keeps the objects' knockout settings.
+    pub in_knockout: Option<bool>,
     /// A placed document's art evaluated in its file's coordinates, then placed.
     pub placed_art: Option<crate::placed_document::FileArtHook<'a>>,
     /// A visible live object inside the art that [`expand_deep_hooks`] evaluates, as the plain art
@@ -292,7 +297,8 @@ impl Warper<'_> {
 }
 
 /// `to` (art standing in for `from`: its outlines, its art) with `from`'s name, visibility,
-/// transparency, opacity mask, mark of a graph's copy of a design and effects.
+/// transparency, opacity mask, mark of a graph's copy of a design and the effects that go on its art
+/// ([`crate::Effect::goes_on_art`]).
 fn carry_look(from: &Node, mut to: Node) -> Node {
     to.name = from.name.clone();
     to.visible = from.visible;
@@ -306,7 +312,7 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
     if from.extras().graph_design_art {
         to.extras_mut().graph_design_art = true;
     }
-    to.appearance.effects = from.appearance.effects.clone();
+    to.appearance.effects = from.appearance.effects_on_art();
     to
 }
 
@@ -656,8 +662,9 @@ fn grown_triangle(t: [Point; 3], g: f64) -> Vec<Point> {
 
 /// Distort Pattern Fills: path or compound path `n` with each visible pattern fill turned into the
 /// tiles it paints in a clip group shaped like `n` (with the fill's opacity and blend mode), its
-/// other fills and strokes on copies of it, in paint order, under `n`'s transparency. `None`
-/// without a pattern fill whose definition `pattern` finds.
+/// other fills and strokes on copies of it, in paint order, under `n`'s transparency and the effects
+/// of `n` that go on its art ([`crate::Effect::goes_on_art`]). `None` without a pattern fill whose
+/// definition `pattern` finds.
 fn pattern_art(n: &Node, tiles: PatternTiles) -> Option<Node> {
     let (path, rule, _) = crate::blend::node_path(n)?;
     let pattern_fill = |i: &AppearanceItem| matches!(i, AppearanceItem::Fill(f) if f.visible && matches!(f.paint, Paint::Pattern { .. }));
@@ -725,7 +732,7 @@ fn pattern_art(n: &Node, tiles: PatternTiles) -> Option<Node> {
     }
     Some(Node {
         kind: NodeKind::Group { children: pieces, clip: false },
-        appearance: Appearance { effects: n.appearance.effects.clone(), ..Default::default() }.into(),
+        appearance: Appearance { effects: n.appearance.effects_on_art(), ..Default::default() }.into(),
         ..n.clone()
     })
 }
@@ -1115,14 +1122,19 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
         return n.clone();
     }
     let mut out = if is_drawn_live(n) {
-        let g = expanded_group_hooks(n, hooks);
+        let mut g = expanded_group_hooks(n, Hooks { in_knockout: None, ..hooks });
         if !Generating::charge(g.count()) {
             return Node::new(n.id, NodeKind::Group { children: vec![], clip: false });
+        }
+        if let Some(enclosing) = hooks.in_knockout {
+            let steps = matches!(n.kind, NodeKind::Blend { .. }) && n.knockout.resolve(enclosing) && crate::blend::knockout_shows(&g);
+            g.knockout = if steps { crate::Knockout::On } else { crate::Knockout::Off };
         }
         g
     } else {
         n.clone()
     };
+    let hooks = Hooks { in_knockout: hooks.in_knockout.map(|enclosing| out.knocks_out(enclosing)), ..hooks };
     let geometry_children = geometry_children(&out);
     let clips = out.clips();
     if let Some(ch) = out.children_mut() {
