@@ -17439,12 +17439,14 @@ their part is missing, damaged or too large. The main text's part, the footnotes
 unpacked, in that order, each notes part with its relationships: a notes part that doesn't fit in what the parts before
 it leave is left out. With a main text's part of 4 MiB and notes parts of 7 MiB each, the footnotes are placed and the
 endnotes are left out. A notes part that the text doesn't refer to, or that is itself left out for its size, takes none
-of the 16 MiB.
+of the 16 MiB. References in hidden or deleted text and in a field's instructions don't count here; one in content that
+the file holds for programs that can't show a picture (`mc:AlternateContent`) does, even when the picture is placed.
 
 The headers and footers of a Word document come after its notes with their formatting, each from a new paragraph and each
 one once, not once for each page: for each section its headers and then its footers, those of the first page, of odd
-pages (every page, when even pages have none of their own) and of even pages. One that a section takes from the section
-before it, or that another section refers to again, is not placed again. The text of the text boxes anchored in them
+pages (every page, when even pages have none of their own) and of even pages. Each one comes with the first section
+whose pages show it, which can be a section that takes it from the section before, and is not placed again for a later
+section. The text of the text boxes anchored in them
 follows after the last one. A list starts again in each header or footer, and in the text boxes of each one, instead of
 counting on from the main text. One for the first page places only when a section that has it, or takes it from the section
 before, has a different first page (`w:titlePg`), and one for even pages only when the document's settings give even pages
@@ -17461,8 +17463,9 @@ Each picture in a Word document, inline or anchored, is an inline graphic (see
 [Inline graphics in type](#inline-graphics-in-type)) where the picture or its anchor is in the text, and shows a symbol
 named `Picture`, `Picture 2` and so on. The symbol holds the image, embedded, at the size the document gives it, with its
 crop, turn and flip; its outline, effects and recoloring are not read. Each picture in a group or a drawing canvas is an
-inline graphic of its own, with the size, turn and flip its groups give it; where it is in its group is not read. The
-picture stands on the baseline, its line's leading makes room for it, and a picture larger than the frame, or the
+inline graphic of its own, with the size, turn and flip its groups give it; where it is in its group is not read. A
+turned picture in a stretched group is stretched along its own sides and is not skewed, as ECMA-376 Part 1 §L.4.7.5
+describes. The picture stands on the baseline, its line's leading makes room for it, and a picture larger than the frame, or the
 largest leading (5,000 pt), has room for is scaled down without a warning. A picture that fits a line of its own but not
 the rest of the line it is on, such as the line of a list marker, goes to the next line. Of a drawing with several
 frames, only the last one's pictures and text boxes are placed. A picture shown several times is one symbol, and
