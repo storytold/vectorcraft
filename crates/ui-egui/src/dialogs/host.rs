@@ -193,10 +193,12 @@ pub(crate) fn reset_top(app: &mut VectorcraftApp) -> Result<Value, String> {
 }
 
 /// Pushes the app's facts into the dialogs that convert against them (Create Object Mosaic against the selected
-/// image, Width Point Edit against the selected stroke), and loads the tool settings of a machine chosen in Cut.
+/// image, Width Point Edit against the selected stroke, Transform Each against the canvas), and loads the tool settings
+/// of a machine chosen in Cut.
 pub(crate) fn sync(app: &mut VectorcraftApp) {
     super::object_mosaic::sync(app);
     super::width_point::sync(app);
+    super::transform_each::sync(app);
     super::cut::sync(app);
 }
 
