@@ -209,8 +209,9 @@ pub(crate) struct ShownPage {
     pub(crate) ifd: usize,
 }
 
-/// The image TIFF or BigTIFF `bytes` are shown as, the one `craft_image_codecs` decodes: the first
-/// that is not a reduced copy or a mask of another, or the first directory's when there is none.
+/// The image TIFF or BigTIFF `bytes` are shown as. Selects the first image in the main directory
+/// chain that has a width and height and is neither a reduced copy nor a mask. Falls back to the
+/// first directory's image when no image meets those conditions.
 /// Reads only the directories; `None` for other bytes and a first directory that can't be read.
 pub(crate) fn shown_page(bytes: &[u8]) -> Option<ShownPage> {
     if !bytes.starts_with(b"II") && !bytes.starts_with(b"MM") {
@@ -1666,8 +1667,8 @@ fn legacy_tiff_samples(bytes: &[u8]) -> Option<Result<CmykSource, TooLarge>> {
 /// Place store them: as they are, or, when the image decoder doesn't read their inks, together in a
 /// CMYK TIFF with the resolution `ppi`, at the 8 or 16 bits the file has, carrying the file's CMYK
 /// ICC profile. The decoder doesn't read one plane per ink, or an image after a reduced copy or a
-/// mask: it opens the first image. `None` for other images, for CMYK TIFFs
-/// with an extra sample named as alpha and for ones whose inks [`ImageBlob::cmyk`] doesn't read.
+/// mask: it opens the first image. `None` for other images, for CMYK TIFFs with an extra sample
+/// named as alpha and for ones whose inks [`ImageBlob::cmyk`] doesn't read.
 /// An error when there isn't enough memory for the inks or the stored bytes.
 pub fn stored_cmyk_tiff(bytes: &[u8], ppi: Option<(f64, f64)>) -> Result<Option<Vec<u8>>, TooLarge> {
     let Some(source) = tiff_source(bytes).transpose()? else { return Ok(None) };
@@ -3022,6 +3023,19 @@ mod tests {
         file.into_inner()
     }
 
+    #[test]
+    fn a_tiff_with_only_reduced_copies_reads_the_first_directory() {
+        use tiff::encoder::colortype::Gray8;
+
+        let copy = PageTags { subfile: 1, ..PageTags::default() };
+        let file = pages(|enc| {
+            add_page::<Gray8>(enc, &copy, &[10]);
+            add_page::<Gray8>(enc, &copy, &[20, 30]);
+        });
+        let mut d = tiff::decoder::Decoder::new(shown_image(&file).unwrap()).unwrap();
+        assert_eq!(d.dimensions().unwrap(), (1, 1));
+    }
+
     /// A TIFF whose first directory is a reduced copy or a mask with extra samples reads as the full
     /// image after it, with its extra samples; one whose first directory is a page reads as that
     /// page.
@@ -3447,7 +3461,7 @@ mod tests {
     }
 
     #[test]
-    fn cmyk_samples_stay_with_the_first_tiff_directory() {
+    fn cmyk_samples_are_those_of_the_image_after_a_reduced_copy() {
         use tiff::encoder::{TiffEncoder, colortype::CMYK8};
         use tiff::tags::Tag;
         let mut bytes = Cursor::new(Vec::new());
@@ -3459,9 +3473,9 @@ mod tests {
             encoder.new_image::<CMYK8>(2, 1).unwrap().write_data(&[0, 255, 0, 0, 0, 0, 255, 0]).unwrap();
         }
         let source = tiff_source(bytes.get_ref()).unwrap();
-        assert_eq!((source.width, source.height), (1, 1));
+        assert_eq!((source.width, source.height), (2, 1));
         let Samples::Eight(samples) = source.samples else { panic!("expected stored eight-bit samples") };
-        assert_eq!(samples, [12, 34, 56, 78]);
+        assert_eq!(samples, [0, 255, 0, 0, 0, 0, 255, 0]);
     }
 
     /// Distinguishes the shared `craft-image-codecs` CMYK TIFF read/write path from the old
