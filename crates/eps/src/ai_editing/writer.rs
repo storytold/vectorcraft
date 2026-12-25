@@ -20,6 +20,7 @@ mod assets;
 mod blends;
 mod brushes;
 mod envelopes;
+mod folds;
 mod images;
 mod meshes;
 mod on_path;
@@ -37,6 +38,8 @@ pub(super) use brushes::BRUSHES;
 #[cfg(test)]
 pub(super) use envelopes::ENVELOPES;
 #[cfg(test)]
+pub(super) use folds::FOLD_LIMIT;
+#[cfg(test)]
 pub(super) use meshes::MESHES;
 #[cfg(test)]
 pub(super) use on_path::ON_PATH;
@@ -52,8 +55,8 @@ pub(crate) use images::OPAQUE_INK_KEY;
 pub(super) use images::PAYLOAD;
 #[cfg(test)]
 pub(super) use images::{
-    COLORIZED, COLORIZED_LINKS, COLORIZED_OVERPRINT, IMAGE_DEPTH, IMAGES, LAST_SAMPLES_ONLY, LINKS_EMBEDDED, LINKS_EMBEDDED_14, SAMPLE_LIMITS,
-    SAMPLE_READS, SAMPLES_KEPT,
+    COLORIZED, COLORIZED_LINKS, COLORIZED_OVERPRINT, IMAGE_DATA, IMAGE_DATA_LIMIT, IMAGE_DEPTH, IMAGES, LAST_SAMPLES_ONLY, LINKS_EMBEDDED,
+    LINKS_EMBEDDED_14, SAMPLE_LIMITS, SAMPLE_READS, SAMPLES_KEPT,
 };
 #[cfg(test)]
 pub(super) use paints::{
@@ -64,7 +67,7 @@ pub(crate) use symbols::{DYNAMIC_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, hex_deco
 #[cfg(test)]
 pub(super) use symbols::{MISSING_SYMBOL, OVERRIDE_SERIALIZATIONS, SYMBOL_ART, SYMBOL_CHANGES, SYMBOL_COUNT, SYMBOL_OPTIONS};
 #[cfg(test)]
-pub(super) use texts::{FONT_RESOLVES, RESOLVE_EACH_RUN, TYPE_ATTRIBUTES};
+pub(super) use texts::{FONT_RESOLVES, MAX_DOC_TABS, RESOLVE_EACH_RUN, TYPE_ATTRIBUTES};
 #[cfg(test)]
 pub(super) use variables::{ACTIVE, BINDINGS, LIMITS, VALUES};
 
@@ -73,8 +76,9 @@ pub(super) use variables::{ACTIVE, BINDINGS, LIMITS, VALUES};
 /// [`vectorcraft_doc::MAX_DEPTH`].
 pub(super) const MAX_NEST: u32 = 8;
 
+pub(super) const PATTERNS: &str = "pattern fills in another pattern's tile or in a large canvas's symbol, pattern fills nested more than 8 deep, and pattern fills whose tiles aren't a grid or whose art reaches past the tile when one repeat of them is empty, holds more than 20,000 objects or nests too deep, are written as their tiles cut to the shape in the editing data for other apps";
+pub(super) const PATTERN_FOLDED: &str = "patterns whose tiles aren't a grid or whose art reaches past the tile are written as one repeat of their tiles, cut at its edge, in the editing data for other apps";
 pub(super) const TYPE: &str = "type in opacity masks, pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), pattern-painted type in a symbol's definition or an envelope's contents or with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint or an opacity mask, and type with fills, strokes or effects of the object's own that is in perspective, a thread, a graph, an envelope, a symbol or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns, brushes, dashes aligned to corners and Warps among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
-pub(super) const PATTERNS: &str = "pattern fills whose tiles aren't a grid or whose art reaches past the tile, pattern fills in another pattern's tile or in a large canvas's symbol, and pattern fills nested more than 8 deep are written as their tiles cut to the shape in the editing data for other apps";
 pub(super) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written filled gray in the editing data for other apps";
 pub(super) const PATTERN_PLACEMENT: &str =
     "pattern fills and strokes whose placement cannot be read are written gray in the editing data for other apps";
@@ -94,7 +98,7 @@ pub(super) const EFFECTS: &str = "live effects other than geometry effects are l
 pub(super) const SWATCHES: &str = "freeform gradient swatches, gradient swatches of more than 256 stops, and pattern swatches whose patterns the data can't define, are left out of the editing data for other apps";
 pub(super) const SYMBOL_LIMIT: &str = "symbol instances past 16,000,000 objects of symbol art in all are left out of the editing data for other apps";
 pub(super) const OBJECT_LIMIT: &str = "art past 4,000,000 objects in all is left out of the editing data for other apps";
-pub(super) const DYNAMIC_TEXT: &str = "Dynamic Text is written as the sizes the type is drawn at in the editing data for other apps";
+pub(super) const DYNAMIC_TEXT: &str = "Dynamic Text is written as the sizes and word spacing the type is drawn at in the editing data for other apps";
 
 /// The transparency `mode opacity isolate knockout shape Xy` sets: the blending mode ([`blend_code`]),
 /// the opacity, Isolate Blending, Knockout Group (0 off, 1 on, 2 neutral) and Opacity & Mask Define
@@ -244,7 +248,8 @@ pub(super) struct Writer<'a> {
     /// The art being written has the copies of distorted Repeaters in groups
     /// ([`vectorcraft_effects::UndistortedCopies::Groups`]).
     undistorted_groups: bool,
-    /// How many times art was left out for [`Self::max_objects`].
+    /// How many times art was left out for [`Self::max_objects`], or a copy of an image for the
+    /// limit on image data ([`Self::image_data_fits`]).
     left_out: usize,
     /// The objects of the pattern and symbol definitions written so far, which stay written when
     /// the art that first used them is not ([`Self::give_back`]).
@@ -273,9 +278,10 @@ pub(super) struct Writer<'a> {
     next_gradient: u64,
     /// The pattern definitions written, each after those its art uses.
     patterns: paints::PatternDefs,
-    /// Whether each pattern has a grid tile that holds its art, by document and pattern name.
-    /// Symbol definitions can temporarily use a different document ([`Self::define_symbol`]).
-    pattern_tiles_fit: RefCell<HashMap<*const Document, HashMap<String, bool>>>,
+    /// What each pattern's definition holds, by document and pattern name (`None`: it can't be
+    /// defined). Symbol definitions can temporarily use a different document
+    /// ([`Self::define_symbol`]).
+    pattern_forms: RefCell<HashMap<*const Document, HashMap<String, Option<folds::TileForm>>>>,
     /// The patterns whose definitions are being written.
     defining: Vec<String>,
     /// Writing the palette: the definitions it adds are for its swatches only.
@@ -285,6 +291,8 @@ pub(super) struct Writer<'a> {
     /// The binary parts of the program (images' samples, placed files' previews), each in the
     /// text as a mark ([`PAYLOAD`], its index, [`PAYLOAD`]).
     pub(super) payloads: Vec<Vec<u8>>,
+    /// How many bytes [`Self::payloads`] holds.
+    payload_bytes: usize,
     /// How many parts of the data written on `%_` lines (opacity masks' art, patterns' tiles) the
     /// art being written is in.
     hidden: u32,
@@ -304,6 +312,12 @@ pub(super) struct Writer<'a> {
     /// The image being written is the copy of a styled object on the layers, on `%_` lines: linked,
     /// it is written as a placed file there ([`Self::styled_object`]).
     styled_copy: bool,
+    /// The images being written are those of a styled image, checked against the limit on image
+    /// data as a whole after writing ([`Self::styled_object`]).
+    images_fit: bool,
+    /// The art being written is that of a piece of a warped or distorted image
+    /// ([`vectorcraft_doc::NodeExtras::warp_piece`]).
+    in_piece: bool,
     /// The type just written was written as type, not as its outlines.
     typed: bool,
     /// The type of the document's own tree whose dictionary is being written on `%_` lines, after
@@ -406,8 +420,11 @@ pub(super) struct Writer<'a> {
     /// written ([`Self::colorized`]).
     last_colorized: Option<(images::Read, images::Colorize, images::Read)>,
     /// The images written whole so far, by the address of their data (which each entry keeps), each
-    /// with the index of its samples in [`Self::payloads`].
-    whole_images: HashMap<usize, (Arc<Vec<u8>>, usize)>,
+    /// with the indices of its copies' samples in [`Self::payloads`].
+    whole_images: images::Written,
+    /// The images written as placed files so far, in the same way, each with the indices of its
+    /// previews.
+    placed_images: images::Written,
     /// The outlines of the clipping groups the art being written is in, in the document (empty in
     /// a definition, an opacity mask's art and a brush's art, which are written apart from them).
     shown: Vec<craft_geom::BezPath>,
@@ -464,11 +481,12 @@ impl<'a> Writer<'a> {
             gradients: paints::GradientDefs::default(),
             next_gradient: 1,
             patterns: paints::PatternDefs::default(),
-            pattern_tiles_fit: RefCell::default(),
+            pattern_forms: RefCell::default(),
             defining: vec![],
             in_palette: false,
             canvas_origin: origin,
             payloads: vec![],
+            payload_bytes: 0,
             hidden: 0,
             mask_level: None,
             contents_level: None,
@@ -476,6 +494,8 @@ impl<'a> Writer<'a> {
             placed: false,
             other_rgb: false,
             styled_copy: false,
+            images_fit: false,
+            in_piece: false,
             typed: false,
             bound_type: None,
             bound: vec![],
@@ -542,6 +562,7 @@ impl<'a> Writer<'a> {
             read_samples: images::SampleCache::default(),
             last_colorized: None,
             whole_images: HashMap::new(),
+            placed_images: HashMap::new(),
             shown: vec![],
             windowed: None,
             in_graph: false,
@@ -638,8 +659,10 @@ impl<'a> Writer<'a> {
     /// Art written since `c` as `lines` is not used: the objects and symbol art charged since, and
     /// the objects counted as written with their graphic style, are given back, except those of the
     /// definitions written since, and the images `lines` marks
-    /// are emptied (the others keep their indices). An image whose whole copy is among them is no
-    /// longer written whole ([`Self::whole_images`]). The warning of [`Self::note_undistorted`] goes
+    /// are emptied (the others keep their indices) and no longer count in [`Self::payload_bytes`].
+    /// An image whose whole copies are all among them is no longer written whole
+    /// ([`Self::whole_images`]), nor one whose previews are as a placed file
+    /// ([`Self::placed_images`]). The warning of [`Self::note_undistorted`] goes
     /// when no Repeater it is about is left.
     fn give_back(&mut self, c: Charges, lines: &str) {
         self.objects = c.objects + (self.definition_objects - c.kept_objects);
@@ -653,12 +676,17 @@ impl<'a> Writer<'a> {
         let mut emptied = HashSet::new();
         for index in lines.split(PAYLOAD).skip(1).step_by(2) {
             if let Some((i, p)) = index.parse::<usize>().ok().and_then(|i| Some((i, self.payloads.get_mut(i)?))) {
-                *p = Vec::new();
+                self.payload_bytes -= std::mem::take(p).len();
                 emptied.insert(i);
             }
         }
         if !emptied.is_empty() {
-            self.whole_images.retain(|_, (_, i)| !emptied.contains(i));
+            for written in [&mut self.whole_images, &mut self.placed_images] {
+                written.retain(|_, (_, copies)| {
+                    copies.retain(|i| !emptied.contains(i));
+                    !copies.is_empty()
+                });
+            }
         }
     }
 
@@ -939,7 +967,7 @@ impl<'a> Writer<'a> {
         let start = self.body.len();
         // An image's copy written as the part that its opacity mask, among other regions, shows.
         let mut mask_window = None;
-        let charged = self.charges();
+        let (charged, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
         match &n.kind {
             NodeKind::Layer { .. } => {}
             NodeKind::Mesh(_) if mesh.is_some() => {
@@ -947,7 +975,11 @@ impl<'a> Writer<'a> {
                     self.write_mesh(&record, xy);
                 }
             }
-            NodeKind::Group { children, clip: true } => self.clip_group(children, xy),
+            NodeKind::Group { children, clip: true } => {
+                let in_piece = std::mem::replace(&mut self.in_piece, n.extras().warp_piece);
+                self.clip_group(children, xy);
+                self.in_piece = in_piece;
+            }
             NodeKind::Group { children, clip: false } => {
                 if self.open_group("u") {
                     self.members(n, children, graph.as_ref());
@@ -1072,9 +1104,15 @@ impl<'a> Writer<'a> {
             if let Some(b) = block {
                 self.body.push_str(&b);
             }
-            // Without its opacity mask, the image shows whole.
-            if let Some(w) = mask_window.filter(|_| !mask_written) {
-                self.write_whole(w);
+            // Without its opacity mask, the image shows whole; without room for that, it is left out.
+            if let Some(w) = mask_window.filter(|_| !mask_written)
+                && !self.write_whole(w)
+            {
+                let lines = self.body.split_off(start);
+                self.give_back(charged, &lines);
+                self.bound.truncate(bound);
+                self.assets_back(assets);
+                self.gs = None;
             }
         }
         // An envelope's plugin `XP` follows its distorted art, after the art's state block.
@@ -1903,6 +1941,14 @@ impl<'a> Writer<'a> {
 
     // ---------- type ----------
 
+    /// Reports the attributes the stories lose to make room for one another
+    /// ([`texts::TextDoc::options_dropped`]), once all the type is written.
+    pub(super) fn lost_type_options(&mut self) {
+        if self.texts.options_dropped() {
+            self.warn(texts::TYPE_ATTRIBUTES);
+        }
+    }
+
     /// Type `n`: a text object stub naming its story in the text document ([`texts`]) when the
     /// text document can hold it, on the layers or in an envelope's contents, outside opacity
     /// masks, pattern tiles, envelopes in symbols' art and art cut to a clipping object; else its outlines
@@ -1914,7 +1960,8 @@ impl<'a> Writer<'a> {
         if self.in_look {
             return self.outlined_text(n, xy);
         }
-        // Dynamic Text is written as the sizes its layout draws the type at.
+        // Dynamic Text is written as the sizes its layout draws the type at, and area type's as its
+        // word spacing too (the text document's `block_spaced`).
         let fitted = t.dynamic_text.then(|| vectorcraft_text::drawn(t));
         let t = fitted.as_deref().unwrap_or(&**t);
         let doc = self.doc;
@@ -1971,7 +2018,7 @@ impl<'a> Writer<'a> {
             let placed = self.texts.thread(doc, thread, n.id, self.canvas, &|id| !cut_to_clipping_object(doc, id), &self.wraps_held);
             placed.map(|p| (p, self.texts.take_lost()))
         } else {
-            self.texts.add(t, self.canvas).map(|story| ((story, 0), self.texts.loses(t)))
+            self.texts.add(t, self.canvas).map(|story| ((story, 0), self.texts.take_lost() || self.texts.loses(t)))
         };
         let Some(((story, frame), lost)) = placed else {
             // The text document can't hold it: the outlines count their own objects.

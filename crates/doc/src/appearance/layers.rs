@@ -317,6 +317,11 @@ impl StrokeLayer {
     pub fn profile_max(&self) -> f64 {
         self.profile.as_ref().and_then(|p| p.points.iter().map(|&(_, l, r)| l.max(r)).reduce(f64::max)).unwrap_or(1.0).max(0.0)
     }
+    /// The stroke's weight, times the most its brush widens with the width points it follows. The
+    /// room left for brush art is measured from it.
+    pub fn brush_weight(&self) -> f64 {
+        self.width * if self.brush_uses_width_profile { self.profile_max().max(1.0) } else { 1.0 }
+    }
     /// [`Self::profile_start`] wrapped into `[0, 1)`, returning `0.0` when there is no profile or
     /// the offset is non-finite.
     pub fn profile_start_norm(&self) -> f64 {
