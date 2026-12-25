@@ -19678,8 +19678,8 @@ The text of the text boxes in headers and footers follows them by the same rules
 text box anchored in a header or footer that is not placed is left out with it, under the warning about that header or
 footer and with none of its own, and one in a group, which has no anchor of its own, is always placed. The headers and
 footers of a section whose text is hidden or deleted are placed like those of any other section. Table cells are separated by tabs and each row is a paragraph, and a field, a page number included,
-places as its result. Hidden and deleted text, field instructions, floating pictures and shapes, shapes drawn in the
-text, symbols that name their own font and comments are left out, and so are a text box anchored in text that is left out, a note referred to in
+places as its result. Hidden and deleted text, field instructions, drawn shapes, pictures in a group or filling a shape,
+symbols that name their own font and comments are left out, and so are a text box anchored in text that is left out, a note referred to in
 such text or at the start of a field with no result, and text boxes, notes, headers and footers that can't be read (one damaged text box leaves out every text box of the main text, or every one of the headers and footers, one damaged note every note of its kind, and one damaged header or footer all headers and footers); the text boxes of headers and footers that
 can't be read are left out with them, and so are the headers and footers of a document with more than 100,000 sections.
 A text box whose anchor can't be read is placed after the text boxes with an anchor, among the ones in a group in the
@@ -19687,9 +19687,10 @@ order the document lists them all, even when it is anchored in hidden or deleted
 and a warning says that such text boxes were placed. That holds for every text box when the list of anchors has a wrong
 size, or is missing or empty though the main text has anchors, and otherwise for the text boxes whose own entry gives a
 position that holds no anchor; the text boxes of headers and footers have a list of their own. Anchors in placed text
-that no text box takes count as floating pictures. A text box, note, header or footer with only blank text places nothing, and no
+that no text box takes are those of floating pictures and shapes. A text box, note, header or footer with only blank text places nothing, and no
 warning says that it was placed; an automatic number that shows in a note's own text is not blank.
-`warnings` names the kinds of content left out or changed (floating pictures and drawn shapes, symbols, fields, tracked
+`warnings` names the kinds of content left out or changed (drawn shapes, with the floating pictures in a
+group or filling a shape, floating pictures and shapes that can't be read, symbols, fields, tracked
 changes, tables, text boxes, footnotes, endnotes, headers and footers, and comments), each warning once; content of one kind
 that was partly placed and partly left out has a warning for each, except the text boxes left out with a header or
 footer that is not placed, and a field with no result is left out with its own warning. An inline picture, and the picture
@@ -19701,7 +19702,9 @@ after it can still be placed. An `.emz` or `.wmz` file in a picture follows the 
 is placed from its embedded copy. A hidden picture, or one in hidden or deleted text or in a field's instructions, is
 left out without a warning of its own. A picture whose shape has more than 256 records is left out as damaged, whatever
 its size. So is one whose file is past the first 256 after the shape, except that one that is linked as well is left out
-as linked, and one whose crop leaves less than a thousandth of the image has no warning. A document last saved with fast save places as it was
+as linked, and one whose crop leaves less than a thousandth of the image has no warning. A floating picture is an inline graphic
+where its anchor is in the main text or in a placed header or footer, at the size of the rectangle the document gives it, with the same rules and limits. No more than 65,536
+records of the document's drawings are read, and floating pictures and shapes after those are left out. A document last saved with fast save places as it was
 last saved, with the formatting its piece table gives the changed text. Documents saved by Word 6.0 or Word 95 and encrypted or password-protected documents
 are refused, and so are a stream of text or formatting larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
 16,384 pages of properties, 100,000 runs of character or of paragraph properties, 16 MiB of properties in its styles,
