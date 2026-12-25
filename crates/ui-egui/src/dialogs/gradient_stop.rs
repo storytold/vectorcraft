@@ -470,6 +470,8 @@ impl StackDialog for GradientStopPopover {
         Some(fields)
     }
 
+    super::batch::sets_all_or_none!(tab, set);
+
     fn set_json_field(&mut self, _ctx: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         let number = || value.as_f64().ok_or_else(|| rejects(field, &value));
         match field {
@@ -1080,6 +1082,19 @@ mod tests {
     fn open_popover(app: &mut VectorcraftApp) {
         open_at(app, 1, opener());
         assert!(is_open(app), "the popover opened");
+    }
+
+    /// A refused batch leaves every value of the stop alone, so none is set on it.
+    #[test]
+    fn a_refused_batch_sets_nothing_on_the_stop() {
+        let mut app = app();
+        open_popover(&mut app);
+        let set = app.dialogs().unwrap().with(|host| {
+            let popover = host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).unwrap();
+            crate::dialogs::batch::refused(popover, &[("opacity", json!(40)), ("location", json!("middle"))]);
+            popover.set.clone()
+        });
+        assert_eq!(set, PopoverFields::default());
     }
 
     /// The window system reports desktop rectangles, while each pass draws in its own local points.

@@ -177,13 +177,13 @@ fn show_brush_size_hides_the_outline() {
     let v = ViewInfo::default();
     s.select_tool("twirl", v).unwrap();
     s.pointer(&ev(PointerKind::Move, 200.0, 200.0), v).unwrap();
-    assert_eq!(s.overlays(v).len(), 1);
+    assert!(s.tool_pointer_ring(v).is_some(), "the pointer shows the brush");
     s.set_tool_option("showBrush", &json!(false));
-    assert!(s.overlays(v).is_empty());
+    assert!(s.tool_pointer_ring(v).is_none() && s.overlays(v).is_empty());
     assert_eq!(s.tool_options()["showBrush"], json!(false));
-    // Sizing the brush shows it anyway.
+    // Sizing the brush shows it anyway, on the canvas about the press point.
     s.pointer(&ev(PointerKind::Down, 200.0, 200.0).with_mods(Mods { alt: true, ..Mods::default() }), v).unwrap();
-    assert_eq!(s.overlays(v).len(), 1);
+    assert!(!s.overlays(v).is_empty());
 }
 
 // ---------- holding still ----------

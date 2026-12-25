@@ -2,8 +2,9 @@ use std::collections::HashSet;
 
 use craft_geom::Shape;
 use vectorcraft_color::BlendMode;
-use vectorcraft_doc::SeriesStrokeStyle;
 use vectorcraft_doc::swatches::walk_with_masks;
+use vectorcraft_doc::{SERIES_GRAYS, SeriesStrokeStyle};
+pub(super) use vectorcraft_doc::{default_gray, default_series_color};
 
 use super::axis::radar_axis;
 use super::generate::is_dark;
@@ -14,23 +15,6 @@ use super::{
 };
 
 // ---------- generation ----------
-
-/// A gray a graph draws with by default: `level` of red, green and blue, or in a CMYK document `ink` of black alone.
-pub(super) fn default_gray(level: f32, ink: f32, mode: ColorMode) -> Color {
-    match mode {
-        ColorMode::Rgb => Color::rgb(level, level, level),
-        ColorMode::Cmyk => Color::cmyk(0.0, 0.0, 0.0, ink),
-    }
-}
-
-/// The level and ink of each default series colour ([`default_gray`]): black, then greys (graphs start in greyscale).
-const SERIES_GRAYS: [(f32, f32); 8] = [(0.0, 1.0), (0.55, 0.45), (0.8, 0.2), (0.3, 0.7), (0.68, 0.32), (0.15, 0.85), (0.9, 0.1), (0.42, 0.58)];
-
-/// The colour of series `i` in a document of color mode `mode`, of [`SERIES_GRAYS`] in turn.
-pub(super) fn default_series_color(i: usize, mode: ColorMode) -> Color {
-    let (level, ink) = SERIES_GRAYS[i % SERIES_GRAYS.len()];
-    default_gray(level, ink, mode)
-}
 
 pub(super) fn default_series_paint(i: usize, mode: ColorMode) -> Paint {
     Paint::solid(default_series_color(i, mode))
@@ -1975,8 +1959,9 @@ pub(crate) fn capture_label_overprint(doc: &mut Document, edited: &[(NodeId, boo
 /// Whether `shown`, a paint on graph art, is the paint `kept` that its graph keeps for it, gradients without their
 /// placement, which follows the art's box. Document Color Mode and Convert to Grayscale convert the default black and grays
 /// that the art shows like any color, and those a graph keeps in black ink not at all or to the other color mode's: the
-/// RGB default converted ([`is_converted`]) counts as the same paint as the default in either mode ([`rgb_default`]).
-/// Beside a kept solid black ink, another black counts only when it is what the color settings of `doc` make of RGB black.
+/// RGB default converted ([`is_converted`]) counts as the same paint as the default in either mode ([`rgb_default`]), and
+/// so does the gray that Convert to Grayscale makes of the kept ink itself. Beside a kept solid black ink, another black
+/// counts only when it is what the color settings of `doc` make of RGB black.
 fn is_kept_paint(doc: &Document, kept: &Paint, shown: &Paint) -> bool {
     if crate::cmd::gradient::unplaced(kept) == crate::cmd::gradient::unplaced(shown) {
         return true;
@@ -1993,8 +1978,19 @@ fn is_kept_paint(doc: &Document, kept: &Paint, shown: &Paint) -> bool {
         let cms = crate::cmd::colormgmt::doc_cms(doc);
         return Intent::ALL.into_iter().any(|intent| near_cmyk(&cms.convert(&default, Model::Cmyk, intent), ink));
     }
+    // The gray that the ink shows as can be lighter than the gray of the RGB default.
+    if let (Paint::Solid { color: kept, .. }, Paint::Solid { color: Color::Gray { k }, swatch: None, .. }) = (kept, shown)
+        && is_gray_of(kept, *k)
+    {
+        return true;
+    }
     let default = Paint::solid(default);
     default == *shown || is_converted(&default, shown)
+}
+
+/// Is `k` the ink that Convert to Grayscale gives `color`?
+fn is_gray_of(color: &Color, k: f32) -> bool {
+    matches!(color.in_model(vectorcraft_color::cms::Model::Gray), Color::Gray { k: converted } if (k - converted).abs() < 0.005)
 }
 
 /// The RGB black or gray that a graph draws by default in place of `ink`, one of its default black inks.
@@ -2023,7 +2019,7 @@ fn is_converted(kept: &Paint, shown: &Paint) -> bool {
         return false;
     };
     if let Color::Gray { k } = shown {
-        return matches!(kept.in_model(Model::Gray), Color::Gray { k: converted } if (k - converted).abs() < 0.005);
+        return is_gray_of(kept, *k);
     }
     if *kept == Color::BLACK && vectorcraft_doc::overprint::is_black_ink(shown, MIN_K, true) {
         return true;

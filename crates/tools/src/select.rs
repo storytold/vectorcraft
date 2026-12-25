@@ -1622,6 +1622,36 @@ pub(crate) fn screen_offset(cx: &ToolContext, d: Vec2) -> (f64, f64) {
     }
 }
 
+/// How far a drag's label moves right and down on screen to clear the mark beside the crosshair.
+const PAST_MARK_PX: f64 = 12.0;
+
+/// Where the label beside `p` goes: [`PAST_MARK_PX`] right and down on screen, also in a turned view.
+/// For a label that belongs to the pointer, `p` is where the pointer is, not the point that snapping
+/// or Shift moved it to, so that the pointer and the mark beside its crosshair do not cover the label.
+pub(crate) fn past_mark(cx: &ToolContext, p: Point) -> Point {
+    match cx.screen {
+        Some(s) if s.right.hypot2() > 0.0 && s.down.hypot2() > 0.0 => p + (s.right + s.down) * PAST_MARK_PX,
+        _ => p + Vec2::new(cx.tol(PAST_MARK_PX), cx.tol(PAST_MARK_PX)),
+    }
+}
+
+/// Where the label of box `r` goes: [`past_mark`] of the corner that shows farthest right and down on
+/// screen, so the label stays outside the box in a turned view too. In a view that is not turned
+/// that is the box's bottom-right corner. The view alone picks the corner, so the label keeps to it
+/// while the box changes size, also where two corners show equally far, in a view turned 135°.
+pub(crate) fn past_box(cx: &ToolContext, r: Rect) -> Point {
+    /// How far right and down a side must lead, as a part of its screen length, to count: more than
+    /// the rounding of a side that leads neither way.
+    const LEADS: f64 = 1e-9;
+    let leads = |side: Vec2| {
+        let (x, y) = screen_offset(cx, side);
+        (x + y) / x.hypot(y)
+    };
+    let x = if leads(Vec2::new(1.0, 0.0)) > LEADS { r.max_x() } else { r.min_x() };
+    let y = if leads(Vec2::new(0.0, 1.0)) < -LEADS { r.min_y() } else { r.max_y() };
+    past_mark(cx, Point::new(x, y))
+}
+
 /// The handle of box `b` whose centre is within `reach` screen points of `p` along each screen
 /// axis. The canvas draws each handle as a square that stays square to the screen when the box or
 /// the view is turned, so the reach is measured on the screen too.
