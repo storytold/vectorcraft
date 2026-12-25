@@ -638,6 +638,7 @@ impl PerspectiveGrid {
         }
         let step = |len: f64| {
             let mut s = self.cell;
+            #[allow(clippy::while_float, reason = "a spacing above zero doubles at most about 2,100 times")]
             while len / s > 120.0 {
                 s *= 2.0;
             }
