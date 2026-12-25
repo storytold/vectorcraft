@@ -12494,6 +12494,43 @@ fn type_with_aligned_dashes_in_an_opacity_mask_is_compared_with_its_look() {
     }
 }
 
+/// Type in a mask whose opaque look ends with a state block of its own opens live as the mask's art, with
+/// the knockout that block gives: the one in force where it has no transparency (`Xy`), or the one set.
+#[test]
+fn type_with_aligned_dashes_in_an_opacity_mask_keeps_its_knockout() {
+    use vectorcraft_doc::Knockout;
+    for (state, knockout) in [("0 0 Xd\n6 () XW\n", Knockout::Off), ("0 1 0 1 0 Xy\n0 0 Xd\n6 () XW\n", Knockout::On)] {
+        for (drawing, live) in dashed_mask_looks() {
+            let art = dashed_in_mask(0, &drawing, false, "").replacen("9 () XW\n", state, 1);
+            assert!(art.contains(state), "{art}");
+            let (masks, checks) = dashed_masks(&masked_by(&art));
+            let [mask] = masks.as_slice() else { panic!("{masks:#?}") };
+            assert_dashed_mask(mask, live, 1.0);
+            let text = if live { &**mask } else { &*mask.children().unwrap()[1] };
+            assert_eq!((text.knockout, text.locked), (knockout, false), "{state} {live}");
+            assert_eq!(checks, 1, "{state} {live}");
+        }
+    }
+}
+
+/// Locked type in a mask opens live and locked as the mask's art, and stays locked over a look that it
+/// doesn't draw as. So does type with a half opaque look.
+#[test]
+fn locked_type_with_aligned_dashes_in_an_opacity_mask_stays_locked() {
+    for (faded, opacity) in [(false, 1.0), (true, 0.5)] {
+        let locked = |drawing: &str| format!("1 A\n{}0 A\n", dashed_in_mask(0, drawing, faded, ""));
+        for (drawing, live) in dashed_mask_looks() {
+            let (masks, checks) = dashed_masks(&masked_by(&locked(&drawing)));
+            let [mask] = masks.as_slice() else { panic!("{masks:#?}") };
+            assert_dashed_mask(mask, live, opacity);
+            // Half opaque, the group of the look and the type has the lock.
+            let holder = if live || faded { &**mask } else { &*mask.children().unwrap()[1] };
+            assert!(holder.locked, "{live} {faded}: {mask:#?}");
+            assert_eq!(checks, 1, "{live} {faded}");
+        }
+    }
+}
+
 /// Hidden type in a mask opens live and hidden, in the group that keeps it from being drawn.
 #[test]
 fn hidden_type_with_aligned_dashes_in_an_opacity_mask_stays_hidden() {

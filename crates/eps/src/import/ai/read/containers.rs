@@ -933,10 +933,10 @@ impl<'a> Reader<'a> {
             [only] if !clip && only.visible && !matches!(only.kind, NodeKind::Path { guide: true, .. }) => only.clone(),
             all => {
                 // Shown type over a look that it may take the place of once it is laid out
-                // ([`crate::import::ai::envelope::DashedLook`]): where it does, it is the art itself too, and
-                // takes the group's transparency and lock, which are none.
+                // ([`crate::import::ai::envelope::DashedLook`]): where it does, it is the art itself too, with
+                // its own knockout and lock, as the group has no state of its own.
                 let styled = match all {
-                    [look, object] if !clip && object.visible && !object.locked && object.knockout == vectorcraft_doc::Knockout::Neutral => {
+                    [look, object] if !clip && object.visible => {
                         self.dashed_type.last().filter(|d| (d.look, d.slot) == (look.id, object.id)).map(|d| d.slot)
                     }
                     _ => None,

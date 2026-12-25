@@ -37,7 +37,8 @@ use vectorcraft_doc::live::{
     envelope_content_boxes_with, envelope_margin_lengths, envelope_stroke_margin,
 };
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, Effect, ImageBlob, LayerColor, LineCap, Node, NodeId, NodeKind, PatternDef, StrokeAlign, StrokeLayer,
+    Appearance, AppearanceItem, Document, Effect, ImageBlob, Knockout, LayerColor, LineCap, Node, NodeId, NodeKind, PatternDef, StrokeAlign,
+    StrokeLayer,
 };
 
 use super::masked_type::{InMask, fits, objects_in_masks, replace_in_masks};
@@ -1554,14 +1555,19 @@ fn ungroup(doc: &mut Document, group: NodeId, id: NodeId) -> bool {
 }
 
 /// `text`, in the group `g` with nothing else to stay there, with the group's transparency, visibility
-/// and lock. `None` when the group has more than those.
+/// and lock. `None` when the group has more than those. The type keeps its own knockout where the group
+/// has none set, and is hidden or locked where either is: the group round a mask's art has no state of
+/// its own, and one that has the type's transparency holds type with none.
 fn without_group(g: &Node, text: &Node) -> Option<Node> {
     if g.name.is_some() || !g.appearance.items.is_empty() || !g.appearance.effects.is_empty() || g.extras().mask.is_some() {
         return None;
     }
     let mut text = text.clone();
-    (text.opacity, text.blend, text.isolate, text.knockout, text.knockout_shape) = (g.opacity, g.blend, g.isolate, g.knockout, g.knockout_shape);
-    (text.visible, text.locked) = (g.visible, g.locked);
+    (text.opacity, text.blend, text.isolate, text.knockout_shape) = (g.opacity, g.blend, g.isolate, g.knockout_shape);
+    if g.knockout != Knockout::Neutral {
+        text.knockout = g.knockout;
+    }
+    (text.visible, text.locked) = (text.visible && g.visible, text.locked || g.locked);
     Some(text)
 }
 
