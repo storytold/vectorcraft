@@ -200,10 +200,10 @@ pub(crate) const MAX_REACH: f64 = 1.0e9;
 /// a 2000-anchor path. Stacked Transform effects multiply their copies (three of 1000 copies make
 /// a thousand million of one square), so the limit is on the result, not on each effect's count.
 pub(crate) const MAX_COPY_ANCHORS: usize = 2_000_000;
-/// Most image and symbol instance nodes a Transform effect's copies make of an art, the originals
-/// included: 1000 copies of a 2000-image art. Stacked Transform effects multiply their copies
-/// (three of 1000 copies make a thousand million of one image), so the limit is on the result,
-/// not on each effect's count.
+/// Most nodes a Transform effect's copies of objects make of an art, the originals, the art of
+/// opacity masks and the groups that hold the copies included: about 1000 copies of 2000 images.
+/// Stacked Transform effects multiply their copies (three of 1000 copies make a thousand million of
+/// one image), so the limit is on the result, not on each effect's count.
 pub(crate) const MAX_COPY_OBJECTS: usize = 2_000_000;
 
 #[cfg(test)]
@@ -229,8 +229,16 @@ pub fn transform(path: &PathData, b: Rect, p: &Value, seed: u64) -> PathData {
     transform_within(path, b, p, seed, MAX_COPY_ANCHORS)
 }
 
+/// Remove the subpaths of `path` that have no anchors. They draw nothing, and a limit on anchors does
+/// not count them, so a Transform effect that makes copies leaves them out of the path and of each
+/// copy. Roughen and Tweak number the subpaths, so they give a copy the shape they give the original.
+pub(crate) fn drop_empty_subpaths(path: &mut PathData) {
+    path.subpaths.retain(|sp| !sp.anchors.is_empty());
+}
+
 /// [`transform`] whose copies make at most `max` anchors of the path, the original included, and
-/// stop once the placement limit refuses one ([`vectorcraft_doc::live::reserve_copy_work`]).
+/// stop once the placement limit refuses one ([`vectorcraft_doc::live::reserve_copy_work`]). With
+/// copies, the result has no subpath without anchors ([`drop_empty_subpaths`]).
 pub(crate) fn transform_within(path: &PathData, b: Rect, p: &Value, seed: u64, max: usize) -> PathData {
     let (m, copies) = transform_map(b, p, seed);
     if copies == 0 {
@@ -241,7 +249,8 @@ pub(crate) fn transform_within(path: &PathData, b: Rect, p: &Value, seed: u64, m
     let each = path.anchor_count();
     let mut anchors = each;
     let mut out = path.clone();
-    let mut cur = path.clone();
+    drop_empty_subpaths(&mut out);
+    let mut cur = out.clone();
     for _ in 0..copies {
         anchors = anchors.saturating_add(each);
         if anchors > max {
@@ -370,11 +379,11 @@ pub(crate) fn reference(p: &Value) -> usize {
     num(p, "reference", 4.0).clamp(0.0, 8.0) as usize
 }
 
-/// The [`REFERENCE_MAP`] of params `p`, at its own scale: a raster effect whose distance does not
-/// scale adds to the bounds what it adds in the file. One with extreme coefficients is scaled so that
-/// the largest is 1, to have a finite inverse. `None` when there is none, or it has no inverse: its
-/// determinant is no more than the rounding of the two products it is the difference of. A turn after
-/// a long stretch has a small determinant too, but its products do not cancel.
+/// The [`REFERENCE_MAP`] of params `p`, at its own scale: a raster effect whose distance is at the
+/// end of its range adds to the bounds what it adds in the file. One with extreme coefficients is
+/// scaled so that the largest is 1, to have a finite inverse. `None` when there is none, or it has no
+/// inverse: its determinant is no more than the rounding of the two products it is the difference of.
+/// A turn after a long stretch has a small determinant too, but its products do not cancel.
 pub(crate) fn reference_map(p: &Value) -> Option<Affine> {
     const ROUNDING: f64 = 1.0e-12;
     let m: [f64; 4] = numbers(p.get(REFERENCE_MAP)?)?;
@@ -446,6 +455,44 @@ pub fn forget_reference_maps(look: &mut Appearance) {
 pub fn has_reference_maps(look: &Appearance) -> bool {
     let items = look.items.iter().flat_map(|i| i.effects());
     look.effects.iter().chain(items).any(|e| e.id == "distort.transform" && e.params.get(REFERENCE_MAP).is_some())
+}
+
+/// Whether the Transform effects of `a` and `b`, in order, have the same reference point with maps of
+/// a placement ([`REFERENCE_MAP`]) that place it alike on any art, or none.
+pub fn same_reference_maps(a: &Appearance, b: &Appearance) -> bool {
+    fn transforms(look: &Appearance) -> impl Iterator<Item = &Value> {
+        let items = look.items.iter().flat_map(|i| i.effects());
+        look.effects.iter().chain(items).filter(|e| e.id == "distort.transform").map(|e| &e.params)
+    }
+    // The bounds are taken along the axes that the map gives, so a stretch along these changes nothing,
+    // and neither does a flip of one that the point is in the middle of. Swapped axes give the same
+    // center, and the same corner when the point is as far along each as it was along the other.
+    let side = |at: usize| if at == 0 { -1.0 } else { 1.0 };
+    let alike = |u: Vec2, v: Vec2, middle: bool| u.cross(v).abs() <= 1e-9 * u.hypot() * v.hypot() && (middle || u.dot(v) > 0.0);
+    let same = |a: &Value, b: &Value| {
+        let at = reference(a);
+        if at != reference(b) {
+            return false;
+        }
+        let axes = |p| reference_map(p).map(|m| m.as_coeffs()).map(|[a, b, c, d, _, _]| (Vec2::new(a, b), Vec2::new(c, d)));
+        let (column, row) = (at % 3, at / 3);
+        let (x, y, x_middle, y_middle) = (side(column), side(row), column == 1, row == 1);
+        match (axes(a), axes(b)) {
+            (Some((ax, ay)), Some((bx, by))) => {
+                let swapped = x_middle == y_middle && alike(ax * x, by * y, x_middle) && alike(ay * y, bx * x, x_middle);
+                alike(ax, bx, x_middle) && alike(ay, by, y_middle) || swapped
+            }
+            (a, b) => a.is_none() && b.is_none(),
+        }
+    };
+    let (mut a, mut b) = (transforms(a), transforms(b));
+    loop {
+        match (a.next(), b.next()) {
+            (Some(a), Some(b)) if same(a, b) => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
 }
 
 /// Gives the Transform effects of `look`, which an object takes in place of `was`, the maps that a

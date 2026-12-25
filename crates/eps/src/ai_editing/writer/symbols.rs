@@ -6,15 +6,16 @@ use std::fmt::Write;
 
 use craft_geom::Affine;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{AppearanceItem, Knockout, Node, NodeKind, StrokeLayer, SymbolExportType};
+use vectorcraft_doc::{AppearanceItem, Knockout, Node, NodeId, NodeKind, StrokeLayer, Symbol, SymbolExportType};
 
+use super::copies::{SHORT_TEXT, long_text};
 use super::gradient_art::holds_gradient_art;
 use super::{MAX_NEST, Writer, Xy};
 use crate::ai_editing::AiVersion;
 use crate::import::MAX_SYMBOLS;
 use crate::ps;
 
-pub(in crate::ai_editing) const SYMBOL_ART: &str = "symbol instances with a fill, appearance changes, isolation, knockout or knockout shape of their own, instances of symbols with 9-slice guides or pattern paint, instances in pattern tiles or in art cut to a clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols holding type, live objects, instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art, instances that scale their symbol more than 100 times, instances that stretch symbols painted with freeform gradients or turn them by other than quarter turns, instances on the layers of a large canvas and instances of symbols past 4,096 are written as their art in the editing data for other apps";
+pub(in crate::ai_editing) const SYMBOL_ART: &str = "symbol instances with a fill, appearance changes, isolation, knockout or knockout shape of their own, instances of symbols with 9-slice guides or pattern paint, instances in pattern tiles or in art cut to a clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols holding type, live objects, instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art, instances that scale their symbol more than 100 times, instances that stretch symbols painted with freeform gradients or turn them by other than quarter turns, instances on the layers of a large canvas, instances in copies of art without room for their changes or their symbol's name, and instances of symbols past 4,096 are written as their art in the editing data for other apps";
 pub(in crate::ai_editing) const SYMBOL_OPTIONS: &str =
     "the 9-slice guides and export types of symbols are left out of the editing data for other apps";
 pub(in crate::ai_editing) const SYMBOL_CHANGES: &str =
@@ -138,37 +139,61 @@ fn moved_in_clip(first: &Node, i: usize, count: usize, version: AiVersion) -> bo
     super::clip_path(first).is_none() || (apart && (i == 0 || i >= count || super::visible_items(first).iter().any(|i| i.is_fill())))
 }
 
-/// Returns serialized changes within the reader's limit when their targets remain safe after import.
-/// `version`: the data's.
+/// Bytes written until there are more than `most`, which is an error.
+struct Capped {
+    bytes: Vec<u8>,
+    most: usize,
+}
+
+impl std::io::Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > self.most.saturating_sub(self.bytes.len()) {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The changes `overrides` serialized, or `None` when they take more than `most` bytes, where
+/// serializing them stops.
+fn serialized(overrides: &[vectorcraft_doc::SymbolOverride], most: usize) -> Option<Vec<u8>> {
+    #[cfg(test)]
+    OVERRIDE_SERIALIZATIONS.with(|count| count.set(count.get() + 1));
+    let mut json = Capped { bytes: vec![], most };
+    serde_json::to_writer(&mut json, overrides).ok()?;
+    Some(json.bytes)
+}
+
+/// Whether the targets of the changes `overrides` to `art` remain safe after import. `version`: the
+/// data's.
 fn changes_kept(
     art: &Node,
     overrides: &[vectorcraft_doc::SymbolOverride],
     omissions: &mut HashMap<*const Node, OmissionFacts>,
     version: AiVersion,
-) -> Option<Vec<u8>> {
+) -> bool {
     fn group_kids(n: &Node) -> Option<&Vec<std::sync::Arc<Node>>> {
         n.children().filter(|_| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }))
     }
-    #[cfg(test)]
-    OVERRIDE_SERIALIZATIONS.with(|count| count.set(count.get() + 1));
-    let json = serde_json::to_vec(overrides).ok()?;
-    if json.len() > MAX_OVERRIDES_BYTES {
-        return None;
-    }
     for o in overrides {
         if omissions.entry(std::ptr::from_ref(art)).or_insert_with(|| OmissionFacts::of(art)).root_collapses {
-            return None;
+            return false;
         }
         let mut n = art;
         for &i in o.path.iter().take(vectorcraft_doc::symbol_overrides::MAX_PATH_DEPTH) {
             let Some(kids) = group_kids(n) else { break };
             if n.clips() && !o.is_empty() && kids.first().is_some_and(|first| moved_in_clip(first, i as usize, kids.len(), version)) {
-                return None;
+                return false;
             }
             let Some(c) = kids.get(i as usize) else { break };
             let facts = omissions.entry(std::ptr::from_ref(n)).or_insert_with(|| OmissionFacts::of(n));
             if facts.first.is_some_and(|f| f <= i as usize) {
-                return None;
+                return false;
             }
             n = c;
         }
@@ -185,7 +210,7 @@ fn changes_kept(
                 _ => true,
             };
             if !kept {
-                return None;
+                return false;
             }
         }
         // A part painted with such a gradient is a group in the definition, which a new fill or
@@ -194,10 +219,10 @@ fn changes_kept(
             && holds_gradient_art(n, version)
             && (o.fill.is_some() || o.stroke.is_some() || vectorcraft_doc::symbol_overrides::part(art, &o.path).is_none())
         {
-            return None;
+            return false;
         }
     }
-    Some(json)
+    true
 }
 
 /// Does `xf` scale evenly, by quarter turns and mirrors at most? A freeform gradient mixes its
@@ -212,13 +237,14 @@ impl Writer<'_> {
     /// Whether instance `n` of symbol `symbol`, placed by `xf`, is written as an instance: not on the
     /// layers of a large canvas, in a pattern's tile or in art cut to a clipping object, without a
     /// fill, generated color, scaled art strokes or appearance changes of its own (which stain or change the art it draws;
-    /// a dynamic symbol's instance keeps its changes only when [`changes_kept`] returns their bytes) and without
+    /// a dynamic symbol's instance keeps its changes only when they are within the reader's limit and [`changes_kept`]) and without
     /// isolation, knockout or knockout shape of its own (which an instance's transparency doesn't
     /// hold), of a symbol without 9-slice guides and without pattern paint in its art (the canvas
     /// keeps an instance's pattern tiles where the document puts them, and a definition's art moves
     /// with each instance) whose definition can be written ([`Self::define_symbol`]), by a matrix
     /// that keeps the art's area as it is written and scales it as the definition allows
-    /// ([`Self::keeps_scale`]).
+    /// ([`Self::keeps_scale`]), and in a copy of art only while the symbol's name and the changes fit
+    /// in the room for copies ([`Self::instance_text`]).
     pub(super) fn live_instance(&mut self, n: &Node, symbol: &str, xf: Affine) -> bool {
         let doc = self.symbol_doc;
         let sym = doc.symbols.iter().find(|s| s.name == symbol);
@@ -242,13 +268,40 @@ impl Writer<'_> {
             && self.define_symbol(symbol)
             && !self.symbol_paints_pattern(symbol)
             && self.keeps_scale(symbol, xf)
-            && (overrides.is_empty()
-                || sym.is_some_and(|s| {
-                    let Some(json) = changes_kept(&s.art, overrides, &mut self.symbol_omissions, self.version) else { return false };
-                    let e = format!("%_{} /String ({OVERRIDES_KEY}) ,\n", ps::bytes(hex_encode(&json).as_bytes()));
-                    self.instance_entries = Some((n.id, e));
-                    true
-                }))
+            && sym.is_some_and(|s| self.instance_text(n.id, s, overrides))
+    }
+
+    /// Whether the texts that live instance `id` of symbol `sym` is written with are kept: the symbol's
+    /// name and the instance's changes `overrides` ([`serialized`], [`changes_kept`]), which go in
+    /// [`Self::instance_entries`]. In a copy of art they must fit in the room for copies
+    /// ([`Self::text_room`]), where they are then charged ([`long_text`]).
+    fn instance_text(&mut self, id: NodeId, sym: &Symbol, overrides: &[vectorcraft_doc::SymbolOverride]) -> bool {
+        let name = long_text(sym.name.len());
+        let Some(room) = self.text_room().checked_sub(name) else {
+            self.refuse_text(0);
+            return false;
+        };
+        let mut charged = name;
+        if !overrides.is_empty() {
+            // Each byte is written as two digits.
+            let most = MAX_OVERRIDES_BYTES.min(room.saturating_add(SHORT_TEXT) / 2);
+            let Some(json) = serialized(overrides, most) else {
+                if most < MAX_OVERRIDES_BYTES {
+                    self.refuse_text(most);
+                }
+                return false;
+            };
+            if !changes_kept(&sym.art, overrides, &mut self.symbol_omissions, self.version) {
+                return false;
+            }
+            let changes = hex_encode(&json);
+            charged += long_text(changes.len());
+            self.instance_entries = Some((id, format!("%_{} /String ({OVERRIDES_KEY}) ,\n", ps::bytes(changes.as_bytes()))));
+        }
+        if self.copied > 0 {
+            self.copied_anchors += charged;
+        }
+        true
     }
 
     /// Whether instance matrix `xf` places symbol `symbol`'s definition as the canvas draws the
@@ -376,14 +429,25 @@ impl Writer<'_> {
     /// have the symbol, it is being written (its art holds an instance of itself), it is reached
     /// through more than [`MAX_NEST`] definitions being written, the definitions written and
     /// being written leave no place under [`MAX_SYMBOLS`], or its art doesn't all fit within the
-    /// object limit ([`Self::take_objects`]).
+    /// limits ([`Self::take_art`]). Art that didn't fit is written again only when there is more room
+    /// than there was for it, another definition has been written since, or fewer definitions are being
+    /// written, so that symbols in it that were too deep can be defined ([`Self::still_short`]).
     pub(super) fn define_symbol(&mut self, name: &str) -> bool {
         if self.defined_symbols.contains(name) {
             return true;
         }
         let doc = self.symbol_doc;
         let Some(sym) = doc.symbols.iter().find(|s| s.name == name) else { return false };
-        if self.defining_symbols.iter().any(|d| d == name) || self.defining_symbols.len() >= MAX_NEST as usize {
+        if self.defining_symbols.iter().any(|d| d == name) {
+            return false;
+        }
+        if self.defining_symbols.len() >= MAX_NEST as usize {
+            self.depth_refusals += 1;
+            return false;
+        }
+        // Art that didn't fit is written again only when it may fit now.
+        let short = self.short_symbols.get(name).copied();
+        if self.still_short(short) {
             return false;
         }
         // The reader keeps no more definitions than this, and each definition being written takes
@@ -398,7 +462,13 @@ impl Writer<'_> {
         // The art's effects are its own, not those of a drawn look that first places it, and its
         // text wrap options are its own, not left out with the drawn art that first places it. Nor is
         // it art of the pattern's tile whose opacity mask first places it.
-        let placed_in = (std::mem::take(&mut self.in_look), std::mem::take(&mut self.drawn), std::mem::take(&mut self.pattern_mask_art));
+        // It isn't a copy, whatever copy of art first places it.
+        let placed_in = (
+            std::mem::take(&mut self.in_look),
+            std::mem::take(&mut self.drawn),
+            std::mem::take(&mut self.pattern_mask_art),
+            std::mem::take(&mut self.copied),
+        );
         self.defining_symbols.push(name.to_string());
         // The objects of this definition and of those it defines first.
         let before = self.charges();
@@ -415,19 +485,25 @@ impl Writer<'_> {
             self.defining_symbols.pop();
             self.keep_since(before);
             self.warn(SYMBOL_COUNT);
-            (self.in_look, self.drawn, self.pattern_mask_art) = placed_in;
+            (self.in_look, self.drawn, self.pattern_mask_art, self.copied) = placed_in;
             return false;
         }
         // The group that holds the art is an object of the definition ([`Self::take_objects`]);
         // without room for it, or for all the art, there is no definition.
-        let (art_start, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
-        let (texts, defined) = (self.texts.written(), self.defined_symbols.len());
+        // The symbols of its art that weren't defined for their depth count from the first of them.
+        let art_start = super::Charges { depth_refusals: before.depth_refusals, ..self.charges() };
+        let (bound, assets) = (self.bound.len(), self.asset_order.len());
+        let (texts, typed) = (self.texts.written(), self.typed_definitions);
         if !self.take_objects(1) {
             self.defining_symbols.pop();
+            let short = self.shortfall(art_start, short);
+            self.short_symbols.insert(name.to_string(), short);
             self.keep_since(before);
-            (self.in_look, self.drawn, self.pattern_mask_art) = placed_in;
+            (self.in_look, self.drawn, self.pattern_mask_art, self.copied) = placed_in;
             return false;
         }
+        #[cfg(test)]
+        super::DEFINITIONS_WRITTEN.with(|c| c.set(c.get() + 1));
         // The art is written in the symbol's space, from the state `0 A` and `0 Xw` set, from the
         // document at its own size.
         let origin = self.canvas_origin;
@@ -512,18 +588,16 @@ impl Writer<'_> {
             self.texts.links,
         ) = saved;
         self.doc = page_doc;
-        (self.in_look, self.drawn, self.pattern_mask_art) = placed_in;
+        (self.in_look, self.drawn, self.pattern_mask_art, self.copied) = placed_in;
         let art = std::mem::replace(&mut self.body, art);
         self.defining_symbols.pop();
         if self.left_out_since(art_start) {
             self.give_back(art_start, &art);
             self.bound.truncate(bound);
             self.assets_back(assets);
-            // The stories of the type in the art taken out go with it, unless a definition written
-            // since, which stays, may name some of them.
-            if self.defined_symbols.len() == defined {
-                self.texts.take_back(texts);
-            }
+            self.texts_back(texts, typed);
+            let short = self.shortfall(art_start, short);
+            self.short_symbols.insert(name.to_string(), short);
             self.keep_since(before);
             return false;
         }
@@ -546,15 +620,17 @@ impl Writer<'_> {
         let ae = if self.version.number().is_some() { "" } else { "0 Ae\n" };
         let text = format!("%AI14_BeginSymbol\n{}\n0 A\n0 Xw\n{ae}{art}%AI10_EndSymbol\n", ps::bytes(name.as_bytes()));
         self.defined_symbols.insert(name.to_string());
+        self.typed_definitions += usize::from(self.texts.added_since(texts));
         self.symbol_defs.push(text);
         true
     }
 
     /// Every symbol of the document defined, in its order (those its art uses before it): the
-    /// Symbols panel keeps the ones no instance uses too, and on a large canvas all of them.
+    /// Symbols panel keeps the ones no instance uses too, and on a large canvas all of them. The
+    /// copies of a placed document's symbols without 9-slice guides are defined where one is used.
     pub(in crate::ai_editing) fn symbols(&mut self) {
         let doc = self.symbol_doc;
-        for s in &doc.symbols {
+        for s in doc.symbols.iter().filter(|s| !doc.is_unsliced_copy(&s.name)) {
             self.define_symbol(&s.name);
         }
     }

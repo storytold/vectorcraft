@@ -193,6 +193,69 @@ fn flattened_separations_warn_of_a_distorted_repeater_that_stays_live() {
     }
 }
 
+/// A group with a fill and a Transform effect loses the effect when the distorted Repeater in it does
+/// not fit in the allowance. Flattening and Print as Bitmap then draw the Repeater, so no writer
+/// finds it, and the reply still says once that the effect can be missing. A group without a fill
+/// keeps its effect.
+#[test]
+fn flattened_art_warns_of_a_group_effect_lost_around_a_distorted_repeater() {
+    use vectorcraft_render::effects::{GROUP_EFFECTS_LEFT_OUT, REPEATER_UNDISTORTED, with_repeater_allowance};
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
+    let [boundary, art] =
+        [50, 10].map(|side| s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": side, "height": side})).unwrap()["id"].as_u64().unwrap());
+    s.execute("effect.apply", &json!({"ids": [boundary], "effect": "distort.transform", "params": {"moveH": 20}})).unwrap();
+    let made = s.execute("object.repeater.make", &json!({"ids": [boundary, art], "boundary": boundary, "distorted": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [made["id"]]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let moved = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveV": 5}), visible: true };
+    s.edit("Style Group", |d, _| {
+        let n = d.node_mut(group).unwrap();
+        n.opacity = 0.5;
+        n.appearance.effects.push(moved);
+        Ok(())
+    })
+    .unwrap();
+    let flattener = json!({"advanced": {"flattenerPreset": "low"}});
+    let mut wrong = vec![];
+    for filled in [false, true] {
+        if filled {
+            s.edit("Fill Group", |d, _| {
+                d.node_mut(group).unwrap().appearance.set_fill(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)));
+                Ok(())
+            })
+            .unwrap();
+        }
+        for (what, command, params) in [
+            ("EPS", "document.export", json!({"format": "eps"})),
+            ("PDF 1.3", "document.exportPdf", json!({"compatibility": "1.3", "preserveEditing": false})),
+            ("Print as Bitmap", "file.print", json!({"settings": {"advanced": {"printAsBitmap": true}}})),
+            ("a flattener preset in PDF", "file.print", json!({"format": "pdf", "settings": flattener})),
+            ("a flattener preset in PostScript", "file.print", json!({"format": "postscript", "settings": flattener})),
+            ("Flatten Transparency", "object.flattenTransparency", json!({"ids": [group.0]})),
+        ] {
+            let mut warned = || {
+                let out = s.execute(command, &params).unwrap();
+                if command == "object.flattenTransparency" {
+                    s.execute("edit.undo", &json!({})).unwrap();
+                }
+                let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+                warnings.filter(|w| *w == GROUP_EFFECTS_LEFT_OUT || (filled && *w == REPEATER_UNDISTORTED)).count()
+            };
+            let got = (warned(), with_repeater_allowance(0, warned));
+            if got != (0, usize::from(filled)) {
+                wrong.push(format!("{what}, filled {filled}: {got:?}"));
+            }
+        }
+    }
+    // A native file keeps the group with its effect, although its PDF copy lacks it.
+    let native = with_repeater_allowance(0, || s.execute("document.export", &json!({"format": "vectorcraft"})).unwrap());
+    if native["warnings"].as_array().into_iter().flatten().any(|w| *w == GROUP_EFFECTS_LEFT_OUT) {
+        wrong.push(format!("a native file: {}", native["warnings"]));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn a_flattener_preset_flattens_an_opacity_mask_in_a_symbol_instance() {
     let mut s = Session::new();
@@ -611,6 +674,32 @@ fn simulated_character_outlines_interpolate_live_text_blends() {
     assert!(matches!(prepared.kind, NodeKind::Group { .. }), "the text blend should be evaluated before outlining");
     assert_eq!(prepared.knockout, Knockout::Off, "the evaluated steps follow the live knockout rule");
     assert_eq!(pixels(&doc, RenderOptions::default()), pixels(&expected, RenderOptions::default()));
+}
+
+/// The group of a type blend's steps leaves out the blend's visible Pathfinder effect, which does
+/// nothing on a blend, and keeps the hidden one.
+#[test]
+fn simulated_character_outlines_do_not_combine_a_blend_by_its_pathfinder_effect() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect};
+
+    let effect = |id: &str, visible| Effect { id: id.into(), params: json!({}), visible };
+    let mut doc = Document::new(200.0, 100.0);
+    let keys = [20.0, 60.0]
+        .map(|x| {
+            let style = CharStyle { size: 48.0, overprint_fill: true, ..Default::default() };
+            let text = TextObject::point(Point::new(x, 65.0), "H", style);
+            Arc::new(Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text))))
+        })
+        .into();
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let mut blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec });
+    let hidden = effect("pathfinder.divide", false);
+    blend.appearance.effects = vec![effect("pathfinder.add", true), hidden.clone()];
+    insert(&mut doc, blend);
+    outline_simulated_characters("file.print", &mut doc, 100).unwrap();
+    let prepared = &doc.layers[0].children().unwrap()[0];
+    assert!(matches!(prepared.kind, NodeKind::Group { .. }), "the blend is evaluated");
+    assert_eq!(prepared.appearance.effects, [hidden]);
 }
 
 #[test]
@@ -2136,6 +2225,100 @@ fn simulated_character_outlines_distort_envelope_appearance() {
     };
     assert_eq!(fixture(true), 0, "Distort Appearance bends the stroke as filled art");
     assert!(fixture(false) > 0, "without Distort Appearance the stroke stays a stroke");
+}
+
+#[test]
+fn simulated_character_outlines_bend_pattern_tiles_in_envelopes() {
+    use vectorcraft_color::BlendMode;
+    use vectorcraft_doc::pattern::pattern_paint;
+    use vectorcraft_doc::{Effect, PatternDef};
+    use vectorcraft_render::effects;
+
+    let motifs = |root: &Node| {
+        let mut out = vec![];
+        root.walk(&mut |n| {
+            if n.name.as_deref() == Some("Motif") {
+                out.extend(n.path_data().cloned());
+            }
+        });
+        out
+    };
+    for (clipping, distort) in [(false, true), (false, false), (true, true), (true, false)] {
+        let mut doc = Document::new(300.0, 100.0);
+        let motif = patch(&mut doc, "Motif", Color::BLACK, Rect::new(0.0, 0.0, 3.0, 3.0));
+        let mut pattern = PatternDef::new("Tiles", vec![Arc::new(motif)]);
+        pattern.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        doc.patterns.push(pattern);
+        // 18 by 6 tiles.
+        let shape = Rect::new(10.0, 10.0, 190.0, 70.0);
+        let mut patterned = patch(&mut doc, "Patterned", Color::BLACK, shape);
+        patterned.appearance = Appearance::basic(pattern_paint("Tiles"), Paint::None, 0.0).into();
+        let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true };
+        let fill = patterned.appearance.fill_mut().unwrap();
+        fill.effects.push(shadow.clone());
+        fill.overprint = true;
+        if clipping {
+            let art = patch(&mut doc, "Clipped art", Color::WHITE, Rect::new(10.0, 10.0, 20.0, 20.0));
+            patterned = Node::group(doc.alloc_id(), vec![Arc::new(patterned), Arc::new(art)]);
+            patterned.set_clips(true);
+        }
+        let mut envelope = print_envelope(&mut doc, vec![Arc::new(patterned)], 55.0);
+        if let NodeKind::Envelope { options, .. } = &mut envelope.kind {
+            (options.distort_appearance, options.distort_pattern_fills) = (true, distort);
+        }
+        let drawn = effects::expand_live_deep(Some(&doc), &envelope);
+        let companion = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(envelope)]);
+        define(&mut doc, "Artwork", art);
+        let mut placed = effected_print_instance(&mut doc, Affine::IDENTITY);
+        let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 2}), visible: true };
+        let effects = [shadow, placed.appearance.fill().unwrap().effects[0].clone()];
+        placed.appearance.fill_mut().unwrap().effects.insert(0, offset.clone());
+        insert(&mut doc, placed);
+        let source = doc.clone();
+
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        let mut pattern_fills = 0;
+        let mut tiled = vec![];
+        doc.layers[0].walk(&mut |n| {
+            pattern_fills += n.appearance.items.iter().filter(|item| matches!(item.paint(), Paint::Pattern { .. })).count();
+            if n.clips() && n.children().and_then(|c| c.get(1)).is_some_and(|c| c.name.as_deref() == Some("Motif")) {
+                tiled.push(n.clone());
+            }
+        });
+        let mut refused = source.clone();
+        let result = outline_simulated_characters("file.print", &mut refused, 100);
+        if !distort {
+            assert_eq!(pattern_fills, 1, "without Distort Pattern Fills the fill stays a pattern (clipping: {clipping})");
+            assert!(motifs(&doc.layers[0]).is_empty());
+            assert!(result.is_ok(), "{result:?}");
+            continue;
+        }
+        assert_eq!(pattern_fills, 0, "the pattern fill prints as its tiles (clipping: {clipping})");
+        let tiles = motifs(&doc.layers[0]);
+        assert_eq!(tiles.len(), 108);
+        assert!(tiles == motifs(&drawn), "the tiles bend as the envelope bends them outside a symbol (clipping: {clipping})");
+        let [tiled] = tiled.as_slice() else { panic!("one group of tiles: {tiled:?}") };
+        assert_eq!(tiled.appearance.effects, effects, "the tiles take the shadow and Transform together");
+        assert_eq!(tiled.blend, BlendMode::Darken, "the tiles of an overprinting fill simulate its overprint");
+        let members = tiled.children().unwrap();
+        assert_eq!(members[0].appearance.effects, [offset], "Offset Path reshapes only the clipping path");
+        for motif in &members[1..] {
+            assert!(motif.appearance.effects.is_empty() && motif.appearance.items.iter().all(|item| item.effects().is_empty()));
+        }
+        let mut unoffset = tiled.clone();
+        Arc::make_mut(&mut unoffset.children_mut().unwrap()[0]).appearance.effects.clear();
+        let evaluated = effects::evaluate_container(Some(&doc), tiled).unwrap();
+        let reference = effects::evaluate_container(Some(&doc), &unoffset).unwrap();
+        let evaluated_motifs = motifs(&evaluated);
+        assert_eq!(evaluated_motifs.len(), tiles.len());
+        assert!(evaluated_motifs == motifs(&reference), "Offset Path leaves the evaluated motifs unchanged");
+        let region_width =
+            |group: &Node| effects::clip_region_path(&group.children().unwrap()[0]).unwrap().path_data().unwrap().bounds().unwrap().width();
+        assert!(region_width(&evaluated) > region_width(&reference), "Offset Path grows the painted region");
+        assert!(result.is_err_and(|error| error.to_string().contains("print artwork limit")), "the tiles count toward the limit");
+        assert!(refused == source, "a refused print leaves the artwork intact");
+    }
 }
 
 #[test]

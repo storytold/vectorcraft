@@ -14256,7 +14256,8 @@ fn a_left_out_dictionarys_state_leaves_the_preceding_group_unchanged() {
 }
 
 /// The state block after non-native art is its own, not the group's before it: one with no `Xy`
-/// keeps the current transparency, as a group's does. The layer's after it is the layer's.
+/// keeps the current transparency, as a group's does. The layer's after it is the layer's, and the
+/// art keeps the transparency set before it.
 #[test]
 fn non_native_art_whose_state_has_no_transparency_takes_the_current_one() {
     let foreign = format!(
@@ -14266,7 +14267,7 @@ fn non_native_art_whose_state_has_no_transparency_takes_the_current_one() {
     let current = "0 0.6 0 0 0 Xy\n";
     let ended = format!("u\n{RED}{}f\n{current}U\n", rect_path(10.0, 10.0, 30.0, 30.0));
     for (what, before, objects) in [("first in its layer", current, 1), ("after a group's end", ended.as_str(), 2)] {
-        for (end, own, of_layer) in [("6 () XW\n", 0.6, 1.0), ("7 () XW\n", 1.0, 0.6)] {
+        for (end, own, of_layer) in [("6 () XW\n", 0.6, 1.0), ("7 () XW\n", 0.6, 0.6)] {
             let doc = read_ok(&layer(&format!("{before}{foreign}0 0 Xd\n{end}"))).doc;
             let a = art(&doc);
             assert_eq!(a.len(), objects, "{what}: {a:#?}");

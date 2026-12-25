@@ -628,6 +628,22 @@ pub(crate) fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
     write_checked(path, |f| std::io::Write::write_all(f, bytes)).map_err(|e| write_error(path, e))
 }
 
+/// [`write_file`] for a file whose contents the session keeps too, and takes back when the write
+/// fails: a file that is in place counts as written, also when only flushing its folder failed
+/// afterwards ([`vectorcraft_format::put_in_place`]), which is logged.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_placed_file(path: &str, bytes: &[u8]) -> Result<()> {
+    vectorcraft_doc::cancel::check()?;
+    may_write(path)?;
+    match write_checked(path, |f| std::io::Write::write_all(f, bytes)) {
+        Err(e) if vectorcraft_format::put_in_place(&e) => {
+            log::warn!("{e}");
+            Ok(())
+        }
+        written => written.map_err(|e| write_error(path, e)),
+    }
+}
+
 /// Commit an engine export with replacement checks. A name taken during encoding is returned
 /// to the caller for confirmation; an approved existing destination may be replaced, unless it has
 /// come to lead to the file of `lossy` (a [`super::lossy_source`] and the command) since the command
@@ -1130,6 +1146,11 @@ pub(crate) fn read_file_head(path: &str, _: usize) -> Result<Vec<u8>> {
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn write_file(path: &str, _: &[u8]) -> Result<()> {
+    Err(no_fs(path))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn write_placed_file(path: &str, _: &[u8]) -> Result<()> {
     Err(no_fs(path))
 }
 
