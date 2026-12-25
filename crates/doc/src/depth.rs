@@ -661,7 +661,7 @@ impl Document {
     /// deep (at most [`MAX_DEPTH`]), as [`Self::limit_depth`] does to what the layers hold. The
     /// notes of what it did go to `warnings`, each once. Returns whether anything changed.
     pub fn limit_art_noting(&self, nodes: &mut Vec<Arc<Node>>, depth: usize, warnings: &mut Vec<String>) -> bool {
-        let merged = limit(nodes, depth);
+        let merged = limit(nodes, depth, false, &mut ShapeLimits { room: MAX_SHAPE_WORK, canvas: self.canvas });
         let left_out = !(self.symbols.is_empty() && self.patterns.is_empty()) && {
             let heights = heights(&self.symbols, &self.patterns);
             strip(nodes, depth, &|used: Def, at: usize| undrawable(&heights, used, at))
