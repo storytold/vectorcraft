@@ -505,6 +505,8 @@ impl Tool for TypeTool {
             self.after_relayout(cx, false);
         } else if what == super::PASTE {
             self.pasted(cx);
+        } else if what == super::PASTE_STARTS {
+            self.paste_starts(cx);
         } else if what == super::PASTE_FOLLOWED {
             self.paste_followed(cx);
         } else if what.starts_with("batch.") {

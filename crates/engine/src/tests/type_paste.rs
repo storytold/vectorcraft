@@ -549,6 +549,125 @@ fn the_caret_follows_a_paste_that_flows_into_the_next_frame() {
     assert_eq!(edit(&s), (json!(a.0), json!(first), vec![a, b]));
     run(&mut s, "edit.redo", json!({}));
     assert_eq!(edit(&s), (json!(b.0), json!(14), vec![a, b]));
+    // Once the pasted word is deleted, the story is as it was before the paste, and Undo of what is typed
+    // next stays in the frame.
+    for _ in "understanding ".chars() {
+        s.tool_key(vectorcraft_tools::ToolKey::Backspace, vectorcraft_tools::Mods::default(), ViewInfo::default()).unwrap();
+    }
+    s.keep_typing().unwrap();
+    assert_eq!(story(&s), was);
+    s.tool_text("z", ViewInfo::default()).unwrap();
+    s.keep_typing().unwrap();
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(story(&s), was);
+    assert_eq!(edit(&s), (json!(b.0), json!(0), vec![a, b]));
+}
+
+/// Undo of a paste of the same characters with other formatting over a whole story puts the edit back
+/// in the frame it was in. Undo of a color given to the pasted text leaves it where the paste ended.
+#[test]
+fn undo_of_a_paste_that_changes_only_formatting_moves_the_edit_back() {
+    let mut s = Session::new();
+    new_doc(&mut s);
+    let (a, b) = threaded(&mut s);
+    let story = text_of(&s, a).plain_text() + &text_of(&s, b).plain_text();
+    let first_len = text_of(&s, a).plain_text().len();
+    let from = text(&mut s, &story);
+    run(&mut s, "charStyle.new", json!({"name": "Accent", "attrs": {"size": 12}}));
+    run(&mut s, "charStyle.apply", json!({"name": "Accent", "id": from.0}));
+    copy_type(&mut s, from);
+    s.select_tool("type", ViewInfo::default()).unwrap();
+    let edit = |s: &Session| (s.tool_options()["editing"].clone(), s.active().unwrap().selection.objects.clone());
+    let accent = |s: &Session| first(&text_of(s, a)).style_name.is_some();
+    for both in [false, true] {
+        let (before, after) = if both { (vec![a, b], vec![a, b]) } else { (vec![a], vec![b]) };
+        run(&mut s, "select.set", json!({"ids": before.iter().map(|id| id.0).collect::<Vec<_>>()}));
+        s.set_tool_option("selectAll", &json!({"story": [a.0, b.0], "editing": a.0}));
+        let mut copy = json!(**s.clipboard.type_range.as_ref().unwrap());
+        copy["clipboard"] = json!(true);
+        s.set_tool_option("copy", &copy);
+        s.tool_text(&story, ViewInfo::default()).unwrap();
+        assert_eq!(text_of(&s, a).plain_text() + &text_of(&s, b).plain_text(), story);
+        assert_eq!((accent(&s), edit(&s)), (true, (json!(b.0), after.clone())));
+
+        run(&mut s, "paint.setFill", json!({"ids": [b.0], "color": "#ff0000"}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((accent(&s), edit(&s)), (true, (json!(b.0), after.clone())), "the color's undo");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((accent(&s), edit(&s)), (false, (json!(a.0), before.clone())), "the paste's undo");
+        assert_eq!(s.tool_options()["caret"], json!(first_len));
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!((accent(&s), edit(&s)), (true, (json!(b.0), after)));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(edit(&s), (json!(a.0), before));
+    }
+    // The story looks as it did before the pastes, and Undo and Redo of a color leave the edit where it is.
+    for frame in [a, b] {
+        s.set_tool_option("textSelection", &json!({"editing": frame.0, "anchor": 0, "caret": 0}));
+        run(&mut s, "paint.setFill", json!({"ids": [a.0, b.0], "color": "#ff0000"}));
+        for step in ["edit.undo", "edit.redo", "edit.undo"] {
+            run(&mut s, step, json!({}));
+            assert_eq!(edit(&s), (json!(frame.0), vec![a, b]), "{step}");
+        }
+    }
+}
+
+/// With Real-time Drawing off, what is typed right before a paste goes into the document with it. Undo of
+/// the paste still puts the edit back in its frame, with the typed text there.
+#[test]
+fn undo_of_a_paste_after_queued_typing_moves_the_edit_back() {
+    let mut s = Session::new();
+    new_doc(&mut s);
+    let (a, b) = threaded(&mut s);
+    let whole = |s: &Session| text_of(s, a).plain_text() + &text_of(s, b).plain_text();
+    let typed = format!("i{}", whole(&s));
+    let from = text(&mut s, &typed);
+    run(&mut s, "charStyle.new", json!({"name": "Accent", "attrs": {"size": 12}}));
+    run(&mut s, "charStyle.apply", json!({"name": "Accent", "id": from.0}));
+    copy_type(&mut s, from);
+    run(&mut s, "prefs.set", json!({"key": "realTimeDrawing", "value": false}));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    s.select_tool("type", ViewInfo::default()).unwrap();
+    let mut copy = json!(**s.clipboard.type_range.as_ref().unwrap());
+    copy["clipboard"] = json!(true);
+    s.set_tool_option("copy", &copy);
+    s.set_tool_option("textSelection", &json!({"editing": a.0, "anchor": 0, "caret": 0}));
+    s.tool_text("i", ViewInfo::default()).unwrap();
+    s.set_tool_option("selectAll", &json!({"story": [a.0, b.0], "editing": a.0}));
+    s.tool_text(&typed, ViewInfo::default()).unwrap();
+    assert_eq!((whole(&s), &s.tool_options()["editing"]), (typed.clone(), &json!(b.0)));
+    assert!(first(&text_of(&s, a)).style_name.is_some());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((whole(&s), &s.tool_options()["editing"]), (typed, &json!(a.0)));
+    assert!(first(&text_of(&s, a)).style_name.is_none());
+}
+
+/// A paste over a whole story that leaves its text and formatting as they were makes no undo step, and
+/// neither does one that clears type without text. One that empties other type does.
+#[test]
+fn a_paste_that_changes_nothing_makes_no_step_with_clear() {
+    let mut s = Session::new();
+    new_doc(&mut s);
+    let (a, b) = threaded(&mut s);
+    let story = text_of(&s, a).plain_text() + &text_of(&s, b).plain_text();
+    let from = text(&mut s, &story);
+    run(&mut s, "text.setStyle", json!({"ids": [from.0], "size": 12}));
+    let (empty, other) = (text(&mut s, "x"), text(&mut s, "cd"));
+    run(&mut s, "text.editRange", json!({"id": empty.0, "start": 0, "end": 1, "text": ""}));
+    copy_type(&mut s, from);
+    let mut paste = |clear: &[NodeId]| {
+        let steps = undo_steps(&s);
+        let end = text_of(&s, a).plain_text().len();
+        run(&mut s, "text.paste", json!({"id": a.0, "start": 0, "end": end, "clear": clear.iter().map(|id| id.0).collect::<Vec<_>>()}));
+        assert_eq!(text_of(&s, a).plain_text() + &text_of(&s, b).plain_text(), story);
+        undo_steps(&s) - steps
+    };
+    // The first paste may give the story the copied type's formatting.
+    paste(&[b]);
+    assert_eq!(paste(&[b]), 0, "the same text flows into the same frames");
+    assert_eq!(paste(&[b, empty]), 0, "the cleared type has no text");
+    assert_eq!(paste(&[b, other]), 1, "the cleared type had text");
+    assert_eq!(paste(&[b, other]), 0);
 }
 
 /// With the `pasteTextFormatting` preference `plain`, a script's paste brings no resource.

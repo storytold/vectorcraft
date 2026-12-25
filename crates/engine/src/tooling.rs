@@ -3270,6 +3270,9 @@ impl Session {
                     // A command's warnings (Crop Image's when the image couldn't be decoded, those of a
                     // paste into type) go to the status bar too.
                     let place = if cmd == "text.paste" { crate::cmd::paste_place(self, &p) } else { None };
+                    if cmd == "text.paste" {
+                        self.with_tool_cx(self.last_view, |t, cx| t.notify(cx, "text.pasteStarts"));
+                    }
                     let result = self.execute(&cmd, &p)?;
                     ui.extend(warnings_of(&result));
                     let caret = result["caret"].as_u64().and_then(|caret| usize::try_from(caret).ok());
