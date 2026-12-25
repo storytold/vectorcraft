@@ -543,11 +543,11 @@ fn reports_empty(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_) | NodeKind::SymbolInstance { .. })
 }
 
-/// Has `n`, or a fill or stroke that it draws, a visible live effect whose id `counts`? A symbol
+/// Has `n`, or a fill or stroke that it draws, a visible live effect that `counts`? A symbol
 /// instance passes the effects of a visible fill or stroke on to its art even without a paint.
-fn has_live_effect(n: &Node, counts: impl Fn(&str) -> bool) -> bool {
+fn has_live_effect(n: &Node, counts: impl Fn(&vectorcraft_doc::Effect) -> bool) -> bool {
     let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
-    let any = |effects: &[vectorcraft_doc::Effect]| effects.iter().any(|effect| effect.visible && counts(&effect.id));
+    let any = |effects: &[vectorcraft_doc::Effect]| effects.iter().any(|effect| effect.visible && counts(effect));
     any(&n.appearance.effects)
         || n.appearance
             .items
@@ -566,7 +566,7 @@ fn paints_past_sample(n: &Node) -> bool {
                 && ["patterns", "strokes"].iter().any(|key| vectorcraft_effects::flag(&effect.params, key, false))
         })
     };
-    has_live_effect(n, |id| !vectorcraft_effects::is_geometry_only(id))
+    has_live_effect(n, |effect| !vectorcraft_effects::is_geometry_only(&effect.id))
         || moves_paint(&n.appearance.effects)
         || n.appearance.items.iter().any(|item| {
             let brushed = matches!(item, vectorcraft_doc::AppearanceItem::Stroke(stroke) if stroke.brush.is_some());
@@ -1081,13 +1081,30 @@ fn art_color_at(s: &mut Sampler, levels: &mut [Option<Document>], art: impl Into
 
 /// Does art `n` paint something that a Transform effect with Random places by the object's id?
 fn paints_by_id(n: &Node, hide_templates: bool) -> bool {
-    let seeded = |effects: &[vectorcraft_doc::Effect]| effects.iter().any(vectorcraft_effects::is_id_seeded);
-    n.visible
-        && n.opacity > 0.0
-        && !(hide_templates && n.is_template())
-        && (seeded(&n.appearance.effects)
-            || n.appearance.items.iter().any(|item| item.visible() && item.opacity() > 0.0 && seeded(item.effects()))
-            || n.children().into_iter().flatten().any(|c| paints_by_id(c, hide_templates)))
+    n.visible && n.opacity > 0.0 && !(hide_templates && n.is_template()) && placed_by_id(n, hide_templates, true)
+}
+
+/// Does a Transform effect with Random place `n` or something in it by its id? With `alone`, `n` is
+/// drawn as itself, and a fill or stroke that draws nothing does not count. Otherwise `n` is a
+/// clipping path or a part of an object made from its members, such as a blend, an envelope or a
+/// group with a live effect, and its shape counts whatever it paints.
+fn placed_by_id(n: &Node, hide_templates: bool, alone: bool) -> bool {
+    let seeded = vectorcraft_effects::is_id_seeded;
+    let own = if alone {
+        has_live_effect(n, seeded)
+    } else {
+        n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|item| item.effects())).any(seeded)
+    };
+    let group = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+    let plain = alone && group && n.extras().shaper.is_none() && !has_live_effect(n, |_| true);
+    // Hidden members still shape the steps of a blend and the outline of a compound path.
+    let takes_hidden = matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Compound { .. });
+    own || n.children().into_iter().flatten().enumerate().any(|(i, c)| {
+        // A hidden clipping path still clips.
+        let clip = i == 0 && n.clips();
+        let shown = c.visible && c.opacity > 0.0 && !(hide_templates && c.is_template());
+        (clip || takes_hidden || shown) && placed_by_id(c, hide_templates, plain && !clip)
+    })
 }
 
 /// Gives `n` and everything in it new ids from `doc` (pattern instances all have id 0).
@@ -3426,6 +3443,43 @@ mod tests {
         let dot = std::sync::Arc::new(dot);
         *random.patterns[0].art.last_mut().unwrap() = dot.clone();
         assert!(click(&random, true).is_empty(), "the canvas may show the dot there");
+        // The effect of a fill counts when the fill has a paint.
+        let mut row = (*dot).clone();
+        let effects = std::mem::take(&mut row.appearance.effects);
+        *row.appearance.items[0].effects_mut() = effects.clone();
+        *random.patterns[0].art.last_mut().unwrap() = std::sync::Arc::new(row.clone());
+        assert!(click(&random, true).is_empty(), "the effect of a painted fill");
+        row.appearance.set_fill(Paint::None);
+        assert_eq!(*row.appearance.items[0].effects(), effects, "the fill without paint keeps its effect");
+        *random.patterns[0].art.last_mut().unwrap() = std::sync::Arc::new(row);
+        assert_eq!(click(&random, true), paper, "a fill without paint draws nothing");
+        // A symbol instance's art takes the effects of its fill, also of one without paint.
+        let art = filled_rect(Rect::new(0.0, 0.0, 1.0, 1.0), Paint::solid(Color::BLACK));
+        random.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Dot".into(), art });
+        let mut instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: craft_geom::Affine::IDENTITY });
+        *random.patterns[0].art.last_mut().unwrap() = std::sync::Arc::new(instance.clone());
+        assert_eq!(click(&random, true), paper, "a gap beside the instance");
+        instance.appearance.set_fill(Paint::None);
+        *instance.appearance.items[0].effects_mut() = effects;
+        *random.patterns[0].art.last_mut().unwrap() = std::sync::Arc::new(instance);
+        assert!(click(&random, true).is_empty(), "the canvas may show the instance's dot there");
+        // The effect of a clipping path's fill moves the region it clips to, also without paint and while hidden.
+        let mut clip = (*filled_rect(Rect::new(0.0, 0.0, 1.0, 1.0), Paint::None)).clone();
+        clip.set_clipping_path(true);
+        for (is_random, visible) in [(false, true), (true, true), (true, false)] {
+            clip.visible = visible;
+            *clip.appearance.items[0].effects_mut() = vec![effect(is_random)];
+            let clipped = filled_rect(tile, Paint::solid(Color::BLACK));
+            let mut group = Node::group(NodeId(0), vec![std::sync::Arc::new(clip.clone()), clipped]);
+            group.set_clips(true);
+            *random.patterns[0].art.last_mut().unwrap() = std::sync::Arc::new(group);
+            let clicked = click(&random, true);
+            if is_random {
+                assert!(clicked.is_empty(), "the canvas may show the clipped art there, visible: {visible}");
+            } else {
+                assert_eq!(clicked, paper, "a gap beside the clipped art");
+            }
+        }
         // The effect paints nothing in a template layer that is hidden.
         let mut in_template = d.clone();
         let template = std::sync::Arc::make_mut(&mut in_template.patterns[0].art[0]);
