@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, PathData, Point, SubPath};
+use craft_geom::{Affine, PathData, Point, Rect, SubPath};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeKind, Symbol};
@@ -146,6 +146,7 @@ fn a_piece_at_no_opacity_adds_no_brush_art_to_the_output_bounds() {
 
 /// The bounds an export crops to hold the shadow of a piece's brush art, 100 pt to the right of the
 /// art from 70 to 190, also when the shadow is on the group made for the piece's Offset Path effect.
+/// An artboard that only the shadow of the brush art reaches fits the same bounds.
 #[test]
 fn a_piece_s_own_shadow_is_in_the_output_bounds() {
     const ID: &str = "test.render.paintedbrush.shadow";
@@ -154,9 +155,12 @@ fn a_piece_s_own_shadow_is_in_the_output_bounds() {
         install_dressed(ID, 1.0, &effects);
         let mut d = document();
         let n = source(&mut d, ID, false, true);
-        let output = crate::encode::output_bounds(&with(d, n)).unwrap();
+        let d = with(d, n);
+        let output = crate::encode::output_bounds(&d).unwrap();
+        let fit = crate::encode::art_bounds_on(&d, Rect::new(270.0, 0.0, 280.0, 100.0));
         vectorcraft_plugins::registry::remove(ID);
         assert!(output.x0 < 75.0 && output.x1 > 285.0 && output.x1 < 340.0, "effects {effects}: {output:?}");
+        assert_eq!(fit, Some(output), "effects {effects}: the artboard");
     }
 }
 
