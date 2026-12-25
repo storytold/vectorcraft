@@ -13,7 +13,7 @@ use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientSt
 use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeKind, PatternDef, StrokeLayer, SymbolBoxes, TileType};
 
 use super::folds::{Fold, TileForm};
-use super::{Charges, MAX_NEST, OBJECT_LIMIT, Writer, Xy};
+use super::{Charges, MAX_NEST, Writer, Xy};
 use crate::ai_ops::{self, average, unit};
 use crate::gradient_key::gradient_key;
 use crate::ps;
@@ -478,11 +478,12 @@ impl Writer<'_> {
     /// the warnings given since. A definition that didn't fit is no art left out: what is written in
     /// its place counts what it leaves out.
     pub(super) fn definitions_rollback(&mut self, mark: DefinitionsMark) {
-        self.left_out = mark.charges.left_out;
+        self.forget_left_out(mark.charges);
         let removed = self.patterns.truncate(mark.patterns.0, mark.patterns.1);
         // No definition written since `mark` stays: nothing it was charged is kept.
         self.definition_objects = mark.charges.kept_objects;
         self.definition_symbol_nodes = mark.charges.kept_symbol_nodes;
+        self.definition_copied_anchors = mark.charges.kept_copied_anchors;
         self.definition_links = mark.charges.kept_links;
         self.styles.forget_uses(mark.charges.styled);
         self.definition_undistorted = mark.charges.kept_undistorted;
@@ -902,8 +903,9 @@ impl Writer<'_> {
     /// off its art, so a pattern of other tiles or of art past its tile is written as one period of
     /// its tiling ([`Fold`]), with a warning.
     /// False when it can't be ([`Self::pattern_writable`]), or when its box and art don't all fit
-    /// within the object limit ([`Self::take_objects`]); such a tile is tried again only with more
-    /// room left.
+    /// within the limits ([`Self::take_art`]). Art that didn't fit is written again only when there is
+    /// more room than there was for it, or another definition has been written since
+    /// ([`Self::still_short`]).
     pub(super) fn define_pattern(&mut self, name: &str) -> bool {
         if !self.pattern_writable(name) {
             return false;
@@ -912,9 +914,9 @@ impl Writer<'_> {
         if self.patterns.use_defined(name, used) {
             return true;
         }
-        if self.patterns.past_limit.get(name).is_some_and(|&objects| self.objects >= objects) {
-            self.warn(OBJECT_LIMIT);
-            self.left_out += 1;
+        // Art that didn't fit is written again only when it may fit now.
+        let short = self.short_patterns.get(name).copied();
+        if self.still_short(short) {
             return false;
         }
         #[cfg(test)]
@@ -924,6 +926,13 @@ impl Writer<'_> {
         let (before, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
         let Some(def) = doc.pattern(name) else { return false };
         let fold = if self.tile_form(name) == Some(TileForm::Period) { Fold::of(def, doc) } else { None };
+        // The anchors of the copies of its art in one period, which count as copies made.
+        let repeated = fold.as_ref().and_then(|fold| fold.repeated_anchors(def));
+        if repeated.is_some_and(|anchors| !self.take_made(anchors)) {
+            let short = self.shortfall(before, short);
+            self.short_patterns.insert(name.to_string(), short);
+            return false;
+        }
         let (cell, folded) = match &fold {
             Some(fold) => (fold.cell, Some(self.folded_art(def, fold))),
             None => (def.tile, None),
@@ -932,9 +941,13 @@ impl Writer<'_> {
         // Charge its objects outside the symbol-art budget and isolate parent dictionaries.
         let in_symbol = std::mem::take(&mut self.in_symbol);
         if !self.take_objects(1) {
+            let short = self.shortfall(before, short);
+            self.short_patterns.insert(name.to_string(), short);
             self.in_symbol = in_symbol;
             return false;
         }
+        #[cfg(test)]
+        super::DEFINITIONS_WRITTEN.with(|c| c.set(c.get() + 1));
         self.defining.push(name.to_string());
         // The art is written in the pattern's space, y up, from the state a definition starts in.
         let saved = (
@@ -960,14 +973,17 @@ impl Writer<'_> {
         self.line("n\n%_/ArtDictionary :\n%_1 /Bool (AIPattern_Editor_Backing_Tile_Rect) ,\n%_;\n%_");
         self.nest += 1;
         self.hidden += 1;
-        // The tile's effects are its own, not those of a drawn look that first uses it.
-        let (in_look, rebound) = (std::mem::take(&mut self.in_look), self.on_path.rebound);
+        // The tile's effects are its own, not those of a drawn look that first uses it, and it isn't a
+        // copy, whatever copy of art first uses it. One period that repeats the art holds copies of it.
+        let used_in = (std::mem::take(&mut self.in_look), std::mem::replace(&mut self.copied, u32::from(repeated.is_some())));
+        let rebound = self.on_path.rebound;
         let flat = std::mem::replace(&mut self.flat_gradients, true);
         for a in folded.as_ref().unwrap_or(&def.art) {
             self.node(a);
         }
         self.flat_gradients = flat;
-        (self.in_look, self.on_path.rebound) = (in_look, rebound);
+        (self.in_look, self.copied) = used_in;
+        self.on_path.rebound = rebound;
         self.hidden -= 1;
         self.nest -= 1;
         let art;
@@ -987,7 +1003,11 @@ impl Writer<'_> {
             self.give_back(before, &art);
             self.bound.truncate(bound);
             self.assets_back(assets);
-            self.patterns.past_limit.insert(name.to_string(), before.objects);
+            if self.left_out_objects() > before.left_out - before.left_out_anchors {
+                self.patterns.past_limit.insert(name.to_string(), before.objects);
+            }
+            let short = self.shortfall(before, short);
+            self.short_patterns.insert(name.to_string(), short);
             return false;
         }
         self.keep_since(before);

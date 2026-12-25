@@ -1958,8 +1958,10 @@ mod expansion_tests {
         check_sampled_row_effect("object.expand", false, false);
     }
 
+    /// A sampled copy with a geometry effect on its fill and a Drop Shadow is drawn as its symbol's art
+    /// in a group with a Transform effect, so Object › Expand makes all of the copies editable art.
     #[test]
-    fn object_expand_reports_sampled_symbols_in_transform_copies() {
+    fn object_expand_makes_sampled_symbols_in_transform_copies_editable() {
         check_sampled_row_effect("object.expand", true, true);
     }
 
@@ -1991,6 +1993,10 @@ mod expansion_tests {
                             };
                             item.effects_mut().push(effect);
                             inst.appearance.items.push(item);
+                            if transform_copies && visible {
+                                let params = json!({"x":3, "y":3, "blur":0, "opacity":100, "mode":"normal", "color":"#0000ff"});
+                                inst.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params, visible });
+                            }
                         }
                         Arc::new(inst)
                     })
@@ -2044,6 +2050,28 @@ mod expansion_tests {
         let params = if command == "object.expand" { json!({"stroke":false,"fill":false}) } else { json!({}) };
         let reply = s.execute(command, &params).unwrap();
         let group = s.doc().unwrap().doc.node(root).unwrap();
+        if transform_copies {
+            // The 10 pt square of each of the three sampled copies, offset to 14 pt in the first, and the
+            // Transform copy 150 pt to the right of each.
+            // The Drop Shadow of the first expands too.
+            let mut squares = vec![];
+            group.walk(&mut |node| {
+                assert!(!matches!(node.kind, NodeKind::SymbolInstance { .. }), "a sampled copy stayed linked");
+                assert!(node.appearance.effects.is_empty(), "live effects: {:?}", node.appearance.effects);
+                if let NodeKind::Path { path, .. } = &node.kind
+                    && node.appearance.fill().is_some_and(|item| item.paint == color)
+                {
+                    let bounds = path.bounds().unwrap();
+                    squares.push((bounds.x0.round() as i64, bounds.width().round() as i64));
+                }
+            });
+            let first = squares.iter().map(|(x, _)| *x).min().expect("the sampled squares");
+            let mut squares: Vec<_> = squares.into_iter().map(|(x, width)| (x - first, width)).collect();
+            squares.sort_unstable();
+            assert_eq!(squares, [(0, 14), (22, 10), (42, 10), (150, 14), (172, 10), (192, 10)]);
+            assert!(reply.get("linkedSampledSymbols").is_none(), "{reply}");
+            return;
+        }
         let mut linked = vec![];
         let mut editable = 0;
         group.walk(&mut |node| match &node.kind {
@@ -2061,15 +2089,7 @@ mod expansion_tests {
         });
         assert!(!linked.is_empty(), "{command} must keep sampled copies with visible row effects linked");
         assert_eq!(editable, linked.len() * 2, "{command} must expand copies with hidden or absent row effects");
-        if transform_copies {
-            assert!(linked.len() > 1, "the Transform effect must create additional linked copies");
-            let mut reported: Vec<u64> = serde_json::from_value(reply["linkedSampledSymbols"].clone()).unwrap();
-            reported.sort_unstable();
-            linked.sort_unstable();
-            assert_eq!(reported, linked, "{command} must report every final linked instance");
-        } else {
-            assert_eq!(reply["linkedSampledSymbols"], json!(linked), "{command}");
-        }
+        assert_eq!(reply["linkedSampledSymbols"], json!(linked), "{command}");
         assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("fill or stroke effects")), "{command}: {reply}");
     }
 

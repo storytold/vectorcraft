@@ -744,9 +744,10 @@ fn a_pattern_cell_leaves_the_open_line_its_object() {
         let content = format!("{tag} BT /Pattern cs /P0 scn /F1 10 Tf 20 60 Td (HH) Tj ET {end}");
         let page = PdfPage { resources: format!("/Pattern << /P0 {p} 0 R >> {SOURCE_SANS_H}"), ..PdfPage::new(100.0, 100.0, &content) };
         let bytes = vectorcraft_testkit::pdf::pdf_with(&[page], &[&cell], None);
-        // The cell read for the first letter takes one of the two objects.
+        // The cell read for the first letter takes one of the two objects. The limit is this
+        // thread's, and `import_with_report` may read the file on another.
         let old = crate::import::TEST_MAX_OBJECTS.replace(2);
-        let r = import_with_report(&bytes, &ImportOptions::default());
+        let r = crate::import::read(&bytes, &ImportOptions::default());
         crate::import::TEST_MAX_OBJECTS.set(old);
         let r = r.unwrap();
         assert_eq!(plain(&texts(&r.document)), [want], "{:?}", r.warnings);
