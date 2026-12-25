@@ -615,6 +615,7 @@ impl<'a> Reader<'a> {
             return;
         };
         let p = Paint::Pattern { pattern: name.as_deref().map(|n| self.global_names.get(Global::Pattern, n).to_string()).unwrap_or_default(), xf };
+        self.painted_patterns.extend(name);
         if w == "p" {
             self.pending_unread_fill = false;
             self.gs.fill = p;
