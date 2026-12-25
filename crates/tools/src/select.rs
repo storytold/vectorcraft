@@ -52,7 +52,7 @@ use vectorcraft_doc::hit::{
     selected_hidden_at,
 };
 use vectorcraft_doc::objects_on_path::is_objects_on_path;
-use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox, Scaling};
+use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox, Scaling, Selection};
 use vectorcraft_effects::preview::{Measure, bounds_in_with, bounds_of_with, oriented_bounds_with};
 
 use crate::bbox::{Handle, in_rotate_zone, move_delta, rotate_for_drag_ticked, scale_for_drag, slide_along};
@@ -422,6 +422,27 @@ impl MoveSnap {
         Self::gather(cx, Grip::Edge)
     }
 
+    /// [`Self::new`] for the slices `ids` dragged by the Slice Selection tool, which snap by the box
+    /// around their rectangles, an object slice's being its object's geometric bounds, where the
+    /// object is stored: `object.slice.move` moves it there. Neither those slices nor the objects of
+    /// the object slices among them are targets. The tool makes no copies, so none are gathered.
+    pub(crate) fn of_slices(cx: &ToolContext, ids: &[NodeId]) -> Self {
+        // What moves, for Spacing Guides. A user slice's id names no object.
+        let moving = Selection { objects: ids.to_vec(), ..Default::default() };
+        let cx = &ToolContext { selection: &moving, ..*cx };
+        let guides = cx.smart_guides && !cx.grid_overrides_snap_targets();
+        let objects: Vec<NodeId> = ids.iter().copied().filter(|id| cx.doc.slice(*id).is_none()).collect();
+        let art = bounds_of_with(cx.doc, &objects, Measure::default());
+        let bounds = ids.iter().filter_map(|id| Some(cx.doc.slice(*id)?.rect)).chain(art).reduce(|a, b| a.union(b));
+        Self {
+            edges: bounds.filter(|_| guides),
+            targets: guides.then(|| ShownTargets::new(Targets::for_move(cx, ids).with_slices(cx, ids))),
+            points: if cx.grid_overrides_snap_targets() { None } else { Targets::snap_to_point(cx, ids).map(ShownTargets::new) },
+            rulers: (guides && cx.snap_to_point).then(|| Targets::rulers(cx)),
+            ..Self::grid_only(bounds)
+        }
+    }
+
     fn gather(cx: &ToolContext, grip: Grip) -> Self {
         let guides = cx.smart_guides && !cx.grid_overrides_snap_targets();
         let lands = guides && ((grip == Grip::Point && cx.snap_moved_nearest) || moves_touch(cx));
@@ -431,9 +452,9 @@ impl MoveSnap {
         Self {
             bounds: selection_bounds(cx),
             edges: guides.then(|| bounds_of_with(&shown_selection(cx.doc, cx.selection), &cx.selection.objects, Measure::default())).flatten(),
-            targets: guides.then(|| ShownTargets::new(for_move(cx, &cx.selection.objects).with_slices(cx, None))),
+            targets: guides.then(|| ShownTargets::new(for_move(cx, &cx.selection.objects).with_slices(cx, &[]))),
             points: points(&cx.selection.objects),
-            copy_targets: guides.then(|| ShownTargets::new(for_move(cx, &[]).with_slices(cx, None))),
+            copy_targets: guides.then(|| ShownTargets::new(for_move(cx, &[]).with_slices(cx, &[]))),
             copy_points: points(&[]),
             rulers: (guides && cx.snap_to_point).then(|| Targets::rulers(cx)),
             grip,

@@ -1343,8 +1343,15 @@ type BoundsMeasure<'a> = &'a dyn Fn(f64, f64) -> Option<Rect>;
 /// Choose how to fit a side that stays too large.
 enum OversizedSide<'a> {
     /// `kept` holds the scales that replace a `scale` too small to scale back from.
-    TryMinimum { scale: f64, kept: [f64; 2], retry_empty: bool },
-    ProbeLarger { measure: BoundsMeasure<'a>, validate: &'a dyn Fn(f64, f64) -> bool },
+    TryMinimum {
+        scale: f64,
+        kept: [f64; 2],
+        retry_empty: bool,
+    },
+    ProbeLarger {
+        measure: BoundsMeasure<'a>,
+        validate: &'a dyn Fn(f64, f64) -> bool,
+    },
 }
 
 /// Starting from an empty sample at zero, bracket the first drawing sample by doubling the
