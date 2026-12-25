@@ -14,7 +14,7 @@
 //! cap is left out (`files`).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use craft_svg::tree::usvg::roxmltree;
 
@@ -168,6 +168,14 @@ fn past(b: &[u8], from: usize, what: &[u8]) -> usize {
     end
 }
 
+/// The text of `b` from `from` up to the next `<`, and where that is; all that is left of `b` when
+/// there is none.
+fn up_to_tag(b: &[u8], from: usize) -> (&[u8], Option<usize>) {
+    let left = b.get(from..).unwrap_or_default();
+    let tag = left.iter().position(|c| *c == b'<');
+    (left.get(..tag.unwrap_or(left.len())).unwrap_or_default(), tag.map(|at| from + at))
+}
+
 /// Past the comment, character data or instruction that starts at `at`, whose text holds no markup;
 /// `None` when none does.
 fn past_unread(b: &[u8], at: usize) -> Option<usize> {
@@ -191,21 +199,93 @@ fn past_tag(b: &[u8], at: usize) -> (usize, bool) {
     (b.len(), false)
 }
 
-/// Past the document type that starts at `at`, read as roxmltree reads it, with the markup in the
-/// values its internal subset (`[` … `]`) declares added to `entities`. What a quoted value, a
-/// comment or an instruction holds ends nothing, and an element, attribute list or notation
-/// declaration ends at its first `>`, one in quotes included.
-fn past_doctype(b: &[u8], at: usize, entities: &mut Nested) -> usize {
+/// What the entities of a document type hold.
+#[derive(Default)]
+struct Entities<'s> {
+    /// How deep the elements of the deepest value nest.
+    deepest: usize,
+    /// The names declared so far.
+    declared: HashSet<&'s [u8]>,
+    /// The names of the entities that leave an element open. The XML reader nests what follows a
+    /// reference to one in that element, so each reference nests the rest one deeper.
+    open: HashSet<&'s [u8]>,
+    /// For each name, the entities whose values refer to it.
+    referrers: HashMap<&'s [u8], Vec<&'s [u8]>>,
+}
+
+impl<'s> Entities<'s> {
+    /// Adds a quoted value of the document type. `before` is the text before its opening quote, back
+    /// to the quoted value before it at most.
+    fn add(&mut self, before: &'s [u8], value: &'s [u8]) {
+        let mut refers_to = vec![];
+        let nested = measure_entity(value, |text| refers_to.extend(references(text)));
+        self.deepest = self.deepest.max(nested.deepest);
+        // XML reads the first of the declarations of a name.
+        let Some(name) = entity_name(before).filter(|name| self.declared.insert(name)) else { return };
+        if nested.now > 0 {
+            self.open.insert(name);
+        }
+        for to in refers_to {
+            self.referrers.entry(to).or_default().push(name);
+        }
+    }
+
+    /// Adds to the open entities those that refer to one, by way of others too. For when every value
+    /// is added.
+    fn follow_references(&mut self) {
+        let mut todo: Vec<&[u8]> = self.open.iter().copied().collect();
+        while let Some(name) = todo.pop() {
+            for by in self.referrers.remove(name).unwrap_or_default() {
+                if self.open.insert(by) {
+                    todo.push(by);
+                }
+            }
+        }
+    }
+
+    /// Does `text`, between two tags, refer to an entity that leaves an element open?
+    fn opened_by(&self, text: &[u8]) -> bool {
+        !self.open.is_empty() && references(text).any(|name| self.open.contains(name))
+    }
+}
+
+/// The name of the entity declared with a value whose opening quote comes right after `before`;
+/// `None` when the value is no entity's text but where to find it (`SYSTEM`, `PUBLIC`), which the
+/// XML reader doesn't follow.
+fn entity_name(before: &[u8]) -> Option<&[u8]> {
+    scan::count(before.len());
+    let mut words = before.rsplit(u8::is_ascii_whitespace).filter(|word| !word.is_empty());
+    let name = words.next()?;
+    let start = words.next().filter(|word| *word != b"%").or_else(|| words.next())?;
+    start.ends_with(b"<!ENTITY").then_some(name)
+}
+
+/// The names of the entities `text` refers to, without the five XML has itself: the XML reader
+/// reads those as characters, whatever a file declares.
+fn references(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    // Each part after a `&`: a name, a `;` and what follows.
+    let names = text.split(|c| *c == b'&').skip(1).filter_map(|part| part.get(..part.iter().position(|c| *c == b';')?));
+    names.filter(|name| ![b"amp".as_slice(), b"lt", b"gt", b"quot", b"apos"].contains(name))
+}
+
+/// Past the document type that starts at `at`, read as roxmltree reads it, with the values its
+/// internal subset (`[` … `]`) declares added to `entities`. What a quoted value, a comment or an
+/// instruction holds ends nothing, and an element, attribute list or notation declaration ends at
+/// its first `>`, one in quotes included.
+fn past_doctype<'s>(b: &'s [u8], at: usize, entities: &mut Entities<'s>) -> usize {
     let skipped = |rest: &[u8]| [b"<!ELEMENT".as_slice(), b"<!ATTLIST", b"<!NOTATION"].iter().any(|kind| rest.starts_with(kind));
     let mut subset = false;
     let mut i = at;
+    // Past the last quoted value.
+    let mut last = at;
     while let Some(&c) = b.get(i) {
         i = match c {
             b'"' | b'\'' => {
                 let end = past(b, i + 1, &[c]);
                 if subset {
-                    measure_entity(b.get(i + 1..end).unwrap_or_default(), entities);
+                    entities.add(b.get(last..i).unwrap_or_default(), b.get(i + 1..end).unwrap_or_default());
                 }
+                last = end;
                 end
             }
             b'<' if subset => match past_unread(b, i) {
@@ -232,10 +312,15 @@ fn past_doctype(b: &[u8], at: usize, entities: &mut Nested) -> usize {
     i
 }
 
-/// Adds the markup in the entity value `value` to `entities`.
-fn measure_entity(value: &[u8], entities: &mut Nested) {
+/// How deep the markup in the entity value `value` nests, and the elements it leaves open. `text` is
+/// given each text outside the markup.
+fn measure_entity<'s>(value: &'s [u8], mut text: impl FnMut(&'s [u8])) -> Nested {
+    let mut nested = Nested::default();
     let mut i = 0;
-    while let Some(at) = value.get(i..).and_then(|rest| rest.iter().position(|c| *c == b'<')).map(|at| i + at) {
+    loop {
+        let (before, tag) = up_to_tag(value, i);
+        text(before);
+        let Some(at) = tag else { break };
         let rest = value.get(at..).unwrap_or_default();
         i = if let Some(end) = past_unread(value, at) {
             end
@@ -243,20 +328,23 @@ fn measure_entity(value: &[u8], entities: &mut Nested) {
             // Nothing XML has here.
             at + 2
         } else if rest.starts_with(b"</") {
-            entities.close();
+            nested.close();
             past_tag(value, at).0
         } else {
             let (end, empty) = past_tag(value, at);
-            entities.open(empty);
+            nested.open(empty);
             end
         };
     }
+    nested
 }
 
 /// The one pass, with elements allowed to nest `most` deep: tags are counted as the text has
 /// them; markup in the values of a document type's entities counts ten times (how deep entities
-/// may refer to one another), on top of the deepest element. Past the cap the pass stops, and
-/// the markers are the whole text.
+/// may refer to one another), on top of the deepest element. That holds while each value ends the
+/// elements it starts, as XML asks of it (<https://www.w3.org/TR/xml/#wf-entities>), so a file that
+/// uses an entity that doesn't is too deep at any depth. Past the cap the pass stops, and the
+/// markers are the whole text.
 fn prescan_with(svg: &str, most: usize) -> Prescan<'_> {
     let b = svg.as_bytes();
     // The `data:` attribute values seen: each from past its opening quote to its closing quote.
@@ -308,10 +396,16 @@ fn prescan_with(svg: &str, most: usize) -> Prescan<'_> {
         }
         (b.len(), false)
     };
-    let (mut elements, mut entities) = (Nested::default(), Nested::default());
+    let (mut elements, mut entities) = (Nested::default(), Entities::default());
     let mut doctype_read = false;
     let mut i = 0;
-    while let Some(at) = b.get(i..).and_then(|rest| rest.iter().position(|c| *c == b'<')).map(|at| i + at) {
+    loop {
+        // The text after the last tag counts too: the root's end tag may be in an entity.
+        let (text, tag) = up_to_tag(b, i);
+        if entities.opened_by(text) {
+            return Prescan { too_deep: true, markers: Cow::Borrowed(svg) };
+        }
+        let Some(at) = tag else { break };
         let rest = b.get(at..).unwrap_or_default();
         i = if let Some(end) = past_unread(b, at) {
             end
@@ -319,7 +413,9 @@ fn prescan_with(svg: &str, most: usize) -> Prescan<'_> {
             // XML has one document type at most, so another is not measured: the XML reader refuses
             // the file.
             doctype_read = true;
-            past_doctype(b, at, &mut entities)
+            let end = past_doctype(b, at, &mut entities);
+            entities.follow_references();
+            end
         } else if rest.starts_with(b"<!") {
             // Nothing XML has here.
             at + 2
@@ -421,10 +517,85 @@ mod tests {
         assert!(!xml_too_deep(&file("<g></g>")));
     }
 
-    /// How many `<g>` the XML reader finds in `svg`, its entities put in.
-    fn groups_read(svg: &str) -> usize {
+    /// `svg` as the XML reader reads it, its entities put in.
+    fn read(svg: &str) -> roxmltree::Document<'_> {
         let options = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
-        roxmltree::Document::parse_with_options(svg, options).unwrap().descendants().filter(|n| n.has_tag_name("g")).count()
+        roxmltree::Document::parse_with_options(svg, options).unwrap()
+    }
+
+    /// How many `<g>` the XML reader finds in `svg`.
+    fn groups_read(svg: &str) -> usize {
+        read(svg).descendants().filter(|n| n.has_tag_name("g")).count()
+    }
+
+    /// How deep the elements the XML reader finds in `svg` nest.
+    fn depth_read(svg: &str) -> usize {
+        read(svg).descendants().map(|n| n.ancestors().filter(roxmltree::Node::is_element).count()).max().unwrap()
+    }
+
+    /// `start` starts a group and leaves it open, and `end` ends one. Each reference to `start`
+    /// nests what follows one deeper, however little the entity holds.
+    #[test]
+    fn a_reference_that_leaves_an_element_open_is_too_deep() {
+        let n = MAX_ELEMENT_DEPTH;
+        let (starts, ends) = ("&start;".repeat(n), "&end;".repeat(n));
+        let in_root = format!("{starts}{ends}</svg>");
+        for (declared, body) in [
+            ("<!ENTITY start '<g>'>", in_root.clone()),
+            // After another element, and with the name on a line of its own.
+            ("<!ENTITY\nstart\n\"<g></g><g>\" >", in_root.clone()),
+            ("<!ENTITY start '<g>'>", format!("<a>{starts}{ends}</a></svg>")),
+            // The root's end tag is in an entity too, so no tag comes after the references.
+            ("<!ENTITY start '<g>'><!ENTITY root '<rect/></svg>'>", format!("{starts}{ends}&root;")),
+            // By way of another entity, declared before the one it refers to.
+            ("<!ENTITY other '&start;'><!ENTITY start '<g>'>", format!("{}{ends}</svg>", "&other;".repeat(n))),
+            // The first declaration of a name is the one that counts, and one that only says where
+            // to find an entity declares no value.
+            ("<!ENTITY start '<g>'><!ENTITY start ''>", in_root.clone()),
+            ("<!ENTITY start SYSTEM 'a.xml'><!ENTITY % start '<g>'>", in_root),
+        ] {
+            let file = format!("<!DOCTYPE svg [ {declared}<!ENTITY end '<rect/></g>'> ]><svg>{body}");
+            assert!(depth_read(&file) > MAX_ELEMENT_DEPTH, "{declared}");
+            assert!(xml_too_deep(&file), "{declared}");
+        }
+        // One reference is refused too: the references aren't counted, and XML has no such entity.
+        let once = "<!DOCTYPE svg [ <!ENTITY start '<g>'><!ENTITY end '<rect/></g>'> ]><svg>&start;&end;</svg>";
+        assert_eq!(depth_read(once), 3);
+        assert!(xml_too_deep(once));
+    }
+
+    /// Entities that leave an element open count for nothing where no text refers to them: neither
+    /// their number, nor a mention in a comment or character data, nor a name that starts alike.
+    #[test]
+    fn an_unused_entity_that_leaves_an_element_open_is_not_deep() {
+        let unused: String = (0..MAX_ELEMENT_DEPTH).map(|i| format!("<!ENTITY e{i} '<g>'>")).collect();
+        let file = format!("<!DOCTYPE svg [ {unused}<!ENTITY e '<g></g>'> ]><svg><!-- &e0; --><![CDATA[&e0;]]>&e;&amp;e0;</svg>");
+        assert_eq!((groups_read(&file), depth_read(&file)), (1, 2));
+        assert!(!xml_too_deep(&file));
+        for declared in [
+            // Only an unused entity refers to the open one.
+            "<!ENTITY start '<g>'><!ENTITY other '&start;'><!ENTITY used '<g></g>'>",
+            // The mention is in a comment.
+            "<!ENTITY start '<g>'><!ENTITY used '<g><!-- &start; --></g>'>",
+            // The later declaration of a name counts for nothing.
+            "<!ENTITY used '<g></g>'><!ENTITY used '<g>'>",
+            // XML has its own `lt`, whatever a file declares.
+            "<!ENTITY lt '<'><!ENTITY used '<g></g>'>",
+        ] {
+            let file = format!("<!DOCTYPE svg [ {declared} ]><svg>&lt;&used;</svg>");
+            assert_eq!((groups_read(&file), depth_read(&file)), (1, 2), "{declared}");
+            assert!(!xml_too_deep(&file), "{declared}");
+        }
+    }
+
+    /// The name of an entity is looked for back to the value before it, not to the start of the
+    /// document type.
+    #[test]
+    fn the_names_of_a_damaged_document_type_are_read_once() {
+        let text = format!("<!DOCTYPE svg [{}", "'<g>'".repeat(1000));
+        let read = scan::bytes_read(|| assert!(!xml_too_deep(&text)));
+        assert!(read >= text.len(), "the document type is counted: {read}");
+        assert!(read <= 3 * text.len(), "{read} bytes read of {}", text.len());
     }
 
     /// What looks like a mark in a quoted value, a declaration or a comment of the document type
