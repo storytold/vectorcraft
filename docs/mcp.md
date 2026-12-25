@@ -4060,8 +4060,11 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   off the UI thread with the new settings before the document opens, and `file.cancelOpen` drops it. A document whose
   profile question was answered stays as chosen, an image file whose question was answered keeps the answer (`convert`
   goes into the new working space), and a file whose inks were converted to RGB when it was read (below) is decoded
-  again when the working CMYK space or the black point compensation those inks went through changed, or
-  opens in the colors it was read with, with a warning, when that fails. That is VectorCraft's own rule. The policies also apply
+  again when the working CMYK space or the black point compensation those inks went through changed, and also when
+  `profileChoice` or the answer to its question assigns it another CMYK profile than they went through. When a file
+  can't be decoded again, for example for lack of memory, or only the merged image of a PSD or PSB file opened with its
+  layers can, the inks converted to RGB keep the colors they were last read with, its layers stay, and it opens with a
+  warning. That is VectorCraft's own rule. The policies also apply
   when a document takes in an RGB or CMYK image as an embedded one (`file.place` without a link,
   `clipboard.importImage`, `links.replaceEmbedded` and `links.embed`) and its file embeds a profile other than the
   document's (the profile it is assigned, else the working space). `off` and

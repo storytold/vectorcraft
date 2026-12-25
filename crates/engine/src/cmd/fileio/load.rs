@@ -61,6 +61,8 @@ pub struct Loaded {
     /// The color settings that turned inks of a raster image file into RGB as it was decoded, which
     /// happens to an image whose inks can't be kept, such as one with transparency.
     pub(crate) inks: Option<InkSource>,
+    /// A PSD or PSB file read as its merged image because its layers couldn't be read.
+    pub(crate) layers_unread: bool,
     /// The placeholders SVG import made for linked images it didn't read, whose warnings
     /// [`Self::clear_resolved_link_warnings`] drops once their files are read.
     pub(crate) svg_placeholders: Vec<vectorcraft_svg::LinkPlaceholder>,
@@ -1052,6 +1054,7 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: &std::syn
     let mut svg_physical_size = false;
     let mut svg_placeholders = vec![];
     let mut inks = None;
+    let mut layers_unread = false;
     let (mut doc, mut warnings, restored) = match format.id {
         // EPS, .ps and PostScript .ai: the document our EPS files carry, else the PostScript read.
         _ if matches!(format.id, "eps" | "ps") || vectorcraft_pdf::is_postscript(bytes) => {
@@ -1350,7 +1353,8 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: &std::syn
             (doc, warnings, false)
         }
         "psd" | "psb" if opts.layers => {
-            let (doc, warnings) = noting_inks(&mut inks, through, || layered_doc(&title, bytes, opts))?;
+            let (doc, warnings, unread) = noting_inks(&mut inks, through, || layered_doc(&title, bytes, opts))?;
+            layers_unread = unread;
             (doc, warnings, false)
         }
         // A `.pcraft` document opens as its full-size image, its layers combined, or its preview
@@ -1454,6 +1458,7 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: &std::syn
         icc_left_out,
         image_profile,
         inks,
+        layers_unread,
         svg_placeholders,
     })
 }
@@ -1844,6 +1849,7 @@ fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Resu
         icc_left_out: false,
         image_profile: None,
         inks: None,
+        layers_unread: false,
         svg_placeholders: vec![],
     })
 }
@@ -2147,19 +2153,22 @@ impl ReadFile {
     /// ([`Self::apply_answer`]) are applied again, the answer to the question it was given to. A
     /// cancel, an error, leaves the file as it was. When the file can't be decoded again, such as for
     /// lack of memory, or the profile its answer assigned is no longer loaded, before the decoding or
-    /// after it, the file keeps the colors it was decoded in, with a note ([`OLD_INK_COLORS`]).
+    /// after it, the file keeps the colors it was decoded in, with a note ([`OLD_INK_COLORS`]). So does
+    /// a file whose layers were read and now can't be, only its merged image: it keeps its layers.
     fn decode_again(&mut self) -> Result<()> {
         let (Some((through, assigned)), Some(source)) = (self.inks_changed(), self.source.as_ref()) else { return Ok(()) };
         let opts = LoadOptions { color_mode: None, ..self.opts.clone() };
         let bytes = source.bytes.as_ref().filter(|_| assigned);
-        let loaded = bytes.map(|bytes| load_through(&source.name, bytes, &opts, &through));
+        let loaded = bytes
+            .and_then(|bytes| load_through(&source.name, bytes, &opts, &through).ok())
+            .filter(|again| self.loaded.layers_unread || !again.layers_unread);
         let rest = source.rest;
         #[cfg(test)]
         if let Some(run) = AFTER_DECODE_AGAIN.take() {
             run();
         }
         vectorcraft_doc::cancel::check()?;
-        let Some(Ok(loaded)) = loaded else {
+        let Some(loaded) = loaded else {
             self.keep_ink_colors();
             return Ok(());
         };
@@ -2408,6 +2417,7 @@ fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions
         icc_left_out: false,
         image_profile: None,
         inks: None,
+        layers_unread: false,
         svg_placeholders: vec![],
     })
 }
@@ -3183,22 +3193,22 @@ fn noted_raster_doc(name: &str, bytes: &[u8]) -> Result<(Document, Option<String
 }
 
 /// The layers of the PSD or PSB file `bytes` as layers (`layers` on in `opts`), or its merged image
-/// when it has none or they can't be read, and the warnings. A `layerComp` the file doesn't list is an
-/// error.
-fn layered_doc(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<(Document, Vec<String>)> {
+/// when it has none or they can't be read, the warnings, and whether the layers couldn't be read
+/// ([`Loaded::layers_unread`]). A `layerComp` the file doesn't list is an error.
+fn layered_doc(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<(Document, Vec<String>, bool)> {
     let comp = super::psdcomps::chosen(bytes, opts.layer_comp.as_ref()).map_err(|e| bad("document.open", e))?;
     let layers = super::psdlayers::import_active(bytes, opts.hidden_layers, comp.as_ref());
     // A canceled read isn't layers that can't be read.
     vectorcraft_doc::cancel::check()?;
     match layers {
-        Ok(Some(read)) => Ok(read),
+        Ok(Some((doc, warnings))) => Ok((doc, warnings, false)),
         Ok(None) => {
             let (doc, note) = noted_raster_doc(name, bytes)?;
-            Ok((doc, note.into_iter().collect()))
+            Ok((doc, note.into_iter().collect(), false))
         }
         // The merged image shows the layers as the file stores them, not as the comp does.
         Err(e) if comp.is_some() => Err(bad("document.open", format!("the layers can't be read ({e}), so the layer comp can't be applied"))),
-        Err(e) => Ok((raster_doc(name, bytes)?, vec![format!("the layers can't be read ({e}): the file opened as its merged image")])),
+        Err(e) => Ok((raster_doc(name, bytes)?, vec![format!("the layers can't be read ({e}): the file opened as its merged image")], true)),
     }
 }
 

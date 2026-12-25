@@ -3305,6 +3305,42 @@ fn an_answered_cmyk_file_opens_when_its_profile_is_removed_as_it_is_decoded_agai
     assert_eq!(r["profileChoice"], json!({"issue": "missing", "model": "cmyk", "choice": "assign"}), "{r}");
 }
 
+/// A file opened with its layers keeps them, in the colors they have and with one warning, when only
+/// its merged image can be read as it is decoded again.
+#[test]
+fn a_layered_file_keeps_its_layers_when_only_its_merged_image_reads_again() {
+    use vectorcraft_color::cms;
+    let ink = |name, alpha| L { inks: Some([255, 127, 255, 55]), ..layer(name, [0, 0, 2, 2], [0, 0, 0, alpha]) };
+    let f = cmyk_file(2, 2, &[ink("Opaque", 255), ink("Faded", 128)], 8, &[]);
+    // A name longer than its record: the layers can't be read, and the merged image can.
+    let mut damaged = f.clone();
+    let at = damaged.windows(6).position(|w| w == b"\x05Faded").unwrap();
+    damaged[at] = 0xff;
+    let (s, r) = open(&damaged, json!({}));
+    assert!(r["warnings"][0].as_str().unwrap().starts_with("the layers can't be read"), "{r}");
+    assert_eq!(s.doc().unwrap().doc.layers.len(), 1, "{r}");
+
+    let under = |cmyk: &str| std::sync::Arc::new(cms::Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap());
+    let pixels = |d: &vectorcraft_doc::Document| {
+        let layer = d.layers.iter().find(|l| name(l) == "Faded").expect("the layer is kept");
+        cmyk_blob(d, &layer.children().unwrap()[0]).bytes.clone()
+    };
+    let mut read = cms::with_active(under(cms::GENERIC_CMYK), || read_for_open("layers.psd", &f, None, &json!({}), false, false)).unwrap();
+    let first = pixels(read.document());
+    read.keep_bytes(Some(damaged));
+    cms::with_active(under(cms::DEVICE_CMYK), || {
+        assert!(read.read_left(), "to decode again");
+        read.finish_read().unwrap();
+        assert!(!read.read_left(), "it isn't tried again");
+        assert_eq!(read.document().layers.len(), 2);
+        assert!(pixels(read.document()) == first, "the colors of the first read");
+        let r = open_read(&mut Session::new(), read).unwrap();
+        let warnings = r["warnings"].as_array().unwrap();
+        assert_eq!(warnings.iter().filter(|w| *w == load::OLD_INK_COLORS).count(), 1, "{r}");
+        assert!(!warnings.iter().any(|w| w.as_str().unwrap().starts_with("the layers can't be read")), "{r}");
+    });
+}
+
 /// A 16-bit CMYK file's opaque layers keep their 16-bit inks, high and low bytes alike.
 #[test]
 fn sixteen_bit_cmyk_layers_keep_their_inks() {
