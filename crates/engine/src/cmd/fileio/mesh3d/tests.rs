@@ -290,7 +290,7 @@ fn a_picture_is_refused_without_the_memory_for_an_images_inks() {
     let art = Node::new(NodeId(3), vectorcraft_doc::NodeKind::Image(Box::new(im)));
     let mut renderer = vectorcraft_render::Renderer::new();
     let frame = (Rect::new(0.0, 0.0, 40.0, 40.0), 1.0);
-    let mut draw = || picture(&doc, &mut renderer, ((RED, 1.0, 1.0), None), Some(art.clone()), frame, (40, 40));
+    let mut draw = || picture(&doc, &mut renderer, ((RED, 1.0, 1.0), None, false), Some(art.clone()), frame, (40, 40));
     let e = with_image_room(1, &mut draw).unwrap_err();
     assert!(e.contains("there isn't enough memory for the inks of a CMYK image in the art"), "{e}");
     assert!(draw().is_ok());
