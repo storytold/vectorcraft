@@ -656,7 +656,7 @@ impl Rule {
                 "take only the paths that draw, or assert that each path draws: `n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke()`; for the members of a compound path, look at the compound"
             }
             Rule::ThreadLimit => {
-                "call the function that does the work on the thread that asks, such as `crate::import::read` instead of `import_with_report`; or set the limit inside the closure that the other thread runs"
+                "call the function that does the work on the thread that asks, such as `crate::import::read` instead of `import_with_report`; or set the limit, or set and read the counter, inside the closure that the other thread runs"
             }
             Rule::PrivateGuides => {
                 "compare the labels and the lines that `overlays(&cx)` returns; it can take the place of `snap.guides()`, or stand next to it"

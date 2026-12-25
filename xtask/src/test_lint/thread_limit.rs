@@ -198,11 +198,11 @@ fn loops(m: &[u8], c: &Callable) -> bool {
 /// (`each(f)`), while one of `limits` is set.
 fn scoped(m: &[u8], all: &[Callable], limits: &Limits) -> Vec<(String, Scoped)> {
     let mut found = vec![];
-    for (limit, (from, to)) in spans(m, all, limits) {
+    for (limit, _, (from, to)) in spans(m, all, limits) {
         let Some(own) = holder(all, from).map(|own| &all[own]) else { continue };
         let called = calls_at(m, from, to).into_iter().filter(|(_, _, method)| !method).map(|(_, name, _)| name);
-        // The statement that sets the limit reads the value of it.
-        let given = locals(m, (statement_end(m, from).min(to), to)).into_iter().map(|(_, name)| name);
+        // The statement that sets the limit reads the value of it, and so does the setter that ends the code.
+        let given = locals(m, (statement_end(m, from).min(to), to)).into_iter().filter(|(at, name)| at + name.len() < to).map(|(_, name)| name);
         let runs: Vec<usize> = called.chain(given).filter_map(|name| own.params.iter().position(|param| *param == name)).collect();
         if !runs.is_empty() {
             found.push((own.name.clone(), Scoped { folder: limits[&limit].folder.clone(), runs }));
@@ -221,40 +221,49 @@ enum Use {
 }
 
 /// The code that runs while a limit of the test is in effect, or between two reads of a counter, with the
-/// name of the limit.
-fn spans(m: &[u8], all: &[Callable], limits: &Limits) -> Vec<(String, Span)> {
+/// name of the limit and the place of the mention that starts it.
+fn spans(m: &[u8], all: &[Callable], limits: &Limits) -> Vec<(String, usize, Span)> {
     let mut found = vec![];
+    // What runs on a thread of its own.
+    let deep = calls_at(m, 0, m.len()).into_iter().filter(|(_, name, method)| !method && DEEP.contains(&name.as_str()));
+    let deep: Vec<Span> = deep.flat_map(|(at, ..)| arguments(m, at)).collect();
     for (name, limit) in limits {
-        // The uses in each function or closure, in order.
-        let mut uses: BTreeMap<usize, Vec<(usize, Use)>> = BTreeMap::new();
+        // The uses in each body, in order, each with where the code after it starts.
+        let mut uses: BTreeMap<Span, Vec<(usize, Use, usize)>> = BTreeMap::new();
         for at in words(m, name.as_bytes(), 0, m.len()) {
-            if let (Some(own), Some(used)) = (holder(all, at), used(m, all, (name, limit), at)) {
-                uses.entry(own).or_default().push((at, used));
+            if let (Some(own), Some((used, from))) = (holder(all, at), used(m, all, (name, limit), at)) {
+                let own = all[own].body;
+                let apart = deep.iter().copied().filter(|span| own.0 <= span.0 && span.0 <= at && at < span.1).max();
+                uses.entry(apart.unwrap_or(own)).or_default().push((at, used, from));
             }
         }
-        for (own, uses) in uses {
-            for (i, (at, used)) in uses.iter().enumerate() {
-                let later = &uses[i + 1..];
-                let next = later.iter().find(|(_, used)| !matches!(used, Use::Read)).map(|&(at, _)| at);
+        for (body, uses) in uses {
+            for (i, (first, used, from)) in uses.iter().enumerate() {
+                // The value that a line sets can read the one from before (`N.set(N.get() - 1)`).
+                let mut later = uses[i + 1..].iter().filter(|(at, ..)| at > from).peekable();
                 let end = match used {
                     Use::Restore => continue,
-                    Use::Set => next.or(later.last().map(|&(at, _)| at)).unwrap_or(all[own].body.1),
-                    Use::Read => match later.first() {
-                        Some(&(at, Use::Read)) => at,
+                    Use::Set => {
+                        let next = later.clone().find(|(_, used, _)| !matches!(used, Use::Read));
+                        next.or(later.last()).map_or(body.1, |&(.., from)| from)
+                    }
+                    Use::Read => match later.peek() {
+                        Some(&&(at, Use::Read, _)) => at,
                         _ => continue,
                     },
                 };
-                found.push((name.clone(), (*at, end)));
+                found.push((name.clone(), *first, (*from, end)));
             }
         }
     }
-    found.sort_by_key(|&(_, span)| span);
+    found.sort_by_key(|&(_, at, _)| at);
     found
 }
 
-/// What the mention of the limit `name` at `at` does: `N.set(1)`, `N.with(|n| n.replace(1))`, `N.get()`.
+/// What the mention of the limit `name` at `at` does: `N.set(1)`, `N.with(|n| n.replace(1))`, `N.get()`, and
+/// where the code after it starts. The value that a setter is given is worked out before the limit changes.
 /// `None` for an import, the declaration and a borrow.
-fn used(m: &[u8], all: &[Callable], (name, limit): (&str, &Limit), at: usize) -> Option<Use> {
+fn used(m: &[u8], all: &[Callable], (name, limit): (&str, &Limit), at: usize) -> Option<(Use, usize)> {
     let dot = skip_ws(m, at + name.len());
     let method = skip_ws(m, dot + 1);
     if m.get(dot) != Some(&b'.') {
@@ -269,12 +278,14 @@ fn used(m: &[u8], all: &[Callable], (name, limit): (&str, &Limit), at: usize) ->
         let (from, to) = arguments(m, method).first().copied()?;
         match calls_at(m, from, to).into_iter().find(|(_, name, method)| *method && sets(name)) {
             Some((at, ..)) => at,
-            None => return Some(Use::Read),
+            None => return Some((Use::Read, at)),
         }
     } else {
-        return matches!(own.as_str(), "get" | "with_borrow").then_some(Use::Read);
+        return matches!(own.as_str(), "get" | "with_borrow").then_some((Use::Read, at));
     };
-    let Some(&value) = arguments(m, set).first() else { return Some(Use::Set) };
+    let Some(&value) = arguments(m, set).first() else { return Some((Use::Set, at)) };
+    // The closure of `with_borrow_mut` sets the limit itself.
+    let after = if m[set..].starts_with(b"with_borrow_mut") { at } else { value.1 };
     let text = norm(&m[value.0..value.1]);
     let last = text.rsplit("::").next().unwrap_or_default();
     // `None`, the constant that the limit is declared with (`MAX_OBJECTS`), a field of a guard (`self.0`), or a
@@ -286,7 +297,8 @@ fn used(m: &[u8], all: &[Callable], (name, limit): (&str, &Limit), at: usize) ->
         Some(Source::Let((from, to))) => !words(m, name.as_bytes(), from, to).is_empty(),
         _ => false,
     };
-    Some(if text == "None" || constant || text.starts_with("self.") || before() { Use::Restore } else { Use::Set })
+    let restores = text == "None" || constant || text.starts_with("self.") || before();
+    Some((if restores { Use::Restore } else { Use::Set }, after))
 }
 
 pub(super) fn hits(file: &File, threads: &Threads) -> Vec<Hit> {
@@ -297,16 +309,16 @@ pub(super) fn hits(file: &File, threads: &Threads) -> Vec<Hit> {
     }
     let all = callables(m);
     let mut hits = vec![];
-    let mut report = |span: Span, limit: &str, folder: &str| {
+    let mut report = |first: usize, span: Span, limit: &str, folder: &str| {
         let Some((at, name, through)) = goes_away(file, &all, known, folder, span, 0) else { return };
         let note = format!("{limit} holds on this thread, and `{name}` does its work on another one");
         let mut hit = file.hit(at, Rule::ThreadLimit, file.test_at(at), note);
-        (hit.first, hit.last) = (file.lines.of(span.0), file.lines.of(span.1).max(hit.line));
+        (hit.first, hit.last) = (file.lines.of(first), file.lines.of(span.1).max(hit.line));
         hit.gates.extend(through.into_iter().flat_map(|(from, to)| file.lines.of(from)..=file.lines.of(to)));
         hits.push(hit);
     };
-    for (name, span) in spans(m, &all, &known.limits).into_iter().filter(|(_, span)| in_regions(&file.regions, span.0)) {
-        report(span, &format!("`{name}`"), &known.limits[&name].folder);
+    for (name, first, span) in spans(m, &all, &known.limits).into_iter().filter(|&(_, first, _)| in_regions(&file.regions, first)) {
+        report(first, span, &format!("`{name}`"), &known.limits[&name].folder);
     }
     for (at, name, method) in calls_at(m, 0, m.len()) {
         let Some(scoped) = known.scoped.get(&name).filter(|_| !method && in_regions(&file.regions, at)) else { continue };
@@ -315,7 +327,7 @@ pub(super) fn hits(file: &File, threads: &Threads) -> Vec<Hit> {
         }
         // The other arguments are read before the function sets the limit.
         for (_, span) in arguments(m, at).into_iter().enumerate().filter(|(i, _)| scoped.runs.contains(i)) {
-            report(span, &format!("the limit of `{name}`"), &scoped.folder);
+            report(span.0, span, &format!("the limit of `{name}`"), &scoped.folder);
         }
     }
     hits.sort();
@@ -444,6 +456,24 @@ mod tests {
     }
 
     #[test]
+    fn the_value_a_limit_is_set_to_is_worked_out_before_it() {
+        let value = "{ let _ = open(&b); 2 }";
+        for set in ["set(V)", "replace(V)", "with(|m| m.set(V))", "update(|_| V)"] {
+            let set = format!("TEST_MAX.{};", set.replace('V', value));
+            assert_eq!(hits(&format!("{set}\n    read(&b, 0);\n    TEST_MAX.set(MAX);")), [], "{set}");
+            assert_eq!(hits(&format!("{set}\n    open(&b);\n    TEST_MAX.set(MAX);")).len(), 1, "{set}");
+            // The limit from the line before still holds.
+            assert_eq!(hits(&format!("TEST_MAX.set(1);\n    {set}\n    read(&b, 0);\n    TEST_MAX.set(MAX);")).len(), 1, "{set}");
+        }
+        let long = hits("TEST_MAX.with(|m| {\n        m.set(2);\n    });\n    open(&b);");
+        assert_eq!(long.iter().map(|h| (h.first, h.line)).collect::<Vec<_>>(), [(3, 6)], "a change of any line of the setter is a change of the hit");
+        // The value reads the limit from before, and nothing restores it.
+        assert_eq!(hits("TEST_MAX.set(TEST_MAX.get() - 1);\n    open(&b);").len(), 1);
+        assert_eq!(hits("TEST_MAX.with(|m| {\n        m.set(2);\n        open(&b);\n    });").len(), 1);
+        assert_eq!(hits("TEST_MAX.with_borrow_mut(|n| {\n        *n = 2;\n        open(&b);\n    });").len(), 1);
+    }
+
+    #[test]
     fn a_constant_that_is_not_the_usual_value_is_a_limit_of_the_test() {
         let set =
             |value: &str| hits(&format!("const LOW: usize = 2;\n    let old = TEST_MAX.replace({value});\n    open(&b);\n    TEST_MAX.set(old);"));
@@ -484,6 +514,10 @@ mod tests {
         assert_eq!(hits("READS.set(0);\n    open(&b);\n    assert_eq!(READS.get(), 0);").len(), 1);
         assert_eq!(hits("let before = READS.with(Cell::get);\n    open(&b);\n    assert_eq!(READS.get(), before);").len(), 1);
         assert_eq!(hits("READS.set(0);\n    read(&b, 0);\n    assert_eq!(READS.get(), 1);\n    open(&b);"), []);
+        // A counter that the other thread sets and reads itself.
+        let own = "with_deep_stack(|| {\n        READS.set(0);\n        read(&b, 0);\n        READS.get()\n    })";
+        assert_eq!(hits(&format!("let a = {own};\n    let c = {own};\n    open(&b);\n    assert_eq!(a, c);")), []);
+        assert_eq!(hits(&format!("READS.set(0);\n    let a = {own};\n    assert_eq!(READS.get(), a);")).len(), 1);
         assert_eq!(hits("WRITES.set(0);\n    let d = open(&write(&d));\n    assert_eq!(WRITES.get(), 1);"), [], "a counter of writing files");
     }
 
@@ -509,5 +543,10 @@ mod tests {
                     TEST_MAX.set(old);\n}\n#[test]\nfn t() {\n    both(2, || read(&b, 0), || open(&b));\n}\n";
         assert_eq!(hits_in(both).len(), 1);
         assert_eq!(hits_in(&both.replace("open(", "read(")), []);
+        // Both numbers are read before `usual` sets the limit.
+        let usual = "fn usual(n: usize, usual: usize, f: impl Fn()) {\n    TEST_MAX.set(n);\n    f();\n    TEST_MAX.set(usual);\n}\n\
+                     #[test]\nfn t() {\n    usual(2, { let _ = open(&b); 9 }, || read(&b, 0));\n}\n";
+        assert_eq!(hits_in(usual), []);
+        assert_eq!(hits_in(&usual.replace("|| read(&b, 0)", "|| open(&b)")).len(), 1);
     }
 }

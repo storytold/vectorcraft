@@ -309,8 +309,13 @@ fn transform_copies_and_move() {
     // The square, then three copies, each 20 to the right of the one before.
     for (k, copy) in out.subpaths.iter().enumerate() {
         let want = square().transformed(Affine::translate((20.0 * k as f64, 0.0)));
+        assert_eq!(copy.closed, want.subpaths[0].closed, "copy {k}");
         let (got, want) = (&copy.anchors, &want.subpaths[0].anchors);
-        assert!(got.len() == want.len() && got.iter().zip(want).all(|(a, b)| a.p.distance(b.p) < 1e-9), "copy {k}: {got:?}");
+        assert_eq!(got.len(), want.len(), "copy {k}: {got:?}");
+        for (a, b) in got.iter().zip(want) {
+            let off = [(a.p, b.p), (a.h_in, b.h_in), (a.h_out, b.h_out)].map(|(got, want)| got.distance(want));
+            assert!(off.iter().all(|&d| d < 1e-9), "copy {k}: {a:?} is not {b:?}");
+        }
     }
     let r = run("distort.transform", json!({"scaleH": 50, "scaleV": 50}), &square()).bounds().unwrap();
     assert!(close(r.width(), 50.0, 1e-9) && close(r.center().x, 50.0, 1e-9));
@@ -1883,15 +1888,20 @@ fn zigzag_ridge_count_and_amplitude() {
     assert_eq!(out.anchor_count(), 4 * 5);
     let b = out.bounds().unwrap();
     assert!(b.width() > 100.0 && b.width() <= 120.0 + 1e-6, "{b:?}");
-    // Four ridges to a side, a fifth of it apart, each 10 straight out from the side and across it from the one before.
+    // A ridge at each corner and four between, a fifth of the side apart, each 10 out and across the side from the
+    // one before. A ridge of the side points straight out, and one of a corner halfway between its two sides.
     let corners: Vec<Point> = square().subpaths[0].anchors.iter().map(|a| a.p).collect();
     let ridges: Vec<Point> = out.subpaths[0].anchors.iter().map(|a| a.p).collect();
-    for (side, own) in ridges.chunks(5).enumerate() {
+    for side in 0..4 {
         let (from, to) = (corners[side], corners[(side + 1) % 4]);
         let along = (to - from).normalize();
-        let off: Vec<_> = (1..5).map(|j| own[j] - from.lerp(to, j as f64 / 5.0)).collect();
-        assert!(off.iter().all(|v| close(v.hypot(), 10.0, 1e-3) && close(v.dot(along), 0.0, 1e-3)), "side {side}: {own:?}");
-        assert!(off.windows(2).all(|pair| pair[0].dot(pair[1]) < 0.0), "side {side}: {own:?}");
+        // From the ridge of the first corner to the one of the next.
+        let off: Vec<_> = (0..=5).map(|j| ridges[(side * 5 + j) % ridges.len()] - from.lerp(to, j as f64 / 5.0)).collect();
+        assert!(off.iter().all(|v| close(v.hypot(), 10.0, 1e-3)), "side {side}: {off:?}");
+        let lean: Vec<f64> = off.iter().map(|v| v.dot(along).abs()).collect();
+        assert!(lean[1..5].iter().all(|&l| close(l, 0.0, 1e-3)), "side {side}: {off:?}");
+        assert!([lean[0], lean[5]].iter().all(|&l| close(l, 50f64.sqrt(), 1e-3)), "side {side}: {off:?}");
+        assert!(off.windows(2).all(|pair| pair[0].dot(pair[1]) < 0.0), "side {side}: {off:?}");
     }
 }
 
