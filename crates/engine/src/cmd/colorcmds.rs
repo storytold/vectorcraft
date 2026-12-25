@@ -558,7 +558,9 @@ impl<'a> Recolor<'a> {
     /// The key of image `key` recoloured (one copy per pass), `None` when no pixel changes. An image
     /// with pixels a color mask hides (`masked`) isn't stored as CMYK, which can't be masked.
     fn image(&mut self, d: &Document, key: &str, embedded_profile: bool, masked: bool) -> Option<String> {
-        let use_embedded_profile = embedded_profile && self.remake.is_none() && !self.gray_images;
+        // A CMYK document shows every image's inks through its own profile.
+        let shows_embedded = embedded_profile && d.color_mode != vectorcraft_doc::ColorMode::Cmyk;
+        let use_embedded_profile = shows_embedded && self.remake.is_none() && !self.gray_images;
         let cache_key = (key.to_owned(), use_embedded_profile, masked);
         let new = if let Some(done) = self.images.get(&cache_key) {
             done.clone()

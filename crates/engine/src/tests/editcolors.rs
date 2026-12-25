@@ -1121,6 +1121,32 @@ fn convert_to_cmy_takes_faint_black_out_of_a_deep_image() {
     }
 }
 
+/// A CMYK image shown through the profile it embeds is recolored through that profile in an RGB
+/// document. A CMYK document shows it through its own profile, so there it is recolored as an image
+/// without the choice.
+#[test]
+fn recoloring_reads_an_image_through_the_profile_the_document_shows_it_through() {
+    let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::FOGRA52_CMYK).unwrap();
+    let inks = vectorcraft_doc::cmyk::Inks::new(2, 2, [0, 200, 50, 0].repeat(4)).unwrap();
+    for cmyk in [false, true] {
+        let recolored = |embedded: bool| {
+            let mut s = session();
+            if cmyk {
+                s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+            }
+            let id = place_blob(&mut s, vectorcraft_doc::ImageBlob::cmyk_tiff_with_icc(&inks, Some(&icc)).unwrap());
+            s.edit("profile", |d, _| {
+                d.node_mut(id).unwrap().extras_mut().embedded_profile = embedded;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(s.execute("edit.colors.saturate", &json!({"intensity": -50})).unwrap()["changed"], 1);
+            inks_of(&s, id).unwrap()
+        };
+        assert_eq!(recolored(true) == recolored(false), cmyk, "CMYK document: {cmyk}");
+    }
+}
+
 /// Convert to CMY and Convert to CMYK leave a 16-bit image as it is, and count it, when its alpha is
 /// just below the largest and rounds to 255 at 8 bits. An opaque one becomes a CMYK image.
 #[test]

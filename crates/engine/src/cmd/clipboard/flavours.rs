@@ -734,6 +734,9 @@ struct TakenImage {
     policies: fileio::ImagePolicies,
     key: String,
     blob: ImageBlob,
+    /// The image object shows a CMYK image's inks through the profile the image embeds
+    /// ([`fileio::RasterImage::embedded_profile`]).
+    own_profile: bool,
     /// What the image leaves out or the policies warn of.
     warnings: Vec<String>,
 }
@@ -770,7 +773,8 @@ impl ImportedImage {
             links::keep_pixels(&img.blob);
         }
         let warnings = img.note.into_iter().chain(note).collect();
-        let taken = Arc::new(TakenImage { policies, key: img.key, blob: img.blob, warnings });
+        let own_profile = img.embedded_profile == Some(true);
+        let taken = Arc::new(TakenImage { policies, key: img.key, blob: img.blob, own_profile, warnings });
         *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(taken.clone());
         Ok(taken)
     }
@@ -798,7 +802,8 @@ pub fn read_image(bytes: &[u8]) -> Result<ImageRead> {
     let (mut img, note) = policies.embedded(image.clone())?;
     img.blob = links::readable_and_kept(img.blob, links::kept_unread(bytes), false).map_err(|e| bad("clipboard.importImage", e.to_string()))?;
     let warnings = image.note.clone().into_iter().chain(note).collect();
-    let read = Arc::new(TakenImage { policies, key: img.key.clone(), blob: img.blob.clone(), warnings });
+    let own_profile = img.embedded_profile == Some(true);
+    let read = Arc::new(TakenImage { policies, key: img.key.clone(), blob: img.blob.clone(), own_profile, warnings });
     Ok(ImageRead(img, Some(Arc::new(ImportedImage { image, read, latest: Mutex::default() }))))
 }
 
@@ -810,13 +815,15 @@ impl Clipboard {
         let Some(imported) = &self.imported else { return Ok((None, vec![])) };
         let taken = imported.taken(fileio::ImagePolicies::of(d))?;
         let warnings = taken.warnings.clone();
-        if self.images.contains_key(&taken.key) {
+        let shown = |n: &Node| !matches!(n.kind, NodeKind::Image(_)) || n.extras().embedded_profile == taken.own_profile;
+        if self.images.contains_key(&taken.key) && self.nodes.iter().all(shown) {
             return Ok((None, warnings));
         }
         let mut clip = self.clone();
         for n in &mut clip.nodes {
             if let NodeKind::Image(im) = &mut n.kind {
                 im.key.clone_from(&taken.key);
+                fileio::set_shown_profile(n, taken.own_profile);
             }
         }
         clip.images = [(taken.key.clone(), taken.blob.clone())].into();
@@ -869,7 +876,9 @@ fn import_image(s: &mut Session, p: &Value) -> Result<Value> {
         placement: Default::default(),
         pixels: None,
     };
-    let mut clip = Clipboard { nodes: vec![Node::new(NodeId(1), NodeKind::Image(Box::new(image)))], ..Default::default() };
+    let mut node = Node::new(NodeId(1), NodeKind::Image(Box::new(image)));
+    fileio::set_shown_profile(&mut node, img.embedded_profile == Some(true));
+    let mut clip = Clipboard { nodes: vec![node], ..Default::default() };
     clip.images.insert(img.key, img.blob);
     let warnings = imported.as_ref().map(|i| i.read.warnings.clone()).unwrap_or_default();
     clip.imported = imported;

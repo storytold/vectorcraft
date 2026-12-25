@@ -111,6 +111,10 @@ pub struct RasterImage {
     /// from those samples, doesn't carry: it is damaged, or a profile of other colors
     /// ([`samples_png`], [`cmyk_written_again`]). `blob` has no profile then.
     pub icc_left_out: bool,
+    /// What the object that shows the image gets as [`vectorcraft_doc::NodeExtras::embedded_profile`],
+    /// as Color Settings' CMYK policy has it ([`ImagePolicies::choose_shown_profile`]). `None` when
+    /// no policy was applied: an object that shows another image already keeps what it has.
+    pub embedded_profile: Option<bool>,
 }
 
 /// The error of a `layerComp` that `document.open` can't apply.
@@ -1930,29 +1934,18 @@ impl ReadFile {
     }
 }
 
-/// When `d` was read from a file of format `format` that is a TIFF and Color Settings' CMYK policy
+/// When `d` was read from a raster image file (of format `format`) and Color Settings' CMYK policy
 /// is `policy` Preserve Embedded Profiles (File › Open and File › New from Template): its CMYK
 /// images set to show their inks through the CMYK profile their file embeds
 /// ([`vectorcraft_doc::NodeExtras::embedded_profile`]); their inks and profile stay as the file
 /// has them, and the document is not assigned the profile. An image whose embedded profile can't
 /// convert keeps showing its inks through the working CMYK profile, with a note saying so → the
-/// notes. Other formats and policies are left as they are.
+/// notes, each once. Other formats and policies are left as they are.
 fn show_embedded_cmyk_profiles(format: &str, policy: vectorcraft_color::cms::Policy, d: &mut Document) -> Vec<String> {
-    if format != "tiff" || policy != vectorcraft_color::cms::Policy::PreserveEmbedded {
+    if policy != vectorcraft_color::cms::Policy::PreserveEmbedded || !super::format(format).is_some_and(|f| f.raster) {
         return Vec::new();
     }
-    let working = vectorcraft_color::cms::working();
-    let mut notes = Vec::new();
-    let mut keys = std::collections::HashSet::new();
-    for (key, blob) in &d.images {
-        let Some(icc) = blob.cmyk_icc_profile() else { continue };
-        match working.with_cmyk_icc(&icc) {
-            Ok(_) => {
-                keys.insert(key.clone());
-            }
-            Err(e) => notes.push(format!("the CMYK profile the image embeds can't be used ({e}), so its inks show through the working CMYK profile")),
-        }
-    }
+    let (keys, notes) = super::imagepolicy::shown_through_own_profile("working CMYK profile", &d.images);
     if !keys.is_empty() {
         d.edit_nodes_where(|n| matches!(&n.kind, NodeKind::Image(im) if keys.contains(&im.key)), |n| n.extras_mut().embedded_profile = true);
     }
@@ -2607,7 +2600,7 @@ pub(super) fn stored(
     }
     let blob = ImageBlob { bytes: bytes.into(), ..ImageBlob::new(mime, Vec::new()) };
     let clip = image_clip(&blob).map(|path| (path, craft_geom::FillRule::EvenOdd));
-    Ok(RasterImage { key: blob.content_key(), blob, width, height, ppi, clip, note: None, icc_left_out: false })
+    Ok(RasterImage { key: blob.content_key(), blob, width, height, ppi, clip, note: None, icc_left_out: false, embedded_profile: None })
 }
 
 /// The keyword of the PNG text chunk holding the clipping path of the file a PNG was made from

@@ -953,7 +953,9 @@ fn image_mesh_samples(
         Err(_) => (None, true),
     };
     if let Some(grid) = ink_grid {
-        let warning = embedded_profile.then(|| blob.cmyk_icc_profile()).flatten().and_then(|profile| {
+        // A CMYK document already shows the image's inks through its own profile.
+        let own = embedded_profile && d.color_mode != ColorMode::Cmyk;
+        let warning = own.then(|| blob.cmyk_icc_profile()).flatten().and_then(|profile| {
             let cms = doc_cms(d);
             let same = cms.cmyk_icc_bytes().is_ok_and(|document| vectorcraft_color::cms::same_cmyk_profile(&profile, &document));
             (!same && cms.with_cmyk_icc(&profile).is_ok())

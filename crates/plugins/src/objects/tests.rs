@@ -674,6 +674,40 @@ fn cmyk_image_pixels_go_through_the_working_cmyk_profile() {
     assert_ne!(&pixels[..3], &[0, 0, 0], "not converted without the profile");
 }
 
+/// The pixels of a CMYK image that shows through the profile it embeds go through that profile, as
+/// on the canvas. In a CMYK document, and with a profile that can't convert, they go through the
+/// working one.
+#[test]
+fn cmyk_image_pixels_go_through_the_profile_the_image_shows_through() {
+    use vectorcraft_color::cms;
+    let inks = vectorcraft_doc::cmyk::Inks::new(1, 1, vec![0, 255, 0, 0]).unwrap();
+    let fogra = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap().to_vec();
+    // A CMYK profile header with nothing a transform can be read from.
+    let mut broken = vec![0u8; 400];
+    for (at, bytes) in [(0, &400u32.to_be_bytes()), (12, b"prtr"), (16, b"CMYK"), (20, b"Lab "), (36, b"acsp")] {
+        broken[at..at + 4].copy_from_slice(bytes);
+    }
+    let pixels = |icc: &[u8], own: bool, mode: ColorMode| {
+        let (mut d, _, layer, _) = mixed();
+        d.color_mode = mode;
+        d.images.insert("k".into(), ImageBlob::cmyk_tiff_with_icc(&inks, Some(icc)).unwrap());
+        let mut n = image_node(&mut d, "k", (1, 1), None);
+        n.extras_mut().embedded_profile = own;
+        let id = d.insert(Some(layer), usize::MAX, n).unwrap();
+        let o = encode_read_only(&d, d.node(id).unwrap()).unwrap();
+        craft_vectorcraft_format::base64::decode(o["pixelsBase64"].as_str().unwrap()).unwrap()
+    };
+    let working = pixels(&fogra, false, ColorMode::Rgb);
+    let own = pixels(&fogra, true, ColorMode::Rgb);
+    let want = cms::active().with_cmyk_icc(&fogra).unwrap().cmyk_to_srgb([0.0, 1.0, 0.0, 0.0], false);
+    for (got, want) in own.iter().zip(want) {
+        assert!(got.abs_diff((want.clamp(0.0, 1.0) * 255.0).round() as u8) <= 3, "{own:?} against {want:?}");
+    }
+    assert!(own.iter().zip(&working).any(|(a, b)| a.abs_diff(*b) > 10), "the profiles differ: {own:?} and {working:?}");
+    assert_eq!(pixels(&fogra, true, ColorMode::Cmyk), working, "in a CMYK document");
+    assert_eq!(pixels(&broken, true, ColorMode::Rgb), working, "with a profile that can't convert");
+}
+
 /// The image object for `key` in `d`'s layer, `size` pixels.
 fn placed(d: &mut Document, layer: NodeId, key: &str, size: (u32, u32)) -> NodeId {
     let n = image_node(d, key, size, None);

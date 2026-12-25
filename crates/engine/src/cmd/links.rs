@@ -2437,8 +2437,9 @@ pub(crate) fn set_image_from_path(d: &mut Document, id: NodeId, path: &str, doc_
     // the app connect to another computer.
     let path = fileio::document_path(path, doc_path).map_err(|r| EngineError::Other(format!("the image `{path}` isn't followed: {r}")))?;
     let bytes = read_file(&path)?;
-    let read = (link_info(&path, &bytes), linked_image(&bytes, Some(&path))?);
-    install(d, &[id], read, Some(Preserve::Bounds), None)
+    let mut img = linked_image(&bytes, Some(&path))?;
+    fileio::ImagePolicies::of(d).choose_shown_profile(&mut img);
+    install(d, &[id], (link_info(&path, &bytes), img), Some(Preserve::Bounds), None)
 }
 
 /// The browser's Replace Image uses embedded bytes and the same Fit installer as a path-based replacement.
@@ -2490,8 +2491,17 @@ fn refill_distorted(
         }
         (im.key, im.width, im.height, im.link) = (img.key.clone(), img.width, img.height, link.cloned());
     }
+    show_as_read(n, img);
     let file = img.clip.clone().or_else(|| file_clip(&img.blob)).and_then(|(path, rule)| Some((warped(&path, &n.image_map()?)?, rule)));
     placed_clip_to(old.as_ref(), None, file, held)
+}
+
+/// Image object `n`, which shows `img` now, shows its inks through the profile Color Settings'
+/// CMYK policy chose for `img`; without a choice, as it did.
+fn show_as_read(n: &mut Node, img: &RasterImage) {
+    if let Some(own) = img.embedded_profile {
+        fileio::set_shown_profile(n, own);
+    }
 }
 
 /// `path` with its anchors and handles mapped through `map` as a distort maps a path's points
@@ -2582,6 +2592,7 @@ fn install_with(
                 let (xf, c) = placed_xf(im.xf, size(im.width, im.height), old_pt, size(img.width, img.height), new_pt, o);
                 clip = keep(clip_to(im.xf, old_clip, c, &img, xf, held), held.is_some());
                 (im.key, im.width, im.height, im.xf, im.link) = (img.key.clone(), img.width, img.height, xf, link.cloned());
+                show_as_read(&mut n, &img);
             }
             (n, clip)
         };
@@ -2613,6 +2624,7 @@ fn install_with(
             && let NodeKind::Image(im) = &mut n.kind
         {
             (im.key, im.width, im.height, im.xf, im.link) = (img.key.clone(), img.width, img.height, xf, link.cloned());
+            show_as_read(n, &img);
         }
     }
     // A DCS file's spot plates print on spot swatches of their inks.
@@ -3831,7 +3843,10 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         }
         (None, None, None) => return Err(bad(C, "give path (a file) or folder")),
     }
-    // Every file is read and checked before any is copied.
+    // Every file is read and checked before any is copied. A linked image keeps its file's pixels;
+    // the CMYK policy says which profile its inks show through.
+    let policies = fileio::ImagePolicies::of(&st.doc);
+    let mut profile_notes = vec![];
     let mut checked = vec![];
     for (ids, path) in files {
         let bytes = read_file(&path)?;
@@ -3857,13 +3872,17 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         let img = if images.is_empty() {
             None
         } else {
-            Some(linked_image(&bytes, Some(&path)).map_err(|e| {
+            let mut img = linked_image(&bytes, Some(&path)).map_err(|e| {
                 // A file in no image format; a damaged image keeps its own error.
                 if s.image_only.get().is_some() && !fileio::is_raster_image(&bytes) && !super::place::dcs::is_dcs(&bytes) {
                     s.image_only.set(Some(false));
                 }
                 bad(C, format!("{path}: {e}"))
-            })?)
+            })?;
+            if let Some(note) = policies.choose_shown_profile(&mut img) {
+                profile_notes.push(format!("{}: {note}", fileio::file_name(&path)));
+            }
+            Some(img)
         };
         // A copy beside the document would point at plate files it can't find there.
         if copy_to.is_some() && img.as_ref().is_some_and(|img| !img.blob.plate_files().is_empty()) {
@@ -3909,6 +3928,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     drop(doc);
     let mut warnings = spot_swatch_notes(&s.doc()?.doc, reads.iter().map(|(_, read)| read));
     warnings.extend(file_notes(reads.iter().map(|(_, read)| read)));
+    warnings.extend(profile_notes);
     warnings.extend(unpreserved);
     if !reads.is_empty() {
         s.edit("Relink", |d, _| {
@@ -4767,7 +4787,17 @@ fn shown_image(d: &Document, doc: &Document, g: &Group) -> Option<RasterImage> {
     let NodeKind::Image(im) = &stored(doc, *g.ids.first()?)?.kind else { return None };
     let clip = fileio::image_clip(blob).map(|path| (path, FillRule::EvenOdd));
     let ppi = fileio::ppi::resolution(&blob.bytes);
-    Some(RasterImage { key: g.key.clone(), blob: blob.clone(), width: im.width, height: im.height, ppi, clip, note: None, icc_left_out: false })
+    Some(RasterImage {
+        key: g.key.clone(),
+        blob: blob.clone(),
+        width: im.width,
+        height: im.height,
+        ppi,
+        clip,
+        note: None,
+        icc_left_out: false,
+        embedded_profile: None,
+    })
 }
 
 fn embed(s: &mut Session, p: &Value) -> Result<Value> {
@@ -4860,10 +4890,13 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
                     install(d, &ids, read, Some(Preserve::Bounds), None)?;
                 }
                 for id in &done {
-                    if let Some(Node { kind: NodeKind::Image(im), .. }) = d.stored_node_mut(*id) {
+                    if let Some(n) = d.stored_node_mut(*id)
+                        && let NodeKind::Image(im) = &mut n.kind
+                    {
                         im.link = None;
                         if let Some(img) = recolored.get(&im.key) {
                             im.key.clone_from(&img.key);
+                            show_as_read(n, img);
                         }
                     }
                 }

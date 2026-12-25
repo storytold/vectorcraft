@@ -4033,12 +4033,15 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   of that model into the working space with the intent and black point compensation and take it off (`convert`; a
   profile that is not available stays). The reply's `warnings` name each profile, and a document a policy changed
   opens with unsaved changes. A profile that is the working space stays whatever the policy. `document.open`'s
-  `colorMode` converts the colors after the policies, through the profiles the document keeps. A CMYK TIFF that
-  `document.open` or `file.newFromTemplate` reads with `cmykPolicy` `preserveEmbedded` shows its inks on screen and in
-  RGB raster exports through the CMYK ICC profile the file embeds: the inks, the profile and the CMYK output stay as the
-  file has them, the document is not assigned the profile, and the choice is saved with the image. An embedded
-  profile that can't convert leaves the working CMYK profile in use, with a warning; Place and other policies use
-  the working CMYK profile. A raster image file that `document.open` or `file.newFromTemplate` reads follows the
+  `colorMode` converts the colors after the policies, through the profiles the document keeps. A CMYK image,
+  whatever its file format, that an RGB document takes in with `cmykPolicy` `preserveEmbedded` shows its inks on screen
+  and in RGB raster exports through the CMYK ICC profile its file embeds: the inks, the profile and the CMYK output stay
+  as the file has them, the document is not assigned the profile, and the choice is saved with the image.
+  `document.open`, `file.newFromTemplate`, `file.place`, `clipboard.importImage`, `links.replaceEmbedded`,
+  `links.relink`, `links.embed` and a data set's image make the choice, linked images included; `links.update` keeps
+  the one the image has. An embedded profile that can't convert leaves the document's CMYK profile in use, with a
+  warning, and so do the other policies, without one. A CMYK document shows every image's inks through its own
+  profile. A raster image file that `document.open` or `file.newFromTemplate` reads follows the
   policies as an embedded image does (below), and so do the opaque layers of a CMYK PSD or PSB file and the images of
   an RGB one that carry the file's profile. The document is
   not tagged with the image's profile. With `profileChoice` `assign`, which gives the document of an image file an RGB

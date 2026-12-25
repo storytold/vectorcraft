@@ -6,7 +6,8 @@
 //!   out, so they are read as the document's.
 //! * Convert to Working Space converts the pixels from the profile into the document's space with
 //!   the rendering intent and black-point compensation of Color Settings.
-//! * Preserve Embedded Profiles keeps the image as its file has it.
+//! * Preserve Embedded Profiles keeps the image as its file has it. A CMYK image, a linked one too,
+//!   shows its inks through its own profile in an RGB document.
 //!
 //! An image without a profile, one of gray samples and a DCS file's plates are kept as they are. A
 //! linked image shows its file, so it keeps the file's pixels until it is embedded; that is
@@ -14,7 +15,7 @@
 
 use std::borrow::Borrow;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
@@ -23,7 +24,7 @@ use image::DynamicImage;
 use vectorcraft_color::Color;
 use vectorcraft_color::cms::{self, Cms, CmykLut, ColorSettings, IccProfile, Policy, ProfileKind};
 use vectorcraft_doc::cmyk::{jpeg_with_icc, jpeg_without_icc, untagged_cmyk_tiff, valid_icc};
-use vectorcraft_doc::{Document, ImageBlob, Node, NodeKind};
+use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeKind};
 
 use super::load::{CLIP_KEYWORD, MAX_PNG_CLIP, MAX_RASTER_ALLOC, RasterImage, as_png, image_clip, png_with_clip, stored};
 use crate::cancel;
@@ -56,6 +57,9 @@ pub struct ImagePolicies {
     cms: Arc<Cms>,
     rgb: Policy,
     cmyk: Policy,
+    /// A CMYK image shows its inks through the profile it embeds: the CMYK policy is Preserve
+    /// Embedded Profiles and the document is RGB. A CMYK document shows them through its own.
+    own_profiles: bool,
     /// The last profile large CMYK images converted from: the layers of a file mostly share one.
     cmyk_table: Mutex<Option<CmykTable>>,
 }
@@ -85,24 +89,71 @@ enum Plan {
     Unusable(&'static str, String),
 }
 
+/// The profile the inks of an image taken into a document show through when its own can't be used.
+const DOCUMENT_PROFILE: &str = "document's CMYK profile";
+
+/// The images of `blobs` whose inks can show through the CMYK profile their file embeds: those that
+/// embed one that can convert, DCS plates left out → their keys, and a note for each profile that
+/// can't, each once, saying that the inks show through `other` instead. Reads only the images'
+/// headers and profiles.
+pub(super) fn shown_through_own_profile<'a>(
+    other: &str,
+    blobs: impl IntoIterator<Item = (&'a String, &'a ImageBlob)>,
+) -> (BTreeSet<String>, Vec<String>) {
+    let (mut own, mut notes) = (BTreeSet::new(), vec![]);
+    let working = cms::working();
+    // The layers of a file mostly share one profile.
+    let mut last: Option<(Vec<u8>, bool)> = None;
+    for (key, blob) in blobs {
+        let Some(icc) = blob.cmyk_icc_profile().filter(|_| !blob.is_separated()) else { continue };
+        let usable = match last.take_if(|(checked, _)| *checked == icc) {
+            Some((_, usable)) => usable,
+            None => match working.with_cmyk_icc(&icc) {
+                Ok(_) => true,
+                Err(e) => {
+                    let note = format!("the CMYK profile the image embeds can't be used ({e}), so its inks show through the {other}");
+                    if !notes.contains(&note) {
+                        notes.push(note);
+                    }
+                    false
+                }
+            },
+        };
+        if usable {
+            own.insert(key.clone());
+        }
+        last = Some((icc, usable));
+    }
+    (own, notes)
+}
+
+/// Set whether image object `n` shows its inks through the CMYK profile its image embeds
+/// ([`vectorcraft_doc::NodeExtras::embedded_profile`]).
+pub(crate) fn set_shown_profile(n: &mut Node, own: bool) {
+    if n.extras().embedded_profile != own {
+        n.extras_mut().embedded_profile = own;
+    }
+}
+
 impl ImagePolicies {
     /// The policies for an image document `d` takes in.
     pub fn of(d: &Document) -> Self {
-        Self::with(crate::cmd::colormgmt::doc_cms(d))
+        Self::of_settings(d, &cms::working_settings())
     }
 
-    /// The policies for an image taken in through the color settings `cms`.
+    /// The policies for an image an RGB document takes in through the color settings `cms`.
     pub(crate) fn with(cms: Arc<Cms>) -> Self {
-        Self::with_settings(cms, &cms::working_settings())
+        Self::with_settings(cms, &cms::working_settings(), ColorMode::Rgb)
     }
 
     /// The policies `working`, read from the working settings, has for an image document `d` takes in.
     pub(super) fn of_settings(d: &Document, working: &ColorSettings) -> Self {
-        Self::with_settings(crate::cmd::colormgmt::doc_cms(d), working)
+        Self::with_settings(crate::cmd::colormgmt::doc_cms(d), working, d.color_mode)
     }
 
-    fn with_settings(cms: Arc<Cms>, working: &ColorSettings) -> Self {
-        Self { cms, rgb: working.rgb_policy, cmyk: working.cmyk_policy, cmyk_table: Mutex::default() }
+    fn with_settings(cms: Arc<Cms>, working: &ColorSettings, mode: ColorMode) -> Self {
+        let own_profiles = working.cmyk_policy == Policy::PreserveEmbedded && mode != ColorMode::Cmyk;
+        Self { cms, rgb: working.rgb_policy, cmyk: working.cmyk_policy, own_profiles, cmyk_table: Mutex::default() }
     }
 
     /// Whether every image comes in as its file has it.
@@ -170,8 +221,44 @@ impl ImagePolicies {
     /// `img` as the policies take it into the document as an embedded image, with a note when it
     /// keeps its own colors though they ask for a change, or when it converts without the
     /// black-point compensation Color Settings ask for. An image whose pixels can't be read comes
-    /// back as it is. An error when the work is canceled.
+    /// back as it is. An error when the work is canceled. The image says which profile its inks show
+    /// through ([`Self::choose_shown_profile`]).
     pub(crate) fn embedded(&self, img: RasterImage) -> Result<(RasterImage, Option<String>)> {
+        let (mut img, note) = self.recolored(img)?;
+        let shown = self.choose_shown_profile(&mut img);
+        Ok((img, note.or(shown)))
+    }
+
+    /// Set `img` ([`RasterImage::embedded_profile`]) to show its inks through the CMYK profile its
+    /// file embeds when the CMYK policy is Preserve Embedded Profiles, the document is RGB and that
+    /// profile can convert, else through the document's → the note for a profile that can't. The
+    /// pixels stay as they are, so this also applies to a linked image.
+    pub(crate) fn choose_shown_profile(&self, img: &mut RasterImage) -> Option<String> {
+        let blobs = self.own_profiles.then_some((&img.key, &img.blob));
+        let (own, notes) = shown_through_own_profile(DOCUMENT_PROFILE, blobs);
+        img.embedded_profile = Some(!own.is_empty());
+        notes.into_iter().next()
+    }
+
+    /// [`Self::choose_shown_profile`] for the image objects in `nodes`, opacity masks included, with
+    /// the pixels `blobs` holds → its notes, each once.
+    pub(crate) fn show_profiles(&self, nodes: &mut [Node], blobs: &BTreeMap<String, ImageBlob>) -> Vec<String> {
+        let blobs = self.own_profiles.then_some(blobs).into_iter().flatten();
+        let (own, notes) = shown_through_own_profile(DOCUMENT_PROFILE, blobs);
+        for n in nodes {
+            crate::cmd::place::adopt::each_mut(n, &mut |n| {
+                if let NodeKind::Image(im) = &n.kind {
+                    let own = own.contains(&im.key);
+                    set_shown_profile(n, own);
+                }
+            });
+        }
+        notes
+    }
+
+    /// `img` with its pixels and profile as the policies take them, and the note
+    /// [`Self::embedded`] gives for them.
+    fn recolored(&self, img: RasterImage) -> Result<(RasterImage, Option<String>)> {
         let mut bpc_skipped = false;
         let (space, made) = match self.plan(&img.blob) {
             Plan::Keep => {
@@ -205,8 +292,8 @@ impl ImagePolicies {
     }
 
     /// The images `nodes` show, opacity masks included, with the pixels `blobs` holds, as
-    /// [`Self::embedded`] takes them in → those it changed, by the key they had, and its notes, each
-    /// once.
+    /// [`Self::embedded`] takes in their pixels → those it changed, by the key they had, and its
+    /// notes, each once. Which profile their inks show through is left to [`Self::show_profiles`].
     pub(crate) fn images_of<'a, N: Borrow<Node> + 'a>(
         &self,
         nodes: impl IntoIterator<Item = &'a N>,
@@ -225,8 +312,9 @@ impl ImagePolicies {
             let Some(blob) = blobs.get(&im.key).filter(|_| !made.contains_key(&im.key)) else { continue };
             let (key, blob, ppi) = (im.key.clone(), blob.clone(), super::ppi::resolution(&blob.bytes));
             let clip = image_clip(&blob).map(|path| (path, FillRule::EvenOdd));
-            let img = RasterImage { key, blob, width: im.width, height: im.height, ppi, clip, note: None, icc_left_out: false };
-            let (img, note) = self.embedded(img)?;
+            let img =
+                RasterImage { key, blob, width: im.width, height: im.height, ppi, clip, note: None, icc_left_out: false, embedded_profile: None };
+            let (img, note) = self.recolored(img)?;
             notes.extend(note.filter(|note| !notes.contains(note)));
             made.insert(im.key.clone(), img);
         }
@@ -279,6 +367,9 @@ impl ImagePolicies {
     /// Can an image come in otherwise by these policies than by `other`? The profiles count, not
     /// only their names: a profile file loaded again can hold another profile under the same name.
     pub(crate) fn differ_from(&self, other: &Self) -> bool {
+        if self.own_profiles != other.own_profiles {
+            return true;
+        }
         if self.keep_all() && other.keep_all() {
             return false;
         }

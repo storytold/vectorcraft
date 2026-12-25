@@ -1101,7 +1101,8 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
                 placement: Default::default(),
                 pixels: None,
             };
-            let image = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+            let mut image = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+            fileio::set_shown_profile(&mut image, img.embedded_profile == Some(true));
             fileio::file_clipped(d, image, clip)
         }
         Art::Dcs(a) => {
@@ -1416,11 +1417,13 @@ impl PlaceRead {
         match &mut self.loaded.art {
             Art::Image(img, _) => {
                 let note = if linked {
-                    policies.linked_note(&img.blob)
+                    policies.linked_note(&img.blob).or(policies.choose_shown_profile(img))
                 } else {
                     let (made, note) = policies.embedded(img.clone())?;
                     if made.key != img.key {
                         self.before = Some(BeforePolicies::Image(std::mem::replace(img, made)));
+                    } else {
+                        img.embedded_profile = made.embedded_profile;
                     }
                     note
                 };
@@ -1448,23 +1451,23 @@ fn layers_with_policies(
     nodes: &mut [Node],
     before: &mut Option<BeforePolicies>,
 ) -> Result<Vec<String>> {
-    let (made, notes) = policies.images_of(&*nodes, &src.images)?;
-    if made.is_empty() {
-        return Ok(notes);
+    let (made, mut notes) = policies.images_of(&*nodes, &src.images)?;
+    if !made.is_empty() {
+        *before = Some(BeforePolicies::Layers(src.clone(), nodes.to_vec()));
+        for n in &mut *nodes {
+            adopt::each_mut(n, &mut |n| {
+                if let NodeKind::Image(im) = &mut n.kind
+                    && let Some(img) = made.get(&im.key)
+                {
+                    im.key.clone_from(&img.key);
+                }
+            });
+        }
+        // The pixels no layer shows any more would be copied into the document with the art.
+        src.images.retain(|key, _| !made.contains_key(key));
+        src.images.extend(made.into_values().map(|img| (img.key, img.blob)));
     }
-    *before = Some(BeforePolicies::Layers(src.clone(), nodes.to_vec()));
-    for n in nodes {
-        adopt::each_mut(n, &mut |n| {
-            if let NodeKind::Image(im) = &mut n.kind
-                && let Some(img) = made.get(&im.key)
-            {
-                im.key.clone_from(&img.key);
-            }
-        });
-    }
-    // The pixels no layer shows any more would be copied into the document with the art.
-    src.images.retain(|key, _| !made.contains_key(key));
-    src.images.extend(made.into_values().map(|img| (img.key, img.blob)));
+    notes.extend(policies.show_profiles(nodes, &src.images));
     Ok(notes)
 }
 

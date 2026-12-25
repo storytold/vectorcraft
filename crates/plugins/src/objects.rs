@@ -15,7 +15,7 @@ use vectorcraft_color::cms::{self, Cms, CmykLut, lab};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::cmyk::oversized_tiff;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, Effect, FillLayer, ImageBlob, LineCap, LineJoin, Node, NodeId, NodeKind, Selection, StrokeLayer,
+    Appearance, AppearanceItem, ColorMode, Document, Effect, FillLayer, ImageBlob, LineCap, LineJoin, Node, NodeId, NodeKind, Selection, StrokeLayer,
     SymbolBoxes, TextKind, TextObject,
 };
 
@@ -366,8 +366,8 @@ fn affine_json(xf: Affine) -> Value {
 /// - an image (`"image"`): `opacity` (0 to 1), `pixelSize: [w, h]`, `colorMode: "rgb"|"cmyk"|"gray"|"unknown"`,
 ///   `linked`, `pixelsOmitted`, and for an embedded image of at most [`MAX_INPUT_PIXELS`]
 ///   `pixelsBase64`: straight RGBA, 8 bits a channel, row by row from the top (a CMYK image's inks
-///   through the working CMYK profile, as sRGB). A linked image's file and path are never read or
-///   given;
+///   as sRGB, through the CMYK profile it embeds when the canvas shows them through it, else
+///   through the working one). A linked image's file and path are never read or given;
 /// - a symbol instance (`"symbolInstance"`): `symbolId` (the symbol's name), `missing: true` when
 ///   the document has no such symbol, and `overrides: {}`.
 pub fn encode_read_only(doc: &Document, n: &Node) -> Option<Value> {
@@ -436,8 +436,10 @@ fn encode_read_only_within(doc: &Document, n: &Node, symbols: &SymbolBoxes, left
             let blob = doc.image_blob(im);
             let max = MAX_INPUT_PIXELS.min(left.pixels).min(room.saturating_sub(PIXELS_KEY));
             let mut charged = 0;
+            // A CMYK document shows every image's inks through its own profile.
+            let own = n.extras().embedded_profile && doc.color_mode != ColorMode::Cmyk;
             // A linked image's pixels are its file's: never given (nor its path).
-            let pixels = blob.filter(|_| im.link.is_none()).and_then(|b| rgba_pixels(b, im.width, im.height, max, &mut charged));
+            let pixels = blob.filter(|_| im.link.is_none()).and_then(|b| rgba_pixels(b, (im.width, im.height), own, max, &mut charged));
             left.pixels = left.pixels.saturating_sub(charged);
             o["pixelsOmitted"] = json!(pixels.is_none());
             if let Some(p) = pixels {
@@ -547,8 +549,9 @@ thread_local! {
 /// The pixels of image `b` as straight sRGB RGBA, converted from the gray or RGB profile it embeds,
 /// when it is `w` × `h` pixels and they fit `max` characters of base64; the size is checked, and read from the header, before anything is decoded.
 /// `charged` gets the characters of base64 an image that reaches the decoder takes from the total,
-/// which it takes even when decoding fails.
-fn rgba_pixels(b: &ImageBlob, w: u32, h: u32, max: usize, charged: &mut usize) -> Option<Vec<u8>> {
+/// which it takes even when decoding fails. The inks of a CMYK image show through the CMYK profile
+/// it embeds with `own`.
+fn rgba_pixels(b: &ImageBlob, (w, h): (u32, u32), own: bool, max: usize, charged: &mut usize) -> Option<Vec<u8>> {
     let bytes = u64::from(w).checked_mul(u64::from(h))?.checked_mul(4)?;
     let cost = bytes.div_ceil(3).saturating_mul(4);
     if bytes == 0 || cost > max as u64 || oversized_tiff(&b.bytes).is_some() {
@@ -563,7 +566,7 @@ fn rgba_pixels(b: &ImageBlob, w: u32, h: u32, max: usize, charged: &mut usize) -
     #[cfg(test)]
     DECODES.with(|n| n.set(n.get() + 1));
     if cmyk {
-        return cmyk_rgba(b, w, h);
+        return cmyk_rgba(b, w, h, own);
     }
     let mut opts = craft_image_codecs::DecodeOptions::default();
     // The decoder's own buffers besides the RGBA it gives.
@@ -572,25 +575,35 @@ fn rgba_pixels(b: &ImageBlob, w: u32, h: u32, max: usize, charged: &mut usize) -
     (img.dimensions() == (w, h)).then(|| vectorcraft_doc::source_icc::shown_rgba8(&img))
 }
 
-/// The inks → XYZ table of [`cmyk_rgba`] and the color settings it was built with.
-static CMYK_DISPLAY: Mutex<Option<(Arc<Cms>, Arc<CmykLut>)>> = Mutex::new(None);
+/// An inks → XYZ table of [`cmyk_rgba`], with the color settings it was built with and the bytes of
+/// the embedded profile it converts from (`None`: the working one).
+type DisplayTable = (Arc<Cms>, Option<Vec<u8>>, Arc<CmykLut>);
+
+/// The last table of [`cmyk_rgba`] for the working CMYK profile, and the last for an embedded one.
+static CMYK_DISPLAY: Mutex<[Option<DisplayTable>; 2]> = Mutex::new([None, None]);
 
 /// The pixels of CMYK image `b` as straight RGBA, when it is `w` × `h` pixels: its inks shown
-/// through the working CMYK profile, by a table built as `vectorcraft-render`'s `InkLut` builds its
-/// own and kept for the active color settings.
-fn cmyk_rgba(b: &ImageBlob, w: u32, h: u32) -> Option<Vec<u8>> {
+/// through the working CMYK profile, or with `own` through the one the image embeds when that can
+/// convert, by a table built as `vectorcraft-render`'s `InkLut` builds its own and kept for the
+/// active color settings.
+fn cmyk_rgba(b: &ImageBlob, w: u32, h: u32, own: bool) -> Option<Vec<u8>> {
     let inks = b.cmyk().filter(|i| (i.width, i.height) == (w, h))?;
     let lut = {
-        let cms = cms::active();
-        let mut slot = CMYK_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+        let active = cms::active();
+        let icc = if own { b.cmyk_icc_profile() } else { None };
+        let mut slots = CMYK_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = &mut slots[usize::from(icc.is_some())];
         match &*slot {
-            Some((owner, lut)) if Arc::ptr_eq(owner, &cms) => lut.clone(),
+            Some((owner, of, lut)) if Arc::ptr_eq(owner, &active) && *of == icc => lut.clone(),
             _ => {
+                // A profile that can't convert leaves the working one in use, as on the canvas.
+                let through = icc.as_deref().and_then(|icc| active.with_cmyk_icc(icc).ok());
+                let cms = through.as_ref().unwrap_or(&active);
                 let lut = Arc::new(CmykLut::build(|c| {
                     let [x, y, z] = lab::lab_to_xyz(cms.cmyk_display_lab(c));
                     [x, y, z, 0.0]
                 }));
-                *slot = Some((cms, lut.clone()));
+                *slot = Some((active.clone(), icc, lut.clone()));
                 lut
             }
         }

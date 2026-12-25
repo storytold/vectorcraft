@@ -2244,6 +2244,51 @@ fn placed_cmyk_layers_follow_the_cmyk_policy() {
     }
 }
 
+/// Under Preserve Embedded Profiles the opaque layers of a CMYK file, opened or placed, show their
+/// inks through the profile the file embeds; under Preserve Numbers they don't. A profile
+/// that can't convert is left unused, with one note for all the layers.
+#[test]
+fn cmyk_layers_show_through_the_files_profile_when_it_is_preserved() {
+    use vectorcraft_color::cms;
+    let ink = |name, x| L { inks: Some([191, 127, 63, 223]), ..layer(name, [0, x, 2, x + 2], [0, 0, 0, 255]) };
+    let made = |resources: &[u8]| cmyk_file(4, 4, &[ink("Left", 0), ink("Right", 2)], 8, resources);
+    // A CMYK profile header with nothing a transform can be read from.
+    let mut broken = vec![0u8; 400];
+    for (at, bytes) in [(0, &400u32.to_be_bytes()), (12, b"prtr"), (16, b"CMYK"), (20, b"Lab "), (36, b"acsp")] {
+        broken[at..at + 4].copy_from_slice(bytes);
+    }
+    let usable = made(&profile_resource(cms::FOGRA52_CMYK).1);
+    let unusable = made(&image_resource(&broken));
+    for (f, policy, own, notes) in [
+        (&usable, cms::Policy::PreserveEmbedded, true, 0),
+        (&usable, cms::Policy::PreserveNumbers, false, 0),
+        (&unusable, cms::Policy::PreserveEmbedded, false, 1),
+    ] {
+        let settings = cms::ColorSettings { cmyk_policy: policy, ..Default::default() };
+        let active = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+        for placing in [false, true] {
+            let what = format!("{policy:?}, usable {}, placing {placing}", std::ptr::eq(f, &usable));
+            let (s, r) = cms::with_active(std::sync::Arc::clone(&active), || {
+                if placing {
+                    let (s, r) = place(f, json!({"layers": true}));
+                    (s, r.unwrap())
+                } else {
+                    open(f, json!({"layers": true}))
+                }
+            });
+            let mut shown = vec![];
+            s.doc().unwrap().doc.walk(|n| {
+                if matches!(n.kind, NodeKind::Image(_)) {
+                    shown.push(n.extras().embedded_profile);
+                }
+            });
+            assert_eq!(shown, [own; 2], "{what}");
+            let unused = r["warnings"].as_array().unwrap().iter().filter(|w| w.as_str().unwrap().contains("so its inks show through")).count();
+            assert_eq!(unused, notes, "{what}: {r}");
+        }
+    }
+}
+
 /// Opened with its layers, a file's opaque CMYK layers follow Color Settings' CMYK policy too, with
 /// one warning that says what became of their profile, and the document opens with unsaved changes.
 #[test]
@@ -2313,13 +2358,19 @@ fn cmyk_profile_resource() -> (std::sync::Arc<[u8]>, Vec<u8>) {
 /// The built-in CMYK profile `name`, and the image resources that embed it in a file.
 fn profile_resource(name: &str) -> (std::sync::Arc<[u8]>, Vec<u8>) {
     let profile = vectorcraft_color::cms::icc_bytes(name).unwrap();
+    let resources = image_resource(&profile);
+    (profile, resources)
+}
+
+/// The image resources that embed ICC profile `profile` in a file.
+fn image_resource(profile: &[u8]) -> Vec<u8> {
     let mut resources = b"8BIM".to_vec();
     resources.extend(1039u16.to_be_bytes());
     resources.extend([0, 0]);
     resources.extend((profile.len() as u32).to_be_bytes());
-    resources.extend(profile.iter());
+    resources.extend(profile);
     resources.resize(resources.len().next_multiple_of(2), 0);
-    (profile, resources)
+    resources
 }
 
 /// The images of an RGB file's layers and merges, PSD and PSB, 8 and 16 bits, keep the file's color

@@ -283,10 +283,11 @@ pub struct NodeExtras {
     /// do not make a parallelogram, which its transform alone could place ([`crate::image_quad`]).
     pub image_quad: Option<Box<[Point; 4]>>,
     /// A CMYK image whose inks show through the CMYK ICC profile its file embeds instead of the
-    /// working CMYK profile: a CMYK TIFF opened as a document while Color Settings' CMYK policy is
-    /// Preserve Embedded Profiles. Its inks and profile are kept as the file has them; separations
-    /// and exports of its inks are unchanged. Unset, and for an image without a usable embedded
-    /// profile, its inks show through the working CMYK profile.
+    /// document's: one a document took in, from any file format, while Color Settings' CMYK policy
+    /// was Preserve Embedded Profiles. Its inks and profile are kept as the file has them;
+    /// separations and exports of its inks are unchanged. Unset, for an image without a usable
+    /// embedded profile, and in a CMYK document, its inks show through the document's CMYK profile
+    /// (the working one when it has none).
     pub embedded_profile: bool,
     /// Generated art object: the generator plug-in and parameters its group's children were drawn
     /// with (`plugin.generate`); its ordinary group children hold its art ([`crate::generated`]).

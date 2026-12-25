@@ -1014,11 +1014,10 @@ struct CmykSource {
     /// Loaded-profile revision, so reloading a profile invalidates otherwise equal settings.
     profiles_generation: u64,
     /// The image object shows its inks through the CMYK profile its file embeds
-    /// ([`vectorcraft_doc::NodeExtras::embedded_profile`]).
+    /// ([`vectorcraft_doc::NodeExtras::embedded_profile`]), in an RGB document.
     embedded: bool,
-    /// The document is CMYK and the trace is in Color mode. When `shown_cms` selects the
-    /// document's CMYK profile, each traced color can keep the image's own closest shown inks
-    /// ([`nearest_inks`]).
+    /// The document is CMYK and the trace is in Color mode: each traced color can keep the image's
+    /// own closest shown inks ([`nearest_inks`]).
     keep_inks: bool,
 }
 
@@ -1030,7 +1029,10 @@ fn cmyk_canvas_size(blob: &ImageBlob) -> bool {
 impl CmykSource {
     /// An image's CMYK trace settings, shared by tracing and Ignore Color sampling.
     fn new(d: &Document, node: &Node, blob: &ImageBlob, keep_inks: bool) -> Self {
-        Self::with_cms(node, blob, keep_inks, || crate::cmd::colormgmt::doc_cms(d))
+        let mut source = Self::with_cms(node, blob, keep_inks, || crate::cmd::colormgmt::doc_cms(d));
+        // The canvas shows every image's inks through a CMYK document's own profile.
+        source.embedded = source.embedded && d.color_mode != vectorcraft_doc::ColorMode::Cmyk;
+        source
     }
 
     /// Capture the profile revision before resolving a transform, so a replacement during
@@ -2704,9 +2706,10 @@ mod cmyk_tests {
         assert_eq!(source.key(Numbers::Decoded, &white), None);
     }
 
-    /// A sampled source region is omitted with either the document or embedded CMYK profile.
+    /// A sampled source region is omitted with either the document's CMYK profile, in a CMYK
+    /// document, or the embedded one, in an RGB document.
     fn ignored_sample(embedded: bool) {
-        let mut s = session(true);
+        let mut s = session(!embedded);
         let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::FOGRA52_CMYK).unwrap();
         let inks = three_inks().cmyk().unwrap();
         let blob = ImageBlob::cmyk_tiff_with_icc(&inks, Some(&icc)).unwrap();
@@ -2903,7 +2906,7 @@ mod cmyk_tests {
         }
         for embedded in [false, true] {
             SAMPLED_INKS.with(|kept| *kept.borrow_mut() = None);
-            let mut s = session(true);
+            let mut s = session(!embedded);
             let inks = three_inks().cmyk().unwrap();
             let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
             let id = place(&mut s, ImageBlob::cmyk_tiff_with_icc(&inks, Some(&icc)).unwrap(), 40, 20);
@@ -3095,7 +3098,7 @@ mod cmyk_tests {
         use vectorcraft_color::cms;
         let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
         for handed_in in [false, true] {
-            let mut s = session(true);
+            let mut s = session(false);
             let blue = Color::cmyk(128.0 / 255.0, 64.0 / 255.0, 0.0, 0.0);
             // Through the document's settings, as the keys are made, whatever another test makes active.
             let doc_cms = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
@@ -3649,7 +3652,7 @@ mod cmyk_tests {
         use vectorcraft_color::cms;
         // A mid-tone blue well inside the gamut, so the decoy below round-trips accurately.
         let ink = [128, 64, 0, 0];
-        let mut s = session(true);
+        let mut s = session(false);
         // The embedded profile differs from the document's, which the keys made with
         // [`Color::to_rgba8`] go through.
         let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
@@ -3713,27 +3716,30 @@ mod cmyk_tests {
     #[test]
     fn a_cmyk_image_shown_through_its_embedded_profile_traces_as_it_shows() {
         use vectorcraft_color::cms;
-        let mut s = session(true);
         let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
-        let data = (0..800).flat_map(|i| if i % 40 < 20 { [255, 0, 0, 0] } else { [0, 0, 0, 0] }).collect();
-        let id = place(&mut s, ImageBlob::cmyk_tiff_with_icc(&Inks::new(40, 20, data).unwrap(), Some(&icc)).unwrap(), 40, 20);
-        s.edit("embedded", |d, _| {
-            d.node_mut(id).unwrap().extras_mut().embedded_profile = true;
-            Ok(())
-        })
-        .unwrap();
-        let doc_cms = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
-        let own = doc_cms.with_cmyk_icc(&icc).unwrap();
         let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
-        let shown = own.display_rgb(&cyan);
-        // The two profiles show cyan ink differently, so the test tells them apart.
-        assert!(apart(shown, doc_cms.display_rgb(&cyan)) > 0.03, "{shown:?}");
-        let fills = traced_fills(&mut s, json!({"mode": "color", "palette": "limited", "colors": 2}));
-        assert!(fills.iter().all(|c| matches!(c, Color::Cmyk { .. })), "{fills:?}");
-        // The image's ink amounts mean other colors in the document's profile: the fill is the
-        // document's CMYK for the color the cyan shows as, not the image's cyan ink.
-        assert!(!fills.contains(&cyan), "{fills:?}");
-        assert!(fills.iter().any(|c| apart(doc_cms.display_rgb(c), shown) < 0.05), "{fills:?} {shown:?}");
+        for cmyk in [false, true] {
+            let mut s = session(cmyk);
+            let data = (0..800).flat_map(|i| if i % 40 < 20 { [255, 0, 0, 0] } else { [0, 0, 0, 0] }).collect();
+            let id = place(&mut s, ImageBlob::cmyk_tiff_with_icc(&Inks::new(40, 20, data).unwrap(), Some(&icc)).unwrap(), 40, 20);
+            s.edit("embedded", |d, _| {
+                d.node_mut(id).unwrap().extras_mut().embedded_profile = true;
+                Ok(())
+            })
+            .unwrap();
+            let doc_cms = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
+            let own = doc_cms.with_cmyk_icc(&icc).unwrap().display_rgb(&cyan);
+            // The two profiles show cyan ink differently, so the test tells them apart.
+            assert!(apart(own, doc_cms.display_rgb(&cyan)) > 0.03, "{own:?}");
+            let fills = traced_fills(&mut s, json!({"mode": "color", "palette": "limited", "colors": 2}));
+            if cmyk {
+                // The document shows the image's inks through its own profile, so they are kept.
+                assert!(fills.contains(&cyan), "{fills:?}");
+            } else {
+                assert!(fills.iter().all(|c| matches!(c, Color::Rgb { .. })), "{fills:?}");
+                assert!(fills.iter().any(|c| apart(doc_cms.display_rgb(c), own) < 0.02), "{fills:?} {own:?}");
+            }
+        }
     }
 
     #[test]
