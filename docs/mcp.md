@@ -3670,7 +3670,9 @@ name of the file its type was opened from when its family and style don't give t
 family and style, or the name of the face it is drawn in if its family name is non-ASCII. A character that neither
 encoding has (髙, ～) makes its text object outlines, and vertical type and type with ruby, warichu (except on a
 path), inline graphics or gradient or pattern fills are always outlines; `warnings` says so, and also
-names the Japanese settings left out of the text (mojikumi, kinsoku, burasagari, Proportional Metrics). Type with
+names the Japanese settings left out of the text (mojikumi, kinsoku, Regular burasagari, Proportional Metrics). Force
+burasagari and Kurikaeshi Moji Shori are kept for each paragraph as binding punctuation and the repeat character
+(`Tg`). Type with
 rotated characters (Character Rotation) is always written as
 outlines, which keep the rotation; without `outlineText: true` this gives the warning "type with rotated characters is
 written as outlines, which keep the rotation, and is no longer editable text (legacy .ai text can't rotate

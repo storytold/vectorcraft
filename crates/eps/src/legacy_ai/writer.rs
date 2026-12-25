@@ -1,6 +1,6 @@
 use super::encoding::{
-    Ink, SpotColor, average, direct_fill, direct_stroke, draws_nothing, finite, font_of, holds_as_text, in_japanese, invertible, latin_string,
-    lost_attributes, near_color, plain_line, rotated, segment_point, shown_text, unit, writable,
+    Ink, SpotColor, average, bind_repeat, direct_fill, direct_stroke, draws_nothing, finite, font_of, holds_as_text, in_japanese, invertible,
+    latin_string, lost_attributes, near_color, plain_line, rotated, segment_point, shown_text, unit, writable,
 };
 use super::{
     Affine, AppearanceItem, Arc, BezPath, BlendMode, CharStyle, Cms, Color, ColorMode, DYNAMIC_TEXT, Document, ELLIPTICAL, FREEFORM, FillLayer,
@@ -138,6 +138,8 @@ pub(super) struct Writer<'a> {
     pub(super) fonts: Vec<Font>,
     /// The Standard Vertical Roman Alignment the last `Tv` set (it lasts into later text objects).
     roman: bool,
+    /// The operand of the last `Tg` ([`bind_repeat`]), 0 before one (it lasts into later text objects).
+    bound: u8,
     /// Inside a Kumi block `1 TY` began (Tate-chu-yoko in horizontal type).
     kumi: bool,
     /// The outlines of the clipping groups the art being written is in, in art space.
@@ -194,6 +196,7 @@ impl<'a> Writer<'a> {
             in_hidden: false,
             fonts: vec![],
             roman: false,
+            bound: 0,
             kumi: false,
             clips: vec![],
             last_image: None,
@@ -1307,7 +1310,8 @@ impl<'a> Writer<'a> {
         self.line(" Tk");
     }
 
-    /// A paragraph's attributes: alignment `Ta` and indents `Ti` (first line's, left, right).
+    /// A paragraph's attributes: alignment `Ta` and indents `Ti` (first line's, left, right); then
+    /// `Tg` ([`bind_repeat`]) where binding punctuation or the repeat character changes.
     fn paragraph(&mut self, p: &ParaStyle) {
         let align = match p.justify {
             Justify::Auto if p.direction == Some(ParaDirection::RightToLeft) => 2,
@@ -1320,6 +1324,11 @@ impl<'a> Writer<'a> {
         let _ = writeln!(self.body, "{align} Ta");
         ps::push_nums(&mut self.body, &[p.first_line_indent, p.left_indent, p.right_indent]);
         self.line("Ti");
+        let bound = bind_repeat(p);
+        if bound != self.bound {
+            self.bound = bound;
+            let _ = writeln!(self.body, "{bound} Tg");
+        }
     }
 
     /// The font `font` of style `st` ([`font_of`]) with its size, ascent and descent, `Tf`: in its

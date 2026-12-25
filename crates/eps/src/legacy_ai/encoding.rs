@@ -4,7 +4,7 @@ use super::{
     JAPANESE, LeadingModel, Paint, ParaStyle, PathAlign, PathData, PathEffect, StrokeLayer, TextKind, TextObject, TextRun, Write, japanese_code,
     latin, ps, stroke, with_selectors,
 };
-use vectorcraft_doc::{LineCap, StrokeAlign};
+use vectorcraft_doc::{Burasagari, LineCap, StrokeAlign};
 
 /// A gradient definition: `%AI5_BeginGradient: (name)`, `(name) type stops Bd`, `[`, the stops
 /// (`colorSpec colorStyle midPoint rampPoint %_Bs`, each with its midpoint to the next stop), `BD`,
@@ -206,17 +206,38 @@ pub(super) fn lost_attributes(t: &TextObject) -> bool {
 }
 
 /// Has type `t` settings that change only Japanese type and that the file is written without:
-/// Proportional Metrics, and a paragraph's mojikumi, kinsoku, burasagari and repeated-character
-/// processing?
+/// Proportional Metrics, a paragraph's mojikumi, kinsoku and Regular burasagari, which
+/// [`bind_repeat`] has no value for, and a repeated character of the frame before
+/// ([`repeats_frame_before`])?
 fn lost_japanese_attributes(t: &TextObject) -> bool {
     let default = ParaStyle::default();
     let settings = |p: &ParaStyle| {
         (
-            (p.mojikumi, p.mojikumi_before_roman, p.mojikumi_after_roman, p.burasagari),
-            (p.kinsoku, p.kinsoku_set.clone(), p.kinsoku_type, p.bunri_kinshi, p.kurikaeshi_moji_shori),
+            (p.mojikumi, p.mojikumi_before_roman, p.mojikumi_after_roman, p.burasagari == Burasagari::Standard),
+            (p.kinsoku, p.kinsoku_set.clone(), p.kinsoku_type, p.bunri_kinshi),
         )
     };
-    t.runs.iter().any(|r| r.style.proportional_metrics) || t.paragraph_styles().iter().any(|p| settings(p) != settings(&default))
+    t.runs.iter().any(|r| r.style.proportional_metrics)
+        || t.paragraph_styles().iter().any(|p| settings(p) != settings(&default))
+        || repeats_frame_before(t)
+}
+
+/// Does threaded type `t` start with a repeat mark that Kurikaeshi Moji Shori may draw as a
+/// character of the frame before ([`TextObject::first_para_lead`])? Each frame is written as a text
+/// object of its own, where no character comes before that mark.
+fn repeats_frame_before(t: &TextObject) -> bool {
+    t.first_para_continues
+        && t.first_para_lead.is_some()
+        && t.para_at(0).kurikaeshi_moji_shori
+        && t.runs.iter().find_map(|r| r.text.chars().next()).is_some_and(|c| matches!(c, '々' | 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ'))
+}
+
+/// The operand of paragraph `p`'s `Tg` (§15.3.4), the inverse of the reader's mapping: 1 for binding
+/// punctuation (Force burasagari), plus 2 for the repeat character (Kurikaeshi Moji Shori). Regular
+/// burasagari has no value and is written without binding punctuation
+/// ([`lost_japanese_attributes`] reports it).
+pub(super) fn bind_repeat(p: &ParaStyle) -> u8 {
+    u8::from(p.burasagari == Burasagari::Forced) + 2 * u8::from(p.kurikaeshi_moji_shori)
 }
 
 /// Does type on a path `t` end before its path does (an open path's end, or once around a

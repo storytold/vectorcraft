@@ -465,7 +465,8 @@ private editing data. VectorCraft:
   on a path, with their fonts' PostScript names, sizes, colours, alignment, indents, leading, tracking and
   scaling, and the Standard Vertical Roman Alignment and Tate-chu-yoko marks as `Tv` and `TY`), which the reading
   app sets in those fonts. Horizontal Japanese type is text too, in the font's `83pv-RKSJ-H` form (specification
-  §15.4.12), without its mojikumi, kinsoku and burasagari settings; an installed font must have kana and the type's
+  §15.4.12), without its mojikumi, kinsoku and Regular burasagari settings (each paragraph's Force burasagari and
+  Kurikaeshi Moji Shori are written as `Tg`, §15.3.4); an installed font must have kana and the type's
   Japanese characters; a font that isn't installed counts as Japanese when the text object has kana, ideographs
   or full-width characters in that family (Greek or Cyrillic alone becomes outlines). Characters outside
   Windows-1252 and that encoding, vertical type, ruby, warichu (except on a path), inline graphics and gradient or pattern fills make that
