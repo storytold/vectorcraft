@@ -129,7 +129,7 @@ fn a_cut_corners_marker_selects_loads_resizes_and_removes() {
     let Some(Action::Exec(cmd, params)) = up.first() else { panic!("{up:?}") };
     assert_eq!((cmd.as_str(), params["id"].clone(), params["mode"].clone()), ("select.anchors", json!(id.0), json!("set")));
     assert_eq!(params["anchors"], json!([[0, 1], [0, 2]]));
-    assert_eq!(t.options(), json!({"radius": 20.0, "kind": "chamfer"}));
+    assert_eq!(t.options(), json!({"radius": 20.0, "kind": "chamfer", USE_LAST_RADIUS: false}));
     // A drag resizes it, its kind kept; to nothing it goes.
     t.pointer(&cx, &ev(PointerKind::Down, 280.0, 120.0));
     let drag = t.pointer(&cx, &ev(PointerKind::Drag, 270.0, 130.0));
@@ -159,15 +159,15 @@ fn a_drag_asks_for_no_more_than_the_largest_radius_the_command_takes() {
     assert_eq!(radius_of(drag.get(1)), MAX_RADIUS);
 }
 
-/// Only with [`ToolContext::corner_tool_last_radius`] on does a finished drag change what the next
-/// click cuts with, to the radius its corner has once the edit has run. A refused or canceled drag,
-/// one back to the anchor and one that removes the corner do not.
+/// Only with [`USE_LAST_RADIUS`] on does a finished drag change what the next click cuts with, to the
+/// radius its corner has once the edit has run. A refused or canceled drag, one back to the anchor
+/// and one that removes the corner do not.
 #[test]
-fn a_drag_leaves_its_radius_in_the_tool_when_the_context_asks_for_it() {
+fn a_drag_leaves_its_radius_in_the_tool_when_the_option_is_on() {
     let (d, _) = doc_with_square();
     let (cut, _) = doc_with_corner();
     let (sel, p) = (Selection::default(), paint());
-    let on = ToolContext { corner_tool_last_radius: true, ..cx(&d, &sel, &p) };
+    let sharp = cx(&d, &sel, &p);
     let drag = |t: &mut CornerTool, cx: &ToolContext, from: (f64, f64), to: (f64, f64)| {
         t.pointer(cx, &ev(PointerKind::Down, from.0, from.1));
         t.pointer(cx, &ev(PointerKind::Drag, 260.0, 140.0));
@@ -175,31 +175,32 @@ fn a_drag_leaves_its_radius_in_the_tool_when_the_context_asks_for_it() {
     };
     let radius = |t: &CornerTool| t.options()["radius"].as_f64().unwrap();
     // Another revision, so the tool looks for its cut corners again.
-    let after = ToolContext { corner_tool_last_radius: true, revision: (1, 0), ..cx(&cut, &sel, &p) };
+    let after = ToolContext { revision: (1, 0), ..cx(&cut, &sel, &p) };
     let mut t = CornerTool::default();
-    let off = drag(&mut t, &cx(&d, &sel, &p), (300.0, 100.0), (280.0, 120.0));
+    let off = drag(&mut t, &sharp, (300.0, 100.0), (280.0, 120.0));
     assert!(matches!(off.as_slice(), [Action::Preview(..), Action::Commit]), "{off:?}");
     t.notify(&after, SIZED);
     assert_eq!(radius(&t), RADIUS, "off: the tool keeps its radius");
-    let last = drag(&mut t, &on, (300.0, 100.0), (280.0, 120.0));
+    t.set_option(USE_LAST_RADIUS, &json!(true));
+    let last = drag(&mut t, &sharp, (300.0, 100.0), (280.0, 120.0));
     assert!(matches!(last.as_slice(), [Action::Preview(..), Action::Commit, Action::Notify(what)] if what == SIZED), "{last:?}");
-    t.notify(&on, SIZED);
+    t.notify(&sharp, SIZED);
     assert_eq!(radius(&t), RADIUS, "refused: the corner is still sharp");
-    drag(&mut t, &on, (300.0, 100.0), (280.0, 120.0));
+    drag(&mut t, &sharp, (300.0, 100.0), (280.0, 120.0));
     t.notify(&after, SIZED);
     let left = radius(&t);
     assert_eq!(left, 20.0, "on: the radius the corner has after the drag");
-    assert_eq!(drag(&mut t, &on, (300.0, 100.0), (300.0, 100.0)), vec![Action::Cancel]);
+    assert_eq!(drag(&mut t, &sharp, (300.0, 100.0), (300.0, 100.0)), vec![Action::Cancel]);
     assert_eq!(radius(&t), left, "a drag back to the anchor");
-    t.pointer(&on, &ev(PointerKind::Down, 300.0, 100.0));
-    t.pointer(&on, &ev(PointerKind::Drag, 260.0, 140.0));
-    assert_eq!(t.key(&on, ToolKey::Escape, Mods::default()), vec![Action::Cancel]);
+    t.pointer(&sharp, &ev(PointerKind::Down, 300.0, 100.0));
+    t.pointer(&sharp, &ev(PointerKind::Drag, 260.0, 140.0));
+    assert_eq!(t.key(&sharp, ToolKey::Escape, Mods::default()), vec![Action::Cancel]);
     assert_eq!(radius(&t), left, "a canceled drag");
     // Dragged away: the radius the press loaded stays, not 0.
     t.set_option("radius", &json!(33));
     let gone = drag(&mut t, &after, (280.0, 120.0), (310.0, 90.0));
     assert!(matches!(gone.as_slice(), [Action::Preview(c, _), Action::Commit, Action::Notify(_)] if c == REMOVE), "{gone:?}");
-    t.notify(&on, SIZED);
+    t.notify(&sharp, SIZED);
     assert_eq!(radius(&t), 20.0, "a corner dragged away");
 }
 
@@ -241,7 +242,9 @@ fn locked_paths_are_left_alone_and_options_are_checked() {
         t.set_option("radius", &bad);
     }
     t.set_option("kind", &json!("spiky"));
-    assert_eq!(t.options(), json!({"radius": RADIUS, "kind": "round"}));
+    t.set_option(USE_LAST_RADIUS, &json!("on"));
+    assert!(t.check_option(USE_LAST_RADIUS, &json!("on")).is_err());
+    assert_eq!(t.options(), json!({"radius": RADIUS, "kind": "round", USE_LAST_RADIUS: false}));
     assert_eq!(t.cursor(&cx, Point::ZERO, Mods::default()), Cursor::CornerTool);
 }
 

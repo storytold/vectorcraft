@@ -4,10 +4,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use craft_geom::kurbo::ParamCurveArclen;
-use craft_geom::{Anchor, CubicBez, FillRule, PathData, Point, SubPath};
+use craft_geom::{Anchor, CubicBez, FillRule, PathData, PathSeg, Point, SubPath};
 use serde_json::Value;
 use vectorcraft_doc::color::{Color, Paint};
+use vectorcraft_doc::segment_length::segment_length;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, LineJoin, Node, NodeId, RasterColorModel, StrokeLayer};
 use vectorcraft_three_d::{Facet, plane_lines};
 
@@ -404,9 +404,12 @@ pub(crate) fn facet_paths(fx: &Effect, shapes: &[Profile], strokes: WireStrokes)
     let label = label_of(&fx.id);
     let b = union_bounds(shapes).ok_or_else(|| format!("{label} requires a shape with at least two anchors"))?;
     let mut p = crate::merged_params(&fx.id, &fx.params);
-    // The edges are those of the faces the default material builds, whatever the effect's material.
-    if let Some(material) = p.get_mut(super::MATERIAL) {
-        *material = Value::Object(serde_json::Map::new());
+    // The edges are those of the faces the default material builds in the default environment,
+    // whatever the effect's own.
+    if let Some(p) = p.as_object_mut() {
+        for key in super::environment::KEYS.into_iter().chain([super::MATERIAL]) {
+            p.remove(key);
+        }
     }
     let classic = fx.id == CLASSIC_EXTRUDE || fx.id == CLASSIC_ROTATE;
     let face = |f: &Facet| WireFace { path: f.path(), stroke: if classic { super::classic::stroke_width(f, &p) } else { super::seam_width(f) } };
@@ -487,7 +490,7 @@ fn keeps_edges(path: &PathData) -> bool {
         let drawn = p.subpaths.iter().filter(|sp| sp.anchors.len() >= 2);
         drawn
             .flat_map(|sp| (0..sp.segment_count()).map(|i| sp.segment(i)))
-            .map(|c| c.arclen(((c.p0.distance(c.p1) + c.p1.distance(c.p2) + c.p2.distance(c.p3)) * 1e-7).max(1e-12)))
+            .map(|c| segment_length(&PathSeg::Cubic(c), ((c.p0.distance(c.p1) + c.p1.distance(c.p2) + c.p2.distance(c.p3)) * 1e-7).max(1e-12)))
             .sum()
     };
     match craft_pathops::try_unite_all_with(&[(path, FillRule::EvenOdd)], 1e-6) {

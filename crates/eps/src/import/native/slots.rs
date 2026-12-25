@@ -1,5 +1,7 @@
 use super::build::MADE;
 use super::{AppearanceItem, Arc, BTreeSet, BlendMode, Document, Node, NodeId, NodeKind, PathData, Point, Rect, ai, slot_of};
+use crate::import::graphics::{LINE_OUTLINE, STROKED_FILL};
+use std::collections::HashMap;
 use vectorcraft_doc::text::{FileFont, FileFonts, MAX_FILE_FONTS};
 
 /// The notes that say the import left out something the file has (see [`is_loss`]).
@@ -36,6 +38,7 @@ pub fn is_loss(note: &str) -> bool {
         || note == ai::TYPE_STYLE_UNREAD
         || note == PAGE_TYPE_LEFT_OUT
         || note == PAGE_TYPE_UNCHECKED
+        || note.ends_with(ai::INSTANCE_CHANGES_LEFT_OUT)
         || [ART_LEFT_OUT, LAYERS_UNREAD, DREW_DIFFERENTLY, crate::import::graphics::TOO_MUCH, crate::import::graphics::FAR_AWAY]
             .iter()
             .any(|n| note.starts_with(n))
@@ -173,14 +176,44 @@ fn drop_look_type_slots(nodes: &mut Vec<Arc<Node>>) {
 /// How far from a text object's own extent the strokes drawn around it reach (points).
 pub(super) const OUTLINE_REACH: f64 = 6.0;
 
-/// Does `n` look like part of a text object's outline: a path with a stroke, inside `around`?
-fn outlines(n: &Node, around: Rect) -> bool {
-    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
-        && n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.width > 0.0))
-        && n.visual_bounds().is_some_and(|b| {
-            let a = around.inflate(OUTLINE_REACH, OUTLINE_REACH);
-            b.x0 >= a.x0 && b.y0 >= a.y0 && b.x1 <= a.x1 && b.y1 <= a.y1
-        })
+/// The page's [`LINE_OUTLINE`]s, each as a stroke of the line's mean weight
+/// (`graphics::Out::line_strokes`).
+pub(super) type LineStrokes = HashMap<NodeId, Arc<Node>>;
+
+/// The other part of a shape that the page draws as a fill ([`STROKED_FILL`]) and the outline of its
+/// line ([`LINE_OUTLINE`]) right after it, where `nodes[at]` is one of the two.
+fn fill_or_line(nodes: &[Arc<Node>], at: usize) -> Option<&Arc<Node>> {
+    let n = nodes.get(at)?;
+    let (other, name) = match n.name.as_deref()? {
+        STROKED_FILL => (nodes.get(at + 1)?, LINE_OUTLINE),
+        LINE_OUTLINE => (nodes.get(at.checked_sub(1)?)?, STROKED_FILL),
+        _ => return None,
+    };
+    (other.name.as_deref() == Some(name) && other.visible == n.visible).then_some(other)
+}
+
+/// The box that tells where `nodes[at]`, one of the page's nodes in painting order, belongs: its own
+/// in `bounds`, or for a fill and its outlined line ([`fill_or_line`]) the box round both, which
+/// belong together.
+pub(super) fn box_with_line(nodes: &[Arc<Node>], at: usize, bounds: impl Fn(&Arc<Node>) -> Option<Rect>) -> Option<Rect> {
+    let own = bounds(nodes.get(at)?)?;
+    Some(fill_or_line(nodes, at).and_then(bounds).map_or(own, |other| own.union(other)))
+}
+
+/// Does `nodes[at]` look like part of a text object's outline: a path with a stroke, the outline of
+/// one ([`LINE_OUTLINE`], or that of glyphs the page kept as outlines) or the fill it goes with
+/// ([`fill_or_line`]), inside `around`? The line of a large shape can be small: a short dash.
+fn outlines(nodes: &[Arc<Node>], at: usize, around: Rect) -> bool {
+    nodes.get(at).is_some_and(|n| {
+        matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+            && (n.name.as_deref() == Some(LINE_OUTLINE)
+                || vectorcraft_pdf::is_glyph_line_outlines(n)
+                || fill_or_line(nodes, at).is_some()
+                || n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.width > 0.0)))
+    }) && box_with_line(nodes, at, |n| n.visual_bounds()).is_some_and(|b| {
+        let a = around.inflate(OUTLINE_REACH, OUTLINE_REACH);
+        b.x0 >= a.x0 && b.y0 >= a.y0 && b.x1 <= a.x1 && b.y1 <= a.y1
+    })
 }
 
 /// How far apart (points) the baselines of two text nodes may be for them to be on one line.
@@ -197,15 +230,23 @@ fn baseline(n: &Node) -> Option<f64> {
 /// The text objects the page paints, each as the run of nodes that make it up (its text, once for
 /// each fill and stroke it has, with the paths of its strokes), in painting order: those that
 /// show in `shown`, those of hidden layers and objects (a PDF has them) in `hidden`. Nodes that show
-/// and nodes that don't are never one text object.
-pub(super) fn text_objects(nodes: &[Arc<Node>], on: bool, shown: &mut Vec<Vec<Arc<Node>>>, hidden: &mut Vec<Vec<Arc<Node>>>) {
+/// and nodes that don't are never one text object. The outlines of lines in `lines` are their
+/// strokes there, in the objects too, so that a stretched line is matched as an even one is.
+pub(super) fn text_objects(nodes: &[Arc<Node>], on: bool, lines: &LineStrokes, shown: &mut Vec<Vec<Arc<Node>>>, hidden: &mut Vec<Vec<Arc<Node>>>) {
+    let with_strokes: Vec<Arc<Node>>;
+    let nodes = if nodes.iter().any(|n| lines.contains_key(&n.id)) {
+        with_strokes = nodes.iter().map(|n| lines.get(&n.id).unwrap_or(n).clone()).collect();
+        &with_strokes[..]
+    } else {
+        nodes
+    };
     let is_text = |n: &Node| matches!(n.kind, NodeKind::Text(_));
     let shows = |n: &Node| on && n.visible;
     let (mut i, mut free) = (0, 0);
     while let Some(n) = nodes.get(i) {
         if !is_text(n) {
             if let Some(c) = n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. })) {
-                text_objects(c, on && n.visible, shown, hidden);
+                text_objects(c, on && n.visible, lines, shown, hidden);
                 free = i + 1;
             }
             i += 1;
@@ -216,7 +257,7 @@ pub(super) fn text_objects(nodes: &[Arc<Node>], on: bool, shown: &mut Vec<Vec<Ar
         while start > free
             && let Some(p) = nodes.get(start - 1)
             && shows(p) == shows(n)
-            && outlines(p, bounds)
+            && outlines(nodes, start - 1, bounds)
         {
             start -= 1;
             bounds = bounds.union(p.visual_bounds().unwrap_or_default());
@@ -229,7 +270,7 @@ pub(super) fn text_objects(nodes: &[Arc<Node>], on: bool, shown: &mut Vec<Vec<Ar
                 && baseline(next)
                     .zip(nodes.get(start..=end).unwrap_or_default().iter().find_map(|m| baseline(m)))
                     .is_some_and(|(x, y)| (x - y).abs() <= SAME_LINE)
-                || outlines(next, bounds))
+                || outlines(nodes, end + 1, bounds))
         {
             end += 1;
             bounds = bounds.union(b);
@@ -1018,7 +1059,7 @@ mod tests {
                 n.visible = visible;
             }
             let (mut shown, mut hidden) = (vec![], vec![]);
-            text_objects(&nodes.map(Arc::new), on, &mut shown, &mut hidden);
+            text_objects(&nodes.map(Arc::new), on, &LineStrokes::new(), &mut shown, &mut hidden);
             [shown, hidden].map(|objects| objects.iter().map(|o| o.iter().map(|n| n.id.0).collect::<Vec<_>>()).collect::<Vec<_>>())
         };
         assert_eq!(found(true, [true; 4]), [vec![vec![1, 2, 3, 4]], vec![]]);
@@ -1028,6 +1069,93 @@ mod tests {
         // On a hidden layer, none of them shows.
         assert_eq!(found(false, [true, true, false, false]), [vec![], vec![vec![1, 2, 3, 4]]]);
         assert_eq!(found(false, [false, true, true, false]), [vec![], vec![vec![1, 2, 3, 4]]]);
+    }
+
+    /// The outline of a line round glyphs the page kept as outlines is part of the text object, as a
+    /// stroke is. Those glyphs' own fill is not.
+    #[test]
+    fn the_outlined_stroke_of_glyphs_kept_as_outlines_is_part_of_the_text_object() {
+        use vectorcraft_doc::{Appearance, TextObject};
+        let text = Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 50.0), "Sale", Default::default()))));
+        let found = |name: &str| {
+            let shape = craft_geom::shapes::rectangle(Rect::new(14.0, 42.0, 20.0, 48.0));
+            let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+            let mut glyphs = Node::path(NodeId(2), shape, look);
+            glyphs.name = Some(name.into());
+            let (mut shown, mut hidden) = (vec![], vec![]);
+            text_objects(&[text.clone(), glyphs].map(Arc::new), true, &LineStrokes::new(), &mut shown, &mut hidden);
+            shown.iter().map(Vec::len).collect::<Vec<_>>()
+        };
+        assert_eq!(found("<Text Stroke Outlines>"), [2]);
+        assert_eq!(found("<Text Outlines>"), [1]);
+    }
+
+    /// The fill of a shape whose line is outlined is part of a text object it is inside of. That of
+    /// a larger shape is not, nor is the one dash its line shows by the text, whichever of the shape
+    /// and the text is drawn first.
+    #[test]
+    fn a_large_fill_with_a_short_outlined_dash_is_no_part_of_a_text_object() {
+        use vectorcraft_doc::{Appearance, TextObject};
+        let text = Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 50.0), "Sale", Default::default()))));
+        let filled = |id: u64, name: &str, shape: Rect| {
+            let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+            let mut n = Node::path(NodeId(id), craft_geom::shapes::rectangle(shape), look);
+            n.name = Some(name.into());
+            n
+        };
+        let dash = Rect::new(14.0, 47.0, 15.0, 49.0);
+        // The ids of the nodes of the text object, with the shape drawn after the text and before it.
+        let found = |shape: Rect, line: Rect| {
+            let (fill, line) = (filled(2, STROKED_FILL, shape), filled(3, LINE_OUTLINE, line));
+            [[text.clone(), fill.clone(), line.clone()], [fill, line, text.clone()]].map(|nodes| {
+                let (mut shown, mut hidden) = (vec![], vec![]);
+                text_objects(&nodes.map(Arc::new), true, &LineStrokes::new(), &mut shown, &mut hidden);
+                shown.iter().map(|o| o.iter().map(|n| n.id.0).collect::<Vec<_>>()).collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(found(Rect::new(14.0, 42.0, 20.0, 48.0), dash), [vec![vec![1, 2, 3]], vec![vec![2, 3, 1]]]);
+        assert_eq!(found(Rect::new(14.0, -200.0, 300.0, 48.0), dash), [vec![vec![1]], vec![vec![1]]]);
+        // A fill about 9 pt out of the text, within reach of the dash that is within reach of the text.
+        let by_dash = found(Rect::new(1.0, 42.0, 20.0, 48.0), Rect::new(6.0, 47.0, 15.0, 49.0));
+        assert_eq!(by_dash, [vec![vec![1]], vec![vec![1]]]);
+    }
+
+    /// The outline of a stretched line, and the fill under it, are part of a text object where a
+    /// stroke of the line's mean weight is: however far the outline reaches in one direction, and
+    /// not when the path goes on past the type, as far as its dashes show.
+    #[test]
+    fn the_outline_of_a_stretched_line_joins_type_as_its_stroke_does() {
+        use vectorcraft_doc::{Appearance, TextObject};
+        let text = |id: u64, x: f64| {
+            let t = TextObject::point(Point::new(x, 50.0), "Sale", Default::default());
+            Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))
+        };
+        let art = |id: u64, name: &str, r: Rect| {
+            let mut n = Node::path(NodeId(id), craft_geom::shapes::rectangle(r), Appearance::default());
+            n.name = Some(name.into());
+            Arc::new(n)
+        };
+        let found = |nodes: &[Arc<Node>], line: Rect| {
+            let (mut shown, mut hidden) = (vec![], vec![]);
+            text_objects(nodes, true, &LineStrokes::from([(NodeId(3), art(3, LINE_OUTLINE, line))]), &mut shown, &mut hidden);
+            // The object holds the stroke, as wide as an even one, for what matches it later.
+            for n in shown.iter().flatten().filter(|n| n.id == NodeId(3)) {
+                assert_eq!(n.visual_bounds(), Some(line));
+            }
+            shown.iter().map(|o| o.iter().map(|n| n.id.0).collect::<Vec<_>>()).collect::<Vec<_>>()
+        };
+        let letters = Rect::new(14.0, 42.0, 20.0, 48.0);
+        // 40 pt past the letters on each side, over the type further along the line.
+        let (fill, wide) = (art(2, STROKED_FILL, letters), art(3, LINE_OUTLINE, letters.inflate(40.0, 1.0)));
+        let far = text(4, 52.0);
+        let even = letters.inflate(3.0, 3.0);
+        assert_eq!(found(&[text(1, 10.0), fill.clone(), wide.clone(), far.clone()], even), [vec![1, 2, 3], vec![4]]);
+        assert_eq!(found(&[fill, wide, text(1, 10.0), far], even), [vec![2, 3, 1], vec![4]]);
+        // The one dash of a long path shows on the letters: its stroke is as long as the path.
+        let long = Rect::new(14.0, 42.0, 300.0, 48.0);
+        let (fill, dash) = (art(2, STROKED_FILL, long), art(3, LINE_OUTLINE, letters));
+        assert_eq!(found(&[text(1, 10.0), fill.clone(), dash.clone(), text(4, 200.0)], long), [vec![1], vec![4]]);
+        assert_eq!(found(&[fill, dash, text(1, 10.0), text(4, 200.0)], long), [vec![1], vec![4]]);
     }
 
     /// Past the limits, the slots of type that looks draw go, in groups too, and other slots stay.

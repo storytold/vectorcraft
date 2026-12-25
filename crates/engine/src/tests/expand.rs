@@ -315,6 +315,50 @@ fn pathfinder_takes_a_symbol_instance_fill_and_stroke_effects() {
     assert!(near(render(&s).pixel(44, 100), RED), "the nested art grows in the result: {:?}", render(&s).pixel(44, 100));
 }
 
+/// Effect › Pathfinder › Trim, Merge and Crop draw a group's members without their strokes, as the
+/// Pathfinder panel's buttons leave the same objects. Expand Appearance and SVG export give the same
+/// art without strokes, and the members keep theirs in the group.
+#[test]
+fn live_trim_merge_and_crop_draw_no_strokes_as_the_panel_does() {
+    // The red square from x = 50 to 150 with a green bar from 100 to 150 in front, both stroked.
+    let objects = |s: &mut Session| {
+        let back = square(s);
+        let front = NodeId(run(s, "shape.rectangle", json!({"x": 100, "y": 50, "width": 50, "height": 100}))["id"].as_u64().unwrap());
+        run(s, "paint.setFill", json!({"color": "#00ff00"}));
+        run(s, "paint.setStroke", json!({"color": "#0000ff"}));
+        run(s, "stroke.set", json!({"weight": 4}));
+        [back.0, front.0]
+    };
+    let svg = |s: &Session| vectorcraft_svg::export(&s.doc().unwrap().doc, &Default::default());
+    for op in ["trim", "merge", "crop"] {
+        let mut s = session();
+        let ids = objects(&mut s);
+        let g = NodeId(run(&mut s, "object.group", json!({"ids": ids}))["id"].as_u64().unwrap());
+        let plain = render(&s);
+        assert!(near(plain.pixel(151, 100), BLUE), "{op}: the stroke before the effect: {:?}", plain.pixel(151, 100));
+        assert!(svg(&s).contains("stroke=\""), "{op}: {}", svg(&s));
+
+        run(&mut s, "effect.apply", json!({"ids": [g.0], "effect": format!("pathfinder.{op}")}));
+        let live = render(&s);
+        assert!(near(live.pixel(151, 100), WHITE), "{op}: no stroke: {:?}", live.pixel(151, 100));
+        assert!(!near(live.pixel(125, 100), WHITE), "{op}: the fill stays: {:?}", live.pixel(125, 100));
+        assert!(!svg(&s).contains("stroke=\""), "{op}: {}", svg(&s));
+        for id in ids {
+            assert!(node(&s, NodeId(id)).appearance.stroke_width() > 0.0, "{op}: member {id} keeps its stroke");
+        }
+
+        let mut panel = session();
+        let ids = objects(&mut panel);
+        run(&mut panel, "select.set", json!({"ids": ids}));
+        run(&mut panel, &format!("object.pathfinder.{op}"), json!({}));
+        assert_eq!(differing(&live, &render(&panel), 8), 0, "{op}: the effect draws what the panel makes");
+
+        run(&mut s, "effect.expandAppearance", json!({"ids": [g.0]}));
+        assert_eq!(differing(&live, &render(&s), 8), 0, "{op}: the expanded art draws the same");
+        s.doc().unwrap().doc.walk(|n| assert!(n.appearance.stroke_paint().is_none(), "{op}: {:?} has a stroke", n.id));
+    }
+}
+
 /// A click where the effect on a symbol instance's fill or stroke paints its art outside the
 /// instance's bounds selects the instance; a click past the drawn art, a fill with Selection by
 /// Path Only and outline mode do not.

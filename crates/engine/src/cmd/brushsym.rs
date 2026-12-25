@@ -54,7 +54,7 @@ use symbols::selected_instances;
 pub(crate) use symbols::{
     DEFAULT_SPRAY_DENSITY, InstanceClip, MAX_EXPAND_NODES, Placement, SYMBOL_SET, expand_colored_instance, expand_drawn_instance,
     expand_instances_under, expandable_instances, expands_as_drawn, instance_in_place, natural_size, normalize, place_xf,
-    sampled_instance_stays_linked, set_natural_size, set_symbol, store_symbol, stored_natural_size,
+    sampled_instance_stays_linked, sampling_makes_art, set_natural_size, set_symbol, store_symbol, stored_natural_size,
 };
 use symbols::{
     symbol_adjust, symbol_break_link, symbol_delete, symbol_duplicate, symbol_duplicate_linked, symbol_instance_reset_transform, symbol_list,
@@ -194,7 +194,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Brush Strokes",
             [],
             None,
-            "{ids?|id?, trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace brushed paths, compound paths and compound shapes (in the selection; an object in a compound stands for it, as in brush.apply) with groups of the brush art; a compound shape's art follows the outline of the area its members make, and the shape stays editable in the group when it has a fill or a stroke without a brush, unless each copy of its Transform effect carries the raster effects listed before that effect and a brushed stroke draws brush art: then each copy is a group with those effects, holding its paths (hidden fills and strokes without a brush as hidden paths) and brush art; a brushed stroke that draws brush art on copies that carry no raster effects is refused before any edit when Transform Patterns or Scale Strokes & Effects is on in the Transform effect (hide or delete that effect first); visible Appearance effects on a visible, painted brushed stroke of a compound shape must be turned off or expanded with Expand Appearance first; visible painted brush rows must all be above or all below the other painting rows, preserving that order around one editable compound; interleaved paint is refused before any edit because it would require splitting that compound (hidden and unpainted rows do not affect order); a target naming a missing brush is refused before editing; replacements keep object visibility and composite each stroke row once → {ids, warning?: a stroke outline was too complex to trim}",
+            "{ids?|id?, trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace brushed paths, compound paths and compound shapes (in the selection; an object in a compound stands for it, as in brush.apply) with groups of the brush art; a compound shape's art follows the outline of the area its members make, and the shape stays editable in the group when it has a fill or a stroke without a brush, unless each copy of its Transform effect carries the raster effects listed before that effect, or those of the shape's fills and strokes, and a brushed stroke draws brush art: then each copy is a group with those effects, holding its paths (hidden fills and strokes without a brush as hidden paths) and brush art; a brushed stroke that draws brush art on copies that carry no raster effects is refused before any edit when Transform Patterns or Scale Strokes & Effects is on in the Transform effect (hide or delete that effect first); visible Appearance effects on a visible, painted brushed stroke of a compound shape must be turned off or expanded with Expand Appearance first; visible painted brush rows must all be above or all below the other painting rows, preserving that order around one editable compound; interleaved paint is refused before any edit because it would require splitting that compound (hidden and unpainted rows do not affect order); a target naming a missing brush is refused before editing; replacements keep object visibility and composite each stroke row once → {ids, warning?: a stroke outline was too complex to trim}",
             has_selection,
             expand_brush
         ),
@@ -258,7 +258,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Break Link to Symbol",
             [],
             None,
-            "{ids?|id?} expand selected instances into plain art (with their appearance changes to a dynamic symbol), placed through the symbol's 9-slice guides when it has them, with the instance's opacity mask and its own bounding box (square after Reset Bounding Box), and with the effects on the whole instance except a visible Pathfinder effect, which an instance does not draw (effects on the instance's own fill or stroke are left out); a hidden or locked instance's art stays hidden or locked and is not selected → {ids}",
+            "{ids?|id?} expand selected instances into plain art (with their appearance changes to a dynamic symbol), placed through the symbol's 9-slice guides when it has them, with the instance's opacity mask and its own bounding box (square after Reset Bounding Box), and with the effects on the whole instance except a visible Pathfinder effect, which an instance does not draw (effects on the instance's own fill or stroke are left out); a hidden or locked instance's art stays hidden or locked and is not selected; an instance in an Intertwine group is refused, and nothing changes, when its art holds what object.intertwine.make refuses → {ids}",
             has_selection,
             symbol_break_link
         ),
@@ -276,7 +276,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Exit Symbol Editing Mode",
             [],
             None,
-            "{} leave symbol editing mode; after an edit, select the instance it was entered from; leaving without having changed the art adds no undo step and restores the selection from before entry (object.exitIsolation also leaves it) → {name?}",
+            "{} leave symbol editing mode; after an edit, select the instance it was entered from; leaving with nothing changed since entry adds no undo step and restores the selection from before entry; ruler guides changed or reordered while editing stay in the document, and leaving is then an undo step of its own, or part of the step of the undo group or batch it runs in, whose undo takes back everything in it (object.exitIsolation also leaves it) → {name?}",
             has_doc,
             super::symboledit::leave
         ),

@@ -1230,6 +1230,37 @@ fn an_opaque_cmyk_image_tints_inks_before_rgb_conversion() {
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
 }
 
+/// An opaque colorized image takes its tints from the numbers the image stores, not from the
+/// colors its profile shows them in: the ProPhoto RGB gray 109, sRGB 128, gives a tint of 146 of
+/// 255. A pixel half transparent shows that tint half over paper.
+#[test]
+fn an_opaque_colorized_image_is_tinted_by_its_stored_numbers() {
+    let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::PROPHOTO_RGB).unwrap().to_vec();
+    let pixels = vec![109, 109, 109, 255, 109, 109, 109, 128];
+    let img = craft_image_codecs::Image::from_u8(2, 1, craft_image_codecs::ChannelLayout::Rgba, pixels).unwrap().with_icc(Some(icc));
+    let encode = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
+    let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &encode).unwrap();
+    let mut doc = Document::new(200.0, 100.0);
+    let color = Color::rgb(1.0, 0.0, 0.0);
+    let mut n = colorized_image(&mut doc, (2, 1), vec![0; 2], &Paint::solid(color), (10.0, 10.0));
+    n.extras_mut().colorize_opaque = true;
+    let NodeKind::Image(im) = &n.kind else { panic!("{:?}", n.kind) };
+    doc.images.insert(im.key.clone(), ImageBlob::new("image/png", png));
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, n).unwrap();
+    let text = String::from_utf8(write(&doc).bytes).unwrap();
+    let images = rasters(&text);
+    assert_eq!(images.len(), 1);
+    let hex: String = images[0].iter().filter_map(|l| l.strip_prefix('%')).filter(|l| l.bytes().all(|b| b.is_ascii_hexdigit())).collect();
+    let samples: Vec<u8> =
+        hex.as_bytes().as_chunks::<2>().0.iter().map(|s| u8::from_str_radix(std::str::from_utf8(s).unwrap(), 16).unwrap()).collect();
+    let tint = color.tinted(146.0 / 255.0).to_rgb().map(|v| (v * 255.0).round());
+    let over = tint.map(|v| (v * 128.0 + 255.0 * 127.0) / 255.0);
+    let expected: Vec<u8> = tint.into_iter().chain(over).map(|v| v.round() as u8).collect();
+    assert_eq!(samples.len(), 6);
+    assert!(samples.iter().zip(&expected).all(|(s, e)| s.abs_diff(*e) <= 1), "{samples:?}, expected {expected:?}");
+}
+
 /// An opaque colorized image in a spot color is written in RGB, so the export warns that the
 /// spot color is left out.
 #[test]
@@ -1614,6 +1645,101 @@ fn spot_colours_are_custom_colours() {
     let Paint::Solid { swatch, tint, .. } = n.appearance.fill_paint() else { panic!() };
     assert_eq!(swatch.as_deref(), Some("Spot Test"));
     assert!((tint - 0.5).abs() < 1e-6);
+}
+
+/// A spot color defined in RGB is an RGB custom color in an RGB document (`Xx` and `XX`, the stop
+/// color style 4 and `%%RGBCustomColor`), beside one defined in CMYK. The file opens with the
+/// swatch's RGB values, and its program paints a tint of them mixed toward white.
+#[test]
+fn a_spot_color_defined_in_rgb_is_written_in_rgb() {
+    let (ink, plate) = (Color::rgb(0.2, 0.4, 0.8), Color::cmyk(0.0, 0.5, 1.0, 0.0));
+    let mut doc = Document::new(200.0, 100.0);
+    for (name, color) in [("Ink", ink), ("Plate", plate)] {
+        doc.swatches.push(vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+    }
+    let solid = |name: &str, color: Color, tint: f32| Paint::Solid { color: color.tinted(tint), swatch: Some(name.into()), tint };
+    let mut first = GradientStop::new(0.0, ink);
+    first.swatch = Some("Ink".into());
+    let blend = GradientPaint::new(Gradient::new(GradientKind::Linear, vec![first, GradientStop::new(1.0, Color::rgb(1.0, 1.0, 1.0))]));
+    let layer = doc.layers[0].id;
+    for (i, (fill, stroke)) in [
+        (solid("Ink", ink, 0.5), Paint::None),
+        (Paint::None, solid("Ink", ink, 1.0)),
+        (solid("Plate", plate, 1.0), Paint::None),
+        (Paint::Gradient(Box::new(blend)), Paint::None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = 10.0 + 45.0 * i as f64;
+        let n = shape(&mut doc, shapes::rectangle(Rect::new(x, 10.0, x + 30.0, 40.0)), fill, stroke);
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    let out = write(&doc);
+    let text = String::from_utf8(out.bytes.clone()).unwrap();
+    for needle in [
+        "%%DocumentCustomColors: (Ink)\n%%+ (Plate)\n%%CMYKCustomColor: 0 0.5 1 0 (Plate)\n%%RGBCustomColor: 0.2 0.4 0.8 (Ink)\n",
+        "\n0.2 0.4 0.8 (Ink) 0.5 1 Xx\n",
+        "\n0.2 0.4 0.8 (Ink) 0 1 XX\n",
+        "\n0 0.5 1 0 (Plate) 0 x\n",
+    ] {
+        assert!(text.contains(needle), "missing {needle:?} in\n{text}");
+    }
+    // The stop has the ink's CMYK equivalent before its RGB values: ten values, then the style.
+    let stop = text.lines().find(|l| l.ends_with("%_Bs") && l.contains("(Ink)")).unwrap();
+    assert!(stop.ends_with(" 0.2 0.4 0.8 (Ink) 0 1 4 50 0 %_Bs"), "{stop}");
+    assert_eq!(stop.split_whitespace().count(), 14, "{stop}");
+
+    let read = crate::import(&out.bytes).unwrap().document;
+    assert_eq!(read.swatch("Ink").map(|s| (s.spot, s.paint.clone())), Some((true, Paint::solid(ink))));
+    assert_eq!(read.swatch("Plate").map(|s| (s.spot, s.paint.clone())), Some((true, Paint::solid(plate))));
+    let art = children(&read.layers[0]);
+    let Paint::Solid { color, swatch, tint } = art[0].appearance.fill_paint() else { panic!("{:?}", art[0].appearance) };
+    assert_eq!((color, swatch.as_deref(), tint), (ink.tinted(0.5), Some("Ink"), 0.5));
+    let Paint::Gradient(g) = art[3].appearance.fill_paint() else { panic!("{:?}", art[3].appearance) };
+    let stop = g.gradient.stops.first().unwrap();
+    assert_eq!((stop.color, stop.swatch.as_deref()), (ink, Some("Ink")));
+
+    // Run as its program, which has no swatches.
+    let page = crate::import_with(&out.bytes, false).unwrap().document;
+    let (mut fills, mut strokes) = (vec![], vec![]);
+    page.walk(|n| {
+        fills.extend(n.appearance.fill_paint().color());
+        strokes.extend(n.appearance.stroke_paint().color());
+    });
+    for (painted, want) in [(fills, [0.6, 0.7, 0.9]), (strokes, [0.2, 0.4, 0.8])] {
+        let near = |c: &Color| matches!(*c, Color::Rgb { r, g, b } if [r, g, b].iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3));
+        assert!(painted.iter().any(near), "no {want:?} in {painted:?}");
+    }
+}
+
+/// A spot color is written in RGB only where a plain fill of its color is, in an RGB document: a
+/// Lab one while the document's spot colors use Lab values, with the fill's RGB values. It is a
+/// CMYK custom color when they use CMYK values, when it is gray, and in a CMYK document.
+#[test]
+fn a_spot_color_is_written_in_rgb_as_a_plain_fill_is() {
+    let lab = Color::lab(60.0, 20.0, -30.0);
+    let rgb = Color::rgb(0.2, 0.4, 0.8);
+    let written = |color: Color, mode: ColorMode, use_lab: bool| {
+        let mut doc = Document::new(100.0, 100.0);
+        (doc.color_mode, doc.spot_use_lab) = (mode, use_lab);
+        doc.swatches.push(vectorcraft_color::Swatch { name: "Ink".into(), paint: Paint::solid(color), global: true, spot: true });
+        let w = super::writer::Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
+        let encoding::Ink::Spot { full, .. } = w.ink(&Paint::Solid { color, swatch: Some("Ink".into()), tint: 1.0 }) else {
+            panic!("a spot color: {color:?}")
+        };
+        (full, w.ink(&Paint::solid(color)))
+    };
+    for color in [rgb, lab] {
+        let (full, plain) = written(color, ColorMode::Rgb, true);
+        let encoding::Ink::Rgb(cmyk, rgb) = plain else { panic!("{plain:?}") };
+        assert_eq!(full, encoding::SpotColor { cmyk, rgb: Some(rgb) });
+    }
+    for (color, mode, use_lab) in [(lab, ColorMode::Rgb, false), (Color::gray(0.5), ColorMode::Rgb, true), (rgb, ColorMode::Cmyk, true)] {
+        let (full, _) = written(color, mode, use_lab);
+        assert_eq!(full.rgb, None, "{color:?} in {mode:?}, Lab values {use_lab}");
+        assert!(full.cmyk.iter().any(|v| *v > 0.0), "{full:?}");
+    }
 }
 
 /// A document with a spot color swatch for each of `spots`, a square filled with each at half
