@@ -274,6 +274,8 @@ private editing data. VectorCraft:
   written without them: a blend as its key objects, and repeated art once. Later objects keep the room that is left.
   Each such object counts as the room it was tried with, and each path left out of a copy of the art of a symbol, a brush
   or a pattern as its own anchors, at most the limit. Once these add up to twice the limit, no more copies are tried.
+  The copies made while effects are applied, before the art is written, and those made as it is written are added up
+  apart, so copies left out in the first stage don't stop the second. What is written in both counts toward one limit.
   The copies of a layer or group whose template sublayers don't fit with them are tried again without these sublayers,
   whose art then stays where it is without copies. Copies that fit with these sublayers count with them.
   The document's own paths and opacity masks don't count toward the limit.
