@@ -199,18 +199,9 @@ pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs, kept_inst
     let axis_line = match &g.label_styles.axis_rows {
         None => None,
         Some(rows) => {
-            let (paint, width) = kept_axis_line(rows)?;
             // Art made of an object may hold lines the reader would take for axis lines.
             made_art_has_no_lines(designs.document(), n, kept_instances).then_some(())?;
-            // The version 7 form has no opacity, so a drop shadow's lines read back solid and count. The
-            // current form keeps it, and the reader takes no stroke from a see-through group or line.
-            let kept = (paint.clone(), width);
-            // Stroked type may be written as its outlines, which the reader reads as paths.
-            let outlined = stroked_type_outlined(n);
-            let art = outlined.as_ref().unwrap_or(n);
-            let drawn =
-                |counts: &dyn Fn(&Node) -> bool| axis_stroke(art, (r, edges), &|c| c.extras().series_index.is_some(), counts).as_ref() == Some(&kept);
-            (g.kind != GraphKind::Pie && drawn(&|c| c.visible) && (kept_instances.is_none() || drawn(&as_drawn))).then_some(())?;
+            let (paint, width) = drawn_axis_line(rows, n, (r, edges), kept_instances).filter(|_| g.kind != GraphKind::Pie)?;
             Some((paint, width, g.kind == GraphKind::Scatter))
         }
     };
@@ -600,6 +591,19 @@ fn kept_axis_line(rows: &LabelRows) -> Option<(Paint, f64)> {
     let whole = axis_rows(paint.clone(), width);
     let unfilled = LabelRows { paint: SeriesPaint { fill: None, ..whole.paint.clone() }, ..whole.clone() };
     (*rows == whole || *rows == unfilled).then_some((paint, width))
+}
+
+/// The stroke `rows` keep for the axis lines of graph `n` ([`kept_axis_line`]), when the reader finds the same
+/// one on the art, on the edges of the plot it needs (`plot`). `kept_instances` as in [`records`].
+fn drawn_axis_line(rows: &LabelRows, n: &Node, plot: (Rect, Edges), kept_instances: Option<&HashSet<NodeId>>) -> Option<(Paint, f64)> {
+    let kept = kept_axis_line(rows)?;
+    // Stroked type may be written as its outlines, which the reader reads as paths.
+    let outlined = stroked_type_outlined(n);
+    let art = outlined.as_ref().unwrap_or(n);
+    let drawn = |counts: &dyn Fn(&Node) -> bool| axis_stroke(art, plot, &|c| c.extras().series_index.is_some(), counts).as_ref() == Some(&kept);
+    // The version 7 form has no opacity, so a drop shadow's lines read back solid and count. The
+    // current form keeps it, and the reader takes no stroke from a see-through group or line.
+    (drawn(&|c| c.visible) && (kept_instances.is_none() || drawn(&as_drawn))).then_some(kept)
 }
 
 /// The one stroke of the axis lines and tick marks `art` draws outside its series' groups (the members
