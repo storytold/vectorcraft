@@ -769,6 +769,31 @@ fn a_copy_found_gone_while_its_document_is_written_is_written_again_afterward() 
     assert_eq!(copies(&store), 1, "the copy found gone is written once the document can be");
 }
 
+/// A document left out of a round for its fonts that is being written when the next round is due is
+/// copied once that ends, not left to the round after.
+#[test]
+fn a_document_left_out_of_a_round_and_written_during_the_next_is_copied_afterward() {
+    let store = Arc::new(MemoryStore::default());
+    let mut app = app_with(&store, on_the_worker());
+    app.session.prefs.autosave_interval = 2;
+    recovery::frame(&mut app, 0.0);
+    let uid = app.session.active().unwrap().uid;
+    app.recovery.left_out = vec![uid];
+    let (release, wait) = std::sync::mpsc::channel();
+    let work = move |_: background::Writer| wait.recv().map_err(|e| e.to_string());
+    background::run(&mut app, true, String::new(), Some(uid), work, |_, r| r).unwrap();
+    recovery::frame(&mut app, 120.0);
+    assert_eq!(app.background.jobs.len(), 1, "the document is still being written");
+    assert_eq!(app.recovery.left_out, [uid]);
+    release.send(json!(null)).unwrap();
+    background::wait_all(&mut app);
+    assert_eq!(copies(&store), 0);
+    recovery::frame(&mut app, 121.0);
+    background::wait_all(&mut app);
+    assert_eq!(copies(&store), 1, "copied before the next round");
+    assert!(app.recovery.left_out.is_empty());
+}
+
 /// Exercise the real startup caller and the dialog host, with timed saves off. A copy-only
 /// draft is not a destructive choice, including for automation and in a mixed recovery queue.
 #[test]

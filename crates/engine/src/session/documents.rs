@@ -526,23 +526,30 @@ impl Session {
     /// open document: its type when it was measured before the fonts last changed, and the font names
     /// it still has as its file gave them ([`Document::unresolved_fonts`]). The open document and its
     /// interaction stay as they are. A save has waited for the installed fonts by now
-    /// ([`Session::finish_fonts`]); a recovery copy made without them, as the app closes, keeps the
-    /// names the file gave, and its details list them.
+    /// ([`Session::finish_fonts`]); a recovery copy made without them (as the app closes, say) keeps
+    /// the names the file gave, and its details list them.
     pub(crate) fn lay_out_to_write(doc: &mut Arc<Document>) {
+        Self::lay_out_copy(doc, |doc| {
+            measure_type(doc);
+            sample_repeaters(doc, &mut Default::default(), &mut None, cmd::repeater::RenderInputs::Fonts)
+        });
+    }
+
+    /// [`Session::lay_out_to_write`] with the layout itself (`lay_out` → the document with its Repeater
+    /// backdrops sampled again, if they changed) given, so that a test can change the fonts during it.
+    pub(crate) fn lay_out_copy(doc: &mut Arc<Document>, lay_out: impl FnOnce(&mut Arc<Document>) -> Result<Option<Arc<Document>>>) {
+        // Read before measuring: a copy the fonts changed under is not marked as laid out in them.
+        let now = cmd::fonts::generation();
         let fonts = vectorcraft_text::FontDb::global();
         let unresolved = !doc.unresolved_fonts.is_empty() && !fonts.answers_without_installed();
-        if !unresolved && doc.type_measured.get() == cmd::fonts::generation() {
+        if !unresolved && doc.type_measured.get() == now {
             return;
         }
         let kept = doc.clone();
         // It can be a document in the back, which has composite fonts of its own.
         let _lent = fonts.lend_document_composite_fonts(&kept.composite_fonts);
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(kept.coord_limit());
-        let laid_out = crate::guard::catch_panic(|| {
-            measure_type(doc);
-            sample_repeaters(doc, &mut Default::default(), &mut None, cmd::repeater::RenderInputs::Fonts)
-        });
-        match laid_out {
+        match crate::guard::catch_panic(|| lay_out(doc)) {
             Ok(Ok(Some(sampled))) => *doc = sampled,
             Ok(Ok(None)) => {}
             Ok(Err(e)) => log::warn!("Repeater backdrops are written with their previous samples: {e}"),
@@ -551,7 +558,7 @@ impl Session {
         }
         // The open document may still be `kept`: it is marked when it is laid out itself.
         if !Arc::ptr_eq(doc, &kept) {
-            doc.type_measured.set(cmd::fonts::generation());
+            doc.type_measured.set(now);
         }
     }
 

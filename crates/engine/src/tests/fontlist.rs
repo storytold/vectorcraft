@@ -148,6 +148,22 @@ fn refreshing_the_font_list_during_a_save_leaves_the_document_saved() {
     assert!(!d.is_dirty());
 }
 
+/// A copy the fonts change under while it is laid out to be written is not marked as laid out in the
+/// new ones, so it is laid out again.
+#[test]
+fn a_copy_the_fonts_change_under_is_not_marked_as_laid_out_in_them() {
+    use crate::cmd::fonts::{fonts_changed, generation};
+    let mut doc = Arc::new(Document::new(200.0, 200.0));
+    Session::lay_out_copy(&mut doc, |doc| {
+        Arc::make_mut(doc).title = "laid out".into();
+        fonts_changed();
+        Ok(None)
+    });
+    assert_eq!(doc.title, "laid out");
+    assert_ne!(doc.type_measured.get(), 0, "it was laid out in the fonts before");
+    assert_ne!(doc.type_measured.get(), generation());
+}
+
 /// A background save taken before the fonts change, Undo and Redo after the change: the document is
 /// saved once the file is written, though measuring replaced the states it went through.
 #[test]

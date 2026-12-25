@@ -1243,6 +1243,11 @@ struct Meta {
     /// ([`Document::unresolved_fonts`]): it was written before the installed fonts had been read.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     unresolved_fonts: Vec<(String, String)>,
+    /// The copy has type that may be laid out without the installed fonts, still being read as it
+    /// was made ([`DocState::awaits_fonts`]): the restored document is laid out again, with the
+    /// Repeater backdrops sampled from such type.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    before_installed_fonts: bool,
     /// The `textAs` the document's file opened with, when it is not the default, and whether it
     /// was read from a PDF's content ([`crate::DocState::opened_text_as`],
     /// [`crate::DocState::opened_from_pdf_content`]): File › Revert reads the file again with it.
@@ -1614,7 +1619,7 @@ pub fn skip_reason(s: &Session, st: &DocState) -> Option<&'static str> {
 }
 
 /// Whether document `st` needs a recovery copy and has type that may be laid out without the
-/// installed fonts, still being read ([`DocState::awaits_fonts`]): [`round_jobs`] leaves it out.
+/// installed fonts, still being read ([`DocState::awaits_fonts`]): [`round_jobs`] leaves it out once.
 pub fn waits_for_fonts(s: &Session, st: &DocState) -> bool {
     skip_reason(s, st).is_none() && st.awaits_fonts()
 }
@@ -1673,10 +1678,12 @@ pub fn jobs(s: &mut Session, store: &Arc<dyn RecoveryStore>) -> Result<(Vec<Reco
     jobs_skipping(s, store, &skip_reason)
 }
 
-/// [`jobs`] for a round of the app's timer, which leaves out the documents that [`waits_for_fonts`]:
-/// the app copies them once the fonts have been read. A copy made as the app closes leaves out none.
-pub fn round_jobs(s: &mut Session, store: &Arc<dyn RecoveryStore>) -> Result<(Vec<RecoveryJob>, Vec<Value>)> {
-    jobs_skipping(s, store, &|s, st| skip_reason(s, st).or_else(|| st.awaits_fonts().then_some("the installed fonts are still being read")))
+/// [`jobs`] for a round of the app's timer, which leaves out the documents that [`waits_for_fonts`],
+/// except the `overdue` ones (by uid), which an earlier round left out or whose copy is gone: the app
+/// copies the others once the fonts have been read. A copy made as the app closes leaves out none.
+pub fn round_jobs(s: &mut Session, store: &Arc<dyn RecoveryStore>, overdue: &[u64]) -> Result<(Vec<RecoveryJob>, Vec<Value>)> {
+    let waits = |st: &DocState| !overdue.contains(&st.uid) && st.awaits_fonts();
+    jobs_skipping(s, store, &|s, st| skip_reason(s, st).or_else(|| waits(st).then_some("the installed fonts are still being read")))
 }
 
 /// [`jobs`] for the documents that `skip` gives no reason to leave out.
@@ -1754,6 +1761,8 @@ fn jobs_skipping(
             lossy_source: None,
             kept: serde_json::Map::new(),
         };
+        // Read before the copy is laid out: the fonts may be read meanwhile.
+        let before_installed_fonts = st.awaits_fonts();
         let save = fileio::job_for(s, st, plan)?;
         let meta = Meta {
             title: title.clone(),
@@ -1774,6 +1783,7 @@ fn jobs_skipping(
             import_losses: st.import_losses.clone(),
             links_from: st.links_from.clone().filter(|_| st.path.is_none()),
             unresolved_fonts: save.doc().unresolved_fonts.clone(),
+            before_installed_fonts,
             text_as: Some(st.opened_text_as).filter(|t| *t != vectorcraft_pdf::TextAs::default()),
             from_pdf_content: st.opened_from_pdf_content,
             // Filled in as the copy is written.
@@ -2230,6 +2240,10 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
     let base = super::links::LinkBase::file(links_from.as_deref());
     let links = super::links::resolve(&mut doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
     vectorcraft_doc::cancel::check()?;
+    // Read before measuring: type the fonts change under as the copy opens is laid out again. A copy
+    // made before the installed fonts had been read is too ([`Session::poll_fonts`]): no count of
+    // changes gets to `u64::MAX`.
+    doc.type_measured.set(if meta.before_installed_fonts { u64::MAX } else { super::fonts::generation() });
     doc.unresolved_fonts.clone_from(&meta.unresolved_fonts);
     Session::resolve_fonts_if_read(&mut doc);
     let (fonts, looked, font_notes) =
@@ -2315,7 +2329,8 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
     ))
 }
 
-fn restore(s: &mut Session, p: &Value) -> Result<Value> {
+/// `file.recovery.restore`.
+pub(crate) fn restore(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "file.recovery.restore";
     let store = need_store(s, C)?;
     let one = str_param(p, "file").is_some();

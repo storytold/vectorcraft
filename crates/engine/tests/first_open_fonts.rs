@@ -220,7 +220,7 @@ fn a_file_opened_during_the_font_scan_is_laid_out_again_when_the_scan_ends() {
 }
 
 /// What edits, saves, exports or prints type waits for the installed fonts; opening, closing,
-/// selecting and reading do not.
+/// selecting, reading and recovery copies do not.
 #[test]
 fn commands_that_edit_or_write_type_wait_for_the_installed_fonts() {
     for id in [
@@ -238,7 +238,11 @@ fn commands_that_edit_or_write_type_wait_for_the_installed_fonts() {
     ] {
         assert!(waits_for_fonts(id), "{id}");
     }
-    for id in ["document.open", "file.new", "file.close", "select.all", "document.info"] {
+    for id in ["document.open", "file.new", "file.close", "file.recovery.save", "select.all", "document.info"] {
         assert!(!waits_for_fonts(id), "{id}");
+    }
+    // The window's own commands that write or copy out what depends on the fonts.
+    for id in ["docInfo.save", "ui.cssProperties.copySelected"] {
+        assert!(vectorcraft_engine::writes_artwork(id), "{id}");
     }
 }

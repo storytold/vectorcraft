@@ -113,6 +113,19 @@ fn files_show_during_the_font_scan_and_missing_fonts_are_asked_about_after_it() 
     assert_eq!(copies(&store), 1);
     recovery::frame(&mut edited, 121.0);
     assert_eq!(copies(&store), 1, "the document with type still waits");
+    // A scan that takes longer than a round holds no copy back for more than one.
+    let (mut stalled, late) = with_modified_documents();
+    recovery::tick(&mut stalled, 0.0);
+    assert_eq!(recovery::tick(&mut stalled, 120.0), 1);
+    assert_eq!(recovery::tick(&mut stalled, 240.0), 1, "the document with type has waited a round");
+    assert_eq!(copies(&late), 2);
+    Arc::make_mut(&mut stalled.session.doc_mut().unwrap().doc).metadata.modified = Some(2);
+    assert_eq!(recovery::tick(&mut stalled, 360.0), 1, "nor does it wait again once it has changed");
+    // Its copy, found gone, is written again without waiting.
+    let gone: Vec<String> = late.list().unwrap().into_iter().filter(|name| name.ends_with(".vectorcraft") || name.ends_with(".json")).collect();
+    gone.iter().for_each(|name| late.remove(name).unwrap());
+    recovery::frame(&mut stalled, 420.0);
+    assert_eq!(copies(&late), 2, "both copies are back");
     // An app that closes now copies both: there is no later round.
     let (mut closing, left) = with_modified_documents();
     Arc::make_mut(&mut closing.session.doc_mut().unwrap().doc).unresolved_fonts = vec![(FAMILY.into(), "Regular".into())];
@@ -120,6 +133,12 @@ fn files_show_during_the_font_scan_and_missing_fonts_are_asked_about_after_it() 
     assert_eq!(copies(&left), 2);
     let listed = |name: &String| name.ends_with(".json") && String::from_utf8_lossy(&left.read(name).unwrap()).contains("unresolved_fonts");
     assert_eq!(left.list().unwrap().iter().filter(|name| listed(name)).count(), 1, "the names still to be looked up go with the copy");
+    // So does one whose window loses its graphics.
+    let (mut unseen, kept) = with_modified_documents();
+    assert!(unseen.graphics_lost("test"), "every modified document has a copy");
+    assert_eq!(copies(&kept), 2);
+    let marked = |name: &String| name.ends_with(".json") && String::from_utf8_lossy(&kept.read(name).unwrap()).contains("before_installed_fonts");
+    assert_eq!(kept.list().unwrap().iter().filter(|name| marked(name)).count(), 1, "the copy with type is laid out again when it is restored");
     assert!(!db.installed_fonts_ready(), "a recovery copy waited for the scan");
 
     drop(held);
