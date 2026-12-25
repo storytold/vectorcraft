@@ -10,6 +10,7 @@
 //! as 3D assets (`assets.add3D`) and shows that panel with their assets selected.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use craft::behavior::EditEvents;
@@ -25,7 +26,9 @@ use craft::ui::tabs::{Tab, TabKind, TabStrip};
 use egui::Ui;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Effect, MaterialPreset, Node, NodeId, NodeKind};
-use vectorcraft_effects::{BEVEL_NAME, BEVEL_PROFILE, CLASSIC_EXTRUDE, CLASSIC_REVOLVE, EXTRUDE, INFLATE, THREE_D_TYPES, is_three_d};
+use vectorcraft_effects::{
+    BEVEL_NAME, BEVEL_PROFILE, CLASSIC_EXTRUDE, CLASSIC_REVOLVE, EXTRUDE, INFLATE, THREE_D_TYPES, default_params, is_three_d, merged_params,
+};
 
 use super::{Live, live_run};
 use crate::VectorcraftApp;
@@ -87,6 +90,9 @@ pub(crate) struct Model {
     before: Value,
     /// [`crate::state::UiState::status_sets`] when the gesture began: a live warning shown after it is the gesture's own.
     began_sets: u64,
+    /// Each object type's last settings, keyed by type (`plane`, `extrude`, …): switching types
+    /// drops the settings the new type doesn't take, so switching back seeds them again (#14013).
+    remembered: HashMap<String, Map<String, Value>>,
 }
 
 /// Whether a drag of one of the panel's controls is previewing a change: the canvas then draws
@@ -137,12 +143,44 @@ pub(crate) fn set_type(app: &mut VectorcraftApp, kind: &str) -> Result<(), Strin
         let key = "threeDType";
         return Err(format!("`{key}` must be one of {}", THREE_D_TYPES.map(|(k, _)| k).join(", ")));
     };
+    // Switching tabs forgets the settings only the old type takes: keep each type's last
+    // settings, and seed the new type with its own (#14013).
+    if let Some(t) = target(app)
+        && let Some(from) = type_of(&t.effect)
+        && from != kind
+        && let Some(remembered) = merged_params(&t.effect, &t.params).as_object().cloned()
+    {
+        app.three_d.remembered.insert(from.into(), remembered);
+    }
+    // Only the settings the new type takes seed the switch (a custom bevel's name and points go
+    // with `bevel`, as `effect.setParams` checks them); the lights stay with the conversion,
+    // which keeps the settings both types take.
+    let takes = default_params(effect).and_then(|v| v.as_object().cloned()).unwrap_or_default();
+    let seed: Map<String, Value> = app
+        .three_d
+        .remembered
+        .get(kind)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(k, _)| {
+            !["lights", LIGHT_COLOR].contains(&k.as_str())
+                && (takes.contains_key(k.as_str()) || ((k == BEVEL_NAME || k == BEVEL_PROFILE) && takes.contains_key("bevel")))
+        })
+        .collect();
     let steps: Vec<(&str, Value)> = app.session.active().map_or_else(Vec::new, |st| {
         st.selection
             .objects
             .iter()
             .filter_map(|id| st.doc.node(*id).map(|n| (id.0, find(n))))
             .map(|(id, t)| match t {
+                Some(t) if type_of(&t.effect).is_some_and(|from| from != kind) => {
+                    let mut step = json!({"ids": [id], "index": t.index, "item": t.item, "threeDType": kind});
+                    if !seed.is_empty() {
+                        step["params"] = Value::Object(seed.clone());
+                    }
+                    ("effect.setParams", step)
+                }
                 Some(t) => ("effect.setParams", json!({"ids": [id], "index": t.index, "item": t.item, "threeDType": kind})),
                 None => ("effect.apply", json!({"ids": [id], "effect": effect, "item": null})),
             })

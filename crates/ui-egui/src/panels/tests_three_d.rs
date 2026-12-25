@@ -118,6 +118,27 @@ fn an_object_type_applies_its_effect_then_changes_it_in_place() {
     assert_eq!(undo_len(&app), history);
 }
 
+/// #14013: switching object types remembers each type's settings. Extrude's depth and bevel
+/// come back after a round trip through Plane, as the shared rotation does.
+#[test]
+fn switching_object_types_remembers_each_types_settings() {
+    let mut app = app();
+    set_type(&mut app, "extrude").unwrap();
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"depth": 70.0, "bevel": "rounded", "rotationX": 15.0}})).unwrap();
+    let history = undo_len(&app);
+    set_type(&mut app, "plane").unwrap();
+    assert_eq!(effect(&app).0, "threeD.rotate");
+    assert_eq!(undo_len(&app), history + 1, "the switch is one undo step");
+    set_type(&mut app, "extrude").unwrap();
+    let (id, params) = effect(&app);
+    assert_eq!(id, "threeD.extrude");
+    assert_eq!(undo_len(&app), history + 2, "the switch back is one undo step");
+    let merged = vectorcraft_effects::merged_params(&id, &params);
+    assert_eq!(merged["depth"], json!(70.0), "extrude's depth comes back");
+    assert_eq!(merged["bevel"], json!("rounded"), "extrude's bevel comes back");
+    assert_eq!(merged["rotationX"], json!(15.0), "the shared rotation is kept");
+}
+
 /// The ids of the effects of objects `ids`, in order.
 fn effect_ids(app: &VectorcraftApp, ids: &[u64]) -> Vec<Vec<String>> {
     let st = app.session.active().unwrap();
