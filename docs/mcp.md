@@ -24745,6 +24745,11 @@ bounds nearer a gridline lands on it when that edge ends within a quarter cell o
 edge also lands only when it ends within a quarter cell of a gridline: a horizontal or vertical move can land only an
 edge on its own axis, and a 45° move lands the edge on the axis whose nonzero correction is smaller. When no edge on
 those axes is that close, the move does not snap. A perpendicular move does not snap.
+Once a `drag` event has followed the press, a drag with the `perspectiveSelection` or `perspectiveGrid` tool ends with
+the position, Shift and Alt of its `up` event: to copy, or to keep a constraint, give that event `mods` too, or set the
+call's top-level `mods`. An `up` event with the position, Shift and Alt of the last `drag` event keeps the edit on
+show, also when a key pressed since that `drag` (`1` to `5`, with or without Shift) changed it. Without a `drag` event
+the `up` is a click, wherever it is.
 `press_key` Escape during a move, a resize or a plane widget drag cancels it and puts the objects and the
 grid back. The arrow keys nudge a selection in perspective by the keyboard increment (`perspective.nudge`; Shift ×10,
 Ctrl/Cmd ÷10 (`fine`), Shift+Ctrl/Cmd one increment, Alt copies); Snap to Grid doesn't pull a nudge onto the gridlines. Object › Transform › Transform Again repeats the last perspective move or scale in plane space.
