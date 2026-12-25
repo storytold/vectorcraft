@@ -139,7 +139,7 @@ pages describe it.
   is saved with the effect. The status bar and the command result's `warning` field report when the shaded faces
   are drawn instead. The lighting follows the same lights as the shaded faces but in linear light, so lit
   areas differ from the shaded faces' colors. Ambient Light keeps its full range from 0 to 200%;
-  at 100% with no directional light, the image keeps the paint's colors.
+  at 100% with no directional light, the image in the Studio [environment](#environment) keeps the paint's colors.
 - Below them are the Object, Rotation and Lighting tabs of the effect's options dialog, with the same controls
   and ranges, showing the 3D effect of the first selected object (its own effects first, then those of its fills
   and strokes). A changed setting goes to the 3D effect of each selected object whose effect takes that setting;
@@ -223,7 +223,8 @@ glTF's `TEXCOORD_0` and USD's `primvars:st` (up from the bottom). A face with ma
 of its texture instead, laid out as the graphics are ([Graphics](#graphics)). So does a solid painted with a gradient or
 a pattern: its texture is that paint as it lies on the art before the 3D effect, and each corner's coordinates are the
 point of the art it is made from ([3D assets in mcp.md](mcp.md#3d-assets)). The side of an Extrude & Bevel or a Revolve
-that shows graphics has one color under them instead of the gradient or pattern. On the canvas, a gradient that was not placed
+that shows graphics has one color under them instead of the gradient or pattern. Some paints are exported in one color
+wherever they lie, such as a contour gradient or a gradient along or across a stroke; mcp.md lists them all. On the canvas, a gradient that was not placed
 by hand is fitted to each face instead. The files do not write the parts. A
 mesh whose lists do not match, or that holds a value that is not a number, stops the export with an error before any
 file is written.
@@ -602,6 +603,33 @@ the default light had (45° left of the eye and 45° up). Effects saved before (
 `lightAzimuth` and `lightElevation`; those are read as the Rotation, Height and side of the same direction, so the
 shading is exactly as before.
 
+### Environment
+
+Below Ambient Light, the Lighting tab of Revolve, Extrude & Bevel, Inflate and Rotate sets the surroundings the
+surface reflects. The environments, their names, the ranges and the defaults are VectorCraft's own. Every environment
+is computed; none is an image file. In the 3D and Materials panel the three settings stand in a frame of their own.
+
+| Option | |
+|---|---|
+| Environment | **Studio** (the default, a dim gray studio), **Studio Soft**, **Studio Contrast**, **Overcast**, **Sunset**, **Warehouse** or **Night**. |
+| Environment Rotation | −180° to 180°, default 0°: turns the environment about the page's vertical axis, counterclockwise seen from above, so what is on the right goes to the back. |
+| Environment Intensity | 0–200 %, default 100 %: the brightness of the reflections. |
+
+- The reflections scale with Ambient Light, so at 0 % Ambient Light the surface reflects no environment. The ambient
+  light on the paint itself stays even and neutral in every environment. While Ambient Light or Environment Intensity
+  is 0 %, the default material's shaded faces are drawn as in the default environment.
+- A low Roughness or a high Metallic ([Material properties](#material-properties)) shows the most of the environment. At
+  Roughness 1 and Metallic 0 the reflections are faint.
+- With the three default settings, only a material other than the default reflects the studio in the shaded faces. Any
+  other setting is reflected by every material while Ambient Light and Environment Intensity are both above 0 %.
+- Render Settings › Rendered draws Studio as even ambient light without reflections, at any rotation and intensity. It
+  reflects the other environments, and a metal then takes its ambient light from the reflections alone. When a material
+  with a Metallic above 0 has a metallic map, the image's ambient light on the paint is slightly dimmer,
+  most where the surface is seen at a grazing angle.
+- With Shading off the three settings are unavailable and draw nothing. Wireframe draws the same edges in every
+  environment. A lighting preset leaves the environment unchanged, and Reset all puts it back to the default.
+  Export 3D Object does not write it. The 3D (Classic) effects have none.
+
 ## Shadows
 
 The public [3D and Materials panel options](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/3d-materials-panel-options.html)
@@ -656,13 +684,14 @@ The 3D (Classic) effects have no material.
 
 These rules are VectorCraft's own:
 
-- The defaults are Roughness 1 and Metallic 0. With them the surface is drawn exactly as before Roughness and
-  Metallic existed.
+- The defaults are Roughness 1 and Metallic 0. With them and the default environment the surface is drawn exactly as
+  before Roughness and Metallic existed.
 - Any other material is shaded with the metallic-roughness BRDF of
   [glTF 2.0](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html) (Appendix B) for each
-  light, and with the split-sum approximation of the same BRDF for a gray studio environment, scaled by Ambient
-  Light. A lower Roughness makes a smaller, brighter highlight. A higher Metallic tints the reflected light with
-  the paint and takes away the diffuse light, so a metal of Metallic 1 shows only reflected light.
+  light, and with the split-sum approximation of the same BRDF for the effect's [environment](#environment), scaled by
+  Ambient Light. An environment other than the default shades the default material this way too while Ambient Light and
+  Environment Intensity are both above 0 %. A lower Roughness makes a smaller, brighter highlight. A higher Metallic tints the reflected light with the paint and takes
+  away the diffuse light, so a metal of Metallic 1 shows only reflected light.
 - The light the surface reflects is screened over each face as a vector gradient ramp (one gray ramp, or one ramp
   per color channel under colored lights). The paint itself is shaded in RGB, as under colored lights. On a
   bevel whose bands turn by less than 60 degrees, the highlight takes the normals the bands share at their edges,
@@ -924,15 +953,19 @@ is VectorCraft's own.
 - Export 3D Object writes each mapped surface as a mesh (in glTF, a primitive of the object's one mesh) with a texture of
   the surface laid out flat, without lighting, so Shade Artwork does not change the file.
   With Invisible Geometry it writes the mapped surfaces alone, clear around the
-  art ([3D assets in mcp.md](mcp.md#3d-assets)).
-- The canvas, exports, printing and **Object › Expand Appearance** draw the mapped art the same way. Renaming a symbol
+  art ([3D assets in mcp.md](mcp.md#3d-assets)). The file holds every surface, so the art on surfaces that the view hides
+  counts toward the export's limits below too. The file can then leave out art that the canvas draws, with a warning. With Invisible
+  Geometry it does not write the faces in place of that art, and an object with nothing left to write is refused.
+- The canvas, picture and page exports, printing and **Object › Expand Appearance** draw the mapped art the same way. Renaming a symbol
   renames it in the maps, copying the object to another document brings the symbols its maps use, and Select All
   Unused counts a symbol a map uses as used.
 - A map's art follows the rules and limits of a graphic's art ([Graphics](#graphics)). An object takes up to 64 maps,
   and its maps share the 400,000 path elements of one 3D effect's graphics; past that limit the object draws without
   its mapped art. The art of the maps on walls, bevels and Revolve's side, at each map's scale and with its curves cut
-  into straight pieces, may also take at most 400,000 points together, and commands refuse art past it. The limits and the shading of the mapped art are
-  VectorCraft's own.
+  into straight pieces, may also take at most 400,000 points together, and commands refuse art past it. Export 3D Object
+  counts them apart: 400,000 path elements for the maps on the caps together, 400,000 points for the maps on walls,
+  bevels and Revolve's side together, and 400,000 path elements for each map there. The limits and the shading of the
+  mapped art are VectorCraft's own.
 
 ## Parameters (`effect.apply`, `effect.setParams`)
 
@@ -956,6 +989,10 @@ default), `wireframe` or `rendered`, with `quality` (`low`, `medium` or `high`, 
 (`null`, the default, or 1..2400 ppi) and `background` (`transparent`, the default, or `white`). A `render` that is
 not an object, another key, another value, and `render` on the 3D (Classic) effects are rejected before editing; a
 file whose `render` breaks these rules draws the shaded faces.
+All four take `environment` (`studio`, the default, `studioSoft`, `studioContrast`, `overcast`, `sunset`, `warehouse`
+or `night`), `environmentRotation` (-180..180 degrees, 0) and `environmentIntensity` (0..200%, 100)
+([Environment](#environment)). Another name, a value out of range or of another type, and any of them on the 3D
+(Classic) effects are rejected before editing; a loaded file's value that breaks these rules is read as its default.
 All four take `material` ([Material properties](#material-properties)): an object with `roughness` (0..1, default
 1) and `metallic` (0..1, default 0); a key left out takes its default. A `material` that is not an object, another
 key, a value that is not a number from 0 to 1, and `material` on the 3D (Classic) effects are rejected before

@@ -33,10 +33,17 @@ pub use symbols::is_symbol_set;
 /// The Symbols panel's current symbol, as `symbol.list` answers it.
 pub use symbols::current_symbol;
 
+/// Whether Reset Symbol Instance changes an instance, and the symbol of the nested symbol instance
+/// selected with Direct Selection.
+pub use variants::{instance_changed, picked_nested_symbol};
+
 mod brushes;
 mod dynamic;
 mod symbolism;
 mod symbols;
+mod variants;
+
+pub(crate) use variants::{derive_variants, drop_unused_variants, refresh_symbol_variants};
 
 pub(crate) use brushes::{apply_brush, frame_marker, referenced_brush_names, stroke_paint};
 use brushes::{
@@ -45,7 +52,7 @@ use brushes::{
 };
 pub use brushes::{brush_targets, drawn_brush};
 pub(super) use brushes::{delete_unused_brushes, used_brush_art};
-pub(crate) use dynamic::{edit_part, fit_parts, part_only, selected_part};
+pub(crate) use dynamic::{edit_part, fit_parts, part_only, selected_paint_part, selected_part};
 use dynamic::{symbol_instance_reset, symbol_instance_select_part, symbol_instance_set_appearance};
 pub(crate) use symbolism::record_set_density;
 use symbolism::symbol_set_density;
@@ -240,7 +247,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Symbol Options…",
             [],
             None,
-            "{name?, newName?, registration?: 0..8, exportType?: movieClip|graphic, nineSlice?: bool, nineSliceGuides?: array, type?: static|dynamic, alignToPixelGrid?: bool} rename a symbol (its instances, inline graphics in type, and the graphics and Map Art maps on 3D objects and type paths follow the new name, also in the art of symbols, patterns, graph designs, brushes and opacity masks and in graphic styles; the areas of a Repeater's template that an unnamed instance fills by the symbol's name take the new name too, or, when another repeated object has the old name, or another repeated object or area has the new one, they keep their name and the instance takes the old name as its object name) and/or set Symbol Options › Registration, Export Type, 9-slice guides (nineSliceGuides [left, top, right, bottom] fractions in from each edge, each -16..16, with left + right < 1 and top + bottom < 1), Symbol Type (a dynamic symbol's instances may change the appearance of objects in its art and stay linked; making it static drops those changes) and Align to Pixel Grid (on: the horizontal and vertical straight segments of the paths in the symbol's art snap to whole points, or half points for an odd centered stroke, at the symbol's natural size, its stroke weights of 1 point or more become whole points, and every instance placed at that size, reflected across one axis or not, moves to whole points and goes back to them after each move; a scaled, rotated (a half turn included) or sheared instance, and an instance in another symbol's art, is left where it is; the art snaps again after it is edited); values the symbol already has, newName included, change nothing and add no undo step; default name: current → {name, registration, exportType, nineSlice, type, alignToPixelGrid}",
+            "{name?, newName?, registration?: 0..8, exportType?: movieClip|graphic, nineSlice?: bool, nineSliceGuides?: array, type?: static|dynamic, alignToPixelGrid?: bool} rename a symbol (its instances, inline graphics in type, and the graphics and Map Art maps on 3D objects and type paths follow the new name, also in the art of symbols, patterns, graph designs, brushes and opacity masks and in graphic styles; the areas of a Repeater's template that an unnamed instance fills by the symbol's name take the new name too, or, when another repeated object has the old name, or another repeated object or area has the new one, they keep their name and the instance takes the old name as its object name) and/or set Symbol Options › Registration, Export Type, 9-slice guides (nineSliceGuides [left, top, right, bottom] fractions in from each edge, each -16..16, with left + right < 1 and top + bottom < 1), Symbol Type (a dynamic symbol's instances may change the appearance of objects in its art, replace its nested symbols and stay linked; making it static drops those changes) and Align to Pixel Grid (on: the horizontal and vertical straight segments of the paths in the symbol's art snap to whole points, or half points for an odd centered stroke, at the symbol's natural size, its stroke weights of 1 point or more become whole points, and every instance placed at that size, reflected across one axis or not, moves to whole points and goes back to them after each move; a scaled, rotated (a half turn included) or sheared instance, and an instance in another symbol's art, is left where it is; the art snaps again after it is edited); values the symbol already has, newName included, change nothing and add no undo step; default name: current → {name, registration, exportType, nineSlice, type, alignToPixelGrid}",
             has_doc,
             symbol_options
         ),
@@ -304,7 +311,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Symbol",
             [],
             None,
-            "{name, ids?|id?} swap the symbol of the selected instances (an instance given a different symbol drops its appearance changes; one given its own symbol keeps them; when every instance already shows the symbol, nothing changes and no undo step is recorded) → {ids}",
+            "{name, ids?|id?, path?: [i…] (as symbol.instance.setAppearance)} swap the symbol of the selected instances (an instance given a different symbol drops its appearance changes and nested replacements; one given its own symbol keeps them; when every instance already shows the symbol, nothing changes and no undo step is recorded). With `path`, or without ids, id and path while symbol.instance.selectPart has selected a symbol instance nested in a dynamic symbol instance's art: replace that nested instance by symbol `name`, for these instances only, at the new symbol's own size in the nested instance's place, rotation and scale; each stays linked, so editing the dynamic symbol reshapes it and keeps the replacement, the name of the nested instance's own symbol takes the replacement back, and so does symbol.instance.reset; refused, with nothing changed, for a static symbol, a path that names no symbol instance directly in the symbol's art or its groups, and a symbol that is or holds the dynamic symbol → {ids}",
             has_selection,
             symbol_replace
         ),
@@ -322,7 +329,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Symbol Instance Part",
             [],
             None,
-            "{id, path: [i…] (as symbol.instance.setAppearance)} select one path, compound path or type object of a dynamic symbol instance's art, as a Direct Selection click on it does: the instance is selected alone, and until the selection changes paint.setFill and paint.setStroke (solid, none, gradient or pattern), transparency.set with opacity and/or blend, paint.invert and paint.complement on a solid color (without ids, id or item; type whose characters differ in color is refused) and appearance.copyFrom (the Eyedropper, without ids, reverse or append; options that pick up neither color are refused; a gradient or pattern fill or stroke is taken) change that object for this instance only; attributes.set without ids or id changes the instance's imageMap, url and note; the gradient annotator commands, isolate/knockout on transparency.set, overprint and showCenter on attributes.set, object.group, edit.cut and edit.clear among the commands that change the selected objects without ids are refused; edit.copy copies the instance whole, and selection exports, artboard.fitToSelection, object.liquify, object.isolate, library.add and select.save use the instance (docs/mcp.md); selectPart itself is refused for a static symbol, a path naming no object, a group, image or other kind of object, a hidden, locked or template object or one inside such a group, and a hidden or locked instance → {id, path}",
+            "{id, path: [i…] (as symbol.instance.setAppearance)} select one path, compound path, type object or nested symbol instance of a dynamic symbol instance's art, as a Direct Selection click on it does: the instance is selected alone, and until the selection changes paint.setFill and paint.setStroke (solid, none, gradient or pattern), transparency.set with opacity and/or blend, paint.invert and paint.complement on a solid color (without ids, id or item; type whose characters differ in color is refused) and appearance.copyFrom (the Eyedropper, without ids, reverse or append; options that pick up neither color are refused; a gradient or pattern fill or stroke is taken) change that object for this instance only (a nested symbol instance takes transparency.set alone of these, and symbol.replace replaces it); attributes.set without ids or id changes the instance's imageMap, url and note; the gradient annotator commands, isolate/knockout on transparency.set, overprint and showCenter on attributes.set, object.group, edit.cut and edit.clear among the commands that change the selected objects without ids are refused; edit.copy copies the instance whole, and selection exports, artboard.fitToSelection, object.liquify, object.isolate, library.add and select.save use the instance (docs/mcp.md); selectPart itself is refused for a static symbol, a path naming no object, a group, image or other kind of object, a hidden, locked or template object or one inside such a group, and a hidden or locked instance → {id, path}",
             has_doc,
             symbol_instance_select_part
         ),
@@ -331,7 +338,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reset Symbol Instance",
             [],
             None,
-            "{ids?|id?} drop the selected dynamic symbol instances' own appearance changes, so they show the symbol's appearance again → {ids: the instances that had changes}",
+            "{ids?|id?} drop the selected dynamic symbol instances' own appearance changes and the replacements of their nested symbols (symbol.replace), so they show the symbol as it is again; without ids or id, refused while an object of an instance's art is selected (symbol.instance.selectPart), as a nested instance still is after symbol.replace → {ids: the instances that had changes}",
             has_selection,
             symbol_instance_reset
         ),

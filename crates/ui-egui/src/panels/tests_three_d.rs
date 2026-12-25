@@ -2036,6 +2036,8 @@ fn the_lighting_page_keeps_its_controls_inside_a_narrow_panel() {
         ("Height", Role::SPIN_BUTTON),
         ("Softness", Role::SPIN_BUTTON),
         ("Ambient Light", Role::SPIN_BUTTON),
+        ("Environment Rotation", Role::SPIN_BUTTON),
+        ("Environment Intensity", Role::SPIN_BUTTON),
     ];
     for (name, role) in named {
         let rect = *rects(&fixture, name, role).first().unwrap_or_else(|| panic!("the panel shows {name}"));

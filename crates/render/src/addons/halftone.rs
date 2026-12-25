@@ -348,7 +348,8 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
 /// The painted bounds that `object`, an object without its Vector Halftone effect, is sampled over:
 /// [`read`] samples it as an export draws it, so it is measured that way on screen too. The guides
 /// and template layers in it count in every view: the cells of the dots are laid out over the same
-/// area whether or not the view hides them.
+/// area whether or not the view hides them. Brush art counts too in a measurement that leaves it out
+/// ([`crate::brush_fx::without_brush_art`]), as the dots are made from it.
 pub(crate) fn source_bounds(doc: &Document, object: &Node) -> Option<Rect> {
     let at = std::ptr::from_ref(doc) as usize;
     let kept = SOURCES.with_borrow(|s| s.kept.iter().find(|(d, n, _)| *d == at && n.id == object.id && n == object).map(|(.., b)| *b));
@@ -360,7 +361,7 @@ pub(crate) fn source_bounds(doc: &Document, object: &Node) -> Option<Rect> {
     MEASURED.with(|c| c.set(c.get() + 1));
     let _export = crate::placed_document::LayerMode::EXPORT.enter();
     let _all = crate::view_items::ViewItems::measure_all();
-    let b = crate::drawn_bounds(doc, object);
+    let b = crate::brush_fx::with_brush_art(|| crate::drawn_bounds(doc, object));
     SOURCES.with_borrow_mut(|s| {
         if s.kept.len() == MOST_SOURCES {
             s.kept.pop_front();
@@ -410,8 +411,13 @@ impl Drop for WithinSource {
     }
 }
 
-/// [`drafted_art`] made: `n` sampled, its dots built and its white strokes put around them.
+/// [`drafted_art`] made: `n` sampled, its dots built and its white strokes put around them. The dots
+/// are of all `n` draws, for a measurement without brush art too: the art is kept.
 fn make(doc: &Document, n: &Node, ht: &Halftone, draft: bool) -> Option<Node> {
+    crate::brush_fx::with_brush_art(|| make_dots(doc, n, ht, draft))
+}
+
+fn make_dots(doc: &Document, n: &Node, ht: &Halftone, draft: bool) -> Option<Node> {
     #[cfg(test)]
     SAMPLED.with(|c| c.set(c.get() + 1));
     let (object, mut group) = split(n);

@@ -1,5 +1,6 @@
 use super::bounds::drawn_bounds;
-use super::{Affine, AppearanceItem, Effect, Frame, Node, NodeKind, RasterFx, Rect, SymbolBoxes, Vec2, effects};
+use super::brush_reach::brush_art_bounds_before_raster;
+use super::{Affine, AppearanceItem, Effect, Frame, Node, NodeKind, Rect, SymbolBoxes, Vec2, effects};
 
 fn visible(effects: &[Effect]) -> bool {
     effects.iter().any(|e| e.visible)
@@ -139,6 +140,20 @@ pub(crate) fn has_object_fx(n: &Node) -> bool {
     object_fx(n, true)
 }
 
+/// Does the measure of `n` keep the hidden objects, guides and template layers in it, which its own
+/// effects read? That of a Shaper group does, and that of an object with a visible geometry,
+/// Pathfinder, Crop Marks or 3D effect, or with a visible effect on one of its own visible fills or
+/// strokes.
+pub(crate) fn keeps_undrawn(n: &Node) -> bool {
+    n.extras().shaper.is_some()
+        || effects::has_geometry(&n.appearance.effects)
+        || effects::has_pathfinder(n)
+        || effects::has_crop_marks(n)
+        || effects::has_revolve(n)
+        || effects::has_solid(n)
+        || n.appearance.items.iter().any(|i| i.visible() && visible(i.effects()))
+}
+
 /// The alternate-art dispatches other than a group or layer's own container appearance.
 pub(super) fn has_non_container_art_fx(n: &Node) -> bool {
     object_fx(n, false)
@@ -209,10 +224,10 @@ pub(super) fn reads_outside(n: &Node) -> bool {
     reads
 }
 
-/// The [`Content::bounds`] of `n` under raster effects `rfx`: its [`drawn_bounds`] when `rfx`
-/// holds a Rasterize.
-pub(super) fn rasterize_bounds(symbols: &SymbolBoxes, n: &Node, rfx: &[RasterFx]) -> Option<Rect> {
-    rfx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(_))).then(|| drawn_bounds(symbols, n)).flatten()
+/// The [`Content::bounds`] of `n`, drawn through its art, under a Rasterize effect: its
+/// [`drawn_bounds`] and the brush art of the objects in it.
+pub(super) fn rasterize_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    craft_geom::union_opt(drawn_bounds(symbols, n), brush_art_bounds_before_raster(symbols, n))
 }
 
 /// `f` with the content moved by (`dx`, `dy`) document units (a shadow's offset), as an exact

@@ -239,7 +239,7 @@ fn library(ui: &mut Ui, data: &Data, apply: bool, picked: &mut Option<String>) -
     // the contents File › Revert brings back, has a graphic of the same name.
     let (uid, reverts) = source_drawing.unwrap_or_default();
     let key = |name: &str| SymbolKey { doc: uid, reverts, name: name.to_string() };
-    let graphics: Vec<SymbolKey> = doc.symbols.iter().map(|s| key(&s.name)).collect();
+    let graphics: Vec<SymbolKey> = doc.listed_symbols().map(|s| key(&s.name)).collect();
     let keys = crate::panels::symbols::document_symbols(&doc, data.revision);
     let source = keyed(&graphics[..], SymbolKey::clone).with_text(|graphic| Cow::Borrowed(graphic.name.as_str()));
     let drop_art = DropAction::<PanelDrag>::new(move |drag| source_drawing.is_some_and(|(uid, reverts)| drag.artwork_for(uid, reverts).is_some()));
