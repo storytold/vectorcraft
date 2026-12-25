@@ -894,6 +894,8 @@ struct Reader<'a> {
     defs_only: bool,
     /// The text objects read with a Warp ([`super::envelope::WarpedType`]).
     warped_type: Vec<super::envelope::WarpedLook>,
+    /// The place of each of `warped_type`, by its slot's id.
+    warped_slots: HashMap<NodeId, usize>,
     /// The text objects whose style has dashes aligned to corners, no more than there were checks
     /// left for ([`super::envelope::WarpedType::settle_dashed`]).
     dashed_type: Vec<super::envelope::DashedLook>,
@@ -1298,6 +1300,7 @@ impl<'a> Reader<'a> {
             symbol_pdfs: art::SymbolPdfs::default(),
             defs_only: false,
             warped_type: Vec::new(),
+            warped_slots: HashMap::new(),
             dashed_type: Vec::new(),
             typed_envelopes: Vec::new(),
             envelopes_drawn: Vec::new(),
