@@ -13,7 +13,7 @@ use craft_geom::{FillRule, PathData, Rect, SubPath};
 use craft_pathops as po;
 use vectorcraft_doc::{Appearance, AppearanceItem, BlendSpacing, Document, FillLayer, Node, NodeKind, RepeatKind};
 
-use super::{MAX_MEMBERS, Profile, Room, Scope, carried, is_container, members_apart, mesh_paint, profile, region, solid_paints};
+use super::{MAX_MEMBERS, Profile, Room, Scope, bent_type, carried, is_container, members_apart, mesh_paint, profile, region, solid_paints};
 use crate::{GeomContext, is_geometry, is_pathfinder};
 
 /// The deepest nesting of objects that [`resolves`] takes resolved for one 3D effect.
@@ -158,7 +158,17 @@ pub(super) fn resolve_placed<'a>(doc: Option<&Document>, n: &'a Node, label: &st
     Ok(mesh_paint::settled(&resolved).map_or(resolved, Cow::Owned))
 }
 
+/// [`resolve_for`], with the gradients of art a clipping path cuts placed before the cut when `place`
+/// is set. Type in it that an envelope has bent is joined into one object first
+/// ([`bent_type::joined`]), as [`Resolver::content`] joins the type that the envelopes in it bend.
 fn resolve_with<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Option<Fx<'_>>, place: bool) -> Result<Cow<'a, Node>, String> {
+    match bent_type::joined(n) {
+        Some(joined) => resolve_plain(doc, &joined, label, fx, place).map(|art| Cow::Owned(art.into_owned())),
+        None => resolve_plain(doc, n, label, fx, place),
+    }
+}
+
+fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Option<Fx<'_>>, place: bool) -> Result<Cow<'a, Node>, String> {
     if !needs(n) {
         return Ok(without_originals(n));
     }
@@ -330,7 +340,9 @@ impl Resolver<'_> {
     }
 
     /// The art `n`, an object that [`resolves`] takes or a group holding one, shows, as the members
-    /// of a plain group.
+    /// of a plain group. Type that an envelope bends is one object in it ([`bent_type::joined`]). The
+    /// copies of a blend and of a repeat hold their envelopes as they are, and each is bent when it is
+    /// listed.
     fn content(&mut self, n: &Node, depth: usize) -> Result<Vec<Arc<Node>>, String> {
         let label = self.label;
         if depth > MAX_DEPTH {
@@ -390,7 +402,8 @@ impl Resolver<'_> {
                 let mut left = MAX_WORK.saturating_sub(self.work);
                 let art = crate::live::expand_live_charged(self.doc, n, &mut left);
                 self.work = MAX_WORK - left;
-                let art: Vec<Arc<Node>> = art.ok_or_else(|| self.too_much_work())?.into_iter().map(Arc::new).collect();
+                let art = art.ok_or_else(|| self.too_much_work())?.into_iter();
+                let art: Vec<Arc<Node>> = art.map(|n| Arc::new(bent_type::joined(&n).unwrap_or(n))).collect();
                 Ok(self.list(&art, depth + 1)?.0)
             }
             _ if n.clips() => {

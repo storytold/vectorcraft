@@ -10,6 +10,7 @@ use std::cell::OnceCell;
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect, Vec2};
+use vectorcraft_doc::image_quad::{Density, max_stretch};
 use vectorcraft_doc::live::{self, Hooks, Outliner};
 use vectorcraft_doc::placed_document::{FileArt, rebase_materialized_art};
 use vectorcraft_doc::{Document, Node, NodeKind};
@@ -76,10 +77,13 @@ pub(crate) fn outline_object_within(doc: Option<&Document>, n: &Node, fits: Opti
 }
 
 /// Bake the geometry effects of a clipping member, marked as a clipping path or not, while keeping
-/// its paints and clipping geometry.
+/// its paints and clipping geometry. An image or gradient mesh with geometry effects becomes one path
+/// of its reshaped region; an image with a fill or stroke of its own that paints a shape
+/// ([`crate::has_item_geometry`]) stays an image, as that path would not paint it.
 pub(crate) fn bake_clip_appearance(n: &Node) -> Option<Node> {
     match n.kind {
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => crate::clip::with_clip_effects_applied(n),
+        NodeKind::Image(_) | NodeKind::Mesh(_) if !crate::has_item_geometry(n) => crate::clip::with_clip_effects_applied(n),
         _ => None,
     }
 }
@@ -96,7 +100,8 @@ pub(crate) fn separate_type_paint(n: &Node) -> Option<Node> {
 /// path, the art gives the region the canvas clips to: type as its glyphs alone, with the width of
 /// its strokes for an Outline Stroke effect ([`crate::reshape::clipping_glyph_region`]), strokes and
 /// pattern fills left as paint, placed documents as their frames, and symbol instances, which add
-/// nothing to it, as they are.
+/// nothing to it, as they are. The patterns and unlinked masks of the instances' art are rebased to
+/// `origin` ([`rebase_materialized_art`]).
 fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> R) -> R {
     // Envelopes map type from its glyphs here too, without an engine session.
     vectorcraft_text::register_envelope_ink();
@@ -110,9 +115,9 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
     let tiles = |name: &str, xf: Affine, region: Rect| {
         let doc = doc?;
         let def = doc.pattern(name)?;
-        let slices = crate::placed::TileSlices::new(doc, def, xf, origin);
+        let slices = crate::placed::TileSlices::new(doc, def, xf);
         let tiles = def.instances_in_for_warp(xf, region)?;
-        Some(tiles.into_iter().map(|t| slices.cut(&t).unwrap_or(t)).collect())
+        Some(tiles.into_iter().map(|t| slices.cut(&t, Affine::translate(-origin)).unwrap_or(t)).collect())
     };
     let appearance = |n: &Node| bake_appearance(doc, n);
     let type_appearance = |n: &Node| bake_type_appearance(doc, n);
@@ -230,6 +235,10 @@ pub fn expanded_clipping_live_group(doc: &Document, n: &Node, frame_placed: bool
     let free = (0..=used.len()).find(|i| !used.contains(i)).unwrap_or_default();
     let prefix = format!("{KEPT}{free}:");
     let appearance = |n: &Node| {
+        // The shapes an image's own fills and strokes paint would add to the region its frame gives.
+        if matches!(n.kind, NodeKind::Image(_)) && crate::has_item_geometry(n) {
+            return None;
+        }
         let mut instances = false;
         // Only 3D effects draw the art of the instances in their object.
         if crate::has_solid(n) || crate::has_revolve(n) {
@@ -290,10 +299,44 @@ pub fn expand_live_deep(doc: Option<&Document>, n: &Node) -> Node {
     with_hooks(doc, Vec2::ZERO, |h| live::expand_deep_hooks(n, h))
 }
 
-/// [`expand_live_deep`], with the groups that hold the copies of distorted Repeaters marked
+/// [`expand_live_deep`] for a writer that draws the art under `placed` (in an instance or a
+/// pattern's tile that scales it): the distorted images in it are cut as finely on the page as
+/// ones placed directly.
+pub fn expand_live_deep_placed(doc: &Document, n: &Node, placed: Affine) -> Node {
+    for_page(placed, 1, |density| with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_deep_hooks(n, Hooks { density, ..h })))
+}
+
+/// [`expand_live_deep_placed`], with the groups that hold the copies of distorted Repeaters marked
 /// ([`vectorcraft_doc::NodeExtras::repeater_copies`]).
-pub(crate) fn expand_live_deep_marked(doc: &Document, n: &Node) -> Node {
-    with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_deep_hooks(n, Hooks { mark_repeater_copies: true, ..h }))
+pub(crate) fn expand_live_deep_marked(doc: &Document, n: &Node, placed: Affine) -> Node {
+    for_page(placed, 1, |density| {
+        with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_deep_hooks(n, Hooks { mark_repeater_copies: true, density, ..h }))
+    })
+}
+
+/// The art `expand` makes, with images cut as finely as art drawn on the page under `placed` needs.
+/// When that many pieces do not fit the budget of an evaluation, which then leaves art out, or the art
+/// takes more than one part in `share` of what is left of a budget the caller set, the images are cut
+/// as in art of its own size instead. That budget is then charged for that art only. Where it leaves
+/// nothing out, what the finer cut left out is not counted ([`live::generation_refusals`]).
+fn for_page(placed: Affine, share: usize, expand: impl Fn(Option<Density>) -> Node) -> Node {
+    let density = Density::page_at(max_stretch(placed));
+    let (before, left) = (live::generation_refusals(), live::generation_left());
+    let art = expand(Some(density));
+    if density.tolerance >= Density::PAGE.tolerance {
+        return art;
+    }
+    let refused = live::generation_refusals();
+    let (all, after) = (left.unwrap_or(0), live::generation_left().unwrap_or(0));
+    if refused == before && after >= all - all / share {
+        return art;
+    }
+    live::restore_generation(left);
+    let coarse = expand(Some(Density::PAGE));
+    if live::generation_refusals() == refused {
+        live::forget_generation_refusals(before);
+    }
+    coarse
 }
 
 /// Recursively evaluate live objects for drawing, checking only drawn appearance when outlines must be complete.
@@ -301,16 +344,20 @@ pub fn expand_live_deep_for_drawing(doc: Option<&Document>, n: &Node) -> Node {
     with_drawing_hooks(doc, |h| live::expand_deep_hooks(n, h))
 }
 
-/// Evaluate live objects for a writer that draws mounted placements rebased to `origin`.
-pub fn expand_live_deep_mounted(doc: &Document, n: &Node, origin: Vec2) -> Node {
-    with_hooks(Some(doc), origin, |h| live::expand_deep_mounted_hooks(n, h))
+/// Evaluate live objects for a writer that draws mounted placements rebased to `origin`, under
+/// `placed` as [`expand_live_deep_placed`] does. Images cut finely leave three quarters of the budget
+/// around the caller, which the writer charges for the mounted placements when it draws them.
+pub fn expand_live_deep_mounted(doc: &Document, n: &Node, origin: Vec2, placed: Affine) -> Node {
+    for_page(placed, 4, |density| with_hooks(Some(doc), origin, |h| live::expand_deep_mounted_hooks(n, Hooks { density, ..h })))
 }
 
 /// [`expand_live_deep_mounted`] for blend object `n` whose steps knock each other out: its group
 /// has [`vectorcraft_doc::Knockout::On`] where that shows, and each live object in the steps is one
 /// element ([`Hooks::in_knockout`]).
-pub fn expand_knockout_blend_mounted(doc: &Document, n: &Node, origin: Vec2) -> Node {
-    with_hooks(Some(doc), origin, |h| live::expand_deep_mounted_hooks(n, Hooks { in_knockout: Some(true), ..h }))
+pub fn expand_knockout_blend_mounted(doc: &Document, n: &Node, origin: Vec2, placed: Affine) -> Node {
+    for_page(placed, 4, |density| {
+        with_hooks(Some(doc), origin, |h| live::expand_deep_mounted_hooks(n, Hooks { in_knockout: Some(true), density, ..h }))
+    })
 }
 
 #[cfg(test)]
@@ -673,6 +720,106 @@ mod tests {
         }
     }
 
+    /// In art drawn ten times its size, the pieces of a distorted image overlap by as much on the
+    /// page as those of an image placed directly, so by a tenth of it in the art, and an image in
+    /// a group does too.
+    #[test]
+    fn a_distorted_image_in_enlarged_art_is_cut_for_the_page() {
+        let image = ImageObject {
+            key: "photo".into(),
+            width: 100,
+            height: 100,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut image = Node::new(NodeId(1), NodeKind::Image(Box::new(image)));
+        let corners = [(40.0, 0.0), (60.0, 0.0), (100.0, 100.0), (0.0, 100.0)].map(|(x, y)| craft_geom::Point::new(x, y));
+        image.set_image_corners(corners).unwrap();
+        let group = Node::group(NodeId(2), vec![Arc::new(image.clone())]);
+        let doc = Document::new(100.0, 100.0);
+        // How far the clips of the pieces reach past the image's top edge, at y = 0.
+        let past = |n: &Node, placed: Affine| {
+            let mut top = 0.0_f64;
+            expand_live_deep_placed(&doc, n, placed).walk(&mut |c| {
+                if matches!(c.kind, NodeKind::Path { clipping: true, .. }) {
+                    top = top.min(c.geometric_bounds().unwrap().y0);
+                }
+            });
+            -top
+        };
+        for n in [&image, &group] {
+            let (page, enlarged) = (past(n, Affine::IDENTITY), past(n, Affine::scale(10.0)));
+            assert!(page > 0.3 && enlarged > 0.0 && enlarged < page / 5.0, "{page} pt, and {enlarged} pt in the art");
+        }
+    }
+
+    /// Images whose pieces do not all fit an evaluation at the size on the page are cut as in art
+    /// of its own size, which leaves no more art out.
+    #[test]
+    fn art_too_fine_for_one_evaluation_is_cut_coarser() {
+        // Art of one object for each cut whose evaluation leaves art out, and of two for the others.
+        let expanded = |scale: f64, refused: &dyn Fn(Density) -> bool| {
+            let before = live::generation_refusals();
+            let cut = |density: Option<Density>| {
+                let density = density.unwrap();
+                let partial = refused(density);
+                if partial {
+                    live::with_generation_budget(0, || assert!(!live::charge_generated(1)));
+                }
+                let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, density.min_cell)), Appearance::default());
+                Node::group(NodeId(2), (0..if partial { 1 } else { 2 }).map(|_| Arc::new(square.clone())).collect())
+            };
+            let art = for_page(Affine::scale(scale), 1, cut);
+            let children = art.children().unwrap();
+            assert_eq!(live::generation_refusals() == before, children.len() == 2, "only art that is left out counts, at {scale}");
+            (children.len(), children[0].geometric_bounds().unwrap().height())
+        };
+        let fine = |d: Density| d.tolerance < Density::PAGE.tolerance;
+        assert_eq!(expanded(4.0, &|_| false), (2, 0.5), "cut for the page");
+        assert_eq!(expanded(4.0, &fine), (2, 2.0), "cut as in art of its own size");
+        assert_eq!(expanded(4.0, &|_| true), (1, 2.0), "no cut fits");
+        assert_eq!(expanded(1.0, &|_| true), (1, 2.0), "no finer cut to give up");
+    }
+
+    /// The coarser cut has all of the budget around it that the finer one started with, as in a PDF,
+    /// which evaluates live art inside a budget of its own.
+    #[test]
+    fn the_coarser_cut_fits_the_budget_the_finer_one_used_up() {
+        live::with_generation_budget(10, || {
+            let made = |pieces: usize| {
+                let cut = |density: Option<Density>| {
+                    let pieces = if density.unwrap().tolerance < Density::PAGE.tolerance { 20 } else { pieces };
+                    let kept = if live::charge_generated(pieces) { pieces } else { 1 };
+                    let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default());
+                    Node::group(NodeId(2), (0..kept).map(|_| Arc::new(square.clone())).collect())
+                };
+                for_page(Affine::scale(4.0), 1, cut).children().unwrap().len()
+            };
+            assert_eq!((made(6), live::generation_left()), (6, Some(4)));
+            assert_eq!((made(5), live::generation_left()), (1, Some(0)), "neither cut fits what is left");
+        });
+    }
+
+    /// A finer cut that takes more than its share of the budget around it makes way for the coarser
+    /// one, so that what is charged after it has room.
+    #[test]
+    fn the_finer_cut_takes_no_more_than_its_share_of_the_budget() {
+        for (share, fine, pieces) in [(1, 20, 20), (4, 5, 5), (4, 6, 2)] {
+            live::with_generation_budget(20, || {
+                let cut = |density: Option<Density>| {
+                    let pieces = if density.unwrap().tolerance < Density::PAGE.tolerance { fine } else { 2 };
+                    assert!(live::charge_generated(pieces));
+                    let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default());
+                    Node::group(NodeId(2), (0..pieces).map(|_| Arc::new(square.clone())).collect())
+                };
+                let art = for_page(Affine::scale(4.0), share, cut);
+                assert_eq!((art.children().unwrap().len(), live::generation_left()), (pieces, Some(20 - pieces)), "{fine} pieces of 1/{share}");
+            });
+        }
+    }
+
     /// An envelope of an instance draws its symbol's art whatever the visibility of the art's
     /// root, as the canvas draws the instance, and a hidden object inside the art stays out.
     #[test]
@@ -726,6 +873,46 @@ mod tests {
             let art = expand_live_deep(Some(doc), &off);
             assert_eq!(drawn(&art), drawn(&expand_live_deep(Some(doc), &alone)), "{art:?}");
         }
+    }
+
+    /// With Distort Pattern Fills, a pattern fill that needs too many tiles stays a pattern fill of
+    /// the bent shape, as without the option. One whose tiles fit bends as its tiles.
+    #[test]
+    fn an_envelope_keeps_a_pattern_fill_that_needs_too_many_tiles() {
+        use vectorcraft_doc::color::{Color, Paint};
+        let square = |id: u64, size: f64, fill: Paint| {
+            let look = Appearance::basic(fill, Paint::None, 0.0);
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, size, size)), look))
+        };
+        let mut doc = Document::new(100.0, 100.0);
+        doc.patterns.push(PatternDef::new("Tiles", vec![square(1, 10.0, Paint::solid(Color::BLACK))]));
+        // The bent paths that each kind of fill gives.
+        let bent = |scale: f64, distort_pattern_fills: bool| {
+            let tiled = Paint::Pattern { pattern: "Tiles".into(), xf: Affine::scale(scale) };
+            let envelope = Node::new(
+                NodeId(3),
+                NodeKind::Envelope {
+                    content: vec![square(2, 100.0, tiled)],
+                    kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                    frame: Box::new(Affine::IDENTITY),
+                    options: EnvelopeOptions { distort_appearance: true, distort_pattern_fills, ..Default::default() },
+                    fidelity: 0.0,
+                    editing: false,
+                },
+            );
+            let (mut patterned, mut solid) = (vec![], 0);
+            expand_live_deep(Some(&doc), &envelope).walk(&mut |n| match n.appearance.fill_paint() {
+                Paint::Pattern { .. } => patterned.push(n.path_data().cloned()),
+                Paint::Solid { .. } => solid += 1,
+                _ => {}
+            });
+            (patterned, solid)
+        };
+        let (patterned, solid) = bent(1e-3, true);
+        assert_eq!((patterned.len(), solid), (1, 0));
+        assert_eq!(patterned, bent(1e-3, false).0);
+        let (patterned, solid) = bent(1.0, true);
+        assert!(patterned.is_empty() && solid > 0, "{patterned:?}, {solid}");
     }
 
     /// In an envelope that supplies a clipping region, a 3D effect on a group keeps the graphic it

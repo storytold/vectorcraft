@@ -78,8 +78,8 @@ pages describe it.
   off, no light casts a shadow. Low takes one sample a pixel, Medium 2 × 2 and High 3 × 3 (VectorCraft's own
   values), at the effect's `resolution` or, without one, at Document Raster Effects Settings › Resolution. While a
   3D and Materials panel control is dragged and its preview differs from the document the drag began from, the canvas
-  draws the Rendered 3D effects of that document at Low quality (one sample a pixel and draft shadow maps). A pattern nested too deeply to draw again during the
-  drag, with no Low-quality tile kept, shows its tile kept at the effect's own quality when one is kept. A placed
+  draws the Rendered 3D effects of that document at Low quality (one sample a pixel and draft shadow maps). A pattern
+  nested more than four deep shows one color instead of its tiles, so no 3D effect in it is drawn. A placed
   file kept only as its saved preview that cannot be read, or that is nested too deeply to draw, shows that preview,
   which keeps the 3D at the quality it was saved with. Before the
   value changes, and after it returns to its starting value, the canvas draws each effect's own quality. From the frame after the drag ends, by release, Escape or the control
@@ -815,6 +815,13 @@ front and back.
   added the same way. The thumbnails and Add as Single Graphic show without a selected 3D object too.
 - Clicking a thumbnail maps that graphic onto the front of the 3D effect of each selected object
   (`threeD.mapGraphic`), in one undo step. A graphic larger than the object starts scaled down to fit inside it.
+- **Delete Graphic**, below the thumbnails and in a thumbnail's context menu, deletes the graphic's symbol from the
+  document (`symbol.delete`) after a question, in one undo step. The public page lists one control that adds and
+  deletes graphics. A click selects the graphic the button deletes, and maps it when a 3D object is selected; a right
+  click or an arrow key selects it without mapping it. The Delete key in the thumbnails does the same as the button.
+  When the symbol has instances on the artboard, the question offers to expand or delete them. An object the graphic
+  is mapped onto keeps its entry in the list below, no longer drawn, until **Remove Graphic** takes it off, and Undo
+  brings the graphic back.
 - Below the thumbnails the tab lists the graphics mapped onto the first selected object. The selected one shows
   its Face (Front, Back or Side, on Inflate Front or Back for its puffed front or back; Plane and Revolve show no
   Face, as a plane has only a front and Revolve's graphics go on its side), X and Y (the offset of its center from
@@ -910,7 +917,9 @@ These rules are VectorCraft's own:
   and Inflate drop the graphics on Extrude & Bevel's side; on Revolve the front's graphics go on its side, and on
   Inflate the front's and back's go on the puffed faces.
 - `effect.apply` and `effect.setParams` refuse a graphic that names a symbol the document does not have, unless
-  the effect already holds a graphic of that symbol. A graphic whose symbol is deleted is no longer drawn. Renaming a symbol renames it in the graphics that use it, a type path's included,
+  the effect already holds a graphic of that symbol. A graphic whose symbol is deleted is no longer drawn, and
+  `threeD.addGraphic` without a name does not give new art the deleted name while something in the document still
+  names it. Renaming a symbol renames it in the graphics that use it, a type path's included,
   in the layers, in the art of symbols, patterns, graph designs, brushes and opacity masks, and in graphic
   styles, and Select All Unused in the Symbols panel counts a symbol a graphic uses as used, a graphic in a graphic style included.
 
