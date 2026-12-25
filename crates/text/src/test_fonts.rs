@@ -2279,6 +2279,15 @@ pub fn ideograph_optical_font() -> Option<Vec<u8>> {
     remapped_source_sans(IDEOGRAPH_OPTICAL_FAMILY, "IdeographProfileSans-Regular", &[('日', 'A'), ('本', 'V'), ('カ', 'T'), ('な', 'o'), ('Ｗ', 'W')])
 }
 
+/// The family of [`two_script_font`], a Japanese name.
+pub const TWO_SCRIPT_FAMILY: &str = "見本ゴシック";
+
+/// A face made for Japanese, as its name tells, that maps the Latin A to the bundled Source Sans 3
+/// `A` outline, and the ideograph 日 and the kana カ to its `V` and `T` outlines.
+pub fn two_script_font() -> Option<Vec<u8>> {
+    remapped_source_sans(TWO_SCRIPT_FAMILY, "MihonGothic-Regular", &[('A', 'A'), ('カ', 'T'), ('日', 'V')])
+}
+
 /// A face named `family` that maps only the characters of `mapping` to the bundled Source Sans 3
 /// outlines of their letters, with no `GPOS` or `kern` table.
 fn remapped_source_sans(family: &str, postscript: &str, mapping: &[(char, char)]) -> Option<Vec<u8>> {

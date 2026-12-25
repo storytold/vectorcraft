@@ -300,6 +300,17 @@ fn a_freehand_extension_alone_does_not_displace_an_installed_importer() {
     assert_eq!(fileio::read_document_stream_for("other.ft11", data.as_slice(), 8, Some(Mode::Import)).unwrap(), data);
     assert!(fileio::read_document_stream_for("other.ft11", data.as_slice(), 8, Some(Mode::Place)).is_err());
     assert!(fileio::read_document_stream_for("bad.fh11", &b"AGD6....."[..], 8, Some(Mode::Import)).is_err());
+    // The FreeHand limit is higher than the importers' on 64-bit builds only. The importers' limit
+    // stops a file that only an importer can read on every build.
+    let limit = fileio::freehand_input_limit();
+    assert_eq!(limit > MAX_INPUT_BYTES, cfg!(target_pointer_width = "64"));
+    let endless = std::io::Read::chain(data.as_slice(), std::io::repeat(b' '));
+    let error = fileio::read_document_stream_for("other.fh11", endless, limit, Some(Mode::Place)).unwrap_err();
+    assert!(error.to_string().contains(&format!("{MAX_INPUT_BYTES} bytes")), "{error}");
+    let mut big = data.to_vec();
+    big.resize(MAX_INPUT_BYTES + 3, b' ');
+    let error = place(&mut s, "other.fh11", &big, json!({})).unwrap_err();
+    assert!(error.to_string().contains(&format!("{MAX_INPUT_BYTES} bytes")), "{error}");
     let open = |s: &mut Session, name: &str, bytes: &[u8]| {
         s.execute("document.open", &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)}))
     };
@@ -314,6 +325,30 @@ fn a_freehand_extension_alone_does_not_displace_an_installed_importer() {
     assert!(open(&mut s, "bad.fh11", b"AGD6....").is_err());
     assert!(place(&mut s, "bad.fh11", b"AGD6....", json!({})).is_err());
     assert_eq!(place(&mut s, "art.fh11", &drawing, json!({"importer":"plugin.test.place.shared"})).unwrap()["format"], "plugin.test.place.shared");
+}
+
+/// With a FreeHand limit below the importers', as on 32-bit builds, a stream of an importer's
+/// extension is read up to the importers' limit, and past it only for a format VectorCraft reads.
+#[test]
+fn an_importers_stream_past_the_freehand_limit_stops_at_the_importers_limit() {
+    use std::io::Read;
+    use vectorcraft_plugins::import::{MAX_INPUT_BYTES, Mode};
+    let mut s = with_document();
+    install(&mut s, &tpl::returning(&tpl::importer("test.place.reach", r#"["tpr"]"#, "{}"), ART));
+    // `start` followed by spaces, 100 bytes past the importers' limit.
+    let length = MAX_INPUT_BYTES + 100;
+    let long = |start: &'static [u8]| start.chain(std::io::repeat(b' ')).take(length as u64);
+
+    let mut other = long(b"other drawing");
+    let error = fileio::read_document_stream_for("large.tpr", &mut other, 8, Some(Mode::Import)).unwrap_err();
+    assert!(error.to_string().contains(&format!("{MAX_INPUT_BYTES} bytes")), "{error}");
+    assert_eq!(other.limit(), 99, "one byte past the limit is read");
+
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="40"/>"#;
+    let read = fileio::read_document_stream_for("svg.tpr", long(svg), 8, Some(Mode::Import)).unwrap();
+    assert_eq!(read.len(), length, "an SVG named as the importer's file");
+    let read = fileio::read_document_stream_for("small.tpr", b"other drawing".as_slice(), 8, Some(Mode::Import)).unwrap();
+    assert_eq!(read, b"other drawing");
 }
 
 /// File › Place's dialog lists a placing importer's extensions, under its name and in "All placeable
