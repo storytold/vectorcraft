@@ -1280,7 +1280,11 @@ fn transparent_image(d: &Document, n: &Node, keys: &BTreeSet<String>, colorize: 
     let on = on || blended(n);
     match &n.kind {
         NodeKind::Image(im) => {
-            on || keys.contains(&im.key) || keys.contains(&d.shown_image(n, im).key) || (n.extras().colorize.is_some() && colorize(d, n))
+            let shown = d.shown_image(n, im);
+            let colorized = n.extras().colorize.is_some() && d.image_blob(&shown).is_none_or(vectorcraft_doc::ImageBlob::takes_colorize);
+            let counted = n.extras().colorize.is_some() && colorize(d, n);
+            // A colorized image that `colorize` leaves out is written in its color.
+            on || counted || (!colorized && (keys.contains(&im.key) || keys.contains(&shown.key)))
         }
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
             (n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) && (on || n.shows_transparency_with(&|c| colorize(d, c))))

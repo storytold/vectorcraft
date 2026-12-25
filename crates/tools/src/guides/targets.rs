@@ -1332,16 +1332,17 @@ impl Targets {
     }
 
     /// These targets and, with Snap to Slices on ([`ToolContext::snap_to_slices`]), the edges and
-    /// centers of the user slices as drawn but `skip` (the slice being resized), at most [`BUDGET`]
-    /// of them. The Snapping Scope preferences limit them: like art, a slice must touch the artboard
-    /// the targets are limited to, and like the artboards it is outside an isolated node. An object
-    /// slice adds none, since its object is a target already.
-    pub(crate) fn with_slices(self, cx: &ToolContext, skip: Option<NodeId>) -> Self {
+    /// centers of the user slices as drawn but `skip` (the slices being moved or resized), at most
+    /// [`BUDGET`] of them. The Snapping Scope preferences limit them: like art, a slice must touch the
+    /// artboard the targets are limited to, and like the artboards it is outside an isolated node. An
+    /// object slice adds none, since its object is a target already.
+    pub(crate) fn with_slices(self, cx: &ToolContext, skip: &[NodeId]) -> Self {
         let art = cx.snap_art();
-        if art.isolating() {
+        if !cx.snap_to_slices || art.isolating() {
             return self;
         }
-        let kept = cx.doc.user_slices_laid_out().filter(|(id, r)| Some(*id) != skip && art.keeps(*r));
+        let skip: HashSet<NodeId> = skip.iter().copied().collect();
+        let kept = cx.doc.user_slices_laid_out().filter(|(id, r)| !skip.contains(id) && art.keeps(*r));
         self.with_slice_rects(cx, kept.map(|(_, r)| r))
     }
 
