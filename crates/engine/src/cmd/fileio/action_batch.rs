@@ -681,8 +681,8 @@ struct SameDocument {
     source: std::cell::Cell<Option<u64>>,
     /// The groups placed so far and their names, in the order of the files.
     placed: std::cell::RefCell<Vec<(vectorcraft_doc::NodeId, String)>>,
-    /// The document's [`crate::DocState::history_restores`] when `placed` was last checked.
-    restores: std::cell::Cell<u64>,
+    /// The document's [`crate::DocState::history_restores`] when the batch started.
+    restores: u64,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -699,8 +699,7 @@ impl SameDocument {
         }
         let st = s.doc()?;
         st.target_parent()?;
-        let restores = std::cell::Cell::new(st.history_restores);
-        Ok(Self { uid: st.uid, reverts: st.reverts, source: Default::default(), placed: Default::default(), restores })
+        Ok(Self { uid: st.uid, reverts: st.reverts, source: Default::default(), placed: Default::default(), restores: st.history_restores })
     }
 
     /// Makes the document the active one again. An error when a step closed or reverted it.
@@ -724,18 +723,27 @@ impl SameDocument {
         }
     }
 
-    /// The ids of the groups placed so far, for [`crate::cmd::place::add_group`]. Once an Undo or Redo
-    /// in the document `st` has restored another state, a new object may have taken a group's id, so
-    /// only a group with the name that was placed counts then.
+    /// The ids of the placed groups that the document `st` still has. Once an Undo or Redo in it has
+    /// restored another state, a new object may have taken a group's id, so from then on only a group
+    /// with the name that was placed counts.
     fn still_placed(&self, st: &crate::DocState) -> Vec<vectorcraft_doc::NodeId> {
-        let mut placed = self.placed.borrow_mut();
-        if self.restores.replace(st.history_restores) != st.history_restores {
-            placed.retain(|(id, name)| {
-                let same = |n: &vectorcraft_doc::Node| matches!(n.kind, vectorcraft_doc::NodeKind::Group { .. }) && n.name.as_ref() == Some(name);
-                st.doc.node(*id).is_some_and(same)
-            });
+        let restored = st.history_restores != self.restores;
+        let same = |n: &vectorcraft_doc::Node, name: &String| matches!(n.kind, vectorcraft_doc::NodeKind::Group { .. }) && n.name.as_ref() == Some(name);
+        let placed = self.placed.borrow();
+        placed.iter().filter(|(id, name)| st.doc.node(*id).is_some_and(|n| !restored || same(n, name))).map(|(id, _)| *id).collect()
+    }
+
+    /// Selects the groups placed so far, as placing one does, when there are any: the steps played for
+    /// a file that was not placed may have changed the selection of the document, which is active.
+    fn select_placed(&self, s: &mut Session) -> Result<()> {
+        let st = s.doc()?;
+        let ids = self.still_placed(st);
+        let mut placed = st.selection.clone();
+        placed.set(ids.iter().copied());
+        if !ids.is_empty() && placed != st.selection {
+            s.select(|_, selection| *selection = placed)?;
         }
-        placed.iter().map(|(id, _)| *id).collect()
+        Ok(())
     }
 
     /// When the steps played on the document opened for the source file at `path` (`played`: the
@@ -754,6 +762,7 @@ impl SameDocument {
             Ok((row, group))
         });
         let active = self.activate(s);
+        let is_active = active.is_ok();
         let placed = art.and_then(|(mut row, group)| {
             active?;
             let before = self.still_placed(s.doc()?);
@@ -762,6 +771,10 @@ impl SameDocument {
             row["placed"] = json!(id.0);
             Ok(row)
         });
+        if placed.is_err() && is_active {
+            // The file's own error is the one to report.
+            let _ = self.select_placed(s);
+        }
         // Closed after its art went in: the document then keeps the fonts from the file's own Fonts
         // folder that the art is drawn in.
         self.close_source(s)?;
@@ -3145,6 +3158,40 @@ mod tests {
             assert_eq!(s.active().unwrap().selection.objects, expected, "redo: {redo}");
             assert_eq!(s.documents().len(), 1, "the files are closed");
         }
+    }
+
+    /// Once an Undo has restored another state, a group renamed after a later placement is left out
+    /// too.
+    #[test]
+    fn batch_placing_leaves_out_a_group_renamed_after_an_undo() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-renamed");
+        let [a, b, c] = ["a.svg", "b.svg", "c.svg"].map(|name| write_svg(&dir, name, "#f00"));
+        let mut s = target();
+        let same = SameDocument::active(&mut s, "action.batch").unwrap();
+        let first = place_file(&mut s, &same, &a);
+        s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        let second = place_file(&mut s, &same, &b);
+        assert_eq!(s.active().unwrap().selection.objects, [first, second]);
+        s.execute("layer.setProps", &json!({"id": first.0, "name": "Renamed"})).unwrap();
+        let third = place_file(&mut s, &same, &c);
+        assert_eq!(s.active().unwrap().selection.objects, [second, third]);
+    }
+
+    /// A file that is not placed leaves the groups placed before it selected, not what its steps
+    /// selected in their document.
+    #[test]
+    fn batch_placing_selects_its_groups_after_a_failed_file() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-failed-selection");
+        write_svg(&dir, "a.svg", "#f00");
+        std::fs::write(dir.join("b.svg"), r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80"/>"#).unwrap();
+        let mut s = target();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+        let steps = json!([{"command": "document.activate", "params": {"index": 0}}, {"command": "select.all"}]);
+        let r = place_batch(&mut s, &dir, json!({"commands": steps})).unwrap();
+        assert_eq!((&r["count"], &r["failed"]), (&json!(2), &json!(1)), "{r}");
+        let placed = r["processed"][0]["placed"].as_u64().unwrap();
+        assert_eq!(s.active().unwrap().selection.objects, [vectorcraft_doc::NodeId(placed)]);
     }
 
     /// The frames of a thread are one thread in the document they are placed in, by a batch, by

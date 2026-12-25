@@ -15665,8 +15665,10 @@ VectorCraft's own:
   hold different versions of one font, type that names no version is drawn in the one loaded first, also while the
   steps play on the later file.
 - The groups go on top of the active layer, in the order of the files. Each one is centered on the document's first
-  artboard, as `file.place` centers art without `at`. They are selected after the batch. Once a step runs Undo or Redo
-  in that document, a group that a step renamed or changed into another kind of object is left out of the selection.
+  artboard, as `file.place` centers art without `at`. They are selected after the batch, also when the last files
+  failed; when no file was placed, the selection stays as the steps left it. Once a step runs Undo or Redo in that
+  document, a group that a step renamed, before or after it, or changed into another kind of object is left out of the
+  selection.
 - All the groups are one undo step named by `label`, together with any edits the steps make to that document. A batch
   that places nothing and whose steps don't edit that document adds no undo step.
 - A file with no art to place, with art or opacity-mask art that would lie outside the canvas, whose document a step
