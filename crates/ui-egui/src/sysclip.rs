@@ -20,7 +20,7 @@ use vectorcraft_engine::cmd::clipboard::Clipboard as InternalClipboard;
 use vectorcraft_engine::cmd::clipboard::objects::{Requirement, requirement};
 use vectorcraft_engine::cmd::clipboard::{
     AI, BITMAP, COPIES, DWG, DXF, EMF, EPS, Feature, Flavour, HPGL, ImageRead, OBJECTS, PASTE_ORDER, PDF, PNG, PRIVATE, PUBLIC_ORDER, Report, SVG,
-    TEXT, looks_like_svg, names_a_picture, read_image, read_pixels,
+    TEXT, looks_like_svg, names_a_picture, put_metafile_after_picture, read_image, read_pixels,
 };
 
 use crate::VectorcraftApp;
@@ -52,12 +52,23 @@ pub fn register_formats() {
 /// larger than `app_bytes`, and a paste reads either up to the same size, on Windows too.
 pub const CLIPBOARD_LIMITS: ClipboardLimits = ClipboardLimits::DEFAULT;
 
+/// What the encoders say of a Copy's formats as they are made.
+#[derive(Default)]
+pub(crate) struct CopyNotes {
+    /// Their notes, each once.
+    notes: Vec<String>,
+    /// The EMF changes how the art looks, so it goes after the PNG ([`put_metafile_after_picture`]).
+    metafile_changes_look: bool,
+}
+
 /// What a Copy of `clip` offers, best first: VectorCraft's own copy ([`VECTORCRAFT_CLIP`]), the
-/// Craft apps' objects ([`CRAFT_OBJECTS`]), then SVG, PDF, PNG and EMF as Include SVG Code (`svg`),
-/// On Copy: PDF (`pdf`) and the system clipboard (`emf`) offer them
-/// ([`InternalClipboard::flavour_types`]), and text last: type's text, or the SVG markup. The
-/// encoders' notes go to `notes`, each once.
-pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, emf: bool, notes: &Arc<Mutex<Vec<String>>>) -> Vec<CopyPart> {
+/// Craft apps' objects ([`CRAFT_OBJECTS`]), then the engine's types in the engine's order
+/// ([`InternalClipboard::flavour_types`]: SVG, PDF, EMF and PNG, as Include SVG Code (`svg`), On
+/// Copy: PDF (`pdf`) and the system clipboard (`emf`) offer them, and text last: type's text, or
+/// the SVG markup). An app that pastes the first format it knows gets vector art before a picture,
+/// except for an EMF that changes how the art looks, which [`rendered`] puts after the PNG. What
+/// the encoders say goes to `notes`.
+pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, emf: bool, notes: &Arc<Mutex<CopyNotes>>) -> Vec<CopyPart> {
     let (private, objects) = (Arc::clone(clip), Arc::clone(clip));
     // The limit is a `u64`; where it does not fit a `usize`, no copy can reach it.
     let app_max = usize::try_from(CLIPBOARD_LIMITS.app_bytes).unwrap_or(usize::MAX);
@@ -65,10 +76,9 @@ pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, em
         CopyPart::later(VECTORCRAFT_CLIP.mime, move || private.to_private_bounded(app_max)),
         CopyPart::later(CRAFT_OBJECTS.mime, move || objects.to_objects_bundle_bounded(app_max)),
     ];
-    let types = clip.flavour_types(svg, pdf, emf);
     // The SVG markup is made once, for the SVG and the text.
     let markup = Arc::new(OnceLock::new());
-    for mime in [SVG, PDF, PNG, EMF, TEXT].into_iter().filter(|m| types.contains(m)) {
+    for mime in clip.flavour_types(svg, pdf, emf) {
         if mime == TEXT
             && let Some(text) = clip.text()
         {
@@ -77,14 +87,15 @@ pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, em
         }
         let (clip, markup, notes) = (Arc::clone(clip), Arc::clone(&markup), Arc::clone(notes));
         parts.push(CopyPart::later(mime, move || {
-            let (data, made) = clip.flavour_data(mime, || markup.get_or_init(|| clip.svg()).clone());
-            let mut notes = notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            for note in made {
-                if !notes.contains(&note) {
-                    notes.push(note);
+            let made = clip.flavour_data(mime, || markup.get_or_init(|| clip.svg()).clone());
+            let mut said = notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            said.metafile_changes_look |= made.changes_look;
+            for note in made.notes {
+                if !said.notes.contains(&note) {
+                    said.notes.push(note);
                 }
             }
-            data
+            made.data
         }));
     }
     parts
@@ -92,9 +103,10 @@ pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, em
 
 /// `parts` with each [`CopyPart::Later`] made now, on the calling thread (the copy's worker). One
 /// that makes nothing stays a part that makes nothing, so the clipboard still counts it: a copy
-/// whose parts all make nothing leaves the clipboard as it was ([`ClipboardError::NoFormat`]).
-pub(crate) fn rendered(parts: Vec<CopyPart>) -> (Vec<CopyPart>, CopyPrint) {
-    let parts: Vec<CopyPart> = parts
+/// whose parts all make nothing leaves the clipboard as it was ([`ClipboardError::NoFormat`]). An
+/// EMF that changes how the art looks, as `notes` say once it is made, moves to after the PNG.
+pub(crate) fn rendered(parts: Vec<CopyPart>, notes: &Mutex<CopyNotes>) -> (Vec<CopyPart>, CopyPrint) {
+    let mut parts: Vec<CopyPart> = parts
         .into_iter()
         .map(|part| match part {
             CopyPart::Later { mime, render } => match render() {
@@ -104,6 +116,12 @@ pub(crate) fn rendered(parts: Vec<CopyPart>) -> (Vec<CopyPart>, CopyPrint) {
             now => now,
         })
         .collect();
+    if notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).metafile_changes_look {
+        put_metafile_after_picture(&mut parts, |part| match part {
+            CopyPart::Now(f) => &f.mime,
+            CopyPart::Later { mime, .. } => mime,
+        });
+    }
     let formats = || parts.iter().filter_map(|part| if let CopyPart::Now(f) = part { Some(f) } else { None });
     let print = CopyPrint {
         text: formats().find(|f| f.mime == TEXT).map(|f| String::from_utf8_lossy(&f.data).into_owned()),
@@ -990,7 +1008,7 @@ impl VectorcraftApp {
         }
         let svg = self.session.prefs.copy_as_svg && !svg_refused;
         let (pdf, emf) = (self.session.prefs.copy_as_pdf, self.session.clipboard_metafile);
-        let notes = Arc::new(Mutex::new(snapshot.copy_note().into_iter().collect::<Vec<_>>()));
+        let notes = Arc::new(Mutex::new(CopyNotes { notes: snapshot.copy_note().into_iter().collect(), ..CopyNotes::default() }));
         let parts = copy_parts(&snapshot, svg, pdf, emf, &notes);
         let latest = self.clipboard_publishing.latest.clone();
         let n = latest.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
@@ -1000,13 +1018,14 @@ impl VectorcraftApp {
         // What the clipboard holds at the Copy or Cut: a copy made elsewhere before the write is newer.
         let before = held_text(&mut self.clipboard);
         let (tx, made) = channel();
+        let said = Arc::clone(&notes);
         let work = move |_: Writer| {
             // These formats are not made when a later Copy or Cut, or a copy through egui, dropped them.
             // The system clipboard renders no format later yet, so the copy's are all made here, off
             // the UI thread.
             if latest.load(Ordering::SeqCst) == n {
                 // The receiver is gone only when the job was dropped unapplied.
-                let _ = tx.send(rendered(parts));
+                let _ = tx.send(rendered(parts, &said));
             }
             Ok(Value::Null)
         };
@@ -1018,7 +1037,7 @@ impl VectorcraftApp {
             let written = r
                 .and_then(|_| made.try_recv().map_err(|e| e.to_string()))
                 .and_then(|(parts, print)| app.write_formats(parts, print, snapshot, &before));
-            let warnings = std::mem::take(&mut *notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            let warnings = std::mem::take(&mut notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).notes);
             match written {
                 Err(e) => app.ui.status = format!("Couldn't copy to the system clipboard: {e}"),
                 // Input injected by automation never replaces what the user copied: nothing was copied.

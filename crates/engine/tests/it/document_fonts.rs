@@ -563,7 +563,7 @@ fn a_new_document_from_a_template_uses_the_templates_fonts() {
 
     s.execute("prefs.set", &json!({"key": "loadDocumentFonts", "value": true})).unwrap();
     let on = s.execute("file.newFromTemplate", &json!({"path": path})).unwrap();
-    assert_eq!(on["documentFonts"][0]["file"], json!(folder.join("Fonts/Template.ttf")));
+    assert_eq!(on["documentFonts"][0]["file"], json!(folder.join("Fonts").join("Template.ttf")));
     assert!(on["warnings"].to_string().contains("Broken.ttf"), "{on}");
     assert!(s.doc().unwrap().path.is_none());
     assert_eq!(s.execute("text.documentFonts", &json!({})).unwrap()["looked"], true);
