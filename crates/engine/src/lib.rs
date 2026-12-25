@@ -244,6 +244,10 @@ pub struct Session {
     shape_drawn: bool,
     /// The categories `prefs.reset` reset, `None` for every one ([`Session::take_prefs_resets`]).
     prefs_resets: Vec<Option<&'static str>>,
+    /// How many times a change of the Lock Guides by Default preference set Lock Guides.
+    guide_locks_by_default: u64,
+    /// How many times this session's preferences set the process-wide stroke trimming.
+    stroke_trimmings_set: u64,
     /// The saved export presets deleted since the last [`Session::take_deleted_export_presets`].
     pub(crate) deleted_export_presets: std::collections::BTreeSet<String>,
     /// The last file each open document was saved to as its own ([`Session::take_saved_files`]).

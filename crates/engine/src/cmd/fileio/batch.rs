@@ -7,6 +7,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 
+use super::super::prefscmds::SavedPrefs;
 use super::super::{Result, Session, bad, str_param};
 use crate::interaction::BatchStash;
 use crate::{BatchStepGroups, DocState, EngineError};
@@ -190,11 +191,10 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         }
     }
     // What an error rolls back besides the documents: session-level state a step may change
-    // (paint defaults, drawing mode, clipboard, the copied Repeater geometry, the Repeater geometry
-    // presets, the Untitled-N count, a begun undo group, the Concept to Vector jobs, the selected
-    // gradient stop, midpoint and freeform point, its saved press selection, the Appearance panel's
-    // active row, the Caps Lock state and whether `view.capsLock` set it, the snap to a marked size,
-    // whose mark is in the documents).
+    // (paint defaults, drawing mode, clipboard, the copied Repeater geometry, the preferences with
+    // the presets saved in them, the Untitled-N count, a begun undo group, the Concept to Vector
+    // jobs, the selected gradient stop, midpoint and freeform point, its saved press selection, the
+    // Appearance panel's active row, the Caps Lock state and whether `view.capsLock` set it).
     // A drag or typing still in progress is a step of its own, as before Undo: the batch's steps
     // would otherwise run inside it and take its baseline as theirs (#1697).
     if s.active().is_some() && !s.previewing {
@@ -213,8 +213,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         s.explicit_undo_group.clone(),
     );
     let (clipboard_copied, copies, repeater_geometry) = (s.clipboard_copied, s.copies, s.repeater_geometry_clipboard.clone());
-    let repeater_presets = s.prefs.repeater_presets.clone();
-    let snap_to_size_reference = s.prefs.snap_to_size_reference;
+    let prefs = SavedPrefs::of(s);
     let repeater_last = s.repeater_last.clone();
     let gradient_marks = s.gradient_marks();
     let press_point = s.press_point;
@@ -257,6 +256,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         }
         Err(e) => {
             s.swatch_renames = swatch_renames;
+            // Before the documents, which come back to the fonts and the guide lock they had.
+            let replaced_prefs = prefs.restore(s);
             roll_back(s, start, &stash.docs, graphic_saves);
             // The undo groups begun before the batch that a step canceled are open again, with their entries.
             if let Some(journal) = stash.journal {
@@ -286,8 +287,9 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             s.sync_front_profiles();
             (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.draw_mode_picks, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
             (s.clipboard_copied, s.copies, s.repeater_geometry_clipboard) = (clipboard_copied, copies, repeater_geometry);
-            s.prefs.repeater_presets = repeater_presets;
-            s.prefs.snap_to_size_reference = snap_to_size_reference;
+            if let Some(was) = replaced_prefs {
+                s.put_back_tool_settings(&was);
+            }
             s.repeater_last = repeater_last;
             s.put_gradient_marks(gradient_marks);
             s.press_point = press_point;
@@ -480,7 +482,7 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
         s.explicit_undo_group.clone(),
     );
     let (clipboard_copied, copies, appearance_item) = (s.clipboard_copied, s.copies, s.active_appearance_item.clone());
-    let snap_to_size_reference = s.prefs.snap_to_size_reference;
+    let prefs = SavedPrefs::of(s);
     let repeater_last = s.repeater_last.clone();
     let (gradient_marks, press_point, caps_lock) = (s.gradient_marks(), s.press_point, (s.caps_lock, s.caps_lock_set));
     let (concept_jobs, swatch_renames, opens) = (s.concept_jobs_snapshot(), s.swatch_renames.clone(), s.plugin_events_mark());
@@ -543,6 +545,7 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Err(e) => {
             s.swatch_renames = swatch_renames;
+            let replaced_prefs = prefs.restore(s);
             roll_back(s, start, &[], graphic_saves);
             if let Some(mut trail) = style_trail {
                 trail.resources_scanned = s.script_style_trail.resources_scanned;
@@ -554,7 +557,9 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
             s.sync_front_profiles();
             (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.draw_mode_picks, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
             (s.clipboard_copied, s.copies, s.active_appearance_item) = (clipboard_copied, copies, appearance_item);
-            s.prefs.snap_to_size_reference = snap_to_size_reference;
+            if let Some(was) = replaced_prefs {
+                s.put_back_tool_settings(&was);
+            }
             s.repeater_last = repeater_last;
             s.put_gradient_marks(gradient_marks);
             s.press_point = press_point;
@@ -939,9 +944,10 @@ fn selection_step_group(id: &str, group: Option<u64>) -> BatchStepGroups {
 /// ones close, closed or replaced ones (`stash`) come back, and each has its art, selection,
 /// history, file, format and saved state again (#1697: undoing the batch's interaction alone left
 /// a Save As step's new file and an Undo step's history in place). Files the steps wrote stay
-/// written. Lock Guides, Lock Slices and Hide Slices stay as the steps left them, and the guides
-/// and slices they keep from being selected are deselected. `graphic_saves` is the count of saves to
-/// library graphics before the batch.
+/// written. Lock Guides, Lock Slices and Hide Slices stay as the steps left them (a Lock Guides that
+/// Lock Guides by Default set is back already, [`SavedPrefs::restore`]), and the guides and slices
+/// they keep from being selected are deselected. `graphic_saves` is the count of saves to library
+/// graphics before the batch.
 fn roll_back(s: &mut Session, start: Vec<DocState>, stash: &[DocState], graphic_saves: u64) {
     let open = std::mem::take(&mut s.docs);
     s.docs = start;

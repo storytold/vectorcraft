@@ -429,6 +429,27 @@ fn corner_radius_is_the_rounded_rectangle_tools_radius() {
     assert_eq!(s.tool_options()["cornerRadius"], json!(1296.0), "↑ at the top stays there");
 }
 
+/// A failed batch during a drag keeps the radius that ↑ set in it, which is not the preference until the drag ends:
+/// a dropped drag still takes it back.
+#[test]
+fn a_failed_batch_keeps_the_radius_a_key_set() {
+    use PointerKind::{Down, Drag};
+    let mut s = new_doc();
+    set_pref(&mut s, "cornerRadius", json!(7));
+    s.select_tool("roundedRectangle", ViewInfo::default()).unwrap();
+    gesture(&mut s, Mods::default(), &[(Down, 100.0, 100.0), (Drag, 150.0, 130.0), (Drag, 200.0, 160.0)]);
+    s.tool_key(ToolKey::Up, Mods::default(), ViewInfo::default()).unwrap();
+    let steps = json!([
+        {"command": "prefs.set", "params": {"key": "cornerRadius", "value": 30}},
+        {"command": "select.set", "params": {"ids": [999_999]}},
+    ]);
+    s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+    assert_eq!(s.tool_options()["cornerRadius"], json!(8.0));
+    assert_eq!(s.prefs.corner_radius, 7.0);
+    s.drop_tool_press(ViewInfo::default()).unwrap();
+    assert_eq!((s.tool_options()["cornerRadius"].clone(), s.prefs.corner_radius), (json!(7.0), 7.0));
+}
+
 /// General › Corner Radius set for the Rounded Rectangle tool by name (`tool.setOption {tool}`)
 /// while it has lent a selection tool for a Cmd-drag reaches the tool kept aside: back from the
 /// drag, it draws the radius that is the preference now, not the one from before.

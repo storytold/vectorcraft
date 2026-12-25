@@ -1575,6 +1575,71 @@ fn a_failed_batch_puts_back_the_size_reference_and_its_snap() {
     }
 }
 
+/// A batch whose step fails or panics puts back the preferences its `prefs.reset` and `prefs.set` steps changed, with
+/// the guide lock and the tool that follow them, and lists none of its resets. A batch that ends keeps them all.
+#[test]
+fn a_failed_batch_puts_back_the_preferences() {
+    let changes = [
+        json!({"command": "prefs.reset", "params": {}}),
+        json!({"command": "prefs.set", "params": {"values": {"cornerRadius": 30, "lockGuidesByDefault": true}}}),
+    ];
+    let batch = |discard: bool, end: &[Value]| {
+        let steps = [&changes[..], end].concat();
+        json!({"discard": discard, "commands": steps})
+    };
+    let prepared = || {
+        let mut s = new_doc();
+        s.select_tool("roundedRectangle", ViewInfo::default()).unwrap();
+        s.execute("prefs.set", &json!({"values": {"keyboardIncrement": 7, "cornerRadius": 20}})).unwrap();
+        s.execute("prefs.reset", &json!({"category": "Type"})).unwrap();
+        s
+    };
+    let fails = json!({"command": "select.set", "params": {"ids": [999_999]}});
+    let panics = json!({"command": "view.capsLock", "params": {}});
+    for (discard, end) in [(false, &fails), (true, &fails), (false, &panics), (true, &panics)] {
+        let mut s = prepared();
+        let before = s.prefs.clone();
+        if end == &panics {
+            crate::cmd::PANIC_IN.set(Some("view.capsLock"));
+        }
+        s.execute("command.batch", &batch(discard, std::slice::from_ref(end))).unwrap_err();
+        let case = format!("discard: {discard}, last step: {end}");
+        assert_eq!(s.prefs, before, "{case}");
+        assert_eq!(s.tool_options()["cornerRadius"], json!(20.0), "{case}");
+        assert!(!s.menu.guides_locked, "{case}");
+        assert_eq!(s.take_prefs_resets(), [Some("Type")], "{case}: only the reset before the batch is listed");
+    }
+
+    let mut s = prepared();
+    s.execute("command.batch", &batch(false, &[])).unwrap();
+    assert_eq!((s.prefs.keyboard_increment, s.prefs.corner_radius, s.menu.guides_locked), (1.0, 30.0, true));
+    assert_eq!(s.take_prefs_resets(), [Some("Type"), None]);
+}
+
+/// A failed batch puts Lock Guides back only when its steps changed Lock Guides by Default: a `view.guides.lock`
+/// step leaves the lock as it set it.
+#[test]
+fn a_failed_batch_keeps_a_guide_lock_no_preference_set() {
+    let mut s = new_doc();
+    let fails = json!({"command": "select.set", "params": {"ids": [999_999]}});
+    let lock = json!({"command": "view.guides.lock", "params": {"locked": true}});
+    let steps = json!([lock, {"command": "prefs.set", "params": {"key": "keyboardIncrement", "value": 7}}, fails]);
+    s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+    assert!(s.menu.guides_locked);
+}
+
+/// Steps that change Lock Guides by Default and change it back unlock the guides. When the batch then fails, they
+/// are locked again, as View › Guides › Lock Guides left them.
+#[test]
+fn a_failed_batch_locks_the_guides_again_when_the_preference_ends_as_it_was() {
+    let mut s = new_doc();
+    s.execute("view.guides.lock", &json!({"locked": true})).unwrap();
+    let set = |on: bool| json!({"command": "prefs.set", "params": {"key": "lockGuidesByDefault", "value": on}});
+    let fails = json!({"command": "select.set", "params": {"ids": [999_999]}});
+    s.execute("command.batch", &json!({"commands": [set(true), set(false), fails]})).unwrap_err();
+    assert!(s.menu.guides_locked);
+}
+
 /// Snap to Slices: a moved object lines up with a user slice's edge only while the preference and
 /// Smart Guides are on, snapping is allowed and the slices are shown (locked ones count), and with
 /// Snap Only to the Active Artboard on, only while the slice touches that artboard.
@@ -3786,6 +3851,25 @@ fn hyphenation_exceptions_preference_reaches_the_hyphenator() {
     assert!(s.doc().unwrap().revision > before, "type reflows");
     set_pref(&mut s, "hyphenationExceptions", json!(""));
     assert!(vectorcraft_text::hyphenation_exceptions().is_empty());
+}
+
+/// A failed batch takes back the hyphenation exceptions and the Additional Fonts Folder its step set also where type is
+/// laid out, not only in the preferences.
+#[test]
+fn a_failed_batch_puts_back_the_hyphenation_and_the_fonts_folder() {
+    // Both are the whole process's: other tests lay out type through them.
+    if !crate::tests::in_own_process("tests::prefs::a_failed_batch_puts_back_the_hyphenation_and_the_fonts_folder") {
+        return;
+    }
+    let fonts = crate::tests_links::Folder::new("batch-fonts-folder");
+    let mut s = new_doc();
+    set_pref(&mut s, "hyphenationExceptions", json!("hap-pen"));
+    let dirs = vectorcraft_text::user_font_dirs();
+    let values = json!({"hyphenationExceptions": "ty-pog", "fontsFolder": fonts.0.display().to_string()});
+    let steps = json!([{"command": "prefs.set", "params": {"values": values}}, {"command": "select.set", "params": {"ids": [999_999]}}]);
+    s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+    assert_eq!(vectorcraft_text::hyphenation_exceptions(), "hap-pen");
+    assert_eq!(vectorcraft_text::user_font_dirs(), dirs);
 }
 
 /// #1274: View › Snap to Point lands the anchor a selection is grabbed by (a press within a few

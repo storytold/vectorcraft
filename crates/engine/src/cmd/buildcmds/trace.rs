@@ -120,6 +120,12 @@ impl TracePresetChanges {
     pub(crate) fn replaced(&mut self) {
         self.revision += 1;
     }
+
+    /// Drop the records of the changes made after `revision`, which were taken back. The revision
+    /// itself never goes down.
+    pub(crate) fn forget_since(&mut self, revision: u64) {
+        self.changes.retain(|c| c.revision <= revision);
+    }
 }
 
 impl Session {

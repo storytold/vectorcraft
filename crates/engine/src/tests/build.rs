@@ -10867,6 +10867,23 @@ fn image_trace_saved_presets_count_their_changes() {
     assert_eq!(s.trace_preset_changes_since(seen).count(), 41);
 }
 
+/// A failed batch puts back the saved presets its steps changed: they have a new revision, so a panel reads them again,
+/// and the rename that was taken back is not recorded, so a panel does not follow it.
+#[test]
+fn image_trace_a_failed_batch_records_no_preset_change() {
+    let mut s = session();
+    s.execute("imageTrace.presets.save", &json!({"name": "A"})).unwrap();
+    let (presets, seen) = (s.prefs.trace_presets.clone(), s.trace_presets_revision());
+    let steps = json!([
+        {"command": "imageTrace.presets.save", "params": {"name": "A", "newName": "B"}},
+        {"command": "select.set", "params": {"ids": [999_999]}},
+    ]);
+    s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+    assert_eq!(s.prefs.trace_presets, presets);
+    assert!(s.trace_presets_revision() > seen);
+    assert_eq!(s.trace_preset_changes_since(seen).count(), 0);
+}
+
 /// Built-in presets stay as they are, and a saved preset's settings are checked as imageTrace.make
 /// checks them.
 #[test]

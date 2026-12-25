@@ -2282,6 +2282,47 @@ pub(crate) fn forget_prefs_folder(old: &str) {
     }
 }
 
+/// The plug-in folder last loaded ([`FOLDER`]) before commands that may be taken back.
+pub(crate) struct SavedFolder {
+    last: Option<FolderRecord>,
+    /// The number of the last load started by then ([`FOLDER_LOADS`]).
+    loads: u64,
+}
+
+impl SavedFolder {
+    pub(crate) fn now() -> Self {
+        let last = FOLDER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Self { last, loads: FOLDER_LOADS.load(std::sync::atomic::Ordering::Relaxed) }
+    }
+
+    /// The Additional Plug-ins Folder preference of `s` is back as it was: so is the folder last loaded, without
+    /// loading it again, which would install plug-ins removed since it loaded. The loads `s` started since end without
+    /// installing more. When the preference did not change (`changed`) and `s` ended no load, the folder last loaded
+    /// stays as it is now. A folder that was still loading, and whose load `s` has not kept, is loaded again.
+    /// Automation roots can refuse it, and then it is loaded when the preferences are next applied.
+    pub(crate) fn put_back(self, s: &mut Session, changed: bool) {
+        let started_since = |l: &PluginLoad| matches!(l, PluginLoad::Folder(f) if f.record.is_some_and(|token| token > self.loads));
+        let (since, before) = std::mem::take(&mut s.plugin_loads).into_iter().partition::<Vec<_>, _>(started_since);
+        s.plugin_loads = before.into();
+        if since.is_empty() && !changed {
+            return;
+        }
+        for load in since {
+            if let PluginLoad::Folder(mut folder) = load {
+                folder.cancel();
+                s.finish_plugin_load(PluginLoad::Folder(folder));
+            }
+        }
+        let loading = self.last.as_ref().filter(|(_, _, report, _, _)| report["loading"] == true).map(|(_, _, _, token, _)| *token);
+        let kept = |token| s.plugin_loads.iter().any(|l| matches!(l, PluginLoad::Folder(f) if f.record == Some(token)));
+        let lost = loading.is_some_and(|token| !kept(token));
+        *FOLDER.lock().unwrap_or_else(|e| e.into_inner()) = if lost { None } else { self.last };
+        if lost && crate::file_access::current().is_none() {
+            sync_prefs(s);
+        }
+    }
+}
+
 /// Turns Safe Mode on for `--safe-mode`, before the plug-in folder is attached: no plug-in loads or
 /// runs in this process from then on.
 pub fn start_in_safe_mode() {

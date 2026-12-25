@@ -747,8 +747,7 @@ pub(crate) struct Saved {
     copies: u64,
     untitled_counter: u32,
     explicit_undo_group: Option<Option<String>>,
-    prefs: crate::Prefs,
-    deleted_export_presets: std::collections::BTreeSet<String>,
+    prefs: super::prefscmds::SavedPrefs,
     menu: super::menucmds::MenuState,
     gradient_stop: Option<(usize, super::gradient::StopOwner)>,
     gradient_mid: Option<(usize, super::gradient::StopOwner)>,
@@ -779,8 +778,7 @@ impl Saved {
             copies: s.copies,
             untitled_counter: s.untitled_counter,
             explicit_undo_group: s.explicit_undo_group.clone(),
-            prefs: s.prefs.clone(),
-            deleted_export_presets: s.deleted_export_presets.clone(),
+            prefs: super::prefscmds::SavedPrefs::of(s),
             menu: s.menu.clone(),
             gradient_stop: s.gradient_stop,
             gradient_mid: s.gradient_mid,
@@ -810,11 +808,9 @@ impl Saved {
         s.copies = self.copies;
         s.untitled_counter = self.untitled_counter;
         s.explicit_undo_group = self.explicit_undo_group;
-        if self.prefs.trim_inner_stroke_lobes != s.prefs.trim_inner_stroke_lobes {
-            vectorcraft_render::effects::stroke::set_trim_inner_lobes(self.prefs.trim_inner_stroke_lobes);
+        if let Some(was) = self.prefs.restore(s) {
+            s.put_back_tool_settings(&was);
         }
-        s.prefs = self.prefs;
-        s.deleted_export_presets = self.deleted_export_presets;
         s.menu = self.menu;
         s.gradient_stop = self.gradient_stop;
         s.gradient_mid = self.gradient_mid;

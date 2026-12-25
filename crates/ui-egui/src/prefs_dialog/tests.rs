@@ -979,6 +979,21 @@ fn prefs_reset_resets_the_ui_only_rows_of_its_category() {
     assert_eq!(ui_rows(&a), default, "every category");
 }
 
+/// A `command.batch` that fails after a `prefs.reset` step leaves the UI-only rows as they were, as it does the
+/// preferences.
+#[test]
+fn a_failed_batch_with_a_reset_keeps_the_ui_only_rows() {
+    let default = ui_rows(&app());
+    let changed = (!default.0, !default.1, !default.2);
+    let mut a = app();
+    a.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    set_ui_rows(&mut a, changed);
+    let steps = json!([{"command": "prefs.reset"}, {"command": "select.set", "params": {"ids": [999_999]}}]);
+    assert!(a.run("command.batch", json!({ "commands": steps })).is_err());
+    apply_prefs_resets(&mut a);
+    assert_eq!(ui_rows(&a), changed);
+}
+
 /// A `prefs.reset` run while Preferences is open shows the reset values in the draft, for the categories it reset,
 /// so OK keeps the reset; rows of other categories keep the draft's values.
 #[test]

@@ -43,6 +43,35 @@ fn saved_presets_come_back_in_the_next_session_and_renames_and_deletes_follow() 
     assert!(!dir.join(format!("{}.vcpdfpresets", file_stem("Old"))).exists());
 }
 
+/// A failed batch puts the preset files back with the presets: the ones its steps deleted, renamed or changed are
+/// there again as they were, and the ones they added are gone.
+#[test]
+fn a_failed_batch_puts_the_preset_files_back() {
+    let root = fresh_dir("failed-batch");
+    let dir = root.join("PDF Presets");
+    let mut a = Session::new();
+    a.attach_pdf_preset_store(dir.clone());
+    a.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    for name in ["Press", "Web", "Proof"] {
+        a.execute("pdf.preset.save", &json!({"name": name, "description": "before"})).unwrap();
+    }
+    let files = || -> std::collections::BTreeMap<String, Vec<u8>> {
+        file_names(&dir).into_iter().map(|name| (name.clone(), std::fs::read(dir.join(name)).unwrap())).collect()
+    };
+    let (presets, before) = (a.prefs.pdf_presets.clone(), files());
+    assert_eq!(before.len(), 3);
+    let steps = json!([
+        {"command": "pdf.preset.delete", "params": {"name": "Press"}},
+        {"command": "pdf.preset.save", "params": {"name": "Web", "newName": "WEB"}},
+        {"command": "pdf.preset.save", "params": {"name": "Proof", "description": "after"}},
+        {"command": "pdf.preset.save", "params": {"name": "Added"}},
+        {"command": "select.set", "params": {"ids": [999_999]}},
+    ]);
+    a.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+    assert_eq!(a.prefs.pdf_presets, presets);
+    assert_eq!(files(), before);
+}
+
 #[test]
 fn a_rename_that_cannot_be_written_keeps_the_preset_under_its_old_name() {
     let root = fresh_dir("rename-fails");

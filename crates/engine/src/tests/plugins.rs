@@ -2256,9 +2256,20 @@ fn plugins_folder_set_again_after_clearing_installs_its_plugins() {
     assert!(vectorcraft_plugins::registry::get(id).is_none());
     run(&mut s, "prefs.set", json!({"key": "pluginsFolder", "value": ""}));
     assert_eq!(run(&mut s, "plugin.list", json!({}))["folder"]["loaded"], json!(null), "a cleared folder loads nothing");
+    // A failed batch that set the folder forgets it too. The plug-in it installed stays.
+    run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    let steps = json!([{"command": "prefs.set", "params": folder.clone()}, {"command": "select.set", "params": {"ids": [999_999]}}]);
+    s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+    assert_eq!(run(&mut s, "plugin.list", json!({}))["folder"]["loaded"], json!(null), "the failed batch forgets the folder");
+    run(&mut s, "plugin.remove", json!({"id": id}));
     run(&mut s, "prefs.set", folder);
     assert_eq!(run(&mut s, "plugin.list", json!({}))["folder"]["loaded"], json!([id]), "installed again when the folder is set again");
     run(&mut s, "plugin.remove", json!({"id": id}));
+    // A failed batch that cleared the folder puts it back without installing the plug-in removed before the batch.
+    let steps = json!([{"command": "prefs.reset"}, {"command": "select.set", "params": {"ids": [999_999]}}]);
+    s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+    assert_eq!(s.prefs.plugins_folder, dir.0.display().to_string());
+    assert!(vectorcraft_plugins::registry::get(id).is_none(), "the removed plug-in stays removed");
 }
 
 /// Under automation read roots, `plugin.list` names the plug-in folder last loaded, its failed
@@ -3280,6 +3291,26 @@ fn another_session_lists_a_folder_still_loading_as_loading() {
     assert!(vectorcraft_plugins::registry::remove(id));
     assert_eq!(listed["folder"]["loaded"], json!([id]), "{listed}");
     assert!(listed["folder"].get("loading").is_none(), "{listed}");
+}
+
+/// A failed batch whose step set the plug-ins folder, which loads in the background, installs nothing from it later.
+#[test]
+fn a_failed_batch_ends_the_folder_load_its_step_started() {
+    let _folder = PREFS_FOLDER.lock().unwrap_or_else(|e| e.into_inner());
+    let id = "test.engine.batchfolder";
+    let (folder, _) = store_with("plugin-batch-folder", id);
+    let mut s = session();
+    run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    s.load_plugins_in_background(true);
+    // The failing step only sets a preference, so it does not wait for the load.
+    let steps = json!([
+        {"command": "prefs.set", "params": {"key": "pluginsFolder", "value": folder.0.display().to_string()}},
+        {"command": "prefs.set", "params": {"key": "keyboardIncrement", "value": "wide"}},
+    ]);
+    s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+    assert!(!s.plugins_loading());
+    assert!(vectorcraft_plugins::registry::get(id).is_none());
+    assert_eq!(s.prefs.plugins_folder, "");
 }
 
 /// A `plugin.reload` doesn't replace the record of a folder load that started after it: once that

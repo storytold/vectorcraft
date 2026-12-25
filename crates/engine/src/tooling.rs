@@ -12,6 +12,7 @@ use vectorcraft_tools::meshedit::MeshPointSelection;
 use vectorcraft_tools::shape::MAX_CORNER_RADIUS;
 use vectorcraft_tools::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, plugin_tool, settings};
 
+use crate::cmd::prefscmds::ReplacedPrefs;
 use crate::interaction::MeshPickSnapshot;
 use crate::session::TextAffinity;
 use crate::{EngineError, Prefs, Result, Session};
@@ -772,6 +773,51 @@ impl Session {
         }
     }
 
+    /// The preferences are back as they were before `was`, and so is the active document: the
+    /// active tool, and the one that lent a selection tool, take the persistent options that
+    /// differed in `was`, then those they had without storing them. Such options of a tool that is no
+    /// longer one of the two are stored, as choosing another tool stores them.
+    pub(crate) fn put_back_tool_settings(&mut self, was: &ReplacedPrefs) {
+        fn stored<'a>(prefs: &'a Prefs, store: &str, key: &str) -> Option<&'a Value> {
+            prefs.tool_settings.get(store)?.get(key)
+        }
+        let changed = |t: &dyn Tool| -> Vec<(&'static str, Value)> {
+            let mut keys = settings::stores(t.id())
+                .flat_map(|(store, keys)| keys.iter().map(move |k| (store, *k)))
+                .filter(|(store, k)| stored(&was.prefs, store, k) != stored(&self.prefs, store, k))
+                .peekable();
+            if keys.peek().is_none() {
+                return vec![];
+            }
+            let (now, kept) = (t.options(), self.make_tool(t.id()).options());
+            keys.filter_map(|(_, k)| kept.get(k).filter(|v| now.get(k) != Some(*v)).map(|v| (k, v.clone()))).collect()
+        };
+        let (active, lent) = (changed(self.tool.as_ref()), self.lender.as_deref().map(changed));
+        for (k, v) in active {
+            self.tool.set_option(k, &v);
+        }
+        if let Some(lender) = &mut self.lender {
+            for (k, v) in lent.into_iter().flatten() {
+                lender.set_option(k, &v);
+            }
+        }
+        for (id, opts) in &was.tool_options {
+            if let Some(t) = std::iter::once(&mut self.tool).chain(self.lender.as_mut()).find(|t| t.id() == *id) {
+                for (k, v) in opts {
+                    t.set_option(k, v);
+                }
+            } else {
+                let mut t = self.make_tool(id);
+                for (k, v) in opts {
+                    t.set_option(k, v);
+                }
+                let preserve_dimension_measurement = self.prefs.dimension_options_per_document && self.active().is_some();
+                Self::store_tool_settings(&mut self.prefs, t.as_ref(), preserve_dimension_measurement);
+            }
+        }
+        self.refresh_dimension_style();
+    }
+
     /// Store the persistent options of `t` in `prefs` (so they are saved with them too).
     fn store_tool_settings(prefs: &mut Prefs, t: &dyn Tool, preserve_dimension_measurement: bool) {
         let opts = t.options();
@@ -807,6 +853,21 @@ impl Session {
     pub(crate) fn keep_tool_settings(&mut self) {
         let preserve_dimension_measurement = self.prefs.dimension_options_per_document && self.active().is_some();
         Self::store_tool_settings(&mut self.prefs, self.tool.as_ref(), preserve_dimension_measurement);
+    }
+
+    /// The persistent options of the active tool, and of the one that lent a selection tool, that
+    /// differ from the stored ones, by tool: a key can change a tool's option without storing it
+    /// (Quick Pen's `]`).
+    pub(crate) fn unstored_tool_options(&self) -> Vec<(&'static str, Map<String, Value>)> {
+        std::iter::once(&self.tool)
+            .chain(self.lender.as_ref())
+            .filter_map(|t| {
+                let stored = Self::persistent_options(self.make_tool(t.id()).as_ref());
+                let mut opts = Self::persistent_options(t.as_ref());
+                opts.retain(|k, v| stored.get(k) != Some(&*v));
+                (!opts.is_empty()).then(|| (t.id(), opts))
+            })
+            .collect()
     }
 
     pub(crate) fn with_tool_cx<R>(&mut self, view: ViewInfo, f: impl FnOnce(&mut dyn vectorcraft_tools::Tool, &ToolContext) -> R) -> R

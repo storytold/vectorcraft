@@ -131,6 +131,8 @@ impl Session {
             replaying: false,
             shape_drawn: false,
             prefs_resets: Vec::new(),
+            guide_locks_by_default: 0,
+            stroke_trimmings_set: 0,
             deleted_export_presets: Default::default(),
             saved_files: Vec::new(),
             tool_panic: None,

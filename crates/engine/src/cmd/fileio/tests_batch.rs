@@ -243,7 +243,13 @@ fn deleted_export_presets_are_listed_until_taken() {
     assert!(refused.contains("a script cannot run `document.exportPresets.delete`"), "{refused}");
     assert_eq!(s.prefs.screen_export_presets.len(), 1, "the script deleted nothing");
     assert!(s.take_deleted_export_presets().is_empty(), "a script's refused delete");
-    // A preview replayed only for the files it wrote puts the preset back, so its delete is not listed.
+    // A failed batch puts the preset back, so its delete is not listed.
+    let steps =
+        json!([{"command": "document.exportPresets.delete", "params": {"name": "Pack"}}, {"command": "select.set", "params": {"ids": [999_999]}}]);
+    s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+    assert_eq!(s.prefs.screen_export_presets.len(), 1, "the failed batch puts the preset back");
+    assert!(s.take_deleted_export_presets().is_empty(), "a delete that a failed batch takes back");
+    // Nor is the delete of a preview replayed only for the files it wrote.
     let steps = json!([{"command": "document.exportPresets.delete", "params": {"name": "Pack"}}]);
     s.replay("command.batch", &json!({"commands": steps, "discardedPreview": true, "previewOutputOnly": true})).unwrap();
     assert_eq!(s.prefs.screen_export_presets.len(), 1, "the replay puts the preset back");

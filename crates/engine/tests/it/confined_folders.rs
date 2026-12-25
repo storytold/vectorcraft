@@ -74,6 +74,16 @@ fn a_fonts_folder_a_confined_client_set_follows_no_link_out_after_a_restart() {
     assert_eq!(listed(), [true, false], "and after the next one");
     assert_eq!(again.prefs.fonts_folder, folder);
 
+    // The person's batch sets the folder again, then fails: the folder is the client's, as before it.
+    next.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let steps = json!([
+        {"command": "prefs.set", "params": {"key": "fontsFolder", "value": ""}},
+        {"command": "prefs.set", "params": {"key": "fontsFolder", "value": folder}},
+        {"command": "select.set", "params": {"ids": [999_999]}},
+    ]);
+    next.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+    assert_eq!(listed(), [true, false], "confined after a failed batch");
+
     // The person clears the folder and sets it again: it is theirs, now and after a restart.
     set(&mut next, "fontsFolder", "");
     set(&mut next, "fontsFolder", &folder);
