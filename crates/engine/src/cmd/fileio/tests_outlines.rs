@@ -470,6 +470,10 @@ fn area(d: &mut Document, text: &str, r: Rect) -> Node {
     Node::new(d.alloc_id(), NodeKind::Text(Box::new(frame)))
 }
 
+fn is_area_type(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. }))
+}
+
 /// Type with a text wrap stays type when area type does, which goes around its box. Without area type
 /// that stays, or when only area type in an envelope does, which goes around nothing, it becomes
 /// outlines.
@@ -491,6 +495,7 @@ fn type_with_a_text_wrap_stays_type_beside_area_type_that_does() {
 
         let (out, warnings) = outlined(&d);
         assert_eq!(count(&out, is_type), types, "held: {held}, in an envelope: {enveloped}");
+        assert_eq!(count(&out, is_area_type), usize::from(held), "the area type, held: {held}, in an envelope: {enveloped}");
         assert_eq!(warnings.is_empty(), !held, "held: {held}, in an envelope: {enveloped}, {warnings:?}");
     }
 }
@@ -508,12 +513,12 @@ fn wrapped_card(d: &mut Document, held: bool, wraps: bool) -> Vec<Node> {
     vec![card, below, word]
 }
 
-/// How many type objects the stored brushes of `d` hold.
-fn brush_types(d: &Document) -> usize {
+/// How many objects that `wants` accepts the stored brushes of `d` hold.
+fn brush_count(d: &Document, wants: impl Fn(&Node) -> bool) -> usize {
     let mut found = 0;
     for brush in d.unknown.get(vectorcraft_brush::DOC_KEY).map(vectorcraft_brush::parse_library).unwrap_or_default() {
         for art in brush.art() {
-            walk_with_masks(art, &mut |n| found += usize::from(is_type(n)));
+            walk_with_masks(art, &mut |n| found += usize::from(wants(n)));
         }
     }
     found
@@ -559,8 +564,9 @@ fn type_with_a_text_wrap_in_definitions_and_masks_stays_type_beside_area_type_th
 
             let (out, warnings) = outlined(&d);
             let what = format!("{place}, held: {held}, wraps: {wraps}");
-            assert_eq!(count(&d, is_type) + brush_types(&d), 2, "{what}");
-            assert_eq!(count(&out, is_type) + brush_types(&out), types, "{what}");
+            assert_eq!(count(&d, is_type) + brush_count(&d, is_type), 2, "{what}");
+            assert_eq!(count(&out, is_type) + brush_count(&out, is_type), types, "{what}");
+            assert_eq!(count(&out, is_area_type) + brush_count(&out, is_area_type), usize::from(held), "the area type, {what}");
             assert_eq!(warnings, if held { vec![HELD] } else { vec![] }, "{what}");
         }
     }
@@ -572,9 +578,10 @@ fn type_with_a_text_wrap_in_definitions_and_masks_stays_type_beside_area_type_th
 #[test]
 fn only_type_that_shapes_a_text_wrap_above_the_area_type_stays_type() {
     for in_symbol in [false, true] {
-        for (place, types) in [("below", 1), ("clipped", 1), ("clipping path", 2)] {
+        for (place, word_stays) in [("below", false), ("clipped", false), ("clipping path", true)] {
             let mut d = Document::new(200.0, 200.0);
             let mut objects = wrapped_card(&mut d, true, place == "below");
+            let [area_type, word] = [objects[1].id, objects[2].id];
             if place == "below" {
                 objects.swap(1, 2);
             } else {
@@ -597,7 +604,10 @@ fn only_type_that_shapes_a_text_wrap_above_the_area_type_stays_type() {
             let (out, warnings) = outlined(&d);
             let what = format!("{place}, in a symbol: {in_symbol}");
             assert_eq!(count(&d, is_type), 2, "{what}");
-            assert_eq!(count(&out, is_type), types, "{what}");
+            let stays = |id| count(&out, |n| n.id == id && is_type(n));
+            assert_eq!(stays(area_type), 1, "the area type, {what}");
+            assert_eq!(stays(word), usize::from(word_stays), "the word, {what}");
+            assert_eq!(count(&out, is_type), 1 + usize::from(word_stays), "{what}");
             assert_eq!(warnings, [HELD], "{what}");
         }
     }
@@ -1094,8 +1104,12 @@ fn a_story_with_a_frame_that_stays_type_stays_whole() {
     let twin = d.layers[0].children().unwrap().last().unwrap().as_ref().clone();
     let children = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap();
     children.push(Arc::new(twin));
-    let (out, _) = outlined(&d);
+    let (out, warnings) = outlined(&d);
+    assert_eq!(count(&out, is_type), 2, "the frames, with a repeated id");
+    assert!(frames.iter().all(|id| out.node(*id).is_some_and(is_type)), "the frames, with a repeated id");
     assert_eq!(out.text_threads, [frames.to_vec()], "with a repeated id");
+    assert_eq!(count(&out, |n| n.extras().type_outlines), 2, "both objects outside the story");
+    assert_eq!(warnings, [HELD], "with a repeated id");
 }
 
 /// Type with inline graphics, in a layer and in an opacity mask there, becomes outlines with the art
