@@ -72,7 +72,8 @@ pub use expand::{
     with_inner_placement_work, with_placement_work, without_second_charge,
 };
 pub(crate) use expand::{
-    expanded_clip_group, expanded_with_placed_frames, max_char_reach, max_outset, max_outset_enveloped, max_outset_turned, warp_image_pieces,
+    expanded_clip_group, expanded_for_measuring, expanded_with_placed_frames, max_char_reach, max_outset, max_outset_enveloped, max_outset_turned,
+    placement_counts_anchors, placement_size, warp_image_pieces,
 };
 #[cfg(test)]
 use mesh::grid_eval;

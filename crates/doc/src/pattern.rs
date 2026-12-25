@@ -1190,6 +1190,19 @@ impl<'a> NestedCount<'a> {
     }
 }
 
+/// How many instances each Repeat in `n` draws without symbols ([`RepeatSpec::instances`]), in the
+/// order of [`Node::walk`]. The Repeats in the opacity masks of a source count toward its limit.
+pub(crate) fn kept_instances(n: &Node) -> Vec<usize> {
+    let count = NestedCount::new(None);
+    let mut kept = vec![];
+    n.walk(&mut |c| {
+        if let NodeKind::Repeat(r) = &c.kind {
+            kept.push(r.kept(&count, count.nodes(r.repeated())).min(r.count_from(&count)));
+        }
+    });
+    kept
+}
+
 /// A bound on the linear parts of the transforms that place some art.
 #[derive(Clone, Copy)]
 struct Placing {
@@ -1904,8 +1917,28 @@ fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_typ
             if children.first().is_some_and(|c| !c.extras().clip_intersect) =>
         {
             // The box of the objects in the clipping path that clip, as in [`Node::clip_box`].
-            let clip = children.first()?.clip_objects();
-            clip.into_iter().fold(None, |acc, c| craft_geom::union_opt(acc, measured_node_bounds(c, m, count, blank_type, interrupted)))
+            let mask = children.first()?;
+            if count.charge_layout.is_some() {
+                for c in mask.clip_objects().into_iter().filter(|c| c.clips_in_part()) {
+                    // The evaluation stops at `LIVE_KEPT_SIZE`.
+                    let work = crate::symbols::geometric_measurement_cost(c, true)
+                        .saturating_add(count.geometry().nodes(std::slice::from_ref(c)).copies as u64)
+                        .min(crate::hit::LIVE_KEPT_SIZE as u64);
+                    // The steps of a blend are counted once they are made.
+                    let made = || c.evaluated_clip().map_or(0, |shapes| shapes.size as u64);
+                    if count.charge(work).and_then(|()| count.charge(made().saturating_sub(work))).is_none() {
+                        interrupted.set(true);
+                        if m != Affine::IDENTITY {
+                            return None;
+                        }
+                        // The boxes of the whole objects are the estimate.
+                        let whole = mask.clip_objects().into_iter().map(|c| measured_node_bounds(c, m, count, blank_type, interrupted));
+                        return whole.fold(None, craft_geom::union_opt);
+                    }
+                }
+            }
+            let clip = mask.clip_measured();
+            clip.iter().fold(None, |acc, c| craft_geom::union_opt(acc, measured_node_bounds(c, m, count, blank_type, interrupted)))
         }
         NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } | NodeKind::Compound { .. } => n
             .editing_children()
@@ -2621,19 +2654,32 @@ impl RepeatSpec {
                 return true;
             }
             // Each copy is a group of the source it places, or of every source.
-            let sources: Vec<usize> = self.repeated().iter().map(|node| node.count_with_masks()).collect();
+            let sources: Vec<usize> = self.repeated().iter().map(|node| crate::live::placement_size(node)).collect();
             let every = sources.iter().fold(1usize, |count, source| count.saturating_add(*source));
             let copies = instances.iter().fold(0usize, |total, instance| {
                 let copy = instance.source.map_or(every, |index| sources.get(index).map_or(1, |source| source.saturating_add(1)));
                 total.saturating_add(copy)
             });
-            // The clip path and its group. A compound boundary becomes one path that keeps only
-            // its own opacity mask ([`Self::expand_placed`]).
+            // The clip path and its group. The boundary, compound or not, becomes one path that
+            // keeps only its own opacity mask ([`Self::expand_placed`]).
             let clipping = match (&self.kind, self.boundary()) {
-                (RepeatKind::Repeater(g), Some(b)) if g.clipped => match &b.kind {
-                    NodeKind::Compound { .. } => b.extras().mask.as_ref().map_or(0, |m| m.art.count_with_masks()).saturating_add(2),
-                    _ => b.count_with_masks().saturating_add(1),
-                },
+                (RepeatKind::Repeater(g), Some(b)) if g.clipped => {
+                    let mask = b.extras().mask.as_ref().map_or(0, |m| crate::live::placement_size(&m.art));
+                    // The reshaped outline of the boundary replaces its paths.
+                    let reshaped = if g.distorted { None } else { g.boundary_distortion.as_ref().and_then(|d| d.outline.as_ref()) };
+                    let mut anchors = crate::intertwine::area_anchors(b);
+                    if crate::live::placement_counts_anchors() {
+                        let mut add = |count: usize| anchors = anchors.saturating_add(count);
+                        match (reshaped, &b.kind) {
+                            (Some((path, _)), _) => add(path.anchor_count()),
+                            // The one path of a compound boundary has no uncut outlines of its members.
+                            (None, NodeKind::Compound { .. }) => b.walk(&mut |c| add(c.path_data().map_or(0, |path| path.anchor_count()))),
+                            // A path keeps its live shape with the uncut outline.
+                            (None, _) => b.walk(&mut |c| add(c.own_anchors())),
+                        }
+                    }
+                    mask.saturating_add(anchors).saturating_add(2)
+                }
                 _ => 0,
             };
             // The group that carries the boundary's distortion effects; a clipped Repeater's clip
@@ -4413,6 +4459,71 @@ mod tests {
         }
         // Nothing clips, so nothing shows and the source has no box.
         assert_eq!(measured(&clip(Node::group(NodeId(3), vec![instance]))), None);
+    }
+
+    /// Evaluating a Repeat that clips only in part counts its copies toward the measuring allowance: a
+    /// refused charge interrupts the measurement.
+    #[test]
+    fn measuring_a_partial_live_clip_charges_for_its_copies() {
+        use craft_geom::kurbo::Shape as _;
+
+        let instance = Arc::new(Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::translate((300.0, 0.0)) }));
+        let mask = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(RepeatSpec::grid(vec![sq(0.0, 0.0, 20.0), instance], 5.0, 5.0))));
+        let source_work = crate::symbols::geometric_measurement_cost(&mask, true);
+        let group = Arc::new(Node::group(NodeId(4), vec![mask.clone()]));
+        let clip = Arc::new(Node::new(NodeId(5), NodeKind::Group { children: vec![group, sq(0.0, 0.0, 400.0)], clip: true }));
+        let measure = |allowance: u64| {
+            let remaining = Cell::new(allowance);
+            let charge = |work| {
+                remaining.set(remaining.get().checked_sub(work)?);
+                Some(())
+            };
+            let count = NestedCount::with_charge(None, Some(&charge));
+            let interrupted = Cell::new(false);
+            let bounds = measured_node_bounds(&clip, Affine::IDENTITY, &count, None, &interrupted);
+            (bounds, interrupted.get())
+        };
+        assert!(mask.clips_in_part());
+        assert!(measure(source_work).1);
+        let region = mask.clip_shapes(None).into_iter().map(|(path, _)| path.bounding_box()).reduce(|a, b| a.union(b));
+        assert!(region.is_some());
+        assert_eq!(measure(100_000), (region, false));
+    }
+
+    /// Evaluating a blend that clips only in part counts the shapes of its steps toward the measuring
+    /// allowance: an allowance that takes no more than its keys interrupts the measurement, which then
+    /// gives the box of the whole blend as an estimate.
+    #[test]
+    fn measuring_a_partial_blend_clip_charges_for_its_steps() {
+        use craft_geom::kurbo::Shape as _;
+
+        let key = |id: u64, y: f64| {
+            let instance = Node::new(NodeId(id + 1), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::translate((300.0, y)) });
+            Arc::new(Node::group(NodeId(id), vec![sq(0.0, y, 20.0), Arc::new(instance)]))
+        };
+        let spec = crate::live::BlendSpec { spacing: crate::live::BlendSpacing::Steps(100), ..Default::default() };
+        let mask = Arc::new(Node::new(NodeId(3), NodeKind::Blend { children: vec![key(10, 0.0), key(20, 60.0)], spec: Box::new(spec) }));
+        let clip = Arc::new(Node::new(NodeId(5), NodeKind::Group { children: vec![mask.clone(), sq(0.0, 0.0, 400.0)], clip: true }));
+        let measure = |allowance: u64| {
+            let remaining = Cell::new(allowance);
+            let charge = |work| {
+                remaining.set(remaining.get().checked_sub(work)?);
+                Some(())
+            };
+            let count = NestedCount::with_charge(None, Some(&charge));
+            let interrupted = Cell::new(false);
+            let bounds = measured_node_bounds(&clip, Affine::IDENTITY, &count, None, &interrupted);
+            (bounds, interrupted.get())
+        };
+        let keys = crate::symbols::geometric_measurement_cost(&mask, true)
+            + NestedCount::new(None).geometry().nodes(std::slice::from_ref(&mask)).copies as u64;
+        let shapes = mask.evaluated_clip().unwrap().size as u64;
+        assert!(shapes > keys, "{shapes} for the shapes, {keys} for the keys");
+        let region = mask.clip_shapes(None).into_iter().map(|(path, _)| path.bounding_box()).reduce(|a, b| a.union(b));
+        let whole = measured_node_bounds(&mask, Affine::IDENTITY, &NestedCount::new(None), None, &Cell::new(false));
+        assert!(region.unwrap().width() + 10.0 < whole.unwrap().width(), "{region:?} in {whole:?}");
+        assert_eq!(measure(shapes - 1), (whole, true));
+        assert_eq!(measure(shapes), (region, false));
     }
 
     /// A Grid hidden in the clipping path of a clip group adds no reach to the group's copies.

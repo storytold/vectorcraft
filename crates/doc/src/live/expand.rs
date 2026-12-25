@@ -2,7 +2,7 @@ use std::cell::Cell;
 
 use super::envelope::{EnvelopeOptions, PreserveShape, expand_envelope};
 use super::mesh::{GradientMesh, MeshPiece};
-use super::warp::map_nonlinear;
+use super::warp::{map_nonlinear, mapped_anchors};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, Color, FillLayer, ImageObject, Node, NodeId, NodeKind, Paint, PathData, Point, Rect, SubPath, Vec2,
 };
@@ -282,7 +282,7 @@ impl Warper<'_> {
         // Keep that credit local to this output so a later sibling pays for its own work.
         let reserved = before - PlacementBudget::left();
         let prepaid = if PlacementBudget::active() {
-            let count = node.count_with_masks();
+            let count = placement_size(node);
             // Hooks without a producer reservation still have to pay for the art they
             // already returned, including when its mapping or a later sibling refuses.
             let uncharged = count.saturating_sub(reserved);
@@ -306,15 +306,14 @@ impl Warper<'_> {
         if Generating::charge_unplaced(copies) { map_node(separated, self) } else { None }
     }
 
-    fn reserve_node(&self) -> bool {
-        if let Some(prepaid) = self.prepaid
-            && let Some(left) = prepaid.get().checked_sub(1)
-        {
-            prepaid.set(left);
-            true
-        } else {
-            PlacementBudget::reserve(1)
-        }
+    /// Reserve `count` of the placement budget, from the prepaid reservations first.
+    fn reserve(&self, count: usize) -> bool {
+        let prepaid = self.prepaid.map_or(0, |prepaid| {
+            let used = prepaid.get().min(count);
+            prepaid.set(prepaid.get() - used);
+            used
+        });
+        prepaid == count || PlacementBudget::reserve(count - prepaid)
     }
 }
 
@@ -449,7 +448,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
 fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
     // A warped vector node takes work even if another member later refuses the expansion.
     // Images reserve their mesh pieces separately.
-    if PlacementBudget::refused() || (!matches!(&n.kind, NodeKind::Image(_)) && !w.reserve_node()) {
+    if PlacementBudget::refused() || (!matches!(&n.kind, NodeKind::Image(_)) && !w.reserve(1)) {
         return None;
     }
     let reserve = |nodes| w.hooks.reserve.is_none_or(|reserve| reserve(nodes));
@@ -472,7 +471,8 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
     {
         out.appearance.warp_linear_gradients(b, &|p| affine_near(w.f, p, w.eps));
     }
-    if w.hooks.without_masks
+    // Art evaluated to measure its region needs no masks once the Repeats in it are expanded.
+    if (w.hooks.without_masks || placement_counts_anchors())
         && let Some(extras) = out.extras_if_any()
     {
         extras.mask = None;
@@ -491,6 +491,9 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
     }
     match &mut out.kind {
         NodeKind::Path { path, live, .. } => {
+            if placement_counts_anchors() && !w.reserve(mapped_anchors(path, w.piece)) {
+                return None;
+            }
             *path = map_nonlinear(path, w.piece, w.f);
             *live = None;
         }
@@ -1094,7 +1097,7 @@ pub fn expanded_repeat_group_drawing(n: &Node, doc: &crate::Document, drawn: Vec
 /// and the caller's count of newly constructed nodes, even when placement is refused.
 pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usize)) -> Option<(T, usize)> {
     let limit = *left;
-    let _budget = PlacementBudget::enter(limit);
+    let _budget = PlacementBudget::enter(limit, false);
     let (art, used) = build();
     let reserved = limit - PlacementBudget::left();
     if PlacementBudget::refused() {
@@ -1103,6 +1106,20 @@ pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usiz
     }
     *left -= reserved.max(used).min(limit);
     (used <= limit).then_some((art, used))
+}
+
+/// `n` with every live object in it replaced by plain geometry ([`expand_deep`]), to measure it.
+/// `None` when that makes more than `limit` objects and anchors. An evaluation running on this
+/// thread keeps its own budgets and its count of refusals.
+pub(crate) fn expanded_for_measuring(n: &Node, outline: Outliner, limit: usize) -> Option<Node> {
+    let (left, refusals) = (GENERATED_LEFT.replace(None), GENERATION_REFUSALS.get());
+    let budget = PlacementBudget::enter(limit, true);
+    let art = expand_deep(n, outline);
+    let over = PlacementBudget::refused();
+    drop(budget);
+    GENERATED_LEFT.set(left);
+    let refused = GENERATION_REFUSALS.replace(refusals) != refusals;
+    (!over && !refused).then_some(art)
 }
 
 /// [`with_placement_work`] inside a placement limit that may already be running: `build` gets no
@@ -1163,7 +1180,7 @@ pub(crate) fn expanded_clip_group(n: &Node, hooks: Hooks) -> Option<Node> {
     let art = expanded_group_hooks(n, hooks);
     let fits = !PlacementBudget::active() || {
         let reserved = before - PlacementBudget::left();
-        let uncharged = art.count_with_masks().saturating_sub(reserved);
+        let uncharged = placement_size(&art).saturating_sub(reserved);
         PlacementBudget::charge_generated(uncharged)
     };
     Generating::charge_after_placement(art.count(), fits).then_some(art)
@@ -1173,7 +1190,7 @@ fn expanded_group_from(n: &Node, expand: impl FnOnce() -> Vec<Node>) -> Node {
     let _generating = Generating::enter();
     let one_group = matches!(&n.kind, NodeKind::Repeat(r) if r.expands_to_one_group());
     if PlacementBudget::active() {
-        let mask = n.extras().mask.as_ref().map_or(0, |m| m.art.count_with_masks());
+        let mask = n.extras().mask.as_ref().map_or(0, |m| placement_size(&m.art));
         // A clipped or distorted Repeater's expansion already includes the group that becomes its root.
         if !PlacementBudget::reserve(mask.saturating_add(usize::from(!one_group))) {
             return Node::group(n.id, vec![]);
@@ -1250,8 +1267,12 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
         return n.clone();
     }
     let mut out = if is_drawn_live(n) {
+        let before = PlacementBudget::left();
         let mut g = expanded_group_hooks(n, Hooks { in_knockout: None, ..hooks });
-        if !Generating::charge(g.count()) {
+        let count = g.count();
+        // A budget that counts anchors takes only what the expansion did not reserve itself.
+        let placed = if placement_counts_anchors() { placement_size(&g).saturating_sub(before - PlacementBudget::left()) } else { count };
+        if !Generating::charge_after_placement(count, PlacementBudget::reserve(placed)) {
             return Node::new(n.id, NodeKind::Group { children: vec![], clip: false });
         }
         if let Some(enclosing) = hooks.in_knockout {
@@ -1375,6 +1396,8 @@ std::thread_local! {
 struct PlacementWork {
     left: usize,
     refused: bool,
+    /// Whether the budget counts the anchors of paths beside the objects ([`placement_size`]).
+    anchors: bool,
     /// Whether it limits the work ([`counts_work`]) and not only the objects of the result.
     work: bool,
 }
@@ -1382,8 +1405,8 @@ struct PlacementWork {
 struct PlacementBudget(Option<PlacementWork>);
 
 impl PlacementBudget {
-    fn enter(limit: usize) -> Self {
-        Self(PLACEMENT_BUDGET.replace(Some(PlacementWork { left: limit, refused: false, work: false })))
+    fn enter(limit: usize, anchors: bool) -> Self {
+        Self(PLACEMENT_BUDGET.replace(Some(PlacementWork { left: limit, refused: false, anchors, work: false })))
     }
 
     fn count_work() {
@@ -1436,6 +1459,27 @@ impl Drop for PlacementBudget {
     fn drop(&mut self) {
         PLACEMENT_BUDGET.set(self.0);
     }
+}
+
+/// Whether the placement budget of this thread counts anchors beside objects.
+pub(crate) fn placement_counts_anchors() -> bool {
+    PLACEMENT_BUDGET.get().is_some_and(|work| work.anchors)
+}
+
+/// What a copy of `n` takes from the placement budget: its objects with those of its opacity masks,
+/// and the anchors of its objects ([`Node::own_anchors`]), Intertwine areas and masks' art where the
+/// budget counts them ([`placement_counts_anchors`]).
+pub(crate) fn placement_size(n: &Node) -> usize {
+    fn held_anchors(n: &Node) -> usize {
+        let mut anchors = 0usize;
+        n.walk(&mut |c| {
+            let mask = c.extras().mask.as_ref().map_or(0, |m| held_anchors(&m.art));
+            anchors = [c.own_anchors(), crate::intertwine::area_anchors(c), mask].into_iter().fold(anchors, usize::saturating_add);
+        });
+        anchors
+    }
+    let anchors = if placement_counts_anchors() { held_anchors(n) } else { 0 };
+    n.count_with_masks().saturating_add(anchors)
 }
 
 /// Reserve the nodes a live-expansion hook will generate before it allocates them.
@@ -2145,6 +2189,73 @@ mod tests {
                     assert!(mask.art.path_data() == want, "in a graph: {in_graph}");
                 });
                 assert_eq!(seen, 1);
+            }
+        }
+    }
+
+    /// A budget that counts anchors reserves, before anything is copied, the anchors of the paths an
+    /// expansion clips by: the areas of an Intertwine group and the boundary of a clipped Repeater.
+    #[test]
+    fn a_budget_that_counts_anchors_reserves_the_paths_that_clip() {
+        let rect = |side: f64| craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, side, side));
+        let circle = || craft_geom::shapes::ellipse(Rect::new(0.0, 0.0, 30.0, 30.0));
+        let path = |id, data: PathData| Arc::new(Node::path(NodeId(id), data, Appearance::default()));
+        let outline = |anchors: usize| {
+            let at = |i: usize| Point::new(50.0, 50.0) + Vec2::from_angle(i as f64 / anchors as f64 * std::f64::consts::TAU) * 50.0;
+            PathData::single(SubPath::polyline(&(0..anchors).map(at).collect::<Vec<_>>(), true))
+        };
+        let _budget = PlacementBudget::enter(usize::MAX, true);
+        let size = |art: Vec<Node>| art.iter().map(placement_size).sum::<usize>();
+
+        let mut raised = (*path(1, rect(10.0))).clone();
+        raised.extras_mut().intertwine = Some(Box::new(outline(300)));
+        raised.extras_mut().intertwine_tiers = vec![outline(200)];
+        let mut hidden = raised.clone();
+        hidden.visible = false;
+        assert_eq!(placement_size(&raised), 1 + 4 + 500, "a copy of a member holds its areas");
+        let reserved = Cell::new(0);
+        let charge = |cost| {
+            reserved.set(cost);
+            true
+        };
+        let art = crate::intertwine::expand_bounded(&[Arc::new(raised), Arc::new(hidden), path(2, rect(10.0))], charge, None).unwrap();
+        // Three members, and two copies in groups that clip to the areas.
+        assert_eq!(reserved.get(), 3 * 5 + 2 * (5 + 2) + 500);
+        assert_eq!(reserved.get(), size(art));
+
+        let compound = Node::new(NodeId(4), NodeKind::Compound { children: vec![path(5, rect(100.0)), path(6, circle())], rule: Default::default() });
+        // Opacity masks on the boundary and on a member of a compound one.
+        let masked =
+            |n: &Node, anchors: usize| n.clone().with_mask(Some(Box::new(crate::OpacityMask::new((*path(7, outline(anchors))).clone(), true))));
+        let member = Arc::new(masked(&path(5, rect(100.0)), 700));
+        let masked_compound = Node::new(NodeId(4), NodeKind::Compound { children: vec![member, path(6, circle())], rule: Default::default() });
+        // A path with live corners stores its uncut outline too.
+        let mut cut = (*path(4, rect(100.0))).clone();
+        if let NodeKind::Path { live, .. } = &mut cut.kind {
+            *live = Some(Box::new(crate::LiveShape::Path { base: outline(500), radii: vec![], kinds: vec![], radii_relative: false }));
+        }
+        let cut = Arc::new(cut);
+        let cut_compound = Node::new(NodeId(8), NodeKind::Compound { children: vec![cut.clone(), path(6, circle())], rule: Default::default() });
+        let boundaries = [
+            ("a path", path(4, rect(100.0))),
+            ("a compound path", Arc::new(compound)),
+            ("a masked path", Arc::new(masked(&path(4, rect(100.0)), 400))),
+            ("a masked compound path", Arc::new(masked(&masked_compound, 400))),
+            ("a path with live corners", cut),
+            ("a compound path with live corners", Arc::new(cut_compound)),
+        ];
+        for (boundary_kind, boundary) in boundaries {
+            for reshaped in [None, Some((outline(300), craft_geom::FillRule::NonZero))] {
+                let what = format!("{boundary_kind}, reshaped: {}", reshaped.is_some());
+                let mut repeater = crate::RepeatSpec::repeater(vec![path(3, rect(10.0))], boundary.clone());
+                let crate::RepeatKind::Repeater(grid) = &mut repeater.kind else { panic!("a Repeater") };
+                grid.clipped = true;
+                grid.boundary_distortion =
+                    reshaped.map(|reshaped| Box::new(crate::repeater::BoundaryDistortion { outline: Some(reshaped), effects: vec![] }));
+                reserved.set(0);
+                let art = repeater.expand_bounded(None, false, charge).unwrap();
+                assert!(!art.is_empty(), "{what}");
+                assert_eq!(reserved.get(), size(art), "{what}");
             }
         }
     }

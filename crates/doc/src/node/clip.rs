@@ -197,8 +197,26 @@ impl Node {
 
     /// The box of the region this object clips to as the clipping path of a clip group: the union of
     /// the boxes `measure` gives the objects that supply its shapes ([`Self::clip_shapes`]). `None`
-    /// when nothing does, as for a clipping path of symbol instances alone.
+    /// when nothing does, as for a clipping path of symbol instances alone. A live object that clips
+    /// only in part ([`Self::clips_in_part`]) is measured by the shapes it clips by.
     pub(crate) fn clip_shapes_box(&self, measure: &dyn Fn(&Node) -> Option<Rect>) -> Option<Rect> {
+        self.union_of_clip_sources(&|n| match n.evaluated_clip() {
+            Some(shapes) => shapes.sources.iter().fold(None, |acc, n| craft_geom::union_opt(acc, measure(n))),
+            None => measure(n),
+        })
+    }
+
+    /// [`Self::clip_shapes_box`] of the geometric boxes `measure` gives. The shapes of the live
+    /// objects that clip only in part have theirs measured already.
+    pub(super) fn clip_geometric_box(&self, measure: &dyn Fn(&Node) -> Option<Rect>) -> Option<Rect> {
+        self.union_of_clip_sources(&|n| match n.evaluated_clip() {
+            Some(shapes) => shapes.bounds,
+            None => measure(n),
+        })
+    }
+
+    /// The union of the boxes `measure` gives the objects that supply the shapes this object clips to.
+    fn union_of_clip_sources(&self, measure: &dyn Fn(&Node) -> Option<Rect>) -> Option<Rect> {
         match self.clip_sources() {
             Some(sources) => sources.into_iter().fold(None, |acc, n| craft_geom::union_opt(acc, measure(n))),
             None if self.has_clip_shapes() => measure(self),
