@@ -270,6 +270,12 @@ fn stretched_strokes_of_type_stay_with_it() {
     // A line that a strong stretch makes reach 16 pt past the letters, and one of its mean weight
     // less than 6 pt.
     let (show, path) = ("2 50 moveto (H) show", "2 50 moveto (H) false charpath");
+    let letter = super::tests::read(&format!("8 1 scale /Helvetica findfont 8 scalefont setfont {path} fill")).document;
+    let letter = super::tests::objects(&letter);
+    // The outline, without the point that `moveto` leaves before it.
+    let outline = letter[0].path_data().unwrap().subpaths.iter().filter(|s| s.anchors.len() > 1).flat_map(|s| &s.anchors);
+    let (left, right) = outline.fold((f64::MAX, f64::MIN), |(l, r), a| (l.min(a.p.x), r.max(a.p.x)));
+    let letter = right - left;
     for (body, want) in [
         (format!("{show} {path} 4 setlinewidth stroke"), &["text", "path"][..]),
         (format!("{path} gsave fill grestore 4 setlinewidth stroke {show}"), &["path", "path", "text"]),
@@ -281,7 +287,8 @@ fn stretched_strokes_of_type_stay_with_it() {
         // It comes in as the page draws it, not as the even stroke it is matched by.
         let words = r.document.layers[1].children().unwrap();
         let widest = words.iter().filter(|n| n.appearance.stroke().is_none()).filter_map(|n| n.geometric_bounds()).map(|b| b.width());
-        assert!(widest.fold(0.0, f64::max) > 70.0, "{body}: {words:?}");
+        let past = widest.fold(0.0, f64::max) - letter;
+        assert!((past - 2.0 * 16.0).abs() < 0.05, "{body}: {past} pt wider than the letter: {words:?}");
     }
 }
 

@@ -17,10 +17,10 @@ fn completed_pathfinder_operation<'a>(id: &'a str, params: &'a Value) -> Option<
 /// The warnings and notes of the reply `v` that the status bar shows. `cut.export`
 /// lists its encoding's warnings, which a cut file written once the replace question is answered reports here, and Use
 /// Profile Defaults lists the color profiles and fonts of the profile's file that can't be used. Engine open,
-/// template and Revert replies list import and color-policy warnings, and so do the replies of the commands that
-/// embed linked images and replace embedded ones. Link updates and paste commands list image and swatch
-/// warnings, and `prefs.import` warns when the build cannot show the imported Regular-Width Tab Titles setting.
-/// Direct saves include warnings from the save and any omitted draft.
+/// template, library graphic and Revert replies list import and color-policy warnings, and so do the replies of
+/// the commands that embed linked images and replace embedded ones. Link updates and paste commands list image and
+/// swatch warnings, and `prefs.import` warns when the build cannot show the imported Regular-Width Tab Titles
+/// setting. Direct saves include warnings from the save and any omitted draft.
 fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
     let mut warnings = panels::primary_warnings(v);
     if matches!(
@@ -31,6 +31,7 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
             | "file.newFromTemplate"
             | "file.newProfiles.applyDefaults"
             | "file.revert"
+            | "library.editGraphic"
             | "links.embed"
             | "links.replaceEmbedded"
             | "links.update"
@@ -571,6 +572,7 @@ impl VectorcraftApp {
         if !self.addon_dialogs.using_opening_artboard {
             io::remember_active_artboard(self);
         }
+        panels::swatches::remember_selection(self);
         let artboards = self.artboard_tool_state();
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             self.ui.recording_base = None;

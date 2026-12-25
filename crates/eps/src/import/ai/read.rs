@@ -413,6 +413,14 @@ pub(crate) fn objects_read(data: &[u8]) -> Result<usize, String> {
     Ok(r.nodes)
 }
 
+/// [`read`] with room for `left` bytes of the styles of legacy type.
+#[cfg(test)]
+pub(super) fn read_with_styles_left(data: &[u8], left: usize) -> Result<Box<Structure>, String> {
+    let mut r = Reader::boxed(data, NameEncoding::default(), &[]);
+    r.type_state.totals = legacy_text::TypeTotals::with_styles_left(left);
+    r.read_as(true, false)
+}
+
 /// [`read`] for editing data kept apart from the program `ps` it came with (an EPS's private
 /// data): the program's header gives the author and the custom colors the editing data's header
 /// doesn't, and the version that decides whether crop areas are artboards when the editing data has
@@ -790,6 +798,9 @@ struct Reader<'a> {
     symbol_bounds: HashMap<String, Rect>,
     /// The symbols read, by their name in the file → their name in the document.
     symbol_names: HashMap<String, String>,
+    /// The variants among the symbols read, by their name in the document, with the symbols they
+    /// name as the file does ([`Reader::keep_variants`]).
+    symbol_variants: Vec<(String, vectorcraft_doc::SymbolVariant)>,
     /// The heads of the arrowhead symbols the art styles' strokes name, by the symbol's name in
     /// the file (`None`: not a symbol read, or not one read as a head), read with the styles
     /// ([`Reader::read_arrowheads`]).
@@ -1245,6 +1256,7 @@ impl<'a> Reader<'a> {
             unread: UnreadMarks::default(),
             symbol_bounds: HashMap::new(),
             symbol_names: HashMap::new(),
+            symbol_variants: Vec::new(),
             arrowheads: HashMap::new(),
             symbol_taken: HashSet::new(),
             symbol_suffix: HashMap::new(),
