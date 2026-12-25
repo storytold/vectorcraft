@@ -1062,9 +1062,11 @@ impl Writer<'_> {
     /// Write `n`, as baking left it, with an art style ([`Self::styled_object`]): the style of the
     /// object as it was before baking ([`Self::with_style`]), when it is one of the
     /// [`styled_objects`], else of what is left of a group whose Pathfinder effects are applied
-    /// ([`Self::applied_style`]). `false`, with nothing written, when it has neither style. With
-    /// `in_graph`, `n` is a graph written with its records, or in the art of one, which holds no
-    /// styled object but type, written without its style there ([`Self::graph_records`]).
+    /// ([`Self::applied_style`]). `false`, with nothing written, when it has neither style, or when
+    /// such a group doesn't fit within the object limit with its style, which writes its pieces
+    /// twice ([`Self::with_applied_style`]). With `in_graph`, `n` is a graph written with its
+    /// records, or in the art of one, which holds no styled object but type, written without its
+    /// style there ([`Self::graph_records`]).
     pub(super) fn with_any_style(&mut self, n: &Node, in_graph: bool) -> bool {
         if let Some(orig) = self.styled.get(&n.id).cloned() {
             if !self.check_left(&orig) {
@@ -1079,8 +1081,33 @@ impl Writer<'_> {
         }
         let Some((applied, name)) = self.applied_style(n) else { return false };
         self.hidden_effects(n);
-        self.styled_object(&pieces(n), &applied, &name, None);
-        true
+        self.with_applied_style(n, &applied, &name)
+    }
+
+    /// Write group `n`, with its Pathfinder effects applied, with the style `name` of `applied`
+    /// ([`Self::applied_style`]). When part of it doesn't fit within the object limit, it is taken out
+    /// again (false), and the group is written as its pieces alone from here on, without its other
+    /// effects: the reader would take a copy with pieces missing for the whole group. Its opacity mask
+    /// is such a part, because the pieces alone may leave room for it. Groups in one another's masks
+    /// aren't each tried again.
+    fn with_applied_style(&mut self, n: &Node, applied: &Node, name: &str) -> bool {
+        let (charges, body, state, gs) = (self.charges(), self.body.len(), self.state, self.gs);
+        let (bound, assets, defined, texts) = (self.bound.len(), self.asset_order.len(), self.defined_symbols.len(), self.texts.written());
+        if self.styled_object(&pieces(n), applied, name, None) && !self.left_out_since(charges) {
+            return true;
+        }
+        let lines = self.body.split_off(body);
+        self.give_back(charges, &lines);
+        self.left_out = charges.left_out;
+        self.bound.truncate(bound);
+        self.assets_back(assets);
+        // A definition written since may name some of the stories.
+        if self.defined_symbols.len() == defined {
+            self.texts.take_back(texts);
+        }
+        (self.state, self.gs, self.block_end) = (state, gs, usize::MAX);
+        self.applied_groups.remove(&n.id);
+        false
     }
 
     /// Group `n` as baking left it, with its Pathfinder effects applied, and the style of the effects it
@@ -1106,7 +1133,7 @@ impl Writer<'_> {
         if applied.extras().graphic_style.is_some() {
             applied.extras_mut().graphic_style = None;
         }
-        if !candidate(&applied) {
+        if !candidate(&applied, false) {
             return None;
         }
         let name = self.object_style(n, &applied)?;

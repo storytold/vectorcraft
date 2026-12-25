@@ -214,9 +214,12 @@ private editing data. VectorCraft:
   path, a compound path or a group of them, or has a shadow, glow, feather or blur of its own; when the group also has an
   effect that an object's own style can't hold, such as Gaussian Blur, or Crop Marks; and when the group's opacity defines
   the knockout shape, or it is in a group or layer with effects that change its members, in art cut to a clipping object
-  that isn't a path, in a graph or another live object, or in a symbol's or a pattern's art outside an opacity mask. Its
-  hidden members are kept hidden beside the pieces, without the group's effects (with a warning when one of them moves or
-  reshapes the pieces); those of a group in it are in a hidden copy of that group, and in symbols and patterns only hidden
+  that isn't a path, in a graph or another live object, or in a symbol's or a pattern's art outside an opacity mask. They are
+  also left out when the group does not fit within the object limit with them, which writes the pieces twice; the pieces are
+  then written once. Its hidden members are kept hidden beside the pieces, without the group's effects (with a warning when
+  one of them moves or reshapes the pieces). A hidden member's own Pathfinder and geometry effects are applied, and so
+  are those of the hidden members that its operations cut, down to eight levels; those nested deeper are kept as they are. The
+  hidden members of a group in the group are in a hidden copy of that group, and in symbols and patterns only hidden
   paths painted with colors and plain lines, within a pattern's tile, are kept, when they have no effects (a Drop Shadow
   or Gaussian Blur, for example), opacity mask or rounded live corners, and are not in a hidden group with effects, fills
   or strokes of its own, in a clipping group, or in a group in it that has an opacity mask (the others are left out with a

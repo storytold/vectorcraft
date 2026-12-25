@@ -12449,6 +12449,75 @@ fn an_applied_pathfinder_group_keeps_its_shadow_as_a_masks_art() {
     assert_eq!(ids, ["stylize.dropShadow"]);
 }
 
+/// Pathfinder groups with a shadow, whose pieces are written twice with it, don't fit twice within the
+/// object limit: each has all its pieces, without the shadow, as long as those fit once, and never its
+/// shadow on some of its pieces. As an opacity mask's art, the mask is kept as long as it fits with
+/// the pieces alone.
+#[test]
+fn an_applied_pathfinder_group_that_does_not_fit_twice_keeps_its_pieces() {
+    use serde_json::json;
+    for masked in [false, true] {
+        let make = |shadow: bool| {
+            let mut doc = Document::new(200.0, 100.0);
+            let mut effects = vec![fx("pathfinder.trim", json!({}))];
+            effects.extend(shadow.then(drop_shadow));
+            let label = ann(&mut doc);
+            let mut n = with_member(&mut doc, label, effects);
+            if masked {
+                n = masked_square(&mut doc, n);
+            }
+            put(&mut doc, n);
+            doc
+        };
+        let read = |doc: &Document| crate::import::objects_read(&export_ai_editing(doc, &opts()).unwrap().program).unwrap();
+        let (doc, once, twice) = (make(true), read(&make(false)), read(&make(true)));
+        assert!(once + 1 < twice, "masked {masked}: {once} and {twice} objects");
+        // The pieces' group as it is read back, with how many pieces it has and whether its shadow is live.
+        let group_in = |program: &[u8]| {
+            let back = crate::ai_alone(program).unwrap().0;
+            let group = if masked { mask_art_in(&back.layers[0]) } else { back.layers[0].children().and_then(|c| c.first().cloned()) };
+            group.map(|g| (g.children().map_or(0, Vec::len), !g.appearance.effects.is_empty()))
+        };
+        let whole = group_in(&export_ai_editing(&doc, &opts()).unwrap().program).expect("the group");
+        assert!(whole.0 > 1 && whole.1, "masked {masked}: {whole:?}");
+        for max in 1..twice {
+            let what = format!("masked {masked}, room for {max}, {once} or {twice} needed");
+            let out = export_within(&doc, &opts(), max).unwrap();
+            for warning in [writer::OBJECT_LIMIT, writer::EFFECTS] {
+                assert!(out.warnings.iter().any(|w| w == warning), "{what}: {:?}", out.warnings);
+            }
+            let group = group_in(&out.program);
+            assert!(!group.is_some_and(|(_, live)| live), "{what}: {group:?}");
+            if max >= once {
+                assert_eq!(group, Some((whole.0, false)), "{what}");
+            } else if masked {
+                assert_eq!(group, None, "{what}");
+            }
+        }
+    }
+}
+
+/// The group at the root of an opacity mask's art whose shadow no style can hold is written as its
+/// members, with no object of its own.
+#[test]
+fn an_applied_pathfinder_group_without_a_style_takes_no_object_in_a_masks_art() {
+    let objects = |shadow: bool| {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut label = ann(&mut doc);
+        // Hidden type stays beside the pieces, and a group with a style can't hold it.
+        label.visible = false;
+        let mut effects = vec![fx("pathfinder.trim", serde_json::json!({}))];
+        effects.extend(shadow.then(drop_shadow));
+        let art = with_member(&mut doc, label, effects);
+        let n = masked_square(&mut doc, art);
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::EFFECTS), shadow, "{:?}", out.warnings);
+        crate::import::objects_read(&out.program).unwrap()
+    };
+    assert_eq!(objects(true), objects(false));
+}
+
 /// The other effects of a group whose Pathfinder effect is written applied are left out with the
 /// warning when a style can't be read back on it: with type kept beside the pieces, hidden or
 /// under a Trap, and with a Gaussian Blur.
