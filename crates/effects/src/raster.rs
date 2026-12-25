@@ -4,6 +4,7 @@ use std::borrow::Cow;
 
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::color::{BlendMode, Color};
+use vectorcraft_doc::random_transform::RASTER_BEFORE;
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
 use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, RasterColorModel};
 
@@ -232,8 +233,15 @@ impl Rasterize {
     pub fn image(&self, bounds: Rect, line: f64) -> Rect {
         let cell = self.cell(line);
         let area = bounds.inflate(self.add_around, self.add_around);
-        let (cols, rows) = ((area.width() / cell).ceil().max(1.0), (area.height() / cell).ceil().max(1.0));
+        let (cols, rows) = (Self::whole_pixels(area.width() / cell), Self::whole_pixels(area.height() / cell));
         Rect::new(area.x0, area.y0, area.x0 + cols * cell, area.y0 + rows * cell)
+    }
+
+    /// The columns or rows of an image whose art is `pixels` wide or tall: the whole pixels that hold
+    /// it, at least one. Less than a millionth of a pixel past the last one, as the rounding of
+    /// measured bounds can leave, adds none.
+    pub fn whole_pixels(pixels: f64) -> f64 {
+        (pixels - 1e-6).ceil().max(1.0)
     }
 
     /// Give `pixels` (premultiplied RGBA8), the art drawn on the image's own grid, the background
@@ -307,21 +315,21 @@ impl Rasterize {
             let weight = if straight {
                 let (a, b) = (to_image(space.to_doc * Point::new(x, y)), to_image(space.to_doc * Point::new(x + 1.0, y + 1.0)));
                 let (u0, u1, v0, v1) = (a.0.min(b.0), a.0.max(b.0), a.1.min(b.1), a.1.max(b.1));
-                let (i0, i1) = (u0.floor().max(c0), u1.ceil().min(c1));
-                let (j0, j1) = (v0.floor().max(r0), v1.ceil().min(r1));
-                let mut j = j0;
-                while j < j1 {
-                    let mut i = i0;
-                    while i < i1 {
-                        let share = (u1.min(i + 1.0) - u0.max(i)).max(0.0) * (v1.min(j + 1.0) - v0.max(j)).max(0.0);
-                        if let Some(q) = at(i, j) {
+                // Counted from the part's own corner: past 2^53, adding 1 to a whole-image column no
+                // longer changes it.
+                let (left, right, top, bottom) = (u0 - c0, u1 - c0, v0 - r0, v1 - r0);
+                let within = |from: f64, to: f64, len: usize| from.floor().max(0.0) as usize..to.ceil().min(len as f64) as usize;
+                for row in within(top, bottom, rows) {
+                    let j = row as f64;
+                    for col in within(left, right, cols) {
+                        let i = col as f64;
+                        let share = (right.min(i + 1.0) - left.max(i)).max(0.0) * (bottom.min(j + 1.0) - top.max(j)).max(0.0);
+                        if let Some(q) = src.get(row * cols + col) {
                             for (s, v) in acc.iter_mut().zip(q) {
-                                *s += share * f64::from(v);
+                                *s += share * f64::from(*v);
                             }
                         }
-                        i += 1.0;
                     }
-                    j += 1.0;
                 }
                 (u1 - u0) * (v1 - v0)
             } else {
@@ -1357,14 +1365,33 @@ pub(crate) fn follows(id: &str) -> bool {
     crate::is_raster(id) && id != crate::SVG_FILTER && id != RASTERIZE
 }
 
-/// The Transform effect's parameter for the effects listed before it that its reference point
-/// depends on: the raster effects ([`follows`]) and the Transform effects between them. It is
-/// stored on a Transform effect whose list lost those raster effects ([`pin_transforms`]); without
-/// it the effects still listed before the Transform effect are measured.
-const RASTER_BEFORE: &str = "_rasterEffects";
+/// Does each copy that an object's or a group's own Transform effect makes carry raster effect `id`
+/// when it is listed before that effect? It carries the ones that follow a Transform effect
+/// ([`follows`]) and an SVG filter, whose user space each copy maps with it
+/// ([`crate::svg_filter::map_user_space`]).
+pub(crate) fn carried(id: &str) -> bool {
+    follows(id) || id == crate::SVG_FILTER
+}
 
-/// Read a stored [`RASTER_BEFORE`]: a list of raster effects and Transform effects, none of which
-/// stores a list of its own. Loaded texture images are left out, as [`without_stored`] does.
+/// Is `e` a visible raster effect that each copy carries ([`carried`]) and that paints? An SVG filter
+/// without a filter to draw ([`crate::svg_filter::draws`]) paints nothing.
+pub(crate) fn paints_on_copies(e: &Effect) -> bool {
+    e.visible && (follows(&e.id) || (e.id == crate::SVG_FILTER && crate::svg_filter::draws(&e.params)))
+}
+
+/// Do the copies that a Transform effect makes carry the raster effects among `before`, the effects
+/// listed before it, and with `rows` those of the object's fills and strokes? They do when every
+/// visible effect in `before` is a geometry effect or one that copies carry ([`carried`]), and there
+/// is a raster effect that paints: one in `before` ([`paints_on_copies`]) or, with `rows`, one on a
+/// fill or stroke.
+pub(crate) fn carried_by_copies<'a>(before: impl Iterator<Item = &'a Effect> + Clone, rows: bool) -> bool {
+    before.clone().all(|e| !e.visible || crate::is_geometry(&e.id) || carried(&e.id)) && (rows || before.clone().any(paints_on_copies))
+}
+
+/// Read a stored [`RASTER_BEFORE`]: a list of raster effects ([`follows`]) and Transform effects, none
+/// of which stores a list of its own. It is stored on a Transform effect whose list lost those raster
+/// effects ([`pin_transforms`]); without it the effects still listed before the Transform effect are
+/// measured. Loaded texture images are left out, as [`without_stored`] does.
 fn read_stored(value: &Value) -> Option<Vec<Effect>> {
     let list: Vec<Effect> = serde_json::from_value(value.clone()).ok()?;
     let fits = |e: &Effect| (follows(&e.id) || e.id == "distort.transform") && e.params.get(RASTER_BEFORE).is_none();
@@ -1621,8 +1648,12 @@ thread_local! {
 }
 
 /// The Transform effects of a group, layer or live object whose members are being evaluated before
-/// its own effects are applied to them, added to [`LATER_GROUPS`] until it is dropped.
-pub(crate) struct LaterGroups(Affine);
+/// its own effects are applied to them, added to [`LATER_GROUPS`] until it is dropped. An Outline
+/// Stroke effect among those effects counts until then too ([`crate::reshape::OutlinedMembers`]).
+pub(crate) struct LaterGroups {
+    was: Affine,
+    _outlined: crate::reshape::OutlinedMembers,
+}
 
 impl LaterGroups {
     /// Add the Transform effects of `owner`, such an object ([`contents_step`]), to those the
@@ -1637,19 +1668,19 @@ impl LaterGroups {
         if let Some(step) = contents_step(effects, seed) {
             LATER_GROUPS.with(|l| l.set(was * step));
         }
-        LaterGroups(was)
+        LaterGroups { was, _outlined: crate::reshape::OutlinedMembers::enter(effects) }
     }
 
     /// [`Self::enter_effects`] for `fx`, visible effects picked from that object's list, in order.
     pub(crate) fn enter_listed(fx: &[&Effect], seed: u64) -> Self {
-        let transforms: Vec<Effect> = fx.iter().copied().filter(|e| e.id == "distort.transform").cloned().collect();
-        Self::enter_effects(&transforms, seed)
+        let counted: Vec<Effect> = fx.iter().copied().filter(|e| matches!(&*e.id, "distort.transform" | "path.outlineStroke")).cloned().collect();
+        Self::enter_effects(&counted, seed)
     }
 }
 
 impl Drop for LaterGroups {
     fn drop(&mut self) {
-        LATER_GROUPS.with(|l| l.set(self.0));
+        LATER_GROUPS.with(|l| l.set(self.was));
     }
 }
 

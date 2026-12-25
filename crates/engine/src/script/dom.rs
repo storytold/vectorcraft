@@ -139,7 +139,10 @@ pub(crate) use print::postscript_name;
 #[cfg(test)]
 pub(crate) use save_open::with_extension;
 
+pub(super) use text::selection::ToolText;
+
 pub(super) use resources::{Gone as ResourceGone, gone as resources_gone, held as holds_resources};
+pub(super) use text::selection::selects_objects;
 pub use variables::{MAX_HANDLES, STALE_DATASET, STALE_VARIABLE};
 
 /// Resources a command's steps removed or renamed and gradients whose stops they changed (a
@@ -340,6 +343,54 @@ impl State {
     pub(super) fn chosen_tool(&self) -> Option<&'static str> {
         self.tool.get()
     }
+
+    /// Gives the run the text the person has selected, for [`start_text_selection`]: the
+    /// document's uid and the tool's `textSelection` option.
+    pub(super) fn start_text(&self, uid: u64, selection: Value) {
+        *self.text.users.borrow_mut() = Some((uid, selection));
+    }
+
+    /// The text that was selected when the script ended ([`end_text_selection`]).
+    pub(super) fn tool_selection(&self) -> Option<ToolText> {
+        self.text.tool_selection.borrow().clone()
+    }
+
+    /// Whether the script chose the selected objects of the document `uid`.
+    pub(super) fn objects_chosen(&self, uid: u64) -> bool {
+        self.text.objects_chosen.borrow().contains(&uid)
+    }
+}
+
+/// Selects the text [`State::start_text`] gave, in the first slice of the run.
+pub(super) fn start_text_selection(h: &Host) -> std::result::Result<(), HostError> {
+    text::selection::start(h)
+}
+
+/// Forgets the text the script selected when the command `id`, which ran with `params` and gave
+/// `reply`, changed what it rests on ([`text::selection::after`]). A call that runs several
+/// commands looks once, after the last.
+pub(super) fn follow_text_selection(h: &Host, id: &str, params: &Value, reply: &Value) -> std::result::Result<(), HostError> {
+    if h.dom.saving() { Ok(()) } else { text::selection::after(h, id, params, reply) }
+}
+
+/// Selects the text frame the text the script selected is in now, before a call that may read the
+/// selected objects or act on them ([`text::selection::settle`]).
+pub(super) fn settle_text_selection(h: &Host) -> std::result::Result<(), HostError> {
+    text::selection::settle(h)
+}
+
+/// The uid of the document the script has text selected in, with that document's selection and its
+/// selections while the text was in other frames ([`text::selection::rests_on`]). `None` with no
+/// text selected, and inside an object-model call, which sets the selected text itself.
+pub(super) fn held_text_selection(h: &Host) -> Option<(u64, crate::Selection, Vec<crate::Selection>)> {
+    if h.dom.saving() { None } else { text::selection::rests_on(h) }
+}
+
+/// Keeps the text that is selected when the script ends for the Type tool.
+pub(super) fn end_text_selection(h: &Host) -> std::result::Result<(), HostError> {
+    let selection = text::selection::for_tool(h)?;
+    *h.dom.text.tool_selection.borrow_mut() = selection;
+    Ok(())
 }
 
 /// Runs `f`, whose commands are kept together or put back together: when `f` fails, every
@@ -361,12 +412,13 @@ fn atomically<T>(h: &Host, f: impl FnOnce(&Host) -> std::result::Result<T, HostE
     h.dom.saving.set(true);
     let r = f(h);
     h.dom.saving.set(false);
+    if r.is_ok() {
+        save.keep(&mut h.session.borrow_mut());
+        text::selection::follow(h)?;
+        return r;
+    }
     {
         let mut s = h.session.borrow_mut();
-        if r.is_ok() {
-            save.keep(&mut s);
-            return r;
-        }
         h.put_growth_back(mark);
         if !save.restore(&mut s) {
             return Err(HostError::Abort(HISTORY_LOST.to_string()));
@@ -464,6 +516,7 @@ fn call(link: &Link, f: Member, flushing: bool) -> HostFunction {
         if flushing {
             flush(&h)?;
         }
+        settle_text_selection(&h)?;
         f(&h, &a)
     })
 }
@@ -1112,13 +1165,28 @@ fn ends_run(e: &HostError) -> bool {
 
 /// Marks stale the style objects whose styles a command the run ran removed or renamed, and notes
 /// the swatches, symbols, styles and brushes it removed or renamed with the ones earlier commands
-/// removed.
+/// removed. No text is selected any more after a batch with a step that ended the text selection, or
+/// one that selected objects of its document.
 pub(super) fn after_kept_command(h: &Host) {
-    let (taken, scanned) = {
+    let (taken, scanned, ends_text_selection, objects_chosen) = {
         let mut s = h.session.borrow_mut();
         let trail = &mut s.script_style_trail;
-        (std::mem::take(&mut trail.resources_gone), std::mem::take(&mut trail.resources_scanned))
+        (
+            std::mem::take(&mut trail.resources_gone),
+            std::mem::take(&mut trail.resources_scanned),
+            trail.ends_text_selection,
+            std::mem::take(&mut trail.objects_chosen),
+        )
     };
+    if ends_text_selection {
+        text::selection::end_for_objects(h);
+    }
+    // An object-model call that runs a batch sets the selected text itself.
+    if !h.dom.saving() {
+        for uid in objects_chosen {
+            text::selection::end_in(h, uid);
+        }
+    }
     {
         let mut gone = h.dom.resources_gone.borrow_mut();
         gone.0.extend(taken);
@@ -1217,8 +1285,7 @@ fn app_set_selection(h: &Host, a: &[Data]) -> Answer {
         let active = s.active_index().and_then(|index| s.documents().get(index).map(|st| Doc { index, uid: st.uid }));
         active.ok_or_else(|| HostError::Error(NO_ACTIVE_DOCUMENT.into()))?
     };
-    let ids = selection_ids(h, doc, arg(a, 1))?;
-    set_selection(h, doc, ids)
+    assign_selection(h, doc, arg(a, 1))
 }
 
 fn app_coords(h: &Host, _: &[Data]) -> Answer {
@@ -1329,7 +1396,8 @@ fn tool_named(name: &str) -> Option<&'static str> {
 
 /// `app.selectTool(name)`: chooses the tool `name` names ([`tool_named`]) and gives `true`. The
 /// tool becomes the current tool when the run ends without an error, as a choice on the toolbar
-/// does; the tool chosen last in a run is the one that counts. A name no tool has throws.
+/// does; the tool chosen last in a run is the one that counts. A name no tool has throws. A tool
+/// that cannot hold a text selection leaves no text selected.
 fn app_select_tool(h: &Host, a: &[Data]) -> Answer {
     let Data::String(name) = arg(a, 1) else { return Err(HostError::Type("selectTool needs a tool name, as a string".into())) };
     if name.len() > MAX_TEXT_BYTES {
@@ -1337,6 +1405,9 @@ fn app_select_tool(h: &Host, a: &[Data]) -> Answer {
     }
     let id = tool_named(name).ok_or_else(|| HostError::Error(format!("No tool is named \"{name}\"")))?;
     h.dom.tool.set(Some(id));
+    if !crate::tooling::holds_text_selection(id) {
+        text::selection::end(h);
+    }
     Ok(Data::Bool(true))
 }
 
@@ -2229,9 +2300,13 @@ fn view_set_screen_mode(h: &Host, a: &[Data]) -> Answer {
     Ok(Data::Undefined)
 }
 
-/// The selection of the document `uid`: a new list of the selected objects, topmost first as
-/// `pageItems` lists them, empty when nothing is selected.
+/// The selection of the document `uid`: the text range the script selected in it, or else a new
+/// list of the selected objects, topmost first as `pageItems` lists them, empty when nothing is
+/// selected.
 fn selection_of(h: &Host, uid: u64) -> Answer {
+    if let Some(range) = text::selection::selected_range(h, uid)? {
+        return Ok(range);
+    }
     let s = h.session.borrow();
     let st = s.documents().iter().find(|d| d.uid == uid).ok_or_else(|| HostError::Error(STALE_DOCUMENT.into()))?;
     let picked: HashSet<NodeId> = st.selection.objects.iter().copied().filter(|i| st.doc.node(*i).and_then(typename).is_some()).collect();
@@ -2301,8 +2376,19 @@ fn selection_ids(h: &Host, doc: Doc, v: &Data) -> std::result::Result<Vec<NodeId
 
 fn doc_set_selection(h: &Host, a: &[Data]) -> Answer {
     let doc = this_doc(h, a)?;
-    let ids = selection_ids(h, doc, arg(a, 1))?;
-    set_selection(h, doc, ids)
+    assign_selection(h, doc, arg(a, 1))
+}
+
+/// `selection = v` of `doc`: a text range is selected as its `select()` does, and page items
+/// ([`selection_ids`]) are selected as objects, with no text selected.
+fn assign_selection(h: &Host, doc: Doc, v: &Data) -> Answer {
+    if let Some(r) = text::selection::assign(h, doc, v) {
+        return r;
+    }
+    let ids = selection_ids(h, doc, v)?;
+    set_selection(h, doc, ids)?;
+    text::selection::end_in(h, doc.uid);
+    Ok(Data::Undefined)
 }
 
 /// Makes `ids` the selection of `doc`, with no command when it already is: the same objects, each
@@ -2735,11 +2821,23 @@ const BLEND_MODES: [(&str, BlendMode); 16] = [
     ("SOFTLIGHT", BlendMode::SoftLight),
 ];
 
+/// `mode` as the `BlendModes` value a script reads.
+fn blend_mode_value(mode: BlendMode) -> Data {
+    let name = BLEND_MODES.iter().find(|(_, m)| *m == mode).map_or("NORMAL", |(name, _)| name);
+    text(format!("BlendModes.{name}"))
+}
+
+/// The blend mode a `BlendModes` value names, given to a `blendingMode` property.
+fn blend_mode_of(d: &Data) -> std::result::Result<BlendMode, HostError> {
+    let mode = match d {
+        Data::String(s) => s.strip_prefix("BlendModes.").and_then(|m| BLEND_MODES.iter().find(|(name, _)| *name == m)).map(|(_, mode)| *mode),
+        _ => None,
+    };
+    mode.ok_or_else(|| HostError::Type("blendingMode needs a BlendModes value".into()))
+}
+
 fn item_blending_mode(h: &Host, a: &[Data]) -> Answer {
-    read_item(h, a, |_, n| {
-        let name = BLEND_MODES.iter().find(|(_, m)| *m == n.blend).map_or("NORMAL", |(name, _)| name);
-        Ok(text(format!("BlendModes.{name}")))
-    })
+    read_item(h, a, |_, n| Ok(blend_mode_value(n.blend)))
 }
 
 /// `blendingMode = BlendModes.<MODE>`: the object's own blend mode, as `object.setProps` sets it.
@@ -2747,11 +2845,7 @@ fn item_blending_mode(h: &Host, a: &[Data]) -> Answer {
 /// would still replace the blend mode a graph keeps for the item's series or kind.
 fn item_set_blending_mode(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
-    let mode = match arg(a, 1) {
-        Data::String(s) => s.strip_prefix("BlendModes.").and_then(|m| BLEND_MODES.iter().find(|(name, _)| *name == m)).map(|(_, mode)| *mode),
-        _ => None,
-    };
-    let mode = mode.ok_or_else(|| HostError::Type("blendingMode needs a BlendModes value".into()))?;
+    let mode = blend_mode_of(arg(a, 1))?;
     let (same, keeps_other) = with_doc(h, item.doc, |_, st| {
         let d = &st.doc;
         let same = d.node(item.id).is_some_and(|n| n.blend == mode);
@@ -2774,6 +2868,9 @@ fn item_set_selected(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
     let on = boolean(arg(a, 1), "selected")?;
     if with_doc(h, item.doc, |_, st| st.selection.objects.contains(&item.id)) == on {
+        if on {
+            text::selection::end_in(h, item.doc.uid);
+        }
         return Ok(Data::Undefined);
     }
     // Adding or removing the one object keeps how the others are selected (their direct-selected
@@ -2781,6 +2878,7 @@ fn item_set_selected(h: &Host, a: &[Data]) -> Answer {
     let ids = if on { selection_ids(h, item.doc, arg(a, 0))? } else { vec![item.id] };
     let id = if on { "select.add" } else { "select.toggle" };
     on_doc(h, item.doc.uid, false, |h| command(h, id, &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
+    text::selection::end_in(h, item.doc.uid);
     Ok(Data::Undefined)
 }
 

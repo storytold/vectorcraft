@@ -7,6 +7,7 @@ use std::sync::Arc;
 use kurbo::{Affine, CubicBez, ParamCurveExtrema, Point, Rect, Vec2};
 
 use crate::Error;
+use crate::arrow::Arrowhead;
 use crate::container::{self, Limits};
 use crate::records::{ColorRec, FillRec, GradNote, IDENTITY, ImageRec, Matrix, Node3, Prop, RawFile, Rec, ShapeRec, StrokeRec, TextRec};
 
@@ -54,6 +55,10 @@ pub struct Stroke {
     pub color: Rgba,
     pub width: f64,
     pub dash: Vec<f64>,
+    /// The arrowhead at the start of the first subpath. Strokes that name one record share it.
+    pub start_arrow: Option<Arc<Arrowhead>>,
+    /// The arrowhead at the end of the last subpath.
+    pub end_arrow: Option<Arc<Arrowhead>>,
 }
 
 /// One cubic segment. The three points are control 1, control 2 and the end, in absolute points.
@@ -122,6 +127,13 @@ pub enum Item {
         clip: Path,
         children: Vec<Item>,
     },
+    /// The two objects a blend goes between, with `steps` evenly spaced steps from the first to
+    /// the last. The steps are not stored in the drawing. The objects are made of the same parts:
+    /// paths, compound paths with as many subpaths, and groups of those.
+    Blend {
+        ends: Box<[Item; 2]>,
+        steps: u32,
+    },
     Compound(Path),
     Path(Path),
     Text(Text),
@@ -157,6 +169,8 @@ pub struct Document {
 
 const KAPPA: f64 = 0.5522847498307936;
 const DEPTH: u8 = 64;
+/// Most steps the blends of one drawing make in all. One live blend draws at most this many (`MAX_BLEND_STEPS` in the document crate).
+const MAX_STEPS: usize = 100_000;
 
 /// Read a FreeHand drawing. `limits` caps the sizes an untrusted file may ask for.
 pub fn read(bytes: &[u8], limits: Limits) -> Result<Document, Error> {
@@ -207,6 +221,17 @@ struct Builder<'a> {
     attribute_bytes: usize,
     /// Cubic segments still allowed. Starts at `Limits::max_geometry`.
     geometry: usize,
+    /// Cubic segments of arrowheads still allowed, counted for each line that has one. The steps of a
+    /// blend count theirs in `step_art`. Starts at `Limits::max_geometry`.
+    arrow_geometry: usize,
+    /// Steps of blends still allowed. They are drawn from the blend later and are not built here.
+    /// Starts at [`MAX_STEPS`].
+    steps: usize,
+    /// Art still allowed in those steps ([`step_size`]). Starts at `Limits::max_geometry`.
+    step_art: usize,
+    /// Blends read so far, with or without their steps. A blend whose objects add to it holds
+    /// another one.
+    blends: usize,
     notes: BTreeMap<String, usize>,
     // Cache only local data by source record. Parent transforms and style overrides
     // are applied separately on each visit. Record sizes are charged by the parser.
@@ -215,6 +240,8 @@ struct Builder<'a> {
     style_parts: HashMap<u32, StylePick>,
     styles: HashMap<u32, (u32, u32, u32)>,
     text_styles: HashMap<u32, (&'a str, f64, Rgba)>,
+    /// Arrowheads by the id of their record, or why one was left off. `None` draws nothing.
+    arrows: HashMap<u32, Result<Option<Arc<Arrowhead>>, &'static str>>,
     /// Image files by the id of their data list, or why one could not be read.
     images: HashMap<u32, Result<Arc<Vec<u8>>, &'static str>>,
     /// The joined image files, by size.
@@ -251,12 +278,17 @@ impl<'a> Builder<'a> {
             // Cubic segments still allowed across every path and shape. A shared path
             // record is charged again each time its geometry is built.
             geometry: limits.max_geometry,
+            arrow_geometry: limits.max_geometry,
+            steps: MAX_STEPS,
+            step_art: limits.max_geometry,
+            blends: 0,
             notes: BTreeMap::new(),
             frames: HashMap::new(),
             fonts: HashMap::new(),
             style_parts: HashMap::new(),
             styles: HashMap::new(),
             text_styles: HashMap::new(),
+            arrows: HashMap::new(),
             images: HashMap::new(),
             files: HashMap::new(),
             stack: Vec::new(),
@@ -300,6 +332,16 @@ impl<'a> Builder<'a> {
         }
         self.geometry -= n;
         Ok(())
+    }
+
+    /// Charge `steps` steps that hold `size` art each. False when they do not fit in what is left.
+    fn spend_steps(&mut self, steps: u32, size: usize) -> bool {
+        let steps = usize::try_from(steps).unwrap_or(usize::MAX);
+        let (Some(steps), Some(art)) = (self.steps.checked_sub(steps), self.step_art.checked_sub(size.saturating_mul(steps))) else {
+            return false;
+        };
+        (self.steps, self.step_art) = (steps, art);
+        true
     }
 
     fn refund_geometry(&mut self, n: usize) {
@@ -443,10 +485,11 @@ impl<'a> Builder<'a> {
             Step::Path { style, closed, even_odd } => Ok(self.path_item(id, style, closed, even_odd, matrix)?.into_iter().collect()),
             Step::Shape(shape) => Ok(self.shape_item(&shape, matrix)?.into_iter().collect()),
             Step::Symbol { class, matrix: local } => self.symbol(class, local, matrix),
-            Step::Blend([objects, first, last]) => {
-                self.note("blends were drawn without their steps");
+            Step::Blend { lists: [objects, first, last], steps } => {
                 let objects = self.list(objects);
                 self.spend_work(objects.len())?;
+                self.blends = self.blends.saturating_add(1);
+                let blends = self.blends;
                 let mut ends = [Vec::new(), Vec::new()];
                 let mut between = Vec::new();
                 for (i, &id) in objects.iter().enumerate() {
@@ -469,6 +512,20 @@ impl<'a> Builder<'a> {
                     }
                 }
                 let [mut out, last] = ends;
+                // The files that were checked blend two objects made of the same parts. How the steps
+                // of other blends are made is not known. A blend left without its steps looks like plain
+                // objects here, so blends inside this one are counted.
+                let nested = self.blends != blends;
+                let size = if objects.len() == 2 && !nested && has_art(&out) { step_size(&out, &last) } else { None };
+                match steps.zip(size) {
+                    Some((steps, size)) => {
+                        if self.spend_steps(steps, size) {
+                            return Ok(vec![Item::Blend { ends: Box::new([one_item(out), one_item(last)]), steps }]);
+                        }
+                        self.note("blends past the safety limit were drawn without their steps");
+                    }
+                    None => self.note("blends were drawn without their steps"),
+                }
                 out.extend(between);
                 out.extend(last);
                 Ok(out)
@@ -501,7 +558,7 @@ impl<'a> Builder<'a> {
             Some(Rec::Path { style, closed, even_odd, .. }) => Step::Path { style: *style, closed: *closed, even_odd: *even_odd },
             Some(Rec::Shape(shape)) => Step::Shape(shape.clone()),
             Some(Rec::SymbolInstance { class, matrix }) => Step::Symbol { class: *class, matrix: *matrix },
-            Some(Rec::Blend { lists }) => Step::Blend(*lists),
+            Some(Rec::Blend { lists, steps }) => Step::Blend { lists: *lists, steps: *steps },
             Some(Rec::Text(text)) => Step::Text(text),
             Some(Rec::Image(image)) => Step::Image(*image),
             Some(Rec::Movie) => Step::Movie,
@@ -1023,7 +1080,10 @@ impl<'a> Builder<'a> {
         }
         // Resolve bounds-relative paint while the local outline is still available.
         let fill = self.fill_of(fill_id, matrix, &subpaths);
-        let stroke = self.stroke_of(stroke_id);
+        let mut stroke = self.stroke_of(stroke_id);
+        if let Some(stroke) = &mut stroke {
+            [stroke.start_arrow, stroke.end_arrow] = self.arrowheads(stroke_id, &subpaths);
+        }
         for sub in &mut subpaths {
             sub.start = apply(matrix, sub.start);
             for p in sub.cubics.iter_mut().flatten() {
@@ -1195,9 +1255,17 @@ impl<'a> Builder<'a> {
             }
             FillRec::Radial { c1, c2, cx, cy, stops, note } => {
                 self.grad_note(*note, true);
-                let stops = self.stops(*stops, *c1, *c2);
+                let mut stops = self.stops(*stops, *c1, *c2);
                 if stops.is_empty() {
                     return Fill::None;
+                }
+                if *note == GradNote::Contour {
+                    // The file lists a contour's stops from the outline inward, and a radial
+                    // gradient starts at its center.
+                    stops.reverse();
+                    for stop in &mut stops {
+                        stop.offset = 1.0 - stop.offset;
+                    }
                 }
                 let [cx, cy] = gradient_centre(*cx, *cy, matrix, subpaths);
                 Fill::Radial { cx, cy, stops }
@@ -1261,7 +1329,7 @@ impl<'a> Builder<'a> {
             if let Some(Rec::Fill(FillRec::Custom { color, width })) = self.raw.get(id) {
                 self.note("procedure paints were drawn as a solid colour");
                 let color = self.rgba(*color, 0)?;
-                return Some(Stroke { color, width: stroke_width(width.unwrap_or(1.0)), dash: Vec::new() });
+                return Some(Stroke { color, width: stroke_width(width.unwrap_or(1.0)), dash: Vec::new(), start_arrow: None, end_arrow: None });
             }
             return None;
         };
@@ -1270,9 +1338,6 @@ impl<'a> Builder<'a> {
     }
 
     fn stroke_rec(&mut self, stroke: &StrokeRec) -> Option<Stroke> {
-        if stroke.arrows {
-            self.note("arrowheads were left off");
-        }
         if stroke.patterned {
             self.note("pattern strokes were drawn solid");
         }
@@ -1285,7 +1350,52 @@ impl<'a> Builder<'a> {
             Some(Rec::Dashes(v)) if v.len() >= 2 && v.iter().all(|n| n.is_finite() && *n >= 0.0) => v.clone(),
             _ => Vec::new(),
         };
-        Some(Stroke { color, width, dash })
+        // The arrowheads depend on the path the stroke is on, so `paint` adds them.
+        Some(Stroke { color, width, dash, start_arrow: None, end_arrow: None })
+    }
+
+    /// The arrowheads of stroke `id` on a path of `subpaths`: at the start of the first subpath and at
+    /// the end of the last. A closed subpath has no ends, and one without a segment is not drawn.
+    fn arrowheads(&mut self, id: u32, subpaths: &[Subpath]) -> [Option<Arc<Arrowhead>>; 2] {
+        let Some(Rec::Stroke(stroke)) = self.raw.get(id) else { return [None, None] };
+        let arrows = stroke.arrows;
+        // A line without a width keeps its heads. They are not drawn on it, but the steps of a blend
+        // that starts or ends there have a width and take them.
+        if arrows == [0, 0] {
+            return [None, None];
+        }
+        let drawn = || subpaths.iter().filter(|sub| !sub.cubics.is_empty());
+        if drawn().nth(1).is_some() && drawn().any(|sub| !sub.closed) {
+            self.note("a compound path has arrowheads only at the start of its first path and the end of its last");
+        }
+        let [start, end] = arrows;
+        [(start, drawn().next()), (end, drawn().next_back())].map(|(id, sub)| sub.filter(|sub| !sub.closed).and_then(|_| self.arrowhead(id)))
+    }
+
+    /// The arrowhead in record `id`, or a warning that says why it was left off.
+    fn arrowhead(&mut self, id: u32) -> Option<Arc<Arrowhead>> {
+        if id == 0 {
+            return None;
+        }
+        let raw = self.raw;
+        let found = self.arrows.entry(id).or_insert_with(|| match raw.get(id) {
+            Some(Rec::Arrow(arrow)) => Ok(arrow.head()?.map(Arc::new)),
+            _ => Err("arrowheads whose art could not be read were left off"),
+        });
+        let head = match found.clone() {
+            Ok(head) => head?,
+            Err(why) => {
+                self.note(why);
+                return None;
+            }
+        };
+        let Some(left) = self.arrow_geometry.checked_sub(head.outline.cubics.len()) else {
+            self.note("arrowheads past the safety limit were left off");
+            return None;
+        };
+        self.arrow_geometry = left;
+        self.note("arrowheads were sized by the width of their line, and can be a little larger or smaller than in the drawing");
+        Some(head)
     }
 
     fn rgba(&self, id: u32, depth: u8) -> Option<Rgba> {
@@ -1339,7 +1449,7 @@ fn linear_placement(fh_deg: f64, m: Matrix, subpaths: &[Subpath]) -> Option<(Poi
     (start.is_finite() && end.is_finite()).then_some((start, end))
 }
 
-fn outline_bounds(subpaths: &[Subpath], transform: Affine) -> Option<Rect> {
+pub(crate) fn outline_bounds(subpaths: &[Subpath], transform: Affine) -> Option<Rect> {
     let point = |[x, y]: [f64; 2]| Point::new(x, y);
     let mut bounds: Option<Rect> = None;
     for sub in subpaths {
@@ -1489,7 +1599,7 @@ fn path_segments(path: &Path) -> usize {
     path.subpaths.iter().map(|sub| sub.cubics.len()).sum()
 }
 
-fn subpath(nodes: &[Node3], closed: bool) -> Result<Option<Subpath>, Error> {
+pub(crate) fn subpath(nodes: &[Node3], closed: bool) -> Result<Option<Subpath>, Error> {
     let Some(first) = nodes.first() else { return Ok(None) };
     if !finite_pt(first.a) {
         return Ok(None);
@@ -1719,10 +1829,75 @@ fn has_art(items: &[Item]) -> bool {
 fn has_drawable(items: &[Item]) -> bool {
     items.iter().any(|item| match item {
         Item::Group(kids) | Item::ClipGroup { children: kids, .. } => has_drawable(kids),
+        Item::Blend { ends, .. } => has_drawable(&ends[..]),
         Item::Path(path) | Item::Compound(path) => !path.subpaths.is_empty() && (!matches!(path.fill, Fill::None) || path.stroke.is_some()),
         Item::Text(text) => text.runs.iter().any(|run| !run.text.is_empty()),
         Item::Image(_) => true,
     })
+}
+
+/// `items` as one object: a group, unless there is only one.
+fn one_item(mut items: Vec<Item>) -> Item {
+    match items.pop() {
+        Some(only) if items.is_empty() => only,
+        Some(last) => {
+            items.push(last);
+            Item::Group(items)
+        }
+        None => Item::Group(items),
+    }
+}
+
+/// How much art a step between the objects `a` and `b` holds at most, or `None` when they are not
+/// made of the same parts: paths, compound paths with as many subpaths, and groups of those.
+fn step_size(a: &[Item], b: &[Item]) -> Option<usize> {
+    if a.len() != b.len() {
+        return None;
+    }
+    a.iter().zip(b).try_fold(a.len(), |sum, pair| {
+        let size = match pair {
+            (Item::Group(a), Item::Group(b)) => step_size(a, b)?,
+            (Item::ClipGroup { clip: a, children: held_a }, Item::ClipGroup { clip: b, children: held_b })
+                if a.subpaths.len() == b.subpaths.len() =>
+            {
+                path_step_size(a, b).saturating_add(step_size(held_a, held_b)?)
+            }
+            (Item::Path(a), Item::Path(b)) => path_step_size(a, b),
+            (Item::Compound(a), Item::Compound(b)) if a.subpaths.len() == b.subpaths.len() => path_step_size(a, b),
+            _ => return None,
+        };
+        Some(sum.saturating_add(size))
+    })
+}
+
+/// [`step_size`] of two paths: the segments, subpaths, gradient stops, dash lengths and arrowhead
+/// segments of both, and the work of giving each pair of subpaths the same number of segments. For each segment that
+/// is added, the segments of the shorter subpath are looked at. When one of the two is closed, the
+/// blend also tries up to 512 starts, and a 64th of the longer subpath's segments more, and looks at
+/// all of its segments for each. A thousand of those looks count as one segment. An open subpath runs
+/// there and back to blend with a closed one, so it counts twice.
+fn path_step_size(a: &Path, b: &Path) -> usize {
+    let art = |path: &Path| {
+        let stops = match &path.fill {
+            Fill::Linear { stops, .. } | Fill::Radial { stops, .. } => stops.len(),
+            Fill::None | Fill::Solid(_) => 0,
+        };
+        let stroke = path.stroke.as_ref();
+        let dash = stroke.map_or(0, |stroke| stroke.dash.len());
+        let head = |arrow: &Option<Arc<Arrowhead>>| arrow.as_ref().map_or(0, |head| head.outline.cubics.len());
+        let heads = stroke.map_or(0, |stroke| head(&stroke.start_arrow).saturating_add(head(&stroke.end_arrow)));
+        [path_segments(path), path.subpaths.len(), stops, dash, heads].into_iter().fold(0, usize::saturating_add)
+    };
+    let looks = a.subpaths.iter().zip(&b.subpaths).map(|(a, b)| {
+        let segments = |sub: &Subpath| sub.cubics.len().saturating_mul(if !sub.closed && a.closed != b.closed { 2 } else { 1 });
+        let closed = a.closed || b.closed;
+        let (a, b) = (segments(a), segments(b));
+        let longer = a.max(b);
+        let starts = if closed { longer.min(512).saturating_add(longer / 64) } else { 0 };
+        a.min(b).saturating_mul(a.abs_diff(b)).saturating_add(starts.saturating_mul(longer))
+    });
+    let looks = looks.fold(0, usize::saturating_add);
+    art(a).saturating_add(art(b)).saturating_add(looks / 1000)
 }
 
 fn ord(a: f64, b: f64) -> (f64, f64) {
@@ -1744,7 +1919,7 @@ enum Step<'a> {
     Path { style: u32, closed: bool, even_odd: bool },
     Shape(ShapeRec),
     Symbol { class: u32, matrix: Matrix },
-    Blend([u32; 3]),
+    Blend { lists: [u32; 3], steps: Option<u32> },
     Text(&'a TextRec),
     Image(ImageRec),
     Movie,
@@ -1769,6 +1944,7 @@ impl RawFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arrow::ArrowRec;
 
     #[test]
     fn page_origin_prefers_position_over_alternate_coordinates() {
@@ -1843,16 +2019,16 @@ mod tests {
                 Rec::List { ids: vec![1] },
                 Rec::List { ids: vec![2] },
                 Rec::List { ids: vec![2, 1] },
-                Rec::Blend { lists: [5, 3, 4] },
-                Rec::Blend { lists: [0, 3, 4] },
+                Rec::Blend { lists: [5, 3, 4], steps: None },
+                Rec::Blend { lists: [0, 3, 4], steps: None },
                 path(3.0),
                 Rec::Group { style: 0, elements: 0, xform: 0, clip: false },
                 // The first end is an empty group, and the last end is missing.
                 Rec::List { ids: vec![9, 8, 1] },
                 Rec::List { ids: vec![2, 8, 0] },
-                Rec::Blend { lists: [10, 4, 3] },
-                Rec::Blend { lists: [11, 3, 3] },
-                Rec::Blend { lists: [10, 0, 0] },
+                Rec::Blend { lists: [10, 4, 3], steps: None },
+                Rec::Blend { lists: [11, 3, 3], steps: None },
+                Rec::Blend { lists: [10, 0, 0], steps: None },
             ],
         };
         // With no paths to stand in for it, the empty group stays.
@@ -1869,6 +2045,170 @@ mod tests {
                 })
                 .collect();
             assert_eq!(found, expected, "record {blend}");
+        }
+    }
+
+    /// A blend of two paths (record 11), one between two paths and one path (12), one of three
+    /// objects (13), one without a step count (14), one that lost its last object (15), one between
+    /// the first blend and a path (17), and one of two groups of two paths (19). The groups are
+    /// empty, so the stored copies of their paths stand in for them. Then a blend between two blends
+    /// without a step count (21), and one between two groups that hold such a blend (25).
+    fn blends() -> RawFile {
+        let path = |x| {
+            let node = |a| crate::records::Node3 { a, cin: a, cout: a };
+            Rec::Path { style: 0, closed: false, even_odd: false, nodes: vec![node([x, 0.0]), node([x, 9.0])] }
+        };
+        let recs = vec![
+            path(1.0),
+            path(2.0),
+            path(3.0),
+            Rec::List { ids: vec![1, 2] },
+            Rec::List { ids: vec![3, 1] },
+            Rec::List { ids: vec![2] },
+            Rec::Group { style: 0, elements: 0, xform: 0, clip: false },
+            Rec::List { ids: vec![7, 2] },
+            Rec::List { ids: vec![1, 2, 3] },
+            Rec::List { ids: vec![1, 0] },
+            Rec::Blend { lists: [4, 0, 6], steps: Some(5) },
+            Rec::Blend { lists: [8, 5, 6], steps: Some(5) },
+            Rec::Blend { lists: [9, 0, 0], steps: Some(5) },
+            Rec::Blend { lists: [4, 0, 6], steps: None },
+            Rec::Blend { lists: [10, 0, 0], steps: Some(5) },
+            Rec::List { ids: vec![11, 3] },
+            Rec::Blend { lists: [16, 0, 0], steps: Some(4) },
+            Rec::List { ids: vec![7, 7] },
+            Rec::Blend { lists: [18, 5, 4], steps: Some(6) },
+            Rec::List { ids: vec![14, 14] },
+            Rec::Blend { lists: [20, 0, 0], steps: Some(4) },
+            Rec::List { ids: vec![14] },
+            Rec::Group { style: 0, elements: 22, xform: 0, clip: false },
+            Rec::List { ids: vec![23, 23] },
+            Rec::Blend { lists: [24, 0, 0], steps: Some(4) },
+        ];
+        RawFile { version: 9, names: vec![], block_id: 0, props_id: 0, fallback: None, recs }
+    }
+
+    /// Where the paths of `item` start, with `steps(first last)` for a blend and brackets for a group.
+    fn outline(item: &Item) -> String {
+        let all = |items: &[Item]| items.iter().map(outline).collect::<Vec<_>>().join(" ");
+        match item {
+            Item::Path(path) => path.subpaths[0].start[0].to_string(),
+            Item::Group(kids) => format!("[{}]", all(kids)),
+            Item::Blend { ends, steps } => format!("{steps}({})", all(&ends[..])),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_blend_of_two_like_objects_keeps_its_steps() {
+        let file = blends();
+        let without = "blends were drawn without their steps";
+        for (id, expected, warning) in [
+            (11, "5(1 2)", None),
+            (12, "3 1 2", Some(without)),
+            (13, "1 2 3", Some(without)),
+            (14, "1 2", Some(without)),
+            (15, "1", Some(without)),
+            (17, "5(1 2) 3", Some(without)),
+            (19, "6([3 1] [1 2])", None),
+            (21, "1 2 1 2", Some(without)),
+            (25, "[1 2] [1 2]", Some(without)),
+        ] {
+            let mut builder = Builder::new(&file, &Limits::default());
+            let items = builder.one(id, IDENTITY).expect("blend");
+            assert_eq!(items.iter().map(outline).collect::<Vec<_>>().join(" "), expected, "record {id}");
+            assert!(builder.notes.keys().map(String::as_str).eq(warning), "record {id}: {:?}", builder.notes);
+        }
+    }
+
+    #[test]
+    fn blend_steps_past_the_limit_are_left_out_with_a_warning() {
+        let file = blends();
+        // Each of the 5 steps of one blend counts 5: itself, and the subpath and the segment of each
+        // of the two paths.
+        for (art, steps, expected) in [(50, 10, "5(1 2) 5(1 2)"), (49, 10, "5(1 2) 1 2"), (50, 9, "5(1 2) 1 2"), (24, 10, "1 2 1 2")] {
+            let mut builder = Builder::new(&file, &Limits { max_geometry: art, ..Limits::default() });
+            builder.steps = steps;
+            let mut items = builder.one(11, IDENTITY).expect("first blend");
+            items.extend(builder.one(11, IDENTITY).expect("second blend"));
+            assert_eq!(items.iter().map(outline).collect::<Vec<_>>().join(" "), expected, "{art} {steps}");
+            let warned = builder.notes.contains_key("blends past the safety limit were drawn without their steps");
+            assert_eq!(warned, (art, steps) != (50, 10), "{art} {steps}");
+        }
+    }
+
+    #[test]
+    fn only_objects_of_the_same_parts_blend() {
+        let path = || Item::Path(Path { subpaths: vec![], even_odd: false, fill: Fill::None, stroke: None });
+        let group = |n: usize| Item::Group((0..n).map(|_| path()).collect());
+        let clip = |n: usize| Item::ClipGroup {
+            clip: Path { subpaths: vec![], even_odd: false, fill: Fill::None, stroke: None },
+            children: (0..n).map(|_| path()).collect(),
+        };
+        let compound = |n: usize| {
+            let empty = Subpath { start: [0.0; 2], cubics: vec![], closed: false };
+            Item::Compound(Path { subpaths: vec![empty; n], even_odd: false, fill: Fill::None, stroke: None })
+        };
+        let image = || Item::Image(Image { origin: [0.0; 2], right: [1.0, 0.0], down: [0.0, 1.0], color: None, file: Arc::default() });
+        let clipped_by = |clip: Item| match clip {
+            Item::Compound(clip) => Item::ClipGroup { clip, children: vec![path()] },
+            other => other,
+        };
+        let blend = || Item::Blend { ends: Box::new([path(), path()]), steps: 1 };
+        let nested = |n| Item::Group(vec![path(), group(n)]);
+        for (a, b, same) in [
+            (compound(2), compound(2), true),
+            (compound(2), compound(3), false),
+            (compound(1), path(), false),
+            (clipped_by(compound(2)), clipped_by(compound(2)), true),
+            (clipped_by(compound(2)), clipped_by(compound(3)), false),
+            (image(), image(), false),
+            (group(2), group(2), true),
+            (group(2), group(3), false),
+            (nested(2), nested(2), true),
+            (nested(2), nested(1), false),
+            (clip(2), clip(2), true),
+            (clip(2), clip(1), false),
+            (clip(2), group(2), false),
+            (group(1), path(), false),
+            (blend(), blend(), false),
+        ] {
+            assert_eq!(step_size(std::slice::from_ref(&a), std::slice::from_ref(&b)).is_some(), same, "{a:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn a_step_counts_all_that_it_copies() {
+        let line = |n| Subpath { start: [0.0; 2], cubics: vec![[[1.0; 2]; 3]; n], closed: false };
+        let black = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+        let plain = Path { subpaths: vec![line(1)], even_odd: false, fill: Fill::None, stroke: None };
+        let long = |n| Item::Path(Path { subpaths: vec![line(n)], ..plain.clone() });
+        let closed = |n| Item::Path(Path { subpaths: vec![Subpath { closed: true, ..line(n) }], ..plain.clone() });
+        let compound = |lens: [usize; 2]| Item::Compound(Path { subpaths: lens.map(line).to_vec(), ..plain.clone() });
+        let stops = vec![Stop { offset: 0.0, color: black }; 40];
+        let shaded = Path { fill: Fill::Radial { cx: 0.5, cy: 0.5, stops }, ..plain.clone() };
+        let stroked = |dash: Vec<f64>, heads: [Option<usize>; 2]| {
+            let [start_arrow, end_arrow] = heads.map(|head| head.map(|n| Arc::new(Arrowhead { outline: line(n) })));
+            Path { stroke: Some(Stroke { color: black, width: 1.0, dash, start_arrow, end_arrow }), ..plain.clone() }
+        };
+        let dashed = stroked(vec![1.0; 20], [None, None]);
+        let arrowed = stroked(vec![], [Some(30), Some(7)]);
+        let clip = |clip: &Path| Item::ClipGroup { clip: clip.clone(), children: vec![Item::Path(plain.clone())] };
+        for (case, a, b, size) in [
+            ("stops", clip(&shaded), clip(&plain), 50),
+            ("shaded", Item::Path(shaded), long(1), 45),
+            ("dashed", Item::Path(dashed), long(1), 25),
+            ("arrowheads", Item::Path(arrowed), long(1), 42),
+            // 2000 segments are added to the shorter path of 1000.
+            ("unequal", long(1000), long(3000), 1 + 1001 + 3001 + 2000),
+            // 527 starts of 1000 segments, then 558 starts of 3000 beside the 2000 segments added.
+            ("closed", closed(1000), closed(1000), 1 + 1001 + 1001 + 527),
+            ("closed and unequal", closed(1000), closed(3000), 1 + 1001 + 3001 + 2000 + 1674),
+            // There and back, the open path has 2000 segments, so 1000 are added and 543 starts tried.
+            ("open and closed", long(1000), closed(1000), 1 + 1001 + 1001 + 1000 + 1086),
+            ("crossed", compound([1000, 3000]), compound([3000, 1000]), 1 + 4002 + 4002 + 4000),
+        ] {
+            assert_eq!(step_size(&[a], &[b]), Some(size), "{case}");
         }
     }
 
@@ -1937,7 +2277,7 @@ mod tests {
                 recs: vec![
                     Rec::Color(ColorRec::Rgb(0., 0., 0.)),
                     Rec::Fill(FillRec::Custom { color: 1, width: Some(width) }),
-                    Rec::Stroke(StrokeRec { color: 1, dashes: 0, width, arrows: false, patterned: false, postscript: false }),
+                    Rec::Stroke(StrokeRec { color: 1, dashes: 0, width, arrows: [0, 0], patterned: false, postscript: false }),
                 ],
             };
             let mut builder = Builder::new(&file, &Limits::default());
@@ -1946,6 +2286,108 @@ mod tests {
             assert_eq!(custom, builder.stroke_of(3).unwrap());
         }
     }
+
+    /// Record 1 is a three-sided arrowhead, and record 2 a stroke with `arrows` at its ends.
+    fn arrow_file(arrows: [u32; 2]) -> RawFile {
+        let nodes = [[-0.25, 0.5], [1.0, 0.0], [-0.25, -0.5]].map(|a| Node3 { a, cin: a, cout: a }).to_vec();
+        RawFile {
+            version: 9,
+            block_id: 0,
+            props_id: 0,
+            fallback: None,
+            names: vec![],
+            recs: vec![
+                Rec::Arrow(ArrowRec { nodes: Some(nodes), kind: 5 }),
+                Rec::Stroke(StrokeRec { color: 0, dashes: 0, width: 1.0, arrows, patterned: false, postscript: false }),
+            ],
+        }
+    }
+
+    fn line(closed: bool) -> Subpath {
+        Subpath { start: [0.0, 0.0], cubics: vec![line_to([10.0, 0.0])], closed }
+    }
+
+    #[test]
+    fn arrowheads_past_the_segment_limit_are_left_off() {
+        let file = arrow_file([1, 1]);
+        for (max_geometry, shown) in [(6, [true, true]), (5, [true, false]), (2, [false, false])] {
+            let mut builder = Builder::new(&file, &Limits { max_geometry, ..Limits::default() });
+            let heads = builder.arrowheads(2, &[line(false)]);
+            assert_eq!(heads.map(|head| head.is_some()), shown, "{max_geometry}");
+            let lost = shown.iter().filter(|shown| !**shown).count();
+            assert_eq!(builder.notes.get("arrowheads past the safety limit were left off").copied().unwrap_or(0), lost, "{max_geometry}");
+            assert_eq!(builder.geometry, max_geometry, "the paths keep their own limit");
+        }
+    }
+
+    /// Each step of a blend counts the arrowheads of its strokes, so a stroke must not hold one that the
+    /// document has no room for.
+    #[test]
+    fn strokes_hold_only_arrowheads_that_a_document_has_room_for() {
+        let corners = |tip: f64, back: f64, side: f64| vec![[back, side], [tip, 0.0], [back, -side]];
+        let many = |n: usize| [[0.0, 0.25], [1.0, 0.0]].into_iter().cycle().take(n).collect::<Vec<_>>();
+        // One unit is four line widths, and an arrowhead has room for 64 from its tip.
+        for (what, art, fits) in [
+            ("ahead", corners(15.75, 0.0, 0.5), true),
+            ("too far ahead", corners(16.25, 1.0, 0.5), false),
+            ("behind", corners(-1.0, -15.75, 0.5), true),
+            ("too far behind", corners(-1.0, -16.25, 0.5), false),
+            ("too long", corners(8.0, -8.25, 0.5), false),
+            ("wide", corners(1.0, 0.0, 15.75), true),
+            ("too wide", corners(1.0, 0.0, 16.25), false),
+            ("many points", many(4096), true),
+            ("too many points", many(4097), false),
+        ] {
+            let nodes = art.into_iter().map(|a| Node3 { a, cin: a, cout: a }).collect();
+            let mut file = arrow_file([0, 1]);
+            file.recs[0] = Rec::Arrow(ArrowRec { nodes: Some(nodes), kind: 5 });
+            let mut builder = Builder::new(&file, &Limits::default());
+            let heads = builder.arrowheads(2, &[line(false)]);
+            assert_eq!(heads.map(|head| head.is_some()), [false, fits], "{what}");
+            let lost = builder.notes.get("arrowheads that are too large or have too many points were left off");
+            assert_eq!(lost.copied().unwrap_or(0), usize::from(!fits), "{what}");
+        }
+    }
+
+    #[test]
+    fn an_arrowhead_id_without_art_leaves_that_end_plain_with_a_warning() {
+        for missing in [2, 9] {
+            let file = arrow_file([missing, 1]);
+            let mut builder = Builder::new(&file, &Limits::default());
+            let heads = builder.arrowheads(2, &[line(false)]);
+            assert_eq!(heads.map(|head| head.is_some()), [false, true], "record {missing}");
+            assert_eq!(builder.notes.get("arrowheads whose art could not be read were left off"), Some(&1), "record {missing}");
+        }
+    }
+
+    #[test]
+    fn a_line_without_a_width_keeps_its_arrowheads_for_the_steps_of_a_blend() {
+        let mut file = arrow_file([1, 1]);
+        if let Some(Rec::Stroke(stroke)) = file.recs.last_mut() {
+            stroke.width = 0.0;
+        }
+        let mut builder = Builder::new(&file, &Limits::default());
+        assert_eq!(builder.arrowheads(2, &[line(false)]).map(|head| head.is_some()), [true, true]);
+    }
+
+    #[test]
+    fn a_compound_path_has_arrowheads_at_its_outer_ends_only() {
+        let file = arrow_file([1, 1]);
+        let dot = Subpath { cubics: vec![], ..line(false) };
+        for (subpaths, shown, warns) in [
+            (vec![line(false), line(false)], [true, true], true),
+            (vec![line(true), line(false)], [false, true], true),
+            (vec![line(false), line(true)], [true, false], true),
+            (vec![line(true), line(true)], [false, false], false),
+            (vec![dot.clone(), line(false), dot], [true, true], false),
+        ] {
+            let mut builder = Builder::new(&file, &Limits::default());
+            let heads = builder.arrowheads(2, &subpaths);
+            assert_eq!(heads.map(|head| head.is_some()), shown, "{subpaths:?}");
+            assert_eq!(builder.notes.keys().any(|note| note.starts_with("a compound path has arrowheads only")), warns, "{subpaths:?}");
+        }
+    }
+
     #[test]
     fn shared_font_keeps_each_character_styles_overrides() {
         let reference = |id, num| Prop { kind: 2, id, num };

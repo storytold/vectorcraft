@@ -28,6 +28,19 @@ fn halftone_turns_art_into_dots_by_tone() {
     assert!(b.x0 >= 19.9 && b.y0 >= 19.9 && b.x1 <= 80.1 && b.y1 <= 80.1, "{b:?}");
 }
 
+/// A straight line has no area of its own: its dots are clipped to its stroke, not to nothing.
+#[test]
+fn halftone_turns_a_stroked_line_into_dots_in_its_stroke() {
+    let mut s = session();
+    s.execute("shape.line", &json!({"x1": 20, "y1": 50, "x2": 80, "y2": 50})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 12})).unwrap();
+    let r = s.execute("object.vectorHalftone", &json!({"frequency": 18})).unwrap();
+    assert!(r["dots"].as_u64().is_some_and(|dots| dots > 0), "{r}");
+    let b = node(&s, NodeId(r["id"].as_u64().unwrap())).geometric_bounds().unwrap();
+    assert!((b.height() - 12.0).abs() < 0.5 && (b.width() - 60.0).abs() < 0.5, "{b:?}");
+}
+
 #[test]
 fn halftone_says_when_an_image_could_not_be_decoded() {
     for mode in ["mono", "cmyk"] {

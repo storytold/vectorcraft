@@ -45,7 +45,7 @@ pub use crate::blend::{
 
 mod blend_spec;
 mod envelope;
-pub(crate) use envelope::{envelope_bounds_with, envelope_content_geometry, envelope_drawn_bounds};
+pub(crate) use envelope::{envelope_bounds_with, envelope_content_geometry, envelope_drawn_bounds, geometric_with_drawn_envelopes};
 mod expand;
 mod mesh;
 mod outline;
@@ -67,15 +67,17 @@ pub use expand::{
     DepthOutliner, Hooks, MAX_GENERATED, MAX_HOOK_DEPTH, Outliner, PatternTiles, affine_near, charge_generated, charging_unreserved, counts_work,
     expand_deep, expand_deep_hooks, expand_deep_mounted_hooks, expand_live, expand_live_hooks, expand_live_with, expanded_group,
     expanded_group_bounded, expanded_group_charged, expanded_group_hooks, expanded_group_with_children, expanded_repeat_group_charged,
-    expanded_repeat_group_drawing, generation_refusals, has_work_room, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost,
-    mesh_warp_image, move_warp_piece, reserve_copy_work, reserve_placement_work, subtree_has_live, warp_piece_corners, with_generation_budget,
-    with_inner_placement_work, with_placement_work, without_second_charge,
+    expanded_repeat_group_drawing, forget_generation_refusals, generation_left, generation_refusals, has_work_room, is_drawn_live, is_live,
+    mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image, move_warp_piece, reserve_copy_work, reserve_placement_work,
+    restore_generation, subtree_has_live, undoing_failed_work, warp_piece_corners, with_generation_budget, with_inner_placement_work,
+    with_placement_work, without_second_charge, work_left,
 };
 pub use expand::{RepeaterCharges, RepeatersInMask, shows_hidden_members, with_distorted_repeater_work};
 pub(crate) use expand::{
-    expanded_clip_group, expanded_for_measuring, expanded_with_placed_frames, max_char_reach, max_outset, max_outset_enveloped, max_outset_turned,
-    placement_counts_anchors, placement_size, warp_image_pieces,
+    blend_as_group, expanded_clip_group, expanded_for_measuring, expanded_with_placed_frames, max_char_reach, max_outset, max_outset_enveloped,
+    max_outset_turned, placement_counts_anchors, placement_left, placement_size, warp_image_pieces,
 };
+pub use expand::{fits_generation, fits_placement_work};
 #[cfg(test)]
 use mesh::grid_eval;
 pub use mesh::{
@@ -1748,7 +1750,7 @@ mod tests {
         n.set_image_corners([(0.0, 0.0), (400.0, 30.0), (380.0, 300.0), (20.0, 200.0)].map(Point::from)).unwrap();
         // With 4 cells the overlap is less than 2% of a side.
         for cells in [4_usize, 8, 32] {
-            let g = warp_image_pieces(&n, &im, &|p| p, cells, (false, false), Some(0.5), None);
+            let g = warp_image_pieces(&n, &im, &|p| p, (cells, None), (false, false), Some(0.5), None);
             let pieces = g.children().unwrap();
             assert_eq!(pieces.len(), 2 * cells * cells);
             for (at, piece) in pieces.iter().enumerate() {

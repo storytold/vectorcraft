@@ -1,8 +1,9 @@
 use super::document::slot_of;
 use super::{
-    Affine, Arc, BlendMode, Dash, FillRule, HAIRLINE, HashMap, HashSet, Knockout, LayerColor, LineCap, LineJoin, Named, Node, NodeId, Obj, PageBox,
-    Paint, Rect, V,
+    Affine, Arc, BlendMode, ColorMode, Dash, FillRule, HAIRLINE, HashMap, HashSet, Knockout, LayerColor, LineCap, LineJoin, Named, Node, NodeId, Obj,
+    PageBox, Paint, Rect, V,
 };
+use vectorcraft_color::Color;
 
 #[cfg(test)]
 thread_local! {
@@ -56,7 +57,7 @@ pub(super) const MAX_SIDE: f64 = 1e6;
 pub(crate) const FLIP: Affine = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
 
 /// Most patterns read (others can't fill art).
-pub(super) const MAX_PATTERNS: usize = 4096;
+pub(crate) const MAX_PATTERNS: usize = 4096;
 
 /// Most symbol definitions read (instances of others come in as the page draws them).
 pub(crate) const MAX_SYMBOLS: usize = 4096;
@@ -77,6 +78,72 @@ pub(super) const MAX_TAG_TEXT: usize = 64 * 1024;
 
 /// The object tag that holds the object's URL (version 7 specification §7).
 pub(super) const URL_TAG: &str = "AdobeURL";
+
+/// The black of a paint the data gives no color for: a fill or stroke no color operator set, or an
+/// image mask its `N` leaves uncolorized. Whether it is RGB or CMYK black depends on the document's
+/// color mode, which can take every color of the data to tell ([`Reader::color_mode`]), so
+/// [`settle_black`] replaces it once that is known: before the art when the header gives the mode
+/// ([`Reader::set_color_model`]), so that it equals the same black set by the data. Data without
+/// that header is read again in the mode found when any of its art has this black
+/// ([`with_known_black`]). It draws as [`Color::BLACK`] and equals no color the data gives, which
+/// are all from 0 to 1.
+///
+/// [`Reader::color_mode`]: super::Reader::color_mode
+/// [`Reader::set_color_model`]: super::Reader::set_color_model
+/// [`with_known_black`]: super::with_known_black
+pub(super) const UNSET_BLACK: Color = Color::Rgb { r: -f32::MIN_POSITIVE, g: -f32::MIN_POSITIVE, b: -f32::MIN_POSITIVE };
+
+/// The black a document of color mode `mode` paints with when nothing gives a color: black ink
+/// alone in CMYK, RGB black in RGB.
+pub(crate) fn default_black(mode: ColorMode) -> Color {
+    match mode {
+        ColorMode::Cmyk => Color::cmyk(0.0, 0.0, 0.0, 1.0),
+        ColorMode::Rgb => Color::BLACK,
+    }
+}
+
+/// `black` in place of `paint` when that is [`UNSET_BLACK`]; `None` for every other paint, an RGB
+/// black the data gives included.
+pub(super) fn settle_black(paint: &Paint, black: Color) -> Option<Paint> {
+    (*paint == Paint::solid(UNSET_BLACK)).then(|| Paint::solid(black))
+}
+
+/// The color modes in which clipping paths too many to nest share a fill, some of them waiting for the
+/// mode's black and the others setting it ([`super::Reader::clip_intersection`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct SharedIn {
+    cmyk: bool,
+    rgb: bool,
+}
+
+impl SharedIn {
+    pub(super) fn add(&mut self, mode: ColorMode) {
+        match mode {
+            ColorMode::Cmyk => self.cmyk = true,
+            ColorMode::Rgb => self.rgb = true,
+        }
+    }
+
+    pub(super) fn merge(&mut self, other: Self) {
+        self.cmyk |= other.cmyk;
+        self.rgb |= other.rgb;
+    }
+
+    pub(super) fn has(self, mode: ColorMode) -> bool {
+        match mode {
+            ColorMode::Cmyk => self.cmyk,
+            ColorMode::Rgb => self.rgb,
+        }
+    }
+
+    /// Whether some share their fill only in the mode that isn't `mode`.
+    pub(super) fn has_other(self, mode: ColorMode) -> bool {
+        match mode {
+            ColorMode::Cmyk => self.rgb,
+            ColorMode::Rgb => self.cmyk,
+        }
+    }
+}
 
 /// What the color in force was set for ([`GState::fill_for`], [`GState::stroke_for`]): one set for a
 /// clipping path stays after the end of its clipping group ([`super::Reader::end_container`]).
@@ -148,7 +215,7 @@ impl GState {
 
 impl Default for GState {
     fn default() -> Self {
-        let black = Paint::solid(vectorcraft_color::Color::BLACK);
+        let black = Paint::solid(UNSET_BLACK);
         Self {
             fill: black.clone(),
             stroke: black,
@@ -176,6 +243,15 @@ impl Default for GState {
 }
 
 impl GState {
+    /// [`settle_black`] in the fill and the stroke color.
+    pub(super) fn settle_black(&mut self, black: Color) {
+        for paint in [&mut self.fill, &mut self.stroke] {
+            if let Some(settled) = settle_black(paint, black) {
+                *paint = settled;
+            }
+        }
+    }
+
     /// The width its stroke draws at (see [`line_width`]).
     pub(crate) fn line_width(&self) -> f64 {
         line_width(self.width)
@@ -498,6 +574,10 @@ pub(super) struct PatternHead {
 pub(super) struct SymbolHead {
     /// `AI13PatternRegistrationType` in the dictionary after the art.
     pub(super) registration: Option<f64>,
+    /// Its export type is Graphic ([`crate::symbol_guides`]).
+    pub(super) graphic: bool,
+    /// Its 9-slice guides are on: their grid, when the dictionary has a whole one.
+    pub(super) guides: Option<Option<crate::symbol_guides::Grid>>,
     pub(super) dynamic: bool,
     /// The base symbol and the replacements that make it a variant, by their names in the file.
     pub(super) variant: Option<vectorcraft_doc::SymbolVariant>,

@@ -31,11 +31,17 @@ fn idle_type_hover_guides_clear_when_leaving_canvas() {
     let mut tool = TypeTool::new("type");
     let hover = PointerEvent::new(PointerKind::Move, 98.0, 102.0);
     tool.pointer(&context, &hover);
-    assert!(!tool.snap.guides().is_empty());
+    assert!(says_anchor(&tool, &context), "{:?}", tool.overlays(&context));
     tool.hover_ended(&context);
-    assert!(tool.snap.guides().is_empty());
+    assert_eq!(tool.overlays(&context), []);
     tool.pointer(&context, &hover);
-    assert!(!tool.snap.guides().is_empty());
+    assert!(says_anchor(&tool, &context), "{:?}", tool.overlays(&context));
+}
+
+/// Whether the tool draws the Smart Guides' "anchor" label at the rectangle's corner (100, 100).
+fn says_anchor(tool: &TypeTool, context: &ToolContext) -> bool {
+    let corner = |o: &Overlay| matches!(o, Overlay::Label { p, text, .. } if text == "anchor" && *p == Point::new(100.0, 100.0));
+    tool.overlays(context).iter().any(corner)
 }
 
 #[test]
@@ -51,8 +57,9 @@ fn type_hover_exit_preserves_the_caret_edit() {
     tool.start_editing(text_id, 1);
     let hover = PointerEvent::new(PointerKind::Move, 98.0, 102.0);
     tool.pointer(&context, &hover);
-    assert!(!tool.snap.guides().is_empty());
+    assert!(says_anchor(&tool, &context), "{:?}", tool.overlays(&context));
     tool.hover_ended(&context);
+    assert!(!says_anchor(&tool, &context), "{:?}", tool.overlays(&context));
     assert!(tool.snap.guides().is_empty());
     assert_eq!(tool.editing, Some(text_id));
     assert_eq!(tool.caret, 1);
@@ -873,6 +880,40 @@ fn a_styled_paste_over_the_same_text_takes_its_formatting() {
     let Action::Preview(_, params) = acts.last().unwrap() else { panic!() };
     assert_eq!((params["start"].as_u64(), params["end"].as_u64()), (Some(1), Some(2)));
     assert_eq!(serde_json::from_value::<Vec<TextRun>>(params["runs"].clone()).unwrap(), vec![big]);
+}
+
+/// Copied type marked as the clipboard's is pasted with `text.paste`. The caret moves once the
+/// command has run, and stays where it was when the command failed.
+#[test]
+fn a_paste_that_brings_resources_moves_the_caret_once_it_has_run() {
+    let (mut d, id, mut tool) = editing("abc");
+    tool.caret = 2;
+    tool.anchor = 1;
+    let before = d.clone();
+    let (sel, p) = (Selection::default(), paint());
+    let copy = json!({"runs": [TextRun::new("xyz", CharStyle::default())], "clipboard": true});
+    assert_eq!(tool.check_option("copy", &copy), Ok(()));
+    assert!(tool.check_option("copy", &json!({"runs": [], "clipboard": 1})).is_err());
+    tool.set_option("copy", &copy);
+    let acts = tool.text_input(&cx(&before, &sel, &p), "xyz");
+    let [Action::Exec(cmd, params), Action::Notify(what)] = &acts[..] else { panic!("{acts:?}") };
+    assert_eq!((cmd.as_str(), params), ("text.paste", &json!({"id": id.0, "start": 1, "end": 2, "clear": []})));
+    assert_eq!(what, "text.paste");
+    // The typing the tool commits first draws the type too, and moves nothing.
+    tool.drew(&cx(&before, &sel, &p), id);
+    assert_eq!((tool.anchor, tool.caret), (1, 2));
+
+    // The paste failed and the option is set again: nothing is on its way any more.
+    tool.set_option("copy", &json!([]));
+    tool.notify(&cx(&before, &sel, &p), "text.paste");
+    assert_eq!((tool.anchor, tool.caret), (1, 2));
+
+    tool.set_option("copy", &copy);
+    tool.text_input(&cx(&before, &sel, &p), "xyz");
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("not type") };
+    edit::replace_text(t, 1, 2, "xyz", None);
+    tool.notify(&cx(&d, &sel, &p), "text.paste");
+    assert_eq!((tool.anchor, tool.caret), (4, 4));
 }
 
 #[test]
@@ -1743,6 +1784,24 @@ fn a_click_away_from_empty_new_type_discards_it_and_makes_none() {
     let (sel, p) = (Selection::default(), paint());
     let acts = click(&mut tool, &cx(&d, &sel, &p), 400.0, 400.0);
     assert_eq!(acts, vec![Action::Exec("text.discardEmpty".into(), json!({"id": id.0}))]);
+}
+
+/// Selecting other characters of new type with the `textSelection` option goes on with its edit; selecting
+/// characters of another type object ends it.
+#[test]
+fn a_text_selection_in_the_same_new_type_leaves_it_new() {
+    let (mut d, id, mut tool) = editing("Hi");
+    let other = d.alloc_id();
+    let select = |tool: &mut TypeTool, id: NodeId| tool.set_option("textSelection", &json!({"editing": id.0, "anchor": 0, "caret": 2}));
+    select(&mut tool, id);
+    assert!(!tool.edits_new_type(), "type that was there before the edit");
+    tool.set_new_type(true);
+    select(&mut tool, id);
+    assert!(tool.edits_new_type());
+    select(&mut tool, other);
+    assert!(!tool.edits_new_type());
+    select(&mut tool, id);
+    assert!(!tool.edits_new_type());
 }
 
 /// Area Type and Type on a Path: a click on a path while other type is being edited ends the
@@ -2994,6 +3053,30 @@ fn a_click_on_turned_blend_key_type_puts_the_caret_where_it_is_drawn() {
         click(&mut tool, &c, at.x, at.y);
         assert_eq!((tool.editing, tool.caret), (Some(id), byte));
     }
+}
+
+/// Text dropped on type that is a blend key, drawn a quarter turn from where it is stored, goes in at the character
+/// drawn under the pointer, and its caret lies across the turned line, through the pointer.
+#[test]
+fn text_dropped_on_turned_blend_key_type_goes_in_where_it_is_drawn() {
+    let mut d = Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    let mut t = TextObject::point(Point::new(50.0, 106.0), "Hello", CharStyle { size: 20.0, ..Default::default() });
+    // Centered on (100, 100).
+    t.cached_bounds = Some(Rect::new(0.0, -16.0, 100.0, 4.0));
+    let m = crate::testutil::add_turned_blend_key(&mut d, Node::new(id, NodeKind::Text(Box::new(t))));
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let mut places = TypePlaces::default();
+    for byte in [1, 4] {
+        let at = m * caret_at(&c, id, byte);
+        let place = places.at(&c, at).expect("type under the pointer");
+        assert_eq!((place.id, place.byte), (id, byte));
+        let (top, bottom) = place.caret.expect("the caret is drawn");
+        assert!((top.y - bottom.y).abs() < 1e-3 && (top.x - bottom.x).abs() > 1.0, "a level caret: {top:?} {bottom:?}");
+        assert!(top.midpoint(bottom).distance(at) < 0.2, "the caret of byte {byte} is at the pointer");
+    }
+    assert_eq!(places.at(&c, Point::new(400.0, 400.0)), None, "no type under the pointer");
 }
 
 /// The question a click asked → its token and fields.

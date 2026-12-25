@@ -143,7 +143,8 @@ pub(super) fn use_text(s: &mut Session, p: &Value, data: &Value) -> Result<Value
 /// Put the text of `kept`, its formatting and the styles and other resources it uses included, into
 /// a type object: `id` at `start`..`end`, else the one the Type tool edits, over its selection or at
 /// its caret, which the journal records as `selectedText` for a replay. The range is replaced and the caret goes after the text. The text takes the scale of
-/// the object, so it keeps its size in the document.
+/// the object, so it keeps its size in the document. While the Type tool edits another frame of the same threaded text,
+/// text put in at a caret moves the tool's caret with the characters around it ([`keep_editing_place`]).
 fn place_inline(s: &mut Session, p: &Value, kept: &Clipboard) -> Result<Value> {
     const C: &str = "library.use";
     let recorded = crate::cmd::given(p, "selectedText").cloned();
@@ -192,8 +193,9 @@ fn place_inline(s: &mut Session, p: &Value, kept: &Clipboard) -> Result<Value> {
     let (converted, _) = super::super::colormgmt::paste_profiles(kept, &s.doc()?.doc, None, true, false);
     let kept = converted.as_ref().unwrap_or(kept);
     // Where the text of `id` starts in its story once the frames in `clear` are empty.
-    let story_start: usize =
-        super::super::panelcmds::story_frames(s, id).iter().take_while(|(f, _)| *f != id).filter(|(f, _)| !clear.contains(f)).map(|(_, n)| n).sum();
+    let frames = super::super::panelcmds::story_frames(s, id);
+    let story_start: usize = frames.iter().take_while(|(f, _)| *f != id).filter(|(f, _)| !clear.contains(f)).map(|(_, n)| n).sum();
+    let elsewhere = if a == b && clear.is_empty() { editing_elsewhere(s, id, &frames) } else { None };
     let at = s.edit(INLINE_LABEL, |d, _| {
         let mut imported = kept.import_into(d, &choices, false)?;
         let _fonts = (!d.composite_fonts.is_empty()).then(|| FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
@@ -207,9 +209,12 @@ fn place_inline(s: &mut Session, p: &Value, kept: &Clipboard) -> Result<Value> {
             edit::replace_text(t, 0, len, "", None);
             refresh_bounds(t);
         }
-        // The last paragraph goes on in the next frame of the story, unless its text goes.
-        let next = if clear.is_empty() { d.story_of(id).into_iter().skip_while(|f| *f != id).nth(1) } else { None };
-        let continues = next.is_some_and(|f| matches!(d.node(f).map(|n| &n.kind), Some(NodeKind::Text(t)) if t.first_para_continues));
+        // The last paragraph goes on in the later frames of the story, unless their text went.
+        let later = d.story_of(id).into_iter().skip_while(|f| *f != id).skip(1).filter_map(|f| match &d.node(f)?.kind {
+            NodeKind::Text(t) => Some(&**t),
+            _ => None,
+        });
+        let continues = vectorcraft_text::thread::joins_later(later);
         let t = text_mut(d, id).ok_or(EngineError::NoNode(id))?;
         let near = if a == b { a.saturating_sub(1) } else { a };
         let copied = t.fragment_from_document_at(copied, near);
@@ -217,6 +222,9 @@ fn place_inline(s: &mut Session, p: &Value, kept: &Clipboard) -> Result<Value> {
         refresh_bounds(t);
         Ok(at)
     })?;
+    if let Some(editing) = elsewhere {
+        keep_editing_place(s, id, editing, &frames, (story_start + a, at.saturating_sub(a)));
+    }
     // Threaded text flows on in the edit: the caret goes to the frame its place is in.
     let at = story_start + at;
     let (frame, local) = story_place(s, id, at);
@@ -227,6 +235,44 @@ fn place_inline(s: &mut Session, p: &Value, kept: &Clipboard) -> Result<Value> {
         super::super::panelcmds::keep_changed_selection(s, id, at.saturating_sub(1), 1, false)?;
     }
     Ok(json!({ "id": frame.0, "caret": local }))
+}
+
+/// The frame the Type tool edits, its anchor and its caret, when that is another of the `frames` of the story of `id`.
+/// `None` after Select All in threaded text, whose selection is no range in one frame.
+fn editing_elsewhere(s: &Session, id: NodeId, frames: &[(NodeId, usize)]) -> Option<(NodeId, usize, usize)> {
+    let (edited, start, end, story) = selection_scope(s)?;
+    if edited == id || story || !frames.iter().any(|(f, _)| *f == edited) {
+        return None;
+    }
+    let options = s.tool_options();
+    let at = |k: &str| options.get(k).and_then(Value::as_u64);
+    Some(if at("anchor") > at("caret") { (edited, end, start) } else { (edited, start, end) })
+}
+
+/// After `len` bytes went into the story of `id` at its byte `put`, the anchor and caret of `editing`
+/// ([`editing_elsewhere`]) move with the characters around them, from their places in the frames as they were
+/// (`before`). The Type tool goes on editing the same frame, so the selection stays as it is: a place whose
+/// characters flowed out of that frame goes to the frame's nearer end.
+fn keep_editing_place(
+    s: &mut Session,
+    id: NodeId,
+    (edited, anchor, caret): (NodeId, usize, usize),
+    before: &[(NodeId, usize)],
+    (put, len): (usize, usize),
+) {
+    let after = super::super::panelcmds::story_frames(s, id);
+    let start_of = |frames: &[(NodeId, usize)]| frames.iter().take_while(|(f, _)| *f != edited).map(|(_, n)| n).sum::<usize>();
+    let (old_start, start) = (start_of(before), start_of(&after));
+    let held = after.iter().find(|(f, _)| *f == edited).map_or(0, |(_, n)| *n);
+    let last = anchor.max(caret);
+    let moved = |at: usize| {
+        // Text put in right after the selected characters stays out of the selection.
+        let after_range = anchor != caret && at == last;
+        let at = old_start + at;
+        let passes = if after_range { put < at } else { put <= at };
+        (if passes { at + len } else { at }).saturating_sub(start).min(held)
+    };
+    s.set_tool_option("select", &json!({"start": moved(anchor), "end": moved(caret)}));
 }
 
 /// The frame that holds byte `at` of the story of type object `id`, and the byte's place in it. A

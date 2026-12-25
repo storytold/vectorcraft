@@ -4,10 +4,12 @@
 //! their identity ([`ColorKey`]: model and exact values), so a CMYK colour stays CMYK and two
 //! colours that only look alike stay apart.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
 use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
+use vectorcraft_color::cms::without_ink_table;
 use vectorcraft_color::recolor::{
     ColorKey, GlobalAdjust, Method, Preserve, Rng, RowMap, WeighUnit, cluster, row_shares, same_color, same_ink, unrounded, weigh as weigh_rows,
 };
@@ -71,7 +73,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Color Theme Picker",
             [],
             None,
-            "{picks: [{at: [x, y]} (a click: the object a Selection tool click there takes, with everything inside it) | {rect: [x0, y0, x1, y1]} (a marquee: every painted object it touches, and the part of each image inside it)] (1 to 256, in document points), colors?: 5 (1 to 64)} → {colors: [colour keys, the most used first], objects: the number of objects read, clipWorkLimited: true when the clipping visibility work limit leaves artwork out} the colour palette of the art picked, for Recolor Artwork's Color Theme Picker: visible fills and strokes, gradient stops, text, mesh points, pattern tiles (with the patterns they use), the art of symbol instances (placed through their 9-slice guides), the colorize colour of an image it applies to and other images' pixels (at most 65,536 pixels of each pick of an image, spread evenly, and 1,048,576 pixels of at most 64 images in all; pixels less than half opaque and images that can't be decoded are left out). In a clip group, or under an opacity mask that clips, only what shows inside the clipping path or the mask art is read; a blend, envelope or repeat a marquee touches is read whole. The symbol instances read place at most 16,000,000 objects in all (an instance whose art would pass that is left out), clipping visibility checks share a limit of 4,000,000 path elements (unchecked artwork is left out and clipWorkLimited is true), and the pixels read inside clip groups are tested against at most 4,000,000 clipping-path elements in all (the picks of an image inside clip groups that would pass that are left out). Hidden or fully transparent objects and fill or stroke items are left out; locked objects are read. Each object read weighs the same, shared among its colours (an image's among its pixels; the vector art a symbol instance places counts as one object, each image it places on its own); similar colours merge (k-means in Lab) into at most `colors`, each shown by its most used colour in its own model. Picks that touch no art give no colours. Changes nothing",
+            "{picks: [{at: [x, y]} (a click: the object a Selection tool click there takes, with everything inside it) | {rect: [x0, y0, x1, y1]} (a marquee: every painted object it touches, and the part of each image inside it)] (1 to 256, in document points), colors?: 5 (1 to 64), hideTemplates?: false (true: template layers are left out, those in pattern tiles, symbols and mask art too, as View > Hide Template hides them; past 4,000,000 objects made to measure blends, envelopes and repeats without them, such an object is measured with them)} → {colors: [colour keys, the most used first], objects: the number of objects read, clipWorkLimited: true when the clipping visibility work limit leaves artwork out} the colour palette of the art picked, for Recolor Artwork's Color Theme Picker: visible fills and strokes, gradient stops, text, mesh points, pattern tiles (with the patterns they use), the art of symbol instances (placed through their 9-slice guides), the colorize colour of an image it applies to and other images' pixels (at most 65,536 pixels of each pick of an image, spread evenly, and 1,048,576 pixels of at most 64 images in all; pixels less than half opaque and images that can't be decoded are left out). In a clip group, or under an opacity mask that clips, only what shows inside the clipping path or the mask art is read; a blend, envelope or repeat a marquee touches is read whole. The symbol instances read place at most 16,000,000 objects in all (an instance whose art would pass that is left out), clipping visibility checks share a limit of 4,000,000 path elements (unchecked artwork is left out and clipWorkLimited is true), and the pixels read inside clip groups are tested against at most 4,000,000 clipping-path elements in all (the picks of an image inside clip groups that would pass that are left out). Hidden or fully transparent objects and fill or stroke items are left out; locked objects are read. Each object read weighs the same, shared among its colours (an image's among its pixels; the vector art a symbol instance places counts as one object, each image it places on its own); similar colours merge (k-means in Lab) into at most `colors`, each shown by its most used colour in its own model. Picks that touch no art give no colours. Changes nothing",
             has_doc,
             pick_theme
         ),
@@ -179,6 +181,12 @@ struct Theme<'a> {
     symbol_nodes: u64,
     /// The object isolated in isolation mode.
     scope: Option<NodeId>,
+    /// Template layers are hidden (View > Hide Template): their art is not read.
+    hide_templates: bool,
+    /// The objects [`Self::without_templates`] may still make to measure art.
+    template_nodes: usize,
+    /// The document that symbol instances are measured by ([`Self::measuring_by`]).
+    measured: &'a Document,
     /// The stroke segments opacity masks may still be outlined along ([`mask_regions`]).
     mask_budget: usize,
     objects: usize,
@@ -219,9 +227,17 @@ impl<'a> Theme<'a> {
             clip_work_limited: std::cell::Cell::new(false),
             symbol_nodes: 0,
             scope: None,
+            hide_templates: false,
+            template_nodes: vectorcraft_doc::live::MAX_GENERATED,
+            measured: d,
             mask_budget: MASK_OUTLINE_SEGMENTS,
             objects: 0,
         }
+    }
+
+    /// Measure symbol instances by the symbols of `measured`.
+    fn measuring_by(self, measured: &'a Document) -> Self {
+        Self { boxes: measured.symbol_boxes(), measured, ..self }
     }
 
     fn add(&mut self, colors: Vec<Color>) {
@@ -384,7 +400,8 @@ impl<'a> Theme<'a> {
         let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled && m.clip && !m.invert) else {
             return self.read_unmasked(n, area, depth);
         };
-        let regions = closed_regions(mask_regions(&mask.art, &mut self.mask_budget));
+        let art = self.without_templates(&mask.art);
+        let regions = closed_regions(mask_regions(&art, &mut self.mask_budget));
         let outer = self.clip.clone();
         self.clip = Some(match &outer {
             None => regions,
@@ -392,6 +409,13 @@ impl<'a> Theme<'a> {
         });
         self.read_unmasked(n, area, depth);
         self.clip = outer;
+    }
+
+    /// `n` as the view draws it: without the template layers in it while the view hides them
+    /// ([`without_template_layers`]).
+    fn without_templates<'n>(&mut self, n: &'n Node) -> Cow<'n, Node> {
+        let art = if self.hide_templates { without_template_layers(self.d, n, &mut self.template_nodes) } else { None };
+        art.map_or(Cow::Borrowed(n), Cow::Owned)
     }
 
     /// [`Self::read`] without `n`'s opacity mask.
@@ -404,7 +428,15 @@ impl<'a> Theme<'a> {
         if !n.visible || n.opacity <= 0.0 || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
             return;
         }
-        let touches = area.is_none_or(|r| self.touches(n, r));
+        // A blend, envelope or repeat still holds its template layers, whose boxes place its art.
+        if self.hide_templates && n.is_template() {
+            return;
+        }
+        // The object to measure, where its own box counts: a live object, or a layer or group that paints.
+        let live = matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_));
+        let measures = (area.is_some() || self.clip.is_some()) && (live || !n.appearance.items.is_empty());
+        let drawn = if measures { self.without_templates(n) } else { Cow::Borrowed(n) };
+        let touches = area.is_none_or(|r| self.touches(&drawn, r));
         match &n.kind {
             NodeKind::Image(im) => {
                 if !touches {
@@ -463,6 +495,16 @@ impl<'a> Theme<'a> {
                         }
                     };
                     let Some(Some(placed)) = placed else { return };
+                    // The box of an instance placed through 9-slice guides still counts the hidden
+                    // template layers, which the guides cut: its placed art is measured without them.
+                    if (area.is_some() || self.clip.is_some()) && d.symbol_nine_slice(symbol).is_some() {
+                        let drawn = self.without_templates(&placed);
+                        // The box of art without template layers is right as it is: another check
+                        // would only take from the clipping work the picks share.
+                        if matches!(drawn, Cow::Owned(_)) && (area.is_some_and(|r| !self.touches(&drawn, r)) || !self.shows(&drawn, area)) {
+                            return;
+                        }
+                    }
                     // The instance's own paints; its overrides show in its art.
                     let own = self.own(n, false, depth);
                     self.add(own);
@@ -480,7 +522,7 @@ impl<'a> Theme<'a> {
                 return;
             }
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
-                if touches && self.shows(n, area) {
+                if touches && self.shows(&drawn, area) {
                     let own = self.own(n, true, depth);
                     self.add(own);
                     // The copies are drawn elsewhere than the objects lie: the clipping paths
@@ -495,7 +537,7 @@ impl<'a> Theme<'a> {
             }
             _ => {}
         }
-        if touches && self.shows(n, area) {
+        if touches && self.shows(&drawn, area) {
             let own = self.own(n, true, depth);
             self.add(own);
         }
@@ -792,6 +834,79 @@ fn mask_regions(art: &Node, budget: &mut usize) -> Vec<Region> {
     out
 }
 
+/// `d` with the template layers that are the whole art of a symbol or of an opacity mask as plain
+/// layers: the view draws them while it hides template layers too, without the ones inside them.
+fn with_template_roots_shown(d: &Document) -> Cow<'_, Document> {
+    fn show(root: &mut std::sync::Arc<Node>) {
+        if let NodeKind::Layer { template, .. } = &mut std::sync::Arc::make_mut(root).kind {
+            *template = false;
+        }
+    }
+    let masked = |n: &Node| n.extras().mask.as_deref().is_some_and(|m| m.art.is_template());
+    if !d.symbols.iter().any(|s| s.art.is_template()) && !d.any_node(masked) {
+        return Cow::Borrowed(d);
+    }
+    let mut shown = d.clone();
+    for symbol in shown.symbols.iter_mut().filter(|s| s.art.is_template()) {
+        show(&mut symbol.art);
+    }
+    shown.edit_nodes_where(masked, |n| {
+        if let Some(mask) = n.extras_mut().mask.as_deref_mut() {
+            show(&mut mask.art);
+        }
+    });
+    Cow::Owned(shown)
+}
+
+/// `n` as the view draws it while it hides template layers: without those in it, and with the art it
+/// draws in place of each blend, envelope or repeat that holds some, since their boxes still place
+/// that art. A clipping path keeps them: they add to its region. `None` when `n` holds no template
+/// layer, or is a live object whose art would be more than the `left` objects, which it counts down.
+fn without_template_layers(d: &Document, n: &Node, left: &mut usize) -> Option<Node> {
+    fn holds_template(n: &Node) -> bool {
+        n.children().into_iter().flatten().any(|c| c.is_template() || holds_template(c))
+    }
+    if matches!(n.kind, NodeKind::Compound { .. }) || !holds_template(n) {
+        return None;
+    }
+    let mut art = if matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_)) {
+        let (mut drawn, _) = vectorcraft_render::effects::expanded_live_group_charged(Some(d), n, left)?;
+        drawn.appearance.effects.extend(n.appearance.effects.iter().cloned());
+        drawn
+    } else {
+        n.clone()
+    };
+    let clip = usize::from(art.clips());
+    if let Some(children) = art.children_mut() {
+        for (i, c) in std::mem::take(children).into_iter().enumerate() {
+            if i < clip {
+                children.push(c);
+            } else if !c.is_template() {
+                children.push(without_template_layers(d, &c, left).map_or(c, std::sync::Arc::new));
+            }
+        }
+    }
+    Some(art)
+}
+
+/// `d` with the art of its symbols as [`without_template_layers`] gives it, to measure symbol
+/// instances by. The 9-slice guides of a symbol cut the box of all its art, so that art stays.
+/// `None` when that changes no symbol.
+fn measuring_without_template_layers(d: &Document, left: &mut usize) -> Option<Document> {
+    let arts: Vec<Option<Node>> =
+        d.symbols.iter().map(|s| if d.symbol_nine_slice(&s.name).is_some() { None } else { without_template_layers(d, &s.art, left) }).collect();
+    if arts.iter().all(Option::is_none) {
+        return None;
+    }
+    let mut measured = d.clone();
+    for (symbol, art) in measured.symbols.iter_mut().zip(arts) {
+        if let Some(art) = art {
+            symbol.art = std::sync::Arc::new(art);
+        }
+    }
+    Some(measured)
+}
+
 /// Does `n` have a fill item that paints: visible, not fully transparent and not None?
 fn has_fill(n: &Node) -> bool {
     n.appearance
@@ -892,7 +1007,9 @@ impl<'a> Theme<'a> {
                 continue;
             }
             let Some(def) = self.d.pattern(&name) else { continue };
-            let mut sub = Theme::new(self.d);
+            let mut sub = Theme::new(self.d).measuring_by(self.measured);
+            sub.hide_templates = self.hide_templates;
+            sub.template_nodes = self.template_nodes;
             sub.pattern_stack = std::mem::take(&mut self.pattern_stack);
             sub.pattern_stack.push(name.clone());
             sub.pattern_colors = std::mem::take(&mut self.pattern_colors);
@@ -917,6 +1034,7 @@ impl<'a> Theme<'a> {
             self.clip_work_limited.set(self.clip_work_limited.get() || sub.clip_work_limited.get());
             self.symbol_nodes = sub.symbol_nodes;
             self.mask_budget = sub.mask_budget;
+            self.template_nodes = sub.template_nodes;
             self.cut |= sub.cut;
             let colors: Vec<Color> = sub.samples.iter().map(|(c, _)| *c).collect();
             out.extend(&colors);
@@ -938,10 +1056,23 @@ fn pick_theme(s: &mut Session, p: &Value) -> Result<Value> {
     if !(1..=MAX_THEME_COLORS).contains(&n) {
         return Err(bad(C, format!("`colors` must be between 1 and {MAX_THEME_COLORS} (got {n})")));
     }
+    let hide_templates = switch_or(p, "hideTemplates", false, C)?;
     let st = s.doc()?;
-    let d = &st.doc;
-    let mut theme = Theme::new(d);
+    // Without the hidden template layers, in mask art, pattern tiles and symbols too. The emptied
+    // layers keep the boxes that place other art, such as the box 9-slice guides cut.
+    let rooted = if hide_templates { with_template_roots_shown(&st.doc) } else { Cow::Borrowed(&*st.doc) };
+    let shown = if hide_templates { rooted.without_template_layers_for_output() } else { Cow::Borrowed(&*rooted) };
+    let d = &*shown;
+    // Art isolated inside a hidden template layer does not show, and nothing else can be picked.
+    let template = |id: &NodeId| st.doc.node(*id).is_some_and(Node::is_template);
+    let isolated_in_hidden = hide_templates && st.isolation.and_then(|iso| st.doc.ancestry(iso)).is_some_and(|a| a.iter().any(template));
+    let picks = if isolated_in_hidden { vec![] } else { picks };
+    let mut template_nodes = vectorcraft_doc::live::MAX_GENERATED;
+    let measured = if hide_templates { measuring_without_template_layers(d, &mut template_nodes) } else { None };
+    let mut theme = Theme::new(d).measuring_by(measured.as_ref().unwrap_or(d));
     theme.scope = st.isolation;
+    theme.hide_templates = hide_templates;
+    theme.template_nodes = template_nodes;
     // In isolation mode: the isolated object, everything inside it and the containers around it.
     let scope: Option<std::collections::HashSet<NodeId>> = st.isolation.and_then(|iso| d.node(iso)).map(|iso| {
         let mut allowed = std::collections::HashSet::new();
@@ -960,7 +1091,7 @@ fn pick_theme(s: &mut Session, p: &Value) -> Result<Value> {
             Pick::At(pt) => {
                 // In isolation mode only the isolated art (and the groups around it) can be hit;
                 // isolated Shaper Group originals are hittable then.
-                let opt = vectorcraft_doc::hit::HitOptions { scope: st.isolation, ..Default::default() };
+                let opt = vectorcraft_doc::hit::HitOptions { scope: st.isolation, hide_templates, ..Default::default() };
                 let hit = match &scope {
                     Some(allowed) => vectorcraft_doc::hit::hit_test_visible_skipping(d, pt, opt, &|id| !allowed.contains(&id)),
                     None => vectorcraft_doc::hit::hit_test_visible(d, pt, opt),
@@ -1675,6 +1806,10 @@ struct GroupSwatch {
     changes: bool,
 }
 
+/// The current colors, color keys and hexes together, a map separates one by one also for an image's
+/// pixels, at most.
+const MAX_SEPARATED: usize = 4096;
+
 /// A parsed map ready to recolour: the row of each current colour, and the swatch of each row's
 /// new colour.
 struct ColorMap {
@@ -1756,7 +1891,10 @@ impl ColorMap {
         if r.converts(c) {
             self.converted.set(true);
         }
-        let new = self.adjust.apply(r.map(c));
+        // An image's pixels take the same inks as a fill of their color, unless the colors are too
+        // many to separate one by one.
+        let mapped = || self.adjust.apply(r.map(c));
+        let new = if self.keys.len() + self.hexes.len() <= MAX_SEPARATED { without_ink_table(mapped) } else { mapped() };
         // Keys round, so a color its row leaves as it is keeps the value the art stores.
         if same_color(new, c) { c } else { new }
     }
@@ -1927,11 +2065,11 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let model = ModelRule::param(p, C)?.unwrap_or(ModelRule::Keep);
     let mode_model = s.doc()?.doc.color_mode.model();
     for r in rows.iter_mut().filter(|r| r.model.unwrap_or(model) == ModelRule::Document) {
-        r.to = r.to.map(|c| c.in_model(mode_model));
+        r.to = r.to.map(|c| c.in_model_separated(mode_model));
     }
     let doc_model = (model == ModelRule::Document).then_some(mode_model);
     // The colours a colour group takes follow the model too (`document` converts them).
-    let in_doc_model = |c: Color| doc_model.map_or(c, |m| c.in_model(m));
+    let in_doc_model = |c: Color| doc_model.map_or(c, |m| c.in_model_separated(m));
     let group_colors = match crate::cmd::given(p, "groupColors") {
         None => None,
         Some(Value::Array(cs)) => Some(cs),
@@ -2147,6 +2285,38 @@ mod tests {
         Arc::new(Node::path(d.alloc_id(), p, Appearance::basic(fill, Paint::None, 0.0)))
     }
 
+    /// Past the limit, a map reads an image's pixels from the ink table, whether its rows hold color
+    /// keys, hexes or both.
+    #[test]
+    fn a_map_of_many_hexes_or_keys_reads_the_ink_table() {
+        use vectorcraft_color::cms::{Cms, ColorSettings, with_active, with_ink_table};
+        let to = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+        // The most saturated color, which the hue shift turns the others from, then the one tested and
+        // paler ones that fill the map up.
+        let color = Color::rgb8(83, 170, 223);
+        let current = |n: usize| {
+            let fill = (0..n - 2).map(|i| Color::rgb8(128, 128 + (i / 100) as u8, 128 + (i % 100) as u8));
+            [Color::rgb8(255, 0, 255), color].into_iter().chain(fill).collect::<Vec<_>>()
+        };
+        let pixel = |n: usize, hexes: usize| {
+            let from =
+                current(n).iter().enumerate().map(|(i, c)| if i < hexes { Match::Hex(c.to_hex()) } else { Match::Key(ColorKey::of(c)) }).collect();
+            let row = Row { from, to: Some(to), exclude: false, tint: 1.0, model: None, added: false, swatch: None };
+            let map = ColorMap::new(&[row], Method::HueShift, ModelRule::New, &[None], vec![], GlobalAdjust::default());
+            assert_eq!(map.keys.len() + map.hexes.len(), n);
+            with_ink_table(|| map.map(color))
+        };
+        with_active(Arc::new(Cms::new(&ColorSettings::default()).unwrap()), || {
+            let row = RowMap::new(Method::HueShift, &current(2), to).with_own_model(true);
+            let (exact, table) = (row.map(color), with_ink_table(|| row.map(color)));
+            assert_ne!(exact, table, "the table mixes this color");
+            for hexes in [0, 2048, usize::MAX] {
+                assert_eq!(pixel(MAX_SEPARATED, hexes), exact, "{hexes} hexes, at the limit");
+                assert_eq!(pixel(MAX_SEPARATED + 1, hexes), table, "{hexes} hexes, past the limit");
+            }
+        });
+    }
+
     /// Exhausted clipping work excludes unchecked art, empty masks and counters.
     #[test]
     fn exhausted_theme_budget_keeps_evaluated_clipping_constraints() {
@@ -2263,6 +2433,37 @@ mod tests {
         t.symbol_nodes = MAX_SYMBOL_NODES - 1;
         t.read(&inst, None, 0);
         assert!(t.samples.is_empty() && t.objects == 0, "nothing past the limit: {:?}", t.samples);
+    }
+
+    /// An instance placed through 9-slice guides charges the clipping work of its own box and of its
+    /// placed art, and nothing more for art without hidden template layers: with room for exactly
+    /// that, its color is read.
+    #[test]
+    fn an_instance_with_guides_charges_no_clipping_work_for_template_layers_it_lacks() {
+        let mut d = Document::new(100.0, 100.0);
+        let red = square(&mut d, 20.0, Paint::solid(RED));
+        let inst = symbol(&mut d, "Red", vec![red]);
+        d.set_symbol_nine_slice("Red", Some(Default::default()));
+        let placed = d.place_symbol_art("Red", &d.symbols[0].art, Affine::IDENTITY).unwrap();
+        for hide_templates in [false, true] {
+            let theme = |work: usize| {
+                let mut t = Theme::new(&d);
+                t.hide_templates = hide_templates;
+                t.clip = Some(vec![(Rect::new(0.0, 0.0, 50.0, 50.0).to_path(0.1), FillRule::NonZero)]);
+                t.work.set(work);
+                t
+            };
+            let mut alone = theme(0);
+            assert!(alone.shows(&inst, None));
+            alone.read(&placed, None, 1);
+            let needed = alone.work.get();
+            assert!(needed > 0 && has(&alone, RED));
+            let mut t = theme(THEME_WORK - needed);
+            t.read(&inst, None, 0);
+            assert!(has(&t, RED), "the art fits in the limit, templates hidden: {hide_templates}");
+            assert!(!t.clip_work_limited.get(), "nothing was left out, templates hidden: {hide_templates}");
+            assert_eq!(t.work.get(), THEME_WORK, "templates hidden: {hide_templates}");
+        }
     }
 
     /// An instance without 9-slice guides is counted as the renderer counts it, without the art of

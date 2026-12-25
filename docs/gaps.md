@@ -367,7 +367,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done (2026-11-12):** Explicitly requested editing data retains a single artboard larger than a capped 14,400 pt PDF page (#6865); the default import and other size mismatches remain unchanged. Synthetic importer regression; scores unchanged.
 - **Missing:** faithful layer and group structure from the editing data in real files (#951: 109 layers instead
   of 14), open speed on large files (#758), the live effects that do not come in live, Scatter, Pattern and Bristle brushes on paths, Pattern brushes whose two corner slots differ (they are left out of the Brushes panel with a note), the Art
-  brushes listed above as keeping the drawn look, a path's own Calligraphic or Art brush settings, dynamic symbol changes from other apps other than solid paints, opacity and blend, and graph data in legacy files (#637; gradient strokes in art styles, and groups with their own fill or stroke come in live with the open pull requests [#6063](https://github.com/storytold/vectorcraft/pull/6063) and [#6059](https://github.com/storytold/vectorcraft/pull/6059), and as their drawn look on `main`; plain art styles read Drop Shadow, Outer Glow, Feather and Gaussian Blur as live effects, apart from a blurred object whose style paints a gradient that isn't its own; pattern fills and global colours are read since #1025, placed (linked) files since #1264). A PDF-compatible `.ai` carries an editing copy of the art in the form
+  brushes listed above as keeping the drawn look, a path's own Calligraphic or Art brush settings, dynamic symbol changes from other apps other than solid paints, opacity and blend, and graphs with settings, customizations or art that a live graph doesn't keep (#637; gradient strokes in art styles, and groups with their own fill or stroke come in live with the open pull requests [#6063](https://github.com/storytold/vectorcraft/pull/6063) and [#6059](https://github.com/storytold/vectorcraft/pull/6059), and as their drawn look on `main`; plain art styles read Drop Shadow, Outer Glow, Feather and Gaussian Blur as live effects, apart from a blurred object whose style paints a gradient that isn't its own; pattern fills and global colours are read since #1025, placed (linked) files since #1264). A PDF-compatible `.ai` carries an editing copy of the art in the form
   VectorCraft's reader reads (layers, groups, paths, colors, gradients, patterns, images, transparency, opacity masks,
   clipping, type as text and symbols), with live effects kept only on paths, compound paths and groups that
   qualify (at most a fill and a stroke, a non-zero fill rule when filled, no large canvas) and whose appearance and effects the art-style writer supports, other objects' effects other than geometry effects left out, and live objects written as their art
@@ -378,8 +378,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   which); transparency, live effects and object names don't survive it (transparent images are flattened or
   omitted, hidden objects go to a hidden layer, are omitted or made visible), and type is set again in the
   reader's fonts. Legacy type in `.ai` files in PostScript form is read on open. It waits for testing by users
-  who hand files back. The open pull request [#14025](https://github.com/storytold/vectorcraft/pull/14025) writes the editing copy
-  in the form of version 14 too, which `main` does not do yet; the other versions between 7 and the current form are missing.
+  who hand files back. The PDF-compatible file can also have its editing copy in the older form of
+  version 14, 15 or 16; versions 8 to 13 and the Japanese version 3 are missing.
 - **Evidence:** the issues above; 28 of the 350 issues measured on 2026-10-10 are about `.ai`/EPS (about 22 people, the most common single
   format theme), 20 fixed, and the 8 open ones are about structure (layers, guides, speed, live objects), not missing
   art. No real-file `.ai` corpus (users' files may be used locally, never committed).
@@ -610,9 +610,9 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Missing, type core:** character settings chosen with nothing selected do not become the settings of new type (font,
   leading, scale, baseline shift, OpenType; the open pull request [#2057](https://github.com/storytold/vectorcraft/pull/2057) gives new type the font, style and size
   last set on a selection, and `main` starts it from `[Normal Character Style]`);
-  automatic hyphenation for some languages (Catalan, Swedish, Norwegian, Czech, Croatian and Serbian among them); CPAL palette
-  variables, some bitmap glyph types and color glyphs in ruby; the split caret on paths and at warichu boundaries, and
-  the composer choice and diacritic positions in `.ai`, EPS and PDF files.
+  automatic hyphenation without an installed Language pack with patterns in some languages (Catalan, Swedish, Norwegian,
+  Czech, Croatian and Serbian among them); CPAL palette variables, some bitmap glyph types and color
+  glyphs in ruby; the split caret on paths and at warichu boundaries, and the composer choice and diacritic positions in `.ai`, EPS and PDF files.
 - **Missing, advanced type:** the Mojikumi Settings dialog (custom mojikumi sets are done through commands and the
   Paragraph panel's menu) and import and export of `.mjk` files; the Retype
   panel's scan mode; and Retype recognition depth. Retype (#4934) lists the exactly matching
@@ -694,8 +694,10 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done:** Hyphenation › Default Language is the language of new type, unless Document Setup chose one, and each
   run hyphenates in its own language (Character panel). English, eleven Indian languages, French, Spanish,
   Dutch, Danish, Finnish, Bulgarian, Turkish and Russian have break points, and German, Polish, Portuguese and
-  Italian have them in builds that embed their patterns; other languages stay whole apart from the Exceptions
-  list (#394, #4947).
+  Italian have them in builds that embed their patterns; other languages break at the patterns of their
+  installed Language pack, and stay whole without one apart from the Exceptions list. Sanskrit, Nepali, Konkani,
+  Maithili, Bhojpuri and Kashmiri, written in Devanagari, take no break points from a pack and break only at the
+  Exceptions list (#394, #4947, #4936).
 - **Done (2026-11-20):** Properties panel Quick Actions include contextual text actions when live type is selected: Create Outlines (`type.createOutlines`), Retype (`ui.retype`), and Find and Replace… (`ui.findAndReplace`), while retaining standard actions (Arrange: Bring to Front, Lock) and suppressing path-only actions (Offset Path, Simplify) for type-only selections. Tests in `crates/ui-egui/src/panels/properties/tests.rs`.
 - **Done (2026-11-19):** Links panel row context menu: right-clicking a link row presents an item context menu offering Relink…, Go To Link, Update Link, Edit Original, Show in Folder, and Embed Image / Unembed…; right-clicking an unselected row selects it first, preserving selection if already part of a multi-selection. Tests in `crates/ui-egui/src/panels/tests_links.rs`.
 - **Done (2026-11-18, #8592):** Layers panel guide and blend spine row context menus: right-clicking a ruler guide row shows Hide / Show, Lock / Unlock, Release Guides, Delete and Locate Object / Locate Layer (selecting an unselected editable guide or preserving a multi-guide selection); right-clicking a blend spine row selects the blend and shows Select, Blend Options…, Reverse Spine, Reverse Front to Back, Expand, Release and Locate Object / Locate Layer. Tests in `crates/ui-egui/src/panels/layers/tests.rs`.
@@ -709,8 +711,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   read and write them, `prefs.export` writes the legacy clipboard ones, and `prefs.import` reads those and the
   scratch disk choices `Startup` and `None` (a folder path there is an error). Also the
   documented Properties panel controls that some selection types lack, context menus in the panels that have none,
-  the macOS Application Frame and Application Bar items of the Window menu, and the Discover panel's articles, Quick
-  Actions and preferences.
+  and the Discover panel's articles, Quick Actions and preferences.
 - **Impact:** settings that silently do nothing erode trust.
 - **Estimate:** 13–20 h.
 
@@ -961,7 +962,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   Scripts save, export and open documents with `Document.saveAs`, `Document.exportFile`,
   `Document.exportForScreens` and `app.open`, read a document's `fullName`, `path` and `saved`, and close it with
   `Document.close`.
-  Scripts also have each document's linked and embedded images (`placedItems` and `rasterItems`, with `PlacedItem`
+  Scripts also have each document's, layer's and group's linked and embedded images (`placedItems` and `rasterItems`, with `PlacedItem`
   and `RasterItem`), and trace them with `trace()`, which gives the Image Trace object as a `PluginItem` with its
   `TracingObject` and `TracingOptions`; the tracing options VectorCraft has no setting for are still missing.
   `Document.rasterize` and `Document.imageCapture` are there; `RasterizeOptions.convertSpotColors`,

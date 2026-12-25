@@ -117,12 +117,14 @@ pub fn open_notes(doc: &Document) -> Vec<String> {
 
 /// Draws the art `out` in generated art object `gid`, in place of the art it holds, placed as
 /// `settings` says its art has been transformed ([`GeneratedArt::place`]). The objects go through a
-/// filter's checks; art past [`MAX_ART_BYTES`] is refused.
+/// filter's checks, except that when the art it holds maps a symbol onto a 3D object, the symbols
+/// the new art maps may be gone or renamed; art past [`MAX_ART_BYTES`] is refused.
 fn draw(d: &mut Document, gid: NodeId, out: Vec<OutObject>, settings: &GeneratedArt) -> Result<()> {
+    let art = super::plugin::MappedArt::drawn_again(d.node(gid).and_then(Node::children).into_iter().flatten().map(|n| &**n));
     if let Some(ch) = d.node_mut(gid).and_then(Node::children_mut) {
         ch.clear();
     }
-    let admit = |fx: &[vectorcraft_doc::Effect], n: &Node| super::plugin::admit_effects_for(GENERATE, fx, n);
+    let admit = |d: &Document, fx: &[vectorcraft_doc::Effect], n: &Node| super::plugin::admit_effects(GENERATE, &art, d, fx, n);
     let ids = objects::apply_output(d, &[], out, Some(gid), &admit).map_err(err)?;
     let g = d.node_mut(gid).ok_or(EngineError::NoNode(gid))?;
     if let Some(ch) = g.children_mut() {

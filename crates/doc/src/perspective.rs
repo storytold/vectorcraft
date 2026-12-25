@@ -7,7 +7,6 @@
 use craft_geom::{Homography, Point, Rect};
 use serde::{Deserialize, Serialize};
 
-use crate::symbols::SYMBOL_SQUARE;
 use crate::{Node, NodeKind, SymbolBoxes};
 
 /// The plane an object in perspective lies on.
@@ -69,9 +68,9 @@ impl Node {
 
     /// The corners of the box a symbol instance or type is drawn in, on the page (the top left, top
     /// right, bottom right and bottom left of the box before the object's transform): an instance's
-    /// art box (measured from `symbols`, or `SYMBOL_SQUARE` when it has none) and type's own box, both
-    /// placed by the object's transform, or type's upright bounds where
-    /// [`crate::TextObject::flat_corners`] measures it by them. They are drawn
+    /// art box (measured from `symbols`, or `SYMBOL_SQUARE` when it has none) placed by its transform
+    /// and its symbol's 9-slice guides, and type's own box placed by its transform, or type's upright
+    /// bounds where [`crate::TextObject::flat_corners`] measures it by them. They are drawn
     /// through the projection of type or an instance in perspective. Joined by straight lines,
     /// they outline the box as drawn. When the projection sends a corner to infinity the corners
     /// stay flat, as the flat box is kept for [`Node::geometric_bounds_with`]. `None` for other
@@ -99,10 +98,7 @@ impl Node {
     /// The corners of [`Node::drawn_corners`] before the projection.
     fn flat_corners(&self, symbols: &SymbolBoxes) -> Option<[Point; 4]> {
         match &self.kind {
-            NodeKind::SymbolInstance { symbol, xf } => {
-                let art = symbols.instance_art_box(self, symbol).unwrap_or(SYMBOL_SQUARE);
-                Some([(art.x0, art.y0), (art.x1, art.y0), (art.x1, art.y1), (art.x0, art.y1)].map(|(x, y)| *xf * Point::new(x, y)))
-            }
+            NodeKind::SymbolInstance { symbol, xf } => Some(symbols.placed_corners(self, symbol, *xf)),
             NodeKind::Text(t) => t.flat_corners(),
             _ => None,
         }

@@ -349,6 +349,64 @@ fn each_copys_shadow_on_a_group_expands_as_the_canvas_draws_it() {
     }
 }
 
+/// A group's shadow falls from its member's shadow too, and Expand Appearance keeps that part: the
+/// square (20..40) has its shadow 20 pt to its right, and the group's shadow is 15 pt below both.
+#[test]
+fn a_groups_shadow_falls_from_its_members_shadow_when_expanded() {
+    let green = |x: f64, y: f64| json!({"x": x, "y": y, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+    let mut s = session();
+    run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 20, "height": 20}));
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": green(20.0, 0.0)}));
+    let id = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": green(0.0, 15.0), "ids": [id], "item": null}));
+    let before = render(&s);
+    assert_eq!(before.pixel(50, 47), [0, 255, 0, 255], "the shadow of the member's shadow");
+    run(&mut s, "effect.expandAppearance", json!({"ids": [id]}));
+    let after = render(&s);
+    let diff = differing(&before, &after, 64);
+    assert_eq!(diff, 0, "{diff} pixels differ");
+}
+
+/// Each copy of the solids of a 3D effect on a path or a group draws the drop shadow listed before
+/// the Transform effect under itself, and Expand Appearance keeps those shadows: the square (20..40)
+/// has its shadow 20 pt to its right, which paints over its copy moved 30 pt right (50..70), and the
+/// copy has its own (70..90). The expanded art has no effects left.
+#[test]
+fn each_copied_solids_shadow_expands_as_the_canvas_draws_it() {
+    for grouped in [false, true] {
+        let mut s = session();
+        run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 20, "height": 20}));
+        run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        if grouped {
+            run(&mut s, "object.group", json!({}));
+        }
+        let shadow = json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+        for (effect, params) in [
+            ("threeD.extrude", json!({"depth": 10, "rotationX": 0, "rotationY": 0, "rotationZ": 0})),
+            ("stylize.dropShadow", shadow),
+            ("distort.transform", json!({"moveH": 30, "copies": 1})),
+        ] {
+            run(&mut s, "effect.apply", json!({"effect": effect, "params": params}));
+        }
+        let before = render(&s);
+        assert_eq!(before.pixel(55, 30), [0, 255, 0, 255], "grouped {grouped}: the square's shadow over the copy");
+        assert_eq!(before.pixel(80, 30), [0, 255, 0, 255], "grouped {grouped}: the copy's shadow");
+        assert_eq!(before.pixel(100, 30), [255, 255, 255, 255], "grouped {grouped}: past the copy's shadow");
+        run(&mut s, "effect.expandAppearance", json!({}));
+        let after = render(&s);
+        let diff = differing(&before, &after, 64);
+        assert_eq!(diff, 0, "grouped {grouped}: {diff} pixels differ");
+        let mut effects = 0;
+        for l in &s.doc().unwrap().doc.layers {
+            l.walk(&mut |n| effects += n.appearance.effects.len());
+        }
+        assert_eq!(effects, 0, "grouped {grouped}: no effects are left");
+    }
+}
+
 /// Each copy of the Transform effect of a group, a symbol instance or an image draws the shadow of
 /// the object's own fill under itself, moved and scaled with it, and Expand Appearance keeps those
 /// shadows. The square (20..40) has its shadow 20 pt to its right. Its copy scaled 200 % and moved
@@ -676,6 +734,8 @@ fn a_groups_effects_after_its_symbol_instances_own_expand_as_the_canvas_draws_th
     run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
     run(&mut s, "paint.setStroke", json!({"none": true}));
     run(&mut s, "symbol.new", json!({"name": "Square"}));
+    let symbol_art = |s: &Session| s.doc().unwrap().doc.symbols.iter().find(|symbol| symbol.name == "Square").unwrap().art.clone();
+    let art = symbol_art(&s);
     run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": 10}}));
     run(&mut s, "object.group", json!({}));
     run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 50, "scaleV": 50}}));
@@ -690,8 +750,57 @@ fn a_groups_effects_after_its_symbol_instances_own_expand_as_the_canvas_draws_th
     let doc = &s.doc().unwrap().doc;
     let w = doc.node(doc.layers[0].id).and_then(|l| l.geometric_bounds()).unwrap().width();
     assert!((w - 60.0).abs() < 1e-6, "{w}");
-    let symbol = doc.symbols.iter().find(|s| s.name == "Square").unwrap();
-    assert!((symbol.art.geometric_bounds().unwrap().width() - 100.0).abs() < 1e-6);
+    assert_eq!(symbol_art(&s), art, "the symbol keeps its art");
+}
+
+/// A group's Transform effect scales the 3D art of a member, depth included, in Expand Appearance as on
+/// the canvas, and undo puts the member's 3D effect back.
+#[test]
+fn a_groups_effects_after_its_members_3d_effects_expand_as_the_canvas_draws_them() {
+    let mut s = session();
+    let square = run(&mut s, "shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100}))["id"].as_u64().unwrap();
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    run(&mut s, "effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 60, "position": "isometricTop"}}));
+    let solid = vectorcraft_render::effects::solid_art(&node(&s, NodeId(square))).and_then(|art| art.geometric_bounds()).unwrap();
+    run(&mut s, "object.group", json!({}));
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 50, "scaleV": 50}}));
+    let before = render(&s);
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let after = render(&s);
+    let diff = differing(&before, &after, 64);
+    assert_eq!(diff, 0, "{diff} pixels differ");
+    let doc = &s.doc().unwrap().doc;
+    let drawn = doc.node(doc.layers[0].id).and_then(|l| l.geometric_bounds()).unwrap();
+    // The narrow strokes that close the seams between the faces can add to the size.
+    assert!((drawn.width() - solid.width() / 2.0).abs() < 1.0, "{drawn:?} from {solid:?}");
+    assert!((drawn.height() - solid.height() / 2.0).abs() < 1.0, "{drawn:?} from {solid:?}");
+    run(&mut s, "edit.undo", json!({}));
+    let effects: Vec<String> = node(&s, NodeId(square)).appearance.effects.iter().map(|e| e.id.clone()).collect();
+    assert_eq!(effects, ["threeD.extrude"]);
+}
+
+/// Expand Appearance of a symbol instance with a Transform effect keeps the rendered image of an extruded
+/// member of a group in the symbol whose own Transform effect scales it.
+#[test]
+fn an_instances_expanded_art_keeps_the_rendered_3d_images_in_its_symbols_groups() {
+    let mut s = session();
+    run(&mut s, "shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100}));
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    let params = json!({"depth": 60, "position": "isometricTop", "render": {"mode": "rendered", "quality": "low"}});
+    run(&mut s, "effect.apply", json!({"effect": "threeD.extrude", "params": params}));
+    run(&mut s, "object.group", json!({}));
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 50, "scaleV": 50}}));
+    run(&mut s, "symbol.new", json!({"name": "Solid"}));
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveH": 10}}));
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let (mut images, mut instances) = (0, 0);
+    s.doc().unwrap().doc.walk(|n| {
+        images += usize::from(matches!(n.kind, NodeKind::Image(_)));
+        instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. }));
+    });
+    assert_eq!((images, instances), (1, 0));
 }
 
 /// A group's Transform effect runs after the own Offset Path of a member with a linked opacity mask
@@ -1528,7 +1637,9 @@ fn the_tiles_of_an_overprinting_pattern_fill_overprint() {
         let (clip, tiles) = clip_parts(&g);
         let painted: Vec<bool> = tiles.iter().filter_map(|t| t.appearance.fill()).map(|f| f.overprint).collect();
         assert!(!painted.is_empty() && painted.iter().all(|o| *o == marked), "overprint {overprint}, blends {blends}: {painted:?}");
-        assert!(clip.appearance.items.is_empty(), "the clipping path paints nothing");
+        // A clipping path keeps a fill and a stroke row of None.
+        let clip_paints = clip.appearance.items.iter().filter(|i| !i.paint().is_none()).count();
+        assert_eq!(clip_paints, 0, "the clipping path paints nothing");
         assert_eq!(g.isolate, !marked, "overprint {overprint}, blends {blends}");
     }
 }
@@ -1581,6 +1692,8 @@ fn overprinting_tiles_with_a_symbol_stay_isolated() {
     let id = pattern_rect(&mut s, Rect::new(25.0, 25.0, 85.0, 65.0), false);
     run(&mut s, "attributes.set", json!({"ids": [id.0], "overprintFill": true}));
     let mark = run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 6, "height": 6}))["id"].as_u64().unwrap();
+    // New art takes the pattern fill, and a pattern can't hold a symbol that is filled with the same pattern.
+    run(&mut s, "paint.setFill", json!({"ids": [mark], "color": "#00ff00"}));
     run(&mut s, "transparency.set", json!({"ids": [mark], "blend": "multiply"}));
     run(&mut s, "symbol.new", json!({"ids": [mark], "name": "Mark"}));
     let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
@@ -2456,12 +2569,19 @@ fn cyan_to_rgb_red() -> Value {
     json!([{"offset": 0, "color": {"c": 1, "m": 0, "y": 0, "k": 0}}, {"offset": 1, "color": "#ff0000"}])
 }
 
-/// Native stops with an off-center midpoint have an RGB midpoint color on the canvas.
+/// Native stops with an off-center midpoint expand to inks: black alone between two grays.
 #[test]
 fn native_gradient_midpoints_expand_as_the_canvas_draws_them() {
     for (a, b) in [(json!({"c": 1, "m": 0, "y": 0, "k": 0}), json!({"c": 0, "m": 0, "y": 0, "k": 1})), (json!({"gray": 0}), json!({"gray": 1}))] {
         for command in ["objects", "mesh", "create"] {
             let (mut s, id) = cmyk_gradient(json!([{"offset": 0, "midpoint": 0.3, "color": a}, {"offset": 1, "color": b}]));
+            let check = |c: Color| {
+                if a.get("gray").is_some() {
+                    assert!(c.black_ink().is_some(), "{command}: black ink alone between two grays, not {c:?}");
+                } else {
+                    inks(c);
+                }
+            };
             let before = render(&s);
             match command {
                 "objects" => {
@@ -2482,14 +2602,14 @@ fn native_gradient_midpoints_expand_as_the_canvas_draws_them() {
                 let (_, strips) = clip_parts(&result);
                 assert!(!strips.is_empty());
                 for strip in strips {
-                    inks(fill_color(strip));
+                    check(fill_color(strip));
                 }
             } else {
                 let mesh = if command == "create" { &result } else { clip_parts(&result).1[0] };
                 let NodeKind::Mesh(m) = &mesh.kind else { panic!("a mesh: {:?}", mesh.kind) };
                 assert!(!m.points.is_empty());
                 for p in &m.points {
-                    inks(p.color);
+                    check(p.color);
                 }
             }
         }

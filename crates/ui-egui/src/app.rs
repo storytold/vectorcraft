@@ -14,7 +14,7 @@ use craft::ui::list::{CommandHighlight, ThumbRows};
 use craft::ui::menu::{MenuTitleLook, MenuTitlePad};
 use craft::ui::patterns::form_dialogs::PresetCardLook;
 use craft::ui::primitives::DrawingCursorLook;
-use craft::ui::runtime::cursor::ToolCursorSize;
+use craft::ui::runtime::cursor::{BrushTipMarks, ToolCursorSize};
 use craft::ui::runtime::drag::{self, OsFiles};
 use craft::ui::runtime::egui::style::EguiStyle;
 use craft::ui::runtime::env::{AltCodeKeys, RootEnv, Scale, ScrubDrags, WindowKey, WordsOverride, with_env};
@@ -35,9 +35,9 @@ use super::i18n::LangExt;
 use super::services::{Services, browsable_url};
 use super::state::SYSTEM_CLIPBOARD_POLL;
 use super::{
-    Arc, AutomationRoots, ControlRequest, Receiver, Session, UiState, VectorcraftApp, View, ViewInfo, background, canvas, chrome, credits, dialogs,
-    edits, export_progress, file_access, file_asks, fileio, font_menu, i18n, io, menus, opening, palette, panel_docking, panels, place, placing,
-    plugin_runs, prefs_dialog, recovery, retype_runs, screen_color, shortcuts, theme, trace_runs, unsaved, updates_ui,
+    Arc, AutomationRoots, ControlRequest, Receiver, Session, UiState, VectorcraftApp, View, ViewInfo, application_frame, background, canvas, chrome,
+    credits, dialogs, edits, export_progress, file_access, file_asks, fileio, font_menu, i18n, io, menus, opening, palette, panel_docking, panels,
+    place, placing, plugin_runs, prefs_dialog, recovery, retype_runs, screen_color, shortcuts, theme, trace_runs, unsaved, updates_ui,
 };
 
 mod commands;
@@ -195,6 +195,7 @@ impl VectorcraftApp {
                 grab: None,
                 kept_copy: false,
                 carry_target: None,
+                type_places: Default::default(),
                 carry_cursor: None,
                 last_drag: None,
                 brush_rest: None,
@@ -288,6 +289,7 @@ impl VectorcraftApp {
             pending_url: None,
             titlebar_from_env: false,
             desktop_keeps_frame: false,
+            frame: Default::default(),
             graphics_adapter: None,
             beacon: &crate::hang_beacon::BEACON,
             place: Default::default(),
@@ -597,6 +599,7 @@ impl VectorcraftApp {
         }
         // Before any of its keys is taken out.
         menus::model::note_input(self, raw);
+        crate::doc_windows::note_input(self, ctx, raw);
         crate::type_editing::keep_layout_text(self, ctx, raw, removed);
         self.check_text_pastes(ctx, raw);
     }
@@ -932,6 +935,11 @@ impl VectorcraftApp {
     /// in a floating window, the tab strip's document draws as a pane.
     pub(crate) fn canvas_area(&mut self, ui: &mut egui::Ui) {
         self.clear_stale_home();
+        application_frame::float_documents(self, ui);
+        if application_frame::see_through(self) && !menus::home_showing(self) {
+            application_frame::empty_middle(self, ui);
+            return;
+        }
         let opening = !self.opening.pending.is_empty();
         let presenting = self.ui.presenting();
         let large_tabs = self.session.prefs.large_tabs;
@@ -985,16 +993,11 @@ impl VectorcraftApp {
         });
     }
 
-    /// The bars over the current document's canvas, inside the rulers, so the rulers and scroll bars stay uncovered.
-    /// `floats` is as in [`Self::canvas_body`].
+    /// The bars over the current document's canvas ([`chrome::canvas_bars`]) while the canvas panel shows it. `floats` is
+    /// as in [`Self::canvas_body`].
     fn canvas_bars(&mut self, ui: &mut egui::Ui, floats: bool) {
-        if !self.ui.presenting()
-            && !floats
-            && !menus::home_showing(self)
-            && let Some(view) = self.canvas_view()
-        {
-            chrome::isolation_bar(self, ui, view.rect);
-            crate::language_packs::bar(self, ui, view.rect);
+        if !self.ui.presenting() && !floats && !menus::home_showing(self) {
+            chrome::canvas_bars(self, ui);
         }
     }
 
@@ -1030,6 +1033,7 @@ impl VectorcraftApp {
         // The commands this pass's keys fired run after the window's own keys, as they did in the next frame,
         // and the pass egui runs again shows what they did. A Copy among them publishes its text now.
         self.run_key_fired_in_pass(&ctx);
+        dialogs::script_run::ask_print_over_text(self, &ctx);
         self.flush_clipboard_out();
         self.note_presented(&ctx, pass);
         self.note_paste_origin(&ctx);
@@ -1084,12 +1088,12 @@ impl VectorcraftApp {
         let t0 = monotonic_ms();
         panels::library_panel::tidy(self);
         panels::plugin_panel::tidy(self);
-        let given = self.ui.screen_mode();
+        let given = application_frame::shell_mode(self);
         let mut control_bar_place = chrome::control_bar_place(&self.ui);
         // PLAN: assumed `chrome::window_title(&VectorcraftApp) -> String` (shell-01 A1 names the call, no row gives its signature; shell-w9).
         let window_title = chrome::window_title(self);
         let shell = AppShell::new(WindowKey::main())
-            .title_bar_if(true, |app| chrome::title_version(app, &ctx), chrome::app_bar)
+            .title_bar_if(application_frame::app_bar_shows(self), |app| chrome::title_version(app, &ctx), chrome::app_bar)
             .options_bar(
                 self.ui.control_bar,
                 |app| chrome::control_version(app, &ctx),
@@ -1193,6 +1197,7 @@ impl VectorcraftApp {
         crate::cursors::trim_window_images(&ctx);
         // Last, over everything: the screen colour picker's loupe and capture windows.
         screen_color::show(self, ui);
+        application_frame::note_layers(self, &ctx);
         (t0, step_held)
     }
 
@@ -1258,6 +1263,8 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(DrawingCursorLook::Monochrome);
     // At the framework's compact size: about as tall as the system's arrow, with whole-pixel lines at every display scale.
     root.values.set(ToolCursorSize::Compact);
+    // A brush tip too large for a cursor image, or partly under a panel, keeps its center mark in the ring's own frame.
+    root.values.set(BrushTipMarks::WithRing);
     root.sizes = theme::app_sizes();
     root.values.set(view::zoom_scheme(print, native_ppp, vectorcraft_engine::doc::CanvasKind::Standard));
     root.values.set(if prefs.scrub_numeric_fields { ScrubDrags::LabelOnly } else { ScrubDrags::Off });
@@ -1320,7 +1327,7 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(MenuTitlePad::Control);
     // The title bar and the panel headers keep the arrow, over the menu titles too, as production's did.
     root.values.set(MoveBandCursor::Arrow);
-    // Standard-size tab titles use the condensed tab-title face where available. They use the label's semibold face
+    // Document tab titles use the condensed tab-title face where available. They use the label's semibold face
     // otherwise or with Regular-Width Tab Titles on. The `*` uses the title's face.
     root.values.set(DocumentTabLook::Semibold);
     root.values.set(if prefs.regular_width_tab_titles { TabTitleWidth::Regular } else { TabTitleWidth::Condensed });

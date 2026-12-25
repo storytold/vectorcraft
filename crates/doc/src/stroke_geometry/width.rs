@@ -1041,6 +1041,17 @@ fn crossing(p: Point, a: Point, q: Point, b: Point) -> Option<Point> {
     ((0.0..1.0).contains(&s) && (0.0..1.0).contains(&t)).then(|| p + u * s)
 }
 
+/// Which of the widths at a point of the path [`Ctx::join`] draws a side at.
+#[derive(Clone, Copy, PartialEq)]
+enum Step {
+    /// The only one: the width does not step there.
+    None,
+    /// The one before a step, which the segment that ends there has.
+    Before,
+    /// The one after a step, which the segment that starts there has.
+    After,
+}
+
 /// A vertex of a flattened subpath: where it is, the directions in and out, whether it is a corner
 /// of the path (else a smooth point) and, at a corner, how long the segments either side are along
 /// their inner sides.
@@ -1210,13 +1221,14 @@ impl<'a> Ctx<'a> {
             // Both ends of that straight piece are corners: the run before it must not round
             // into the step.
             let (step_l, step_r) = (wl_a != wl_b, wr_a != wr_b);
-            self.join(lpts, &v, wl_b, 1.0, step_l);
-            self.join(rpts, &v, wr_b, -1.0, step_r);
+            let before = |step: bool| if step { Step::Before } else { Step::None };
+            self.join(lpts, &v, wl_b, 1.0, before(step_l));
+            self.join(rpts, &v, wr_b, -1.0, before(step_r));
             if step_l {
-                self.join(lpts, &v, wl_a, 1.0, true);
+                self.join(lpts, &v, wl_a, 1.0, Step::After);
             }
             if step_r {
-                self.join(rpts, &v, wr_a, -1.0, true);
+                self.join(rpts, &v, wr_a, -1.0, Step::After);
             }
         }
         let mut far = Vec::new();
@@ -1280,7 +1292,8 @@ impl<'a> Ctx<'a> {
     /// Each point says whether the outline is sharp there: a path corner, a miter tip, a width
     /// step or a butt cap end. Only those break the smooth fitting; a rapid width change makes
     /// the offset turn sharply, but it is not a corner and must not be fitted as one.
-    fn join(&self, pts: &mut Vec<(Point, bool)>, v: &Vertex, w: f64, side: f64, step: bool) {
+    fn join(&self, pts: &mut Vec<(Point, bool)>, v: &Vertex, w: f64, side: f64, at_step: Step) {
+        let step = at_step != Step::None;
         let (na, nb) = (left(v.a) * side, left(v.b) * side);
         let mid = na + nb;
         // Cosine of half the turn; the miter point is `w / c` out along `mid`.
@@ -1306,11 +1319,17 @@ impl<'a> Ctx<'a> {
                     (join, Some(m)) if excess <= self.tol || (join == LineJoin::Miter && 1.0 / c <= self.miter_limit) => {
                         // The miter alone stands for the ends of both segments' own offsets, which
                         // lie in line with it, unless one is so short that its offset may turn
-                        // back before it gets there.
-                        if w * (1.0 - c * c).sqrt() / c <= v.la.min(v.lb) {
-                            pts.push((m, true));
-                        } else {
-                            pts.extend([(v.p + na * w, true), (m, true), (v.p + nb * w, true)]);
+                        // back before it gets there. At a step only one of the two segments is
+                        // `w` wide, and the side runs from the one miter straight to the other.
+                        // The end of the other segment's offset at `w` lies off that line, and
+                        // how long the pieces beside the corner are does not add it.
+                        let short = w * (1.0 - c * c).sqrt() / c > v.la.min(v.lb);
+                        if short && at_step != Step::After {
+                            pts.push((v.p + na * w, true));
+                        }
+                        pts.push((m, true));
+                        if short && at_step != Step::Before {
+                            pts.push((v.p + nb * w, true));
                         }
                     }
                     (LineJoin::Miter | LineJoin::Bevel, _) => pts.extend([(v.p + na * w, true), (v.p + nb * w, true)]),
@@ -1370,6 +1389,24 @@ fn cap_points(ring: &mut Vec<(Point, bool)>, c: Point, u: Vec2, v: Vec2, r0: f64
             }
         }
     }
+}
+
+/// The outline of the cap that a stroke of varying width has at the open end `at` of its path, which
+/// leaves the path along the unit vector `out`. The stroke is `first` wide on the left of `out` and
+/// `last` on its right. The curve of a round cap is fitted through its points as in the stroke's
+/// outline. `None` for a butt cap and where the stroke has no width.
+pub(crate) fn end_cap(at: Point, out: Vec2, (first, last): (f64, f64), cap: LineCap) -> Option<BezPath> {
+    let across = first + last;
+    if cap == LineCap::Butt || !across.is_finite() || across <= 0.0 {
+        return None;
+    }
+    let side = left(out);
+    let mut ring = vec![(at + side * first, true)];
+    cap_points(&mut ring, at, side, out, first, last, cap, OUTLINE_TOL);
+    ring.push((at - side * last, true));
+    let mut outline = BezPath::new();
+    polygon(&mut outline, ring.into_iter(), OUTLINE_TOL);
+    Some(outline)
 }
 
 fn round_cap_offset(side: Vec2, outward: Vec2, first: f64, last: f64, angle: f64) -> Vec2 {
@@ -1969,6 +2006,36 @@ mod tests {
             _ => false,
         });
         assert!(step, "{o:?}");
+    }
+
+    /// Where the width steps at a mitered corner, the outline runs from the tip of the one miter straight
+    /// to the tip of the other, however finely the profile is sampled beside the corner. The triangle's
+    /// left side is 6 pt wide where the path starts, at (10, 10), and 3.6 pt where it ends there, so the
+    /// tips are at (4, 2.32) and (6.4, 5.39).
+    #[test]
+    fn a_step_at_a_mitered_corner_paints_alike_at_each_tolerance() {
+        let triangle = |second: (f64, f64), third: (f64, f64)| {
+            let mut bp = BezPath::new();
+            bp.move_to((10.0, 10.0));
+            bp.line_to(second);
+            bp.line_to(third);
+            bp.close_path();
+            bp
+        };
+        let forward = WidthProfile { points: vec![(0.0, 2.0, 0.5), (0.6, 0.8, 1.6), (1.0, 1.2, 0.3)] };
+        let backward = WidthProfile { points: vec![(0.0, 0.3, 1.2), (0.4, 1.6, 0.8), (1.0, 0.5, 2.0)] };
+        let mut st = capped(LineCap::Butt);
+        (st.join, st.miter_limit) = (LineJoin::Miter, 10.0);
+        for (way, bp, profile) in
+            [("forward", triangle((90.0, 30.0), (10.0, 50.0)), forward), ("backward", triangle((10.0, 50.0), (90.0, 30.0)), backward)]
+        {
+            for tol in [0.001, OUTLINE_TOL, 0.1, 0.25] {
+                let o = width_outline(&bp, 6.0, &profile, &st, tol);
+                // 1.8 pt past the line between the tips, beside the end that is 3.6 pt wide.
+                assert!(!o.contains(Point::new(4.371, 5.608)), "{way}, tolerance {tol}: painted past the step");
+                assert!(o.contains(Point::new(6.0, 4.0)), "{way}, tolerance {tol}: the miter of the wide end is painted");
+            }
+        }
     }
 
     #[test]

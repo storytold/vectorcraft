@@ -1,6 +1,6 @@
 //! Clipboard flavours: what Copy offers other apps besides SVG (PNG, PDF and plain text) and what
-//! Paste takes from them (bitmaps, plain text, PDF, EPS, Windows metafiles, and copied CAD drawing
-//! and plot files).
+//! Paste takes from them (bitmaps, plain text, PDF, EPS, legacy `.ai` paths, FreeHand data, Windows
+//! metafiles, and copied CAD drawing and plot files).
 //!
 //! The UI owns the platform clipboard (`Services::system_clipboard` in the egui frontend): on Copy
 //! it publishes [`Session::clipboard_flavours`]; before a Paste it turns what another app put on
@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex};
 
 use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
-use vectorcraft_doc::{CanvasKind, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextObject};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, CanvasKind, Document, ImageBlob, ImageObject, LineCap, Node, NodeId, NodeKind, StrokeLayer, TextObject,
+};
 
 use crate::EngineError;
 
@@ -49,24 +51,45 @@ pub const DXF: &str = "image/vnd.dxf";
 pub const DWG: &str = "image/vnd.dwg";
 /// An HP-GL plot file (`.plt`, `.hpgl`…) copied in a file manager, read as [`DXF`] is.
 pub const HPGL: &str = "application/vnd.hp-hpgl";
+/// Paths as a complete legacy `.ai` file in its PostScript form: the `AICB` clipboard data, whose
+/// Windows format name is `ADOBE AI3`
+/// (<https://web.archive.org/web/20050126105313/https://partners.adobe.com/public/developer/en/illustrator/sdk/AI7FileFormat.pdf#page=120>).
+/// The type is VectorCraft's own name for it.
+pub const AICB: &str = "application/x-vectorcraft-legacy-paths";
+/// FreeHand's own clipboard data under the Windows format name `FreeHand 11.0`. The type is
+/// VectorCraft's own name for it, as those of the other versions are.
+pub const FREEHAND_11: &str = "application/x-vectorcraft-freehand-11";
+/// FreeHand's own clipboard data under the Windows format name `FreeHand MX`.
+pub const FREEHAND_MX: &str = "application/x-vectorcraft-freehand-mx";
+/// FreeHand's own clipboard data under the Windows format name `FreeHand 10.0`.
+pub const FREEHAND_10: &str = "application/x-vectorcraft-freehand-10";
+/// FreeHand's own clipboard data under the Windows format name `FreeHand 9.0`.
+pub const FREEHAND_9: &str = "application/x-vectorcraft-freehand-9";
+/// FreeHand's own clipboard data under the Windows format name `FreeHand 8.0`.
+pub const FREEHAND_8: &str = "application/x-vectorcraft-freehand-8";
+/// FreeHand's own clipboard data, newest version first.
+pub const FREEHAND: [&str; 5] = [FREEHAND_11, FREEHAND_MX, FREEHAND_10, FREEHAND_9, FREEHAND_8];
 /// The Craft apps' shared format for copied objects (craft-objects; craft-platform's
 /// `CRAFT_OBJECTS`).
 #[cfg(feature = "craft-objects")]
 pub const OBJECTS: &str = "application/x-craft-objects-v1";
 /// What Paste reads from the system clipboard when it doesn't hold this process's own copy (whose
 /// snapshot Paste takes without a read), best first: a copy another VectorCraft process made
-/// ([`PRIVATE`]), the Craft apps' objects ([`OBJECTS`]), then what other apps copy: vector art
-/// before text, text before bitmaps (word processors offer a picture of copied text too). Two or
-/// more rows of cells copied from a spreadsheet are the exception: Paste takes their text
-/// ([`table_before_picture`]) in place of the PDF, EPS or EMF picture beside it.
+/// ([`PRIVATE`]), the Craft apps' objects ([`OBJECTS`]), then what other apps copy: FreeHand's own
+/// data, then vector art before text, text before bitmaps (word processors offer a picture of
+/// copied text too). Two or more rows of cells copied from a spreadsheet are the exception: Paste
+/// takes their text ([`table_before_picture`]) in place of the PDF, EPS or EMF picture beside it,
+/// unless FreeHand's own data is there too. [`types_after`] gives what Paste asks for when one of them can't be used.
 #[cfg(feature = "craft-objects")]
-pub const PASTE_ORDER: [&str; 8] = [PRIVATE, OBJECTS, SVG, PDF, EPS, EMF, TEXT, BITMAP];
+pub const PASTE_ORDER: [&str; 14] =
+    [PRIVATE, OBJECTS, FREEHAND_11, FREEHAND_MX, FREEHAND_10, FREEHAND_9, FREEHAND_8, SVG, PDF, EPS, EMF, AICB, TEXT, BITMAP];
 /// What Paste reads from the system clipboard when it doesn't hold this process's own copy, best
 /// first: a copy another VectorCraft process made ([`PRIVATE`]), then what other apps copy. Two or
 /// more rows of cells copied from a spreadsheet are the exception: Paste takes their text
-/// ([`table_before_picture`]) in place of the PDF, EPS or EMF picture beside it.
+/// ([`table_before_picture`]) in place of the PDF, EPS or EMF picture beside it, unless FreeHand's
+/// own data is there too.
 #[cfg(not(feature = "craft-objects"))]
-pub const PASTE_ORDER: [&str; 7] = [PRIVATE, SVG, PDF, EPS, EMF, TEXT, BITMAP];
+pub const PASTE_ORDER: [&str; 13] = [PRIVATE, FREEHAND_11, FREEHAND_MX, FREEHAND_10, FREEHAND_9, FREEHAND_8, SVG, PDF, EPS, EMF, AICB, TEXT, BITMAP];
 /// How many of [`PASTE_ORDER`]'s types, from the first, are [`COPIES`].
 const COPY_TYPES: usize = if cfg!(feature = "craft-objects") { 2 } else { 1 };
 /// The types of [`PASTE_ORDER`] that paste as a decoded copy ([`Clipboard::from_private`], and
@@ -78,6 +101,22 @@ pub const PUBLIC_ORDER: &[&str] = PASTE_ORDER.split_at(COPY_TYPES).1;
 /// The types Paste asks for that a copied CAD drawing or plot file ([`DXF`], [`DWG`], [`HPGL`])
 /// pastes as.
 const VECTOR_ART: [&str; 4] = [SVG, PDF, EPS, EMF];
+
+/// What Paste asks for next, best first, when the data of type `passed`, one of `order`, can't be
+/// used: the types after it. After FreeHand's own data ([`FREEHAND`]) the paths of the same copy
+/// ([`AICB`]) come ahead of its EPS; any other app's copy keeps the order of [`PASTE_ORDER`].
+pub fn types_after(order: &[&'static str], passed: &str) -> Vec<&'static str> {
+    let after = order.iter().position(|m| *m == passed).and_then(|i| order.get(i + 1..)).unwrap_or_default();
+    let mut after = after.to_vec();
+    if FREEHAND.contains(&passed)
+        && let (Some(eps), Some(paths)) = (after.iter().position(|m| *m == EPS), after.iter().position(|m| *m == AICB))
+        && eps < paths
+    {
+        after.remove(paths);
+        after.insert(eps, AICB);
+    }
+    after
+}
 
 /// Does Paste take `text` in place of a PDF, EPS or EMF picture beside it: does
 /// `clipboard.importText` paste it as a table of two or more rows? One row of cells, or a line with
@@ -309,9 +348,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load EPS into Clipboard",
             [],
             None,
-            "{dataBase64 (EPS or other PostScript bytes), center?: [x, y]} replace the clipboard with the picture's objects as document.open reads an EPS (editable paths, type and images, with the images, patterns and swatches they use; a hidden layer's objects hidden), centred on `center` (default: the first artboard) → {count, warnings}; then run edit.paste",
+            "{dataBase64 (EPS or other PostScript bytes, or the paths of a legacy .ai program), center?: [x, y]} replace the clipboard with the picture's objects as document.open reads an EPS (editable paths, type and images, with the images, patterns and swatches they use; a hidden layer's objects hidden; without paths of one point that paint nothing), centred on `center` (default: the first artboard) → {count, warnings, preview: true when the PostScript couldn't be read and the objects are the file's preview}; then run edit.paste",
             has_doc,
             import_eps
+        ),
+        cmd!(
+            query "clipboard.importFreeHand",
+            "Load FreeHand Data into Clipboard",
+            [],
+            None,
+            "{dataBase64 (FreeHand clipboard data or a FreeHand drawing), center?: [x, y]} replace the clipboard with the drawing's objects as document.open reads a FreeHand file (versions 8 to 11; others are refused), centred on `center` (default: the first artboard) → {count, warnings}; then run edit.paste",
+            has_doc,
+            import_freehand
         ),
         cmd!(
             query "clipboard.importCad",
@@ -372,6 +420,25 @@ impl Clipboard {
             });
         }
         Some(lines.join("\n"))
+    }
+
+    /// The bytes of [`Self::text`], counted without making the text.
+    pub(crate) fn text_len(&self) -> Option<usize> {
+        let nodes = &self.nodes;
+        if nodes.is_empty() || !nodes.iter().all(type_only) {
+            return None;
+        }
+        // Each object after the first adds a line break.
+        let (mut bytes, mut objects) = (0, 0);
+        for n in nodes {
+            n.walk(&mut |c| {
+                if let NodeKind::Text(t) = &c.kind {
+                    bytes += t.runs.iter().map(|r| r.text.len()).sum::<usize>();
+                    objects += 1;
+                }
+            });
+        }
+        Some(bytes + objects - 1)
     }
 
     /// The objects as a document whose one artboard is the box of their pictures: what they draw,
@@ -711,12 +778,16 @@ impl ImportedImage {
         [Some(&self.read), latest.as_ref()].into_iter().flatten().find(|t| !t.policies.differ_from(policies)).cloned()
     }
 
-    /// The image as `policies` take it. An error when the work is canceled.
+    /// The image as `policies` take it. The pixels of one made here are kept for the first frame that
+    /// draws them ([`links::keep_pixels`]). An error when the work is canceled.
     fn taken(&self, policies: fileio::ImagePolicies) -> Result<Arc<TakenImage>> {
         if let Some(made) = self.made(&policies) {
             return Ok(made);
         }
         let (img, note) = policies.embedded(self.image.clone())?;
+        if img.key != self.image.key {
+            links::keep_pixels(&img.blob);
+        }
         let warnings = img.note.into_iter().chain(note).collect();
         let taken = Arc::new(TakenImage { policies, key: img.key, blob: img.blob, warnings });
         *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(taken.clone());
@@ -741,7 +812,10 @@ impl std::fmt::Debug for ImportedImage {
 /// stores as PNG are decoded and encoded here, and Color Settings' policies apply through the color
 /// settings of the document in front ([`fileio::ImagePolicies`]).
 pub fn read_image(bytes: &[u8]) -> Result<ImageRead> {
-    let image = fileio::raster_image(bytes).map_err(|e| bad("clipboard.importImage", e.to_string()))?;
+    let image = fileio::raster_image(bytes).map_err(|e| match e {
+        EngineError::Cancelled => e,
+        e => bad("clipboard.importImage", e.to_string()),
+    })?;
     let policies = fileio::ImagePolicies::with(vectorcraft_color::cms::active());
     let (mut img, note) = policies.embedded(image.clone())?;
     img.blob = links::readable_and_kept(img.blob, links::kept_unread(bytes), false).map_err(|e| bad("clipboard.importImage", e.to_string()))?;
@@ -875,23 +949,207 @@ fn new_type_clip(s: &Session, node: Node, fonts: u64) -> Result<Clipboard> {
     Ok(clip)
 }
 
-fn import_emf(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "clipboard.importEmf";
-    let bytes = data_param(p, C)?;
-    if vectorcraft_metafile::sniff(&bytes).is_none() {
-        return Err(bad(C, "the data isn't an EMF or WMF picture"));
+/// The objects of vector art another app copied, read by [`read_art`], for
+/// [`Session::import_art_read`].
+pub struct ArtRead {
+    /// The command that loads them.
+    cmd: &'static str,
+    clip: Clipboard,
+    warnings: Vec<String>,
+    preview: bool,
+}
+
+impl ArtRead {
+    /// Whether the art couldn't be read and the objects are the preview its EPS carries.
+    pub fn is_preview(&self) -> bool {
+        self.preview
     }
-    import_picture(s, p, C, "Clipboard.emf", &bytes)
+
+    /// Whether the objects are pictures only, clipped ones included, with no path or type to edit.
+    pub fn is_picture(&self) -> bool {
+        let (mut image, mut art) = (false, false);
+        for node in &self.clip.nodes {
+            node.walk(&mut |n| match &n.kind {
+                NodeKind::Image(_) => image = true,
+                NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Path { clipping: true, .. } => {}
+                _ => art = true,
+            });
+        }
+        image && !art
+    }
+
+    /// What the read noted.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Leaves the read's notes out of what the pastes of the art report, for a caller that shows
+    /// them another way.
+    pub fn keep_notes_out_of_pastes(&mut self) {
+        self.clip.read_warnings.clear();
+    }
+}
+
+/// Reads the bytes of one form of copied art.
+type ArtReader = fn(&[u8]) -> Result<ArtRead>;
+
+/// The command that loads art of type `mime` that Paste reads off its bytes ([`read_art`]):
+/// FreeHand's own data ([`FREEHAND`]), [`EPS`], [`AICB`] or [`EMF`]. `None` for any other type.
+pub fn art_command(mime: &str) -> Option<&'static str> {
+    match mime {
+        EPS | AICB => Some(IMPORT_EPS),
+        EMF => Some(IMPORT_EMF),
+        mime if FREEHAND.contains(&mime) => Some(IMPORT_FREEHAND),
+        _ => None,
+    }
+}
+
+/// Read `bytes`, copied art of type `mime`, as its command ([`art_command`]) reads its
+/// `dataBase64`, on any thread. An error when it holds no objects or can't be read, with the text
+/// the command gives. A reader that panics is the error the command gives for it
+/// ([`EngineError::Internal`]).
+pub fn read_art(mime: &str, bytes: &[u8]) -> Result<ArtRead> {
+    let (cmd, read): (_, ArtReader) = match art_command(mime) {
+        Some(IMPORT_EPS) => (IMPORT_EPS, read_eps),
+        Some(IMPORT_EMF) => (IMPORT_EMF, read_emf),
+        Some(IMPORT_FREEHAND) => (IMPORT_FREEHAND, read_freehand),
+        _ => return Err(EngineError::Other(format!("`{mime}` isn't a type of art to read"))),
+    };
+    guarded(cmd, || read(bytes))
+}
+
+/// What `read` gives for command `cmd`, a panic of it as an error.
+fn guarded(cmd: &str, read: impl FnOnce() -> Result<ArtRead>) -> Result<ArtRead> {
+    crate::guard::catch_panic(read).unwrap_or_else(|msg| Err(EngineError::Internal { cmd: cmd.to_string(), msg }))
+}
+
+const IMPORT_EMF: &str = "clipboard.importEmf";
+const IMPORT_EPS: &str = "clipboard.importEps";
+const IMPORT_FREEHAND: &str = "clipboard.importFreeHand";
+
+impl Session {
+    /// The command of `read` with `p` (its `center`) for art [`read_art`] read (off the UI thread
+    /// in the desktop app), which it loads instead of reading `dataBase64`.
+    pub fn import_art_read(&mut self, read: ArtRead, p: &Value) -> Result<Value> {
+        let cmd = read.cmd;
+        self.art_hand_off = Some(read);
+        let r = self.execute(cmd, p);
+        self.art_hand_off = None;
+        r
+    }
+}
+
+/// Run `cmd`, which loads art: what [`Session::import_art_read`] handed over, else what `read`
+/// makes of `p`'s `dataBase64`.
+fn import_art(s: &mut Session, p: &Value, cmd: &str, read: ArtReader) -> Result<Value> {
+    let art = match s.art_hand_off.take() {
+        Some(art) => art,
+        None => read(&data_param(p, cmd)?)?,
+    };
+    let count = s.load_clipboard(art.clip, p)?;
+    let mut reply = json!({ "count": count, "warnings": art.warnings });
+    if art.preview {
+        reply["preview"] = json!(true);
+    }
+    Ok(reply)
+}
+
+/// The objects of the art `bytes`, read as the file `name` is opened, for command `cmd`.
+fn read_picture(cmd: &'static str, name: &str, bytes: &[u8]) -> Result<ArtRead> {
+    let fonts = super::super::fonts::generation();
+    art_of(cmd, load_picture(cmd, name, bytes)?, fonts)
+}
+
+/// `bytes` read as the file `name` is opened, for command `cmd`.
+fn load_picture(cmd: &str, name: &str, bytes: &[u8]) -> Result<fileio::Loaded> {
+    fileio::load(name, bytes).map_err(|e| match e {
+        EngineError::Cancelled => e,
+        e => bad(cmd, e.to_string()),
+    })
+}
+
+/// The objects of the picture `loaded`, read when the fonts had count `fonts`, for command `cmd`.
+fn art_of(cmd: &'static str, mut loaded: fileio::Loaded, fonts: u64) -> Result<ArtRead> {
+    let clip = objects_of(&mut loaded, cmd, fonts)?;
+    Ok(ArtRead { cmd, clip, warnings: loaded.warnings, preview: loaded.eps_preview })
+}
+
+/// Removes the paths of one anchor that paint nothing ([`shows_a_point`]) from `nodes`, and the
+/// groups and sublayers that leaves with nothing to show: legacy `.ai` programs mark the center of
+/// an ellipse with a filled one. Guides, clipping paths, the members of compound paths and those of
+/// a group or layer with an appearance of its own, which can paint them, stay.
+fn drop_center_marks(nodes: &mut Vec<Arc<Node>>) {
+    nodes.retain_mut(|node| match &node.kind {
+        NodeKind::Path { path, clipping: false, guide: false, .. } => {
+            path.anchor_count() != 1 || shows_a_point(path.subpaths.iter().any(|s| s.closed), &node.appearance)
+        }
+        NodeKind::Group { .. } | NodeKind::Layer { .. } if node.appearance.items.is_empty() && node.appearance.effects.is_empty() => {
+            let clips = node.clips();
+            let Some(children) = Arc::make_mut(node).children_mut().filter(|c| !c.is_empty()) else { return true };
+            // The first object of a clip group is its clipping path, whatever it is.
+            let clipping = clips.then(|| children.remove(0));
+            let clipped = !children.is_empty();
+            drop_center_marks(children);
+            let emptied = clipped && children.is_empty();
+            let clip_shows = clipping.as_ref().is_some_and(|c| !matches!(c.kind, NodeKind::Path { .. }) || c.appearance.paints_members());
+            children.splice(0..0, clipping);
+            !emptied || clip_shows
+        }
+        _ => true,
+    });
+}
+
+/// Whether a path of one anchor, `closed` or open, can show with this appearance: the round or
+/// projecting cap of a stroke draws a closed one as a dot, and an effect can paint either.
+fn shows_a_point(closed: bool, appearance: &Appearance) -> bool {
+    let dot = |s: &StrokeLayer| s.width > 0.0 && s.opacity > 0.0 && s.cap != LineCap::Butt;
+    closed && appearance.painted_strokes().any(dot)
+        || appearance.effects.iter().chain(appearance.items.iter().flat_map(AppearanceItem::effects)).any(|e| e.visible)
+}
+
+fn read_emf(bytes: &[u8]) -> Result<ArtRead> {
+    if vectorcraft_metafile::sniff(bytes).is_none() {
+        return Err(bad(IMPORT_EMF, "the data isn't an EMF or WMF picture"));
+    }
+    read_picture(IMPORT_EMF, "Clipboard.emf", bytes)
+}
+
+fn read_eps(bytes: &[u8]) -> Result<ArtRead> {
+    // Programs whose header is only `%!` are read too, as they are when a `.ps` or `.eps` file opens.
+    if !bytes.starts_with(b"%!") && !vectorcraft_pdf::is_postscript(bytes) {
+        return Err(bad(IMPORT_EPS, "the data isn't an EPS or PostScript picture"));
+    }
+    let fonts = super::super::fonts::generation();
+    let mut loaded = load_picture(IMPORT_EPS, "Clipboard.eps", bytes)?;
+    // An EPS that carries VectorCraft's own document has no such marks: each point in it was drawn.
+    if !loaded.restored {
+        for layer in &mut loaded.doc.layers {
+            if let Some(children) = Arc::make_mut(layer).children_mut() {
+                drop_center_marks(children);
+            }
+        }
+    }
+    art_of(IMPORT_EPS, loaded, fonts)
+}
+
+fn read_freehand(bytes: &[u8]) -> Result<ArtRead> {
+    // The format's name on the clipboard says which app wrote the data, not what form it has.
+    if !vectorcraft_freehand::is_freehand(bytes) {
+        return Err(bad(IMPORT_FREEHAND, "the data isn't a FreeHand drawing"));
+    }
+    read_picture(IMPORT_FREEHAND, "Clipboard.fh11", bytes)
+}
+
+fn import_emf(s: &mut Session, p: &Value) -> Result<Value> {
+    import_art(s, p, IMPORT_EMF, read_emf)
 }
 
 fn import_eps(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "clipboard.importEps";
-    let bytes = data_param(p, C)?;
-    // Programs whose header is only `%!` are read too, as they are when a `.ps` or `.eps` file opens.
-    if !bytes.starts_with(b"%!") && !vectorcraft_pdf::is_postscript(&bytes) {
-        return Err(bad(C, "the data isn't an EPS or PostScript picture"));
-    }
-    import_picture(s, p, C, "Clipboard.eps", &bytes)
+    import_art(s, p, IMPORT_EPS, read_eps)
+}
+
+fn import_freehand(s: &mut Session, p: &Value) -> Result<Value> {
+    import_art(s, p, IMPORT_FREEHAND, read_freehand)
 }
 
 fn import_cad(s: &mut Session, p: &Value) -> Result<Value> {
@@ -907,21 +1165,23 @@ fn import_cad(s: &mut Session, p: &Value) -> Result<Value> {
     if !is_it(&bytes) {
         return Err(bad(C, not_it));
     }
-    import_picture(s, p, C, name, &bytes)
-}
-
-/// Replace the clipboard with the objects of the picture `bytes`, read as the file `name` is
-/// opened (command `cmd`).
-fn import_picture(s: &mut Session, p: &Value, cmd: &str, name: &str, bytes: &[u8]) -> Result<Value> {
     let fonts = super::super::fonts::generation();
-    let loaded = fileio::load(name, bytes).map_err(|e| bad(cmd, e.to_string()))?;
-    import_loaded(s, p, cmd, loaded, fonts)
+    let loaded = fileio::load(name, &bytes).map_err(|e| bad(C, e.to_string()))?;
+    import_loaded(s, p, C, loaded, fonts)
 }
 
-/// Replace the clipboard with every object of `loaded`, a file read as `document.open` reads it
-/// (command `cmd`) when the fonts had count `fonts`. The layers and the perspective grid are left
-/// out: the objects of a hidden layer come in hidden, and those on a plane of the grid on none.
+/// Replace the clipboard with every object of `loaded` ([`objects_of`]), read when the fonts had
+/// count `fonts`, for command `cmd`.
 fn import_loaded(s: &mut Session, p: &Value, cmd: &str, mut loaded: fileio::Loaded, fonts: u64) -> Result<Value> {
+    let clip = objects_of(&mut loaded, cmd, fonts)?;
+    let count = s.load_clipboard(clip, p)?;
+    Ok(json!({ "count": count, "warnings": loaded.warnings }))
+}
+
+/// Every object of `loaded`, a file read as `document.open` reads it (command `cmd`) when the fonts
+/// had count `fonts`. The layers and the perspective grid are left out: the objects of a hidden
+/// layer come in hidden, and those on a plane of the grid on none.
+fn objects_of(loaded: &mut fileio::Loaded, cmd: &str, fonts: u64) -> Result<Clipboard> {
     loaded.doc.drop_edit_modes();
     for note in Clipboard::measure_read(&mut loaded.doc, fonts) {
         if !loaded.warnings.contains(&note) {
@@ -938,8 +1198,8 @@ fn import_loaded(s: &mut Session, p: &Value, cmd: &str, mut loaded: fileio::Load
     if clip.is_empty() {
         return Err(bad(cmd, "the picture has no objects"));
     }
-    let count = s.load_clipboard(clip, p)?;
-    Ok(json!({ "count": count, "warnings": loaded.warnings }))
+    clip.read_warnings.clone_from(&loaded.warnings);
+    Ok(clip)
 }
 
 fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
@@ -979,10 +1239,100 @@ fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
     };
     doc.type_measured.set(fonts);
     doc.drop_edit_modes();
-    let clip = Clipboard::from_document(&doc);
+    let mut clip = Clipboard::from_document(&doc);
     if clip.is_empty() {
         return Err(bad(C, format!("page {page} of the PDF has no objects")));
     }
+    clip.read_warnings.clone_from(&warnings);
     let count = s.load_clipboard(clip, p)?;
     Ok(json!({ "count": count, "warnings": warnings }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reader that panics is its command's internal error, so a paste goes on to other formats.
+    #[test]
+    fn a_reader_that_panics_is_an_error() {
+        let read = guarded(IMPORT_FREEHAND, || panic!("a reader's bug"));
+        assert!(matches!(read, Err(EngineError::Internal { cmd, msg }) if cmd == IMPORT_FREEHAND && msg == "a reader's bug"));
+        assert!(matches!(guarded(IMPORT_EPS, || Err(EngineError::Cancelled)), Err(EngineError::Cancelled)));
+    }
+
+    /// A sublayer is what it holds: a picture alone in one is a picture, and a path beside it is art.
+    #[test]
+    fn a_picture_in_a_sublayer_is_a_picture() {
+        let read = |children| {
+            let mut sublayer = Node::layer(NodeId(1), "Scan", vectorcraft_doc::LayerColor::Preset(0));
+            sublayer.children_mut().unwrap().extend(children);
+            ArtRead { cmd: IMPORT_EPS, clip: Clipboard { nodes: vec![sublayer], ..Clipboard::default() }, warnings: vec![], preview: false }
+        };
+        let image = || {
+            let image = ImageObject {
+                key: "scan".into(),
+                width: 4,
+                height: 2,
+                xf: Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            Arc::new(Node::new(NodeId(2), NodeKind::Image(Box::new(image))))
+        };
+        let path = Arc::new(Node::path(NodeId(3), craft_geom::PathData::default(), Appearance::default()));
+        assert!(read(vec![image()]).is_picture());
+        assert!(!read(vec![image(), path]).is_picture());
+        assert!(!read(vec![]).is_picture());
+    }
+
+    /// Only points that can't show are dropped: the round cap of a closed path, an effect, or an
+    /// appearance of its group can paint one, and a clip group's first object is its clipping path.
+    #[test]
+    fn only_points_that_paint_nothing_are_dropped() {
+        use craft_geom::{Anchor, PathData, SubPath};
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::Effect;
+
+        let black = || Paint::solid(Color::BLACK);
+        let point = |id, closed, appearance| -> Arc<Node> {
+            let at = SubPath::new(vec![Anchor::corner(Point::new(5.0, 5.0))], closed);
+            Node::path(NodeId(id), PathData::single(at), appearance).into()
+        };
+        let filled = || Appearance::basic(black(), Paint::None, 1.0);
+        let stroked = |cap| {
+            let mut a = Appearance::basic(Paint::None, black(), 8.0);
+            a.stroke_mut().unwrap().cap = cap;
+            a
+        };
+        let shadowed = |visible| {
+            let mut a = filled();
+            a.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({}), visible });
+            a
+        };
+        let clip_group =
+            |id, clip: Arc<Node>, art| -> Arc<Node> { Node::new(NodeId(id), NodeKind::Group { children: vec![clip, art], clip: true }).into() };
+        let mut stroked_group = Node::group(NodeId(20), vec![point(21, false, filled())]);
+        stroked_group.appearance = stroked(LineCap::Round).into();
+        let mut nodes = vec![
+            // Dropped: nothing draws them.
+            point(1, true, filled()),
+            point(2, false, shadowed(false)),
+            point(3, false, stroked(LineCap::Round)),
+            point(4, true, stroked(LineCap::Butt)),
+            Node::group(NodeId(5), vec![point(6, false, filled())]).into(),
+            clip_group(7, point(8, true, Appearance::default()), point(9, false, filled())),
+            // Kept.
+            point(10, true, stroked(LineCap::Round)),
+            point(11, false, shadowed(true)),
+            stroked_group.into(),
+            clip_group(30, point(31, true, Appearance::default()), point(32, true, stroked(LineCap::Round))),
+        ];
+        drop_center_marks(&mut nodes);
+        let mut left = vec![];
+        for node in &nodes {
+            node.walk(&mut |n| left.push(n.id.0));
+        }
+        assert_eq!(left, [10, 11, 20, 21, 30, 31, 32]);
+    }
 }

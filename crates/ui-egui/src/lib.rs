@@ -39,6 +39,7 @@ pub mod agents;
 /// Apple events from other programs, for the macOS app (AppleScript).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod apple_events;
+pub mod application_frame;
 pub mod artcraft_account;
 pub mod autosave;
 pub mod background;
@@ -111,6 +112,7 @@ pub mod shortcuts;
 pub mod state;
 pub mod stylus;
 pub mod sysclip;
+mod tab_picks;
 pub mod theme;
 pub mod thumb_worker;
 pub mod toolbar;
@@ -259,6 +261,9 @@ pub struct VectorcraftApp {
     /// VectorCraft Title Bar on Every Desktop is off, so the dialog says so under System Title Bar.
     /// Set by the desktop app from the frame decision when it opens the window; `false` elsewhere.
     pub desktop_keeps_frame: bool,
+    /// macOS: Window › Application Frame, as far as the host has taken the main window's frame away
+    /// ([`Self::set_frame_phase`]).
+    pub(crate) frame: application_frame::FrameState,
     /// The graphics adapter the window renders with ("name (backend)"), as the host reports it:
     /// shown in Help › About and `ui.inspect` for GPU bug reports. `None` when unknown.
     pub graphics_adapter: Option<String>,
@@ -448,11 +453,12 @@ pub struct VectorcraftApp {
     /// `ui.dialog.set` writes.
     pub(crate) pending_plugin_install: Option<dialogs::plugin::PendingInstall>,
     /// The file File › Open read that waits for the answer to its profile question
-    /// ([`dialogs::profile_mismatch`]), kept out of the dialog's fields.
-    pub(crate) pending_profile_open: Option<dialogs::profile_mismatch::PendingOpen>,
+    /// ([`dialogs::profile_mismatch`]), kept out of the dialog's fields. Boxed: it holds a whole
+    /// document, and this struct can lie on the stack.
+    pub(crate) pending_profile_open: Option<Box<dialogs::profile_mismatch::PendingOpen>>,
     /// Files File › Open read while another one's profile question was open, each asking its own
     /// question in turn.
-    pub(crate) queued_profile_opens: std::collections::VecDeque<dialogs::profile_mismatch::PendingOpen>,
+    pub(crate) queued_profile_opens: std::collections::VecDeque<Box<dialogs::profile_mismatch::PendingOpen>>,
     /// The pen end the canvas saw last and the tool its eraser end stands in for
     /// ([`stylus::sync_eraser_tool`]).
     pub(crate) pen_end: stylus::PenEnd,

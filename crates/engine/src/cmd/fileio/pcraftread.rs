@@ -2,8 +2,9 @@
 //! Place, read with craft-doc and stored as PNG. The image is, in this order:
 //!
 //! 1. the bundle's full-size composite, when its manifest names one;
-//! 2. the canvas combined from its layers, when the document is RGB at 8 or 16 bits and every
-//!    visible layer is a raster layer that blends Normal ([`combine`]);
+//! 2. the canvas combined from its layers, when the document is RGB at 8 or 16 bits, every
+//!    visible layer is a raster layer that blends Normal and reading those layers stays within
+//!    one allowance for the whole file ([`combine`]);
 //! 3. otherwise its composite preview, with a note that names the preview's size, the canvas's
 //!    and why the layers were not combined, unless the preview is the canvas's size.
 //!
@@ -17,9 +18,18 @@ use std::fmt;
 use craft_doc::{Limits, RenditionKind, Samples};
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+use vectorcraft_doc::cancel;
 
-use super::super::Result;
+use super::super::{EngineError, Result};
 use super::load::{MAX_RASTER_ALLOC, RasterImage, as_png, err, raster_image};
+use super::zip::Archive;
+
+/// The most [`reading_work`] a file's layers are combined with: 64 layers of the largest canvas
+/// that [`combine`] takes.
+const MAX_WORK: u64 = MAX_RASTER_ALLOC / 16 * 64;
+
+/// The side of the square tiles a layer's pixels are stored in.
+const TILE: u64 = 256;
 
 /// Whether `bytes` are a `.pcraft` bundle: a ZIP archive holding the manifest craft-doc reads.
 pub(crate) fn is_pcraft(bytes: &[u8]) -> bool {
@@ -27,15 +37,29 @@ pub(crate) fn is_pcraft(bytes: &[u8]) -> bool {
 }
 
 /// The image of `.pcraft` bundle `bytes` (see the module documentation), with
-/// [`RasterImage::note`] saying so when only a preview smaller than the canvas was read.
+/// [`RasterImage::note`] saying so when only a preview smaller than the canvas was read. Stops with
+/// [`EngineError::Cancelled`] when the work running on this thread is canceled.
 pub(super) fn image(bytes: &[u8]) -> Result<RasterImage> {
+    image_within(bytes, MAX_WORK)
+}
+
+/// [`image`], its layers combined only when that takes at most `max_work` ([`reading_work`]).
+pub(super) fn image_within(bytes: &[u8], max_work: u64) -> Result<RasterImage> {
+    let img = read(bytes, max_work)?;
+    // Canceled while the image was decoded or encoded, which doesn't stop.
+    cancel::check()?;
+    Ok(img)
+}
+
+/// [`image_within`], without the check that the work wasn't canceled at its end.
+fn read(bytes: &[u8], max_work: u64) -> Result<RasterImage> {
     let limits = limits();
-    let canvas: Canvas = craft_doc::pcraft_document(bytes, &limits).map_err(err)?;
+    let canvas: Canvas = craft_doc::pcraft_document_with_cancel(bytes, &limits, &cancel::is_cancelled).map_err(read_err)?;
     let (w, h) = (canvas.size.width, canvas.size.height);
     if w == 0 || h == 0 {
         return Err(err(format!("the .pcraft document's canvas of {w} × {h} pixels is empty")));
     }
-    let composite = craft_doc::rendition(bytes, RenditionKind::Composite, &limits).map_err(err)?;
+    let composite = craft_doc::rendition_with_cancel(bytes, RenditionKind::Composite, &limits, &cancel::is_cancelled).map_err(read_err)?;
     if let Some(full) = composite.as_ref().filter(|c| c.is_full_composite) {
         let img = stored_png(&full.bytes, canvas.ppi(), "full-size image")?;
         if (img.width, img.height) != (w, h) {
@@ -43,7 +67,7 @@ pub(super) fn image(bytes: &[u8]) -> Result<RasterImage> {
         }
         return Ok(img);
     }
-    let reason = match combine(bytes, &canvas, &limits)? {
+    let reason = match combine(bytes, &canvas, &limits, max_work)? {
         Ok(img) => return Ok(img),
         Err(reason) => reason,
     };
@@ -69,6 +93,14 @@ fn limits() -> Limits {
     limits.max_entry = MAX_RASTER_ALLOC;
     limits.max_total = MAX_RASTER_ALLOC.saturating_mul(2);
     limits
+}
+
+/// craft-doc's error `e` as the engine's, a canceled read as [`EngineError::Cancelled`].
+fn read_err(e: craft_doc::Error) -> EngineError {
+    match e {
+        craft_doc::Error::Cancelled => EngineError::Cancelled,
+        e => err(e),
+    }
 }
 
 /// PNG `png` from the bundle (its `what`) as a stored image whose PNG records resolution `ppi`. The
@@ -251,9 +283,23 @@ fn unsupported(l: &Layer) -> Option<String> {
     Some(reason.into())
 }
 
+/// The work of reading `layers` one at a time from a bundle, on a canvas of `w` × `h` pixels.
+/// craft-doc lists the bundle twice and reads its manifest again for each layer (`per_layer` bytes,
+/// with what the bundle's files are larger packed than unpacked), then fills the canvas, reads the
+/// tiles over it, and does the same for a layer mask, whether or not the mask is on. Each byte and
+/// each pixel, up to the edge of the last tile, counts as one.
+fn reading_work<'a>(layers: impl Iterator<Item = &'a Layer>, (w, h): (u32, u32), per_layer: u64) -> u64 {
+    let pixels = u64::from(w).next_multiple_of(TILE).saturating_mul(u64::from(h).next_multiple_of(TILE));
+    layers.fold(0, |work: u64, l| {
+        let mask = if l.mask.is_some() { pixels } else { 0 };
+        work.saturating_add(per_layer).saturating_add(pixels).saturating_add(mask)
+    })
+}
+
 /// The canvas of `.pcraft` bundle `bytes` combined from its layers, or why it can't be: the
 /// document must be RGB at 8 or 16 bits, the canvas's pixels as 32-bit floating-point RGBA within
-/// [`MAX_RASTER_ALLOC`], and each visible layer a raster layer that blends Normal at an opacity and
+/// [`MAX_RASTER_ALLOC`], the [`reading_work`] of all visible layers within `max_work` (checked
+/// before any is read), and each visible layer a raster layer that blends Normal at an opacity and
 /// fill opacity between 0 and 1, with no clipping, layer effects, vector mask, frame or advanced
 /// blending options, and a layer mask that is off or not feathered. Hidden layers are not read.
 /// Each layer is laid over the layers below it as the straight-alpha Normal blend lays a source
@@ -261,7 +307,7 @@ fn unsupported(l: &Layer) -> Option<String> {
 /// value scaled toward opaque by the mask's density). An RGB ICC profile the document names is
 /// kept in the PNG; another profile is a reason not to combine. A visible layer without saved
 /// pixels, or with samples other than 8 or 16 bits, is a reason too.
-fn combine(bytes: &[u8], canvas: &Canvas, limits: &Limits) -> Result<std::result::Result<RasterImage, String>> {
+fn combine(bytes: &[u8], canvas: &Canvas, limits: &Limits, max_work: u64) -> Result<std::result::Result<RasterImage, String>> {
     let no = |reason: &str| Ok(Err(reason.to_string()));
     if canvas.mode != "Rgb" {
         return Ok(Err(format!("the document's color mode is {}, not RGB", canvas.mode)));
@@ -276,13 +322,25 @@ fn combine(bytes: &[u8], canvas: &Canvas, limits: &Limits) -> Result<std::result
     if pixels.saturating_mul(16) > MAX_RASTER_ALLOC {
         return no("the canvas is too large to combine its layers");
     }
-    let Layers { layers } = craft_doc::pcraft_document(bytes, limits).map_err(err)?;
+    let Layers { layers } = craft_doc::pcraft_document_with_cancel(bytes, limits, &cancel::is_cancelled).map_err(read_err)?;
     let visible: Vec<usize> = layers.iter().enumerate().filter(|(_, l)| l.visible).map(|(i, _)| i).collect();
     if let Some(reason) = visible.iter().find_map(|&i| unsupported(&layers[i])) {
         return Ok(Err(reason));
     }
+    // Each layer lists the bundle twice: to tell what kind of file it is, and to read it. Files
+    // larger packed than unpacked take more to read than their size says.
+    let per_layer = |a: Archive| {
+        let listed = (a.directory_size()? as u64).saturating_mul(2);
+        Some((a.exact_size("manifest.json")? as u64).saturating_add(listed).saturating_add(a.padding()))
+    };
+    let Some(per_layer) = Archive::open(bytes, usize::from(u16::MAX)).ok().and_then(per_layer) else {
+        return no("the sizes of the files in the document can't be read");
+    };
+    if reading_work(visible.iter().map(|&i| &layers[i]), (w, h), per_layer) > max_work {
+        return no("the document's visible layers are too many to combine at its size");
+    }
     let icc = match canvas.icc_profile {
-        Some(_) => craft_doc::pcraft_icc_profile(bytes, limits).map_err(err)?,
+        Some(_) => craft_doc::pcraft_icc_profile_with_cancel(bytes, limits, &cancel::is_cancelled).map_err(read_err)?,
         None => None,
     };
     if icc.as_deref().is_some_and(|icc| vectorcraft_doc::cmyk::icc_color_space(icc) != Some(*b"RGB ")) {
@@ -292,7 +350,7 @@ fn combine(bytes: &[u8], canvas: &Canvas, limits: &Limits) -> Result<std::result
     let mut out = vec![[0.0f32; 4]; n];
     for i in visible {
         let l = &layers[i];
-        let Some(px) = craft_doc::pcraft_layer_rgba(bytes, &[i], limits).map_err(err)? else {
+        let Some(px) = craft_doc::pcraft_layer_rgba_with_cancel(bytes, &[i], limits, &cancel::is_cancelled).map_err(read_err)? else {
             return no("a visible layer has no saved pixels");
         };
         if (px.width, px.height) != (w, h) || px.rgba.len() != n * 4 {
@@ -306,13 +364,9 @@ fn combine(bytes: &[u8], canvas: &Canvas, limits: &Limits) -> Result<std::result
             },
             None => None,
         };
-        let opacity = l.opacity * l.fill_opacity;
-        for (p, b) in out.iter_mut().enumerate() {
-            let coverage = mask.as_ref().map_or(1.0, |(m, density)| 1.0 - density * (1.0 - m.at(p)));
-            let s = [rgba.at(p * 4), rgba.at(p * 4 + 1), rgba.at(p * 4 + 2), rgba.at(p * 4 + 3)];
-            *b = over(*b, s, opacity * coverage);
-        }
+        lay(&mut out, w as usize, &rgba, mask.as_ref(), l.opacity * l.fill_opacity)?;
     }
+    cancel::check()?;
     let img: image::DynamicImage = if deep {
         let samples = out.iter().flat_map(|p| level16(*p)).collect();
         image::ImageBuffer::from_raw(w, h, samples)
@@ -328,8 +382,25 @@ fn combine(bytes: &[u8], canvas: &Canvas, limits: &Limits) -> Result<std::result
     as_png(img, icc, canvas.ppi()).map(Ok)
 }
 
+/// Lay a layer's pixels `rgba` over `out`, rows of `width` pixels, its alpha scaled by `opacity` and
+/// by its layer mask, given with the mask's density. Stops before the next row with
+/// [`EngineError::Cancelled`] when the work running on this thread is canceled.
+pub(super) fn lay(out: &mut [[f32; 4]], width: usize, rgba: &Levels, mask: Option<&(Levels, f32)>, opacity: f32) -> Result<()> {
+    let width = width.max(1);
+    for (y, row) in out.chunks_mut(width).enumerate() {
+        cancel::check()?;
+        for (x, b) in row.iter_mut().enumerate() {
+            let p = y * width + x;
+            let coverage = mask.map_or(1.0, |(m, density)| 1.0 - density * (1.0 - m.at(p)));
+            let s = [rgba.at(p * 4), rgba.at(p * 4 + 1), rgba.at(p * 4 + 2), rgba.at(p * 4 + 3)];
+            *b = over(*b, s, opacity * coverage);
+        }
+    }
+    Ok(())
+}
+
 /// 8- or 16-bit samples read as levels from 0 to 1.
-enum Levels<'a> {
+pub(super) enum Levels<'a> {
     U8(&'a [u8]),
     U16(&'a [u16]),
 }

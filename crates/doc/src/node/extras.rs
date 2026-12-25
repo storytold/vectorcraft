@@ -43,6 +43,19 @@ impl ClipPaintBounds {
     }
 }
 
+/// The part an object has in the art of type that an envelope bends ([`NodeExtras::bent_type`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BentType {
+    /// The group of the type's outlines. `own_paint`: how many of them the type's own fills and
+    /// strokes paint, 0 to 2.
+    Outlines { own_paint: usize },
+    /// The outline that the type's own fills and strokes below its characters paint, or the one that
+    /// those above them do.
+    OwnPaint,
+    /// The painted frame or path of the type.
+    Frame,
+}
+
 /// What a shape in evaluated art is from ([`NodeExtras::shape_source`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShapeSource {
@@ -76,7 +89,7 @@ pub struct NodeExtras {
     /// Copies keep it. Documents do not save it.
     pub mask_copied_whole: Option<bool>,
     /// While an effect runs on the art of a group: this group is what one path, image or symbol
-    /// instance draws with its own geometry effects. A Transform effect treats it as that object: it
+    /// instance draws with its own geometry and 3D effects. A Transform effect treats it as that object: it
     /// copies an image, a symbol instance ([`Self::drawn_instance`]), and a path with a linked
     /// opacity mask, whole, mask included, and without copies it scales its raster
     /// effects and moves its SVG filters. Copies keep it. Documents do not save it.
@@ -84,6 +97,10 @@ pub struct NodeExtras {
     /// With [`Self::drawn_object`]: the object is a symbol instance, whose pieces have the ids of its
     /// symbol's art. Copies keep it. Documents do not save it.
     pub drawn_instance: bool,
+    /// While a group's effects run on the art for clicks: this group holds an object that keeps its 3D
+    /// effect and, last, the art that effect draws. The effects around it take only that art into their
+    /// reference box. Copies keep it. Documents do not save it.
+    pub measured_by_last: bool,
     /// While a Pathfinder operation makes the art of symbols: the names of the symbols, outermost
     /// first, whose art this symbol instance is in, for an instance drawn after the effects around it.
     /// Copies keep them. Documents do not save them.
@@ -142,9 +159,9 @@ pub struct NodeExtras {
     /// What this shape is from, while an Effect › Pathfinder effect that removes strokes evaluates
     /// its members. Copies keep it. Documents do not save it.
     pub shape_source: Option<ShapeSource>,
-    /// The fills of clipping type that an envelope takes apart: the strokes of its characters only
-    /// give an Outline Stroke effect their settings, and its glyph outlines get them as hidden
-    /// strokes. Documents do not save this flag.
+    /// The fills of clipping type ([`Node::clip_paint`]) whose characters' strokes have no paint and
+    /// only give an Outline Stroke effect their settings: its glyph outlines get a hidden stroke for
+    /// each character with a stroke weight above 0. Documents do not save this flag.
     pub hidden_text_strokes: bool,
     /// An image drawn without smoothing: each pixel of the picture takes the color of the image
     /// pixel nearest to it (an envelope's distorted image with Envelope Options › Anti-Alias off,
@@ -182,7 +199,8 @@ pub struct NodeExtras {
     /// others there. Item `k` is the area of tier `k + 2`; [`NodeExtras::intertwine`] is tier 1
     /// (see [`crate::intertwine`]).
     pub intertwine_tiers: Vec<PathData>,
-    /// Live Paint group: its Gap Options (Object › Live Paint › Gap Options; `None`: the defaults).
+    /// Live Paint group: its Gap Options (Object › Live Paint › Gap Options), which mark it as one under
+    /// any name. `None`: the defaults, on a group known by its name.
     pub live_paint_gaps: Option<Box<crate::live_paint::GapOptions>>,
     /// Object › Objects on Path: the group's path and the objects attached to it (see
     /// [`crate::objects_on_path`]).
@@ -291,9 +309,18 @@ pub struct NodeExtras {
     /// art, a repeat as its copies. The object's Pathfinder effects combine the faces built from the
     /// pieces, and leave the pieces apart when none can be built. Documents do not save it.
     pub object_pieces: bool,
+    /// The object is the outlines of type that an envelope bends, or one of them. A 3D effect builds
+    /// the faces of the group as those of one object, as it does for the type outside an envelope.
+    /// Documents do not save it.
+    pub bent_type: Option<BentType>,
     /// The clip group holds the tiles of a pattern fill that an envelope bent. Only art expanded
     /// with [`crate::live::Hooks::mark_pattern_tiles`] has the mark; documents do not save it.
     pub pattern_tiles: bool,
+    /// Whether the meshes of a 3D effect show the gradients, the freeform gradients and the patterns
+    /// that paint this path in one color each: a piece that a clipping path left of a shape does not
+    /// tell where they are on that shape. Only the pieces that meshes are built from have the marks;
+    /// documents do not save them.
+    pub mesh_one_color: [bool; 3],
     /// The group holds the art given in place of a symbol instance. Pathfinder operations draw
     /// its paths with the group's opacity and blend mode, as they do an instance's. Expand Envelope
     /// keeps such groups in the document, so files save it.
@@ -324,6 +351,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     mask_copied_whole: None,
     drawn_object: false,
     drawn_instance: false,
+    measured_by_last: false,
     inside_symbols: None,
     kept_shape: false,
     mesh_grid: None,
@@ -387,7 +415,9 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     clipping: false,
     repeater_copies: false,
     object_pieces: false,
+    bent_type: None,
     pattern_tiles: false,
+    mesh_one_color: [false; 3],
     instance_art: false,
     placed_around: None,
     slicing_box: None,

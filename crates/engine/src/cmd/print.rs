@@ -703,7 +703,7 @@ fn art_warnings(doc: &Document, set: &PrintSettings, areas: &[Rect], bitmap: boo
                     && n.extras().colorize.as_deref().is_some_and(|p| w.paper_white(p))
             })
     };
-    let printed = super::fonts::printed_art(&doc, &layers, areas, bitmap, live.then_some(&omits), plates);
+    let printed = super::fonts::printed_art(&doc, &layers, areas, live.then_some(&omits), plates);
     let mut fallbacks = fallback_warnings(&printed.fallbacks);
     fallbacks.extend(incomplete.map(str::to_owned));
     let overflow: Vec<_> = printed.overflow.into_iter().collect();
@@ -932,8 +932,9 @@ impl PrintTask {
 
 impl Session {
     /// Run `file.print` with `params` (no `path`) as a command, checked and journaled as any other,
-    /// that composes nothing → the job it prepared and the command's reply, which holds only the
-    /// warnings of what ran before it. `preview` is the artwork and layout of a confirmed Print
+    /// that composes nothing → the job it prepared and the command's reply, which has no pages, bytes
+    /// or warnings of the job. A drag in progress goes on, and a preview it has not applied stays
+    /// unapplied and out of the job. `preview` is the artwork and layout of a confirmed Print
     /// dialog preview, as [`Session::execute_print_preview`] takes it. An error that needs the art,
     /// the tiles or the copies laid out comes from [`PrintTask::compose`].
     pub fn prepare_print(&mut self, params: &Value, preview: Option<&PreviewArtwork>) -> Result<(PrintTask, Value)> {

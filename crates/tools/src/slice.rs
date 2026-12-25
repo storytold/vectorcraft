@@ -11,13 +11,13 @@
 //! Cmd/Ctrl pressed during a move or a resize suspends its snapping until it is let go. Hidden or
 //! locked slices (View menu) can't be picked.
 
-use craft_geom::{Affine, Point, Rect, Vec2};
+use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, OrientedBox, SliceSource};
 
 use crate::bbox::{Handle, hit_handle, move_delta, scale_for_drag};
 use crate::guides::{DrawSnap, PointSnap, Targets};
-use crate::select::MoveSnap;
+use crate::select::{MoveSnap, past_box};
 use crate::shape::drag_rect;
 use crate::xform::{BLUE, polygon, rect_corners};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, PressCmd, Tool, ToolContext, ToolKey, json_ids};
@@ -403,19 +403,13 @@ impl Tool for SliceSelectionTool {
             && cx.transform_tools_guides
             && let Some(r) = cx.doc.slice_bounds(*id)
         {
-            o.push(Overlay::Measure {
-                p: Point::new(r.x1, r.y1) + Vec2::new(cx.tol(12.0), cx.tol(12.0)),
-                text: cx.size_label(r.width(), r.height()),
-            });
+            o.push(Overlay::Measure { p: past_box(cx, r), text: cx.size_label(r.width(), r.height()) });
         }
         if let Some(Drag::Move { ids, began: true, .. }) = self.drag.as_ref()
             && cx.measurement_labels
             && let Some(r) = ids.iter().filter_map(|id| cx.doc.slice_bounds(*id)).reduce(|a, b| a.union(b))
         {
-            o.push(Overlay::Measure {
-                p: Point::new(r.x1, r.y1) + Vec2::new(cx.tol(12.0), cx.tol(12.0)),
-                text: cx.size_label(r.width(), r.height()),
-            });
+            o.push(Overlay::Measure { p: past_box(cx, r), text: cx.size_label(r.width(), r.height()) });
         }
         o
     }
@@ -441,7 +435,7 @@ impl Tool for SliceSelectionTool {
 mod tests {
     use super::*;
     use crate::testutil::*;
-    use craft_geom::shapes;
+    use craft_geom::{Vec2, shapes};
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, Document, Guide, Node, Selection, Slice};
 

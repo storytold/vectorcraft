@@ -555,9 +555,11 @@ fn a_side_keeps_its_gradient_under_art_that_draws_nothing() {
             let params = if wall { on_wall(symbol) } else { on_side(symbol) };
             run(&mut s, "effect.setParams", json!({"index": 0, "params": params}));
             // One color lies under art that shows. The gradient has a different one along the side.
+            // The picture of a wall in a gradient is one pixel high: the wall is a line in the art.
             let picture = image::load_from_memory(&side_picture(&s, asset)).unwrap().to_rgba8();
-            let start = picture.get_pixel(2, 1);
-            let one_color = (2..picture.width() - 2).all(|x| picture.get_pixel(x, 1) == start);
+            let y = 1.min(picture.height() - 1);
+            let start = picture.get_pixel(2, y);
+            let one_color = (2..picture.width() - 2).all(|x| picture.get_pixel(x, y) == start);
             assert_eq!(one_color, shows, "{params}");
         }
     }
@@ -994,6 +996,59 @@ fn a_gradient_is_exported_as_a_picture_of_the_art_in_every_format() {
     }
 }
 
+/// Put a Transform effect with `params` before the 3D effect of the object of 3D asset `asset`.
+fn transform_first(s: &mut Session, asset: u64, params: Value) {
+    let id = s.doc().unwrap().doc.asset(asset).unwrap().nodes[0];
+    s.edit("Transform", |d, _| {
+        let effect = vectorcraft_render::effects::new_effect("distort.transform", &params).unwrap();
+        d.node_mut(id).unwrap().appearance.effects.insert(0, effect);
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A quarter turn before the 3D effect turns the picture of a gradient and, with Transform Patterns
+/// on, of a pattern, and nothing is said to be one color. A gradient without a place on the solid is
+/// one color, and the reply says so.
+#[test]
+fn a_paint_turned_before_the_3d_effect_is_exported_turned() {
+    let export = |s: &mut Session| run(s, "assets.export3D", json!({"textureSize": 128}));
+    let (mut s, asset) = painted("usda");
+    let id = vectorcraft_doc::NodeId(fill_with_gradient(&mut s, asset, red_to_blue()));
+    transform_first(&mut s, asset, json!({"rotate": 90.0}));
+    let reply = export(&mut s);
+    assert!(reply["warnings"].is_null(), "{}", reply["warnings"]);
+    // Red at the left turns counterclockwise to the bottom.
+    let picture = &files(&reply)[1].1;
+    assert!(is_red(pixel(picture, 64, 125)) && is_blue(pixel(picture, 64, 2)), "{:?}", pixel(picture, 64, 125));
+    s.edit("Contour", |d, _| {
+        for item in &mut d.node_mut(id).unwrap().appearance.items {
+            if let Paint::Gradient(g) = item.paint_mut() {
+                g.gradient.kind = vectorcraft_doc::color::GradientKind::Contour;
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    let reply = export(&mut s);
+    assert_eq!(files(&reply).len(), 1, "no picture");
+    assert_eq!(
+        reply["warnings"],
+        json!(["Some gradients and patterns are exported as one color: their kind or place has no picture on a 3D surface"])
+    );
+    // The bars, 20 pt of every 40 pt, stand with Transform Patterns off and lie down with it on.
+    for (patterns, gap, bar) in [(false, (12, 64), (38, 64)), (true, (64, 12), (64, 38))] {
+        let (mut s, asset) = painted("usda");
+        fill_with_bars(&mut s, asset);
+        transform_first(&mut s, asset, json!({"rotate": 90.0, "patterns": patterns}));
+        let reply = export(&mut s);
+        assert!(reply["warnings"].is_null(), "{}", reply["warnings"]);
+        let picture = &files(&reply)[1].1;
+        assert_eq!(pixel(picture, gap.0, gap.1)[3], 0, "{patterns}");
+        assert!(is_red(pixel(picture, bar.0, bar.1)), "{patterns}: {:?}", pixel(picture, bar.0, bar.1));
+    }
+}
+
 #[test]
 fn a_revolved_gradient_runs_along_its_profile() {
     let (mut s, asset) = revolved("usda", json!({}), 0.0);
@@ -1013,26 +1068,30 @@ fn a_revolved_gradient_runs_along_its_profile() {
     assert!(is_red(ends[0]) && is_blue(ends[1]) || is_blue(ends[0]) && is_red(ends[1]), "{ends:?}");
 }
 
+/// Fill the object of 3D asset `asset` with a pattern of tiles 40 pt wide, red in their left half.
+fn fill_with_bars(s: &mut Session, asset: u64) {
+    let id = s.doc().unwrap().doc.asset(asset).unwrap().nodes[0];
+    s.edit("Pattern", |d, _| {
+        let bar = vectorcraft_doc::Node::path(
+            d.alloc_id(),
+            craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 40.0)),
+            vectorcraft_doc::Appearance::basic(Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0),
+        );
+        d.patterns.push(vectorcraft_doc::PatternDef {
+            tile: craft_geom::Rect::new(0.0, 0.0, 40.0, 40.0),
+            ..vectorcraft_doc::PatternDef::new("Bars", vec![std::sync::Arc::new(bar)])
+        });
+        d.node_mut(id).unwrap().appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Bars"));
+        Ok(())
+    })
+    .unwrap();
+}
+
 #[test]
 fn a_patterns_gaps_are_clear_in_the_picture_of_every_format() {
     for format in ["usda", "gltf", "obj"] {
         let (mut s, asset) = painted(format);
-        let id = s.doc().unwrap().doc.asset(asset).unwrap().nodes[0];
-        s.edit("Pattern", |d, _| {
-            // Tiles 40 pt wide, red in their left half.
-            let bar = vectorcraft_doc::Node::path(
-                d.alloc_id(),
-                craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 40.0)),
-                vectorcraft_doc::Appearance::basic(Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0),
-            );
-            d.patterns.push(vectorcraft_doc::PatternDef {
-                tile: craft_geom::Rect::new(0.0, 0.0, 40.0, 40.0),
-                ..vectorcraft_doc::PatternDef::new("Bars", vec![std::sync::Arc::new(bar)])
-            });
-            d.node_mut(id).unwrap().appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Bars"));
-            Ok(())
-        })
-        .unwrap();
+        fill_with_bars(&mut s, asset);
         let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
         let text = |k: usize| String::from_utf8_lossy(&out[k].1).into_owned();
         // 110 pt lies between two bars and 130 pt on one.
