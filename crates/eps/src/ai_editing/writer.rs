@@ -78,10 +78,10 @@ pub(super) use paints::{
 };
 #[cfg(test)]
 pub(super) use styles::{EARLIER_WARPS, GROUP_STYLES_TRIED};
-pub(super) use symbols::redrawn;
 pub(crate) use symbols::{DYNAMIC_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, VARIANT_KEY, hex_decode};
 #[cfg(test)]
-pub(super) use symbols::{MISSING_SYMBOL, OVERRIDE_SERIALIZATIONS, SYMBOL_ART, SYMBOL_CHANGES, SYMBOL_COUNT, SYMBOL_OPTIONS};
+pub(super) use symbols::{MISSING_SYMBOL, OVERRIDE_SERIALIZATIONS, SYMBOL_ART, SYMBOL_CHANGES, SYMBOL_COUNT, SYMBOL_GUIDES};
+pub(super) use symbols::{outlined_stroke, redrawn};
 #[cfg(test)]
 pub(super) use texts::{FONT_RESOLVES, MAX_DOC_TABS, RESOLVE_EACH_RUN, TYPE_ATTRIBUTES};
 #[cfg(test)]
@@ -92,10 +92,11 @@ pub(super) use variables::{ACTIVE, BINDINGS, LIMITS, VALUES};
 /// [`vectorcraft_doc::MAX_DEPTH`].
 pub(super) const MAX_NEST: u32 = 8;
 
-pub(super) const TYPE: &str = "threaded type in opacity masks and type there with attributes the editing data doesn't hold, type in the opacity masks of symbols' art, type in pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), type painted with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint, and type with fills, strokes or effects of the object's own that is in perspective, a thread, a graph, an envelope, an opacity mask, a symbol or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns, brushes, dashes aligned to corners and Warps among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
-pub(super) const PATTERNS: &str = "pattern fills in another pattern's tile or in a large canvas's symbol, pattern fills nested more than 8 deep, and pattern fills whose tiles aren't a grid or whose art reaches past the tile when one repeat of them is empty, holds more than 20,000 objects or nests too deep, are written as their tiles cut to the shape in the editing data for other apps";
+pub(super) const PATTERNS: &str = "pattern fills in another pattern's tile or in a large canvas's symbol, and pattern fills whose tiles aren't a grid or whose art reaches past the tile when one repeat of them is empty, holds more than 20,000 objects or nests too deep, are written as their tiles cut to the shape in the editing data for other apps";
 pub(super) const PATTERN_FOLDED: &str = "patterns whose tiles aren't a grid or whose art reaches past the tile are written as one repeat of their tiles, cut at its edge, in the editing data for other apps";
-pub(super) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written filled gray in the editing data for other apps";
+pub(super) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written as one color in the editing data for other apps";
+pub(super) const PATTERN_NESTED: &str = "patterns nested more than 4 deep, or 8 deep in symbols, live objects and pattern tiles together, are written as one color in the editing data for other apps";
+pub(super) const TYPE: &str = "threaded type in opacity masks and type there with attributes the editing data doesn't hold, type in the opacity masks of symbols' art, type in pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), type painted with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint, and type with fills, strokes or effects of the object's own that is in perspective, a thread, a graph, an envelope, an opacity mask, a symbol or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns, brushes, dashes aligned to corners and Warps among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
 pub(super) const PATTERN_PLACEMENT: &str =
     "pattern fills and strokes whose placement cannot be read are written gray in the editing data for other apps";
 pub(super) const CLIPPING: &str = "clipping groups and clipping layers whose clipping object isn't a path, and the clipping groups inside them, are written as their art cut to that object in the editing data for other apps";
@@ -273,6 +274,8 @@ pub(super) struct Writer<'a> {
     clip: Option<PathData>,
     /// Symbols, live objects and pattern tiles being written inside one another.
     nest: u32,
+    /// Pattern tiles being written inside one another, a pattern's definition counted as its tiles.
+    pattern_depth: u32,
     /// The XML ids objects are named with so far.
     ids: HashSet<String>,
     /// The number the next object named after each XML id tries first.
@@ -383,10 +386,9 @@ pub(super) struct Writer<'a> {
     next_gradient: u64,
     /// The pattern definitions written, each after those its art uses.
     patterns: paints::PatternDefs,
-    /// What each pattern's definition holds, by document and pattern name (`None`: it can't be
-    /// defined). Symbol definitions can temporarily use a different document
-    /// ([`Self::define_symbol`]).
-    pattern_forms: RefCell<HashMap<*const Document, HashMap<String, Option<folds::TileForm>>>>,
+    /// What each pattern's definition holds and how deep its tiles nest, by document and pattern name.
+    /// Symbol definitions can temporarily use a different document ([`Self::define_symbol`]).
+    pattern_forms: RefCell<HashMap<*const Document, HashMap<String, folds::NestedForm>>>,
     /// The patterns whose definitions are being written.
     defining: Vec<String>,
     /// Writing the palette: the definitions it adds are for its swatches only.
@@ -510,9 +512,11 @@ pub(super) struct Writer<'a> {
     /// brush's art, type as its outlines, a live object or a symbol instance as its art, or a shape
     /// with rounded live corners.
     wrote_fixed: bool,
-    /// The symbols whose definitions hold such art, nested symbols' included
-    /// ([`Self::keeps_scale`]).
+    /// The symbols whose definitions hold such art, nested symbols' included, or are without the
+    /// 9-slice guides the canvas cuts their instances by ([`Self::keeps_scale`]).
     fixed_symbols: HashSet<String>,
+    /// The 9-slice guides of the symbols that have them, as their definitions hold them.
+    pub(super) symbol_grids: crate::symbol_guides::Grids,
     /// The largest scale a live instance in the art being written applies, nested symbols' scales
     /// included, and that of each symbol's definition.
     inner_scale: f64,
@@ -705,6 +709,7 @@ impl<'a> Writer<'a> {
             block_end: usize::MAX,
             clip: None,
             nest: 0,
+            pattern_depth: 0,
             ids: HashSet::new(),
             next: HashMap::new(),
             brushes: None,
@@ -728,6 +733,7 @@ impl<'a> Writer<'a> {
             pattern_written: HashSet::new(),
             wrote_fixed: false,
             fixed_symbols: HashSet::new(),
+            symbol_grids: HashMap::new(),
             inner_scale: 1.0,
             symbol_scales: HashMap::new(),
             root_entries: None,
@@ -1616,7 +1622,7 @@ impl<'a> Writer<'a> {
         // image, which hold nothing: they are written at any depth.
         if self.nest < MAX_NEST || matches!(n.kind, NodeKind::Mesh(_)) || n.is_distorted_image() {
             let written = vectorcraft_effects::WrittenArt { hidden: true, ..Default::default() };
-            let (g, copies) = vectorcraft_effects::expand_with_undistorted_copies(self.doc, n, written);
+            let (g, copies) = vectorcraft_effects::expand_with_undistorted_copies(self.doc, n, written, Affine::IDENTITY);
             let groups = std::mem::replace(&mut self.undistorted_groups, copies == vectorcraft_effects::UndistortedCopies::Groups);
             let painted = self.painted;
             self.nest += 1;
@@ -2369,6 +2375,24 @@ impl<'a> Writer<'a> {
         true
     }
 
+    /// Fill `path` as `f` does with one paint for its pattern `def`, whose tiles aren't written, as
+    /// `warning` says ([`vectorcraft_doc::PatternDef::stand_in_paint`]).
+    fn one_paint_pattern(&mut self, path: &PathData, rule: FillRule, f: &FillLayer, def: &vectorcraft_doc::PatternDef, xy: Xy, warning: &str) {
+        let doc = self.doc;
+        let brushes = vectorcraft_brush::BrushLookup::default();
+        let found = def.stand_in_paint(false, &|st| brushes.stroke(doc, st).is_some());
+        let vectorcraft_doc::StandIn { paint, overprint, blend, opacity } =
+            found.unwrap_or_else(|| vectorcraft_doc::StandIn::plain(Paint::solid(Color::gray(0.5))));
+        if paint.is_none() {
+            return;
+        }
+        self.warn(warning);
+        // The tiles of an opaque Normal fill blend with what is below as their art does.
+        let blend = if xy.blend == BlendMode::Normal && xy.opacity >= 1.0 { blend } else { xy.blend };
+        let flat = FillLayer { paint, overprint: f.overprint || overprint, ..f.clone() };
+        self.path_object(path, rule, Some(&flat), None, Xy { blend, opacity: xy.opacity * opacity, ..xy });
+    }
+
     /// A fill as an object of its own, of transparency `xy`: a color, a placed gradient or a
     /// pattern the data can define as the path's fill, another pattern as its tiles cut to the path,
     /// a freeform gradient as a gradient mesh clipped to it ([`Self::freeform_art`]).
@@ -2384,20 +2408,23 @@ impl<'a> Writer<'a> {
                 self.path_object(path, rule, Some(&FillLayer { paint: flat, ..f.clone() }), None, xy);
             }
             Paint::Pattern { pattern, xf } => {
-                self.warn(PATTERNS);
                 let doc = self.doc;
-                let Some(def) = doc.pattern(pattern).filter(|_| self.nest < MAX_NEST) else {
+                let Some(def) = doc.pattern(pattern) else {
+                    self.warn(PATTERNS);
                     let flat = FillLayer { paint: Paint::solid(Color::gray(0.5)), ..f.clone() };
                     return self.path_object(path, rule, Some(&flat), None, xy);
                 };
-                let inverse = xf.inverse();
-                let tiles = def.offsets_covering(inverse.transform_rect_bbox(path.to_bezpath().bounding_box()));
-                // More tiles than a fill places come back as none: the shape is filled gray, as a
-                // pattern that isn't found is.
-                if tiles.is_empty() && !def.art.is_empty() {
-                    self.warn(PATTERN_TILES);
-                    let flat = FillLayer { paint: Paint::solid(Color::gray(0.5)), ..f.clone() };
-                    return self.path_object(path, rule, Some(&flat), None, xy);
+                if def.nests_too_deep(*xf, self.pattern_depth) || self.nest >= MAX_NEST {
+                    return self.one_paint_pattern(path, rule, f, def, xy, PATTERN_NESTED);
+                }
+                self.warn(PATTERNS);
+                let area = path.to_bezpath().bounding_box();
+                let offsets = def.offsets_covering(xf.inverse().transform_rect_bbox(area));
+                if offsets.is_empty() && !def.art.is_empty() {
+                    if def.exceeds_tile_limit(*xf, area) {
+                        self.one_paint_pattern(path, rule, f, def, xy, PATTERN_TILES);
+                    }
+                    return;
                 }
                 let Some(anchors) = self.copy_in_room(def.art.iter().map(|a| &**a), true) else { return };
                 let state = self.state;
@@ -2407,30 +2434,24 @@ impl<'a> Writer<'a> {
                 self.wrote_pattern = true;
                 self.rebound();
                 let outer = self.clip.clone();
-                let mut region = self.cut(path, rule);
-                region.transform(inverse);
-                self.clip = Some(region);
+                let region = self.cut(path, rule);
                 let shown = std::mem::take(&mut self.shown);
-                self.shown = shown
-                    .iter()
-                    .map(|p| {
-                        let mut p = p.clone();
-                        p.apply_affine(inverse);
-                        p
-                    })
-                    .collect();
-                // Outline and clip strokes in pattern space before applying its affine. Moving
+                // Draw each tile in the space its art is stored in, as the canvas does: the patterns
+                // in that art, and in the symbol, brush and live art it draws, are placed there.
+                // Strokes are outlined and clipped there before the pattern's affine applies. Moving
                 // just their centerlines first kept 2pt strokes at 2pt under a 20% pattern scale;
                 // scaling by one mean factor would still distort nonuniform/sheared patterns.
+                let art = def.tile_art();
                 let spaces = (self.to_art, self.grad_space, self.canvas, self.instance_space);
-                self.to_art *= *xf;
-                self.grad_space *= *xf;
-                self.canvas *= *xf;
-                self.instance_space *= *xf;
                 self.nest += 1;
+                self.pattern_depth += 1;
                 self.drawn += 1;
                 self.copied += 1;
                 let pattern_mask_art = std::mem::replace(&mut self.pattern_mask_art, true);
+                // The region in the pattern's space, where the offsets are.
+                let mut clip = region.clone();
+                clip.transform(xf.inverse());
+                self.clip = Some(clip.clone());
                 let flat = std::mem::replace(&mut self.flat_gradients, true);
                 // Each tile is made when it is written, and none once there is no more room for its
                 // anchors. Tiles without anchors stop once more of them in a row have been left out whole
@@ -2438,9 +2459,12 @@ impl<'a> Writer<'a> {
                 // tiles the shape cuts away whole are passed over.
                 let mut reach = None;
                 let mut short = 0;
-                for o in tiles {
+                for o in offsets {
                     if self.made_many()
-                        && let Some((region, tile)) = reach.get_or_insert_with(|| self.tile_reach(def))
+                        && let Some((region, tile)) = reach.get_or_insert_with(|| {
+                            self.clip = Some(clip.clone());
+                            self.tile_reach(def)
+                        })
                         && !region.meets(*tile + (o - def.tile.origin().to_vec2()))
                     {
                         continue;
@@ -2451,8 +2475,18 @@ impl<'a> Writer<'a> {
                     #[cfg(test)]
                     TILES_MADE.with(|c| c.set(c.get() + 1));
                     let (objects, left_out) = (self.objects, self.left_out_objects());
-                    for n in def.instance_at(Affine::IDENTITY, o, false) {
-                        self.node(&n);
+                    let m = *xf * def.instance_xf(o);
+                    let inverse = m.inverse();
+                    self.to_art = spaces.0 * m;
+                    self.grad_space = spaces.1 * m;
+                    self.canvas = spaces.2 * m;
+                    self.instance_space = spaces.3 * m;
+                    let mut clip = region.clone();
+                    clip.transform(inverse);
+                    self.clip = Some(clip);
+                    self.shown = shown.iter().map(|p| inverse * p).collect();
+                    for n in &art {
+                        self.node(n);
                     }
                     if self.objects > objects {
                         short = 0;
@@ -2465,6 +2499,7 @@ impl<'a> Writer<'a> {
                 }
                 self.flat_gradients = flat;
                 self.pattern_mask_art = pattern_mask_art;
+                self.pattern_depth -= 1;
                 self.copied -= 1;
                 self.drawn -= 1;
                 if let Some((locked, hidden)) = state {

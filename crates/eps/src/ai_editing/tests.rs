@@ -1696,8 +1696,29 @@ fn strokes_in_inline_graphics_scale_with_the_type_alone() {
     assert!((stroke.width - 6.0).abs() < 0.01, "{}", stroke.width);
 }
 
-/// A scaled instance of a symbol with 9-slice guides is written as the canvas draws it: the corner
-/// keeps its size while the rest stretches.
+/// What `doc`'s first layer draws: the boxes of its paths, rounded to a point, symbol instances
+/// placed as the canvas draws them.
+fn drawn_sizes(doc: &Document) -> Vec<(i64, i64)> {
+    let mut all = vec![];
+    for n in doc.layers[0].children().unwrap() {
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, xf } => {
+                let art = &doc.symbols.iter().find(|s| s.name == *symbol).unwrap().art;
+                paths(&[Arc::new(doc.place_symbol_art(symbol, art, *xf).unwrap())], &mut all);
+            }
+            _ => paths(std::slice::from_ref(n), &mut all),
+        }
+    }
+    all.iter().filter_map(|p| p.geometric_bounds()).map(|b| (b.width().round() as i64, b.height().round() as i64)).collect()
+}
+
+/// `symbol`'s 9-slice guides in `doc` as `[left, top, right, bottom]`, to nine decimals.
+fn slices(doc: &Document, symbol: &str) -> Option<[f64; 4]> {
+    doc.symbol_nine_slice(symbol).map(|g| [g.left, g.top, g.right, g.bottom].map(|v| (v * 1e9).round() / 1e9))
+}
+
+/// A scaled instance of a symbol with 9-slice guides stays an instance with them: the corner keeps
+/// its size while the rest stretches.
 #[test]
 fn a_scaled_nine_slice_symbol_instance_keeps_its_corner_size() {
     let mut doc = Document::new(400.0, 400.0);
@@ -1714,19 +1735,18 @@ fn a_scaled_nine_slice_symbol_instance_keeps_its_corner_size() {
     let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf });
     doc.insert(Some(layer), usize::MAX, instance).unwrap();
     let back = read_back(&doc);
-    let mut all = vec![];
-    paths(back.layers[0].children().unwrap(), &mut all);
-    let sizes: Vec<(i64, i64)> =
-        all.iter().filter_map(|p| p.geometric_bounds()).map(|b| (b.width().round() as i64, b.height().round() as i64)).collect();
+    assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
+    assert_eq!(slices(&back, "S"), Some([0.25; 4]));
+    let sizes = drawn_sizes(&back);
     assert!(sizes.contains(&(10, 10)), "the corner keeps its size: {sizes:?}");
     assert!(sizes.contains(&(200, 150)), "the frame is scaled: {sizes:?}");
 }
 
-/// A scaled instance of a symbol whose left 9-slice guide lies outside its art is written as the
-/// canvas draws it: the corner square is in the center column, which runs 0..75 in the art and
-/// 0..175 in the instance, so it is about 23 wide. The editing copy read alone has no guides.
+/// A scaled instance of a symbol whose left 9-slice guide lies outside its art stays an instance
+/// with that guide: the corner square is in the center column, which runs 0..75 in the art and
+/// 0..175 in the instance, so it is about 23 wide.
 #[test]
-fn a_nine_slice_instance_with_a_guide_outside_its_art_is_written_as_drawn() {
+fn a_nine_slice_instance_with_a_guide_outside_its_art_stays_an_instance() {
     let mut doc = Document::new(400.0, 400.0);
     let layer = doc.layers[0].id;
     let square = |doc: &mut Document, r: Rect| {
@@ -1741,13 +1761,163 @@ fn a_nine_slice_instance_with_a_guide_outside_its_art_is_written_as_drawn() {
     let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf });
     doc.insert(Some(layer), usize::MAX, instance).unwrap();
     let back = read_back(&doc);
-    let mut all = vec![];
-    paths(back.layers[0].children().unwrap(), &mut all);
-    let sizes: Vec<(i64, i64)> =
-        all.iter().filter_map(|p| p.geometric_bounds()).map(|b| (b.width().round() as i64, b.height().round() as i64)).collect();
+    assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
+    assert_eq!(slices(&back, "S"), Some([-0.25, 0.25, 0.25, 0.25]));
+    let sizes = drawn_sizes(&back);
     assert!(sizes.contains(&(23, 10)), "the corner stretches with the center column: {sizes:?}");
     assert!(sizes.contains(&(200, 150)), "the frame is scaled: {sizes:?}");
-    assert!(back.symbol_nine_slice("S").is_none());
+}
+
+/// A 40 × 20 symbol `S` of a square in the middle of a rectangle, with 9-slice guides 10 pt from
+/// the left, 4 pt from the right, 2 pt from the top and 5 pt from the bottom, and an instance of it
+/// placed by `xf`.
+fn sliced_document(xf: Affine) -> Document {
+    let mut doc = Document::new(400.0, 400.0);
+    let frame = square(&mut doc, Rect::new(0.0, 0.0, 40.0, 20.0), LEAF);
+    let middle = square(&mut doc, Rect::new(15.0, 5.0, 25.0, 10.0), Color::BLACK);
+    let art = group(&mut doc, vec![frame, middle], false);
+    doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+    doc.set_symbol_nine_slice("S", vectorcraft_doc::SymbolNineSlice::new(0.25, 0.1, 0.1, 0.25));
+    let one = instance(&mut doc, "S", xf);
+    doc.insert(Some(doc.layers[0].id), usize::MAX, one).unwrap();
+    doc
+}
+
+/// A symbol's export type and 9-slice guides are entries of its art's dictionary after its
+/// registration point, the guides in points from the lower-left corner of the art, and are read
+/// back. A symbol without guides that is a Movie Clip has neither entry.
+#[test]
+fn a_symbols_export_type_and_nine_slice_guides_are_written_and_read_back() {
+    let mut doc = sliced_document(Affine::scale(2.0));
+    doc.set_symbol_export_type("S", vectorcraft_doc::SymbolExportType::Graphic);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let p = shown(&out.program);
+    let entries = "%_5 /Int (AI13PatternRegistrationType) ,\n%_1 /Int (AI13PatternExportType) ,\n%_1 /Bool (AI13PatternEnableGuides) ,\n\
+                   %_10 36 18 5 0 0 /RealMatrix\n%_ (AI13Pattern9SliceScalingGridKey) ,\n%_;\n";
+    assert!(p.contains(entries), "{p}");
+    let back = read_back(&doc);
+    assert_eq!(back.symbol_export_type("S"), vectorcraft_doc::SymbolExportType::Graphic);
+    assert_eq!(slices(&back, "S"), Some([0.25, 0.1, 0.1, 0.25]));
+    doc.set_symbol_export_type("S", vectorcraft_doc::SymbolExportType::MovieClip);
+    doc.set_symbol_nine_slice("S", None);
+    let p = program_shown(&doc);
+    assert!(p.contains("%_5 /Int (AI13PatternRegistrationType) ,\n%_;\n"), "{p}");
+    let back = read_back(&doc);
+    assert_eq!((back.symbol_export_type("S"), slices(&back, "S")), (vectorcraft_doc::SymbolExportType::MovieClip, None));
+}
+
+/// A symbol made in the app keeps its art in a square with its natural size beside it. With
+/// 9-slice guides, its definition holds the art at that size, where the guides cut it, and its
+/// instances are placed from there: they come back in place and draw the same.
+#[test]
+fn a_nine_slice_symbol_is_written_at_its_natural_size() {
+    let mut doc = Document::new(400.0, 400.0);
+    let frame = square(&mut doc, Rect::new(0.0, 0.0, 20.0, 20.0), LEAF);
+    let middle = square(&mut doc, Rect::new(8.0, 5.0, 12.0, 10.0), Color::BLACK);
+    let art = group(&mut doc, vec![frame, middle], false);
+    doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+    doc.unknown.insert("symbolSizes".into(), serde_json::json!({"S": [80.0, 40.0]}));
+    assert_eq!(doc.symbol_natural_xf("S"), Affine::scale_non_uniform(4.0, 2.0));
+    doc.set_symbol_nine_slice("S", vectorcraft_doc::SymbolNineSlice::new(0.25, 0.1, 0.1, 0.25));
+    // Twice the natural size.
+    let one = instance(&mut doc, "S", Affine::translate((30.0, 10.0)) * Affine::scale_non_uniform(8.0, 4.0));
+    doc.insert(Some(doc.layers[0].id), usize::MAX, one).unwrap();
+    let p = program_shown(&doc);
+    assert!(p.contains("%_20 72 36 10 0 0 /RealMatrix\n"), "{p}");
+    let back = read_back(&doc);
+    let NodeKind::SymbolInstance { xf, .. } = &back.layers[0].children().unwrap()[0].kind else { panic!("an instance") };
+    assert_eq!(xf.as_coeffs().map(r3), [2.0, 0.0, 0.0, 2.0, 30.0, 10.0].map(r3));
+    assert_eq!(slices(&back, "S"), Some([0.25, 0.1, 0.1, 0.25]));
+    assert_eq!(drawn_sizes(&back), drawn_sizes(&doc));
+}
+
+/// The part between a symbol's 9-slice guides takes up what the parts outside them don't: an
+/// instance that stretches it more than 100 times is written as its art, though it scales the
+/// symbol as a whole less than that. The columns outside the guides of the 40 pt wide symbol are 35%
+/// of it, so 66 times the width stretches the rest 101 times, and 65 times stretches it 99.5 times.
+#[test]
+fn a_nine_slice_instance_that_stretches_its_middle_too_far_is_written_as_its_art() {
+    for (scale, live) in [(65.0, true), (66.0, false)] {
+        let doc = sliced_document(Affine::scale_non_uniform(scale, 1.0));
+        let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+        assert_eq!(warnings.iter().any(|w| w == writer::SYMBOL_ART), !live, "{scale}: {warnings:?}");
+        let back = read_back(&doc);
+        assert_eq!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }), live, "{scale}");
+        assert_eq!(drawn_sizes(&back)[0], ((40.0 * scale) as i64, 20), "{scale}");
+    }
+}
+
+/// The 9-slice guides of a symbol whose art has no height, which no scale can cut, are left out
+/// with a warning, and its instance stays one.
+#[test]
+fn nine_slice_guides_of_a_flat_symbol_are_reported() {
+    let mut doc = Document::new(200.0, 100.0);
+    let mut line = square(&mut doc, Rect::new(0.0, 0.0, 40.0, 0.0), LEAF);
+    line.appearance = Appearance::basic(Paint::None, solid(Color::BLACK), 2.0).into();
+    doc.symbols.push(Symbol { dynamic: false, name: "Line".into(), art: Arc::new(line) });
+    doc.set_symbol_nine_slice("Line", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let one = instance(&mut doc, "Line", Affine::translate((20.0, 20.0)));
+    doc.insert(Some(doc.layers[0].id), usize::MAX, one).unwrap();
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::SYMBOL_GUIDES]);
+    let back = read_back(&doc);
+    assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
+    assert_eq!(slices(&back, "Line"), None);
+}
+
+/// The 9-slice guides of a symbol whose definition can't hold the box they cut are left out with a
+/// warning: art with an Offset Path, which the definition holds as its result, and art with a
+/// brushed stroke, whose brush art reaches past its weight. An instance that only moves the symbol
+/// stays one, and a scaled one, which other apps would scale whole, is written as its art.
+#[test]
+fn nine_slice_guides_of_art_that_draws_past_their_box_are_reported() {
+    for brushed in [false, true] {
+        for (xf, live) in [(Affine::translate((20.0, 20.0)), true), (Affine::scale(2.0), false)] {
+            let mut doc = sliced_document(xf);
+            let art = Arc::make_mut(&mut doc.symbols[0].art);
+            let frame = Arc::make_mut(&mut art.children_mut().unwrap()[0]);
+            if brushed {
+                frame.appearance = Appearance::basic(Paint::None, solid(Color::BLACK), 1.0).into();
+                frame.appearance.stroke_mut().unwrap().brush = Some("Charcoal".into());
+            } else {
+                frame.appearance.effects.push(fx("path.offsetPath", serde_json::json!({"offset": 6.0})));
+            }
+            let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+            assert!(warnings.iter().any(|w| w == writer::SYMBOL_GUIDES), "brushed: {brushed}, {warnings:?}");
+            assert_eq!(warnings.iter().any(|w| w == writer::SYMBOL_ART), !live, "brushed: {brushed}, {warnings:?}");
+            let back = read_back(&doc);
+            assert_eq!(slices(&back, "S"), None, "brushed: {brushed}");
+            assert_eq!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }), live, "brushed: {brushed}");
+        }
+    }
+}
+
+/// A stroke that is written as its outline is part of the box the symbol's art has when it is read
+/// back. An outside stroke on the 40 × 20 frame makes that box 44 × 24, where the same guides are other
+/// fractions, so they are left out with a warning, also those of a symbol that shows this one. An
+/// inside stroke on the filled frame, or an outside one on the square in the middle, leaves the box as
+/// it is, and the guides are kept.
+#[test]
+fn nine_slice_guides_of_art_that_outlined_strokes_enlarge_are_reported() {
+    use vectorcraft_doc::StrokeAlign;
+    for (part, align, kept) in [(0, StrokeAlign::Outside, false), (0, StrokeAlign::Inside, true), (1, StrokeAlign::Outside, true)] {
+        let what = format!("{align:?} on part {part}");
+        let mut doc = sliced_document(Affine::translate((20.0, 20.0)));
+        let art = Arc::make_mut(&mut doc.symbols[0].art);
+        let stroked = Arc::make_mut(&mut art.children_mut().unwrap()[part]);
+        stroked.appearance = Appearance::basic(solid(LEAF), solid(Color::BLACK), 2.0).into();
+        stroked.appearance.stroke_mut().unwrap().align = align;
+        let outer = instance(&mut doc, "S", Affine::IDENTITY);
+        doc.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(outer) });
+        doc.set_symbol_nine_slice("Outer", vectorcraft_doc::SymbolNineSlice::new(0.25, 0.1, 0.1, 0.25));
+        let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+        assert_eq!(warnings.iter().any(|w| w == writer::SYMBOL_GUIDES), !kept, "{what}: {warnings:?}");
+        let back = read_back(&doc);
+        for name in ["S", "Outer"] {
+            let near = |g: [f64; 4]| g.iter().zip([0.25, 0.1, 0.1, 0.25]).all(|(a, b)| (a - b).abs() < 1e-3);
+            assert_eq!(slices(&back, name).map(near), kept.then_some(true), "{what}: {name}, {:?}", slices(&back, name));
+        }
+    }
 }
 
 /// Nested symbols whose instances multiply, written as their art (on a large canvas), stop at
@@ -2564,32 +2734,39 @@ fn a_group_fill_in_a_pattern_tile_is_written() {
 }
 
 /// A pattern fill written as its tiles (its pattern can't be defined) that would place more tiles than
-/// a fill places is written as the shape filled gray, as a pattern that isn't found is, instead of
-/// as nothing.
+/// a fill places is written as the shape in the color of its art, with that art's opacity and blend
+/// mode, and gray when the art gives no color.
 #[test]
-fn a_pattern_fill_of_too_many_tiles_is_written_gray() {
-    let mut doc = Document::new(1200.0, 1200.0);
-    let layer = doc.layers[0].id;
-    let dot = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 0.5, 0.5)), Appearance::basic(solid(Color::BLACK), Paint::None, 0.0));
-    let tiny = vectorcraft_doc::PatternDef {
-        tile: Rect::new(0.0, 0.0, 1.0, 1.0),
-        tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
-        ..vectorcraft_doc::PatternDef::new("Tiny", vec![Arc::new(dot)])
-    };
-    doc.patterns.push(tiny);
-    let filled = Node::path(
-        doc.alloc_id(),
-        shapes::rectangle(Rect::new(100.0, 100.0, 1100.0, 1100.0)),
-        Appearance::basic(Paint::Pattern { pattern: "Tiny".into(), xf: Affine::IDENTITY }, Paint::None, 0.0),
-    );
-    doc.insert(Some(layer), usize::MAX, filled).unwrap();
-    let back = as_tiles(|| read_back(&doc));
-    let mut all = vec![];
-    paths(back.layers[0].children().unwrap(), &mut all);
-    let gray = paint(&solid(Color::gray(0.5)));
-    assert!(all.iter().any(|p| p.appearance.items.iter().any(|i| paint(i.paint()) == gray)), "{}", all.len());
-    let out = as_tiles(|| export_ai_editing(&doc, &opts()).unwrap());
-    assert!(out.warnings.iter().any(|w| w == writer::PATTERN_TILES), "{:?}", out.warnings);
+fn a_pattern_fill_of_too_many_tiles_is_written_as_one_color() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    for (fill, color) in [(solid(red), red), (vectorcraft_doc::pattern::pattern_paint("Other"), Color::gray(0.5))] {
+        let mut doc = Document::new(1200.0, 1200.0);
+        let layer = doc.layers[0].id;
+        let mut dot = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 0.5, 0.5)), Appearance::basic(fill, Paint::None, 0.0));
+        (dot.opacity, dot.blend) = (0.4, BlendMode::Multiply);
+        let tiny = vectorcraft_doc::PatternDef {
+            tile: Rect::new(0.0, 0.0, 1.0, 1.0),
+            tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
+            ..vectorcraft_doc::PatternDef::new("Tiny", vec![Arc::new(dot)])
+        };
+        doc.patterns.push(tiny);
+        let filled = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(100.0, 100.0, 1100.0, 1100.0)),
+            Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Tiny"), Paint::None, 0.0),
+        );
+        doc.insert(Some(layer), usize::MAX, filled).unwrap();
+        let back = as_tiles(|| read_back(&doc));
+        let mut all = vec![];
+        paths(back.layers[0].children().unwrap(), &mut all);
+        let shape = all.iter().find(|p| p.appearance.items.iter().any(|i| paint(i.paint()) == paint(&solid(color))));
+        let shape = shape.unwrap_or_else(|| panic!("{color:?}: no such shape in {}", all.len()));
+        // The gray stands for art that isn't looked at, so it has none of its transparency.
+        let look = if color == red { (0.4, BlendMode::Multiply) } else { (1.0, BlendMode::Normal) };
+        assert!((shape.opacity - look.0).abs() < 0.01 && shape.blend == look.1, "{color:?}: {} {:?}", shape.opacity, shape.blend);
+        let out = as_tiles(|| export_ai_editing(&doc, &opts()).unwrap());
+        assert!(out.warnings.iter().any(|w| w == writer::PATTERN_TILES), "{:?}", out.warnings);
+    }
 }
 
 /// A pattern fill written as its tiles whose art lies far from its tile (as images in the tiles of
@@ -5240,6 +5417,40 @@ fn an_image_in_a_pattern_tile_reads_back_in_its_tile() {
     }
 }
 
+/// An image in the tile of a pattern that another pattern's tile is filled with is written where each
+/// of the inner tiles is placed, by the inner paint's transform and the tile's offset.
+#[test]
+fn an_image_in_a_nested_patterns_tile_is_placed_with_its_tile() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let xf = Affine::translate((33.0, 0.0)) * Affine::scale(5.0);
+    let pic = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), xf, None);
+    let mut inner = vectorcraft_doc::PatternDef::new("Pic", vec![Arc::new(pic)]);
+    inner.tile = Rect::new(33.0, 0.0, 53.0, 20.0);
+    let half = Affine::scale(0.5);
+    let fill = vec![AppearanceItem::Fill(FillLayer::new(Paint::Pattern { pattern: "Pic".into(), xf: half }))];
+    let filled = painted(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 10.0)), fill);
+    let mut outer = vectorcraft_doc::PatternDef::new("Outer", vec![Arc::new(filled)]);
+    outer.tile = Rect::new(0.0, 0.0, 20.0, 10.0);
+    doc.patterns.extend([inner, outer]);
+    let fill = vec![AppearanceItem::Fill(FillLayer::new(vectorcraft_doc::pattern::pattern_paint("Outer")))];
+    let n = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 160.0, 80.0)), fill);
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let back = read_back(&doc);
+    let mut corners = vec![];
+    for art in &back.pattern("Outer").expect("the outer pattern is defined").art {
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+            if let NodeKind::Image(im) = &n.kind {
+                let r = im.xf.transform_rect_bbox(Rect::new(0.0, 0.0, 3.0, 2.0));
+                corners.push([r.x0, r.y0, r.x1, r.y1].map(|v| (v * 100.0).round() as i64));
+            }
+        });
+    }
+    corners.sort_unstable();
+    // Two inner tiles of 10 x 10 pt, each with the 15 x 10 pt image at half its size, in 1/100 pt.
+    assert_eq!(corners, [[0, 0, 750, 500], [1000, 0, 1750, 500]]);
+}
+
 /// @yoriswind's check from #10321: both matrices `.ai` save writes for an image in a pattern's tile
 /// (the `Xh` and the raster's own) are in the canvas's space turned y up about art space's origin,
 /// as Illustrator writes them, and the image reopens with the same place and pixels. A round trip
@@ -6124,6 +6335,32 @@ fn freeform_gradients_leave_envelopes_and_symbols_live() {
     let live = kept.iter().map(|n| matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Badge")).collect::<Vec<_>>();
     assert_eq!(live, [true, false], "{kept:?}");
     assert!(holds_a_mesh(&back), "{:?}", back.symbols);
+}
+
+/// 9-slice guides cut the mesh of a freeform gradient where the canvas mixes the colors again, so
+/// only instances that move such a symbol stay live, inside another symbol too.
+#[test]
+fn an_instance_of_a_nine_slice_symbol_with_a_freeform_gradient_is_live_only_when_moved() {
+    let moved = Affine::translate((40.0, 10.0));
+    let halved = moved * Affine::scale(0.5);
+    let live = |place: Affine, outer: Option<Affine>| {
+        let mut doc = Document::new(200.0, 100.0);
+        let art = freeform_square(&mut doc, Rect::new(0.0, 0.0, 40.0, 40.0));
+        doc.symbols.push(Symbol { dynamic: false, name: "Badge".into(), art: Arc::new(art) });
+        doc.set_symbol_nine_slice("Badge", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        let mut one = instance(&mut doc, "Badge", place);
+        if let Some(outer) = outer {
+            let art = group(&mut doc, vec![one], false);
+            doc.symbols.push(Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(art) });
+            one = instance(&mut doc, "Holder", outer);
+        }
+        doc.insert(Some(doc.layers[0].id), usize::MAX, one).unwrap();
+        matches!(read_back(&doc).layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. })
+    };
+    assert!(live(moved, None));
+    assert!(!live(halved, None));
+    assert!(live(moved, Some(moved)));
+    assert!(!live(moved, Some(halved)));
 }
 
 /// Art that would open in other colors than it is drawn in is written as drawn: an envelope of a
@@ -12646,7 +12883,7 @@ fn symbols_are_written_in_their_forms() {
 }
 
 /// Instances that the data can't hold as instances are written as their art, with a warning: a
-/// stained one, one of a symbol with 9-slice guides, one scaled almost flat, every one on the
+/// stained one, one scaled almost flat, every one on the
 /// layers of a large canvas (whose symbols are still defined), one in a pattern's tile, one with a
 /// dynamic symbol's appearance changes and one in art cut to a clipping object that isn't a path.
 /// A symbol whose art holds an instance of itself is defined once, that instance as art.
@@ -12670,12 +12907,10 @@ fn instances_the_data_cant_hold_are_written_as_their_art() {
     doc.insert(Some(layer), usize::MAX, plain).unwrap();
     assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::SYMBOL_ART]);
     assert_eq!(kinds(&read_back(&doc)), ["art", "instance"]);
-    // 9-slice guides.
+    // 9-slice guides don't change which ones the data holds.
     doc.set_symbol_nine_slice("Leaf", Some(vectorcraft_doc::SymbolNineSlice::default()));
-    let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert_eq!(out.warnings, [writer::SYMBOL_ART, writer::SYMBOL_OPTIONS]);
-    let back = read_back(&doc);
-    assert_eq!((kinds(&back), back.symbols.len()), (vec!["art", "art"], 1));
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::SYMBOL_ART]);
+    assert_eq!(kinds(&read_back(&doc)), ["art", "instance"]);
     // Scaled so flat that its matrix to ten decimals has no area.
     let mut doc = Document::new(200.0, 100.0);
     leaf(&mut doc);
@@ -13143,7 +13378,7 @@ fn scaled_instances_of_symbols_with_outlined_strokes_are_written_as_their_art() 
 
 /// Scaled instances of a symbol holding a rounded rectangle with live corners, of one clipped by
 /// it, of one holding type, of one holding a blend and of one holding an instance written as its
-/// art (of a symbol with 9-slice guides), and instances that scale their symbol more than 100
+/// art (an isolated one, of a symbol with 9-slice guides), and instances that scale their symbol more than 100
 /// times (tiny, thin and stroked tiny objects, and a 10 pt square), are written as their art;
 /// instances that scale a 10 pt square a thousandth, scale an ellipse unevenly or only move stay
 /// instances.
@@ -13180,13 +13415,14 @@ fn scaled_instances_of_symbols_drawn_only_at_their_own_size_are_written_as_their
     let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Distance(10.0), ..Default::default() };
     let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec: Box::new(spec) });
     doc.symbols.push(Symbol { dynamic: false, name: "Steps".into(), art: Arc::new(blend) });
-    // A symbol holding an instance of one with 9-slice guides.
+    // A symbol holding an isolated instance of one with 9-slice guides.
     let frame = Arc::new(square(&mut doc, Rect::new(0.0, 0.0, 100.0, 100.0), LEAF));
     let corner = Arc::new(square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK));
     let sliced = Node::group(doc.alloc_id(), vec![frame, corner]);
     doc.symbols.push(Symbol { dynamic: false, name: "Sliced".into(), art: Arc::new(sliced) });
     doc.set_symbol_nine_slice("Sliced", Some(vectorcraft_doc::SymbolNineSlice::default()));
-    let inner = instance(&mut doc, "Sliced", Affine::IDENTITY);
+    let mut inner = instance(&mut doc, "Sliced", Affine::IDENTITY);
+    inner.isolate = true;
     let holder = group(&mut doc, vec![inner], false);
     doc.symbols.push(Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(holder) });
     let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(0.0, 10.0), "Hi", style(10.0, Color::BLACK));
@@ -13405,10 +13641,10 @@ fn a_symbol_found_while_its_holder_is_written_keeps_within_the_readers_count() {
     assert!(matches!(back.layers[0].children().unwrap().last().unwrap().kind, NodeKind::SymbolInstance { .. }));
 }
 
-/// A linked image in a symbol's art is embedded; a dynamic symbol and a symbol's export type are
-/// reported left out.
+/// A linked image in a symbol's art is embedded, with a warning; a dynamic symbol and a symbol's
+/// export type are kept without one.
 #[test]
-fn symbol_options_and_linked_images_in_symbols_are_reported() {
+fn linked_images_in_symbols_are_reported() {
     let mut doc = Document::new(200.0, 100.0);
     let pixels = png_of(image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 255, 255]))));
     let link = vectorcraft_doc::LinkInfo { path: "/tmp/blue.png".into(), ..Default::default() };
@@ -13426,7 +13662,8 @@ fn symbol_options_and_linked_images_in_symbols_are_reported() {
     assert!(im.link.is_none());
     doc.symbols[0].dynamic = false;
     doc.set_symbol_export_type("Picture", vectorcraft_doc::SymbolExportType::Graphic);
-    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::SYMBOL_OPTIONS, writer::LINKS_EMBEDDED]);
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::LINKS_EMBEDDED]);
+    assert_eq!(read_back(&doc).symbol_export_type("Picture"), vectorcraft_doc::SymbolExportType::Graphic);
 }
 
 /// Each of the nine registration points is written 1 to 9 by its place on the grid, row by row
@@ -15644,8 +15881,9 @@ fn offset_path_of(n: &Node) -> Option<f64> {
 
 /// The opacity mask art of an image in a symbol's art keeps its live effects as an art style: a
 /// black path with Offset Path reads back with the effect live on the definition's mask art, when
-/// the mask's art root is hidden and when the symbol is used inside another symbol's art too, and
-/// both instances draw as they did.
+/// the mask's art root is hidden, when the symbol is used inside another symbol's art and when it
+/// has 9-slice guides and another natural size than its art's too, and both instances draw as they
+/// did.
 #[test]
 fn a_symbols_mask_art_keeps_live_offset_path() {
     let offset = fx("path.offsetPath", serde_json::json!({"offset": 6.0}));
@@ -15664,18 +15902,25 @@ fn a_symbols_mask_art_keeps_live_offset_path() {
             doc.symbols.push(Symbol { dynamic: false, name: "Frame".into(), art: Arc::new(frame) });
             used = "Frame";
         }
+        // Its definition holds the art half as large again.
+        if case == "sliced" {
+            doc.unknown.insert("symbolSizes".into(), serde_json::json!({"Picture": [30.0, 30.0]}));
+            doc.set_symbol_nine_slice("Picture", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        }
         for x in [0.0, 100.0] {
-            let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: used.into(), xf: Affine::translate((x, 20.0)) });
+            let xf = Affine::translate((x, 20.0)) * doc.symbol_natural_xf(used);
+            let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: used.into(), xf });
             doc.insert(Some(layer), usize::MAX, instance).unwrap();
         }
         doc
     };
-    for case in ["shown", "hidden", "nested"] {
+    for case in ["shown", "hidden", "nested", "sliced"] {
         let doc = made(vec![offset.clone()], case);
         assert!(pixels_apart(&doc, &made(vec![], case)) > 0, "{case}: the effect draws nothing");
         let out = export_ai_editing(&doc, &opts()).unwrap();
         assert!(!out.warnings.iter().any(|w| w == writer::EFFECTS), "{case}: {:?}", out.warnings);
         let back = read_back(&doc);
+        assert_eq!(slices(&back, "Picture"), slices(&doc, "Picture"), "{case}");
         let picture = back.symbols.iter().find(|s| s.name == "Picture").unwrap_or_else(|| panic!("{case}: {:?}", back.symbols));
         let art = mask_art_in(&picture.art).unwrap_or_else(|| panic!("{case}: no masked image in {:?}", picture.art.kind));
         assert_eq!(offset_path_of(&art), Some(6.0), "{case}: {:?}", art.appearance.effects);
@@ -28417,6 +28662,23 @@ fn a_replacement_at_a_rounded_place_survives_a_round_trip() {
     assert_eq!(read_back(&doc).symbol_variants(), doc.symbol_variants());
 }
 
+/// A replacement by a symbol with 9-slice guides, whose definition holds its art at its natural size,
+/// stays linked: its scale is the one between the instances as the file holds them.
+#[test]
+fn a_replacement_by_a_nine_slice_symbol_survives_a_round_trip() {
+    let mut doc = variant_doc(false);
+    doc.unknown.insert("symbolSizes".into(), serde_json::json!({"Star": [40.0, 20.0]}));
+    assert_eq!(doc.symbol_natural_xf("Star"), Affine::scale_non_uniform(2.0, 1.0));
+    doc.set_symbol_nine_slice("Star", vectorcraft_doc::SymbolNineSlice::new(0.25, 0.25, 0.25, 0.25));
+    let back = read_back(&doc);
+    assert_eq!(slices(&back, "Star"), Some([0.25; 4]));
+    let v = back.symbol_variant("Card variant").unwrap();
+    assert_eq!((v.of.as_str(), v.swaps[0].symbol.as_str(), v.swaps[0].scale), ("Card", "Star", [0.25, 0.5]));
+    let own = back.symbols.iter().find(|s| s.name == "Card variant").unwrap();
+    let NodeKind::SymbolInstance { symbol, xf } = &own.art.children().unwrap()[0].kind else { panic!("an instance") };
+    assert_eq!((symbol.as_str(), xf.as_coeffs().map(r3)), ("Star", [0.25, 0.0, 0.0, 0.5, -20.0, 0.0].map(r3)));
+}
+
 /// A record that would place the replacement elsewhere than the variant's art does leaves an
 /// ordinary symbol, which draws as the file does.
 #[test]
@@ -28512,6 +28774,252 @@ fn dynamic_instance_doc(art: impl FnOnce(&mut Document) -> Node, overrides: Vec<
     i.extras_mut().symbol_overrides = overrides;
     doc.insert(Some(layer), usize::MAX, i).unwrap();
     doc
+}
+
+/// A gradient that a dynamic symbol's instance gives a part lies on the art as the definition holds
+/// it: across all of a symbol with 9-slice guides whose definition is 4 times as wide as its art.
+#[test]
+fn a_nine_slice_instances_gradient_is_at_the_natural_size() {
+    let geom = vectorcraft_color::gradient::GradientGeom { start: (0.0, 0.0).into(), end: (20.0, 0.0).into(), aspect: 1.0, focal: None };
+    let fill = Some(gradient_paint(sunset(), Some(geom), None));
+    let change = vectorcraft_doc::SymbolOverride { path: vec![0], fill, ..Default::default() };
+    let art = |doc: &mut Document| {
+        let frame = square(doc, Rect::new(0.0, 0.0, 20.0, 20.0), LEAF);
+        let middle = square(doc, Rect::new(8.0, 5.0, 12.0, 10.0), Color::BLACK);
+        group(doc, vec![frame, middle], false)
+    };
+    let mut doc = dynamic_instance_doc(art, vec![change]);
+    doc.unknown.insert("symbolSizes".into(), serde_json::json!({"Leaf": [80.0, 40.0]}));
+    doc.set_symbol_nine_slice("Leaf", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let back = read_back(&doc);
+    let one = &back.layers[0].children().unwrap()[0];
+    assert!(matches!(one.kind, NodeKind::SymbolInstance { .. }), "{:?}", one.kind);
+    let Some(Paint::Gradient(g)) = one.extras().symbol_overrides.first().and_then(|o| o.fill.clone()) else { panic!("{one:?}") };
+    let geom = g.geom.unwrap();
+    assert_eq!([geom.start.x, geom.start.y, geom.end.x, geom.end.y].map(r3), [0.0, 0.0, 80.0, 0.0].map(r3));
+}
+
+/// Where the gradients of the fill and the stroke that a dynamic instance gives a 20 pt square with
+/// a 2 pt stroke are, once the symbol, with 9-slice guides and natural size `size`, is read back. The
+/// gradients run at 45 degrees and have no place of their own.
+fn unplaced_changes_read_back(size: [f64; 2]) -> [Option<vectorcraft_color::gradient::GradientGeom>; 2] {
+    let slanted = || Some(Paint::Gradient(Box::new(GradientPaint { angle: 45.0, ..GradientPaint::new(sunset()) })));
+    let change = vectorcraft_doc::SymbolOverride { path: vec![0], fill: slanted(), stroke: slanted(), ..Default::default() };
+    let art = |doc: &mut Document| {
+        let look = Appearance::basic(solid(LEAF), solid(Color::BLACK), 2.0);
+        let frame = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look);
+        let middle = square(doc, Rect::new(8.0, 5.0, 12.0, 10.0), Color::BLACK);
+        group(doc, vec![frame, middle], false)
+    };
+    let mut doc = dynamic_instance_doc(art, vec![change]);
+    doc.unknown.insert("symbolSizes".into(), serde_json::json!({"Leaf": size}));
+    doc.set_symbol_nine_slice("Leaf", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let back = read_back(&doc);
+    let one = &back.layers[0].children().unwrap()[0];
+    assert!(matches!(one.kind, NodeKind::SymbolInstance { .. }), "{:?}", one.kind);
+    let [change] = &one.extras().symbol_overrides[..] else { panic!("{one:?}") };
+    [&change.fill, &change.stroke].map(|p| {
+        let Some(Paint::Gradient(g)) = p else { panic!("{p:?}") };
+        g.geom
+    })
+}
+
+/// A gradient without a place of its own that a dynamic symbol's instance gives a part is fitted to
+/// the part before the art takes its natural size, the fill's to the part's box and the stroke's to
+/// that box with the stroke. A natural size of the same shape as the art leaves it without a place.
+#[test]
+fn a_nine_slice_instances_unplaced_gradient_keeps_its_place_at_the_natural_size() {
+    use vectorcraft_color::gradient::GradientGeom;
+    let wide = Affine::scale_non_uniform(4.0, 2.0);
+    let want = [Rect::new(0.0, 0.0, 20.0, 20.0), Rect::new(-1.0, -1.0, 21.0, 21.0)].map(|fitted| {
+        let mut geom = GradientGeom::fit(GradientKind::Linear, fitted, 45.0);
+        geom.transform(wide, GradientKind::Linear);
+        geom
+    });
+    let points = |g: GradientGeom| [g.start.x, g.start.y, g.end.x, g.end.y].map(r3);
+    let got = unplaced_changes_read_back([80.0, 40.0]).map(|g| g.map(points));
+    assert_eq!(got, want.map(|g| Some(points(g))));
+    let refitted = GradientGeom::fit(GradientKind::Linear, Rect::new(0.0, 0.0, 80.0, 40.0), 45.0);
+    assert_ne!(points(want[0]), points(refitted), "fitting the gradient to the scaled part gives another place");
+
+    assert_eq!(unplaced_changes_read_back([40.0, 40.0]), [None, None]);
+}
+
+/// The limit on the bytes of an instance's changes counts them as they are written. Changes that hold
+/// just 1 MiB are kept in a symbol without 9-slice guides. In one with guides whose definition has
+/// another shape than its art, the place their gradient gets there takes them past the limit.
+#[test]
+fn a_nine_slice_instances_changes_are_within_the_limit_as_the_definition_holds_them() {
+    let changed = |name: usize| {
+        let fill = GradientPaint { angle: 45.0, swatch: Some("S".repeat(name)), ..GradientPaint::new(sunset()) };
+        vectorcraft_doc::SymbolOverride { path: vec![0], fill: Some(Paint::Gradient(Box::new(fill))), ..Default::default() }
+    };
+    let rest = serde_json::to_vec(&[changed(0)]).unwrap().len();
+    let art_warned = |guides: bool| {
+        let art = |doc: &mut Document| {
+            let frame = square(doc, Rect::new(0.0, 0.0, 20.0, 20.0), LEAF);
+            let middle = square(doc, Rect::new(8.0, 5.0, 12.0, 10.0), Color::BLACK);
+            group(doc, vec![frame, middle], false)
+        };
+        let mut doc = dynamic_instance_doc(art, vec![changed((1 << 20) - rest)]);
+        if guides {
+            doc.unknown.insert("symbolSizes".into(), serde_json::json!({"Leaf": [80.0, 40.0]}));
+            doc.set_symbol_nine_slice("Leaf", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        }
+        export_ai_editing(&doc, &opts()).unwrap().warnings.iter().any(|w| w == writer::SYMBOL_ART)
+    };
+    assert_eq!([false, true].map(art_warned), [false, true]);
+}
+
+/// Where the gradient fill that the one instance of `doc` gives a type object of its dynamic symbol
+/// starts and ends on the canvas.
+fn type_change_on_canvas(doc: &Document) -> [String; 4] {
+    let one = &doc.layers[0].children().unwrap()[0];
+    let NodeKind::SymbolInstance { xf, .. } = &one.kind else { panic!("the instance stays live: {:?}", one.kind) };
+    let [change] = &one.extras().symbol_overrides[..] else { panic!("{one:?}") };
+    let part = vectorcraft_doc::symbol_overrides::part(&doc.symbols[0].art, &change.path).unwrap();
+    // Outlines hold their paint in the symbol's space.
+    let own = if let NodeKind::Text(t) = &part.kind { t.xf } else { Affine::IDENTITY };
+    let Some(Paint::Gradient(g)) = &change.fill else { panic!("{change:?}") };
+    let geom = g.geom.unwrap();
+    let [start, end] = [geom.start, geom.end].map(|p| *xf * own * p);
+    [start.x, start.y, end.x, end.y].map(r3)
+}
+
+/// A gradient with a place of its own that a dynamic symbol's instance gives type runs where it ran
+/// once it is read back. It is held in the type's own space, which for point type comes back at the
+/// size the type is drawn at in the definition, and for area type where its frame lies: in a symbol
+/// without 9-slice guides, and at the natural sizes of one with them. Type whose characters have a
+/// gradient of their own comes back as its outlines, with the change's gradient where it ran too.
+#[test]
+fn a_dynamic_instances_gradient_on_type_keeps_its_place() {
+    use vectorcraft_doc::{TextKind, TextObject};
+    let point = || TextObject::point(craft_geom::Point::new(2.0, 14.0), "Tag", style(6.0, Color::BLACK));
+    let shrunk = || {
+        let mut t = TextObject::point(craft_geom::Point::ZERO, "Tag", style(24.0, Color::BLACK));
+        t.xf = Affine::translate((2.0, 14.0)) * Affine::scale(0.25);
+        t
+    };
+    let area = || {
+        let mut t = TextObject::point(craft_geom::Point::new(2.0, 2.0), "Tag", style(6.0, Color::BLACK));
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 16.0, 16.0)) };
+        t
+    };
+    let graded = || {
+        let mut t = point();
+        t.runs[0].style.fill = gradient_paint(sunset(), None, None);
+        t
+    };
+    for (what, text, natural) in [
+        ("outlined point type", graded(), None),
+        ("outlined point type at twice its size", graded(), Some([40.0, 40.0])),
+        ("point type", point(), None),
+        ("point type at twice its size", point(), Some([40.0, 40.0])),
+        ("stretched point type", point(), Some([80.0, 40.0])),
+        ("scaled point type", shrunk(), None),
+        ("scaled point type at its drawn size", shrunk(), Some([80.0, 80.0])),
+        ("area type", area(), None),
+        ("area type at twice its size", area(), Some([40.0, 40.0])),
+    ] {
+        let geom = vectorcraft_color::gradient::GradientGeom { start: (1.0, -3.0).into(), end: (10.0, 2.0).into(), aspect: 1.0, focal: None };
+        let fill = Some(gradient_paint(sunset(), Some(geom), None));
+        let change = vectorcraft_doc::SymbolOverride { path: vec![1], fill, ..Default::default() };
+        let art = |doc: &mut Document| {
+            let frame = square(doc, Rect::new(0.0, 0.0, 20.0, 20.0), LEAF);
+            let label = text_node(doc, text);
+            group(doc, vec![frame, label], false)
+        };
+        let mut doc = dynamic_instance_doc(art, vec![change]);
+        if let Some(size) = natural {
+            doc.unknown.insert("symbolSizes".into(), serde_json::json!({"Leaf": size}));
+            doc.set_symbol_nine_slice("Leaf", Some(vectorcraft_doc::SymbolNineSlice::default()));
+            // An instance of a symbol that holds type stays live only at the natural size.
+            let xf = Affine::translate((10.0, 10.0)) * doc.symbol_natural_xf("Leaf");
+            let id = doc.layers[0].children().unwrap()[0].id;
+            doc.node_mut(id).unwrap().kind = NodeKind::SymbolInstance { symbol: "Leaf".into(), xf };
+        }
+        let back = read_back(&doc);
+        let part = vectorcraft_doc::symbol_overrides::part(&back.symbols[0].art, &[1]).unwrap();
+        assert_eq!(matches!(part.kind, NodeKind::Text(_)), !what.starts_with("outlined"), "{what}: {:?}", part.kind);
+        assert_eq!(type_change_on_canvas(&back), type_change_on_canvas(&doc), "{what}");
+    }
+}
+
+/// A stroke that a dynamic symbol's instance gives type without one stays as wide as on the canvas. An
+/// instance stays live only where the characters read back, which have no stroke weight, get that
+/// width from the change: type drawn at its own size, in characters without a weight or with one of
+/// 1 pt. The others are written as their art, whose characters hold the width.
+#[test]
+fn a_stroke_given_to_type_keeps_its_width() {
+    let blue = solid(Color::rgb(0.0, 0.0, 1.0));
+    // The type's own scale, its characters' stroke weight without paint, whether the symbol has
+    // 9-slice guides at twice its size, and the width on the canvas.
+    for (scale, weight, guided, width) in
+        [(1.0, 0.0, false, 1.0), (1.0, 1.0, false, 1.0), (1.0, 3.0, false, 3.0), (2.0, 0.0, false, 2.0), (1.0, 0.0, true, 2.0), (0.5, 0.0, true, 1.0)]
+    {
+        let what = format!("scale {scale}, weight {weight}, guided {guided}");
+        let change = vectorcraft_doc::SymbolOverride { path: vec![1], stroke: Some(blue.clone()), ..Default::default() };
+        let art = |doc: &mut Document| {
+            let frame = square(doc, Rect::new(0.0, 0.0, 20.0, 20.0), LEAF);
+            let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Tag", style(6.0, Color::BLACK));
+            t.xf = Affine::translate((2.0, 14.0)) * Affine::scale(scale);
+            t.runs[0].style.stroke_width = weight;
+            let label = text_node(doc, t);
+            group(doc, vec![frame, label], false)
+        };
+        let mut doc = dynamic_instance_doc(art, vec![change]);
+        if guided {
+            doc.unknown.insert("symbolSizes".into(), serde_json::json!({"Leaf": [40.0, 40.0]}));
+            doc.set_symbol_nine_slice("Leaf", Some(vectorcraft_doc::SymbolNineSlice::default()));
+            let xf = Affine::translate((10.0, 10.0)) * doc.symbol_natural_xf("Leaf");
+            let id = doc.layers[0].children().unwrap()[0].id;
+            doc.node_mut(id).unwrap().kind = NodeKind::SymbolInstance { symbol: "Leaf".into(), xf };
+        }
+        let back = read_back(&doc);
+        let one = &back.layers[0].children().unwrap()[0];
+        assert_eq!(matches!(one.kind, NodeKind::SymbolInstance { .. }), width == 1.0, "{what}");
+        let drawn = match &one.kind {
+            NodeKind::SymbolInstance { .. } => {
+                let changes = &one.extras().symbol_overrides;
+                vectorcraft_doc::symbol_overrides::changed_parts(&back.symbols[0].art, changes).next().unwrap()
+            }
+            _ => (**one).clone(),
+        };
+        let mut widths = vec![];
+        vectorcraft_doc::swatches::walk_with_masks(&drawn, &mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                let [a, b, ..] = t.xf.as_coeffs();
+                widths.extend(t.runs.iter().filter(|r| r.style.stroke == blue).map(|r| r3(r.style.stroke_width * a.hypot(b))));
+            } else if let Some(s) = n.appearance.stroke().filter(|s| s.paint == blue) {
+                widths.push(r3(s.width));
+            }
+        });
+        assert!(!widths.is_empty() && widths.iter().all(|w| *w == r3(width)), "{what}: {widths:?}");
+    }
+}
+
+/// Type with a stroke of its object's own is a group of its outlines in the definition, which a new
+/// fill would paint over: an instance that gives it one is written as its art, with the fill under
+/// the stroke. One that changes its opacity stays live.
+#[test]
+fn a_fill_given_to_type_with_a_stroke_of_its_own_is_written_as_its_art() {
+    let red = solid(Color::rgb(1.0, 0.0, 0.0));
+    let make = |change: vectorcraft_doc::SymbolOverride| {
+        let art = |doc: &mut Document| {
+            let frame = square(doc, Rect::new(0.0, 0.0, 20.0, 20.0), LEAF);
+            let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(2.0, 14.0), "Tag", style(6.0, Color::BLACK));
+            let mut label = text_node(doc, t);
+            let line = vectorcraft_doc::StrokeLayer::new(solid(Color::BLACK), 2.0);
+            label.appearance = Appearance { items: vec![AppearanceItem::Stroke(line)], ..Appearance::default() }.into();
+            group(doc, vec![frame, label], false)
+        };
+        dynamic_instance_doc(art, vec![vectorcraft_doc::SymbolOverride { path: vec![1], ..change }])
+    };
+    let (fills, _) = dynamic_instance_as_art(&make(vectorcraft_doc::SymbolOverride { fill: Some(red.clone()), ..Default::default() }));
+    assert!(fills.contains(&red), "{fills:?}");
+    let faded = make(vectorcraft_doc::SymbolOverride { opacity: Some(0.5), ..Default::default() });
+    let back = read_back(&faded);
+    assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
 }
 
 /// Exports `doc`, checks that its one instance is written as its art with [`writer::SYMBOL_ART`], and
