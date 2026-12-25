@@ -189,7 +189,7 @@ pub(crate) fn status_version(app: &VectorcraftApp, ctx: &egui::Context) -> Optio
             app.ui.status_bar_show,
             info_text(app, &held).0,
             app.session.script_running(),
-            busy.first().map(|label| crate::i18n::msg(label)),
+            busy.first().map(|label| crate::i18n::msg_job(label)),
             busy.len(),
             message,
         ),
@@ -305,7 +305,7 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
             stop = Button::new(tl!("Stop")).show(ui).response().clicked();
         }
         if let Some(job) = busy.first() {
-            let label = crate::i18n::msg(job);
+            let label = crate::i18n::msg_job(job);
             let text = match busy.len() - 1 {
                 0 => format!("{label}\u{2026}"),
                 more => format!("{label}\u{2026} (+{more})"),

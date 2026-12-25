@@ -18,7 +18,7 @@ use vectorcraft_text::FontDb;
 use vectorcraft_text::retype::is_plain;
 
 use super::super::{CommandSpec, Result, Session, bad, cmd};
-use super::fonts::{DEFAULT_COUNT, Hit, MAX_COUNT, Ranked, listed_faces, rank_fonts, rank_paths, ranking};
+use super::fonts::{DEFAULT_COUNT, Hit, MAX_COUNT, Ranked, listed_faces, rank_fonts, rank_paths, ranking, script_param};
 use super::{Piece, selected_pieces};
 
 const C: &str = "type.retypeScan";
@@ -29,7 +29,7 @@ pub(in crate::cmd) fn specs() -> Vec<CommandSpec> {
         "Scan for Words and Matching Fonts",
         [],
         None,
-        "{count?: 1..96 (default 10), installed?: bool, area?: [x0,y0,x1,y1] (document points)} where the words of the selected outlined text or of the lettering in selected readable placed images lie, and the fonts that match each: the shapes are compared as type.retypeFonts compares them, those close together on one line make a word, whose font is the one matching most of its shapes, words side by side in one font share an area, and the areas in one font make a group; words are found level or turned; a word is found when one of its shapes that is not a plain one (a rectangle, a triangle) or a filled circle matches a letter's or a digit's glyph, other matching shapes join the word beside them, and when no such word is found, any shapes that match a glyph count; with area, only the shapes whose middle lies in it are compared, as one group whose area it is, and the part of an image in it is traced at its own resolution (scaled down past 67,108,864 pixels) and at a threshold of its own, light lettering on a dark ground included; on an opaque ground, the part of one tone that holds the most of the area's edge is the ground, so an area inside a light label reads the dark letters on it, and one around the label takes the label for ink; a letter the area cuts is read whole when it ends within 16 times the area's shorter side of the area, both in the image's pixels, and the part of the image that holds it is within the pixel and tracing limits, and is left out or read in part otherwise; a letter that goes on past the area on all four sides is left out; the document does not change → {groups: [{areas: [[x0,y0,x1,y1]] (the largest first), shapes (in the group), members (those shapes by their number, from 0 in paint order, among the shapes compared), fonts: [{family, style, matched}] (the first count, ranked by the group's shapes as type.retypeFonts ranks them), more (more fonts match than count)}] (the one with the largest area first; empty when no word is found; one group, whose fonts can be empty, with area), shapes (shapes compared), truncated (shapes past the limits were left out), installed: {read, skipped} (as type.retype reports them)}; a count that is not a whole number from 1 to 96, an installed that is not true, false or null, or an area that is not four numbers with x0 < x1 and y0 < y1, is an error",
+        "{count?: 1..96 (default 10), installed?: bool, area?: [x0,y0,x1,y1] (document points), script?: all|roman|japanese (default all, as type.retypeFonts takes it)} where the words of the selected outlined text or of the lettering in selected readable placed images lie, and the fonts that match each: the shapes are compared as type.retypeFonts compares them, those close together on one line make a word, whose font is the one matching most of its shapes, words side by side in one font share an area, and the areas in one font make a group; words are found level or turned; a word is found when one of its shapes that is not a plain one (a rectangle, a triangle) or a filled circle matches a letter's or a digit's glyph, other matching shapes join the word beside them, and when no such word is found, any shapes that match a glyph count; with area, only the shapes whose middle lies in it are compared, as one group whose area it is, and the part of an image in it is traced at its own resolution (scaled down past 67,108,864 pixels) and at a threshold of its own, light lettering on a dark ground included; on an opaque ground, the part of one tone that holds the most of the area's edge is the ground, so an area inside a light label reads the dark letters on it, and one around the label takes the label for ink; a letter the area cuts is read whole when it ends within 16 times the area's shorter side of the area, both in the image's pixels, and the part of the image that holds it is within the pixel and tracing limits, and is left out or read in part otherwise; a letter that goes on past the area on all four sides is left out; the document does not change → {groups: [{areas: [[x0,y0,x1,y1]] (the largest first), shapes (in the group), members (those shapes by their number, from 0 in paint order, among the shapes compared), fonts: [{family, style, matched}] (the first count, ranked by the group's shapes as type.retypeFonts ranks them), more (more fonts match than count)}] (the one with the largest area first; empty when no word is found; one group, whose fonts can be empty, with area), shapes (shapes compared), truncated (shapes past the limits were left out), installed: {read, skipped} (as type.retype reports them)}; a count that is not a whole number from 1 to 96, an installed that is not true, false or null, a script that is not all, roman, japanese or null, or an area that is not four numbers with x0 < x1 and y0 < y1, is an error",
         super::fonts::has_searchable_text,
         retype_scan
     )]
@@ -404,11 +404,12 @@ fn retype_scan(s: &mut Session, p: &Value) -> Result<Value> {
 fn retype_scan_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
     let count = count_param(p)?;
     let area = area_param(p)?;
+    let script = script_param(C, p)?;
     let search_installed = super::installed::wanted(C, p)?;
     let roots = super::selected_roots(s)?;
     let threshold = super::image::threshold_param(C, &Value::Null)?;
     let traced = super::installed::traced_in(s, &roots, threshold, area);
-    let handed = super::installed::handed(s);
+    let handed = super::installed::handed(s, script);
     let d = &s.doc()?.doc;
     let has_image = roots.iter().any(|id| d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Image(_))));
     let (pieces, truncated) = match traced {
@@ -420,7 +421,7 @@ fn retype_scan_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
         None => selected_pieces(s)?,
     };
     let (shapes, letters) = rank_paths(&pieces);
-    let (mut ranked, found) = rank_fonts(db, listed_faces(db, d), &shapes, &letters, search_installed, handed)?;
+    let (mut ranked, found) = rank_fonts(db, listed_faces(db, d, script), &shapes, &letters, script, search_installed, handed)?;
     ranked.retain(Ranked::listed);
     ranked.sort_by(|a, b| {
         let of = |r: &Ranked| (r.hits().len(), r.hits().iter().map(|h| h.residual).sum::<f64>() / r.hits().len().max(1) as f64);

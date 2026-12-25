@@ -214,6 +214,10 @@ impl ClipboardBackend for Fake {
         }
         self.find(mimes).is_some()
     }
+
+    fn formats(&mut self) -> Vec<String> {
+        self.board().flavours.iter().map(|f| f.mime.to_string()).collect()
+    }
 }
 
 /// A fake clipboard and the board the test looks at it through. A test that builds its own app

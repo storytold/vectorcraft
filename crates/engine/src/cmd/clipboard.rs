@@ -187,6 +187,34 @@ pub struct Clipboard {
     /// The canvas of the document the objects came from: its coordinate limit bounds the Auto Size
     /// frames measured again here.
     pub source_canvas: vectorcraft_doc::CanvasKind,
+    /// The `clipboard.import*` command that put the objects here; none for a copy.
+    pub import: ImportStamp,
+}
+
+/// Names the `clipboard.import*` command that filled a [`Clipboard`], so a host with a system
+/// clipboard can tell a new import from the last one it saw. Each import in the process gets a
+/// larger number. A note about the clipboard, not its content: two clipboards are equal whatever
+/// it holds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ImportStamp(u64);
+
+impl ImportStamp {
+    /// A stamp for the import running now.
+    fn next() -> Self {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self(LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
+    }
+
+    /// The import's number; `None` when no import filled the clipboard.
+    pub fn number(self) -> Option<u64> {
+        (self.0 != 0).then_some(self.0)
+    }
+}
+
+impl PartialEq for ImportStamp {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// The Normal styles of the document a copy was made in, by which its other text styles are read.
@@ -674,6 +702,7 @@ impl Clipboard {
             type_range: self.type_range.clone(),
             type_measured: self.type_measured.clone(),
             source_canvas: self.source_canvas,
+            import: self.import,
         }
     }
 

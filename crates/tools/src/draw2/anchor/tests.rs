@@ -695,6 +695,37 @@ fn scissors_with_alt_adds_an_anchor() {
     assert_eq!(t.cursor(&cx, Point::new(400.0, 400.0), Mods::default()), Cursor::ScissorsNotAllowed);
 }
 
+/// With Shift+Alt held the Scissors tool marks the cut and shows its cursors as a plain hover does, and a click cuts
+/// there with the width profile cut too. Away from every path it does nothing.
+#[test]
+fn scissors_with_shift_alt_cuts_the_width_profile_too() {
+    let (d, id) = doc_with_rect();
+    let (selected, paint) = (Selection::default(), paint());
+    let cx = cx(&d, &selected, &paint);
+    let shift_alt = Mods { shift: true, alt: true, ..Mods::default() };
+    let hover = |mods| {
+        let mut tool = AnchorTool::new("scissors");
+        tool.pointer(&cx, &PointerEvent::new(PointerKind::Move, 204.0, 140.0).with_mods(mods));
+        tool
+    };
+    let (plain, mut tool) = (hover(Mods::default()), hover(shift_alt));
+    assert_eq!(review_8655_markers(&tool, &cx).len(), 1, "the cut is marked");
+    assert_eq!(tool.overlays(&cx), plain.overlays(&cx));
+    let at = Point::new(204.0, 140.0);
+    assert_eq!(tool.cursor(&cx, at, shift_alt), Cursor::Scissors);
+
+    let actions = tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, at.x, at.y).with_mods(shift_alt));
+    assert!(scissors_cut_at(&d, id, &actions).distance(Point::new(200.0, 140.0)) < 1e-6);
+    let cuts_profile = |actions: &[Action]| matches!(actions, [Action::Exec(_, args)] if args["cutWidthProfile"] == true);
+    assert!(cuts_profile(&actions), "{actions:?}");
+    let actions = tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+    assert!(!cuts_profile(&actions), "a plain click leaves the profile alone: {actions:?}");
+
+    let away = Point::new(400.0, 400.0);
+    assert_eq!(tool.cursor(&cx, away, shift_alt), Cursor::ScissorsNotAllowed);
+    assert_eq!(tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, away.x, away.y).with_mods(shift_alt)), vec![]);
+}
+
 /// The Add Anchor Point, Delete Anchor Point, Anchor Point and Scissors tools pick anchors and
 /// segments only on the art a click can pick: not on a Shaper Group's original shapes unless
 /// they are isolated (Construction mode), and in isolation mode only on the isolated object.

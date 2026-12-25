@@ -111,8 +111,7 @@ pub(super) fn block(
             AlphaMode::Opaque | AlphaMode::Blend => usage("map_Kd", &[r, g, b]),
         };
         let drawn = pictures.draw(of, |drawn| {
-            let pixels = mirrored_pixels(png, twice);
-            drawn.reserve(pixels)?;
+            drawn.reserve(mirrored_pixels(png, twice))?;
             if material.alpha_mode == AlphaMode::Opaque && !tinted && !doubled {
                 return Ok(vec![png.to_vec()]);
             }
@@ -123,7 +122,7 @@ pub(super) fn block(
             if let AlphaMode::Mask(cutoff) = material.alpha_mode {
                 cut(&mut image, a, cutoff);
             }
-            let alpha = split_alpha(&mut image, || drawn.reserve(pixels))?;
+            let alpha = split_alpha(&mut image, drawn)?;
             let mut made = vec![encode(image)?];
             if let Some(alpha) = alpha {
                 made.push(encode(alpha)?);

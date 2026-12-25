@@ -152,6 +152,42 @@ impl Selection {
         self.set(ids.iter().copied());
         self.type_paths.extend(ids);
     }
+    /// Select the type paths of `ids` too (see [`Selection::type_paths`]). Selected type paths, the
+    /// ruler guides and the key guide stay, and so does the key object while it is still selected.
+    /// Other objects can't be selected with type paths: they leave the selection, with their picked
+    /// anchors and segments, the key anchor and a key object that is not one of `ids`.
+    pub fn add_type_paths(&mut self, ids: impl IntoIterator<Item = NodeId>) {
+        self.each_type_path(ids, false);
+    }
+    /// [`Self::add_type_paths`] for those of `ids` that are not selected type paths; the ones that
+    /// are leave the selection, and a key object among them stops being the key. An id listed twice
+    /// changes twice.
+    pub fn toggle_type_paths(&mut self, ids: impl IntoIterator<Item = NodeId>) {
+        self.each_type_path(ids, true);
+    }
+    fn each_type_path(&mut self, ids: impl IntoIterator<Item = NodeId>, toggle: bool) {
+        let ids: Vec<NodeId> = ids.into_iter().collect();
+        if ids.is_empty() {
+            return;
+        }
+        let mut type_paths = BTreeSet::new();
+        if self.is_type_paths() {
+            type_paths = std::mem::take(&mut self.type_paths);
+        } else {
+            self.objects.clear();
+            self.clear_path_picks();
+        }
+        self.each(ids.iter().copied(), toggle);
+        type_paths.extend(ids);
+        if toggle {
+            let selected: HashSet<NodeId> = self.objects.iter().copied().collect();
+            type_paths.retain(|id| selected.contains(id));
+        }
+        self.type_paths = type_paths;
+        if self.key.is_some_and(|key| !self.contains(key)) {
+            self.key = None;
+        }
+    }
     /// Is [`Selection::type_paths`] nonempty, with every selected object id in it?
     /// Other selection kinds, such as guides, are not checked.
     pub fn is_type_paths(&self) -> bool {

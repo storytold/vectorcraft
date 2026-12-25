@@ -641,6 +641,47 @@ fn gcheck_is_true_for_simple_objects() {
     );
 }
 
+/// A header that works around a fault of one printer asks statusdict for the product's name and
+/// compares its start, whatever `version` answers. It also keeps the packing mode, tries the transfer
+/// function, looks for a page device setting and a font, and counts the process colors where there
+/// are any. The file opens as its art, with a TIFF preview or without one.
+#[test]
+fn a_header_asking_for_the_product_name_reads_as_vectors() {
+    let program = r##"%%BeginProlog
+/ExampleHeader 40 dict def ExampleHeader begin
+/has { where { pop true } { false } ifelse } bind def
+/unless { 1 index where { pop pop pop } { def } ifelse } bind def
+/oldpacking currentpacking def true setpacking
+/inks 1 statusdict begin /processcolors has { pop processcolors } if end def
+/negative 0 currenttransfer exec 0.5 ge def
+/enhanced currentpagedevice /PreRenderingEnhance known def
+/hasfont { /Font resourcestatus { pop pop true } { false } ifelse } bind def
+/listed /ExampleMissingFont hasfont def
+/tint { 0 0 0 4 -1 roll setcmykcolor }
+version cvr 47.1 le
+statusdict /product get (Example) anchorsearch { pop pop true } { pop false } ifelse
+and { userdict begin def end } { unless } ifelse
+oldpacking setpacking
+end
+%%EndProlog
+ExampleHeader begin
+negative enhanced or listed or { 0.5 } { 1 } ifelse tint
+20 30 moveto 120 30 lineto 120 110 lineto 20 110 lineto closepath fill
+end
+showpage"##;
+    let ps = file("a drawing program", program);
+    let preview = crate::Raster { width: 4, height: 3, rgba: [0, 128, 0, 255].repeat(12) };
+    let tiff = crate::tiff::encode(&preview, false, false).unwrap();
+    for bytes in [ps.clone(), crate::dos_eps(&ps, &tiff).unwrap()] {
+        let r = import(&bytes).unwrap();
+        assert!(!r.preview && r.warnings.is_empty(), "{:?}", r.warnings);
+        let art = objects(&r.document);
+        assert_eq!(art.len(), 1);
+        assert_eq!(fill(&art[0]).and_then(Paint::color), Some(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
+        assert!(near(bounds(&art[0]), Rect::new(20.0, 40.0, 120.0, 120.0)), "{:?}", bounds(&art[0]));
+    }
+}
+
 /// A procset written as the PostScript Language Reference (3rd ed.) describes the Level 2 and 3
 /// facilities programs probe before drawing: a resource category made from `Generic` and
 /// resources defined and found in it (§3.9), local and global VM (`currentglobal`, `setglobal`,

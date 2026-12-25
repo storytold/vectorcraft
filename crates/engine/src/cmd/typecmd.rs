@@ -5,6 +5,7 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 use craft_geom::{Affine, PathData, Vec2};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{
@@ -110,7 +111,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reshape Type Area",
             [],
             None,
-            "{id, anchors: [[subpath, anchor]…], dx, dy, drawn?: bool (false; true: (dx, dy) is a move on the canvas, as in path.moveAnchors)} or {items: [{id, anchors}…], dx, dy, drawn?} move anchors of area type's frame (the type area) by dx, dy points, with their handles; the text reflows at its size, through its thread too (what Direct Selection does dragging a frame corner or edge, or the frame anchors its marquee selected, and the arrow keys nudging those); with items, every listed frame moves in one step; no undo step when no frame changes (dx and dy both 0)",
+            "{id, anchors: [[subpath, anchor]…], dx, dy, drawn?: bool (false; true: (dx, dy) is a move on the canvas, as in path.moveAnchors), guides?: [dx, dy] (the selected ruler guides move by this offset on the canvas too, in the same step; without it they stay)} or {items: [{id, anchors}…], dx, dy, drawn?, guides?} move anchors of area type's frame (the type area) by dx, dy points, with their handles; the text reflows at its size, through its thread too (what Direct Selection does dragging a frame corner or edge, or the frame anchors its marquee selected, and the arrow keys nudging those); with items, every listed frame moves in one step; no undo step when no frame or guide changes (every offset 0)",
             has_doc,
             reshape_area
         ),
@@ -2196,18 +2197,29 @@ fn reshape_area(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let d = Vec2::new(f64_req(p, "dx", C)?, f64_req(p, "dy", C)?);
     let drawn = switch_or(p, "drawn", false, C)?;
-    // Anchors moved by no distance are no undo step.
+    let (guides, by_guides) = match p.get("guides") {
+        Some(v) => {
+            let [dx, dy] = <[f64; 2]>::deserialize(v).map_err(|_| bad(C, "`guides` must be an offset [dx, dy]"))?;
+            (s.doc()?.selection.guides.clone(), Vec2::new(dx, dy))
+        }
+        None => (vec![], Vec2::ZERO),
+    };
+    // Anchors and guides moved by no distance are no undo step.
     let ids: Vec<NodeId> = items.iter().map(|(id, _)| *id).collect();
+    let moved: Vec<NodeId> = ids.iter().chain(&guides).copied().collect();
     let doc = &s.doc()?.doc;
     // The move as each frame is stored.
     let offsets: Vec<Vec2> = ids.iter().map(|id| if drawn { stored_offset(doc, *id, d) } else { d }).collect();
     let edit = |s: &mut Session| {
-        edit_if_nodes_changed(s, "Reshape Type Area", &ids, |doc| {
+        edit_if_nodes_changed(s, "Reshape Type Area", &moved, |doc| {
             for ((id, refs), by) in items.iter().zip(&offsets) {
                 let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(*id)) };
                 if !reshape_area_with(t, |t| t.move_area_anchors(refs, *by)) {
                     return Err(bad(C, "no such frame anchor, or the frame would reach past the canvas"));
                 }
+            }
+            for &guide in &guides {
+                doc.edit_ruler_guide(guide, |g| *g = g.moved(by_guides));
             }
             Ok(((), false))
         })

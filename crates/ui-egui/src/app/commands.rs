@@ -444,9 +444,11 @@ impl VectorcraftApp {
         // shows the document again.
         let covered = menus::covered_document(self);
         let result = self.run_now(id, params, for_download, saving_draft);
+        self.note_clipboard_import();
         menus::reveal_changed(self, covered);
         panels::tabs::retire_replaced_pick(self);
         panels::links::drop_stale_picks(self);
+        panels::color::forget_passed_view(self);
         if saving_draft
             && (id == "document.save" || self.ui.status_sets == status_sets)
             && let Err(e) = &result

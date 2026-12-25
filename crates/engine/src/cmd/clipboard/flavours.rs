@@ -16,7 +16,7 @@ use crate::EngineError;
 use super::super::place::pt_per_px;
 use super::super::{fileio, links};
 use super::private::PRIVATE;
-use super::{Clipboard, CommandSpec, Result, Session, always, bad, cmd, f64_or, has_doc, looks_like_svg, point_param, str_param};
+use super::{Clipboard, CommandSpec, ImportStamp, Result, Session, always, bad, cmd, f64_or, has_doc, looks_like_svg, point_param, str_param};
 
 /// Plain text: a type-only copy's text, else the SVG markup (Include SVG Code).
 pub const TEXT: &str = "text/plain";
@@ -581,8 +581,8 @@ impl Session {
     }
 
     /// Replace the clipboard with `clip`, centred on `p`'s `center` (default: the first
-    /// artboard's centre) → the number of objects. Pattern tiles move with the objects, here and
-    /// when they are pasted.
+    /// artboard's centre), under a new [`Clipboard::import`] → the number of objects. Pattern tiles
+    /// move with the objects, here and when they are pasted.
     pub(super) fn load_clipboard(&mut self, mut clip: Clipboard, p: &Value) -> Result<usize> {
         clip.foreign = true;
         let center = match point_param(p, "center") {
@@ -596,6 +596,7 @@ impl Session {
             }
         }
         let count = clip.nodes.len();
+        clip.import = ImportStamp::next();
         self.clipboard = clip;
         self.clipboard_copied = false;
         Ok(count)

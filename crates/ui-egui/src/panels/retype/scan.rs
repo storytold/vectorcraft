@@ -68,6 +68,8 @@ struct On {
     tool: Option<&'static str>,
     /// The `installed` param of the search, for a marquee's.
     installed: Value,
+    /// The `script` param of the search, whose words the borders are around.
+    script: Value,
     groups: Vec<Group>,
     /// Whether shapes of the whole selection were left out.
     truncated: bool,
@@ -401,14 +403,14 @@ pub(super) fn found(app: &mut VectorcraftApp, p: &Value, r: &Value) {
     app.retype_scan.waiting = None;
     let marquee = p.get("area").filter(|a| !a.is_null()).and_then(|_| groups.pop()?.areas.pop());
     if let Some(area) = marquee {
-        super::similar::look(app, Some(area), &[]);
+        look_similar(app, &p["script"], Some(area), &[]);
         if let Some(on) = &mut app.retype_scan.on {
             on.picked = Picked::Marquee(area);
         }
         announce_pick(app);
         return;
     }
-    super::similar::look(app, None, groups.first().map_or(&[], |g| &g.members));
+    look_similar(app, &p["script"], None, groups.first().map_or(&[], |g| &g.members));
     // A press made on the borders before these ones picks none of these.
     (app.retype_scan.from, app.retype_scan.to) = (None, None);
     let tool = settled_tool(app);
@@ -418,11 +420,22 @@ pub(super) fn found(app: &mut VectorcraftApp, p: &Value, r: &Value) {
         selection: st.selection.objects.clone(),
         tool,
         installed: p.get("installed").cloned().unwrap_or(Value::Null),
+        script: p["script"].clone(),
         picked: if groups.is_empty() { Picked::Nothing } else { Picked::Words { group: 0, area: 0 } },
         groups,
         truncated,
     });
     announce_pick(app);
+}
+
+/// Looks for fonts like the shapes a search in `script` listed ([`super::similar::look`]). The
+/// letter shapes similar fonts are found by are Latin, so a search for Japanese offers none.
+fn look_similar(app: &mut VectorcraftApp, script: &Value, area: Option<Rect>, members: &[usize]) {
+    if *script == super::script_name(super::Script::Japanese) {
+        super::similar::reset(app);
+    } else {
+        super::similar::look(app, area, members);
+    }
 }
 
 /// Tells assistive technology what is picked.
@@ -462,13 +475,14 @@ fn pick_border(app: &mut VectorcraftApp, group: usize, area: usize) -> Result<()
     let picked = Picked::Words { group, area };
     let changed = std::mem::replace(&mut on.picked, picked) != picked;
     let truncated = on.truncated;
+    let script = on.script.clone();
     let words = on.groups.get(group).filter(|_| !listed).map(|g| (g.fonts.clone(), g.shapes, g.members.clone()));
     app.retype_scan.waiting = None;
     // A search still running, for a marquee or of the whole selection, does not replace the list.
     crate::retype_runs::drop_panel_search(app);
     if let Some((fonts, shapes, members)) = words {
         super::list_fonts(app, fonts, shapes, truncated);
-        super::similar::look(app, None, &members);
+        look_similar(app, &script, None, &members);
     }
     if changed {
         announce_pick(app);
@@ -476,15 +490,15 @@ fn pick_border(app: &mut VectorcraftApp, group: usize, area: usize) -> Result<()
     Ok(())
 }
 
-/// The params of a marquee's search.
-fn marquee_params(area: Value, installed: Value) -> Value {
-    json!({ "count": MAX, "area": area, "installed": installed })
+/// The params of a marquee's search, in the Script menu's script.
+fn marquee_params(app: &VectorcraftApp, area: Value, installed: Value) -> Value {
+    json!({ "count": MAX, "area": area, "installed": installed, "script": super::script_name(app.ui.retype.script) })
 }
 
 /// A marquee drawn on the canvas: its search runs as Find Matching Fonts' does, off the UI thread.
 fn find_in_marquee(app: &mut VectorcraftApp, area: Rect) -> Result<(), String> {
     let installed = app.retype_scan.on.as_ref().map(|on| on.installed.clone()).ok_or(NOT_SCANNING)?;
-    let p = marquee_params(json!([area.x0, area.y0, area.x1, area.y1]), installed);
+    let p = marquee_params(app, json!([area.x0, area.y0, area.x1, area.y1]), installed);
     crate::retype_runs::start(app, "type.retypeScan", p, true)?;
     if crate::retype_runs::any_running(app) {
         app.retype_scan.waiting = Some(area);
@@ -525,7 +539,7 @@ fn pick(app: &mut VectorcraftApp, p: &Value) -> Result<(), String> {
             if app.retype_scan.on.is_none() {
                 return Err(NOT_SCANNING.into());
             }
-            let p = marquee_params(area.clone(), json!(installed));
+            let p = marquee_params(app, area.clone(), json!(installed));
             super::search(app, &p)?;
             // A search running in the background does not replace this one's list; bad params leave it running.
             crate::retype_runs::drop_panel_search(app);

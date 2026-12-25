@@ -1281,6 +1281,70 @@ fn a_marquee_selects_frame_anchors_of_area_type() {
     assert_eq!(g.pointer(&cx1, &ev(PointerKind::Up, 440.0, 360.0)), vec![Action::Exec("select.set".into(), json!({"ids": [text.0]}))]);
 }
 
+/// A Shift-click on a frame corner while ruler guides are selected picks that corner: it shows
+/// filled, the arrow keys and a drag move it with the guides, and another Shift-click on it takes
+/// the type path away. A drag of the frame's edge leaves the guides where they are.
+#[test]
+fn a_shift_click_picks_a_frame_anchor_beside_selected_guides() {
+    let (mut d, text) = doc_with_area_type();
+    let guide = d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 50.0));
+    let p = paint();
+    let corner = Point::new(420.0, 340.0);
+    let shift = |k| PointerEvent::new(k, corner.x, corner.y).with_mods(Mods { shift: true, ..Mods::default() });
+    let picks = vec![select_type_path(text, "toggle"), Action::Notify(FRAME_PICKED.into())];
+    let mut s = Selection::default();
+    s.set_guides([guide]);
+    let guides_only = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    assert_eq!(t.pointer(&guides_only, &shift(PointerKind::Down)), picks);
+    let mut with_type = s.clone();
+    with_type.toggle_type_paths([text]);
+    assert_eq!((with_type.objects.as_slice(), with_type.guides.as_slice()), ([text].as_slice(), [guide].as_slice()));
+    let both = cx(&d, &with_type, &p);
+    t.notify(&both, FRAME_PICKED);
+    assert!(t.pointer(&both, &shift(PointerKind::Up)).is_empty());
+    assert_eq!(frame_squares(&t, &both).0, vec![corner]);
+    assert!(t.claims_key(&both, ToolKey::Right));
+    assert_eq!(
+        t.key(&both, ToolKey::Right, Mods::default()),
+        vec![
+            Action::Exec("text.reshapeArea".into(), json!({"id": text.0, "anchors": [[0, 2]], "dx": 1.0, "dy": 0.0, "guides": [1.0, 0.0]})),
+            Action::Notify(FRAME_PICKED.into()),
+        ]
+    );
+    // General › Constrain Angle turns the corner's step; the guides keep to the page's axes.
+    let turned = ToolContext { constrain_angle: 90.0, ..both };
+    let nudge = t.key(&turned, ToolKey::Right, Mods::default());
+    let Some(Action::Exec(_, params)) = nudge.first() else { panic!("{nudge:?}") };
+    assert!((params["dy"].as_f64().unwrap() + 1.0).abs() < 1e-9, "{params}");
+    assert_eq!(params["guides"], json!([1.0, 0.0]));
+    assert_eq!(t.pointer(&both, &PointerEvent::new(PointerKind::Down, 420.0, 340.0)), vec![Action::Notify(FRAME_PICKED.into())]);
+    assert_eq!(
+        t.pointer(&both, &PointerEvent::new(PointerKind::Drag, 440.0, 360.0))[1],
+        Action::Preview("text.reshapeArea".into(), json!({"id": text.0, "anchors": [[0, 2]], "dx": 20.0, "dy": 20.0, "guides": [20.0, 20.0]}))
+    );
+    t.pointer(&both, &PointerEvent::new(PointerKind::Up, 440.0, 360.0));
+    t.notify(&both, FRAME_PICKED);
+    assert_eq!(t.pointer(&both, &shift(PointerKind::Down)), picks, "the corner was the only one picked");
+    // A plain click on the picked corner, or on one not picked, selects the type path alone.
+    let alone = vec![select_type_path(text, "set"), Action::Notify(FRAME_PICKED.into())];
+    let mut t = DirectSelectionTool::new(false);
+    t.pointer(&guides_only, &shift(PointerKind::Down));
+    t.notify(&both, FRAME_PICKED);
+    t.pointer(&both, &shift(PointerKind::Up));
+    t.pointer(&both, &PointerEvent::new(PointerKind::Down, 420.0, 340.0));
+    assert_eq!(t.pointer(&both, &PointerEvent::new(PointerKind::Up, 420.0, 340.0)), alone);
+    let mut t = DirectSelectionTool::new(false);
+    assert_eq!(t.pointer(&both, &PointerEvent::new(PointerKind::Down, 420.0, 340.0)), alone);
+    // The top edge, away from the corners, drags its two ends alone.
+    let mut t = DirectSelectionTool::new(false);
+    assert!(t.pointer(&both, &PointerEvent::new(PointerKind::Down, 350.0, 301.0)).is_empty());
+    assert_eq!(
+        t.pointer(&both, &PointerEvent::new(PointerKind::Drag, 350.0, 281.0))[1],
+        Action::Preview("text.reshapeArea".into(), json!({"id": text.0, "anchors": [[0, 0], [0, 1]], "dx": 0.0, "dy": -20.0}))
+    );
+}
+
 /// A click without a drag on one of several selected frame anchors selects it alone, as a click on
 /// a selected path anchor does; a drag of it still moves them all.
 #[test]
