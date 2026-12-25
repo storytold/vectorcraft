@@ -9,7 +9,7 @@ use std::sync::Arc;
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::{Appearance, Effect, ImageBlob, Node, NodeId, NodeKind, PatternDef};
 
-use super::envelope::{Shared, Spent, warped_alike};
+use super::envelope::{Shared, Spent, copied_alike, copies, warped_alike};
 
 /// `object`, an image, with `appearance` as its drawn look shows it: with its geometry effects and
 /// without its opacity mask and its shadows, glows, feathers and blurs, which a drawn look doesn't
@@ -97,9 +97,11 @@ fn images_in(n: &Node) -> u64 {
 /// Does `object`, an image, with the effects of `appearance`, as the reader reads them, draw as `look`,
 /// its art as baking left it? `look` is taken as a file's drawn look holds it: without its opacity
 /// mask and its shadows, glows, feathers and blurs, shown, opaque and in the Normal mode. The
-/// comparison is the reader's, apart from the pages the reader weighs it on and the order its blurs
-/// draw in ([`blurs_follow`]), which the caller checks first. `None` when they can't be compared
-/// ([`can_compare`]), for which the reader keeps the look without taking a check.
+/// comparison is the reader's (`read::ops`' `look_alike`): with Transform's copies, the last one must
+/// show ([`copied_alike`]). Two things are apart from it: the pages the reader weighs an image without
+/// copies on, and the order the image's blurs draw in ([`blurs_follow`]), which the caller checks
+/// first. `None` when they can't be compared ([`can_compare`]), for which the reader keeps the look
+/// without taking a check.
 pub(crate) fn image_draws_as(
     object: &Node,
     appearance: &Appearance,
@@ -119,7 +121,11 @@ pub(crate) fn image_draws_as(
     for n in [&mut live, &mut drawn] {
         (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
     }
-    Some(warped_alike(&live, &drawn, None, NodeId(0), &Shared { patterns, images }, &[], &mut Spent::default()))
+    let shared = Shared { patterns, images };
+    Some(match copies(appearance) {
+        0 => warped_alike(&live, &drawn, None, NodeId(0), &shared, &[], &mut Spent::default()),
+        made => copied_alike(&live, &drawn, made, None, NodeId(0), &shared),
+    })
 }
 
 /// Take the effects off `n` and everything in it.

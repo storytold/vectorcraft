@@ -32,6 +32,8 @@ struct Harness {
     shapes: Vec<egui::epaint::ClippedShape>,
     /// The window each frame is drawn in.
     screen: Rect,
+    /// Held by a window from [`settled`], whose runs a test counts.
+    _steady: Option<crate::testing::SteadyInputs>,
 }
 
 impl Harness {
@@ -41,7 +43,7 @@ impl Harness {
         app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
         let ctx = crate::testing::ui_context();
         ctx.enable_accesskit();
-        let mut h = Self { app, ctx, time: 0.0, nodes: Vec::new(), focus: None, shapes: Vec::new(), screen: SCREEN };
+        let mut h = Self { app, ctx, time: 0.0, nodes: Vec::new(), focus: None, shapes: Vec::new(), screen: SCREEN, _steady: None };
         h.frames(3);
         h
     }
@@ -2090,6 +2092,38 @@ fn an_icon_flyout_opened_by_a_click_leaves_the_keys_to_the_canvas() {
     }
 }
 
+/// Each Tab hides or shows the panels while a document is open, also after it closed the flyout of a clicked icon and
+/// after it brought a floating panel back: neither the icon nor the floating panel keeps the key.
+#[test]
+fn every_tab_hides_or_shows_the_panels_after_a_flyout_or_a_floating_panel() {
+    let toggles = |h: &mut Harness, case: &str| {
+        let mut shown = panels_shown(&h.app);
+        assert!(shown, "{case}: the panels show first");
+        for press in 1..=6 {
+            h.press(egui::Key::Tab, egui::Modifiers::NONE);
+            h.frames(3);
+            let now = panels_shown(&h.app);
+            assert_ne!(now, shown, "{case}: Tab {press} hides or shows the panels, with the focus on {:?}", h.focused_node());
+            shown = now;
+        }
+    };
+
+    let mut h = Harness::new();
+    h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
+    h.frames(1);
+    h.click(h.icon("transform").expect("the Transform icon").center());
+    h.frames(3);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("transform"), "the icon opens its flyout");
+    toggles(&mut h, "an open flyout");
+
+    let mut h = Harness::new();
+    h.app.run("window.panel.float", json!({"panel": "swatches"})).unwrap();
+    h.frames(3);
+    h.click(h.tab("swatches").expect("the floating Swatches tab").center());
+    h.frames(3);
+    toggles(&mut h, "a floating panel");
+}
+
 /// A panel the Window menu floats opens tall enough for its content: every control of Asset Export
 /// and Fold Lines, every Image Trace control down to the top of its Advanced section, and every
 /// control 3D and Materials shows for an extruded object, lies between the body's top and bottom,
@@ -3076,12 +3110,10 @@ fn dock_runs_in(h: &mut Harness, frames: impl FnOnce(&mut Harness)) -> [u64; 2] 
 }
 
 /// A window with the default workspace after the installed fonts' scan and its first frames, with nothing left to
-/// settle.
+/// settle. While it lasts, no other test's plug-in or font runs the docked columns ([`crate::testing::steady_inputs`]).
 fn settled() -> Harness {
     let mut h = Harness::new();
-    // The scan of the installed fonts, which the app starts, changes the fonts' generation when it ends, and the docked
-    // columns' versions hold that generation: wait for it, or a counted frame that it ends in runs the columns.
-    vectorcraft_text::FontDb::global().family_list();
+    h._steady = Some(crate::testing::steady_inputs());
     h.frames(10);
     h
 }

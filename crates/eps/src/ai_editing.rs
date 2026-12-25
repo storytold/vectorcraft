@@ -142,7 +142,10 @@
 //!   (`%AI14_BeginSymbol`, `(name)`, `0 A`, `0 Xw`, `0 Ae`, the art in the symbol's space with y
 //!   down, the registration point as `AI13PatternRegistrationType` 1 to 9 from the top left, row by
 //!   row (VectorCraft's numbering, in the order the scripting reference lists the points), in the
-//!   art's dictionary, `%AI10_EndSymbol`), each after those its art uses; the symbol
+//!   art's dictionary with the export type when it is Graphic (`AI13PatternExportType`, 1) and the
+//!   9-slice guides (`AI13PatternEnableGuides` and their places in
+//!   `AI13Pattern9SliceScalingGridKey`, in points on the art at its natural size),
+//!   `%AI10_EndSymbol`), each after those its art uses; the symbol
 //!   list after the palette (`%AI24_BeginSymbolList`, the names in the Symbols panel's order,
 //!   `%AI24_EndSymbolList`); each instance as `/SymbolInstance :`, `(name) /SymbolRef ,`, the
 //!   matrix taking the art to art space as `a b c d tx ty /RTransformMatrix`, `;`, then its name
@@ -233,7 +236,8 @@
 //! large-canvas symbols and art cut to a clipping object, mirrored, turned or unevenly scaled area type
 //! and type on a path, inline graphics, ruby, gradient paint, paint of a pattern that can't be written
 //! as a pattern, an appearance of its own that no art style holds or
-//! that is on type in perspective, a thread, a graph, an envelope, an opacity mask or a symbol or on a large canvas) as its outlines and its inline graphics'
+//! that is on type in perspective, a graph, an envelope, an opacity mask or a symbol or on a large canvas, a thread with
+//! such a frame) as its outlines and its inline graphics'
 //! art, the character and paragraph attributes the text document doesn't hold, freeform gradients as
 //! gradient meshes clipped to the shape, gradients along or across a stroke as pieces of the stroke
 //! filled with linear gradients and clipped to its outline, freeform gradients on a large canvas, in
@@ -256,16 +260,18 @@
 //! decoded or have more than 33,554,432 pixels as their outlines filled mid gray, images of 16 bits
 //! a channel at 8 bits, copies of images past 512 MB of image data in all left out, linked images in opacity masks, pattern tiles and symbols as embedded images,
 //! symbol instances with a fill, appearance changes, isolation, knockout or knockout shape of their
-//! own, instances of symbols with 9-slice guides or pattern paint, instances in pattern tiles or in art cut to a
-//! clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols holding
-//! type, live objects, instances written as their art, shapes with rounded live corners or strokes
-//! written as outlines or brush art,
-//! instances that scale their symbol more than 100 times, instances that stretch symbols painted with
-//! freeform gradients or turn them by other than quarter turns, instances on the layers of a large canvas,
+//! own, instances of symbols with pattern paint, instances in pattern tiles or in art cut to a
+//! clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols whose
+//! 9-slice guides are left out, that have such guides and freeform gradients, or that hold type, live objects,
+//! instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art,
+//! instances that scale their symbol or the part between its 9-slice guides more than 100 times,
+//! instances that stretch symbols painted with freeform gradients or turn them by other than quarter
+//! turns, instances on the layers of a large canvas,
 //! instances in copies of art without room for their changes or their symbol's name and instances of
 //! symbols past 4,096 as their art (symbol art past [`vectorcraft_doc::MAX_SYMBOL_NODES`] objects
-//! in all left out), instances of symbols the document doesn't have as empty groups, symbols' 9-slice
-//! guides, export types left out, gradient meshes the reader wouldn't read back as
+//! in all left out), instances of symbols the document doesn't have as empty groups, the 9-slice
+//! guides of symbols whose art has no width, no height, brushed strokes or live effects that change
+//! its shape left out, gradient meshes the reader wouldn't read back as
 //! they are, folded meshes mostly turned over, meshes with a point in a Lab spot color or
 //! in a Lab swatch's color that RGB can't show, and meshes in pattern tiles as their drawn look,
 //! blends the reader wouldn't read back live as their steps, other live objects (placed
@@ -507,8 +513,9 @@ fn export_held(
 }
 
 /// Bake and write the editing data, retrying with type outlined if needed, and with the effects of
-/// fewer images (`image_effects`) where an image was left out for the limit on image data
-/// ([`Writer::image_effects_cut`]).
+/// fewer images (`image_effects`) where an image was left out for the limit on image data or other
+/// art for the object limit ([`Writer::image_effects_cut`]), or a panel's symbol, pattern or brush
+/// ([`Writer::image_effects_cut_panels`]).
 fn export_held_inner(
     source: &Document,
     o: &AiEditingOptions,
@@ -543,6 +550,7 @@ fn export_held_inner(
     let links = writer::style_links(doc);
     // The blends baking leaves as they are, which may be written live.
     let unbaked_blends = writer::unbaked_blends(doc);
+    let symbol_cuts = crate::symbol_guides::cuts(doc);
     let unbaked_on_path = writer::unbaked_on_path(doc);
     let hidden_moved = moved_from_hidden(doc);
     // The meshes the document holds, before baking copies them.
@@ -599,6 +607,7 @@ fn export_held_inner(
     w.own_meshes = own_meshes;
     w.instances = instances;
     w.symbol_doc = symbol_doc;
+    w.symbol_grids = crate::symbol_guides::grids(symbol_doc, &symbol_cuts, &|n| writer::outlined_stroke(n, o.version));
     w.texts.set_para_styles(doc, scale);
     if w.texts.loses_para_styles() {
         w.warnings.push(writer::PARAGRAPH_STYLES.to_string());
@@ -631,10 +640,13 @@ fn export_held_inner(
         w.layer(layer);
     }
     w.mask_canvas_scale = 1.0;
+    // Each retry lets go of this pass's image data before it writes its own.
     if let Some(fewer) = w.image_effects_cut() {
+        drop(w);
         return export_held_inner(source, o, max_objects, (keep_wraps, fewer), eps_page);
     }
     if w.wrapped_type_cut() {
+        drop(w);
         return export_held_inner(source, o, max_objects, (false, image_effects), eps_page);
     }
     // The symbols no instance uses too; their art adds definitions.
@@ -644,7 +656,8 @@ fn export_held_inner(
     // The palette first: its gradient and pattern swatches add definitions.
     let mut palette = String::new();
     w.palette(&mut palette);
-    if let Some(fewer) = w.image_effects_cut() {
+    if let Some(fewer) = w.image_effects_cut_panels() {
+        drop(w);
         return export_held_inner(source, o, max_objects, (keep_wraps, fewer), eps_page);
     }
     // Once every definition is written: their opacity masks' art keeps links too.

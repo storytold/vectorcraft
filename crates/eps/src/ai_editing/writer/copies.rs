@@ -135,10 +135,21 @@ pub(super) struct Shortfall {
     deep: Option<usize>,
     /// How many times its art was written.
     tries: u32,
+    /// Whether its art held too many objects the last time it was written.
+    lacked_objects: bool,
 }
 
-/// How many times the art of a definition is written, in all, for others written since it fell short.
-const MAX_TRIES: u32 = 8;
+impl Shortfall {
+    /// Whether the definition's art held more objects than there was room for the last time it was
+    /// written. One that has fit its objects since then lacks only the room for its copied anchors.
+    pub(super) fn lacked_objects(&self) -> bool {
+        self.lacked_objects
+    }
+}
+
+/// How many times the art of a definition is written, in all, for others written since it fell short,
+/// and the story of a thread for frames that fell short ([`Writer::styled_frame`]).
+pub(super) const MAX_TRIES: u32 = 8;
 
 /// The anchors of `subpaths`.
 pub(super) fn anchor_count<'a>(subpaths: impl IntoIterator<Item = &'a SubPath>) -> usize {
@@ -828,7 +839,7 @@ impl Writer<'_> {
     /// to be defined is less deep now (or its art was already written [`MAX_TRIES`] times). Its art then
     /// counts as left out again, without being written.
     pub(super) fn still_short(&mut self, short: Option<Shortfall>) -> bool {
-        let Some(Shortfall { objects, anchors, defined, deep, tries }) = short else { return false };
+        let Some(Shortfall { objects, anchors, defined, deep, tries, .. }) = short else { return false };
         let objects = objects.is_some_and(|room| self.object_room() <= room);
         let anchors = anchors.is_some_and(|room| self.copied_anchor_room() <= room);
         let changed = self.definition_objects != defined || deep.is_some_and(|deep| self.defining_symbols.len() < deep);
@@ -846,6 +857,7 @@ impl Writer<'_> {
     /// short of, with the room there is for it now. `earlier` is what it fell short of before. The art
     /// that asked for the definition is written without it ([`Self::replaced_since`]).
     pub(super) fn shortfall(&mut self, c: Charges, earlier: Option<Shortfall>) -> Shortfall {
+        self.shortfalls += 1;
         self.replaced_since(c);
         let anchors = self.left_out_anchors - c.left_out_anchors;
         let objects = self.left_out - c.left_out - anchors;
@@ -856,6 +868,34 @@ impl Writer<'_> {
             defined: self.definition_objects,
             deep: (self.depth_refusals != c.depth_refusals).then_some(self.defining_symbols.len()),
             tries: earlier.tries + 1,
+            lacked_objects: objects > 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::Affine;
+
+    use super::*;
+
+    /// A definition that fell short of objects first and then only of the anchors of copies keeps the
+    /// room it lacked for objects, but no longer counts as lacking them.
+    #[test]
+    fn a_definition_lacks_what_its_last_attempt_lacked() {
+        let doc = Document::new(100.0, 100.0);
+        let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+        let start = w.charges();
+        w.leave_out(false);
+        let first = w.shortfall(start, None);
+        assert!(first.lacked_objects());
+        let start = w.charges();
+        w.leave_out(true);
+        let second = w.shortfall(start, Some(first));
+        assert!(!second.lacked_objects());
+        assert_eq!((second.objects, second.anchors.is_some()), (first.objects, true));
+        let start = w.charges();
+        w.leave_out(false);
+        assert!(w.shortfall(start, Some(second)).lacked_objects());
     }
 }

@@ -1269,7 +1269,11 @@ fn load_texture(params: &mut Value, cmd: &str) -> Result<()> {
         Value::String(s) if effects::pixel::texture(s).is_some() => {}
         Value::Object(_) => {
             let bytes = fileio::source(v, cmd)?.bytes;
-            *v = json!(fileio::texture_image(&bytes).map_err(|e| bad(cmd, format!("textureImage: {e}")))?);
+            let texture = fileio::texture_image(&bytes).map_err(|e| match e {
+                EngineError::Cancelled => e,
+                e => bad(cmd, format!("textureImage: {e}")),
+            })?;
+            *v = json!(texture);
             if pick {
                 params["texture"] = json!(effects::pixel::LOADED);
             }
@@ -1437,7 +1441,8 @@ fn check_envelope_outlines(d: &Document, n: &Node, parent_knockout: bool) {
 /// resolution or a Rasterize effect's finer one, with whether they all paint below it (shadows
 /// and outer glows: the image then holds just them, and paints with their blend mode when they
 /// all use one). A group's or layer's image leaves out its members' raster effects, which are
-/// expanded with them. `None` when it has none.
+/// expanded with them, but its shadows and glows fall from what those effects paint too. `None`
+/// when it has none.
 /// `Err` when that image would take `budget` past its limits: the object then stays as it is.
 fn raster_image(d: &mut Document, n: &Node, row: usize, budget: &mut RasterBudget) -> std::result::Result<Option<(Node, bool)>, OverBudget> {
     let fx = rasterfx::raster_fx_below(n, row);

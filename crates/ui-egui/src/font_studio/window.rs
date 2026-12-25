@@ -1,10 +1,11 @@
 //! What the Create Font window shows: the preview and its sample, the settings on tabs, and the check and export row.
 
 use craft::behavior::IconId;
+use craft::theme::TypeRole;
 use craft::theme::variant::{Emphasis, Variant};
 use craft::ui::buttons::{IconButton, SplitButton};
 use craft::ui::contract::{FieldLayout, Gap, PopupKind, Trigger};
-use craft::ui::display::Text;
+use craft::ui::display::Shade;
 use craft::ui::layout::RowAlign;
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::IconSpec;
@@ -41,6 +42,10 @@ const EXPORTS: [&str; 11] = ["ttf", "otf", "woff", "woff2", "svg", "ufoz", "png"
 /// The width of the contents under which the preview is lower and the install status takes a line above the buttons.
 pub(super) const NARROW: f32 = 480.;
 
+/// The width of the contents when the window opens, or the room the app's window has for them: more than [`NARROW`], also
+/// beside a scroll bar.
+pub(super) const OPENING: f32 = NARROW + 20.;
+
 /// The lines the sample field grows to before it scrolls.
 const SAMPLE_LINES: usize = 3;
 
@@ -52,13 +57,16 @@ pub(crate) struct View {
     pub(crate) tab: Tab,
     /// Whether the last frame showed a choice for a font being imported.
     choosing: bool,
+    /// Whether the import choices still have to scroll into view.
+    reveal_choices: bool,
 }
 
 impl View {
     /// Shows the tab with the import choices when one starts to wait for an answer.
     pub(super) fn follow_import(&mut self, choosing: bool) {
-        if choosing && !std::mem::replace(&mut self.choosing, choosing) {
+        if choosing && !self.choosing {
             self.tab = Tab::Glyphs;
+            self.reveal_choices = true;
         }
         self.choosing = choosing;
     }
@@ -144,8 +152,38 @@ pub(super) struct Contents<'a> {
     pub(super) asked: Asked,
 }
 
+/// Shows `add` in `scroll`, a view as wide as `ui`, with the scroll bar in the dialog's padding beside it. The bar covers
+/// neither the last letters of the grid nor a button, and the settings keep their width whether or not it shows.
+/// `fill` keeps the view as high as it may be where the settings are shorter.
+fn scroll_beside_bar(ui: &mut egui::Ui, scroll: egui::ScrollArea, fill: bool, add: impl FnOnce(&mut egui::Ui)) -> Scrolled {
+    let bar = ui.spacing().scroll;
+    let room = bar.bar_inner_margin + bar.bar_width + bar.bar_outer_margin;
+    let (body, clip) = (ui.available_rect_before_wrap(), ui.clip_rect());
+    let mut view = body;
+    if ui.style().right_to_left {
+        view.min.x -= room;
+    } else {
+        view.max.x += room;
+    }
+    // The view takes in the bar, so that the wheel scrolls over it too. The dialog clips its body at the settings' edges.
+    let mut beside = ui.new_child(egui::UiBuilder::new().max_rect(view));
+    beside.set_clip_rect(clip.expand2(egui::vec2(room, 0.)));
+    let shown = scroll.auto_shrink([false, !fill]).show(&mut beside, |ui| {
+        let place = egui::Rect::from_x_y_ranges(body.x_range(), ui.max_rect().y_range());
+        let settings = ui.scope_builder(egui::UiBuilder::new().max_rect(place), |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(clip));
+            add(ui);
+        });
+        settings.response.rect.width()
+    });
+    let content = egui::vec2(shown.inner, shown.content_size.y);
+    // Beside the settings, the bar takes no room from the dialog.
+    ui.advance_cursor_after_rect(egui::Rect::from_min_size(body.min, egui::vec2(content.x, shown.inner_rect.height())));
+    Scrolled { content, inner: shown.inner_rect }
+}
+
 /// Whether this pass draws, and does not only measure.
-fn painted(ui: &egui::Ui) -> bool {
+pub(super) fn painted(ui: &egui::Ui) -> bool {
     !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx())
 }
 
@@ -177,11 +215,10 @@ impl Contents<'_> {
         let scroll = egui::ScrollArea::vertical();
         let scrolled = if self.st.is_none() {
             let scroll = scroll.id_salt("create-font-body").max_height(room).min_scrolled_height(room.min(64.));
-            let shown = scroll.show(ui, |ui| {
+            scroll_beside_bar(ui, scroll, false, |ui| {
                 self.region(ui, "import", Self::no_drawing);
                 reveal_focused(ui, &mut self.s.reveal);
-            });
-            Scrolled { content: shown.content_size, inner: shown.inner_rect }
+            })
         } else if !painted || self.s.parts.scroll_together(room, gap) {
             let scroll = scroll.id_salt("create-font-body").max_height(room).min_scrolled_height(room.min(64.));
             if painted && self.s.parts.grew {
@@ -189,27 +226,26 @@ impl Contents<'_> {
                 // control in use.
                 self.s.reveal = ui.memory(|memory| memory.focused()).map(|id| super::FocusReveal { id, last_attempt: None });
             }
-            let shown = scroll.show(ui, |ui| {
+            scroll_beside_bar(ui, scroll, false, |ui| {
                 parts.header = self.region(ui, "header", |contents, ui| contents.header(ui, true));
                 parts.content = self.tab(ui);
                 parts.footer = self.region(ui, "footer", |contents, ui| contents.footer(ui, true));
                 reveal_focused(ui, &mut self.s.reveal);
-            });
-            Scrolled { content: shown.content_size, inner: shown.inner_rect }
+            })
         } else {
             parts.pinned = true;
             parts.header = self.region(ui, "header", |contents, ui| contents.header(ui, false));
             let room = (bottom - ui.cursor().top() - self.s.parts.footer - gap).max(0.);
             // The view keeps its height where the settings are shorter, so the footer stays at the window's bottom.
-            let scroll = scroll.id_salt(("create-font-settings", self.tab_name())).auto_shrink([true, false]);
-            let shown = scroll.max_height(room).min_scrolled_height(room.min(64.)).show(ui, |ui| {
+            let scroll = scroll.id_salt(("create-font-settings", self.tab_name())).max_height(room).min_scrolled_height(room.min(64.));
+            let scrolled = scroll_beside_bar(ui, scroll, true, |ui| {
                 parts.content = self.tab(ui);
                 reveal_focused(ui, &mut self.s.reveal);
             });
             parts.footer = self.region(ui, "footer", |contents, ui| contents.footer(ui, false));
             let last = self.s.parts;
             parts.grew = last.pinned && parts.header + parts.content + parts.footer > last.header + last.content + last.footer + 1.;
-            Scrolled { content: shown.content_size, inner: shown.inner_rect }
+            scrolled
         };
         if painted && parts != self.s.parts {
             self.s.parts = parts;
@@ -241,7 +277,8 @@ impl Contents<'_> {
 
     /// Create Font without a drawing: how to start, and the import of a font's outlines.
     fn no_drawing(&mut self, ui: &mut egui::Ui) {
-        Text::new(self.tr("Open a drawing with one artboard for each glyph, or import the outlines of a font.")).show(ui);
+        self.import_choices(ui);
+        self.first_letter(ui);
         self.import(ui);
         self.panel_error(ui, true);
         self.messages(ui, true);
@@ -265,7 +302,7 @@ impl Contents<'_> {
         if self.manual_preview && Button::new(self.tr("Preview")).show(ui).clicked() {
             self.asked.preview = true;
         }
-        self.preview_error(ui);
+        self.preview_note(ui);
         self.tabs(ui);
     }
 
@@ -295,12 +332,15 @@ impl Contents<'_> {
     }
 
     /// Shows why the settings could not be drawn; the last picture stays in the well. Where the preview waits for its
-    /// button, an error shows only for the settings it was drawn with.
-    fn preview_error(&self, ui: &mut egui::Ui) {
+    /// button, an error shows only for the settings it was drawn with. Without an error, says which letters of the picture
+    /// are not drawn yet.
+    fn preview_note(&self, ui: &mut egui::Ui) {
         let live = &self.s.live;
         if let Some(error) = live.error.as_ref().filter(|_| live.settled || !self.manual_preview) {
             let notice = Notice::new(Tone::Neutral, error_text(self.lang, error)).layout(NoticeLayout::Inline);
             notice.announce(Politeness::Polite).show(ui);
+        } else if let Some(undrawn) = live.shown.as_ref().and_then(|picture| picture.undrawn.as_ref()) {
+            Text::new(undrawn.text(self.lang)).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
         }
     }
 
@@ -340,17 +380,24 @@ impl Contents<'_> {
         })
     }
 
-    /// The Glyphs tab: the family, and the characters its artboards draw. → whether a setting changed.
+    /// The Glyphs tab: the letters of the font, its family, and the characters its artboards draw. → whether a setting
+    /// changed.
     fn glyphs(&mut self, ui: &mut egui::Ui, st: &vectorcraft_engine::DocState) -> bool {
         let lang = self.lang;
         let tr = |text: &'static str| crate::i18n::tr(lang, text);
-        Text::new(tr("Use closed paths on one artboard per glyph. The artboard width sets the default advance.")).show(ui);
-        Text::new(tr("Name each artboard A, B, U+0043, etc. or enter the characters in order.")).show(ui);
+        self.import_choices(ui);
+        self.letters(ui, st);
         let mut changed = false;
         let s = &mut *self.s;
-        FieldGroup::new(tr("Glyphs")).show(ui, |ui, _| {
-            changed |= text_row(ui, tr("Family"), &mut s.family);
-            changed |= text_row(ui, tr("Characters"), &mut s.sequence);
+        // A font needs a name, so the section with the field is open until it has one.
+        let unnamed = s.family.trim().is_empty();
+        section_from(ui, tr("Family and characters"), unnamed, |ui| {
+            Text::new(tr("Use closed paths on one artboard per glyph. The artboard width sets the default advance.")).show(ui);
+            Text::new(tr("Name each artboard A, B, U+0043, etc. or enter the characters in order.")).show(ui);
+            FieldGroup::new(tr("Glyphs")).show(ui, |ui, _| {
+                changed |= text_row(ui, tr("Family"), &mut s.family);
+                changed |= text_row(ui, tr("Characters"), &mut s.sequence);
+            });
         });
         self.assign_artboards(ui, st);
         if changed {
@@ -379,14 +426,38 @@ impl Contents<'_> {
         changed
     }
 
-    /// The import of a font's outlines, with the face or character choice a picked font waits for.
+    /// Whether a picked font waits for a face or for characters to import.
+    pub(super) fn choosing(&self) -> bool {
+        self.state.font_import_collection.is_some() || self.state.font_import_coverage.is_some()
+    }
+
+    /// The face or character choice a picked font waits for. A new one scrolls into view.
+    fn import_choices(&mut self, ui: &mut egui::Ui) {
+        if !self.choosing() {
+            return;
+        }
+        let lang = self.lang;
+        let shown = ui.scope(|ui| {
+            if let Some(pending) = self.state.font_import_collection.as_mut() {
+                self.asked.collection = choose_collection_face(ui, pending, lang);
+            }
+            if let Some(pending) = self.state.font_import_coverage.as_mut() {
+                self.asked.coverage = choose_font_characters(ui, pending, lang);
+            }
+        });
+        if painted(ui) && std::mem::take(&mut self.state.font_studio_view.reveal_choices) {
+            self.scroll_to_message(ui, shown.response.rect);
+        }
+    }
+
+    /// The import of a font's outlines by their characters.
     fn import(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
         let tr = |text: &'static str| crate::i18n::tr(lang, text);
-        section_from(ui, tr("Import font outlines"), self.st.is_none(), |ui| {
+        section(ui, tr("Import font outlines"), |ui| {
             let label = tr("Characters to import");
             Text::new(label).show(ui);
-            let choosing = self.state.font_import_collection.is_some() || self.state.font_import_coverage.is_some();
+            let choosing = self.choosing();
             TextField::new(label, Bind::bound(&mut self.s.import_characters)).enabled(!choosing).show(ui);
             if Button::new(tr("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC")).enabled(!choosing).show(ui).clicked() {
                 self.asked.action = Some("import");
@@ -395,12 +466,6 @@ impl Contents<'_> {
                 self.asked.action = Some("browse");
             }
         });
-        if let Some(pending) = self.state.font_import_collection.as_mut() {
-            self.asked.collection = choose_collection_face(ui, pending, lang);
-        }
-        if let Some(pending) = self.state.font_import_coverage.as_mut() {
-            self.asked.coverage = choose_font_characters(ui, pending, lang);
-        }
     }
 
     /// Shows the controls for assigning glyph artboards.
@@ -827,11 +892,22 @@ impl Contents<'_> {
 
     /// The part below the settings: what the last action did, the status of the installed font, and the buttons that
     /// export and install the font, with the other actions in a menu. Where the footer scrolls with the other parts
-    /// (`scrolls`), a new status that the user asked for or has to act on scrolls into view.
+    /// (`scrolls`), a new status that the user asked for or has to act on scrolls into view, and stays in it when the line
+    /// with the mapped characters returns above it with the preview.
     fn footer(&mut self, ui: &mut egui::Ui, scrolls: bool) {
         // The web build has no font store.
         #[cfg(not(target_arch = "wasm32"))]
         let new_status = painted(ui) && scrolls && self.s.show_message.take_if(|message| *message == Message::Installed).is_some();
+        #[cfg(not(target_arch = "wasm32"))]
+        let moved_status = {
+            let drawn = self.manual_preview || self.s.live.settled;
+            if new_status {
+                self.s.status_moves = !drawn;
+            } else if !scrolls || self.s.show_message.is_some() {
+                self.s.status_moves = false;
+            }
+            drawn && painted(ui) && std::mem::take(&mut self.s.status_moves)
+        };
         self.messages(ui, scrolls);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(shown) = self.install.clone() {
@@ -846,7 +922,7 @@ impl Contents<'_> {
                     self.buttons(ui, Some(&shown));
                 });
             }
-            if new_status {
+            if new_status || moved_status {
                 self.scroll_to_message(ui, status);
             }
             return;
@@ -1489,18 +1565,33 @@ mod tests {
         assert!(visible(&panel, "Spacing proof ready."), "the new proof is inside the settings' view");
     }
 
-    /// Without a drawing, the window shows the font import and what to do, and no tab, sample or export.
+    /// The choice a picked font waits for shows above the letters, and scrolls into view from the import below them.
     #[test]
-    fn without_a_drawing_the_window_offers_the_import() {
-        crate::i18n::set_current(crate::i18n::Lang::EN);
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
-        let mut panel = Panel::showing(app, show);
-        panel.room(egui::vec2(800., 1000.)).frame();
-        assert!(panel.shows("Open a drawing with one artboard for each glyph, or import the outlines of a font."));
-        assert!(panel.shows("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC"), "the import is open");
-        assert!(!panel.shows_role("Glyphs", Role::TAB));
-        assert!(!panel.shows("Sample") && !panel.shows("Export TTF"));
+    fn an_import_choice_scrolls_into_view_above_the_letters() -> Result<(), String> {
+        let font = super::super::tests::coverage_fixture("AB")?;
+        let mut panel = studio_with_a_clean_glyph();
+        let picker = crate::tests::picks::scripted_browser(&mut panel.app());
+        panel.exact_window(egui::vec2(800., 700.)).frame();
+        let settle = |panel: &mut Panel| {
+            for _ in 0..5 {
+                panel.advance(1.);
+                panel.frame();
+            }
+        };
+        for control in ["Import font outlines", "Browse font characters"] {
+            panel.focus_role(control, Role::BUTTON);
+            settle(&mut panel);
+            panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+            settle(&mut panel);
+        }
+        assert!(!in_sight(&panel, "Import Letters…"), "the import is below the letters");
+        picker.answer_contents(&[("Browse.ttf", &font)]);
+        file_asks::poll(&mut panel.app());
+        settle(&mut panel);
+        assert!(in_sight(&panel, "Browse.ttf"));
+        assert!(panel.rect("Import selected characters").bottom() <= panel.rect("Letters").top());
+        assert!(!panel.enabled("Import Letters…"), "a second font waits for the answer");
+        Ok(())
     }
 
     /// Selecting art shows the Contextual Task Bar below Create Font in the window order, though the bar opens later.
