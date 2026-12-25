@@ -9367,8 +9367,10 @@ already walks Image Trace. Short agent entry points:
   `xml`). A path with any other extension, or none, is refused before the file is read. The panel menu's Import Data
   Sets… and Load Variable Library… stay.
 - Batch: `action.batch {commands, source?: folder|datasets, folder?, destination?: none|saveAndClose|folder,
-  destinationFolder?, overrideOpen?, overrideSave?, overrideExport?, includeSubdirs?, stopOnError?, errorLogPath?}` plays an
-  action on every file in a folder or every data set (the Actions panel menu's Batch…). Override Save and Override
+  destinationFolder?, overrideOpen?, overrideSave?, overrideExport?, includeSubdirs?, placeInSameDocument?,
+  stopOnError?, errorLogPath?}` plays an action on every file in a folder or every data set (the Actions panel menu's
+  Batch…). `placeInSameDocument: true` puts all the files into one open document
+  ([below](#batch-into-one-document)). Override Save and Override
   Export end the file name of a step with `format` in that `format`, in lower case and without a leading dot, when it
   is one of the format's extensions (`.svg` and `SVG` give `.svg`, `.JPEG` gives `.jpeg`), and otherwise in the
   format's first extension (`png8` gives `.png`, `template` gives `.vctemplate`). A step without `format` keeps the
@@ -15697,7 +15699,7 @@ files or data sets, 8 folder levels, 256 steps. The resolved values captured for
 with the values a replayed entry already holds, have a 32 MiB estimated memory limit across all sources in
 one batch, checked after each step. Exceeding it stops the entire batch with an
 error even with `stopOnError: false`. Source edits or files may already have changed. The failed batch has
-no outer replay entry. `action.batch` refuses `includeSubdirs`, `overrideOpen`,
+no outer replay entry. `action.batch` refuses `includeSubdirs`, `placeInSameDocument`, `overrideOpen`,
 `overrideSave`, `overrideExport` or `stopOnError` given as anything but true or false, such as `"false"`, with
 `` `stopOnError` must be true or false ``, and `source`, `folder`, `destination`, `destinationFolder`,
 `datasetFileNaming`, `errorLogPath` or `label` given as anything but a string with `` `label` must be a string ``, naming the key.
@@ -15776,6 +15778,63 @@ the active artboard.
 {"name":"run_command","arguments":{"command":"object.align","params":{"horizontal":"left","to":"artboard","artboard":1}}}
 {"name":"run_command","arguments":{"command":"object.distribute","params":{"horizontal":"left","to":"artboard","artboard":1}}}
 {"name":"run_command","arguments":{"command":"select.allOnArtboard","params":{"artboard":1}}}
+```
+
+## Batch into one document
+
+`action.batch` with `placeInSameDocument: true` and a folder source puts all the processed files into one open
+document ([Batch options](https://helpx.adobe.com/illustrator/desktop/automate-visualize-data/automate-actions/batch-options.html)).
+In the Batch dialog this is Place Object in Same Document, which shows with a Folder source. While it is on, the
+dialog hides Destination and keeps its choice for later. The page does not cover the rules below, which are
+VectorCraft's own:
+
+- The files go into the document that is active when the batch starts, and it is active again afterwards. The batch
+  is refused before it opens a file when no document is open, or when the layer that takes new art is locked or
+  hidden. It is also refused with `source: "datasets"`, with a `destination` other than `none`, and with an
+  `edit.undoGroup.begin`, `edit.undoGroup.end`, `edit.clearHistory`, `file.revert` or `file.closeAll` step.
+- Each file is opened, the steps play on it, its art is copied, and the file is closed without saving. Its own file
+  changes only when a step saves it. When `destinationFolder` is given, `overrideSave` still points `document.save` and
+  `file.saveAs` steps into it, and `overrideExport` points `document.export`, `document.exportSelection`,
+  `document.exportFont`, `document.exportFontFeatures`, `document.exportFontCollection`, `document.exportFontSpecimen`,
+  `document.exportForScreens` and `assets.export` steps into it. Any other step that writes a file, such as
+  `file.saveCopy` or `document.exportPdf`, keeps its own path. A document that a step opens stays open and is not
+  placed.
+- A file's art becomes one group named after the file, as an editable copy, with the resources it uses. It takes in the
+  art on and beside all the artboards and the artboards' background colors. A layer with its own opacity, blending
+  mode, fills, strokes, effects or opacity mask becomes a group with them inside it. Guides, hidden layers and template
+  layers are left out, those inside groups included. A guide stays in a compound path, which draws it, and in a group
+  or layer that has an effect or a gradient fitted to its bounds, or in an Objects on Path group, so the art looks the
+  same. Threaded type stays threaded, as with `file.place` without `link` and with `links.embed`; a frame that is left
+  out splits its thread, and frames drawn in a font embedded in the file become separate frames that keep their text
+  and font. Such a frame starts a paragraph of its own, so a frame whose text went on from the frame before can show
+  that paragraph's first-line indent and list marker. Type drawn in a font from the Fonts folder next to the file
+  (`loadDocumentFonts`) keeps that font: the document uses it from the folder. When the Fonts folders of two files
+  hold different versions of one font, type that names no version is drawn in the one loaded first, also while the
+  steps play on the later file.
+- The groups go on top of the active layer, in the order of the files. Each one is centered on the document's first
+  artboard, as `file.place` centers art without `at`. They are selected after the batch, also when the last files
+  failed; when no file was placed, the selection stays as the steps left it. Once a step runs Undo or Redo in that
+  document, a group that a step renamed, before or after it, or changed into another kind of object is left out of the
+  selection.
+- All the groups are one undo step named by `label`, together with any edits the steps make to that document. A batch
+  that places nothing and whose steps don't edit that document adds no undo step.
+- A file with no art to place, with art or opacity-mask art that would lie outside the canvas, whose document a step
+  closed, or that opens only as the embedded preview of an Affinity file gives an `error` like any other failed file:
+  `stopOnError` applies to it, and `errorLogPath` logs it. When a step closes the document the files go into, or a
+  script it runs reverts that document, that file gives an error too. The default `stopOnError: true` ends the batch
+  there, and the later files have no rows or log lines. With `stopOnError: false` every later file gives an error as
+  well. The error of a file with no art to place includes the warnings from opening it, such as an external reference
+  that was not found. The files placed before it stay, unless a step closed or reverted the document. When the whole
+  batch ends in an error, such as the replay memory limit, the placed groups are taken back.
+- The file is closed after it is placed or fails, so its row keeps what `document.open` warned of as `warnings`, with a
+  line for each linked file that was not found. After a batch from the dialog, a message lists the first 10 warnings
+  and counts the rest. It leaves out a warning that a listed error already gives.
+
+The row of each placed file gives the group's id as `placed`. A step for a later file that edits the document, such as
+`document.activate` and then `edit.undo`, can take that group away again; the row stays as it was:
+
+```json
+{"name":"run_command","arguments":{"command":"action.batch","params":{"folder":"C:/art/icons","placeInSameDocument":true,"commands":[{"command":"object.unlockAll"}]}}}
 ```
 
 ## Align by Optical Center
