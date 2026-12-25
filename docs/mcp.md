@@ -25257,10 +25257,13 @@ effect outlines each character's fill by that character's own stroke, or a 1 pt 
 the fill does not reach the edge of an area that a wider stroke of the type object gives.
 When a clip group is itself inside a clipping path, its own clipping path gives only a region: the fill and strokes of
 that path do not paint, and Expand does not separate them.
-There is one exception to Distort Pattern Fills, in clipping paths and in other art. A composite print that flattens
-transparency with `advanced.overprints` set to `simulate` keeps the tiles straight in the envelopes inside a symbol's
-art, for an instance that has geometry or raster effects on its fill or stroke and shows type with overprinting
-characters. An envelope around the instance bends its tiles in that print too.
+There is one exception to Distort Pattern Fills, in clipping paths and in other art: the envelopes inside a symbol's
+art, for an instance that has geometry or raster effects on its fill or stroke. The canvas and the exports keep the
+pattern tiles there straight. A composite print that flattens transparency with `advanced.overprints` set to `simulate`
+bends them when the instance shows type with overprinting characters. An envelope around the instance bends its tiles
+on the canvas and in print. A pattern fill whose tiles would take more than 250,000 positions does not bend: it stays
+a pattern fill. EPS, version 7 `.ai`, EMF, WMF and PICT files leave a pattern fill out, in an envelope or not, when the
+part they write takes more than that many positions.
 Type's strokes (its characters'
 and those on its own appearance) don't bend, with Distort Appearance or without: they paint along the bent glyph
 outlines at their own weight, as `.ai` files draw type in an envelope, so a squeezed or stretched envelope keeps them
