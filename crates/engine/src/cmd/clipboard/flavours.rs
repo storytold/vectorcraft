@@ -7,16 +7,18 @@
 //! the system clipboard into the internal clipboard with the `clipboard.import*` commands. These
 //! commands only convert, so agents can drive them headless.
 
+use std::sync::{Arc, Mutex};
+
 use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, ImageObject, Node, NodeId, NodeKind, TextObject};
+use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextObject};
 
 use crate::EngineError;
 
-use super::super::place::pt_per_px;
+use super::super::place::{adopt::leave_planes, pt_per_px};
 use super::super::{fileio, links};
 use super::private::PRIVATE;
-use super::{Clipboard, CommandSpec, Result, Session, always, bad, cmd, f64_or, has_doc, looks_like_svg, point_param, str_param};
+use super::{Clipboard, CommandSpec, ImportStamp, Result, Session, always, bad, cmd, f64_or, has_doc, looks_like_svg, point_param, str_param};
 
 /// Plain text: a type-only copy's text, else the SVG markup (Include SVG Code).
 pub const TEXT: &str = "text/plain";
@@ -54,11 +56,15 @@ pub const OBJECTS: &str = "application/x-craft-objects-v1";
 /// What Paste reads from the system clipboard when it doesn't hold this process's own copy (whose
 /// snapshot Paste takes without a read), best first: a copy another VectorCraft process made
 /// ([`PRIVATE`]), the Craft apps' objects ([`OBJECTS`]), then what other apps copy: vector art
-/// before text, text before bitmaps (word processors offer a picture of copied text too).
+/// before text, text before bitmaps (word processors offer a picture of copied text too). Two or
+/// more rows of cells copied from a spreadsheet are the exception: Paste takes their text
+/// ([`table_before_picture`]) in place of the PDF, EPS or EMF picture beside it.
 #[cfg(feature = "craft-objects")]
 pub const PASTE_ORDER: [&str; 8] = [PRIVATE, OBJECTS, SVG, PDF, EPS, EMF, TEXT, BITMAP];
 /// What Paste reads from the system clipboard when it doesn't hold this process's own copy, best
-/// first: a copy another VectorCraft process made ([`PRIVATE`]), then what other apps copy.
+/// first: a copy another VectorCraft process made ([`PRIVATE`]), then what other apps copy. Two or
+/// more rows of cells copied from a spreadsheet are the exception: Paste takes their text
+/// ([`table_before_picture`]) in place of the PDF, EPS or EMF picture beside it.
 #[cfg(not(feature = "craft-objects"))]
 pub const PASTE_ORDER: [&str; 7] = [PRIVATE, SVG, PDF, EPS, EMF, TEXT, BITMAP];
 /// How many of [`PASTE_ORDER`]'s types, from the first, are [`COPIES`].
@@ -72,6 +78,22 @@ pub const PUBLIC_ORDER: &[&str] = PASTE_ORDER.split_at(COPY_TYPES).1;
 /// The types Paste asks for that a copied CAD drawing or plot file ([`DXF`], [`DWG`], [`HPGL`])
 /// pastes as.
 const VECTOR_ART: [&str; 4] = [SVG, PDF, EPS, EMF];
+
+/// Does Paste take `text` in place of a PDF, EPS or EMF picture beside it: does
+/// `clipboard.importText` paste it as a table of two or more rows? One row of cells, or a line with
+/// a tab in it, leaves the picture. A line break at the end starts no row, nor does one in a cell in
+/// double quotes.
+pub fn table_before_picture(text: &str) -> bool {
+    text.len() <= MAX_TEXT && text.contains('\t') && super::table::parse(&import_lines(text)).is_some_and(|rows| rows.len() >= 2)
+}
+
+/// `text` as `clipboard.importText` reads it: every line break a `\n`, trailing ones dropped.
+fn import_lines(text: &str) -> String {
+    let mut text = text.replace("\r\n", "\n").replace('\r', "\n");
+    text.truncate(text.trim_end_matches('\n').len());
+    text
+}
+
 /// Is `text` only an address (a web page's, an image's, a file's)? A browser's Copy Image puts the
 /// image's address as text next to the picture: then the picture is what Paste takes (#597). An
 /// address alone pastes as text, and nothing is fetched.
@@ -248,7 +270,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load Image into Clipboard",
             [],
             None,
-            "{dataBase64 (PNG, JPEG, GIF, WebP, TIFF, BMP, Targa, PSD, PSB, PCX, Pixar, JPEG 2000, HEIC/HEIF, AVIF (in native builds), JPEG XL or .pcraft bytes), mime?: the type the system clipboard gave (an image/… type; the format is read from the bytes), center?: [x, y]} replace the clipboard with the image, embedded at 100% of its physical size (its resolution, else 72 ppi), centered on `center` (default: the first artboard) → {count, width, height (pt), pixelWidth, pixelHeight}; then run edit.paste. A PNG, JPEG, GIF or WebP image whose pixels can't be read (a file cut short) is an error",
+            "{dataBase64 (PNG, JPEG, GIF, WebP, TIFF, BMP, Targa, PSD, PSB, PCX, Pixar, JPEG 2000, HEIC/HEIF, AVIF (in native builds), JPEG XL or .pcraft bytes), mime?: the type the system clipboard gave (an image/… type; the format is read from the bytes), center?: [x, y]} replace the clipboard with the image, embedded at 100% of its physical size (its resolution, else 72 ppi), centered on `center` (default: the first artboard) → {count, width, height (pt), pixelWidth, pixelHeight, warnings?}; then run edit.paste. Color Settings' policies apply to its pixels, as file.place applies them to an embedded image, for the document it is pasted into. A PNG, JPEG, GIF or WebP image whose pixels can't be read (a file cut short) is an error",
             has_doc,
             import_image
         ),
@@ -524,7 +546,7 @@ impl Session {
     }
 
     /// Replace the clipboard with `clip`, centred on `p`'s `center` (default: the first
-    /// artboard's centre) → the number of objects.
+    /// artboard's centre), under a new [`Clipboard::import`] → the number of objects.
     pub(super) fn load_clipboard(&mut self, mut clip: Clipboard, p: &Value) -> Result<usize> {
         let center = match point_param(p, "center") {
             Some(c) => c,
@@ -537,6 +559,7 @@ impl Session {
             }
         }
         let count = clip.nodes.len();
+        clip.import = ImportStamp::next();
         self.clipboard = clip;
         self.clipboard_copied = false;
         Ok(count)
@@ -578,15 +601,116 @@ fn flavours(s: &mut Session, _: &Value) -> Result<Value> {
 }
 
 /// A bitmap read as `clipboard.importImage` reads its `dataBase64` ([`read_image`]), for
-/// [`Session::import_image_read`].
-pub struct ImageRead(fileio::RasterImage);
+/// [`Session::import_image_read`]. With the file's own image when it was read from bytes, which may
+/// embed a color profile.
+pub struct ImageRead(fileio::RasterImage, Option<Arc<ImportedImage>>);
+
+impl ImageRead {
+    /// The file's own image, when it was read from bytes.
+    pub fn imported(&self) -> Option<&Arc<ImportedImage>> {
+        self.1.as_ref()
+    }
+}
+
+/// A bitmap another app copied, as its file has it, and the images made of it: a paste into a
+/// document with other color settings makes the image again ([`Clipboard::with_policies_of`]).
+pub struct ImportedImage {
+    image: fileio::RasterImage,
+    /// The image `clipboard.importImage` put on the clipboard.
+    read: Arc<TakenImage>,
+    /// The image made last for a paste into a document with other color settings.
+    latest: Mutex<Option<Arc<TakenImage>>>,
+}
+
+/// The image of a bitmap as Color Settings' policies take it into a document.
+struct TakenImage {
+    policies: fileio::ImagePolicies,
+    key: String,
+    blob: ImageBlob,
+    /// What the image leaves out or the policies warn of.
+    warnings: Vec<String>,
+}
+
+/// What makes the image of a paste ahead of it ([`ImportedImage::work`]).
+pub type ImageWork = Box<dyn FnOnce() -> Result<()> + Send>;
+
+impl ImportedImage {
+    /// What makes the image a paste into `d` brings, to run on any thread ahead of that paste, which
+    /// then finds it made. `None` when it is made already, and when it is the file's own.
+    pub fn work(self: &Arc<Self>, d: &Document) -> Option<ImageWork> {
+        let policies = fileio::ImagePolicies::of(d);
+        if self.made(&policies).is_some() || !policies.rewrites(&self.image.blob) {
+            return None;
+        }
+        let imported = self.clone();
+        Some(Box::new(move || imported.taken(policies).map(drop)))
+    }
+
+    /// The image as `policies` take it, when it is made already.
+    fn made(&self, policies: &fileio::ImagePolicies) -> Option<Arc<TakenImage>> {
+        let latest = self.latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        [Some(&self.read), latest.as_ref()].into_iter().flatten().find(|t| !t.policies.differ_from(policies)).cloned()
+    }
+
+    /// The image as `policies` take it. An error when the work is canceled.
+    fn taken(&self, policies: fileio::ImagePolicies) -> Result<Arc<TakenImage>> {
+        if let Some(made) = self.made(&policies) {
+            return Ok(made);
+        }
+        let (img, note) = policies.embedded(self.image.clone())?;
+        let warnings = img.note.into_iter().chain(note).collect();
+        let taken = Arc::new(TakenImage { policies, key: img.key, blob: img.blob, warnings });
+        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(taken.clone());
+        Ok(taken)
+    }
+}
+
+impl PartialEq for ImportedImage {
+    /// The key names the image's bytes.
+    fn eq(&self, other: &Self) -> bool {
+        self.image.key == other.image.key
+    }
+}
+
+impl std::fmt::Debug for ImportedImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportedImage").field("image", &self.image.key).finish()
+    }
+}
 
 /// Read `bytes` as `clipboard.importImage` reads its `dataBase64`, on any thread: the formats it
-/// stores as PNG are decoded and encoded here.
+/// stores as PNG are decoded and encoded here, and Color Settings' policies apply through the color
+/// settings of the document in front ([`fileio::ImagePolicies`]).
 pub fn read_image(bytes: &[u8]) -> Result<ImageRead> {
-    let mut img = fileio::raster_image(bytes).map_err(|e| bad("clipboard.importImage", e.to_string()))?;
+    let image = fileio::raster_image(bytes).map_err(|e| bad("clipboard.importImage", e.to_string()))?;
+    let policies = fileio::ImagePolicies::with(vectorcraft_color::cms::active());
+    let (mut img, note) = policies.embedded(image.clone())?;
     img.blob = links::readable_and_kept(img.blob, links::kept_unread(bytes), false).map_err(|e| bad("clipboard.importImage", e.to_string()))?;
-    Ok(ImageRead(img))
+    let warnings = image.note.clone().into_iter().chain(note).collect();
+    let read = Arc::new(TakenImage { policies, key: img.key.clone(), blob: img.blob.clone(), warnings });
+    Ok(ImageRead(img, Some(Arc::new(ImportedImage { image, read, latest: Mutex::default() }))))
+}
+
+impl Clipboard {
+    /// The clipboard as a paste into `d` brings it, `None` when that is as it is: a bitmap another
+    /// app copied ([`Self::imported`]) follows Color Settings' policies for `d`'s color settings.
+    /// With what the image leaves out or could not be changed to.
+    pub(crate) fn with_policies_of(&self, d: &Document) -> Result<(Option<Self>, Vec<String>)> {
+        let Some(imported) = &self.imported else { return Ok((None, vec![])) };
+        let taken = imported.taken(fileio::ImagePolicies::of(d))?;
+        let warnings = taken.warnings.clone();
+        if self.images.contains_key(&taken.key) {
+            return Ok((None, warnings));
+        }
+        let mut clip = self.clone();
+        for n in &mut clip.nodes {
+            if let NodeKind::Image(im) = &mut n.kind {
+                im.key.clone_from(&taken.key);
+            }
+        }
+        clip.images = [(taken.key.clone(), taken.blob.clone())].into();
+        Ok((Some(clip), warnings))
+    }
 }
 
 /// [`read_image`] for a bitmap another app put on the clipboard as decoded pixels, on any thread:
@@ -600,7 +724,7 @@ pub fn read_pixels(img: image::RgbaImage) -> Result<ImageRead> {
     let read = fileio::pixels_png(&img).map_err(|e| bad("clipboard.importImage", e.to_string()))?;
     // Refused pixels are not held anywhere else, so the store's budget stays the only one.
     let _kept = vectorcraft_render::keep_decoded_image(&read.blob, img);
-    Ok(ImageRead(read))
+    Ok(ImageRead(read, None))
 }
 
 impl Session {
@@ -619,7 +743,7 @@ fn import_image(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(m) = str_param(p, "mime").filter(|m| !m.starts_with("image/") || *m == SVG) {
         return Err(bad(C, format!("`{m}` isn't a bitmap: use clipboard.importSvg, importPdf or importText")));
     }
-    let ImageRead(img) = match s.image_hand_off.take() {
+    let ImageRead(img, imported) = match s.image_hand_off.take() {
         Some(read) => read,
         None => read_image(&data_param(p, C)?)?,
     };
@@ -636,8 +760,14 @@ fn import_image(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut clip = Clipboard { nodes: vec![Node::new(NodeId(1), NodeKind::Image(Box::new(image)))], ..Default::default() };
     clip.images.insert(img.key, img.blob);
+    let warnings = imported.as_ref().map(|i| i.read.warnings.clone()).unwrap_or_default();
+    clip.imported = imported;
     let count = s.load_clipboard(clip, p)?;
-    Ok(json!({ "count": count, "width": w as f64 * sx, "height": h as f64 * sy, "pixelWidth": w, "pixelHeight": h }))
+    let mut out = json!({ "count": count, "width": w as f64 * sx, "height": h as f64 * sy, "pixelWidth": w, "pixelHeight": h });
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
+    }
+    Ok(out)
 }
 
 fn import_text(s: &mut Session, p: &Value) -> Result<Value> {
@@ -646,8 +776,8 @@ fn import_text(s: &mut Session, p: &Value) -> Result<Value> {
     if raw.len() > MAX_TEXT {
         return Err(bad(C, format!("the text is over {} MB", MAX_TEXT >> 20)));
     }
-    let text = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let text = text.trim_end_matches('\n');
+    let text = import_lines(raw);
+    let text = text.as_str();
     if text.trim().is_empty() {
         return Err(bad(C, "the text is empty"));
     }
@@ -730,8 +860,8 @@ fn import_picture(s: &mut Session, p: &Value, cmd: &str, name: &str, bytes: &[u8
 }
 
 /// Replace the clipboard with every object of `loaded`, a file read as `document.open` reads it
-/// (command `cmd`) when the fonts had count `fonts`. The layers are left out, and the objects of a
-/// hidden layer come in hidden.
+/// (command `cmd`) when the fonts had count `fonts`. The layers and the perspective grid are left
+/// out: the objects of a hidden layer come in hidden, and those on a plane of the grid on none.
 fn import_loaded(s: &mut Session, p: &Value, cmd: &str, mut loaded: fileio::Loaded, fonts: u64) -> Result<Value> {
     loaded.doc.drop_edit_modes();
     for note in Clipboard::measure_read(&mut loaded.doc, fonts) {
@@ -744,7 +874,8 @@ fn import_loaded(s: &mut Session, p: &Value, cmd: &str, mut loaded: fileio::Load
             std::sync::Arc::make_mut(object).visible = false;
         }
     }
-    let clip = Clipboard::from_document(&loaded.doc);
+    let mut clip = Clipboard::from_document(&loaded.doc);
+    leave_planes(&mut clip.nodes);
     if clip.is_empty() {
         return Err(bad(cmd, "the picture has no objects"));
     }
