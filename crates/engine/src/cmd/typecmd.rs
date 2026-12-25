@@ -1972,7 +1972,7 @@ pub(crate) fn replace_on_path(t: &mut TextObject, path: &craft_geom::PathData) -
 /// with no length takes the other side's scale, so a gradient fitted to a line stays fitted.
 fn area_frame_affine(old: &craft_geom::PathData, new: &craft_geom::PathData) -> Option<Affine> {
     let (a, b) = (old.bounds()?, new.bounds()?);
-    let scale = |old: f64, new: f64| (old > 1e-9).then(|| new / old);
+    let scale = |old: f64, new: f64| (old > 1e-9).then_some(new / old);
     let (sx, sy) = (scale(a.width(), b.width()), scale(a.height(), b.height()));
     let xf = Affine::translate(b.origin().to_vec2())
         * Affine::scale_non_uniform(sx.or(sy).unwrap_or(1.0), sy.or(sx).unwrap_or(1.0))
