@@ -1712,7 +1712,8 @@ mod tests {
                 let mut piece = (**piece).clone();
                 move_warp_piece(&mut piece, &next);
                 let got = warp_piece_corners(&piece).unwrap();
-                assert!(got.iter().zip(want).all(|(p, q)| p.distance(q) < 1e-6), "{cells} cells, piece {at}: {got:?} {want:?}");
+                let off = [0, 1, 2].map(|i| got[i].distance(want[i])).into_iter().fold(0.0, f64::max);
+                assert!(off < 1e-6, "{cells} cells, piece {at}: {got:?} {want:?}");
             }
         }
     }
