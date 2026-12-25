@@ -349,6 +349,26 @@ fn each_copys_shadow_on_a_group_expands_as_the_canvas_draws_it() {
     }
 }
 
+/// A group's shadow falls from its member's shadow too, and Expand Appearance keeps that part: the
+/// square (20..40) has its shadow 20 pt to its right, and the group's shadow is 15 pt below both.
+#[test]
+fn a_groups_shadow_falls_from_its_members_shadow_when_expanded() {
+    let green = |x: f64, y: f64| json!({"x": x, "y": y, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+    let mut s = session();
+    run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 20, "height": 20}));
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": green(20.0, 0.0)}));
+    let id = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": green(0.0, 15.0), "ids": [id], "item": null}));
+    let before = render(&s);
+    assert_eq!(before.pixel(50, 47), [0, 255, 0, 255], "the shadow of the member's shadow");
+    run(&mut s, "effect.expandAppearance", json!({"ids": [id]}));
+    let after = render(&s);
+    let diff = differing(&before, &after, 64);
+    assert_eq!(diff, 0, "{diff} pixels differ");
+}
+
 /// Each copy of the Transform effect of a group, a symbol instance or an image draws the shadow of
 /// the object's own fill under itself, moved and scaled with it, and Expand Appearance keeps those
 /// shadows. The square (20..40) has its shadow 20 pt to its right. Its copy scaled 200 % and moved

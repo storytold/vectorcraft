@@ -550,9 +550,11 @@ fn a_side_keeps_its_gradient_under_art_that_draws_nothing() {
             let params = if wall { on_wall(symbol) } else { on_side(symbol) };
             run(&mut s, "effect.setParams", json!({"index": 0, "params": params}));
             // One color lies under art that shows. The gradient has a different one along the side.
+            // The picture of a wall in a gradient is one pixel high: the wall is a line in the art.
             let picture = image::load_from_memory(&side_picture(&s, asset)).unwrap().to_rgba8();
-            let start = picture.get_pixel(2, 1);
-            let one_color = (2..picture.width() - 2).all(|x| picture.get_pixel(x, 1) == start);
+            let y = 1.min(picture.height() - 1);
+            let start = picture.get_pixel(2, y);
+            let one_color = (2..picture.width() - 2).all(|x| picture.get_pixel(x, y) == start);
             assert_eq!(one_color, shows, "{params}");
         }
     }
