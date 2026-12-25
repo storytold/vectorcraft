@@ -24,7 +24,7 @@ pub use classic::{CLASSIC_EXTRUDE, CLASSIC_ROTATE, ROTATE_SURFACES, SHADING_COLO
 
 pub(crate) mod bent_type;
 mod source;
-pub(crate) use source::{resolve, resolve_for, resolves_live, without_instance_pathfinder};
+pub(crate) use source::{placing_work, resolve, resolve_for, resolves_live, without_instance_pathfinder};
 
 pub(crate) mod graphics;
 pub use graphics::map_art::{

@@ -659,36 +659,48 @@ impl Resolver<'_> {
     }
 }
 
-/// The anchors of every path in the symbol art `art`, with those in the art of the opacity masks that
-/// placing it moves ([`MaskScope::moves`]). An unlinked mask stays where it is, and every instance
-/// shares its art.
+/// The anchors of every object in the symbol art `art` ([`Node::own_anchors`]), with those in the art of
+/// the opacity masks that placing it moves ([`MaskScope::moves`]). An unlinked mask stays where it is,
+/// and every instance shares its art.
 fn anchors_to_place(art: &Node) -> usize {
-    anchors_within(art, MaskScope::default(), &mut |_| false)
+    sum_within(art, MaskScope::default(), &mut |_| false, &Node::own_anchors)
 }
 
-/// The anchors of every path in `made`, the copies that a live object made, with those in the art of
+/// The steps of 3D geometry one object counts as when a Transform effect moves or copies it, as many
+/// as a face.
+const OBJECT_WORK: usize = 32;
+
+/// The steps of 3D geometry ([`spend_geometry_work`]) that moving or copying `n` once with a Transform
+/// effect counts as: its objects and their anchors, with those in the art of the opacity masks that
+/// move with it, as [`anchors_to_place`] takes them.
+pub(crate) fn placing_work(n: &Node) -> usize {
+    let work = |c: &Node| c.own_anchors().saturating_mul(ANCHOR_WORK).saturating_add(OBJECT_WORK);
+    sum_within(n, MaskScope::default(), &mut |_| false, &work)
+}
+
+/// The anchors of every object in `made`, the copies that a live object made, with those in the art of
 /// their opacity masks. The copies of a repeat each hold the art of an unlinked mask, which counts for
 /// each; art that copies share counts once.
 fn anchors_of(made: &[Arc<Node>]) -> usize {
     let mut seen = HashSet::new();
     let mut first = |art: &Arc<Node>| seen.insert(Arc::as_ptr(art));
-    made.iter().fold(0, |sum, n| sum.saturating_add(anchors_within(n, MaskScope::default(), &mut first)))
+    made.iter().fold(0, |sum, n| sum.saturating_add(sum_within(n, MaskScope::default(), &mut first, &Node::own_anchors)))
 }
 
-/// The anchors of every path in `n`, which is in the scope `outer`, with those in the art of its
-/// opacity masks: the masks that move with it, and the others whose art `unlinked` takes.
-fn anchors_within(n: &Node, outer: MaskScope, unlinked: &mut dyn FnMut(&Arc<Node>) -> bool) -> usize {
+/// What `each` gives for every object in `n`, which is in the scope `outer`, and in the art of its
+/// opacity masks, together: the masks that move with it, and the others whose art `unlinked` takes.
+fn sum_within(n: &Node, outer: MaskScope, unlinked: &mut dyn FnMut(&Arc<Node>) -> bool, each: &dyn Fn(&Node) -> usize) -> usize {
     let scope = outer.at(n);
-    let mut anchors = n.path_data().map_or(0, PathData::anchor_count);
+    let mut sum = each(n);
     if let Some(m) = &n.extras().mask
         && (scope.moves(m) || unlinked(&m.art))
     {
-        anchors = anchors.saturating_add(anchors_within(&m.art, scope.mask_art(), unlinked));
+        sum = sum.saturating_add(sum_within(&m.art, scope.mask_art(), unlinked, each));
     }
     for c in n.children().into_iter().flatten() {
-        anchors = anchors.saturating_add(anchors_within(c, scope, unlinked));
+        sum = sum.saturating_add(sum_within(c, scope, unlinked, each));
     }
-    anchors
+    sum
 }
 
 /// The area clipping path `first` keeps, as the renderer clips by it ([`crate::clip_outline`]): a
