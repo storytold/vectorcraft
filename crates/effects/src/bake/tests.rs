@@ -1785,7 +1785,9 @@ fn instances_drawn_inside_the_art_of_others_count_toward_the_exports_limit() {
             let out = bake_node(&mut d, &n).unwrap_or_else(|| panic!("{what} is baked"));
             COUNTING.set(counting);
             assert!(baked(find(&out, 900)), "{what}: {out:?}");
-            (baked(find(&out, 802)), NESTED_NODES.replace(0))
+            let inner = find(&out, 802);
+            assert!(inner.is_some(), "{what}: the inner instance is gone: {out:?}");
+            (baked(inner), NESTED_NODES.replace(0))
         };
         let (drawn, spent) = counted(0);
         assert!(drawn && spent >= 3, "{what}: {spent} objects of the inner art count");
@@ -1817,7 +1819,9 @@ fn an_instance_that_one_limit_refuses_takes_nothing_from_the_other() {
         let mut group = Node::group(NodeId(950), vec![Arc::new(n.clone())]);
         crate::group::in_symbols(&["Outer".to_string()], || crate::group::members_as_drawn(Some(&d), &mut group));
         COUNTING.set(counting);
-        (baked(find(&group, 802)), NESTED_NODES.replace(0))
+        let member = find(&group, 802);
+        assert!(member.is_some(), "the instance is gone: {group:?}");
+        (baked(member), NESTED_NODES.replace(0))
     };
     let drawn = |spent: u64| drawn_member(&inner, spent);
     assert_eq!(crate::group::with_placed_room(nodes - 1, || drawn(5)), (false, 5), "no room in the group");
