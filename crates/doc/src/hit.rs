@@ -942,24 +942,26 @@ fn evaluated_drawn(symbols: &SymbolBoxes, n: &Node) -> Option<(Rc<Vec<Node>>, Op
     Some((art, reach))
 }
 
-/// Is `n` an object whose art [`drawn`] evaluates: a path or compound path, or a group or layer with
-/// geometry effects or fills and strokes of its own, which paint its members as their effects draw
-/// them?
+/// Is `n` an object whose art [`drawn`] evaluates: a path or compound path, an Intertwine group with
+/// geometry effects of its own, or a group or layer with geometry effects or fills and strokes of
+/// its own, which paint its members as their effects draw them?
 fn evaluates(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Path { guide, .. } => !guide,
         NodeKind::Compound { .. } => true,
         NodeKind::Text(_) => has_own_effects(n) && n.type_path_shape().is_some(),
         NodeKind::Group { .. } | NodeKind::Layer { .. } => !n.appearance.items.is_empty() || has_own_effects(n),
+        NodeKind::Intertwine { .. } => has_own_effects(n),
         _ => false,
     }
 }
 
 /// The art path or compound path `n` draws with its geometry effects ([`drawn`]) in Preview, or
-/// group or layer `n` with geometry effects or fills and strokes of its own: `None` in outline
-/// (`outline`, where the canvas draws no effects), for other objects, and when no geometry effect
-/// changes what it draws. Also `None` for a clip group or layer whose art holds only its clipping
-/// path and that path's strokes, not the art it clips: its members are then tested one by one.
+/// group, layer or Intertwine group `n` with geometry effects of its own, or group or layer `n` with
+/// fills and strokes of its own: `None` in outline (`outline`, where the canvas draws no effects),
+/// for other objects, and when no geometry effect changes what it draws. Also `None` for a clip group
+/// or layer whose art holds only its clipping path and that path's strokes, not the art it clips: its
+/// members are then tested one by one.
 fn drawn_art(symbols: &SymbolBoxes, n: &Node, outline: bool) -> Option<Rc<Vec<Node>>> {
     if outline {
         return None;
@@ -4427,8 +4429,9 @@ fn hit_any(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option
     {
         return None;
     }
-    // A group whose own geometry effects reshape its members hits where that art is drawn.
-    if matches!(n.kind, NodeKind::Group { .. })
+    // A group or Intertwine group whose own geometry effects reshape its members hits where that art
+    // is drawn.
+    if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Intertwine { .. })
         && let Some(art) = drawn_art(symbols, n, opt.outline)
     {
         let _off = DrawnOff::set();

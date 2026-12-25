@@ -59,6 +59,7 @@ pub mod stroke;
 mod stylize;
 pub mod svg_filter;
 pub mod trap;
+mod type_overlap;
 mod type_reach;
 mod util;
 mod warp;
@@ -80,7 +81,7 @@ pub use bake::{
     BakedCopies, GROUP_EFFECTS_LEFT_OUT, REPEATER_UNDISTORTED, StrokeArt, UndistortedCopies, WrittenArt, WrittenLayers, bake_appearance, bake_art,
     bake_copies_again, bake_document, bake_document_placing_symbols, bake_type_appearance, bake_whole_appearance, expand_art, expand_leaf,
     expand_with_undistorted_copies, fresh_ids, fresh_ids_with, group_effects_left_out, holds_distorted_repeater, is_undistorted_group, needs_bake,
-    try_bake_appearance, with_copied_anchor_limit, written_anchors,
+    separate_type_path, settle_object_pieces, take_group_effects, take_live_effects, try_bake_appearance, with_copied_anchor_limit, written_anchors,
 };
 pub use clip::{
     PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paint_effects, clip_paints, expand_clipping,
@@ -94,9 +95,9 @@ pub use distort::{
 pub use drawn::{BrushArt, MAX_LOOKED_AT, art_draws};
 pub use group::{
     OutlineHook, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PathfinderEffectOptions,
-    compound_shape_area, compound_shape_art, cuts_members, draws_effects, evaluate_container, evaluate_container_rows, has_container_appearance,
-    has_pathfinder, is_pathfinder, member_leaves, member_shapes, paints, paints_when_shown, pathfinder_children, pinned_container_appearance,
-    shape_art, takes_part, takes_pathfinder_options, within_budget as pathfinder_within_budget,
+    SharedSymbolArt, compound_shape_area, compound_shape_art, cuts_members, draws_effects, evaluate_container, evaluate_container_rows,
+    has_container_appearance, has_pathfinder, is_pathfinder, member_leaves, member_shapes, paints, paints_when_shown, pathfinder_children,
+    pinned_container_appearance, shape_art, takes_part, takes_pathfinder_options, within_budget as pathfinder_within_budget,
 };
 pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
@@ -120,10 +121,10 @@ pub use reshape::{
     clipping_text_outline, clipping_text_runs, clipping_type_art, copies_carry_raster, drawn_outer_effects, expand_outlined, follows_image_pixels,
     geometry_makes_copies, gives_image_shape, has_copied_row_raster, has_gradient_copies, has_instance_row_raster, has_item_geometry,
     has_painted_effects, has_transform_art, has_transform_copies, has_transform_options, image_paint, instance_as_art, needs_outline, outer_effects,
-    outline_art, outline_text, outline_text_with_complete_graphics, outline_text_with_graphics, outline_text_with_inlines,
-    outline_text_with_instances, paint_type_piece, placed_image_group, project_leaves, project_leaves_reserving, reshape, reshape_type_checked,
-    reshape_type_with_inline_art_checked, reshape_with_complete_inlines, separate_clipping_text_paint, separate_type_clip, try_separate_type_clip,
-    try_separate_type_clip_reserving, unmark_inlines,
+    outline_art, outline_art_with_complete_inlines, outline_text, outline_text_with_complete_graphics, outline_text_with_graphics,
+    outline_text_with_inlines, outline_text_with_instances, paint_type_piece, placed_image_group, project_leaves, project_leaves_reserving, reshape,
+    reshape_type_checked, reshape_type_with_inline_art_checked, reshape_with_complete_inlines, separate_clipping_text_paint, separate_type_clip,
+    try_separate_type_clip, try_separate_type_clip_reserving, unmark_inlines,
 };
 pub use revolve::{
     CLASSIC_REVOLVE, REVOLVE, has_revolve, is_revolve, revolve_art, revolve_art_draft_in, revolve_art_drawn_in, revolve_art_in, revolve_options,
@@ -141,8 +142,9 @@ pub use solids::{
     validate_three_d_at, validate_three_d_at_in, validate_three_d_in, validate_three_d_params, view_options, with_graphic, with_symbol_renamed,
 };
 pub use solids::{
-    GRAPHIC_MAX_OFFSET, GRAPHIC_SCALE_RANGE, GRAPHICS_NOT_TAKEN, SymbolArt, appearance_graphic_symbols, exports_three_d, graphic_fitting_scale,
-    graphic_frame_at, graphic_side_size, graphics_reshaped_after, rename_appearance_graphic_symbol, shown_graphic_symbols,
+    GRAPHIC_MAX_OFFSET, GRAPHIC_SCALE_RANGE, GRAPHICS_NOT_TAKEN, MAX_THREE_D_MEMBERS, SymbolArt, appearance_graphic_symbols, exports_three_d,
+    graphic_fitting_scale, graphic_frame_at, graphic_side_size, graphics_reshaped_after, rename_appearance_graphic_symbol, shown_graphic_symbols,
+    takes_three_d_art,
 };
 pub use solids::{
     MAP_ART, MAP_ART_NOT_TAKEN, MAP_INVISIBLE, MAP_SHADE, MAX_MAP_SURFACE, MAX_MAPS, MAX_REACH_STEPS, MapSurface, MeshMap, SurfaceKind, SurfaceMap,
@@ -151,6 +153,7 @@ pub use solids::{
 pub use stylize::{ScribbleSetting, scribble_setting_id, scribble_settings};
 pub use svg_filter::SVG_FILTER;
 pub use trap::TRAP;
+pub use type_overlap::glyphs_overlap;
 pub use type_reach::{
     ProjectedBounds, clipping_type, glyphs_box, has_bars, past_box, placed_type_reach, type_reach_past, type_reach_within, without_bars,
 };
