@@ -172,7 +172,7 @@ mod tests {
     const PICTURE: &str = "Font preview A";
 
     /// `sample` in a font whose letter A is a rectangle.
-    fn art(sample: &str) -> Result<SampleArt, String> {
+    fn picture(sample: &str) -> Result<live_preview::Picture, String> {
         let mut doc = Document::new(500., 1000.);
         doc.artboards[0].name = "A".into();
         let layer = doc.layers[0].id;
@@ -181,13 +181,14 @@ mod tests {
         let node = Node::path(doc.alloc_id(), letter, Appearance::default_art());
         doc.insert(Some(layer), 0, node).map_err(|error| error.to_string())?;
         let features = Features::default();
-        let letters = collect_with_metrics(&doc, "", 800, false, 50, &features, "")?;
-        SampleArt::new(&export(&letters, "Proof", "", "ttf")?, sample, &letters, &features)
+        let letters = collect_with_metrics(&doc, "", 800, false, 50, &features, "ttf")?;
+        let art = SampleArt::new(&export(&letters, "Proof", "", "ttf")?, sample, &letters, &features)?;
+        Ok(live_preview::Picture::new(art, &letters))
     }
 
     /// The pixels of `sample` drawn in a picture of `size`, row by row.
     fn inked(sample: &str, size: [u32; 2], density: f32, ink: egui::Color32) -> Result<Vec<Vec<egui::Color32>>, String> {
-        let image = draw(&art(sample)?, size, density, ink)?;
+        let image = draw(&picture(sample)?.art, size, density, ink)?;
         assert_eq!(image.size, size.map(|side| side as usize));
         Ok(image.pixels.chunks(image.size[0]).map(<[_]>::to_vec).collect())
     }
@@ -268,7 +269,7 @@ mod tests {
     #[test]
     fn the_sample_is_drawn_on_a_job() -> Result<(), String> {
         let (size, ink) = ([200, 112], egui::Color32::WHITE);
-        let source = Request { sample: live_preview::Picture::new(art("A")?), size, density: 1., ink };
+        let source = Request { sample: picture("A")?, size, density: 1., ink };
         let request = ThumbRequest::exact(200., 1.);
         let job = || match source.render(&PAPER, &request) {
             ThumbRender::Later(job) => job,

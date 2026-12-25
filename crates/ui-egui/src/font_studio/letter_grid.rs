@@ -130,7 +130,7 @@ impl Letters {
 }
 
 /// The characters every font shows in the grid: the letters without accents, then the digits.
-fn basic() -> impl Iterator<Item = char> {
+pub(super) fn basic() -> impl Iterator<Item = char> {
     ["Basic Latin", "Digits"].into_iter().filter_map(builtin_character_set).flat_map(|set| set.chars().collect::<Vec<_>>())
 }
 
@@ -517,6 +517,76 @@ mod tests {
         }
     }
 
+    /// The preview shows the drawn letters while other mapped artboards are empty, and a note names the first letter to draw
+    /// and counts the rest. An export still reports the empty artboard.
+    #[test]
+    fn the_preview_shows_the_letters_drawn_so_far() {
+        let mut panel = window(&["A", "B", "\u{C9}"]);
+        let preview_error = |panel: &Panel| panel.app().ui.font_studio.as_ref().unwrap().live.error.clone();
+        assert_eq!(preview_error(&panel), None);
+        assert!(panel.shows("Font preview A") && panel.shows("1 of 63 letters drawn"), "{:?}", panel.texts());
+        // 62 of the 63 letters are missing: B and 61 others.
+        assert!(!panel.painted("B and 61 more letters are not drawn yet").is_empty(), "{:?}", panel.texts());
+
+        panel.set_text("Sample", "AZ");
+        settle_preview(&mut panel);
+        assert_eq!(preview_error(&panel), None);
+        assert!(panel.shows("Font preview AZ"));
+        assert!(!panel.painted("Z and 61 more letters are not drawn yet").is_empty(), "the letter the sample needs comes first");
+
+        // A browser builds the font at the click. The desktop asks for the file first.
+        let picker = crate::tests::picks::scripted_browser(&mut panel.app());
+        panel.click("Export TTF");
+        panel.frame();
+        assert!(picker.requests().is_empty(), "there is no font to save");
+        assert_eq!(error(&panel), "The artboard for B has no filled shape. Draw a closed path with a fill on it.");
+    }
+
+    /// A drawing in which each artboard has its letter needs no note, also with most of the alphabet missing.
+    #[test]
+    fn no_note_while_each_artboard_has_its_letter() {
+        let mut panel = window(&["A"]);
+        assert!(panel.shows("Font preview A") && !panel.texts().iter().any(|(text, _)| text.contains("not drawn yet")));
+        panel.set_text("Sample", "\u{C9}");
+        settle_preview(&mut panel);
+        assert_eq!(panel.painted("\u{C9} and 61 more letters are not drawn yet").len(), 1, "{:?}", panel.texts());
+    }
+
+    /// A letter typed as a base and an accent is noted as the accented letter that the font has an artboard for.
+    #[test]
+    fn the_note_names_the_letter_an_accent_makes() {
+        let mut panel = window(&["A", "\u{C9}"]);
+        panel.set_text("Sample", "E\u{301}");
+        settle_preview(&mut panel);
+        assert_eq!(panel.painted("\u{C9} and 61 more letters are not drawn yet").len(), 1, "{:?}", panel.texts());
+    }
+
+    /// A scroll bar that appears leaves the window and the settings as wide as they were. In the padding beside them, a drag
+    /// and the wheel scroll the settings.
+    #[test]
+    fn the_scroll_bar_stands_beside_the_settings() {
+        let mut panel = window(&["A"]);
+        let dialog = |panel: &Panel| panel.rect_role("Create Font", craft::ui::contract::Role::DIALOG);
+        let before = (dialog(&panel).width(), panel.rect("Letter A").width());
+        panel.room(egui::vec2(800., 500.)).frame();
+        for _ in 0..5 {
+            panel.advance(0.1);
+            panel.frame();
+        }
+        let after = (dialog(&panel).width(), panel.rect("Letter A").width());
+        assert!((after.0 - before.0).abs() < 0.5 && (after.1 - before.1).abs() < 0.5, "{before:?} became {after:?}");
+
+        let (texts, place) = (panel.texts(), dialog(&panel));
+        let bar = egui::pos2(panel.rect("Import Letters…").right() + 9., place.center().y);
+        panel.drag_hold_between(bar, bar + egui::vec2(0., 60.));
+        panel.release();
+        assert_eq!(dialog(&panel), place, "the window stays");
+        let dragged = panel.texts();
+        assert_ne!(dragged, texts, "a drag scrolls the settings");
+        panel.scroll_at(bar, -60.);
+        assert_ne!(panel.texts(), dragged, "the wheel scrolls the settings");
+    }
+
     /// A long family name is cut before the import button beside it.
     #[test]
     fn a_long_family_name_leaves_the_import_button_whole() {
@@ -637,6 +707,24 @@ mod tests {
         };
         let (narrow, wide) = (columns(380.), columns(560.));
         assert!(narrow > 1 && wide > narrow, "{narrow} and {wide} columns");
+    }
+
+    /// In a narrow window whose settings scroll, the last column of letters takes the pointer up to its right edge, which the
+    /// scroll bar does not cover.
+    #[test]
+    fn the_scroll_bar_leaves_the_last_column_free() {
+        let mut panel = window(&["A"]);
+        panel.exact_window(egui::vec2(380., 700.)).frame();
+        settle_preview(&mut panel);
+        let row = panel.rect("Letter A");
+        let (last, tile) = ('B'..='Z')
+            .map(|letter| (letter, panel.rect(&format!("Letter {letter}, not drawn"))))
+            .take_while(|(_, tile)| tile.top() < row.bottom())
+            .last()
+            .unwrap();
+        panel.double_click_at(tile.right_center() - egui::vec2(2., 0.));
+        panel.frame();
+        assert_eq!(active_board(&panel), Some(format!("U+{:04X}", u32::from(last))));
     }
 
     /// Enter and a double click go to the artboard of a letter.
