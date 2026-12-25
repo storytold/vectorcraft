@@ -901,7 +901,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   painted with the texture effects, and Paper Cutouts with six original layered-paper styles, two colored cut edges
   and crisp cast shadows; User Defined; Other Library…; `graphicStyle.libraries`,
   `graphicStyle.addFromLibrary`).
-- **Missing:** on-canvas editing of dynamic symbols beyond fill, stroke, opacity and blend, and reading other apps' changes to dynamic symbol instances from `.ai` files beyond the solid fill and stroke paints, opacity and blend of paths and compound paths and the opacity and blend of groups (another change, and any change to type or to an object after type in the symbol's art, is left out with a note; VectorCraft writes and reads its own entries, #8747); brush interpolation in blends, which switch brushes halfway; the Bristle brush warning above 30 strokes and number keys for its paint opacity; and in the Libraries panel Place Linked, editing text items and dropping them into type, Copy To and Move To another library, editing and renaming graphics, and Add To My Library in New Swatch.
+- **Missing:** on-canvas editing of dynamic symbols beyond fill, stroke, opacity and blend, and reading other apps' changes to dynamic symbol instances from `.ai` files beyond the solid fill and stroke paints, opacity and blend of paths and compound paths and the opacity and blend of groups (another change, and any change to type or to an object after type in the symbol's art, is left out with a note; VectorCraft writes and reads its own entries, #8747); brush interpolation in blends, which switch brushes halfway; the Bristle brush warning above 30 strokes and number keys for its paint opacity; and in the Libraries panel Place Linked, editing text items and dropping them into type, Copy To and Move To another library, and editing and renaming graphics.
 - **Not counted as gaps:** more built-in libraries beyond the twenty-one brush, thirteen graphic-style and twenty-two symbol libraries (original, generated in code, never Adobe's).
 - **Estimate:** 2–12 h (estimated).
 
@@ -948,8 +948,9 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 ## G6 Automation and scripting
 
 - **Missing:** the members of the document object model that still report "not available yet" (`Document.patterns`,
-  `loadAction` and members of the page item, text and layer classes among them); AppleScript and
-  VBScript hosts; the steps with values that no published source explains, of action sets loaded from `.aia` files;
+  `loadAction` and members of the page item, text and layer classes among them); AppleScript
+  beyond documents and running scripts (making objects, setting properties, and the art inside a document), and
+  a VBScript host; the steps with values that no published source explains, of action sets loaded from `.aia` files;
   and Batch's Place Object in Same Document and Log Errors To File. The
   `#engine` script directive (#1183) is not counted as a gap. Scripts have `app`, the open documents, new documents, each document's
   selection, its page items, layers, groups, compound paths and artboards, its text frames with their text ranges and
