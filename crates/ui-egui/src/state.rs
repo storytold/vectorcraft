@@ -1005,6 +1005,10 @@ pub struct UiState {
     /// The identity assigned to the most recently started recording.
     #[serde(skip)]
     pub recording_id: u64,
+    /// The steps the app journaled for files that it wrote itself
+    /// ([`vectorcraft_engine::Session::journal_written`]).
+    #[serde(skip)]
+    pub(crate) written_steps: crate::panels::actions::WrittenSteps,
     /// The name of the action the recording in progress records into, the one New Action made or
     /// the one selected when Begin Recording started it: Stop gives it the recorded steps. None
     /// when Stop adds a new action, as after Begin Recording with no action selected.
@@ -1909,6 +1913,7 @@ impl Default for UiState {
             script_console_selection: Selection::default(),
             recording: None,
             recording_id: 0,
+            written_steps: Default::default(),
             recording_into: None,
             recording_at: None,
             recording_base: None,
