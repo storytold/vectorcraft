@@ -799,8 +799,9 @@ pub fn separate_type_path(doc: &Document, n: &Node) -> Option<Node> {
 /// pieces, loses its visible Pathfinder effects, which would combine those pieces. `clipping` is set
 /// for art that is, or is in, a clipping path of the document; the art that a nested clip group
 /// clips is in none. Bent type ([`vectorcraft_doc::NodeExtras::bent_type`]) becomes the one object its
-/// faces are built from where its own 3D effect builds them, or that of a group around it, in `art` or
-/// around the object of `doc` that `art` has the id of. Its outlines stay apart elsewhere.
+/// faces are built from where its own 3D effect builds them, or that of an object around it
+/// ([`in_faces`]), in `art` or around the object of `doc` that `art` has the id of. Its outlines stay
+/// apart elsewhere.
 pub fn settle_object_pieces(doc: &Document, art: &mut Node, clipping: bool) {
     settle_object_pieces_in(doc, art, clipping, false);
 }

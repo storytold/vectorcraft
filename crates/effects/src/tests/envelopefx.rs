@@ -1200,8 +1200,9 @@ fn a_flat_envelope_keeps_the_faces_of_its_type() {
         // The envelope adds anchors to straight edges, which adds faces but no other hue.
         for (_, paint) in flat.iter().chain(&plain) {
             let Paint::Solid { color, .. } = paint else { panic!("{what}: {paint:?}") };
-            let rgb = color.to_rgb();
-            assert!(rgb.iter().all(|c| *c <= rgb[hue]), "{what}: {rgb:?}");
+            let [r, g, b] = color.to_rgb();
+            let most = [r, g, b][hue];
+            assert!(r <= most && g <= most && b <= most, "{what}: {r} {g} {b}");
         }
     }
 }
