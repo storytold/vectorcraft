@@ -1623,7 +1623,10 @@ impl<'a> Scene<'a> {
             Ok((file, size)) => {
                 let handle = self.handle();
                 self.images.push(ImageDef { name: file.name.clone(), size, handle, reactors: vec![] });
-                self.files.push(file);
+                // Shown through its own profile or the document's, an image can come out the same.
+                if !self.files.iter().any(|f| f.name == file.name) {
+                    self.files.push(file);
+                }
                 Some(self.images.len() - 1)
             }
             Err(e) => {
@@ -1645,7 +1648,9 @@ impl<'a> Scene<'a> {
         if u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
             return Err("an image is too large for DXF and was left out".to_string());
         }
-        let (w, h, mut rgba) = match vectorcraft_render::cmyk_rgba(blob, embedded) {
+        let shown = vectorcraft_render::cmyk_rgba(blob, embedded);
+        let converted = shown.is_some();
+        let (w, h, mut rgba) = match shown {
             Some(shown) => shown,
             None => {
                 let decoded = vectorcraft_doc::decode::decode_stored(&blob.bytes, &Default::default()).map_err(|_| UNDECODED.to_string())?;
@@ -1674,9 +1679,10 @@ impl<'a> Scene<'a> {
             }
         }
         .map_err(|e| format!("an image could not be written: {e}"))?;
-        // The same image shown through its own profile is another file.
-        let own = if embedded { "-profile" } else { "" };
-        Ok((DxfImage { name: format!("{}{own}.{}", blob.content_key(), self.o.raster.extension()), bytes }, size))
+        // A CMYK image's pixels depend on the profile too, so its file is named after what is
+        // written: drawings with different profiles in one folder don't replace each other's.
+        let name = if converted { vectorcraft_doc::links::hash_bytes(&bytes) } else { blob.content_key() };
+        Ok((DxfImage { name: format!("{name}.{}", self.o.raster.extension()), bytes }, size))
     }
 }
 

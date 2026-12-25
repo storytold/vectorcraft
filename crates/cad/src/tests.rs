@@ -2529,7 +2529,8 @@ fn editable_dxf_reports_lobes_on_a_turn_covered_by_an_arrowhead() {
 }
 
 /// The file of a CMYK image has the colors a fill of its inks has. An object that shows through
-/// the image's own profile has a file of its own.
+/// the image's own profile has a file of its own, and so has a drawing with another profile, whose
+/// file would replace this one's in the same folder.
 #[test]
 fn cmyk_images_have_the_colors_the_canvas_shows() {
     use vectorcraft_color::cms;
@@ -2564,5 +2565,9 @@ fn cmyk_images_have_the_colors_the_canvas_shows() {
         let near = |a: &[u8]| a.iter().zip(fill).all(|(a, b)| a.abs_diff(b) <= 2);
         assert!(near(&others[..4]), "{:?}, not {fill:?}", &others[..4]);
         assert!(!near(&own[..4]), "{:?}", &own[..4]);
+        let other = cms::with_active(cms::for_document(None, Some(cms::FOGRA51_CMYK)), || export(&d, &opts(&d)).unwrap());
+        assert_ne!(other.images[0].name, out.images[0].name);
+        // The same export again gives the same names.
+        assert_eq!(export(&d, &opts(&d)).unwrap().images[0].name, out.images[0].name);
     });
 }

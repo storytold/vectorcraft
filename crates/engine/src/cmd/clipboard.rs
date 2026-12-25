@@ -503,6 +503,17 @@ impl Clipboard {
         d
     }
 
+    /// Runs `f` with the profiles the objects were copied with ([`Self::source_profiles`]), so a
+    /// picture of them looks the same whichever document is in front; with the active color
+    /// settings when the clipboard has none.
+    fn in_source_colors<R>(&self, f: impl FnOnce() -> R) -> R {
+        use vectorcraft_color::cms;
+        match &self.source_profiles {
+            Some([rgb, cmyk]) => cms::with_active(cms::for_document(Some(rgb), Some(cmyk)), f),
+            None => f(),
+        }
+    }
+
     /// A standalone document holding the objects and their resources (SVG export).
     pub fn to_document(&self) -> Document {
         let mut d = Document::new(100.0, 100.0);
@@ -656,12 +667,14 @@ impl Clipboard {
         d.svg_size_in_points = self.units == vectorcraft_doc::Unit::Points;
         let d = &*d.without_template_sublayers();
         let d = &*d.with_open_fills_hidden();
-        // SVG has no filters for the Photoshop-style effects: their objects go in as images.
-        let flat = super::rasterfx::flatten_pixel_effects(d);
-        Some(vectorcraft_svg::export(
-            flat.as_ref().unwrap_or(d),
-            &vectorcraft_svg::ExportOptions { artboard: None, object_ids: vectorcraft_svg::ObjectIds::Minimal, ..Default::default() },
-        ))
+        self.in_source_colors(|| {
+            // SVG has no filters for the Photoshop-style effects: their objects go in as images.
+            let flat = super::rasterfx::flatten_pixel_effects(d);
+            Some(vectorcraft_svg::export(
+                flat.as_ref().unwrap_or(d),
+                &vectorcraft_svg::ExportOptions { artboard: None, object_ids: vectorcraft_svg::ObjectIds::Minimal, ..Default::default() },
+            ))
+        })
     }
 }
 

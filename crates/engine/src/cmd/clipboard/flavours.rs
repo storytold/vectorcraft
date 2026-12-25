@@ -316,10 +316,11 @@ impl Clipboard {
     /// [`fileio::encode_with_warnings`] gives); `None` when there are none.
     pub fn png(&self, scale: f64) -> Result<Option<Png>> {
         let Some(b) = self.bounds().filter(|b| b.width() > 0.0 && b.height() > 0.0) else { return Ok(None) };
-        self.png_over(b, scale).map(Some)
+        self.in_source_colors(|| self.png_over(b, scale)).map(Some)
     }
 
-    /// A PNG of the objects over `b` at `scale` pixels per point, as [`Self::png`].
+    /// A PNG of the objects over `b` at `scale` pixels per point, as [`Self::png`] but in the active
+    /// color settings: those of the payload when it is a fallback in one.
     pub(super) fn png_over(&self, b: craft_geom::Rect, scale: f64) -> Result<Png> {
         const C: &str = "clipboard.exportPng";
         let doc = fileio::with_single_artboard(self.picture_document(), b, "Clipboard");
@@ -332,14 +333,14 @@ impl Clipboard {
     /// warnings); `None` when there are none.
     pub fn pdf(&self) -> Result<Option<(Vec<u8>, Vec<String>)>> {
         let Some((doc, _)) = self.cropped() else { return Ok(None) };
-        fileio::encode_with_warnings(&doc, "pdf", &json!({ "preserveEditing": false })).map(Some)
+        self.in_source_colors(|| fileio::encode_with_warnings(&doc, "pdf", &json!({ "preserveEditing": false }))).map(Some)
     }
 
     /// An enhanced metafile (EMF) of the objects, its frame their visual bounds → (bytes, the
     /// encoder's warnings); `None` when there are none.
     pub fn emf(&self) -> Result<Option<(Vec<u8>, Vec<String>)>> {
         let Some((doc, _)) = self.cropped() else { return Ok(None) };
-        fileio::encode_with_warnings(&doc, "emf", &json!({})).map(Some)
+        self.in_source_colors(|| fileio::encode_with_warnings(&doc, "emf", &json!({}))).map(Some)
     }
 
     /// Bytes of the encoded images the objects show (what their SVG embeds as base64).
