@@ -758,12 +758,22 @@ impl Exporter<'_> {
         if self.image_left_out.is_none() || writable(s, Affine::IDENTITY, clip) {
             return false;
         }
-        let shows =
-            |n: &Arc<Node>| self.draws_something(n, self.knockout) && self.painted_box(n).is_some_and(|b| rects_share_area(b.intersect(clip), page));
-        if rest.iter().any(shows) {
+        let reaches = |n: &Node| self.painted_box(n).is_some_and(|b| !self.shown_parts(s, b.intersect(clip).intersect(page)).is_empty());
+        if self.any_drawn(rest, self.knockout, &reaches) {
             self.past_limits(clip, Some(page));
         }
         true
+    }
+
+    /// Whether one of `children` that `reaches` what shows is drawn ([`Self::draws_something`]). Where
+    /// they `knock_out` each other, a clear one counts only above another: the lowest has nothing below
+    /// it to knock out ([`Self::knockout_children`]).
+    fn any_drawn(&self, children: &[Arc<Node>], knock_out: bool, reaches: &dyn Fn(&Node) -> bool) -> bool {
+        if !knock_out {
+            return children.iter().any(|c| self.draws_something(c, false) && reaches(c));
+        }
+        let elements = Node::knockout_elements(children).into_iter().filter(|c| reaches(c));
+        elements.enumerate().any(|(i, c)| (i > 0 || c.opacity > 0.0) && self.draws_something(c, true))
     }
 
     /// Whether some of `n` is drawn: it isn't hidden, clear, unpainted, a guide or a layer that isn't
@@ -781,7 +791,9 @@ impl Exporter<'_> {
             NodeKind::Layer { template, printable, .. } if *template || !(*printable || self.non_printing) => false,
             NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
                 let knock_out = n.knocks_out(knock_out);
-                paints() || children.iter().any(|c| self.draws_something(c, knock_out))
+                // The clipping path of a group is no element of it.
+                let (clip, members) = children.split_at(usize::from(n.clips() && !children.is_empty()));
+                paints() || clip.iter().any(|c| self.draws_something(c, knock_out)) || self.any_drawn(members, knock_out, &|_| true)
             }
             _ => true,
         }
@@ -818,6 +830,10 @@ impl Exporter<'_> {
         match measured.map(|m| m.bounds) {
             Some(Some(b)) if !force && !rects_overlap(b.inflate(1.0, 1.0), page) => return,
             Some(None) if !n.is_container() => return,
+            Some(Some(b)) if self.in_tile_gap(s, b, page) => {
+                self.with_unseen(true, |ex| ex.measured_node(s, n, page, force, measured));
+                return;
+            }
             _ => {}
         }
         self.warn_raster(&n.appearance.effects, || format!("{} objects", n.kind_label().to_lowercase()));
@@ -880,6 +896,28 @@ impl Exporter<'_> {
         for _ in 0..pushes {
             s.pop();
         }
+    }
+
+    /// Whether art of a pattern tile in the box `b` shows only between the parts of the tile that the
+    /// fill shows ([`Exporter::tile_parts`]).
+    #[inline(never)]
+    fn in_tile_gap(&self, s: &Surface, b: Rect, page: Rect) -> bool {
+        !self.unseen_art && !self.tile_parts.is_empty() && self.shown_parts(s, b.intersect(page)).is_empty()
+    }
+
+    /// What shows of the box `b`, in the drawing space of `s`: all of it, or where it is in the
+    /// [`Exporter::tile_parts`]. Parts without an area are left out.
+    #[inline(never)]
+    fn shown_parts(&self, s: &Surface, b: Rect) -> Vec<Rect> {
+        let to_tile = crate::surface::affine(s.page_transform());
+        let mut parts = if self.tile_parts.is_empty() || to_tile.determinant().abs() <= 0.0 {
+            vec![b]
+        } else {
+            let to_art = to_tile.inverse();
+            self.tile_parts.iter().map(|part| to_art.transform_rect_bbox(*part).intersect(b)).collect()
+        };
+        parts.retain(|part| part.x0 < part.x1 && part.y0 < part.y1);
+        parts
     }
 
     /// Draw layer `n` as PDF layer `i`: hidden layers and sublayers are written too (their group
@@ -1428,7 +1466,7 @@ impl Exporter<'_> {
         let (opacity, mode, _) = style;
         if let Paint::Pattern { pattern, xf } = p {
             // The tiles of a clear pattern, or of one off the page, show nothing.
-            let unseen = opacity <= 0.0 || !rects_share_area(area, page);
+            let unseen = opacity <= 0.0 || self.shown_parts(s, area.intersect(page)).is_empty();
             self.with_unseen(unseen, |ex| ex.pattern_area(s, ((geometry, clip), rule), (pattern.as_str(), *xf), (opacity, mode), area, page));
             return true;
         }
@@ -1475,8 +1513,8 @@ impl Exporter<'_> {
             return self.one_paint_pattern(s, clip, (def, PATTERN_NESTED), (opacity, mode), area, page);
         }
         // Opacity mask art shows only in the area, so only what the page shows there matters.
-        let shown = self.image_left_out.is_some().then(|| area.intersect(page));
-        if self.pattern_fill(s, clip, (name, at), (opacity, mode), page, shown) {
+        let shown = self.image_left_out.is_some().then(|| self.shown_parts(s, area.intersect(page)));
+        if self.pattern_fill(s, clip, (name, at), (opacity, mode), page, shown.as_deref()) {
             return;
         }
         if def.exceeds_tile_limit(at, area) {
@@ -1485,7 +1523,7 @@ impl Exporter<'_> {
         let pushes = self.clip_area(s, clip, (opacity, mode), page);
         self.warn("pattern fills with tiles too large for PDF are written as their tiles");
         let tagging = std::mem::take(&mut self.tagging);
-        self.tile_instances(s, def, at, area, shown.as_ref().map(std::slice::from_ref));
+        self.tile_instances(s, def, at, area, shown.as_deref());
         self.tagging = tagging;
         self.tagging.spell_out();
         for _ in 0..pushes {
@@ -1608,7 +1646,8 @@ impl Exporter<'_> {
     }
 
     /// The box round the `shown` parts that object `n` of a tile, placed by `placed`, reaches, in the
-    /// space of `n`. `None` when it reaches none of them.
+    /// space of `n`. `None` when it reaches none of them. What is in `n` between those parts does not
+    /// show ([`Self::in_tile_gap`]).
     #[inline(never)]
     fn tile_page(&self, n: &Node, placed: Affine, shown: &[Rect]) -> Option<Rect> {
         let to_art = placed.inverse();
@@ -1627,7 +1666,7 @@ impl Exporter<'_> {
         (name, at): (&str, Affine),
         (opacity, mode): (f32, BlendMode),
         page: Rect,
-        shown: Option<Rect>,
+        shown: Option<&[Rect]>,
     ) -> bool {
         let Some(paint) = self.tiling(s, name, at, shown) else { return false };
         if mode != BlendMode::Normal {

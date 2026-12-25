@@ -1600,6 +1600,9 @@ fn unwritable_art_in_unclipped_masks_omits_masked_objects() {
     hole.opacity = 0.0;
     let mut knockout = Node::group(NodeId(0), vec![Arc::new(near), Arc::new(hole)]);
     knockout.knockout = vectorcraft_doc::Knockout::On;
+    // The lowest element that shows counts.
+    let mut knockout_clip = clipped.clone();
+    knockout_clip.knockout = vectorcraft_doc::Knockout::On;
     let mut own_fill = far_type(|style| style.fill = Paint::None);
     own_fill.appearance.set_fill(Paint::solid(Color::BLACK));
     let real = PdfOptions::uncompressed();
@@ -1611,6 +1614,7 @@ fn unwritable_art_in_unclipped_masks_omits_masked_objects() {
         ("freeform gradient of opaque points and clear stops", far_freeform(1.0, 0.0), &real),
         ("stroke", wide, &real),
         ("clipping path", clipped, &real),
+        ("clipping path of a knockout group", knockout_clip, &real),
         ("stroke of a clipping path", stroked_clip, &real),
         ("nested mask", nested, &real),
         ("clear path in a knockout group", knockout, &real),
@@ -1671,6 +1675,17 @@ fn unwritable_mask_art_that_shows_nothing_keeps_masked_objects() {
     near_clear.appearance.fill_mut().unwrap().opacity = 0.0;
     let mut clear_member = Node::group(NodeId(0), vec![Arc::new(clip), Arc::new(near_clear)]);
     clear_member.set_clips(true);
+    // The elements of these knockout groups have nothing below them to knock out.
+    let clip = Node::path(NodeId(0), shapes::rectangle(far), Appearance::basic(Paint::None, Paint::None, 0.0));
+    let mut near_lowest = rect_node(Rect::new(10.0, 10.0, 30.0, 30.0), Color::BLACK);
+    near_lowest.opacity = 0.0;
+    let mut clear_element = Node::group(NodeId(0), vec![Arc::new(clip.clone()), Arc::new(near_lowest.clone())]);
+    clear_element.set_clips(true);
+    clear_element.knockout = vectorcraft_doc::Knockout::On;
+    let mut inner = Node::group(NodeId(0), vec![Arc::new(near_lowest)]);
+    inner.knockout = vectorcraft_doc::Knockout::On;
+    let mut clear_inner_element = Node::group(NodeId(0), vec![Arc::new(clip), Arc::new(inner)]);
+    clear_inner_element.set_clips(true);
     // This clipping path can be written, and the art in it lies below it.
     let clip = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
     let clip = Node::path(NodeId(0), clip, Appearance::basic(Paint::None, Paint::None, 0.0));
@@ -1698,6 +1713,8 @@ fn unwritable_mask_art_that_shows_nothing_keeps_masked_objects() {
         ("nested mask in a clear group", clear_masked),
         ("clipping path with nothing in it", clipped_away),
         ("clipping path of clear art", clear_member),
+        ("clipping path of the clear lowest element of a knockout group", clear_element),
+        ("clipping path of a knockout group with a clear lowest element", clear_inner_element),
         ("art outside its clipping path", outside_clip),
         ("art touching the edge of its clipping path", touching),
     ] {
@@ -1748,6 +1765,52 @@ fn unwritable_pattern_and_brush_art_in_masks_counts_where_its_paint_shows() {
     }
 }
 
+/// A brushed stroke in a clear paint counts only when its brush has art of its own, which can have other
+/// colors. One without art, or that the document lacks, draws with the paint.
+#[test]
+fn unwritable_brushed_strokes_in_masks_count_where_their_brush_or_paint_shows() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+    let mut d = doc(100.0, 100.0);
+    let dot = rect_node(Rect::new(0.0, 0.0, 4.0, 4.0), Color::BLACK);
+    let brushes = [
+        Brush { name: "Dots".into(), kind: BrushKind::Scatter(Scatter { art: dot, ..Default::default() }) },
+        Brush { name: "Pen".into(), kind: BrushKind::Calligraphic(Default::default()) },
+        Brush { name: "Hairs".into(), kind: BrushKind::Bristle(Default::default()) },
+    ];
+    vectorcraft_brush::store(&mut d, &brushes);
+    let clear = far_gradient(0.0).appearance.fill_mut().unwrap().paint.clone();
+    let black = Paint::solid(Color::BLACK);
+    let stroked = |shape: Rect, brush: &str, paint: &Paint| {
+        let mut appearance = Appearance::basic(Paint::None, paint.clone(), 1.0);
+        appearance.stroke_mut().unwrap().brush = Some(brush.into());
+        Node::path(NodeId(0), shapes::rectangle(shape), appearance)
+    };
+    let far = Rect::new(-1e10, 0.0, 90.0, 90.0);
+    for (brush, paint, omitted) in [
+        ("Dots", &clear, true),
+        ("Pen", &clear, false),
+        ("Hairs", &clear, false),
+        ("Missing", &clear, false),
+        ("Pen", &black, true),
+        ("Hairs", &black, true),
+        ("Missing", &black, true),
+    ] {
+        // The stroke of a far path, and that of the art of a tile that fills one.
+        let mut d = d.clone();
+        let tile = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let art = vec![Arc::new(stroked(Rect::new(20.0, 20.0, 60.0, 60.0), brush, paint))];
+        d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Tile", art) });
+        let mut tiled = rect_node(far, Color::BLACK);
+        tiled.appearance.set_fill(Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY });
+        for (what, art) in [("path", stroked(far, brush, paint)), ("tile", tiled)] {
+            let (warnings, paths) = mask_report(d.clone(), art, &PdfOptions::uncompressed());
+            let noted = warnings.iter().any(|w| w.contains("art in an opacity mask is too large or too far away"));
+            assert_eq!((noted, paths), (omitted, if omitted { 1 } else { 2 }), "{what} with {brush} in {paint:?}: {warnings:?}");
+        }
+    }
+}
+
 /// A pattern fill in mask art counts where it shows art of its tile: not when that art is clear, and
 /// not for the art in a part of the tile that the fill doesn't show.
 #[test]
@@ -1766,6 +1829,16 @@ fn unwritable_pattern_fills_in_masks_count_where_their_tile_art_shows() {
     let grouped = Node::group(NodeId(0), vec![Arc::new(near.clone()), Arc::new(corner.clone())]);
     let far = Rect::new(-1e10, 0.0, 90.0, 90.0);
     let square = |from: f64, to: f64| Rect::new(from, from, to, to);
+    // This group reaches both ends of the tile, with the far art between them or at one of them.
+    let end = rect_node(square(92.0, 98.0), Color::BLACK);
+    let mut far_end = end.clone();
+    far_end.appearance = far_gradient(1.0).appearance;
+    let spanning = Node::group(NodeId(0), vec![Arc::new(near.clone()), Arc::new(corner.clone()), Arc::new(end)]);
+    let far_ended = Node::group(NodeId(0), vec![Arc::new(near.clone()), Arc::new(far_end)]);
+    // The fill of a square over the whole tile with a pattern of the far art.
+    let mut inner = rect_node(small, Color::BLACK);
+    inner.appearance.set_fill(Paint::Pattern { pattern: "Corner".into(), xf: Affine::IDENTITY });
+    let corner_def = vectorcraft_doc::PatternDef { tile: small, ..vectorcraft_doc::PatternDef::new("Corner", vec![Arc::new(corner.clone())]) };
     for (what, tile, art, moved, filled, omitted) in [
         ("far path of a clear tile", small, vec![clear], 0.0, far, false),
         ("far path of a tile with art", small, vec![near.clone()], 0.0, far, true),
@@ -1774,12 +1847,17 @@ fn unwritable_pattern_fills_in_masks_count_where_their_tile_art_shows() {
         ("part of the tile with the far art", small, vec![corner.clone()], 0.0, square(50.0, 90.0), true),
         ("part of the tile without the far art of a group", small, vec![grouped], 0.0, square(10.0, 30.0), false),
         ("edge of two tiles without the far art", small, vec![corner.clone()], 50.0, square(40.0, 60.0), false),
+        ("edge of two tiles without the far art of a group", small, vec![spanning], 50.0, square(40.0, 60.0), false),
+        ("edge of two tiles with the far art of a group", small, vec![far_ended], 50.0, square(40.0, 60.0), true),
+        ("edge of two tiles without the far art of a pattern in them", small, vec![inner.clone()], 50.0, square(40.0, 60.0), false),
+        ("part of the tile with the far art of a pattern in it", small, vec![inner], 0.0, square(50.0, 90.0), true),
         ("moved tile with the far art", small, vec![corner.clone()], 50.0, square(10.0, 30.0), true),
         ("part of a huge tile without the far art", huge, vec![near.clone(), corner.clone()], 0.0, square(10.0, 30.0), false),
         ("part of a huge tile with the far art", huge, vec![near, corner], 0.0, square(50.0, 90.0), true),
     ] {
         let mut d = doc(100.0, 100.0);
         let art = art.into_iter().map(Arc::new).collect();
+        d.patterns.push(corner_def.clone());
         d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Tile", art) });
         let mut tiled = rect_node(filled, Color::BLACK);
         tiled.appearance.set_fill(Paint::Pattern { pattern: "Tile".into(), xf: Affine::translate((moved, moved)) });

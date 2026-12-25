@@ -63,6 +63,7 @@ impl<'a> Exporter<'a> {
             mask_alphas: HashMap::new(),
             warp_size: None,
             tile_placement: craft_geom::Affine::IDENTITY,
+            tile_parts: vec![],
             brushes: Default::default(),
             brush_plate: doc.brush_plate.as_ref().filter(|plate| !plate.is_postscript()),
             brush_colors: None,

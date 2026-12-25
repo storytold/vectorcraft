@@ -96,6 +96,9 @@ pub(crate) struct Exporter<'a> {
     /// and of the linked file being written, which places the art in it: images are resampled,
     /// distorted images are cut and strokes are outlined for their size under it.
     tile_placement: craft_geom::Affine,
+    /// While the cell of a tiling pattern is drawn in opacity mask art, and the fill shows more than one
+    /// part of it: those parts, in the space of the cell. Empty elsewhere.
+    tile_parts: Vec<craft_geom::Rect>,
     /// Brush definitions resolved as they are used.
     brushes: vectorcraft_brush::BrushLookup,
     /// Separates brush colors after evaluating the stroke, outside opacity masks.

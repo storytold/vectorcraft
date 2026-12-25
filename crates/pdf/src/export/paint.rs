@@ -9,7 +9,7 @@ use super::exporter::{
 use super::nodes::PaintOverprint;
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Color, Exporter, GradientKind, LinearGradient, Paint, Path, RadialGradient, Rect, SepColor,
-    SeparationColorant, SeparationSpace, Shape, Size, SpreadMethod, Stop, Surface, SweepGradient, SymbolBoxes, Vec2, cmyk, krilla, rgb,
+    SeparationColorant, SeparationSpace, Shape, Size, SpreadMethod, Stop, StrokeLayer, Surface, SweepGradient, SymbolBoxes, Vec2, cmyk, krilla, rgb,
 };
 
 /// Most stops a conic gradient's sweep shading holds: past this the PDF writer keeps only some
@@ -553,7 +553,11 @@ impl Exporter<'_> {
         let draws = match p {
             Paint::Gradient(g) if g.gradient.stops.is_empty() && g.gradient.kind != GradientKind::Freeform => false,
             Paint::Pattern { pattern, .. } => {
-                self.doc.pattern(pattern).is_none_or(|def| def.stand_in_draws(&|st| self.brushes.stroke(self.doc, st).is_some()))
+                // A brush without art of its own draws nothing in a clear paint.
+                let brushed = |st: &StrokeLayer| {
+                    self.brushes.stroke(self.doc, st).is_some_and(|brush| brush.has_art() || vectorcraft_doc::coverage::draws_color(&st.paint))
+                };
+                self.doc.pattern(pattern).is_none_or(|def| def.stand_in_draws(&brushed))
             }
             _ => vectorcraft_doc::coverage::draws_color(p),
         };
@@ -561,11 +565,12 @@ impl Exporter<'_> {
     }
 
     /// Whether fill or stroke `item` shows anything where its path is. Brush art can have colors of its
-    /// own, whatever the paint of the stroke.
+    /// own, whatever the paint of the stroke. A brush without art, or one that the document lacks, draws
+    /// with that paint.
     pub(super) fn item_shows(&self, item: &AppearanceItem) -> bool {
         let (brushed, drawn) = match item {
             AppearanceItem::Fill(_) => (false, true),
-            AppearanceItem::Stroke(st) => (st.brush.is_some(), st.width > 0.0),
+            AppearanceItem::Stroke(st) => (self.brushes.stroke(self.doc, st).is_some_and(|brush| brush.has_art()), st.width > 0.0),
         };
         let shows = || self.paint_shows(item.paint(), item.opacity()) || (brushed && !item.paint().is_none() && item.opacity() > 0.0);
         item.visible() && drawn && shows()
@@ -792,9 +797,9 @@ impl Exporter<'_> {
     /// what the canvas repeats too) with every tile instance reaching into it, in paint order, so
     /// brick and hex tilings and overlapping tiles repeat as they are; clipped to the period when
     /// art reaches out of it. `None` for a missing pattern, or where [`writes_tiling`] is false.
-    /// `shown`: in opacity mask art, the box in the current space that the page shows of the fill. What
-    /// can't be written is noted where the fill shows it ([`Self::tile_instances`]).
-    pub(super) fn tiling(&mut self, s: &mut Surface, name: &str, at: Affine, shown: Option<Rect>) -> Option<krilla::paint::Paint> {
+    /// `shown`: in opacity mask art, the boxes in the current space that show of the fill. What can't be
+    /// written is noted where the fill shows it ([`Self::tile_instances`]).
+    pub(super) fn tiling(&mut self, s: &mut Surface, name: &str, at: Affine, shown: Option<&[Rect]>) -> Option<krilla::paint::Paint> {
         let doc = self.doc;
         let def = doc.pattern(name)?;
         if !writes_tiling(def, at) {
@@ -824,8 +829,13 @@ impl Exporter<'_> {
         let placement = self.tile_placement;
         self.tile_placement = placement * at;
         let tagging = std::mem::take(&mut self.tagging);
-        let parts = shown.map(|shown| cell_parts(at.inverse().transform_rect_bbox(shown), (pw, ph)));
+        let to_art = at.inverse();
+        let parts: Option<Vec<Rect>> =
+            shown.map(|shown| shown.iter().flat_map(|part| cell_parts(to_art.transform_rect_bbox(*part), (pw, ph))).collect());
+        let several = parts.clone().filter(|parts| parts.len() > 1).unwrap_or_default();
+        let outer_parts = std::mem::replace(&mut self.tile_parts, several);
         self.tile_instances(&mut cs, def, Affine::IDENTITY, cell, parts.as_deref());
+        self.tile_parts = outer_parts;
         self.tagging = tagging;
         self.tile_placement = placement;
         self.knockout = knockout;
