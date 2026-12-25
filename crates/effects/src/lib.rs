@@ -97,8 +97,8 @@ pub use group::{
     OutlineHook, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PathfinderEffectOptions,
     SharedSymbolArt, compound_shape_area, compound_shape_art, cuts_members, draws_effects, evaluate_container, evaluate_container_rows,
     has_container_appearance, has_pathfinder, has_plain_group_paint, holds_pathfinder, is_pathfinder, member_leaves, member_shapes, paint_groups,
-    paints, paints_when_shown, pathfinder_children, pinned_container_appearance, settle_raised_copies, shape_art, takes_part, takes_pathfinder_options,
-    within_budget as pathfinder_within_budget,
+    paints, paints_when_shown, pathfinder_children, pinned_container_appearance, settle_raised_copies, shape_art, takes_part,
+    takes_pathfinder_options, within_budget as pathfinder_within_budget,
 };
 pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
