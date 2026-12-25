@@ -1093,6 +1093,7 @@ pub fn fuzz_seeds() -> Vec<(String, Vec<u8>)> {
         ("far-ids.fh".into(), far_ids(65_300, 9)),
         ("blend-of-groups.fh".into(), blend_of_groups(9)),
         ("cyclic-compound.fh".into(), cyclic_compound()),
+        ("contour-v10.fh".into(), contour_gradient(10)),
     ]);
     seeds
 }
@@ -1127,6 +1128,27 @@ fn demo_records(version: u8) -> Vec<(&'static str, Vec<u8>)> {
         ("PropLst", prop_list(3, 24)),                                      // 25
         ("Block", block_at(22, 21, version)),                               // 26
     ]
+}
+
+/// The [`demo_at`] drawing whose oval has a contour gradient, red at the outline and blue at its
+/// center. Versions below 11 store it as FreeHand 10 does, and version 11 as MX does.
+pub fn contour_gradient(version: u8) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let (name, tail) = if version == 11 { ("NewContourFill", 14) } else { ("ContourFill", 2) };
+    let mut fill = Buf(Vec::new());
+    fill.id(5);
+    fill.id(6);
+    fill.fixed(0.25);
+    fill.fixed(0.625);
+    for word in [0, 1, 0, 0] {
+        fill.u16(word);
+    }
+    fill.id(16);
+    // No byte is zero, so a reader that takes a different size misreads the next record.
+    fill.0.extend(std::iter::repeat_n(0x5A, tail));
+    let mut records = demo_records(version);
+    records[16] = (name, fill.0);
+    pack_at(&records, 26, 25, version)
 }
 
 /// The [`demo_at`] drawing with a layer where the block should name the layer list.
