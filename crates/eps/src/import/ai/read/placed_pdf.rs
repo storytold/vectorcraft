@@ -81,14 +81,13 @@ impl Brought {
     }
 
     /// `n`, an object of the PDF, and what it holds painting with the patterns and inks as they are
-    /// named here. A pattern left out paints nothing, and the other colors keep their values, unlinked.
+    /// named here. A pattern that isn't kept paints nothing: its name in the PDF can be another
+    /// pattern's in the document. The other colors keep their values, unlinked.
     pub(super) fn rename(&self, n: &mut Node) {
         map_node_paints(n, &mut |paint| {
             if let Paint::Pattern { pattern, xf } = paint {
-                return match self.patterns.get(pattern) {
-                    Some(name) => Some(Paint::Pattern { pattern: name.clone(), xf: *xf }),
-                    None => self.patterns_left_out.then_some(Paint::None),
-                };
+                let kept = self.patterns.get(pattern);
+                return Some(kept.map_or(Paint::None, |name| Paint::Pattern { pattern: name.clone(), xf: *xf }));
             }
             let mut paint = paint.clone();
             let mut changed = false;
@@ -378,7 +377,7 @@ mod tests {
     fn a_long_ink_name_is_shortened() {
         let long = "x".repeat(obj::MAX_SWATCH_NAME + 1);
         let mut doc = Document::new(10.0, 10.0);
-        doc.swatches = vec![Swatch { name: long.clone(), paint: Paint::solid(Color::BLACK), global: true, spot: true }];
+        doc.swatches = vec![Swatch { name: long.clone(), paint: Paint::solid(Color::BLACK), global: true, spot: true }].into();
         let mut parts = PlacedParts::default();
         parts.read(&doc, &mut ShownNames::default());
         let names: Vec<Option<String>> = parts.inks.iter().map(|ink| Some(ink.name.clone())).collect();

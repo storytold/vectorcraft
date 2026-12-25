@@ -2252,6 +2252,35 @@ fn an_ai_symbol_library_brings_the_patterns_and_inks_of_its_placed_pdfs() {
     assert_eq!(unique.len(), ids.len(), "{ids:?}");
 }
 
+/// The spot ink of a placed PDF in a symbol library takes the page's spot swatch of its name when the
+/// colors are the same but for rounding, else a swatch with a number.
+#[test]
+fn an_ai_symbol_librarys_placed_ink_takes_the_pages_swatch_of_its_color() {
+    use super::ai::tests::{harbor, patterned_pdf, placed_pdf};
+    use vectorcraft_color::{Color, Paint, Swatch};
+
+    let pdf = patterned_pdf(&[], &harbor("0 1 0 0"), "/CS0 cs 1 scn 1 2 4 6 re f");
+    let defs = symbol_def("Placed", &placed_pdf(&pdf, -8154.5, 8256.5), 5);
+    let library = format!(
+        "%!PS-Adobe-3.0 \n%%BoundingBox: 0 0 100 100\n%%BeginSetup\n%AI3_TemplateBox: 50 50 50 50\n%AI5_Begin_NonPrinting\n{defs}%AI5_End_NonPrinting--\n%%EndSetup\n%%PageTrailer\n%%Trailer\n"
+    );
+    for (color, want) in [(Color::cmyk(0.0, 0.99999, 0.0, 0.0), &["Harbor"][..]), (Color::cmyk(1.0, 0.0, 0.0, 0.0), &["Harbor", "Harbor 2"][..])] {
+        let mut page = pdf_part(10.0, 86.0);
+        page.swatches.push(Swatch { name: "Harbor".into(), paint: Paint::solid(color), global: true, spot: true });
+        let (d, warnings, _) = crate::layered_ai(&private(&library), page, vec![], false, true, 1.0).unwrap();
+        assert_eq!(symbol_names(&d), ["Placed"], "{warnings:?}");
+        let spots: Vec<&str> = d.swatches_iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
+        assert_eq!(spots, want);
+        let mut links = vec![];
+        vectorcraft_doc::swatches::visit_node_paints(&d.symbols[0].art, &mut |paint| {
+            if let Paint::Solid { swatch: Some(link), .. } = paint {
+                links.push(link.clone());
+            }
+        });
+        assert_eq!(links.iter().map(String::as_str).collect::<Vec<_>>(), want[want.len() - 1..]);
+    }
+}
+
 /// An EPS whose editing copy has symbols and no layers comes in as its page with those symbols.
 #[test]
 fn an_eps_without_layers_keeps_its_symbols() {

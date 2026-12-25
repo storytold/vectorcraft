@@ -890,7 +890,8 @@ struct Reader<'a> {
     /// What the placed PDFs in symbols may still take in this read.
     symbol_pdfs: art::SymbolPdfs,
     /// The patterns and spot inks of the placed PDFs read. `None` for a reader that doesn't keep
-    /// them: the art paints with neither.
+    /// them: what a placed PDF paints with a pattern is unpainted, and the colors of its spot inks
+    /// aren't linked.
     placed_parts: Option<placed_pdf::PlacedParts>,
     /// Whether this reader reads only what comes before the first layer (swatches, brushes, styles,
     /// symbols) for a file whose layers another reader reads: it makes no more checks once it

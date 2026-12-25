@@ -900,8 +900,9 @@ pub struct Symbols {
     /// The patterns that the content of placed PDFs in the symbols paints with, named apart from
     /// the document's ([`beside`]).
     pub patterns: Vec<PatternDef>,
-    /// The global and spot colors the symbols' art and the tiles of `patterns` are linked to, as
-    /// swatches, as [`read`] adds them to a document read from the layers.
+    /// The global and spot colors the symbols' art and the tiles of `patterns` are linked to, and the
+    /// spot inks of placed PDFs that their separated images have plates for, as swatches, as
+    /// [`read`] adds them to a document read from the layers.
     pub swatches: Vec<Swatch>,
     /// The data's declared large canvas scale (1 when it declares none), not applied to the art.
     pub canvas_scale: f64,
@@ -951,9 +952,13 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
     let mut inks = Document::new(1.0, 1.0);
     inks.swatches.clear();
     inks.swatch_groups.clear();
+    // The names of the swatches that are kept.
+    let mut linked = std::collections::HashSet::new();
     if !placed_inks.is_empty() {
-        // The swatches of the file's colors and those inks, and the names the inks got.
+        // The swatches of the file's colors and those inks, and the names the inks got. An ink that
+        // only an image has a plate for has no paint linked to its swatch.
         let renamed = r.file_swatches(&mut inks, true, &[], &placed_inks);
+        linked.extend(placed_inks.iter().filter_map(|ink| renamed.get(&ink.link).cloned()));
         shown.map_solid_paints(&mut |_, link, _| {
             let Some(new) = link.as_ref().and_then(|l| renamed.get(l)) else { return false };
             *link = Some(new.clone());
@@ -967,7 +972,6 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
         }
     });
     // The colors the art is linked to that the file defines, once each.
-    let mut linked = std::collections::HashSet::new();
     let art = shown.symbols.iter_mut().map(|s| &mut s.art).chain(shown.patterns.iter_mut().flat_map(|p| &mut p.art));
     for n in art {
         vectorcraft_doc::swatches::map_shared_solid_paints(n, &mut |_, link, _| {

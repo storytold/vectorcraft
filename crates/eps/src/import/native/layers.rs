@@ -6,7 +6,7 @@ use crate::PageFonts;
 
 use super::build::{
     PAGE_MOVE, Page, ReadText, alone_scale, build, build_from, build_on_page, build_weighing, build_without_page, clear_compact_masks, reid_page_art,
-    scale_symbol_art,
+    same_ink, scale_symbol_art,
 };
 use super::slots::LAYERS_UNREAD;
 use super::{Affine, Arc, Cow, Document, Imported, Node, NodeKind, PathData, Rect, Vec2, ai};
@@ -993,7 +993,8 @@ fn merge_file_inks(
         }
         match doc.swatch(&s.name) {
             None if !doc.swatch_name_taken(&s.name) => doc.swatches.push(s),
-            Some(have) if have == &s || (s.name.starts_with('[') && s.name.ends_with(']')) => {}
+            // A spot ink takes a swatch of its name and color, but for rounding.
+            Some(have) if have == &s || same_ink(have, &s) || (s.name.starts_with('[') && s.name.ends_with(']')) => {}
             Some(have) if is_default(have) => {
                 if let Some(default) = doc.swatch_mut(&s.name) {
                     *default = s;

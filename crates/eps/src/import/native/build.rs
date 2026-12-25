@@ -1672,7 +1672,7 @@ fn same_pattern_art(existing: &vectorcraft_doc::PatternDef, source: &vectorcraft
 }
 
 /// Is `have` a spot swatch in the color of the spot swatch `ink`, but for rounding?
-fn same_ink(have: &Swatch, ink: &Swatch) -> bool {
+pub(super) fn same_ink(have: &Swatch, ink: &Swatch) -> bool {
     match (&have.paint, &ink.paint) {
         (vectorcraft_color::Paint::Solid { color: a, .. }, vectorcraft_color::Paint::Solid { color: b, .. }) => {
             have.spot && ink.spot && ColorKey::of(a).near(&ColorKey::of(b))
@@ -3899,8 +3899,8 @@ mod candidate_tests {
         let (cyan, magenta) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 1.0, 0.0, 0.0));
         let inked = Paint::Solid { color: cyan, swatch: Some("Harbor".into()), tint: 1.0 };
         let (mut doc, mut page) = (Document::new(10.0, 10.0), Document::new(10.0, 10.0));
-        doc.swatches = vec![harbor(magenta)];
-        page.swatches = vec![harbor(cyan)];
+        doc.swatches = vec![harbor(magenta)].into();
+        page.swatches = vec![harbor(cyan)].into();
         page.patterns = vec![PatternDef::new("Dots", vec![Arc::new(filled(7, inked.clone()))])];
         let tiled = filled(1, Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY });
         let mut solid = filled(2, inked);

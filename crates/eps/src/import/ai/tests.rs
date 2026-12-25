@@ -10768,20 +10768,24 @@ fn a_placed_pdfs_spot_ink_takes_the_swatch_of_its_color() {
     }
 }
 
-/// A placed PDF whose spot ink only a separated image has a plate for brings the ink's swatch.
-#[test]
-fn a_placed_pdfs_separated_image_brings_the_swatch_of_its_ink() {
+/// A PDF whose art is one image in two inks, black and the spot ink Harbor (magenta and yellow).
+fn separated_image_pdf() -> Vec<u8> {
     use vectorcraft_testkit::pdf::first_extra;
 
-    // The first component is black, and the second the ink: magenta and yellow.
+    // The first component is black, and the second the spot ink.
     let space = format!("[/DeviceN [/Black /Harbor] /DeviceCMYK {} 0 R]", first_extra(1) + 1);
     let code = "{ dup 3 -1 roll 0 4 1 roll }";
     let tint = format!("<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1] /Length {} >>\nstream\n{code}\nendstream", code.len());
     let image =
         format!("<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace {space} /BitsPerComponent 8 /Length 4 >>\nstream\nAzzA\nendstream");
     let resources = format!("/XObject << /Im0 {} 0 R >>", first_extra(1));
-    let pdf = patterned_pdf(&[&image, &tint], &resources, "q 4 0 0 6 1 2 cm /Im0 Do Q");
-    let r = read(stream(&layer(&placed_pdf(&pdf, 0.0, 50.0))).as_bytes()).unwrap();
+    patterned_pdf(&[&image, &tint], &resources, "q 4 0 0 6 1 2 cm /Im0 Do Q")
+}
+
+/// A placed PDF whose spot ink only a separated image has a plate for brings the ink's swatch.
+#[test]
+fn a_placed_pdfs_separated_image_brings_the_swatch_of_its_ink() {
+    let r = read(stream(&layer(&placed_pdf(&separated_image_pdf(), 0.0, 50.0))).as_bytes()).unwrap();
     assert_eq!(r.doc.images.values().filter(|image| image.is_separated()).count(), 1, "{:?}", r.warnings);
     assert_eq!(spot_names(&r.doc), ["Harbor"]);
 }
@@ -10849,6 +10853,40 @@ fn symbols_read_beside_a_page_bring_their_placed_pdfs_patterns_and_inks() {
         }
     });
     assert_eq!(links, inks);
+}
+
+/// The symbols read for a file that opens from its page bring the swatch of an ink that only a
+/// separated image in a placed PDF has a plate for.
+#[test]
+fn symbols_read_beside_a_page_bring_the_ink_of_a_separated_image() {
+    let data = stream(&with_placed_symbol(&placed_pdf(&separated_image_pdf(), -8104.0, 8257.0), ""));
+    let read = super::symbols(data.as_bytes(), &Document::new(100.0, 100.0), &mut Names::default()).expect("the symbol");
+    assert_eq!(read.images.values().filter(|image| image.is_separated()).count(), 1);
+    let inks: Vec<(&str, bool)> = read.swatches.iter().map(|s| (s.name.as_str(), s.spot)).collect();
+    assert_eq!(inks, [("Harbor", true)]);
+}
+
+/// The palette read for a file that opens from its page doesn't keep the patterns of the placed PDFs
+/// in its own patterns' tiles: what those paint is unpainted, and isn't painted with a pattern of the
+/// page that has the name the PDF importer gives them. The rest of the tile keeps its paint.
+#[test]
+fn a_placed_pdf_in_a_palettes_tile_takes_no_pattern_of_the_page() {
+    let own = tiling_pattern(1, "", THREE_SQUARES);
+    let pdf = patterned_pdf(&[&own], "", "/Pattern cs /P0 scn 1 2 4 3 re f 1 0 0 rg 1 5 4 3 re f");
+    let alone = vectorcraft_pdf::import_with_report(&pdf, &vectorcraft_pdf::ImportOptions::default()).unwrap().document;
+    let page = alone.patterns;
+    assert_eq!(page.len(), 1);
+    let tile = format!("%AI3_BeginPattern: (Tile)\n(Tile) 0 0 40 40\n0 A\n0 Xw\n0 Ae\n{}E\n%AI3_EndPattern\n", placed_pdf(&pdf, 0.0, 50.0));
+    let swatch = "%AI5_BeginPalette\n0 0 Pb\n(Tile) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n(Tile)\nPc\nPB\n%AI5_EndPalette\n";
+    let data = stream(&format!("{tile}{swatch}"));
+    let read = super::palette(data.as_bytes(), &page, &mut Names::default()).expect("the palette");
+    assert_eq!(read.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Tile"]);
+    let (mut painted, mut solid) = (vec![], 0);
+    for n in &read.patterns[0].art {
+        painted.extend(patterns_painted(n));
+        vectorcraft_doc::swatches::visit_node_paints(n, &mut |paint| solid += usize::from(matches!(paint, Paint::Solid { .. })));
+    }
+    assert_eq!((painted, solid), (vec![], 1));
 }
 
 #[test]
