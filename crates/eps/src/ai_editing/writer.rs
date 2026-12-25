@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Shape, SubPath, shapes};
@@ -40,9 +41,9 @@ pub(super) use copies::instance_ids;
 pub(super) use copies::{COPIED_ANCHOR_LIMIT, DEFINITIONS_WRITTEN, INSTANCES_PLACED, MAX_COPIED_ANCHORS, PIECES_MADE, TILES_MADE};
 #[cfg(test)]
 pub(super) use envelopes::ENVELOPES;
-pub(super) use meshes::own_meshes;
 #[cfg(test)]
 pub(super) use folds::FOLD_LIMIT;
+pub(super) use meshes::own_meshes;
 #[cfg(test)]
 pub(super) use meshes::{MESH_RECORDS, MESHES, REGIONS_CUT};
 pub(super) use styles::{LARGE_CANVAS_STYLES, style_links, styled_definitions, styled_objects};
@@ -394,9 +395,9 @@ pub(super) struct Writer<'a> {
     /// ([`Self::symbol_paints_pattern`]).
     patterned_symbols: HashMap<String, bool>,
     symbol_omissions: HashMap<*const Node, symbols::OmissionFacts>,
-    /// Whether the art of each symbol, brush and pattern copied shows nothing, by its address and
-    /// whether it is cut to a region ([`Self::shows_nothing`]).
-    unshown: HashMap<(*const Node, bool), bool>,
+    /// The objects of the art of each symbol, brush and pattern copied that show in no copy, by the
+    /// art's address and whether it is cut to a region ([`Self::unshown_in`]).
+    unshown: HashMap<(*const Node, bool), Rc<HashSet<*const Node>>>,
     /// Pattern references or tiles were written in the art ([`Self::define_symbol`] starts it over
     /// for each symbol's art).
     wrote_pattern: bool,
@@ -1126,7 +1127,8 @@ impl<'a> Writer<'a> {
                 if let Some(sym) = doc.symbols.iter().find(|s| &s.name == symbol)
                     && self.nest < MAX_NEST
                     && !self.cut_away(n)
-                    && !self.copy_left_out([&*sym.art])
+                    // An override can paint a clipping object of the art, or widen a stroke.
+                    && !self.copy_left_out([&*sym.art], n.extras().symbol_overrides.is_empty())
                 {
                     #[cfg(test)]
                     INSTANCES_PLACED.with(|c| c.set(c.get() + 1));
@@ -1881,7 +1883,9 @@ impl<'a> Writer<'a> {
             self.leave_out(false);
             return None;
         }
-        let anchors = self.copy_in_room(b.art())? > 0;
+        // Art and Pattern brushes bend their art along the path.
+        let whole = matches!(b.kind, vectorcraft_brush::BrushKind::Scatter(_));
+        let anchors = self.copy_in_room(b.art(), whole)? > 0;
         let most = self.copies_worth_making(anchors);
         let mut left = most;
         let art = vectorcraft_brush::stroke_pieces_within(self.doc, b, &path.to_bezpath(), st, &mut left);
@@ -1960,7 +1964,7 @@ impl<'a> Writer<'a> {
                     let flat = FillLayer { paint: Paint::solid(Color::gray(0.5)), ..f.clone() };
                     return self.path_object(path, rule, Some(&flat), None, xy);
                 }
-                let Some(anchors) = self.copy_in_room(def.art.iter().map(|a| &**a)) else { return };
+                let Some(anchors) = self.copy_in_room(def.art.iter().map(|a| &**a), true) else { return };
                 let state = self.state;
                 if !self.open_group("u") {
                     return;
@@ -2004,7 +2008,7 @@ impl<'a> Writer<'a> {
                     {
                         continue;
                     }
-                    if self.copy_left_out(def.art.iter().map(|a| &**a)) {
+                    if self.copy_left_out(def.art.iter().map(|a| &**a), true) {
                         break;
                     }
                     #[cfg(test)]
@@ -2270,7 +2274,7 @@ impl<'a> Writer<'a> {
             for ig in &layout.inlines {
                 let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { continue };
                 let Some(sym) = doc.symbols.iter().find(|x| x.name == art.symbol) else { continue };
-                if self.copy_left_out([&*sym.art]) || !self.take_symbol(&sym.art) {
+                if self.copy_left_out([&*sym.art], true) || !self.take_symbol(&sym.art) {
                     continue;
                 }
                 self.warn(LIVE);

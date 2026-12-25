@@ -241,6 +241,34 @@ fn copies_with_an_image_past_the_anchor_limit_are_not_placed() {
     }
 }
 
+/// The part of a copy that a clipping object in it cuts away takes no room, so the copy is written once
+/// the room is used up: an image beside a path of 10 anchors cut to a square far from it, on its own and
+/// in an instance beside another image.
+#[test]
+fn copies_whose_paths_are_cut_away_are_written_past_the_anchor_limit() {
+    // GUARDS: the path that is cut away was counted, so the image was left out with it.
+    let mut doc = Document::new(400.0, 100.0);
+    let leaf = polygon(&mut doc, 100);
+    add_symbol(&mut doc, "Leaf", leaf);
+    let photo = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(10.0), None);
+    let path = polygon(&mut doc, 10);
+    let away = cut_by_a_group(&mut doc, &[Rect::new(300.0, 0.0, 310.0, 10.0)], path);
+    let mixed = group(&mut doc, vec![photo, away], false);
+    add_symbol(&mut doc, "Mixed", mixed);
+    let photo = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(10.0), None);
+    let inner = isolated(&mut doc, "Mixed", 50.0);
+    let card = group(&mut doc, vec![photo, inner], false);
+    add_symbol(&mut doc, "Card", card);
+    for symbol in ["Leaf"; 10].into_iter().chain(["Mixed", "Card"]) {
+        let n = isolated(&mut doc, symbol, 0.0);
+        put(&mut doc, n);
+    }
+    let out = with_copied_anchors(100, || export_ai_editing(&doc, &opts()).unwrap());
+    let mut found = vec![];
+    paths(&crate::ai_alone(&out.program).unwrap().0.layers, &mut found);
+    assert_eq!(found.iter().filter(|n| matches!(n.kind, NodeKind::Image(_))).count(), 3);
+}
+
 /// Copies of art that a clipping object in it cuts away whole aren't placed once as many anchors are
 /// made as may be written, and aren't left out: with a limit of 100, a path of 100 anchors cut to a
 /// square far from it is placed once for 20 instances. Cut to a square it reaches, it is left out once
@@ -405,21 +433,24 @@ fn tiles_of_detailed_art_stay_within_the_anchor_limit() {
 }
 
 /// One repeat of a pattern that holds several copies of its art counts their anchors, and the tile of a
-/// grid counts none: with room for 100 anchors, rows of bricks of a path of 50 aren't defined.
+/// grid counts none: with room for 100 anchors, rows of bricks of a path of 50 aren't defined, with
+/// empty groups beside the path too.
 #[test]
 fn one_repeat_of_a_pattern_counts_the_copies_in_it() {
-    // GUARDS: the copies in one repeat had no limit on their anchors.
-    for (tile_type, left_out) in [(vectorcraft_doc::TileType::Grid, false), (vectorcraft_doc::TileType::BrickByRow { offset: 0.5 }, true)] {
+    // GUARDS: the copies in one repeat had no limit on their anchors, or none while they were fewer
+    // than the objects of the art.
+    let bricks = vectorcraft_doc::TileType::BrickByRow { offset: 0.5 };
+    for (tile_type, empty, left_out) in [(vectorcraft_doc::TileType::Grid, 0, false), (bricks, 0, true), (bricks, 20, true)] {
         let mut doc = Document::new(400.0, 400.0);
-        let dot = polygon(&mut doc, 50);
+        let mut art = vec![Arc::new(polygon(&mut doc, 50))];
+        art.extend((0..empty).map(|_| Arc::new(group(&mut doc, vec![], false))));
         doc.patterns.push(vectorcraft_doc::PatternDef {
             tile: Rect::new(0.0, 0.0, 40.0, 40.0),
             tile_type,
-            ..vectorcraft_doc::PatternDef::new("Rows", vec![Arc::new(dot)])
+            ..vectorcraft_doc::PatternDef::new("Rows", art)
         });
         let fill = Paint::Pattern { pattern: "Rows".into(), xf: Affine::IDENTITY };
-        let filled =
-            Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 320.0, 320.0)), Appearance::basic(fill, Paint::None, 0.0));
+        let filled = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 320.0, 320.0)), Appearance::basic(fill, Paint::None, 0.0));
         put(&mut doc, filled);
         let written = |limit: usize| {
             let out = with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());

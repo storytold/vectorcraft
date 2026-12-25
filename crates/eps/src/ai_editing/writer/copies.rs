@@ -12,6 +12,8 @@
 //! own.
 
 use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use craft_geom::{PathData, PathEl, Point, Rect, Shape, SubPath};
 use vectorcraft_doc::live::EnvelopeKind;
@@ -196,17 +198,19 @@ impl Region {
 /// the frames and paths its type is in or on, which the writer charges ([`Writer::take_art`]), those of
 /// its meshes, envelopes, blend spines and text wraps, which it doesn't, and all of those of its
 /// opacity masks' art. Art with more than `most` charged, or more than `all` of both, isn't counted
-/// further.
-struct Held {
+/// further. The paths of the objects `unshown` are copied too, but they are cut away before they are
+/// charged.
+struct Held<'a> {
     charged: usize,
     other: usize,
     most: usize,
     all: usize,
+    unshown: Option<&'a HashSet<*const Node>>,
 }
 
-impl Held {
+impl Held<'_> {
     fn new(most: usize, all: usize) -> Self {
-        Self { charged: 0, other: 0, most, all }
+        Self { charged: 0, other: 0, most, all, unshown: None }
     }
 
     /// The anchors and mesh points counted, charged or not.
@@ -220,6 +224,10 @@ impl Held {
 
     /// Count `n` with its opacity mask.
     fn node(&mut self, n: &Node) {
+        if self.unshown.is_some_and(|u| u.contains(&std::ptr::from_ref(n))) {
+            self.other = self.other.saturating_add(anchors_held(n));
+            return;
+        }
         self.art(n);
         if !self.done()
             && let Some(m) = n.extras().mask.as_deref()
@@ -286,8 +294,35 @@ fn unshown(boxes: &SymbolBoxes, n: &Node, cut: bool) -> bool {
     }
     let Some((outline, _)) = vectorcraft_effects::clip_outline(first) else { return true };
     let Some(region) = Region::new(&PathData::from_bezpath(&outline)) else { return false };
-    let away = |c: &Node| scales_whole(c) && vectorcraft_render::painted_bounds_with(boxes, c).is_some_and(|r| !region.meets(r));
-    rest.iter().all(|c| unshown(boxes, c, true) || away(c))
+    rest.iter().all(|c| unshown(boxes, c, true) || away(boxes, c, &region))
+}
+
+/// Whether `n`, cut to `region`, is cut away in every copy ([`scales_whole`]).
+fn away(boxes: &SymbolBoxes, n: &Node, region: &Region) -> bool {
+    scales_whole(n) && vectorcraft_render::painted_bounds_with(boxes, n).is_some_and(|r| !region.meets(r))
+}
+
+/// Add to `found` the addresses of the objects in `n`, and `n`, that clipping objects cut away whole
+/// ([`unshown`]), without the objects inside them.
+fn find_unshown(boxes: &SymbolBoxes, n: &Node, cut: bool, found: &mut HashSet<*const Node>) {
+    if unshown(boxes, n, cut) {
+        found.insert(n);
+        return;
+    }
+    let NodeKind::Group { children, clip } = &n.kind else { return };
+    if !n.appearance.effects.is_empty() {
+        return;
+    }
+    let cuts = *clip && (cut || children.first().is_some_and(|c| super::clip_path(c).is_none()));
+    let region = children.first().filter(|_| cuts).and_then(|c| vectorcraft_effects::clip_outline(c));
+    let region = region.and_then(|(outline, _)| Region::new(&PathData::from_bezpath(&outline)));
+    for c in children.iter().skip(usize::from(*clip)) {
+        if region.as_ref().is_some_and(|r| away(boxes, c, r)) {
+            found.insert(Arc::as_ptr(c));
+        } else {
+            find_unshown(boxes, c, cut || cuts, found);
+        }
+    }
 }
 
 /// Whether a copy of `n` draws what `n` draws, scaled with it: paths without strokes, images, gradient
@@ -407,15 +442,19 @@ impl Writer<'_> {
     /// is no longer tried ([`Self::last_room`]), or it holds any anchor or point once the copies made
     /// hold [`MADE_LIMITS`] times as many as may be written. It is then counted as left out, whatever
     /// else than paths it holds. Once many anchors are made ([`Self::made_many`]), art that shows
-    /// nothing gives `None` too, and isn't counted as left out ([`Self::shows_nothing`]).
-    pub(super) fn copy_in_room<'n>(&mut self, art: impl IntoIterator<Item = &'n Node>) -> Option<usize> {
-        let art: Vec<&Node> = art.into_iter().collect();
-        if self.made_many() && self.shows_nothing(&art) {
+    /// nothing gives `None` too, and isn't counted as left out ([`unshown`]). `whole` says that the
+    /// copy is the art as it is, moved, turned or scaled as one, so that what is cut away in the art
+    /// is cut away in the copy.
+    pub(super) fn copy_in_room<'n>(&mut self, art: impl IntoIterator<Item = &'n Node>, whole: bool) -> Option<usize> {
+        let looks = whole && self.made_many();
+        let art: Vec<(&Node, Option<Rc<HashSet<*const Node>>>)> = art.into_iter().map(|n| (n, looks.then(|| self.unshown_in(n)))).collect();
+        if looks && !art.is_empty() && art.iter().all(|(n, hidden)| hidden.as_ref().is_some_and(|h| h.contains(&std::ptr::from_ref(*n)))) {
             return None;
         }
         let (all, room) = (self.max_copied_anchors, self.last_room());
         let mut held = Held::new(room.unwrap_or(all), all);
-        for n in art {
+        for (n, hidden) in &art {
+            held.unshown = hidden.as_deref();
             held.node(n);
         }
         if room.is_some_and(|room| held.charged > room) || (self.made_room() == 0 && held.made() > 0) {
@@ -450,20 +489,19 @@ impl Writer<'_> {
         out
     }
 
-    /// Whether `art`, the art of a symbol, a brush or a pattern, shows nothing in any copy, because
-    /// clipping objects in it cut all of it away ([`unshown`]). Each object is looked at once.
-    fn shows_nothing(&mut self, art: &[&Node]) -> bool {
+    /// The objects of `n`, the art of a symbol, a brush or a pattern, that show in no copy of it
+    /// ([`find_unshown`]). Each art is looked at once.
+    fn unshown_in(&mut self, n: &Node) -> Rc<HashSet<*const Node>> {
         let cut = self.clip.is_some();
-        !art.is_empty()
-            && art.iter().all(|&n| {
-                let key = (std::ptr::from_ref(n), cut);
-                if let Some(&known) = self.unshown.get(&key) {
-                    return known;
-                }
-                let nothing = self.measured(|boxes| unshown(boxes, n, cut));
-                self.unshown.insert(key, nothing);
-                nothing
-            })
+        let key = (std::ptr::from_ref(n), cut);
+        if let Some(known) = self.unshown.get(&key) {
+            return known.clone();
+        }
+        let mut found = HashSet::new();
+        self.measured(|boxes| find_unshown(boxes, n, cut, &mut found));
+        let found = Rc::new(found);
+        self.unshown.insert(key, found.clone());
+        found
     }
 
     /// The region the art is cut to, with the box a tile of `def` can paint in, in the coordinates of
@@ -476,8 +514,8 @@ impl Writer<'_> {
 
     /// Whether a copy of `art` is left out before it is made ([`Self::copy_in_room`]). Otherwise its
     /// anchors count as made.
-    pub(super) fn copy_left_out<'n>(&mut self, art: impl IntoIterator<Item = &'n Node>) -> bool {
-        let Some(anchors) = self.copy_in_room(art) else { return true };
+    pub(super) fn copy_left_out<'n>(&mut self, art: impl IntoIterator<Item = &'n Node>, whole: bool) -> bool {
+        let Some(anchors) = self.copy_in_room(art, whole) else { return true };
         self.made_anchors = self.made_anchors.saturating_add(anchors);
         false
     }

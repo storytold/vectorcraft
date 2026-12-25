@@ -2,7 +2,7 @@
 //! reaches past the tile. The tiling repeats on its period ([`PatternDef::period`]), so the art of
 //! one period, cut at its edge, is a grid tile that draws the same pattern.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, Point, Rect, Vec2};
@@ -100,9 +100,10 @@ impl Fold {
     }
 
     /// The anchors and mesh points that the copies of the art of `def` in the period hold in all, when
-    /// they are more copies than the art has objects.
+    /// they hold an object of the art more than once.
     pub(super) fn repeated_anchors(&self, def: &PatternDef) -> Option<usize> {
-        if self.copies.len() <= def.art.len() {
+        let mut seen = HashSet::new();
+        if self.copies.iter().all(|(_, i)| seen.insert(*i)) {
             return None;
         }
         let each: Vec<usize> = def.art.iter().map(|n| copies::anchors_held(n)).collect();
