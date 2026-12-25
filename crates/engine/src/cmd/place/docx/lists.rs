@@ -41,6 +41,17 @@ pub(in crate::cmd::place) enum Format {
     Other,
 }
 
+/// Which numbers in a level's marker are in Arabic digits instead of their own formats.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(in crate::cmd::place) enum Legal {
+    #[default]
+    No,
+    /// Those of the levels before it (`\levellegal` in an RTF file).
+    Before,
+    /// Every one (`w:isLgl`).
+    All,
+}
+
 /// A level of a list definition (`w:lvl`).
 #[derive(Default)]
 pub(in crate::cmd::place) struct Level {
@@ -57,8 +68,7 @@ pub(in crate::cmd::place) struct Level {
     pub(in crate::cmd::place) suffix: &'static str,
     /// The marker ends at the first line's start instead of starting there.
     pub(in crate::cmd::place) right: bool,
-    /// Every number in the marker is in Arabic digits (`w:isLgl`).
-    pub(in crate::cmd::place) legal: bool,
+    pub(in crate::cmd::place) legal: Legal,
     /// The level starts again after a paragraph at one of this many first levels.
     pub(in crate::cmd::place) restart: Option<usize>,
     /// The paragraph style that puts its paragraphs at this level.
@@ -101,8 +111,13 @@ pub(in crate::cmd::place) struct Lists {
     nums: Vec<Num>,
     /// The place in [`Self::nums`] of each `w:numId`.
     num_ids: HashMap<u32, usize>,
-    /// How many times every list has started again ([`Self::start_again`]).
+    /// The number of the story being read, whose lists count by themselves ([`Self::start_again`],
+    /// [`Self::set_story`]).
     story: u32,
+    /// [`Num::started`] and [`Definition::counts`] in the other stories that have counted them, by
+    /// their places and the story.
+    other_started: HashMap<(usize, u32), [bool; LIST_LEVELS]>,
+    other_counts: HashMap<(usize, u32), [Option<u32>; LIST_LEVELS]>,
     /// The bytes `definitions` and `nums` take.
     kept: usize,
     /// What the markers placed changed.
@@ -160,10 +175,21 @@ impl Lists {
         self.story = self.story.saturating_add(1);
     }
 
+    /// Every list goes on where story `story` left it.
+    pub(in crate::cmd::place) fn set_story(&mut self, story: u32) {
+        self.story = story;
+    }
+
     /// A marker is placed whose text `changed` something.
     pub(super) fn tell(&mut self, changed: Changed) {
         self.changed.number |= changed.number;
         self.changed.bullet |= changed.bullet;
+    }
+
+    /// Takes over what the markers of `other` changed, and that lists of it were left out.
+    pub(in crate::cmd::place) fn tell_of(&mut self, other: &Lists) {
+        self.tell(other.changed);
+        self.left_out |= other.left_out;
     }
 
     /// What the markers written changed, and that lists were left out, in the words for `file` ("RTF
@@ -279,14 +305,10 @@ impl Lists {
         let restarts: [bool; LIST_LEVELS] =
             std::array::from_fn(|l| l > index && index < self.level(num, l).and_then(|v| v.restart).filter(|&r| r <= l).unwrap_or(l));
         let n = self.nums.get_mut(num)?;
-        if n.story != self.story {
-            (n.started, n.story) = ([false; LIST_LEVELS], self.story);
-        }
+        switch_story(&mut n.started, &mut n.story, self.story, &mut self.other_started, num);
         let starts = n.starts.get(index)?.is_some() && !std::mem::replace(n.started.get_mut(index)?, true);
         let definition = self.definitions.get_mut(n.definition)?;
-        if definition.story != self.story {
-            (definition.counts, definition.story) = ([None; LIST_LEVELS], self.story);
-        }
+        switch_story(&mut definition.counts, &mut definition.story, self.story, &mut self.other_counts, n.definition);
         let counts = &mut definition.counts;
         let count = counts.get_mut(index)?;
         let number = match *count {
@@ -340,7 +362,7 @@ impl Lists {
             changed.number = other;
             picture = replaced(&text);
             let style = match level.format {
-                Format::Number(style) if !level.legal => style,
+                Format::Number(style) if level.legal != Legal::All => style,
                 _ => NumberStyle::Arabic,
             };
             let list = ParaList::numbered(style).starting_at(Some(number));
@@ -375,8 +397,13 @@ impl Lists {
                 // A level's marker holds its own number and those of the levels before it.
                 let Some(l) = (if of == index { Some(level) } else { self.level(num, of) }).filter(|_| of <= index) else { continue };
                 let n = if of == index { number } else { counts.get(of).copied().flatten().unwrap_or_else(|| self.start(num, of)) };
+                let arabic = match level.legal {
+                    Legal::No => false,
+                    Legal::Before => of < index,
+                    Legal::All => true,
+                };
                 match l.format {
-                    Format::Number(_) | Format::Other if level.legal => (n.to_string(), false),
+                    Format::Number(_) | Format::Other if arabic => (n.to_string(), false),
                     Format::Number(style) => (style.format(n), false),
                     Format::Other => (n.to_string(), true),
                     Format::Bullet | Format::None => continue,
@@ -391,6 +418,15 @@ impl Lists {
             other |= in_arabic;
         }
         (out, other)
+    }
+}
+
+/// Makes `state`, which the list or list definition at `place` has in story `of`, that of story
+/// `story`. `others` holds those of the other stories; one that isn't there hasn't started.
+fn switch_story<T: Default>(state: &mut T, of: &mut u32, story: u32, others: &mut HashMap<(usize, u32), T>, place: usize) {
+    if *of != story {
+        let own = others.remove(&(place, story)).unwrap_or_default();
+        others.insert((place, std::mem::replace(of, story)), std::mem::replace(state, own));
     }
 }
 
@@ -657,7 +693,7 @@ impl Reader<'_> {
                     _ => "\t",
                 },
                 right: child(lvl, "lvlJc").and_then(|j| attr(j, "val")).is_some_and(|v| matches!(v, "right" | "end")),
-                legal: child(lvl, "isLgl").is_some_and(on),
+                legal: if child(lvl, "isLgl").is_some_and(on) { Legal::All } else { Legal::No },
                 restart: number(lvl, "lvlRestart").map(|r| r as usize),
                 style,
                 para: child(lvl, "pPr").map(para_props).unwrap_or_default(),

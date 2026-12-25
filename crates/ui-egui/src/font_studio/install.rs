@@ -1115,6 +1115,8 @@ mod tests {
         let mut panel = studio_with_a_clean_glyph();
         panel.app().session.own_fonts = Some(fonts.clone());
         settle(&mut panel);
+        // The first preview adds a line with the characters of the font, and the dialog grows by it in the next frame.
+        panel.frame();
         (panel, fonts, dir)
     }
 
@@ -1638,13 +1640,20 @@ mod tests {
         assert_eq!(offered(&panel), ["Update"]);
     }
 
-    /// Another app removed the font first: it is gone, and it can be installed again.
+    /// Another app removed the font first: it is gone, and it can be installed again. The window takes up a removal that it
+    /// sees in time, so the other app removes the font once Remove has started.
     #[test]
     fn removing_a_font_that_is_gone_offers_install() {
-        let (mut panel, _fonts, dir) = window();
+        let (mut panel, fonts, dir) = window();
         click(&mut panel, "Install");
+        let held = fonts.take_turn();
+        press(&mut panel, "Remove");
+        assert!(panel.shows("Removing Proof…"));
         OwnFonts::in_dir(dir.to_path_buf()).remove(Caller::User, "Proof", Style::Regular).unwrap();
-        click(&mut panel, "Remove");
+        drop(held);
+        crate::background::wait_lookups(&mut panel.app());
+        panel.frame();
+        panel.frame();
         assert!(panel.shows(REMOVED) && failed(&panel).is_none());
         assert_eq!(offered(&panel), ["Install"]);
     }
@@ -2124,7 +2133,9 @@ mod tests {
 
         assert_eq!(offered(&panel), ["Update"]);
 
-        // The setting alone does not take the other font over, and Update does.
+        // The setting alone does not take the other font over, and Update does. The comparison of the other font with the
+        // drawing ends first, as one that runs holds the next update back.
+        crate::background::wait_lookups(&mut panel.app());
         font_action(&mut panel, KEEP);
         settle(&mut panel);
         assert_eq!(fonts.install(Caller::User, &other, &Cancel::new()), Ok(Installed::Unchanged), "the other build is still installed");

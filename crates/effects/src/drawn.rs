@@ -57,6 +57,8 @@ struct Drawn<'a> {
     brush_art: BrushArt<'a>,
     /// Symbols and pattern tiles being looked at inside one another.
     nest: u32,
+    /// Pattern tiles being looked at inside one another.
+    pattern_depth: u32,
     /// Objects left to look at.
     left: &'a mut usize,
     /// Inside a pattern's tile or a live object, which draws its art in other places and sizes (a
@@ -69,7 +71,7 @@ struct Drawn<'a> {
 
 impl<'a> Drawn<'a> {
     fn new(doc: &'a Document, clear_counts: bool, left: &'a mut usize, brush_art: BrushArt<'a>) -> Self {
-        Self { doc, clear_counts, brush_art, nest: 0, left, in_copies: false, in_brush: false }
+        Self { doc, clear_counts, brush_art, nest: 0, pattern_depth: 0, left, in_copies: false, in_brush: false }
     }
 
     /// Take `count` objects off those left to look at; `false` when there are fewer.
@@ -243,11 +245,21 @@ impl<'a> Drawn<'a> {
         }
         match item.paint() {
             Paint::Gradient(g) => g.gradient.stops.is_empty() || gradient_has_positive_opacity(g),
-            Paint::Pattern { pattern, .. } => {
+            Paint::Pattern { pattern, xf } => {
                 let doc = self.doc;
                 doc.pattern(pattern).is_none_or(|def| {
+                    if !xf.inverse().is_finite() {
+                        return false;
+                    }
+                    if def.nests_too_deep(*xf, self.pattern_depth) {
+                        // A brush without art of its own can't be told from one the document lacks:
+                        // both count as brushes, whose strokes draw.
+                        return !self.take(def.stand_in_work()) || def.stand_in_draws(&|st| st.brush.is_some());
+                    }
                     let outer = std::mem::replace(&mut self.in_copies, true);
+                    self.pattern_depth += 1;
                     let draws = self.nested(|d| def.art.iter().any(|a| d.node(a, true)));
+                    self.pattern_depth -= 1;
                     self.in_copies = outer;
                     draws
                 })
