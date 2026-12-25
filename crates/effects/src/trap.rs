@@ -33,7 +33,9 @@
 //!   paper, so the whole edge between two objects traps one way. A trap that spreads a gradient is
 //!   painted with that gradient at its place in the source, its stops at the Tint Reduction
 //!   percentage; one that repeats and ends at the edge goes on with its last color. An edge where
-//!   the two fills have the same colors needs no trap. Freeform and contour gradients don't trap.
+//!   the two fills have the same colors, from the same swatches, needs no trap, and neither do two
+//!   objects painted with one gradient at one place: the trap would have the colors that are there
+//!   already. Freeform and contour gradients don't trap.
 //! - A pattern has no single color to compare, so it spreads into the color or gradient next to
 //!   it: the trap goes on with the same tiles, at the Tint Reduction percentage as its opacity,
 //!   which adds the same ink as a tint does. Where the tiles leave a gap, nothing is added. Between
@@ -66,7 +68,7 @@ pub const TRAP_LABEL: &str = "Trap";
 
 /// Parameter documentation of the effect (the panel command `object.pathfinder.trap` documents the
 /// same keys but precision and removeRedundantPoints).
-pub const EFFECT_PARAMS_DOC: &str = "{thickness?: pt 0.01..5000 (0.25; how far the lighter colour reaches into the darker one across vertical edges), heightWidth?: % 1..1000 (100; the reach across horizontal edges as a percentage of the vertical one), tintReduction?: % 0..100 (40; the trap paints the lighter colour at this percentage of its tint), trapsWithProcessColor?: bool (false; a swatch (spot) colour's trap is painted with its CMYK process equivalent), reverseTraps?: bool (false; the darker colour spreads into the lighter one, except a rich black), precision?: pt 0.001..10 (0.01; the tolerance the trap's outline is refitted to), removeRedundantPoints?: bool (true)} adds overprinting traps where the members' visible areas of different fills meet (solid colours, gradients, which count as their average color along the shared edge, and patterns, which spread into the color or gradient next to them; not freeform or contour gradients) (groups and layers: live Pathfinder over the members)";
+pub const EFFECT_PARAMS_DOC: &str = "{thickness?: pt 0.01..5000 (0.25; how far the lighter colour reaches into the darker one across vertical edges), heightWidth?: % 1..1000 (100; the reach across horizontal edges as a percentage of the vertical one), tintReduction?: % 0..100 (40; the trap paints the lighter colour at this percentage of its tint), trapsWithProcessColor?: bool (false; a swatch (spot) colour's trap is painted with its CMYK process equivalent), reverseTraps?: bool (false; the darker colour spreads into the lighter one, except a rich black), precision?: pt 0.001..10 (0.01; the tolerance the trap's outline is refitted to), removeRedundantPoints?: bool (true)} adds overprinting traps where the members' visible areas of different fills meet (solid colours, gradients, which count as their average color along the shared edge, and patterns, which without reverseTraps spread into the color or gradient next to them; not freeform or contour gradients) (groups and layers: live Pathfinder over the members)";
 
 /// The options of a trap; [`TrapOptions::from_params`] reads and bounds them.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -354,14 +356,14 @@ fn rich_black(c: Color) -> bool {
 }
 
 /// Are the colors `a` and `b` along a shared edge the same on average, to a level of 255 where one
-/// is a gradient's?
-fn alike(a: &[(Color, f32)], b: &[(Color, f32)]) -> bool {
+/// is a `gradient`'s?
+fn alike(a: &[(Color, f32)], b: &[(Color, f32)], gradient: bool) -> bool {
     let n = a.len().max(b.len());
-    let near = if n > 1 { 1.0 / 255.0 } else { 1e-4 };
+    let near = if gradient { 1.0 / 255.0 } else { 1e-4 };
     let mut off = [0.0_f32; 5];
     for ((x, ox), (y, oy)) in a.iter().cycle().zip(b.iter().cycle()).take(n) {
         // The formula for inks tells an RGB color next to black from black by whole inks.
-        let on_screen = n > 1 && ![x, y].iter().any(|c| matches!(c, Color::Cmyk { .. }));
+        let on_screen = gradient && ![x, y].iter().any(|c| matches!(c, Color::Cmyk { .. }));
         let channels = |c: &Color| {
             let [r, g, b] = c.to_rgb();
             if on_screen { [r, g, b, 0.0] } else { c.to_cmyk() }
@@ -376,8 +378,9 @@ fn alike(a: &[(Color, f32)], b: &[(Color, f32)]) -> bool {
 /// Do two fills, each given with its points along their shared edge, print the same there (no trap
 /// needed): the same colors, from the same swatches?
 fn same_color(a: (&Paint, &[Point]), b: (&Paint, &[Point])) -> bool {
+    let gradient = [a.0, b.0].iter().any(|f| matches!(f, Paint::Gradient(_)));
     let same = |fa: &Paint, fb: &Paint| match (colors_at(fa, a.1), colors_at(fb, b.1)) {
-        (Some(ca), Some(cb)) => alike(&ca, &cb),
+        (Some(ca), Some(cb)) => alike(&ca, &cb, gradient),
         _ => false,
     };
     same(a.0, b.0) && links(a.0).union(&links(b.0)).all(|name| same(&share_of(a.0, name), &share_of(b.0, name)))
@@ -482,7 +485,7 @@ const MAX_NEAR_SCAN: usize = 1 << 27;
 pub const MAX_NEAR_PAIRS: usize = 1 << 20;
 
 /// The traps between `sources` (back to front) with options `o`: for each two sources of
-/// different fills that can trap ([`can_trap`]) whose visible parts meet, the strip of the darker
+/// fills that can trap ([`can_trap`]) and differ where their visible parts meet, the strip of the darker
 /// one's visible part next to the lighter one's, or of the one next to a pattern (the other way
 /// round with [`TrapOptions::reverse`]), painted per [`trap_paint`].
 /// Empty when no visible edges of different colours meet, or when there are more
@@ -517,6 +520,8 @@ pub fn try_traps(sources: &[TrapSource], o: &TrapOptions) -> Option<Vec<TrapPiec
     let pairs = near_pairs(&rects, w + hair, w * r + hair)?;
     for (i, j) in pairs {
         let (Some(fi), Some(fj)) = (&fills[i], &fills[j]) else { continue };
+        // A trap goes on with the fill at its place, so between two objects with one fill it would
+        // have the colors that are there already.
         if vis[i].is_empty() || vis[j].is_empty() || fi == fj {
             continue;
         }
@@ -754,6 +759,25 @@ mod tests {
         let s = [ramp(blue(), yellow()), src(Rect::new(50.5, 0.0, 100.0, 40.0), blue())];
         let t = traps(&s, &TrapOptions { thickness: 1.0, ..Default::default() });
         assert_eq!(t.iter().map(|t| (t.from, t.into)).collect::<Vec<_>>(), [(0, 1)]);
+    }
+
+    #[test]
+    fn one_gradient_over_two_objects_makes_no_trap_across_a_gap() {
+        // A trap would be painted with the gradient at its place, as the object it lies in is.
+        let mut s = [ramp(yellow(), blue()), ramp_of(GradientKind::Linear, Rect::new(50.5, 0.0, 100.0, 40.0), yellow(), blue())];
+        assert_eq!(traps(&s, &TrapOptions { thickness: 1.0, ..Default::default() }).len(), 1, "fitted to each object, blue faces yellow");
+        for s in &mut s {
+            gradient_mut(&mut s.fill).pin(Rect::new(50.0, 0.0, 51.0, 40.0));
+        }
+        assert!(traps(&s, &TrapOptions { thickness: 1.0, ..Default::default() }).is_empty(), "yellow at one edge, halfway to blue at the other");
+    }
+
+    #[test]
+    fn a_gradient_that_meets_its_neighbor_at_a_corner_is_compared_to_a_level() {
+        let o = TrapOptions { thickness: 1.0, ..Default::default() };
+        let corner = |cyan: f32| [ramp(yellow(), blue()), src(Rect::new(50.0, 40.0, 100.0, 80.0), Color::cmyk(cyan, 0.6, 0.0, 0.0))];
+        assert!(traps(&corner(0.998), &o).is_empty(), "less than a level of 255 from the blue at the corner");
+        assert_eq!(traps(&corner(0.9), &o).len(), 1);
     }
 
     #[test]

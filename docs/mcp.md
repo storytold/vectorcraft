@@ -11973,7 +11973,10 @@ percent; one that repeats and ends at the edge goes on with its last color. A pa
 gradient next to it: the trap goes on with the same tiles, at `tintReduction` percent opacity, and
 `trapsWithProcessColor` leaves the pattern's inks as they are. Between two patterns the one in front spreads.
 `reverseTraps` turns each of these around, but a color or gradient does not spread where it has a rich black along the
-edge. Two fills with the same colors along the edge make no trap. Objects without a fill or filled with
+edge. Two fills make no trap when they have the same colors along the edge, from the same swatches in the same
+amounts: a spot color still traps next to a process color that looks the same. Two objects painted
+with one gradient at one place make none either, because the trap would have the colors that are there already. A conic
+gradient whose start ray runs along the edge is read on that ray. Objects without a fill or filled with
 Registration, with a gradient that has a Registration stop or only transparent stops, or with a freeform or contour
 gradient make no traps, but the filled ones still hide the art below them. A gradient that has faded out at an edge
 makes none there. These are VectorCraft's own rules.
