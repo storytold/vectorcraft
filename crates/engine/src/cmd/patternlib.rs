@@ -123,10 +123,14 @@ pub(crate) fn try_import(d: &mut Document, lib: &Document, name: &str, reserved:
     } else {
         gathered.try_import_into(d, &SwatchChoices::add_all().reserving(reserved), false)?
     };
-    let from = |to: &str| {
-        let renamed = imported.renamed.iter().find(|r| r["kind"] == "swatch" && r["to"] == to).and_then(|r| r["from"].as_str());
-        renamed.unwrap_or(to).to_string()
-    };
+    // The library's name of each swatch that has another name in the document.
+    let mut renamed: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for r in imported.renamed.iter().filter(|r| r["kind"] == "swatch") {
+        if let (Some(from), Some(to)) = (r["from"].as_str(), r["to"].as_str()) {
+            renamed.entry(to).or_insert(from);
+        }
+    }
+    let from = |to: &str| renamed.get(to).copied().unwrap_or(to).to_string();
     let added = d
         .swatches_iter()
         .filter(|w| !had.contains(&w.name) && !matches!(w.paint, Paint::Pattern { .. }))

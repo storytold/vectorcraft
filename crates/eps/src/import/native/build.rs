@@ -1795,13 +1795,25 @@ fn copy_page_resources(doc: &mut Document, page: &Document, nodes: &[&Node]) -> 
     for node in nodes {
         collect(node, &mut images, &mut patterns, &mut swatches);
     }
+    // The first pattern of each name, on the page and in the document. A name is looked up once, so
+    // the patterns added below are not looked for.
+    let mut drawn = std::collections::HashMap::new();
+    let mut held: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    if !patterns.is_empty() {
+        for pattern in &page.patterns {
+            drawn.entry(pattern.name.as_str()).or_insert(pattern);
+        }
+        for (i, pattern) in doc.patterns.iter().enumerate() {
+            held.entry(pattern.name.clone()).or_insert(i);
+        }
+    }
     let mut copied = BTreeSet::new();
     while let Some(name) = patterns.pop_first() {
         if !copied.insert(name.clone()) {
             continue;
         }
-        let Some(source) = page.pattern(&name) else { return Err(format!("page art is missing pattern {name}")) };
-        if let Some(existing) = doc.pattern(&name) {
+        let Some(source) = drawn.get(name.as_str()).copied() else { return Err(format!("page art is missing pattern {name}")) };
+        if let Some(existing) = held.get(&name).and_then(|&i| doc.patterns.get(i)) {
             if !same_pattern_art(existing, source) {
                 return Err(format!("page art conflicts with pattern {name}"));
             }
@@ -1821,15 +1833,18 @@ fn copy_page_resources(doc: &mut Document, page: &Document, nodes: &[&Node]) -> 
         }
         doc.images.entry(key).or_insert_with(|| blob.clone());
     }
-    for name in swatches {
-        let Some(source) = page.swatch(&name) else { return Err(format!("page art is missing swatch {name}")) };
-        if let Some(existing) = doc.swatch(&name) {
-            if existing != source {
-                return Err(format!("page art conflicts with swatch {name}"));
-            }
-        } else {
-            doc.swatches.push(source.clone());
+    let (theirs, ours) = (page.swatches_named(&swatches), doc.swatches_named(&swatches));
+    let mut added = vec![];
+    for name in &swatches {
+        let Some(&source) = theirs.get(name.as_str()) else { return Err(format!("page art is missing swatch {name}")) };
+        match ours.get(name.as_str()) {
+            Some(&existing) if existing != source => return Err(format!("page art conflicts with swatch {name}")),
+            Some(_) => {}
+            None => added.push(source.clone()),
         }
+    }
+    if !added.is_empty() {
+        doc.swatches.extend(added);
     }
     Ok(())
 }
@@ -3990,7 +4005,67 @@ pub(super) fn prune_unseen(frame: &Frame<'_>, view: &mut PageView, doc: &mut Doc
 mod candidate_tests {
     use super::*;
 
+    use vectorcraft_color::{Color, Paint, Swatch};
     use vectorcraft_doc::ImageObject;
+    use vectorcraft_doc::pattern::pattern_paint;
+    use vectorcraft_doc::swatches::swatch_scans;
+
+    /// Spot swatch `name` of gray `k`.
+    fn ink(name: &str, k: f32) -> Swatch {
+        Swatch { name: name.into(), paint: Paint::solid(Color::gray(k)), global: true, spot: true }
+    }
+
+    /// A square with id `id` painted with `paint`.
+    fn painted(id: u64, paint: Paint) -> Node {
+        let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        Node::path(NodeId(id), square, Appearance::basic(paint, Paint::None, 0.0))
+    }
+
+    /// The paint that links to swatch `w`.
+    fn linked(w: &Swatch) -> Paint {
+        Paint::Solid { color: w.paint.color().unwrap(), swatch: Some(w.name.clone()), tint: 1.0 }
+    }
+
+    /// The swatches and patterns that page art links to come with it once, those of a pattern's
+    /// tile included, and those the document has alike are its own.
+    #[test]
+    fn page_art_brings_the_swatches_and_patterns_the_document_lacks() {
+        let (red, blue, own) = (ink("Red", 0.1), ink("Blue", 0.2), ink("Own", 0.3));
+        let mut page = Document::new(100.0, 100.0);
+        page.swatches = vec![red.clone(), blue.clone(), own.clone()].into();
+        let dots = vectorcraft_doc::PatternDef::new("Dots", vec![Arc::new(painted(5, linked(&blue)))]);
+        page.patterns = vec![dots, vectorcraft_doc::PatternDef::new("Rows", vec![Arc::new(painted(6, pattern_paint("Dots")))])];
+        let mut doc = Document::new(100.0, 100.0);
+        doc.swatches = vec![own.clone()].into();
+        let art = [painted(1, linked(&red)), painted(2, linked(&own)), painted(3, pattern_paint("Rows"))];
+        let nodes: Vec<&Node> = art.iter().collect();
+        copy_page_resources(&mut doc, &page, &nodes).unwrap();
+        // The same art again finds everything there.
+        copy_page_resources(&mut doc, &page, &nodes).unwrap();
+        assert_eq!(doc.swatches.to_vec(), [own, blue, red]);
+        assert_eq!(doc.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Rows", "Dots"]);
+
+        // Another color of the name, and a link to no swatch of the page.
+        doc.swatches = vec![ink("Red", 0.9)].into();
+        assert_eq!(copy_page_resources(&mut doc, &page, &nodes[..1]), Err("page art conflicts with swatch Red".into()));
+        let lost = painted(4, linked(&ink("Lost", 0.5)));
+        assert_eq!(copy_page_resources(&mut doc, &page, &[&lost]), Err("page art is missing swatch Lost".into()));
+        assert_eq!(doc.swatches.to_vec(), [ink("Red", 0.9)]);
+    }
+
+    #[test]
+    fn the_swatches_of_page_art_are_found_without_a_search_for_each() {
+        const INKS: usize = 200;
+        let mut page = Document::new(100.0, 100.0);
+        page.swatches = (0..INKS).map(|i| ink(&format!("Ink {i}"), 0.5)).collect::<Vec<_>>().into();
+        let art: Vec<Node> = page.swatches.iter().map(|w| painted(1, linked(w))).collect();
+        let mut doc = Document::new(100.0, 100.0);
+        let had = doc.swatches.len();
+        let before = swatch_scans();
+        copy_page_resources(&mut doc, &page, &art.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(swatch_scans() - before, 0);
+        assert_eq!(doc.swatches.len(), had + INKS);
+    }
 
     /// Type is compared with its drawn look only where its slot became one text object and nothing
     /// else: not two, not one beside other art, and not one in a group.

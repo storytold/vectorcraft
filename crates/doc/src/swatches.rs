@@ -7,7 +7,7 @@
 //! those links (and colours) wherever art and swatches hold them, copying only the nodes that
 //! change; [`Document::map_paints`] replaces whole paints of any kind in the same places.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -51,13 +51,32 @@ impl Document {
         });
         found.or_else(|| (name == REGISTRATION).then(vectorcraft_color::swatch::registration))
     }
+    /// [`Document::swatch`] for each of `names`, found in one pass over the swatches. A name the
+    /// document has no swatch for is left out.
+    pub fn swatches_named(&self, names: &BTreeSet<String>) -> HashMap<&str, &Swatch> {
+        let mut found: HashMap<&str, &Swatch> = HashMap::new();
+        for w in self.swatches_iter().filter(|w| names.contains(&w.name)) {
+            found.entry(w.name.as_str()).or_insert(w);
+        }
+        if names.contains(REGISTRATION) {
+            let built_in: &Swatch = vectorcraft_color::swatch::registration();
+            found.entry(REGISTRATION).or_insert(built_in);
+        }
+        found
+    }
     pub fn swatch_mut(&mut self, name: &str) -> Option<&mut Swatch> {
         self.swatches_iter_mut().find(|s| s.name == name)
     }
     /// The colour of global (or spot) swatch `name`, which its tints scale ([`Document::linked_color`]
     /// of its own); `None` when `name` isn't a global solid colour of its own (a tint swatch isn't).
     pub fn global_color(&self, name: &str) -> Option<Color> {
-        let w = self.swatch(name).filter(|w| w.global)?;
+        self.own_color(self.swatch(name)?)
+    }
+    /// [`Document::global_color`] for `w`, a swatch of this document.
+    pub fn own_color(&self, w: &Swatch) -> Option<Color> {
+        if !w.global {
+            return None;
+        }
         match &w.paint {
             Paint::Solid { color, swatch: None, .. } => Some(self.linked_color(*color, w.spot)),
             _ => None,
@@ -769,6 +788,25 @@ mod tests {
         assert!(d.swatch_name_taken("Mine") && d.swatch_name_taken("Brand") && !d.swatch_name_taken("Nope"));
         assert_eq!(d.remove_swatch("Brand").map(|s| s.name), Some("Brand".into()));
         assert!(d.swatch("Brand").is_none() && d.remove_swatch("Brand").is_none());
+    }
+
+    /// Several names at once give what [`Document::swatch`] gives for each: the first swatch of a
+    /// name held twice, one in a color group, and the built-in Registration swatch.
+    #[test]
+    fn swatches_named_finds_what_swatch_finds() {
+        let (mut d, _, _) = doc();
+        let ink = |k: f32| Swatch { name: "Ink".into(), paint: Paint::solid(Color::gray(k)), global: true, spot: true };
+        d.swatches.extend([ink(0.2), ink(0.8)]);
+        let names = BTreeSet::from(["Ink", "Brand", REGISTRATION, "Nope"].map(String::from));
+        let before = swatch_scans();
+        let found = d.swatches_named(&names);
+        assert_eq!(swatch_scans() - before, 0);
+        assert_eq!(found.len(), 3);
+        assert_eq!(found.get("Ink").copied(), Some(&ink(0.2)));
+        for name in &names {
+            assert_eq!(found.get(name.as_str()).copied(), d.swatch(name), "{name}");
+        }
+        assert!(!d.swatches_named(&BTreeSet::from(["Ink".to_string()])).contains_key(REGISTRATION));
     }
 
     #[test]

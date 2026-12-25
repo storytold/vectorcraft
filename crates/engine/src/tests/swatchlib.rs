@@ -606,6 +606,49 @@ fn a_color_a_pattern_brings_is_not_added_twice_in_one_call() {
     assert!(d.swatches.iter().all(|w| w.name != "Ink"), "{r}");
 }
 
+/// Many colors a pattern brings go into the library's color group in one call, in its order, each
+/// found by its name without searching the document's swatches for it.
+#[test]
+fn the_colors_a_pattern_brings_move_without_a_search_for_each() {
+    use std::sync::Arc;
+    use vectorcraft_color::{Swatch, SwatchGroup};
+    use vectorcraft_doc::pattern::pattern_paint;
+    use vectorcraft_doc::swatches::swatch_scans;
+    const INKS: usize = 100;
+    let names: Vec<String> = (0..INKS).map(|i| format!("Ink{i}")).collect();
+    let mut s = session();
+    s.edit("Pattern", |d, _| {
+        let mut art = vec![];
+        let mut inks = vec![];
+        for (i, name) in names.iter().enumerate() {
+            let color = Color::rgb8(i as u8, 0x34, 0x56);
+            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 6.0, 6.0));
+            let paint = Paint::Solid { color, swatch: Some(name.clone()), tint: 1.0 };
+            art.push(Arc::new(vectorcraft_doc::Node::path(d.alloc_id(), square, vectorcraft_doc::Appearance::basic(paint, Paint::None, 0.0))));
+            inks.push(Swatch { name: name.clone(), paint: Paint::solid(color), global: true, spot: false });
+        }
+        let tile = craft_geom::Rect::new(0.0, 0.0, 8.0, 8.0);
+        d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Squares", art) });
+        d.swatches.push(Swatch { name: "Tiles".into(), paint: pattern_paint("Squares"), global: false, spot: false });
+        d.swatch_groups.push(SwatchGroup { name: "Inks".into(), swatches: inks });
+        Ok(())
+    })
+    .unwrap();
+    let b64 = run(&mut s, "document.serialize", json!({}))["dataBase64"].as_str().unwrap().to_string();
+    let id = run(&mut s, "swatch.library.load", json!({"dataBase64": b64, "name": "Squares.vectorcraft"}))["library"].clone();
+    run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    let had: Vec<String> = doc(&s).swatches.iter().map(|w| w.name.clone()).collect();
+    let before = swatch_scans();
+    run(&mut s, "swatch.library.add", json!({"library": id, "names": ["Tiles", "Inks"]}));
+    let scans = swatch_scans() - before;
+    assert!(scans < 4 * INKS, "{scans} swatches compared");
+    let d = doc(&s);
+    let group = d.swatch_groups.iter().find(|g| g.name == "Inks").unwrap();
+    assert_eq!(group.swatches.iter().map(|w| w.name.clone()).collect::<Vec<_>>(), names);
+    let ungrouped: Vec<String> = d.swatches.iter().map(|w| w.name.clone()).collect();
+    assert_eq!(ungrouped, [had, vec!["Tiles".to_string()]].concat());
+}
+
 /// A library pattern whose art links to a global color that the document has under the same name
 /// in another color keeps the library's color: the color comes in under a free name ("Ink 2") and
 /// the pattern links to it, as the color added in the same call does, and the document's own color
