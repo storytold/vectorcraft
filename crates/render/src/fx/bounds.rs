@@ -2451,9 +2451,8 @@ fn art_effects_reach_in(symbols: &SymbolBoxes, n: &Node, culls: bool, baked: boo
         {
             return 0.0;
         }
-        let measure = |linear: [f64; 4]| {
-            measuring_kept_art(|| symbols.measure_art(symbol, |art| art_reach_past(symbols, art, linear, culls))).unwrap_or(0.0)
-        };
+        let measure =
+            |linear: [f64; 4]| measuring_kept_art(|| symbols.measure_art(symbol, |art| art_reach_past(symbols, art, linear, culls))).unwrap_or(0.0);
         let reach = match culls {
             true => symbols.outline_reach(symbol, linear, &measure),
             false => symbols.part_reach("drawn outline", symbol, linear, &measure),
