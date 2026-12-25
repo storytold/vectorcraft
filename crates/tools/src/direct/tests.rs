@@ -1281,6 +1281,70 @@ fn a_marquee_selects_frame_anchors_of_area_type() {
     assert_eq!(g.pointer(&cx1, &ev(PointerKind::Up, 440.0, 360.0)), vec![Action::Exec("select.set".into(), json!({"ids": [text.0]}))]);
 }
 
+/// A Shift-click on a frame corner while ruler guides are selected picks that corner: it shows
+/// filled, the arrow keys and a drag move it with the guides, and another Shift-click on it takes
+/// the type path away. A drag of the frame's edge leaves the guides where they are.
+#[test]
+fn a_shift_click_picks_a_frame_anchor_beside_selected_guides() {
+    let (mut d, text) = doc_with_area_type();
+    let guide = d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 50.0));
+    let p = paint();
+    let corner = Point::new(420.0, 340.0);
+    let shift = |k| PointerEvent::new(k, corner.x, corner.y).with_mods(Mods { shift: true, ..Mods::default() });
+    let picks = vec![select_type_path(text, "toggle"), Action::Notify(FRAME_PICKED.into())];
+    let mut s = Selection::default();
+    s.set_guides([guide]);
+    let guides_only = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    assert_eq!(t.pointer(&guides_only, &shift(PointerKind::Down)), picks);
+    let mut with_type = s.clone();
+    with_type.toggle_type_paths([text]);
+    assert_eq!((with_type.objects.as_slice(), with_type.guides.as_slice()), ([text].as_slice(), [guide].as_slice()));
+    let both = cx(&d, &with_type, &p);
+    t.notify(&both, FRAME_PICKED);
+    assert!(t.pointer(&both, &shift(PointerKind::Up)).is_empty());
+    assert_eq!(frame_squares(&t, &both).0, vec![corner]);
+    assert!(t.claims_key(&both, ToolKey::Right));
+    assert_eq!(
+        t.key(&both, ToolKey::Right, Mods::default()),
+        vec![
+            Action::Exec("text.reshapeArea".into(), json!({"id": text.0, "anchors": [[0, 2]], "dx": 1.0, "dy": 0.0, "guides": [1.0, 0.0]})),
+            Action::Notify(FRAME_PICKED.into()),
+        ]
+    );
+    // General › Constrain Angle turns the corner's step; the guides keep to the page's axes.
+    let turned = ToolContext { constrain_angle: 90.0, ..both };
+    let nudge = t.key(&turned, ToolKey::Right, Mods::default());
+    let Some(Action::Exec(_, params)) = nudge.first() else { panic!("{nudge:?}") };
+    assert!((params["dy"].as_f64().unwrap() + 1.0).abs() < 1e-9, "{params}");
+    assert_eq!(params["guides"], json!([1.0, 0.0]));
+    assert_eq!(t.pointer(&both, &PointerEvent::new(PointerKind::Down, 420.0, 340.0)), vec![Action::Notify(FRAME_PICKED.into())]);
+    assert_eq!(
+        t.pointer(&both, &PointerEvent::new(PointerKind::Drag, 440.0, 360.0))[1],
+        Action::Preview("text.reshapeArea".into(), json!({"id": text.0, "anchors": [[0, 2]], "dx": 20.0, "dy": 20.0, "guides": [20.0, 20.0]}))
+    );
+    t.pointer(&both, &PointerEvent::new(PointerKind::Up, 440.0, 360.0));
+    t.notify(&both, FRAME_PICKED);
+    assert_eq!(t.pointer(&both, &shift(PointerKind::Down)), picks, "the corner was the only one picked");
+    // A plain click on the picked corner, or on one not picked, selects the type path alone.
+    let alone = vec![select_type_path(text, "set"), Action::Notify(FRAME_PICKED.into())];
+    let mut t = DirectSelectionTool::new(false);
+    t.pointer(&guides_only, &shift(PointerKind::Down));
+    t.notify(&both, FRAME_PICKED);
+    t.pointer(&both, &shift(PointerKind::Up));
+    t.pointer(&both, &PointerEvent::new(PointerKind::Down, 420.0, 340.0));
+    assert_eq!(t.pointer(&both, &PointerEvent::new(PointerKind::Up, 420.0, 340.0)), alone);
+    let mut t = DirectSelectionTool::new(false);
+    assert_eq!(t.pointer(&both, &PointerEvent::new(PointerKind::Down, 420.0, 340.0)), alone);
+    // The top edge, away from the corners, drags its two ends alone.
+    let mut t = DirectSelectionTool::new(false);
+    assert!(t.pointer(&both, &PointerEvent::new(PointerKind::Down, 350.0, 301.0)).is_empty());
+    assert_eq!(
+        t.pointer(&both, &PointerEvent::new(PointerKind::Drag, 350.0, 281.0))[1],
+        Action::Preview("text.reshapeArea".into(), json!({"id": text.0, "anchors": [[0, 0], [0, 1]], "dx": 0.0, "dy": -20.0}))
+    );
+}
+
 /// A click without a drag on one of several selected frame anchors selects it alone, as a click on
 /// a selected path anchor does; a drag of it still moves them all.
 #[test]
@@ -3479,6 +3543,49 @@ fn a_drag_from_a_fill_with_anchors_selected_moves_the_anchors() {
         t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0));
         let out = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 171.0, 153.0));
         assert!(matches!(out.last(), Some(Action::Preview(c, _)) if c == "object.transform"), "group: {group} {out:?}");
+    }
+}
+
+/// With [`ToolContext::alt_drag_keeps_copy`] on, Direct Selection and Group Selection go on copying
+/// once Alt is let go: the cursor stays the one shown with Alt down (the copy cursor, and Group
+/// Selection's own), the pressed anchor still snaps onto the original left behind, and a drag with
+/// direct-selected anchors copies on instead of moving them. The next drag without Alt moves.
+#[test]
+fn a_kept_copy_snaps_and_shows_its_cursor_as_with_alt_down() {
+    let (d, a, b) = two_squares();
+    let p = paint();
+    let (none, alt) = (Mods::default(), Mods { alt: true, ..Default::default() });
+    let at = |kind, x: f64, y: f64, m: Mods| PointerEvent::new(kind, x, y).with_mods(m);
+    let mut whole = Selection::default();
+    whole.set([b]);
+    let mut mixed = anchors_of(b, &[(0, 0)]);
+    mixed.objects.insert(0, a);
+    for group in [false, true] {
+        let mut t = DirectSelectionTool::new(group);
+        let c = ToolContext { alt_drag_keeps_copy: true, ..cx(&d, &whole, &p) };
+        t.pointer(&c, &at(PointerKind::Down, 300.0, 300.0, alt));
+        t.pointer(&c, &at(PointerKind::Drag, 350.0, 320.0, alt));
+        // B's top-left corner onto the original's top-right one, which only a copy leaves there.
+        let out = t.pointer(&c, &at(PointerKind::Drag, 402.0, 301.0, none));
+        let matrix = matrix_json(craft_geom::Affine::translate(craft_geom::Vec2::new(100.0, 0.0)));
+        let copy = Action::Preview("object.transform".into(), json!({"matrix": matrix, "copy": true, "drawBehind": true}));
+        assert_eq!(out, vec![copy], "group: {group}");
+        let cursor = if group { Cursor::GroupSelection } else { Cursor::SelectionCopy };
+        assert_eq!([alt, none].map(|m| t.cursor(&c, Point::new(402.0, 301.0), m)), [cursor, cursor], "group: {group}");
+        t.pointer(&c, &at(PointerKind::Up, 402.0, 301.0, none));
+        t.pointer(&c, &at(PointerKind::Down, 300.0, 300.0, none));
+        let out = t.pointer(&c, &at(PointerKind::Drag, 350.0, 320.0, none));
+        assert!(matches!(out.last(), Some(Action::Preview(_, v)) if v["copy"] == false), "group: {group}: the next drag {out:?}");
+        t.pointer(&c, &at(PointerKind::Up, 350.0, 320.0, none));
+
+        let c = ToolContext { alt_drag_keeps_copy: true, ..cx(&d, &mixed, &p) };
+        t.pointer(&c, &at(PointerKind::Down, 150.0, 150.0, none));
+        let moved = t.pointer(&c, &at(PointerKind::Drag, 171.0, 153.0, none));
+        assert!(matches!(moved.last(), Some(Action::Preview(c, _)) if c == "path.moveAnchors"), "group: {group} {moved:?}");
+        t.pointer(&c, &at(PointerKind::Drag, 172.0, 153.0, alt));
+        let out = t.pointer(&c, &at(PointerKind::Drag, 173.0, 153.0, none));
+        assert!(matches!(out.as_slice(), [Action::Preview(c, v)] if c == "object.transform" && v["copy"] == true), "group: {group} {out:?}");
+        t.pointer(&c, &at(PointerKind::Up, 173.0, 153.0, none));
     }
 }
 

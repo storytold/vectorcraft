@@ -18,7 +18,7 @@ mod fx;
 mod group;
 mod guard;
 mod images;
-pub use images::{image_cached, image_decodable, image_known_decodable, keep_decoded_image, physical_memory};
+pub use images::{image_cached, image_decodable, image_known_decodable, keep_decoded_image, physical_memory, undecodable_images_noted};
 mod ink;
 pub use ink::display_inks;
 pub use renderer::{RegionCoverage, RegionSample};
@@ -26,7 +26,7 @@ mod live;
 mod lru;
 mod paint;
 pub use fx::{
-    band_fallback_image_lost, band_fallbacks_given, draws_transparent_bitmap, give_band_fallbacks, holds_band_fallback,
+    band_fallback_image_lost, band_fallbacks_given, draws_transparent_bitmap, effect_pixel, give_band_fallbacks, holds_band_fallback,
     leave_out_band_fallback_images, rasterize_band_fallbacks, tracks_band_fallback_images, with_band_fallback_images,
     without_rasterize_band_fallbacks,
 };
@@ -420,9 +420,9 @@ pub struct Renderer {
     /// being drawn ([`Self::shows_outline_images`]): the art inside them follows it, not the
     /// placed files' own setup.
     host_outline_images: Option<bool>,
-    /// Drawing the image a piece of a mesh-warped image clips in Outline mode
+    /// Drawing the image a piece of a mesh-warped image clips
     /// ([`vectorcraft_doc::Node::warp_piece_image`]): a copy of the whole image, which is not crossed
-    /// ([`Self::cross_linked_image`]).
+    /// in Outline mode ([`Self::cross_linked_image`]).
     in_warp_piece: bool,
     /// Inline graphics being drawn inside inline graphics (a symbol whose art holds text showing
     /// it): drawing stops at [`MAX_INLINE_DEPTH`].
@@ -520,7 +520,8 @@ mod text_geom;
 mod threads;
 
 pub use bounds::{
-    drawn_bounds, drawn_bounds_with, drawn_outline, drawn_outlines, effect_bounds, painted_bounds, painted_bounds_with, rasterize_stage,
+    drawn_bounds, drawn_bounds_with, drawn_outline, drawn_outlines, effect_bounds, effect_source_bounds, painted_bounds, painted_bounds_with,
+    rasterize_stage,
 };
 pub use frame::FrameStats;
 use frame::{
