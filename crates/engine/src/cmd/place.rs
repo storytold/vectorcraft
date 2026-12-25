@@ -26,7 +26,8 @@
 //!   [`text`]).
 //! - An RTF file becomes area type with its character and paragraph formatting ([`rtf`]).
 //! - A Word document (`.docx`) becomes area type with the character and paragraph formatting its
-//!   styles and direct formatting give ([`docx`]).
+//!   styles and direct formatting give ([`docx`]), its pictures as inline graphics in the text
+//!   ([`pictures`]).
 //! - A Word 97-2003 document (`.doc`) becomes area type the same way, its main text read from its
 //!   compound file, with a warning for each kind of content left out ([`doc`]).
 //! - A VectorCraft document placed from a file with Link (the default) becomes a placed document:
@@ -46,6 +47,7 @@ pub(crate) mod dcs;
 mod doc;
 pub(crate) mod document;
 pub(crate) mod docx;
+mod pictures;
 mod rtf;
 mod symbols;
 pub(super) mod text;
@@ -303,7 +305,7 @@ pub(crate) fn text_document(name: &str, bytes: &[u8], p: &Value) -> Result<Optio
     }
     let mut d = Document::new(TEXT_DOCUMENT.0, TEXT_DOCUMENT.1);
     let frame = text_frame(d.artboards.first().map(|a| a.rect));
-    let node = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text::area_text(story, frame, &d.setup))));
+    let node = story_node(&mut d, story, frame)?;
     let node = placed(node, Affine::translate(frame.origin().to_vec2()));
     let layer = d.layers.first().map(|l| l.id);
     d.insert(layer, usize::MAX, node)?;
@@ -890,7 +892,7 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
                 None => image,
             }
         }
-        Art::Text(t) => Node::new(d.alloc_id(), NodeKind::Text(Box::new(text::area_text(t, l.natural, &d.setup)))),
+        Art::Text(t) => story_node(d, t, l.natural)?,
         Art::Document(s, link, bounding) => document::node(d, &s, link, bounding),
         Art::Vector { mut src, mut nodes, clip } => {
             super::colormgmt::place_colors(d, &mut src, &mut nodes);
@@ -904,6 +906,12 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
     };
     node.name = Some(l.name);
     Ok(node)
+}
+
+/// `story` as area type of `d` filling `frame`, its pictures' symbols added to `d`.
+fn story_node(d: &mut Document, mut story: text::Story, frame: Rect) -> Result<Node> {
+    std::mem::take(&mut story.pictures).place(d, &mut story.runs, &story.paras, frame)?;
+    Ok(Node::new(d.alloc_id(), NodeKind::Text(Box::new(text::area_text(story, frame, &d.setup)))))
 }
 
 /// `node` moved and scaled by `m` as placed art: strokes, effects, pattern tiles and unlinked

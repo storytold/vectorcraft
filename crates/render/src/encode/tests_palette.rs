@@ -351,6 +351,7 @@ fn transparency_diffusion_passes_error_through_clear_and_opaque_pixels() {
             let mask = clear_mask(&px, w, &alpha_dither(Dither::Diffusion, 100));
             let at = |x: u32, y: u32| mask[(y * w + x) as usize];
             let cells: Vec<(u32, u32)> = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).collect();
+            assert_eq!(cells.iter().filter(|&&(x, y)| !half(x, y)).count(), (w * h / 2) as usize, "{other} {w}x{h}");
             assert!(cells.iter().filter(|&&(x, y)| !half(x, y)).all(|&(x, y)| at(x, y) == (other == 0)), "{other} {w}x{h}");
             let halves: Vec<_> = cells.iter().filter(|&&(x, y)| half(x, y)).collect();
             let share = halves.iter().filter(|&&&(x, y)| !at(x, y)).count() as f64 / halves.len() as f64;

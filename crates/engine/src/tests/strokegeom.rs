@@ -32,6 +32,7 @@ fn arrow_align_is_set_per_stroke_and_validated() {
 }
 
 #[test]
+// test-lint: allow census the loops check that the params text names every preset and arrowhead; the points a preset sets are checked by value
 fn profiles_come_from_the_preset_catalogue() {
     let (mut s, id) = session_with_line();
     s.execute("stroke.set", &json!({"profile": "lens"})).unwrap();
