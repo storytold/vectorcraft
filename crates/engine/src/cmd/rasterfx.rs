@@ -223,6 +223,21 @@ pub(crate) fn rasterize_band_warning(before: u64) -> Option<&'static str> {
     (vectorcraft_render::rasterize_band_fallbacks() != before).then_some(RASTERIZE_BAND_FALLBACK)
 }
 
+/// [`effects::GROUP_EFFECTS_LEFT_OUT`] when baking has left out the effects of a group or layer since
+/// [`effects::group_effects_left_out`] stood at `before`, unless one of the warnings `given` says that
+/// they can be missing.
+pub(crate) fn group_effects_warning<'a>(before: u64, mut given: impl Iterator<Item = &'a str>) -> Option<&'static str> {
+    let left_out = effects::group_effects_left_out() != before;
+    let told = given.any(|w| w == effects::REPEATER_UNDISTORTED || w == effects::GROUP_EFFECTS_LEFT_OUT);
+    (left_out && !told).then_some(effects::GROUP_EFFECTS_LEFT_OUT)
+}
+
+/// Add [`group_effects_warning`] to `warnings`.
+pub(crate) fn note_group_effects(before: u64, warnings: &mut Vec<String>) {
+    let warning = group_effects_warning(before, warnings.iter().map(String::as_str));
+    warnings.extend(warning.map(str::to_owned));
+}
+
 /// What `draw` returns, with the notes a raster export gives for the pixels it draws on this thread,
 /// in a PNG export's order: an image that couldn't be decoded ([`undecoded_warning`]), then a
 /// Rasterize image made at the surrounding drawing's resolution, then white strokes left in halftone dots.

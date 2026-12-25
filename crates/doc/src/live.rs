@@ -75,6 +75,7 @@ pub(crate) use expand::{
     expanded_clip_group, expanded_for_measuring, expanded_with_placed_frames, max_char_reach, max_outset, max_outset_enveloped, max_outset_turned,
     placement_counts_anchors, placement_size, warp_image_pieces,
 };
+pub use expand::{RepeaterCharges, RepeatersInMask, shows_hidden_members, with_distorted_repeater_work};
 #[cfg(test)]
 use mesh::grid_eval;
 pub use mesh::{

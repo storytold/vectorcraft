@@ -294,6 +294,7 @@ impl Warper<'_> {
             0
         };
         let prepaid = Cell::new(prepaid);
+        RepeaterWork::generated(node);
         map_node(node, &Warper { prepaid: Some(&prepaid), ..*self })
     }
 
@@ -346,6 +347,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     if w.hidden {
         return map_plain_node(n, w);
     }
+    let _charging = RepeaterCharging::enter(n);
     let _hidden = w.hooks.enter_if_hidden(n);
     // A hidden contour retains its effects, and a hidden clipping path still bakes its geometry effects.
     // The art in a hidden clipping path that cannot clip stays unevaluated, as in a visible one.
@@ -484,6 +486,7 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
         // A disabled mask, and the mask of an object that paints nothing, keeps its art, which does
         // not show, without generating more of it.
         let hidden = w.hidden || hooks.geometry_only || (m.disabled && hooks.visible_appearance_only);
+        let _mask = RepeatersInMask::enter();
         let _hidden = if m.disabled || n.draws_nothing() { hooks.enter_hidden.map(|enter| enter()) } else { None };
         let visible = m.art.visible;
         let art = if hidden || m.disabled { Arc::clone(&m.art) } else { m.drawn_art() };
@@ -941,6 +944,10 @@ pub fn expand_live_with(n: &Node, outline: Outliner) -> Vec<Node> {
 
 /// [`expand_live_with`] with everything an envelope can ask of the crates above (see [`Hooks`]).
 pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
+    let _charging = RepeaterCharging::enter(n);
+    if let Some(art) = RepeaterWork::charged(n, || expand_live_hooks(n, hooks)) {
+        return art;
+    }
     let _generating = Generating::enter();
     let reserve = |nodes| hooks.reserve.is_none_or(|charge| charge(nodes));
     if !reserve(0) {
@@ -1257,6 +1264,7 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
     if hooks.skips(n) {
         return n.clone();
     }
+    let _charging = RepeaterCharging::enter(n);
     let _hidden = hooks.enter_if_hidden(n);
     let _generating = Generating::enter();
     if keep_mounted
@@ -1482,20 +1490,210 @@ pub(crate) fn placement_size(n: &Node) -> usize {
     n.count_with_masks().saturating_add(anchors)
 }
 
+std::thread_local! {
+    /// What the distorted Repeaters that live evaluation expands on this thread may still generate
+    /// ([`with_distorted_repeater_work`]); `None` outside such a run and while it expands one of them.
+    static REPEATER_WORK: std::cell::Cell<Option<RepeaterWork>> = const { std::cell::Cell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+struct RepeaterWork {
+    left: usize,
+    refused: bool,
+    /// Whether the caller leaves an object and everything in it out, so nothing in it is charged.
+    left_out: fn(&Node) -> bool,
+    around: Around,
+}
+
+/// Where the evaluation of a [`with_distorted_repeater_work`] is.
+#[derive(Clone, Copy)]
+struct Around {
+    charging: Charging,
+    /// Whether the objects entered next are in a blend, whose steps can show hidden ones, so
+    /// [`RepeaterWork::left_out`] does not tell them.
+    in_blend: bool,
+    /// The object entered last, or the art generated from it ([`RepeaterWork::generated`]), to tell
+    /// when that is entered next. Only compared.
+    object: *const Node,
+}
+
+/// The live objects that a [`with_distorted_repeater_work`] charges.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Charging {
+    /// Distorted Repeaters.
+    Repeaters,
+    /// All of them, in the copies of a distorted Repeater.
+    All,
+    /// None of them, in an object that is left out or in an opacity mask.
+    Nothing,
+}
+
+/// Puts [`REPEATER_WORK`] back when it is dropped.
+struct RestoreRepeaterWork(Option<RepeaterWork>);
+
+impl Drop for RestoreRepeaterWork {
+    fn drop(&mut self) {
+        REPEATER_WORK.set(self.0);
+    }
+}
+
+fn is_distorted_repeater(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Repeat(r) if r.distorted())
+}
+
+impl RepeaterWork {
+    /// `art`, generated from the object entered last, takes its place: entering it keeps what is
+    /// charged in that object, also when both are hidden.
+    fn generated(art: &Node) {
+        if let Some(work) = REPEATER_WORK.get() {
+            REPEATER_WORK.set(Some(RepeaterWork { around: Around { object: art, ..work.around }, ..work }));
+        }
+    }
+
+    /// `expand`, the expansion of live object `n`, charged to the running
+    /// [`with_distorted_repeater_work`]. Empty when it does not fit. `None`, with nothing expanded,
+    /// for an object that is not charged and outside such a run.
+    fn charged(n: &Node, expand: impl FnOnce() -> Vec<Node>) -> Option<Vec<Node>> {
+        let work = REPEATER_WORK.get()?;
+        let charges = match work.around.charging {
+            Charging::Repeaters => is_distorted_repeater(n),
+            Charging::All => is_drawn_live(n),
+            Charging::Nothing => false,
+        };
+        if !charges {
+            return None;
+        }
+        if work.refused {
+            return Some(vec![]);
+        }
+        let mut restore = RestoreRepeaterWork(REPEATER_WORK.replace(None));
+        let mut left = work.left;
+        let art = with_placement_work(&mut left, || {
+            let art = expand();
+            let used = art.iter().map(Node::count_with_masks).sum();
+            (art, used)
+        });
+        // A placement limit around the evaluation takes the same objects.
+        PlacementBudget::charge_generated(work.left - left);
+        restore.0 = Some(RepeaterWork { left, refused: art.is_none(), ..work });
+        Some(art.map_or_else(Vec::new, |(art, _)| art))
+    }
+}
+
+/// Whether the steps of a blend can show the members of `n` that are hidden or at 0% opacity: those of
+/// a blend with two or more keys, whatever its number of steps, and those of a group or blend that is
+/// itself in such a blend (`in_blend`). A blend with one key makes no steps and draws the key as it is.
+pub fn shows_hidden_members(n: &Node, in_blend: bool) -> bool {
+    match &n.kind {
+        NodeKind::Blend { children, .. } => in_blend || children.len() > 1,
+        NodeKind::Group { .. } => in_blend,
+        _ => false,
+    }
+}
+
+/// What the running [`with_distorted_repeater_work`] charges for `n` and the objects in it, until it
+/// is dropped: holds what was charged around `n`.
+struct RepeaterCharging(Option<Around>);
+
+impl RepeaterCharging {
+    fn enter(n: &Node) -> Self {
+        // An object can be entered again on the way to its own expansion.
+        let Some(work) = REPEATER_WORK.get().filter(|work| !std::ptr::eq(work.around.object, n)) else { return Self(None) };
+        let around = work.around;
+        let charging = if !around.in_blend && (work.left_out)(n) {
+            Charging::Nothing
+        } else if around.charging == Charging::Repeaters && is_distorted_repeater(n) {
+            Charging::All
+        } else {
+            around.charging
+        };
+        let in_blend = charging != Charging::Nothing && shows_hidden_members(n, around.in_blend);
+        REPEATER_WORK.set(Some(RepeaterWork { around: Around { charging, in_blend, object: n }, ..work }));
+        Self(Some(around))
+    }
+}
+
+/// Until it is dropped, what is evaluated is the art of an opacity mask, whose distorted Repeaters the
+/// running [`with_distorted_repeater_work`] does not charge. In the copies of a distorted Repeater it
+/// charges the live objects of masks as well.
+#[must_use]
+pub struct RepeatersInMask {
+    _around: RepeaterCharging,
+}
+
+impl RepeatersInMask {
+    pub fn enter() -> Self {
+        let Some(work) = REPEATER_WORK.get() else { return Self { _around: RepeaterCharging(None) } };
+        let charging = if work.around.charging == Charging::Repeaters { Charging::Nothing } else { work.around.charging };
+        // A blend's steps do not show what is hidden in the mask of a key.
+        REPEATER_WORK.set(Some(RepeaterWork { around: Around { charging, in_blend: false, ..work.around }, ..work }));
+        Self { _around: RepeaterCharging(Some(work.around)) }
+    }
+}
+
+impl Drop for RepeaterCharging {
+    fn drop(&mut self) {
+        if let Some(around) = self.0
+            && let Some(work) = REPEATER_WORK.get()
+        {
+            REPEATER_WORK.set(Some(RepeaterWork { around, ..work }));
+        }
+    }
+}
+
+/// Run `evaluate` with the objects that live evaluation makes for the distorted Repeaters in it, the
+/// live objects in their copies included, charged to `left`. Other live objects are not charged, and
+/// neither is anything in an object that `left_out` tells, except a key of a blend and what is in a
+/// group that is one: the blend's steps can show them. The art of opacity masks is not charged either
+/// ([`RepeatersInMask`]). `in_blend`: the object that `evaluate`
+/// evaluates is itself such a key or in such a group. `None` when a Repeater does not fit; the ones
+/// after it are then not expanded. What was generated until then stays charged.
+pub fn with_distorted_repeater_work<T>(left: &mut usize, left_out: fn(&Node) -> bool, in_blend: bool, evaluate: impl FnOnce() -> T) -> Option<T> {
+    let around = Around { charging: Charging::Repeaters, in_blend, object: std::ptr::null() };
+    let work = RepeaterWork { left: *left, refused: false, left_out, around };
+    let _restore = RestoreRepeaterWork(REPEATER_WORK.replace(Some(work)));
+    let out = evaluate();
+    let work = REPEATER_WORK.get()?;
+    *left = work.left;
+    (!work.refused).then_some(out)
+}
+
+/// What the running [`with_distorted_repeater_work`] had left when this was made ([`Self::now`]), for
+/// an evaluation that expands distorted Repeaters only to read their shapes. The Repeaters that stay
+/// live in its art are charged when that art is evaluated.
+#[derive(Clone, Copy)]
+pub struct RepeaterCharges(Option<usize>);
+
+impl RepeaterCharges {
+    pub fn now() -> Self {
+        Self(REPEATER_WORK.get().map(|work| work.left))
+    }
+
+    /// Take back what was charged since. A run that has refused a Repeater keeps its charges.
+    pub fn take_back(self) {
+        if let Some(left) = self.0
+            && let Some(work) = REPEATER_WORK.get().filter(|work| !work.refused)
+        {
+            REPEATER_WORK.set(Some(RepeaterWork { left, ..work }));
+        }
+    }
+}
+
 /// Reserve the nodes a live-expansion hook will generate before it allocates them.
 /// The estimate runs only during bounded placement.
 pub fn reserve_placement_work(count: impl FnOnce() -> usize) -> bool {
     !PlacementBudget::active() || (!PlacementBudget::refused() && PlacementBudget::reserve(count()))
 }
 
-/// Run `f`, which evaluates again art that this placement and the live evaluation around it were
-/// already charged for, without charging them a second time. `refusals`: [`generation_refusals`]
-/// before the first evaluation. When a budget refused some of the art, that evaluation does not
-/// bound this one, and `f` runs on what the budgets have left.
+/// Run `f`, which evaluates again art that this placement, the live evaluation around it and the
+/// running [`with_distorted_repeater_work`] were already charged for, without charging them a second
+/// time. `refusals`: [`generation_refusals`] before the first evaluation. When a budget refused some
+/// of the art, that evaluation does not bound this one, and `f` runs on what the budgets have left.
 pub fn without_second_charge<T>(refusals: u64, f: impl FnOnce() -> T) -> T {
-    if PlacementBudget::refused() || generation_refusals() != refusals {
+    if PlacementBudget::refused() || generation_refusals() != refusals || REPEATER_WORK.get().is_some_and(|work| work.refused) {
         return f();
     }
+    let _repeaters = RestoreRepeaterWork(REPEATER_WORK.replace(None));
     let _charged = PlacementBudget(PLACEMENT_BUDGET.replace(None));
     let generated_left = GENERATED_LEFT.replace(None);
     let out = f();
@@ -2115,6 +2313,121 @@ mod tests {
         let ordinary = expand_live(&envelope);
         let actual = expand_live_hooks(&envelope, Hooks { reserve: Some(&|_| true), ..Default::default() });
         assert_eq!(actual, ordinary[1..]);
+    }
+
+    /// Nothing in an object that the caller of [`with_distorted_repeater_work`] leaves out is charged,
+    /// when that object is expanded directly and when it is in an envelope. In an envelope, a distorted
+    /// Repeater costs what it costs on its own, the live objects in its copies included. One in an
+    /// opacity mask costs nothing.
+    #[test]
+    fn distorted_repeaters_left_out_cost_nothing_alone_and_in_an_envelope() {
+        let square = |id, side| {
+            let path = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, side, side));
+            Arc::new(Node::path(NodeId(id), path, Appearance::default_art()))
+        };
+        let grid = Node::new(NodeId(1), NodeKind::Repeat(crate::RepeatSpec::grid(vec![square(2, 10.0)], 2.0, 2.0)));
+        let mut spec = crate::RepeatSpec::repeater(vec![Arc::new(grid)], square(3, 100.0));
+        let crate::RepeatKind::Repeater(layout) = &mut spec.kind else { panic!("a Repeater") };
+        layout.distorted = true;
+        let effect = crate::Effect { id: "distort.transform".into(), params: Default::default(), visible: true };
+        layout.boundary_distortion = Some(Box::new(crate::repeater::BoundaryDistortion { outline: None, effects: vec![effect] }));
+        let repeater = Node::new(NodeId(4), NodeKind::Repeat(spec));
+        let envelope = |n: Node| {
+            Node::new(
+                NodeId(5),
+                NodeKind::Envelope {
+                    content: vec![square(6, 100.0), Arc::new(n)],
+                    kind: Box::new(crate::EnvelopeKind::Warp {
+                        style: "arc".into(),
+                        bend: 35.0,
+                        h: 0.0,
+                        v: 0.0,
+                        horizontal: true,
+                        version: crate::live::WARP_NET,
+                    }),
+                    fidelity: 0.0,
+                    options: EnvelopeOptions::NEW,
+                    frame: Box::new(Affine::IDENTITY),
+                    editing: false,
+                },
+            )
+        };
+        let hidden = |n: Node| Node { visible: false, ..n };
+        let group = || Node::group(NodeId(7), vec![Arc::new(repeater.clone())]);
+        let cost = |expand: &dyn Fn()| {
+            let mut left = MAX_GENERATED;
+            assert!(with_distorted_repeater_work(&mut left, |n| !n.visible, false, expand).is_some());
+            MAX_GENERATED - left
+        };
+        let alone = cost(&|| drop(expand_deep(&repeater, None)));
+        assert!(alone > cost(&|| drop(expand_live(&repeater))), "the live objects in the copies are charged too");
+        for n in [envelope(repeater.clone()), envelope(group())] {
+            assert_eq!(cost(&|| drop(expand_live(&n))), alone);
+        }
+        for (what, n) in [
+            ("the Repeater", hidden(repeater.clone())),
+            ("an envelope around it", hidden(envelope(repeater.clone()))),
+            ("the Repeater in an envelope", envelope(hidden(repeater.clone()))),
+            ("a group in an envelope", envelope(hidden(group()))),
+        ] {
+            let mut left = 0;
+            let art = with_distorted_repeater_work(&mut left, |n| !n.visible, false, || expand_live(&n));
+            assert!(art.is_some_and(|art| art == expand_live(&n)), "{what}: left out, so expanded without a charge");
+        }
+        // The steps of a blend can show a hidden key, also in a group that is a key. A blend with one
+        // key has no steps.
+        let lone = |n: Node| Node::new(NodeId(8), NodeKind::Blend { children: vec![Arc::new(n)], spec: Default::default() });
+        // Its one step copies the second key, so the first is charged once.
+        let blend = |n: Node| {
+            let spec = crate::live::BlendSpec { spacing: crate::live::BlendSpacing::Steps(1), ..Default::default() };
+            Node::new(NodeId(8), NodeKind::Blend { children: vec![Arc::new(n), square(11, 10.0)], spec: Box::new(spec) })
+        };
+        let nested = Node::group(NodeId(9), vec![Arc::new(hidden(repeater.clone()))]);
+        for (what, n, charged) in [
+            ("a hidden key", blend(hidden(repeater.clone())), true),
+            ("a hidden group that is a key", blend(hidden(group())), true),
+            ("in a group that is a key", blend(nested), true),
+            ("in an envelope that is a key", blend(envelope(hidden(repeater.clone()))), false),
+            ("a key of a hidden blend", hidden(blend(hidden(repeater.clone()))), false),
+            ("the one key of a blend", lone(hidden(repeater.clone())), false),
+            ("a shown one key of a blend", lone(repeater.clone()), true),
+        ] {
+            assert_eq!(cost(&|| drop(expand_deep(&n, None))), if charged { alone } else { 0 }, "{what}");
+        }
+        // Also when an envelope bends the art that the key is expanded into.
+        let grid = Node::new(NodeId(10), NodeKind::Repeat(crate::RepeatSpec::grid(vec![Arc::new(repeater.clone())], 200.0, 200.0)));
+        for (what, key) in [("a Repeater", repeater.clone()), ("a Repeater in a Grid Repeat", grid)] {
+            let bent = |key: Node| cost(&|| drop(expand_live(&envelope(blend(key.clone())))));
+            let shown = bent(key.clone());
+            assert!(shown >= alone, "{what}");
+            assert_eq!(bent(hidden(key)), shown, "{what} that is a hidden key in an envelope");
+        }
+        // The copies in a Grid Repeat, which all have the same id, keep a hidden Repeater left out.
+        let source = Arc::new(hidden(repeater.clone()));
+        let grid = Node::new(NodeId(10), NodeKind::Repeat(crate::RepeatSpec::grid(vec![source], 200.0, 200.0)));
+        assert_eq!(cost(&|| drop(expand_deep(&grid, None))), 0, "hidden in a Grid Repeat");
+        // An envelope bends a linked mask with the object, also inside another mask, and leaves an
+        // unlinked one as it is. The Repeater in it costs nothing either way.
+        let masked = |mut n: Node, art: Node, linked: bool| {
+            let mut mask = crate::OpacityMask::new(art, true);
+            mask.linked = linked;
+            n.extras_mut().mask = Some(Box::new(mask));
+            n
+        };
+        let shape = || (*square(12, 100.0)).clone();
+        for linked in [false, true] {
+            for (what, art) in [
+                ("a Repeater", repeater.clone()),
+                ("a hidden key", blend(hidden(repeater.clone()))),
+                ("a mask in the mask", masked(shape(), repeater.clone(), true)),
+            ] {
+                let bent = envelope(masked(shape(), art.clone(), linked));
+                assert_eq!(cost(&|| drop(expand_live(&bent))), 0, "{what} in a mask, linked: {linked}");
+                // The Repeater after the mask is still charged.
+                let pair = envelope(Node::group(NodeId(13), vec![Arc::new(masked(shape(), art, linked)), Arc::new(repeater.clone())]));
+                assert_eq!(cost(&|| drop(expand_live(&pair))), alone, "beside {what} in a mask, linked: {linked}");
+            }
+        }
     }
 
     /// The nodes to draw go where the repeated art is placed, within the limit, and only one for each repeated source.

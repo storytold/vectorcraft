@@ -4011,8 +4011,11 @@ fn project_placed_mask(art: &mut Node, h: &craft_geom::Homography, reserve: Opti
 /// object with effects of its own ([`live_member_art`]) itself.
 /// With `reserve`, live art is charged while it is evaluated, also that of live objects with
 /// effects, and outlined type and what effects add when they are made.
-/// The mask is painted art, also that of an object in a clipping path an export bakes.
+/// The mask is painted art, also that of an object in a clipping path an export bakes. Distorted
+/// Repeaters in it take nothing from what an export lets them generate
+/// ([`vectorcraft_doc::live::RepeatersInMask`]).
 pub(crate) fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Option<ReserveArtwork<'_>>) -> Node {
+    let _mask = vectorcraft_doc::live::RepeatersInMask::enter();
     crate::bake::with_clipping_path(false, || outlined_painted_art(doc, art, reserve))
 }
 
