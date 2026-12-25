@@ -607,7 +607,9 @@ impl Exporter<'_> {
         if dodge {
             ms.push_blend_mode(krilla::blend::BlendMode::ColorDodge);
             ms.push_isolated();
-            self.cover_of_elements(&mut ms, alphas, page);
+            // An element's own opacity mask is written with it on the page too.
+            let masks = self.cover_of_elements(&mut ms, alphas, page);
+            tiled.iter_mut().zip(masks).for_each(|(tiled, mask)| *tiled += mask);
             ms.pop();
             ms.pop();
             ms.pop();
@@ -619,11 +621,14 @@ impl Exporter<'_> {
 
     /// How opaque elements of a knockout group are together, as a gray level: black, then each
     /// element, bottom first, in the gray of its opacity and opacity mask through its knockout
-    /// shape (`elements`, each with the alpha of its shape).
+    /// shape (`elements`, each with the alpha of its shape). Gives what the pattern tiles of each
+    /// opacity mask hold, where the page writes them again.
     #[inline(never)]
-    fn cover_of_elements(&mut self, s: &mut Surface, elements: Vec<(KnockoutShape, krilla::stream::Stream)>, page: Rect) {
+    fn cover_of_elements(&mut self, s: &mut Surface, elements: Vec<(KnockoutShape, krilla::stream::Stream)>, page: Rect) -> Vec<usize> {
         cover(s, page, 0, 1.0);
+        let mut tiled = Vec::with_capacity(elements.len());
         for (element, alpha) in elements {
+            let room = self.tile_work.left();
             s.push_mask(krilla::mask::Mask::new(alpha, krilla::mask::MaskType::Alpha));
             match element.mask {
                 None => cover(s, page, element.level, 1.0),
@@ -636,7 +641,11 @@ impl Exporter<'_> {
                 }
             }
             s.pop();
+            // The page draws a mask that is shared from what is written here, so it needs no room there.
+            let kept = element.mask.is_some_and(|m| self.shared_masks.contains_key(&m.id()));
+            tiled.push(if kept { 0 } else { room.saturating_sub(self.tile_work.left()) });
         }
+        tiled
     }
 
     /// The box of `n`, and of the members of a plain group or layer. A box grows by the room brush
@@ -1395,14 +1404,19 @@ impl Exporter<'_> {
             shaded_meshes: true,
             deep_symbols: true,
             ..TileWriter::default()
-        };
+        }
+        .drawn_under(self.tile_placement * at);
         let brushes = &self.brushes;
         let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
             let (brush, path) = (brushes.stroke(doc, st)?, path?);
             Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left))
         };
         let count = def.offsets_covering(at.inverse().transform_rect_bbox(area)).len();
-        self.tile_work.reserve(doc, def, count, writer, &mut art)
+        let placed = self.tile_placement * at;
+        let mut work = std::mem::take(&mut self.tile_work);
+        let fits = work.reserve_typed(doc, def, count, writer, &mut art, &mut |n, t| Some(self.type_art(n, t, placed)));
+        self.tile_work = work;
+        fits
     }
 
     /// Fill `clip` with one paint for pattern `def`, which can't be written as a tiling pattern and
@@ -2493,6 +2507,75 @@ mod tests {
         }
     }
 
+    /// Type in a pattern's tile counts by its text, with the outlines drawn beside it: those of ruby and
+    /// the characters under it, of characters with a stroke, and of a dashed stroke of the object's own.
+    #[test]
+    fn type_drawn_as_outlines_counts_toward_the_tiles_limit() {
+        use vectorcraft_doc::{CharStyle, Dash, FillLayer, RubySpan, TextObject};
+        use vectorcraft_text::test_fonts;
+        let fonts = vectorcraft_text::FontDb::global();
+        let area = Rect::new(20.0, 20.0, 60.0, 60.0);
+        let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        let plain = TextObject::point(craft_geom::Point::new(20.0, 50.0), "gab", CharStyle { fill: red.clone(), ..CharStyle::default() });
+        let of = |t: TextObject| Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+        let mut ruby = plain.clone();
+        ruby.ruby = vec![RubySpan::new(0, 3, "b")];
+        let mut stroked = plain.clone();
+        (stroked.runs[0].style.stroke, stroked.runs[0].style.stroke_width) = (red.clone(), 1.0);
+        // Without a paint of their own, the characters are filled and stroked by the object's.
+        let mut bare = plain.clone();
+        bare.runs[0].style.fill = Paint::None;
+        let painted = |dash: Option<Dash>| {
+            let mut n = of(bare.clone());
+            let stroke = StrokeLayer { dash, ..StrokeLayer::new(red.clone(), 0.1) };
+            n.appearance =
+                Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(red.clone())), AppearanceItem::Stroke(stroke)], ..Default::default() }
+                    .into();
+            n
+        };
+        let dash = Dash { pattern: vec![1.0, 1.0], offset: 0.0, align_corners: false };
+        // A see-through fill of the object's own is the characters' fill as text, and paints the bars.
+        let faded = |underline: bool| {
+            let mut t = bare.clone();
+            t.runs[0].style.underline = underline;
+            let fill = FillLayer { opacity: 0.5, ..FillLayer::new(red.clone()) };
+            Node { appearance: Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() }.into(), ..of(t) }
+        };
+        // A color glyph made of layers is text in its font, and one made of an SVG document is drawn.
+        let layers = test_fonts::colr_family(false);
+        fonts.add_font(test_fonts::colr_font(false).unwrap());
+        crate::tests::read_svg_glyphs();
+        let (drawn, gid) = ("Pdftiles Svg", test_fonts::source_sans_gid(test_fonts::SVG_CHAR).unwrap());
+        fonts.add_font(test_fonts::svg_font(drawn, &[(gid, gid, "<svg/>")]).unwrap());
+        let colored = |family: &str, glyph: char| {
+            let style = CharStyle { fill: red.clone(), font_family: family.into(), ..CharStyle::default() };
+            of(TextObject::point(craft_geom::Point::new(20.0, 50.0), &glyph.to_string(), style))
+        };
+        for (name, art, outlines) in [
+            ("a glyph of layers", colored(layers, test_fonts::COLOUR_CHAR), false),
+            ("an SVG glyph", colored(drawn, test_fonts::SVG_CHAR), true),
+            ("see-through", faded(false), false),
+            ("see-through and underlined", faded(true), true),
+            ("plain", of(plain.clone()), false),
+            ("ruby", of(ruby), true),
+            ("stroked characters", of(stroked), true),
+            ("filled and stroked", painted(None), false),
+            ("filled and dashed", painted(Some(dash)), true),
+        ] {
+            let mut doc = Document::new(100.0, 100.0);
+            let tile = Rect::new(0.0, 0.0, 2e9, 2e9);
+            doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Type", vec![Arc::new(art)]) });
+            let settings = crate::PdfSettings::default();
+            let fits = |limit: usize| {
+                let mut exporter = Exporter::new(&doc, &settings);
+                exporter.tile_work = vectorcraft_effects::TileWork::with_limit(limit);
+                exporter.tiles_fit(&doc.patterns[0], Affine::IDENTITY, area)
+            };
+            // The tile, the type, its three bytes and the group of what is drawn beside it.
+            assert_eq!([fits(6), fits(10_000)], [!outlines, true], "{name}");
+        }
+    }
+
     /// The tiles in a knockout mask are counted apart from the visible ones. When the masks have no room
     /// for them, the group is written as a PDF knockout group, and the visible tiles stay.
     #[test]
@@ -2504,16 +2587,25 @@ mod tests {
         let tile = Rect::new(0.0, 0.0, 2e9, 2e9);
         let art = Arc::new(square(Rect::new(30.0, 30.0, 50.0, 50.0), red.clone()));
         doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Large", vec![art]) });
-        let mut above = square(Rect::new(20.0, 20.0, 60.0, 60.0), Paint::Pattern { pattern: "Large".into(), xf: Affine::IDENTITY });
-        above.opacity = 0.5;
-        let mut group = Node::group(NodeId(0), vec![Arc::new(square(Rect::new(10.0, 10.0, 70.0, 70.0), red)), Arc::new(above)]);
-        group.knockout = vectorcraft_doc::Knockout::On;
+        let tiled = square(Rect::new(20.0, 20.0, 60.0, 60.0), Paint::Pattern { pattern: "Large".into(), xf: Affine::IDENTITY });
+        // The pattern fills the element, or the art of the opacity mask of a see-through one.
+        let mut masked = square(Rect::new(20.0, 20.0, 60.0, 60.0), red.clone()).with_mask(Some(Box::new(OpacityMask::new(tiled.clone(), true))));
+        masked.appearance.fill_mut().unwrap().opacity = 0.5;
         let settings = crate::PdfSettings::default();
         // One tile takes 6: one for the page and one for the mask of the square below.
-        for (visible, masks, knocks_out) in [(6, 6, false), (6, 5, true), (5, 6, true)] {
+        let rooms = [(6, 6, false), (6, 5, true), (5, 6, true)];
+        let cases = [&tiled, &masked].into_iter().flat_map(|above| rooms.map(|room| (above, room, false)));
+        // The page draws an opacity mask that is shared from what the knockout mask wrote of it.
+        for (above, (visible, masks, knocks_out), shared) in cases.chain([(&masked, (0, 6, false), true)]) {
+            let mut above = above.clone();
+            above.opacity = 0.5;
+            let mask = above.extras().mask.as_ref().filter(|_| shared).map(|m| m.id());
+            let mut group = Node::group(NodeId(0), vec![Arc::new(square(Rect::new(10.0, 10.0, 70.0, 70.0), red.clone())), Arc::new(above)]);
+            group.knockout = vectorcraft_doc::Knockout::On;
             let mut exporter = Exporter::new(&doc, &settings);
             exporter.tile_work = vectorcraft_effects::TileWork::with_limit(visible);
             exporter.mask_tile_work = vectorcraft_effects::TileWork::with_limit(masks);
+            exporter.shared_masks.extend(mask.map(|id| (id, None)));
             let mut pdf = krilla::Document::new();
             let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
             let mut surface = Surface::page(written.surface(), 100.0);

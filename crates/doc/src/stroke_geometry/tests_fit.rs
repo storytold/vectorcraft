@@ -274,6 +274,14 @@ fn dashes_are_counted_as_they_are_made() {
     // Fifty dashes, the last before a gap longer than the path.
     let mut bunched = vec![1.0; 100];
     bunched[99] = 10_000.0;
+    // Dots in one place are one, also the last of a period and the first of the next.
+    let line = BezPath::from_vec(vec![kurbo::PathEl::MoveTo((0.0, 0.0).into()), kurbo::PathEl::LineTo((1000.0, 0.0).into())]);
+    for pattern in [vec![0.0, 0.0, 0.0, 0.0, 0.0, 10.0], vec![0.0, 10.0, 0.0, 0.0], vec![3.0, 2.0, 0.0, 5.0, 0.0, 0.0]] {
+        let dots = Dash { pattern, offset: 0.0, align_corners: false };
+        let made = dash(&line, &dots).expect("dashed");
+        let (made, counted) = (made.spans.len() + made.dots.len(), dash_count(&line, &dots));
+        assert!(made.abs_diff(counted) <= 1, "{dots:?}: {counted} for {made}");
+    }
     for close in [false, true] {
         let path = staircase(close);
         for (align_corners, offset) in [(false, 0.0), (false, 7.5), (true, 0.0)] {

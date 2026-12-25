@@ -1849,7 +1849,7 @@ fn outlined_colr_glyphs_show_on_an_artboard_away_from_the_origin() {
 /// registers stays. It stands in for the SVG importer: a document that holds an index gives the
 /// square of [`cmykblend::glyph_fill`], and any other gives a square one em wide that multiplies,
 /// in a group at 50%.
-fn read_svg_glyphs() {
+pub(crate) fn read_svg_glyphs() {
     use kurbo::Shape as _;
     vectorcraft_text::set_svg_glyph_reader(|document, _, upem, _, _| {
         if let Some(square) = cmykblend::glyph_fill(document) {

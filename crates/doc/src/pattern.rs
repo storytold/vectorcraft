@@ -838,7 +838,7 @@ fn has_area(path: &BezPath) -> bool {
     bends(&points)
 }
 
-/// The most objects, path points and characters the tiles of a pattern may hold where they are
+/// The most objects, path and mesh points and bytes of text the tiles of a pattern may hold where they are
 /// copied or written one by one. VectorCraft's own limit.
 pub const MAX_TILE_WORK: usize = 10_000_000;
 

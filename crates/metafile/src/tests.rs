@@ -1604,6 +1604,8 @@ fn dashes_cut_for_an_emf_count_toward_the_tiles_limit() {
     let cases = [
         ("a pen's dashes", vec![1.0, 1.0], 0.0, 1.0, 0),
         ("an offset", vec![1.0, 1.0], 0.5, 1.0, 5),
+        ("an offset too short to see at full size", vec![1.0, 1.0], 5e-10, 1.0, 0),
+        ("the same offset at eight times the size", vec![1.0, 1.0], 5e-10, 8.0, 4),
         ("a short gap", vec![1.0, 0.01], 0.0, 1.0, 8),
         ("short dashes at full size", vec![0.02, 0.02], 0.0, 1.0, 0),
         ("short dashes at half size", vec![0.02, 0.02], 0.0, 0.5, 200),

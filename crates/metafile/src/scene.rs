@@ -707,8 +707,9 @@ impl<'a> Scene<'a> {
     /// ([`TileWork::reserve`]). No round pen draws the strokes in tiles that are stretched or slanted,
     /// and dashes an EMF pen can't draw are cut into lines when the file is written.
     fn tiles_fit(&mut self, def: &PatternDef, paint_xf: Affine, count: usize) -> bool {
-        let scale = stroke::placed_width_scale(self.placed * paint_xf);
-        let dash_pen = scale.map(|scale| DashPen::from_start(PEN_DASHES, PEN_SHORTEST_DASH / scale));
+        let placed = self.placed * paint_xf;
+        let scale = stroke::placed_width_scale(placed);
+        let dash_pen = scale.map(|scale| DashPen::from_start(PEN_DASHES, PEN_SHORTEST_DASH, scale));
         let writer = TileWriter {
             type_outlines: true,
             inline_depth: MAX_INLINE_DEPTH,
@@ -716,7 +717,8 @@ impl<'a> Scene<'a> {
             trimmed_outlines: true,
             dash_pen,
             ..TileWriter::default()
-        };
+        }
+        .drawn_under(placed);
         let doc = self.doc;
         let brushes = &self.brushes;
         let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {

@@ -78,6 +78,11 @@ fn plain_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 127 && name.bytes().all(|b| b.is_ascii_graphic() && !b"[](){}<>/%".contains(&b))
 }
 
+/// The name of glyph `gid` of `face` when a PostScript name literal can carry it.
+fn sent_name(face: &FontFace, gid: u32) -> Option<String> {
+    face.glyph_name(gid).filter(|n| plain_name(n) && n != ".notdef")
+}
+
 fn push_unique(v: &mut Vec<String>, s: String) {
     if !v.contains(&s) {
         v.push(s);
@@ -109,6 +114,28 @@ impl FontJob {
         Some((i, face.units_per_em()))
     }
 
+    /// Whether [`Self::glyph`] would show glyph `gid` of face `id` through a font, without adding the
+    /// face, a warning or a note to the job.
+    pub fn shows(&self, id: u32, gid: u32, elements: usize) -> bool {
+        let db = vectorcraft_text::FontDb::global();
+        db.face_by_id(id).is_some_and(|face| {
+            self.shows_face(&face)
+                && db.outline(&face, gid).elements().len() == elements
+                && (self.mode != PrintFonts::Resident || sent_name(&face, gid).is_some())
+        })
+    }
+
+    /// Whether the mode shows type in `face` through fonts, which its license may not allow.
+    fn shows_face(&self, face: &FontFace) -> bool {
+        match (self.mode, face.embedding()) {
+            (PrintFonts::Outlines, _)
+            | (PrintFonts::Subset | PrintFonts::Complete, Embedding::Forbidden)
+            | (PrintFonts::Subset, Embedding::Whole) => false,
+            (PrintFonts::Resident, _) => true,
+            (PrintFonts::Subset | PrintFonts::Complete, _) => face.units_per_em() > 0.0,
+        }
+    }
+
     /// The job's index of face `id` when its type is shown through fonts.
     fn face(&mut self, id: u32) -> Option<usize> {
         if let Some(i) = self.by_id.get(&id) {
@@ -116,28 +143,25 @@ impl FontJob {
         }
         let face = vectorcraft_text::FontDb::global().face_by_id(id)?;
         let name = display_name(&face);
-        let shown = match (self.mode, face.embedding()) {
-            (PrintFonts::Outlines, _) => false,
+        match (self.mode, face.embedding()) {
             (PrintFonts::Resident, _) => {
                 push_unique(&mut self.notes, format!("Fonts: None: the printer needs the font “{}” ({})", face.postscript_name(), name));
-                true
             }
             (PrintFonts::Subset | PrintFonts::Complete, Embedding::Forbidden) => {
                 push_unique(
                     &mut self.warnings,
                     format!("the license of the font “{name}” doesn't allow sending it to the printer: its type prints as outlines"),
                 );
-                false
             }
             (PrintFonts::Subset, Embedding::Whole) => {
                 push_unique(
                     &mut self.warnings,
                     format!("the font “{name}” may only be sent whole, and Fonts is Subset: its type prints as outlines (Complete sends it)"),
                 );
-                false
             }
-            (PrintFonts::Subset | PrintFonts::Complete, _) => face.units_per_em() > 0.0,
-        };
+            (PrintFonts::Outlines | PrintFonts::Subset | PrintFonts::Complete, _) => {}
+        }
+        let shown = self.shows_face(&face);
         let i = self.faces.len();
         self.faces.push(JobFace { face, shown });
         self.by_id.insert(id, i);
@@ -149,7 +173,7 @@ impl FontJob {
         if let Some(n) = self.names.get(&(i, gid)) {
             return n.clone();
         }
-        let name = self.faces.get(i).and_then(|f| f.face.glyph_name(gid)).filter(|n| plain_name(n) && n != ".notdef");
+        let name = self.faces.get(i).and_then(|f| sent_name(&f.face, gid));
         self.names.insert((i, gid), name.clone());
         name
     }

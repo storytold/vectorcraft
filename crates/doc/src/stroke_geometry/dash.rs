@@ -26,6 +26,8 @@ pub const MIN_ENTRY: f64 = 1e-6;
 const MIN_RUN: f64 = 1e-6;
 /// Arc-length tolerance of the generator.
 const EPS: f64 = 1e-9;
+/// Dots no farther apart than this are one.
+const SAME_DOT: f64 = 1e-6;
 
 /// A zero-length dash: where it sits and the path's direction there.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -157,19 +159,21 @@ impl Layout {
     /// How many dashes and dots the path holds, give or take one for each subpath. An exact pattern
     /// starts `offset` into it.
     fn dashes(&self, offset: f64) -> usize {
-        let mut at = 0.0;
-        // Where each dash of a period starts and ends.
-        let (starts, ends): (Vec<f64>, Vec<f64>) = self
-            .pat
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|[dash, gap]| {
-                let start = at;
-                at += dash + gap;
-                (start, start + dash)
-            })
-            .unzip();
+        // Where each dash of a period starts and ends. Dots in one place are one ([`push_dot`]), also
+        // the last of a period and the first of the next.
+        let (mut starts, mut ends) = (Vec::with_capacity(self.pat.len() / 2), Vec::with_capacity(self.pat.len() / 2));
+        let (mut at, mut last_dot) = (0.0, None);
+        let first_dot: f64 = self.pat.as_chunks::<2>().0.iter().take_while(|[dash, _]| *dash > 0.0).flatten().sum();
+        for [dash, gap] in self.pat.as_chunks::<2>().0 {
+            let dot = *dash <= 0.0;
+            let again = dot && (last_dot.is_some_and(|dot| at - dot <= SAME_DOT) || (at > first_dot && first_dot + self.period - at <= SAME_DOT));
+            if !again {
+                starts.push(at);
+                ends.push(at + dash);
+                last_dot = if dot { Some(at) } else { last_dot };
+            }
+            at += dash + gap;
+        }
         // How many dashes start before `x`, a place along the repeated pattern, and whether it lies
         // past the start of one, within it.
         let before = |x: f64| {
@@ -420,7 +424,7 @@ fn dash_subpath(out: &mut Dashed, plan: &Plan, pat: &[f64], mut ph: Phase, keep:
 /// Add `dot` unless the subpath's last dot (from index `first`) is already there: a run ending on
 /// a dot meets the next one starting on it.
 fn push_dot(out: &mut Dashed, first: usize, dot: Dot) {
-    if out.dots[first..].last().is_none_or(|d| d.at.distance(dot.at) > 1e-6) {
+    if out.dots[first..].last().is_none_or(|d| d.at.distance(dot.at) > SAME_DOT) {
         out.dots.push(dot);
     }
 }

@@ -723,20 +723,26 @@ impl<'a> Writer<'a> {
     }
 
     /// Whether the file has room for `count` tiles of `def`, placed by `paint_xf`
-    /// ([`TileWork::reserve`]). A brushed stroke is written as its outline, so it has no pieces to
-    /// count, and so is every stroke in a tile that is stretched or slanted ([`Self::direct_stroke`])
-    /// and one whose dashes a file can't list ([`ai_ops::dash_fits`]).
+    /// ([`TileWork::reserve_typed`]). A brushed stroke is written as its outline, so it has no pieces
+    /// to count, and so is every stroke in a tile that is stretched or slanted
+    /// ([`Self::direct_stroke`]) and one whose dashes a file can't list ([`ai_ops::dash_fits`]). So is
+    /// type that a text object can't hold ([`Self::text`]).
     fn tiles_fit(&mut self, def: &PatternDef, paint_xf: Affine, count: usize) -> bool {
+        let placed = self.to_art * paint_xf;
         let writer = TileWriter {
             guides: true,
-            stroke_outlines: stroke::placed_width_scale(self.to_art * paint_xf).is_none(),
+            stroke_outlines: stroke::placed_width_scale(placed).is_none(),
             dash_pen: Some(DashPen::Repeating(ai_ops::DASH_LIST)),
             hidden: self.in_hidden || !matches!(self.hidden, HiddenObjects::Omit),
             type_outlines: self.outline_text,
             conic_wedges: CONIC_WEDGES,
             ..TileWriter::default()
-        };
-        self.tile_work.reserve(self.doc, def, count, writer, &mut |_, _, _| None)
+        }
+        .drawn_under(placed);
+        let doc = self.doc;
+        self.tile_work.reserve_typed(doc, def, count, writer, &mut |_, _, _| None, &mut |n, t| {
+            if writable(doc, t) { n.type_path_shape() } else { vectorcraft_effects::outline_text(n) }
+        })
     }
 
     /// Write the tiles of `def`, placed by `paint_xf`, at `offsets` ([`PatternDef::offsets_covering`]).

@@ -1,12 +1,17 @@
 //! How much the tiles of pattern fills take to write, for the exporters that write them one by one.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use craft_geom::FillRule;
+use craft_geom::{Affine, BezPath, FillRule, PathData};
 use vectorcraft_doc::color::{GradientKind, Paint};
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
+use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::pattern::MAX_TILE_WORK;
-use vectorcraft_doc::{AppearanceItem, Dash, Document, Node, NodeKind, PatternDef, StrokeAlign, StrokeLayer, TextObject, live};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, Dash, Document, FillLayer, Node, NodeKind, PatternDef, StrokeAlign, StrokeLayer, TextObject, TextRun, live,
+};
+use vectorcraft_text::{ByRun, FontDb, PositionedGlyph, TextLayout};
 
 use crate::drawn::{BrushArt, MAX_NEST, item_path};
 use crate::stroke::{self, without_lobe_fallback};
@@ -51,24 +56,47 @@ pub struct TileWriter {
     pub deep_symbols: bool,
     /// How many wedges a turn of a conic gradient is written as; 0 for a writer that draws it whole.
     pub conic_wedges: usize,
+    /// How much larger than it is stored a tile is drawn ([`Self::drawn_under`]), for the pieces that
+    /// distorted images in live art are cut into and the points of outlines: 2 to the power of this
+    /// many sixteenths.
+    pub scale: i32,
 }
+
+impl TileWriter {
+    /// The writer of tiles drawn under `placed`, whose scale is rounded up by less than 5% so that the
+    /// tile of a pattern placed at many scales is measured only a few times. Tiles drawn smaller than
+    /// they are stored count as those of their own size.
+    pub fn drawn_under(self, placed: Affine) -> Self {
+        Self { scale: ((max_stretch(placed).log2() * 16.0).ceil() as i32).max(0), ..self }
+    }
+}
+
+/// 2 to the power of `sixteenths` sixteenths.
+fn power(sixteenths: i32) -> f64 {
+    (f64::from(sixteenths) / 16.0).exp2()
+}
+
+/// A pattern of dashes starts at the start of the path when its offset is shorter than this.
+const NO_OFFSET: f64 = 1e-9;
 
 /// The patterns of dashes a format's pen draws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DashPen {
     /// Those that start at the start of the path, with at most `entries` dashes and gaps once an odd
-    /// number of them is doubled, none shorter than 2 to the power of `shortest` sixteenths, in the
-    /// tile's points.
-    FromStart { entries: usize, shortest: i32 },
+    /// number of them is doubled, none shorter than 2 to the power of `shortest` sixteenths and offset
+    /// by less than 2 to the power of `offset` sixteenths, in the tile's points.
+    FromStart { entries: usize, shortest: i32, offset: i32 },
     /// Those that repeat a list of at most this many dashes and gaps ([`Self::shortest_list`]).
     Repeating(usize),
 }
 
 impl DashPen {
-    /// [`Self::FromStart`] with dashes and gaps of at least `shortest`, rounded up by less than 5% so
-    /// that the tile of a pattern placed at many scales is measured only a few times.
-    pub fn from_start(entries: usize, shortest: f64) -> Self {
-        Self::FromStart { entries, shortest: (shortest.log2() * 16.0).ceil() as i32 }
+    /// [`Self::FromStart`] with dashes and gaps of at least `shortest` in a tile drawn `scale` times its
+    /// size. Both lengths are rounded by less than 5% to where the pen draws fewer patterns, so that the
+    /// tile of a pattern placed at many scales is measured only a few times.
+    pub fn from_start(entries: usize, shortest: f64, scale: f64) -> Self {
+        let sixteenths = |length: f64| (length / scale).log2() * 16.0;
+        Self::FromStart { entries, shortest: sixteenths(shortest).ceil() as i32, offset: sixteenths(NO_OFFSET).floor() as i32 }
     }
 
     /// Whether the pen draws `dash`. A line the pattern leaves solid counts as drawn.
@@ -76,9 +104,9 @@ impl DashPen {
         let count = dash.pattern.len();
         !dash.is_drawn()
             || match self {
-                Self::FromStart { entries, shortest } => {
-                    let shortest = (f64::from(shortest) / 16.0).exp2();
-                    dash.offset.abs() < 1e-9 && count + count % 2 <= entries && dash.pattern.iter().all(|entry| *entry >= shortest)
+                Self::FromStart { entries, shortest, offset } => {
+                    let shortest = power(shortest);
+                    dash.offset.abs() < power(offset) && count + count % 2 <= entries && dash.pattern.iter().all(|entry| *entry >= shortest)
                 }
                 Self::Repeating(most) => Self::shortest_list(&dash.pattern, most).is_some(),
             }
@@ -95,9 +123,67 @@ impl DashPen {
     }
 }
 
-/// What the tiles of the pattern fills on one page may still hold: objects, path points and characters
-/// of type, [`MAX_TILE_WORK`] in all. A path counts its points once for each fill and stroke, and live
-/// art, symbols and brushed strokes count as the art they make.
+/// The art that type is written with beside its characters: what a writer that writes characters as
+/// text draws of it as paths. Asked of a writer without [`TileWriter::type_outlines`].
+pub type TypeArt<'a> = &'a mut dyn FnMut(&Node, &TextObject) -> Option<Node>;
+
+/// The art of type `n` (`t`, laid out as `layout`) beside the glyphs written as text, those `as_text`
+/// is true for (with their run and their place in the layout): the other glyphs, the ruby and the
+/// underline and strikethrough bars in their runs' fills, the characters' strokes, color glyphs, the type
+/// path's own look, and `items`, fills and strokes of the object's own, on the outlines of all of it.
+pub fn type_beside_text(
+    n: &Node,
+    t: &TextObject,
+    layout: &TextLayout,
+    items: &[AppearanceItem],
+    as_text: &mut dyn FnMut(&TextRun, usize, &PositionedGlyph) -> bool,
+) -> Node {
+    let bars = vectorcraft_text::decorations(layout, FontDb::global(), t);
+    let glyphs = ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
+    let ruby = ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
+    let bars = ByRun::new(&bars, t.runs.len(), |(run, _)| *run);
+    let mut art: Vec<Arc<Node>> = n.type_path_shape().map(Arc::new).into_iter().collect();
+    let mut piece = |outlines: &BezPath, items: Vec<AppearanceItem>| {
+        if !outlines.elements().is_empty() && !items.is_empty() {
+            art.push(Arc::new(Node::path(n.id, PathData::from_bezpath(outlines), Appearance { items, ..Default::default() })));
+        }
+    };
+    let (mut all, mut colors) = (BezPath::new(), vec![]);
+    for (i, run) in t.runs.iter().enumerate() {
+        let (mut whole, mut drawn) = (BezPath::new(), BezPath::new());
+        for (at, glyph) in glyphs.of(i) {
+            whole.extend(glyph.outline.iter());
+            let shown = as_text(run, at, glyph);
+            if !shown {
+                drawn.extend(glyph.outline.iter());
+            }
+            // Without a fill, the text that shows a color glyph is invisible and its art is drawn.
+            if !shown || run.style.fill.is_none() {
+                colors.extend(glyph.placed_colour(Affine::IDENTITY).map(Arc::new));
+            }
+        }
+        for outline in ruby.of(i).map(|(_, g)| &g.outline).chain(bars.of(i).map(|(_, (_, bar))| bar)) {
+            whole.extend(outline.iter());
+            drawn.extend(outline.iter());
+        }
+        if !run.style.fill.is_none() {
+            piece(&drawn, vec![AppearanceItem::Fill(FillLayer::new(run.style.fill.clone()))]);
+        }
+        if run.style.has_stroke() {
+            piece(&whole, vec![AppearanceItem::Stroke(run.style.stroke_layer())]);
+        }
+        all.extend(whole.iter());
+    }
+    // The object's own fills and strokes are drawn outside the type's space, at their own size.
+    all.apply_affine(t.xf);
+    piece(&all, items.iter().filter(|item| crate::paints(item)).cloned().collect());
+    art.extend(colors);
+    Node::group(n.id, art)
+}
+
+/// What the tiles of the pattern fills on one page may still hold: objects, path points and bytes of
+/// the text of type, [`MAX_TILE_WORK`] in all. A path counts its points once for each fill and stroke, and
+/// live art, symbols, brushed strokes, and strokes and type written as outlines count as the art they make.
 ///
 /// The fills in a pattern's own tile are not counted with it. Its writer reserves the tiles of each one
 /// it comes to, in every tile.
@@ -144,6 +230,20 @@ impl TileWork {
     /// brush the writer draws strokes with, one without art of its own included. A tile is measured only
     /// about as far as the size that fits, and its size is kept for the pattern's other fills.
     pub fn reserve(&mut self, doc: &Document, def: &PatternDef, tiles: usize, writer: TileWriter, brush_art: BrushArt<'_>) -> bool {
+        self.reserve_typed(doc, def, tiles, writer, brush_art, &mut |n, _| n.type_path_shape())
+    }
+
+    /// [`Self::reserve`] for a writer that writes some type as text, with `type_art` giving what it draws
+    /// of type beside that. It gives the same for the same type each time.
+    pub fn reserve_typed(
+        &mut self,
+        doc: &Document,
+        def: &PatternDef,
+        tiles: usize,
+        writer: TileWriter,
+        brush_art: BrushArt<'_>,
+        type_art: TypeArt<'_>,
+    ) -> bool {
         if tiles == 0 {
             return true;
         }
@@ -159,7 +259,8 @@ impl TileWork {
                     Some(Size::Over(size)) => most.max(size.saturating_mul(2)).min(self.left),
                     _ => most,
                 };
-                let size = tile_size(doc, def, writer, up_to, brush_art);
+                let measure = Measure { doc, writer, brush_art, type_art, left: up_to, copies: live::MAX_GENERATED, nest: 0, inlines: 0 };
+                let size = tile_size(def, measure);
                 self.sizes.insert(key, size.map_or(Size::Over(up_to), Size::Whole));
                 size
             }
@@ -170,9 +271,9 @@ impl TileWork {
     }
 }
 
-/// The size of one tile of `def`; `None` for more than `most`.
-fn tile_size(doc: &Document, def: &PatternDef, writer: TileWriter, most: usize, brush_art: BrushArt<'_>) -> Option<usize> {
-    let mut measure = Measure { doc, writer, brush_art, left: most, copies: live::MAX_GENERATED, nest: 0, inlines: 0 };
+/// The size of one tile of `def`; `None` for more than `measure` has left.
+fn tile_size(def: &PatternDef, mut measure: Measure<'_>) -> Option<usize> {
+    let most = measure.left;
     // Live art that is being drawn around the tile keeps its own budget.
     let (budget, refusals) = (live::generation_left(), live::generation_refusals());
     live::restore_generation(None);
@@ -187,6 +288,7 @@ struct Measure<'a> {
     doc: &'a Document,
     writer: TileWriter,
     brush_art: BrushArt<'a>,
+    type_art: TypeArt<'a>,
     /// How much more the tile may hold.
     left: usize,
     /// How many more objects of symbols and live art, hidden ones included, may be made to measure it.
@@ -239,7 +341,8 @@ impl Measure<'_> {
                     return false;
                 }
                 // The outlines leave out the inline graphics.
-                if self.writer.type_outlines && !crate::outline_text(n).is_none_or(|o| self.node(&o, true)) {
+                let art = if self.writer.type_outlines { crate::outline_text(n) } else { (self.type_art)(n, t) };
+                if !art.is_none_or(|art| self.node(&art, true)) {
                     return false;
                 }
                 self.inline_art(t)
@@ -267,7 +370,7 @@ impl Measure<'_> {
             | NodeKind::Repeat(_)
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. } => {
-                let art = crate::expanded_live_group_charged(Some(self.doc), n, &mut self.copies);
+                let art = crate::live::expanded_live_group_scaled_charged(self.doc, n, power(self.writer.scale), &mut self.copies);
                 art.is_some_and(|(group, _)| self.node(&group, true))
             }
         }
@@ -303,14 +406,13 @@ impl Measure<'_> {
             && !matches!(item, AppearanceItem::Stroke(st) if st.width <= 0.0)
     }
 
-    /// How many points stroke `st` along `n` takes beyond those of its path: about four for each dash
-    /// that is written as a shape or a line of its own, and those of the slices of a gradient along or across it.
+    /// About how many points stroke `st` along `n` takes beyond those of its path: four for each dash
+    /// that is written as a shape or a line of its own, those of the outline of a line without dashes
+    /// that is written as one, those of its arrowheads, and those of the slices of a gradient along or
+    /// across it.
     fn stroke_points(&self, n: &Node, st: &StrokeLayer) -> usize {
         let clipped = self.writer.clipped_strokes;
         let sliced = clipped && st.path_gradient().is_some();
-        if st.dash.is_none() && !sliced {
-            return 0;
-        }
         let Some(path) = item_path(n) else { return 0 };
         let area_paint = match &st.paint {
             Paint::Gradient(g) => !clipped || matches!(g.gradient.kind, GradientKind::Freeform | GradientKind::Contour),
@@ -318,24 +420,52 @@ impl Measure<'_> {
         };
         let mut pen = st.clone();
         if clipped {
-            pen.align = StrokeAlign::Center;
+            // The brush here has no art, and these writers draw a plain line for it.
+            (pen.align, pen.brush) = (StrokeAlign::Center, None);
         }
-        // Whether a lobe is large enough to leave out depends on the placed size, so any may be.
+        let width = stroke::aligned_width(st, stroke::is_closed(&path));
+        // Dashes count as shapes where any lobe may be left out, however large.
         let trimmed = || {
-            let width = stroke::aligned_width(st, stroke::is_closed(&path));
-            self.writer.trimmed_outlines && stroke::trims_inner_lobes() && stroke::may_have_inner_lobe(&path, st, width)
+            self.writer.trimmed_outlines
+                && stroke::trims_inner_lobes()
+                && stroke::may_have_inner_lobe(&path, st, width)
+                && (st.dash.is_some() || self.loses_lobe(&path, st))
         };
-        let shapes = |dash: &Dash| {
-            let cut = self.writer.dash_pen.is_some_and(|pen| !pen.draws(dash));
-            self.writer.stroke_outlines || area_paint || cut || !stroke::is_plain(&pen) || trimmed()
+        let outlined = self.writer.stroke_outlines || area_paint || !stroke::is_plain(&pen) || trimmed();
+        let cut = |dash: &&Dash| outlined || self.writer.dash_pen.is_some_and(|pen| !pen.draws(dash));
+        let mut points = match st.dash.as_ref().filter(cut).map_or(0, |dash| stroke::dash_count(&path, dash)) {
+            0 if outlined => self.outline_points(&path, st, width),
+            dashes => dashes.saturating_mul(4),
         };
-        let dash = st.dash.as_ref().filter(|dash| shapes(dash));
-        let mut points = dash.map_or(0, |dash| stroke::dash_count(&path, dash).saturating_mul(4));
+        if outlined {
+            let heads = stroke::stroke_pieces(&path, st).heads;
+            points = heads.iter().fold(points, |sum, head| sum.saturating_add(head.outline.elements().len()));
+        }
         if sliced && let Some(written) = stroke::written_slices(&path, FillRule::NonZero, st, &[]) {
             // A slice is an object too.
             points = written.slices.iter().fold(points, |sum, (shape, _)| sum.saturating_add(1 + shape.elements().len()));
         }
         points
+    }
+
+    /// Whether the outline of `st` along `path` leaves an inner lobe out at the size the tile is drawn.
+    /// Also `true` for a path that does not fit itself ([`Self::outline_points`]).
+    fn loses_lobe(&self, path: &BezPath, st: &StrokeLayer) -> bool {
+        let scale = power(self.writer.scale);
+        path.elements().len() / 3 > self.left
+            || stroke::loses_inner_lobe(&(Affine::scale(scale) * path), &StrokeLayer { width: st.width * scale, ..st.clone() })
+    }
+
+    /// How many points the outline of `st` along `path`, `width` wide, has beyond those of `path`. More
+    /// than may be left for a path that does not fit itself, which is not outlined.
+    fn outline_points(&self, path: &BezPath, st: &StrokeLayer, width: f64) -> usize {
+        let along = path.elements().len();
+        if along / 3 > self.left {
+            return usize::MAX;
+        }
+        // The writers keep the tolerance on the page, up to where it hardly adds points.
+        let tolerance = (stroke::OUTLINE_TOL / power(self.writer.scale)).max(1e-4);
+        stroke::line_outline(path, st, width, tolerance).elements().len().saturating_sub(along)
     }
 
     /// Take the `points` points of path or compound path `n` for each fill and stroke it is painted

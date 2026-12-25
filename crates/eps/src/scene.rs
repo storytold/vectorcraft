@@ -15,11 +15,12 @@ use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::separated::{InkPlate, Separated};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, ImageBlob, LineCap, LineJoin, Node, NodeId, NodeKind, PatternDef, StrokeAlign, StrokeLayer,
-    SymbolBoxes, TextObject,
+    SymbolBoxes, TextObject, TextRun,
 };
 use vectorcraft_effects::stroke::{self, WrittenShape};
-use vectorcraft_effects::{TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWork, TileWriter};
+use vectorcraft_effects::{TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWork, TileWriter, type_beside_text};
 use vectorcraft_pdf::CmykImages;
+use vectorcraft_text::PositionedGlyph;
 
 use crate::print::HALFTONE_KEYS;
 use crate::print::fonts::{FontJob, UsedGlyphs, font_name};
@@ -335,6 +336,11 @@ fn frameless_color(stops: &[(f64, Vec<f32>)]) -> Option<&[f32]> {
 fn invertible(a: Affine) -> bool {
     let det = a.determinant();
     det.is_finite() && det.abs() > 1e-12
+}
+
+/// Can glyph `g` be shown through a font: is it an outline that is not bent along a path?
+fn fits_a_font(g: &PositionedGlyph) -> bool {
+    !g.outline.elements().is_empty() && g.bend.is_none() && g.image.is_none() && g.colour.is_none() && invertible(g.xf)
 }
 
 /// Is a stroke in `p` painted over its area, as a pattern's tiles or a gradient's image?
@@ -1312,12 +1318,12 @@ impl<'a> Scene<'a> {
                     let offsets = def.offsets_placed(*xf, area);
                     if offsets.is_empty() && def.exceeds_tile_limit(*xf, area) {
                         self.dense_pattern(def, bounds, area, (PATTERN_TILES, PATTERN_OFF_PLATE));
-                    } else if self.tiles_fit(def, offsets.len()) {
+                    } else if self.tiles_fit(def, *xf, offsets.len()) {
                         self.tiles(def, *xf, &offsets);
                     } else {
                         // The tiles that reach the page can fit where all of them don't.
                         let on_page = def.offsets_placed(*xf, area.intersect(self.region));
-                        if on_page.len() < offsets.len() && self.tiles_fit(def, on_page.len()) {
+                        if on_page.len() < offsets.len() && self.tiles_fit(def, *xf, on_page.len()) {
                             self.tiles(def, *xf, &on_page);
                         } else {
                             self.dense_pattern(def, bounds, area, (TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE));
@@ -1335,9 +1341,10 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// Whether the page has room for `count` tiles of `def` ([`TileWork::reserve`]). Type is counted by
-    /// its characters when a print job's fonts show it.
-    fn tiles_fit(&mut self, def: &PatternDef, count: usize) -> bool {
+    /// Whether the page has room for `count` tiles of `def`, placed by `paint_xf`
+    /// ([`TileWork::reserve_typed`]). Type that a print job's fonts show counts by its text, with the
+    /// outlines that are drawn beside it ([`type_beside_text`]).
+    fn tiles_fit(&mut self, def: &PatternDef, paint_xf: Affine, count: usize) -> bool {
         let doc = self.doc;
         let writer = TileWriter {
             type_outlines: self.fonts.is_none(),
@@ -1345,13 +1352,23 @@ impl<'a> Scene<'a> {
             clipped_strokes: true,
             conic_wedges: CONIC_WEDGE_COUNT,
             ..TileWriter::default()
-        };
+        }
+        .drawn_under(self.placed * paint_xf);
         let brushes = &self.brushes;
         let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
             let (brush, path) = (brushes.stroke(doc, st)?, path?);
             Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left))
         };
-        self.tile_work.reserve(doc, def, count, writer, &mut art)
+        let fonts = self.fonts;
+        let mut type_art = |n: &Node, t: &TextObject| {
+            let fonts = fonts?.borrow();
+            let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+            let mut shown = |run: &TextRun, _, g: &PositionedGlyph| {
+                matches!(run.style.fill, Paint::Solid { .. }) && fits_a_font(g) && fonts.shows(g.font_id, g.gid, g.outline.elements().len())
+            };
+            Some(type_beside_text(n, t, &layout, &n.appearance.items, &mut shown))
+        };
+        self.tile_work.reserve_typed(doc, def, count, writer, &mut art, &mut type_art)
     }
 
     /// Draw the tiles of `def`, placed by `paint_xf`, at `offsets`
@@ -1733,7 +1750,7 @@ impl<'a> Scene<'a> {
     /// the job's fonts `fonts` (recorded in `used`); `None` when it is drawn as an outline: a glyph
     /// with no outline, a color glyph, one bent along a path, or one its face's fonts don't show.
     fn font_of(&mut self, fonts: &RefCell<FontJob>, g: &vectorcraft_text::PositionedGlyph) -> Option<(usize, f64)> {
-        if g.outline.elements().is_empty() || g.bend.is_some() || g.image.is_some() || g.colour.is_some() || !invertible(g.xf) {
+        if !fits_a_font(g) {
             return None;
         }
         let (face, upem) = fonts.borrow_mut().glyph(g.font_id, g.gid, g.outline.elements().len())?;

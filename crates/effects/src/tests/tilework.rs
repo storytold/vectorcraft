@@ -101,7 +101,8 @@ fn a_tile_counts_its_objects_and_the_points_of_each_paint() {
         n
     };
     assert_eq!(of(brushed("Three"), plain), 17, "the brush's three squares");
-    assert_eq!(of(brushed("Missing"), plain), 6, "a plain line");
+    assert_eq!(of(brushed("Missing"), TileWriter { clipped_strokes: true, ..plain }), 6, "a plain line");
+    assert!(of(brushed("Missing"), plain) > 6, "its outline");
     let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
     // Art that isn't written, unless the writer writes it.
     let clear = || {
@@ -138,13 +139,18 @@ fn a_tile_counts_its_objects_and_the_points_of_each_paint() {
     assert_eq!(of(inside, TileWriter { clipped_strokes: true, ..plain }), 6);
     // Dashes the format's pen can't draw are lines of their own.
     let drawn_by = |pen: DashPen| of(dashed(), TileWriter { dash_pen: Some(pen), ..plain });
-    assert_eq!(drawn_by(DashPen::from_start(2, 1.0)), 6);
-    assert_eq!(drawn_by(DashPen::from_start(1, 1.0)), 86, "more dashes and gaps than the pen takes");
-    assert_eq!(drawn_by(DashPen::from_start(2, 1.5)), 86, "shorter ones than the pen takes");
-    assert_eq!(DashPen::from_start(16, 1.01), DashPen::from_start(16, 1.04), "one measurement for near scales");
-    let mut shifted = dashed();
-    shifted.appearance.stroke_mut().unwrap().dash.as_mut().unwrap().offset = 0.5;
-    assert_eq!(of(shifted, TileWriter { dash_pen: Some(DashPen::from_start(2, 1.0)), ..plain }), 86, "a pen starts at the start of the path");
+    assert_eq!(drawn_by(DashPen::from_start(2, 1.0, 1.0)), 6);
+    assert_eq!(drawn_by(DashPen::from_start(1, 1.0, 1.0)), 86, "more dashes and gaps than the pen takes");
+    assert_eq!(drawn_by(DashPen::from_start(2, 1.5, 1.0)), 86, "shorter ones than the pen takes");
+    assert_eq!(drawn_by(DashPen::from_start(2, 1.5, 2.0)), 6, "long enough where they are drawn");
+    assert_eq!(DashPen::from_start(16, 1.0, 1.01), DashPen::from_start(16, 1.0, 1.02), "one measurement for near scales");
+    // A pen starts at the start of the path, so where the tile is drawn the offset has to be none.
+    for (offset, scale, points) in [(0.5, 1.0, 86), (5e-10, 1.0, 6), (5e-10, 100.0, 86), (5e-8, 1.0, 86), (5e-8, 0.01, 6)] {
+        let mut shifted = dashed();
+        shifted.appearance.stroke_mut().unwrap().dash.as_mut().unwrap().offset = offset;
+        let pen = DashPen::from_start(2, 1e-3, scale);
+        assert_eq!(of(shifted, TileWriter { dash_pen: Some(pen), ..plain }), points, "{offset} at {scale}");
+    }
     // Eight dashes and gaps that repeat two are a list of two; ten of ten points are a list of ten.
     let listed = |pattern: &[f64]| {
         let mut n = dashed();
@@ -167,6 +173,15 @@ fn a_tile_counts_its_objects_and_the_points_of_each_paint() {
     let outlines = TileWriter { trimmed_outlines: true, ..plain };
     assert_eq!(trimmed(true, outlines), trimmed(false, outlines) + 4);
     assert_eq!(trimmed(true, plain), trimmed(false, plain), "a writer that keeps it a line");
+    // Without dashes, only a turn that is that tight at the size it is drawn makes the line a shape.
+    let solid = |width: f64| {
+        let mut n = turn();
+        let stroke = n.appearance.stroke_mut().unwrap();
+        (stroke.dash, stroke.width) = (None, width);
+        move |on: bool| stroke::with_trim_inner_lobes(on, || size(&Document::new(100.0, 100.0), n.clone(), outlines))
+    };
+    assert!(solid(150.0)(true) > solid(150.0)(false));
+    assert_eq!(solid(1.0)(true), solid(1.0)(false));
     let mut disabled = masked();
     disabled.extras_mut().mask.as_mut().unwrap().disabled = true;
     assert_eq!(of(disabled.clone(), TileWriter { masks: true, ..plain }), 6);
@@ -174,6 +189,130 @@ fn a_tile_counts_its_objects_and_the_points_of_each_paint() {
     let conic = || square(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Conic, stops.clone())))), Paint::None);
     assert_eq!(of(conic(), plain), 6);
     assert_eq!(of(conic(), TileWriter { conic_wedges: 360, ..plain }), 6 + 4 * 360);
+}
+
+/// A line without dashes that a writer writes as its outline counts the outline's points, and an
+/// arrowhead counts its own.
+#[test]
+fn a_tile_counts_the_points_of_a_stroke_written_as_its_outline() {
+    let doc = Document::new(100.0, 100.0);
+    let of = |n: &Node, writer: TileWriter| size(&doc, n.clone(), writer);
+    let (plain, clipped) = (TileWriter::default(), TileWriter { clipped_strokes: true, ..TileWriter::default() });
+    let line = square(Paint::None, red());
+    let with = |edit: &dyn Fn(&mut StrokeLayer)| {
+        let mut n = line.clone();
+        edit(n.appearance.stroke_mut().unwrap());
+        n
+    };
+    assert_eq!(of(&line, plain), 6);
+    assert!(of(&line, TileWriter { stroke_outlines: true, ..plain }) > 6);
+    let inside = with(&|st| st.align = StrokeAlign::Inside);
+    assert!(of(&inside, plain) > 6);
+    assert_eq!(of(&inside, clipped), 6);
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let shaded = with(&|st| st.paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops.clone())))));
+    assert!(of(&shaded, plain) > 6);
+    assert_eq!(of(&shaded, clipped), 6, "a line painted with a gradient");
+    // More corners make a longer outline, and a finer one has more points around a curve.
+    let star = |points: usize| {
+        let mut bp = BezPath::new();
+        for i in 0..points {
+            let at = std::f64::consts::TAU * i as f64 / points as f64;
+            let p = (kurbo::Vec2::from_angle(at) * if i % 2 == 0 { 50.0 } else { 40.0 }).to_point();
+            if i == 0 { bp.move_to(p) } else { bp.line_to(p) }
+        }
+        bp.close_path();
+        let n = Node::path(NodeId(1), PathData::from_bezpath(&bp), Appearance::basic(Paint::None, red(), 1.0));
+        of(&n, TileWriter { stroke_outlines: true, ..plain })
+    };
+    assert!(star(200) > star(20) + 2 * 180, "both sides of the line");
+    // An open line with an arrowhead, which is a shape of its own.
+    let mut bp = BezPath::new();
+    bp.move_to((0.0, 0.0));
+    bp.line_to((100.0, 0.0));
+    let mut open = Node::path(NodeId(1), PathData::from_bezpath(&bp), Appearance::basic(Paint::None, red(), 1.0));
+    let without = of(&open, clipped);
+    open.appearance.stroke_mut().unwrap().end_arrow = Some(vectorcraft_doc::Arrowhead::Triangle);
+    assert!(of(&open, clipped) > without);
+}
+
+/// A writer that writes type as text also draws the art beside its characters, which counts as the
+/// writer describes it. One that writes type as outlines doesn't ask.
+#[test]
+fn a_tile_counts_the_art_that_type_is_written_with() {
+    let doc = Document::new(100.0, 100.0);
+    let text = |fill: Paint, stroke: Option<Paint>| {
+        let style = CharStyle { fill, stroke: stroke.unwrap_or(Paint::None), stroke_width: 1.0, ..CharStyle::default() };
+        Node::new(NodeId(5), NodeKind::Text(Box::new(TextObject::point(kurbo::Point::ZERO, "gab", style))))
+    };
+    let of = |n: &Node, type_outlines: bool, items: &[AppearanceItem], shown: bool| {
+        let mut work = TileWork::with_limit(100_000);
+        let mut type_art = |n: &Node, t: &TextObject| {
+            let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+            Some(type_beside_text(n, t, &layout, items, &mut |_, _, _| shown))
+        };
+        let writer = TileWriter { type_outlines, ..TileWriter::default() };
+        assert!(work.reserve_typed(&doc, &tile("p", n.clone()), 1, writer, &mut |_, _, _| None, &mut type_art));
+        100_000 - work.left()
+    };
+    let filled = text(red(), None);
+    let shown = of(&filled, false, &[], true);
+    // The tile, the type, its three characters, and the empty group beside them.
+    assert_eq!(shown, 6);
+    let outlined = of(&filled, false, &[], false);
+    assert!(outlined > shown + 20, "the outlines of the characters: {outlined}");
+    assert_eq!(of(&filled, true, &[], true), of(&filled, true, &[], false), "outlined type");
+    assert!(of(&text(red(), Some(red())), false, &[], true) >= outlined, "the characters' stroke is drawn along their outlines");
+    let fill = |paint: Paint| [AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(paint))];
+    assert_eq!(of(&filled, false, &fill(red()), true), outlined, "a fill of the object's own");
+    assert_eq!(of(&filled, false, &fill(Paint::None), true), shown, "a fill without paint");
+    // The art of a color glyph is drawn where the glyph isn't text, or is text without a paint.
+    vectorcraft_text::FontDb::global().add_font(vectorcraft_text::test_fonts::colr_font(false).unwrap());
+    let color = |fill: Paint, shown: bool| {
+        let family = vectorcraft_text::test_fonts::colr_family(false).to_string();
+        let style = CharStyle { fill, font_family: family, ..CharStyle::default() };
+        let glyph = vectorcraft_text::test_fonts::COLOUR_CHAR.to_string();
+        of(&Node::new(NodeId(5), NodeKind::Text(Box::new(TextObject::point(kurbo::Point::ZERO, &glyph, style)))), false, &[], shown)
+    };
+    assert!(color(red(), false) > color(red(), true) && color(Paint::None, true) > color(red(), true));
+    // The object's own dashes keep their size on type that is scaled, so larger type has more of them.
+    let dash = Some(Dash { pattern: vec![1.0, 1.0], offset: 0.0, align_corners: false });
+    let dashed = [AppearanceItem::Stroke(StrokeLayer { dash, align: StrokeAlign::Outside, ..StrokeLayer::new(red(), 1.0) })];
+    let scaled = |scale: f64| {
+        let mut n = filled.clone();
+        let NodeKind::Text(t) = &mut n.kind else { panic!("expected type") };
+        t.xf = Affine::scale(scale);
+        of(&n, false, &dashed, true)
+    };
+    assert!(scaled(10.0) > scaled(1.0) + 1000, "{} and {}", scaled(10.0), scaled(1.0));
+}
+
+/// A distorted image in a tile is cut as finely as the size it is drawn at needs.
+#[test]
+fn a_tile_counts_the_pieces_of_an_image_at_the_size_it_is_drawn() {
+    let image = vectorcraft_doc::ImageObject {
+        key: "photo".into(),
+        width: 100,
+        height: 100,
+        xf: Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut image = Node::new(NodeId(1), NodeKind::Image(Box::new(image)));
+    let corners = [(40.0, 0.0), (60.0, 0.0), (100.0, 100.0), (0.0, 100.0)].map(|(x, y)| kurbo::Point::new(x, y));
+    image.set_image_corners(corners).unwrap();
+    let doc = Document::new(100.0, 100.0);
+    let at = |scale: f64| {
+        let mut work = TileWork::with_limit(MAX_TILE_WORK);
+        let writer = TileWriter::default().drawn_under(Affine::scale(scale));
+        assert!(work.reserve(&doc, &tile("p", image.clone()), 1, writer, &mut |_, _, _| None));
+        MAX_TILE_WORK - work.left()
+    };
+    assert!(at(4.0) > at(1.0), "{} and {}", at(4.0), at(1.0));
+    assert_eq!(at(0.25), at(1.0), "no coarser than at its own size");
+    let writer = |scale: f64| TileWriter::default().drawn_under(Affine::scale(scale));
+    assert_eq!(writer(2.05), writer(2.08), "one measurement for near scales");
 }
 
 /// Live objects inside one another are followed all the way down, and symbols inside symbols as deep

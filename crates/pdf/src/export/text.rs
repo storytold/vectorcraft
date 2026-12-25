@@ -660,11 +660,42 @@ impl Exporter<'_> {
     /// stands for characters (a kashida stands for none), as a list marker's or a line-break
     /// hyphen's glyphs do. Glyphs that draw nothing count.
     fn writes_as_text(&mut self, layout: &TextLayout, gi: usize, g: &vectorcraft_text::PositionedGlyph) -> bool {
-        g.outline.elements().is_empty()
-            || (g.gid != 0
-                && !is_svg_glyph(g)
-                && (g.len > 0 || layout.marker_of(gi).is_some() || break_hyphen(g).is_some())
-                && self.font(g.font_id).is_some())
+        g.outline.elements().is_empty() || (stands_for_characters(layout, gi, g) && self.font(g.font_id).is_some())
+    }
+
+    /// What [`Self::text`] draws of type `n` (`t`) as paths beside the characters it writes as text,
+    /// in a pattern's tile placed by `placed`, found without writing any of it.
+    pub(super) fn type_art(&self, n: &Node, t: &TextObject, placed: Affine) -> Node {
+        let (resolved, layout) = super::text_layout(self.doc, t);
+        let t = &*resolved;
+        let embeds = |id: u32| {
+            let face = || vectorcraft_text::FontDb::global().face_by_id(id);
+            self.fonts.get(&id).map_or_else(|| face().is_some_and(|f| matches!(f.embedding(), Embedding::Subset)), Option::is_some)
+        };
+        let as_text = |gi: usize, g: &PositionedGlyph| {
+            // A color glyph has no outline either, and its art is drawn where it isn't text.
+            (g.outline.elements().is_empty() && g.colour.is_none())
+                || (g.bend.is_none() && stands_for_characters(&layout, gi, g) && embeds(g.font_id))
+        };
+        let plain = t.ruby.is_empty() && !t.stacks_warichu();
+        // A fill and stroke, or a see-through fill, of the object's own can be the characters' own.
+        // It also fills the bars and the characters that aren't written as text.
+        let (below, above) = n.appearance.split_contents();
+        let as_runs = |_: &_| layout.glyphs.iter().enumerate().all(|(gi, g)| as_text(gi, g));
+        let (own, items) = if !plain {
+            (None, n.appearance.items.clone())
+        } else if let Some((fill, ..)) = fill_stroke_text(n, t, &layout, placed).filter(as_runs) {
+            (Some(fill), vec![])
+        } else if let Some(fill) = see_through_fill(n, t, &layout) {
+            (Some(fill), [below, above.get(1..).unwrap_or_default()].concat())
+        } else {
+            (None, n.appearance.items.clone())
+        };
+        let filled = own.map(|fill| filled_with(t, &fill.paint));
+        let t = filled.as_ref().unwrap_or(t);
+        vectorcraft_effects::type_beside_text(n, t, &layout, &items, &mut |run, gi, g| {
+            plain && !self.area_paint(&run.style.fill, true) && as_text(gi, g)
+        })
     }
 
     /// The font of face `id` for real text and its units per em; `None` (with a warning) when its
@@ -726,6 +757,12 @@ impl Exporter<'_> {
 /// Is `g` drawn from its font's SVG document, which the PDF writer can't draw as a font's glyph?
 fn is_svg_glyph(g: &vectorcraft_text::PositionedGlyph) -> bool {
     vectorcraft_text::FontDb::global().is_svg_glyph(g.font_id, g.gid)
+}
+
+/// Whether glyph `g` (index `gi` of `layout`) can be written as text where its font can be embedded
+/// ([`Exporter::writes_as_text`]).
+fn stands_for_characters(layout: &TextLayout, gi: usize, g: &PositionedGlyph) -> bool {
+    g.gid != 0 && !is_svg_glyph(g) && (g.len > 0 || layout.marker_of(gi).is_some() || break_hyphen(g).is_some())
 }
 
 /// The characters a line-break hyphen can stand for, as real text: '-' and U+2010 (HYPHEN).

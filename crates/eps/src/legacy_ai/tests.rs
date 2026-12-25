@@ -4179,6 +4179,33 @@ fn dashes_a_file_cannot_list_count_toward_the_tiles_limit() {
     }
 }
 
+/// Type in a pattern's tile counts by its text where a text object holds it, and with the outlines it
+/// is written as where a turned character keeps it from being one.
+#[test]
+fn type_written_as_outlines_counts_toward_the_tiles_limit() {
+    for (rotation, as_outlines) in [(0.0, false), (30.0, true)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let style = vectorcraft_doc::CharStyle { rotation, fill: red(), ..Default::default() };
+        let text = vectorcraft_doc::TextObject::point(Point::new(1.0, 9.0), "gab", style);
+        let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        let def =
+            vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 30.0, 30.0), ..vectorcraft_doc::PatternDef::new("Type", vec![Arc::new(text)]) };
+        let page = Rect::new(20.0, 20.0, 80.0, 80.0);
+        // The tile, the type and its three bytes.
+        let room = def.offsets_placed(Affine::IDENTITY, page).len() * 5;
+        doc.patterns.push(def);
+        let n = shape(&mut doc, shapes::rectangle(page), Paint::Pattern { pattern: "Type".into(), xf: Affine::IDENTITY }, Paint::None);
+        doc.insert(doc.default_layer(), 0, n).unwrap();
+        let flat = |limit: usize| {
+            let mut w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
+            w.tile_work = vectorcraft_effects::TileWork::with_limit(limit);
+            assert!(doc.layers.iter().any(|l| w.layer(l)));
+            w.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED)
+        };
+        assert_eq!([flat(room), flat(100 * room)], [as_outlines, false], "turned by {rotation}");
+    }
+}
+
 /// The symbols and pattern tiles that a placed document's art uses are in that document, and the file
 /// holds them as their art.
 #[test]

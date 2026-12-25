@@ -238,6 +238,23 @@ pub fn expanded_live_group_charged(doc: Option<&Document>, n: &Node, left: &mut 
     with_hooks(doc, Vec2::ZERO, |h| live::expanded_group_charged(n, h, left))
 }
 
+/// [`expanded_live_group_charged`] of art drawn `scale` times its size: the distorted images in it are
+/// cut as finely as [`expand_live_deep_placed`] cuts them, or as in art of its own size when the finer
+/// pieces do not fit `left`, which is then debited for that art only.
+pub(crate) fn expanded_live_group_scaled_charged(doc: &Document, n: &Node, scale: f64, left: &mut usize) -> Option<(Node, usize)> {
+    let expand = |density: Density, left: &mut usize| {
+        with_hooks(Some(doc), Vec2::ZERO, |h| live::expanded_group_charged(n, Hooks { density: Some(density), ..h }, left))
+    };
+    let density = Density::page_at(scale);
+    let before = *left;
+    let art = expand(density, left);
+    if art.is_some() || density.tolerance >= Density::PAGE.tolerance {
+        return art;
+    }
+    *left = before;
+    expand(Density::PAGE, left)
+}
+
 /// [`expanded_live_group_charged`] with `appearance` in place of [`bake_appearance`] for the paths
 /// that an envelope with Distort Appearance bends, retaining hidden members without expanding their art.
 pub fn expanded_live_group_charged_with(
