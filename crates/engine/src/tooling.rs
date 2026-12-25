@@ -2,7 +2,7 @@
 
 use craft_geom::Point;
 use serde_json::{Map, Value};
-use vectorcraft_doc::{NodeId, Selection};
+use vectorcraft_doc::{NodeId, NodeKind, Selection, TextKind};
 use vectorcraft_render::effects::stroke::trim_key;
 use vectorcraft_tools::distort::perspective::widget::{WidgetOptions, WidgetPlace};
 use vectorcraft_tools::draw2::FEEDBACK;
@@ -207,6 +207,11 @@ pub(crate) enum HeldInput {
     Key(ToolKey, Mods),
 }
 
+/// Whether the tool `id` can hold a text selection: a type tool or the Eyedropper.
+pub(crate) fn holds_text_selection(id: &str) -> bool {
+    matches!(id, "type" | "areaType" | "typeOnPath" | "verticalType" | "verticalAreaType" | "verticalTypeOnPath" | "eyedropper")
+}
+
 impl Session {
     pub fn tool_id(&self) -> &'static str {
         self.tool.id()
@@ -214,7 +219,7 @@ impl Session {
 
     /// Whether the active tool can carry a text selection, including one held by the Eyedropper.
     pub fn tool_has_text_selection(&self) -> bool {
-        matches!(self.tool_id(), "type" | "areaType" | "typeOnPath" | "verticalType" | "verticalAreaType" | "verticalTypeOnPath" | "eyedropper")
+        holds_text_selection(self.tool_id())
     }
 
     /// The selection tool chosen last (Selection, Direct Selection or Group Selection), which
@@ -279,13 +284,21 @@ impl Session {
         // next Cmd press.
         self.press_lent = None;
         self.behind_armed = None;
+        // Typing in new type is kept first: the document then holds the text that decides below whether
+        // the type is empty.
+        if id == "eyedropper" && self.tool.edits_new_type() && crate::cmd::typing_in_progress(self) {
+            crate::cmd::settle_interaction(self)?;
+        }
         // Sampling type keeps its highlighted characters as the target, and a whole story that
         // Select All selected. Capture before the Type tool deactivates (which commits typing and
         // clears its editing state).
         let is_type = |id: &str| matches!(id, "type" | "areaType" | "typeOnPath" | "verticalType" | "verticalAreaType" | "verticalTypeOnPath");
         let text_selection = ((id == "eyedropper" && is_type(self.tool.id())) || (self.tool.id() == "eyedropper" && is_type(id)))
             .then(|| self.tool.options())
-            .filter(|o| o.get("editing").is_some_and(|v| !v.is_null()) && o.get("start") != o.get("end"));
+            .filter(|o| o.get("editing").is_some_and(|v| !v.is_null()) && o.get("start") != o.get("end"))
+            // Select All in new type that holds no text selects nothing to sample into: leaving the Type tool
+            // discards it.
+            .filter(|_| id != "eyedropper" || !self.edits_empty_new_type());
         // The gradient mesh points the Mesh tool, Direct Selection, the Lasso or the Polygonal Lasso
         // picked stay picked when another of these tools or the Eyedropper, which samples into
         // them (#8090), is chosen: a fill color then recolors just them. None stay picked when
@@ -295,6 +308,12 @@ impl Session {
         // Transfer the pending restoration with the range. Without a handoff, deactivation
         // can restore the prior selection.
         let before_text = text_selection.as_ref().and_then(|_| self.tool.replace_text_reselection(None));
+        // The edit of type the tool made goes on in the other tool, which discards the type when it is empty
+        // at the end of the edit.
+        let new_type = text_selection.is_some() && self.tool.edits_new_type();
+        if new_type {
+            self.tool.set_new_type(false);
+        }
         self.deactivate_tool(view)?;
         if let Some(points) = &mut mesh_points
             && points.is_empty()
@@ -304,8 +323,15 @@ impl Session {
             *points = restored.clone();
         }
         self.keep_tool_settings();
+        let from = self.tool.id();
         self.tool = self.make_tool(id);
         self.tool_pressed = false;
+        // A script's own command that switches the tool is not the person's choice.
+        if !self.script_in_run
+            && let Some(text) = &mut self.script_user_text
+        {
+            text.tool_switched(from, self.tool.id());
+        }
         self.clear_lent_selection_override();
         // A pick is armed for a stop after its tool is chosen (`note_stop_pick`).
         self.stop_pick = None;
@@ -313,6 +339,7 @@ impl Session {
         if let Some(selection) = text_selection {
             self.tool.set_option("textSelection", &selection);
             self.tool.replace_text_reselection(before_text);
+            self.tool.set_new_type(new_type);
         }
         if let Some(points) = mesh_points {
             self.tool.keep_mesh_points(points);
@@ -325,6 +352,14 @@ impl Session {
             self.select_whole_instance(id);
         }
         Ok(())
+    }
+
+    /// Whether the tool edits point type it made that holds no text, which ending the edit discards.
+    pub(crate) fn edits_empty_new_type(&self) -> bool {
+        self.tool.edits_new_type()
+            && self.tool.options()["editing"].as_u64().and_then(|id| self.active()?.doc.node(NodeId(id))).is_some_and(
+                |n| matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::Point) && vectorcraft_text::edit::runs_len(&t.runs) == 0),
+            )
     }
 
     /// Does tool `id` pick gradient mesh points (its `meshPoints` option): the Mesh tool, Direct
@@ -794,6 +829,7 @@ impl Session {
         stay_in_frame: bool,
         f: impl FnOnce(&mut dyn Tool, &ToolContext) -> Vec<Action>,
     ) -> Result<Vec<Action>> {
+        self.script_text_left = None;
         let edits_text = self.tool.wants_text();
         if edits_text && self.text_place_to_baseline(affinity, stay_in_frame) {
             return Err(EngineError::Other(TEXT_EDIT_OUTSIDE_ONE_FRAME.into()));
@@ -1033,6 +1069,9 @@ impl Session {
     pub fn pointer(&mut self, ev: &PointerEvent, view: ViewInfo) -> Result<Vec<UiRequest>> {
         if self.script_running() {
             return if ev.kind == PointerKind::Move { Ok(vec![]) } else { Err(EngineError::Busy) };
+        }
+        if ev.kind != PointerKind::Move {
+            self.script_text_left = None;
         }
         let n = self.next_input();
         if ev.kind != PointerKind::Move && (!self.held_input.is_empty() || self.tool_edit_pending()) {
@@ -1878,6 +1917,7 @@ impl Session {
         if self.script_running() {
             return Err(EngineError::Busy);
         }
+        self.script_text_left = None;
         let n = self.next_input();
         if self.tool_editing() {
             self.held_input.push_back((n, HeldInput::Key(key, mods), view));
@@ -2770,7 +2810,8 @@ impl Session {
 
     /// End the Type tool's text editing before a command saves the art of an editing layer (pattern
     /// editing's Done, Stop Editing Opacity Mask): point type its click placed that is still empty is
-    /// discarded first, so it is not saved into the pattern tile or the mask. A selection tool that a
+    /// discarded first, so it is not saved into the pattern tile or the mask, also when the Eyedropper
+    /// holds its edit (Undo with the Eyedropper can empty it). A selection tool that a
     /// Cmd press lent is given back first, so the Type tool behind it ends its edit too; a drag of the
     /// lent tool is kept as its own step, as its release would keep it.
     pub(crate) fn end_text_edit(&mut self) {
@@ -2785,7 +2826,7 @@ impl Session {
                 log::warn!("giving back the lent tool before ending the text edit: {e}");
             }
         }
-        if !self.tool.wants_text() {
+        if !self.tool.wants_text() && !self.edits_empty_new_type() {
             return;
         }
         let acts = self.with_tool_cx(self.last_view, |t, cx| t.deactivate(cx));

@@ -2325,6 +2325,7 @@ fn pt_set_selected(h: &super::Host, a: &[Data]) -> Answer {
     }
     let params = json!({"items": [{"id": item.id.0, "anchors": [[s, j]]}], "mode": if on { "add" } else { "subtract" }});
     on_doc(h, item.doc.uid, false, |h| command(h, "select.anchorsMany", &params))?;
+    super::text::selection::end_in(h, item.doc.uid);
     Ok(Data::Undefined)
 }
 

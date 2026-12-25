@@ -2522,9 +2522,14 @@ fn discard_empty(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // The newest step whose document lacks the text created it: when the document now is that one
     // plus the text (and its id), roll back to it without a trace. Intervening identity edits
-    // keep their history even when the palette's final values match the earlier snapshot.
+    // keep their history even when the palette's final values match the earlier snapshot. When a
+    // script run emptied the text, the discard joins the run's step, so Undo gives the text back.
     let st = s.doc_mut()?;
+    let first = st.undo_group.as_ref().and_then(|group| group.first.as_ref());
+    let run_step = st.history.undo.last().filter(|e| e.label == crate::script::STEP_LABEL);
+    let joins_run = first.zip(run_step).is_some_and(|(first, e)| std::sync::Arc::ptr_eq(&e.doc, first));
     if st.interaction.is_none()
+        && !joins_run
         && let Some(k) = st.history.undo.iter().rposition(|e| e.doc.node_uncached(id).is_none())
         && let Some(created) = st.history.undo.get(k)
         && st.history.undo[k..].iter().all(|e| e.swatch_edits.is_empty())

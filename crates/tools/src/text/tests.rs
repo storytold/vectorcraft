@@ -1745,6 +1745,24 @@ fn a_click_away_from_empty_new_type_discards_it_and_makes_none() {
     assert_eq!(acts, vec![Action::Exec("text.discardEmpty".into(), json!({"id": id.0}))]);
 }
 
+/// Selecting other characters of new type with the `textSelection` option goes on with its edit; selecting
+/// characters of another type object ends it.
+#[test]
+fn a_text_selection_in_the_same_new_type_leaves_it_new() {
+    let (mut d, id, mut tool) = editing("Hi");
+    let other = d.alloc_id();
+    let select = |tool: &mut TypeTool, id: NodeId| tool.set_option("textSelection", &json!({"editing": id.0, "anchor": 0, "caret": 2}));
+    select(&mut tool, id);
+    assert!(!tool.edits_new_type(), "type that was there before the edit");
+    tool.set_new_type(true);
+    select(&mut tool, id);
+    assert!(tool.edits_new_type());
+    select(&mut tool, other);
+    assert!(!tool.edits_new_type());
+    select(&mut tool, id);
+    assert!(!tool.edits_new_type());
+}
+
 /// Area Type and Type on a Path: a click on a path while other type is being edited ends the
 /// editing only; the next click turns the path into a frame or a baseline.
 #[test]

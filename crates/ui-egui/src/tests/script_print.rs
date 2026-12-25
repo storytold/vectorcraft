@@ -271,6 +271,44 @@ fn the_print_question_waits_while_a_text_field_has_the_keyboard() {
     assert!(sent.borrow().is_empty());
 }
 
+/// Text the run gives back to the Type tool is not being typed, so the question opens as the run
+/// ends. A key the person presses in the text before the question can open keeps it waiting, also
+/// with the caret back where the run left it, and so does a Copy of the text.
+#[test]
+fn the_print_question_opens_over_text_the_run_left_in_edit() {
+    for used in ["", "keys", "copy"] {
+        let (mut app, sent, _) = print_app(true);
+        let id = app.session.execute("text.create", &json!({"x": 20, "y": 80, "text": "one two", "size": 12})).unwrap()["id"].clone();
+        app.session.select_tool("type", vectorcraft_engine::ViewInfo::default()).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 3}));
+        menus::run_ui_command(&mut app, "ui.runScript", &json!({"source": "app.activeDocument.print();", "name": "p.js"})).unwrap().unwrap();
+        // The slices without the frame's poll, so the person can type before the question opens.
+        (0..10_000).find(|_| {
+            app.session.script_pump();
+            !app.session.script_running()
+        });
+        assert!(app.session.script_prints_waiting());
+        assert_eq!(app.session.tool_options()["editing"], id);
+        let left = app.session.tool_options();
+        match used {
+            "keys" => {
+                for key in [vectorcraft_tools::ToolKey::Left, vectorcraft_tools::ToolKey::Right] {
+                    let mods = vectorcraft_tools::Mods { shift: true, ..Default::default() };
+                    app.session.tool_key(key, mods, vectorcraft_engine::ViewInfo::default()).unwrap();
+                }
+            }
+            "copy" => assert!(crate::panels::character::text_copy(&mut app, false)),
+            _ => {}
+        }
+        for key in ["anchor", "caret"] {
+            assert_eq!(app.session.tool_options()[key], left[key], "{used}: the {key} is where the run left it");
+        }
+        script_runs::poll(&mut app);
+        assert_eq!(asking(&app), used.is_empty(), "{used}");
+        assert!(sent.borrow().is_empty());
+    }
+}
+
 /// A palette's click waits while the last run's print jobs wait for their answer, and runs after it.
 #[test]
 fn a_palette_click_waits_for_the_answer_to_the_last_runs_print_jobs() {

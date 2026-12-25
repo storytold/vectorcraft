@@ -529,6 +529,11 @@ pub struct Session {
     pub recovery: cmd::recovery::Recovery,
     /// The running script's job, while there is one: the mutation lease ([`script`]).
     pub(crate) script_key: Option<script::JobKey>,
+    /// The text the person had selected when the running script started ([`script::user_text`]).
+    pub(crate) script_user_text: Option<script::user_text::UserText>,
+    /// The tool's options as the run that ended last left text in edit, until the person types,
+    /// presses a key, copies or clicks ([`Session::script_left_text`]).
+    pub(crate) script_text_left: Option<Value>,
     /// The named script engines this session keeps ([`script`]).
     pub(crate) script_engines: script::EnginesKey,
     /// Stops the running script at its next instruction; the same flag for every run.

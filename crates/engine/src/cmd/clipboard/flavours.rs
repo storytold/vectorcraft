@@ -392,6 +392,25 @@ impl Clipboard {
         Some((fileio::with_single_artboard(doc, b, "Clipboard"), b, notes))
     }
 
+    /// The bytes of [`Self::text`], counted without making the text.
+    pub(crate) fn text_len(&self) -> Option<usize> {
+        let nodes = &self.nodes;
+        if nodes.is_empty() || !nodes.iter().all(type_only) {
+            return None;
+        }
+        // Each object after the first adds a line break.
+        let (mut bytes, mut objects) = (0, 0);
+        for n in nodes {
+            n.walk(&mut |c| {
+                if let NodeKind::Text(t) = &c.kind {
+                    bytes += t.runs.iter().map(|r| r.text.len()).sum::<usize>();
+                    objects += 1;
+                }
+            });
+        }
+        Some(bytes + objects - 1)
+    }
+
     /// A PNG of the objects at `scale` pixels per point → (bytes, width, height, the warnings
     /// [`fileio::encode_with_warnings`] gives); `None` when there are none.
     pub fn png(&self, scale: f64) -> Result<Option<Png>> {

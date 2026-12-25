@@ -145,17 +145,9 @@ fn a_story_range_names_the_members_it_does_not_have_yet() {
         &mut s,
         "var r = app.activeDocument.textFrames[0].story.textRange;\
          try { r.characterAttributes; } catch (e) { vc.log(String(e.message)); }\
-         try { r.size = 20; } catch (e) { vc.log(String(e.message)); }\
-         try { app.activeDocument.textFrames[0].story.textSelection; } catch (e) { vc.log(String(e.message)); }",
+         try { r.size = 20; } catch (e) { vc.log(String(e.message)); }",
     );
-    assert_eq!(
-        out,
-        vec![
-            json!("TextRange.characterAttributes is not available yet"),
-            json!("TextRange.size is not available yet"),
-            json!("Story.textSelection is not available yet")
-        ]
-    );
+    assert_eq!(out, vec![json!("TextRange.characterAttributes is not available yet"), json!("TextRange.size is not available yet")]);
     let message = failure(
         &mut s,
         &format!(
@@ -216,6 +208,85 @@ fn a_story_edit_across_frames_reflows_in_one_undo_step() {
     assert_eq!(undo_steps(&s), before + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(story(&s, &[a, b]), STORY);
+}
+
+/// An edit of the text of two frames is one step for `app.undo()`.
+#[test]
+fn a_story_range_edit_of_two_frames_is_undone_by_one_app_undo() {
+    let edits = [
+        "r.contents = 'Z';",
+        "r.remove();",
+        "r.changeCaseTo(CaseChangeType.UPPERCASE);",
+        "r.duplicate();",
+        "st.words[0].move(r, ElementPlacement.PLACEAFTER);",
+    ];
+    for edit in edits {
+        let (mut s, a, b) = threaded(STORY);
+        let source = format!(
+            "var st = app.activeDocument.textFrames[0].story, r = st.textRange, was = r.contents; {edit}\
+             if (st.textRange.contents === was) throw 'unchanged'; app.undo(); vc.log(st.textRange.contents === was);"
+        );
+        assert_eq!(log(&mut s, &source), [json!(true)], "{edit}");
+        assert_eq!(story(&s, &[a, b]), STORY, "{edit}");
+    }
+}
+
+#[test]
+fn story_ranges_change_case_and_are_copied_and_moved_across_frames() {
+    let (mut s, a, b) = threaded(STORY);
+    let before = undo_steps(&s);
+    let out = log(
+        &mut s,
+        "var st = app.activeDocument.textFrames[0].story, w = st.words[0], d = st.words[3];\
+         st.textRange.changeCaseTo(CaseChangeType.UPPERCASE); vc.log([st.textRange.contents, w.contents, d.contents]);\
+         var m = w.move(st.textRange, ElementPlacement.PLACEAFTER); vc.log([st.textRange.contents, m.contents, w.contents, d.contents]);\
+         var c = d.duplicate(); vc.log([st.textRange.contents, c.contents, c.typename, d.contents]);",
+    );
+    assert_eq!(
+        out,
+        [
+            json!(["ALPHA BETA GAMMA\rDELTA \u{1F600}", "ALPHA", "DELTA"]),
+            json!([" BETA GAMMA\rDELTA \u{1F600}ALPHA", "ALPHA", "", "DELTA"]),
+            json!([" BETA GAMMA\rDELTADELTA \u{1F600}ALPHA", "DELTA", "TextRange", "DELTA"]),
+        ]
+    );
+    assert_eq!(undo_steps(&s), before + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(story(&s, &[a, b]), STORY);
+}
+
+/// Text put before a paragraph that starts a frame joins that paragraph, which keeps its own
+/// attributes.
+#[test]
+fn a_copy_put_before_a_paragraph_that_starts_a_frame_leaves_its_attributes() {
+    let (mut s, a, b) = threaded("Title\nBody text");
+    assert_eq!([plain(&s, a), plain(&s, b)], ["Title\n", "Body text"]);
+    let out = log(
+        &mut s,
+        "var f = app.activeDocument.textFrames, a = f[0].nextFrame ? f[0] : f[1], b = a.nextFrame, st = a.story;\
+         a.textRange.characters[0].justification = Justification.CENTER;\
+         vc.log([a.textRange.characters[0].justification, b.textRange.justification]);\
+         st.words[0].duplicate(st.paragraphs[1], ElementPlacement.PLACEBEFORE);\
+         vc.log([a.textRange.characters[0].justification, b.textRange.justification]);",
+    );
+    assert_eq!(out, vec![json!(["Justification.CENTER", "Justification.LEFT"]); 2]);
+    assert_eq!([plain(&s, a), plain(&s, b)], ["Title\n", "TitleBody text"]);
+}
+
+/// A copy put at the end of a full frame flows on into the next one, and the range `duplicate`
+/// gives is then one of the story.
+#[test]
+fn a_copy_that_flows_out_of_its_frame_is_a_range_of_the_story() {
+    let (mut s, a, b) = threaded(STORY);
+    let first = plain(&s, a);
+    assert!(!first.is_empty() && first.len() < STORY.len(), "{first}");
+    let out = log(
+        &mut s,
+        "var f = app.activeDocument.textFrames, a = f[0].nextFrame ? f[0] : f[1], was = a.contents;\
+         var c = a.textRange.duplicate(); vc.log([c.contents === was, c.start === was.length, c.parent.typename]);",
+    );
+    assert_eq!(out, [json!([true, true, "Story"])]);
+    assert_eq!(story(&s, &[a, b]), format!("{first}{STORY}"));
 }
 
 #[test]

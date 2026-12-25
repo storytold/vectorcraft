@@ -135,6 +135,7 @@ pub(crate) mod tags;
 mod textedit;
 
 pub use textedit::effective_kerning;
+pub(crate) use textedit::selection_scope;
 mod retype;
 mod stepandrepeat;
 pub mod textstyles;
