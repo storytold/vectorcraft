@@ -4,11 +4,11 @@
 //! and stretched as the view is, in quarter-octave steps of its scale. Only the cells that the
 //! render target can show are sampled. A picture is kept: a move of the shape draws it again, a pan
 //! samples only the cells that come into view, and a zoom samples again once the scale passes a
-//! step. The edge of the paint is a
-//! path, so it is as sharp as that of any other fill.
+//! step. The edge of the paint is a path, so it is as sharp as that of any other fill.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
 use std::sync::{Arc, Once, Weak};
 
 use craft_geom::kurbo::{Affine, BezPath, PathEl, Rect, Shape as _};
@@ -45,17 +45,39 @@ struct ContourArt {
     /// The cells `pixels` holds.
     cells: Cells,
     pixels: Arc<Pixmap>,
+    /// The frame that last drew it ([`FRAME`]).
+    drawn: Rc<Cell<u64>>,
     // Reserves this context's address until the entry is evicted.
     _cms: Weak<cms::Cms>,
 }
 
+/// Most pictures of one paint, for copies of a shape that show different parts of it in a frame.
+const PARTS: u64 = 4;
+
 thread_local! {
-    static PICTURES: RefCell<FrameCache<u64, ContourArt>> = RefCell::new(FrameCache::new(lru::contour_budget(), 64));
+    static PICTURES: RefCell<FrameCache<u64, ContourArt>> = RefCell::new(FrameCache::new(lru::contour_budget(), usize::MAX));
+    /// The number of the frame being drawn.
+    static FRAME: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Start a frame: the pictures it draws keep their cells until the next one.
+pub(crate) fn begin_frame() {
+    FRAME.set(FRAME.get() + 1);
 }
 
 #[cfg(test)]
 thread_local! {
-    static SAMPLED_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SAMPLED_CELLS: Cell<usize> = const { Cell::new(0) };
+    /// [`max_cells`] on this thread.
+    static CELL_LIMIT: Cell<usize> = const { Cell::new(MAX_CELLS) };
+}
+
+/// [`MAX_CELLS`], or the lower limit that a test sets.
+fn max_cells() -> usize {
+    #[cfg(test)]
+    return CELL_LIMIT.get();
+    #[cfg(not(test))]
+    MAX_CELLS
 }
 
 #[derive(Clone, Copy, Hash)]
@@ -76,6 +98,10 @@ struct Grid {
     cells: Cells,
     /// The cells the paint has.
     all: Cells,
+    /// Most cells of a picture on this grid.
+    max_cells: usize,
+    /// Whether that limit made the cells larger, so that they depend on the size of the target.
+    lowered: bool,
 }
 
 impl Grid {
@@ -89,7 +115,8 @@ impl Grid {
         }
         // In single precision, so views that differ in zoom only keep the same turn and stretch.
         let turn = [a, b, c, d].map(|v| f64::from((v / zoom) as f32));
-        let mut step = (4.0 * zoom.log2()).ceil();
+        let finest = (4.0 * zoom.log2()).ceil();
+        let mut step = finest;
         loop {
             let scale = 2.0f64.powf(step / 4.0);
             let [a, b, c, d] = turn.map(|v| v * scale);
@@ -109,7 +136,7 @@ impl Grid {
             }
             let cells = Cells::covering(Rect::new(x0, y0, x1, y1));
             if cells.width().max(cells.height()) <= usize::from(u16::MAX) && count(cells) <= max_cells {
-                return Some(Self { to_cells, scale, cells, all: Cells::covering(all) });
+                return Some(Self { to_cells, scale, cells, all: Cells::covering(all), max_cells, lowered: step < finest });
             }
             step -= 1.0;
         }
@@ -117,7 +144,8 @@ impl Grid {
 
     /// The cells to keep a picture of once this grid's are in view: they, and as many of the cells
     /// `kept` as it had before, so the strip that a pan exposes extends the picture of the view.
-    /// Only this grid's cells when that would sample over twice as many new ones.
+    /// Only this grid's cells when that would sample over twice as many new ones, or pass the limit
+    /// of a picture on this grid.
     fn window(&self, kept: Cells) -> Cells {
         let slide = |(k0, k1): (i64, i64), (s0, s1): (i64, i64)| {
             let len = (k1 - k0).max(s1 - s0);
@@ -129,7 +157,7 @@ impl Grid {
         let (y0, y1) = slide((kept.y0, kept.y1), (seen.y0, seen.y1));
         let window = Cells { x0, y0, x1, y1 }.intersect(self.all);
         let new = |cells: Cells| count(cells) - count(cells.intersect(kept));
-        if count(window) <= MAX_CELLS && new(window) <= 2 * new(seen) { window } else { seen }
+        if count(window) <= self.max_cells && new(window) <= 2 * new(seen) { window } else { seen }
     }
 }
 
@@ -178,7 +206,7 @@ impl Renderer {
 }
 
 /// Draw a contour in frame `f`, returning true when it painted its first stop as a fallback. A
-/// draft is counted in `stats`.
+/// draft, and a picture whose cells depend on the frame's size, are counted in `stats`.
 fn draw(ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, mut sampling: Sampling, stats: &mut FrameStats) -> bool {
     let Some(contour) = g.contour() else { return false };
     if path.elements().is_empty() || g.has_only_transparent_stops() {
@@ -204,12 +232,14 @@ fn draw(ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, m
     let place = Affine::translate(bounds.origin().to_vec2());
     let own = place.inverse() * path;
     let grid_of = |max_cells| Grid::new(view * place, bounds - bounds.origin().to_vec2(), target, max_cells);
-    let Some(mut grid) = grid_of(MAX_CELLS) else { return false };
+    let Some(mut grid) = grid_of(max_cells()) else { return false };
     if f.opts.interacting && count(grid.cells) > DRAFT_CELLS && !shows(g, &own, &grid, sampling) {
         let Some(draft) = grid_of(DRAFT_CELLS) else { return false };
         grid = draft;
         stats.drafted += 1;
         stats.moved += 1;
+    } else if grid.lowered {
+        stats.view_sized += 1;
     }
     let art = match art(g, &own, &grid, sampling) {
         Ok(Some(art)) => art,
@@ -233,18 +263,53 @@ fn draw(ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, m
     false
 }
 
-/// The picture kept under `k`.
-fn kept(k: u64) -> Option<ContourArt> {
+/// The kept picture of paint `k` that has every one of `cells`.
+fn showing(k: u64, cells: Cells) -> Option<ContourArt> {
     PICTURES.with(|pictures| {
         let mut cache = pictures.borrow_mut();
         let tick = cache.tick();
-        cache.get(&k, tick).cloned()
+        (0..PARTS).find_map(|part| cache.get_if(&k.wrapping_add(part), tick, |art| art.cells.intersect(cells) == cells).cloned())
+    })
+}
+
+/// Where to keep a picture of `cells` of paint `k`, which no kept picture shows, with the picture
+/// it replaces: the one with most of the cells, but not one that this frame drew while there is
+/// room for another. Copies of a shape that show different parts of it then keep a picture each.
+/// Any kept picture of the paint comes last.
+fn replaced(k: u64, cells: Cells) -> (u64, Option<ContourArt>, Option<ContourArt>) {
+    PICTURES.with(|pictures| {
+        let mut cache = pictures.borrow_mut();
+        let tick = cache.tick();
+        let (mut any, mut free) = (None, None);
+        let mut best: Option<((bool, usize), u64, ContourArt)> = None;
+        for part in (0..PARTS).map(|part| k.wrapping_add(part)) {
+            let mut art = None;
+            // Refused, so that looking at a picture does not keep it longer.
+            cache.get_if(&part, tick, |kept| {
+                art = Some(kept.clone());
+                false
+            });
+            let Some(art) = art else {
+                free = free.or(Some(part));
+                continue;
+            };
+            let rank = (art.drawn.get() != FRAME.get(), count(art.cells.intersect(cells)));
+            any = any.or_else(|| Some(art.clone()));
+            if best.as_ref().is_none_or(|(most, ..)| rank > *most) {
+                best = Some((rank, part, art));
+            }
+        }
+        match (best, free) {
+            (Some(((false, _), ..)) | None, Some(free)) => (free, None, any),
+            (Some((_, part, art)), _) => (part, Some(art), any),
+            (None, None) => (k, None, any),
+        }
     })
 }
 
 /// Whether a kept picture of `g` on `path` has every cell of `grid`.
 fn shows(g: &GradientPaint, path: &BezPath, grid: &Grid, sampling: Sampling) -> bool {
-    kept(key(g, path, grid.to_cells, sampling, &cms::active())).is_some_and(|art| art.cells.intersect(grid.cells) == grid.cells)
+    showing(key(g, path, grid.to_cells, sampling, &cms::active()), grid.cells).is_some()
 }
 
 /// The picture of `g` on `path` for the cells of `grid`, from the kept one where it has them.
@@ -252,18 +317,19 @@ fn shows(g: &GradientPaint, path: &BezPath, grid: &Grid, sampling: Sampling) -> 
 fn art(g: &GradientPaint, path: &BezPath, grid: &Grid, sampling: Sampling) -> Result<Option<ContourArt>, ContourRasterError> {
     let cms = cms::active();
     let k = key(g, path, grid.to_cells, sampling, &cms);
-    let kept = kept(k);
-    if kept.as_ref().is_some_and(|art| art.cells.intersect(grid.cells) == grid.cells) {
-        return Ok(kept);
+    if let Some(art) = showing(k, grid.cells) {
+        art.drawn.set(FRAME.get());
+        return Ok(Some(art));
     }
-    let (field, outer_edge) = match &kept {
+    let (k, kept, any) = replaced(k, grid.cells);
+    let (field, outer_edge) = match &any {
         Some(art) => (art.field.clone(), art.outer_edge.clone()),
         None => {
             let Some(field) = ContourField::new(g, path, sampling.even_odd, grid.scale, sampling.fill, &|c| sampling.ink.rgb(c))? else {
                 return Ok(None);
             };
             let wanted = field.is_outward() && (sampling.hard_edges || path.elements().len() <= MAX_EDGE_ELEMENTS);
-            let outer_edge = if wanted { field.outer_edge() } else { None };
+            let outer_edge = if wanted { field.outer_edge(grid.scale) } else { None };
             // Cells that the edge fades over are not hard ones.
             if outer_edge.is_none() && field.is_outward() && sampling.hard_edges {
                 return Err(ContourRasterError);
@@ -275,7 +341,7 @@ fn art(g: &GradientPaint, path: &BezPath, grid: &Grid, sampling: Sampling) -> Re
     let cells = kept.as_ref().map_or(grid.cells, |art| grid.window(art.cells));
     let pixels = sample(&field, grid.to_cells, cells, soft, kept.as_ref());
     let bytes = std::mem::size_of_val(pixels.data()) + field.bytes() + outer_edge.as_deref().map_or(0, lru::path_bytes);
-    let art = ContourArt { field, outer_edge, cells, pixels: Arc::new(pixels), _cms: Arc::downgrade(&cms) };
+    let art = ContourArt { field, outer_edge, cells, pixels: Arc::new(pixels), drawn: Rc::new(FRAME.get().into()), _cms: Arc::downgrade(&cms) };
     PICTURES.with(|pictures| {
         let mut cache = pictures.borrow_mut();
         let tick = cache.tick();
@@ -386,6 +452,7 @@ mod tests {
             let paint = paint(direction);
             let path = Rect::new(0.0, 0.0, 300.0, 300.0).to_path(0.1);
             let sampled = |x: f64| {
+                begin_frame();
                 let before = sampled_cells();
                 let art = art(&paint, &path, &enlarged(&paint, x, 700.0), SAMPLING).unwrap().unwrap();
                 (art, sampled_cells() - before)
@@ -411,6 +478,7 @@ mod tests {
         let paint = paint(ContourDirection::Inward);
         let path = Rect::new(0.0, 0.0, 300.0, 300.0).to_path(0.1);
         let draw = |grid: &Grid| {
+            begin_frame();
             let before = sampled_cells();
             art(&paint, &path, grid, SAMPLING).unwrap().unwrap();
             sampled_cells() - before
@@ -450,6 +518,41 @@ mod tests {
         assert!(sampled(20.0, 30.0) > 0);
         assert_eq!(sampled(20.0 + 1.0 / 3.0, 30.0 + 0.7), 0);
         assert_eq!(sampled(100.1, 77.7), 0);
+        // Far from the origin, the size of a moved shape differs in its last bits.
+        let differs = |at: f64| (at + 400.0) - at != 400.0;
+        let far: Vec<f64> = (1..200).map(|i| f64::from(i) * 10.7).filter(|at| differs(*at)).take(3).collect();
+        assert_eq!(far.len(), 3);
+        for at in far {
+            let before = sampled_cells();
+            let view = Affine::scale(1.5) * Affine::translate((-at, -at));
+            Renderer::new().render(&square((at, at).into()), 900, 900, view, &crate::RenderOptions::default());
+            assert_eq!(sampled_cells(), before, "moved to {at}");
+        }
+    }
+
+    /// Two copies of a shape that show different parts of it each keep their picture, so the next
+    /// frame samples nothing.
+    #[test]
+    fn copies_that_show_different_parts_keep_a_picture_each() {
+        let mut doc = square((-400.0, 0.0).into());
+        let right = square(craft_geom::Point::ORIGIN).layers[0].children().unwrap()[0].clone();
+        let mut right = (*right).clone();
+        right.id = doc.alloc_id();
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, right).unwrap();
+        let mut renderer = Renderer::new();
+        let mut sampled = |x: f64| {
+            let before = sampled_cells();
+            renderer.render(&doc, 900, 900, Affine::translate((450.0 - x, 0.0)) * Affine::scale(5.0), &crate::RenderOptions::default());
+            sampled_cells() - before
+        };
+        PICTURES.with(|c| c.borrow_mut().clear());
+        let first = sampled(0.0);
+        assert!(first > 0);
+        assert_eq!(sampled(0.0), 0, "the same view again");
+        let panned = sampled(200.0);
+        assert!(panned > 0 && panned < first, "a pan sampled {panned} cells of {first}");
+        assert_eq!(sampled(200.0), 0, "the panned view again");
     }
 
     /// A drag samples a bounded number of cells for each frame, and the still frame after it all of
@@ -493,5 +596,38 @@ mod tests {
         assert!(count(grid.cells) <= MAX_CELLS && grid.scale < side / 4000.0, "{:?}", grid.cells);
         assert!(Grid::new(Affine::translate((9000.0, 0.0)), bounds, target, MAX_CELLS).is_none(), "off the target");
         assert!(Grid::new(Affine::scale_non_uniform(1.0, 0.0), bounds, target, MAX_CELLS).is_none(), "a flat view");
+    }
+
+    /// A picture that is extended stays within the limit of its grid, so drafts stay small however
+    /// the parts in view of the frames of a drag combine.
+    #[test]
+    fn an_extended_picture_stays_within_the_limit_of_its_grid() {
+        let kept = Cells { x0: 0, y0: 0, x1: 1900, y1: 1000 };
+        let seen = Cells { x0: 0, y0: 0, x1: 1000, y1: 2000 };
+        let all = Cells { x0: 0, y0: 0, x1: 4000, y1: 4000 };
+        let window = |max_cells| Grid { to_cells: Affine::IDENTITY, scale: 1.0, cells: seen, all, max_cells, lowered: false }.window(kept);
+        assert_eq!(window(MAX_CELLS), Cells { x0: 0, y0: 0, x1: 1900, y1: 2000 }, "a still picture keeps what it had");
+        assert_eq!(window(DRAFT_CELLS), seen, "a draft that keeps it would pass its limit");
+    }
+
+    /// A frame reports a contour whose cells grew to fit the limit of a picture: a part of the frame
+    /// drawn on its own would have smaller ones.
+    #[test]
+    fn a_picture_past_the_limit_depends_on_the_frames_size() {
+        let doc = square(craft_geom::Point::ORIGIN);
+        let view_sized = |limit| {
+            CELL_LIMIT.with(|l| l.set(limit));
+            PICTURES.with(|c| c.borrow_mut().clear());
+            let mut renderer = Renderer::new();
+            let mut frame = |side| {
+                renderer.render(&doc, side, side, Affine::scale(1.0), &crate::RenderOptions::default());
+                renderer.stats.view_sized
+            };
+            let sizes = (frame(400), frame(100));
+            CELL_LIMIT.with(|l| l.set(MAX_CELLS));
+            sizes
+        };
+        assert_eq!(view_sized(MAX_CELLS), (0, 0));
+        assert_eq!(view_sized(300 * 300), (1, 0), "the whole frame, then a part of it");
     }
 }

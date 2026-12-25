@@ -12,8 +12,11 @@ use vectorcraft_doc::color::{Color, ContourDirection, ContourGradient, GradientP
 
 const MAX_EDGES: usize = 4096;
 const MAX_CURVE_DEPTH: u8 = 8;
-/// The coarsest an exported image becomes to fit a size limit, in cells along the longer side.
+/// Cells along the longer side of an exported image that every file is asked to hold.
 const COARSE_SIDE: f64 = 1024.0;
+/// The coarsest an exported image becomes when its file has no room for that, in cells along the
+/// longer side.
+const LEAST_SIDE: f64 = 32.0;
 /// Sides of the nested blocks that narrow down the nearest edges, in cells.
 const BLOCKS: [i64; 3] = [128, 32, 8];
 /// Distances a smallest block may measure before it measures fewer points and mixes between them.
@@ -143,9 +146,14 @@ impl ContourField {
 
     /// The outline of what an outward gradient paints: the region grown by the distance. `None` when
     /// it cannot be worked out.
-    pub fn outer_edge(&self) -> Option<BezPath> {
-        let grown = craft_pathops::try_offset_path(&self.region, self.contour.distance, craft_pathops::Join::Round, 4.0).ok()?;
-        Some(grown.to_bezpath())
+    ///
+    /// The grown path is fitted within an absolute distance, so the region is grown at the size
+    /// that `cells_per_point` draws it at.
+    pub fn outer_edge(&self, cells_per_point: f64) -> Option<BezPath> {
+        let scale = cells_per_point.max(1.0);
+        let region = self.region.transformed(Affine::scale(scale));
+        let grown = craft_pathops::try_offset_path(&region, self.contour.distance * scale, craft_pathops::Join::Round, 4.0).ok()?;
+        Some(grown.transformed(Affine::scale(scale.recip())).to_bezpath())
     }
 
     /// About how many bytes the field holds.
@@ -398,6 +406,7 @@ impl<F: FnMut(i64, i64, f64, Vec2)> Sampler<F> {
 }
 
 /// One baked RGBA image in the path's coordinate space.
+#[derive(Clone)]
 pub struct ContourRaster {
     pub bounds: Rect,
     pub width: u16,
@@ -413,7 +422,8 @@ pub struct ContourRaster {
 impl ContourRaster {
     /// Most cells along a side of an image, as for the other gradients that are exported as images.
     pub const MAX_SIDE: f64 = 4096.0;
-    /// The cells along a side that every image may have, however little room its file has left.
+    /// The least that a limit on the size of one image leaves along a side. Only an image that its
+    /// file has no room for has fewer cells ([`Self::coarser_side`]).
     pub const MIN_SIDE_LIMIT: f64 = COARSE_SIDE;
 
     /// Cheap rejection before doing any work on an oversized outline.
@@ -472,47 +482,27 @@ impl ContourRaster {
     }
 
     /// The area covered by cells at or above `alpha`, for output formats without soft masks.
-    /// Neighboring cells on a row share one rectangle. An outline past `max_elements` follows
-    /// blocks of cells instead, which double in size as long as the longer side has more than
-    /// `coarsest` of them. None if no size is within the limit.
-    pub fn coverage_path(&self, alpha: u8, max_elements: usize, coarsest: usize) -> Option<BezPath> {
+    /// Neighboring cells on a row share one rectangle. None if the outline would exceed the
+    /// writer's path budget; an image of [`Self::coarser_side`] has a shorter one.
+    pub fn coverage_path(&self, alpha: u8, max_elements: usize) -> Option<BezPath> {
         if self.width == 0 || self.height == 0 {
             return None;
         }
-        let long = usize::from(self.width.max(self.height));
-        let mut step = 1;
-        loop {
-            let mask = self.coverage_blocks(alpha, max_elements, step);
-            if mask.is_some() || long.div_ceil(step) <= coarsest.max(1) {
-                return mask;
-            }
-            step *= 2;
-        }
-    }
-
-    /// [`Self::coverage_path`] of blocks of `step` by `step` cells, each covered as its middle cell is.
-    fn coverage_blocks(&self, alpha: u8, max_elements: usize, step: usize) -> Option<BezPath> {
-        let (width, height) = (usize::from(self.width), usize::from(self.height));
-        let (dx, dy) = (self.bounds.width() / width as f64, self.bounds.height() / height as f64);
-        let columns = width.div_ceil(step);
+        let width = usize::from(self.width);
+        let (dx, dy) = (self.bounds.width() / f64::from(self.width), self.bounds.height() / f64::from(self.height));
         let mut mask = BezPath::new();
-        for top in (0..height).step_by(step) {
-            let row = (top + step / 2).min(height - 1) * width;
-            let covered = |column: usize| {
-                let cell = row + (column * step + step / 2).min(width - 1);
-                self.rgba.get(4 * cell + 3).is_some_and(|a| *a >= alpha)
-            };
-            let (y0, y1) = (self.bounds.y0 + top as f64 * dy, self.bounds.y0 + (top + step).min(height) as f64 * dy);
+        for (y, row) in self.rgba.chunks_exact(width * 4).enumerate() {
             let mut x = 0;
-            while x < columns {
+            while x < width {
                 let start = x;
-                while x < columns && covered(x) {
+                while x < width && row[4 * x + 3] >= alpha {
                     x += 1;
                 }
                 if start < x {
-                    let x0 = self.bounds.x0 + (start * step) as f64 * dx;
-                    let x1 = self.bounds.x0 + (x * step).min(width) as f64 * dx;
-                    mask.extend(Rect::new(x0, y0, x1, y1).to_path(0.1));
+                    let y0 = self.bounds.y0 + y as f64 * dy;
+                    let x0 = self.bounds.x0 + start as f64 * dx;
+                    let x1 = self.bounds.x0 + x as f64 * dx;
+                    mask.extend(Rect::new(x0, y0, x1, y0 + dy).to_path(0.1));
                     if mask.elements().len() > max_elements {
                         return None;
                     }
@@ -522,6 +512,90 @@ impl ContourRaster {
         }
         Some(mask)
     }
+
+    /// The most cells along a side to sample the gradient with next ([`Self::within`]) when the file
+    /// has no room for this image or for its outline. None when the image is already a coarse one.
+    pub fn coarser_side(&self) -> Option<f64> {
+        let long = f64::from(self.width.max(self.height));
+        Some((0.5 * long).floor()).filter(|side| *side >= LEAST_SIDE)
+    }
+
+    /// Whether this coarser image of the same paint shows the parts that `finer` does and the gaps
+    /// between them. The cells at or above `alpha` count as painted. A part or a gap that is at least
+    /// as large as a cell of this image keeps some of its cells. Three quarters of the painted cells
+    /// stay painted, which holds for bars two cells of this image wide, and the filled gaps take at
+    /// most half as many cells as the paint.
+    pub fn keeps_parts_of(&self, finer: &Self, alpha: u8) -> bool {
+        let (width, height) = (usize::from(finer.width), usize::from(finer.height));
+        let (columns, rows) = (usize::from(self.width), usize::from(self.height));
+        if width == 0 || height == 0 || columns == 0 || rows == 0 {
+            return true;
+        }
+        let covers = |image: &Self, i: usize| image.rgba.get(4 * i + 3).is_some_and(|a| *a >= alpha);
+        // The cell here around the center of a cell of `finer`.
+        let painted_here = |i: usize| {
+            let (x, y) = (i % width, i / width);
+            covers(self, (2 * y + 1) * rows / (2 * height) * columns + (2 * x + 1) * columns / (2 * width))
+        };
+        let painted: Vec<bool> = (0..width * height).map(|i| covers(finer, i)).collect();
+        // The clear cells with paint on both sides, at most four cells of this image apart. A wider
+        // gap always keeps some of its cells.
+        let mut gaps = vec![false; painted.len()];
+        let across = (height, width, width, 1, 4 * width.div_ceil(columns));
+        let down = (width, 1, height, width, 4 * height.div_ceil(rows));
+        for (lines, next_line, cells, next_cell, widest) in [across, down] {
+            for line in 0..lines {
+                let at = |cell: usize| line * next_line + cell * next_cell;
+                let mut last = None;
+                for cell in (0..cells).filter(|cell| painted.get(at(*cell)) == Some(&true)) {
+                    if let Some(last) = last.replace(cell)
+                        && cell - last <= widest
+                    {
+                        for gap in last + 1..cell {
+                            if let Some(gap) = gaps.get_mut(at(gap)) {
+                                *gap = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let cell = (width * height).div_ceil(columns * rows);
+        let Some((paint, lost)) = lost_cells(painted, width, cell, painted_here) else { return false };
+        let Some((_, filled)) = lost_cells(gaps, width, cell, |i| !painted_here(i)) else { return false };
+        4 * lost <= paint && 2 * filled <= paint
+    }
+}
+
+/// How many cells are set in `cells`, rows of `width`, and how many of those `kept` refuses. None
+/// when it refuses every cell of a connected part of at least `least` cells.
+fn lost_cells(mut cells: Vec<bool>, width: usize, least: usize, kept: impl Fn(usize) -> bool) -> Option<(usize, usize)> {
+    let (mut all, mut lost) = (0, 0);
+    let mut stack = vec![];
+    for start in 0..cells.len() {
+        if !cells.get_mut(start).is_some_and(std::mem::take) {
+            continue;
+        }
+        let (mut part, mut part_lost) = (0, 0);
+        stack.push(start);
+        while let Some(i) = stack.pop() {
+            part += 1;
+            part_lost += usize::from(!kept(i));
+            let x = i % width;
+            let sides = [(x > 0).then(|| i - 1), (x + 1 < width).then_some(i + 1), i.checked_sub(width), Some(i + width)];
+            for next in sides.into_iter().flatten() {
+                if cells.get_mut(next).is_some_and(std::mem::take) {
+                    stack.push(next);
+                }
+            }
+        }
+        if part_lost == part && part >= least {
+            return None;
+        }
+        all += part;
+        lost += part_lost;
+    }
+    Some((all, lost))
 }
 
 /// The cells across and down an image of `bounds` at `pixels_per_point`, at most `max_side` a side.
@@ -717,18 +791,22 @@ mod tests {
     /// A cell keeps its color when it is sampled in another range, so a kept picture can be extended.
     #[test]
     fn a_cell_has_the_same_color_in_every_range() {
-        let field = field(&ring(), 30.0, ContourDirection::Inward, 8.0);
-        let to_cells = Affine::scale(8.0);
-        let all = Cells { x0: 60, y0: 150, x1: 740, y1: 570 };
-        let part = Cells { x0: 301, y0: 203, x1: 498, y1: 371 };
-        let ((whole, _), (some, _)) = (sampled(&field, to_cells, all), sampled(&field, to_cells, part));
-        for y in part.y0..part.y1 {
-            for x in part.x0..part.x1 {
-                assert_eq!(whole[all.index(x, y)], some[part.index(x, y)], "cell ({x}, {y})");
+        // Around the center of the circle, blocks mix between the points that they measure.
+        let circle = shapes::ellipse(Rect::new(0.0, 0.0, 50.0, 50.0)).to_bezpath();
+        let (middle, inner) = (Cells { x0: 380, y0: 380, x1: 620, y1: 620 }, Cells { x0: 443, y0: 445, x1: 561, y1: 559 });
+        let (wide, some) = (Cells { x0: 60, y0: 150, x1: 740, y1: 570 }, Cells { x0: 301, y0: 203, x1: 498, y1: 371 });
+        for (path, distance, scale, all, part) in [(ring(), 30.0, 8.0, wide, some), (circle, 25.0, 20.0, middle, inner)] {
+            let field = field(&path, distance, ContourDirection::Inward, scale);
+            let to_cells = Affine::scale(scale);
+            let ((whole, _), (cells, _)) = (sampled(&field, to_cells, all), sampled(&field, to_cells, part));
+            for y in part.y0..part.y1 {
+                for x in part.x0..part.x1 {
+                    assert_eq!(whole[all.index(x, y)], cells[part.index(x, y)], "{scale} cells a point: cell ({x}, {y})");
+                }
             }
+            let empty = Cells { x0: 5, y0: 5, x1: 5, y1: 9 };
+            assert_eq!(sampled(&field, to_cells, empty), (vec![], 0));
         }
-        let empty = Cells { x0: 5, y0: 5, x1: 5, y1: 9 };
-        assert_eq!(sampled(&field, to_cells, empty), (vec![], 0));
     }
 
     /// The middle of a small round shape with many edges keeps the depth it has, although all of the
@@ -797,26 +875,84 @@ mod tests {
         assert!(w <= 500 && w.abs_diff(500) <= 1 && h.abs_diff(400) <= 1, "a tighter limit keeps the shape's proportions: {w} by {h}");
     }
 
-    /// A coverage outline past its limit follows larger blocks instead of failing.
+    /// Coarser images of a shape whose coverage outline passes a limit end with one within it, which
+    /// still has every part of the shape and every gap.
     #[test]
-    fn coverage_past_the_limit_follows_larger_blocks() {
-        let bars = |height: f64| {
-            let mut path = BezPath::new();
-            for i in 0..8 {
-                let x = 40.0 * f64::from(i);
-                path.extend(Rect::new(x, 0.0, x + 20.0, height).to_path(0.1));
+    fn a_coarser_image_has_a_shorter_coverage_outline_of_the_same_parts() {
+        let bars: Vec<Rect> = (0..20).map(|i| Rect::from_origin_size((8.0 * f64::from(i), 0.0), (4.0, 1000.0))).collect();
+        let path: BezPath = bars.iter().flat_map(|bar| bar.to_path(0.1)).collect();
+        let g = paint(5.0, ContourDirection::Inward);
+        let image = |side| ContourRaster::within(&g, &path, false, 4.0, true, side, &Color::to_rgb).unwrap().unwrap();
+        let limit = 65_000;
+        let first = image(ContourRaster::MAX_SIDE);
+        assert!(first.coverage_path(128, limit).is_none(), "the outline of the finest image is past the limit");
+        let mut sides = vec![first.height];
+        let mut last = first;
+        let mask = loop {
+            if let Some(mask) = last.coverage_path(128, limit) {
+                break mask;
             }
-            ContourRaster::new(&paint(5.0, ContourDirection::Inward), &path, false, 1.0, true, &Color::to_rgb).unwrap().unwrap()
+            last = image(last.coarser_side().expect("a coarser image is left"));
+            sides.push(last.height);
         };
-        let area = |mask: &BezPath| mask.area().abs();
-        let tall = bars(3000.0);
-        let exact = tall.coverage_path(128, usize::MAX, 32).expect("no limit");
-        let limited = exact.elements().len() / 3;
-        let coarse = tall.coverage_path(128, limited, 32).expect("larger blocks fit");
-        assert!(coarse.elements().len() <= limited);
-        assert!((area(&coarse) - area(&exact)).abs() < 0.2 * area(&exact), "{} of {}", area(&coarse), area(&exact));
-        assert!(tall.coverage_path(128, limited, 1500).is_none(), "blocks of 2 cells do not fit, and larger ones are too coarse");
-        assert!(tall.coverage_path(128, 4, 32).is_none(), "no block fits");
+        assert!(sides.is_sorted_by(|a, b| a > b) && mask.elements().len() <= limit, "{sides:?}");
+        for bar in bars {
+            let middle = bar.center();
+            assert!(mask.winding(middle) != 0, "the bar at {middle:?}");
+            assert_eq!(mask.winding(middle + (4.0, 0.0)), 0, "the gap after the bar at {middle:?}");
+        }
+        assert!(last.keeps_parts_of(&image(ContourRaster::MAX_SIDE), 128), "{sides:?}");
+        let small = ContourRaster::within(&g, &path, false, 4.0, true, 40.0, &Color::to_rgb).unwrap().unwrap();
+        assert_eq!(small.coarser_side(), None, "an image of 40 cells has no coarser one");
+    }
+
+    /// A coarser image that misses a part of the shape between its cells, or most of a thin shape, is
+    /// told from one that has every part.
+    #[test]
+    fn a_coarser_image_tells_when_it_loses_a_part() {
+        let g = paint(5.0, ContourDirection::Inward);
+        let keeps = |shapes: &[Rect], side: f64| {
+            let path: BezPath = shapes.iter().flat_map(|shape| shape.to_path(0.1)).collect();
+            let image = |side| ContourRaster::within(&g, &path, false, 4.0, true, side, &Color::to_rgb).unwrap().unwrap();
+            image(side).keeps_parts_of(&image(ContourRaster::MAX_SIDE), 128)
+        };
+        let block = Rect::new(0.0, 0.0, 400.0, 400.0);
+        // At 50 cells a side, a cell is 10 points wide, and their centers are at 5, 15, ...
+        let between = Rect::new(496.5, 0.0, 500.0, 400.0);
+        assert!(keeps(&[block], 40.0), "one block");
+        assert!(keeps(&[block, between], 500.0), "cells of one point");
+        assert!(!keeps(&[block, between], 50.0), "the thin part falls between the cells");
+        let mut bars: Vec<Rect> = (0..50).map(|i| Rect::from_origin_size((10.0 * f64::from(i), 0.0), (1.0, 500.0))).collect();
+        assert!(!keeps(&bars, 128.0), "some bars have no cell");
+        bars.push(Rect::new(0.0, 0.0, 491.0, 10.0));
+        assert!(!keeps(&bars, 128.0), "most teeth of a comb have no cell, though the comb is one part");
+        let halves = [Rect::new(0.0, 0.0, 249.0, 500.0), Rect::new(251.0, 0.0, 500.0, 500.0)];
+        assert!(keeps(&halves, 500.0), "the slit is two cells wide");
+        // At 50 cells a side, the centers next to the slit are at 245 and 255.
+        assert!(!keeps(&halves, 50.0), "the slit falls between the cells");
+    }
+
+    /// The outer edge of an outward gradient is as far from the region as the gradient reaches, to a
+    /// fraction of a cell at a high zoom.
+    #[test]
+    fn the_outer_edge_is_exact_at_the_scale_it_is_drawn_at() {
+        use craft_geom::kurbo::ParamCurveNearest;
+
+        let scale = 64.0;
+        let ellipse = shapes::ellipse(Rect::new(0.0, 0.0, 300.0, 200.0)).to_bezpath();
+        let field = field(&ellipse, 40.0, ContourDirection::Outward, scale);
+        let outline = field.region.to_bezpath();
+        let edge = field.outer_edge(scale).expect("the ellipse grows");
+        let mut points = 0;
+        for segment in edge.segments() {
+            for t in [0.1, 0.35, 0.6, 0.85] {
+                let p = segment.eval(t);
+                let distance = outline.segments().map(|s| s.nearest(p, 1e-9).distance_sq).fold(f64::INFINITY, f64::min).sqrt();
+                assert!((distance - 40.0).abs() * scale < 0.25, "{p:?} is {distance} from the outline");
+                points += 1;
+            }
+        }
+        assert!(points > 0);
     }
 
     #[test]

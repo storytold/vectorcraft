@@ -2613,6 +2613,58 @@ fn a_contour_gradient_leaves_its_zero_ink_cells_clear_only_when_overprinting() {
     assert!(!page(false).contains("/ImageType 4"), "the same cells knock out without overprint");
 }
 
+/// A contour gradient on a page that has no room for its whole image takes a coarser one, which stays
+/// within the page. Only a page without room for that takes the gradient's first color.
+#[test]
+fn a_contour_gradient_on_a_nearly_full_page_takes_a_coarser_image() {
+    let d = doc_with(|d| {
+        let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)];
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+        vec![path(d, shapes::ellipse(Rect::new(20.0, 20.0, 180.0, 180.0)), paint, Paint::None, 0.0)]
+    });
+    for level in [Level::Two, Level::Three] {
+        let o = EpsOptions { level, ..opts(&d) };
+        let page = |max| crate::scene::Scene::new(&d, &o).with_max_body(max).run();
+        let width = |body: &str| body.split("/Width ").nth(1).and_then(|rest| rest.split(' ').next()?.parse::<u32>().ok());
+        let whole = page(1 << 28).body;
+        let full = width(&whole).expect("the page has an image");
+        let limit = whole.len() / 2;
+        let half = page(limit);
+        let coarse = width(&half.body).expect("half of the room still holds an image");
+        assert!(coarse < full && half.body.len() <= limit, "{coarse} of {full} pixels in {} of {limit} bytes", half.body.len());
+        assert!(!half.warnings.iter().any(|w| w.contains("could not be rasterized")), "{:?}", half.warnings);
+        let small = page(500);
+        assert_eq!(width(&small.body), None);
+        assert!(small.warnings.iter().any(|w| w.contains("first color stop")), "{:?}", small.warnings);
+    }
+}
+
+/// Ink in a thin band of a contour gradient that larger cells would miss is not dropped from a
+/// nearly full plate without a warning.
+#[test]
+fn a_contour_gradient_does_not_lose_a_band_of_ink_on_a_nearly_full_plate() {
+    use vectorcraft_color::{ContourDirection, ContourGradient};
+
+    let d = doc_with(|d| {
+        // Ink for 0.16 points of the 40 that the gradient spans.
+        let stop = GradientStop::new;
+        let stops = vec![stop(0.0, Color::WHITE), stop(0.498, Color::WHITE), stop(0.5, Color::BLACK), stop(0.502, Color::WHITE)];
+        let contour = Some(ContourGradient { distance: 40.0, direction: ContourDirection::Inward });
+        let paint = Paint::Gradient(Box::new(GradientPaint { contour, ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops)) }));
+        let mut node = path(d, shapes::ellipse(Rect::new(20.0, 20.0, 180.0, 180.0)), paint, Paint::None, 0.0);
+        if let Some(AppearanceItem::Fill(fill)) = node.appearance.items.first_mut() {
+            fill.overprint = true;
+        }
+        vec![node]
+    });
+    let o = EpsOptions { level: Level::Three, ..opts(&d) };
+    let page = |max| crate::scene::Scene::new(&d, &o).on_plate(true).with_max_body(max).run();
+    let whole = page(1 << 28);
+    assert!(whole.body.contains("/ImageType 4"), "the finest image has the band");
+    let half = page(whole.body.len() / 2);
+    assert!(half.warnings.iter().any(|w| w.contains("could not be rasterized")), "{:?}", half.warnings);
+}
+
 /// The image of a contour gradient between two spot inks shows them printed over each other, as the
 /// canvas draws it; with a process color at one end the two mix evenly.
 #[test]
@@ -4374,8 +4426,11 @@ fn eps_contour_coverage_budgets_the_cached_image_reference() {
     let reused = crate::scene::Scene::new(&two, &o).with_max_body(budget).run();
     assert!(reused.body == full.body && reused.setup == full.setup, "both placements fit as references: {:?}", reused.warnings);
     assert!(reused.body.matches("VCim").count() > single.body.matches("VCim").count());
-    let skipped = crate::scene::Scene::new(&two, &o).with_max_body(single.body.len() + 1).run();
-    assert!(skipped.warnings.iter().any(|w| w.contains("uses its first color stop")), "{:?}", skipped.warnings);
+    // Without room for a second reference to that image, coarser cells keep both gradients.
+    let budget = single.body.len() + 1;
+    let coarser = crate::scene::Scene::new(&two, &o).with_max_body(budget).run();
+    assert!(coarser.body != full.body && coarser.body.len() <= budget, "{} of {budget} bytes", coarser.body.len());
+    assert!(!coarser.warnings.iter().any(|w| w.contains("uses its first color stop")), "{:?}", coarser.warnings);
 }
 
 /// Type of a hundredth of a point stretched to 84 by 42 looks as the same type set at 14 pt does on

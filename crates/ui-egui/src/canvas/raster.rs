@@ -208,7 +208,8 @@ struct DragPixels {
     /// the frame's edges.
     at: [i64; 4],
     /// The frame without the objects that move drew art in a way that depends on its size
-    /// ([`vectorcraft_render::FrameStats::view_sized`]).
+    /// ([`vectorcraft_render::FrameStats::view_sized`]), or either holds a draft of a contour
+    /// gradient ([`vectorcraft_render::FrameStats::drafted`]).
     view_sized: bool,
 }
 
@@ -487,7 +488,8 @@ enum DragPixelsError {
 /// background leaves stacks for later. Draw whole if the layers do not fit, a raster is stale,
 /// or a contour gradient falls back to its first color. The moved objects also need a whole
 /// frame if they leave stacks for later or depend on the frame's size or drag resolution. Drafts of
-/// contour gradients stay in the layers until the drag ends. A separate renderer draws the moved objects so `r` keeps the background's effect rasters.
+/// contour gradients stay in the layers until the drag ends. A separate renderer draws the moved
+/// objects so `r` keeps the background's effect rasters.
 fn drag_pixels(
     r: &mut vectorcraft_render::Renderer,
     job: &crate::render_worker::Job,
@@ -517,7 +519,8 @@ fn drag_pixels(
     let layer = alone.render_words(&job.doc, aw, ah, Affine::translate((-at[0] as f64, -at[1] as f64)) * view, &opts);
     let t = alone.stats;
     let clean = t.moved == t.drafted && t.view_sized == 0 && t.previewed == 0 && t.stacks_deferred == 0 && t.contour_fallbacks == 0;
-    let pixels = DragPixels { back: back.pixels, layer: layer.pixels, at, view_sized: s.view_sized > 0 };
+    let view_sized = s.view_sized > 0 || s.drafted > 0 || t.drafted > 0;
+    let pixels = DragPixels { back: back.pixels, layer: layer.pixels, at, view_sized };
     (clean && (layer.width, layer.height) == (aw, ah)).then_some(pixels).ok_or(DragPixelsError::Whole)
 }
 
@@ -719,7 +722,8 @@ pub(crate) struct WorkerFrame {
     /// ([`DragLayers`]).
     pub(crate) reused: bool,
     /// The frame drew art in a way that depends on its size
-    /// ([`vectorcraft_render::FrameStats::view_sized`]).
+    /// ([`vectorcraft_render::FrameStats::view_sized`]), or a draft of a contour gradient
+    /// ([`vectorcraft_render::FrameStats::drafted`]).
     pub(crate) view_sized: bool,
     /// The frame drew stacked images each on its own, past the frame's budget for making their
     /// pixels ([`vectorcraft_render::FrameStats::stacks_deferred`]): it is rendered again.
@@ -890,8 +894,9 @@ fn moved_pixels(pixels: &[u8], w: u32, h: u32, (dx, dy): (i64, i64)) -> Vec<u32>
 
 /// The frame of `job` from `pixels`, the last frame's moved by the pan, and the exposed `parts`
 /// rendered on their own, with its [`vectorcraft_render::FrameStats::moved`]. None when a part draws
-/// art in a way that depends on the frame's size ([`vectorcraft_render::FrameStats::view_sized`])
-/// or leaves stacked images for a later frame ([`vectorcraft_render::FrameStats::stacks_deferred`]).
+/// art in a way that depends on the frame's size ([`vectorcraft_render::FrameStats::view_sized`]),
+/// draws a draft of a contour gradient ([`vectorcraft_render::FrameStats::drafted`]) or leaves
+/// stacked images for a later frame ([`vectorcraft_render::FrameStats::stacks_deferred`]).
 /// The parts share the stack budget of `r` as tiles do ([`CanvasTiles::draw`]).
 fn composed_frame(
     r: &mut vectorcraft_render::Renderer,
@@ -907,7 +912,8 @@ fn composed_frame(
         let part = r.render(&job.doc, x1 - x0, y1 - y0, view, &job.opts);
         r.set_stack_spent(r.stack_work());
         // A part that left stacks for a later frame would keep their wrong pixels in the next pans.
-        if r.stats.view_sized > 0 || r.stats.stacks_deferred > 0 || r.stats.contour_fallbacks > 0 {
+        // So would a draft of a contour gradient.
+        if r.stats.view_sized > 0 || r.stats.drafted > 0 || r.stats.stacks_deferred > 0 || r.stats.contour_fallbacks > 0 {
             return None;
         }
         moved += r.stats.moved;
@@ -977,7 +983,7 @@ pub(crate) fn render_job(r: &mut vectorcraft_render::Renderer, kept: &mut Option
         (img, moved)
     });
     // A copied frame's parts draw nothing that depends on the frame's size ([`composed_frame`]).
-    let view_sized = !reused && r.stats.view_sized > 0;
+    let view_sized = !reused && (r.stats.view_sized > 0 || r.stats.drafted > 0);
     // A copied frame's parts leave no stacks for later ([`composed_frame`]).
     let deferred = !reused && r.stats.stacks_deferred > 0;
     let contour_fallback = !reused && r.stats.contour_fallbacks > 0;
@@ -1732,6 +1738,7 @@ fn draw_changed(app: &mut VectorcraftApp, frame: &Frame, region: Option<[u32; 4]
         };
         if renderer.stats.view_sized > 0
             || renderer.stats.previewed > 0
+            || renderer.stats.drafted > 0
             || renderer.stats.stacks_deferred > 0
             || renderer.stats.contour_fallbacks > 0
             || app.canvas.contour_fallback
@@ -1900,8 +1907,10 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
         app.canvas.last_ms = app.perf.render_ms;
         app.canvas.moved = app.canvas.renderer.stats.moved > 0;
         let stats = app.canvas.renderer.stats;
-        app.canvas.whole_frames = stats.view_sized > 0 || stats.previewed > 0;
-        app.canvas.view_sized_bounds = if app.canvas.waits_for_still && stats.previewed == 0 { stats.view_sized_bounds() } else { None };
+        // A patch over a draft or a preview would have other pixels than the frame around it.
+        let coarse = stats.previewed > 0 || stats.drafted > 0;
+        app.canvas.whole_frames = stats.view_sized > 0 || coarse;
+        app.canvas.view_sized_bounds = if app.canvas.waits_for_still && !coarse { stats.view_sized_bounds() } else { None };
         if app.canvas.view_sized_bounds.is_none() {
             app.canvas.patch_renderer = None;
         } else if let Some(cache) = &mut app.canvas.patch_renderer {

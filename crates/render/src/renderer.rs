@@ -450,6 +450,7 @@ impl Renderer {
         let _crossed = self.cross_placed(&frame);
         let _tiles = crate::pattern::TileFrame::begin();
         self.begin_frame();
+        crate::contour::begin_frame();
         // View Opacity Mask: the mask's coverage in greyscale instead of the artwork.
         if let Some(m) = opts.mask_view.and_then(|id| doc.node(id)).and_then(|n| n.extras().mask.as_deref()) {
             let pixels = if matches!(output, FrameOutput::BlackCoverage) {

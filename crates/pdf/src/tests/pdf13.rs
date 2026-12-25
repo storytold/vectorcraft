@@ -166,6 +166,24 @@ fn pdf13_invisible_contours_do_not_require_transparency() {
     }
 }
 
+/// A contour of many parts, whose clip at the full resolution would have too many path elements, is
+/// written with coarser cells and not as its first color.
+#[test]
+fn pdf13_contour_of_many_parts_takes_a_coarser_image() {
+    let mut d = Document::new(100.0, 100.0);
+    d.raster_effects_ppi = 1200.0;
+    let art = contour_art(&mut d, 600, 1.0);
+    d.insert(d.default_layer(), 0, art).unwrap();
+    let width = |compatibility: &str| {
+        let result = export_with_report(&d, &options(json!({"compatibility": compatibility}))).unwrap();
+        assert!(!result.warnings.iter().any(|w| w.contains("could not be rasterized")), "{:?}", result.warnings);
+        let pdf = String::from_utf8_lossy(&result.bytes).into_owned();
+        pdf.split("/Width ").nth(1).and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok())
+    };
+    let (clipped, masked) = (width("1.3").expect("an image"), width("1.4").expect("an image"));
+    assert!(clipped < masked, "{clipped} cells of {masked}");
+}
+
 #[test]
 fn pdf13_contour_checks_the_opacity_of_its_fallback_stop() {
     let o = options(json!({"compatibility": "1.3"}));

@@ -9842,6 +9842,28 @@ fn drag_job(doc: &std::sync::Arc<vectorcraft_doc::Document>, key: &CacheKey, rev
     job
 }
 
+/// A frame of a drag that draws a draft of a contour gradient says so, so an edit does not put a part
+/// with finer cells over it. The still frame after it holds no draft.
+#[test]
+fn a_frame_with_a_draft_of_a_contour_gradient_is_not_patched() {
+    use vectorcraft_doc::color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let (_, key) = pan_doc();
+    let mut doc = vectorcraft_doc::Document::new(2000.0, 2000.0);
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+    let (id, layer) = (doc.alloc_id(), doc.layers[0].id);
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 2000.0, 2000.0));
+    doc.insert(Some(layer), 0, Node::path(id, shape, vectorcraft_doc::Appearance::basic(paint, Paint::None, 0.0))).unwrap();
+    let doc = std::sync::Arc::new(doc);
+    let view_sized = |mut job: crate::render_worker::Job| {
+        (job.w, job.h) = (2000, 2000);
+        render_job(&mut vectorcraft_render::Renderer::new(), &mut None, &job).view_sized
+    };
+    assert!(view_sized(drag_job(&doc, &key, 1, (0.0, 0.0))), "a draft");
+    assert!(!view_sized(pan_job(&doc, &key, (0.0, 0.0))), "the still frame");
+}
+
 /// The whole frames and the layers of moved objects [`render_job`] renders for `job`, a frame of a
 /// drag of `ids`, whether the frame counts as copied, and how far its pixels are from a fresh
 /// render of the job, at most: first those the moved objects leave clear or cover with opaque art,
