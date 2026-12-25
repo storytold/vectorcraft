@@ -1,4 +1,5 @@
-//! Verify that PDF reading and writing use one immutable shared crate and patched backends.
+//! Verify that PDF reading and writing use one immutable shared crate and patched backends, and that SVG
+//! import uses the patched usvg.
 
 use std::path::Path;
 use std::process::Command;
@@ -7,7 +8,7 @@ use serde_json::Value;
 
 /// The craft-libs repository and commit the workspace pins (Cargo.toml).
 const REPO: &str = "https://github.com/storytold/craft-libs";
-const REV: &str = "0a8dadc9cceabcd29721f822fa5959f6ca34cf1d";
+const REV: &str = "af3bf05e98b7dc071eef414028e6d8e10d38d192";
 const PACKAGES: &[(&str, &str, &str)] = &[
     ("craft-pdf", "0.1.0", REV),
     ("krilla", "0.8.2", REV),
@@ -17,6 +18,8 @@ const PACKAGES: &[(&str, &str, &str)] = &[
     ("hayro-cmap", "0.1.0", REV),
     ("hayro-postscript", "0.1.0", REV),
 ];
+/// The usvg that SVG import reads drawings with. Another dependency resolves an older usvg beside it.
+const USVG: (&str, &str, &str) = ("usvg", "0.48.1", REV);
 
 /// The resolved source of a craft-libs package at `rev`.
 fn source(rev: &str) -> String {
@@ -34,7 +37,7 @@ pub fn run(root: &Path) -> Result<(), String> {
     }
     let metadata: Value = serde_json::from_slice(&output.stdout).map_err(|e| format!("cargo metadata: {e}"))?;
     validate(&metadata)?;
-    println!("PDF: shared crate and patched backends match their pinned sources");
+    println!("PDF and SVG: shared crate, patched backends and patched usvg match their pinned sources");
     Ok(())
 }
 
@@ -51,6 +54,13 @@ fn validate(metadata: &Value) -> Result<(), String> {
             return Err(format!("{name}: expected {version} from {source}; got {package}"));
         }
     }
+    let (name, version, rev) = USVG;
+    let source = source(rev);
+    let text = |p: &Value, key: &str| p.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+    let found: Vec<_> = packages.iter().filter(|p| text(p, "name") == name && text(p, "version") == version).map(|p| text(p, "source")).collect();
+    if found != [source.as_str()] {
+        return Err(format!("{name}: expected one {version}, from {source}; got {found:?}"));
+    }
     Ok(())
 }
 
@@ -60,7 +70,8 @@ mod tests {
     use serde_json::json;
 
     fn metadata() -> Value {
-        let packages: Vec<_> = PACKAGES.iter().map(|(name, version, rev)| json!({"name":name, "version":version, "source":source(rev)})).collect();
+        let packages: Vec<_> =
+            PACKAGES.iter().chain([&USVG]).map(|(name, version, rev)| json!({"name":name, "version":version, "source":source(rev)})).collect();
         json!({"packages": packages})
     }
 
@@ -84,6 +95,23 @@ mod tests {
             let duplicate = m["packages"][index].clone();
             m["packages"].as_array_mut().unwrap().push(duplicate);
             assert!(validate(&m).is_err());
+        }
+    }
+
+    /// An older usvg from the registry may be there too, but the one SVG import uses is the patched copy.
+    #[test]
+    fn usvg_of_svg_import_is_the_patched_copy() {
+        let registry = "registry+https://github.com/rust-lang/crates.io-index";
+        let mut m = metadata();
+        let older = json!({"name":"usvg", "version":"0.45.1", "source":registry});
+        m["packages"].as_array_mut().unwrap().push(older);
+        assert_eq!(validate(&m), Ok(()));
+
+        // The patch line is gone, or a newer usvg from the registry takes the place of the copy.
+        for (field, value) in [("source", registry), ("version", "0.51.0")] {
+            let mut m = m.clone();
+            m["packages"][PACKAGES.len()][field] = json!(value);
+            assert!(validate(&m).unwrap_err().starts_with("usvg: "));
         }
     }
 
