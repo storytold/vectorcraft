@@ -17,8 +17,8 @@ use super::files::unread_warning;
 use super::presets::{FlattenerPreset, saved_preset};
 use super::report::{Targets, target_roots};
 use super::{
-    BTreeSet, Color, Deserialize, Document, EngineError, ImageBlob, Node, NodeId, NodeKind, Paint, Rect, Result, Serialize, Session, Value, bad,
-    effects, json, str_param,
+    BTreeSet, Color, ColorMode, Deserialize, Document, EngineError, ImageBlob, Node, NodeId, NodeKind, Paint, Rect, Result, Serialize, Session,
+    Value, bad, effects, json, str_param,
 };
 use crate::cmd::switch_or;
 
@@ -120,6 +120,11 @@ pub struct FlattenOptions {
     /// writes over white count as transparency where other art is under them. Not a preset option.
     #[serde(skip)]
     pub over_white: Option<OverWhite>,
+    /// Rasterized areas of a CMYK document hold its ink amounts, opaque and clipped to the pixels
+    /// their art covers, unless [`Self::preserve_alpha`] is on: for print and EPS, which put them on
+    /// the plates. Not a preset option.
+    #[serde(skip)]
+    pub ink_images: bool,
     /// The file writes a colorized image in its colorize paint (EPS), so a colorize paint by
     /// itself doesn't count as transparency. Not a preset option.
     #[serde(skip)]
@@ -199,6 +204,7 @@ impl FlattenOptions {
             preserve_overprints: true,
             no_transparency: None,
             over_white: None,
+            ink_images: false,
             keeps_colorize: false,
             overprinting_colorize: HashMap::new(),
             converts_process: false,
@@ -395,6 +401,13 @@ impl FlattenOptions {
     /// transparency, with Clip Complex Regions on.
     pub(super) fn clips_opaque_images(&self) -> bool {
         self.no_transparency.is_some() && self.clip_complex_regions && !self.preserve_alpha
+    }
+
+    /// Whether the images of rasterized areas of `d` are opaque and hold its ink amounts
+    /// ([`Self::ink_images`]). One that keeps its alpha can lie over other art, which the file's
+    /// writer warns of.
+    pub(super) fn makes_ink_images(&self, d: &Document) -> bool {
+        self.ink_images && d.color_mode == ColorMode::Cmyk && !self.preserve_alpha
     }
 
     /// Whether a group that splits into `regions` atomic regions is rasterized whole.

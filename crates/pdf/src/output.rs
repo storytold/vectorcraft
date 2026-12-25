@@ -993,9 +993,9 @@ fn from_own_profile(
     }
 }
 
-/// The ink amounts that a separations job prints CMYK images in: those the images hold, converted
-/// from another CMYK profile that an image carries, and without Preserve CMYK Numbers separated
-/// again as a CMYK color is.
+/// The ink amounts that a separations job or a PostScript file writes CMYK images in: those the
+/// images hold, converted from another CMYK profile that an image carries, and without Preserve
+/// CMYK Numbers separated again as a CMYK color is.
 pub struct CmykImages {
     cms: Arc<Cms>,
     intent: Intent,

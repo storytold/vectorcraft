@@ -79,6 +79,7 @@ mod dynamic_symbols;
 mod dynamic_text;
 mod ease_arc_ends;
 mod editcolors;
+mod effect_inks;
 mod effectedit;
 mod emptytype;
 mod envelope;

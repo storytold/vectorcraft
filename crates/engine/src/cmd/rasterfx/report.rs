@@ -5,15 +5,14 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use craft_image_codecs::PngCompression;
 use vectorcraft_doc::{Document, ImageBlob, Node, NodeId, NodeKind};
 use vectorcraft_render::DecodeFailures;
 
-use super::{ShadowCache, Which};
+use super::{ShadowCache, Stored, Which};
 
 pub(super) struct FlattenReport {
     pub which: Which,
-    pub png_compression: PngCompression,
+    pub stored: Stored,
     pub shadow_cache: Option<ShadowCache>,
     requested_ppi: f64,
     reductions: Vec<Reduction>,
@@ -96,7 +95,8 @@ impl FlattenReport {
     pub fn new(which: Which, doc: &Document) -> Self {
         Self {
             which,
-            png_compression: PngCompression::default(),
+            // SVG has no CMYK images.
+            stored: Stored { inks: which == Which::All, ..Default::default() },
             shadow_cache: None,
             requested_ppi: super::effects_scale(doc) * 72.0,
             reductions: vec![],

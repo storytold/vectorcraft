@@ -95,6 +95,19 @@ fn raster_effects_are_written_as_images() {
     assert!(kinds.contains(&114), "the shadow is an image with transparency");
 }
 
+/// Metafiles hold no opacity masks, so a raster effect of a CMYK document is an image with its own
+/// transparency there, as in an RGB one.
+#[test]
+fn raster_effects_of_a_cmyk_document_keep_their_transparency() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 60, "height": 60})).unwrap()["id"].clone();
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "ids": [id]})).unwrap();
+    let r = s.execute("document.export", &json!({"format": "emf"})).unwrap();
+    assert!(!r["warnings"].to_string().contains("opacity masks"), "{r}");
+    assert!(emf_kinds(&b64(&r)).contains(&114), "the shadow is an image with transparency");
+}
+
 #[test]
 fn cropped_pdf_and_emf_keep_overlapping_opaque_raster_padding() {
     use vectorcraft_render::effects::stroke::with_trim_inner_lobes;

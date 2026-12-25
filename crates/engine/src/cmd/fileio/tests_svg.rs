@@ -103,6 +103,18 @@ fn every_option_changes_the_output() {
     assert!(name.ends_with(".png") && r["text"].as_str().unwrap().contains(&format!("href=\"{name}\"")), "{r}");
 }
 
+/// The image that SVG export makes of a pixel effect in a CMYK document is a PNG with its own
+/// transparency.
+#[test]
+fn a_pixel_effect_of_a_cmyk_document_is_one_png() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 50, "height": 40})).unwrap()["id"].clone();
+    s.execute("effect.apply", &json!({"effect": "blur.radial", "params": {"amount": 4, "quality": "draft"}, "ids": [id]})).unwrap();
+    let out = svg(&mut s, json!({}));
+    assert!(out.matches("data:image/png;base64,").count() == 1 && !out.contains("<mask"), "{out}");
+}
+
 #[test]
 fn junk_options_are_rejected() {
     let mut s = session(1);

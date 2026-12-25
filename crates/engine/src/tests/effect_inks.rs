@@ -1,0 +1,319 @@
+//! The inks that images of raster effects hold and print in a CMYK document: those of the art, on
+//! the plates of separations, on pages that the output device separates, and in EPS files.
+
+use std::io::Read;
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::{Appearance, Document, Effect, ImageBlob, Node, NodeId, NodeKind, OpacityMask, PatternDef};
+use vectorcraft_render::Renderer;
+
+use crate::cmd::rasterfx::{images_made, raster_image, raster_images};
+use crate::*;
+
+const PROCESS: [&str; 4] = ["Cyan", "Magenta", "Yellow", "Black"];
+
+/// The effects that turn a whole object into an image.
+fn effects() -> [(&'static str, Value); 3] {
+    [("stylize.feather", json!({"radius": 5})), ("blur.gaussian", json!({"radius": 5})), ("rasterize", json!({}))]
+}
+
+/// A 200 × 200 document in `mode`, with raster effects at 72 ppi and a 100 pt square of `ink` at
+/// (50, 50).
+fn square(mode: &str, ink: Color) -> (Session, NodeId) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": mode})).unwrap();
+    s.execute("document.rasterEffectsSettings", &json!({"resolution": 72})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    s.edit("Paint", |d, _| {
+        d.node_mut(NodeId(id)).unwrap().appearance = Appearance::basic(Paint::solid(ink), Paint::None, 0.0).into();
+        Ok(())
+    })
+    .unwrap();
+    (s, NodeId(id))
+}
+
+fn apply(s: &mut Session, id: NodeId, effect: &str, params: &Value) {
+    s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [id.0]})).unwrap();
+}
+
+fn file(reply: &Value) -> Vec<u8> {
+    vectorcraft_format::base64_decode(reply["dataBase64"].as_str().unwrap()).unwrap()
+}
+
+/// How much of ink `ink` each pixel of its plate prints (0 to 255), with the separations of `inks`
+/// printed as `format` with the Advanced settings `advanced`.
+fn plate(s: &mut Session, format: &str, advanced: &Value, inks: &[&str], ink: &str) -> Vec<u8> {
+    let set: Vec<Value> = inks.iter().map(|name| json!({"name": name, "print": *name == ink})).collect();
+    let settings = json!({"output": {"mode": "separations", "inks": set}, "advanced": advanced});
+    let reply = s.execute("file.print", &json!({"format": format, "settings": settings})).unwrap();
+    assert_eq!(reply["pages"], 1, "{format}, {ink}: one plate");
+    let bytes = file(&reply);
+    let page = if format == "postscript" { vectorcraft_eps::import(&bytes).unwrap().document } else { vectorcraft_pdf::import(&bytes).unwrap() };
+    let drawn = Renderer::new().render_region(&page, page.artboards[0].rect, 1.0, true);
+    drawn.pixels.as_chunks::<4>().0.iter().map(|p| 255 - p[0].min(p[1]).min(p[2])).collect()
+}
+
+/// The most of each of `inks` that any pixel of its plate prints ([`plate`]).
+fn plates(s: &mut Session, format: &str, inks: &[&str]) -> Vec<u8> {
+    inks.iter().map(|ink| plate(s, format, &json!({}), inks, ink).into_iter().max().unwrap()).collect()
+}
+
+/// ASCII85 data without its end marker, decoded.
+fn ascii85(data: &str) -> Vec<u8> {
+    let digits: Vec<u8> =
+        data.bytes().filter(|b| !b.is_ascii_whitespace()).flat_map(|b| if b == b'z' { vec![0; 5] } else { vec![b - b'!'] }).collect();
+    let mut out = vec![];
+    for group in digits.chunks(5) {
+        let word = (0..5).fold(0u32, |v, i| v.wrapping_mul(85).wrapping_add(u32::from(group.get(i).copied().unwrap_or(84))));
+        out.extend(&word.to_be_bytes()[..group.len() - 1]);
+    }
+    out
+}
+
+/// The most of cyan, magenta, yellow and black in any pixel of the images of `ps`
+/// ([`image_pixels`]).
+fn image_inks(ps: &str) -> [u8; 4] {
+    image_pixels(ps).iter().fold([0; 4], |most, p| std::array::from_fn(|i| most[i].max(p[i])))
+}
+
+/// The pixels of the images of `ps`, a Level 3 file whose images are all CMYK.
+fn image_pixels(ps: &str) -> Vec<[u8; 4]> {
+    let mut found = vec![];
+    let images: Vec<&str> = ps.split("<< /ImageType ").skip(1).collect();
+    assert!(!images.is_empty(), "an image");
+    assert_eq!(ps.matches("/DeviceCMYK setcolorspace").count(), images.len(), "CMYK images");
+    for image in images {
+        let data = image.split_once("} exec\n").unwrap().1.split_once("~>").unwrap().0;
+        let mut samples = vec![];
+        flate2::read::ZlibDecoder::new(ascii85(data).as_slice()).read_to_end(&mut samples).unwrap();
+        let (pixels, rest) = samples.as_chunks::<4>();
+        assert!(!pixels.is_empty() && rest.is_empty());
+        found.extend_from_slice(pixels);
+    }
+    found
+}
+
+/// Is each of `got` what `want` asks for: all of an ink, or none, but for a rounding error?
+#[track_caller]
+fn assert_inks(got: &[u8], want: &[bool], what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}");
+    assert!(got.iter().zip(want).all(|(v, full)| if *full { *v >= 252 } else { *v <= 3 }), "{what}: {got:?}, expected {want:?}");
+}
+
+const BLACK: ([f32; 4], [bool; 4]) = ([0.0, 0.0, 0.0, 1.0], [false, false, false, true]);
+const CYAN: ([f32; 4], [bool; 4]) = ([1.0, 0.0, 0.0, 0.0], [true, false, false, false]);
+
+fn cmyk([c, m, y, k]: [f32; 4]) -> Color {
+    Color::cmyk(c, m, y, k)
+}
+
+/// 100% black or cyan art with a feathered edge, a blur or the Rasterize effect prints on its own
+/// plate alone, in PDF and in PostScript.
+#[test]
+fn effect_images_print_on_the_plates_of_their_inks() {
+    for (ink, want) in [BLACK, CYAN] {
+        for (effect, params) in effects() {
+            let (mut s, id) = square("cmyk", cmyk(ink));
+            apply(&mut s, id, effect, &params);
+            for format in ["pdf", "postscript"] {
+                assert_inks(&plates(&mut s, format, &PROCESS), &want, &format!("{effect}, {format}"));
+            }
+        }
+    }
+}
+
+/// A page that the output device separates holds the images in the inks of their art, and so does an
+/// EPS file.
+#[test]
+fn in_rip_pages_and_eps_files_hold_the_inks_of_effect_images() {
+    for (ink, want) in [BLACK, CYAN] {
+        for (effect, params) in effects() {
+            let (mut s, id) = square("cmyk", cmyk(ink));
+            apply(&mut s, id, effect, &params);
+            let settings = json!({"output": {"mode": "inRipSeparations"}});
+            let reply = s.execute("file.print", &json!({"format": "postscript", "settings": settings})).unwrap();
+            assert_inks(&image_inks(&String::from_utf8_lossy(&file(&reply))), &want, &format!("{effect}, In-RIP"));
+            let reply = s.execute("document.exportEps", &json!({"previewFormat": "none", "thumbnails": false})).unwrap();
+            assert_inks(&image_inks(&String::from_utf8_lossy(&file(&reply))), &want, &format!("{effect}, EPS"));
+        }
+    }
+}
+
+/// A feathered edge fades in an EPS file whatever the flattener preset: with Anti-alias off, as in
+/// High, its pixels are not all of the ink or none.
+#[test]
+fn a_feathered_edge_fades_with_every_flattener_preset() {
+    for preset in ["medium", "high"] {
+        let (mut s, id) = square("cmyk", cmyk(BLACK.0));
+        apply(&mut s, id, "stylize.feather", &json!({"radius": 5}));
+        let opts = json!({"previewFormat": "none", "thumbnails": false, "flattenerPreset": preset});
+        let pixels = image_pixels(&String::from_utf8_lossy(&file(&s.execute("document.exportEps", &opts).unwrap())));
+        assert!(pixels.iter().any(|p| (80..=170).contains(&p[3])), "{preset}: the edge fades");
+        assert!(pixels.iter().any(|p| p[3] >= 252), "{preset}: the middle is solid");
+    }
+}
+
+/// A flattener preset flattens a feathered object with the art under it, in PDF too: both stay on
+/// the plate of their ink, and the edge still fades with Anti-alias off, as in High.
+#[test]
+fn a_flattener_preset_keeps_the_inks_of_an_effect_image_and_the_art_under_it() {
+    for preset in ["medium", "high"] {
+        let (mut s, below) = square("cmyk", cmyk(BLACK.0));
+        let above = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 90, "height": 90})).unwrap()["id"].as_u64().unwrap();
+        s.edit("Paint", |d, _| {
+            let look = d.node(below).unwrap().appearance.clone();
+            d.node_mut(NodeId(above)).unwrap().appearance = look;
+            Ok(())
+        })
+        .unwrap();
+        apply(&mut s, NodeId(above), "stylize.feather", &json!({"radius": 10}));
+        for format in ["pdf", "postscript"] {
+            let printed = PROCESS.map(|ink| plate(&mut s, format, &json!({"flattenerPreset": preset}), &PROCESS, ink));
+            let most = printed.each_ref().map(|pixels| *pixels.iter().max().unwrap());
+            assert_inks(&most, &BLACK.1, &format!("{format}, {preset}"));
+            let fading = printed[3].iter().filter(|v| (80..=170).contains(*v)).count();
+            assert!(fading > 300, "{format}, {preset}: the feathered edge fades: {fading} pixels");
+        }
+    }
+}
+
+/// A feathered object in a pattern tile fades on its plate in PostScript, whose patterns hold no
+/// opacity masks.
+#[test]
+fn a_feathered_object_in_a_pattern_tile_fades_in_postscript() {
+    let (mut s, id) = square("cmyk", cmyk(BLACK.0));
+    s.edit("Pattern", |d, _| {
+        let tile = craft_geom::Rect::new(0.0, 0.0, 50.0, 50.0);
+        let look = Appearance::basic(Paint::solid(cmyk(BLACK.0)), Paint::None, 0.0);
+        let mut art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(tile), look);
+        art.appearance.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 10}), visible: true });
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Soft", vec![Arc::new(art)]) });
+        let fill = Paint::Pattern { pattern: "Soft".into(), xf: craft_geom::Affine::IDENTITY };
+        d.node_mut(id).unwrap().appearance = Appearance::basic(fill, Paint::None, 0.0).into();
+        Ok(())
+    })
+    .unwrap();
+    let printed = PROCESS.map(|ink| plate(&mut s, "postscript", &json!({}), &PROCESS, ink));
+    assert_inks(&printed.each_ref().map(|pixels| *pixels.iter().max().unwrap()), &BLACK.1, "the tiles");
+    let fading = printed[3].iter().filter(|v| (80..=170).contains(*v)).count();
+    assert!(fading > 800, "the edges of the four tiles fade: {fading} pixels");
+}
+
+/// A magenta shadow of cyan art prints on the Magenta plate, and so do the shadows that the copies of
+/// a Transform effect carry, whose image leaves out the art they fall around.
+#[test]
+fn a_shadow_prints_on_the_plate_of_its_color() {
+    let color = serde_json::to_value(Color::cmyk(0.0, 1.0, 0.0, 0.0)).unwrap();
+    for copies in [0, 1] {
+        let (mut s, id) = square("cmyk", cmyk(CYAN.0));
+        apply(&mut s, id, "stylize.dropShadow", &json!({"color": color, "opacity": 100, "x": 30, "y": 30, "blur": 2}));
+        if copies > 0 {
+            apply(&mut s, id, "distort.transform", &json!({"moveV": -40, "copies": copies}));
+        }
+        for format in ["pdf", "postscript"] {
+            assert_inks(&plates(&mut s, format, &PROCESS), &[true, true, false, false], &format!("{format}, {copies} copies"));
+        }
+    }
+}
+
+/// Preserve Spot Colors keeps a spot fill on its own plate, and the black stroke of the same
+/// feathered object stays on the Black plate.
+#[test]
+fn process_inks_beside_a_spot_ink_stay_on_their_plates() {
+    let (mut s, id) = square("cmyk", cmyk(BLACK.0));
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#cc0066", "spot": true})).unwrap();
+    s.execute("paint.setFill", &json!({"swatch": "Ink", "tint": 100, "ids": [id.0]})).unwrap();
+    s.edit("Stroke", |d, _| {
+        let n = d.node_mut(id).unwrap();
+        n.appearance = Appearance::basic(n.appearance.fill_paint(), Paint::solid(cmyk(BLACK.0)), 20.0).into();
+        Ok(())
+    })
+    .unwrap();
+    apply(&mut s, id, "stylize.feather", &json!({"radius": 4}));
+    let inks = ["Cyan", "Magenta", "Yellow", "Black", "Ink"];
+    for format in ["pdf", "postscript"] {
+        assert_inks(&plates(&mut s, format, &inks), &[false, false, false, true, true], format);
+    }
+}
+
+/// The images and the opacity mask images of `n`.
+fn images(d: &Document, n: &Node) -> (Vec<ImageBlob>, usize) {
+    let (mut shown, mut masks) = (vec![], 0);
+    n.walk(&mut |n| {
+        if let NodeKind::Image(im) = &n.kind {
+            shown.push(d.images[&im.key].clone());
+            masks += usize::from(n.extras().mask.is_some());
+        }
+    });
+    (shown, masks)
+}
+
+/// Expand Appearance leaves a CMYK image with an opacity mask in a CMYK document and a PNG with
+/// alpha in an RGB one. A grayscale image, and an image over a white background, need no mask of
+/// their own.
+#[test]
+fn expanded_effects_are_cmyk_images_in_a_cmyk_document_alone() {
+    for (mode, settings, tiff, masked) in [
+        ("cmyk", json!({}), true, 1),
+        ("cmyk", json!({"background": "white"}), true, 0),
+        ("cmyk", json!({"colorModel": "grayscale"}), false, 0),
+        ("rgb", json!({}), false, 0),
+    ] {
+        let (mut s, id) = square(mode, cmyk(BLACK.0));
+        s.execute("document.rasterEffectsSettings", &settings).unwrap();
+        apply(&mut s, id, "stylize.feather", &json!({"radius": 5}));
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("effect.expandAppearance", &json!({})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let (shown, masks) = images(d, d.node(id).unwrap());
+        assert_eq!((shown.len(), shown[0].is_cmyk(), masks), (1, tiff, masked), "{mode}, {settings}");
+        let Some(inks) = shown[0].cmyk() else { continue };
+        let at = |x: u32, y: u32| &inks.data[((y * inks.width + x) * 4) as usize..][..4];
+        assert_eq!(at(inks.width / 2, inks.height / 2), [0, 0, 0, 255], "{settings}: the middle");
+        if masked == 0 {
+            assert_eq!(at(0, 0), [0; 4], "{settings}: paper at the corner");
+        }
+    }
+}
+
+/// An effect image counts as one of the images Expand Appearance makes in a CMYK document too, where
+/// its opacity mask is an image of its own.
+#[test]
+fn an_effect_image_and_its_mask_count_as_one_image() {
+    for (mode, made_images) in [("cmyk", 2), ("rgb", 1)] {
+        for (effect, below) in [("stylize.feather", false), ("stylize.dropShadow", true)] {
+            let (mut s, id) = square(mode, cmyk(BLACK.0));
+            apply(&mut s, id, effect, &json!({}));
+            let mut d = (*s.doc().unwrap().doc).clone();
+            let n = d.node(id).unwrap().clone();
+            let counted = raster_images(&d, &n, below, true);
+            let made = raster_image(&mut d, &n, below, true).unwrap();
+            assert_eq!((counted, images_made(&made)), (1, made_images), "{mode}, {effect}");
+        }
+    }
+}
+
+/// An object with an opacity mask keeps it when its effect image, which has a mask of its own,
+/// takes the object's place.
+#[test]
+fn a_masked_object_keeps_its_mask_beside_the_effect_images() {
+    let (mut s, id) = square("cmyk", cmyk(BLACK.0));
+    let half = s.execute("shape.rectangle", &json!({"x": 40, "y": 40, "width": 60, "height": 120})).unwrap()["id"].as_u64().unwrap();
+    s.edit("Mask", |d, _| {
+        let mut art = (*d.remove(NodeId(half))?).clone();
+        art.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 1.0, 1.0)), Paint::None, 0.0).into();
+        d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        Ok(())
+    })
+    .unwrap();
+    apply(&mut s, id, "stylize.feather", &json!({"radius": 5}));
+    let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).unwrap();
+    let area = craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0);
+    let drawn = Renderer::new().render_region(&flat, area, 1.0, true);
+    let red = |x: usize, y: usize| drawn.pixels[(y * drawn.width as usize + x) * 4];
+    assert!(red(80, 100) < 80, "the half inside the mask shows: {}", red(80, 100));
+    assert_eq!(red(120, 100), 255, "the half outside the mask is hidden");
+    assert!(red(51, 100) > 128, "the feathered edge fades: {}", red(51, 100));
+}
