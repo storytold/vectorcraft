@@ -870,6 +870,28 @@ struct Reading {
     hard: bool,
 }
 
+/// Whether a line going along `d` is read across its column, or its row, and the cosine it crosses it with.
+fn crossing(d: kurbo::Vec2) -> (bool, f64) {
+    let upright = d.x.abs() >= d.y.abs();
+    (upright, if upright { d.x.abs() } else { d.y.abs() } / d.hypot())
+}
+
+/// The two points, four steps apart, that tell the direction of a run at its point `i`, when points
+/// two steps to either side of it are too near an end that is `free`: the skeleton of a flat end turns
+/// to a corner there, over about one and a half times the radius `disc` of the ink. `along` is how far
+/// along the run each point lies. `None` where the points on either side tell.
+fn clear_of_ends(along: &[f64], free: [bool; 2], i: usize, disc: f64) -> Option<(usize, usize)> {
+    let cap = 1.5 * disc + 1.0;
+    let first = if free[0] { along.partition_point(|&s| s < cap) } else { 0 };
+    let length = *along.last()?;
+    let last = if free[1] { along.partition_point(|&s| s <= length - cap) } else { along.len() }.checked_sub(1)?;
+    if last < first + 4 {
+        return None;
+    }
+    let from = i.saturating_sub(2).clamp(first, last - 4);
+    ((free[0] && i < first + 2) || (free[1] && i + 2 > last)).then_some((from, from + 4))
+}
+
 /// Moves the points of `runs` to the middle of the ink and reads its width there. `meet` is how
 /// many runs meet at each node. With `shape`, also reads the width of that shape at each point.
 fn read_ink(runs: &mut [graph::Branch], meet: &[usize], ink: &Ink, shape: Option<&Shape>) -> Option<Reading> {
@@ -879,6 +901,8 @@ fn read_ink(runs: &mut [graph::Branch], meet: &[usize], ink: &Ink, shape: Option
         let n = r.pts.len();
         let old = r.pts.clone();
         let mut here = vec![None; shape.map_or(0, |_| n)];
+        let along = shape.map_or_else(Vec::new, |_| profile::distances(&old));
+        let free = r.ends.map(|end| !r.closed && !end.is_some_and(|e| meet.get(e).is_some_and(|&n| n > 1)));
         for i in 0..n {
             // A junction stays where its pixels put it.
             let end = if i == 0 {
@@ -900,15 +924,16 @@ fn read_ink(runs: &mut [graph::Branch], meet: &[usize], ink: &Ink, shape: Option
             if d.hypot() < 1e-9 {
                 continue;
             }
-            let upright = d.x.abs() >= d.y.abs();
+            let (upright, slant) = crossing(d);
             let Some(across) = ink.across(*old.get(i)?, upright) else {
                 continue;
             };
             *r.pts.get_mut(i)? = *old.get(i)? + if upright { kurbo::Vec2::new(0.0, across.middle) } else { kurbo::Vec2::new(across.middle, 0.0) };
-            let slant = if upright { d.x.abs() } else { d.y.abs() } / d.hypot();
             widths.push(across.width * slant);
             soft += usize::from(across.soft);
             if let (Some(shape), Some(m), Some(&disc)) = (shape, here.get_mut(i), r.d.get(i)) {
+                let own = clear_of_ends(&along, free, i, disc).and_then(|(a, b)| Some(*old.get(b)? - *old.get(a)?)).filter(|d| d.hypot() >= 1e-9);
+                let (upright, slant) = own.map_or((upright, slant), crossing);
                 let read = shape.width(ink, *old.get(i)?, upright, slant, disc);
                 *m = read.map(|(width, _)| width);
                 told += usize::from(read.is_some());
