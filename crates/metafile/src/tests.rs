@@ -290,6 +290,30 @@ fn emf_clips_gradients_and_images() {
     assert_eq!((count(&k, 35), count(&k, 36)), (3, 3));
 }
 
+/// An image in an embedded RGB profile is written with the colors it shows, as a metafile has no
+/// place for the profile.
+#[test]
+fn an_image_with_a_profile_is_written_in_srgb() {
+    use vectorcraft_color::cms;
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+    let numbers = [200u8, 40, 90, 255];
+    let img = craft_image_codecs::Image::from_u8(4, 4, craft_image_codecs::ChannelLayout::Rgba, numbers.repeat(16)).unwrap();
+    let img = img.with_icc(Some(icc));
+    let shown: [u8; 4] = vectorcraft_doc::source_icc::shown_rgba8(&img)[..4].try_into().unwrap();
+    assert_ne!(shown, numbers);
+    let tagged = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let written = |bytes: Vec<u8>, kind: Kind| {
+        let mut d = doc_with(100.0, 100.0, vec![]);
+        let n = image_node(&mut d, bytes, 4, 4, Affine::scale(10.0));
+        add(&mut d, n);
+        export(&d, d.artboards[0].rect, kind).unwrap().bytes
+    };
+    for kind in [Kind::Emf, Kind::Wmf] {
+        assert!(written(tagged.clone(), kind) == written(png(4, 4, shown), kind), "the colors shown");
+        assert!(written(tagged.clone(), kind) != written(png(4, 4, numbers), kind), "not the numbers");
+    }
+}
+
 #[test]
 fn emf_reports_the_flat_color_fallback_for_a_contour_gradient() {
     let gradient = Gradient { kind: vectorcraft_color::GradientKind::Contour, ..Gradient::default() };
