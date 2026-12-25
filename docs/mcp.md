@@ -7924,8 +7924,9 @@ across them. Export leaves the mark out, and import reads any masks as opacity m
 - a page knockout group holds layers, needs no masks, and no layer above the lowest blends, so that the layers come back
   as layers.
 
-SVG isolates every knockout group. The mark of a group keeps its Isolate Blending setting, which comes back with it. An
-unmarked group comes back with Isolate Blending on. A marked group in a symbol comes back in the symbol's art.
+SVG export isolates a knockout group unless its elements blend with the art below it (see below). The mark of a group
+keeps its Isolate Blending setting, which comes back with it. An unmarked group that export isolates comes back with
+Isolate Blending on. A marked group in a symbol comes back in the symbol's art.
 
 A page knockout group that is marked comes back as one knockout group in `Layer 1`, and the page's own setting stays
 off. A neutral group in a knockout group that has no opacity, blend mode or other setting of its own is not kept: its
@@ -7941,7 +7942,11 @@ opacity masks. Changed line endings and changes in `<metadata>` do not count, un
 
 Groups are not isolated unless Isolate Blending is on: a blend mode inside a group with opacity, a blend mode, an
 opacity mask, knockout or a clip reaches the art below the group, on screen and in PDF (a knockout group's elements
-then composite against the art below it). SVG has no non-isolated groups, so there such groups stay isolated.
+then composite against the art below it). SVG isolates a group with any of these. SVG export writes a knockout group
+at full opacity that isn't isolated as a plain group with masks, so that its elements blend with the art below it, when
+the knockout shapes of the elements that blend over others are opaque. The blend mode of the only painted fill, stroke
+or member of an object with an opacity mask is written on the mask's group. Other such groups stay isolated in SVG, and
+the export reports a warning for blend modes in knockout groups and in objects with an opacity mask.
 SVG import turns Isolate Blending on for a group that SVG isolates (translucent, clipped, masked, filtered or with a
 blend mode of its own) when something in it blends. SVG export marks the groups that the canvas doesn't isolate
 (`data-vc-blend-through`), and import opens those as they were.

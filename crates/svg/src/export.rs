@@ -34,8 +34,8 @@ mod variables;
 
 pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
+use nodes::{BlendsInside, MaskLog, SharedMasks, SymbolDef, SymbolKey};
 pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
-use nodes::{MaskLog, SharedMasks, SymbolDef, SymbolKey};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
 use text::{FaceKey, FontUse};
@@ -245,6 +245,10 @@ fn write(
         knockout_isolates: doc.page_isolate,
         marked_knockouts: false,
         knockout_levels: 0,
+        knockout_through: false,
+        wrapped: false,
+        over_backdrop: false,
+        blends_inside: Default::default(),
         anonymous: false,
         suppress_identity: false,
         knockout_filters: HashMap::new(),
@@ -545,6 +549,19 @@ struct Writer<'a> {
     /// The masks around the lower elements of knockout groups that hold what is being written.
     /// Symbol definitions, opacity masks and pattern tiles are pictures of their own and start at 0.
     knockout_levels: usize,
+    /// Whether the elements of the knockout group being written blend with the art below it
+    /// ([`Writer::blending_children`]). In every other one they have nothing below them: SVG
+    /// isolates the group.
+    knockout_through: bool,
+    /// Whether a group that SVG isolates, such as a `<g mask>`, was opened only for the object
+    /// written next, which then has nothing below it. [`Writer::node_body`] takes it.
+    wrapped: bool,
+    /// Whether the art of an opacity mask is being written that a rectangle goes behind, for a mask
+    /// that is inverted or doesn't clip. Knockout groups in it stay isolated from the rectangle.
+    over_backdrop: bool,
+    /// What [`Writer::blends_of`] found in each container it looked at, by address. The container is
+    /// kept with it, so no other one takes the address.
+    blends_inside: std::cell::RefCell<HashMap<usize, (Arc<Node>, BlendsInside)>>,
     /// Writing a copy of an object (a knockout mask): no object ids, so they stay unique.
     anonymous: bool,
     /// Suppress duplicate object identity while retaining character links.

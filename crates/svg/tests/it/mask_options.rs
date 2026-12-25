@@ -446,9 +446,10 @@ fn blending_pair(d: &mut Document) -> Vec<Node> {
     children
 }
 
-/// An element that blends is written in an isolated group, which is gone when it comes back. The
-/// knockout group comes back with its own setting to isolate blending, which says whether the
-/// element blends with the art below the group.
+/// An element that blends hides those under it through a mask, or is written in an isolated group
+/// when the knockout group is isolated: either is gone when it comes back. The knockout group comes
+/// back with its own setting to isolate blending, which says whether the element blends with the art
+/// below the group.
 #[test]
 fn a_blending_element_of_a_knockout_group_comes_back_as_itself() {
     for isolate in [false, true] {
@@ -465,6 +466,65 @@ fn a_blending_element_of_a_knockout_group_comes_back_as_itself() {
         assert_eq!((above.blend, above.isolate), (BlendMode::Multiply, false), "{svg}");
         assert_same_picture(&d, &back, &svg);
     }
+}
+
+/// An element that blends under another one that does is in a mask of its own, whose group has its
+/// blend mode in the file: the element has it again when it comes back.
+#[test]
+fn a_blending_element_under_another_comes_back_with_its_blend_mode() {
+    let mut d = Document::new(100.0, 100.0);
+    let mut children = blending_pair(&mut d);
+    let mut top = glass(&mut d, 30.0, [200, 0, 200]);
+    (top.opacity, top.blend) = (1.0, BlendMode::Multiply);
+    children.push(top);
+    let group = knockout_group(&mut d, children);
+    let d = page(d, group);
+    let (svg, back) = round_trip(&d);
+    assert_eq!(outline(&back.layers[0]), "Neutral[o On[o o o]]", "{svg}");
+    let group = back.layers[0].children().and_then(|c| c.last()).unwrap();
+    let blends: Vec<BlendMode> = group.children().unwrap().iter().map(|n| n.blend).collect();
+    assert_eq!(blends, [BlendMode::Normal, BlendMode::Multiply, BlendMode::Multiply], "{svg}");
+    assert_same_picture(&d, &back, &svg);
+}
+
+/// Members of a group in a knockout group that blend with each other still do when the file is opened:
+/// they don't become elements that knock each other out.
+#[test]
+fn members_that_blend_in_an_element_still_blend_when_it_comes_back() {
+    for isolate in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let below = glass(&mut d, 0.0, [0, 200, 0]);
+        let mut members = blending_pair(&mut d);
+        members[0].opacity = 1.0;
+        let mut pair = Node::group(d.alloc_id(), members.into_iter().map(Into::into).collect());
+        pair.knockout = Knockout::Off;
+        let mut group = knockout_group(&mut d, vec![below, pair]);
+        group.isolate = isolate;
+        let d = page(d, group);
+        let (svg, back) = round_trip(&d);
+        assert_eq!(outline(&back.layers[0]), "Neutral[o On[o Off[o o]]]", "{svg}");
+        assert_same_picture(&d, &back, &svg);
+    }
+}
+
+/// A group with a blend mode around one member with another keeps both when its mask is gone.
+#[test]
+fn a_blending_group_of_one_blending_member_keeps_both_blend_modes() {
+    let mut d = Document::new(100.0, 100.0);
+    let mut children = blending_pair(&mut d);
+    let mut member = glass(&mut d, 5.0, [0, 0, 200]);
+    (member.opacity, member.blend) = (1.0, BlendMode::Screen);
+    let mut middle = Node::group(d.alloc_id(), vec![member.into()]);
+    (middle.blend, middle.knockout) = (BlendMode::Multiply, Knockout::Off);
+    children.insert(1, middle);
+    let group = knockout_group(&mut d, children);
+    let d = page(d, group);
+    let (svg, back) = round_trip(&d);
+    assert_eq!(outline(&back.layers[0]), "Neutral[o On[o Off[o] o]]", "{svg}");
+    let group = back.layers[0].children().and_then(|c| c.last()).unwrap();
+    let middle = &group.children().unwrap()[1];
+    assert_eq!((middle.blend, middle.children().unwrap()[0].blend), (BlendMode::Multiply, BlendMode::Screen), "{svg}");
+    assert_same_picture(&d, &back, &svg);
 }
 
 /// SVG isolates a translucent knockout group, and a translucent group around it, for their opacity

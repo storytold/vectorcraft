@@ -366,8 +366,9 @@ impl Writer<'_> {
         let saved_stroke_space = std::mem::take(&mut self.stroke_space);
         let enclosing_filter = std::mem::take(&mut self.filter_context);
         let masks = std::mem::take(&mut self.masks);
-        // The tile takes no part in a knockout group around the object.
+        // The tile takes no part in a knockout group around the object, and no mask's backdrop is in it.
         let knockout = std::mem::take(&mut self.knockout);
+        let over_backdrop = std::mem::take(&mut self.over_backdrop);
         self.depth = 3;
         let suppressed = std::mem::replace(&mut self.suppress_identity, false);
         self.pattern_nest += 1;
@@ -385,6 +386,7 @@ impl Writer<'_> {
         self.filter_context = enclosing_filter;
         self.suppress_identity = suppressed;
         self.knockout = knockout;
+        self.over_backdrop = over_backdrop;
         let content = std::mem::replace(&mut self.body, saved_body);
         self.xf = saved_xf;
         self.instance_xf = saved_instance_xf;
@@ -902,8 +904,8 @@ impl Writer<'_> {
     /// filters have no SVG equivalent: they are left out with a warning (exports from the app turn
     /// such objects into images first). An SVG filter (Effect › SVG Filters) that is the last
     /// effect is written as its own `<filter>` element; elsewhere in the stack it is left out
-    /// like them.
-    pub(super) fn filtered(&mut self, n: &Node) {
+    /// like them. `isolated`: `n` has nothing below it ([`Writer::wrapped`]).
+    pub(super) fn filtered(&mut self, n: &Node, isolated: bool) {
         let mut inner = n.clone();
         // The Transform effects left keep the reference points they have with the raster effects.
         vectorcraft_effects::pin_transforms(&mut inner);
@@ -936,9 +938,12 @@ impl Writer<'_> {
         if fade.is_none() {
             inner.opacity = 1.0;
             inner.blend = BlendMode::Normal;
+            // The filter's group isolates what is in it.
+            self.warn_knockout_blends(n, isolated);
         }
         let enclosing_filter = live_filter_written
             .then(|| std::mem::replace(&mut self.filter_context, super::FilterContext { active: true, symbol_depends_on_filter: None }));
+        self.wrapped = isolated || fade.is_none();
         self.node_body(&inner);
         if let Some(context) = enclosing_filter {
             self.filter_context = context;
