@@ -1632,6 +1632,37 @@ fn unembed_asks_before_an_added_extension_replaces_a_file() {
     }
 }
 
+/// The replace question's OK writes nothing when, while it was open, an undo went to other art or the
+/// image was replaced by one of another format, whose file has another name.
+#[test]
+fn unembed_writes_nothing_when_the_image_changes_under_its_replace_question() {
+    use crate::tests::picks::{answer_replace, poll, replace_asked, scripted};
+    let undo = "Choose the command again after Undo, Redo or a canceled edit.";
+    for (name, says) in [("undo", undo), ("format", "The image changed: choose Unembed again")] {
+        let dir = Folder::new(&format!("unembed-replace-{name}"));
+        let (mut app, _, embedded) = app(&dir);
+        let there = dir.file("photo.png", b"another file");
+        let jpeg = dir.0.join("replacement.jpg").to_string_lossy().into_owned();
+        app.session.execute("document.export", &json!({"format": "jpg", "path": jpeg})).unwrap();
+        app.services.exists = Some(std::sync::Arc::new(|p: &str| std::path::Path::new(p).exists()));
+        let picker = scripted(&mut app);
+        super::links::unembed(&mut app, embedded, "embedded.png").unwrap();
+        picker.answer_saved(dir.0.join("photo").to_str().unwrap(), None);
+        poll(&mut app, &crate::testing::ui_context());
+        assert_eq!(replace_asked(&app).as_deref(), Some("photo.png"), "{name}");
+        if name == "undo" {
+            app.session.execute("edit.undo", &json!({})).unwrap();
+        } else {
+            app.session.execute("links.relink", &json!({"ids": [embedded], "path": jpeg})).unwrap();
+            app.session.execute("links.embed", &json!({"ids": [embedded]})).unwrap();
+        }
+        answer_replace(&mut app, true);
+        assert_eq!(app.ui.status, says, "{name}");
+        assert_eq!(std::fs::read(&there).unwrap(), b"another file", "{name}");
+        assert!(!dir.0.join("photo.jpg").exists(), "{name}");
+    }
+}
+
 #[test]
 fn switching_documents_dismisses_a_links_row_menu() {
     let dir = Folder::new("context-switched-document");
