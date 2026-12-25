@@ -355,8 +355,32 @@ impl Freeform {
     /// Join point `to` to point `from`: extend the line that ends (or starts) at `from`, else start
     /// a line from it. Returns the line's index (None when an index is out of range or equal).
     pub fn connect(&mut self, from: usize, to: usize) -> Option<usize> {
+        self.connect_on(from, to, None)
+    }
+
+    /// Join point `to` to point `from` on `line` when given: extend that line when `from` is its
+    /// first or last point, else start a new line from `from` (rather than extend another line
+    /// that happens to end there). Without `line`, extend the first line ending or starting at
+    /// `from`, else start a new one. Returns the resulting line's index (None when a point index
+    /// is out of range or equal, or `line` is not a line's index).
+    pub fn connect_on(&mut self, from: usize, to: usize, line: Option<usize>) -> Option<usize> {
         if from == to || from >= self.points.len() || to >= self.points.len() {
             return None;
+        }
+        if let Some(l) = line {
+            if l >= self.lines.len() {
+                return None;
+            }
+            if self.lines[l].last() == Some(&from) {
+                self.lines[l].push(to);
+                return Some(l);
+            }
+            if self.lines[l].first() == Some(&from) {
+                self.lines[l].insert(0, to);
+                return Some(l);
+            }
+            self.lines.push(vec![from, to]);
+            return Some(self.lines.len() - 1);
         }
         if let Some(l) = self.lines.iter().position(|l| l.last() == Some(&from)) {
             self.lines[l].push(to);
@@ -368,6 +392,11 @@ impl Freeform {
         }
         self.lines.push(vec![from, to]);
         Some(self.lines.len() - 1)
+    }
+
+    /// The line that directly joins points `a` and `b` (consecutive on it, in either order), if any.
+    pub fn line_between(&self, a: usize, b: usize) -> Option<usize> {
+        self.lines.iter().position(|l| l.windows(2).any(|w| (w[0] == a && w[1] == b) || (w[0] == b && w[1] == a)))
     }
 
     /// Add a line through `points` (at least two, each a valid index, none twice in a row).
@@ -931,6 +960,9 @@ mod tests {
         assert_eq!(f.connect(0, 1), Some(0));
         assert_eq!(f.connect(1, c), Some(0), "extends the line ending at 1");
         assert_eq!(f.lines, vec![vec![0, 1, 2]]);
+        assert_eq!(f.line_between(1, 2), Some(0));
+        assert_eq!(f.line_between(2, 1), Some(0));
+        assert_eq!(f.line_between(0, 2), None, "not directly joined");
         let mid = f.split_line(0, 0, 0.5).unwrap();
         assert_eq!((mid, &f.lines[0]), (3, &vec![0, 3, 1, 2]));
         let p = f.points[3];
@@ -945,6 +977,26 @@ mod tests {
         assert!(f.lines.is_empty() && f.points.len() == 1);
         assert!(!f.remove_point(0), "the last point stays");
         assert_eq!(f.stops().len(), 2);
+    }
+
+    #[test]
+    fn connect_on_keeps_the_chosen_line_when_points_are_shared() {
+        let mut f = two(0.0);
+        let a = f.add_point(FreeformPoint::new(Point::new(10.0, 50.0), red()));
+        let c = f.add_point(FreeformPoint::new(Point::new(50.0, 50.0), red()));
+        // The older line ends at point 1; a new line from a to 1 starts at index 1.
+        f.add_line(vec![0, 1]).unwrap();
+        assert_eq!(f.connect_on(a, 1, None), Some(1));
+        assert_eq!(f.lines, vec![vec![0, 1], vec![a, 1]]);
+        // Extending line 1 through the shared point leaves line 0 as it was.
+        assert_eq!(f.connect_on(1, c, Some(1)), Some(1));
+        assert_eq!(f.lines, vec![vec![0, 1], vec![a, 1, c]]);
+        // From a point that is not an end of the chosen line a new line starts, never another
+        // line ending at that point.
+        assert_eq!(f.connect_on(1, a, Some(1)), Some(2));
+        assert_eq!(f.lines, vec![vec![0, 1], vec![a, 1, c], vec![1, a]]);
+        assert_eq!(f.connect_on(1, c, Some(99)), None);
+        assert_eq!(f.connect_on(1, 1, Some(1)), None, "a point cannot join itself");
     }
 
     #[test]

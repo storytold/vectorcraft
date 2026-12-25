@@ -679,6 +679,92 @@ fn lines_join_split_and_follow_the_selection() {
     assert_eq!(g["points"][i]["at"], json!([190.0, 190.0]));
 }
 
+/// Connecting existing points extends the line ending or starting at `from`, else starts a line
+/// there; a point on another line is shared and that line stays as it is. The connected point is
+/// selected and the step undoes and redoes.
+#[test]
+fn connect_points_link_existing_points_without_merging_lines() {
+    let (mut s, id) = freeform_rect();
+    let add =
+        |s: &mut Session, x: f64, y: f64| -> usize { run(s, "paint.freeform.addPoint", json!({"at": [x, y]}))["index"].as_u64().unwrap() as usize };
+    let (a, b, c, d, e, f) = (
+        add(&mut s, 130.0, 130.0),
+        add(&mut s, 160.0, 130.0),
+        add(&mut s, 160.0, 160.0),
+        add(&mut s, 130.0, 160.0),
+        add(&mut s, 150.0, 150.0),
+        add(&mut s, 175.0, 175.0),
+    );
+    let count = points(&s, id).points.len();
+    assert!(points(&s, id).lines.is_empty());
+    // Two points on their own make a line of their own.
+    assert_eq!(run(&mut s, "paint.freeform.connectPoints", json!({"from": a, "to": b}))["line"], json!(0));
+    assert_eq!(points(&s, id).lines, vec![vec![a, b]]);
+    assert_eq!(s.selected_freeform_point(), Some(b), "the connected point is selected");
+    // From the line's end it appends; from its start it prepends.
+    run(&mut s, "paint.freeform.connectPoints", json!({"from": b, "to": c}));
+    assert_eq!(points(&s, id).lines, vec![vec![a, b, c]]);
+    assert_eq!(s.selected_freeform_point(), Some(c));
+    run(&mut s, "paint.freeform.connectPoints", json!({"from": a, "to": d}));
+    assert_eq!(points(&s, id).lines, vec![vec![d, a, b, c]]);
+    assert_eq!(s.selected_freeform_point(), Some(d));
+    // A point in the middle of a line starts a line of its own, shared at that point: the first
+    // line keeps its points and order.
+    run(&mut s, "paint.freeform.connectPoints", json!({"from": b, "to": e}));
+    assert_eq!(points(&s, id).lines, vec![vec![d, a, b, c], vec![b, e]]);
+    run(&mut s, "paint.freeform.connectPoints", json!({"from": e, "to": f}));
+    assert_eq!(points(&s, id).lines, vec![vec![d, a, b, c], vec![b, e, f]]);
+    assert_eq!(s.selected_freeform_point(), Some(f));
+    assert_eq!(points(&s, id).points.len(), count, "connecting adds and removes no points");
+    // A point joined to itself, or a point that doesn't exist, is refused and changes nothing.
+    for p in [json!({"from": e, "to": e}), json!({"from": e, "to": 99}), json!({"from": 99, "to": e}), json!({})] {
+        assert!(s.execute("paint.freeform.connectPoints", &p).is_err(), "{p}");
+        assert_eq!(points(&s, id).lines, vec![vec![d, a, b, c], vec![b, e, f]], "{p}");
+        assert_eq!(s.selected_freeform_point(), Some(f), "{p}");
+    }
+    // One undo step per connection; undo selects the point selected before it.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(points(&s, id).lines, vec![vec![d, a, b, c], vec![b, e]]);
+    assert_eq!(s.selected_freeform_point(), Some(e));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(points(&s, id).lines, vec![vec![d, a, b, c], vec![b, e, f]]);
+    assert_eq!(s.selected_freeform_point(), Some(f));
+}
+
+/// `connectPoints {line}` and `addPoint {line: true, lineIndex}` extend the named line at the
+/// point, so a drawing through a point shared with an older line never changes that older line;
+/// a line index that does not exist, or `lineIndex` without `line: true`, is refused and changes
+/// nothing.
+#[test]
+fn connect_points_line_keeps_the_active_line_through_a_shared_point() {
+    let (mut s, id) = freeform_rect();
+    let add =
+        |s: &mut Session, x: f64, y: f64| -> usize { run(s, "paint.freeform.addPoint", json!({"at": [x, y]}))["index"].as_u64().unwrap() as usize };
+    let (x, b, a, c) = (add(&mut s, 130.0, 130.0), add(&mut s, 160.0, 130.0), add(&mut s, 130.0, 160.0), add(&mut s, 160.0, 160.0));
+    // The older line [X, B].
+    assert_eq!(run(&mut s, "paint.freeform.connectPoints", json!({"from": x, "to": b}))["line"], json!(0));
+    // A → B starts a new line; B → C with `line` extends that new line, not [X, B].
+    assert_eq!(run(&mut s, "paint.freeform.connectPoints", json!({"from": a, "to": b}))["line"], json!(1));
+    assert_eq!(run(&mut s, "paint.freeform.connectPoints", json!({"from": b, "to": c, "line": 1}))["line"], json!(1));
+    assert_eq!(points(&s, id).lines, vec![vec![x, b], vec![a, b, c]]);
+    assert_eq!(s.selected_freeform_point(), Some(c));
+    // A point added with `line: true` extends the named line at the selected point too.
+    let d = run(&mut s, "paint.freeform.addPoint", json!({"at": [175.0, 160.0], "line": true, "lineIndex": 1}))["index"].as_u64().unwrap() as usize;
+    assert_eq!(points(&s, id).lines, vec![vec![x, b], vec![a, b, c, d]]);
+    assert_eq!(s.selected_freeform_point(), Some(d));
+    let before = points(&s, id);
+    for (cmd, p) in [
+        ("paint.freeform.connectPoints", json!({"from": b, "to": x, "line": 99})),
+        ("paint.freeform.connectPoints", json!({"from": b, "to": x, "line": "1"})),
+        ("paint.freeform.addPoint", json!({"at": [150.0, 150.0], "line": true, "lineIndex": 99})),
+        ("paint.freeform.addPoint", json!({"at": [150.0, 150.0], "lineIndex": 1})),
+        ("paint.freeform.addPoint", json!({"at": [150.0, 150.0], "line": false, "lineIndex": 1})),
+    ] {
+        assert!(s.execute(cmd, &p).is_err(), "{cmd} {p}");
+        assert_eq!(points(&s, id), before, "{cmd} {p}");
+    }
+}
+
 /// Split Line refuses a `t` that is not a number, and the point commands and the query a `stroke`
 /// that is not true or false, given as text or as another value of the wrong kind; the gradient and
 /// the undo history stay as they were. Numbers, false and null still work.
@@ -690,6 +776,7 @@ fn freeform_commands_refuse_a_number_or_boolean_given_as_text() {
     let calls = [
         not_a_number("paint.freeform.splitLine", json!({"line": 0, "segment": 0, "t": "0.25"}), "t"),
         not_a_switch("paint.freeform.addPoint", json!({"at": [150, 150], "stroke": "false"}), "stroke"),
+        not_a_switch("paint.freeform.connectPoints", json!({"from": 0, "to": 1, "stroke": "false"}), "stroke"),
         not_a_switch("paint.freeform.get", json!({"stroke": [false]}), "stroke"),
         not_a_number("paint.freeform.splitLine", json!({"line": 0, "segment": 0, "t": null}), "t"),
     ];
@@ -712,6 +799,7 @@ fn point_commands_need_a_freeform_gradient() {
             ("paint.freeform.setPoint", json!({"index": 0, "color": "#000000"})),
             ("paint.freeform.deletePoint", json!({"index": 0})),
             ("paint.freeform.addLine", json!({"points": [0, 1]})),
+            ("paint.freeform.connectPoints", json!({"from": 0, "to": 1})),
             ("paint.freeform.splitLine", json!({"line": 0, "segment": 0})),
             ("paint.freeform.selectPoint", json!({"index": 0})),
             ("paint.freeform.get", json!({})),
@@ -750,6 +838,7 @@ fn point_commands_without_a_target_leave_the_selection_alone_under_the_bucket() 
         ("paint.freeform.setPoint", json!({"index": 0, "color": "#ff0000"})),
         ("paint.freeform.deletePoint", json!({"index": 0})),
         ("paint.freeform.addLine", json!({"points": [1, 2]})),
+        ("paint.freeform.connectPoints", json!({"from": 1, "to": 2})),
         ("paint.freeform.splitLine", json!({"line": 0, "segment": 0})),
         ("paint.freeform.setPoint", json!({"index": 0, "color": "#ff0000", "ids": null})),
     ] {
@@ -775,6 +864,10 @@ fn point_commands_refuse_an_index_past_u32() {
         ("paint.freeform.selectPoint", json!({"index": past(1)})),
         ("paint.freeform.splitLine", json!({"line": past(0), "segment": 0})),
         ("paint.freeform.splitLine", json!({"line": 0, "segment": past(0)})),
+        ("paint.freeform.connectPoints", json!({"from": past(1), "to": 0})),
+        ("paint.freeform.connectPoints", json!({"from": 0, "to": past(1)})),
+        ("paint.freeform.connectPoints", json!({"from": 0, "to": 1, "line": past(0)})),
+        ("paint.freeform.addPoint", json!({"at": [150.0, 150.0], "line": true, "lineIndex": past(0)})),
     ] {
         assert!(s.execute(cmd, &p).is_err(), "{cmd} {p}");
         assert_eq!((points(&s, id), s.selected_freeform_point()), (before.clone(), selected), "{cmd} {p}");

@@ -11,7 +11,7 @@ use vectorcraft_doc::{CharStyle, Document, Node, NodeId, NodeKind, TextObject};
 
 use super::appearance::{edit_items, index_param};
 use super::gradient::{StopOwner, item_paint_bounds, run_paint_mut};
-use super::{CommandSpec, Result, Session, bad, cmd, color_value, has_doc, index, number_or, point_indices, point_param, switch_or};
+use super::{CommandSpec, Result, Session, bad, cmd, color_value, has_doc, index, index_opt, number_or, point_indices, point_param, switch_or};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -20,7 +20,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Freeform Point",
             [],
             None,
-            "{at: [x,y] (document coordinates), color? (default: the gradient's colour there; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill), opacity?: 0..1 (or 0..100), spread?: 0..1 (or 0..100 %; the radius of pure colour around the point, a fraction of half the object's larger side; default 0), line?: true (join it to the selected point: extends the line ending there, else starts one), ids?|id?, typePath?: selected type path id (only with type paths selected and no ids or id; edits that frame alone), stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} add a point to the freeform gradient (an unplaced one keeps its automatic points first) and select it. This and the other paint.freeform edits change only the characters selected by the Type tool when paint.editGradient does. On a path directly in a graph series, the graph also stores the edited gradient when it is on the topmost visible fill or stroke, as for the other paint.freeform edits (docs/mcp.md); on a graph label's row, or on a graph's axis line, tick mark or radar ring, the graph stores that object's topmost visible fill and stroke rows for every label or line of its kind (a line's gradient without its points); the points on a label's characters are not stored; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {index}",
+            "{at: [x,y] (document coordinates), color? (default: the gradient's colour there; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill), opacity?: 0..1 (or 0..100), spread?: 0..1 (or 0..100 %; the radius of pure colour around the point, a fraction of half the object's larger side; default 0), line?: true (join it to the selected point: extends the line ending there, else starts one), lineIndex?: line index to extend when `line` is true (starts a new line when the selected point is not an end of it; default: the line ending or starting at the selected point), ids?|id?, typePath?: selected type path id (only with type paths selected and no ids or id; edits that frame alone), stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} add a point to the freeform gradient (an unplaced one keeps its automatic points first) and select it. This and the other paint.freeform edits change only the characters selected by the Type tool when paint.editGradient does. On a path directly in a graph series, the graph also stores the edited gradient when it is on the topmost visible fill or stroke, as for the other paint.freeform edits (docs/mcp.md); on a graph label's row, or on a graph's axis line, tick mark or radar ring, the graph stores that object's topmost visible fill and stroke rows for every label or line of its kind (a line's gradient without its points); the points on a label's characters are not stored; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {index}",
             has_doc,
             add_point
         ),
@@ -50,6 +50,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{points: [index, …] (at least two), ids?|id?, typePath?: selected type path id (only with type paths selected and no ids or id; edits that frame alone), stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} join points with a smooth line through them, in order; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {line}",
             has_doc,
             add_line
+        ),
+        cmd!(
+            "paint.freeform.connectPoints",
+            "Connect Freeform Points",
+            [],
+            None,
+            "{from: point index, to: point index, line?: line index to extend at `from` (starts a new line when `from` is not an end of it; default: the line ending or starting at `from`), ids?|id?, typePath?: selected type path id (only with type paths selected and no ids or id; edits that frame alone), stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} join point `to` to point `from` with a smooth line and select `to`: extend the line that ends or starts at `from`, else start a line from `from`; with `line`, extend that line at `from` (or start a new line when `from` is not an end of it) instead of another line there; lines are never merged, so a point on another line is shared and that line stays as it is; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {line}",
+            has_doc,
+            connect_points
         ),
         cmd!(
             "paint.freeform.splitLine",
@@ -460,6 +469,10 @@ fn add_point(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(true)) => s.freeform_point.filter(|(_, held)| *held == owner).map(|(i, _)| i),
         Some(_) => return Err(bad(C, "`line` must be true or false")),
     };
+    let line_index = index_opt(p, "lineIndex", C)?;
+    if line_index.is_some() && p.get("line") != Some(&Value::Bool(true)) {
+        return Err(bad(C, "`lineIndex` needs `line: true`"));
+    }
     super::paint::check_keep_model(p, C)?;
     let given = given_color(s, p);
     let index = edit(s, p, C, |f, sp| {
@@ -470,9 +483,14 @@ fn add_point(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(c) = given {
             pt.color = c;
         }
+        if let Some(l) = line_index
+            && l >= f.lines.len()
+        {
+            return Err(format!("no line {l} (the gradient has {})", f.lines.len()));
+        }
         let i = f.add_point(pt);
         if let Some(from) = join {
-            f.connect(from, i);
+            f.connect_on(from, i, line_index);
         }
         Ok(i)
     })?;
@@ -595,6 +613,28 @@ fn add_line(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "paint.freeform.addLine";
     let points = p.get("points").and_then(point_indices).ok_or_else(|| bad(C, "`points` must be an array of point indices"))?;
     let line = edit(s, p, C, |f, _| f.add_line(points.clone()))?;
+    Ok(json!({ "line": line }))
+}
+
+fn connect_points(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "paint.freeform.connectPoints";
+    let item = super::gradient::gradient_item_target(s, p, C)?;
+    let stroke = super::gradient::gradient_edits_stroke(s, p, item, C)?;
+    let owner = point_owner(s, p, C, !stroke)?;
+    let from = index_param(p, "from", C)?;
+    let to = index_param(p, "to", C)?;
+    let line_index = index_opt(p, "line", C)?;
+    let line = edit(s, p, C, |f, _| {
+        check_index(f, from)?;
+        check_index(f, to)?;
+        if let Some(l) = line_index
+            && l >= f.lines.len()
+        {
+            return Err(format!("no line {l} (the gradient has {})", f.lines.len()));
+        }
+        f.connect_on(from, to, line_index).ok_or_else(|| "a line can't run from a point to itself".into())
+    })?;
+    s.select_freeform_point(Some(to), owner);
     Ok(json!({ "line": line }))
 }
 

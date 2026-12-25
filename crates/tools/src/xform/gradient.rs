@@ -270,7 +270,7 @@ pub struct GradientTool {
     /// A press on a freeform gradient's annotator.
     free: Option<freeform::Gesture>,
     /// The line Lines mode is drawing on a freeform gradient.
-    lines: freeform::Lines,
+    pub(super) lines: freeform::Lines,
     /// Smart Guides for the vector being drawn or the handle being dragged, and for the pointer
     /// hovering over the art.
     snap: DrawSnap,
@@ -852,7 +852,7 @@ impl Tool for GradientTool {
         match (ev.kind, &mut self.free) {
             (PointerKind::Down, _) => {
                 if let Some(a) = FreeformAnnotator::of(cx) {
-                    let (out, g) = freeform::press(cx, &a, ev.pos);
+                    let (out, g) = freeform::press(cx, &a, &self.lines, ev.pos);
                     self.free = Some(g);
                     return out;
                 }
@@ -860,7 +860,7 @@ impl Tool for GradientTool {
             (PointerKind::Drag, Some(g)) => return freeform::drag(cx, g, ev.pos),
             (PointerKind::Up, Some(_)) => {
                 if let Some(g) = self.free.take() {
-                    return freeform::release(cx, FreeformAnnotator::of(cx).as_ref(), g, &mut self.lines);
+                    return freeform::release(cx, g, &mut self.lines);
                 }
             }
             (PointerKind::Move, None) => freeform::hover(cx, &mut self.lines, ev.pos),
