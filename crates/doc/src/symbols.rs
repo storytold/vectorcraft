@@ -235,9 +235,11 @@ pub struct SymbolBoxes<'a> {
     /// linear map.
     inline_drawn: RefCell<HashMap<Placing, Option<Rect>>>,
     /// What [`Self::placed_resources`] gave last, with the [`crate::placed_document::reads_revision`]
-    /// it was made at.
-    placed_resources: RefCell<Option<(u64, Option<Arc<Document>>)>>,
+    /// it was made at and whether [`crate::placed_document::BrushOwners`] was alive.
+    placed_resources: RefCell<Option<PlacedResources>>,
 }
+
+type PlacedResources = ((u64, bool), Option<Arc<Document>>);
 
 /// What a measure reads from [`SymbolBoxes`], each kind including those before it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -552,13 +554,14 @@ impl<'a> SymbolBoxes<'a> {
     /// or a live object expands it. Files are not read for it. `None` when the document holds all of
     /// them, and while placed documents show as crossed boxes ([`crate::placed_document::Crossed`]).
     /// Made once, and again after a file is read or a read is let go
-    /// ([`crate::placed_document::reads_revision`]).
+    /// ([`crate::placed_document::reads_revision`]), or when the brushed strokes in the symbols and
+    /// patterns start or stop naming their file ([`crate::placed_document::BrushOwners`]).
     pub fn placed_resources(&self) -> Option<Arc<Document>> {
         if crate::placed_document::crossed() {
             return None;
         }
         let doc = self.document();
-        let revision = crate::placed_document::reads_revision();
+        let revision = (crate::placed_document::reads_revision(), crate::placed_document::names_brush_owners());
         let mut kept = self.placed_resources.borrow_mut();
         match &*kept {
             Some((made_at, d)) if *made_at == revision => d.clone(),

@@ -1238,7 +1238,11 @@ the suite) keep the agent to the folders you give it:
   objects' document) when that document names a file outside the read roots: a linked image or placed file, the
   relative path kept of one (taken from the document's folder), or a data set's image, in every symbol,
   pattern, graph design and brush, used or not. A stored brush entry that does not read as a brush is refused
-  too, since its links cannot be checked. Files that carry no native document are written as before, and the
+  too, since its links cannot be checked. A file that also holds the art of placed documents is refused when a
+  linked image in that art, in the art of their brushes, symbols and patterns included, is outside the read
+  roots: a `.ai` or `.ait` file unless `editingData` is `false` or `aiVersion` is 14, an EPS file with
+  `editableEps`, a PDF with Preserve Editing whose art reaches past the artboards, and a native file or template
+  in a `version` before 4. Files that carry no native document are written as before, and the
   document keeps every link and data set.
 - The document these outputs carry (an SVG or SVGZ with `preserveEditing`, a native file or template, an EPS
   file, a `.ai` or `.ait` file, a PDF with Preserve Editing, and the document `file.package` writes and the
