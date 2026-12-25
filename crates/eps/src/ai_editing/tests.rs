@@ -18239,6 +18239,47 @@ fn a_small_transformed_image_stays_live_under_an_image_too_large_for_its_shadow(
     assert_eq!(kept, [1, 0], "{:#?}", lines(&back));
 }
 
+/// A small image in an opacity mask in a group that the object limit cuts, which is written once with
+/// the group's style and again without it, counts once in the room its Transform takes from another
+/// image's shadow: the Transform stays live, whether the large image above has room for its shadow or not.
+#[test]
+fn a_transformed_image_in_a_cut_group_counts_once_against_a_shadow() {
+    let make = |with_large: bool| {
+        let mut doc = one_swatch_document(200.0, 200.0);
+        let small = warped_photo(&mut doc, vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))]);
+        let mut members = vec![masked_square(&mut doc, small)];
+        for i in 0..3 {
+            let x = 80.0 + 20.0 * f64::from(i);
+            members.push(square(&mut doc, Rect::new(x, 10.0, x + 10.0, 20.0), SKY));
+        }
+        let mut g = group(&mut doc, members, false);
+        g.appearance.effects = vec![drop_shadow()];
+        put(&mut doc, g);
+        if with_large {
+            let mut large = speckled_photo(&mut doc);
+            large.appearance.effects = vec![drop_shadow()];
+            put(&mut doc, large);
+        }
+        doc
+    };
+    // One object too few for the group with its style, and enough for its members and the large image.
+    let max = crate::import::objects_read(&export_ai_editing(&make(false), &opts()).unwrap().program).unwrap() - 1;
+    let doc = make(true);
+    let copy = SPECKLED_WHOLE - 2;
+    for (limit, shadows) in [(3 * copy, 1), (2 * copy, 0)] {
+        let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(limit));
+        let out = export_within(&doc, &opts(), max);
+        writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+        let (back, _) = crate::ai_alone(&out.unwrap().program).unwrap();
+        let mut kept = vec![];
+        vectorcraft_doc::swatches::walk_with_masks(&back.layers[0], &mut |n| {
+            kept.extend(n.appearance.effects.iter().map(|e| (matches!(n.kind, NodeKind::Image(_)), e.id.clone())));
+        });
+        let count = |id: &str| kept.iter().filter(|(image, e)| *image && e == id).count();
+        assert_eq!((count("distort.transform"), count("stylize.dropShadow"), kept.len()), (1, shadows, 1 + shadows), "{limit}: {kept:?}");
+    }
+}
+
 /// An image with a Transform is written moved, without a live Transform, when the object limit has
 /// no room for its drawn look's group, the clipping group of the moved image in it, with its path and
 /// its image, and the image itself.

@@ -233,6 +233,11 @@ struct Charges {
     kept_freeform_patches: usize,
     piece_stops: usize,
     kept_piece_stops: usize,
+    /// [`Writer::image_shape_bytes`], with those in the definitions written, and
+    /// [`Writer::image_effects_short`].
+    image_shape_bytes: usize,
+    kept_image_shape_bytes: usize,
+    image_effects_short: bool,
     /// The length of [`Writer::mesh_order`].
     meshes: usize,
 }
@@ -390,6 +395,8 @@ pub(super) struct Writer<'a> {
     /// ([`Self::freeform_patches`], [`Self::piece_stops`]).
     definition_freeform_patches: usize,
     definition_piece_stops: usize,
+    /// The part of [`Self::image_shape_bytes`] in those definitions.
+    definition_image_shape_bytes: usize,
     /// The most objects written ([`Self::take_objects`]): the most the reader reads,
     /// [`crate::import::MAX_EDITING_OBJECTS`].
     pub(super) max_objects: usize,
@@ -808,6 +815,7 @@ impl<'a> Writer<'a> {
             definition_symbol_nodes: 0,
             definition_freeform_patches: 0,
             definition_piece_stops: 0,
+            definition_image_shape_bytes: 0,
             max_objects: crate::import::MAX_EDITING_OBJECTS,
             read_samples: images::SampleCache::default(),
             last_colorized: None,
@@ -935,6 +943,9 @@ impl<'a> Writer<'a> {
             kept_freeform_patches: self.definition_freeform_patches,
             piece_stops: self.piece_stops,
             kept_piece_stops: self.definition_piece_stops,
+            image_shape_bytes: self.image_shape_bytes,
+            kept_image_shape_bytes: self.definition_image_shape_bytes,
+            image_effects_short: self.image_effects_short,
             meshes: self.mesh_order.len(),
         }
     }
@@ -977,6 +988,7 @@ impl<'a> Writer<'a> {
         self.definition_undistorted = c.kept_undistorted + (self.undistorted - c.undistorted);
         self.definition_freeform_patches = c.kept_freeform_patches + (c.freeform_patches - self.freeform_patches);
         self.definition_piece_stops = c.kept_piece_stops + (c.piece_stops - self.piece_stops);
+        self.definition_image_shape_bytes = c.kept_image_shape_bytes + (self.image_shape_bytes - c.image_shape_bytes);
         self.painted = c.painted;
         self.mesh_order.truncate(c.meshes);
     }
@@ -984,8 +996,9 @@ impl<'a> Writer<'a> {
     /// Art written since `c` as `lines` is not used: the objects, symbol art and anchors of copies
     /// charged since, the mesh patches and piece stops its gradients used, the objects counted as
     /// written with their graphic style or a brush, the reader's work comparing the colors of brushed
-    /// paths ([`Self::compare_back`]) and its checks ([`Self::checks_left`]), and the document's own
-    /// meshes ([`Self::own_meshes`]) are given back, except those of the definitions written since,
+    /// paths ([`Self::compare_back`]) and its checks ([`Self::checks_left`]), the image data of images
+    /// with Transforms or a Warp ([`Self::image_shape_bytes`]) and the document's own meshes
+    /// ([`Self::own_meshes`]) are given back, except those of the definitions written since,
     /// and the images `lines` marks are emptied (the others keep their indices) and no longer count
     /// in [`Self::payload_bytes`]. An image whose whole copies are all among them is no longer
     /// written whole ([`Self::whole_images`]), nor one whose previews are as a placed file
@@ -1006,6 +1019,9 @@ impl<'a> Writer<'a> {
         self.undistorted = c.undistorted + (self.definition_undistorted - c.kept_undistorted);
         self.freeform_patches = c.freeform_patches - (self.definition_freeform_patches - c.kept_freeform_patches);
         self.piece_stops = c.piece_stops - (self.definition_piece_stops - c.kept_piece_stops);
+        self.image_shape_bytes = c.image_shape_bytes + (self.definition_image_shape_bytes - c.kept_image_shape_bytes);
+        // An image in a definition written since may be the one without room for its effects.
+        self.image_effects_short = c.image_effects_short || (self.image_effects_short && self.definition_objects > c.kept_objects);
         self.painted = c.painted;
         for (id, place) in self.mesh_order.drain(c.meshes.min(self.mesh_order.len())..) {
             if let Some(left) = self.own_meshes.get_mut(&id).and_then(|l| l.get_mut(place)) {
