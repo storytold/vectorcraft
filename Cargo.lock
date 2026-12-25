@@ -9525,6 +9525,7 @@ dependencies = [
  "craft-font-store",
  "craft-fonts-build",
  "craft-geom",
+ "craft-i18n",
  "craft-proof",
  "flate2",
  "fontique",
