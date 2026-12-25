@@ -6455,8 +6455,8 @@ through `$`:
   put into. The range that is duplicated keeps its text, and the range that is moved is empty afterward, where its text
   was, unless it is moved to its own start or end; a range that starts or ends at the place, such as the relative object, does not take in the text put there. The
   paragraph after the place, and the one after the text a move takes away, keep their own attributes. Text put into a
-  paragraph takes that paragraph's attributes: a centered word put before a left-aligned paragraph becomes left-aligned
-  text of it. Of text with paragraph breaks, only the first and last paragraphs join the text around the place in this
+  paragraph that has text takes that paragraph's attributes: a centered word put before a left-aligned paragraph becomes
+  left-aligned text of it. Text put into an empty paragraph, such as an empty text frame, keeps its own. Of text with paragraph breaks, only the first and last paragraphs join the text around the place in this
   way. When an edit
   makes text flow into or out of a threaded frame, the ranges made of that frame before throw `Stale text range`.
   Moving a range to its own start or end leaves the range and its text as they are, and moving it to a place inside
