@@ -5,18 +5,21 @@
 //! holds them, but a symbol instance written as its art, an inline graphic, a brushed stroke written
 //! as its brush's art and a pattern fill written as its tiles repeat the paths of one symbol, brush or
 //! pattern. The anchors of these copies have a limit of their own ([`MAX_COPIED_ANCHORS`]), which the
-//! document's own art doesn't count against. The copies a Transform effect, a Repeater or a blend
-//! makes of an object count as the document's own art, as does the art of a symbol instance in it
-//! where baking gives a copy an id of its own.
+//! document's own art doesn't count against. A copy of a symbol's art with a path past it is left out
+//! whole ([`Writer::copy_whole`]). The pieces of a brush and the tiles of a pattern are left out object
+//! by object. The copies a Transform effect, a Repeater or a blend makes of an object count as the
+//! document's own art, as does the art of a symbol instance in it where baking gives a copy an id of its
+//! own.
 
 use std::collections::HashSet;
 
 use craft_geom::{PathData, PathEl, Point, Rect, Shape, SubPath};
 use vectorcraft_doc::live::EnvelopeKind;
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PatternDef, TextKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PatternDef, SymbolBoxes, TextKind};
 
-use super::{Charges, OBJECT_LIMIT, Writer};
+use super::texts::TextMark;
+use super::{Charges, OBJECT_LIMIT, Writer, Xy};
 
 /// The most anchors the copies of art hold in all: 400 copies of a path of 10,000 anchors, or 40 of
 /// one of 100,000. An anchor of a curve takes 63 to 75 bytes in most drawings, so the copies take up
@@ -264,6 +267,60 @@ pub(super) fn anchors_held(n: &Node) -> usize {
     held.made()
 }
 
+/// Whether clipping objects cut away all that `n` shows. `cut`: `n` is in art cut to a region already.
+/// Art in a clipping group is cut to its clipping object when that isn't a path, or in art cut to a
+/// region; else it is written whole ([`Writer::clip_group`]). Only art that a copy places and scales
+/// whole is looked at ([`scales_whole`]), so it lies outside the clipping object in every copy.
+fn unshown(boxes: &SymbolBoxes, n: &Node, cut: bool) -> bool {
+    let NodeKind::Group { children, clip } = &n.kind else { return false };
+    if !n.appearance.effects.is_empty() {
+        return false;
+    }
+    if !*clip {
+        return !children.is_empty() && children.iter().all(|c| unshown(boxes, c, cut));
+    }
+    let Some((first, rest)) = children.split_first() else { return false };
+    let paint = first.clip_paint();
+    if (!cut && super::clip_path(first).is_some()) || [&paint.background, &paint.fill, &paint.stroke].into_iter().any(Option::is_some) {
+        return false;
+    }
+    let Some((outline, _)) = vectorcraft_effects::clip_outline(first) else { return true };
+    let Some(region) = Region::new(&PathData::from_bezpath(&outline)) else { return false };
+    let away = |c: &Node| scales_whole(c) && vectorcraft_render::painted_bounds_with(boxes, c).is_some_and(|r| !region.meets(r));
+    rest.iter().all(|c| unshown(boxes, c, true) || away(c))
+}
+
+/// Whether a copy of `n` draws what `n` draws, scaled with it: paths without strokes, images, gradient
+/// meshes and groups of them, without effects.
+fn scales_whole(n: &Node) -> bool {
+    let look = &n.appearance;
+    if !look.effects.is_empty() || look.items.iter().any(|i| !i.effects().is_empty()) || look.painted_strokes().next().is_some() {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_) | NodeKind::Mesh(_) => true,
+        NodeKind::Group { children, .. } => children.iter().all(|c| scales_whole(c)),
+        _ => false,
+    }
+}
+
+/// Where a copy of art started ([`Writer::copy_start`]).
+pub(super) struct CopyStart {
+    /// Its place in the art's lines.
+    start: usize,
+    /// The lock and hidden state and the transparency before it.
+    state: (Option<(bool, bool)>, Option<Xy>),
+    charged: Charges,
+    /// The objects bound to variables and the assets before it.
+    lists: (usize, usize),
+    texts: TextMark,
+    typed_definitions: usize,
+    /// The envelopes and images with a Warp, and the objects of blends, left to write live.
+    checks: (usize, usize),
+    /// How the object before it was written.
+    object: (bool, bool, bool, bool),
+}
+
 impl Writer<'_> {
     /// How many more objects fit ([`Writer::max_objects`]).
     pub(super) fn object_room(&self) -> usize {
@@ -349,8 +406,13 @@ impl Writer<'_> {
     /// of copies, or `None` when it is left out before it is made: its paths hold more than fit and it
     /// is no longer tried ([`Self::last_room`]), or it holds any anchor or point once the copies made
     /// hold [`MADE_LIMITS`] times as many as may be written. It is then counted as left out, whatever
-    /// else than paths it holds.
+    /// else than paths it holds. Once many anchors are made ([`Self::made_many`]), art that shows
+    /// nothing gives `None` too, and isn't counted as left out ([`Self::shows_nothing`]).
     pub(super) fn copy_in_room<'n>(&mut self, art: impl IntoIterator<Item = &'n Node>) -> Option<usize> {
+        let art: Vec<&Node> = art.into_iter().collect();
+        if self.made_many() && self.shows_nothing(&art) {
+            return None;
+        }
         let (all, room) = (self.max_copied_anchors, self.last_room());
         let mut held = Held::new(room.unwrap_or(all), all);
         for n in art {
@@ -376,11 +438,32 @@ impl Writer<'_> {
             return false;
         }
         let Some(region) = self.clip.as_ref().and_then(Region::new) else { return false };
+        self.measured(|boxes| vectorcraft_render::painted_bounds_with(boxes, n)).is_some_and(|r| !region.meets(r))
+    }
+
+    /// `f` of the boxes of the symbols' art ([`Writer::symbol_boxes`]).
+    fn measured<T>(&mut self, f: impl FnOnce(&SymbolBoxes) -> T) -> T {
         let doc = self.doc;
         let boxes = self.symbol_boxes.take().filter(|b| std::ptr::eq(b.document(), doc)).unwrap_or_else(|| doc.symbol_boxes());
-        let reach = vectorcraft_render::painted_bounds_with(&boxes, n);
+        let out = f(&boxes);
         self.symbol_boxes = Some(boxes);
-        reach.is_some_and(|r| !region.meets(r))
+        out
+    }
+
+    /// Whether `art`, the art of a symbol, a brush or a pattern, shows nothing in any copy, because
+    /// clipping objects in it cut all of it away ([`unshown`]). Each object is looked at once.
+    fn shows_nothing(&mut self, art: &[&Node]) -> bool {
+        let cut = self.clip.is_some();
+        !art.is_empty()
+            && art.iter().all(|&n| {
+                let key = (std::ptr::from_ref(n), cut);
+                if let Some(&known) = self.unshown.get(&key) {
+                    return known;
+                }
+                let nothing = self.measured(|boxes| unshown(boxes, n, cut));
+                self.unshown.insert(key, nothing);
+                nothing
+            })
     }
 
     /// The region the art is cut to, with the box a tile of `def` can paint in, in the coordinates of
@@ -416,6 +499,60 @@ impl Writer<'_> {
         self.warn(OBJECT_LIMIT);
         self.left_out += 1;
         self.left_out_anchors += usize::from(anchors);
+        self.missing_anchors += usize::from(anchors);
+    }
+
+    /// The art written since `c` was taken out, and something else is written in its place: what was
+    /// left out of it isn't missing from the copy it is in ([`Writer::missing_anchors`]).
+    pub(super) fn replaced_since(&mut self, c: Charges) {
+        self.missing_anchors = c.missing_anchors;
+    }
+
+    /// Where the copy of art written next starts, for [`Self::copy_whole`].
+    pub(super) fn copy_start(&self) -> CopyStart {
+        CopyStart {
+            start: self.body.len(),
+            state: (self.state, self.gs),
+            charged: self.charges(),
+            lists: (self.bound.len(), self.asset_order.len()),
+            texts: self.texts.written(),
+            typed_definitions: self.typed_definitions,
+            checks: (self.checks_left, self.blend_budget),
+            object: (self.placed, self.typed, self.wrap_moved, self.deform),
+        }
+    }
+
+    /// Whether the copy of art written since `c` was written whole. When some of it was left out for
+    /// the limit on anchors, all of it is taken out again, its type and images included, except the
+    /// definitions it wrote first. The symbol art it was made from stays charged
+    /// ([`Writer::symbol_nodes`]), which bounds the copies made.
+    pub(super) fn copy_whole(&mut self, c: CopyStart) -> bool {
+        if self.missing_anchors == c.charged.missing_anchors {
+            return true;
+        }
+        let lines = self.body.split_off(c.start);
+        let made = self.symbol_nodes;
+        if self.definition_objects == c.charged.kept_objects {
+            (self.checks_left, self.blend_budget) = c.checks;
+        }
+        self.give_back(c.charged, &lines);
+        self.symbol_nodes = made;
+        self.bound.truncate(c.lists.0);
+        self.assets_back(c.lists.1);
+        self.texts_back(c.texts, c.typed_definitions);
+        ((self.state, self.gs), self.block_end) = (c.state, usize::MAX);
+        (self.placed, self.typed, self.wrap_moved, self.deform) = c.object;
+        self.windowed = None;
+        false
+    }
+
+    /// Take out the stories of type written since `texts` with the art that named them, unless a
+    /// definition written since, when [`Writer::typed_definitions`] was `typed`, holds type: it stays,
+    /// and may name some of them.
+    pub(super) fn texts_back(&mut self, texts: TextMark, typed: usize) {
+        if self.typed_definitions == typed {
+            self.texts.take_back(texts);
+        }
     }
 
     /// How often art was left out at the limit on objects.
@@ -433,13 +570,17 @@ impl Writer<'_> {
         if (!objects && !anchors) || (self.definition_objects != defined && tries < MAX_TRIES) {
             return false;
         }
+        let before = self.charges();
         self.leave_out(!objects);
+        self.replaced_since(before);
         true
     }
 
     /// What a definition that started at `c`, whose art didn't all fit and has been given back, fell
-    /// short of, with the room there is for it now. `earlier` is what it fell short of before.
-    pub(super) fn shortfall(&self, c: Charges, earlier: Option<Shortfall>) -> Shortfall {
+    /// short of, with the room there is for it now. `earlier` is what it fell short of before. The art
+    /// that asked for the definition is written without it ([`Self::replaced_since`]).
+    pub(super) fn shortfall(&mut self, c: Charges, earlier: Option<Shortfall>) -> Shortfall {
+        self.replaced_since(c);
         let anchors = self.left_out_anchors - c.left_out_anchors;
         let objects = self.left_out - c.left_out - anchors;
         let earlier = earlier.unwrap_or_default();

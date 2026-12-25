@@ -2061,6 +2061,11 @@ impl TextDoc {
         }
     }
 
+    /// Whether a frame or a story has been added since `m`.
+    pub(in crate::ai_editing) fn added_since(&self, m: TextMark) -> bool {
+        (self.frames.len(), self.stories.len()) != (m.at.0, m.at.1)
+    }
+
     /// Story `story`, the one added since `m`, keeps the attributes it can do without
     /// ([`story_options`]) when the stories lose theirs to make room for another: type written with an
     /// art style, whose drawn look shows them.

@@ -185,6 +185,7 @@ struct Charges {
     kept_copied_anchors: usize,
     left_out: usize,
     left_out_anchors: usize,
+    missing_anchors: usize,
     /// The objects written with the graphic style they are linked to, and those of them in the
     /// definitions written.
     links: usize,
@@ -282,6 +283,10 @@ pub(super) struct Writer<'a> {
     /// [`Self::max_copied_anchors`] alone.
     left_out: usize,
     left_out_anchors: usize,
+    /// How many times art was left out for [`Self::max_copied_anchors`], without the art of
+    /// definitions, live blends and live envelopes that something else is written in place of
+    /// ([`Self::replaced_since`]): the art missing from the copies written ([`Self::copy_whole`]).
+    missing_anchors: usize,
     /// The objects of the pattern and symbol definitions written so far, which stay written when
     /// the art that first used them is not ([`Self::give_back`]).
     definition_objects: usize,
@@ -378,6 +383,8 @@ pub(super) struct Writer<'a> {
     /// its art uses, and their names.
     symbol_defs: Vec<String>,
     defined_symbols: HashSet<String>,
+    /// How many of them hold type written as type, which names stories of [`Self::texts`].
+    typed_definitions: usize,
     /// The symbols whose definitions are being written.
     defining_symbols: Vec<String>,
     /// Whether each symbol's own art paints with a pattern, and the symbols its instances use
@@ -387,6 +394,9 @@ pub(super) struct Writer<'a> {
     /// ([`Self::symbol_paints_pattern`]).
     patterned_symbols: HashMap<String, bool>,
     symbol_omissions: HashMap<*const Node, symbols::OmissionFacts>,
+    /// Whether the art of each symbol, brush and pattern copied shows nothing, by its address and
+    /// whether it is cut to a region ([`Self::shows_nothing`]).
+    unshown: HashMap<(*const Node, bool), bool>,
     /// Pattern references or tiles were written in the art ([`Self::define_symbol`] starts it over
     /// for each symbol's art).
     wrote_pattern: bool,
@@ -557,10 +567,12 @@ impl<'a> Writer<'a> {
             instance_space: to_art,
             symbol_defs: vec![],
             defined_symbols: HashSet::new(),
+            typed_definitions: 0,
             defining_symbols: vec![],
             pattern_symbols: HashMap::new(),
             patterned_symbols: HashMap::new(),
             symbol_omissions: HashMap::new(),
+            unshown: HashMap::new(),
             wrote_pattern: false,
             pattern_written: HashSet::new(),
             wrote_fixed: false,
@@ -598,6 +610,7 @@ impl<'a> Writer<'a> {
             short_patterns: HashMap::new(),
             left_out: 0,
             left_out_anchors: 0,
+            missing_anchors: 0,
             definition_objects: 0,
             definition_links: 0,
             definition_undistorted: 0,
@@ -684,6 +697,7 @@ impl<'a> Writer<'a> {
             kept_copied_anchors: self.definition_copied_anchors,
             left_out: self.left_out,
             left_out_anchors: self.left_out_anchors,
+            missing_anchors: self.missing_anchors,
             links: self.styles.links_written,
             kept_links: self.definition_links,
             painted: self.painted,
@@ -1037,6 +1051,8 @@ impl<'a> Writer<'a> {
         // The clipping group a gradient mesh cut to a region is in.
         let mut mesh_cut = None;
         let (charged, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
+        // The art baking made of a symbol instance ([`Self::node`]).
+        let copy = (self.copied > around).then(|| self.copy_start());
         match &n.kind {
             NodeKind::Layer { .. } => {}
             NodeKind::Mesh(_) if mesh.is_some() => mesh_cut = self.write_mesh(n.id, mesh, xy),
@@ -1141,7 +1157,9 @@ impl<'a> Writer<'a> {
                         self.drawn += 1;
                         self.copied += 1;
                         let expanded_mask_art = std::mem::replace(&mut self.expanded_mask_art, true);
+                        let copy = self.copy_start();
                         self.node(&art);
+                        self.copy_whole(copy);
                         self.expanded_mask_art = expanded_mask_art;
                         self.copied -= 1;
                         self.drawn -= 1;
@@ -1163,6 +1181,13 @@ impl<'a> Writer<'a> {
             }
             // Ruler guides are kept in the document's native copy only.
             NodeKind::RulerGuide { .. } => {}
+        }
+        if let Some(copy) = copy
+            && !self.copy_whole(copy)
+        {
+            // Its name and own opacity mask stay on an empty group.
+            self.series_tag = tag;
+            return self.object(&copies::emptied(n), around);
         }
         self.note_undistorted_group(n, charged.painted);
         // Taken before the dictionary, whose opacity mask art may hold envelopes of its own.
@@ -2257,7 +2282,9 @@ impl<'a> Writer<'a> {
                 self.drawn += 1;
                 self.copied += 1;
                 let expanded_mask_art = std::mem::replace(&mut self.expanded_mask_art, true);
+                let copy = self.copy_start();
                 self.node(&art_node);
+                self.copy_whole(copy);
                 self.expanded_mask_art = expanded_mask_art;
                 self.copied -= 1;
                 self.drawn -= 1;

@@ -747,7 +747,8 @@ impl Writer<'_> {
         // The anchors of the copies of its art in one period, which count as copies made.
         let repeated = fold.as_ref().and_then(|fold| fold.repeated_anchors(def));
         if repeated.is_some_and(|anchors| !self.take_made(anchors)) {
-            self.short_patterns.insert(name.to_string(), self.shortfall(before, short));
+            let short = self.shortfall(before, short);
+            self.short_patterns.insert(name.to_string(), short);
             return false;
         }
         let (cell, folded) = match &fold {
@@ -758,7 +759,8 @@ impl Writer<'_> {
         // Charge its objects outside the symbol-art budget and isolate parent dictionaries.
         let in_symbol = std::mem::take(&mut self.in_symbol);
         if !self.take_objects(1) {
-            self.short_patterns.insert(name.to_string(), self.shortfall(before, short));
+            let short = self.shortfall(before, short);
+            self.short_patterns.insert(name.to_string(), short);
             self.in_symbol = in_symbol;
             return false;
         }
@@ -815,7 +817,8 @@ impl Writer<'_> {
             self.give_back(before, &art);
             self.bound.truncate(bound);
             self.assets_back(assets);
-            self.short_patterns.insert(name.to_string(), self.shortfall(before, short));
+            let short = self.shortfall(before, short);
+            self.short_patterns.insert(name.to_string(), short);
             return false;
         }
         self.keep_since(before);

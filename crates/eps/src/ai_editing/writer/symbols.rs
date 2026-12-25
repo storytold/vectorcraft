@@ -402,10 +402,11 @@ impl Writer<'_> {
         // The group that holds the art is an object of the definition ([`Self::take_objects`]);
         // without room for it, or for all the art, there is no definition.
         let (art_start, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
-        let (texts, defined) = (self.texts.written(), self.defined_symbols.len());
+        let (texts, typed) = (self.texts.written(), self.typed_definitions);
         if !self.take_objects(1) {
             self.defining_symbols.pop();
-            self.short_symbols.insert(name.to_string(), self.shortfall(art_start, short));
+            let short = self.shortfall(art_start, short);
+            self.short_symbols.insert(name.to_string(), short);
             self.keep_since(before);
             (self.in_look, self.drawn, self.pattern_mask_art, self.copied) = placed_in;
             return false;
@@ -503,12 +504,9 @@ impl Writer<'_> {
             self.give_back(art_start, &art);
             self.bound.truncate(bound);
             self.assets_back(assets);
-            // The stories of the type in the art taken out go with it, unless a definition written
-            // since, which stays, may name some of them.
-            if self.defined_symbols.len() == defined {
-                self.texts.take_back(texts);
-            }
-            self.short_symbols.insert(name.to_string(), self.shortfall(art_start, short));
+            self.texts_back(texts, typed);
+            let short = self.shortfall(art_start, short);
+            self.short_symbols.insert(name.to_string(), short);
             self.keep_since(before);
             return false;
         }
@@ -516,6 +514,7 @@ impl Writer<'_> {
         let ae = if self.v14 { "" } else { "0 Ae\n" };
         let text = format!("%AI14_BeginSymbol\n{}\n0 A\n0 Xw\n{ae}{art}%AI10_EndSymbol\n", ps::bytes(name.as_bytes()));
         self.defined_symbols.insert(name.to_string());
+        self.typed_definitions += usize::from(self.texts.added_since(texts));
         self.symbol_defs.push(text);
         true
     }

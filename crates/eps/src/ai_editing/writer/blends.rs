@@ -260,6 +260,7 @@ impl Writer<'_> {
             self.give_back(charges, &lines);
             self.bound.truncate(bound);
             self.assets_back(assets);
+            self.replaced_since(charges);
             // The warnings of art written as its steps again are those steps'.
             if !self.left_out_since(charges) {
                 self.warnings.truncate(warnings);

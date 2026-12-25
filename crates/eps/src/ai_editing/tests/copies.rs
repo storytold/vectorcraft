@@ -160,6 +160,66 @@ fn placed_of(doc: &mut Document, symbol: &str, count: usize, limit: usize) -> us
     writer::INSTANCES_PLACED.with(std::cell::Cell::get)
 }
 
+/// A copy of an image and a path of 100 anchors without room for the path is left out whole, with the
+/// image. Of six copies, those that fit are written with both: with the path beside the image, in an
+/// instance beside it or in its opacity mask, in instances with isolation of their own or a live
+/// effect, and as inline graphics in type.
+#[test]
+fn copies_without_room_for_all_their_paths_are_left_out_whole() {
+    // GUARDS: the rest of a copy stayed in the data when one of its paths was refused.
+    for kind in ["beside", "nested", "masked", "moved by an effect", "inline"] {
+        let mut doc = Document::new(400.0, 100.0);
+        let mut photo = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(10.0), None);
+        let path = polygon(&mut doc, 100);
+        let art = match kind {
+            "masked" => {
+                photo.extras_mut().mask = Some(Box::new(OpacityMask::new(path, false)));
+                photo
+            }
+            "nested" => {
+                add_symbol(&mut doc, "Leaf", path);
+                let leaf = isolated(&mut doc, "Leaf", 0.0);
+                group(&mut doc, vec![photo, leaf], false)
+            }
+            _ => group(&mut doc, vec![photo, path], false),
+        };
+        add_symbol(&mut doc, "Card", art);
+        if kind == "inline" {
+            let style = vectorcraft_doc::CharStyle { size: 18.0, ..vectorcraft_doc::CharStyle::default() };
+            let mut t = vectorcraft_doc::TextObject::point(Point::new(10.0, 70.0), "", style.clone());
+            t.runs = vec![vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Card"), style); 6];
+            let typed = text_node(&mut doc, t);
+            put(&mut doc, typed);
+        } else {
+            for i in 0..6 {
+                let n = if kind == "moved by an effect" {
+                    let mut n = instance(&mut doc, "Card", Affine::translate((50.0 * f64::from(i), 0.0)));
+                    n.appearance.effects.push(fx("distort.transform", serde_json::json!({"moveH": 10.0})));
+                    n
+                } else {
+                    isolated(&mut doc, "Card", 50.0 * f64::from(i))
+                };
+                put(&mut doc, n);
+            }
+        }
+        // The images and the anchors of paths on the layers, and whether art was left out.
+        let written = |limit: usize| {
+            let out = with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
+            let mut found = vec![];
+            paths(&crate::ai_alone(&out.program).unwrap().0.layers, &mut found);
+            let images = found.iter().filter(|n| matches!(n.kind, NodeKind::Image(_))).count();
+            let (anchors, left_out) = anchors_written(&out);
+            (images, anchors.iter().sum::<usize>(), left_out)
+        };
+        let (images, anchors, left_out) = written(writer::MAX_COPIED_ANCHORS);
+        assert_eq!((images, left_out), (6, false), "{kind}");
+        // The effect may split a path where it moves it, the same way in each copy.
+        let each = if kind == "masked" { 100 } else { anchors / 6 };
+        assert!(each >= 100 && (kind == "masked") == (anchors == 0), "{kind}: {anchors} anchors");
+        assert_eq!(written(4 * each + each / 2), (4, 4 * anchors / 6, true), "{kind}");
+    }
+}
+
 /// An image beside a path of 100 anchors, or with an opacity mask of one, doesn't keep the copies past
 /// the limit being placed: with room for 450 anchors, 4 of 20 are written, 5 are placed and left out,
 /// and the last 11 aren't placed.
@@ -181,16 +241,30 @@ fn copies_with_an_image_past_the_anchor_limit_are_not_placed() {
     }
 }
 
-/// Copies that a clipping object cuts away take no room, but the anchors made for them are bounded:
-/// a path of 100 anchors cut to a square far from it is placed 4 times in 20 with a limit of 100.
+/// Copies of art that a clipping object in it cuts away whole aren't placed once as many anchors are
+/// made as may be written, and aren't left out: with a limit of 100, a path of 100 anchors cut to a
+/// square far from it is placed once for 20 instances. Cut to a square it reaches, it is left out once
+/// there is no room for it.
 #[test]
 fn copies_cut_away_are_placed_a_bounded_number_of_times() {
-    // GUARDS: art that is cut away was charged nothing, so it was placed for every instance.
-    let mut doc = Document::new(400.0, 100.0);
-    let path = polygon(&mut doc, 100);
-    let art = cut_by_a_group(&mut doc, &[Rect::new(300.0, 0.0, 310.0, 10.0)], path);
-    add_symbol(&mut doc, "Away", art);
-    assert_eq!(placed_of(&mut doc, "Away", 20, 100), 4);
+    // GUARDS: art that is cut away was charged nothing, so it was placed for every instance; once it
+    // was bounded, the copies past the bound were reported as left out.
+    for (square, left_out) in [(Rect::new(300.0, 0.0, 310.0, 10.0), false), (Rect::new(-5.0, -5.0, 45.0, 45.0), true)] {
+        let mut doc = Document::new(400.0, 100.0);
+        let path = polygon(&mut doc, 100);
+        let art = cut_by_a_group(&mut doc, &[square], path);
+        add_symbol(&mut doc, "Cut", art);
+        for i in 0..20 {
+            let n = isolated(&mut doc, "Cut", f64::from(i));
+            put(&mut doc, n);
+        }
+        writer::INSTANCES_PLACED.with(|c| c.set(0));
+        let out = with_copied_anchors(100, || export_ai_editing(&doc, &opts()).unwrap());
+        assert_eq!(anchors_written(&out).1, left_out, "{square:?}");
+        if !left_out {
+            assert_eq!(writer::INSTANCES_PLACED.with(std::cell::Cell::get), 1);
+        }
+    }
 }
 
 /// The opacity mask of an instance with a live effect is the document's own: with no room left for
