@@ -27,6 +27,7 @@ mod placement;
 mod runtime;
 mod script_access;
 
+pub(crate) use descriptions::description;
 pub(crate) use placement::section_titles;
 pub use runtime::*;
 

@@ -641,7 +641,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "view.printSize",
         "Print Size at 100%",
         "",
-        "{} toggle the status bar's Zoom Presets › Print Size at 100% (the displayPrintSize preference): at 100% the artwork shows at its printed size → true when on",
+        "{} toggle the status bar's Zoom Presets › Print Size at 100% (the displayPrintSize preference): at 100% one document inch fills an inch of the display, or 96 screen points where the system reports no usable display size → true when on",
     ),
     (
         "view.resetConstrainAngle",

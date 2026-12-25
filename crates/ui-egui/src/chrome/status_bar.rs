@@ -437,7 +437,12 @@ fn show_zoom(p: &mut ZoomControls<'_>, ui: &mut Ui) {
             p.picked.send(NavigationPick::Preset(*preset));
         }
         Divider::horizontal().show(ui);
-        if MenuItem::new(tl!("Print Size at 100%")).check(p.print_size).show(ui).ran {
+        let mut print_size = MenuItem::new(tl!("Print Size at 100%")).check(p.print_size);
+        // What Preferences says of the setting, which names the size used where the display reports none.
+        if let Some(about) = crate::prefs_dialog::description("displayPrintSize") {
+            print_size = print_size.tooltip(tl!(about)).description(tl!(about));
+        }
+        if print_size.show(ui).ran {
             p.picked.send(NavigationPick::PrintSize);
         }
     });
@@ -1522,7 +1527,8 @@ mod tests {
     #[test]
     fn the_constrain_angle_button_shows_while_the_angle_is_not_0_and_resets_it() {
         let mut panel = settled_status_bar();
-        let buttons = |panel: &Panel| panel.read_out().into_iter().filter(|node| node.contains("Constrain Angle")).count();
+        // Only buttons count: the status node keeps the announcement of the reset for a moment.
+        let buttons = |panel: &Panel| panel.read_out().into_iter().filter(|node| node.contains("Button") && node.contains("Constrain Angle")).count();
         assert_eq!(buttons(&panel), 0, "an angle of 0 takes no room");
         for (angle, name) in [
             (15.0, "15\u{b0} Constrain Angle"),
@@ -1535,9 +1541,20 @@ mod tests {
             assert!(panel.shows_role(name, Role::BUTTON), "{angle}: {:?}", panel.read_out());
         }
         let document = panel.app().session.active().unwrap().doc.clone();
+        let resets_said = |panel: &mut Panel| panel.take_said().into_iter().filter(|said| said == "Constrain Angle set to 0\u{b0}.").count();
+        assert_eq!(resets_said(&mut panel), 0);
         panel.click_role("-22.5\u{b0} Constrain Angle", Role::BUTTON);
         panel.frame();
         assert_eq!(panel.app().session.prefs.constrain_angle, 0.0, "the click resets the angle");
+        assert_eq!(resets_said(&mut panel), 1, "a screen reader hears the reset once");
+        // The command, as a shortcut runs it, announces the reset too, and at 0 it has nothing to say.
+        for (angle, times) in [(30.0, 1), (0.0, 0)] {
+            panel.app().run("prefs.set", json!({"key": "constrainAngle", "value": angle})).unwrap();
+            panel.frame();
+            panel.app().run("view.resetConstrainAngle", json!({})).unwrap();
+            panel.frame();
+            assert_eq!(resets_said(&mut panel), times, "{angle}");
+        }
         assert_eq!(buttons(&panel), 0, "and the button leaves");
         assert_eq!(panel.app().session.active().unwrap().doc, document, "the document stays as it was");
     }
@@ -1559,6 +1576,11 @@ mod tests {
             let checked = |panel: &mut Panel| {
                 panel.click_role("Zoom Presets", Role::BUTTON);
                 assert!(panel.shows_role(ROW, Role::MENU_ITEM_CHECK_BOX), "the row is a check box");
+                let about = panel.description(ROW);
+                assert!(
+                    about.as_deref().is_some_and(|text| text.contains("96 screen points")),
+                    "the row says what a display without a size gets: {about:?}"
+                );
                 panel.toggled(ROW)
             };
             assert_eq!(checked(&mut panel), Some(craft::behavior::Mixed::Same(true)), "print size is on to start with");

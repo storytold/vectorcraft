@@ -8,7 +8,7 @@ use craft::ui::contract::{Bind, Entry, MemoProps, MemoView, Outbox, Props as _, 
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
 use craft::ui::pickers::Select;
-use craft::ui::runtime::env::{Label, LengthUnits};
+use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
 use craft::ui::text::NumberField;
 use egui::Ui;
 use serde_json::json;
@@ -294,7 +294,10 @@ fn preferences_body(p: &mut PreferencesProps<'_>, ui: &mut Ui) {
     });
     Field::new(tl!("Constrain Angle")).show(ui, |ui, _| {
         // The engine's own range for the preference, and the decimals its Preferences row commits.
-        let field = NumberField::new(tl!("Constrain Angle"), Bind::given(Some(p.angle))).unit("°").range(-360.0..=360.0).commit_decimals(1);
+        let field = NumberField::new(tl!("Constrain Angle"), Bind::given(Some(p.angle)))
+            .unit_kind(UnitKind::Degrees)
+            .range(-360.0..=360.0)
+            .commit_decimals(1);
         for event in field.show(ui).edit.events.iter() {
             p.picked.send(PreferencePick::Number("constrainAngle", event.clone()));
         }
@@ -564,8 +567,8 @@ pub(super) mod tests {
         assert_eq!(panel.app().session.prefs.scale_strokes, !scale);
     }
 
-    /// An angle typed in the Constrain Angle field sets the preference, a wrong one leaves it, and an angle set elsewhere
-    /// shows in the field. The Keyboard Increment beside it stays as it was.
+    /// An angle typed in the Constrain Angle field sets the preference, a sum of angles with degree signs too, a wrong one
+    /// leaves it, and an angle set elsewhere shows in the field. The Keyboard Increment beside it stays as it was.
     #[test]
     fn the_constrain_angle_field_sets_and_shows_the_preference() {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
@@ -578,6 +581,10 @@ pub(super) mod tests {
         assert_eq!(panel.app().session.prefs.constrain_angle, -22.5);
         panel.type_into("Constrain Angle", "abc");
         assert_eq!(panel.app().session.prefs.constrain_angle, -22.5, "text that is no angle changes nothing");
+        panel.type_into("Constrain Angle", "30\u{b0} + 15\u{b0}");
+        assert_eq!(panel.app().session.prefs.constrain_angle, 45.0, "each number of a sum can carry a degree sign");
+        panel.type_into("Constrain Angle", "10");
+        assert_eq!(panel.app().session.prefs.constrain_angle, 10.0);
         panel.app().run("prefs.set", json!({"key": "constrainAngle", "value": 45.0})).unwrap();
         panel.frame();
         panel.frame();

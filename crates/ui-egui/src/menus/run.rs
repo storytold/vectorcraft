@@ -1,5 +1,6 @@
 use craft::behavior::dock::Action;
 use craft::ui::canvas::{ViewCommands, ViewRequest};
+use craft::ui::contract::{Politeness, announce};
 use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 
 use super::invoke::open_menu_dialog;
@@ -650,6 +651,10 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "view.resetConstrainAngle" if app.session.prefs.constrain_angle == 0.0 => Ok(Value::Null),
         "view.resetConstrainAngle" => app.run("prefs.set", json!({"key": "constrainAngle", "value": 0.0})).map(|_| {
             crate::prefs_dialog::snapshot(app);
+            // The status bar's button leaves with the angle, so a live region tells a screen reader.
+            if let Some(ctx) = &app.ui_ctx {
+                announce(ctx, tl!("Constrain Angle set to 0°."), Politeness::Polite);
+            }
             Value::Null
         }),
         "window.control" => flag(&mut app.ui.control_bar),
