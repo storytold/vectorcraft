@@ -2557,32 +2557,39 @@ fn a_group_fill_in_a_pattern_tile_is_written() {
 }
 
 /// A pattern fill written as its tiles (its pattern can't be defined) that would place more tiles than
-/// a fill places is written as the shape filled gray, as a pattern that isn't found is, instead of
-/// as nothing.
+/// a fill places is written as the shape in the color of its art, with that art's opacity and blend
+/// mode, and gray when the art gives no color.
 #[test]
-fn a_pattern_fill_of_too_many_tiles_is_written_gray() {
-    let mut doc = Document::new(1200.0, 1200.0);
-    let layer = doc.layers[0].id;
-    let dot = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 0.5, 0.5)), Appearance::basic(solid(Color::BLACK), Paint::None, 0.0));
-    let tiny = vectorcraft_doc::PatternDef {
-        tile: Rect::new(0.0, 0.0, 1.0, 1.0),
-        tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
-        ..vectorcraft_doc::PatternDef::new("Tiny", vec![Arc::new(dot)])
-    };
-    doc.patterns.push(tiny);
-    let filled = Node::path(
-        doc.alloc_id(),
-        shapes::rectangle(Rect::new(100.0, 100.0, 1100.0, 1100.0)),
-        Appearance::basic(Paint::Pattern { pattern: "Tiny".into(), xf: Affine::IDENTITY }, Paint::None, 0.0),
-    );
-    doc.insert(Some(layer), usize::MAX, filled).unwrap();
-    let back = as_tiles(|| read_back(&doc));
-    let mut all = vec![];
-    paths(back.layers[0].children().unwrap(), &mut all);
-    let gray = paint(&solid(Color::gray(0.5)));
-    assert!(all.iter().any(|p| p.appearance.items.iter().any(|i| paint(i.paint()) == gray)), "{}", all.len());
-    let out = as_tiles(|| export_ai_editing(&doc, &opts()).unwrap());
-    assert!(out.warnings.iter().any(|w| w == writer::PATTERN_TILES), "{:?}", out.warnings);
+fn a_pattern_fill_of_too_many_tiles_is_written_as_one_color() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    for (fill, color) in [(solid(red), red), (vectorcraft_doc::pattern::pattern_paint("Other"), Color::gray(0.5))] {
+        let mut doc = Document::new(1200.0, 1200.0);
+        let layer = doc.layers[0].id;
+        let mut dot = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 0.5, 0.5)), Appearance::basic(fill, Paint::None, 0.0));
+        (dot.opacity, dot.blend) = (0.4, BlendMode::Multiply);
+        let tiny = vectorcraft_doc::PatternDef {
+            tile: Rect::new(0.0, 0.0, 1.0, 1.0),
+            tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
+            ..vectorcraft_doc::PatternDef::new("Tiny", vec![Arc::new(dot)])
+        };
+        doc.patterns.push(tiny);
+        let filled = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(100.0, 100.0, 1100.0, 1100.0)),
+            Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Tiny"), Paint::None, 0.0),
+        );
+        doc.insert(Some(layer), usize::MAX, filled).unwrap();
+        let back = as_tiles(|| read_back(&doc));
+        let mut all = vec![];
+        paths(back.layers[0].children().unwrap(), &mut all);
+        let shape = all.iter().find(|p| p.appearance.items.iter().any(|i| paint(i.paint()) == paint(&solid(color))));
+        let shape = shape.unwrap_or_else(|| panic!("{color:?}: no such shape in {}", all.len()));
+        // The gray stands for art that isn't looked at, so it has none of its transparency.
+        let look = if color == red { (0.4, BlendMode::Multiply) } else { (1.0, BlendMode::Normal) };
+        assert!((shape.opacity - look.0).abs() < 0.01 && shape.blend == look.1, "{color:?}: {} {:?}", shape.opacity, shape.blend);
+        let out = as_tiles(|| export_ai_editing(&doc, &opts()).unwrap());
+        assert!(out.warnings.iter().any(|w| w == writer::PATTERN_TILES), "{:?}", out.warnings);
+    }
 }
 
 /// A pattern fill written as its tiles whose art lies far from its tile (as images in the tiles of
@@ -5231,6 +5238,40 @@ fn an_image_in_a_pattern_tile_reads_back_in_its_tile() {
     for p in [craft_geom::Point::ZERO, craft_geom::Point::new(3.0, 0.0), craft_geom::Point::new(0.0, 2.0)] {
         assert!((got * p - xf * p).hypot() < 1e-6, "pixel {p:?}: {:?}, want {:?}", got * p, xf * p);
     }
+}
+
+/// An image in the tile of a pattern that another pattern's tile is filled with is written where each
+/// of the inner tiles is placed, by the inner paint's transform and the tile's offset.
+#[test]
+fn an_image_in_a_nested_patterns_tile_is_placed_with_its_tile() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let xf = Affine::translate((33.0, 0.0)) * Affine::scale(5.0);
+    let pic = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), xf, None);
+    let mut inner = vectorcraft_doc::PatternDef::new("Pic", vec![Arc::new(pic)]);
+    inner.tile = Rect::new(33.0, 0.0, 53.0, 20.0);
+    let half = Affine::scale(0.5);
+    let fill = vec![AppearanceItem::Fill(FillLayer::new(Paint::Pattern { pattern: "Pic".into(), xf: half }))];
+    let filled = painted(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 10.0)), fill);
+    let mut outer = vectorcraft_doc::PatternDef::new("Outer", vec![Arc::new(filled)]);
+    outer.tile = Rect::new(0.0, 0.0, 20.0, 10.0);
+    doc.patterns.extend([inner, outer]);
+    let fill = vec![AppearanceItem::Fill(FillLayer::new(vectorcraft_doc::pattern::pattern_paint("Outer")))];
+    let n = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 160.0, 80.0)), fill);
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let back = read_back(&doc);
+    let mut corners = vec![];
+    for art in &back.pattern("Outer").expect("the outer pattern is defined").art {
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+            if let NodeKind::Image(im) = &n.kind {
+                let r = im.xf.transform_rect_bbox(Rect::new(0.0, 0.0, 3.0, 2.0));
+                corners.push([r.x0, r.y0, r.x1, r.y1].map(|v| (v * 100.0).round() as i64));
+            }
+        });
+    }
+    corners.sort_unstable();
+    // Two inner tiles of 10 x 10 pt, each with the 15 x 10 pt image at half its size, in 1/100 pt.
+    assert_eq!(corners, [[0, 0, 750, 500], [1000, 0, 1750, 500]]);
 }
 
 /// @yoriswind's check from #10321: both matrices `.ai` save writes for an image in a pattern's tile

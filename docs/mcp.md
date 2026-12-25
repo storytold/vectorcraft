@@ -13420,7 +13420,8 @@ and `layerRows`, the rows highlighted in the panel.
   recorded. When the isolated Live Paint group was drawn in another isolated Live Paint group, leaving both does this
   for each group, innermost first, one undo step each, so the inner group joins the outer one. Face and Edge are the names of a Live Paint group's faces and edges: `layer.setProps` and
   `object.setProps` return an error when they would give either name to another path directly in the group, and a
-  path pasted directly into the group under either name loses its name.
+  path pasted directly into the group under either name loses its name. A Live Paint group given another name, or
+  none, stays a Live Paint group.
 - **Dialogs and panel state** (control channel and the app's MCP): `ui.layerOptions {ids?}` and `ui.newLayer
   {sublayer?}` open Layer Options (dialog `ui.layerOptions`: name, color, template, locked, visible, printable, preview,
   dimImages, dimPercent; for existing rows, unchanged approval adds no undo step; an edit is one undo step.
@@ -17176,8 +17177,8 @@ the user opens or places embedded in the app, or that `file.place` run in the ap
 `disableAutoAddDelete` (off by default): on, the Pen no longer adds or deletes an anchor when a click lands on a
 segment or an anchor of a selected path.
 `regularWidthTabTitles` (Preferences › User Interface › Document Tabs › Regular-Width Tab Titles, off by default).
-On builds that embed the condensed tab-title face from craft-fonts, turn on this setting to draw standard-size tab
-titles in the semibold label face and widen the tabs to fit. It applies when Large Tabs (`largeTabs`) is off.
+On builds that embed the condensed tab-title face from craft-fonts, turn on this setting to draw document tab
+titles in the semibold label face and widen the tabs to fit. Large Tabs (`largeTabs`) follow it too.
 Web builds and desktop builds without the face already use the semibold label face and hide the Preferences row.
 There `prefs.set` still stores the value without changing tab titles. Its reply adds `warnings: [<message>]` beside
 the values whenever `regularWidthTabTitles` is among the keys set. `prefs.list` adds the same array to that preference's
@@ -18173,6 +18174,21 @@ with an `index` it closes the document and all its views. `window.nextDocument` 
 through the views in tab order and add `view` to their reply for a document with more than one view. `ui.inspect`
 reports `windows` (every window as `[document index, view number]`, in tab order), `currentWindow` and each pane's
 `view`. Views are not saved.
+`window.applicationFrame {on}` (Window › Application Frame, in the macOS desktop app) with `on: false` leaves the bars
+and the docked panels at the edges of the screen, shows the desktop between them and puts each document in a floating
+window of its own. Clicks between the bars go to what is behind them, and with no document open the desktop stays in
+view instead of Home. The bars and docked panels are hidden while another app is active; the document windows stay.
+`on: true` makes one window of it again, and the documents that floated for it go back under their tabs. Without `on`
+it toggles. A full screen mode shows the window until the mode ends; each document is then in its own window again, at the
+zoom it had there. A document that floated before the frame went off fits its window again after Presentation Mode
+showed it, as it does with the frame on. The macOS Window › Zoom fills the room between the bars with a document window,
+a document window let go of under the bars comes out from under them, and Window › Minimize takes the current document's
+window.
+While the frame is off, `window.arrange.tile` and `window.arrange.consolidateAllWindows` fail.
+`window.applicationBar {on}` (Window › Application Bar) shows or hides the bar at the top while the frame is off, and
+fails while it is on. A full screen mode does not use this setting until the mode ends. Each command returns its saved
+setting, and both are saved with the preferences. On other platforms, and when the app draws its window with OpenGL,
+both fail and the Window menu does not list them.
 `window.documentBar {}` (desktop app, Window › Document Bar) shows or hides the Document Bar, a bar of artboard and zoom
 controls in larger targets at the bottom of the window, and returns the new setting. Each workspace keeps its own: until
 the command sets it, the bar is on in Touch and in the workspaces saved from it, and off in the others. The bar is
@@ -19163,17 +19179,22 @@ where the rectangle is the only art. When Rasterize is on a fill or stroke, anot
 on the same object, or its own grid exceeds the size limits, Expand Appearance renders the appearance and
 finishes the resulting image with Document Raster Effects Settings. A coarser grid can retain partial alpha in
 dark pixels before the document's color model and background are applied.
-When only Transform effects follow a path's or compound path's own Rasterize and they make copies, with Random on
-or off, each copy carries the image, copies of copies included, for up to 1,001 places in all with the original.
-Past that, or where the path is drawn through other art (for example, with a 3D effect or Vector Halftone),
-Rasterize makes one image of all the copies. Where each copy carries the image, Expand Appearance makes a group
-with the image in each place if Rasterize is the object's only visible raster effect and the image is within the
-size limits above. The group leaves out a copy that a Transform flattens to a line or a point, such as with
-`scaleH: 0`; when one place is left, the result is that place's image, without a group around it. With
-`clippingMask`, the image in each place is in a clip group of its own with the art's outline, also when one place
-is left. An image that keeps spot inks is a group of images in each place, as described above; with
-`clippingMask`, each image in that group has its own clip group. A path whose Transform effects can't make all
-the copies they ask for stays as it is ([Expand Appearance](#expand-appearance)).
+When only Transform effects follow Rasterize in the object's effects of a path, a compound path, type or an image,
+they move the image that Rasterize makes of the art before them. When they make copies, with Random on or off, each
+copy carries the image, copies of copies included, for up to 1,001 places in all with the original. Past that, or
+where the object is drawn through other art (for example, with a 3D effect or Vector Halftone), Rasterize makes one
+image of the moved art and all its copies. The same holds where an earlier Transform makes copies that carry the
+raster effects listed before it (for example, Drop Shadow, Transform with copies, Rasterize, Transform), for type and
+images in perspective, and for type whose frame has effects, a brush, transparency, more than one fill or stroke, or
+a hidden one. The Transform effects turn and scale type about the box of its letters and its painted frame, without
+its inline graphics.
+Where each copy carries the image, Expand Appearance makes a group with the image in each place if Rasterize is the
+object's only visible raster effect and the image is within the size limits above. The group leaves out a copy that a
+Transform flattens to a line or a point, such as with `scaleH: 0`; when one place is left, the result is that
+place's image, without a group around it. With `clippingMask`, the image in each place is in a clip group of its own
+with the art's outline, also when one place is left. An image that keeps spot inks is a group of images in each
+place, as described above; with `clippingMask`, each image in that group has its own clip group. An object whose
+Transform effects can't make all the copies they ask for stays as it is ([Expand Appearance](#expand-appearance)).
 When only raster effects follow those Transform effects, such as a Drop Shadow, a blur or another Rasterize, they
 paint around the placed images, each on its own pixel grid. Such a list can draw the image up to 4,004 times: once
 in each place, and again in each place for every raster effect after the Transform effects. Past that, Rasterize
@@ -19711,8 +19732,10 @@ password?, editingData?}` (the page's objects; with `editingData: true` the data
 object of its editing data comes in as `document.open` reads it, each layer's objects in stacking order and a hidden
 layer's objects hidden, or the page's objects when `document.open` would not use that copy; a `.ai` saved without PDF
 compatibility comes in from its editing data the same way with or without `editingData`), `clipboard.importEps
-{dataBase64}` (an EPS or other PostScript picture's objects, as `document.open` reads one, a hidden layer's objects
-hidden), `clipboard.importImage {dataBase64, mime?}` (an embedded image at 100% of its physical size) or
+{dataBase64}` (the objects of an EPS or other PostScript picture, or of a legacy `.ai` program, as `document.open`
+reads one, a hidden layer's objects hidden, without paths of one point that paint nothing; the reply has
+`preview: true` when only the file's preview picture could be read), `clipboard.importFreeHand {dataBase64}` (the objects of a FreeHand drawing: FreeHand clipboard data or a file),
+`clipboard.importImage {dataBase64, mime?}` (an embedded image at 100% of its physical size) or
 `clipboard.importText {text, table?}` (point text in the default type style; cells copied from a spreadsheet,
 tab-separated rows with the same number of cells, become a group `Table` of point type per cell over 0.5 pt
 `Gridlines`, unless `table: false`), each centred on `center`
@@ -19724,14 +19747,28 @@ older. An import in a script counts from when the script ends. `edit.paste` whil
 takes the import's text, or nothing when it is not all type; the paste keys there, and in text fields, paste the system
 clipboard's text. The desktop app also loads what other apps copied itself: Copy and
 Cut publish the formats to the system clipboard, and a Paste outside text editing first reads what another app
-copied (SVG, then PDF, EPS, EMF, text, then a bitmap; SVG markup in text counts as SVG; text that
-`clipboard.importText` pastes as a table of two or more rows is taken in place of the PDF, EPS or EMF beside it, and one
+copied (FreeHand clipboard data, then SVG, PDF, EPS, EMF, legacy `.ai` paths, text, then a bitmap; SVG markup in text
+counts as SVG; text that
+`clipboard.importText` pastes as a table of two or more rows is taken in place of the PDF, EPS or EMF beside it, unless
+FreeHand clipboard data is there too, and one
 row of cells leaves the picture; when the text is such a table and another app may have copied between the reads of the
 picture and the text, Paste reads both again and takes the table only when a PDF, EPS or EMF is still beside the same
 text). Otherwise Paste keeps the picture it read first, except after a copy that can't be decoded. Then Paste asks for the
-formats again and a worker reads the picture last: when the text was such a table, an SVG from a later copy pastes, and a
+formats again and a worker reads the picture last: when the text was such a table, an SVG, FreeHand clipboard data or
+legacy paths from a later copy paste, and a
 PDF, EPS or EMF from one fails the paste, unless the same table text is still beside it, which pastes as the table.
-A background thread makes the
+FreeHand clipboard data, EPS or legacy paths that can't be read give way to the formats after them. After
+FreeHand clipboard data that can't be read, the legacy paths come before the EPS. An EPS that gives only its preview
+picture gives way to an EMF or legacy paths, and pastes when neither can be read. When another app copies something
+else while Paste looks for the next format, Paste changes nothing and fails with "the system clipboard changed. Try
+pasting again.". When a picture pastes because the
+vector formats beside it can't be read, the status bar shows "Pasted as a picture: the copied vector art couldn't be
+read". When the reader of FreeHand clipboard data, an EPS or legacy paths left out or simplified something, the status bar
+shows the first note and how many there are, and hovering the message lists them. Copied files don't give way to one
+another: Paste takes the first one that is art, or reports why it can't be read. It skips a file of more than 64 MiB, and
+Paste in the app's window takes the first vector file ahead of an earlier bitmap file. An EPS with neither readable PostScript nor a preview, with no other readable vector format beside it, pastes
+nothing and reports why. FreeHand clipboard data is asked for by the Windows format names `FreeHand 8.0`, `FreeHand 9.0`,
+`FreeHand 10.0`, `FreeHand 11.0` and `FreeHand MX`. A background thread makes the
 formats and they are published when they are ready. While that thread has a save, an export, a print or a recovery
 copy to finish, Copy and Cut make and publish them at once. When another Copy or Cut, or a copy of text in
 VectorCraft, comes first, they are dropped. Pasting what VectorCraft copied keeps the lossless internal clipboard,
