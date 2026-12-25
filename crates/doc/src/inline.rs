@@ -213,12 +213,7 @@ impl Document {
         let mut unused = vec![];
         let graph = InlineGraph::of(self);
         let measured = Measured::default();
-        for &i in &graph.order {
-            let mut art = self.symbols[i].art.clone();
-            if resolve_tree(&mut art, &|n| measured.get(n, || graph.bounds(self, n)), layout, &mut unused) {
-                self.symbols[i].art = art;
-            }
-        }
+        self.resolve_symbols_in(&graph, &measured, layout);
         for i in 0..self.layers.len() {
             let mut layer = self.layers[i].clone();
             if resolve_tree(&mut layer, &|n| measured.get(n, || graph.bounds(self, n)), layout, &mut out) {
@@ -240,6 +235,25 @@ impl Document {
             }
         }
         InlinePass { changed: out, measured: InlineMeasured(measured.0.into_inner()), partial: false }
+    }
+
+    /// The first part of [`Self::resolve_inline_art_with`], for a caller that only measures symbols:
+    /// resolve the inline graphics of the type in the art of the symbols alone, each symbol
+    /// after the ones its art depends on. The type in the layers, graph designs and pattern tiles
+    /// stays as it is.
+    pub fn resolve_symbols_inline_art_with(&mut self, layout: &mut dyn FnMut(&mut TextObject)) {
+        self.resolve_symbols_in(&InlineGraph::of(self), &Measured::default(), layout);
+    }
+
+    /// Resolve the type in the art of the symbols in the order of `graph`, this document's, adding
+    /// the bounds measured to `measured`.
+    fn resolve_symbols_in(&mut self, graph: &InlineGraph, measured: &Measured, layout: &mut dyn FnMut(&mut TextObject)) {
+        for &i in &graph.order {
+            let mut art = self.symbols[i].art.clone();
+            if resolve_tree(&mut art, &|n| measured.get(n, || graph.bounds(self, n)), layout, &mut vec![]) {
+                self.symbols[i].art = art;
+            }
+        }
     }
 
     /// Whether the type in this document's layer trees that are the same nodes as `last`'s already
