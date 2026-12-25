@@ -3506,3 +3506,33 @@ fn multipage_pdf_import_recenters_drawing_area() {
         assert!(doc.artboard_fits_drawing_area(a.rect), "imported page {i} {:?} must fit inside {:?}", a.rect, doc.drawing_area());
     }
 }
+
+/// Converting an infinite canvas with far-apart artboards back to standard recenters the drawing area.
+#[test]
+fn infinite_to_standard_canvas_recenters_drawing_area() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 600, "canvas": "infinite"})).unwrap();
+    s.execute("artboard.new", &json!({"x": 30_000.0, "y": 0.0, "width": 800.0, "height": 600.0})).unwrap();
+    s.execute("document.setup", &json!({"canvas": "standard"})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.is_large_canvas());
+    assert_eq!(doc.canvas_center, Some(doc.artboards_center()));
+    for (i, a) in doc.artboards.iter().enumerate() {
+        assert!(doc.artboard_fits_drawing_area(a.rect), "artboard {i} {:?} must fit inside {:?}", a.rect, doc.drawing_area());
+    }
+}
+
+/// `edit.undo` after a refused drag preview cancels the rejected interaction and undoes the earlier step.
+#[test]
+fn undo_succeeds_after_refused_drag_preview() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 100.0, "y": 100.0, "width": 50.0, "height": 50.0})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    s.execute("object.move", &json!({"dx": 20.0, "dy": 0.0})).unwrap();
+    s.begin_interaction("Move").unwrap();
+    assert!(s.preview("object.move", &json!({"dx": 25_000.0, "dy": 0.0})).is_err());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, before);
+}

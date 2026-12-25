@@ -142,6 +142,9 @@ fn setup(s: &mut Session, p: &Value) -> Result<Value> {
             d.setup = new;
             d.units = units;
             d.canvas = canvas;
+            if to_standard {
+                d.recenter_canvas();
+            }
             if scripts_changed {
                 // On a canvas that becomes infinite, Auto Size frames reach as far as it does. One that
                 // becomes standard keeps the infinite limit, so the check below sees what ends past its own.
