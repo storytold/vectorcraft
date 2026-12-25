@@ -667,39 +667,52 @@ const MIN_WIDTH_PIXELS: f64 = 2.0;
 
 /// The variable-width stroke of an object compared with its drawn look, or the stroke of type with
 /// dashes aligned to corners: the differences are weighed against the pixels where it shows, so the
-/// object's other paints, over it or under it, don't hide widths or dashes unlike the look's.
+/// object's other paints, over it or under it, don't hide widths or dashes unlike the look's. A group
+/// with drawn looks put back in it is weighed against those looks the same way
+/// (`read::member_looks`): then they are what `with` has and `without` doesn't paint, under the
+/// group's effects, and `least` is infinite.
 pub(super) struct WeighedStroke {
-    /// The object, shown, with its fills and strokes, this stroke without arrowheads and at half its
+    /// The object, shown, with its fills and strokes and only the effects of its own that reshape it,
+    /// so that the stroke is where they draw it, this stroke without arrowheads and at half its
     /// opacity, so that one too faint for its edges to be compared doesn't show.
-    with: Node,
-    /// The same without this stroke.
-    without: Node,
+    pub(super) with: Node,
+    /// The same with this stroke at no opacity.
+    pub(super) without: Node,
     /// The shortest length of the stroke that must show: its width where it is widest and, when its
     /// dashes are what is compared, its shortest dash and gap ([`shortest_dash`]).
-    least: f64,
+    pub(super) least: f64,
 }
 
 impl WeighedStroke {
-    /// Item `at` of `appearance`, a stroke, on `object` under the object effects `effects`, or
-    /// `None` when `least`, scaled as the Transforms of the stroke and of `appearance` scale it, would
-    /// not show even with nothing past the object in the comparison ([`Self::shows_at`]).
-    pub(super) fn new(object: &Node, appearance: &Appearance, at: usize, effects: Vec<Effect>, least: f64) -> Option<Self> {
+    /// Item `at` of `appearance`, a stroke, on `object`, or `None` when `least`, scaled as the
+    /// Transforms of the stroke and of `appearance` scale it, would not show even with nothing past
+    /// the object in the comparison ([`Self::shows_at`]).
+    pub(super) fn new(object: &Node, appearance: &Appearance, at: usize, least: f64) -> Option<Self> {
         let AppearanceItem::Stroke(stroke) = appearance.items.get(at)? else { return None };
         let least = least * strokes_scale(stroke.effects.iter().chain(&appearance.effects));
+        // Effects that reshape the object stay: one that makes it smaller leaves fewer pixels to weigh
+        // the differences against. A glow or shadow doesn't: its pixels aren't the stroke's. Without
+        // the raster effects, the Transform effects keep the reference points they have with them.
+        let mut pinned = object.clone();
+        pinned.appearance = appearance.clone().into();
+        vectorcraft_effects::pin_transforms(&mut pinned);
+        let effects: Vec<Effect> = pinned.appearance.effects.iter().filter(|e| vectorcraft_effects::is_geometry(&e.id)).cloned().collect();
         // Its arrowheads don't take its widths or dashes. At half its opacity, it shows only where
-        // the comparison also tells a pixel it half covers from one it leaves.
-        let painted = |shown: bool| {
+        // the comparison also tells a pixel it half covers from one it leaves. At none it is still
+        // there for an effect that outlines the object's stroke, which gives the other paints one
+        // shape with and without it.
+        let painted = |share: f32| {
             let mut appearance = Appearance { effects: effects.clone(), ..appearance.clone() };
             if let Some(AppearanceItem::Stroke(s)) = appearance.items.get_mut(at) {
-                (s.start_arrow, s.end_arrow, s.visible) = (None, None, shown);
-                s.opacity /= 2.0;
+                (s.start_arrow, s.end_arrow) = (None, None);
+                s.opacity *= share;
             }
             let mut node = object.clone();
             node.appearance = appearance.into();
             (node.visible, node.opacity, node.blend) = (true, 1.0, BlendMode::Normal);
             node
         };
-        let stroke = Self { with: painted(true), without: painted(false), least };
+        let stroke = Self { with: painted(0.5), without: painted(0.0), least };
         let scale = compare_scale(stroke.with.visual_bounds()?);
         stroke.shows_at(scale).then_some(stroke)
     }
@@ -743,12 +756,7 @@ fn dashed_stroke(text: &Node, appearance: &Appearance) -> Option<WeighedStroke> 
     });
     let (Some((at, s)), None) = (aligned.next(), aligned.next()) else { return None };
     let width = s.width * s.profile.as_ref().map_or(1.0, |p| p.widest());
-    // Without the raster effects, the Transform effects keep the reference points they have with them.
-    let mut pinned = text.clone();
-    pinned.appearance = appearance.clone().into();
-    vectorcraft_effects::pin_transforms(&mut pinned);
-    let effects = pinned.appearance.effects.iter().filter(|e| vectorcraft_effects::is_geometry(&e.id)).cloned().collect();
-    WeighedStroke::new(text, appearance, at, effects, width.min(shortest_dash(s)))
+    WeighedStroke::new(text, appearance, at, width.min(shortest_dash(s)))
 }
 
 /// How much the Transforms among `effects`, in order, scale a stroke's width and dashes: the mean
@@ -1231,19 +1239,22 @@ impl WarpedType {
     /// budget has no check left for) with that look: `made` gives the text object a slot became, and
     /// the object that is all the slot became, that text object or a group of its painted frame and
     /// it. The look draws the frame too, so it is compared with the group and takes the group's
-    /// place. A text object in `threaded` stays type, since the frames of a thread share one story.
-    /// The look takes the opacity mask of what it replaces. A replaced object's box goes back into the
-    /// comparisons with the page (out of `restyled`), and only what `doc` shows counts against the
-    /// share of the budget of each page it is on. Text objects in the art of opacity masks are settled
-    /// the same way, in the order they were read among the others and within the same budget: those in
-    /// the masks of `doc`'s layers, and those in the masks of the art kept `aside`, which can take its
-    /// place in `doc` again (each with how deep it would be). There a look that would nest past the
-    /// depth limit, which would take the whole mask out, doesn't take the type's place, and nowhere
-    /// does a look take the place of type that clips its group where it would clip elsewhere than the
-    /// letters or lose paint there: one that draws more than the letters, as the type's frame
-    /// ([`draws_letters_alone`]), or one that is or holds anything but painted paths and compound paths
-    /// in plain groups, as an image ([`clips_as_painted`]). Returns how many were replaced, and how many
-    /// stay type for one of those reasons.
+    /// place, except where the text object in the group has an opacity mask of its own, which doesn't
+    /// mask the frame: there the look takes the place of the text object alone. The file writes the
+    /// opacity mask of what the look replaces on that and not on the look, so the two are compared
+    /// without it, and a look without a mask, on it or in it, takes it with the place. A text object in `threaded` stays type, since the frames of a thread share one
+    /// story. A replaced object's box goes back into the comparisons with the page (out of
+    /// `restyled`), and only what `doc` shows counts against the share of the budget of each page it
+    /// is on. Text objects in the art of opacity masks are settled the same way, in the order they were
+    /// read among the others and within the same budget: those in the masks of `doc`'s layers, and
+    /// those in the masks of the art kept `aside`, which can take its place in `doc` again (each with
+    /// how deep it would be). There a look that would nest past the depth limit, which would take the
+    /// whole mask out, doesn't take the type's place, and nowhere does a look take the place of type
+    /// that clips its group where it would clip elsewhere than the letters or lose paint there: one
+    /// that draws more than the letters, as the type's frame ([`draws_letters_alone`]), or one that is
+    /// or holds anything but painted paths and compound paths in plain groups, as an image
+    /// ([`clips_as_painted`]). Returns how many were replaced, and how many stay type for one of those
+    /// reasons.
     pub(crate) fn settle_with(
         self,
         doc: &mut Document,
@@ -1258,6 +1269,10 @@ impl WarpedType {
         let looks: Vec<([NodeId; 2], WarpedLook)> = looks
             .into_iter()
             .filter_map(|w| made(w.slot).filter(|(text, _)| !threaded.contains(text)).map(|(text, whole)| ([text, whole], w)))
+            .map(|([text, whole], w)| {
+                let own_mask = text != whole && doc.node(text).is_some_and(|n| n.extras().mask.is_some());
+                ([text, if own_mask { text } else { whole }], w)
+            })
             .collect();
         // What isn't among the layers' objects is in masks.
         let on_layers = doc.index_paths(looks.iter().map(|([_, id], _)| *id));
@@ -1278,27 +1293,29 @@ impl WarpedType {
             // The look would clip its group elsewhere than the letters do, or lose paint there.
             let clips_apart = clips && !(draws_letters_alone(text) && clips_as_painted(&look, 0));
             let name = text.name.clone();
-            if let Some(mask) = &whole.extras().mask {
-                look.extras_mut().mask = Some(mask.clone());
-            }
+            let mut look_masked = false;
+            look.walk(&mut |n| look_masked |= n.extras().mask.is_some());
+            let mask = whole.extras().mask.clone().filter(|_| !look_masked);
             let mut alike = false;
             if checks > 0 {
                 checks -= 1;
                 let layer = doc.alloc_id();
                 let shared = Shared { patterns: &doc.patterns, images: &doc.images };
                 let (mut shown, mut plain) = (whole.clone(), look.clone());
+                // The mask would be on either, so what it covers is compared too.
+                if mask.is_some() {
+                    shown.extras_mut().mask = None;
+                }
                 (shown.visible, shown.opacity) = (true, 1.0);
                 (plain.visible, plain.opacity) = (true, 1.0);
-                // The mask is on either, so what it covers is compared too.
-                if let Some(e) = shown.extras_if_any().filter(|e| e.mask.is_some()) {
-                    e.mask = None;
-                    plain.extras_mut().mask = None;
-                }
                 let on: &[Rect] = if shows { &pages } else { &[] };
                 alike = warped_alike(&shown, &plain, None, layer, &shared, on, &mut spent);
             }
             if alike {
                 continue;
+            }
+            if mask.is_some() {
+                look.extras_mut().mask = mask;
             }
             if clips_apart || in_mask && !fits(&look, depth) {
                 kept += 1;
