@@ -759,11 +759,9 @@ fn rasterizes(s: &mut Session, id: NodeId, case: &str) {
 /// too, or a path has one that stops short. The object rasterizes once the effect is hidden.
 #[test]
 fn rasterize_refuses_each_kind_of_object_with_an_incomplete_effect() {
-    // The only copy is out of reach, so the path is drawn alone and its image stays small.
-    let copy = copies_out_of_reach(json!({"copies": 1, "moveH": 2_000_000_000}));
     for (kind, effect) in [
         ("path", missing_plugin()),
-        ("path", copy),
+        ("path", copies_out_of_reach(json!({}))),
         ("compound path", missing_plugin()),
         ("group", missing_plugin()),
         ("type", missing_plugin()),
@@ -773,9 +771,11 @@ fn rasterize_refuses_each_kind_of_object_with_an_incomplete_effect() {
         let mut s = session();
         let id = object(&mut s, kind);
         add_effect(&mut s, id, effect);
-        refuses(&mut s, RASTERIZE, json!({"ids": [id.0], "ppi": 72}), RASTERIZE_ERROR, &case);
+        // Only the artboard's part, as an image of all the copies would be too large.
+        let area = [0, 0, 200, 200];
+        refuses(&mut s, RASTERIZE, json!({"ids": [id.0], "ppi": 72, "clipBounds": area}), RASTERIZE_ERROR, &case);
         select(&mut s, &[id]);
-        refuses(&mut s, RASTERIZE, json!({"ppi": 72}), RASTERIZE_ERROR, &case);
+        refuses(&mut s, RASTERIZE, json!({"ppi": 72, "clipBounds": area}), RASTERIZE_ERROR, &case);
 
         edit(&mut s, id, |n| n.appearance.effects.last_mut().unwrap().visible = false);
         rasterizes(&mut s, id, &case);
