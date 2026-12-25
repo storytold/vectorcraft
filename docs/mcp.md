@@ -4712,7 +4712,7 @@ and `radial` in `shape.polarGrid` (the four grid counts must also be whole numbe
 `` `rows` must be a whole number of at least 0, not 2.5 ``); `size` and the `width`, `height` and `fitMinPercent` of `area` in `text.create`;
 `size` and `fitMinPercent` in `text.createInPath`; `start`, `end`, `size`, `tracking`,
 `baselineShift`, `hScale`, `vScale`, `rotation` and `strokeWidth` in `text.setRangeStyle`; `strokeWidth` in `text.setStyle`; `start` and `end` in
-`text.editRange` and `text.getRange`; `at` in `text.startList`; `start`, `hScale`, `vScale` and `rotation` in `text.touchType`; `start` in
+`text.editRange`, `text.paste` and `text.getRange`; `at` in `text.startList`; `start`, `hScale`, `vScale` and `rotation` in `text.touchType`; `start` in
 `text.glyphAlternates` and `text.setGlyphAlternate`; `by`, `start` and
 `end` in `type.step`; `by` in `type.size.increase` and `type.size.decrease`; `size` in `type.ruby`; `width`, `height`
 and `fitMinPercent` in `text.areaOptions`; `x` and `y` in `symbol.place`; `radius`, `density` and `scale` in
@@ -4758,10 +4758,10 @@ that is not a string, and `text.createInPath` a `mode` or `text` that is not a s
 they were, also when the call gives another param it could apply. An explicit null is refused; omit the key to keep its default.
 
 A byte offset must be a whole number of at least 0. `at` in `text.startList`, and `start` and `end` in
-`text.editRange`, `text.getRange` and `text.setRangeStyle`, `start` in `text.touchType`, `text.glyphAlternates` and
+`text.editRange`, `text.paste`, `text.getRange` and `text.setRangeStyle`, `start` in `text.touchType`, `text.glyphAlternates` and
 `text.setGlyphAlternate`, and `start` and `end` in `type.step` and `addon.type.textTweaker` given an `id`,
 refuse a negative or fractional number with
-`` `at` must be a whole number ``, naming the key, and change nothing. `2.0` is read as `2`, and a null as the key left out.
+`` `at` must be a whole number ``, naming the key, and change nothing. `2.0` is read as `2`. A null is refused too: leave the key out for its default.
 `start` and `end` in `type.changeCase` must fall between characters: an offset inside a character is refused with
 `` `start` and `end` must not fall inside a character ``, and the text and the undo history stay as they were.
 Ruby stays over the same characters when the new case takes more or fewer bytes.
@@ -5410,7 +5410,8 @@ through `$`:
   documents follow from the one active most recently to the one active longest ago, and a change a script
   makes to a document in the back does not move it in the list; page items are listed with the objects inside groups and compound paths after their group and without layers and ruler guides (the layers
   paragraph below gives the order of a layer's, a group's and a compound path's lists). A document's
-  `selection`, and `app.selection` while a document is open, is an empty list when nothing is selected. Script coordinates
+  `selection`, and `app.selection` while a document is open, is an empty list when nothing is selected, and a text
+  range while text is selected. Script coordinates
   are points with Y up from the bottom-left corner of the first artboard, or, with
   `CoordinateSystem.ARTBOARDCOORDINATESYSTEM`, Y down from the top-left corner of the active artboard. `typename`
   is `TextFrame` for type, and `BlendItem`, `EnvelopeItem`, `RepeatItem`, `PlacedDocumentItem` and `IntertwineItem`
@@ -5450,7 +5451,7 @@ through `$`:
   the page's axes, so a rotated object then reads back the size that was set. `index` and `getByName` throw
   `Not found`; and
   `app.activeDocument` with no document open throws `No active document`. `Document.selection` takes one page item,
-  a list of at most 10,000, `null` or `[]`. Any other value, `undefined` included (such as an index past the end
+  a list of at most 10,000, `null`, `[]`, or a text range of the document, which is selected as its `select()` does. Any other value, `undefined` included (such as an index past the end
   of `pageItems`), throws a `TypeError`, and an object that cannot be selected throws `Cannot select`, each with
   nothing changed. While View › Guides › Lock Guides is on, a path made into a guide cannot be selected this way or
   with `selected`. Assigning a page item's `selected` leaves the direct-selected anchors and segments of the other
@@ -5756,7 +5757,7 @@ through `$`:
 - `app.copy()`, `app.cut()` and `app.paste()` (https://ai-scripting.docsforadobe.dev/jsobjref/Application/) run
   `edit.copy`, `edit.cut` and `edit.paste` on the active document inside the run's transaction. With nothing selected
   `copy` and `cut` do nothing, and with the clipboard empty `paste` does nothing; `paste` with no document open throws
-  `No active document`. VectorCraft's own rules: `paste` takes what VectorCraft's clipboard holds (a Copy or Cut in
+  `No active document`. While text of the active document is selected, the three act on that text ("Selected text" below). VectorCraft's own rules: `paste` takes what VectorCraft's clipboard holds (a Copy or Cut in
   VectorCraft, or what the last Paste took from another app), not art another app copied since. A run that finishes
   after a Copy or Cut (these functions, or `edit.copy`, `edit.cut`, `artboard.copy` or `artboard.cut` through
   `vc.run`, also inside `command.batch` or an action), with the clipboard still holding what the Copy or Cut put
@@ -6062,8 +6063,9 @@ through `$`:
   printer it throws `There is no default printer`. `print` composes the job as a print-ready PDF when it is called
   and sends nothing while the run goes on. When the run ends and its changes are kept, the app asks before it sends
   the jobs (dialog kind `scriptPrint`, listing each job's document, printer and pages). The dialog does not open
-  while a text field or text being typed on the canvas has the keyboard; it opens once neither does. The jobs are
-  sent only after the person at the keyboard clicks its Print button, or presses Space once Tab has moved the focus to
+  while a text field or text being typed on the canvas has the keyboard; it opens once neither does. Text the run left
+  in edit in the current tool does not hold it back until the person types, presses a key, copies or clicks there. The
+  jobs are sent only after the person at the keyboard clicks its Print button, or presses Space once Tab has moved the focus to
   it: the button takes no click for the first second after the dialog appears (VectorCraft's own value), and Enter
   does not print. `ui.dialog.set` refuses `answer: "print"`, `ui.dialog.confirm` is refused unless `answer` is
   `"cancel"`, and a Print that synthetic input gives is refused and the dialog opens again. Cancel, Escape,
@@ -6429,7 +6431,7 @@ through `$`:
   belongs only to an empty range there. A range keeps its place while the script edits the frame
   through these objects: an edit before it moves it, an edit over one of its ends takes that end to the edge of the
   edit's new text, so a range the edit covers holds the new text, and an insertion at one of its ends joins it, except text
-  that `duplicate` or `move` puts there. When a
+  that `duplicate`, `move` or `app.paste` puts there. When a
   member finds the frame's text different from the text these objects last saw, because `vc.run` or an undo changed
   it, a range made before throws `Stale text range`, and so does its `typename`; a change that was reversed before
   that read leaves the text as the range knew it, and the range keeps working. After `file.revert`, a range made
@@ -6455,10 +6457,13 @@ through `$`:
   around them decide the capitals of title and sentence case, and a range it leaves as it is makes no undo step.
   `duplicate` and `move` put the range's text, with its character and paragraph attributes and its ruby, before or after
   a text range or a text frame of the same document, the locations meaning what they mean for `add`, with no space or
-  paragraph break added. `duplicate` without a relative object puts the copy directly after the range. Both return the
+  paragraph break added. Ruby goes with the text only when the range holds all the characters it is over; the text of a
+  range that holds some of them is put there without it. `duplicate` without a relative object puts the copy directly
+  after the range. Both return the
   range of the text in its new place, which is a range of the frame's story when the text flows out of the frame it was
   put into. The range that is duplicated keeps its text, and the range that is moved is empty afterward, where its text
-  was, unless it is moved to its own start or end; a range that starts or ends at the place, such as the relative object, does not take in the text put there. The
+  was, unless it is moved to its own start or end; a range that starts or ends at the place, such as the relative object, does not take in the text put there. A
+  range the place is inside takes it in, so a range duplicated to a place inside itself then holds the copy too. The
   paragraph after the place, and the one after the text a move takes away, keep their own attributes. Text put into a
   paragraph that has text takes that paragraph's attributes: a centered word put before a left-aligned paragraph becomes
   left-aligned text of it. Text put into an empty paragraph, such as an empty text frame, keeps its own. Of text with paragraph breaks, only the first and last paragraphs join the text around the place in this
@@ -6466,10 +6471,81 @@ through `$`:
   makes text flow into or out of a threaded frame, the ranges made of that frame before throw `Stale text range`.
   Moving a range to its own start or end leaves the range and its text as they are, and moving it to a place inside
   itself throws. Such a move, a copy or move of an empty range and a case change that changes no character add no step
-  for `app.undo()`, which then takes back the edit before them. Every other call is one step, and one that throws
-  changes nothing. Members the help pages list that are not here, such as
-  `TextFrame.textPath` and `TextRange.select`, throw an error that says they are not available yet, and `start`,
+  for `app.undo()`, which then takes back the edit before them. Every other call is one step, also when the text
+  then reads the same, as when the first character of `aa` moves to the end, and one that throws changes nothing. Members
+  the help pages list that are not here, such as `TextFrame.textPath` and `TextRange.kerning`, throw an error that says
+  they are not available yet, and `start`,
   `end`, `characterOffset` and `orientation` cannot be set yet.
+- Selected text: `TextRange.select(addToDocument?)` selects the range's text and `TextRange.deSelect()` takes the
+  range out of the selected text (https://ai-scripting.docsforadobe.dev/jsobjref/TextRange/). `textSelection` of a
+  `TextRange`, a `TextFrame` (https://ai-scripting.docsforadobe.dev/jsobjref/TextFrameItem/) and a `Story`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/Story/) is an array of the selected text ranges in it.
+  While text is selected, its document's `selection`, and `app.selection` when that document is active, is the
+  `TextRange` and not a list (https://ai-scripting.docsforadobe.dev/jsobjref/Document/).
+  VectorCraft's own rules: a run has at most one text range selected, in one text frame or over the whole text of a
+  threaded story; a range over part of the text of several frames throws. So `textSelection` holds one range or none.
+  `select()` makes the range's text frame the only selected object, a frame that cannot be selected, such as a hidden
+  or locked one, throws `Cannot select`, and an empty range is an insertion point. `select(true)` joins the range to
+  the selected text when the two overlap or touch and throws when they do not; when no characters are selected in the
+  document it selects the range and keeps the other selected objects, the text frame of an insertion point included.
+  `addToDocument` is false when it is left out or `undefined`, and any other value that is not true or false throws a
+  `TypeError`. `deSelect()` of characters in the middle of the selected text throws, and `deSelect()` of all of them
+  leaves the text frame selected as an object. `deSelect()` of a range that an insertion point is in, or at an end of,
+  does the same, and a range with no selected characters and no insertion point changes nothing. A call that
+  throws leaves the selected text as it was. The selected text keeps its place through the script's edits as a text
+  range does, and no text is selected any more once its range is stale, its characters come to be in several frames
+  without being the whole text of the story, a command, on its own or as a step of `command.batch` or
+  `action.batch`, selects or deselects objects of the document, or `app.selectTool` chooses a tool that cannot hold
+  selected text. A command for selecting objects, such as `select.set`, `layer.target` or `edit.findNext`, does so
+  also when it selects the text frame that is selected already; a command that edits the text frame, given by `ids` or
+  not, keeps the text selected.
+  When a change moves text that was selected through its story, such as a word of `story.words`, into another text
+  frame, that frame is selected in place of the one that selecting the text selected, and other selected objects stay
+  selected. The steps of one `command.batch` or `action.batch` act on the objects that were selected before the text
+  moved. When the
+  frame cannot be selected, neither the text nor the frame it was in is selected any more, also when the frame it was
+  in was selected as an object before the text. The current layer and the default fill and stroke stay as they are.
+  Selecting text changes no document and adds no undo step. When the run
+  ends without an error and the document with the selected text is the active one, the text is selected in the current
+  tool, or in the tool `app.selectTool` chose, when that is a type tool or the Eyedropper Tool, and otherwise in the
+  Type Tool. A run that fails does not leave the text the script selected selected.
+  A run starts with the text the person has selected in the active document with a type tool, or that the Eyedropper Tool
+  holds for one: `selection` is that text range, or the insertion point when no characters are selected, and typing in
+  progress is applied to the document first, as its own undo step. New point type that is still empty is removed before
+  the script starts, as when its edit ends. The text counts toward the data a run can pass. When the script does
+  not select other text or end the selection, and chooses no tool, the same tool has the text selected after the run, with
+  the caret at the same end. After Select All in a threaded story, the frame with the caret is the selected object until
+  the run ends, also when the script adds text to the story. When the selected text is then in another frame alone and is
+  not all of the story, that frame is selected. When no text of the frame the person was editing is selected any more,
+  the text's edit ends as it does when the person chooses another tool. New type that the script emptied is then
+  removed in the run's undo step. The edit also ends when the person has chosen another tool
+  or gone to another document or view while the script ran, even if they went back to the first one, unless the
+  script has selected text of that frame itself or left an insertion point there with `app.cut()` or `app.paste()`.
+  When the person goes from a type tool with characters selected to the Eyedropper Tool, or the other way around, the
+  edit goes on in the tool they chose. A run that fails leaves the person's text selection as it was, unless the
+  person ended the edit while the script ran, with another tool, document or view. In a document in the back, `selection` lists
+  objects until the script selects text there. Commands run with `vc.run` act on the selected objects.
+- `app.copy()`, `app.cut()` and `app.paste()` while text of the active document is selected, by the script or by the
+  person (https://ai-scripting.docsforadobe.dev/jsobjref/Application/), follow Copy, Cut and Paste in the Type Tool.
+  VectorCraft's own rules: `copy` takes the selected characters with their character and paragraph attributes. `cut`
+  also takes them out of the text and leaves an insertion point there. At an insertion point both do nothing and the
+  clipboard keeps what it holds. `paste` puts the clipboard's text in place of the selected characters, or at the
+  insertion point, and leaves an insertion point after it. Characters keep the attributes they were copied with, unless
+  the `pasteTextFormatting` preference is `plain`. Their paragraphs keep their own attributes too, but a first or last
+  pasted paragraph that joins text already there takes that paragraph's attributes: a centered word pasted into a
+  left-aligned paragraph becomes left-aligned. Ruby is copied only with all the characters it is over.
+  With `plain`, and for the text of type copied as objects, the pasted
+  text takes the attributes of the text it is put into and has no inline graphics, and nothing is pasted when no text is
+  left. Characters from another document that keep their attributes bring the symbols, patterns, swatches, text styles
+  and composite fonts they use, as in the Type Tool (Copying type). A text range that starts or ends at the insertion
+  point does not take the pasted text in. An insertion point that would be in a text frame that cannot be selected is at the start
+  or the end of the text of the frame that was edited, and the next `paste` goes there. The current layer
+  and the default fill and stroke stay as they are when the insertion point comes to be in another text frame. The
+  clipboard holds what was copied
+  last, objects or characters, and `paste` of other art, artboards or ruler guides runs `edit.paste`, which
+  ends the text selection. `cut` and `paste` over a whole story throw `Cannot edit TextFrame` and change nothing when
+  one of the text frames that hold its text is hidden, locked or on a locked artboard. Copied and
+  pasted text counts toward the limit on data a run may pass before it is copied.
 - `Document.characterStyles` and `Document.paragraphStyles`
   (https://ai-scripting.docsforadobe.dev/jsobjref/CharacterStyles/,
   https://ai-scripting.docsforadobe.dev/jsobjref/ParagraphStyles/) list the document's styles with `length`, `[i]`,
@@ -6524,7 +6600,7 @@ through `$`:
   after `baseFrame`, or before it when `postFix` is false, with `text.thread.add`; `startTValue` and `endTValue` are
   not available yet. `Document.stories` lists the stories with `length`, `[i]` and `index(key)`. A `Story` has
   `parent` (its document), `length`, `textFrames` (an array of its frames in thread order), `textRange`, `characters`,
-  `words`, `paragraphs`, `lines`, `insertionPoints` and `textRanges`; `textSelection` is not available yet.
+  `words`, `paragraphs`, `lines`, `insertionPoints`, `textRanges` and `textSelection`.
   VectorCraft's own rules: point type, a frame of another document, the frame itself, a frame inside a story, a link
   that would make a loop and a story with a hidden or locked frame are refused with nothing changed, and assigning the
   link that is already there, or `null` where there is none, runs no command. `postFix` is true when it is left out,
@@ -6541,8 +6617,9 @@ through `$`:
   in a hidden or locked layer or group, or on a locked artboard, it throws `Cannot edit` with nothing changed. The
   story flows through its other frames even when they are hidden or locked, as after typing. Such a range has `contents`,
   `start`, `end`, `characterOffset`, `length`, `parent` and `story` (its story), `characters`, `words`, `paragraphs`,
-  `lines`, `insertionPoints`, `textRanges`, `getParagraphLength()`, `remove()`, `changeCaseTo`, `duplicate` and `move`;
-  its character and paragraph attributes and the other members are not available yet. `changeCaseTo` and `move` throw
+  `lines`, `insertionPoints`, `textRanges`, `getParagraphLength()`, `select(addToDocument?)`, `deSelect()`,
+  `textSelection`, `remove()`, `changeCaseTo`, `duplicate` and `move`; its character and paragraph attributes and the
+  other members are not available yet. `changeCaseTo` and `move` throw
   `Cannot edit` in the same way when a frame that holds some of the range's text is hidden or locked, and `duplicate`
   and `move` when the frame that takes the text is: the one with the character before the place, the next one with text
   when a paragraph break ends that frame there, or the first frame at the start of the story. When the break ends the
@@ -6553,7 +6630,8 @@ through `$`:
   or into the second after a paragraph break, and takes the character attributes of the character before it. When
   the break ends the story's text and its frame is hidden or locked, text goes into the empty frame that follows if
   that frame can be edited (it is not hidden or locked, in a hidden or locked layer or group, or on a locked artboard)
-  and the frame with the break has no room for the text, and otherwise throws `Cannot edit`. An edit of a
+  and the frame with the break has no room for the text, and otherwise throws `Cannot edit`; `duplicate` and `move` put
+  text there in the same way. An edit of a
   longer story's text makes the ranges read from its frames themselves stale. A range of the story keeps its place
   through edits made through the story's ranges and throws `Stale text range` after any other change to the story's
   text and after `file.revert`.
@@ -6571,7 +6649,7 @@ through `$`:
   object the text wraps around are two lines, and type on a path is one line. The empty line after a break at the end
   of the text belongs only to an empty range there. `insertionPoints` has one point before each character of the range
   and one after the last. An insertion point stays after text inserted at it, except text that
-  `duplicate` or `move` puts there, which goes after it; its lists are those of an empty range
+  `duplicate`, `move` or `app.paste` puts there, which goes after it; its lists are those of an empty range
   there, and its `parent` is the text range of its whole frame or story. `textRanges` has one range for each
   character. The items of these lists have no names: `index` with a number gives that item, and with a number past the
   end or a string it throws `Not found`. `removeAll()` on `characters`, `paragraphs`, `lines` or `textRanges` deletes
@@ -22640,7 +22718,28 @@ following paragraph with the destination's attributes. Reflow of threaded text c
 keeping each base together across frame boundaries. Converting a frame recovers only text beyond its rendered boundary;
 ruby spanning that cut is omitted from recovered overflow. Extracted visible art keeps readings over its visible base
 characters. On the canvas, Paste makes point type. Paste Without Formatting, and a
-paste after something else was copied, take the surrounding text's formatting.
+paste after something else was copied, take the surrounding text's formatting. On the web, the app can't tell which app
+copied the text of a paste: text equal to the characters copied last in VectorCraft pastes with their formatting and
+resources, also when another app has copied it since.
+
+Characters copied from another document and pasted into type bring what they use: the symbols of their inline
+graphics, patterns, global and spot swatches, gradient swatches, character and paragraph styles, composite fonts and
+Kinsoku sets. They come in by the rules of `edit.paste`: one of the same name that differs comes in renamed, and the
+text is linked to the new name, while a global or spot color whose name the document gives another color takes the
+document's color. Colors from another profile follow the policies in Color Settings. The app does not ask about either.
+The style of a paragraph that joins the paragraph it is pasted into is not used and does not come in. The text and its
+resources are one undo step, which typing does not join. A paste that leaves the text as it was and brings nothing in
+makes no undo step, so Undo then takes back the edit before it. In threaded text, the Type tool goes on after the
+pasted text in the frame that text ends in, and Undo puts it back where the paste was made. Pasted into the document they were
+copied from, characters bring only what that document has lost since. Paste Without Formatting brings nothing.
+
+The Type tool and a script's `app.paste()` run `text.paste {id, start?, end?, clear?, swatchConflict?, profileMismatch?}` →
+`{id, caret, added, merged, renamed, warnings, profileMismatch?}` for this. It puts the characters copied last in place
+of bytes `start` (default 0) to `end` (default the end of the text) of the text of `id`, so without both it replaces
+the whole text, with `clear` as in `text.editRange`, and `swatchConflict` and
+`profileMismatch` as in `edit.paste`. In threaded text, a pasted paragraph also joins the paragraph's part in the frame
+before or after `id`, unless `clear` takes that text out. A recorded step pastes the characters copied last when it
+plays. It is an error when the clipboard holds no characters copied from type.
 
 `text.editRange` takes the same: `paras`, one saved paragraph style object for each paragraph the new text is in, and
 `ruby`, the object's whole ruby after the edit. Without them, the paragraphs and ruby of the object follow the edit.
