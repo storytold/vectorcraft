@@ -78,7 +78,8 @@ pages describe it.
   off, no light casts a shadow. Low takes one sample a pixel, Medium 2 × 2 and High 3 × 3 (VectorCraft's own
   values), at the effect's `resolution` or, without one, at Document Raster Effects Settings › Resolution. While a
   3D and Materials panel control is dragged and its preview differs from the document the drag began from, the canvas
-  draws the Rendered 3D effects of that document at Low quality (one sample a pixel and draft shadow maps). A placed
+  draws the Rendered 3D effects of that document at Low quality (one sample a pixel and draft shadow maps). A pattern
+  nested more than four deep shows one color instead of its tiles, so no 3D effect in it is drawn. A placed
   file kept only as its saved preview that cannot be read, or that is nested too deeply to draw, shows that preview,
   which keeps the 3D at the quality it was saved with. Before the
   value changes, and after it returns to its starting value, the canvas draws each effect's own quality. From the frame after the drag ends, by release, Escape or the control

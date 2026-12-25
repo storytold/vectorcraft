@@ -4,13 +4,14 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use craft_geom::{Affine, Vec2};
 use vectorcraft_brush::BrushKind;
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::symbol_overrides::{instance_art, scales_art_strokes, stain};
-use vectorcraft_doc::{ImageBlob, ImageObject, PatternDef};
+use vectorcraft_doc::{ImageBlob, ImageObject, PatternDef, StandIn};
 
 use super::exporter::address;
 use super::paint::{drawn_about, may_move_object, may_move_tiles, tile_origin, writes_tiling};
@@ -225,6 +226,8 @@ struct Search<'s, 'a> {
     room: u64,
     /// The objects in the art of each symbol, by its address.
     symbol_counts: HashMap<usize, u64>,
+    /// The one paint of each pattern nested too deep for its tiles, by its address.
+    stand_ins: HashMap<usize, Option<StandIn>>,
     /// The images found whose pixels were not looked at yet, by the address of their bytes and
     /// whether they are written at 16 bits.
     images: Images,
@@ -246,6 +249,7 @@ impl<'s, 'a> Search<'s, 'a> {
             left: vectorcraft_doc::MAX_SYMBOL_NODES as usize,
             room,
             symbol_counts: HashMap::new(),
+            stand_ins: HashMap::new(),
             images: HashMap::new(),
         }
     }
@@ -864,10 +868,19 @@ impl<'s, 'a> Search<'s, 'a> {
     }
 
     /// Whether the one paint of `def`, nested too deep for its tiles and painted at `opacity`, shows
-    /// what is sought. It blends as its art does only where the fill is opaque.
-    fn stand_in(&self, def: &PatternDef, opacity: f32) -> bool {
+    /// what is sought. It blends as its art does only where the fill is opaque. The search of its art
+    /// for that paint is made once, and charged as [`Self::charge`] does.
+    fn stand_in(&mut self, def: &PatternDef, opacity: f32) -> bool {
         let ex = self.ex;
-        def.stand_in_paint(ex.brush_plate.is_some(), &|st| ex.brushes.stroke(ex.doc, st).is_some()).is_some_and(|found| {
+        let found = match self.stand_ins.entry(std::ptr::from_ref(def).addr()) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(unknown) => {
+                let Some(left) = self.left.checked_sub(def.stand_in_work()) else { return true };
+                self.left = left;
+                unknown.insert(def.stand_in_paint(ex.brush_plate.is_some(), &|st| ex.brushes.stroke(ex.doc, st).is_some()))
+            }
+        };
+        found.as_ref().is_some_and(|found| {
             let blends = opacity >= 1.0 && found.blend != BlendMode::Normal;
             !found.paint.is_none() && (blends || (self.sought == Sought::Transparency && found.opacity < 1.0))
         })
@@ -1076,6 +1089,16 @@ mod tests {
             assert_eq!(found, [blends, transparent], "{name} at {opacity}");
         }
         assert!(shows(Sought::Blending, limit - 1, "multiplied above", 1.0), "within the limit");
+        // The two objects of its art are charged at its first use, with one for the pattern. A pattern
+        // there is no room for counts as showing what is sought.
+        let mut search = Search::new(&ex, Sought::Blending, vectorcraft_doc::MAX_SYMBOL_NODES);
+        (search.pattern_depth, search.left) = (limit, 3);
+        let tiles = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+        for time in ["first", "second"] {
+            assert!(!search.paint(&tiles("multiplied above"), 1.0, At::default()), "{time} use");
+            assert_eq!(search.left, 0, "{time} use");
+        }
+        assert!(search.paint(&tiles("faded"), 1.0, At::default()), "past the work limit");
     }
 
     /// Art past the PDF number limits in the cell of a tiling pattern may be drawn already placed, so

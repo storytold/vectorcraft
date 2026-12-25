@@ -659,6 +659,12 @@ impl StandInSearch<'_> {
         mask.clip && !mask.invert && Self::boxed(&mask.art) && black(&mask.art)
     }
 
+    /// Whether the shape of `n` is large enough for its fill or stroke `row` to paint, or effects can
+    /// make it so.
+    fn fits(n: &Node, row: &AppearanceItem, reshaped: bool, brushed: &dyn Fn(&StrokeLayer) -> bool) -> bool {
+        reshaped || any_shown(row.effects()) || Self::shaped(n, Extent::needed_by(row, brushed), false)
+    }
+
     /// The first color the fills and strokes `items` of `n` show, where `n` has a shape to paint that
     /// can reach the clips around it (`drawn`).
     fn rows(&mut self, n: &Node, items: &[AppearanceItem], drawn: bool) -> Option<StandIn> {
@@ -673,7 +679,7 @@ impl StandInSearch<'_> {
                 && i.opacity() > 0.0
                 && drawn
                 && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0)
-                && (reshaped || any_shown(i.effects()) || Self::shaped(n, Extent::needed_by(i, &brushed), false))
+                && Self::fits(n, i, reshaped, &brushed)
                 && (!image || i.effects().iter().any(crate::Effect::gives_image_shape))
         };
         for i in items.iter().filter(shows) {
@@ -741,6 +747,16 @@ impl StandInSearch<'_> {
             }
         }
     }
+}
+
+/// Whether `n` has a shape for its fill or stroke `row` to paint, as [`PatternDef::stand_in_paint`]
+/// asks: a fill needs an area, and a plain stroke with a butt cap a line. `reshaped` tells whether
+/// something around `n`, such as an effect of its group, can change its shape, so that a line or a
+/// point counts too, and `brushed` whether a stroke that names a brush draws with one.
+pub fn row_has_shape(n: &Node, row: &AppearanceItem, reshaped: bool, brushed: &dyn Fn(&StrokeLayer) -> bool) -> bool {
+    let reshaped = reshaped || any_shown(&n.appearance.effects);
+    let brushed = |s: &StrokeLayer| s.brush.is_some() && brushed(s);
+    StandInSearch::shaped(n, Extent::Point, reshaped) && StandInSearch::fits(n, row, reshaped, &brushed)
 }
 
 /// Whether any of `effects` is on.

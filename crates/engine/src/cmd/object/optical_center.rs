@@ -98,9 +98,14 @@ enum Coverage {
 #[derive(Clone, Copy)]
 struct Tiles<'a> {
     depth: u32,
-    /// Whether each pattern looked at so far draws, by its name and the tiles around it.
-    draws: &'a RefCell<HashMap<(String, u32), bool>>,
+    /// Whether each pattern looked at so far draws, by its name, the tiles around it and `tiles_bend`.
+    draws: &'a RefCell<HashMap<(String, u32, u32), bool>>,
     brushes: &'a BrushLookup,
+    /// Whether an effect, a brush or an envelope around the art can give it another shape.
+    reshaped: bool,
+    /// How many patterns deep in one another the envelopes around the art bend the tiles that fill
+    /// it: one for each with Distort Pattern Fills on. Other tiles keep their shape.
+    tiles_bend: u32,
 }
 
 fn paint_can_draw(doc: &Document, paint: &Paint, tiles: Tiles) -> bool {
@@ -111,11 +116,11 @@ fn paint_can_draw(doc: &Document, paint: &Paint, tiles: Tiles) -> bool {
             if !xf.inverse().is_finite() {
                 return false;
             }
-            let key = (pattern.clone(), tiles.depth);
+            let key = (pattern.clone(), tiles.depth, tiles.tiles_bend);
             if let Some(&draws) = tiles.draws.borrow().get(&key) {
                 return draws;
             }
-            let inner = Tiles { depth: tiles.depth + 1, ..tiles };
+            let inner = Tiles { depth: tiles.depth + 1, reshaped: tiles.tiles_bend > 0, tiles_bend: tiles.tiles_bend.saturating_sub(1), ..tiles };
             let draws = if tiles.depth >= vectorcraft_doc::pattern::MAX_TILE_DEPTH {
                 tile.stand_in_draws(&|st| tiles.brushes.stroke(doc, st).is_some())
             } else {
@@ -172,13 +177,13 @@ pub(super) struct BrushCoverage {
     lookup: BrushLookup,
     // The lookup retains each resolved allocation for the life of the cache, including mounted brushes.
     art: RefCell<HashMap<*const Brush, BrushArtCoverage>>,
-    patterns: RefCell<HashMap<(String, u32), bool>>,
+    patterns: RefCell<HashMap<(String, u32, u32), bool>>,
 }
 
 impl BrushCoverage {
     /// Art outside any pattern's tile.
     fn page(&self) -> Tiles<'_> {
-        Tiles { depth: 0, draws: &self.patterns, brushes: &self.lookup }
+        Tiles { depth: 0, draws: &self.patterns, brushes: &self.lookup, reshaped: false, tiles_bend: 0 }
     }
 }
 
@@ -249,6 +254,8 @@ fn pattern_corners_draw(doc: &Document, node: &Node, art: BrushArtCoverage) -> b
 }
 
 fn brush_definition_coverage(doc: &Document, kind: &BrushKind, page: Tiles) -> BrushArtCoverage {
+    // Bending gives a straight line an area, and so can an effect of the object the brush draws.
+    let page = Tiles { reshaped: true, ..page };
     let bent = |art: &Node| brush_art_can_draw(doc, art, BrushPlacement::Bent, 0, page);
     let stamped = |art: &Node| brush_art_can_draw(doc, art, BrushPlacement::Stamped, 0, page);
     match kind {
@@ -298,7 +305,12 @@ fn brush_art_can_draw(doc: &Document, node: &Node, placement: BrushPlacement, in
     {
         return false;
     }
-    if visible_paints(&node.appearance).any(|item| paint_can_draw(doc, item.paint(), tiles)) {
+    let tiles = Tiles { reshaped: tiles.reshaped || node.appearance.effects.iter().any(|effect| effect.visible), ..tiles };
+    let brushed = |stroke: &StrokeLayer| tiles.brushes.stroke(doc, stroke).is_some();
+    let draws = |item: &AppearanceItem| {
+        paint_can_draw(doc, item.paint(), tiles) && vectorcraft_doc::pattern::row_has_shape(node, item, tiles.reshaped, &brushed)
+    };
+    if visible_paints(&node.appearance).any(draws) {
         return true;
     }
     // These effects can paint the bounds of otherwise blank art.
@@ -319,12 +331,19 @@ fn brush_art_can_draw(doc: &Document, node: &Node, placement: BrushPlacement, in
         }
         NodeKind::Image(_) | NodeKind::PlacedDocument(_) | NodeKind::SymbolInstance { .. } | NodeKind::Mesh(_) => true,
         NodeKind::Compound { .. } => false,
-        _ => node
-            .children()
-            .into_iter()
-            .flatten()
-            .filter(|child| child.visible)
-            .any(|child| brush_art_can_draw(doc, child, placement, inline_depth, tiles)),
+        kind => {
+            // Envelopes and blends bend the art they hold.
+            let bends = !matches!(kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+            let bends_tiles = matches!(kind, NodeKind::Envelope { options, .. } if options.patterns());
+            // Tiles are drawn no deeper than the limit, so counting past it changes nothing.
+            let tiles_bend = (tiles.tiles_bend + u32::from(bends_tiles)).min(vectorcraft_doc::pattern::MAX_TILE_DEPTH);
+            let tiles = Tiles { reshaped: tiles.reshaped || bends, tiles_bend, ..tiles };
+            node.children()
+                .into_iter()
+                .flatten()
+                .filter(|child| child.visible)
+                .any(|child| brush_art_can_draw(doc, child, placement, inline_depth, tiles))
+        }
     }
 }
 
@@ -697,6 +716,95 @@ mod tests {
                 doc.patterns.push(vectorcraft_doc::PatternDef::new(&level.to_string(), vec![Arc::new(Node::path(NodeId(0), path, look))]));
             }
             assert_eq!(paint_can_draw(&doc, &pattern(1), BrushCoverage::default().page()), draws, "{brush}");
+        }
+    }
+
+    /// In the tile of the fourth of four nested patterns, a solid fill counts only on a shape with an
+    /// area, or on one that an effect can give an area. A stroke with a butt cap needs a line.
+    #[test]
+    fn optical_center_skips_art_without_a_shape_in_a_nested_pattern() {
+        let black = || Paint::solid(Color::BLACK);
+        let filled = Appearance::basic(black(), Paint::None, 0.0);
+        let stroked = Appearance::basic(Paint::None, black(), 1.0);
+        let mut reshaped = filled.clone();
+        reshaped.effects.push(Effect { id: "distort.roughen".into(), params: Default::default(), visible: true });
+        let mut unbrushed = stroked.clone();
+        unbrushed.stroke_mut().unwrap().brush = Some("Missing".into());
+        let shape = |svg: &str| PathData::from_bezpath(&BezPath::from_svg(svg).unwrap());
+        let (line, point) = (shape("M0 0L10 0"), shape("M5 5L5 5"));
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let pattern = |level: u32| Paint::Pattern { pattern: level.to_string(), xf: Affine::IDENTITY };
+        for (case, path, look, draws) in [
+            ("an empty path with a fill", PathData::default(), &filled, false),
+            ("an empty path with an effect", PathData::default(), &reshaped, false),
+            ("a line with a fill", line.clone(), &filled, false),
+            ("a line with a fill and an effect", line.clone(), &reshaped, true),
+            ("a line with a stroke", line, &stroked, true),
+            ("a point with a stroke", point.clone(), &stroked, false),
+            ("a point with a stroke whose brush is missing", point, &unbrushed, false),
+            ("a square with a fill", square.clone(), &filled, true),
+        ] {
+            for grouped in [false, true] {
+                let mut doc = Document::new(100.0, 100.0);
+                for level in 1..=4 {
+                    let art = if level < 4 {
+                        Node::path(NodeId(0), square.clone(), Appearance::basic(pattern(level + 1), Paint::None, 0.0))
+                    } else if grouped {
+                        Node::group(NodeId(0), vec![Arc::new(Node::path(NodeId(0), path.clone(), look.clone()))])
+                    } else {
+                        Node::path(NodeId(0), path.clone(), look.clone())
+                    };
+                    doc.patterns.push(vectorcraft_doc::PatternDef::new(&level.to_string(), vec![Arc::new(art)]));
+                }
+                assert_eq!(paint_can_draw(&doc, &pattern(1), BrushCoverage::default().page()), draws, "{case}, in a group: {grouped}");
+            }
+        }
+    }
+
+    /// An envelope bends a straight line into a shape with an area, so its fill counts. In the tiles
+    /// of patterns inside envelopes it counts as many patterns deep as there are envelopes that
+    /// distort pattern fills. An empty path stays empty.
+    #[test]
+    fn optical_center_counts_the_fill_of_a_line_an_envelope_bends() {
+        let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+        let line = "M0 0L10 0";
+        // How many patterns the path is in, and whether each envelope around them distorts pattern fills.
+        for (svg, levels, envelopes, draws) in [
+            (line, 0, &[false][..], true),
+            (line, 1, &[false], false),
+            (line, 1, &[true], true),
+            (line, 2, &[true], false),
+            (line, 2, &[true, false], false),
+            (line, 2, &[true, true], true),
+            ("", 0, &[true], false),
+            ("", 1, &[true], false),
+        ] {
+            let path = PathData::from_bezpath(&BezPath::from_svg(svg).unwrap());
+            let mut filled = Node::path(NodeId(0), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            let mut doc = Document::new(100.0, 100.0);
+            for level in 1..=levels {
+                let name = format!("Flat {level}");
+                doc.patterns.push(vectorcraft_doc::PatternDef::new(&name, vec![Arc::new(filled)]));
+                let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+                filled = Node::path(NodeId(0), square, Appearance::basic(pattern(&name), Paint::None, 0.0));
+            }
+            for &distorted in envelopes {
+                let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 60.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+                let options =
+                    vectorcraft_doc::live::EnvelopeOptions { distort_appearance: distorted, distort_pattern_fills: distorted, ..Default::default() };
+                let envelope = NodeKind::Envelope {
+                    content: vec![Arc::new(filled)],
+                    kind: Box::new(kind),
+                    fidelity: 50.0,
+                    editing: false,
+                    options,
+                    frame: Box::default(),
+                };
+                filled = Node::new(NodeId(0), envelope);
+            }
+            doc.patterns.push(vectorcraft_doc::PatternDef::new("Bent", vec![Arc::new(filled)]));
+            let bent = paint_can_draw(&doc, &pattern("Bent"), BrushCoverage::default().page());
+            assert_eq!(bent, draws, "{svg:?} in {levels} patterns, in envelopes that distort pattern fills: {envelopes:?}");
         }
     }
 
