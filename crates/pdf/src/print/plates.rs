@@ -3784,6 +3784,109 @@ mod mask_tests {
         assert!(!late.overprint);
     }
 
+    /// The cyan and magenta of overprinting keys go over into each other on their plates, as on the
+    /// plates of keys that knock out (#15088), and the keys themselves stay clear of the other ink.
+    #[test]
+    fn overprinting_blend_steps_print_the_tints_of_both_inks() {
+        use craft_geom::{Point, Rect, shapes};
+        use vectorcraft_color::{Gradient, GradientPaint};
+        use vectorcraft_doc::blend::blend_expand;
+        use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, CharStyle, FillLayer, NodeId, TextObject};
+
+        type Key<'a> = &'a dyn Fn(Paint, f64, bool) -> Node;
+        let mut d = Document::new(200.0, 200.0);
+        let spot = Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1));
+        d.swatches.push(vectorcraft_color::Swatch { name: "Gold".into(), paint: spot, global: true, spot: true });
+        let (cyan, magenta) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 1.0, 0.0, 0.0));
+        let gold = Paint::Solid { color: Color::cmyk(0.0, 0.2, 0.8, 0.1), swatch: Some("Gold".into()), tint: 1.0 };
+        let square = |appearance, x: f64| Node::path(NodeId(0), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), appearance);
+        let fill = |p: Paint, x: f64, on: bool| {
+            let mut a = Appearance::basic(p, Paint::None, 0.0);
+            a.fill_mut().unwrap().overprint = on;
+            square(a, x)
+        };
+        // One key has another row, so the stacks don't match.
+        let unmatched = |p: Paint, x: f64, on: bool| {
+            let mut n = fill(p, x, on);
+            if x > 0.0 {
+                n.appearance.items.insert(0, AppearanceItem::Fill(FillLayer::new(Paint::None)));
+            }
+            n
+        };
+        let stroke = |p: Paint, x: f64, on: bool| {
+            let mut a = Appearance::basic(Paint::None, p, 2.0);
+            a.stroke_mut().unwrap().overprint = on;
+            square(a, x)
+        };
+        let text = |p: Paint, x: f64, on: bool| {
+            let style = CharStyle { fill: p, overprint_fill: on, ..Default::default() };
+            Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(x, 0.0), "A", style))))
+        };
+        let text_stroke = |p: Paint, x: f64, on: bool| {
+            let style = CharStyle { fill: Paint::None, stroke: p, stroke_width: 1.0, overprint_stroke: on, ..Default::default() };
+            Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(x, 0.0), "A", style))))
+        };
+        // A filled key and a stroked one, blended with Fill to Stroke as Rings.
+        let ring = |p: Paint, x: f64, on: bool| if x > 0.0 { stroke(p, x, on) } else { fill(p, x, on) };
+        let gradient = |c: Color| {
+            let stops = vec![GradientStop::new(0.0, c), GradientStop::new(1.0, c.tinted(0.5))];
+            Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))))
+        };
+        let solid = (Paint::solid(cyan), Paint::solid(magenta));
+        let kinds: [(&str, Key, (Paint, Paint)); _] = [
+            ("fills", &fill, solid.clone()),
+            ("fills of other stacks", &unmatched, solid.clone()),
+            ("strokes", &stroke, solid.clone()),
+            ("rings", &ring, solid.clone()),
+            ("characters", &text, solid.clone()),
+            ("character strokes", &text_stroke, solid),
+            ("a gradient and a solid", &fill, (gradient(cyan), Paint::solid(magenta))),
+            ("gradients", &fill, (gradient(cyan), gradient(magenta))),
+            ("a spot ink", &fill, (gold, Paint::solid(magenta))),
+        ];
+        let paint = |n: &Node| match &n.kind {
+            NodeKind::Text(t) if t.runs[0].style.stroke_width > 0.0 => t.runs[0].style.stroke.clone(),
+            NodeKind::Text(t) => t.runs[0].style.fill.clone(),
+            _ => n.appearance.items.iter().rev().map(|i| i.paint().clone()).find(|p| !p.is_none()).unwrap_or(Paint::None),
+        };
+        let ink = |p: &Paint| match p {
+            Paint::None => vec![0.0],
+            Paint::Solid { color: Color::Gray { k }, .. } => vec![*k],
+            Paint::Gradient(g) => g.gradient.stops.iter().map(|s| if let Color::Gray { k } = s.color { k } else { panic!("{s:?}") }).collect(),
+            _ => panic!("{p:?}"),
+        };
+        for (what, key, (a, b)) in kinds {
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(3), no_spine: true, rings: what == "rings", ..Default::default() };
+            let ids = [false, true].map(|on| {
+                let children = [(&a, 0.0), (&b, 50.0)].map(|(p, x)| {
+                    let mut n = key(p.clone(), x, on);
+                    n.id = d.alloc_id();
+                    Arc::new(n)
+                });
+                let id = d.alloc_id();
+                d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Blend { children: children.into(), spec: Box::new(spec.clone()) })).unwrap();
+                id
+            });
+            let first = if what == "a spot ink" { "Gold" } else { "Cyan" };
+            for (name, full) in [(first, [1.0, 0.75, 0.5, 0.25, 0.0]), ("Magenta", [0.0, 0.25, 0.5, 0.75, 1.0])] {
+                for postscript in [false, true] {
+                    let set = process_plate(name);
+                    let plate = Separator::new(&d, &set, postscript).plate(name);
+                    let [knockout, overprint] = ids.map(|id| {
+                        let NodeKind::Blend { children, spec } = &plate.node(id).unwrap().kind else { panic!("live blend keys") };
+                        blend_expand(children, spec).iter().map(&paint).collect::<Vec<_>>()
+                    });
+                    let case = format!("{what}, {name}, PostScript: {postscript}");
+                    for ((k, o), full) in knockout.iter().zip(&overprint).zip(full) {
+                        assert!((ink(o)[0] - full).abs() < 1e-5, "{case}: {full} of the ink, got {o:?}");
+                        assert!(o.is_none() == (full == 0.0), "{case}: only a key without the ink is clear");
+                        assert!(o.is_none() || ink(k) == ink(o), "{case}: {k:?} and {o:?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn mounted_pdf_keeps_tiny_paths_at_large_source_offsets() {
         use craft_geom::{Affine, Rect, shapes};

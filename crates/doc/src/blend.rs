@@ -503,6 +503,50 @@ fn lerp_paint_on(a: &Paint, b: &Paint, t: f32, boxes: Option<&StepBoxes>) -> Pai
     }
 }
 
+/// `paint` without ink: its colors, stops and freeform points paper white.
+fn paper_like(paint: &Paint) -> Paint {
+    let paper = Color::Gray { k: 0.0 };
+    match paint {
+        Paint::Gradient(g) => {
+            let mut g = g.clone();
+            g.swatch = None;
+            for s in &mut g.gradient.stops {
+                (s.color, s.swatch, s.tint, s.plates) = (paper, None, 1.0, None);
+            }
+            g.freeform.iter_mut().flat_map(|f| &mut f.points).for_each(|p| p.color = paper);
+            Paint::Gradient(g)
+        }
+        Paint::None => Paint::None,
+        Paint::Solid { .. } | Paint::Pattern { .. } => Paint::solid(paper),
+    }
+}
+
+/// Whether `paint` is paper white all over, as [`paper_like`] makes one.
+fn is_paper(paint: &Paint) -> bool {
+    let paper = |c: &Color| matches!(c, Color::Gray { k } if *k <= 0.0);
+    match paint {
+        Paint::Solid { color, .. } => paper(color),
+        Paint::Gradient(g) => g.gradient.stops.iter().all(|s| paper(&s.color)) && g.freeform.iter().flat_map(|f| &f.points).all(|p| paper(&p.color)),
+        Paint::None | Paint::Pattern { .. } => false,
+    }
+}
+
+/// The paint of a step between two rows of the keys, each given by its paint and its plate source,
+/// as `mix` mixes the paints. A separation plate clears an overprinting paint without any of its ink,
+/// which would leave the other key's ink at full strength on half of the steps. Such a paint counts as 0%
+/// of the ink against one that prints. Against one that prints none either, the steps switch halfway
+/// between clearing and knocking out, and a step without ink next to a cleared key is cleared too.
+fn mix_on_plate(a: (&Paint, Option<&Paint>), b: (&Paint, Option<&Paint>), mix: impl FnOnce(&Paint, &Paint) -> Paint) -> Paint {
+    let cleared = |(paint, source): (&Paint, Option<&Paint>)| source.filter(|_| paint.is_none()).map(paper_like);
+    let prints = |paint: &Paint| !paint.is_none() && !is_paper(paint);
+    let mixed = match (cleared(a), cleared(b)) {
+        (Some(paper), None) if prints(b.0) => mix(&paper, b.0),
+        (None, Some(paper)) if prints(a.0) => mix(a.0, &paper),
+        _ => return mix(a.0, b.0),
+    };
+    if is_paper(&mixed) { Paint::None } else { mixed }
+}
+
 /// For a step at `t` strictly between the keys, the side of a pair of paints that draws a color or
 /// gradient while the other side has no paint: `Some(Side::A)` or `Some(Side::B)`. `None` at the
 /// keys themselves (`t` of 0 or 1), when both or neither paint, or when the painted side is a
@@ -1042,7 +1086,9 @@ fn lerp_stroke(
     let in_box = |s: &StrokeLayer| s.gradient_mode == StrokeGradientMode::Within;
     let boxes = boxes.map(|boxes| StepBoxes { in_box: (in_box(x), in_box(y)), ..*boxes });
     let widths = (x.width, y.width);
-    o.paint = lerp_stroke_paint(&x.paint, &y.paint, tf, boxes.as_ref(), widths, o.width);
+    let sources = (x.plate_source.as_deref(), y.plate_source.as_deref());
+    let mix = |a: &Paint, b: &Paint| lerp_stroke_paint(a, b, tf, boxes.as_ref(), widths, o.width);
+    o.paint = mix_on_plate((&x.paint, sources.0), (&y.paint, sources.1), mix);
     o.plate_source = if x.plate_source.is_some() || y.plate_source.is_some() {
         let a = x.plate_source.as_deref().unwrap_or(&x.paint);
         let b = y.plate_source.as_deref().unwrap_or(&y.paint);
@@ -1514,7 +1560,7 @@ fn ring_appearance(a: &Appearance, b: &Appearance, fill_side: Side, full: f64, t
             paint
         };
         o.width = width;
-        o.paint = paint_on_ring(&fill.paint, &own.paint);
+        o.paint = mix_on_plate((&fill.paint, fill.plate_source.as_deref()), (&own.paint, own.plate_source.as_deref()), paint_on_ring);
         o.plate_source =
             (fill.plate_source.is_some() || own.plate_source.is_some()).then(|| Box::new(paint_on_ring(fill_source(fill), source_paint(&own))));
         o.opacity = opacity;
@@ -1781,7 +1827,8 @@ fn lerp_matching_fill(o: &mut crate::FillLayer, x: &crate::FillLayer, y: &crate:
             }
         }
         None => {
-            o.paint = lerp_paint_on(&x.paint, &y.paint, tf, boxes);
+            let (a, b) = ((&x.paint, x.plate_source.as_deref()), (&y.paint, y.plate_source.as_deref()));
+            o.paint = mix_on_plate(a, b, |a, b| lerp_paint_on(a, b, tf, boxes));
             o.opacity = lerp_f32(x.opacity, y.opacity, tf);
             if let Some(source) = lerp_fill_source(x, y, tf, boxes) {
                 o.plate_source = Some(source);
@@ -1797,7 +1844,9 @@ fn lerp_unmatched_fill(out: &mut Appearance, a: &Appearance, b: &Appearance, t: 
     let (fa, fb) = (a.fill_paint(), b.fill_paint());
     let drawn = !(fa.is_none() && fb.is_none());
     if drawn {
-        out.set_fill(lerp_paint_on(&fa, &fb, t, boxes));
+        let source = |ap: &Appearance| ap.fill().and_then(|f| f.plate_source.as_deref().cloned());
+        let (ga, gb) = (source(a), source(b));
+        out.set_fill(mix_on_plate((&fa, ga.as_ref()), (&fb, gb.as_ref()), |a, b| lerp_paint_on(a, b, t, boxes)));
     }
     if let (Some(f), Some(x), Some(y)) = (out.fill_mut(), a.fill(), b.fill()) {
         if drawn {
@@ -1858,7 +1907,9 @@ fn lerp_unmatched_stroke(
             lerp_stroke(s, x, y, t, closure, (profile, fractions), boxes);
             return true;
         } else {
-            out.set_stroke(lerp_stroke_paint(&sa, &sb, tf, boxes, widths, w));
+            let source = |ap: &Appearance| ap.stroke().and_then(|s| s.plate_source.as_deref().cloned());
+            let (ga, gb) = (source(a), source(b));
+            out.set_stroke(mix_on_plate((&sa, ga.as_ref()), (&sb, gb.as_ref()), |a, b| lerp_stroke_paint(a, b, tf, boxes, widths, w)));
             if let Some(s) = out.stroke_mut() {
                 s.width = w;
             }
@@ -6268,7 +6319,8 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
                 r.style.fill_source_inks = from.fill_source_inks.clone();
             }
             None => {
-                r.style.fill = lerp_paint_on(&sx.fill, &sy.fill, tf, boxes.as_ref());
+                let (a, b) = ((&sx.fill, sx.fill_plate_source.as_deref()), (&sy.fill, sy.fill_plate_source.as_deref()));
+                r.style.fill = mix_on_plate(a, b, |a, b| lerp_paint_on(a, b, tf, boxes.as_ref()));
                 lerp_run_source(
                     &mut r.style.fill_plate_source,
                     sx.fill_plate_source.as_deref(),
@@ -6309,7 +6361,8 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
             None => {
                 r.style.stroke_width = lerp_f64(sx.stroke_width, sy.stroke_width, t);
                 let boxes = boxes.map(|boxes| boxes.strokes(sx.stroke_width, sy.stroke_width, r.style.stroke_width));
-                r.style.stroke = lerp_paint_on(&sx.stroke, &sy.stroke, tf, boxes.as_ref());
+                let (a, b) = ((&sx.stroke, sx.stroke_plate_source.as_deref()), (&sy.stroke, sy.stroke_plate_source.as_deref()));
+                r.style.stroke = mix_on_plate(a, b, |a, b| lerp_paint_on(a, b, tf, boxes.as_ref()));
                 lerp_run_source(
                     &mut r.style.stroke_plate_source,
                     sx.stroke_plate_source.as_deref(),
@@ -10170,7 +10223,8 @@ mod tests {
         let plate = plate.appearance.stroke().expect("the plate has a ring");
         assert_eq!((plate.width, plate.align), (composite.width, composite.align));
         assert_eq!(plate.align, StrokeAlign::Inside);
-        assert_eq!(plate.paint, blue);
+        let paper = Paint::solid(Color::gray(0.0));
+        assert_eq!(plate.paint, lerp_paint(&paper, &blue, 0.75), "the fill's plate has none of its ink");
         assert_eq!(plate.plate_source.as_deref(), Some(&composite.paint));
         assert!(composite.paint != red && composite.paint != blue);
     }
