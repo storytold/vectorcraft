@@ -667,10 +667,13 @@ pub(crate) fn images_made(n: &Node) -> u32 {
 /// 0 when it paints nothing.
 pub(crate) fn raster_pixels(d: &Document, n: &Node, below: bool, members: bool) -> u64 {
     if !below && let Some((art, r, _)) = rasterize_effect_art(d, n) {
+        if draws_view_items_alone(d, &art) {
+            return 0;
+        }
         // Measured as Object › Rasterize measures it.
         let scale = r.ppi.unwrap_or(d.raster_effects_ppi) / 72.0;
         let side = f64::from(vectorcraft_render::MAX_RASTER_SIDE);
-        let size = vectorcraft_render::drawn_bounds(d, &art).map(|b| {
+        let size = vectorcraft_render::rasterize_bounds(d, &art).map(|b| {
             let b = b.inflate(r.add_around, r.add_around);
             ((b.width() * scale).ceil().max(1.0), (b.height() * scale).ceil().max(1.0))
         });
@@ -687,15 +690,27 @@ pub(crate) fn raster_pixels(d: &Document, n: &Node, below: bool, members: bool) 
         .map_or(0, |(r, scale)| ((r.width() * scale).round() * (r.height() * scale).round()) as u64)
 }
 
+/// Does `whole` draw only guides and template layers, which an image of it leaves out? The dots that an
+/// inverted Vector Halftone fills their area with are other art.
+fn draws_view_items_alone(d: &Document, whole: &Node) -> bool {
+    effects::stroke::without_lobe_fallback(|| {
+        vectorcraft_render::rasterize_bounds(d, whole).is_none() && vectorcraft_render::drawn_bounds(d, whole).is_some()
+    })
+}
+
 /// The images Effect › Rasterize makes of `n`, keeping its spot inks when eligible, when
 /// that is its only visible raster effect and is its own (not a fill's or a stroke's): made of `n`
 /// without that effect and without its transparency, which stays on the object. When Transform
 /// effects after the Rasterize effect move or copy its image ([`vectorcraft_render::rasterize_stage`]),
 /// the image is made of the art before them once and placed by each of their maps, as the canvas
-/// draws it: with copies, a group of the placements with the lowest first. `None` otherwise, when
+/// draws it: with copies, a group of the placements with the lowest first. An empty group when `n`
+/// holds only guides and template layers, which no image shows. `None` otherwise, when
 /// those Transform effects flatten every placement, or when the image can't be made.
 fn rasterize_effect_image(d: &mut Document, n: &Node, report: Option<&mut FlattenReport>) -> Option<Node> {
     let (whole, r, maps) = rasterize_effect_art(d, n)?;
+    if draws_view_items_alone(d, &whole) {
+        return Some(Node::group(d.alloc_id(), vec![]));
+    }
     let p = json!({
         "ppi": r.ppi.unwrap_or(d.raster_effects_ppi),
         "colorModel": r.color_model.id(),
@@ -898,6 +913,9 @@ pub(crate) fn split_at(n: &Node) -> usize {
     }
     let over = over_art(n);
     let at = match n.kind {
+        // Each copy of the object has the raster effects of its fills and strokes, and an image's
+        // fills and strokes paint a shape of their own on each.
+        NodeKind::Text(_) | NodeKind::Image(_) | NodeKind::SymbolInstance { .. } if effects::copies_carry_raster(n) => 0,
         // Each copy has its own fills and strokes: the shadows of one fall on the copies under it.
         NodeKind::Path { .. } | NodeKind::Compound { .. } if effects::has_transform_art(n) || effects::has_transform_copies(n) => {
             if items.iter().skip(over).any(has_fx) { 0 } else { items.len() }
@@ -1320,7 +1338,8 @@ fn inks_for(out: &mut Document, which: Which) {
 }
 
 /// A copy of `doc` with [`staged`] applied in its layers, symbol definitions and pattern tiles,
-/// `None` when nothing changes.
+/// `None` when nothing changes. Its placed files are mounted, so that the images are drawn with the
+/// images, symbols and patterns of those files.
 fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     let holds = doc.layers.iter().any(|n| holds_stage(n))
         || doc.symbols.iter().any(|s| holds_stage(&s.art))
@@ -1328,7 +1347,7 @@ fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Documen
     if !holds {
         return None;
     }
-    let mut out = doc.clone();
+    let mut out = doc.with_placed_art().into_owned();
     inks_for(&mut out, report.which);
     let mut changed = false;
     if let Some(layers) = staged_all(&mut out, &doc.layers, report) {
@@ -1430,7 +1449,8 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     if !any(&doc.layers) && !doc.symbols.iter().any(|s| needs_shown(&s.art, which)) && !doc.patterns.iter().any(|p| any(&p.art)) {
         return None;
     }
-    let shown = symbol_roots_shown(doc);
+    let scoped = vectorcraft_brush::with_placed_brushes(doc);
+    let shown = symbol_roots_shown(&scoped);
     let doc = &*shown;
     // Rasterize images that Transform effects after them move, before those effects are baked.
     let pre = staged_document(doc, report);

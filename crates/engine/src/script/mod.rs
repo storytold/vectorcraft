@@ -1331,10 +1331,25 @@ struct Job {
     /// The documents open when the run began, by [`DocState::uid`].
     start_uids: Vec<u64>,
     name: String,
-    /// The file-access scope `script.run` came in, which every slice runs in.
+    /// The file-access scope `script.run` came in, which every slice runs in, narrowed by each answer ([`Job::answered`]).
     scope: crate::file_access::ScopeHandle,
     /// The script has ended, and the run waits for the person's growth answer before it is kept.
     finished: bool,
+}
+
+impl Job {
+    /// Holds the rest of the run to the file access of the caller that answers what the run waits at as well: a script
+    /// that a person started goes on inside the automation roots once a control request answers its dialog. The files it
+    /// has open are held to them too.
+    fn answered(&mut self) {
+        self.scope = self.scope.clone().within_current();
+        let written = self.scope.clone().run(|| {
+            let mut disk = self.host.disk.borrow_mut();
+            disk.hold_to_roots();
+            disk.take_written()
+        });
+        self.host.note_written(written);
+    }
 }
 
 /// The `Data` for a JSON value, within `limits`. When it does not fit, the error is the place in
@@ -2126,6 +2141,13 @@ impl Session {
         self.script_key.is_some() || !self.script_queue.is_empty()
     }
 
+    /// How many runs started in this session, which is the number of the run that started last. A
+    /// caller that waits for the run it started compares it, since another run replaces that run's
+    /// report ([`Self::script_report`]).
+    pub fn script_run_count(&self) -> u64 {
+        self.script_runs
+    }
+
     /// The named engine of the running script.
     fn running_engine(&self) -> Option<String> {
         self.script_key.as_ref().and_then(|k| with_job(k, |j| j.engine.clone())).flatten()
@@ -2333,6 +2355,9 @@ impl Session {
             if let Some(dialogs::OnYes::ExternalScriptWarningOff) = j.host.dialogs.take_approved() {
                 j.world.choices.prefs.show_external_script_warning = false;
             }
+            if given {
+                j.answered();
+            }
             given
         })
         .unwrap_or(false)
@@ -2361,7 +2386,12 @@ impl Session {
     /// waits, when nothing waits or the dialog cannot take the event ([`scriptui::check_event`]).
     pub fn script_window_answer(&mut self, event: UiEvent) -> std::result::Result<(), String> {
         let Some(k) = self.script_key.as_ref().filter(|_| !self.script_stop.is_set()) else { return Err("no script dialog waits".into()) };
-        with_job(k, |j| j.host.dialogs.window_answer(&mut j.realm, event)).unwrap_or_else(|| Err("no script dialog waits".into()))
+        with_job(k, |j| {
+            j.host.dialogs.window_answer(&mut j.realm, event)?;
+            j.answered();
+            Ok(())
+        })
+        .unwrap_or_else(|| Err("no script dialog waits".into()))
     }
 
     /// The file dialog (`File.openDialog`, `File.saveDialog`, `Folder.selectDialog` and the objects'
@@ -2385,9 +2415,18 @@ impl Session {
             if let Err(e) = j.realm.answer(data) {
                 j.host.disk.borrow_mut().failed = Some(e);
             }
+            j.answered();
             true
         })
         .unwrap_or(false)
+    }
+
+    /// Holds the rest of the running script to the file access of the caller as well, as an answer to its dialog does:
+    /// for an event that waits until the script can take it.
+    pub fn script_answer_queued(&mut self) {
+        if let Some(k) = &self.script_key {
+            with_job(k, Job::answered);
+        }
     }
 
     /// The name of the running script.
@@ -2404,6 +2443,7 @@ impl Session {
                     h.continues.set(h.continues.get() + 1);
                     h.allowance_objects.set(h.allowance_objects.get().saturating_add(growth_objects()));
                     h.allowance_bytes.set(h.allowance_bytes.get().saturating_add(growth_bytes()));
+                    j.answered();
                 }
             });
         }
