@@ -28,7 +28,7 @@ use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::placed_document::FileArt;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, BlendSpec, Document, Effect, ImageObject, InlineBounds, InlinePlacement, Node, NodeId, NodeKind, ObjectAttributes,
-    PerspectiveAttachment, RepeatKind, RepeatSpec, SymbolBoxes, TextObject,
+    PerspectiveAttachment, RepeatKind, RepeatSpec, SymbolBoxes, TextKind, TextObject,
 };
 
 use crate::live::separate_type_paint;
@@ -3170,7 +3170,7 @@ fn draw_on_plane(doc: Option<&Document>, n: &mut Node, h: craft_geom::Homography
     drawn.flatten().is_some() && fits()
 }
 
-/// How many characters the type under `n` holds.
+/// How many characters the type under `n` holds, ruby readings included.
 fn characters(n: &Node) -> usize {
     let mut count = 0_usize;
     n.walk(&mut |c| {
@@ -3181,8 +3181,18 @@ fn characters(n: &Node) -> usize {
     count
 }
 
+/// The characters of `t` and of its ruby readings, which are outlined with it
+/// ([`collect_glyph_outlines`]). Overset ones count too, as nothing is laid out for this.
 fn characters_in(t: &TextObject) -> usize {
-    t.runs.iter().fold(0, |count: usize, r| count.saturating_add(r.text.chars().count()))
+    texts_in(t).fold(0, |count: usize, text| count.saturating_add(text.chars().count()))
+}
+
+/// The text of each run of `t`, and each ruby reading over some of it. Type on a path draws no
+/// readings.
+fn texts_in(t: &TextObject) -> impl Iterator<Item = &str> {
+    let on_path = matches!(t.kind, TextKind::OnPath { .. });
+    let readings = t.ruby.iter().filter(move |r| !on_path && r.start < r.end).map(|r| r.text.as_str());
+    t.runs.iter().map(|r| r.text.as_str()).chain(readings)
 }
 
 /// Does each instance of `r` draw one of its source objects and not all of them?
@@ -3456,7 +3466,7 @@ impl<'a> TypeCount<'a> {
         let Some(sym) = self.doc.and_then(|d| d.symbols.iter().find(|s| s.name == symbol)) else { return Typed::default() };
         if seen.is_some() {
             vectorcraft_doc::swatches::walk_with_masks(&sym.art, &mut |n| {
-                let bytes: u64 = if let NodeKind::Text(t) = &n.kind { t.runs.iter().map(|r| 1 + r.text.len() as u64).sum() } else { 0 };
+                let bytes: u64 = if let NodeKind::Text(t) = &n.kind { texts_in(t).map(|text| 1 + text.len() as u64).sum() } else { 0 };
                 self.recounted = self.recounted.saturating_add(1 + bytes);
             });
         }
@@ -11711,6 +11721,28 @@ mod type_count_tests {
         doc.symbols.push(symbol("D", 2000, &["D".to_string()]));
         let n = Node::group(NodeId(4), (0..200).map(|_| instance("D")).collect());
         assert_eq!(TypeCount::new(Some(&doc), true, false).count(&n).total(), 400_000);
+    }
+
+    /// A ruby reading is outlined with the type it is over, so it counts in each copy of the type.
+    /// Type on a path draws none, and neither does type with a reading over no characters.
+    #[test]
+    fn ruby_readings_count_with_the_type_they_are_over() {
+        use vectorcraft_doc::RubySpan;
+
+        let mut text = TextObject::point(Point::ZERO, "\u{6f22}\u{5b57}", Default::default());
+        text.ruby = vec![RubySpan::new(0, 6, "\u{304b}\u{3093}\u{3058}"), RubySpan::new(3, 3, "x")];
+        let mut on_path = text.clone();
+        on_path.kind = TextKind::OnPath { path: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), start: 0.0, end: None };
+        let node = |t: TextObject| Arc::new(Node::new(NodeId(2), NodeKind::Text(Box::new(t))));
+        assert_eq!((characters(&node(text.clone())), characters(&node(on_path))), (5, 2));
+
+        let mut doc = Document::new(100.0, 100.0);
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "Read".into(), art: node(text), dynamic: false });
+        let mut grid = RepeatSpec::grid(vec![instance("Read")], 1.0, 1.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a grid") };
+        (*rows, *cols) = (2, 5);
+        let grid = Node::new(NodeId(3), NodeKind::Repeat(grid));
+        assert_eq!(TypeCount::new(Some(&doc), true, false).count(&grid), Typed { art: 50, masks: 0 });
     }
 
     /// Symbols that all hold each other draw their art in every order, too often to count each.

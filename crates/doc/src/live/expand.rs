@@ -3375,8 +3375,9 @@ mod tests {
             let drawn = pieces(n);
             assert_eq!(drawn.len(), placed.len(), "{what}");
             for ((corners, xf), (want, want_xf)) in drawn.iter().zip(&placed) {
-                let off = corners.iter().zip(want).map(|(p, q)| p.distance(*q)).fold(0.0, f64::max);
-                assert!(off < 1e-6, "{what}: {corners:?}, not {want:?}");
+                for (p, q) in corners.iter().zip(want) {
+                    assert!(p.distance(*q) < 1e-6, "{what}: {corners:?}, not {want:?}");
+                }
                 let off = xf.as_coeffs().iter().zip(want_xf.as_coeffs()).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
                 assert!(off < 1e-6, "{what}: {xf:?}, not {want_xf:?}");
             }

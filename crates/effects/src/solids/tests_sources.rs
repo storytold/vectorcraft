@@ -1464,6 +1464,13 @@ fn type_in_effects_and_live_art_on_a_plane_is_counted_before_it_is_outlined() {
         Node::new(NodeId(id), NodeKind::Text(Box::new(t)))
     };
     let text = |id: u64, y: f64| words(id, y, 100);
+    // Type of 10 characters under a ruby reading of 90.
+    let read = || {
+        let mut n = words(87, 10.0, 10);
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 10, "x".repeat(90))];
+        n
+    };
     let masked = |id: u64, art: Node| {
         let mut n = rect(id, 0.0, 0.0, 10.0, 10.0, 0.0);
         n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
@@ -1520,6 +1527,9 @@ fn type_in_effects_and_live_art_on_a_plane_is_counted_before_it_is_outlined() {
     let beside = Node::group(NodeId(69), vec![Arc::new(blend(80, 1)), Arc::new(instances_on_planes("Masked", 1))]);
     let cases = [
         ("an effect", text(62, 10.0), true, 100),
+        ("an effect on type with a ruby reading", read(), true, 100),
+        ("an envelope around type with a ruby reading", envelope(read()), false, 100),
+        ("a Repeat of type with a ruby reading", grid(read()), false, 1000),
         ("an effect on a mask", mask(), true, 100),
         ("an effect on a Repeat", grid(text(61, 10.0)), true, 1000),
         ("an effect on an instance with an effect", offset(instance(67, "Words", Affine::IDENTITY)), true, 100),
