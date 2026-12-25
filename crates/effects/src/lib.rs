@@ -82,16 +82,17 @@ pub use bake::{
     fresh_ids_with, holds_distorted_repeater, is_undistorted_group, needs_bake, try_bake_appearance,
 };
 pub use clip::{
-    PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paints, expand_clipping, expanded_clip,
-    geometric_clip_outline, knockout_silhouette, outline_clip_glyphs, reshaped_clip_outline, warp_pieces_translucent, warp_pieces_translucent_under,
+    PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paint_effects, clip_paints, expand_clipping,
+    expanded_clip, geometric_clip_outline, knockout_silhouette, outline_clip_glyphs, reshaped_clip_outline, warp_pieces_translucent,
+    warp_pieces_translucent_under, without_clipped_raster,
 };
 pub use distort::{forget_reference_maps, has_reference_maps, keep_reference_maps, pick_reference, transform_move, valid_placement_map};
 pub use drawn::{BrushArt, MAX_LOOKED_AT, art_draws};
 pub use group::{
     OutlineHook, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PathfinderEffectOptions,
-    compound_shape_area, compound_shape_art, draws_effects, evaluate_container, evaluate_container_rows, has_container_appearance, has_pathfinder,
-    is_pathfinder, member_leaves, member_shapes, paints, paints_when_shown, pathfinder_children, pinned_container_appearance, shape_art, takes_part,
-    takes_pathfinder_options, within_budget as pathfinder_within_budget,
+    compound_shape_area, compound_shape_art, cuts_members, draws_effects, evaluate_container, evaluate_container_rows, has_container_appearance,
+    has_pathfinder, is_pathfinder, member_leaves, member_shapes, paints, paints_when_shown, pathfinder_children, pinned_container_appearance,
+    shape_art, takes_part, takes_pathfinder_options, within_budget as pathfinder_within_budget,
 };
 pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
