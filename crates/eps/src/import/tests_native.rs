@@ -11313,7 +11313,7 @@ fn a_live_envelope_that_would_tip_the_page_check_keeps_its_drawn_art() {
     );
     // Hairlines the page doesn't draw: about 4.5% of it differs before the envelope.
     let lines: String = [3, 6, 9, 12, 15, 85, 88, 91, 94].iter().map(|x| format!("0 0 0 1 K\n0.5 w\n{x} 0 m\n{x} 100 L\nS\n")).collect();
-    let art = native(&layer("Art", true, &format!("{lines}{envelope}")));
+    let art = native(&(assets_record(&[("Bent", &[2])]) + &layer("Art", true, &format!("{lines}{envelope}{}", asset_art_id(2)))));
     let page = "1 0 0 setrgbcolor 20.5 5 moveto 80.5 5 lineto 80.5 95 lineto 20.5 95 lineto closepath fill";
     let r = import(&eps(page, &art)).unwrap();
     assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
@@ -11321,6 +11321,11 @@ fn a_live_envelope_that_would_tip_the_page_check_keeps_its_drawn_art() {
     r.document.walk(|n| envelopes += usize::from(matches!(n.kind, NodeKind::Envelope { .. })));
     assert_eq!(envelopes, 0, "{:?}", r.warnings);
     assert!(r.warnings.iter().any(|w| w == crate::import::ai::ENVELOPE_DRAWN), "{:?}", r.warnings);
+    // An asset that holds the envelope holds the drawn art.
+    let mut drawn = vec![];
+    r.document.walk(|n| drawn.extend(matches!(n.kind, NodeKind::Group { .. }).then_some(n.id)));
+    let assets: Vec<(&str, Vec<vectorcraft_doc::NodeId>)> = r.document.assets.iter().map(|a| (a.name.as_str(), a.nodes.clone())).collect();
+    assert_eq!(assets, [("Bent", drawn)], "{:?}", r.warnings);
 }
 
 /// An art style section with style `Comic`: a white fill offset and repeated by Transform under a

@@ -11927,8 +11927,10 @@ fn an_envelope_takes_a_style_of_effects_live_or_as_its_drawn_art() {
     let apart = format!("{RED}{}f\n", rect_path(30.0, 10.0, 170.0, 90.0));
     for (drawn, live) in [(envelope_content(), true), (apart, false)] {
         let own = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, &envelope_content(), 2, &drawn);
+        // Its own art is opaque, after the look's transparency.
         let hidden: String = own.lines().map(|l| if l.starts_with("%_") { format!("{l}\n") } else { format!("%_{l}\n") }).collect();
-        let r = read_ok(&(styles.clone() + &layer(&format!("0 Ae\nu\n{drawn}U\n1 0.6 0 2 0 Xy\n0 0 Xd\n6 () XW\n{hidden}1 (Shadow) XW\n"))));
+        let look = format!("0 Ae\nu\n{drawn}U\n1 0.6 0 2 0 Xy\n0 0 Xd\n6 () XW\n%_0 1 0 0 0 Xy\n");
+        let r = read_ok(&(styles.clone() + &layer(&format!("{look}{hidden}1 (Shadow) XW\n"))));
         let a = art(&r.doc);
         assert_eq!(a.len(), 1, "live: {live}: {a:#?}");
         assert_eq!(matches!(a[0].kind, NodeKind::Envelope { .. }), live, "{:#?}", a[0]);

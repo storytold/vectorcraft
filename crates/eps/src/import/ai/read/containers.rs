@@ -1855,7 +1855,7 @@ impl<'a> Reader<'a> {
         self.envelope_checks -= 1;
         // The drawn art's own properties (name, visibility, lock, transparency, appearance, mask,
         // attributes) become the envelope's. So does its id, which the XML ids and the assets name
-        // it by: the art takes the envelope's place when it is put back, and is never beside it.
+        // it by: the art kept beside it gets a new one, until it takes the envelope's place again.
         let on_hidden_lines = self.hidden_ids.contains(&drawn.id);
         let mut envelope = drawn.clone();
         envelope.kind = kind;
@@ -1901,14 +1901,12 @@ impl<'a> Reader<'a> {
         if let Some(f) = self.frames.last_mut()
             && let Some(slot) = f.children.get_mut(at)
         {
+            // Drawn art with a state of its own gives it to the envelope, which has its id.
             let id = envelope.id;
             let mut drawn = std::mem::replace(slot, envelope);
-            // Drawn art with a state of its own gives it to the envelope.
-            if let Some(own) = self.own_states.get(&drawn.id).copied() {
-                self.own_states.insert(id, own);
-            }
             // Should the drawn art take its place again, its blends of type are as drawn.
             drop_waiting_blends(&mut drawn, &mut self.typed_blends, &mut self.blend_art);
+            drawn.id = self.doc.alloc_id();
             self.envelopes_drawn.push((id, drawn));
         }
     }

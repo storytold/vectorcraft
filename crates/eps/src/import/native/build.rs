@@ -841,10 +841,11 @@ pub(super) fn build_weighing(
     // Each live envelope of type's place among the envelopes of type, by its id.
     let places: Vec<(NodeId, usize)> = typed.iter().map(|(place, id, _)| (*id, *place)).collect();
     // The live envelopes and what takes the place of each again, when the layers with them don't
-    // draw as the page, with the note that says so.
+    // draw as the page, with the note that says so. The art of an envelope without type takes its id
+    // too, which the XML ids and the assets name.
     let envelopes_drawn: Vec<(NodeId, Vec<Node>, &str)> = envelopes_drawn
         .into_iter()
-        .map(|(id, art)| (id, vec![art], ai::ENVELOPE_DRAWN))
+        .map(|(id, art)| (id, vec![Node { id, ..art }], ai::ENVELOPE_DRAWN))
         .chain(typed.into_iter().map(|(_, id, nodes)| (id, nodes, ai::ENVELOPE_TYPE_DRAWN)))
         .collect();
     if empty > 0 {
