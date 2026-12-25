@@ -20869,7 +20869,14 @@ settings kept for that printer are dropped. When the printer's preferences do no
 instead, the settings kept for that printer stay. A job on the default printer takes the settings kept for the printer that is
 the default when it is sent.
 In the app, `file.print` with no params opens the Print dialog, and with params it prints through the system
-(`printer`: a name from `print.printers`, default the system's default printer) or, with `toFile`, a `path` or no printing available, saves the PDF. `paper` names the printer
+(`printer`: a name from `print.printers`, default the system's default printer) or, with `toFile`, a `path` or no printing available, saves the PDF.
+On the desktop, a printer job is composed and sent in the background: the reply is `{background: true, printed: false, printer, status}`,
+the job prints the document as it was when the command ran, and the status line shows its warnings or the error that stopped it.
+Linked files are read while the job is composed, so leave them in place until the status line reports the job.
+Settings that can't print, such as a printer profile or an artboard that isn't there, are the command's error. What takes laying out
+the art, the tiles or the copies per sheet to find, such as a `tileRange` past the last tile or a job with nothing to print, shows in the status line. With `maxPages`, or while an action records,
+the job is composed before the reply, which then has `pages`, `bytes` and `warnings`. A job saved to a file is composed before the reply too.
+`paper` names the printer
 driver's keyword for the paper (`Letter`, `CR80`, `iso_a4_210x297mm`), which the job asks the print queue for as its
 `media` on macOS and Linux. `paper` is an error on Windows, with file output, with `directPdf`, or when the value is
 not such a keyword. The Print dialog sends the keyword of the Size chosen when the printer's driver lists that paper. A printer whose PPD is not on this machine (a driverless or
