@@ -727,16 +727,8 @@ fn an_image_around_an_instance_has_the_room_that_its_own_strokes_leave() {
         n.scale_art_strokes(scale);
         n.extras_mut().symbol_overrides = overrides;
         let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
-        // The renderer only estimates the box of an instance that scales its strokes
-        // ([`vectorcraft_doc::SymbolBoxes::quick`]), so the image it paints has at least this room.
-        let expected = Rect::new(90.0, 90.0, 170.0, 170.0);
-        let drawn = crate::drawn_bounds(&d, &outer).unwrap();
-        let id = insert(&mut d, outer);
-        let measured = effects::preview::bounds_of(&d, &[id], true).unwrap();
-        let what = format!("a stroke of {weight} scaled by {scale}");
-        assert!(near(measured, expected, 1e-6) && near(drawn, expected, 1e-6), "{what}: measured {measured:?}, drawn {drawn:?}");
-        let image = painted(&d).unwrap();
-        assert_eq!(image.union(measured), image, "{what}: the image holds the room measured for it");
+        let measured = assert_measured_as_painted(d, outer, 1e-6, &format!("a stroke of {weight} scaled by {scale}"));
+        assert!(near(measured, Rect::new(90.0, 90.0, 170.0, 170.0), 1e-6), "a stroke of {weight} scaled by {scale}: {measured:?}");
     }
 }
 
@@ -823,6 +815,42 @@ fn an_image_has_the_room_of_an_instances_own_stroke() {
     assert!(near(measured, Rect::new(110.0, 110.0, 240.0, 180.0), 1e-6), "{measured:?}");
 }
 
+/// The white image around a scaled or turned instance ends at the strokes in its art, without room for miters that the
+/// art does not have.
+#[test]
+fn an_image_ends_at_the_strokes_of_a_placed_instance() {
+    let at = Affine::translate((200.0, 200.0));
+    let placements = [
+        ("scaled", at * Affine::scale_non_uniform(3.0, 2.0), 1.0, Some(Rect::new(198.0, 198.0, 262.0, 242.0))),
+        ("turned a quarter", at * Affine::rotate(std::f64::consts::FRAC_PI_2), 1.0, Some(Rect::new(178.0, 198.0, 202.0, 222.0))),
+        ("turned", at * Affine::rotate(0.5), 1.0, None),
+        ("with scaled strokes", at, 3.0, Some(Rect::new(194.0, 194.0, 226.0, 226.0))),
+    ];
+    // The group on its own, and with a guide inside the art.
+    for guide in [false, true] {
+        for (what, xf, strokes, expected) in &placements {
+            let what = format!("{what}, with a guide {guide}");
+            let mut d = doc();
+            let art = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::basic(black(), black(), 4.0));
+            let mut n = instance(&mut d, art, *xf);
+            n.scale_art_strokes(*strokes);
+            let mut members = vec![n];
+            if guide {
+                let mut line = path(&mut d, shapes::line(Point::new(200.0, 202.0), Point::new(200.0, 204.0)), Appearance::default());
+                if let NodeKind::Path { guide, .. } = &mut line.kind {
+                    *guide = true;
+                }
+                members.push(line);
+            }
+            let outer = with(group(&mut d, members), &[rasterize(true, false, 0.0)]);
+            // The image around the turned square starts between two of the half-point pixels that are read.
+            let tolerance = if expected.is_some() { 1e-6 } else { 0.5 };
+            let measured = assert_measured_as_painted(d, outer, tolerance, &what);
+            assert!(expected.is_none_or(|e| near(measured, e, 1e-6)), "{what}: {measured:?}");
+        }
+    }
+}
+
 #[test]
 fn an_image_has_the_room_of_a_clipping_path_in_symbol_art() {
     for geometry in [false, true] {
@@ -897,15 +925,8 @@ fn an_image_has_the_room_of_a_clipping_path_in_symbol_art() {
     n.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { stroke: Some(Paint::None), ..Default::default() }];
     n.scale_art_strokes(2.0);
     let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
-    // The renderer only estimates the box of an instance that scales its strokes
-    // ([`vectorcraft_doc::SymbolBoxes::quick`]), so the image it paints has at least this room.
-    let expected = Rect::new(140.0, 140.0, 180.0, 180.0);
-    let drawn = crate::drawn_bounds(&d, &outer).unwrap();
-    let id = insert(&mut d, outer);
-    let measured = effects::preview::bounds_of(&d, &[id], true).unwrap();
-    assert!(near(measured, expected, 1e-6) && near(drawn, expected, 1e-6), "measured {measured:?}, drawn {drawn:?}");
-    let image = painted(&d).unwrap();
-    assert_eq!(image.union(measured), image, "the image holds the room measured for it");
+    let measured = assert_measured_as_painted(d, outer, 1e-6, "a shadow inside a stroke taken away");
+    assert!(near(measured, Rect::new(140.0, 140.0, 180.0, 180.0), 1e-6), "{measured:?}");
     // Instances 13 deep, each symbol's art with a hidden member and each instance with an override,
     // count once each, so there are instances left for the last one, whose shadow reaches farthest.
     let mut d = doc();

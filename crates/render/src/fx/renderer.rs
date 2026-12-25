@@ -1459,7 +1459,12 @@ impl Renderer {
         {
             self.shown_measured += 1;
         }
-        let b = if self.holds_three_d_art(art) { three_d_art_bounds_without(symbols, art, items) } else { drawn_bounds_without(symbols, a, items) };
+        let b = if self.holds_three_d_art(art) {
+            three_d_art_bounds_without(symbols, art, items)
+        } else {
+            // The image is as large as this box: see [`rasterize_bounds`].
+            drawn_bounds_without(&symbols.unmeasured(), a, items)
+        };
         if cache {
             if self.shown_bounds.len() >= (2 * self.shown_kept).max(1024) {
                 self.shown_bounds.retain(|_, e| e.0.strong_count() > 0);
