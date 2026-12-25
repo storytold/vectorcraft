@@ -701,7 +701,7 @@ mod tests {
     #[test]
     fn gradients_turn_with_the_shape_and_warn_only_in_a_real_perspective() {
         let mut path = square(20.0, 20.0, 20.0);
-        path.stroke = Some(Stroke { color: stops()[0].color, width: 2.0, dash: Vec::new() });
+        path.stroke = Some(Stroke { color: stops()[0].color, width: 2.0, dash: Vec::new(), start_arrow: None, end_arrow: None });
         let with = |fill: Fill| Item::Path(Path { fill, ..path.clone() });
         let linear = Fill::Linear { angle: 0.0, start: [20.0, 30.0], end: [40.0, 30.0], stops: stops() };
         let radial = Fill::Radial { cx: 0.25, cy: 0.75, stops: stops() };

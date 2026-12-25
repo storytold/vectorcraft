@@ -17,6 +17,7 @@ per inch, with every transform composed. It does not write FreeHand files.
 | Paths (cubic nodes, closed, even-odd) | paths |
 | Rectangles, including a corner radius, ovals (full ellipses; version 11 arcs as polylines), polygons and stars | closed paths |
 | Solid fills and strokes, dash patterns | solid paints and dash arrays. Caps stay butt and joins stay miter: the file stores a miter-like number and a 4-byte tail, and neither is a confirmed cap or join |
+| Arrowheads (`ArrowPath` kinds 1 and 5) at either end of a stroke | custom arrowheads in the color of the stroke. The line keeps its full length, and the head's own origin sits on the end of the line. One unit of the art is drawn 4 line widths long, which is an estimate, so a warning says that the size can differ a little |
 | Linear gradients (`TaperedFillX` with a stop list) and radial gradients (`RadialFillX`) | linear and radial gradients, when a shown object uses them |
 | Text blocks (`TextColumn`, `TextInPath`) | text, best effort: string, font name, size, box, orientation, scale and colour |
 | Text on a path (`TFOnPath`), in versions 9 to 11 | type on a path, from the start of the path its property `0x13D1` names, with the same text attributes. The path is taken through the text's own transform |
@@ -52,9 +53,16 @@ other, when an object holds text, an image or a blend, when a part of an object 
 the rest was kept, when its first or last step is not spaced like the others, when it has more than
 1000 steps, when it is nested deeper than a VectorCraft document allows, or when its steps are past
 the safety limit.
-Arrowheads are left off: `ArrowPath` has a known size and is a closed cubic, and the description
-does not say how that art is placed, scaled or rotated onto the stroke. Brushes, other envelopes
-(`Envelope`), extrusion, shadows, glows and other filters are not applied. Guides are not drawn.
+Arrowheads drawn as an outline (`ArrowPath` kinds 2 and 6) are left off, because an arrowhead in
+VectorCraft is a filled shape. So are heads of an unknown kind, heads larger than 64 line widths
+and heads of more than 4096 points. A head that is left off does not count toward the steps of a blend.
+Heads are drawn no smaller than on a line of 0.25 pt, with a warning, and a head whose outline
+crosses itself is filled whole. Heads take their size and direction from the finished line, as the
+stroke's width does, so a group, a symbol or a perspective envelope that scales or mirrors a line
+does not scale or mirror them.
+A closed path has no arrowheads. A compound path has them only at the start of its first path and at
+the end of its last, with a warning. Brushes, other envelopes (`Envelope`), extrusion, shadows,
+glows and other filters are not applied. Guides are not drawn.
 In a perspective envelope, strokes keep one width, and the steps of a blend are spaced evenly
 between its projected objects. A blend opens without its steps when a part of an object was left
 out, or when its two objects hold envelopes with curves. A clip group is measured by its clipping
@@ -93,6 +101,14 @@ FreeHand 1 (`acf3`), 2 (`FHD2`), 3 (`FH31`), 4 and 5 (`AGD1`), 7 (`AGD2`), the `
 files that begin `ALDUS LZW`. The error names the version and says VectorCraft opens FreeHand 8
 to MX (11). A `FreeHand10` or `FreeHand11` text with no `AGD` header is recognised and reported
 as cut off in the header. The optional `0x1C` chunk wrapper is followed until the `AGD` header.
+
+A drawing in a MacBinary file (a 128-byte header, the data fork, then the resource fork) opens
+from its data fork. The header must be valid: bytes 0, 74 and 82 are zero, the name has 1 to 63
+bytes, the data fork is not empty, and the MacBinary II checksum matches or, in a MacBinary I
+file, everything from byte 99 on is zero. The drawing or its chunk wrapper must start right after
+the header. The resource fork is not read. A `FreeHand10` or `FreeHand11` text in the header's
+file name does not make a file FreeHand, even when the checksum or the length is wrong.
+
 When a PICT frame is also present, the engine tries FreeHand first only for a supported
 block with a dictionary and a nonempty record list. If decoding fails within the input
 limit, it tries the PICT frame. Open and Place report the format that actually loaded.
@@ -155,6 +171,9 @@ checked by inspecting existing files locally. All fixtures checked into this rep
 * **Checked locally, not committed.** The reader was checked against FreeHand 9 and 10 files and a
   collection of MX files their owners supplied for local testing. The record sizes of version 8 were
   checked against one drawing copied as clipboard data. Those files are not in this repository.
+* **MacBinary files.** The header is a public format, and nothing about it is specific to
+  FreeHand. It was checked against 16 MX files stored with MacBinary II headers. No drawing with a
+  MacBinary I header was available to check.
 * **Attribute lists in version 8.** `ElemPropLst` and `StylePropLst` start with the number of pairs
   there is room for, then the number of pairs, as in version 9. The reference leaves the first number
   out of version 8. It comes from a drawing copied as FreeHand 8 clipboard data, whose 79 records line up
@@ -169,6 +188,10 @@ checked by inspecting existing files locally. All fixtures checked into this rep
   69 `NewBlend` records of two more FreeHand 9 files and a FreeHand 10 file, the last two lists
   repeat the paths of the first and the last object, with the same boxes and paint. No version 8
   or MX file with a blend was available to check.
+* **Arrowheads.** The reference gives the size of `ArrowPath` and does not say how its art is
+  placed. That comes from real drawings: the art points along +x and its 0, 0 is the end of the
+  line. The line ends that could be measured put one unit of art at 3.5 to 4 line widths. Kinds 1
+  and 2 store the same shapes as kinds 5 and 6, twelve times larger.
 * **Steps of blends.** The reference does not describe the bytes after the lists. In all 71 of
   those blends they start with a number, four zero bytes, and two percentages in 16.16 fixed point.
   The percentages are where the first and the last of that many evenly spaced steps sit. That
@@ -225,6 +248,9 @@ budget before it is walked, including a zero id and an entry the cycle or depth 
 skips. Each inherited or nested style visit spends one unit, and attribute lists spend
 their length before traversal. Local text frames, font properties and graphic style pairs
 are decoded once per source record. Each instance keeps its transform and overrides.
+Arrowheads have a budget of their own, as large as the geometry budget, and each stroke that shows
+one spends its segments. The nodes of arrowhead art are counted apart from those of paths, with the same
+limit. A head past either limit is left off with a warning.
 A compound path's children spend the same object budget and the same geometry budget
 as any other path, before their points are allocated. A curve in a perspective envelope is cut in
 at most 64 pieces. One that needs more is approximated, with a warning. The added pieces have an
@@ -233,8 +259,8 @@ envelope also counts the objects, subpaths and segments of its art. Together the
 project twice as many as the object and segment limits allow. The art of an envelope past that is
 left out, with a warning. The blends of one drawing may make 100_000 steps in all. Their art has an
 allowance as large as the segment limit.
-Each step counts its objects, the subpaths, segments, gradient stops and dash lengths of the two
-objects it goes between, and the work of giving two paths the same number of segments and of
+Each step counts its objects, the subpaths, segments, gradient stops, dash lengths and arrowhead
+segments of the two objects it goes between, and the work of giving two paths the same number of segments and of
 choosing where two closed ones start. Layer names, gradient stops and dash arrays share an additional attribute byte budget of 256 MiB. The text budget covers expanded text,
 run metadata and storage needed to resolve UTF-16 offsets. A spent budget keeps the runs
 already read. The files of placed images share 256 MiB when they are joined from their pieces, or the
