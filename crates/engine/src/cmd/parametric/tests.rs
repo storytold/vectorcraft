@@ -12,6 +12,7 @@ fn pen_click(s: &mut Session, x: f64, y: f64) {
     }
 }
 fn pen_start(s: &mut Session) {
+    s.execute("prefs.set", &json!({"key":"parametricRelations","value":true})).unwrap();
     s.execute("prefs.set", &json!({"key":"penAutoRelations","value":true})).unwrap();
     s.select_tool("pen", ViewInfo::default()).unwrap();
 }
@@ -46,6 +47,7 @@ fn inferred_pen_path_previews_extends_closes_and_survives_history() {
         assert_eq!(kinds(&s), [Horizontal, Vertical, Horizontal]);
         s.execute("edit.redo", &json!({})).unwrap();
         let mut other = Session::new();
+        assert!(!other.prefs.parametric_relations);
         other.add_document(load(&save_file(&s.doc().unwrap().doc)).unwrap(), None);
         other.execute("path.moveAnchor", &json!({"id":id.0,"anchor":1,"x":250,"y":130})).unwrap();
         let doc = &other.doc().unwrap().doc;
@@ -54,6 +56,9 @@ fn inferred_pen_path_previews_extends_closes_and_survives_history() {
         near(a[0].p.y, a[1].p.y);
         near(a[1].p.x, a[2].p.x);
         assert_eq!(kinds(&other), [Horizontal, Vertical, Horizontal, Vertical]);
+        let saved = load(&save_file(doc)).unwrap();
+        assert_eq!(Sketch::load(&saved).unwrap().rules, Sketch::load(doc).unwrap().rules);
+        assert_eq!(saved.node(id).unwrap().path_data(), doc.node(id).unwrap().path_data());
     }
 }
 
@@ -586,4 +591,95 @@ fn a_fixed_polyline_keeps_its_original_spans_through_a_join_and_reversal() {
     for (a, b) in after[2..].iter().zip(fixed) {
         near(a.distance(b), 0.);
     }
+}
+
+#[test]
+fn pen_saves_a_relation_on_both_circular_arcs_and_ordinary_curves() {
+    for (d, x, y, kind) in [
+        ("M100 0 C100 55.228474983 55.228474983 100 0 100", 70.71, 70.71, PointOnCircle),
+        ("M100 0 C100 55.228474983 55.228474983 100 0 100", 92.1, 38.9, PointOnCircle),
+        ("M100 0 C100 100 0 100 0 0", 50., 75., PointOnSpline),
+    ] {
+        let mut s = session();
+        let edge = path(&mut s, d);
+        s.execute("select.none", &json!({})).unwrap();
+        pen_start(&mut s);
+        pen_click(&mut s, 200., 200.);
+        pen_click(&mut s, x, y);
+        assert_eq!(kinds(&s), [kind], "{d} at {x}, {y}");
+        let doc = &s.doc().unwrap().doc;
+        let sketch = Sketch::load(doc).unwrap();
+        assert_eq!(sketch.rules[0].picks[1].node, edge.node);
+        solve::validate(doc, &sketch).unwrap();
+    }
+}
+
+#[test]
+fn appending_to_a_constrained_point_keeps_the_rule_on_the_first_anchor() {
+    for (kind, expression) in [(Fix, ""), (DistanceX, "10"), (DistanceY, "20")] {
+        let mut s = session();
+        let a = make(&mut s, "path.create", json!({"anchors":[{"x":10,"y":20}]}));
+        rule(&mut s, kind, &[a], expression);
+        s.execute("path.appendAnchor", &json!({"id":a.node,"x":120,"y":85})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let sketch = Sketch::load(doc).unwrap();
+        assert_eq!(sketch.rules[0].picks, [anchor(a, 0)]);
+        assert!(sketch.rules[0].matches_topology(doc));
+        assert_eq!(positions(&s, a), [Point::new(10., 20.), Point::new(120., 85.)]);
+    }
+}
+
+#[test]
+fn pie_length_drives_only_the_arc_without_the_two_radii() {
+    for n in [4, 7] {
+        let mut s = session();
+        let a = make(&mut s, "shape.ellipse", json!({"x":100,"y":100,"width":200,"height":200,"anchors":n,"live":true}));
+        s.execute("object.setLiveShape", &json!({"ids":[a.node],"pieStart":0,"pieEnd":90})).unwrap();
+        let length = num(&s, ArcLength, &[a]);
+        assert!((length - 50. * std::f64::consts::PI).abs() < 0.05, "{n} anchors: {length}");
+        s.execute("parametric.edit", &json!({"action":"add","kind":ArcLength,"picks":[a],"reference":true})).unwrap();
+        near(s.execute("parametric.inspect", &json!({})).unwrap()["measurements"][0].as_f64().unwrap(), length);
+        s.execute("parametric.edit", &json!({"action":"update","index":0,"reference":false,"expression":"100"})).unwrap();
+        near(num(&s, ArcLength, &[a]), 100.);
+        assert!((num(&s, Radius, &[a]) - 200. / std::f64::consts::PI).abs() < 0.05);
+    }
+}
+
+#[test]
+fn joining_the_ends_keeps_anchors_and_segments_on_the_closed_contour() {
+    for merge in [true, false] {
+        let mut s = session();
+        let a = path(&mut s, if merge { "M20 10 L120 10 L60 90 L20 10" } else { "M20 10 L120 10 L60 90" });
+        let mut expected = positions(&s, a);
+        let last = expected.len() - 1;
+        rule(&mut s, Fix, &[anchor(a, last)], "");
+        rule(&mut s, Fix, &[Pick { part: Part::Segment(last - 1), ..a }], "");
+        if merge {
+            expected.pop();
+        }
+        s.execute("path.join", &json!({"ids":[a.node]})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!(positions(&s, a), expected);
+        assert!(doc.node(a.node).unwrap().path_data().unwrap().subpaths[0].closed);
+        let sketch = Sketch::load(doc).unwrap();
+        assert_eq!(sketch.rules[0].picks, [anchor(a, if merge { 0 } else { last })]);
+        solve::validate(doc, &sketch).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(positions(&s, a).len(), last + 1);
+    }
+}
+
+#[test]
+fn parametric_switch_stops_pen_inference_without_erasing_the_pen_preference() {
+    let mut s = session();
+    pen_start(&mut s);
+    pen_click(&mut s, 60., 100.);
+    pen_event(&mut s, PointerKind::Move, 220., 103., false);
+    s.execute("prefs.set", &json!({"key":"parametricRelations","value":false})).unwrap();
+    assert!(s.prefs.pen_auto_relations);
+    pen_click(&mut s, 220., 103.);
+    assert!(kinds(&s).is_empty());
+    s.execute("prefs.set", &json!({"key":"parametricRelations","value":true})).unwrap();
+    pen_click(&mut s, 222., 240.);
+    assert_eq!(kinds(&s), [Vertical]);
 }

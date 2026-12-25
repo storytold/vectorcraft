@@ -65,6 +65,7 @@ fn click(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64, at: Pos2, hei
 #[test]
 fn parametric_link_on_the_tool_rail_opens_the_panel() {
     let mut app = app_with(500, 400);
+    app.session.prefs.parametric_relations = true;
     let ctx = reader();
     let nodes = settled(&mut app, &ctx, 0.0, 1200.);
     let at = bounds(review_8758_button(&app, &ctx, &nodes, "Parametric Relations")).unwrap().center();

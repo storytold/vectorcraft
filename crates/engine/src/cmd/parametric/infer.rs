@@ -3,7 +3,7 @@
 use super::{Document, Kind, NodeId, Part, Pick, Point, Result, Rule, Shape, Sketch, allowed, features, geometry, read, solve};
 use Kind::*;
 use craft_geom::{
-    Vec2,
+    Affine, Vec2,
     kurbo::{ParamCurve, ParamCurveNearest},
 };
 use serde_json::{Value, json};
@@ -130,7 +130,8 @@ pub(crate) fn suggest(doc: &Document, path: Option<(NodeId, usize)>, mut at: Poi
             }
             for i in 0..sp.segment_count() {
                 let c = sp.segment(i);
-                let target = Some(Pick { part: Part::Segment(i), ..base });
+                let segment = Pick { part: Part::Segment(i), ..base };
+                let target = Some(segment);
                 if sp.segment_is_line(i) {
                     let v = c.p3 - c.p0;
                     let len = v.hypot();
@@ -177,8 +178,12 @@ pub(crate) fn suggest(doc: &Document, path: Option<(NodeId, usize)>, mut at: Poi
                     }
                     let nearest = c.nearest(at, 1e-6);
                     let point = c.eval(nearest.t);
-                    if point.distance(at) <= tol && point.distance(c.p0) > tol && point.distance(c.p3) > tol {
-                        prefer(&mut best, Candidate { at: point, kind: PointOnSpline, target, score: 1. + point.distance(at) / tol });
+                    if point.distance(at) <= tol
+                        && point.distance(c.p0) > tol
+                        && point.distance(c.p3) > tol
+                        && let Some(hit) = curve_candidate(doc, segment, point, at, tol)
+                    {
+                        prefer(&mut best, hit);
                     }
                 }
             }
@@ -186,6 +191,23 @@ pub(crate) fn suggest(doc: &Document, path: Option<(NodeId, usize)>, mut at: Poi
     });
     let c = best?;
     Some(Suggestion { at: c.at, label: c.kind.label(), relation: json!({"kind":c.kind,"target":c.target}), on_point: point_kind(c.kind) })
+}
+
+fn curve_candidate(doc: &Document, target: Pick, point: Point, at: Point, tol: f64) -> Option<Candidate> {
+    let edge = read(doc, target).ok()?;
+    // Circular arcs are drawn as cubics. Snap to the solver's exact radius
+    // even between the endpoints and midpoint of the approximating curve.
+    let (point, kind) = if edge.round() {
+        let radius = point - edge.center;
+        if radius.hypot() < 1e-9 {
+            return None;
+        }
+        (edge.center + radius.normalize() * edge.x, PointOnCircle)
+    } else {
+        (point, PointOnSpline)
+    };
+    let gap = point.distance(at);
+    (gap <= tol).then_some(Candidate { at: point, kind, target: Some(target), score: 1. + gap / tol })
 }
 
 fn point_kind(kind: Kind) -> bool {
@@ -343,6 +365,63 @@ pub(crate) fn joined(
     })
 }
 
+// During a join, a blend key and its saved Fix targets must move together
+// into the retained path's coordinates. Undo the temporary transform only
+// for picks that still belong to the source node after the join.
+pub(crate) fn join_frame(doc: &mut Document, transforms: &[(NodeId, Affine)], restore: bool) -> Result<()> {
+    if transforms.is_empty() || !Sketch::present(doc) {
+        return Ok(());
+    }
+    let Ok(mut sketch) = Sketch::load(doc) else { return Ok(()) };
+    let mut changed = false;
+    for rule in &mut sketch.rules {
+        if rule.kind != Fix {
+            continue;
+        }
+        let [p] = rule.picks.as_slice() else { continue };
+        let Some(&(_, m)) = transforms.iter().find(|(id, _)| *id == p.node) else { continue };
+        let m = if restore { m.inverse() } else { m };
+        // Endpoints and center, followed by two scalar sizes, then cubic points.
+        for (i, [x, y]) in rule.fixed.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            if i != 3 {
+                let pt = m * Point::new(*x, *y);
+                (*x, *y) = (pt.x, pt.y);
+            }
+        }
+        changed = true;
+    }
+    if changed {
+        sketch.save(doc)?;
+    }
+    Ok(())
+}
+
+/// Closing with Join can remove the duplicate endpoint. In that case the
+/// last segment becomes the closing edge and keeps the same index.
+pub(crate) fn closed(doc: &mut Document, id: NodeId, sub: usize, count: usize) -> Result<()> {
+    if !Sketch::present(doc) {
+        return Ok(());
+    }
+    let next = geometry::topology(doc, Pick { node: id, sub, part: Part::Object })?;
+    remap(doc, |p, stamp, spans| {
+        if (p.node, p.sub) != (id, sub) {
+            return Ok(false);
+        }
+        if *stamp != 2 * count {
+            return Err(super::err("Remove the stale rule before closing this path."));
+        }
+        p.part = match p.part {
+            Part::Anchor(i) if i == next / 2 && i < count => Part::Anchor(0),
+            Part::Object if count == 1 => Part::Anchor(0),
+            Part::Object if count == 2 || spans > 0 && spans == count.saturating_sub(1) => Part::Segment(0),
+            Part::Object => return Err(super::err("Release the whole-path relation before closing this path.")),
+            other => other,
+        };
+        *stamp = next;
+        Ok(false)
+    })
+}
+
 /// Called inside the path edit. An append or close preserves all old segment
 /// and anchor indices. Other topology changes keep the normal solver guards.
 pub(crate) fn placed(doc: &mut Document, id: NodeId, sub: usize, hint: Option<&Value>) -> Result<()> {
@@ -361,8 +440,12 @@ pub(crate) fn placed(doc: &mut Document, id: NodeId, sub: usize, hint: Option<&V
                 continue;
             }
             if *stamp % 2 == 0 && matches!(next.checked_sub(*stamp), Some(1 | 2)) {
-                if p.part == Part::Object && *stamp == 4 {
-                    p.part = Part::Segment(0)
+                if p.part == Part::Object {
+                    p.part = match *stamp {
+                        2 => Part::Anchor(0),
+                        4 => Part::Segment(0),
+                        _ => Part::Object,
+                    };
                 }
                 if matches!(p.part, Part::Anchor(_) | Part::Segment(_)) {
                     *stamp = next;

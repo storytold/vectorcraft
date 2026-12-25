@@ -313,6 +313,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Shows direction handles when more than one anchor is selected; off, they show only while a single anchor is selected.",
     ),
     ("hideCornerWidgetAbove", "Corner widgets hide on corners whose angle is greater than this many degrees."),
+    ("parametricRelations", "Shows relation and dimension tools and enables Option+D or Alt+D. Saved rules still apply when this is off."),
     ("penAutoRelations", "The Pen tool keeps suggested geometric relations on the points and segments you draw."),
     ("penRubberBand", "The Pen tool previews the next segment from the last anchor to the pointer before you click."),
     ("curvatureRubberBand", "The Curvature tool previews the curve to the pointer before you place the next point."),

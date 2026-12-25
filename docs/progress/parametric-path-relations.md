@@ -2,6 +2,8 @@
 
 A relation tells two parts of a drawing how to move together. A driving dimension gives a part a size. A reference dimension displays the result of the other rules.
 
+Turn on **Preferences → Selection & Anchor Display → Drawing → Parametric Relations** to use these tools. They’re off by default. Saved rules still apply when the tools are off.
+
 ## Try two strokes
 
 1. Draw two straight paths of different lengths. Give them different slopes.

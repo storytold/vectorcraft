@@ -21,11 +21,17 @@ use craft::ui::text::TextField;
 
 use craft::ui::style::TypeRole;
 
-pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
+pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
+    if !app.session.prefs.parametric_relations {
+        return Vec::new();
+    }
     vec![PanelRow::Command(CommandRef::new("sketch.autoRelations"))]
 }
 
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
+    if !app.session.prefs.parametric_relations {
+        return;
+    }
     states.set(
         CommandRef::new("sketch.autoRelations"),
         CommandState::new().title(tl!("Auto Relations")).enabled(app.session.active().is_some()).checked(app.session.prefs.pen_auto_relations),
@@ -377,6 +383,9 @@ fn parameters(app: &mut VectorcraftApp, ui: &mut Ui, sketch: &Sketch) {
 }
 
 pub(crate) fn show_panel(app: &mut VectorcraftApp, ui: &mut Ui) {
+    if !app.session.prefs.parametric_relations {
+        return;
+    }
     reset_document(app);
     let Some(st) = app.session.active() else {
         Text::new(tl!("Open a drawing to use relations.")).shade(Shade::Muted).show(ui);

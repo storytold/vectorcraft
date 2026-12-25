@@ -41,6 +41,8 @@ pub fn menu_tree() -> Vec<(&'static str, Vec<Node>)> {
 pub struct Listed {
     /// Whether Path Precision Tools lists its Centerline command.
     pub show_centerline_command: bool,
+    /// Include Object's sketch menus and the corresponding Window panel.
+    pub parametric_relations: bool,
     /// Whether Object › Repeat › Radial, Grid and Mirror open Repeat Options after making the repeat
     /// (Preferences › General › Repeat), so their labels end in "…".
     pub repeat_options_on_make: bool,
@@ -61,6 +63,7 @@ impl Listed {
     pub fn of(app: &crate::VectorcraftApp) -> Listed {
         Listed {
             show_centerline_command: app.session.prefs.show_centerline_command,
+            parametric_relations: app.session.prefs.parametric_relations,
             repeat_options_on_make: app.session.prefs.repeat_options_on_make,
             application_frame: crate::application_frame::listed(app),
             workspaces: app.ui.workspaces.set.saved.iter().map(|w| w.name.clone()).collect(),
@@ -73,6 +76,12 @@ impl Listed {
 
 pub fn menu_tree_named(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec<Node>)> {
     let mut tree = built_in_tree(english_names, listed);
+    if listed.parametric_relations
+        && let Some((_, items)) = tree.iter_mut().find(|(title, _)| *title == "Object")
+    {
+        // Follow Transform and Arrange.
+        items.splice(2..2, [sketch_menu("Relations", false), sketch_menu("Dimensions", true)]);
+    }
     crate::dialogs::plugin::place_commands(&mut tree);
     tree
 }
@@ -231,8 +240,6 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
             vec![
                 sub("Transform", transform_items()),
                 sub("Arrange", arrange_items()),
-                sketch_menu("Relations", false),
-                sketch_menu("Dimensions", true),
                 sub(
                     "Align",
                     vec![
@@ -862,7 +869,6 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 panel("Magic Wand", "magicWand"),
                 panel("Navigator", "navigator"),
                 panel("Path Length", crate::panels::path_length::ID),
-                panel("Parametric Relations", "parametric"),
                 panel("Pathfinder", "pathfinder"),
                 panel("Pattern Options", "patternOptions"),
                 panel("Properties", "properties"),
@@ -895,6 +901,9 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 }),
                 panel("Variables", crate::panels::variables::ID),
             ];
+            if listed.parametric_relations {
+                panels.push(panel("Parametric Relations", "parametric"));
+            }
             // The web build has no font store to install into.
             #[cfg(not(target_arch = "wasm32"))]
             panels.push(panel("Fonts", crate::panels::FONTS_ID));

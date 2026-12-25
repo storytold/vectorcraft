@@ -157,7 +157,7 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     let mut h = DefaultHasher::new();
     input.hash(&mut h);
     app.sketch.menu_key(&mut h);
-    app.session.prefs.pen_auto_relations.hash(&mut h);
+    (app.session.prefs.parametric_relations, app.session.prefs.pen_auto_relations).hash(&mut h);
     app.run_count.hash(&mut h);
     // The user's shortcuts, which the catalog's rows are made from.
     std::sync::Arc::as_ptr(&app.shortcut_overrides).addr().hash(&mut h);
@@ -979,6 +979,10 @@ fn catalog_defs(inputs: &CatalogInputs) -> (Vec<CommandDef>, HashSet<String>) {
 fn build_catalog(app: &VectorcraftApp, listed: &Listed, plays: &[(String, craft::keymap::Chord)], defs: Vec<CommandDef>) -> Option<AppCatalog> {
     let type_keys = crate::type_editing::app_keys(&defs, &app.shortcut_overrides);
     let mut defs = defs;
+    if !listed.parametric_relations {
+        // A disabled command would still reserve Option+D in the shortcut editor.
+        defs.retain(|d| !crate::canvas::parametric::is_control(&d.command.id, &d.command.params));
+    }
     // Zoom In and Zoom Out fire while a dialog holds the canvas open, as the canvas's own commands did. Whether a
     // dialog covers the canvas or keeps it open is the framework's call: the zoom keys follow the canvas's own view
     // commands (`shortcuts::run_fired`).

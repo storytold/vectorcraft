@@ -50,6 +50,7 @@ fn connect_selected_end_points_follows_join_availability() {
 fn parametric_properties_icons_use_relation_names_for_access_and_hover() {
     use craft::ui::contract::{Role, tooltip::DELAY};
     let mut app = new_app();
+    app.session.prefs.parametric_relations = true;
     let first = app.run("path.create", json!({"d":"M30 50 L200 50"})).unwrap()["id"].clone();
     let second = app.run("path.create", json!({"d":"M45 130 L220 160"})).unwrap()["id"].clone();
     app.run("select.set", json!({"ids":[first]})).unwrap();

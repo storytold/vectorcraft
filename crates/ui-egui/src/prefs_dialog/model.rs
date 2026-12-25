@@ -242,6 +242,7 @@ pub(super) fn keywords_in(lang: Lang, key: &str, english: &str) -> &'static str 
 /// Whether the window shows the row `key` on this platform and with `app`'s host services.
 pub(super) fn shown_here(app: &VectorcraftApp, key: &str) -> bool {
     match key {
+        "penAutoRelations" => app.session.prefs.parametric_relations,
         key if UNREAD.contains(&key) => false,
         // macOS always has the system's title bar, the web has none.
         "systemTitleBar" => cfg!(all(not(target_arch = "wasm32"), not(target_os = "macos"))),
@@ -366,6 +367,7 @@ impl Live<'_> {
     /// Whether the window shows the row `key`.
     fn visible(&self, key: &str) -> bool {
         match key {
+            "penAutoRelations" => self.bool_of("parametricRelations"),
             script_access::KEY => self.w.script_access.is_some(),
             _ => shown_here(self.app, key),
         }

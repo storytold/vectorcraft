@@ -1640,7 +1640,8 @@ fn join_point_between(anchors: &mut Anchors, ai: usize, prev: Option<usize>, nex
 fn close_subpath_in_node(d: &mut Document, id: NodeId, si: usize, join_kind: Option<bool>) -> Result<()> {
     let path = path_mut(d, id)?;
     let sp = path.subpaths.get_mut(si).filter(|s| !s.closed).ok_or_else(|| EngineError::Other("path is already closed".into()))?;
-    if sp.anchors.len() > 2
+    let count = sp.anchors.len();
+    if count > 2
         && end_points(sp).is_some_and(|(f, l)| f.distance(l) < 1e-6)
         && let Some(last) = sp.anchors.pop()
         && let Some(first) = sp.anchors.first_mut()
@@ -1652,7 +1653,7 @@ fn close_subpath_in_node(d: &mut Document, id: NodeId, si: usize, join_kind: Opt
         }
     }
     sp.closed = true;
-    Ok(())
+    super::parametric::infer::closed(d, id, si, count)
 }
 
 /// Join subpaths `sa` and `sb` in the same path node `id`.
@@ -2100,13 +2101,14 @@ pub(super) fn join_step(s: &mut Session, label: &str, ids: &[NodeId], f: impl Fn
             for (id, m) in &turned {
                 path_mut(d, *id)?.transform(*m);
             }
+            super::parametric::infer::join_frame(d, &turned, false)?;
             f(d, sel)?;
             for (id, m) in &turned {
                 if d.node(*id).is_some() {
                     path_mut(d, *id)?.transform(m.inverse());
                 }
             }
-            Ok(())
+            super::parametric::infer::join_frame(d, &turned, true)
         })
     })
 }

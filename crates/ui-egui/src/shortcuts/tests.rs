@@ -201,11 +201,12 @@ fn bind(app: &mut VectorcraftApp, id: &str, shortcut: &str) {
 #[test]
 fn parametric_dimension_keyboard_mode_respects_escape_and_tool_changes() {
     let mut app = app_with_a_selected_rectangle();
+    app.session.prefs.parametric_relations = true;
+    let ctx = ready(&mut app);
     // Dimensioning adds an alternate chord without displacing any stock D shortcut.
     for (id, chord) in [("paint.default", "D"), ("view.drawMode", "Shift+D"), ("object.transformAgain", "Cmd+D"), ("sketch.dimension", "Alt+D")] {
         assert!(listed(&mut app, id).contains(&(id.to_owned(), json!(chord))), "{id} should keep {chord}");
     }
-    let ctx = ready(&mut app);
     focus_canvas(&mut app, &ctx);
     key_frame(&mut app, &ctx, tap(Key::D, Modifiers::NONE));
     assert!(!app.sketch.dimensioning());
@@ -1485,6 +1486,7 @@ fn alt_chord_text_from_the_layout_is_typed_once() {
 fn parametric_dimension_leaves_option_text_with_the_type_tool() {
     for focus in [typing_ready, ready] {
         let (mut app, id) = editing_hi();
+        app.session.prefs.parametric_relations = true;
         let ctx = focus(&mut app);
         key_frame(&mut app, &ctx, alt_press(Key::D, false, Some("∂")));
         assert!(!app.sketch.dimensioning());
@@ -3086,4 +3088,30 @@ fn a_key_runs_a_ui_command_whose_params_are_all_optional() {
         key_frame(&mut app, &ctx, vec![]);
         assert!(dialog_kind(&app).is_some() || !app.ui.status.is_empty(), "{id}: the key opens a dialog or reports why not");
     }
+}
+
+#[test]
+fn parametric_preference_releases_option_d_and_rebuilds_the_menus_in_place() {
+    let mut app = app_with_a_selected_rectangle();
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    assert!(!app.session.prefs.parametric_relations);
+    for enabled in [false, true, false] {
+        app.run("prefs.set", json!({"key":"parametricRelations","value":enabled})).unwrap();
+        key_frame(&mut app, &ctx, vec![]);
+        key_frame(&mut app, &ctx, vec![]);
+        assert!(!app.sketch.dimensioning());
+        let entries = crate::menus::menu_entries(&app);
+        for section in ["Relations", "Dimensions"] {
+            assert_eq!(entries.iter().any(|e| e.path == ["Object", section]), enabled, "{section}");
+        }
+        assert_eq!(entries.iter().any(|e| e.params["panel"] == "parametric"), enabled);
+        assert_eq!(crate::menus::enabled(&app, "sketch.dimension"), enabled);
+        assert_eq!(listed(&mut app, "sketch.dimension").iter().any(|(_, shortcut)| shortcut == "Alt+D"), enabled);
+        key_frame(&mut app, &ctx, tap(Key::D, Modifiers::ALT));
+        assert_eq!(app.sketch.dimensioning(), enabled);
+    }
+    // The chord must also be available for another binding without forcing a conflict.
+    app.run("shortcuts.set", json!({"id":"paint.default", "shortcut":"Alt+D"})).unwrap();
+    assert!(listed(&mut app, "paint.default").contains(&("paint.default".into(), json!("Alt+D"))));
 }

@@ -59,7 +59,11 @@ pub(super) fn measure(kind: Kind, g: &[Feature]) -> Result<f64> {
         Radius | ProfileFirst => g[0].x,
         Diameter => 2. * g[0].x,
         ProfileSecond => g[0].y,
-        ArcLength => g[0].spans.iter().map(|s| s.arclen(1e-6)).sum(),
+        ArcLength => {
+            let f = &g[0];
+            // The two radii of a live pie are part of the fill boundary only.
+            f.spans.iter().filter(|s| f.shape != Shape::Arc || (s.p0 != f.center && s.p3 != f.center)).map(|s| s.arclen(1e-6)).sum()
+        }
         DistanceToLine | DoubledDistance => {
             let (l, o) = line_other(g);
             signed(o.center, l)?.abs() * if kind == DoubledDistance { 2. } else { 1. }

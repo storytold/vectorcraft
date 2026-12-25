@@ -12,7 +12,19 @@ mod panel;
 pub(crate) use icons::RelationGlyph;
 pub(crate) use panel::{auto_relations, menu_rows, menu_states, show_panel};
 
-const PANEL: &str = "parametric";
+pub(crate) const PANEL: &str = "parametric";
+pub(crate) fn off_message() -> String {
+    tl!("Turn on Parametric Relations in Preferences under Selection & Anchor Display.").to_string()
+}
+
+// Search and the shortcut editor store panel commands as panel:<id>.
+pub(crate) fn control_key(key: &str) -> bool {
+    key.starts_with("sketch.") || key.strip_prefix("panel:") == Some(PANEL)
+}
+
+pub(crate) fn is_control(id: &str, params: &Value) -> bool {
+    id.starts_with("sketch.") || (id == "window.panel" && params.get("panel").and_then(Value::as_str) == Some(PANEL))
+}
 
 fn reveal(app: &mut VectorcraftApp) {
     if let Err(e) = crate::panel_docking::reveal_panel(app, PANEL) {
@@ -34,7 +46,7 @@ pub(crate) struct SketchUi {
     awaiting: Option<Kind>,
     manual: Option<Vec<Pick>>,
     capture: bool,
-    dragging: Option<(usize, Pos2, [f64; 2])>,
+    dragging: Option<(model::Rule, Pos2, [f64; 2])>,
     labels: Vec<(Rect, usize)>,
     editor: Option<Editor>,
     name: String,
@@ -307,6 +319,9 @@ pub(crate) fn can_choose(app: &VectorcraftApp, params: &Value) -> bool {
 }
 
 pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Result<Value, String> {
+    if !app.session.prefs.parametric_relations {
+        return Err(off_message());
+    }
     reset_document(app);
     if app.session.active().is_none() {
         return Err("Open a drawing first.".into());
@@ -383,19 +398,23 @@ fn start(app: &mut VectorcraftApp, kind: Kind, mut picks: Vec<Pick>, index: Opti
         }
     }
     if kind.dimension() {
-        let Ok(value) = model::measure(doc, kind, &picks) else { return };
+        let sketch = index.and_then(|_| Sketch::load(doc).ok());
+        let stored = sketch.as_ref().and_then(|s| s.rules.get(index?).map(|r| (s, r)));
+        let value = match stored {
+            Some((_, r)) if r.kind == kind && r.picks == picks => r.measure(doc),
+            None if index.is_none() => model::measure(doc, kind, &picks),
+            _ => return,
+        };
+        let Ok(value) = value else { return };
         let mut field = format!("{value:.6}").trim_end_matches('0').trim_end_matches('.').to_string();
         let mut reference = false;
-        if let Some(i) = index
-            && let Ok(s) = Sketch::load(doc)
-            && let Some(r) = s.rules.get(i)
-        {
+        if let Some((s, r)) = stored {
             if !r.reference {
                 field = r.expression.clone()
             } else {
                 // A reference is read-only, but keep its original unit when
                 // reopening the editor or converting it to a driving dimension.
-                let label = model::display::number(&s, r.kind, &r.expression, Some(value), false);
+                let label = model::display::number(s, r.kind, &r.expression, Some(value), false);
                 if label.contains(' ') {
                     field = label;
                 }
@@ -543,6 +562,9 @@ fn wheel_input(app: &mut VectorcraftApp, ui: &Ui, space: &CanvasSpace) -> bool {
 }
 
 pub(super) fn intercept(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> bool {
+    if !app.session.prefs.parametric_relations {
+        return false;
+    }
     reset_document(app);
     let (pressed, down, origin, pos, cmd, wheel_press, esc) =
         ui.input(|i| {
@@ -653,7 +675,7 @@ pub(super) fn intercept(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpa
                     [delta.x, delta.y]
                 })
                 .unwrap_or(r.offset);
-            app.sketch.dragging = Some((i, at, offset));
+            app.sketch.dragging = Some((r.clone(), at, offset));
         } else {
             return false;
         }
@@ -664,17 +686,19 @@ pub(super) fn intercept(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpa
     }
     if !down {
         app.sketch.capture = false;
-        if let Some((index, at, offset)) = app.sketch.dragging.take()
+        // Another edit can remove or reorder rules during a captured press.
+        // Follow the original rule, cancelling if it was changed or removed.
+        if let Some((r, at, offset)) = app.sketch.dragging.take()
             && let Some(pos) = pos
+            && let Some(st) = app.session.active()
+            && let Ok(s) = Sketch::load(&st.doc)
+            && let Some(index) = s.rules.iter().position(|current| current == &r)
         {
             if at.distance(pos) > 3. {
                 let d = space.view.to_doc(pos) - space.view.to_doc(at);
                 command(app, json!({"action":"offset","index":index,"offset":[offset[0]+d.x,offset[1]+d.y]}));
-            } else if let Some(st) = app.session.active()
-                && let Ok(s) = Sketch::load(&st.doc)
-                && let Some(r) = s.rules.get(index)
-            {
-                start(app, r.kind, r.picks.clone(), Some(index));
+            } else {
+                start(app, r.kind, r.picks, Some(index));
                 if let Some(ed) = app.sketch.editor.as_mut().filter(|ed| !ed.reference) {
                     let center = app.sketch.labels.iter().find(|(_, i)| *i == index).map_or(at, |(rect, _)| rect.center());
                     ed.stage = Stage::Inline(space.view.to_doc(center));
@@ -722,8 +746,8 @@ fn draw_labels(app: &mut VectorcraftApp, ui: &Ui, space: &CanvasSpace, doc: &Doc
         } else {
             space.view.to_screen(p + craft_geom::Vec2::new(r.offset[0], r.offset[1])) - vec2(0., 28.)
         };
-        if let Some((idx, from, offset)) = app.sketch.dragging
-            && i == idx
+        if let Some((ref original, from, offset)) = app.sketch.dragging
+            && r == original
             && let Some(now) = ui.input(|x| x.pointer.interact_pos())
         {
             at = space.view.to_screen(p + craft_geom::Vec2::new(offset[0], offset[1])) - vec2(0., 28.) + (now - from)
@@ -732,7 +756,7 @@ fn draw_labels(app: &mut VectorcraftApp, ui: &Ui, space: &CanvasSpace, doc: &Doc
         let value = model::display::number(sketch, r.kind, &r.expression, Some(measured), r.reference);
         let galley = painter.layout_no_wrap(value, egui::FontId::proportional(14.), text);
         let mut rect = Rect::from_center_size(at, galley.size() + vec2(10., 5.));
-        if r.offset == [0., 0.] && app.sketch.dragging.is_none_or(|(idx, ..)| idx != i) {
+        if r.offset == [0., 0.] && app.sketch.dragging.as_ref().is_none_or(|(original, ..)| original != r) {
             while labels.iter().any(|(other, _)| other.expand(2.).intersects(rect)) {
                 rect = rect.translate(vec2(0., -rect.height() - 4.))
             }
@@ -746,6 +770,9 @@ fn draw_labels(app: &mut VectorcraftApp, ui: &Ui, space: &CanvasSpace, doc: &Doc
     }
 }
 pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, canvas: egui::Id) {
+    if !app.session.prefs.parametric_relations {
+        return;
+    }
     reset_document(app);
     let Some(st) = app.session.active() else { return };
     let doc = st.doc.clone();
@@ -842,6 +869,7 @@ mod tests {
     }
     fn app() -> VectorcraftApp {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.prefs.parametric_relations = true;
         app.run("file.new", json!({"width":500,"height":400})).unwrap();
         app.ui.task_bar = false;
         app.canvas.worker_started = true;
@@ -1367,6 +1395,47 @@ mod tests {
         frame(&mut app, &ctx, false, vec![]);
         assert_eq!(app.sketch.labels.len(), 1);
     }
+    #[test]
+    fn converting_a_reversed_reference_keeps_the_original_signed_value() {
+        let mut app = app();
+        let id = app.run("path.create", json!({"d":"M10 20 L70 20"})).unwrap()["id"].as_u64().unwrap();
+        let a = Pick::object(vectorcraft_doc::NodeId(id));
+        assert!(command(&mut app, json!({"action":"add","kind":DistanceX,"picks":[a],"reference":true})));
+        app.run("path.reverse", json!({"ids":[id]})).unwrap();
+        start(&mut app, DistanceX, vec![a], Some(0));
+        let mut ed = app.sketch.editor.take().unwrap();
+        assert_eq!(ed.field, "60");
+        ed.reference = false;
+        assert!(ed.submit(&mut app, None));
+        let doc = &app.session.active().unwrap().doc;
+        assert_eq!(model::measure(doc, DistanceX, &[a]).unwrap(), -60.);
+    }
+
+    #[test]
+    fn removing_an_earlier_rule_during_a_drag_cannot_move_another_label() {
+        let mut app = app();
+        let ctx = crate::testing::ui_context();
+        app.select_tool("selection");
+        for y in [85, 190, 300] {
+            let id = app.run("path.create", json!({"d":format!("M60 {y} L220 {y}")})).unwrap()["id"].as_u64().unwrap();
+            let a = Pick::object(vectorcraft_doc::NodeId(id));
+            assert!(command(&mut app, json!({"action":"add","kind":Distance,"picks":[a],"expression":"160"})));
+        }
+        frame(&mut app, &ctx, false, vec![]);
+        let pos = app.sketch.labels[1].0.center();
+        let dest = pos + vec2(18., 20.);
+        frame(&mut app, &ctx, false, vec![Event::PointerMoved(pos), press(pos, true, false)]);
+        assert!(app.sketch.dragging.is_some());
+        app.run("parametric.edit", json!({"action":"remove","index":0})).unwrap();
+        frame(&mut app, &ctx, false, vec![Event::PointerMoved(dest)]);
+        frame(&mut app, &ctx, false, vec![press(dest, false, false)]);
+        let s = Sketch::load(&app.session.active().unwrap().doc).unwrap();
+        assert_eq!(s.rules.len(), 2);
+        assert_ne!(s.rules[0].offset, [0., 0.]);
+        assert_eq!(s.rules[1].offset, [0., 0.]);
+        assert!(app.sketch.dragging.is_none());
+    }
+
     #[test]
     fn parametric_point_and_line_wheel_and_dimension_labels() {
         let mut app = app();

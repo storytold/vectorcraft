@@ -171,7 +171,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "hideCornerWidgetAbove",
                 ],
             ),
-            section("Pen Tool", &["penAutoRelations"]),
+            section("Drawing", &["parametricRelations", "penAutoRelations"]),
             section("Enable Rubber Band For", &["penRubberBand", "curvatureRubberBand"]),
         ],
     },

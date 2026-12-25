@@ -273,6 +273,7 @@ fn the_default_layout_is_the_canvas_beside_the_main_column_and_the_icon_column()
 #[test]
 fn parametric_pen_toggles_the_same_preference_as_the_menu() {
     let mut h = Harness::new();
+    h.app.session.prefs.parametric_relations = true;
     h.app.select_tool("pen");
     h.frames(3);
     let before = h.app.session.prefs.pen_auto_relations;
@@ -287,6 +288,7 @@ fn parametric_pen_toggles_the_same_preference_as_the_menu() {
 fn parametric_inline_field_takes_focus_from_the_panel_and_recovers_from_errors() {
     use egui::{Key, Modifiers, accesskit::Role};
     let mut h = Harness::new();
+    h.app.session.prefs.parametric_relations = true;
     let line = h.app.run("path.create", json!({"d":"M60 80 L220 80"})).unwrap()["id"].clone();
     h.app.select_tool("selection");
     h.app.run("select.set", json!({"ids":[line]})).unwrap();
@@ -326,6 +328,7 @@ fn parametric_inline_field_takes_focus_from_the_panel_and_recovers_from_errors()
 fn parametric_click_existing_value_keeps_keyboard_focus_when_its_flyout_opens() {
     use egui::{Key, Modifiers, accesskit::Role};
     let mut h = Harness::new();
+    h.app.session.prefs.parametric_relations = true;
     let id = h.app.run("path.create", json!({"d":"M60 80 L220 80"})).unwrap()["id"].clone();
     h.app.select_tool("selection");
     h.app.run("select.set", json!({"ids":[id]})).unwrap();
@@ -357,6 +360,7 @@ fn parametric_click_existing_value_keeps_keyboard_focus_when_its_flyout_opens() 
 fn parametric_dock_icon_shows_the_panel_and_its_focused_dimension_editor() {
     use egui::accesskit::Role;
     let mut h = Harness::new();
+    h.app.session.prefs.parametric_relations = true;
     let line = h.app.run("path.create", json!({"d":"M60 80 L220 80"})).unwrap()["id"].clone();
     h.app.run("select.set", json!({"ids":[line]})).unwrap();
     h.frames(3);
@@ -3392,4 +3396,30 @@ fn a_character_typed_on_the_canvas_runs_the_docked_properties_panel_once() {
     assert_eq!(typed, format!("HHHH{}", "x".repeat(21)), "the canvas took the keys");
     assert!(on_keys >= 20, "each character runs the Properties body: {on_keys}");
     assert_eq!(after_keys, 0, "the frames after a character replay it");
+}
+
+#[test]
+fn parametric_controls_follow_the_switch_even_with_an_open_panel() {
+    use egui::accesskit::Role;
+    let mut h = Harness::new();
+    let line = h.app.run("path.create", json!({"d":"M60 80 L220 80"})).unwrap()["id"].clone();
+    h.app.run("select.set", json!({"ids":[line]})).unwrap();
+    for enabled in [false, true, false] {
+        h.app.run("prefs.set", json!({"key":"parametricRelations","value":enabled})).unwrap();
+        h.frames(3);
+        let buttons = h.nodes.iter().filter(|(_, node)| node.role() == Role::Button && node.label() == Some("Parametric Relations")).count();
+        assert_eq!(buttons, if enabled { 2 } else { 0 }, "tool rail and dock");
+        assert_eq!(h.icon("All relations and dimensions").is_some(), enabled, "Properties");
+        assert_eq!(h.app.run("sketch.panel", json!({})).is_ok(), enabled);
+        h.frames(3);
+        assert_eq!(panel_body_shown(&h.app, "parametric"), enabled);
+        assert_eq!(h.text_field("Formula").is_some(), enabled);
+        if !enabled {
+            assert!(h.app.run("window.panel", json!({"panel":"parametric"})).is_err());
+            assert!(h.app.run("sketch.wheel", json!({})).is_err());
+        }
+    }
+    h.app.select_tool("pen");
+    h.frames(3);
+    assert!(h.named("Auto Relations", Role::CheckBox).is_none());
 }

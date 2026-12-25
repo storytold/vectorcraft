@@ -317,6 +317,8 @@ pub struct Prefs {
     pub show_handles_multiple_anchors: bool,
     pub hide_corner_widget_above: f64,
     pub pen_rubber_band: bool,
+    /// Show the parametric drawing tools. Existing document rules always apply.
+    pub parametric_relations: bool,
     /// Persist inferred geometric relationships on anchors placed with the Pen.
     pub pen_auto_relations: bool,
     pub curvature_rubber_band: bool,
@@ -1100,6 +1102,7 @@ impl Default for Prefs {
             show_handles_multiple_anchors: true,
             hide_corner_widget_above: 177.0,
             pen_rubber_band: true,
+            parametric_relations: false,
             pen_auto_relations: false,
             curvature_rubber_band: true,
             type_size_increment: 2.0,

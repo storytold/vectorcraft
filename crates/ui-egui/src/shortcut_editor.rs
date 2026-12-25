@@ -2188,6 +2188,7 @@ fn list(app: &VectorcraftApp, p: &Value) -> Result<Value, String> {
     let rows = snapshot
         .entries
         .iter()
+        .filter(|e| app.session.prefs.parametric_relations || !crate::canvas::parametric::control_key(&e.key))
         .filter(|e| listed(&keymap, e))
         .filter(|e| q.is_empty() || e.label.to_lowercase().contains(&q) || e.key.to_lowercase().contains(&q))
         .map(|e| {

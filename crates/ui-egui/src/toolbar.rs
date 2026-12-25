@@ -578,7 +578,7 @@ pub(crate) fn rail_version(app: &VectorcraftApp, ctx: &egui::Context, owner: &Ow
             }
             // The columns follow the width of the dock column, which its place holds.
             DrawModes::of(app, false, &mut Vec::new()).key(&mut key);
-            (crate::menus::enabled(app, "sketch.panel"), short_rail(ctx)).key(&mut key);
+            (app.session.prefs.parametric_relations, crate::menus::enabled(app, "sketch.panel"), short_rail(ctx)).key(&mut key);
             (app.ui.palette_open, crate::menus::enabled(app, "window.editToolbar")).key(&mut key);
         }
         Owner::Toolbar(id) => {
@@ -779,7 +779,7 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     let footer = |ui: &mut Ui, footer: RailFooter| {
         with_standard_place(ui, |ui| {
             if tools_panel {
-                let compact = footer.columns == 1 && density.percent() == 100 && short_rail(ui.ctx());
+                let compact = app.session.prefs.parametric_relations && footer.columns == 1 && density.percent() == 100 && short_rail(ui.ctx());
                 with_env(
                     ui,
                     |env| {
@@ -1289,7 +1289,9 @@ fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
     // Each part is replayed while what it reads holds still and nothing reaches it (`MemoView`), so frames that change
     // none of it, such as the frames of a pointer move over the canvas, do not lay the controls out again. A part the
     // rail scrolled out of view still runs or replays, as the tool buttons do, so its accessibility nodes stay.
-    with_rail_size(ui, |ui| Row::new().id_salt("sketch-relations").show(ui, |ui, _| relation_button(ui)));
+    if app.session.prefs.parametric_relations {
+        with_rail_size(ui, |ui| Row::new().id_salt("sketch-relations").show(ui, |ui, _| relation_button(ui)));
+    }
     if show.fill_stroke {
         let enlarged = rail_density(app, &Owner::Tools).percent() > 100;
         crate::panels::proxy_replayed(app, ui, "rail-proxy", footer.columns > 1 || enlarged);

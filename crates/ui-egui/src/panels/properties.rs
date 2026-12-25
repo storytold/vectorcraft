@@ -278,7 +278,7 @@ fn close_paint_popovers(app: &mut VectorcraftApp, ui: &Ui) {
 }
 
 fn pen_options(app: &VectorcraftApp) -> bool {
-    app.session.tool_id() == "pen" && !app.ui.control_bar
+    app.session.prefs.parametric_relations && app.session.tool_id() == "pen" && !app.ui.control_bar
 }
 
 /// What the sections show besides the document's revision: the document, the selection, the tool and isolation mode.
@@ -286,7 +286,7 @@ fn content_key(app: &VectorcraftApp) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     app.session.tool_id().hash(&mut h);
-    pen_options(app).hash(&mut h);
+    (app.session.prefs.parametric_relations, pen_options(app)).hash(&mut h);
     if let Some(st) = app.session.active() {
         let selection = &st.selection;
         (st.uid, st.isolation, &selection.objects, selection.key, selection.target, &selection.slices).hash(&mut h);
@@ -373,7 +373,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, first: Option<&Node>, n_sel: usiz
     }
     appearance_section::appearance_section(app, ui);
     selection_sections::align(app, ui);
-    if matches!(kind, Some(NodeKind::Path { .. })) {
+    if app.session.prefs.parametric_relations && matches!(kind, Some(NodeKind::Path { .. })) {
         section(tl!("Relations")).show(ui, |ui, _| relation_buttons(app, ui));
     }
     if n_sel > 1 {

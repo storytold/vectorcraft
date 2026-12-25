@@ -212,6 +212,9 @@ pub(crate) fn shown_state_with(
     p: &Value,
     why_off: &mut dyn FnMut(&str) -> Option<Option<String>>,
 ) -> Option<(bool, Option<bool>)> {
+    if !app.session.prefs.parametric_relations && crate::canvas::parametric::is_control(id, p) {
+        return None;
+    }
     let en = why_off(id).is_none()
         && (id != "sketch.choose" || crate::canvas::parametric::can_choose(app, p))
         && (id != "ui.menuDialog"
@@ -498,6 +501,7 @@ fn expand_dialog_off(app: &VectorcraftApp) -> Option<Option<String>> {
 /// before checking their other conditions. This also lets [`needs_document`] query the requirement.
 fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> bool) -> bool {
     match id {
+        _ if id.starts_with("sketch.") && !app.session.prefs.parametric_relations => false,
         "sketch.wheel" => app.ui.screen_mode < 3 && document_shown() && crate::canvas::parametric::can_open_wheel(app),
         // Option+D can be text (e.g. ∂). Leave it to the Type tool, including
         // the first frame before the host has registered its typing focus.
