@@ -2094,8 +2094,9 @@ fn gradients_and_patterns_on_type_stay_where_the_file_puts_them() {
             let page = all(&d).iter().find_map(|n| n.appearance.fill().map(|f| f.paint.clone())).expect("the rectangle");
             let t = texts(&d);
             assert_eq!(t.iter().any(|t| t.file_fonts.is_some()), font == "/F2");
-            // A tiling pattern leaves each glyph's fill and its stroke text objects of their own.
-            let on_path = place.matches("Tm").count() > 1 && paint != "/Tiles";
+            // The cell of a tiling pattern is read again for each glyph, and the line stays open
+            // over that: letters each at an angle of their own are type on a path in any paint.
+            let on_path = place.matches("Tm").count() > 1;
             assert_eq!(t.iter().any(|t| matches!(t.kind, TextKind::OnPath { .. })), on_path, "{paint} in {place}");
             for (what, of) in [("fill", (|s| &s.fill) as fn(&CharStyle) -> &Paint), ("stroke", |s| &s.stroke)] {
                 let painted: Vec<_> = t
