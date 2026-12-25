@@ -49,7 +49,8 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         // call of `overlays`.
         hit.gates.extend(helpers.iter().flat_map(|&own| file.lines.of(all[own].span.0)..=file.lines.of(all[own].span.1)));
         let code: Vec<Span> = helpers.iter().map(|&own| all[own].body).chain([body]).collect();
-        hit.gates.extend(import_lines(file, &run, &all, &code));
+        // `run` leaves out what never runs.
+        hit.gates.extend(import_lines(file, &run, &all, &code, &|_, _| true));
         hits.push(hit);
     }
     hits
@@ -210,6 +211,20 @@ mod tests {
                 assert_eq!(touches(&found[0], Some(&BTreeSet::from([line]))), own, "{import} {call} line {line}");
             }
             assert_eq!(hits(&test.replace("use plain", "use drawn")), [], "{import} {call}");
+        }
+        // A field or a module of the name is not the function.
+        for (line, own) in [
+            ("let _ = Flag { shown: true };", false),
+            ("let _ = Flag { shown : true };", false),
+            ("shown::other();", false),
+            ("let _ = Flag { shown: shown };", true),
+            ("let _ = Flag { shown };", true),
+            ("shown::<u8>(&t);", true),
+        ] {
+            let test = format!("{modules}use plain::shown;\n#[test]\nfn t() {{\n    {line}\n    assert!(!t.snap.guides().is_empty());\n}}\n");
+            let found = hits(&test);
+            assert_eq!(found.iter().map(|h| h.line).collect::<Vec<_>>(), [15], "{line}");
+            assert_eq!(touches(&found[0], Some(&BTreeSet::from([11]))), own, "{line}");
         }
     }
 

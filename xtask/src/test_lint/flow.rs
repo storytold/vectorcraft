@@ -229,8 +229,9 @@ fn type_name(m: &[u8], (from, open): Span) -> String {
 }
 
 /// The lines of the `use` statements that lead a name in `code` to the function it stands for, among the names
-/// that a function of the file has. `run` is the source, or the part of it that runs.
-pub(super) fn import_lines(file: &File, run: &[u8], all: &[Callable], code: &[Span]) -> Vec<usize> {
+/// that a function of the file has. `run` is the source, or the part of it that runs, and `happens` tells whether
+/// the name at an offset runs in the span of `code` that it is in.
+pub(super) fn import_lines(file: &File, run: &[u8], all: &[Callable], code: &[Span], happens: &dyn Fn(usize, Span) -> bool) -> Vec<usize> {
     let m = &file.m;
     let names: BTreeSet<&str> = all.iter().filter(|c| c.scope.is_none()).map(|c| c.name.as_str()).collect();
     let bound = |name: &str, at: usize| binding(m, all, name, at).filter(|_| path_start(m, at) == at).map(|(_, source)| source);
@@ -242,6 +243,7 @@ pub(super) fn import_lines(file: &File, run: &[u8], all: &[Callable], code: &[Sp
             // `let run = opened;` before a call of `run`.
             if let Some(Some(Source::Let(value))) = bound(&name, at)
                 && !code.contains(&value)
+                && happens(at, (from, to))
             {
                 code.push(value);
             }
@@ -249,12 +251,17 @@ pub(super) fn import_lines(file: &File, run: &[u8], all: &[Callable], code: &[Sp
     }
     let mut uses: BTreeSet<Span> = BTreeSet::new();
     for name in names {
-        let mut places: Vec<usize> = code.iter().flat_map(|&(from, to)| words(run, name.as_bytes(), from, to)).collect();
-        places.retain(|&at| {
-            let head = m[..at].trim_ascii_end();
+        let refers = |at: usize| {
+            let (head, after) = (m[..at].trim_ascii_end(), skip_ws(m, at + name.len()));
             let member = head.ends_with(b".") && !head.ends_with(b"..");
-            !member && !head.ends_with(b"fn") && !binds(m, at) && bound(name, at).is_none()
-        });
+            // The field of `Flag { shown: true }`, or the module of `shown::other`.
+            let label = m.get(after) == Some(&b':') && skip_turbofish(m, after) == after;
+            !member && !label && !head.ends_with(b"fn") && !binds(m, at) && bound(name, at).is_none()
+        };
+        let mut places = vec![];
+        for &(from, to) in &code {
+            places.extend(words(run, name.as_bytes(), from, to).into_iter().filter(|&at| refers(at) && happens(at, (from, to))));
+        }
         if places.is_empty() {
             continue;
         }
@@ -267,9 +274,17 @@ pub(super) fn import_lines(file: &File, run: &[u8], all: &[Callable], code: &[Sp
     uses.into_iter().flat_map(|(from, to)| file.lines.of(from)..=file.lines.of(to)).collect()
 }
 
-/// Where the path that ends with the name at `at` starts: `a::b::name`.
+/// Where the path that ends with the name at `at` starts: `a::b::name`. The `:` of a label is no part of it, as in
+/// `json!({"n":name()})`.
 pub(super) fn path_start(m: &[u8], at: usize) -> usize {
-    at - m[..at].iter().rev().take_while(|&&c| is_ident(c) || c == b':').count()
+    let mut from = at;
+    loop {
+        from -= match m[..from].last() {
+            Some(&c) if is_ident(c) => 1,
+            _ if m[..from].ends_with(b"::") => 2,
+            _ => return from,
+        };
+    }
 }
 
 /// The arguments of each call of the function or closure `callee` of `all`, with the offset of the name.

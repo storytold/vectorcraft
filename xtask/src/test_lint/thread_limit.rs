@@ -26,15 +26,16 @@
 //! the helpers of other test files, methods, a limit that a guard value sets, and threads that the code
 //! under test starts in another way.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::flow::{
     Callable, Source, Span, arguments, callables, called, holder, import_lines, is_method, locals, path_start, runs, source, unborrowed, unnamed,
     value_of, value_runs,
 };
+use super::shared_process::Scope;
 use super::{
-    File, Hit, Rule, calls_at, crate_of, in_regions, is_ident, is_test_file, mask, matching, norm, parallel, skip_ws, statement_end, test_regions,
-    tests_in, words,
+    File, Hit, Rule, calls_at, closure_body_start, closure_param_patterns, closure_params_end, crate_of, in_regions, is_ident, is_test_file, mask,
+    matching, norm, parallel, skip_ws, statement_end, test_regions, tests_in, words,
 };
 
 /// The functions that run a closure on a thread of its own.
@@ -217,11 +218,9 @@ enum Use {
     Read,
 }
 
-/// The closure that is the value of `argument`, or that a block there ends with (`{ let n = 1; || read(n) }`),
-/// each also in parentheses. The code before it in the block, and any other argument, runs on the thread that
-/// makes the call.
-fn given_closure(m: &[u8], argument: Span) -> Option<Span> {
-    let (mut from, mut to) = unborrowed(m, argument);
+/// The expression, or what the block that it is ends with: the `n` of `{ let n = 1; n }`.
+fn last_value(m: &[u8], value: Span) -> Span {
+    let (mut from, mut to) = unborrowed(m, value);
     while m[from..to].starts_with(b"{") && matching(m, from).is_some_and(|close| close + 1 == to) {
         (from, to) = (from + 1, to - 1);
         let mut end = statement_end(&m[..to], from);
@@ -229,8 +228,47 @@ fn given_closure(m: &[u8], argument: Span) -> Option<Span> {
             from = end + 1;
             end = statement_end(&m[..to], from);
         }
+        from = skip_ws(m, from).min(to);
+        // An `if` or a loop can stand before the value without a `;`.
+        while let Some(next) = after_block(m, (from, to))
+            && next < to
+            && (is_ident(m[next]) || matches!(m[next], b'{' | b'(' | b'*' | b'&' | b'|'))
+        {
+            from = next;
+        }
         (from, to) = unborrowed(m, (from, to));
     }
+    (from, to)
+}
+
+/// Where the code after the `if`, the `match`, the loop or the block that the code starts with begins, each `else`
+/// of an `if` included.
+fn after_block(m: &[u8], (from, to): Span) -> Option<usize> {
+    let word = &m[from..from + m[from..to].iter().take_while(|&&c| is_ident(c)).count()];
+    if !matches!(word, b"if" | b"match" | b"for" | b"while" | b"loop" | b"unsafe") && !m[from..to].starts_with(b"{") {
+        return None;
+    }
+    let mut at = from;
+    loop {
+        while at < to && m[at] != b'{' {
+            at = if matches!(m[at], b'(' | b'[') { matching(m, at)? + 1 } else { at + 1 };
+        }
+        let close = matching(m, at).filter(|&close| close < to)?;
+        let next = skip_ws(m, close + 1).min(to);
+        // `if let Row { n } = row {` and `for Row { n } in rows {`
+        let pattern = m[next..to].starts_with(b"=") || words(m, b"in", next, to).first() == Some(&next);
+        if !pattern && words(m, b"else", next, to).first() != Some(&next) {
+            return Some(next);
+        }
+        at = next;
+    }
+}
+
+/// The closure that is the value of `argument`, or that a block there ends with (`{ let n = 1; || read(n) }`),
+/// each also in parentheses. The code before it in the block, and any other argument, runs on the thread that
+/// makes the call.
+fn given_closure(m: &[u8], argument: Span) -> Option<Span> {
+    let (from, to) = last_value(m, argument);
     // A loop or an `if` can stand before the closure without a `;`.
     let starts = |before: &[u8]| before.is_empty() || before.ends_with(b"}");
     let mut pipe = from;
@@ -319,16 +357,84 @@ fn used(m: &[u8], all: &[Callable], (name, limit): (&str, &Limit), at: usize) ->
     let text = norm(&m[value.0..value.1]);
     let last = text.rsplit("::").next().unwrap_or_default();
     // `None`, the constant that the limit is declared with (`MAX_OBJECTS`), a field of a guard (`self.0`), or a
-    // local that a call on the limit gave.
+    // local with the value from before.
     let constant = last.bytes().any(|c| c.is_ascii_uppercase())
         && last.bytes().all(|c| is_ident(c) && !c.is_ascii_lowercase())
         && !words(limit.declared.as_bytes(), last.as_bytes(), 0, limit.declared.len()).is_empty();
-    let before = || match source(m, all, &text, value.0) {
-        Some(Source::Let((from, to))) => !words(m, name.as_bytes(), from, to).is_empty(),
-        _ => false,
-    };
-    let restores = text == "None" || constant || text.starts_with("self.") || before();
+    let field = text.strip_prefix("self.").map(|field| field.strip_suffix(".clone()").or(field.strip_suffix(".take()")).unwrap_or(field));
+    let field = field.is_some_and(|field| field.bytes().all(|c| is_ident(c) || c == b'.'));
+    let before = || words(m, name.as_bytes(), value.0, value.1).is_empty() && prior(m, all, name, value, 0);
+    let restores = text == "None" || constant || field || before();
     Some((if restores { Use::Restore } else { Use::Set }, after))
+}
+
+/// Whether the expression is the value that `own` had, unchanged: `N.get()`, `N.replace(1)`, `N.with(|n| n.get())`,
+/// or a local with one of these. `own` is a limit, or the parameter of the closure that reads one. A value that is
+/// worked out from it (`N.get() - 1`) is a limit of the test.
+fn prior(m: &[u8], all: &[Callable], own: &str, value: Span, steps: usize) -> bool {
+    if steps > STEPS {
+        return false;
+    }
+    let (mut from, to) = last_value(m, value);
+    // `|n| *n.borrow()`
+    while from < to && m[from] == b'*' {
+        from = skip_ws(m, from + 1).min(to);
+    }
+    if m[from..to].starts_with(b"(") && matching(m, from).is_some_and(|close| close + 1 == to) {
+        return prior(m, all, own, (from + 1, to - 1), steps + 1);
+    }
+    let mut at = from + m[from..to].iter().take_while(|&&c| is_ident(c) || c == b':').count();
+    let path = String::from_utf8_lossy(&m[from..at]).into_owned();
+    let last = path.rsplit("::").next().unwrap_or_default();
+    match last {
+        "" => return false,
+        // The branches are not told apart.
+        "if" | "match" => return !words(m, own.as_bytes(), from, to).is_empty(),
+        _ => {}
+    }
+    // `|n| std::mem::replace(n, 1)`
+    if matches!(last, "replace" | "take") && m[at..to].starts_with(b"(") {
+        let whole = matching(m, at).is_some_and(|close| close + 1 == to);
+        return whole && arguments(m, at - last.len()).first().is_some_and(|&first| prior(m, all, own, first, steps + 1));
+    }
+    let named = match source(m, all, &path, from) {
+        Some(Source::Let(value)) => prior(m, all, own, value, steps + 1),
+        _ => last == own,
+    };
+    if !named {
+        return false;
+    }
+    // What the closure of a `with` gives, or the function there: `N.with(Cell::get)`.
+    let given = |argument: Span| match given_closure(m, argument) {
+        Some((open, close)) => {
+            let pipe = open + m[open..close].iter().take_while(|&&c| c != b'|').count();
+            let Some(end) = closure_params_end(m, pipe, close) else { return false };
+            let list = String::from_utf8_lossy(&m[pipe + 1..end]);
+            // `|&n| n` and `|mut n| n`
+            let name = |param: &&str| param.trim().trim_start_matches('&').trim_start().trim_start_matches("mut ").trim_start().to_owned();
+            let param = &closure_param_patterns(&list).first().map(name).unwrap_or_default();
+            prior(m, all, param, (closure_body_start(m, end, close), close), steps + 1)
+        }
+        None => matches!(norm(&m[argument.0..argument.1]).rsplit("::").next(), Some("get" | "take" | "clone" | "to_owned" | "to_vec" | "to_string")),
+    };
+    // Each method gives the value of the one before it.
+    while at < to {
+        let method = skip_ws(m, skip_ws(m, at) + 1);
+        let end = method + m[method..].iter().take_while(|&&c| is_ident(c)).count();
+        let Some(close) = matching(m, end).filter(|&close| m[skip_ws(m, at)] == b'.' && m[end] == b'(' && close < to) else { return false };
+        let copies = matches!(&m[method..end], b"clone" | b"cloned" | b"copied" | b"to_owned" | b"to_vec" | b"to_string");
+        let keeps = match &m[method..end] {
+            _ if copies => true,
+            b"get" | b"replace" | b"replace_with" | b"take" | b"borrow" | b"borrow_mut" => true,
+            b"with" | b"with_borrow" | b"with_borrow_mut" => arguments(m, method).first().copied().is_some_and(given),
+            _ => false,
+        };
+        if !keeps {
+            return false;
+        }
+        at = close + 1;
+    }
+    true
 }
 
 pub(super) fn hits(file: &File, threads: &Threads) -> Vec<Hit> {
@@ -340,12 +446,14 @@ pub(super) fn hits(file: &File, threads: &Threads) -> Vec<Hit> {
     let all = callables(m);
     let mut hits = vec![];
     let mut report = |first: usize, span: Span, limit: &str, folder: &str| {
-        let Some((at, name, through)) = goes_away(file, &all, known, folder, span, 0) else { return };
+        let Some(Away { at, name, through, uses }) = goes_away(file, &all, known, folder, span, 0) else { return };
         let note = format!("{limit} holds on this thread, and `{name}` does its work on another one");
         let mut hit = file.hit(at, Rule::ThreadLimit, file.test_at(at), note);
         (hit.first, hit.last) = (file.lines.of(first), file.lines.of(span.1).max(hit.line));
-        hit.gates.extend(through.iter().flat_map(|&(from, to)| file.lines.of(from)..=file.lines.of(to)));
-        hit.gates.extend(import_lines(file, m, &all, &[through, vec![span]].concat()));
+        let leads = through.iter().map(|&own| all[own].span).chain(uses);
+        hit.gates.extend(leads.flat_map(|(from, to)| file.lines.of(from)..=file.lines.of(to)));
+        let code: Vec<Span> = through.iter().map(|&own| all[own].body).chain([span]).collect();
+        hit.gates.extend(import_lines(file, m, &all, &code, &|at, code| happens(file, &all, at, code, 0)));
         hits.push(hit);
     };
     for (name, first, span) in spans(m, &all, &known.limits).into_iter().filter(|&(_, first, _)| in_regions(&file.regions, first)) {
@@ -366,9 +474,18 @@ pub(super) fn hits(file: &File, threads: &Threads) -> Vec<Hit> {
     hits
 }
 
-/// The first call in the code that goes to another thread: where it is, its name, and the functions of
-/// the file that lead there. The limit is in `limit_folder`.
-fn goes_away(file: &File, all: &[Callable], known: &Known, limit_folder: &str, (from, to): Span, steps: usize) -> Option<(usize, String, Vec<Span>)> {
+/// A call that goes to another thread.
+struct Away {
+    at: usize,
+    name: String,
+    /// The functions of the file that lead there, as indexes in `all`.
+    through: Vec<usize>,
+    /// The `use` statements that lead the last of them, or the call itself, to the function of the crate.
+    uses: BTreeSet<Span>,
+}
+
+/// The first call in the code that goes to another thread. The limit is in `limit_folder`.
+fn goes_away(file: &File, all: &[Callable], known: &Known, limit_folder: &str, (from, to): Span, steps: usize) -> Option<Away> {
     let m = &file.m;
     // The functions of the file that the name at `at` leads through.
     let through = |name: &str, at: usize, helpers: Vec<usize>| {
@@ -376,28 +493,37 @@ fn goes_away(file: &File, all: &[Callable], known: &Known, limit_folder: &str, (
             let Callable { body, span, .. } = &all[own];
             // Not the function around the code itself, nor one that goes back and forth.
             let followed = steps < STEPS && !(span.0 <= at && at <= body.1) && !(loops(m, &all[own]) && goes_deep(m, &all[own]));
-            let (_, _, mut through) = followed.then(|| goes_away(file, all, known, limit_folder, *body, steps + 1)).flatten()?;
-            through.push(*span);
-            Some((at, name.to_owned(), through))
+            let Away { mut through, uses, .. } = followed.then(|| goes_away(file, all, known, limit_folder, *body, steps + 1)).flatten()?;
+            through.push(own);
+            Some(Away { at, name: name.to_owned(), through, uses })
         })
     };
     let leads = |(at, name, _): (usize, String, bool)| {
         let helpers = called(file, all, &name, at);
-        if helpers.is_empty() {
-            let path = String::from_utf8_lossy(&m[path_start(m, at)..at]);
-            let module = path.strip_suffix("::").map(|path| path.rsplit("::").next().unwrap_or_default());
-            // `Kit::import(…)` is a function of a type, and `import::import(…)` can be another function.
-            let kind = module.is_some_and(|module| module.starts_with(|c: char| c.is_ascii_uppercase()));
-            let other = module.is_some_and(|module| known.others.contains(&format!("{module}::{name}")));
-            // Reading a file (`src/import`) does not come to a limit of writing one (`src/export`).
-            let reaches = |folder: &String| folder.is_empty() || limit_folder.is_empty() || folder == limit_folder;
-            let away = DEEP.contains(&name.as_str()) || known.entries.get(&name).is_some_and(reaches) && !kind && !other;
-            return away.then(|| (at, name, vec![]));
+        if !helpers.is_empty() {
+            return through(&name, at, helpers);
         }
-        through(&name, at, helpers)
+        if DEEP.contains(&name.as_str()) {
+            return Some(Away { at, name, through: vec![], uses: BTreeSet::new() });
+        }
+        if !known.entries.contains_key(&name) {
+            return None;
+        }
+        // `use crate::import::inner::open;` names another function than the entry `open`.
+        let path = format!("{}{name}", String::from_utf8_lossy(&m[path_start(m, at)..at]));
+        let scope = Scope::of_functions(file, &name);
+        let led = scope.leads_to(file, &path, at).unwrap_or_else(|| path.split("::").map(str::to_owned).collect());
+        let (own, modules) = led.split_last()?;
+        let module = modules.last().map_or("", String::as_str);
+        // `Kit::import(…)` is a function of a type, and `import::import(…)` can be another function.
+        let other = module.starts_with(|c: char| c.is_ascii_uppercase()) || known.others.contains(&format!("{module}::{own}"));
+        // Reading a file (`src/import`) does not come to a limit of writing one (`src/export`).
+        let reaches = |folder: &String| folder.is_empty() || limit_folder.is_empty() || folder == limit_folder;
+        let away = !other && known.entries.get(own).is_some_and(reaches);
+        away.then(|| Away { at, uses: scope.led_by(file, &path, at), name, through: vec![] })
     };
     let calls = calls_at(m, from, to).into_iter().filter(|(_, _, method)| !method);
-    let call = calls.filter_map(leads).find(|&(at, ..)| happens(file, all, at, (from, to), 0));
+    let call = calls.filter_map(leads).find(|away| happens(file, all, away.at, (from, to), 0));
     // `each(later)` gives the closure to something that can run it.
     let given = |(at, name): (usize, String)| {
         let runs = || value_runs(file, all, (at, at + name.len()), 0).into_iter().any(|run| happens(file, all, run, (from, to), 0));
@@ -466,7 +592,13 @@ mod tests {
         assert_eq!((found[0].line, found[0].first, found[0].last), (4, 3, 5));
         assert_eq!(found[0].note, "`TEST_MAX` holds on this thread, and `open_with` does its work on another one");
         assert!(finish(&found, 0, 1, "main").is_err());
-        for call in ["crate::entry::open(&b)", "with_deep_stack(|| read(&b, 0))", "vectorcraft_testkit::with_stack(9, || read(&b, 0))"] {
+        for call in [
+            "crate::entry::open(&b)",
+            "json!({\"n\":open(&b)})",
+            "Kit{n:open(&b)}",
+            "with_deep_stack(|| read(&b, 0))",
+            "vectorcraft_testkit::with_stack(9, || read(&b, 0))",
+        ] {
             assert_eq!(hits(&format!("TEST_MAX.with(|m| m.set(2));\n    let r = {call};\n    TEST_MAX.with(|m| m.set(MAX));")).len(), 1, "{call}");
         }
         for pass in ["crate::entry::read(&b, 0)", "inner::open(&b)", "Kit::open(&b)", "kit.open(&b)", "sample(&b)"] {
@@ -526,6 +658,57 @@ mod tests {
         assert_eq!(set("LOW").len(), 1);
         assert_eq!(set("Self::LOW").len(), 1);
         assert_eq!(set("MAX"), []);
+    }
+
+    #[test]
+    fn a_value_worked_out_from_the_one_before_is_a_limit_of_the_test() {
+        let set = |value: &str| hits(&format!("let n = {value};\n    TEST_MAX.set(n);\n    open(&b);"));
+        for derived in [
+            "TEST_MAX.get() - 1",
+            "2.min(TEST_MAX.get())",
+            "TEST_MAX.get().min(2)",
+            "TEST_MAX.with(|m| m.get() - 1)",
+            "TEST_MAX.with(|m| { let m = m.get() / 2; m })",
+            "(TEST_MAX.get() - 1)",
+            "{ let old = TEST_MAX.get(); old / 2 }",
+            "half(TEST_MAX.get())",
+            "TEST_MAX.with_borrow(|&n| n - 1)",
+        ] {
+            assert_eq!(set(derived).len(), 1, "{derived}");
+        }
+        for before in [
+            "TEST_MAX.get()",
+            "crate::TEST_MAX.get()",
+            "(TEST_MAX.get())",
+            "TEST_MAX.with(Cell::get)",
+            "TEST_MAX.with(|m| m.get())",
+            "TEST_MAX.with(|m| m.replace(2))",
+            "TEST_MAX.with(|m| { let old = m.get(); m.set(2); old })",
+            "TEST_MAX.with_borrow(|m| m.clone())",
+            "TEST_MAX.with(|m| *m.borrow())",
+            "TEST_MAX.with_borrow_mut(|m| std::mem::replace(m, 2))",
+            "{ let old = TEST_MAX.get(); old }",
+            "TEST_MAX.with(|m| { let old = m.get(); if old > 2 { m.set(2); } old })",
+            "TEST_MAX.with(|m| { let old = m.get(); if let Row { n } = row { m.set(n); } old })",
+            "TEST_MAX.with(|m| { let old = m.get(); for Row { n } in rows { m.set(n); } old })",
+            "TEST_MAX.with_borrow(|m| m.to_vec())",
+            "TEST_MAX.with_borrow(ToOwned::to_owned)",
+            "if skip { return; } else { TEST_MAX.replace(2) }",
+            "if low { TEST_MAX.replace(2) } else if high { TEST_MAX.replace(9) } else { TEST_MAX.get() }",
+            "match low { true => TEST_MAX.replace(2), false => TEST_MAX.get() }",
+            "TEST_MAX.with_borrow(|&n| n)",
+            "TEST_MAX.with_borrow_mut(|&mut n| n)",
+        ] {
+            assert_eq!(set(before), [], "{before}");
+        }
+        let saved = |value: &str| {
+            let set = format!("let old = TEST_MAX.replace(2);\n    read(&b, 0);\n    TEST_MAX.set({value});\n    open(&b);");
+            hits(&set).len()
+        };
+        for (value, found) in [("old", 0), ("old.clone()", 0), ("old - 1", 1), ("old.min(1)", 1)] {
+            assert_eq!(saved(value), found, "{value}");
+        }
+        assert_eq!(hits("let old = TEST_MAX.replace(2);\n    let again = old;\n    TEST_MAX.set(again);\n    open(&b);"), []);
     }
 
     #[test]
@@ -643,5 +826,64 @@ mod tests {
         assert_eq!(found.iter().map(|h| h.line).collect::<Vec<_>>(), [17]);
         assert!(touches(&found[0], Some(&BTreeSet::from([14]))));
         assert_eq!(hits_in(&test.replace("near::other", "near::opened")), []);
+    }
+
+    #[test]
+    fn the_import_of_a_helper_that_never_runs_is_not_part_of_the_hit() {
+        let module = "mod near {\n    pub fn opened(b: &[u8]) -> D {\n        read(b, 0)\n    }\n    pub fn other() {}\n}\n";
+        for (helper, own) in [
+            ("let _unused = || opened(&b);", false),
+            ("let _ = || opened(&b);", false),
+            ("let _unused = Some(|| opened(&b));", false),
+            ("fn unused(b: &[u8]) {\n        opened(b);\n    }", false),
+            ("let _unused = || {\n        let run = opened;\n        run(&b)\n    };", false),
+            ("opened(&b);", true),
+            ("let later = || opened(&b);\n    later();", true),
+            ("list.iter().for_each(|b| opened(b));", true),
+        ] {
+            let body = format!("let old = TEST_MAX.replace(2);\n    open(&b);\n    {helper}\n    TEST_MAX.set(old);");
+            let found = hits_in(&format!("{module}use near::opened;\n#[test]\nfn t() {{\n    {body}\n}}\n"));
+            assert_eq!(found.iter().map(|h| h.line).collect::<Vec<_>>(), [11], "{helper}");
+            assert_eq!(touches(&found[0], Some(&BTreeSet::from([7]))), own, "{helper}");
+        }
+    }
+
+    #[test]
+    fn an_import_names_the_function_that_a_call_runs() {
+        let test = |import: &str, call: &str| {
+            hits_in(&format!("{import}\n#[test]\nfn t() {{\n    let old = TEST_MAX.replace(2);\n    {call};\n    TEST_MAX.set(old);\n}}\n"))
+        };
+        for (import, call) in [
+            ("use crate::import::inner::open;", "open(&b)"),
+            ("use crate::import::inner::{self, open};", "open(&b)"),
+            ("use crate::import::inner as kit;", "kit::open(&b)"),
+            ("use crate::import::entry::read as open;", "open(&b, 0)"),
+            ("use crate::Kit as kit;", "kit::open(&b)"),
+        ] {
+            assert_eq!(test(import, call), [], "{import}");
+        }
+        for (import, call) in [
+            ("use crate::import::entry::open;", "open(&b)"),
+            ("use crate::import::open;", "open(&b)"),
+            ("use crate::import::entry as kit;", "kit::open(&b)"),
+            ("use crate::import::entry::open_with as open;", "open(&b, 0)"),
+        ] {
+            let found = test(import, call);
+            assert_eq!(found.iter().map(|h| h.line).collect::<Vec<_>>(), [5], "{import}");
+            assert!(touches(&found[0], Some(&BTreeSet::from([1]))), "a change of the import is a change of the hit: {import}");
+        }
+        // The file does not tell what a `*` brings in.
+        for import in ["use super::*;", "use crate::import::inner::other;"] {
+            let found = test(import, "open(&b)");
+            assert_eq!(found.len(), 1, "{import}");
+            assert!(!touches(&found[0], Some(&BTreeSet::from([1]))), "{import}");
+        }
+        // The import is the one of the helper that the test calls.
+        let helper = "use crate::import::entry::open;\nfn opened(b: &[u8]) -> D {\n    open(b)\n}\n#[test]\nfn t() {\n    \
+                      let old = TEST_MAX.replace(2);\n    opened(&b);\n    TEST_MAX.set(old);\n}\n";
+        let found = hits_in(helper);
+        assert_eq!(found.iter().map(|h| h.line).collect::<Vec<_>>(), [8]);
+        assert!(touches(&found[0], Some(&BTreeSet::from([1]))));
+        assert_eq!(hits_in(&helper.replace("entry::open", "inner::open")), []);
     }
 }
