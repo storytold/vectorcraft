@@ -149,6 +149,30 @@ fn a_tools_option_opens_the_tools_options() {
     assert_eq!(after, [Some("Checks".to_string()), Some("Checks".to_string())]);
 }
 
+/// The settings in the Arc's and the Paintbrush's options open them, and the one in the Ellipse dialog chooses the
+/// Ellipse tool, whose click on the artboard opens it.
+#[test]
+fn settings_in_the_drawing_tools_dialogs_lead_to_them() {
+    for (id, name, field) in [
+        ("tool:arc#Ease Arc Ends Toward the Chord", "Ease Arc Ends Toward the Chord, in Arc Segment Tool Options", "easeEnds"),
+        ("tool:paintbrush#Paintbrush Click Draws a Dot", "Paintbrush Click Draws a Dot, in Paintbrush Tool Options", "clickDrawsDot"),
+    ] {
+        let mut app = listing();
+        let built = built_for(&app);
+        assert_eq!(label(&built, id), name);
+        pick(&mut app, &built, id);
+        let dialog = crate::tests::picks::open_dialogs(&app).pop().expect("the tool's options opened");
+        assert_eq!(dialog.fields.unwrap()[field], json!(false));
+    }
+    let mut app = listing();
+    let built = built_for(&app);
+    let id = "tool:ellipse#Keep Ellipses with Other Anchor Counts Live";
+    assert_eq!(label(&built, id), "Keep Ellipses with Other Anchor Counts Live, in Ellipse");
+    assert_ne!(app.session.tool_id(), "ellipse");
+    pick(&mut app, &built, id);
+    assert_eq!(app.session.tool_id(), "ellipse", "{}", app.ui.status);
+}
+
 /// A dialog whose menu item says only "Options…" is named by its heading, and the generic parameter dialog's settings
 /// are the parameters its menu item gives.
 #[test]
@@ -506,8 +530,10 @@ fn the_tables_name_only_windows_and_labels_that_exist() {
     let shared = SHARED.iter().map(|(target, _)| (target.to_string(), &[][..]));
     let parameters = PARAMETERS.iter().map(|(command, ..)| (command.to_string(), &[][..]));
     let tools = TOOL_OPTIONS.iter().map(|(tool, labels)| (format!("tool:{tool}"), *labels));
-    let mut stale = Vec::new();
-    for (target, labels) in panels.chain(dialogs).chain(shared).chain(parameters).chain(tools) {
+    let clicks = TOOL_CLICKS.iter().map(|(tool, _, labels)| (format!("tool:{tool}"), *labels));
+    let mut stale: Vec<String> =
+        TOOL_CLICKS.iter().filter(|(_, title, _)| !written.contains(*title)).map(|(tool, title, _)| format!("{tool}: {title}")).collect();
+    for (target, labels) in panels.chain(dialogs).chain(shared).chain(parameters).chain(tools).chain(clicks) {
         if !entries.iter().any(|e| id_of(e) == target) {
             stale.push(target.clone());
         }

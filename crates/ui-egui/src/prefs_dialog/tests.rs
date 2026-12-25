@@ -3339,6 +3339,85 @@ fn option_rows_open_their_dialogs_and_keep_the_window_edits() {
     }
 }
 
+/// A search lists the settings kept in the tools' own dialogs on General with where to change them; without a search
+/// General does not show them.
+#[test]
+fn a_search_lists_the_settings_kept_in_the_tools_dialogs() {
+    let mut a = app();
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    open(&mut a, Some("General"));
+    for (key, words, place) in [
+        ("easeArcEnds", "ease arc", "Arc Segment Tool Options"),
+        ("keepEllipseAnchorsLive", "ellipses with other anchor", "click the artboard"),
+        ("paintbrushClickDrawsDot", "draws a dot", "Paintbrush Tool Options"),
+    ] {
+        set_field(&mut a, "__search", json!("")).unwrap();
+        frame(&mut a, &ctx);
+        assert_eq!(row_state(&mut a, key), None, "{key}: no row without a search");
+        set_field(&mut a, "__search", json!(words)).unwrap();
+        frame(&mut a, &ctx);
+        let (enabled, help) = row_state(&mut a, key).unwrap_or_else(|| panic!("{key}: a row during a search"));
+        assert!(enabled && help.as_ref().is_some_and(|help| help.contains(place)), "{key}: {help:?}");
+        let matcher = craft::i18n::matcher::Matcher::new(&craft::i18n::Folder::new("en"), words);
+        with_pages(&mut a, |pages| {
+            let listed = craft::ui::patterns::preferences::list_pages(pages, &matcher);
+            assert!(listed.iter().any(|page| pages[page.index].id == "General"), "{key}: the search lists General");
+        });
+    }
+}
+
+/// The button a search shows for the Ellipse dialog's setting chooses the Ellipse tool and closes the window, which
+/// stays open while it holds a change to apply.
+#[test]
+fn the_ellipse_dialogs_setting_leads_to_the_ellipse_tool() {
+    use egui::accesskit::{Action, Role};
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    for changed in [false, true] {
+        let mut a = app();
+        open(&mut a, Some("General"));
+        if changed {
+            set_field(&mut a, "keyboardIncrement", json!(7)).unwrap();
+        }
+        settled_tree(&mut a);
+        set_field(&mut a, "__search", json!("ellipses with other anchor")).unwrap();
+        let (button, _) = the_control(&mut a, "Choose the Ellipse Tool", Role::Button);
+        assert_ne!(a.session.tool_id(), "ellipse");
+        act(&mut a, button, Action::Click);
+        app_tree(&mut a, vec![]);
+        assert_eq!(a.session.tool_id(), "ellipse", "{}", a.ui.status);
+        assert_eq!(is_open(&a), changed, "only a window with changes to apply stays open");
+    }
+}
+
+/// The options a search's row opens are the tool's own: OK sets the preference beside them and keeps the options, and
+/// the window keeps its unapplied edit.
+#[test]
+fn a_moved_settings_row_opens_the_tools_options() {
+    for (key, field_key, tool, option, kept) in [
+        ("easeArcEnds", "easeEnds", "arc", "slope", json!(-30.0)),
+        ("paintbrushClickDrawsDot", "clickDrawsDot", "paintbrush", "fidelity", json!(7.0)),
+    ] {
+        let mut a = app();
+        a.run("tool.setOption", json!({"tool": tool, "values": {option: kept}})).unwrap();
+        a.run("prefs.set", json!({"key": "keyboardIncrement", "value": 5})).unwrap();
+        open(&mut a, Some("General"));
+        set_field(&mut a, "keyboardIncrement", json!(7)).unwrap();
+
+        open_options_dialog(&mut a, key);
+        answer_options_dialog(&mut a, None);
+        assert_eq!(a.session.prefs.to_json()[key], json!(false), "{key}: Cancel changes nothing");
+
+        open_options_dialog(&mut a, key);
+        answer_options_dialog(&mut a, Some((field_key, json!(true))));
+        assert_eq!(a.session.prefs.to_json()[key], json!(true), "{key}: OK sets it at once");
+        assert_eq!(a.session.tool_options_of(tool)[option], kept, "{key}: the tool keeps its options");
+        assert_eq!(a.session.prefs.keyboard_increment, 5.0, "{key}: the window's edit waits for OK in Preferences");
+        confirm(&mut a).unwrap();
+        assert_eq!(a.session.prefs.keyboard_increment, 7.0, "{key}: OK in Preferences applies its edit");
+        assert_eq!(a.session.prefs.to_json()[key], json!(true), "{key}: and keeps the setting");
+    }
+}
+
 /// Reset Section of the page that shows an options row leaves the dialog's options as they are.
 #[test]
 fn reset_section_leaves_the_options_of_an_options_row_alone() {

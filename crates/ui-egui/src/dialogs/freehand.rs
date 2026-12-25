@@ -16,7 +16,8 @@
 //! `random`, `pressure`, `stylusWheel`, `tilt`, `bearing` or `rotation`) before the field and a Variation field
 //! under it (`angleVariation` in degrees, `roundnessVariation` in percent, `sizeVariation`),
 //! greyed while the menu is Fixed. With another mode and a Variation of 0, a line under the Variation field says the
-//! value does not change.
+//! value does not change. The Paintbrush's `clickDrawsDot` (Paintbrush Click Draws a Dot) shows the
+//! `paintbrushClickDrawsDot` preference, which OK stores when the dialog changed it.
 
 // PLAN: the imports below assume `craft_ui` paths as the framework's own code uses them; `ui::brush_settings`
 // of the draw crate is where `TipEllipse` and `TipAngle` live.
@@ -26,7 +27,7 @@ use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::{Picture, PictureSize};
 use craft::ui::layout_components::Row;
 use craft::ui::list::{ThumbAspect, ThumbSize};
-use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::primitives::{ContentPainterCx, PaintShape};
 use craft::ui::runtime::env::UnitKind;
 use craft::ui::text::NumberField;
@@ -35,7 +36,7 @@ use egui::{Response, Ui};
 use serde_json::{Map, Value, json};
 use vectorcraft_brush::Variation;
 
-use super::host::open_held;
+use super::host::{HeldOk, open_held};
 use super::variation::variation_param;
 use super::{form, tool_options};
 use crate::VectorcraftApp;
@@ -68,6 +69,9 @@ const KEYS: [&str; 19] = [
     "livePreview",
     "liveFit",
 ];
+
+/// The Paintbrush's switch that shows and sets the `paintbrushClickDrawsDot` preference.
+const CLICK_DOT: &str = "clickDrawsDot";
 
 /// The top of the Fidelity slider, in the tool's unit (screen pixels for the Pencil, Paintbrush
 /// and Smooth, points for the Blob Brush); it starts at the lowest Fidelity the tool takes,
@@ -263,6 +267,11 @@ fn params(tool: &str, present: &[&str]) -> Vec<Param> {
             rows.push(check(key, label));
         }
     }
+    if tool == "paintbrush" {
+        rows.push(check(CLICK_DOT, tl!("Paintbrush Click Draws a Dot")).tooltip(tl!(
+            "Clicking with the Paintbrush tool without dragging draws a dot with the current stroke, when no named brush is applied. When off, a click draws nothing."
+        )));
+    }
     for (key, label, default) in
         [("closeWithin", tl!("Close paths when ends are within:"), 15.0), ("editWithin", tl!("Edit selected paths within:"), 12.0)]
     {
@@ -283,28 +292,38 @@ pub fn open(app: &mut VectorcraftApp, tool: &str) -> Result<Value, String> {
     if !TOOLS.contains(&tool) {
         return Err(format!("`{tool}` isn't a freehand tool"));
     }
+    let ctx = app.ui_ctx.clone().ok_or("no window")?;
+    let (dialog, ok) = dialog(app, &ctx, tool);
+    open_held(app, dialog, ok).ok_or_else(|| "no window".to_string())?;
+    Ok(json!({ "dialog": KIND }))
+}
+
+/// The options of freehand tool `tool`, one of [`TOOLS`], with their current values, and what OK runs.
+pub(crate) fn dialog(app: &VectorcraftApp, ctx: &egui::Context, tool: &str) -> (HostedParamDialog, HeldOk<ParamResult>) {
     let o = app.session.tool_options_of(tool);
     let present: Vec<&'static str> = KEYS.iter().copied().filter(|key| o.get(*key).is_some()).collect();
     let mut values: Map<String, Value> = present.iter().filter_map(|key| Some((key.to_string(), o.get(*key)?.clone()))).collect();
     values.insert("tool".into(), json!(tool));
+    let click_dot = app.session.prefs.paintbrush_click_draws_dot;
+    if tool == "paintbrush" {
+        values.insert(CLICK_DOT.into(), json!(click_dot));
+    }
     let fields = form::fields_of(&params(tool, &present), &values);
-    let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let dialog = {
         let (tool, present) = (tool.to_owned(), present.clone());
-        HostedParamDialog::new(&ctx, KIND, fields, move |fields| {
+        HostedParamDialog::new(ctx, KIND, fields, move |fields| {
             ParamDialog::new(KIND, tool_options::title(&tool), params(&tool, &present)).values(Bind::bound(fields))
         })
     };
-    let ok = {
-        let (tool, present) = (tool.to_owned(), present);
-        move |app: &mut VectorcraftApp, result: &craft::ui::patterns::form_dialogs::ParamResult| {
-            let values: Map<String, Value> =
-                form::json_of(&params(&tool, &present), &result.fields).into_iter().filter(|(key, _)| present.contains(&key.as_str())).collect();
-            tool_options::set_options(app, &tool, values)
-        }
+    let tool = tool.to_owned();
+    let ok = move |app: &mut VectorcraftApp, result: &ParamResult| {
+        let values: Map<String, Value> =
+            form::json_of(&params(&tool, &present), &result.fields).into_iter().filter(|(key, _)| present.contains(&key.as_str())).collect();
+        tool_options::set_options(app, &tool, values)?;
+        let on = result.fields.bool(CLICK_DOT).filter(|_| tool == "paintbrush").unwrap_or(click_dot);
+        tool_options::keep_preference(app, "paintbrushClickDrawsDot", click_dot, on)
     };
-    open_held(app, dialog, ok).ok_or_else(|| "no window".to_string())?;
-    Ok(json!({ "dialog": KIND }))
+    (dialog, Box::new(ok))
 }
 
 #[cfg(test)]

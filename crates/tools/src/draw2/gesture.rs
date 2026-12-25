@@ -1822,7 +1822,7 @@ impl GestureTool {
         match self.id {
             "pencil" | "paintbrush" => {
                 if !self.began {
-                    // General › Paintbrush Click Draws a Dot: a Paintbrush click that did not drag
+                    // Paintbrush Click Draws a Dot (Tool Options): a Paintbrush click that did not drag
                     // draws a dot where it pressed, as a new path. A move of less than a screen
                     // pixel adds no sample, so a pen's jitter during a tap still counts as a
                     // click; a release farther away without a drag step draws nothing, as before.

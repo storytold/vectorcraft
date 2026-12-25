@@ -985,7 +985,7 @@ fn arc(s: &mut Session, p: &Value) -> Result<Value> {
     insert_look_turned(s, "Arc", path_kind(path, None), look, None, true, bbox_angle, Placing::ALIGNED)
 }
 
-/// General › Ease Arc Ends Toward the Chord: turns the arc segment of `path` (its first subpath's
+/// Ease Arc Ends Toward the Chord: turns the arc segment of `path` (its first subpath's
 /// first segment, as [`shapes::arc`] and [`arc_between`] build it) into its quarter ellipse (the arc
 /// at a slope of ±100) blended with the straight chord between its ends, the chord weighted by
 /// `1 − |slope| / 100`. `path` already holds the quarter ellipse's share, so each handle moves along the

@@ -1419,8 +1419,8 @@ the Eraser; 100) of the tip (Blob Brush, Eraser); the tip keeps its angle on the
 `sizeVariation` (pt, 0 to 1000), `angleMode` and `angleVariation` (°, 0 to 180), and `roundnessMode` and
 `roundnessVariation` (%, 0 to 100) vary the size, angle and roundness (Blob Brush, Eraser). The three modes are each
 `fixed`, `random`, `pressure`, `tilt`, `bearing`, `rotation` or `stylusWheel`, as `path.blob` and `path.eraseRegion`
-take them. `ui.dialog.confirm` runs
-`tool.setOption {tool, values}`.
+take them. The Paintbrush's `clickDrawsDot` holds the `paintbrushClickDrawsDot` preference. `ui.dialog.confirm` runs
+`tool.setOption {tool, values}`, and `prefs.set` for `clickDrawsDot` when it changed.
 
 `ui.pointer` events also take `holdMs` (0..60000): the pointer then holds still that long, button down, before the
 next event. Twirl, Pucker and Bloat keep applying while held (a repeat of the last point every 0.1 s), exactly as

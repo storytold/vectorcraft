@@ -1,4 +1,4 @@
-//! General › Paintbrush Click Draws a Dot (`paintbrushClickDrawsDot`). With it on, a Paintbrush
+//! Paintbrush Tool Options › Paintbrush Click Draws a Dot (`paintbrushClickDrawsDot`). With it on, a Paintbrush
 //! click that does not drag, with no named brush, draws a dot at the click: a new open path of one
 //! zero-length segment whose butt cap becomes round. Off (the default), the click draws nothing.
 

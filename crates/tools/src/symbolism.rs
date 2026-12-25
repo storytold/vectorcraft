@@ -490,8 +490,7 @@ impl Tool for BrushPaintTool {
                 acts.push(status);
             }
         }
-        // A click's dot (General › Paintbrush Click Draws a Dot) is drawn only without a named
-        // brush; with one, the click draws nothing.
+        // A click's dot (Paintbrush Click Draws a Dot) is drawn only without a named brush; with one, the click draws nothing.
         let dot = |a: &Action| matches!(a, Action::Exec(c, v) if c == "path.freehand" && v["dot"] == json!(true));
         if acts.iter().any(dot) && self.brush_name(cx).is_some() {
             return acts.into_iter().filter(|a| !dot(a)).collect();

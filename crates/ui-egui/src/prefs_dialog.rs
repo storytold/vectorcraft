@@ -164,6 +164,9 @@ const APP_TITLE_BAR_SHOWN: bool = cfg!(not(any(target_arch = "wasm32", target_os
 /// The open Preferences window: the framework's page state, the draft being edited and the dialogs it opened.
 pub struct PrefsWindow {
     state: PreferencesState,
+    /// The search field held text when the running pass began: the pages then list the settings kept in the tools' own
+    /// options too ([`model::MOVED`]).
+    searching: bool,
     draft: SettingsDraft,
     /// The automatic thread count read on open and when Automatic Render Threads is turned off.
     automatic_threads: i64,
@@ -202,6 +205,9 @@ pub struct PrefsWindow {
     templates_default: Option<String>,
     /// The page a link on another page goes to, once the running pass has given the page state back.
     go_to: Option<&'static str>,
+    /// A row chose the tool whose click opens a setting's dialog: the window closes as Cancel does once the running
+    /// pass ends.
+    leave: bool,
 }
 
 impl PrefsWindow {
@@ -411,6 +417,7 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
     let script_access = script_access::load(app);
     let mut w = PrefsWindow {
         state: PreferencesState::default(),
+        searching: false,
         opened: draft.clone(),
         source,
         draft,
@@ -427,6 +434,7 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
         automated: false,
         templates_default: vectorcraft_engine::cmd::fileio::templates_folder(&vectorcraft_engine::Prefs::default()),
         go_to: None,
+        leave: false,
     };
     w.state.selected = selected.to_string();
     w.sync_strings();
@@ -445,6 +453,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     }
     // Rows drawn by `PathSetting` edit the draft directly.
     w.sync_strings();
+    w.searching = !w.state.search.trim().is_empty();
     let mut state = std::mem::take(&mut w.state);
     let out = {
         let mut live = Live { app: &mut *app, w: &mut w };
@@ -455,11 +464,19 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             .show(ui, &mut live)
     };
     w.state = state;
+    if w.searching == w.state.search.trim().is_empty() {
+        // The pages were built before the search began or ended.
+        ui.ctx().request_repaint();
+    }
     if let Some(page) = w.go_to.take() {
         w.state.selected = page.to_string();
         // A search would keep the page it found in view.
         w.state.search.clear();
         ui.ctx().request_repaint();
+    }
+    if std::mem::take(&mut w.leave) && out.closed.is_none() {
+        (Live { app: &mut *app, w: &mut w }).cancel();
+        return;
     }
     if let Some(request) = out.pick_color {
         w.nested.open(ColorPickerDialog::from_request(request).swatch_view(crate::dialogs::color_picker::swatch_view(app)));

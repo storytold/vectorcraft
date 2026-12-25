@@ -119,6 +119,36 @@ fn smooth_tool_options_set_the_smoothness() {
     }
 }
 
+/// Paintbrush Tool Options opens on the `paintbrushClickDrawsDot` preference and OK stores it, not as a tool option;
+/// Cancel leaves it as it was. The other freehand tools have no such row.
+#[test]
+fn paintbrush_tool_options_show_and_store_click_draws_a_dot() {
+    let mut app = app();
+    let field = |app: &VectorcraftApp| app.dialogs().unwrap().with(|host| host.get::<HostedParamDialog>().unwrap().fields().bool(CLICK_DOT));
+    let key = app.run("tool.options", json!({"tool": "paintbrush"})).unwrap()["dialog"].as_str().unwrap().to_owned();
+    assert_eq!(field(&app), Some(false));
+    let (ctx, id) = (app.ui_ctx.clone().expect("a window"), open_id(&app, &key));
+    app.dialogs().unwrap().with(|host| {
+        host.set_json_field(&ctx, id, CLICK_DOT, json!(true)).unwrap();
+        host.cancel_by_id(&ctx, id);
+    });
+    assert!(!app.session.prefs.paintbrush_click_draws_dot);
+
+    set_through_dialog(&mut app, "paintbrush", &[(CLICK_DOT, json!(true))]);
+    assert!(app.session.prefs.paintbrush_click_draws_dot);
+    assert!(app.session.tool_options_of("paintbrush").get(CLICK_DOT).is_none());
+    app.run("tool.options", json!({"tool": "paintbrush"})).unwrap();
+    assert_eq!(field(&app), Some(true));
+
+    // Left alone in the dialog, the switch keeps a value the preference was given meanwhile.
+    app.run("prefs.set", json!({"key": "paintbrushClickDrawsDot", "value": false})).unwrap();
+    assert!(crate::dialogs::tests::confirm(&mut app));
+    assert!(!app.session.prefs.paintbrush_click_draws_dot);
+    for tool in ["pencil", "smooth", "blobBrush", "eraser"] {
+        assert!(params(tool, &KEYS).iter().all(|row| row.key != CLICK_DOT), "{tool}");
+    }
+}
+
 /// Each tool's dialog, opened as the user opens it, stores the values set in it as the tool's options: the field
 /// keys, the units (Liquify's percent is a fraction) and the companion keys of the variation rows.
 #[test]

@@ -72,18 +72,18 @@ pub struct Prefs {
     /// General › Double-Click Adds Anchor Points: on, a plain double-click on a path segment with
     /// Direct Selection adds an anchor there. Off (the default), the double-click adds nothing.
     pub double_click_adds_anchor_points: bool,
-    /// General › Ease Arc Ends Toward the Chord: the default of the `easeEnds` param of
+    /// Arc Segment Tool Options › Ease Arc Ends Toward the Chord: the default of the `easeEnds` param of
     /// `shape.arc` (the Arc tool's drag and its dialog). On, an open arc with a slope between 0 and
     /// 100 (either sign) is its quarter-ellipse arc blended with the straight chord between its ends,
     /// in proportion to how far the slope is from 100, so each end leaves partly along the chord.
     /// Off (the default), each end leaves along its base axis.
     pub ease_arc_ends: bool,
-    /// General › Keep Ellipses with Other Anchor Counts Live: the default of the `live` param of
+    /// Ellipse dialog › Keep Ellipses with Other Anchor Counts Live: the default of the `live` param of
     /// `shape.ellipse` (the Ellipse tool's drag and its dialog) for an anchor count other than 4.
     /// On, such an ellipse is live, with its pie angles and pie widgets. Off (the default), it is a
     /// plain path.
     pub keep_ellipse_anchors_live: bool,
-    /// General › Paintbrush Click Draws a Dot: on, a click with the Paintbrush that does not drag,
+    /// Paintbrush Tool Options › Paintbrush Click Draws a Dot: on, a click with the Paintbrush that does not drag,
     /// with no named brush, draws a dot at the click with the current stroke. Off (the default),
     /// the click draws nothing.
     pub paintbrush_click_draws_dot: bool,

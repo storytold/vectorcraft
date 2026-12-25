@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::{Mutex, PoisonError};
 
 // PLAN: assumed import paths through the `craft_ui` facade, as in `prefs_dialog.rs`.
+use craft::behavior::IconId;
 use craft::host::{PickKind, PickRequest};
 use craft::theme::Rgba;
 use craft::ui::buttons::Button;
@@ -68,9 +69,34 @@ pub(super) const OPTION_DIALOGS: &[(&str, &str, &str)] = &[
     ("openGlyphSnapOptions", "Snap to Glyph Options…", "snap snapping glyph baseline"),
 ];
 
+/// Where a setting of [`MOVED`] is changed.
+#[derive(Clone, Copy)]
+pub(super) enum MovedTo {
+    /// The options of a tool, which the row's button opens over the window.
+    Options(&'static str),
+    /// The dialog, by its title, that a click on the artboard with a tool opens. The row's button chooses the tool.
+    Click(&'static str, &'static str),
+}
+
+/// The preferences with a control in a tool's dialog that a search in the window still finds: (preference, the page a
+/// search lists it on, where it is changed). Such a row says where the setting is and leads there; it shows only
+/// during a search, and Reset Section leaves the setting alone.
+pub(super) const MOVED: &[(&str, &str, MovedTo)] = &[
+    ("easeArcEnds", "General", MovedTo::Options("arc")),
+    ("keepEllipseAnchorsLive", "General", MovedTo::Click("ellipse", "Ellipse")),
+    ("paintbrushClickDrawsDot", "General", MovedTo::Options("paintbrush")),
+];
+
+/// The title of `tool`'s options, as their dialog writes it.
+fn options_title(tool: &str) -> String {
+    use crate::dialogs::{shapes, tool_options};
+    if shapes::OPTION_TOOLS.contains(&tool) { shapes::options_title(tool).to_string() } else { tool_options::title(tool) }
+}
+
 /// The options dialog a row's button opened over the window.
 pub(super) struct OptionsAsked {
     pub(super) id: DialogId,
+    /// The preference group its OK sets, or the preference of a [`MOVED`] row.
     group: &'static str,
     /// The values it opened with: OK with the same values runs nothing.
     opening: DialogFields,
@@ -573,7 +599,54 @@ impl Live<'_> {
         // The id is the English category (the window's `selected`, `prefs_dialog::page`).
         let mut page = PageSpec::new(placed.id, tl!(placed.id), Vec::new());
         page.groups = groups;
+        if self.w.searching {
+            let rows: Vec<_> = MOVED.iter().filter(|moved| moved.1 == placed.id).filter_map(|moved| self.moved_row(moved.0, moved.2)).collect();
+            if !rows.is_empty() {
+                page.groups.push(GroupSpec::new(Some(tl!("In the Tools' Own Options")), rows));
+            }
+        }
         page
+    }
+
+    /// The row a search shows for the preference `key` of [`MOVED`]: its name, where it is changed and a button that
+    /// leads there.
+    fn moved_row(&self, key: &'static str, to: MovedTo) -> Option<RowSpec<'_>> {
+        let sp = spec(key)?;
+        let help = match to {
+            MovedTo::Options(tool) => crate::i18n::fmt(tl!("Change this setting in {dialog}."), &[("dialog", &options_title(tool))]),
+            MovedTo::Click(tool, dialog) => {
+                let tool = vectorcraft_tools::tool_info(tool).map_or("", |t| tl!(t.label));
+                crate::i18n::fmt(
+                    tl!("Change this setting in the {dialog} dialog: choose the {tool}, then click the artboard."),
+                    &[("dialog", tl!(dialog)), ("tool", tool)],
+                )
+            }
+        };
+        Some(self.row(key, tl!(sp.label), sp.label, RowKind::Custom).help(intern(help)))
+    }
+
+    /// The button of the [`MOVED`] row `key`, with the tool's icon.
+    fn moved_button(&mut self, ui: &mut egui::Ui, key: &'static str, to: MovedTo) {
+        let (tool, label) = match to {
+            MovedTo::Options(tool) => (tool, format!("{}…", options_title(tool))),
+            MovedTo::Click(tool, _) => {
+                let name = vectorcraft_tools::tool_info(tool).map_or("", |t| tl!(t.label));
+                (tool, crate::i18n::fmt(tl!("Choose the {tool}"), &[("tool", name)]))
+            }
+        };
+        let icons = crate::icons::ToolIcons::of(&self.app.session.prefs);
+        let icon = vectorcraft_tools::tool_info(tool).map_or("square-dashed", |t| icons.tool_icon(t.icon));
+        if !Button::new(label).icon(IconId::new(icon)).show(ui).clicked() {
+            return;
+        }
+        match to {
+            MovedTo::Options(_) => self.open_options(key),
+            // The artboard takes the click that opens the dialog, so the window closes unless it holds changes to apply.
+            MovedTo::Click(tool, _) => match self.app.run("tool.select", json!({ "tool": tool })) {
+                Ok(_) => self.w.leave = !self.differs(),
+                Err(e) => self.app.status(e),
+            },
+        }
     }
 
     /// Sets every key of the draft to its default, the UI-only rows ([`UI_FIELDS`]) included, as the answered
@@ -619,8 +692,10 @@ impl Live<'_> {
             return;
         }
         let Some(ctx) = self.app.ui_ctx.clone() else { return };
-        use crate::dialogs::{eyedropper, glyph_snap_options, pathfinder_options, perspective_options, pixel_snap_options};
+        use crate::dialogs::{eyedropper, freehand, glyph_snap_options, pathfinder_options, perspective_options, pixel_snap_options, shapes};
         let (group, opened) = match key {
+            "easeArcEnds" => ("easeArcEnds", Some(shapes::arc_options_dialog(self.app, &ctx))),
+            "paintbrushClickDrawsDot" => ("paintbrushClickDrawsDot", Some(freehand::dialog(self.app, &ctx, "paintbrush"))),
             "openEyedropperOptions" => ("eyedropper", Some(eyedropper::dialog(self.app, &ctx))),
             "openPathfinderOptions" => ("pathfinder", Some(pathfinder_options::dialog(self.app, &ctx))),
             "openPerspectiveGridOptions" => ("perspectiveWidget", perspective_options::dialog(self.app, &ctx)),
@@ -635,7 +710,8 @@ impl Live<'_> {
         }
     }
 
-    /// Sends changed fields to the options command and copies the accepted values into the Preferences draft.
+    /// Sends changed fields to the options command and copies the accepted values into the Preferences draft. The options
+    /// of a [`MOVED`] row are sent whole when one of them changed.
     /// A command error keeps the dialog open with the reason. Returns the result, or `None` if there is no OK to process.
     pub(super) fn take_options_answer(&mut self) -> Option<Result<(), String>> {
         let mut asked = self.w.options_asked.take()?;
@@ -643,7 +719,18 @@ impl Live<'_> {
         let verdict = self.w.nested.get_mut_by_id::<HostedParamDialog>(id).and_then(HostedParamDialog::take_ok).map(|mut answer| {
             let opening = Value::Object(form::json_of(&[], &asked.opening));
             let accepted = Value::Object(form::json_of(&[], &answer.fields));
-            let verdict = if let Some(Value::Object(changes)) = option_changes(Some(&opening), &accepted) {
+            let changes = option_changes(Some(&opening), &accepted);
+            let verdict = if changes.is_some() && MOVED.iter().any(|moved| moved.0 == asked.group) {
+                // The dialog holds a tool's options beside the preference, and its OK takes all of them.
+                let stored = self.app.session.prefs.to_json()[asked.group].clone();
+                (asked.ok)(self.app, &answer).map(|()| {
+                    let now = self.app.session.prefs.to_json()[asked.group].clone();
+                    if now != stored {
+                        self.w.read(asked.group, &now);
+                        self.w.opened.set(asked.group, &now);
+                    }
+                })
+            } else if let Some(Value::Object(changes)) = changes {
                 answer.fields = form::fields_of(&[], &changes);
                 (asked.ok)(self.app, &answer).map(|()| self.merge_options(asked.group, &Value::Object(changes)))
             } else {
@@ -780,6 +867,10 @@ impl PreferencesModel for Live<'_> {
                 self.open_options(key);
             }
             // Nothing of the draft changes: the dialog applies its own options.
+            return false;
+        }
+        if let Some(&(key, _, to)) = MOVED.iter().find(|moved| moved.0 == key) {
+            self.moved_button(ui, key, to);
             return false;
         }
         match key {

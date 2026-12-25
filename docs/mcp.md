@@ -3168,7 +3168,8 @@ On a whole live ellipse with 2 or 3 anchors, the pie widgets sit just outside it
 The Ellipse dialog (a click with the Ellipse tool) has an Anchors field that sends `anchors`, as the nearest whole
 number from 2 to 1000 (an empty field, or text that is not a number, sends 4). The count confirmed last is kept as the
 Ellipse tool's `anchors` option (`tool.setOption`): the next Ellipse dialog opens on it, and a drag with the Ellipse
-tool draws with it.
+tool draws with it. Under it, `live` (Keep Ellipses with Other Anchor Counts Live) shows the `keepEllipseAnchorsLive`
+preference: OK draws an ellipse with another count than 4 with it and then stores it when it changed.
 
 ```json
 {"name":"run_command","arguments":{"command":"shape.ellipse","params":{"x":100,"y":100,"width":120,"height":80,"anchors":6}}}
@@ -16895,17 +16896,18 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   handle, a center point, a mesh point or a blend's spine point, on a fill, or on a wide stroke or an effect's outline
   farther from the path, adds nothing and does what it did before. Group Selection is unchanged. Off, a Direct
   Selection double-click on a segment adds nothing.
-- `easeArcEnds` (General › Ease Arc Ends Toward the Chord, off by default): the default of the `easeEnds` param of
-  `shape.arc`, so an Arc tool drag and the dialog a click with the tool opens follow it, and so does the picture in Arc
+- `easeArcEnds` (Arc Segment Tool Options › Ease Arc Ends Toward the Chord, the field `easeEnds` of the Arc tool's
+  options and click dialog, whose OK stores it; off by default): the default of the `easeEnds` param of `shape.arc`, so an Arc tool drag and the dialog a click with the tool opens follow it, and so does the picture in Arc
   Segment Tool Options. On, an open arc whose slope is between 0 and ±100 is the quarter ellipse of a slope of 100 (−100
   for a negative slope) blended with the straight chord between its ends, so a narrow or shallow arc turns less sharply at
   its ends and a thick stroke shows less of a hook there. A closed arc, and a slope of ±100 or 0, draw the same arc either
   way. Off, each end leaves along its base axis.
-- `keepEllipseAnchorsLive` (General › Keep Ellipses with Other Anchor Counts Live, off by default): the default of the
-  `live` param of `shape.ellipse` for an anchor count other than 4, so an Ellipse tool drag and the Ellipse dialog follow
+- `keepEllipseAnchorsLive` (Keep Ellipses with Other Anchor Counts Live in the Ellipse dialog, its field `live`, whose OK
+  stores it; off by default): the default of the `live` param of `shape.ellipse` for an anchor count other than 4, so an Ellipse tool drag and the Ellipse dialog follow
   it. On, such an ellipse is live and can be cut into a pie with its widgets or `object.setLiveShape`. Off, it is a plain
   path. Ellipses already drawn do not change.
-- `paintbrushClickDrawsDot` (General › Paintbrush Click Draws a Dot, off by default): on, a Paintbrush click that does
+- `paintbrushClickDrawsDot` (Paintbrush Tool Options › Paintbrush Click Draws a Dot, its field `clickDrawsDot`, whose OK
+  stores it; off by default): on, a Paintbrush click that does
   not drag draws a dot at the press (`path.freehand` with `dot: true`) with the current stroke, as one undo step, while
   no named brush is applied; with a named brush the click still draws nothing. A gesture whose pointer stays within
   one screen pixel of the press, so that it adds no stroke sample, counts as a click. Drags, and Pencil clicks, draw as before. Off, a Paintbrush click draws nothing.
@@ -17941,7 +17943,10 @@ Display › Selection, Force Snap to Grid (`forceSnapToGrid`) on Guides & Grid �
 (`monitorProfileDisplay`) and both Display Bitmaps settings (`smoothBitmaps`, `antiAliasedBitmaps`) on User Interface ›
 Canvas, Linux Display Server (`linuxDisplayServer`) on User Interface › Window, and Enable Contextual Task Bar
 (`__taskBar`) on User Interface › Panels and Tools. `prefs.list` still reports each preference's own `category`, and
-`prefs.reset {category}` still resets it. The search also finds a setting by its section's title. The Reset All
+`prefs.reset {category}` still resets it. The search also finds a setting by its section's title. While the search
+field holds text, General also lists the settings kept in the tools' own dialogs (`easeArcEnds`, `keepEllipseAnchorsLive`
+and `paintbrushClickDrawsDot`), each with a button that opens the tool's options, or chooses the Ellipse tool, instead of
+a control. The Reset All
 Preferences… button, at the top of General under Preferences File, opens a
 question over Preferences, which `ui.inspect` does not list in `dialogs`. While it shows, `ui.dialog.cancel` on
 Preferences answers it and shows Preferences again as it was, and `ui.dialog.confirm` shows it again with every preference at its default value, applied by OK in

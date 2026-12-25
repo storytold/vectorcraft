@@ -25,6 +25,15 @@ pub(crate) fn set_options(app: &mut VectorcraftApp, tool: &str, values: Map<Stri
     app.run("tool.setOption", json!({"tool": tool, "values": values})).map(|_| ())
 }
 
+/// Stores the switch `on` of a tool's dialog, which opened on `opened`, in the preference `key` (`prefs.set`). A switch
+/// the dialog left alone stores nothing, so a value set some other way while it was open stays.
+pub(crate) fn keep_preference(app: &mut VectorcraftApp, key: &str, opened: bool, on: bool) -> Result<(), String> {
+    if on == opened {
+        return Ok(());
+    }
+    app.run("prefs.set", json!({"key": key, "value": on})).map(|_| ())
+}
+
 /// The reference point `key` holds as an index 0-8 into [`Anchor9::ALL`] (top left first, row by row); an
 /// index past 8 is 8 and a missing or negative one is 0.
 pub(crate) fn reference_index(fields: &DialogFields, key: &str) -> usize {

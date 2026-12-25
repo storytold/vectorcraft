@@ -3,6 +3,10 @@
 //! The Line Segment, Arc and grid dialogs are also their tools' Tool Options (a double-click on the
 //! tool, [`open_options`]): OK then sets the options the tool's next drag and click use, and draws
 //! nothing. Arc Segment Tool Options also shows a picture of the arc its fields describe.
+//!
+//! Two switches show and set a preference, which OK stores when the dialog changed it: the Arc's `easeEnds` (Ease Arc Ends
+//! Toward the Chord, `easeArcEnds`) and the Ellipse's `live` (Keep Ellipses with Other Anchor Counts Live,
+//! `keepEllipseAnchorsLive`), under Anchors.
 
 // PLAN: `mod tool_options;` in dialogs.rs and the `shapes::open` arms of `open_tool_dialog` in dialogs/tools.rs
 // belong to object-dialogs-w5.
@@ -22,8 +26,8 @@ use serde_json::{Map, Value, json};
 use vectorcraft_color::Paint;
 
 use super::form;
-use super::host::open_held;
-use super::tool_options::{length_of, reference_index, reference_param, set_options};
+use super::host::{HeldOk, open_held};
+use super::tool_options::{self, length_of, reference_index, reference_param, set_options};
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
 
@@ -69,6 +73,11 @@ fn title(kind: &str, tool_options: bool) -> &'static str {
     }
 }
 
+/// The title of the Tool Options of `tool`, one of [`OPTION_TOOLS`].
+pub(crate) fn options_title(tool: &str) -> &'static str {
+    title(tool, true)
+}
+
 /// Open `tool`'s Tool Options (one of [`OPTION_TOOLS`]), as a double-click on the tool does
 /// (<https://helpx.adobe.com/illustrator/using/tool-techniques/rectangular-grid-tool.html>,
 /// <https://helpx.adobe.com/illustrator/using/tool-techniques/arc-tool.html>): the click dialog's
@@ -88,7 +97,6 @@ pub(crate) fn open(app: &mut VectorcraftApp, kind: &str, click: Option<Click>) {
         app.status(format!("no window to show the {kind} dialog"));
         return;
     };
-    let lengths = general_lengths(app);
     let mut values = start_values(app, kind);
     if SIZE_KINDS.contains(&kind) {
         values.insert("constrain".into(), json!(app.object_dialogs.shape_link));
@@ -105,26 +113,51 @@ pub(crate) fn open(app: &mut VectorcraftApp, kind: &str, click: Option<Click>) {
         values.insert(CLICK_REVERTS.into(), json!(reverts.to_string()));
         values.insert(CLICK_ALT.into(), json!(click.alt));
     }
-    let preview = kind == "arc" && click.is_none();
-    if preview {
-        ArcPreviewPrefs::sync(&ctx, app, None);
-        ArcInk::sync(&ctx, app, None);
-    }
-    let params = shape_params(kind, &values, lengths, preview);
-    let fields = form::fields_of(&params, &values);
-    let (key, title) = (kind.to_owned(), title(kind, click.is_none()));
-    let dialog = HostedParamDialog::new(&ctx, kind, fields, move |fields: &mut DialogFields| {
-        ParamDialog::new(key.clone(), title, params.clone()).values(Bind::bound(fields))
-    });
-    let kind_owned = kind.to_owned();
-    let ok = move |app: &mut VectorcraftApp, result: &ParamResult| confirm(app, &kind_owned, &result.fields);
+    let (dialog, ok) = build(app, &ctx, kind, &values, click.is_none());
     if open_held(app, dialog, ok).is_none() {
         app.status(format!("no window to show the {kind} dialog"));
     }
 }
 
+/// Arc Segment Tool Options and what its OK runs, for the Preferences window to open over itself.
+pub(crate) fn arc_options_dialog(app: &VectorcraftApp, ctx: &egui::Context) -> (HostedParamDialog, HeldOk<ParamResult>) {
+    build(app, ctx, "arc", &start_values(app, "arc"), true)
+}
+
+/// The `kind` dialog over its start `values` and what its OK runs; `tool_options` for the tool's Tool Options, which
+/// draw nothing.
+fn build(
+    app: &VectorcraftApp,
+    ctx: &egui::Context,
+    kind: &str,
+    values: &Map<String, Value>,
+    tool_options: bool,
+) -> (HostedParamDialog, HeldOk<ParamResult>) {
+    let preview = kind == "arc" && tool_options;
+    if preview {
+        ArcPreviewPrefs::sync(ctx, app, None);
+        ArcInk::sync(ctx, app, None);
+    }
+    let params = shape_params(kind, values, general_lengths(app), preview);
+    let fields = form::fields_of(&params, values);
+    let (key, title) = (kind.to_owned(), title(kind, tool_options));
+    let dialog = HostedParamDialog::new(ctx, kind, fields, move |fields: &mut DialogFields| {
+        ParamDialog::new(key.clone(), title, params.clone()).values(Bind::bound(fields))
+    });
+    let (kind, switch) = (kind.to_owned(), kept_switch(app, kind));
+    let ok = move |app: &mut VectorcraftApp, result: &ParamResult| {
+        confirm(app, &kind, &result.fields)?;
+        match &switch {
+            Some(switch) => tool_options::keep_preference(app, switch.pref, switch.stored, switch.value(&result.fields)),
+            None => Ok(()),
+        }
+    };
+    (dialog, Box::new(ok))
+}
+
 /// The values the `kind` dialog opens with: the tool's options (and General › Corner Radius for the Rounded
-/// Rectangle), as numbers in points. A key with no value is left out, so its row opens on its default.
+/// Rectangle, and the preference of [`kept_switch`]), as numbers in points. A key with no value is left out, so its row
+/// opens on its default.
 fn start_values(app: &VectorcraftApp, kind: &str) -> Map<String, Value> {
     let o = app.session.tool_options_of(kind);
     let kept = |key: &str, default: Value| o.get(key).cloned().unwrap_or(default);
@@ -165,7 +198,37 @@ fn start_values(app: &VectorcraftApp, kind: &str) -> Map<String, Value> {
     };
     let mut values = object(values).unwrap_or_default();
     values.retain(|_, value| !value.is_null());
+    if let Some(switch) = kept_switch(app, kind) {
+        values.insert(switch.field.into(), json!(switch.stored));
+    }
     values
+}
+
+/// A dialog's switch whose value is a preference.
+struct KeptSwitch {
+    /// The dialog's field, and the parameter of the shape's command that takes its value.
+    field: &'static str,
+    /// The preference OK stores the switch in.
+    pref: &'static str,
+    /// The preference's value when the switch was read.
+    stored: bool,
+}
+
+impl KeptSwitch {
+    /// The switch as `fields` hold it; the preference where they hold none.
+    fn value(&self, fields: &DialogFields) -> bool {
+        fields.bool(self.field).unwrap_or(self.stored)
+    }
+}
+
+/// The switch of the `kind` dialog that shows and sets a preference.
+fn kept_switch(app: &VectorcraftApp, kind: &str) -> Option<KeptSwitch> {
+    let prefs = &app.session.prefs;
+    match kind {
+        "arc" => Some(KeptSwitch { field: "easeEnds", pref: "easeArcEnds", stored: prefs.ease_arc_ends }),
+        "ellipse" => Some(KeptSwitch { field: "live", pref: "keepEllipseAnchorsLive", stored: prefs.keep_ellipse_anchors_live }),
+        _ => None,
+    }
 }
 
 /// The rows of the `kind` dialog over its start `values`. Arc Tool Options show a preview.
@@ -175,7 +238,12 @@ fn shape_params(kind: &str, values: &Map<String, Value>, lengths: LengthUnits, p
             let mut params = vec![size_param(lengths, kind == "ellipse")];
             match kind {
                 "roundedRectangle" => params.push(Param::number("radius", tl!("Radius:"), 0.0, 1.0, 3).length(lengths)),
-                "ellipse" => params.push(Param::new("anchors", tl!("Anchors:"), ParamKind::int(None, None, 4))),
+                "ellipse" => {
+                    params.push(Param::new("anchors", tl!("Anchors:"), ParamKind::int(None, None, 4)));
+                    params.push(Param::new("live", tl!("Keep Ellipses with Other Anchor Counts Live"), ParamKind::bool(false)).tooltip(tl!(
+                        "An ellipse drawn with more or fewer than 4 anchor points stays a live shape, so you can still cut it into a pie with its widgets or angles. When off, it is drawn as a plain path."
+                    )));
+                }
                 _ => {}
             }
             params
@@ -235,6 +303,9 @@ fn arc_params(lengths: LengthUnits, preview: bool) -> Vec<Param> {
         Param::new("slope", tl!("Slope:"), ParamKind::range(-100.0, 100.0, 50.0, SliderScale::Linear))
             .marks_labelled([(-100.0, tl!("Concave")), (100.0, tl!("Convex"))]),
         Param::new("fillArc", tl!("Fill Arc"), ParamKind::bool(false)),
+        Param::new("easeEnds", tl!("Ease Arc Ends Toward the Chord"), ParamKind::bool(false)).tooltip(tl!(
+            "Open arcs with a slope between 0 and 100, or 0 and −100, leave their ends partly along the line between the ends, so they turn less sharply there and a thick stroke shows less of a hook. When off, each end leaves along its base axis."
+        )),
     ];
     if preview {
         params.push(Param::custom("preview", tl!("Preview"), |ui, fields, _| arc_picture(ui, fields)).full_width());
@@ -339,16 +410,16 @@ const ARC_PREVIEW_MARGIN: f32 = 12.0;
 /// The arc the Arc tool draws with the options OK sets from `fields` ([`arc_options`]; a slope past -100
 /// or 100, which OK refuses, is drawn at that end, and a Base Along other than Y along X), as `shape.arc` draws it
 /// with its reference point at the origin and General › Constrain Angle `constrain` (degrees)
-/// turning it about that point, its ends eased toward the chord when `ease_ends` (General › Ease Arc
-/// Ends Toward the Chord) is on. `None` when a length or the slope is not finite.
-fn arc_preview_path(fields: &DialogFields, constrain: f64, ease_ends: bool) -> Option<craft_geom::path::PathData> {
+/// turning it about that point, its ends eased toward the chord when Ease Arc Ends Toward the Chord
+/// (`easeEnds`) is on. `None` when a length or the slope is not finite.
+fn arc_preview_path(fields: &DialogFields, constrain: f64) -> Option<craft_geom::path::PathData> {
     let o = arc_options(fields);
     let num = |key: &str| o[key].as_f64().filter(|v| v.is_finite());
     let (lx, ly, slope) = (num("lengthX")?, num("lengthY")?, num("slope")?.clamp(-100.0, 100.0));
     let base_x = !o["baseAlong"].as_str().is_some_and(|b| b.eq_ignore_ascii_case("y"));
     let closed = o["closed"].as_bool().unwrap_or(false);
     let mut path = craft_geom::shapes::arc_segment(Point::ZERO, reference_index(fields, "reference"), lx, ly, base_x, slope, closed);
-    if ease_ends {
+    if fields.bool("easeEnds").unwrap_or(false) {
         vectorcraft_engine::ease_arc_ends(&mut path, slope);
     }
     Some(match craft_geom::constrain_rotation(constrain) {
@@ -381,8 +452,8 @@ impl ArcPreview {
 /// The arc of [`arc_preview_path`] fitted into `rect` with [`ARC_PREVIEW_MARGIN`] around it,
 /// keeping its proportions. `None` when the fields describe no arc or the fitted points are not
 /// finite.
-fn arc_preview_shape(fields: &DialogFields, constrain: f64, ease_ends: bool, rect: egui::Rect) -> Option<ArcPreview> {
-    let path = arc_preview_path(fields, constrain, ease_ends)?;
+fn arc_preview_shape(fields: &DialogFields, constrain: f64, rect: egui::Rect) -> Option<ArcPreview> {
+    let path = arc_preview_path(fields, constrain)?;
     let b = path.bounds()?.union_pt(Point::ZERO);
     let (room_w, room_h) = (f64::from(rect.width() - 2.0 * ARC_PREVIEW_MARGIN), f64::from(rect.height() - 2.0 * ARC_PREVIEW_MARGIN));
     // A side far thinner than the other (a length of 0) does not limit the scale.
@@ -458,12 +529,11 @@ impl ArcInk {
     }
 }
 
-/// The General preferences, and the active drawing's color mode and color settings, that shape the open dialog's arc
+/// General › Constrain Angle, and the active drawing's color mode and color settings, that shape the open dialog's arc
 /// picture.
 #[derive(Clone, Copy, Default, PartialEq)]
 struct ArcPreviewPrefs {
     constrain: f64,
-    ease_ends: bool,
     cmyk: bool,
     color_key: u64,
 }
@@ -479,7 +549,6 @@ impl ArcPreviewPrefs {
     fn sync(ctx: &egui::Context, app: &VectorcraftApp, shown: Option<&DialogFields>) {
         let prefs = Self {
             constrain: app.session.prefs.constrain_angle,
-            ease_ends: app.session.prefs.ease_arc_ends,
             cmyk: crate::panels::color::cmyk_document(app),
             color_key: crate::panels::color_key(),
         };
@@ -489,15 +558,13 @@ impl ArcPreviewPrefs {
         }
         let redrawn = |fields: &&DialogFields| {
             let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(160.0, 120.0));
-            let (before, after) =
-                (arc_preview_shape(fields, old.constrain, old.ease_ends, rect), arc_preview_shape(fields, prefs.constrain, prefs.ease_ends, rect));
-            match (before, after) {
+            match (arc_preview_shape(fields, old.constrain, rect), arc_preview_shape(fields, prefs.constrain, rect)) {
                 (Some(a), Some(b)) => !a.looks_like(&b),
                 (None, None) => false,
                 _ => true,
             }
         };
-        if (old.constrain != prefs.constrain || old.ease_ends != prefs.ease_ends) && shown.filter(redrawn).is_some() {
+        if old.constrain != prefs.constrain && shown.filter(redrawn).is_some() {
             announce(ctx, tl!("The arc preview now follows the changed General preferences."), Politeness::Polite);
         }
         ctx.request_repaint();
@@ -506,7 +573,7 @@ impl ArcPreviewPrefs {
 
 /// The arc Arc Segment Tool Options sets, drawn below its fields on white and redrawn on every pass from the
 /// fields as they are then: in the current stroke, filled with the current fill when Fill Arc is on, turned by
-/// General › Constrain Angle, eased by General › Ease Arc Ends Toward the Chord, with a mark on its reference point.
+/// General › Constrain Angle, eased while Ease Arc Ends Toward the Chord is on, with a mark on its reference point.
 /// Its fill and stroke come from [`ArcInk`] and are mapped with the active drawing's current color mode.
 fn arc_picture(ui: &mut egui::Ui, fields: &DialogFields) -> egui::Response {
     let filled = fields.bool("fillArc").unwrap_or(false);
@@ -516,7 +583,7 @@ fn arc_picture(ui: &mut egui::Ui, fields: &DialogFields) -> egui::Response {
         cx.with_draw(|draw| {
             let data = DataColor::new;
             draw.data_fill(&PaintShape::Rect(rect, egui::CornerRadius::ZERO), data(egui::Color32::WHITE));
-            let Some(arc) = arc_preview_shape(fields, prefs.constrain, prefs.ease_ends, rect) else { return };
+            let Some(arc) = arc_preview_shape(fields, prefs.constrain, rect) else { return };
             // A closed arc is seen whole from its corner (its last point), and an open arc closed by its chord.
             if filled && let Some(fill) = ink.fill {
                 draw.data_fill(&PaintShape::Polygon(arc.outline.clone()), data(fill));
@@ -679,6 +746,10 @@ fn confirm(app: &mut VectorcraftApp, kind: &str, fields: &DialogFields) -> Resul
     };
     if matches!(kind, "polygon" | "star") && fields.bool("sizeByEdge").unwrap_or(false) {
         params["edgeLength"] = json!(length_of(fields, "edgeLength", f64::NAN));
+    }
+    // An ellipse of 4 anchors is live with the switch on or off.
+    if let Some(switch) = kept_switch(app, kind).filter(|_| kind != "ellipse" || ellipse_anchors(fields) != 4) {
+        params[switch.field] = json!(switch.value(fields));
     }
     let options = options.or_else(|| {
         (kind == "spiral")
@@ -983,21 +1054,21 @@ mod tests {
     }
 
     /// The preview is the arc `shape.arc` draws from the same values at a click on the origin, for
-    /// each Type, Base Along, reference point and slope, and turned by General › Constrain Angle.
+    /// each Type, Base Along, reference point and slope, with its ends eased or not, and turned by General ›
+    /// Constrain Angle.
     #[test]
     fn the_arc_preview_is_the_arc_shape_arc_draws() {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
         for (constrain, ease) in [(0.0, false), (30.0, false), (0.0, true), (30.0, true)] {
             app.run("prefs.set", json!({"key": "constrainAngle", "value": constrain})).unwrap();
-            app.run("prefs.set", json!({"key": "easeArcEnds", "value": ease})).unwrap();
             for (closed, base, reference, slope) in
                 [(false, "x", 0, 50.0), (true, "x", 4, 100.0), (false, "y", 8, -100.0), (true, "y", 2, 0.0), (false, "x", 6, -40.0)]
             {
-                let d =
-                    arc_dialog(json!({"arcType": if closed { "closed" } else { "open" }, "baseAlong": base, "reference": reference, "slope": slope}));
-                let preview = arc_preview_path(&d, constrain, ease).expect("an arc");
-                let params = json!({"x": 0.0, "y": 0.0, "lengthX": 100.0, "lengthY": 60.0, "reference": reference, "baseAlong": base, "slope": slope, "closed": closed});
+                let arc_type = if closed { "closed" } else { "open" };
+                let d = arc_dialog(json!({"arcType": arc_type, "baseAlong": base, "reference": reference, "slope": slope, "easeEnds": ease}));
+                let preview = arc_preview_path(&d, constrain).expect("an arc");
+                let params = json!({"x": 0.0, "y": 0.0, "lengthX": 100.0, "lengthY": 60.0, "reference": reference, "baseAlong": base, "slope": slope, "closed": closed, "easeEnds": ease});
                 let params = vectorcraft_engine::constrain_click(&app.session, "shape.arc", params, Point::ZERO);
                 app.run("shape.arc", params).unwrap();
                 let doc = &app.session.doc().unwrap().doc;
@@ -1018,7 +1089,7 @@ mod tests {
     #[test]
     fn the_arc_preview_follows_the_fields_and_fits_its_frame() {
         let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(160.0, 120.0));
-        let shape = |fields: Value| arc_preview_shape(&arc_dialog(fields), 0.0, false, rect).expect("an arc");
+        let shape = |fields: Value| arc_preview_shape(&arc_dialog(fields), 0.0, rect).expect("an arc");
         let inside = |s: &ArcPreview| {
             let room = rect.shrink(ARC_PREVIEW_MARGIN - 0.01);
             s.outline.iter().chain([&s.reference]).all(|p| room.contains(*p))
@@ -1027,7 +1098,9 @@ mod tests {
         assert!(inside(&base), "{:?}", base.outline);
         // Slope 0 is a straight line: two points.
         assert_eq!(shape(json!({"slope": 0.0})).outline.len(), 2);
-        for changed in [json!({"slope": -50.0}), json!({"arcType": "closed"}), json!({"baseAlong": "y"}), json!({"lengthY": "30 pt"})] {
+        for changed in
+            [json!({"slope": -50.0}), json!({"arcType": "closed"}), json!({"baseAlong": "y"}), json!({"lengthY": "30 pt"}), json!({"easeEnds": true})]
+        {
             let s = shape(changed.clone());
             assert!(inside(&s), "{changed}");
             assert_ne!(s.outline, base.outline, "{changed}");
@@ -1060,7 +1133,7 @@ mod tests {
 
         set(&app, &fx, "arc", "slope", json!(-40.0)).unwrap();
         set(&app, &fx, "arc", "reference", json!(6)).unwrap();
-        let shown_arc = arc_preview_path(&open_fields(&app, "arc"), 0.0, false).expect("an arc");
+        let shown_arc = arc_preview_path(&open_fields(&app, "arc"), 0.0).expect("an arc");
         press_ok(&mut app, &mut fx, "arc");
 
         let kept = app.session.tool_options_of("arc");
@@ -1072,7 +1145,7 @@ mod tests {
             "reference": kept["reference"],
             "arcType": if kept["closed"].as_bool() == Some(true) { "closed" } else { "open" },
         }));
-        let want = arc_preview_path(&fields, 0.0, false).expect("an arc");
+        let want = arc_preview_path(&fields, 0.0).expect("an arc");
         assert_eq!(anchor_points(&shown_arc), anchor_points(&want), "kept {kept}");
     }
 
@@ -1157,9 +1230,10 @@ mod tests {
         }
     }
 
-    /// The picture follows the General preferences while Arc Segment Tool Options stays open.
+    /// The picture follows Ease Arc Ends Toward the Chord and General › Constrain Angle while Arc Segment Tool Options
+    /// stays open. Only a change of the preference, made away from the dialog, is announced.
     #[test]
-    fn the_open_arc_preview_follows_general_preferences() {
+    fn the_open_arc_preview_follows_the_switch_and_the_constrain_angle() {
         let (mut app, mut fx) = shown();
         let color = Color::rgb8(74, 120, 53);
         app.session.paint.stroke = Paint::solid(color);
@@ -1191,30 +1265,23 @@ mod tests {
 
         let (_, plain) = directions(&mut app, &mut fx);
         assert!(!announces(&fx), "opening the dialog announces nothing");
-        app.run("prefs.set", json!({"key": "easeArcEnds", "value": true})).unwrap();
+        set(&app, &fx, "arc", "easeEnds", json!(true)).unwrap();
         let (chord, eased) = directions(&mut app, &mut fx);
         assert!(eased > plain, "the arc now leaves closer to the chord");
-        assert!(announces(&fx), "the changed picture is announced");
+        assert!(!announces(&fx), "the dialog's own switch is not announced");
 
         app.run("prefs.set", json!({"key": "constrainAngle", "value": 90})).unwrap();
         let (turned, _) = directions(&mut app, &mut fx);
         assert!(turned.dot(chord).abs() < 1e-3, "the chord turned a quarter turn");
+        assert!(announces(&fx), "the changed picture is announced");
         assert!(is_open(&app, "arc"));
 
-        // A closed arc is not eased, so turning the preference off leaves its picture as it was.
-        set(&app, &fx, "arc", "arcType", json!("closed")).unwrap();
+        // A straight arc turned half a turn about its center paints the same line.
+        set(&app, &fx, "arc", "slope", json!(0.0)).unwrap();
+        set(&app, &fx, "arc", "reference", json!(4)).unwrap();
         fx.advance(0.5);
         settle(&mut app, &mut fx);
         assert!(!announces(&fx), "the earlier announcement has ended");
-        app.run("prefs.set", json!({"key": "easeArcEnds", "value": false})).unwrap();
-        settle(&mut app, &mut fx);
-        assert!(!announces(&fx), "an unchanged picture is not announced");
-
-        // A straight arc turned half a turn about its center paints the same line.
-        set(&app, &fx, "arc", "arcType", json!("open")).unwrap();
-        set(&app, &fx, "arc", "slope", json!(0.0)).unwrap();
-        set(&app, &fx, "arc", "reference", json!(4)).unwrap();
-        settle(&mut app, &mut fx);
         app.run("prefs.set", json!({"key": "constrainAngle", "value": 270})).unwrap();
         settle(&mut app, &mut fx);
         assert!(!announces(&fx), "the same line is not announced");
@@ -1338,12 +1405,90 @@ mod tests {
         super::super::open_tool_dialog(&mut app, "ellipse", json!({"x": 10.0, "y": 150.0}));
         assert_eq!(open_fields(&app, "ellipse").number("anchors"), Some(6.0));
 
-        // With Keep Ellipses with Other Anchor Counts Live on, OK draws a live ellipse of the 6.
-        app.run("prefs.set", json!({"key": "keepEllipseAnchorsLive", "value": true})).unwrap();
+        // Keep Ellipses with Other Anchor Counts Live: OK draws a live ellipse of the 6 and stores the preference.
+        assert_eq!(open_fields(&app, "ellipse").bool("live"), Some(false));
+        set(&app, &fx, "ellipse", "live", json!(true)).unwrap();
         press_ok(&mut app, &mut fx, "ellipse");
         let n = last(&app);
         assert!(matches!(n.live_shape(), Some(vectorcraft_doc::LiveShape::Ellipse { anchors: 6, .. })), "{:?}", n.live_shape());
         assert_eq!(n.path_data().unwrap().anchor_count(), 6);
+        assert!(app.session.prefs.keep_ellipse_anchors_live);
+
+        // The next dialog opens on it. Turned off, it is stored too, and an ellipse of 4 anchors stays live.
+        super::super::open_tool_dialog(&mut app, "ellipse", json!({"x": 10.0, "y": 150.0}));
+        assert_eq!(open_fields(&app, "ellipse").bool("live"), Some(true));
+        set(&app, &fx, "ellipse", "live", json!(false)).unwrap();
+        set(&app, &fx, "ellipse", "anchors", json!(4)).unwrap();
+        press_ok(&mut app, &mut fx, "ellipse");
+        assert!(last(&app).live_shape().is_some());
+        assert!(!app.session.prefs.keep_ellipse_anchors_live);
+    }
+
+    /// Ease Arc Ends Toward the Chord in the Arc's dialogs is the `easeArcEnds` preference: Tool Options and the click
+    /// dialog open on it, OK stores it without making it a tool option, the click dialog draws with it, and Cancel
+    /// leaves it as it was.
+    #[test]
+    fn the_arc_dialogs_show_and_store_ease_arc_ends() {
+        let (mut app, mut fx) = shown();
+        open_options(&mut app, "arc").unwrap();
+        assert_eq!(open_fields(&app, "arc").bool("easeEnds"), Some(false));
+        set(&app, &fx, "arc", "easeEnds", json!(true)).unwrap();
+        cancel(&mut app, &mut fx, "arc");
+        assert!(!app.session.prefs.ease_arc_ends, "Cancel stores nothing");
+
+        open_options(&mut app, "arc").unwrap();
+        set(&app, &fx, "arc", "easeEnds", json!(true)).unwrap();
+        press_ok(&mut app, &mut fx, "arc");
+        assert!(!is_open(&app, "arc"));
+        assert!(app.session.prefs.ease_arc_ends);
+        assert!(app.session.tool_options_of("arc").get("easeEnds").is_none());
+
+        // A click dialog with the switch turned off draws the arc of the click without easing.
+        let last = |app: &VectorcraftApp| {
+            let doc = &app.session.doc().unwrap().doc;
+            anchor_points(doc.layers[0].children().unwrap().last().unwrap().path_data().unwrap())
+        };
+        let click = Some(Click { at: Point::new(40.0, 60.0), alt: false });
+        open(&mut app, "arc", click);
+        assert_eq!(open_fields(&app, "arc").bool("easeEnds"), Some(true));
+        press_ok(&mut app, &mut fx, "arc");
+        let eased = last(&app);
+        open(&mut app, "arc", click);
+        set(&app, &fx, "arc", "easeEnds", json!(false)).unwrap();
+        press_ok(&mut app, &mut fx, "arc");
+        assert_eq!(drawn(&app), 2);
+        assert_ne!(last(&app), eased);
+        assert!(!app.session.prefs.ease_arc_ends);
+    }
+
+    /// A switch left alone in the dialog keeps the value the preference was given while the dialog was open.
+    #[test]
+    fn an_untouched_switch_keeps_a_preference_set_meanwhile() {
+        let (mut app, mut fx) = shown();
+        open_options(&mut app, "arc").unwrap();
+        settle(&mut app, &mut fx);
+        app.run("prefs.set", json!({"key": "easeArcEnds", "value": true})).unwrap();
+        set(&app, &fx, "arc", "slope", json!(20)).unwrap();
+        press_ok(&mut app, &mut fx, "arc");
+        assert_eq!(app.session.tool_options_of("arc")["slope"].as_f64(), Some(20.0));
+        assert!(app.session.prefs.ease_arc_ends);
+    }
+
+    /// With Alt held, Cancel is Reset: it puts the switch back to the preference it opened on.
+    #[test]
+    fn reset_puts_the_switch_back() {
+        let (mut app, mut fx) = shown();
+        app.run("prefs.set", json!({"key": "easeArcEnds", "value": true})).unwrap();
+        open_options(&mut app, "arc").unwrap();
+        settle(&mut app, &mut fx);
+        set(&app, &fx, "arc", "easeEnds", json!(false)).unwrap();
+        fx.hold(egui::Modifiers::ALT).idle(2);
+        let reset = fx.by_label("Reset").expect("Alt turns Cancel into Reset");
+        fx.click(&reset);
+        fx.hold(egui::Modifiers::NONE);
+        settle(&mut app, &mut fx);
+        assert_eq!(open_fields(&app, "arc").bool("easeEnds"), Some(true));
+        assert!(is_open(&app, "arc"));
     }
 
     /// Pressing the Ellipse dialog's Height caption copies Width into Height, as one undo step once OK draws the
