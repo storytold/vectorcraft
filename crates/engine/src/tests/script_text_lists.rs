@@ -837,6 +837,68 @@ fn a_story_edit_that_reaches_a_protected_frame_is_refused() {
     assert_eq!((plain(&s, a), plain(&s, b)), ("who ".into(), "ten two six\nten".into()));
 }
 
+/// Two frames of one story whose first holds a short and a long word and whose second starts with a
+/// short one: the long word flows out of the first when text as long as it goes in before it.
+fn long_word_last() -> (Session, NodeId, NodeId) {
+    let mut s = new_doc();
+    let a = area(&mut s, 10.0, 69.0, 18.0, "abc abcabc abc end");
+    let b = area(&mut s, 150.0, 200.0, 200.0, "");
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    assert_eq!((plain(&s, a), plain(&s, b)), ("abc abcabc ".into(), "abc end".into()));
+    (s, a, b)
+}
+
+/// A move inside an editable frame goes through when the text put in moves the range's own text into
+/// a locked frame before it is taken away, and the story's ranges keep their text.
+#[test]
+fn a_story_move_inside_one_frame_passes_the_locked_frame_after_it() {
+    let (mut s, a, b) = long_word_last();
+    let before = undo_steps(&s);
+    let out = log(
+        &mut s,
+        &format!(
+            "{HELPERS} var st = f.story; st.textFrames[1].locked = true; var first = st.words[0], end = st.words[3];\
+             var m = st.words[1].move(first, ElementPlacement.PLACEBEFORE);\
+             vc.log([m.contents, m.start, first.contents, first.start, end.contents, end.start]);"
+        ),
+    );
+    assert_eq!(out, [json!(["abcabc", 0, "abc", 6, "end", 15])]);
+    assert_eq!(plain(&s, a) + &plain(&s, b), "abcabcabc  abc end");
+    // The run's one step also holds the lock.
+    assert_eq!(undo_steps(&s), before + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((plain(&s, a), plain(&s, b)), ("abc abcabc ".into(), "abc end".into()));
+}
+
+/// `changeCaseTo`, `duplicate` and `move` of a story's range change nothing when a hidden or locked
+/// frame holds some of the text or would take the text in, and the ranges made before still read.
+#[test]
+fn a_story_ranges_copies_and_case_changes_refuse_a_protected_frame() {
+    for protect in ["locked", "hidden"] {
+        for edit in [
+            "st.words[2].changeCaseTo(CaseChangeType.UPPERCASE)",
+            "st.textRange.changeCaseTo(CaseChangeType.UPPERCASE)",
+            "st.words[0].duplicate(st.words[3])",
+            "st.words[0].move(st.words[3])",
+            "st.words[2].move(first, ElementPlacement.PLACEBEFORE)",
+        ] {
+            let (mut s, a, b) = long_word_last();
+            let out = log(
+                &mut s,
+                &format!(
+                    "{HELPERS} var st = f.story, first = st.words[0], end = st.words[3]; st.textFrames[1].{protect} = true;\
+                     vc.log(thrown(function () {{ {edit}; }})); vc.log([first.contents, end.contents]);"
+                ),
+            );
+            assert!(out[0].as_str().is_some_and(|m| m.contains(&format!("Cannot edit TextFrame {}", b.0))), "{protect} {edit}: {out:?}");
+            assert_eq!(out[1], json!(["abc", "end"]), "{protect} {edit}");
+            assert_eq!((plain(&s, a), plain(&s, b)), ("abc abcabc ".into(), "abc end".into()), "{protect} {edit}");
+        }
+    }
+}
+
 /// Puts `ids` in one story as an opened file does, with the text each frame has.
 fn thread_as_they_are(s: &mut Session, ids: &[NodeId]) {
     std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).text_threads = vec![ids.to_vec()];

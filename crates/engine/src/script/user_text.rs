@@ -140,9 +140,15 @@ impl Session {
     }
 
     /// Whether the text the current tool edits is as the last script run left it: the person has
-    /// not typed, pressed a key or clicked since.
+    /// not typed, pressed a key, copied or clicked since.
     pub fn script_left_text(&self) -> bool {
         self.script_text_left.as_ref().is_some_and(|left| *left == self.tool_options())
+    }
+
+    /// Notes that the person used the text the current tool edits without a key or a click reaching
+    /// the tool, as Copy does ([`Self::script_left_text`]).
+    pub fn text_used(&mut self) {
+        self.script_text_left = None;
     }
 
     /// Notes the text the current tool edits as a run ends ([`Self::script_left_text`]).

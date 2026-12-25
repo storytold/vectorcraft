@@ -525,7 +525,7 @@ pub struct Session {
     /// The text the person had selected when the running script started ([`script::user_text`]).
     pub(crate) script_user_text: Option<script::user_text::UserText>,
     /// The tool's options as the run that ended last left text in edit, until the person types,
-    /// presses a key or clicks ([`Session::script_left_text`]).
+    /// presses a key, copies or clicks ([`Session::script_left_text`]).
     pub(crate) script_text_left: Option<Value>,
     /// The named script engines this session keeps ([`script`]).
     pub(crate) script_engines: script::EnginesKey,

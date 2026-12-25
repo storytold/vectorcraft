@@ -1362,6 +1362,7 @@ pub(crate) fn check_panel_preview_text_range(app: &mut VectorcraftApp) -> Result
 /// [`text_copy`], with a Cut's delete: the clipboard takes the text only once the delete succeeds. Returns the message
 /// the status bar shows when the edit is refused.
 pub(crate) fn copy_or_cut_text(app: &mut VectorcraftApp, cut: bool) -> Result<bool, String> {
+    app.session.text_used();
     // Validate deferred typing before settling: other commands cancel a failed preview, but
     // Copy and Cut must leave it pending rather than read stale text or formatting.
     if app.session.tool_options().get("typing").and_then(Value::as_bool) == Some(true)

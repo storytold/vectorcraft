@@ -5846,8 +5846,8 @@ through `$`:
   and sends nothing while the run goes on. When the run ends and its changes are kept, the app asks before it sends
   the jobs (dialog kind `scriptPrint`, listing each job's document, printer and pages). The dialog does not open
   while a text field or text being typed on the canvas has the keyboard; it opens once neither does. Text the run left
-  in edit in the current tool does not hold it back until the person types, presses a key or clicks there. The jobs are
-  sent only after the person at the keyboard clicks its Print button, or presses Space once Tab has moved the focus to
+  in edit in the current tool does not hold it back until the person types, presses a key, copies or clicks there. The
+  jobs are sent only after the person at the keyboard clicks its Print button, or presses Space once Tab has moved the focus to
   it: the button takes no click for the first second after the dialog appears (VectorCraft's own value), and Enter
   does not print. `ui.dialog.set` refuses `answer: "print"`, `ui.dialog.confirm` is refused unless `answer` is
   `"cancel"`, and a Print that synthetic input gives is refused and the dialog opens again. Cancel, Escape,
