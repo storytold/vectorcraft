@@ -14522,6 +14522,19 @@ Windows Ink in the tablet settings: the app reads the pen through Windows Ink, o
 through the driver's Wintab interface when Windows Ink is off. The next such stroke that reads pressure clears the message. In Tool Options and Brush Options, a value on a mode other than Fixed with a Variation
 of 0 shows "At a Variation of 0, the value does not change." under its Variation field. These are VectorCraft's own rules.
 
+With the Paintbrush and a Bristle brush, the number keys (`press_key {key: "3"}`, without modifiers) set the brush's
+paint opacity: 1 to 9 set 10% to 90%, and 0 sets 100% ([painting keys](https://web.archive.org/web/20220911143322/https://helpx.adobe.com/pdf/cs6/illustrator_reference.pdf#page=498)).
+The key runs `brush.options {name, params: {opacity}}` on the brush the tool paints with, so strokes that already use
+the brush update too. That is one undo step, and none when the brush already has that opacity. While a stroke
+is being painted, no number key sets the opacity. While the perspective grid shows, 1 to 4 pick its planes, also during
+a stroke, and the other number keys do nothing. In Presentation Mode the number keys do nothing, also with the grid
+shown. The page does not cover those cases, so these are VectorCraft's own rules. With a modifier, a
+number key keeps its shortcut, such as Cmd+3 (Hide Selection), also while the perspective grid shows. While the
+tool is busy with a gesture of its own (a stroke or a move being dragged, or a tool waiting for its next click),
+headless `press_key` gives a number key to the tool whatever modifiers are held, so with the grid shown Cmd+3 picks
+the right plane and does not run Hide Selection. As with the other tools' keys, the tool takes a plain number key
+before a command assigned to it in Keyboard Shortcuts.
+
 `path.eraseRegion {rect: [x, y, width, height]}` takes a rectangle in place of `points` and erases everything inside
 it from the paths (selected, or all), as an Alt-drag with the Eraser does ([Eraser tool
 reference](https://web.archive.org/web/20210601162814/https://helpx.adobe.com/pdf/illustrator_reference.pdf#page=133)).
