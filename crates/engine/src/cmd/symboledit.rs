@@ -214,11 +214,32 @@ fn begin(d: &mut Document, sel: &mut Selection, name: &str, xf: Affine, instance
     Ok(layer)
 }
 
+/// Whether `a` and `b` have the same ruler guides in the same stacking order, which
+/// [`Document::ruler_guides`], a list by id, does not tell.
+fn same_guides(a: &Document, b: &Document) -> bool {
+    fn visit(layers: &[Arc<Node>], out: &mut Vec<NodeId>) {
+        for n in layers {
+            if n.is_ruler_guide() {
+                out.push(n.id);
+            } else if n.is_layer() {
+                visit(n.children().map_or(&[], Vec::as_slice), out);
+            }
+        }
+    }
+    let order = |d: &Document| {
+        let mut out = vec![];
+        visit(&d.layers, &mut out);
+        out
+    };
+    a.ruler_guides() == b.ruler_guides() && order(a) == order(b)
+}
+
 /// Leave symbol editing mode (`symbol.exitEditing`); a no-op outside it. `object.exitIsolation` runs
 /// it too while a symbol is edited. Isolation and the current layer go back to what they were
 /// before. When nothing changed since editing was entered, the entering step is taken back instead of
 /// a step being added, so the document and its redo steps are as they were. Ruler guides changed
-/// meanwhile are not the symbol's art but stay in the document, so leaving is then a step of its own.
+/// meanwhile are not the symbol's art but stay in the document, so leaving is then an edit: a step of
+/// its own, or part of the step of an open undo group or batch.
 pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
     let Some(se) = s.doc()?.doc.symbol_edit.clone() else { return ok() };
     super::settle_interaction(s)?;
@@ -234,7 +255,7 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
     // entering step only when it starts from the document entering started from: a batch step
     // that entered after other edits starts from before them. Palette identity edits joined to
     // that step must stay even when the symbol's art did not change, and so must ruler guides changed
-    // in the undo group or batch that entered.
+    // or reordered in the undo group or batch that entered.
     let mut outer = Return::default();
     if unchanged
         && !saved_here
@@ -242,7 +263,7 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
         && let Some(entry) = st.history.undo.last()
         && entry.swatch_edits.is_empty()
         && st.history.symbol_edit_return.before.as_ref().is_some_and(|b| Arc::ptr_eq(b, &entry.doc))
-        && entry.doc.ruler_guides() == st.doc.ruler_guides()
+        && same_guides(&entry.doc, &st.doc)
         && let Some(entry) = st.history.undo.pop()
     {
         let now = std::mem::replace(&mut st.doc, entry.doc);

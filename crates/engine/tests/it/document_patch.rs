@@ -1344,6 +1344,45 @@ fn symbols_and_patterns_are_stored_without_ruler_guides() {
     assert_eq!((st.doc.ruler_guides().len(), st.history.undo.len()), (0, steps));
 }
 
+/// A patch in the undo group that entered symbol editing reorders a layer's ruler guides. Leaving
+/// after the group keeps the new order as a step of its own; leaving in the group joins its step,
+/// and one Undo takes back all of it.
+#[test]
+fn leaving_symbol_editing_keeps_the_guide_order_of_the_group_that_entered_it() {
+    for in_group in [false, true] {
+        let (mut s, layer, [a, ..]) = three_rectangles();
+        s.execute("guide.add", &json!({"vertical": true, "pos": 20})).unwrap();
+        s.execute("guide.add", &json!({"vertical": true, "pos": 60})).unwrap();
+        s.execute("select.set", &json!({"ids": [a]})).unwrap();
+        s.execute("symbol.new", &json!({"name": "Box"})).unwrap();
+        let before = children(&s, layer);
+        let mut order = before.clone();
+        let last = order.len() - 1;
+        order.swap(last - 1, last);
+        let steps = s.active().unwrap().history.undo.len();
+
+        s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+        s.execute("symbol.edit", &json!({"name": "Box"})).unwrap();
+        patch(&mut s, &json!({"order": [{"parent": layer, "children": order}]})).unwrap();
+        assert_eq!(children(&s, layer), order, "the patch swaps the guides");
+        if in_group {
+            s.execute("symbol.exitEditing", &json!({})).unwrap();
+        }
+        s.execute("edit.undoGroup.end", &json!({})).unwrap();
+        if !in_group {
+            s.execute("symbol.exitEditing", &json!({})).unwrap();
+        }
+        assert!(s.active().unwrap().doc.symbol_edit.is_none());
+        assert_eq!(children(&s, layer), order, "the guides keep their new order; left in the group: {in_group}");
+        let added = s.active().unwrap().history.undo.len() - steps;
+        assert_eq!(added, if in_group { 1 } else { 2 }, "left in the group: {in_group}");
+
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.active().unwrap().doc.symbol_edit.is_some(), !in_group, "Undo goes back into the mode only after the group");
+        assert_eq!(children(&s, layer), if in_group { before } else { order }, "left in the group: {in_group}");
+    }
+}
+
 /// `keep` names the patterns and symbols that changed since the caller's copy, and the patch
 /// leaves them out.
 #[test]
