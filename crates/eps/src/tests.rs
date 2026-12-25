@@ -1146,17 +1146,129 @@ fn gradients_mixing_spot_inks_with_other_inks_are_device_n_shadings() {
     assert!(out.warnings.iter().any(|w| w.contains("process colors at PostScript Level 2")), "{:?}", out.warnings);
 }
 
+/// The warning for RGB and Lab colors written in CMYK beside a spot ink.
+const SEPARATED: &str = "written in CMYK, so the spot ink keeps its plate";
+/// The warning for a gradient that mixes a spot ink with RGB or Lab colors and leaves the ink out.
+const INK_LEFT_OUT: &str = "RGB or Lab colors are written without the spot ink";
+
+/// How many of `warnings` contain `what`.
+fn warned(warnings: &[String], what: &str) -> usize {
+    warnings.iter().filter(|w| w.contains(what)).count()
+}
+
+/// In an RGB export, a gradient from a spot ink to an RGB or Lab color is a DeviceN shading of the
+/// ink and the CMYK amounts of that color, with one warning. An export in CMYK writes the same
+/// shading without it.
 #[test]
-fn a_gradient_mixing_a_spot_ink_with_rgb_is_written_without_the_ink() {
-    let d = spot_gradient_doc(vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), GradientStop::new(1.0, Color::rgb(0.0, 1.0, 0.0))]);
-    let out = export(&d, &opts(&d), None, None).unwrap();
-    let ps = text(&out);
-    assert!(!ps.contains("/Separation") && !ps.contains("/DeviceN"), "{ps}");
-    assert!(out.warnings.iter().any(|w| w.contains("RGB or Lab colors are written without the spot ink")), "{:?}", out.warnings);
-    // Written as CMYK, the green stop mixes with the ink.
-    let out = export(&d, &EpsOptions { cmyk: true, ..opts(&d) }, None, None).unwrap();
-    assert!(text(&out).contains("/ColorSpace VCdn0"));
-    assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{:?}", out.warnings);
+fn spot_gradients_to_rgb_and_lab_stops_keep_the_ink() {
+    let source = vectorcraft_color::cms::active();
+    for other in [Color::rgb(0.2, 0.7, 0.4), Color::lab(50.0, 40.0, -30.0)] {
+        let d = spot_gradient_doc(vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), GradientStop::new(1.0, other)]);
+        let (mut names, mut first, mut last) = (String::new(), String::new(), String::new());
+        for (name, v) in ["Cyan", "Magenta", "Yellow", "Black"].into_iter().zip(source.to_cmyk(&other, source.settings().intent)) {
+            if v > 0.0 {
+                names.push_str(&format!("/{name} "));
+                first.push_str("0 ");
+                last.push_str(&format!("{} ", crate::ps::num(f64::from(v))));
+            }
+        }
+        assert!(!names.is_empty(), "{other:?} has process ink");
+        for cmyk in [false, true] {
+            let out = export(&d, &EpsOptions { cmyk, ..opts(&d) }, None, None).unwrap();
+            let ps = text(&out);
+            let what = format!("{other:?}, cmyk {cmyk}: {:?}\n{ps}", out.warnings);
+            assert_eq!(dsc(&ps, "DocumentCustomColors").as_deref(), Some("(Gold Ink)"), "{what}");
+            assert!(ps.contains(&format!("/VCdn0 [/DeviceN [{names}(Gold Ink) cvn ] /DeviceCMYK")), "{what}");
+            let page = checked_page(&ps);
+            assert!(page.contains("/ShadingType 2 /ColorSpace VCdn0 /Coords"), "{what}");
+            assert!(page.contains(&format!("/C0 [{first}1] /C1 [{last}0]")), "Gold Ink alone, then {last}of process ink: {what}");
+            assert_eq!(warned(&out.warnings, SEPARATED), usize::from(!cmyk), "{what}");
+            assert_eq!(warned(&out.warnings, INK_LEFT_OUT), 0, "{what}");
+        }
+        // Level 2 has no DeviceN: the gradient is in process colors, which its own warning says.
+        let out = export(&d, &EpsOptions { level: Level::Two, ..opts(&d) }, None, None).unwrap();
+        assert!(!text(&out).contains("/DeviceN"), "{other:?}");
+        assert_eq!(warned(&out.warnings, "process colors at PostScript Level 2"), 1, "{:?}", out.warnings);
+        assert_eq!(warned(&out.warnings, SEPARATED) + warned(&out.warnings, INK_LEFT_OUT), 0, "{:?}", out.warnings);
+    }
+}
+
+/// The operands of a gradient from Gold Ink to RGB 0.2, 0.8, 0.4, worked out by hand. In the
+/// uncalibrated CMYK space, black is 1 - 0.8 = 0.2, cyan (0.8 - 0.2) / 0.8 = 0.75, magenta 0 and
+/// yellow (0.8 - 0.4) / 0.8 = 0.5. At the midpoint each ink is halfway.
+#[test]
+fn a_spot_gradient_to_an_rgb_stop_is_written_in_the_cmyk_amounts_of_the_active_profile() {
+    use vectorcraft_color::cms::{Cms, ColorSettings, DEVICE_CMYK, with_active};
+    let settings = ColorSettings { cmyk: DEVICE_CMYK.into(), ..ColorSettings::default() };
+    with_active(Arc::new(Cms::new(&settings).unwrap()), || {
+        let gold = GradientStop { midpoint: 0.3, ..spot_stop(0.0, "Gold Ink", GOLD, 1.0) };
+        let d = spot_gradient_doc(vec![gold, GradientStop::new(1.0, Color::rgb(0.2, 0.8, 0.4))]);
+        let ps = text(&export(&d, &opts(&d), None, None).unwrap());
+        assert!(ps.contains("/VCdn0 [/DeviceN [/Cyan /Yellow /Black (Gold Ink) cvn ] /DeviceCMYK {4 array astore"), "{ps}");
+        let page = checked_page(&ps);
+        assert!(page.contains("/Bounds [0.3 ]"), "{page}");
+        assert!(page.contains("/C0 [0 0 0 1] /C1 [0.375 0.25 0.1 0.5]"), "{page}");
+        assert!(page.contains("/C0 [0.375 0.25 0.1 0.5] /C1 [0.75 0.5 0.2 0]"), "{page}");
+        // Read back as bands, the tint transform gives each end's CMYK amounts.
+        let out = export(&d, &EpsOptions { compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+        let colors = fill_colors(&import(&out.bytes).unwrap().document);
+        assert!(has_cmyk(&colors, [0.0, 0.2, 0.8, 0.1]) && has_cmyk(&colors, [0.75, 0.0, 0.5, 0.2]), "{colors:?}");
+    });
+}
+
+/// A gradient along or across a stroke that mixes a spot ink with an RGB color has no DeviceN
+/// shading and gives a warning. One within the stroke keeps the ink.
+#[test]
+fn spot_gradients_to_rgb_stops_along_and_across_strokes_leave_the_ink_out() {
+    use vectorcraft_doc::StrokeGradientMode;
+    for (mode, keeps) in [(StrokeGradientMode::Within, true), (StrokeGradientMode::Along, false), (StrokeGradientMode::Across, false)] {
+        let mut d = doc_with(|_| vec![]);
+        d.swatches.push(Swatch { name: "Gold Ink".into(), paint: Paint::solid(GOLD), global: true, spot: true });
+        let stops = vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), GradientStop::new(1.0, Color::rgb(0.2, 0.7, 0.4))];
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        let mut n = path(&mut d, shapes::ellipse(Rect::new(40.0, 40.0, 160.0, 160.0)), Paint::None, paint, 8.0);
+        n.appearance.stroke_mut().unwrap().gradient_mode = mode;
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        let ps = text(&out);
+        assert!(checked_page(&ps).contains("/ShadingType 2"), "{mode:?}: {ps}");
+        assert_eq!(ps.contains("/DeviceN ["), keeps, "{mode:?}: {ps}");
+        assert_eq!(warned(&out.warnings, SEPARATED), usize::from(keeps), "{mode:?}: {:?}", out.warnings);
+        assert_eq!(warned(&out.warnings, INK_LEFT_OUT), usize::from(!keeps), "{mode:?}: {:?}", out.warnings);
+    }
+}
+
+/// The process inks of an RGB stop count toward the 32 colorants of a DeviceN space, and many RGB
+/// stops share one space and one warning.
+#[test]
+fn spot_gradients_with_rgb_stops_have_one_device_n_space_of_at_most_32_colorants() {
+    use vectorcraft_color::cms::{Cms, ColorSettings, DEVICE_CMYK, with_active};
+    let settings = ColorSettings { cmyk: DEVICE_CMYK.into(), ..ColorSettings::default() };
+    // In the uncalibrated CMYK space this color has cyan, yellow and black.
+    let three_inks = Color::rgb(0.2, 0.8, 0.4);
+    with_active(Arc::new(Cms::new(&settings).unwrap()), || {
+        for (spots, keeps) in [(29, true), (30, false)] {
+            let names: Vec<String> = (0..spots).map(|i| format!("Ink {i}")).collect();
+            let mut stops: Vec<GradientStop> = names.iter().enumerate().map(|(i, n)| spot_stop(i as f32 / 40.0, n, LEAF, 1.0)).collect();
+            stops.push(GradientStop::new(1.0, three_inks));
+            let mut d = spot_gradient_doc(stops);
+            d.swatches.extend(names.iter().map(|n| Swatch { name: n.clone(), paint: Paint::solid(LEAF), global: true, spot: true }));
+            let out = export(&d, &opts(&d), None, None).unwrap();
+            let ps = text(&out);
+            assert_eq!(ps.contains("/DeviceN [/Cyan /Yellow /Black (Ink 0) cvn "), keeps, "{spots} spot inks: {ps}");
+            assert_eq!(warned(&out.warnings, SEPARATED), usize::from(keeps), "{spots} spot inks: {:?}", out.warnings);
+            assert_eq!(warned(&out.warnings, "can't share a DeviceN color space"), usize::from(!keeps), "{spots} spot inks: {:?}", out.warnings);
+        }
+        // 400 stops: Gold Ink and 399 RGB ones, each stretch between two of them one function.
+        let mut stops = vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0)];
+        stops.extend((1..400).map(|i| GradientStop::new(i as f32 / 399.0, three_inks)));
+        let d = spot_gradient_doc(stops);
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        let ps = text(&out);
+        assert_eq!(ps.matches("/DeviceN [").count(), 1, "{ps}");
+        assert_eq!(checked_page(&ps).matches("/FunctionType 2").count(), 399, "{ps}");
+        assert_eq!(warned(&out.warnings, SEPARATED), 1, "{:?}", out.warnings);
+    });
 }
 
 #[test]
@@ -1534,7 +1646,8 @@ fn near_white_stops_next_to_a_spot_ink_keep_their_ink() {
     // A near-white RGB stop is RGB, not paper.
     let d = spot_gradient_doc(vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), GradientStop::new(1.0, Color::rgb(1.0, 1.0, 0.999))]);
     let out = export(&d, &opts(&d), None, None).unwrap();
-    assert!(out.warnings.iter().any(|w| w.contains("RGB or Lab colors are written without the spot ink")), "{:?}", out.warnings);
+    assert_eq!(dsc(&text(&out), "DocumentCustomColors").as_deref(), Some("(Gold Ink)"));
+    assert_eq!(warned(&out.warnings, SEPARATED), 1, "{:?}", out.warnings);
 }
 
 #[test]
@@ -1698,15 +1811,18 @@ fn freeform_gradients_keep_the_inks_of_cmyk_points_and_mix_in_the_points_model()
     let (cyan, black) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
     let (page, mid, _) = freeform_mid(cyan, black, 1.0, 4);
     assert!(page.contains("/DeviceCMYK setcolorspace"), "{page}");
+    // test-lint: allow all-unguarded freeform_mid gives the 4 inks asked for
     assert!(mid.iter().zip([128, 0, 0, 128]).all(|(g, w): (&u8, i32)| (i32::from(*g) - w).abs() <= 6), "{mid:?}");
     // A partly transparent point lays down that share of each ink.
     let (_, mid, warnings) = freeform_mid(cyan, black, 0.5, 4);
+    // test-lint: allow all-unguarded freeform_mid gives the 4 inks asked for
     assert!(mid.iter().zip([64, 0, 0, 64]).all(|(g, w): (&u8, i32)| (i32::from(*g) - w).abs() <= 6), "{mid:?}");
     assert!(warnings.iter().any(|w| w.contains("partly transparent")), "{warnings:?}");
     // Lab points go out as RGB, mixed first in Lab.
     let (page, mid, _) = freeform_mid(Color::lab(90.0, -60.0, 40.0), Color::lab(30.0, 60.0, -40.0), 1.0, 3);
     assert!(page.contains("/DeviceRGB setcolorspace"), "{page}");
     let want = Color::lab(60.0, 0.0, 0.0).to_rgba8(1.0);
+    // test-lint: allow all-unguarded freeform_mid gives the 3 channels asked for
     assert!(mid.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 6), "{mid:?} vs {want:?}");
 }
 
@@ -3015,6 +3131,8 @@ fn run_length_and_ascii85_round_trip() {
         rl.push(128);
         assert_eq!(unpack(&rl), data);
         let a85 = ps::ascii85(&data);
+        // No data still writes the end marker.
+        assert!(!a85.is_empty());
         assert!(a85.lines().all(|l| !l.starts_with('%') && l.len() <= 80), "{a85}");
         assert_eq!(ps::ascii85_decode(&a85).unwrap(), data);
     }
@@ -3087,6 +3205,7 @@ fn the_native_document_and_thumbnail_come_back() {
         checked_page(&ps);
         assert!(ps.find("%VectorCraft_BeginData: thumbnail").unwrap() < ps.find("%%BeginProlog").unwrap());
         assert!(ps.find("%VectorCraft_BeginData: native").unwrap() > ps.find("%%Trailer").unwrap());
+        // test-lint: allow all-unguarded the sections found above are lines of ps
         assert!(ps.lines().all(|l| l.len() <= 255));
     }
     let plain = export(&d, &opts(&d), None, None).unwrap();

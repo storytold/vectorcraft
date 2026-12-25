@@ -58,9 +58,10 @@ pub(crate) const LIST_PANELS: &[&str] = &["swatches", "appearance", "artboards",
 /// The least body height of a [`LIST_PANELS`] panel, docked or floating: room for its footer and a few rows. This is
 /// VectorCraft's own value. A dock column whose groups need more height than it has scrolls them.
 pub(crate) const LIST_PANEL_MIN_HEIGHT: f32 = 160.0;
-/// Glyphs needs space for its font controls, recent glyphs, footer and the scrolling grid.
+/// Glyphs needs space for its font controls, recent glyphs, footer and the scrolling grid; Fonts for its tabs, search,
+/// sample controls and the scrolling list.
 const GLYPHS_MIN_HEIGHT: f32 = 260.0;
-/// The initial Glyphs group and icon flyout height, before the user resizes it.
+/// The initial Glyphs or Fonts group and icon flyout height, before the user resizes it.
 const GLYPHS_DEFAULT_HEIGHT: f32 = 360.0;
 
 // PLAN: the sheet deletes HEADLESS_AREA, but a command run before the dock first drew (headless, or before the first frame) still needs an area to float into.
@@ -623,6 +624,12 @@ pub(crate) fn showing(ui: &UiState, panel: &str) -> bool {
     let layout = layout_of(ui);
     let id = panel.to_owned();
     if layout.opens_in_flyout(&id) { ui.open_panel.as_deref() == Some(panel) } else { layout.panel_state(&id) == PanelState::Front }
+}
+
+/// Is `panel` open: anywhere in the layout, behind another tab or collapsed to its icon included?
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open(ui: &UiState, panel: &str) -> bool {
+    layout_of(ui).panel_state(&panel.to_owned()) != PanelState::Hidden
 }
 
 /// Can `panel` be seen? The Window menu's check marks follow this.
@@ -1773,7 +1780,8 @@ impl PanelSpecs<String> for Specs {
         }
         // A toolbar's column is as wide as its grid's steps; other panels use their minimum width, and a
         // list panel at least LIST_PANEL_MIN_HEIGHT tall.
-        let height = if panel == "glyphs" {
+        let browser = panel == "glyphs" || panel == crate::panels::FONTS_ID;
+        let height = if browser {
             GLYPHS_MIN_HEIGHT
         } else if LIST_PANELS.contains(&panel.as_str()) {
             LIST_PANEL_MIN_HEIGHT
@@ -1785,11 +1793,8 @@ impl PanelSpecs<String> for Specs {
             Some((_, grid)) => spec.grid(*grid),
             None => spec.limits(SizeLimits::at_least(egui::vec2(width, height))),
         };
-        let spec = if panel == "glyphs" {
-            spec.heights(DockHeights::new(GLYPHS_DEFAULT_HEIGHT).compact(GLYPHS_MIN_HEIGHT).fill(GLYPHS_DEFAULT_HEIGHT))
-        } else {
-            spec
-        };
+        let spec =
+            if browser { spec.heights(DockHeights::new(GLYPHS_DEFAULT_HEIGHT).compact(GLYPHS_MIN_HEIGHT).fill(GLYPHS_DEFAULT_HEIGHT)) } else { spec };
         let spec = if panel == "color" { spec.flyout_growth(self.color_growth) } else { spec };
         let spec = match self.float_sizes.iter().find(|(floated, _)| floated == panel) {
             Some((_, [width, height])) => spec.float_size(egui::vec2(*width, *height)),

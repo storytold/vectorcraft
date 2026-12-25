@@ -1606,6 +1606,109 @@ fn a_click_in_an_area_frame_below_its_text_edits_it() {
     assert_eq!(tool.editing, Some(id));
 }
 
+/// Laid-out area type "HHH" in a 200 × 100 frame at (100, 200), its first baseline on the frame's
+/// top edge and its letters above it → the type and the box of its letters in the document.
+fn letters_above_their_frame(style: CharStyle) -> (TextObject, Rect) {
+    let mut t = TextObject::point(Point::new(100.0, 200.0), "HHH", style);
+    t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)) };
+    t.area.first_baseline = vectorcraft_text::FirstBaseline::Fixed;
+    t.area.first_baseline_min = 0.0;
+    let (lay, ink) = vectorcraft_text::layout_and_ink(FontDb::global(), &t);
+    t.cached_bounds = Some(lay.bounds);
+    t.cached_baselines = lay.baselines();
+    t.cached_ink = Some((lay.bounds, ink));
+    let letters = t.xf.transform_rect_bbox(ink.unwrap());
+    (t, letters)
+}
+
+/// While area type or type on a path is edited, a Shift-click on the stroke of a letter outside its
+/// frame or laid-out line extends the selection, as one on the letter does, and does not start the
+/// edit again.
+#[test]
+fn a_shift_click_on_a_stroke_outside_the_type_extends_the_selection() {
+    let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+    let style = CharStyle { size: 40.0, stroke: black, stroke_width: 60.0, ..Default::default() };
+    let (area, _) = letters_above_their_frame(style);
+    let mut on_path = area.clone();
+    let line = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::ZERO, Point::new(200.0, 0.0)], false));
+    on_path.kind = TextKind::OnPath { path: line, start: 0.0, end: None };
+    for mut t in [area, on_path] {
+        let (lay, ink) = vectorcraft_text::layout_and_ink(FontDb::global(), &t);
+        t.cached_bounds = Some(lay.bounds);
+        t.cached_ink = Some((lay.bounds, ink));
+        let letters = t.xf.transform_rect_bbox(ink.unwrap());
+        let laid_out = t.xf.transform_rect_bbox(lay.bounds);
+        let mut d = Document::new(500.0, 500.0);
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+        let (sel, p) = (Selection::default(), paint());
+        let c = cx(&d, &sel, &p);
+        let mut tool = TypeTool::new("type");
+        click(&mut tool, &c, letters.x0 + 1.0, letters.center().y);
+        assert_eq!((tool.editing, tool.sel()), (Some(id), (0, 0)));
+
+        let on_stroke = letters.y0 - 25.0;
+        assert!(laid_out.y0 - on_stroke > c.tol(4.0), "setup: past the click tolerance of the line");
+        let mut shift = PointerEvent::new(PointerKind::Down, letters.x1 - 1.0, on_stroke);
+        shift.mods = SHIFT;
+        assert!(tool.pointer(&c, &shift).is_empty(), "the edit goes on");
+        assert_eq!((tool.editing, tool.sel()), (Some(id), (0, 3)));
+    }
+}
+
+/// A click on type that lies in front of the edited area type's letters outside their frame edits
+/// the type in front.
+#[test]
+fn type_in_front_of_letters_outside_the_frame_is_edited_by_a_click() {
+    let style = CharStyle { size: 40.0, ..Default::default() };
+    let (t, letters) = letters_above_their_frame(style);
+    let mut d = Document::new(500.0, 500.0);
+    let (back, front) = (d.alloc_id(), d.alloc_id());
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, Node::new(back, NodeKind::Text(Box::new(t)))).unwrap();
+    let small = TextObject::point(Point::new(letters.x1 - 15.0, letters.center().y + 3.0), "ab", CharStyle { size: 10.0, ..Default::default() });
+    d.insert(Some(layer), 1, Node::new(front, NodeKind::Text(Box::new(small)))).unwrap();
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let mut tool = TypeTool::new("type");
+    click(&mut tool, &c, letters.x0 + 1.0, letters.center().y);
+    assert_eq!(tool.editing, Some(back), "clear of the type in front");
+
+    click(&mut tool, &c, letters.x1 - 12.0, letters.center().y);
+    assert_eq!(tool.editing, Some(front));
+}
+
+/// Letters that stand out of area type's frame are clicked as those inside it: the selection tools
+/// pick the type there, the Type tool starts editing it, and while it is edited a click there moves
+/// the caret and a double-click selects the word. A click above the letters ends the editing.
+#[test]
+fn clicks_on_letters_outside_an_area_frame_reach_the_type() {
+    let (t, letters) = letters_above_their_frame(CharStyle { size: 40.0, ..Default::default() });
+    let mut d = Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    let (sel, p) = (Selection::default(), paint());
+    d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+    let c = cx(&d, &sel, &p);
+    let y = letters.y0 + letters.height() * 0.25;
+    assert!(y + c.tol(4.0) < d.node(id).unwrap().geometric_bounds().unwrap().y0, "setup: the click is above the frame");
+
+    let hit = vectorcraft_doc::hit::hit_test(&d, Point::new(letters.center().x, y), c.selection_hit_options());
+    assert_eq!(hit.map(|h| h.leaf), Some(id), "selection tools");
+    let mut tool = TypeTool::new("type");
+    let acts = click(&mut tool, &c, letters.x0 + 1.0, y);
+    assert!(!creates(&acts), "{acts:?}");
+    assert_eq!((tool.editing, tool.sel()), (Some(id), (0, 0)), "the click starts editing at the first letter");
+
+    let acts = click(&mut tool, &c, letters.x1 - 1.0, y);
+    assert!(acts.is_empty(), "the edit goes on: {acts:?}");
+    assert_eq!((tool.editing, tool.sel()), (Some(id), (3, 3)), "after the last letter");
+    tool.pointer(&c, &PointerEvent::new(PointerKind::DoubleClick, letters.center().x, y));
+    assert_eq!(tool.sel(), (0, 3), "the word");
+
+    click(&mut tool, &c, letters.center().x, letters.y0 - 3.0 * c.tol(4.0));
+    assert_eq!(tool.editing, None, "above the letters");
+}
+
 /// While type is being edited, a click on blank canvas ends the editing and makes no new type;
 /// the Type tool stays, and the next click makes point type (#2871, #2854). The same holds when
 /// the editing began with a double-click from a selection tool.

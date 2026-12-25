@@ -777,6 +777,25 @@ proptest! {
         let bytes = vectorcraft_freehand::synth::compound_children(children, nodes);
         prop_assert_eq!(freehand_artboards("FreeHand compound children", &bytes)?, Some(1));
     }
+
+    #[test]
+    fn freehand_path_text_renders_and_exports(text in "\\PC{0,12}", version in 9u8..=11) {
+        let bytes = vectorcraft_freehand::synth::text_on_path(&text, version);
+        prop_assert_eq!(freehand_artboards("FreeHand text on a path", &bytes)?, Some(1));
+        // The text itself opens as one line of type on a path, or as nothing when it is empty.
+        let doc = vectorcraft_engine::cmd::fileio::load("x.fh9", &bytes).unwrap().doc;
+        let mut lines: Vec<String> = Vec::new();
+        doc.walk(|n| {
+            if let vectorcraft_doc::NodeKind::Text(t) = &n.kind
+                && matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. })
+            {
+                lines.push(t.runs.iter().map(|r| r.text.as_str()).collect());
+            }
+        });
+        let pdf = vectorcraft_engine::export_pdf(&doc, &vectorcraft_pdf::PdfOptions::default());
+        prop_assert!(pdf.is_ok(), "{:?}", pdf.err());
+        prop_assert_eq!(lines, if text.is_empty() { vec![] } else { vec![text] });
+    }
 }
 
 /// Run the same import, render and export checks for every input. Damaged files
@@ -885,7 +904,8 @@ fn survive(what: &str, import: impl FnOnce() -> Option<Document>) -> Result<(), 
             let _ = vectorcraft_format::save_file(&d);
         }
     });
-    r.map_err(|msg| TestCaseError::fail(format!("{what}: panicked: {msg}")))
+    prop_assert!(r.is_ok(), "{what}: panicked: {}", r.err().unwrap_or_default());
+    Ok(())
 }
 
 fn rich_doc() -> Document {
@@ -1390,6 +1410,7 @@ proptest! {
     /// without a panic from hostile font dictionaries, `ToUnicode` maps of any text, and forms that
     /// draw themselves.
     #[test]
+    // test-lint: allow only-weak fuzz test; is_ok on catch_quiet's result is the check that reading the widths did not panic
     fn pdf_font_widths_never_panic(
         fonts in prop::collection::vec(arb_width_font(), 1..4),
         cmap in prop::collection::vec(prop::sample::select(vec![
@@ -2177,6 +2198,7 @@ proptest! {
     #![proptest_config(config())]
 
     #[test]
+    // test-lint: allow no-assertion fuzz test; variable_library fails the case when loading, selecting, rendering or exporting panics
     fn variable_library_garbage_never_panics(s in ".{0,300}", head in prop::sample::select(vec![
         "",
         "<variableSets>",
@@ -2188,6 +2210,7 @@ proptest! {
     }
 
     #[test]
+    // test-lint: allow no-assertion fuzz test; variable_library fails the case when loading, selecting, rendering or exporting panics
     fn variable_library_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..300)) {
         variable_library("variable library bytes", json!({"dataBase64": vectorcraft_format::base64_encode(&bytes)}))?;
     }
@@ -2195,6 +2218,7 @@ proptest! {
     /// The library cut short and with characters replaced, then with `nest` elements nested in one
     /// another inside its `svg` element.
     #[test]
+    // test-lint: allow no-assertion fuzz test; variable_library fails the case when loading, selecting, rendering or exporting panics
     fn mutated_variable_libraries_never_panic(
         cut in 0usize..1_200,
         edits in prop::collection::vec((0usize..1_200, prop::sample::select(vec!['<', '>', '"', '/', '=', '&', ';', '!', '[', ']', 'p', 'x', ' '])), 0..10),
@@ -3970,6 +3994,7 @@ fn arb_ps_token() -> impl Strategy<Value = String> {
             // Masked images.
             "<< /ImageType 3 /InterleaveType 1 /DataDict << /ImageType 1 /Width 2 /Height 2 /BitsPerComponent 8 /ImageMatrix [2 0 0 2 0 0] /DataSource (abcdefghijklmnop) >> /MaskDict << /ImageType 1 /Width 2 /Height 2 /BitsPerComponent 1 /ImageMatrix [2 0 0 2 0 0] >> >>",
             "<< /ImageType 3 /InterleaveType 2 /DataDict << /ImageType 1 /Width 3 /Height 1 /BitsPerComponent 8 /ImageMatrix [3 0 0 1 0 0] /DataSource (abcdefghijklmnop) >> /MaskDict << /ImageType 1 /Width 3 /Height 5 /BitsPerComponent 1 /ImageMatrix [3 0 0 5 0 0] >> >>",
+            "<< /ImageType 3 /InterleaveType 1 /DataDict << /ImageType 1 /Width 65535 /Height 65535 /BitsPerComponent 16 /ImageMatrix [1 0 0 1 0 0] /DataSource (ab) >> /MaskDict << /ImageType 1 /Width 1 /Height 1 /BitsPerComponent 1 /ImageMatrix [1 0 0 1 0 0] >> >>",
             "<< /ImageType 4 /Width 2 /Height 2 /BitsPerComponent 8 /Decode [0 1 0 1 0 1 0 1] /ImageMatrix [2 0 0 2 0 0] /MaskColor [97 98 99 100] /DataSource (abcdefghijklmnop) >>",
             "2 2 8 [2 0 0 2 0 0] (abcdefghijklmnop) false 4 colorimage",
             // Type 3 fonts and the show operators that space their glyphs.

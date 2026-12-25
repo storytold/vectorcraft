@@ -57,6 +57,30 @@ fn all_finite(p: &PathData) -> bool {
     p.subpaths.iter().flat_map(|s| &s.anchors).all(|a| a.p.x.is_finite() && a.p.y.is_finite() && a.h_in.x.is_finite() && a.h_out.y.is_finite())
 }
 
+/// Plug-in, 3D, Pathfinder and Vector Halftone effects can draw another shape for another paint;
+/// raster effects, color adjustments, Crop Marks and the built-in geometry effects do not.
+#[test]
+fn effects_shaped_by_the_paint_they_are_given() {
+    let with = |on_fill: bool, e: Effect| {
+        let mut n = Node::path(vectorcraft_doc::NodeId(1), square(), vectorcraft_doc::Appearance::default_art());
+        if on_fill {
+            n.appearance.items[0].effects_mut().push(e);
+        } else {
+            n.appearance.effects.push(e);
+        }
+        n
+    };
+    for on_fill in [false, true] {
+        for id in ["plugin.test.not-installed", EXTRUDE, REVOLVE, ROTATE, "pathfinder.add", addons::halftone::HALFTONE] {
+            assert!(has_effect_shaped_by_paint(&with(on_fill, fx(id, json!({})))), "{id}, on a fill {on_fill}");
+            assert!(!has_effect_shaped_by_paint(&with(on_fill, Effect { visible: false, ..fx(id, json!({})) })), "hidden {id}");
+        }
+        for id in ["stylize.dropShadow", "blur.gaussian", RASTERIZE, "stylize.roundCorners", "distort.transform", CROP_MARKS] {
+            assert!(!has_effect_shaped_by_paint(&with(on_fill, fx(id, json!({})))), "{id}, on a fill {on_fill}");
+        }
+    }
+}
+
 /// Every geometry effect with non-trivial parameters.
 fn geometry_cases() -> Vec<(&'static str, Value)> {
     let mut v = vec![
@@ -1786,6 +1810,7 @@ fn zigzag_on_a_circle_is_regular() {
         assert!(close(turn, turn.round(), 0.02), "point {i} at {turn} sixteenths");
         radii.push(q.to_vec2().hypot().round());
     }
+    // test-lint: allow all-unguarded radii holds one for each of the 16 points asserted above
     assert!(radii.iter().all(|r| *r == 60.0 || *r == 40.0) && (0..16).all(|i| radii[i] != radii[(i + 1) % 16]), "{radii:?}");
 }
 

@@ -784,6 +784,7 @@ fn outline_object_and_outline_stroke_are_read_with_no_settings() {
     assert!(st.plain && st.simple, "{st:?}");
     assert_eq!(ids(&st.effects), ["path.outlineObject", "path.outlineStroke"]);
     // No `width`: the stroke gives it.
+    // test-lint: allow all-unguarded the ids of the two effects are asserted above
     assert!(st.effects.iter().all(|e| e.params == json!({})), "{:?}", st.effects);
     // On a fill and on a stroke: Outline Object before the item's own style, Outline Stroke after it.
     let (before, after) = (std::slice::from_ref(&outline), std::slice::from_ref(&outline_stroke));

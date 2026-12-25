@@ -1,0 +1,879 @@
+//! The pictures and text boxes of a Word document's drawings: DrawingML ones (`w:drawing`, ECMA-376
+//! Part 1 §20.4 and §20.2) and VML ones (`w:pict`, ECMA-376 Part 4), inline or anchored.
+//!
+//! - The picture's relationship (§15.2.14) names a part of the package. A picture that is linked to
+//!   a file outside the package is left out: such a file is never read.
+//! - Its size is its extent (`wp:extent`, or the `a:ext` of a turned picture), or the width and
+//!   height of a VML shape's style. Its crop (`a:srcRect`, or `cropleft` and the like), turn and
+//!   flip are read. Its outline, effects and recoloring are not.
+//! - A drawing can hold any number of pictures and text boxes in groups and drawing canvases. A
+//!   picture in a group has the size, turn and flip that the groups around it give it (`a:xfrm`,
+//!   §20.1.7.5, or `coordsize`); where it is in its group is not read. Shapes are not placed.
+//! - `mc:AlternateContent` holds one drawing in several forms (ECMA-376 Part 3): the first form with
+//!   a text box or a picture that can be read is the one placed, and a form with something hidden is
+//!   not replaced by another.
+//! - PNG, JPEG, GIF, WebP, BMP, TIFF and the other raster files whose header gives their size are
+//!   read, and EMF, WMF and PICT pictures as vector art. A part's bytes tell its format, not its
+//!   name.
+//!
+//! A part is read once however many pictures show it. A picture counts towards [`Limits`], and a
+//! picture past them, in another format, or in a damaged or missing part is left out with a warning,
+//! while the text is placed.
+
+use std::collections::HashMap;
+
+use craft_geom::Anchor;
+use vectorcraft_doc::{MAX_RASTER_ALLOC, cancel};
+
+use super::super::pictures::{Picture, Pictures, Source};
+use super::super::symbols::copied_bytes;
+use super::super::{Affine, Art, Loaded, Rect, on_artboard, pt_per_px};
+use super::{Archive, El, Result, fileio, font_name, measure, parse, part, rels_part, resolve};
+use crate::cmd::links;
+
+/// The most bytes one picture's part may unpack to.
+const MAX_PICTURE: usize = 64 << 20;
+/// The most notes on what the pictures' own files hold that are passed on.
+const MAX_NOTES: usize = 16;
+/// The largest width or height a picture is placed at, in points (200 inches).
+const MAX_SIDE: f64 = 14_400.0;
+/// EMUs (English Metric Units) in a point.
+const EMU: f64 = 12_700.0;
+
+/// The most a document's pictures may take.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Limits {
+    /// The most pictures placed, and the most of the package's parts read for them.
+    pub(super) pictures: usize,
+    /// The most bytes the parts read and their decoded pixels take together.
+    pub(super) bytes: u64,
+}
+
+impl Default for Limits {
+    /// The pictures of one document take at most what the pixels of one placed image may.
+    fn default() -> Self {
+        Self { pictures: 1000, bytes: MAX_RASTER_ALLOC }
+    }
+}
+
+/// Why a picture is left out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum LeftOut {
+    Linked,
+    Format,
+    Unreadable,
+    Limit,
+}
+
+impl LeftOut {
+    const ALL: [Self; 4] = [Self::Linked, Self::Format, Self::Unreadable, Self::Limit];
+}
+
+/// How many pictures are left out for each reason, in the order of [`LeftOut::ALL`].
+type LeftOutCounts = [usize; LeftOut::ALL.len()];
+
+/// What a drawing holds, in the file's order.
+#[derive(Default)]
+pub(super) struct Found<'e> {
+    /// The numbers in [`Pictures::pictures`] of its pictures.
+    pub(super) pictures: Vec<usize>,
+    /// The contents of its text boxes (`w:txbxContent`).
+    pub(super) boxes: Vec<&'e El>,
+    /// Part of it isn't shown in the document: it is hidden, or a picture cropped away.
+    unseen: bool,
+    left_out: LeftOutCounts,
+}
+
+impl Found<'_> {
+    /// Does it have nothing that is placed or not shown? A shape without a text box or a picture,
+    /// or pictures that can't be read, can be in another form.
+    fn unread(&self) -> bool {
+        self.pictures.is_empty() && self.boxes.is_empty() && !self.unseen
+    }
+
+    fn append(&mut self, mut other: Self) {
+        self.pictures.append(&mut other.pictures);
+        self.boxes.append(&mut other.boxes);
+        self.unseen |= other.unseen;
+        add(&mut self.left_out, other.left_out);
+    }
+}
+
+/// Adds the counts `more` to `counts`.
+fn add(counts: &mut LeftOutCounts, more: LeftOutCounts) {
+    for (count, n) in counts.iter_mut().zip(more) {
+        *count += n;
+    }
+}
+
+/// What the drawing and the groups around a shape do to it.
+#[derive(Clone, Copy)]
+struct Space {
+    /// The points in one unit of a width and of a height: a point of DrawingML, or a number without
+    /// a unit in VML.
+    scale: (f64, f64),
+    /// The clockwise turn, in degrees, and the flips before it.
+    turn: f64,
+    flip: (bool, bool),
+    /// The size the drawing gives the one thing it holds, in points.
+    extent: Option<(f64, f64)>,
+}
+
+impl Space {
+    const DRAWING: Self = Self { scale: (1.0, 1.0), turn: 0.0, flip: (false, false), extent: None };
+    /// A VML length without a unit is in pixels, 96 to an inch.
+    const VML: Self = Self { scale: (0.75, 0.75), ..Self::DRAWING };
+
+    /// The space of the sides of a shape in this one with a `turn` and `flip` of its own.
+    fn turned(self, turn: f64, flip: (bool, bool)) -> Self {
+        // A shape nearer to a quarter turn than to none has its width along the group's height.
+        let quarter = (turn.rem_euclid(180.0) - 90.0).abs() < 45.0;
+        let (x, y) = self.scale;
+        // A mirrored group turns what it holds the other way.
+        let mirrored = self.flip.0 != self.flip.1;
+        Self {
+            scale: if quarter { (y, x) } else { (x, y) },
+            turn: (self.turn + if mirrored { -turn } else { turn }) % 360.0,
+            flip: (self.flip.0 != flip.0, self.flip.1 != flip.1),
+            extent: self.extent,
+        }
+    }
+
+    /// A width and height of this space in points.
+    fn scaled(self, (w, h): (f64, f64)) -> Option<(f64, f64)> {
+        Some((w * self.scale.0, h * self.scale.1)).filter(usable)
+    }
+}
+
+/// A relationship of the main part.
+struct Target {
+    /// The part it names. None: a file outside the package.
+    part: Option<String>,
+    /// The number of its art, or why it has none, once a picture has asked for it.
+    art: Option<std::result::Result<usize, LeftOut>>,
+}
+
+/// The pictures read from a document so far.
+#[derive(Default)]
+pub(super) struct Drawings<'a> {
+    package: Option<&'a Archive<'a>>,
+    /// The main part's relationships by id.
+    targets: HashMap<String, Target>,
+    /// The number of the art of each part read, or why it has none.
+    parts: HashMap<String, std::result::Result<usize, LeftOut>>,
+    limits: Limits,
+    /// The pictures found that are placed.
+    count: usize,
+    /// The bytes taken of [`Limits::bytes`].
+    spent: u64,
+    /// The bytes given back for the pixels of damaged images.
+    given_back: u64,
+    /// No more metafiles are read: the art of one was past the limit.
+    no_metafiles: bool,
+    left_out: LeftOutCounts,
+    notes: Vec<String>,
+    pub(super) found: Pictures,
+}
+
+impl<'a> Drawings<'a> {
+    /// The pictures of the part `main` of the package `zip`, within `limits`.
+    pub(super) fn new(zip: &'a Archive<'a>, main: &str, limits: Limits, cmd: &str) -> Result<Self> {
+        let (folder, rels) = rels_part(main);
+        let mut targets = HashMap::new();
+        if let Some(xml) = part(zip, &rels, cmd)? {
+            for n in parse(&xml, &rels, cmd)?.elements().filter(|n| n.local() == "Relationship") {
+                if let (Some(id), Some(target)) = (n.attr("Id"), n.attr("Target")) {
+                    let part = (n.attr("TargetMode") != Some("External")).then(|| resolve(folder, target));
+                    targets.entry(id.to_string()).or_insert(Target { part, art: None });
+                }
+            }
+        }
+        Ok(Self { package: Some(zip), targets, limits, ..Self::default() })
+    }
+
+    /// What the drawing `n` (`w:drawing`, `w:pict` or `mc:AlternateContent`) holds. The pictures
+    /// that are left out are counted.
+    pub(super) fn read<'e>(&mut self, n: &'e El) -> Found<'e> {
+        let mut found = Found::default();
+        if matches!(n.name.as_str(), "w:drawing" | "w:pict" | "mc:AlternateContent") {
+            self.shape(n, Space::DRAWING, &mut found);
+            add(&mut self.left_out, found.left_out);
+        }
+        found
+    }
+
+    /// Adds what the drawing, group, canvas or shape `n` in `space` holds to `found`. The text of a
+    /// text box is not read, so each element of a drawing is read once.
+    fn shape<'e>(&mut self, n: &'e El, space: Space, found: &mut Found<'e>) {
+        match n.name.as_str() {
+            "w:txbxContent" => found.boxes.push(n),
+            "mc:AlternateContent" => self.alternate(n, space, found),
+            "w:drawing" => {
+                // Of several frames, Word shows the last one ([MS-OI29500] §2.1, on Part 1 §17.3.3.9).
+                let Some(frame) = n.elements().filter(|c| matches!(c.name.as_str(), "wp:inline" | "wp:anchor")).last() else { return };
+                if hidden(frame) {
+                    found.unseen = true;
+                } else if let Some(data) = get(frame, "a:graphic").and_then(|g| get(g, "a:graphicData")) {
+                    self.shapes(data, Space { extent: get(frame, "wp:extent").and_then(extent), ..Space::DRAWING }, found);
+                }
+            }
+            "w:pict" => self.shapes(n, Space::VML, found),
+            // The definition of a shape that others are made from.
+            "v:shapetype" => {}
+            _ if hidden(n) => found.unseen = true,
+            "pic:pic" => {
+                let picture = self.drawing(n, space);
+                self.keep(picture, found);
+            }
+            "v:group" => self.shapes(n, vml_group(n, space), found),
+            _ => {
+                if let Some(data) = get(n, "v:imagedata") {
+                    let picture = self.vml(n, data, space);
+                    self.keep(picture, found);
+                }
+                self.shapes(n, drawing_group(n, space), found);
+            }
+        }
+    }
+
+    /// Adds what the children of `n` hold to `found`.
+    fn shapes<'e>(&mut self, n: &'e El, space: Space, found: &mut Found<'e>) {
+        for c in n.elements() {
+            self.shape(c, space, found);
+        }
+    }
+
+    /// Adds what the first form of `n` with a text box or a picture that can be read, or that the
+    /// document doesn't show, holds. When there is none, the pictures left out are those of the
+    /// first form that has any.
+    fn alternate<'e>(&mut self, n: &'e El, space: Space, found: &mut Found<'e>) {
+        let mut left_out = None;
+        for form in n.elements().filter(|c| matches!(c.name.as_str(), "mc:Choice" | "mc:Fallback")) {
+            let mut held = Found::default();
+            self.shapes(form, space, &mut held);
+            if !held.unread() {
+                found.append(held);
+                return;
+            }
+            if held.left_out.iter().any(|n| *n > 0) {
+                left_out.get_or_insert(held.left_out);
+            }
+        }
+        if let Some(left_out) = left_out {
+            add(&mut found.left_out, left_out);
+        }
+    }
+
+    /// Adds `picture`, or why it is left out, to `found`. None: all of it is cropped away.
+    fn keep(&mut self, picture: Option<std::result::Result<usize, LeftOut>>, found: &mut Found) {
+        match picture {
+            Some(Ok(i)) => {
+                self.count += 1;
+                found.pictures.push(i);
+            }
+            Some(Err(why)) => add(&mut found.left_out, LeftOut::ALL.map(|w| usize::from(w == why))),
+            None => found.unseen = true,
+        }
+    }
+
+    /// The picture of a `pic:pic` in `space`.
+    fn drawing(&mut self, pic: &El, space: Space) -> Option<std::result::Result<usize, LeftOut>> {
+        let Some(fill) = get(pic, "pic:blipFill") else { return Some(Err(LeftOut::Unreadable)) };
+        let xfrm = get(pic, "pic:spPr").and_then(|p| get(p, "a:xfrm"));
+        let (turn, flip) = xfrm.map(orientation).unwrap_or_default();
+        let sides = space.turned(turn, flip);
+        // The extent of a turned picture can be that of the box around it.
+        let mut sizes = [space.extent, xfrm.and_then(|x| get(x, "a:ext")).and_then(extent).and_then(|size| sides.scaled(size))];
+        if turn % 360.0 != 0.0 {
+            sizes.reverse();
+        }
+        let rect = get(fill, "a:srcRect");
+        let crop = ["l", "t", "r", "b"].map(|side| rect.and_then(|r| r.attr(side)).and_then(percentage).unwrap_or_default());
+        let picture = Picture { art: 0, size: sizes[0].or(sizes[1]), crop, turn: sides.turn, flip: sides.flip };
+        // The image can be in several formats too.
+        let forms = fill.elements().filter(|c| c.name == "mc:AlternateContent").flat_map(El::elements).flat_map(El::elements);
+        let mut left_out = None;
+        for blip in fill.elements().chain(forms).filter(|c| c.name == "a:blip") {
+            let found = match blip.attr("r:embed").filter(|id| !id.is_empty()) {
+                Some(id) => self.picture(id, picture),
+                None if blip.attr("r:link").is_some() => unless_cropped(crop, LeftOut::Linked),
+                None => continue,
+            };
+            match found {
+                Some(Err(why)) => left_out = left_out.or(Some(why)),
+                // It is placed, or all of it is cropped away.
+                _ => return found,
+            }
+        }
+        unless_cropped(crop, left_out.unwrap_or(LeftOut::Unreadable))
+    }
+
+    /// The picture `data` (`v:imagedata`) of the VML shape `shape` in `space`.
+    fn vml(&mut self, shape: &El, data: &El, space: Space) -> Option<std::result::Result<usize, LeftOut>> {
+        let (turn, flip) = vml_orientation(shape);
+        let sides = space.turned(turn, flip);
+        let crop = ["cropleft", "croptop", "cropright", "cropbottom"].map(|name| data.attr(name).and_then(vml_fraction).unwrap_or_default());
+        let picture = Picture { art: 0, size: vml_size(shape, sides.scale), crop, turn: sides.turn, flip: sides.flip };
+        match data.attr("r:id").filter(|id| !id.is_empty()) {
+            Some(id) => self.picture(id, picture),
+            None if data.attr("r:href").or_else(|| data.attr("src")).is_some() => unless_cropped(crop, LeftOut::Linked),
+            None => unless_cropped(crop, LeftOut::Unreadable),
+        }
+    }
+
+    /// `picture` with the art of the relationship `id`. None: all of it is cropped away.
+    fn picture(&mut self, id: &str, mut picture: Picture) -> Option<std::result::Result<usize, LeftOut>> {
+        picture.crop = kept_crop(picture.crop)?;
+        picture.size = picture.size.map(|(w, h)| {
+            let k = (MAX_SIDE / w.max(h)).min(1.0);
+            ((w * k).max(0.01), (h * k).max(0.01))
+        });
+        if self.count >= self.limits.pictures {
+            return Some(Err(LeftOut::Limit));
+        }
+        picture.art = match self.art(id) {
+            Ok(art) => art,
+            Err(why) => return Some(Err(why)),
+        };
+        if let Some(same) = self.found.pictures.iter().position(|p| *p == picture) {
+            return Some(Ok(same));
+        }
+        // Each different picture of the same art has a copy of it.
+        let cost = self.found.art.get(picture.art).map_or(0, |art| art.copy);
+        if self.found.pictures.iter().any(|p| p.art == picture.art)
+            && let Err(why) = self.spend(cost)
+        {
+            return Some(Err(why));
+        }
+        self.found.pictures.push(picture);
+        Some(Ok(self.found.pictures.len() - 1))
+    }
+
+    /// The number of the art of the relationship `id`, read the first time it is asked for.
+    fn art(&mut self, id: &str) -> std::result::Result<usize, LeftOut> {
+        let Some(target) = self.targets.get(id) else { return Err(LeftOut::Unreadable) };
+        if let Some(art) = target.art {
+            return art;
+        }
+        let Some(name) = target.part.clone() else { return Err(LeftOut::Linked) };
+        // The package finds a part in any ASCII case.
+        let key = name.to_ascii_lowercase();
+        let art = match self.parts.get(&key) {
+            Some(art) => *art,
+            None if self.parts.len() >= self.limits.pictures => Err(LeftOut::Limit),
+            None => {
+                let art = self.load(&name).map(|source| {
+                    self.found.art.push(source);
+                    self.found.art.len() - 1
+                });
+                self.parts.insert(key, art);
+                art
+            }
+        };
+        if let Some(target) = self.targets.get_mut(id) {
+            target.art = Some(art);
+        }
+        art
+    }
+
+    /// Takes `bytes` of the limit on all pictures.
+    fn spend(&mut self, bytes: u64) -> std::result::Result<(), LeftOut> {
+        let spent = self.spent.saturating_add(bytes);
+        if spent > self.limits.bytes {
+            return Err(LeftOut::Limit);
+        }
+        self.spent = spent;
+        Ok(())
+    }
+
+    /// Gives back `bytes` taken for the pixels of an image that proved damaged, so that it doesn't
+    /// keep out the pictures after it. No more than the limit is given back in all, which bounds the
+    /// pixels decoded to twice the limit.
+    fn give_back(&mut self, bytes: u64) {
+        let given_back = self.given_back.saturating_add(bytes);
+        if given_back <= self.limits.bytes {
+            self.given_back = given_back;
+            self.spent = self.spent.saturating_sub(bytes);
+        }
+    }
+
+    /// The picture in the part `name`.
+    fn load(&mut self, name: &str) -> std::result::Result<Source, LeftOut> {
+        // The document isn't placed once Cancel is pressed.
+        cancel::check().map_err(|_| LeftOut::Unreadable)?;
+        let Some(zip) = self.package else { return Err(LeftOut::Unreadable) };
+        let size = zip.size(name).ok_or(LeftOut::Unreadable)?;
+        if size > MAX_PICTURE {
+            return Err(LeftOut::Limit);
+        }
+        self.spend(size as u64)?;
+        // A part that unpacks to more than the size it gives is damaged, and isn't unpacked further.
+        let bytes = zip.read(name, size).ok().flatten().ok_or(LeftOut::Unreadable)?;
+        // The bytes alone tell the format: a part's name can say anything.
+        let format = fileio::detect("", &bytes).ok_or(LeftOut::Format)?;
+        // The placed picture's name, kept as short as a font's.
+        let file = font_name(&fileio::file_name(name));
+        if matches!(format.id, "emf" | "wmf" | "pict") {
+            return self.metafile(file, format, &bytes);
+        }
+        let kind = craft_image_codecs::detect(&bytes).filter(|_| format.raster).ok_or(LeftOut::Format)?;
+        let (w, h, px) = vectorcraft_doc::decode::decoded_layout(&bytes, kind).ok_or(LeftOut::Unreadable)?;
+        // The renderers draw every image as RGBA.
+        let pixels = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(px.max(4));
+        self.spend(pixels)?;
+        let read = fileio::raster_image(&bytes).and_then(|mut img| {
+            img.blob = links::readable(img.blob, links::kept_unread(&bytes), false)?;
+            Ok(img)
+        });
+        let Ok(img) = read else {
+            self.give_back(pixels);
+            return Err(LeftOut::Unreadable);
+        };
+        let (sx, sy) = pt_per_px(img.ppi);
+        let natural = Rect::new(0.0, 0.0, f64::from(img.width) * sx, f64::from(img.height) * sy);
+        let clip = img.clip.clone().map(|(path, _)| path);
+        // Each copy of the art has the file's clipping path.
+        let copy = clip.as_ref().map_or(0, |path| (path.anchor_count() as u64).saturating_mul(size_of::<Anchor>() as u64));
+        // The orientations `raster_image` applies.
+        let orientation =
+            matches!(format.id, "png" | "jpg" | "gif" | "webp" | "tiff").then(|| vectorcraft_doc::cmyk::exif_orientation(&bytes)).flatten();
+        let stored = orientation.map_or(Affine::IDENTITY, |o| unturned(o.to_exif(), natural.width(), natural.height()));
+        source(file, format, Art::Image(img, clip), natural, stored, copy)
+    }
+
+    /// The EMF, WMF or PICT picture `bytes` as vector art, clipped to its frame.
+    fn metafile(&mut self, name: String, format: &'static fileio::Format, bytes: &[u8]) -> std::result::Result<Source, LeftOut> {
+        if self.no_metafiles {
+            return Err(LeftOut::Limit);
+        }
+        // Only this format's reader is used. Others, such as that of SVG, can read files outside the
+        // package.
+        let file = format!("picture.{}", format.id);
+        if fileio::detect(&file, bytes).is_none_or(|f| f.id != format.id) {
+            return Err(LeftOut::Format);
+        }
+        let read = fileio::load_with(&file, bytes, &fileio::LoadOptions::default()).map_err(|_| LeftOut::Unreadable)?;
+        let mut doc = read.doc;
+        let frame = doc.artboards.first().map(|a| a.rect).ok_or(LeftOut::Unreadable)?;
+        let layers = std::mem::take(&mut doc.layers);
+        let nodes = on_artboard(&doc.symbol_boxes(), &layers, frame);
+        let art = nodes.iter().map(copied_bytes).fold(0, u64::saturating_add);
+        let pixels = doc.images.values().fold(0_u64, |sum, blob| {
+            let (w, h) = vectorcraft_doc::header_size(&blob.bytes).unwrap_or_default();
+            sum.saturating_add(u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4))
+        });
+        if let Err(why) = self.spend(art.saturating_add(pixels)) {
+            // What a metafile draws is known only once it is read, so none is read after this one.
+            self.no_metafiles = true;
+            return Err(why);
+        }
+        for note in read.warnings {
+            let note = format!("{name}: {note}");
+            if self.notes.len() < MAX_NOTES && !self.notes.contains(&note) {
+                self.notes.push(note);
+            }
+        }
+        source(name, format, Art::Vector { src: Box::new(doc), nodes, clip: Some(frame) }, frame, Affine::IDENTITY, art)
+    }
+
+    /// What was left out, and the notes on the pictures' own files.
+    pub(super) fn warnings(&self) -> impl Iterator<Item = String> {
+        let Limits { pictures, bytes } = self.limits;
+        let left_out = self.left_out.into_iter().zip(LeftOut::ALL).filter(|&(n, _)| n > 0).map(move |(n, why)| {
+            let why = match why {
+                LeftOut::Linked => "linked to a file outside the document".to_string(),
+                LeftOut::Format => "in a format that isn't placed from a Word document".to_string(),
+                LeftOut::Unreadable => "missing from the document or damaged".to_string(),
+                LeftOut::Limit => format!(
+                    "past the limits for a Word document (at most {pictures} pictures, {} MB in a picture's file and {} MB in all of them unpacked)",
+                    MAX_PICTURE >> 20,
+                    bytes >> 20
+                ),
+            };
+            let (pictures, were) = if n == 1 { ("picture", "was") } else { ("pictures", "were") };
+            format!("{n} {pictures} in the Word document {were} left out: {why}")
+        });
+        left_out.chain(self.notes.clone())
+    }
+}
+
+/// The art of the file `name`, whose natural box is `natural`.
+fn source(name: String, format: &'static fileio::Format, art: Art, natural: Rect, stored: Affine, copy: u64) -> std::result::Result<Source, LeftOut> {
+    if ![natural.width(), natural.height()].iter().all(|v| v.is_finite() && *v > 0.0) {
+        return Err(LeftOut::Unreadable);
+    }
+    Ok(Source { loaded: Loaded { name, format, art, natural, warnings: vec![], link: None, board: None }, stored, copy })
+}
+
+/// Is the drawing or shape `n` hidden: by its properties (`wp:docPr`, or the `cNvPr` of a DrawingML
+/// shape), or by the style of a VML shape?
+fn hidden(n: &El) -> bool {
+    let props = |n: &El| n.elements().any(|c| matches!(c.local(), "docPr" | "cNvPr") && on(c, "hidden"));
+    props(n) || get(n, "pic:nvPicPr").is_some_and(props) || css(n, "visibility").is_some_and(|v| v.eq_ignore_ascii_case("hidden"))
+}
+
+/// The space of what is in `n`, a DrawingML group in `space`, or another element, which has no
+/// size, turn or flip of its own for what is in it.
+fn drawing_group(n: &El, space: Space) -> Space {
+    let outer = space.extent;
+    let space = Space { extent: None, ..space };
+    let Some(xfrm) = n.elements().find(|c| c.local() == "grpSpPr").and_then(|p| get(p, "a:xfrm")) else { return space };
+    let (turn, flip) = orientation(xfrm);
+    let space = space.turned(turn, flip);
+    let size = get(xfrm, "a:ext").and_then(extent).or(outer);
+    let units = get(xfrm, "a:chExt").and_then(extent);
+    let Some(((w, h), (across, down))) = size.zip(units) else { return space };
+    Space { scale: (space.scale.0 * w / across, space.scale.1 * h / down), ..space }
+}
+
+/// The space of what is in the VML group `n`, which is in `space`.
+fn vml_group(n: &El, space: Space) -> Space {
+    let (turn, flip) = vml_orientation(n);
+    let space = space.turned(turn, flip);
+    // Without a size the group gives its shapes none, and its pictures have their natural size.
+    let (w, h) = vml_size(n, space.scale).unwrap_or_default();
+    let mut units = n.attr("coordsize").unwrap_or_default().split(',').map(|v| v.trim().parse::<f64>().ok().filter(|v| *v > 0.0));
+    let mut unit = || units.next().flatten().unwrap_or(1000.0);
+    Space { scale: (w / unit(), h / unit()), ..space }
+}
+
+/// The clockwise turn, in degrees, and the flips of an `a:xfrm`.
+fn orientation(xfrm: &El) -> (f64, (bool, bool)) {
+    (number(xfrm, "rot").unwrap_or_default() / 60_000.0, (on(xfrm, "flipH"), on(xfrm, "flipV")))
+}
+
+/// The clockwise turn, in degrees, and the flips of a VML shape or group.
+fn vml_orientation(n: &El) -> (f64, (bool, bool)) {
+    let turn = css(n, "rotation").and_then(|v| match v.strip_suffix("fd") {
+        Some(v) => v.trim().parse::<f64>().ok().map(|v| v / 65_536.0),
+        None => v.parse().ok(),
+    });
+    let flip = css(n, "flip").unwrap_or_default();
+    (turn.filter(|v| v.is_finite()).unwrap_or_default(), (flip.contains(['x', 'X']), flip.contains(['y', 'Y'])))
+}
+
+/// The width and height of a VML shape or group in points, where numbers without a unit are in
+/// units of `scale` points.
+fn vml_size(n: &El, scale: (f64, f64)) -> Option<(f64, f64)> {
+    let side = |name: &str, unit: f64| css(n, name).and_then(|v| vml_length(v, unit));
+    side("width", scale.0).zip(side("height", scale.1)).filter(usable)
+}
+
+/// The property `name` of the style of the VML element `n`.
+fn css<'e>(n: &'e El, name: &str) -> Option<&'e str> {
+    let style = n.attr("style")?;
+    style.split(';').filter_map(|p| p.split_once(':')).find_map(|(k, v)| k.trim().eq_ignore_ascii_case(name).then_some(v.trim()))
+}
+
+/// Can something be drawn at this size?
+fn usable(&(w, h): &(f64, f64)) -> bool {
+    [w, h].iter().all(|v| v.is_finite() && *v > 0.0)
+}
+
+/// The crop of a picture, as the fractions of its image cut from the left, top, right and bottom.
+/// None: it is cropped away, which is a crop that leaves less than a thousandth of the image's width
+/// or height.
+fn kept_crop(crop: [f64; 4]) -> Option<[f64; 4]> {
+    // Of a crop past ten times the picture's size, that much is kept.
+    let crop = crop.map(|v| v.clamp(-10.0, 1.0));
+    let [l, t, r, b] = crop;
+    ((1.0 - l - r).min(1.0 - t - b) >= 1e-3).then_some(crop)
+}
+
+/// A picture with `crop` that has no image to place, which is left out because of `why`. None: it is
+/// cropped away ([`kept_crop`]).
+fn unless_cropped(crop: [f64; 4], why: LeftOut) -> Option<std::result::Result<usize, LeftOut>> {
+    kept_crop(crop).map(|_| Err(why))
+}
+
+/// Is `n`'s DrawingML attribute `name` on?
+fn on(n: &El, name: &str) -> bool {
+    n.attr(name).is_some_and(|v| matches!(v, "1" | "true" | "on"))
+}
+
+/// Takes an image `w` by `h`, seen as its EXIF `orientation` says, back to how it is stored.
+fn unturned(orientation: u8, w: f64, h: f64) -> Affine {
+    Affine::new(match orientation {
+        2 => [-1.0, 0.0, 0.0, 1.0, w, 0.0],
+        3 => [-1.0, 0.0, 0.0, -1.0, w, h],
+        4 => [1.0, 0.0, 0.0, -1.0, 0.0, h],
+        5 => [0.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+        6 => [0.0, -1.0, 1.0, 0.0, 0.0, w],
+        7 => [0.0, -1.0, -1.0, 0.0, h, w],
+        8 => [0.0, 1.0, -1.0, 0.0, h, 0.0],
+        _ => return Affine::IDENTITY,
+    })
+}
+
+/// `n`'s first child element named `name`, prefix included.
+fn get<'e>(n: &'e El, name: &str) -> Option<&'e El> {
+    n.elements().find(|c| c.name == name)
+}
+
+/// The finite number in `n`'s attribute `name`.
+fn number(n: &El, name: &str) -> Option<f64> {
+    n.attr(name)?.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// A length of DrawingML in points: EMUs, or a number with a unit.
+fn emu(n: &El, name: &str) -> Option<f64> {
+    n.attr(name).and_then(|v| measure(v, EMU)).map(|v| v / EMU)
+}
+
+/// The width and height of a DrawingML extent in points.
+fn extent(n: &El) -> Option<(f64, f64)> {
+    emu(n, "cx").zip(emu(n, "cy")).filter(usable)
+}
+
+/// A percentage of DrawingML as a fraction: thousandths of a percent, or a number with `%`.
+fn percentage(v: &str) -> Option<f64> {
+    let v = v.trim();
+    let n = match v.strip_suffix('%') {
+        Some(v) => v.trim().parse::<f64>().ok()? / 100.0,
+        None => v.parse::<f64>().ok()? / 100_000.0,
+    };
+    n.is_finite().then_some(n)
+}
+
+/// A length of VML in points: a number of units of `unit` points, of pixels (`px`, 96 to an inch)
+/// or of another unit.
+fn vml_length(v: &str, unit: f64) -> Option<f64> {
+    let v = v.trim();
+    let (number, unit) = v.strip_suffix("px").map_or((v, unit), |px| (px.trim(), 0.75));
+    number.parse::<f64>().ok().map(|n| n * unit).or_else(|| measure(v, 1.0)).filter(|v| v.is_finite())
+}
+
+/// A fraction of VML: a number, 65,536ths with `f`, or a percentage.
+fn vml_fraction(v: &str) -> Option<f64> {
+    let v = v.trim();
+    let (n, unit) = if let Some(v) = v.strip_suffix('f') {
+        (v, 65_536.0)
+    } else if let Some(v) = v.strip_suffix('%') {
+        (v, 100.0)
+    } else {
+        (v, 1.0)
+    };
+    n.trim().parse::<f64>().ok().map(|n| n / unit).filter(|v| v.is_finite())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cmd::fileio::zip;
+    use crate::tests_links::png;
+
+    /// The files of a Word document's package that holds `media` and shows the pictures of the
+    /// parts `shown`, one after the other.
+    fn files(media: &[(&str, &[u8])], shown: &[&str]) -> Vec<(String, Vec<u8>)> {
+        let ns = |kind: &str| format!("http://schemas.openxmlformats.org/drawingml/2006/{kind}");
+        let runs: String = shown
+            .iter()
+            .map(|part| {
+                format!(
+                    r#"<w:r><w:drawing><wp:inline><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="{part}"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
+                )
+            })
+            .collect();
+        let main = format!(
+            r#"<w:document xmlns:w="{}" xmlns:wp="{}" xmlns:a="{}" xmlns:pic="{}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p>{runs}</w:p></w:body></w:document>"#,
+            super::super::W[0],
+            ns("wordprocessingDrawing"),
+            ns("main"),
+            ns("picture")
+        );
+        let rels: String = media.iter().map(|(name, _)| format!(r#"<Relationship Id="{name}" Type="image" Target="{name}"/>"#)).collect();
+        let rels = format!("<Relationships>{rels}</Relationships>");
+        let mut files = vec![("word/document.xml".to_string(), main.into_bytes()), ("word/_rels/document.xml.rels".to_string(), rels.into_bytes())];
+        files.extend(media.iter().map(|(name, bytes)| (format!("word/{name}"), bytes.to_vec())));
+        files
+    }
+
+    /// What is placed of the document `zip` within `limits`: the number of files its pictures
+    /// show, the picture each character shows, and the warnings.
+    fn placed(zip: &[u8], limits: Limits) -> (usize, Vec<usize>, Vec<String>) {
+        let (story, warnings) = super::super::import_within(zip, limits, "file.place").unwrap();
+        (story.pictures.art.len(), story.pictures.shown, warnings)
+    }
+
+    /// [`placed`] of a package of [`files`].
+    fn within(limits: Limits, media: &[(&str, &[u8])], shown: &[&str]) -> (usize, Vec<usize>, Vec<String>) {
+        placed(&zip::store(&files(media, shown)).unwrap(), limits)
+    }
+
+    #[test]
+    fn pictures_past_the_most_placed_are_left_out() {
+        let image = png(4, 4, [9, 9, 9]);
+        let media = [("a.png", image.as_slice()), ("b.png", image.as_slice()), ("c.png", image.as_slice())];
+        let limits = Limits { pictures: 2, ..Limits::default() };
+        let (read, shown, warnings) = within(limits, &media, &["a.png", "a.png", "a.png", "b.png"]);
+        assert_eq!((read, shown), (1, vec![0, 0]), "each time a picture is shown counts");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].starts_with("2 pictures in the Word document were left out: past the limits for a Word document (at most 2 pictures"));
+    }
+
+    #[test]
+    fn each_picture_of_one_drawing_counts() {
+        let image = png(4, 4, [9, 9, 9]);
+        let mut files = files(&[("a.png", image.as_slice())], &["a.png"; 4]);
+        // The four pictures in one drawing.
+        let between = "</a:graphicData></a:graphic></wp:inline></w:drawing></w:r><w:r><w:drawing><wp:inline><a:graphic><a:graphicData>";
+        let main = String::from_utf8(files[0].1.clone()).unwrap();
+        assert_eq!(main.matches(between).count(), 3);
+        files[0].1 = main.replace(between, "").into_bytes();
+        let (read, shown, warnings) = placed(&zip::store(&files).unwrap(), Limits { pictures: 3, ..Limits::default() });
+        assert_eq!((read, shown), (1, vec![0, 0, 0]));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].starts_with("1 picture in the Word document was left out: past the limits"), "{}", warnings[0]);
+    }
+
+    #[test]
+    fn pictures_that_cant_be_read_count_towards_the_parts_read() {
+        let image = png(4, 4, [9, 9, 9]);
+        let media = [("a.txt", b"text".as_slice()), ("b.txt", b"text".as_slice()), ("c.png", image.as_slice())];
+        let limits = Limits { pictures: 2, ..Limits::default() };
+        let (read, shown, warnings) = within(limits, &media, &["a.txt", "b.txt", "c.png"]);
+        assert_eq!((read, shown), (0, vec![]));
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].starts_with("2 pictures"), "{}", warnings[0]);
+        assert!(warnings[1].starts_with("1 picture in the Word document was left out: past the limits"), "{}", warnings[1]);
+    }
+
+    #[test]
+    fn all_pictures_share_one_limit_on_bytes() {
+        let (a, b) = (png(100, 50, [200, 0, 0]), png(100, 50, [0, 0, 200]));
+        let media = [("a.png", a.as_slice()), ("b.png", b.as_slice())];
+        // The file's bytes, and four bytes for each pixel.
+        let cost = |file: &[u8]| file.len() as u64 + 100 * 50 * 4;
+        let limits = |bytes: u64| Limits { bytes, ..Limits::default() };
+        let (read, shown, warnings) = within(limits(cost(&a) + cost(&b)), &media, &["a.png", "b.png", "a.png"]);
+        assert_eq!((read, shown, warnings), (2, vec![0, 1, 0], vec![]), "a picture shown again takes no more");
+        let (read, shown, warnings) = within(limits(cost(&a) + cost(&b) - 1), &media, &["a.png", "b.png", "a.png"]);
+        assert_eq!((read, shown), (1, vec![0, 0]), "the picture past the limit is left out");
+        assert_eq!(warnings.len(), 1);
+        let (read, _, _) = within(limits(cost(&a) - 1), &media, &["a.png"]);
+        assert_eq!(read, 0, "a small file's pixels count");
+        let (read, _, _) = within(limits(a.len() as u64 - 1), &media, &["a.png"]);
+        assert_eq!(read, 0, "and so do the file's bytes");
+    }
+
+    #[test]
+    fn each_copy_of_a_metafile_counts() {
+        let mut s = crate::Session::new();
+        s.execute("file.new", &serde_json::json!({"width": 100, "height": 100})).unwrap();
+        s.execute("shape.rectangle", &serde_json::json!({"x": 10, "y": 10, "width": 40, "height": 30})).unwrap();
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let wmf = vectorcraft_metafile::export(&s.doc().unwrap().doc, page, vectorcraft_metafile::Kind::Wmf).unwrap().bytes;
+        let zip = zip::store(&files(&[("a.wmf", &wmf)], &[])).unwrap();
+        let archive = Archive::open(&zip, 10).unwrap();
+        let picture = |crop: f64| Picture { art: 0, size: None, crop: [crop, 0.0, 0.0, 0.0], turn: 0.0, flip: (false, false) };
+        let within = |bytes: u64| Drawings::new(&archive, "word/document.xml", Limits { bytes, ..Limits::default() }, "file.place").unwrap();
+        let mut d = within(MAX_RASTER_ALLOC);
+        assert_eq!(d.picture("a.wmf", picture(0.0)), Some(Ok(0)));
+        let once = d.spent;
+        assert!(once > wmf.len() as u64, "the art counts as well as the file");
+        assert_eq!(d.picture("a.wmf", picture(0.1)), Some(Ok(1)));
+        let twice = d.spent;
+        assert_eq!(twice, once + (once - wmf.len() as u64), "a copy counts as the art did");
+        assert_eq!((d.picture("a.wmf", picture(0.1)), d.spent), (Some(Ok(1)), twice), "the same picture is not copied again");
+        let mut d = within(twice);
+        let found = [0.0, 0.1, 0.2, 0.1].map(|crop| d.picture("a.wmf", picture(crop)));
+        assert_eq!(found, [Some(Ok(0)), Some(Ok(1)), Some(Err(LeftOut::Limit)), Some(Ok(1))]);
+        let mut d = within(once - 1);
+        assert_eq!(d.picture("a.wmf", picture(0.0)), Some(Err(LeftOut::Limit)));
+        assert!(d.no_metafiles, "no other metafile is read");
+        assert_eq!(d.spent, wmf.len() as u64, "the rest of the limit is left for images");
+    }
+
+    #[test]
+    fn a_damaged_part_takes_only_its_size() {
+        let (bad, good) = (png(30, 30, [1, 2, 3]), png(100, 50, [200, 0, 0]));
+        let mut package = zip::store(&files(&[("a.png", &bad), ("b.png", &good)], &["a.png", "b.png"])).unwrap();
+        // The last byte of the first picture's file, which its CRC covers.
+        let at = package.windows(bad.len()).position(|w| w == bad).unwrap() + bad.len() - 1;
+        package[at] ^= 1;
+        let bytes = (bad.len() + good.len()) as u64 + 100 * 50 * 4;
+        let (read, shown, warnings) = placed(&package, Limits { bytes, ..Limits::default() });
+        assert_eq!((read, shown), (1, vec![0]), "the other picture is within the limit");
+        assert_eq!(warnings, ["1 picture in the Word document was left out: missing from the document or damaged"]);
+    }
+
+    /// An image whose pixels can't be read takes only its file's size, until what is given back for
+    /// such images reaches the limit.
+    #[test]
+    fn a_damaged_image_gives_its_pixels_back() {
+        let good = png(100, 50, [200, 0, 0]);
+        let mut bad = good.clone();
+        // The header of the compressed pixels.
+        let at = bad.windows(4).position(|w| w == b"IDAT").unwrap() + 4;
+        bad[at..at + 2].copy_from_slice(&[0xFF, 0xFF]);
+        let pixels = 100 * 50 * 4;
+        let media = [("a.png", bad.as_slice()), ("b.png", bad.as_slice()), ("c.png", good.as_slice())];
+        let bytes = bad.len() as u64 + good.len() as u64 + pixels;
+        let (read, shown, warnings) = within(Limits { bytes, ..Limits::default() }, &media, &["a.png", "c.png"]);
+        assert_eq!((read, shown), (1, vec![0]), "the picture after it is within the limit");
+        assert_eq!(warnings, ["1 picture in the Word document was left out: missing from the document or damaged"]);
+        // Two damaged images hold more pixels than the limit, so those of the second are not given back.
+        let bytes = 2 * bad.len() as u64 + good.len() as u64 + pixels;
+        assert!(bytes < 2 * pixels);
+        let (read, _, warnings) = within(Limits { bytes, ..Limits::default() }, &media, &["a.png", "b.png", "c.png"]);
+        assert_eq!(read, 0);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(warnings[0], "2 pictures in the Word document were left out: missing from the document or damaged");
+        assert!(warnings[1].contains("past the limits"), "{}", warnings[1]);
+    }
+
+    #[test]
+    fn a_part_larger_than_it_says_is_damaged() {
+        let (bomb, good) = (vec![0; 1 << 20], png(100, 50, [200, 0, 0]));
+        let mut package = zip::deflate(&files(&[("a.png", &bomb), ("b.png", &good)], &["a.png", "b.png"]), (0, 0), || false).unwrap();
+        // Its size in its central directory record, 22 bytes before its name.
+        let name = b"word/a.png";
+        let at = package.windows(name.len()).rposition(|w| w == name).unwrap() - 22;
+        assert_eq!(package[at..at + 4], (1_u32 << 20).to_le_bytes());
+        package[at..at + 4].copy_from_slice(&100_u32.to_le_bytes());
+        let bytes = 100 + good.len() as u64 + 100 * 50 * 4;
+        let (read, shown, warnings) = placed(&package, Limits { bytes, ..Limits::default() });
+        assert_eq!((read, shown), (1, vec![0]));
+        assert_eq!(warnings, ["1 picture in the Word document was left out: missing from the document or damaged"]);
+    }
+
+    /// Each orientation is undone: the corner that shows the first stored pixel goes to the top left,
+    /// and the corner of the last pixel of the first stored row to the top right.
+    #[test]
+    fn a_turned_photo_goes_back_to_how_it_is_stored() {
+        let (w, h) = (30.0, 20.0);
+        let corners = [
+            (1, (0.0, 0.0), (w, 0.0)),
+            (2, (w, 0.0), (0.0, 0.0)),
+            (3, (w, h), (0.0, h)),
+            (4, (0.0, h), (w, h)),
+            (5, (0.0, 0.0), (0.0, h)),
+            (6, (w, 0.0), (w, h)),
+            (7, (w, h), (w, 0.0)),
+            (8, (0.0, h), (0.0, 0.0)),
+        ];
+        for (orientation, first, row_end) in corners {
+            let xf = unturned(orientation, w, h);
+            let width = if orientation >= 5 { h } else { w };
+            let point = |(x, y): (f64, f64)| xf * craft_geom::Point::new(x, y);
+            assert_eq!(point(first), craft_geom::Point::ORIGIN, "orientation {orientation}");
+            assert_eq!(point(row_end), craft_geom::Point::new(width, 0.0), "orientation {orientation}");
+        }
+    }
+
+    #[test]
+    fn lengths_and_fractions_read_their_units() {
+        let ext = |cx: &str| El { name: "a:ext".into(), attrs: vec![("cx".into(), cx.into())], children: vec![] };
+        assert_eq!(emu(&ext("914400"), "cx"), Some(72.0));
+        assert_eq!(emu(&ext("1in"), "cx"), Some(72.0));
+        assert_eq!((emu(&ext("wide"), "cx"), emu(&ext("1"), "cy")), (None, None));
+        assert_eq!((percentage("25000"), percentage("25%"), percentage("-50000")), (Some(0.25), Some(0.25), Some(-0.5)));
+        assert_eq!((percentage("1e999"), percentage("")), (None, None));
+        assert_eq!(
+            (vml_length("96px", 2.0), vml_length("96", 0.75), vml_length("1.5in", 0.75), vml_length("10pt", 2.0)),
+            (Some(72.0), Some(72.0), Some(108.0), Some(10.0))
+        );
+        assert_eq!((vml_length("auto", 0.75), vml_length("2em", 0.75)), (None, None));
+        assert_eq!((vml_fraction("16384f"), vml_fraction(".25"), vml_fraction("25%"), vml_fraction("f")), (Some(0.25), Some(0.25), Some(0.25), None));
+    }
+}

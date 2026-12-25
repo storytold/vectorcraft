@@ -1069,6 +1069,49 @@ fn for_a_queue_that_makes_the_copies_the_pdf_holds_one() {
 }
 
 #[test]
+fn a_cmyk_document_prints_its_colors_as_document_colors_says() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200, "colorMode": "cmyk"})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [id], "color": {"c": 0, "m": 0, "y": 0, "k": 100}})).unwrap();
+    // The fill as the PDF reads back, and whether the file holds an ICC profile.
+    let fill = |s: &mut Session, p: Value| {
+        let (pdf, _) = print(s, p);
+        let doc = vectorcraft_pdf::import(&pdf).unwrap();
+        let mut found = None;
+        doc.walk(|n| {
+            if let Some(Paint::Solid { color, .. }) = n.appearance.fill().map(|f| &f.paint) {
+                found = Some(*color);
+            }
+        });
+        (found.unwrap(), String::from_utf8_lossy(&pdf).contains("/ICCBased"))
+    };
+    let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    let tagged = fill(&mut s, json!({}));
+    assert_eq!(tagged, (black, true), "tagged by default");
+    assert_eq!(fill(&mut s, json!({"documentColors": "profile"})), tagged);
+    assert_eq!(fill(&mut s, json!({"documentColors": "device"})), (black, false));
+    // Appearance of Black › Printing / Exporting applies where the colors are converted.
+    let rgb = |s: &mut Session| match fill(s, json!({"documentColors": "srgb"})) {
+        (Color::Rgb { r, g, b }, false) => [r, g, b],
+        other => panic!("{other:?}"),
+    };
+    let [r, g, b] = rgb(&mut s);
+    assert!(r > 0.05 && g > 0.05 && b > 0.05, "black ink as its profile shows it: {r} {g} {b}");
+    s.execute("prefs.set", &json!({"key": "blackOutput", "value": "rich"})).unwrap();
+    assert_eq!(rgb(&mut s), [0.0; 3]);
+    for (p, says) in [
+        (json!({"documentColors": "cmyk"}), "profile, device or srgb"),
+        (json!({"documentColors": true}), "profile, device or srgb"),
+        (json!({"documentColors": "srgb", "format": "postscript"}), "documentColors is for a PDF"),
+    ] {
+        let e = s.execute("file.print", &p).unwrap_err();
+        assert!(matches!(e, EngineError::BadParams { .. }) && e.to_string().contains(says), "{p}: {e}");
+    }
+}
+
+#[test]
 fn print_preview_shows_reversed_sheets_in_actual_print_order() {
     let (mut s, _) = session();
     s.execute("artboard.new", &json!({"x": 400, "y": 0, "width": 100, "height": 200})).unwrap();

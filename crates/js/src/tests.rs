@@ -941,6 +941,7 @@ pub(crate) const FRAGMENTS: &[&str] = &[
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
+    // test-lint: allow no-assertion a fuzz test: any text may parse or not; it only must not panic
     #[test]
     fn arbitrary_text_never_panics(src in ".{0,200}") {
         let _ = parse(&src, &Options::default());
@@ -962,6 +963,7 @@ proptest! {
         }
     }
 
+    // test-lint: allow no-assertion a fuzz test: any UTF-16 may parse or not; it only must not panic
     #[test]
     fn arbitrary_utf16_never_panics(units in proptest::collection::vec(any::<u16>(), 0..120)) {
         let _ = crate::parse_utf16(&units, &Options::default());

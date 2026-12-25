@@ -16,6 +16,7 @@ use craft::ui::patterns::form_dialogs::PresetCardLook;
 use craft::ui::primitives::DrawingCursorLook;
 use craft::ui::runtime::cursor::ToolCursorSize;
 use craft::ui::runtime::drag::{self, OsFiles};
+use craft::ui::runtime::egui::style::EguiStyle;
 use craft::ui::runtime::env::{AltCodeKeys, RootEnv, Scale, ScrubDrags, WindowKey, WordsOverride, with_env};
 use craft::ui::runtime::frame::{FrameInput, FrameOutput};
 use craft::ui::runtime::toast::{self, Toast};
@@ -173,6 +174,8 @@ impl VectorcraftApp {
                 selection_descriptions: Default::default(),
                 selection_document_uid: None,
                 selection_marks: None,
+                pane_memos: Default::default(),
+                window_memos: Default::default(),
                 content_bounds: Vec::new(),
                 content_bounds_sources: Default::default(),
                 variable_rows: None,
@@ -298,6 +301,8 @@ impl VectorcraftApp {
             language_packs: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             font_downloads: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            fonts_panel: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             similar_fonts: Default::default(),
             autosave: Default::default(),
@@ -860,6 +865,8 @@ impl VectorcraftApp {
         // same way. One that installs below is followed in the frame it asks for.
         self.session.poll_plugin_art();
         crate::language_packs::tick(self, ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::panels::fonts::tick(self);
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -885,6 +892,8 @@ impl VectorcraftApp {
         // A `prefs.reset` run in this frame outside `Self::run` (a script's, say): the pass that follows draws the
         // reset rows.
         prefs_dialog::apply_prefs_resets(self);
+        // And an export preset deleted outside `Self::run` is applied nowhere.
+        panels::asset_export::drop_deleted_presets(self);
         // Interface state loaded or merged from another window this frame brings its workspace's units.
         crate::workspaces::sync_units(self);
     }
@@ -1188,6 +1197,8 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     let scaling = applied_ui_scaling(prefs.ui_scaling);
     let contrast = if theme::high_contrast(prefs) { ContrastChoice::High } else { ContrastChoice::Standard };
     let mut root = RootEnv::new().theme(theme).mode(mode).accent(accent).contrast(contrast).scale(Scale::new(scaling)).tooltips(prefs.show_tool_tips);
+    // egui's own style, which scroll bars and app-drawn bodies read, follows the interface theme and not the system's.
+    root.values.set(EguiStyle::Theme);
     // Painted tool cursors grow with UI Scaling only when Scale Cursor Proportional to UI is on.
     root = root.cursor_follows_zoom(prefs.scale_cursor_with_ui);
     // The interface animates unless the system asks for reduced motion. The reader the host installs tells which.
