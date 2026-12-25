@@ -10143,6 +10143,36 @@ fn a_frame_left_out_defines_no_pattern() {
     assert!(left_out, "a limit leaves out only the frame that paints with the pattern");
 }
 
+/// A frame whose hidden pattern has a tile that no longer fits, for the objects written after the
+/// thread's first frame, is written as its outlines: nothing drawn is left out, and the thread's
+/// other frame stays type.
+#[test]
+fn a_frame_whose_tile_no_longer_fits_is_written_as_its_outlines() {
+    let (mut doc, ids) = threaded_slices(&["One story ", "in two frames"]);
+    doc.patterns = tiled_document(10.0, 10.0, &["Dots"]).patterns;
+    doc.patterns[0].art = (0..60).map(|_| Arc::new(square(&mut doc, Rect::new(0.0, 0.0, 4.0, 4.0), Color::WHITE))).collect();
+    let line = AppearanceItem::Stroke(StrokeLayer::new(solid(Color::rgb(0.9, 0.2, 0.1)), 1.5));
+    let hidden = AppearanceItem::Fill(FillLayer { visible: false, ..FillLayer::new(patterned("Dots", Affine::IDENTITY)) });
+    for (id, item) in ids.iter().zip([line, hidden]) {
+        doc.node_mut(*id).unwrap().appearance = Appearance { items: vec![item], ..Appearance::default() }.into();
+    }
+    let layer = doc.layers[0].id;
+    for _ in 0..50 {
+        let between = square(&mut doc, Rect::new(10.0, 70.0, 30.0, 90.0), SKY);
+        doc.insert(Some(layer), 1, between).unwrap();
+    }
+    let whole = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(shown(&whole.program).matches("/AI11Text :").count(), 2, "{:?}", whole.warnings);
+    // Room for the frame's outlines, and not for the 61 objects of the tile.
+    let max = crate::import::objects_read(&whole.program).unwrap() - 30;
+    let out = export_within(&doc, &opts(), max).unwrap();
+    assert_eq!(out.warnings, [writer::TYPE]);
+    let text = shown(&out.program);
+    assert!(!text.contains("%AI3_BeginPattern: "), "{text}");
+    assert_eq!(text.matches("/AI11Text :").count(), 1, "{text}");
+    crate::ai_alone(&out.program).unwrap();
+}
+
 /// A path with a gradient fill and a shadow that there is no room for leaves no style, gradient
 /// definition or warning about its gradient behind.
 #[test]
