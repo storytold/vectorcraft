@@ -4668,9 +4668,7 @@ mod tests {
         let symbols = doc.symbol_boxes();
         let flipped = |art: Node| {
             let mut grid = in_grid(art);
-            let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Grid { rows, cols, flip_cols, .. }, .. }) = &mut grid.kind else {
-                panic!("a grid")
-            };
+            let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Grid { rows, cols, flip_cols, .. }, .. }) = &mut grid.kind else { panic!("a grid") };
             (*rows, *cols, *flip_cols) = (2, 2, true);
             grid
         };
