@@ -2601,12 +2601,15 @@ fn keep_reader_anchors(obj: &mut TextObject) {
     let lay = measure(obj);
     // Each line's paragraph and how far right the line moves. A blank line or one of only spaces
     // draws nothing, so it needs no move and no indent of its own.
+    // The lines are in text order, so each one's paragraph is counted on from the line before.
+    let (mut para, mut counted) = (0, 0);
     let mut lines: Vec<(usize, f64)> = lay
         .lines
         .iter()
         .filter(|l| plain.get(l.start..l.end).is_some_and(|line| !line.chars().all(space)))
         .filter_map(|l| {
-            let para = plain.get(..l.start).map_or(0, |before| before.matches('\n').count());
+            para += plain.get(counted..l.start)?.matches('\n').count();
+            counted = l.start;
             // A line's glyphs are laid out in the order they are drawn, from the left.
             let glyphs = lay.glyphs.get(l.glyph_start..l.glyph_end)?;
             let (first, last) = (glyphs.first()?, glyphs.last()?);
