@@ -299,9 +299,10 @@ impl Writer<'_> {
         let start = self.body.len();
         let (state, gs, charges, bound, warnings) = (self.state, self.gs, self.charges(), self.bound.len(), self.warnings.len());
         let assets = self.asset_order.len();
-        let (outlined, texts) = (self.outlined, self.texts.written());
+        let (outlined, texts, typed) = (self.outlined, self.texts.written(), self.typed_definitions);
         let outer = std::mem::take(&mut self.body);
         self.hidden += 1;
+        let flat = std::mem::replace(&mut self.flat_gradients, true);
         self.blend_state();
         let opened = self.open_group("u");
         if opened {
@@ -339,13 +340,15 @@ impl Writer<'_> {
             self.line("U");
             self.line("9 () XW");
         }
+        self.flat_gradients = flat;
         // A key or a step of type written as its outlines would open as other art than the other.
         if !opened || !steps || self.outlined != outlined || self.left_out_since(charges) {
             let lines = self.body.split_off(start);
             self.give_back(charges, &lines);
             self.bound.truncate(bound);
             self.assets_back(assets);
-            self.texts.take_back(texts);
+            self.replaced_since(charges);
+            self.texts_back(texts, typed);
             // The warnings of art written as its steps again are those steps'.
             if !self.left_out_since(charges) {
                 self.warnings.truncate(warnings);

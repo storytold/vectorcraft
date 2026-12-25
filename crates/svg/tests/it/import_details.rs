@@ -457,6 +457,26 @@ fn links_set_by_rules_hide_no_deep_masks() {
     }
 }
 
+/// `<use>`s in one another are each filled with a pattern whose art takes the fill of the `<use>`
+/// around it. The tree holds the patterns in one another, past the depth cap, though neither they nor
+/// the `<use>`s are too deep alone.
+#[test]
+fn patterns_taken_as_context_paints_are_measured_in_one_another() {
+    let most = vectorcraft_svg::MAX_ELEMENT_DEPTH;
+    let file = |n: usize, fill: &str| {
+        let (open, close) = ("<g>".repeat(n), "</g>".repeat(n));
+        let art = format!("{open}<rect width='2' height='2' fill='{fill}'/>{close}");
+        let patterns: String =
+            (0..n).map(|i| format!("<pattern id='p{i}' width='4' height='4' patternUnits='userSpaceOnUse'>{art}</pattern>")).collect();
+        let uses: String = (0..n).map(|i| format!("<g id='u{i}'><use href='#u{}' fill='url(#p{i})'/></g>", i + 1)).collect();
+        svg(&format!("<defs>{patterns}{uses}<rect id='u{n}' width='9' height='9' fill='context-fill'/></defs><use href='#u0'/>"))
+    };
+    assert!(import_with_report(&file(3, "context-fill")).is_ok());
+    assert!(import_with_report(&file(most / 12, "red")).is_ok());
+    let result = import_with_report(&file(most / 12, "context-fill"));
+    assert!(matches!(result, Err(SvgError::TooDeep(cap)) if cap == most), "{:?}", result.err());
+}
+
 const SVG_NS: &str = r#"xmlns="http://www.w3.org/2000/svg""#;
 
 /// An image showing `svg`, from a base64 data URL of type `mime` (none when empty).
@@ -512,6 +532,28 @@ fn svg_images_in_svg_images_share_the_depth_cap() {
     let (d, w) = import_with_report(&svg(&image_of("image/svg+xml", &chain))).unwrap();
     assert_eq!(rects(&d), 0);
     assert!(left_out_too_deep(&w), "{w:?}");
+}
+
+/// Two markers that draw each other nest in one another once. In an SVG image they count with what
+/// is around the image.
+#[test]
+fn a_circle_of_markers_in_an_svg_image_shares_the_depth_cap() {
+    let most = vectorcraft_svg::MAX_ELEMENT_DEPTH;
+    let nest = |n: usize, inner: &str| format!("{}{inner}{}", "<g>".repeat(n), "</g>".repeat(n));
+    let line = |marker: &str| format!("<path d='M0 0h2v2' stroke='red' marker-start='url(#{marker})'/>");
+    // Marker `a` draws a line with marker `next[0]`, and marker `b` one with `next[1]`.
+    let image = |next: [&str; 2]| {
+        let marker = |id: &str, next: &str| format!("<marker id='{id}' markerWidth='4' markerHeight='4'>{}</marker>", nest(most / 4, &line(next)));
+        let art = format!("<defs>{}{}</defs>{}", marker("a", next[0]), marker("b", next[1]), line("a"));
+        image_of("image/svg+xml", &format!(r#"<svg {SVG_NS} width="20" height="10">{art}</svg>"#))
+    };
+    let left_out = |around: usize, next: [&str; 2]| {
+        let (_, w) = import_with_report(&svg(&nest(around, &image(next)))).unwrap();
+        w.iter().any(|w| w.contains("SVG images were left out"))
+    };
+    assert!(!left_out(0, ["b", "a"]), "the circle alone");
+    assert!(!left_out(most / 2, ["none", "none"]), "the markers without the circle");
+    assert!(left_out(most / 2, ["b", "a"]));
 }
 
 /// usvg reads the first text of a `<style>` alone. In an SVG image with a group that blends through, the
@@ -1160,6 +1202,28 @@ fn values_shapes_share_are_refused_past_the_limits_only() {
     assert!(matches!(err, SvgError::TooLarge(50_000_000)), "{err:?}");
     let (d, _) = import_with(&svg(&radial(4, 2000)), &ImportOptions::default()).unwrap();
     assert_eq!(rects(&d), 2000);
+}
+
+/// A long paint counts for each shape that takes it from the group around it, and the way to the
+/// element a `<tref>` names for each `<tref>`. Shapes that share a short paint import.
+#[test]
+fn long_values_and_searches_for_text_are_refused_past_the_limits_only() {
+    let refused = |body: &str| import_with(&svg(body), &ImportOptions::default()).unwrap_err();
+    let filled = |bytes: usize, shapes: usize| {
+        let shapes = r#"<rect width="60" height="60"/>"#.repeat(shapes);
+        // Padded with spaces: `format!` takes no width over 65,535.
+        format!(r#"<g fill="red{}">{shapes}</g>"#, " ".repeat(bytes - 3))
+    };
+    // 1 MiB counts as 32,768 elements read.
+    let err = refused(&filled(1 << 20, 50_000_000 / 32_768 + 1));
+    assert!(matches!(err, SvgError::TooLarge(50_000_000)), "{err:?}");
+    let (d, _) = import_with(&svg(&filled(100, 2000)), &ImportOptions::default()).unwrap();
+    assert_eq!(rects(&d), 2000);
+
+    // The title is behind 60,000 elements, which 30,000 `<tref>`s are looked for in.
+    let texts = format!("{}<title id='t'>a</title>", "<text><tref href='#t'/></text>".repeat(30_000));
+    let err = refused(&texts);
+    assert!(matches!(err, SvgError::TooLarge(50_000_000)), "{err:?}");
 }
 
 /// An SVG image in a pattern counts each time the pattern is used, and one beside it once.

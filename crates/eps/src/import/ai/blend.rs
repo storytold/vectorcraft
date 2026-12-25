@@ -310,6 +310,25 @@ impl TypedBlends {
         self.blends.iter().flat_map(|b| &b.slots).copied().collect()
     }
 
+    /// The waiting blends' own art in `doc`: for each, the group of its key objects and spine.
+    pub(crate) fn own_art<'a>(&self, doc: &'a Document) -> Vec<&'a Node> {
+        if self.blends.is_empty() {
+            return vec![];
+        }
+        let at = doc.index_paths(self.blends.iter().map(|b| b.edit));
+        at.values().filter_map(|at| doc.node_at(at)).collect()
+    }
+
+    /// The text slots of the waiting blends with a key object in `doc` that `picked` picks.
+    pub(crate) fn slots_where(&self, doc: &Document, picked: impl Fn(&Node) -> bool) -> HashSet<NodeId> {
+        let own: HashMap<NodeId, &Node> = self.own_art(doc).into_iter().map(|n| (n.id, n)).collect();
+        let is_picked = |b: &&TypedBlend| {
+            let mut parts = own.get(&b.edit).and_then(|n| n.children()).into_iter().flatten();
+            parts.any(|c| b.roles.get(&c.id).is_some_and(|(kind, _)| kind == "K") && picked(c))
+        };
+        self.blends.iter().filter(is_picked).flat_map(|b| &b.slots).copied().collect()
+    }
+
     /// Take out the blends with one of the text slots `slots` in their key objects, each of which
     /// [`Self::settle`] leaves as its drawn steps.
     pub(crate) fn take_as_drawn(&mut self, slots: &HashSet<NodeId>) -> Self {
@@ -1246,13 +1265,19 @@ fn same_shape(a: &Node, b: &Node, marks: Marks, pairs: &Cell<usize>) -> bool {
         }
         if ways && let Some(t) = t.get(j) {
             // An area under 1 square point says nothing about the way a subpath runs.
-            let (x, y) = (s.area(), t.area());
+            let (x, y) = (filled_area(s), filled_area(t));
             let known = x.abs().min(y.abs()) > 1.0;
             same_way |= known && (x < 0.0) == (y < 0.0);
             other_way |= known && (x < 0.0) != (y < 0.0);
         }
         !(same_way && other_way)
     })
+}
+
+/// The signed area that subpath `s` fills: an open one is filled as if a line closed it.
+fn filled_area(s: &SubPath) -> f64 {
+    let ends = s.anchors.last().zip(s.anchors.first()).filter(|_| !s.closed);
+    s.area() + ends.map_or(0.0, |(end, start)| 0.5 * end.p.to_vec2().cross(start.p.to_vec2()))
 }
 
 /// Take `n` from `left`; false, with `left` as it was, when it has fewer.

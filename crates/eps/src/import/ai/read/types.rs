@@ -227,6 +227,11 @@ pub(super) struct LayerAttrs {
     pub(super) template: bool,
     pub(super) dim: Option<u8>,
     pub(super) color: Option<LayerColor>,
+    /// The layer's name (`Ln`) was read and nothing else started since: a dictionary that comes
+    /// next is the layer's.
+    pub(super) named: bool,
+    /// The XML id (`AI10_ArtUID`) in the layer's dictionary.
+    pub(super) uid: Option<String>,
 }
 
 #[derive(Debug)]
@@ -494,6 +499,8 @@ pub(super) struct SymbolHead {
     /// `AI13PatternRegistrationType` in the dictionary after the art.
     pub(super) registration: Option<f64>,
     pub(super) dynamic: bool,
+    /// The base symbol and the replacements that make it a variant, by their names in the file.
+    pub(super) variant: Option<vectorcraft_doc::SymbolVariant>,
     /// The objects of its art that have an id for the instances' changes, with that id
     /// ([`super::dynamic`]).
     pub(super) parts: Vec<(NodeId, String)>,

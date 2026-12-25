@@ -529,12 +529,14 @@ pub(crate) fn clear_failed_start(app: &mut VectorcraftApp, ctx: &egui::Context) 
 
 /// Starts the run of the oldest waiting palette event when no run is going. → whether one started.
 /// A run that could not begin shows its own error: the last report is an earlier run's. The run
-/// lists the printers it may print to ([`crate::print::script_printers`]) and gets the workspaces it
-/// may change ([`crate::workspaces::for_script`]), as `script.run` does.
+/// lists the printers it may print to ([`crate::print::script_printers`]), gets the workspaces it
+/// may change ([`crate::workspaces::for_script`]) and reads the Swatches panel's selection, as
+/// `script.run` does.
 pub(crate) fn start_next(app: &mut VectorcraftApp) -> bool {
     if !can_start(app) {
         return false;
     }
+    crate::panels::swatches::remember_selection(app);
     app.session.script_printers = crate::print::script_printers(app);
     app.session.script_workspaces = Some(crate::workspaces::for_script(&app.ui));
     let started = app.session.script_palette_start();

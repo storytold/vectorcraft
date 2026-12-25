@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
-use craft_geom::Rect;
+use craft_geom::{Rect, shapes};
 use serde_json::{Value, json};
-use vectorcraft_color::Paint;
-use vectorcraft_doc::{AppearanceItem, Node, NodeKind};
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Knockout, LayerColor, Node, NodeKind};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
@@ -1897,4 +1897,297 @@ fn a_clipped_top_level_group_stays_clipped() {
     let NodeKind::Group { children, clip: false } = &placed.kind else { panic!("{:?}", placed.kind) };
     let [inner] = children.as_slice() else { panic!("one object: {children:?}") };
     assert!(matches!(&inner.kind, NodeKind::Group { children, clip: true } if children.len() == 2), "{:?}", inner.kind);
+}
+
+/// The knockout setting of an exported layer comes along when Place and `clipboard.importSvg` leave
+/// the layer out: its objects arrive in one knockout group, a clip group for a clipping layer. A
+/// hidden sublayer arrives in it as a hidden group.
+#[test]
+fn an_exported_knockout_layer_is_placed_and_pasted_as_a_knockout_group() {
+    for clip in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        if clip {
+            let unpainted = Appearance::basic(Paint::None, Paint::None, 0.0);
+            let path = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(18.0, 18.0, 82.0, 82.0)), unpainted);
+            d.insert(Some(layer), usize::MAX, path).unwrap();
+        }
+        for (inset, color) in [(10.0, Color::rgb(1.0, 0.0, 0.0)), (25.0, Color::rgb(0.0, 0.0, 1.0))] {
+            let look = Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+            let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(inset, inset, 100.0 - inset, 100.0 - inset)), look);
+            n.opacity = 0.5;
+            d.insert(Some(layer), usize::MAX, n).unwrap();
+        }
+        let mut hidden = Node::layer(d.alloc_id(), "Hidden", LayerColor::Preset(0));
+        hidden.visible = false;
+        let hidden = d.insert(Some(layer), usize::MAX, hidden).unwrap();
+        let look = Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0);
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(30.0, 30.0, 70.0, 70.0)), look);
+        d.insert(Some(hidden), usize::MAX, square).unwrap();
+        let l = Arc::make_mut(&mut d.layers[0]);
+        l.knockout = Knockout::On;
+        l.set_clips(clip);
+        let svg = vectorcraft_svg::export(&d, &vectorcraft_svg::ExportOptions { hidden_layers: true, ..Default::default() });
+        assert!(svg.contains("data-vc-knockout"), "{svg}");
+
+        let mut placed = session();
+        place(&mut placed, "glass.svg", svg.as_bytes(), json!({"link": false}));
+        let mut pasted = session();
+        let count = pasted.execute("clipboard.importSvg", &json!({"svg": svg})).unwrap()["count"].clone();
+        assert_eq!(count, 1, "{svg}");
+        pasted.execute("edit.pasteInPlace", &json!({})).unwrap();
+        for (what, s) in [("placed", &placed), ("pasted", &pasted)] {
+            let mut groups = vec![];
+            s.doc().unwrap().doc.walk(|n| {
+                if n.knockout == Knockout::On {
+                    let hidden = n.children().unwrap().iter().filter(|c| !c.visible && matches!(c.kind, NodeKind::Group { .. })).count();
+                    groups.push((matches!(n.kind, NodeKind::Group { clip: c, .. } if c == clip), n.children().unwrap().len(), hidden));
+                }
+            });
+            assert_eq!(groups, [(true, if clip { 4 } else { 3 }, 1)], "{what}, clip {clip}: {svg}");
+        }
+    }
+}
+
+/// Guides and template sublayers stay out of the group that takes the place of a knockout layer, as
+/// they do for other layers: an SVG saved with its editing data brings them back.
+#[test]
+fn a_placed_knockout_layer_leaves_its_guides_and_template_sublayers_out() {
+    let mut d = Document::new(100.0, 100.0);
+    let layer = d.layers[0].id;
+    let square = |d: &mut Document, inset: f64| {
+        let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(inset, inset, 100.0 - inset, 100.0 - inset)), look)
+    };
+    let sublayer = Node::layer(d.alloc_id(), "Sublayer", LayerColor::Preset(0));
+    let mut template = Node::layer(d.alloc_id(), "Template", LayerColor::Preset(0));
+    if let NodeKind::Layer { template, .. } = &mut template.kind {
+        *template = true;
+    }
+    let sublayer = d.insert(Some(layer), usize::MAX, sublayer).unwrap();
+    let template = d.insert(Some(layer), usize::MAX, template).unwrap();
+    for (parent, inset) in [(layer, 10.0), (sublayer, 25.0), (template, 5.0)] {
+        let art = square(&mut d, inset);
+        d.insert(Some(parent), 0, art).unwrap();
+    }
+    for parent in [layer, sublayer] {
+        let mut made = square(&mut d, 40.0);
+        if let NodeKind::Path { guide, .. } = &mut made.kind {
+            *guide = true;
+        }
+        d.insert(Some(parent), usize::MAX, made).unwrap();
+    }
+    Arc::make_mut(&mut d.layers[0]).knockout = Knockout::On;
+    let native = vectorcraft_format::save(&d, false);
+    let opts = vectorcraft_svg::ExportOptions { preserve_editing: true, ..Default::default() };
+    let svg = vectorcraft_svg::export_full(&d, &opts, Some(&native)).svg;
+
+    let mut s = session();
+    place(&mut s, "sketch.svg", svg.as_bytes(), json!({"link": false}));
+    let (mut groups, mut paths, mut guides) = (vec![], 0, 0);
+    s.doc().unwrap().doc.walk(|n| {
+        if n.knockout == Knockout::On {
+            groups.push(n.children().unwrap().len());
+        }
+        paths += usize::from(matches!(n.kind, NodeKind::Path { guide: false, .. }));
+        guides += usize::from(n.is_guide());
+    });
+    assert_eq!(groups, [2], "the square and the group of the sublayer: {svg}");
+    assert_eq!((paths, guides), (2, 0), "{svg}");
+}
+
+/// The group that takes the place of a knockout layer adds a level: art that was as deep as a
+/// document allows is merged to fit, with a warning, so that it can still be pasted.
+/// `clipboard.importSvg` lists the warning.
+#[test]
+fn grouping_a_knockout_layer_keeps_its_art_within_the_depth_limit() {
+    let mut d = Document::new(100.0, 100.0);
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), Appearance::default());
+    for _ in 0..vectorcraft_doc::MAX_DEPTH - 2 {
+        art = Node::group(d.alloc_id(), vec![art.into()]);
+    }
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, art).unwrap();
+    Arc::make_mut(&mut d.layers[0]).knockout = Knockout::On;
+    assert!(!d.too_deep(None), "as deep as allowed");
+    let native = vectorcraft_format::save(&d, false);
+    let opts = vectorcraft_svg::ExportOptions { preserve_editing: true, ..Default::default() };
+    let svg = vectorcraft_svg::export_full(&d, &opts, Some(&native)).svg;
+    let mut warnings = vec![];
+    crate::cmd::place::group_knockout_layers(&mut d, false, &mut warnings);
+    assert!(!d.too_deep(None));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let [group] = d.layers[0].children().unwrap().as_slice() else { panic!("one group") };
+    assert!(matches!(group.kind, NodeKind::Group { clip: false, .. }) && group.knockout == Knockout::On, "{group:?}");
+
+    let loaded = session().execute("clipboard.importSvg", &json!({"svg": svg})).unwrap();
+    assert_eq!(loaded, json!({"count": 1, "warnings": warnings}));
+}
+
+/// The objects of a layer arrive without the layer's lock, and pasting takes those of hidden layers
+/// too, visible: so does the group that takes the place of a knockout layer. Place leaves a hidden
+/// layer out, so its objects stay as they are.
+#[test]
+fn the_group_of_a_hidden_or_locked_knockout_layer_arrives_as_other_objects_do() {
+    for (visible, placed, grouped) in [(true, true, true), (true, false, true), (false, true, false), (false, false, true)] {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        for inset in [10.0, 25.0] {
+            let path = shapes::rectangle(Rect::new(inset, inset, 100.0 - inset, 100.0 - inset));
+            let n = Node::path(d.alloc_id(), path, Appearance::default());
+            d.insert(Some(layer), usize::MAX, n).unwrap();
+        }
+        let l = Arc::make_mut(&mut d.layers[0]);
+        (l.knockout, l.visible, l.locked) = (Knockout::On, visible, true);
+        crate::cmd::place::group_knockout_layers(&mut d, placed, &mut vec![]);
+        let art: Vec<_> = d.layers[0].children().unwrap().iter().map(|n| (n.knockout, n.visible, n.locked)).collect();
+        let want = if grouped { vec![(Knockout::On, true, false)] } else { vec![(Knockout::Neutral, true, false); 2] };
+        assert_eq!(art, want, "visible {visible}, placed {placed}");
+    }
+}
+
+/// Place puts the group that takes the place of a knockout layer in one more group: art one level
+/// short of the depth limit, which would then be past it, is merged with a warning, not refused.
+#[test]
+fn a_knockout_layer_nested_near_the_depth_limit_is_placed() {
+    let mut d = Document::new(100.0, 100.0);
+    let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), look);
+    for _ in 0..vectorcraft_doc::MAX_DEPTH - 3 {
+        art = Node::group(d.alloc_id(), vec![art.into()]);
+    }
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, art).unwrap();
+    Arc::make_mut(&mut d.layers[0]).knockout = Knockout::On;
+    let native = vectorcraft_format::save(&d, false);
+    let opts = vectorcraft_svg::ExportOptions { preserve_editing: true, ..Default::default() };
+    let svg = vectorcraft_svg::export_full(&d, &opts, Some(&native)).svg;
+
+    let mut s = session();
+    let placed = s.execute("file.place", &file("deep.svg", svg.as_bytes())).unwrap();
+    let warnings = placed["warnings"].as_array().unwrap();
+    assert_eq!(warnings.iter().filter(|w| **w == json!(vectorcraft_doc::depth::merged_note())).count(), 1, "{warnings:?}");
+    let doc = &s.doc().unwrap().doc;
+    let (mut knockouts, mut paths) = (0, 0);
+    doc.walk(|n| {
+        knockouts += usize::from(n.knockout == Knockout::On);
+        paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+    });
+    assert_eq!((doc.too_deep(None), knockouts, paths), (false, 1, 1));
+}
+
+/// A session with a rectangle in a group, both by id.
+fn session_with_a_group() -> (Session, Value, Value) {
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    let group = top_children(&s)[0].clone();
+    let square = group.children().unwrap()[0].id;
+    (s, json!(group.id.0), json!(square.0))
+}
+
+/// Art that fits at the top level is one level deeper in a group, isolated or holding the object
+/// Replace swaps: it is merged there with a warning, not refused.
+#[test]
+fn a_knockout_layer_is_placed_in_a_group_within_the_depth_limit() {
+    let mut d = Document::new(100.0, 100.0);
+    let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), look);
+    for _ in 0..vectorcraft_doc::MAX_DEPTH - 4 {
+        art = Node::group(d.alloc_id(), vec![art.into()]);
+    }
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, art).unwrap();
+    Arc::make_mut(&mut d.layers[0]).knockout = Knockout::On;
+    let native = vectorcraft_format::save(&d, false);
+    let opts = vectorcraft_svg::ExportOptions { preserve_editing: true, ..Default::default() };
+    let svg = vectorcraft_svg::export_full(&d, &opts, Some(&native)).svg;
+
+    for (how, merged) in [("top level", 0), ("isolated", 1), ("replace", 1)] {
+        let (mut s, group, square) = session_with_a_group();
+        let extra = match how {
+            "top level" => json!({}),
+            "isolated" => {
+                s.execute("object.isolate", &json!({"id": group})).unwrap();
+                json!({})
+            }
+            _ => {
+                s.execute("select.set", &json!({"ids": [square]})).unwrap();
+                json!({"replace": true})
+            }
+        };
+        let placed = place(&mut s, "deep.svg", svg.as_bytes(), extra);
+        let warnings = placed["warnings"].as_array().unwrap();
+        assert_eq!(warnings.iter().filter(|w| **w == json!(vectorcraft_doc::depth::merged_note())).count(), merged, "{how}: {warnings:?}");
+        let art = node(&s, &placed["ids"][0]);
+        let (mut knockouts, mut paths) = (0, 0);
+        art.walk(&mut |n| {
+            knockouts += usize::from(n.knockout == Knockout::On);
+            paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+        });
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!((doc.too_deep(None), knockouts, paths), (false, 1, 1), "{how}");
+        assert_eq!(doc.ancestry(art.id).unwrap().len(), 2 + merged, "{how}");
+    }
+}
+
+/// The group that takes the place of a knockout layer, the group Place makes and the group it goes
+/// into count for how deep the art of a symbol draws: an instance too deep there is left out with a
+/// warning, and the rest is placed. With nothing else in the art, Place fails and changes nothing.
+#[test]
+fn a_symbol_a_placed_knockout_layer_draws_too_deep_is_left_out() {
+    use vectorcraft_doc::{MAX_DEPTH, Symbol, depth};
+    // In the file the instance is 2 deep, placed at the top level 4 and in a group 5.
+    for (height, in_group, kept, alone) in
+        [(124, false, 1, false), (125, false, 0, false), (123, true, 1, false), (124, true, 0, false), (125, false, 0, true), (124, true, 0, true)]
+    {
+        let mut d = Document::new(100.0, 100.0);
+        let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        let path = |d: &mut Document| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), look.clone());
+        let instance =
+            |d: &mut Document, i: usize| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: format!("s{i}"), xf: Default::default() });
+        // Four symbols, each holding the next: three 31 deep and the last as deep as is left.
+        for i in 0..4 {
+            let (mut art, groups) = if i < 3 { (instance(&mut d, i + 1), 30) } else { (path(&mut d), height - 3 * 31 - 1) };
+            assert!(groups < MAX_DEPTH);
+            for _ in 0..groups {
+                art = Node::group(d.alloc_id(), vec![art.into()]);
+            }
+            d.symbols.push(Symbol { name: format!("s{i}"), art: art.into(), dynamic: false });
+        }
+        let layer = d.layers[0].id;
+        if !alone {
+            let square = path(&mut d);
+            d.insert(Some(layer), usize::MAX, square).unwrap();
+        }
+        let top = instance(&mut d, 0);
+        d.insert(Some(layer), usize::MAX, top).unwrap();
+        Arc::make_mut(&mut d.layers[0]).knockout = Knockout::On;
+        assert!(!d.too_deep(None), "the file is within the limit");
+        let native = vectorcraft_format::save(&d, false);
+        let opts = vectorcraft_svg::ExportOptions { preserve_editing: true, ..Default::default() };
+        let svg = vectorcraft_svg::export_full(&d, &opts, Some(&native)).svg;
+
+        let (mut s, group, _) = session_with_a_group();
+        if in_group {
+            s.execute("object.isolate", &json!({"id": group})).unwrap();
+        }
+        if alone {
+            let before = Arc::clone(&s.doc().unwrap().doc);
+            let error = s.execute("file.place", &file("symbols.svg", svg.as_bytes())).unwrap_err();
+            assert!(Arc::ptr_eq(&before, &s.doc().unwrap().doc), "{error}");
+            continue;
+        }
+        let placed = place(&mut s, "symbols.svg", svg.as_bytes(), json!({}));
+        let what = format!("{height} deep, in a group: {in_group}: {}", placed["warnings"]);
+        let warned = placed["warnings"].as_array().unwrap().iter().filter(|w| **w == json!(depth::symbols_note())).count();
+        let (mut paths, mut instances) = (0, 0);
+        node(&s, &placed["ids"][0]).walk(&mut |n| {
+            paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+            instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. }));
+        });
+        assert_eq!((warned, paths, instances), (1 - kept, 1, kept), "{what}");
+        assert!(!s.doc().unwrap().doc.too_deep(None), "{what}");
+    }
 }
