@@ -18210,11 +18210,11 @@ The title a file gave is File Info's alone: the document's name, which is what i
 what Save As and the default export names start from, stays the file's name with its extension (`box.svg`), or the
 title a native file holds. File Info's `title` is the one the file gave, else the document's name. It is saved with the
 document (a native file, and the editing data of an SVG, PDF, `.ai` or EPS that carries it), and the files an export
-writes carry it (PDF `Title`, the XMP `dc:title` of PDF, JPEG, TIFF and WebP, SVG `<title>` and Dublin Core, PNG text,
+writes carry it (PDF `Title`, the XMP `dc:title` of PDF, JPEG, TIFF, WebP and PSD, SVG `<title>` and Dublin Core, PNG text,
 EPS and `.ai` `%%Title`), where the document has one.
-JPEG, TIFF and WebP exports store File Info as an XMP packet: the title, author, author title, description, keywords,
-rating, and copyright status, notice and URL, each where it is set. The packet has no dates, and a blank or
-`Untitled-N` title is left out of it. `document.export` gives a document that has a file and only such a title the
+JPEG, TIFF, WebP and PSD exports store File Info as an XMP packet (a PSD in image resource 1060): the title,
+author, author title, description, keywords, rating, and copyright status, notice and URL, each where it is set. The
+packet has no dates, and a blank or `Untitled-N` title is left out of it. `document.export` gives a document that has a file and only such a title the
 file's name without its extension as its title, so the packet holds that name unless it is an `Untitled-N` name too. An
 export with none of these fields gives a file without a packet. A JPEG has room for a packet of 65,504 bytes: a longer
 one is left out, and the reply's `warnings` say it was.
