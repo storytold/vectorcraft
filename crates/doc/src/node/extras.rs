@@ -75,6 +75,9 @@ pub struct ImageMarks {
     pub draws: usize,
     /// How many placed images the object is in.
     pub images: usize,
+    /// How many of [`Self::images`] are around the symbol instance that the object is in the art of
+    /// ([`crate::symbol_overrides::dynamic_art`]).
+    pub symbol_images: usize,
     /// The indices, in order, of the Transform effects of the object that move the art a later
     /// Rasterize effect makes its image of, not the image of an earlier one.
     pub moves_art: Vec<usize>,
@@ -85,7 +88,7 @@ pub struct ImageMarks {
 
 impl Default for ImageMarks {
     fn default() -> Self {
-        Self { draws: 1, images: 0, moves_art: Vec::new(), items_stay: false }
+        Self { draws: 1, images: 0, symbol_images: 0, moves_art: Vec::new(), items_stay: false }
     }
 }
 

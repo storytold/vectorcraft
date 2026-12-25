@@ -601,17 +601,38 @@ fn params_in_a_file_do_not_change_an_exported_image() {
     }
 }
 
-/// PDF export and Expand Appearance keep the image that Rasterize makes of type or an image when a
-/// Transform effect follows it, and place it where the canvas draws it: turned about the center of
-/// the art.
+/// PDF export, SVG export and Expand Appearance keep the image that Rasterize makes of type, an image
+/// or a symbol instance when a Transform effect follows it, and place it where the canvas draws it:
+/// turned about the center of the art.
 #[test]
-fn a_rasterized_letter_or_image_exports_and_expands_turned_by_the_transform_after_it() {
+fn a_rasterized_letter_image_or_instance_exports_and_expands_turned_by_the_transform_after_it() {
     let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "white", "addAround": 2});
-    // A letter, or an image of 5 × 5 pixels in colors of their own, 24 pt wide, with a Rasterize effect.
-    let made = |letter: bool| {
+    // A letter, an image of 5 × 5 pixels in colors of their own, or an instance of a symbol of two
+    // rectangles, the last two 24 pt wide, with a Rasterize effect.
+    let made = |kind: &str| {
         let mut s = session();
-        let n = if letter {
+        let n = if kind == "letter" {
             id(&s.execute("text.create", &json!({"x": 50, "y": 100, "text": "R", "size": 40})).unwrap())
+        } else if kind == "instance" {
+            let mut made = NodeId(0);
+            s.edit("Place", |d, _| {
+                let mut part = |w: f64, h: f64, color| {
+                    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, w, h));
+                    let paint = vectorcraft_doc::Appearance::basic(color, vectorcraft_color::Paint::None, 0.0);
+                    std::sync::Arc::new(vectorcraft_doc::Node::path(d.alloc_id(), path, paint))
+                };
+                let solid = |r, g, b| vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(r, g, b));
+                let members = vec![part(12.0, 12.0, solid(1.0, 0.0, 0.0)), part(5.0, 8.0, solid(0.0, 0.0, 1.0))];
+                let art = std::sync::Arc::new(vectorcraft_doc::Node::group(d.alloc_id(), members));
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art });
+                let xf = craft_geom::Affine::translate((50.0, 60.0)) * craft_geom::Affine::scale(2.0);
+                made = d.alloc_id();
+                let layer = d.layers[0].id;
+                d.insert(Some(layer), 0, vectorcraft_doc::Node::new(made, NodeKind::SymbolInstance { symbol: "Mark".into(), xf })).unwrap();
+                Ok(())
+            })
+            .unwrap();
+            made
         } else {
             let mut png = vec![];
             image::RgbImage::from_fn(5, 5, |x, y| image::Rgb([x as u8 * 50, y as u8 * 50, 90]))
@@ -635,30 +656,32 @@ fn a_rasterized_letter_or_image_exports_and_expands_turned_by_the_transform_afte
         s.execute("effect.apply", &json!({"effect": "rasterize", "params": raster, "ids": [n.0]})).unwrap();
         (s, n)
     };
-    for letter in [true, false] {
-        let (s, _) = made(letter);
+    for kind in ["letter", "image", "instance"] {
+        let (s, _) = made(kind);
         let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).unwrap();
         let (w, h, xf, png, _) = rasterized(&flat, &flat.layers[0].children().unwrap()[0]);
-        assert!(w > 20 && h > 20, "letter: {letter}, {w} × {h}");
+        assert!(w > 20 && h > 20, "{kind}, {w} × {h}");
 
-        let (mut s, n) = made(letter);
+        let (mut s, n) = made(kind);
         s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"rotate": 30}, "ids": [n.0]})).unwrap();
         let d = s.doc().unwrap().doc.clone();
         let (_, maps) = vectorcraft_render::rasterize_stage(&d, d.node(n).unwrap()).expect("the canvas moves the image");
         let [map] = maps[..] else { panic!("one place: {maps:?}") };
         let turn = craft_geom::Affine::rotate(-30f64.to_radians());
         let off = map.as_coeffs()[..4].iter().zip(&turn.as_coeffs()[..4]).filter(|(a, b)| (*a - *b).abs() > 1e-9).count();
-        assert_eq!(off, 0, "letter: {letter}, a turn by 30 degrees: {map:?}");
+        assert_eq!(off, 0, "{kind}, a turn by 30 degrees: {map:?}");
         let check = |d: &Document, n: &vectorcraft_doc::Node, what: &str| {
             let (w2, h2, xf2, png2, _) = rasterized(d, n);
-            assert_eq!((w2, h2), (w, h), "letter: {letter}, {what}");
-            assert!(png2 == png, "letter: {letter}, {what}: the same pixels");
+            assert_eq!((w2, h2), (w, h), "{kind}, {what}");
+            assert!(png2 == png, "{kind}, {what}: the same pixels");
             let want = map * xf;
             let off = xf2.as_coeffs().iter().zip(&want.as_coeffs()).filter(|(a, b)| (*a - *b).abs() > 1e-6).count();
-            assert_eq!(off, 0, "letter: {letter}, {what}: {xf2:?} {want:?}");
+            assert_eq!(off, 0, "{kind}, {what}: {xf2:?} {want:?}");
         };
         let flat = crate::flatten_raster_effects(&d).unwrap();
         check(&flat, &flat.layers[0].children().unwrap()[0], "PDF export");
+        let flat = crate::cmd::rasterfx::flatten_pixel_effects(&d).unwrap();
+        check(&flat, &flat.layers[0].children().unwrap()[0], "SVG export");
         s.execute("effect.expandAppearance", &json!({"ids": [n.0]})).unwrap();
         let d = &s.doc().unwrap().doc;
         check(d, d.node(n).unwrap(), "Expand Appearance");

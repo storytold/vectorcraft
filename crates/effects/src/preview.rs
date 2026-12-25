@@ -72,8 +72,8 @@ use crate::{
     copies_carry_raster, crop_marks_art, evaluate_container, expanded_live_group, expanded_live_group_charged, finish_solids, has_adjustment,
     has_container_appearance, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster, has_item_geometry, has_pathfinder,
     has_revolve, has_solid, has_transform_art, is_pathfinder, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints,
-    placed_image_group, raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in, solids_may_carry_raster,
-    stage_maps, staged, without_clipped_raster,
+    placed_image_group, places_art_images, raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in,
+    solids_may_carry_raster, stage_maps, staged, without_clipped_raster,
 };
 
 /// Most symbol instances in one object whose art [`Drawn`] measures with geometry or 3D effects
@@ -1627,7 +1627,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             return self.paint_solids(n, &solids, &around, a, whole);
         }
         // Raster effects after the Transform effects that place a Rasterize image paint around it.
-        let art = matches!(n.kind, NodeKind::Text(_) | NodeKind::Image(_));
+        let art = places_art_images(n);
         if (leaf || art)
             && let Some(group) = self.placed_group(n)
         {
@@ -1635,7 +1635,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             return self.placing(&group, || self.paint(&group, a, &mut || measure(&group), &measure, true));
         }
         // The image is of the art before those Transform effects, which make no copies of the fills and
-        // strokes of an image.
+        // strokes of an image, nor of the art of a symbol instance.
         if art && let Some(placed) = self.staged_paint(n, a) {
             return Painted { bounds: placed, raster: true };
         }
@@ -1913,6 +1913,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             && !vectorcraft_doc::symbol_overrides::scales_art_strokes(n)
             && !self.symbol_draws(symbol, false)
             && !self.art_paints_on_page(symbol)
+            && !self.symbols.measure_art(symbol, |art| vectorcraft_doc::symbol_overrides::counts_images(art, n)).unwrap_or(false)
     }
 
     /// The art of symbol instance `n` as it is drawn before the instance's own raster stack, with
@@ -2474,7 +2475,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         crate::clip_outline(art.as_deref().unwrap_or(n)).map(|(g, _)| g)
     }
 
-    /// The contours, for measuring, of what raster effects on `n`, a path, type or an image, clip to
+    /// The contours, for measuring, of what raster effects on `n`, a path, type, an image or a symbol instance, clip to
     /// when a Rasterize effect drew it as an image ([`Self::image_places`]). Places that overlap can
     /// cancel each other out in it, which leaves its bounds as they are.
     fn image_outline(&self, n: &Node) -> Option<BezPath> {
@@ -2483,7 +2484,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
     }
 
     /// The outline, with its fill rule, of the image that a Rasterize effect made of `n`, a path,
-    /// type or an image, and the places it is drawn in: the box of an image on white, else the outline
+    /// type, an image or a symbol instance, and the places it is drawn in: the box of an image on white, else the outline
     /// of the art in the image, in every place the Transform effects after it put the image. `None`
     /// when no Rasterize effect on white is listed and no Transform effect moves the image.
     fn image_places(&self, n: &Node) -> Option<((BezPath, FillRule), Vec<Affine>)> {
@@ -2531,8 +2532,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
         Some(self.placing(node, || maps.iter().filter_map(place).reduce(|x, y| x.union(y))))
     }
 
-    /// A path, type or an image whose own Rasterize effect is followed by Transform effects that move
-    /// or copy its image ([`rasterize_stage`]), with those Transform effects hidden, and the maps that
+    /// A path, type, an image or a symbol instance whose own Rasterize effect is followed by Transform
+    /// effects that move or copy its image ([`rasterize_stage`]), with those Transform effects hidden, and the maps that
     /// place the image. `None` for any other object, and for one the renderer draws through other art
     /// (with a 3D effect, Crop Marks, Vector Halftone or a color adjustment), which makes one image of
     /// that art after its Transform effects.
@@ -2710,7 +2711,10 @@ impl<'s, 'd> Drawn<'s, 'd> {
     fn shown_symbol_art(&self, n: &Node) -> Option<Arc<Node>> {
         let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
         let art = self.symbols.measure_art(symbol, Arc::clone)?;
-        if n.extras().symbol_overrides.is_empty() && !vectorcraft_doc::symbol_overrides::scales_art_strokes(n) {
+        if n.extras().symbol_overrides.is_empty()
+            && !vectorcraft_doc::symbol_overrides::scales_art_strokes(n)
+            && !vectorcraft_doc::symbol_overrides::counts_images(&art, n)
+        {
             return Some(vectorcraft_doc::symbol_overrides::root_shown(&art));
         }
         Some(Arc::new(vectorcraft_doc::symbol_overrides::dynamic_art(&art, n)))

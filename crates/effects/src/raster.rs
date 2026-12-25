@@ -1088,21 +1088,36 @@ pub(crate) fn image_draws(effects: &[Effect], moves_art: &[usize], seed: u64) ->
 /// effects and moves with them, its pixel grid and room around the art included, with what the
 /// raster effects between the two paint; each copy, and each copy of a copy, carries the same image
 /// ([`stage_maps`]). `None` when there is no such Transform effect, when another visible effect is
-/// listed after them ([`placed_image_end`]), or when their copies pass that limit.
+/// listed after them ([`placed_image_end`]), when their copies pass that limit, or when `n` is in the
+/// art of a symbol instance that images are placed of and passes the limits with those images.
 pub fn rasterize_stage(n: &Node) -> Option<Vec<usize>> {
-    last_image_run(&n.appearance.effects, moves_art(n), n.id.0).and_then(|run| run.tail.is_empty().then_some(run.at))
+    let run = last_image_run(&n.appearance.effects, moves_art(n), n.id.0)?;
+    (run.tail.is_empty() && fits_in_symbols(n)).then_some(run.at)
+}
+
+/// Do the images that the effects of `n` place fit in the limits with those around the symbol
+/// instances whose art `n` is in ([`ImageMarks::symbol_images`]), [`MAX_IMAGE_DRAWS`] and
+/// [`MAX_IMAGE_DEPTH`]? Past them the Transform effects move the art of the image. An object that no
+/// such image is around is within them: its own list was counted as a whole ([`ImageDraws::fit`]).
+fn fits_in_symbols(n: &Node) -> bool {
+    let Some(marks) = n.extras().image_marks.as_ref().filter(|marks| marks.symbol_images > 0) else { return true };
+    image_draws(&n.appearance.effects, moves_art(n), n.id.0).is_none_or(|(draws, inside)| {
+        draws.saturating_mul(marks.draws.max(1)) <= MAX_IMAGE_DRAWS && marks.symbol_images.saturating_add(inside) <= MAX_IMAGE_DEPTH
+    })
 }
 
 /// Where the effects of `n` split when raster effects are listed after the Transform effects that move
 /// the image of a Rasterize effect ([`rasterize_stage`]): the index after the last of those Transform
 /// effects. The effects before it place the image, and the raster effects from it on paint around
 /// what they place ([`crate::placed_image_group`]). `None` when no raster effect is listed after
-/// them, and past [`MAX_IMAGE_DRAWS`]. Also `None` when any other effect is: a geometry effect
+/// them, and past [`MAX_IMAGE_DRAWS`], the images around a symbol instance that `n` is in the art of
+/// counted. Also `None` when any other effect is: a geometry effect
 /// listed there reshapes the art, not its pixels, so the image is made of the reshaped art, as when
 /// no Transform effect is listed between the Rasterize effect and that one.
 pub(crate) fn placed_image_end(n: &Node) -> Option<usize> {
     let ImageRun { at, tail, .. } = last_image_run(&n.appearance.effects, moves_art(n), n.id.0)?;
-    (!tail.is_empty() && tail.iter().all(|s| matches!(s, ImageStep::Paint | ImageStep::Image))).then(|| at.last().map(|i| i + 1)).flatten()
+    let paints = !tail.is_empty() && tail.iter().all(|s| matches!(s, ImageStep::Paint | ImageStep::Image));
+    (paints && fits_in_symbols(n)).then(|| at.last().map(|i| i + 1)).flatten()
 }
 
 /// The renderer draws at most this many of an object's Rasterize effects, the last ones.

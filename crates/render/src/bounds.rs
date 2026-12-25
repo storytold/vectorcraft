@@ -417,8 +417,8 @@ pub fn drawn_bounds_with_brush_art(doc: &Document, n: &Node) -> Option<Rect> {
     as_drawn(doc, n, |symbols, n| craft_geom::union_opt(drawn_bounds_with(symbols, n), fx::brush_art_bounds(symbols, n)))
 }
 
-/// For a path, compound path, type or image whose own Rasterize effect is followed by Transform
-/// effects that move or copy the art ([`crate::effects::rasterize_stage`]): `n` with those Transform
+/// For a path, compound path, type, image or symbol instance whose own Rasterize effect is followed by
+/// Transform effects that move or copy the art ([`crate::effects::rasterize_stage`]): `n` with those Transform
 /// effects hidden, which the image is made of, and the maps they place the image by, the lowest
 /// first (one per copy, the original's last). The canvas draws the image on its own pixel grid and
 /// places it, and the room around the art, through each map. `None` for other objects.

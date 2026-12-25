@@ -4239,22 +4239,33 @@ fn one_piece(n: &Node) -> Node {
 /// returns, or copies that each carry the raster effects listed before them ([`copied_raster_at`])?
 /// Type is too when its painted frame has effects, a brush or more than one fill or stroke: export and
 /// Expand Appearance take it apart into a group of the frame and the characters
-/// ([`Node::separate_type_path`]).
+/// ([`Node::separate_type_path`]). A symbol instance is too when its active fill or stroke has a
+/// Rasterize effect ([`has_instance_row_raster`]).
 fn places_no_image(n: &Node) -> bool {
     let brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
-    n.type_path_shape().is_some_and(|frame| !frame.appearance.is_basic() || frame.appearance.items.iter().any(brushed))
+    let rasterizes = |fx: &[Effect]| fx.iter().any(|e| e.visible && e.id == crate::RASTERIZE);
+    let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
+    (instance && (active_fill(n).is_some_and(|f| rasterizes(&f.effects)) || active_stroke(n).is_some_and(|s| rasterizes(&s.effects))))
+        || n.type_path_shape().is_some_and(|frame| !frame.appearance.is_basic() || frame.appearance.items.iter().any(brushed))
         || crate::has_solid(n)
         || crate::has_revolve(n)
         || crate::has_crop_marks(n)
         || crate::addons::halftone::has_halftone(n)
         || crate::has_adjustment(n)
         || has_painted_effects(n)
-        || (matches!(n.kind, NodeKind::Text(_) | NodeKind::Image(_)) && painting_plugin_draws(n))
+        || (places_art_images(n) && painting_plugin_draws(n))
         || copied_raster_at(n).is_some()
 }
 
-/// Add to `out` paths with the box of `n`, the art of type or of an image, as it is and turned: its
-/// paths, the clipping path of a clip group, and the frame or the box of any other object.
+/// Is `n` type, an image or a symbol instance, whose Rasterize image is made of its art
+/// ([`crate::rasterize_stage`]) instead of a path?
+pub fn places_art_images(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Text(_) | NodeKind::Image(_) | NodeKind::SymbolInstance { .. })
+}
+
+/// Add to `out` paths with the box of `n`, the art of type, of an image or of a symbol instance, as it is
+/// and turned: its paths, the clipping path of a clip group, and the frame or the box of any other
+/// object.
 fn push_measured_paths(n: &Node, out: &mut PathData) {
     let paths = match &n.kind {
         NodeKind::Group { clip: false, .. } if n.clip_paint_bounds().is_none() && painted_clip_inner(n).is_none() => {
@@ -4270,18 +4281,27 @@ fn push_measured_paths(n: &Node, out: &mut PathData) {
     out.subpaths.extend(paths.into_iter().flat_map(|path| path.subpaths));
 }
 
-/// What the effects `fx` make of the art of `n`, type or an image, as one path with the box that
-/// the next effect takes its reference point from ([`reshape_leaves_checked`]): type by its letters
-/// and its painted frame, without its inline graphics when it has either, and an image by its frame.
-/// The effects of the fills and strokes of `n` leave that box as it is. With the [`crate::Carry`] of
-/// that pass.
-fn measured_art(doc: Option<&Document>, n: &Node, fx: &[Effect]) -> (PathData, crate::Carry) {
+/// What the effects `fx` make of the art of `n`, type, an image or a symbol instance, as one path with
+/// the box that the next effect takes its reference point from ([`reshape_leaves_checked`]): type by its
+/// letters and its painted frame, without its inline graphics when it has either, an image by its frame,
+/// and an instance by `symbol_art`, its symbol's art as it shows it, where it places it. The effects of
+/// the fills and strokes of `n` leave that box as it is. With the [`crate::Carry`] of that pass.
+fn measured_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>, fx: &[Effect]) -> (PathData, crate::Carry) {
     let mut one = n.clone();
     one.appearance.effects = fx.to_vec();
+    // Without geometry effects in `fx`, the art of an instance is not evaluated: the members of the
+    // symbol's art still take their own, before the effects of the instance's fill and stroke.
+    let undrawn = matches!(n.kind, NodeKind::SymbolInstance { .. }) && geometry_effects(&one).is_empty();
+    if undrawn {
+        one.appearance.items.iter_mut().for_each(|item| item.effects_mut().clear());
+    }
     let within: (&SymbolNodes, &[String], Option<ReserveArtwork<'_>>) = (&SymbolNodes::default(), &[], None);
-    let Some((art, carry)) = as_art_carrying(doc, doc, &one, None, &outline_text, within, (false, false, None)) else {
+    let Some((mut art, carry)) = as_art_carrying(doc, doc, &one, symbol_art, &outline_text, within, (false, false, None)) else {
         return Default::default();
     };
+    if undrawn {
+        crate::group::instance_members_as_drawn(doc, n, &mut art);
+    }
     let paths = |art: &Node| {
         let mut out = PathData::default();
         push_measured_paths(art, &mut out);
@@ -4292,20 +4312,27 @@ fn measured_art(doc: Option<&Document>, n: &Node, fx: &[Effect]) -> (PathData, c
     (letters.unwrap_or_else(|| paths(&art)), carry)
 }
 
-/// The places that the Transform effects at `at` of `n`, type or an image, put its Rasterize image in
-/// ([`crate::stage_maps`]). `stage` is `n` with those effects hidden ([`crate::staged`]). `None` for
-/// any other object, for one in perspective or drawn through other art ([`places_no_image`]), and when
-/// its art is empty.
+/// The places that the Transform effects at `at` of `n`, type, an image or a symbol instance, put its
+/// Rasterize image in ([`crate::stage_maps`]). `stage` is `n` with those effects hidden
+/// ([`crate::staged`]). `None` for any other object, for one in perspective or drawn through other art
+/// ([`places_no_image`]), when its art is empty, and for an instance when `doc` does not have its symbol.
 pub fn art_stage_maps(doc: Option<&Document>, stage: &Node, n: &Node, at: &[usize]) -> Option<Vec<Affine>> {
-    if !matches!(stage.kind, NodeKind::Text(_) | NodeKind::Image(_)) || stage.projection().is_some() || places_no_image(stage) {
+    if !places_art_images(stage) || stage.projection().is_some() || places_no_image(stage) {
         return None;
     }
-    crate::stage_maps(n, at, &|fx| measured_art(doc, stage, fx))
+    let shown = match &stage.kind {
+        NodeKind::SymbolInstance { symbol, .. } => {
+            let source = &doc?.symbols.iter().find(|s| s.name == *symbol)?.art;
+            Some(vectorcraft_doc::symbol_overrides::instance_art(source, stage))
+        }
+        _ => None,
+    };
+    crate::stage_maps(n, at, &|fx| measured_art(doc, stage, shown.as_ref(), fx))
 }
 
-/// The group that draws `n`, a path, compound path, type or image, with images that Transform effects
-/// place: a group with `n`'s id, name, transparency and opacity mask, whose effects are raster effects
-/// that paint around its members. Each image keeps its pixel grid in each place the Transform effects
+/// The group that draws `n`, a path, compound path, type, image or symbol instance, with images that
+/// Transform effects place: a group with `n`'s id, name, transparency and opacity mask, whose effects
+/// are raster effects that paint around its members. Each image keeps its pixel grid in each place the Transform effects
 /// put it ([`crate::rasterize_stage`]). There are two:
 ///
 /// - for an object whose own effects list a Rasterize effect, Transform effects that move its image and
@@ -4319,7 +4346,8 @@ pub fn art_stage_maps(doc: Option<&Document>, stage: &Node, n: &Node, at: &[usiz
 ///
 /// `None` for any other object, for one in perspective, and for one drawn through other art: with a 3D
 /// effect, Crop Marks, Vector Halftone, a color adjustment, a live-effect plug-in that paints what it
-/// returns, or copies that each carry the raster effects listed before them ([`copied_raster_at`]).
+/// returns, or copies that each carry the raster effects listed before them ([`copied_raster_at`]), and
+/// for a symbol instance whose active fill or stroke has a Rasterize effect.
 pub fn placed_image_group(n: &Node) -> Option<Node> {
     own_image_group(n).or_else(|| {
         let own = || crate::rasterize_stage(n).is_some();
@@ -4551,13 +4579,12 @@ fn places_own_image(n: &Node) -> bool {
     !has_transform_art(&stage) || own_image_group(&stage).is_some()
 }
 
-/// The group of [`placed_image_group`] for `n`, a path, compound path, type or image, whose own effects
-/// list a Rasterize effect, Transform effects that move its image and then raster effects only
-/// ([`crate::raster::placed_image_end`]): its effects are those last raster effects, and its one member
-/// is `n` with the effects before them.
+/// The group of [`placed_image_group`] for `n`, a path, compound path, type, image or symbol instance,
+/// whose own effects list a Rasterize effect, Transform effects that move its image and then raster
+/// effects only ([`crate::raster::placed_image_end`]): its effects are those last raster effects, and its
+/// one member is `n` with the effects before them.
 fn own_image_group(n: &Node) -> Option<Node> {
-    let placed =
-        matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::Image(_));
+    let placed = places_art_images(n) || matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. });
     if !placed || n.projection().is_some() {
         return None;
     }

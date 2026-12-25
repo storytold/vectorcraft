@@ -1033,18 +1033,28 @@ fn copies_of_an_image_of_copies_are_drawn_within_the_limit() {
     assert_eq!((pixel(&r, 80, 75)[3], pixel(&r, 80, 90)[3], pixel(&r, 5, 40)[3]), (255, 0, 0));
 }
 
-/// What [`art_doc`] makes: a red letter, or an image of 7 × 7 pixels over 10..30 pt, each of a color
-/// of its own.
+/// What [`art_doc`] makes: a red letter, an image of 7 × 7 pixels over 10..30 pt, each of a color of
+/// its own, or an instance of the symbol "Mark" over 10..30 pt, a red square with a blue corner.
 #[derive(Clone, Copy, Debug)]
 enum Art {
     Type,
     Image,
+    Symbol,
 }
 
-const ARTS: [Art; 2] = [Art::Type, Art::Image];
+const ARTS: [Art; 3] = [Art::Type, Art::Image, Art::Symbol];
 
-/// [`stacked`] for type or an image: one object of `art` for each list of effects in `each`, the
-/// first lowest.
+/// The [`ARTS`] that these tests give a stroke with effects of its own.
+const STROKED_ARTS: [Art; 2] = [Art::Type, Art::Image];
+
+/// A rectangle from the origin to (`w`, `h`), filled with `color`.
+fn filled_box(d: &mut Document, (w, h): (f64, f64), color: Color) -> Arc<Node> {
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, w, h));
+    Arc::new(Node::path(d.alloc_id(), path, Appearance::basic(Paint::solid(color), Paint::None, 0.0)))
+}
+
+/// [`stacked`] for type, an image or a symbol instance: one object of `art` for each list of effects
+/// in `each`, the first lowest.
 fn art_doc(art: Art, each: &[Vec<(&str, Value)>]) -> Document {
     let mut d = Document::new(100.0, 100.0);
     d.raster_effects_ppi = 72.0;
@@ -1055,9 +1065,16 @@ fn art_doc(art: Art, each: &[Vec<(&str, Value)>]) -> Document {
         &craft_image_codecs::encode(&pixels, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap(),
     );
     d.images.insert("pic".into(), ImageBlob::new("image/png", png));
+    let members = vec![
+        filled_box(&mut d, (10.0, 10.0), Color::rgb(1.0, 0.0, 0.0)),
+        filled_box(&mut d, (4.0, 6.0), Color::rgb(0.0, 0.0, 1.0)),
+    ];
+    let mark = Arc::new(Node::group(d.alloc_id(), members));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Mark".into(), art: mark });
     let l = d.layers[0].id;
     for (i, fx) in each.iter().enumerate() {
         let kind = match art {
+            Art::Symbol => NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::translate((10.0, 10.0)) * Affine::scale(2.0) },
             Art::Type => {
                 let style = CharStyle { size: 30.0, fill: Paint::solid(Color::rgb(1.0, 0.0, 0.0)), ..Default::default() };
                 NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 30.0), "R", style)))
@@ -1097,9 +1114,9 @@ fn white_raster() -> (&'static str, Value) {
     ("rasterize", hard(json!({"background": "white", "addAround": 1})))
 }
 
-/// A Transform effect after a Rasterize effect of type or an image turns or stretches the image that
-/// effect makes, its pixel grid included: the canvas draws what the object without the Transform
-/// effect draws, moved by a map about the center of the art.
+/// A Transform effect after a Rasterize effect of type, an image or a symbol instance turns or
+/// stretches the image that effect makes, its pixel grid included: the canvas draws what the object
+/// without the Transform effect draws, moved by a map about the center of the art.
 #[test]
 fn a_transform_after_rasterize_moves_the_image_of_type_and_images() {
     let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
@@ -1142,7 +1159,7 @@ fn a_moved_stroke_leaves_the_center_that_rasterized_type_and_images_turn_about()
         vec![away(json!({"moveH": 40, "patterns": true}))],
         vec![hard_shadow(), away(json!({"moveH": 40, "copies": 1}))],
     ];
-    for art in ARTS {
+    for art in STROKED_ARTS {
         let plain = art_doc(art, &[vec![white_raster(), turn()]]);
         let (_, maps) = crate::rasterize_stage(&plain, &first(&plain)).unwrap();
         let [map] = maps[..] else { panic!("{art:?}: one place, {maps:?}") };
@@ -1175,8 +1192,9 @@ fn a_moved_stroke_leaves_the_center_that_rasterized_type_and_images_turn_about()
     }
 }
 
-/// A Rasterize effect after a Transform effect makes its image of the moved type or image, as one on
-/// a group around it does, and a hidden Transform effect after it leaves its image where it is.
+/// A Rasterize effect after a Transform effect makes its image of the moved type, image or symbol
+/// instance, as one on a group around it does, and a hidden Transform effect after it leaves its
+/// image where it is.
 #[test]
 fn rasterize_after_a_transform_makes_its_image_of_the_moved_type_and_images() {
     let turn = ("distort.transform", json!({"rotate": 30}));
@@ -1195,8 +1213,8 @@ fn rasterize_after_a_transform_makes_its_image_of_the_moved_type_and_images() {
     }
 }
 
-/// Each copy that a Transform effect after Rasterize makes of type or an image carries the one image
-/// made before it, as one object moved once for each copy draws it.
+/// Each copy that a Transform effect after Rasterize makes of type, an image or a symbol instance
+/// carries the one image made before it, as one object moved once for each copy draws it.
 #[test]
 fn copies_of_rasterized_type_and_images_share_one_image() {
     let moved = |params: Value| vec![white_raster(), ("distort.transform", params)];
@@ -1218,9 +1236,9 @@ fn copies_of_rasterized_type_and_images_share_one_image() {
     }
 }
 
-/// Raster effects after the Transform effects that place the image of type or an image paint around
-/// the placed images, as they do on a group of the object without them, and the bounds are the
-/// group's.
+/// Raster effects after the Transform effects that place the image of type, an image or a symbol
+/// instance paint around the placed images, as they do on a group of the object without them, and the
+/// bounds are the group's.
 #[test]
 fn raster_effects_paint_around_the_placed_images_of_type_and_images() {
     let turn = || ("distort.transform", json!({"rotate": 30, "copies": 1}));
@@ -1248,8 +1266,8 @@ fn raster_effects_paint_around_the_placed_images_of_type_and_images() {
     }
 }
 
-/// The places of the image of type or an image share the art that the image is made of, in a layer
-/// and as the art of a symbol.
+/// The places of the image of type, an image or a symbol instance share the art that the image is made
+/// of, in a layer and as the art of a symbol.
 #[test]
 fn the_places_of_rasterized_type_and_images_share_their_art() {
     for art in ARTS {
@@ -1263,6 +1281,114 @@ fn the_places_of_rasterized_type_and_images_share_their_art() {
             assert_eq!(made(10), few, "{art:?}, in a symbol: {symbol}");
         }
     }
+}
+
+/// Puts the art of the symbol "Mark" of [`art_doc`] in a symbol of its own, "Inner", which "Mark" then
+/// shows an instance of.
+fn nest_mark(d: &mut Document) {
+    let art = d.symbols[0].art.clone();
+    let inner = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Inner".into(), xf: Affine::IDENTITY });
+    d.symbols[0].art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(inner)]));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Inner".into(), art });
+}
+
+/// Changes a document of [`art_doc`].
+type Change = fn(&mut Document);
+
+/// The first object of `d`, to change.
+fn first_mut(d: &mut Document) -> &mut Node {
+    let l = d.layers[0].id;
+    Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0])
+}
+
+/// The image that a Transform effect after Rasterize turns shows the symbol's art as the instance shows
+/// it: with the parts that a dynamic instance changes, stained by the instance's fill, and with the art
+/// of a symbol nested in it.
+#[test]
+fn the_turned_image_of_a_symbol_instance_shows_its_changes_and_nested_symbols() {
+    let changed_part: Change = |d| {
+        let part = vectorcraft_doc::SymbolOverride { path: vec![0], fill: Some(Paint::solid(Color::rgb(0.0, 1.0, 0.0))), ..Default::default() };
+        first_mut(d).extras_mut().symbol_overrides = vec![part];
+    };
+    let stained: Change = |d| {
+        let fill = FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0)));
+        first_mut(d).appearance.items = vec![AppearanceItem::Fill(fill)];
+    };
+    let cases: [(&str, Change, [u8; 4]); 3] = [
+        ("a changed part", changed_part, [0, 255, 0, 255]),
+        ("a stain", stained, [0, 255, 0, 255]),
+        ("a nested symbol", nest_mark, [255, 0, 0, 255]),
+    ];
+    let map = Affine::translate((20.0, 20.0)) * Affine::rotate(-30f64.to_radians()) * Affine::translate((-20.0, -20.0));
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    for (what, change, center) in cases {
+        let made = |fx: Vec<(&str, Value)>| {
+            let mut d = art_doc(Art::Symbol, &[fx]);
+            change(&mut d);
+            d
+        };
+        let r = draw(&made(vec![white_raster(), ("distort.transform", json!({"rotate": 30}))]), 5.0, 200);
+        let want = Renderer::new().render(&made(vec![white_raster()]), 200, 200, Affine::scale(5.0) * map, &opts);
+        assert_same_picture(&r, &want, what);
+        // The center of the art, (20, 20), in its square.
+        assert_eq!(pixel(&r, 102, 102), center, "{what}");
+    }
+}
+
+/// A symbol edited between two frames, or one nested in it, changes the turned image of its instance,
+/// also when the image turns about another center: the frame draws what a new renderer does.
+#[test]
+fn the_turned_image_of_a_symbol_instance_follows_an_edit_of_its_symbol() {
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let turn = || ("distort.transform", json!({"rotate": 30}));
+    for nested in [false, true] {
+        for around in [vec![], vec![hard_shadow()], vec![("stylize.feather", json!({"radius": 2}))]] {
+            let what = format!("nested: {nested}, {around:?}");
+            let mut d = art_doc(Art::Symbol, &[[white_raster(), turn()].into_iter().chain(around).collect()]);
+            if nested {
+                nest_mark(&mut d);
+            }
+            let mut renderer = Renderer::new();
+            renderer.threads = 1;
+            let was = renderer.render(&d, 200, 200, Affine::scale(4.0), &opts);
+            let grown = filled_box(&mut d, (16.0, 12.0), Color::rgb(0.0, 1.0, 0.0));
+            d.symbols[usize::from(nested)].art = grown;
+            let r = renderer.render(&d, 200, 200, Affine::scale(4.0), &opts);
+            let fresh = Renderer::new().render(&d, 200, 200, Affine::scale(4.0), &opts);
+            assert!(r.pixels != was.pixels, "{what}: the edit shows");
+            assert_same_picture(&r, &fresh, &what);
+        }
+    }
+}
+
+/// The places of the image of a symbol instance charge the objects of its symbol, and of one nested in
+/// it, to the frame once.
+#[test]
+fn the_places_of_a_symbol_instance_charge_its_symbol_once() {
+    for nested in [false, true] {
+        let charged = |copies: u32| {
+            let mut d = art_doc(Art::Symbol, &[vec![white_raster(), ("distort.transform", json!({"moveH": 2, "copies": copies}))]]);
+            if nested {
+                nest_mark(&mut d);
+            }
+            let (_, maps) = crate::rasterize_stage(&d, &first(&d)).expect("the image is placed");
+            let mut renderer = Renderer::new();
+            renderer.threads = 1;
+            let before = crate::fx::RASTERIZED.with(std::cell::Cell::get);
+            draw_with(&mut renderer, &d);
+            (maps.len(), crate::fx::RASTERIZED.with(std::cell::Cell::get) - before, renderer.symbol_nodes)
+        };
+        let (places, images, once) = charged(1);
+        assert_eq!((places, images), (2, 1), "nested: {nested}");
+        // A group of two boxes, and the group around the nested instance.
+        assert!(once >= 3, "nested: {nested}, {once}");
+        assert_eq!(charged(10), (11, 1, once), "nested: {nested}");
+    }
+}
+
+/// Draws `d` with `renderer` over 100 × 100 device pixels, one a point.
+fn draw_with(renderer: &mut Renderer, d: &Document) -> Rendered {
+    renderer.render(d, 100, 100, Affine::IDENTITY, &RenderOptions { background: None, artboards: false, ..Default::default() })
 }
 
 /// Area type whose frame has two fills keeps its image square to the page: a Transform effect after

@@ -153,13 +153,13 @@ pub(crate) fn effected_path_carrying(doc: &Document, n: &Node, bp: &BezPath) -> 
     apply_carrying(&n.appearance.effects, bp, &GeomContext { doc: Some(doc), ..GeomContext::of(n) })
 }
 
-/// `n`, a path, compound path, type or image whose own Rasterize effect is followed by Transform
-/// effects that move or copy its image ([`effects::rasterize_stage`]), with those Transform effects
+/// `n`, a path, compound path, type, image or symbol instance whose own Rasterize effect is followed
+/// by Transform effects that move or copy its image ([`effects::rasterize_stage`]), with those Transform effects
 /// hidden, and the maps they place the image by, the lowest first ([`effects::stage_maps`]): the
 /// image is made of that node's art on its own pixel grid, then drawn through each map. `None` for
 /// any other object, when a path without those Transform effects is drawn through its art
 /// ([`has_object_fx`]: Crop Marks, a 3D effect…), other than a [`effects::placed_image_group`], for
-/// type and images that [`effects::art_stage_maps`] gives no places, and when the art before the
+/// type, images and instances that [`effects::art_stage_maps`] gives no places, and when the art before the
 /// Transform effects is empty.
 pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Affine>)> {
     let art = stages_art(n);
@@ -185,14 +185,14 @@ pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Aff
     Some((stage, maps))
 }
 
-/// Is `n` type or an image, whose Rasterize image ([`rasterize_stage`]) is made of its art
-/// ([`Renderer::fx_art`]) instead of a path?
+/// Is `n` type, an image or a symbol instance, whose Rasterize image ([`rasterize_stage`]) is made of
+/// its art ([`Renderer::fx_art`]) instead of a path?
 pub(super) fn stages_art(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Text(_) | NodeKind::Image(_))
+    effects::places_art_images(n)
 }
 
 /// The outline of the art in the image of `stage` ([`rasterize_stage`]), that of the art drawn for
-/// type or an image, with its fill rule.
+/// type, an image or a symbol instance, with its fill rule.
 fn stage_outline(symbols: &SymbolBoxes, stage: &Node) -> Option<Outline> {
     if stages_art(stage) {
         return effects::clip_outline_for_output(&Renderer::new().fx_art(symbols, &Arc::new(stage.clone()), false));
@@ -200,8 +200,8 @@ fn stage_outline(symbols: &SymbolBoxes, stage: &Node) -> Option<Outline> {
     effects::clip_outline_for_output(stage)
 }
 
-/// The outline, with its fill rule, that raster effects on `n`, a path, compound path, type or
-/// image, clip to when a Rasterize effect drew it as an image: the box of an image on white, else the
+/// The outline, with its fill rule, that raster effects on `n`, a path, compound path, type, image or
+/// symbol instance, clip to when a Rasterize effect drew it as an image: the box of an image on white, else the
 /// outline of the art in the image, in every place the Transform effects after it put the image.
 /// `None` when no Rasterize effect on white is listed and no Transform effect moves the image, so
 /// that they clip to the art.
@@ -1842,6 +1842,12 @@ fn measured_cull_bounds_in(
         {
             children.iter().filter(|c| c.visible).fold(None, |acc, c| craft_geom::union_opt(acc, member(c)))
         }
+        // Measured as [`stages_art`] below: the arms for instances measure the art the Transform effects move.
+        NodeKind::SymbolInstance { .. }
+            if let Some(b) = staged_cull_bounds(symbols, n, &|n| cull_bounds_in(symbols, n, after_reshape, brush, painted_results, work)) =>
+        {
+            b
+        }
         // External art has its own Pathfinder operations. Filter after the instance's geometry
         // runs so Transform keeps the same reference box for painted and unpainted pieces.
         NodeKind::SymbolInstance { symbol, xf }
@@ -1956,7 +1962,7 @@ fn measured_cull_bounds_in(
     }
 }
 
-/// How far type or an image `n` reaches with its Rasterize image in the places that the Transform
+/// How far type, an image or a symbol instance `n` reaches with its Rasterize image in the places that the Transform
 /// effects after it put it in ([`rasterize_stage`]), with the raster effects that paint around them
 /// ([`effects::placed_image_group`]); `measure` measures the object in the image, or the group.
 /// `None` when no Transform effect places an image of `n`.
@@ -2202,10 +2208,13 @@ fn symbol_fallback_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, 
         .and_then(|(guides, art)| vectorcraft_doc::NineSliceMap::new(guides, art, symbols.document().symbol_natural_xf(symbol), *xf));
     let extent = symbols
         .measure_art(symbol, |source| {
+            let changed = !n.extras().symbol_overrides.is_empty()
+                || vectorcraft_doc::symbol_overrides::scales_art_strokes(n)
+                || vectorcraft_doc::symbol_overrides::counts_images(source, n);
             let key = SymbolExtentKey {
                 document: std::ptr::from_ref(symbols.document()),
                 source: Arc::as_ptr(source),
-                instance: (!n.extras().symbol_overrides.is_empty() || vectorcraft_doc::symbol_overrides::scales_art_strokes(n)).then_some(n.id),
+                instance: changed.then_some(n.id),
                 placed_depth: work.depth.get(),
                 placed_prefix: work.placed_prefix.borrow().clone(),
                 after_reshape,

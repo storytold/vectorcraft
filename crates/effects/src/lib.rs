@@ -125,7 +125,7 @@ pub use reshape::{
     has_item_geometry, has_painted_effects, has_transform_art, has_transform_copies, has_transform_options, image_paint, instance_as_art,
     item_image_group, needs_outline, outer_effects, outline_art, outline_art_with_complete_inlines, outline_text,
     outline_text_with_complete_graphics, outline_text_with_graphics, outline_text_with_inlines, outline_text_with_instances, paint_run_piece,
-    paint_type_piece, placed_image_group, project_leaves, project_leaves_reserving, reshape, reshape_type_checked,
+    paint_type_piece, placed_image_group, places_art_images, project_leaves, project_leaves_reserving, reshape, reshape_type_checked,
     reshape_type_with_inline_art_checked, reshape_with_complete_inlines, separate_clipping_text_paint, separate_type_clip, try_separate_type_clip,
     try_separate_type_clip_reserving, unmark_inlines,
 };
