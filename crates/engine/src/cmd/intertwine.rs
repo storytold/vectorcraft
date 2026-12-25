@@ -230,6 +230,8 @@ pub(crate) fn refused_since(d: &Document, roots: &[NodeId], before: &BTreeMap<No
 /// document they were found in. Later steps can copy that art, or make an image of it.
 pub(crate) struct Arrivals {
     doc: Arc<Document>,
+    /// The objects that expand: nothing around them is copied.
+    roots: HashSet<NodeId>,
     objects: Vec<(NodeId, Refusal)>,
 }
 
@@ -238,36 +240,44 @@ impl Arrivals {
     /// ([`refused_under`] before the step that brought them).
     pub(crate) fn placed(d: &Arc<Document>, roots: &[NodeId], before: &BTreeMap<NodeId, Refusal>) -> Self {
         let objects = refused_under(d, roots).into_iter().filter(|(id, _)| !before.contains_key(id)).collect();
-        Self { doc: d.clone(), objects }
+        Self { doc: d.clone(), roots: roots.iter().copied().collect(), objects }
     }
 
     /// The symbol instances under `roots` whose art the next step can bake ([`refused_instances`]).
     pub(crate) fn instances(d: &Arc<Document>, roots: &[NodeId]) -> Self {
-        Self { doc: d.clone(), objects: refused_instances(d, roots) }
+        Self { doc: d.clone(), roots: roots.iter().copied().collect(), objects: refused_instances(d, roots) }
     }
 
-    /// [`Self::instances`] for the ones in Repeats, whose sampled copies become art when the Repeat
-    /// expands. A kind that the Repeat holds already is left out: its copies hold that kind anyway.
+    /// [`Self::instances`] for the ones in Repeats that expand, whose sampled copies become art. Of a
+    /// kind that the Repeat holds already, only those that become art count: the copies of the others
+    /// stay instances, beside copies of that kind.
     pub(crate) fn instances_in_repeats(d: &Arc<Document>, roots: &[NodeId]) -> Self {
         let mut found = Self::instances(d, roots);
         let mut held: HashMap<NodeId, BTreeSet<Refusal>> = HashMap::new();
         found.objects.retain(|(id, refusal)| {
-            let around = d.ancestry(*id).unwrap_or_default().into_iter().find(|a| d.node(*a).is_some_and(vectorcraft_doc::pattern::is_repeat));
-            around.is_some_and(|r| !held.entry(r).or_insert_with(|| refused_under(d, &[r]).into_values().collect()).contains(refusal))
+            let around = d.ancestry(*id).unwrap_or_default();
+            let expanding = around.iter().skip_while(|a| !found.roots.contains(a)).filter_map(|a| d.node(*a));
+            let mut repeats = expanding.filter(|n| vectorcraft_doc::pattern::is_repeat(n)).peekable();
+            let Some(outermost) = repeats.peek().map(|n| n.id) else { return false };
+            let recolored = repeats.any(|n| matches!(&n.kind, NodeKind::Repeat(spec) if spec.samples_colors()));
+            let baked = !super::brushsym::InstanceClip::of(d, *id).adds_nothing
+                && d.node(*id).is_some_and(|n| super::brushsym::sampling_makes_art(n, recolored));
+            baked || !held.entry(outermost).or_insert_with(|| refused_under(d, &[outermost]).into_values().collect()).contains(refusal)
         });
         found
     }
 
     /// The refusals whose art is still in the group in `d`, a later state of the document: in the
     /// object that brought it, or in the outermost Blend, Repeat or Intertwine group in the group
-    /// around it, which holds the copies made of it. When that is gone, in the nearest object around
-    /// it that is left.
+    /// around it that expands, which holds the copies made of it. When that is gone, in the nearest
+    /// object around it that is left.
     pub(crate) fn still_refused(&self, d: &Document) -> BTreeSet<Refusal> {
         let mut held: HashMap<NodeId, BTreeSet<Refusal>> = HashMap::new();
         let copied = |n: &Node| is_intertwine(n) || matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Repeat(_));
         let left = |id: NodeId, group: NodeId| {
             let mut around = self.doc.ancestry(id).unwrap_or_default();
-            let inside = around.iter().position(|a| *a == group).map_or(0, |at| at + 1);
+            let root = around.iter().position(|a| self.roots.contains(a)).unwrap_or_default();
+            let inside = around.iter().position(|a| *a == group).map_or(0, |at| at + 1).max(root);
             if let Some(at) = around.iter().skip(inside).position(|a| self.doc.node(*a).is_some_and(copied)) {
                 around.truncate(inside + at + 1);
             }
@@ -814,5 +824,41 @@ mod tests {
         assert_eq!(arrived.still_refused(&d), BTreeSet::from([(group, "a graph")]));
         d.remove(copied).unwrap();
         assert_eq!(arrived.still_refused(&d), BTreeSet::new());
+    }
+
+    /// A graph beside an arrived one that became something else counts for it only when a nested
+    /// Intertwine group that holds both expands, which copies its members.
+    #[test]
+    fn a_graph_beside_an_arrived_one_counts_when_the_intertwine_group_of_both_expands() {
+        for (nested, whole, counts) in [(false, true, false), (true, true, true), (true, false, false)] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+            let mut made = |cmd: &str, params| NodeId(s.execute(cmd, &params).unwrap()["id"].as_u64().unwrap());
+            let square = |x: i32| json!({"x": x, "y": 100, "width": 20, "height": 20});
+            let squares = [10, 20, 30, 40].map(|x| made("shape.rectangle", square(x)));
+            let group = made("object.intertwine.make", json!({"ids": [squares[0].0, squares[1].0]}));
+            let [graph, kept] = [10, 80].map(|x| made("graph.create", json!({"type": "column", "x": x, "y": 10, "width": 50, "height": 50})));
+            let around = made("object.group", json!({"ids": [squares[2].0, squares[3].0]}));
+            let mut d = (*s.doc().unwrap().doc).clone();
+            d.move_node(around, Some(group), usize::MAX).unwrap();
+            for id in [graph, kept] {
+                d.move_node(id, Some(around), usize::MAX).unwrap();
+            }
+            if nested {
+                let children = d.node(around).unwrap().children().unwrap().to_vec();
+                d.node_mut(around).unwrap().kind = NodeKind::Intertwine { children };
+            }
+            let before = BTreeMap::from([(kept, (group, "a graph")), (around, (group, "an Intertwine group"))]);
+            let arrived = Arrivals::placed(&Arc::new(d.clone()), &[if whole { around } else { graph }], &before);
+            assert_eq!(arrived.objects, [(graph, (group, "a graph"))]);
+
+            // The arrived graph is a plain square by now.
+            let mut plain = (*d.node(squares[0]).unwrap()).clone();
+            plain.id = graph;
+            d.remove(graph).unwrap();
+            d.insert(Some(around), 0, plain).unwrap();
+            let expected = if counts { BTreeSet::from([(group, "a graph")]) } else { BTreeSet::new() };
+            assert_eq!(arrived.still_refused(&d), expected, "nested: {nested}, whole: {whole}");
+        }
     }
 }

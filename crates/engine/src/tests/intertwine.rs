@@ -812,11 +812,11 @@ fn expand_takes_a_new_graph_that_its_blur_makes_an_image() {
 }
 
 /// A sampled instance of a graph's symbol becomes a graph when Expand places its Repeat's copies:
-/// a graph elsewhere in the group doesn't let it in. A linked instance beside a graph in the Repeat
-/// stays linked, and the copies of that graph are taken.
+/// a graph elsewhere in the group, or in the Repeat, doesn't let it in. A linked instance beside a
+/// graph in the Repeat stays linked, and the copies of that graph are taken.
 #[test]
 fn expand_refuses_a_graph_that_a_repeat_makes_of_a_sampled_instance() {
-    for sampled in [true, false] {
+    for (sampled, together) in [(true, false), (true, true), (false, true)] {
         let mut s = session();
         let graph_at = |s: &mut Session, x: i32| {
             id_of(&s.execute("graph.create", &json!({"type": "column", "x": x, "y": 10, "width": 50, "height": 50})).unwrap())
@@ -830,10 +830,10 @@ fn expand_refuses_a_graph_that_a_repeat_makes_of_a_sampled_instance() {
             d.node_mut(instance).unwrap().extras_mut().repeater_color = Some(Box::new(color));
         }
         s.doc_mut().unwrap().doc = std::sync::Arc::new(d);
-        let repeated = if sampled { vec![instance.0] } else { vec![kept.0, instance.0] };
+        let repeated = if together { vec![kept.0, instance.0] } else { vec![instance.0] };
         let repeat = id_of(&s.execute("object.repeat.grid", &json!({"ids": repeated, "rows": 2, "cols": 1})).unwrap());
         let (g, _, _) = intertwined(&mut s);
-        let members = if sampled { vec![kept, repeat] } else { vec![repeat] };
+        let members = if together { vec![repeat] } else { vec![kept, repeat] };
         put_in(&mut s, g, &members);
         select(&mut s, &members);
         let expand = json!({"fill": false, "stroke": false});
