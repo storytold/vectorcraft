@@ -899,10 +899,22 @@ impl Document {
     /// Like [`Self::place_symbol_art`], checking the caller's capacity for sliced pieces before
     /// placing them.
     pub fn place_symbol_art_reserving(&self, name: &str, art: &Node, xf: Affine, reserve_slices: impl FnOnce(u64) -> bool) -> Option<Node> {
-        let boxes = self.symbol_boxes().quick();
+        self.place_symbol_art_with(&self.symbol_boxes().quick(), name, art, xf, reserve_slices)
+    }
+
+    /// [`Self::place_symbol_art_reserving`] with the art box the guides cut and the instances in
+    /// `art` measured by `boxes`, quick boxes of this document.
+    pub(crate) fn place_symbol_art_with(
+        &self,
+        boxes: &SymbolBoxes,
+        name: &str,
+        art: &Node,
+        xf: Affine,
+        reserve_slices: impl FnOnce(u64) -> bool,
+    ) -> Option<Node> {
         if let Some(map) = boxes.slice_map(name, xf) {
-            let most = map.most_placed_with(art, &boxes);
-            (most <= MAX_SYMBOL_NODES && reserve_slices(most)).then(|| map.place_with(art, &boxes))
+            let most = map.most_placed_with(art, boxes);
+            (most <= MAX_SYMBOL_NODES && reserve_slices(most)).then(|| map.place_with(art, boxes))
         } else {
             Some(transformed(art, xf))
         }

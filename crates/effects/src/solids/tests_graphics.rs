@@ -13,7 +13,7 @@ fn red() -> Color {
 /// [`pieces_in`] for `symbol` with boxes of its own, charging `work`.
 fn pieces_of(d: &Document, symbol: &Symbol, work: &mut usize) -> Result<Vec<Piece>, String> {
     let boxes = d.symbol_boxes().quick();
-    pieces_in(d, symbol, &mut Reading::new(d, work, &boxes, &mut HashSet::new()))
+    pieces_in(d, symbol, &mut Reading::new(work, &boxes, &d.inline_bounds(), &mut HashSet::new()))
 }
 
 fn square(id: u64, r: Rect, paint: Paint) -> Node {
@@ -1395,8 +1395,8 @@ fn nested_and_cyclic_inline_graphics_in_a_mapped_symbol() {
 }
 
 /// The hidden objects in the art of an inline graphic count, as those of a symbol instance do, in
-/// the art itself and in a symbol it places. Art of a graphic that the type does not draw does not
-/// count.
+/// the art itself and in a symbol it places. The art of a graphic whose symbol holds the type does
+/// not count: the type neither measures nor draws it.
 #[test]
 fn copying_the_art_of_an_inline_graphic_charges_for_all_of_it() {
     let hidden = 100;
@@ -1422,6 +1422,54 @@ fn copying_the_art_of_an_inline_graphic_charges_for_all_of_it() {
     d.symbols.push(Symbol { dynamic: false, name: "Own".into(), art: Arc::new(own) });
     let own = d.symbols.iter().find(|s| s.name == "Own").unwrap();
     assert_eq!(pieces_of(&d, own, &mut (MAX_WORK - hidden)).map(|p| p.len()), Ok(1));
+}
+
+/// Symbol `name`, whose art is a blue square clipped by unpainted type with `graphics` inline
+/// graphics of `shown`. The type measures the graphics and draws none of them.
+fn clipped_by_type(name: &str, shown: &str, graphics: usize) -> Symbol {
+    let mut clip = type_showing(shown);
+    let NodeKind::Text(text) = &mut clip.kind else { panic!("type") };
+    let graphic = text.runs[1].clone();
+    text.runs.resize(1 + graphics, graphic);
+    text.runs.iter_mut().for_each(|r| r.style.fill = Paint::None);
+    let blue = square(50, Rect::new(0.0, 0.0, 80.0, 80.0), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+    let art = Node::new(NodeId(51), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(blue)], clip: true });
+    Symbol { dynamic: false, name: name.into(), art: Arc::new(art) }
+}
+
+/// An inline graphic that is not drawn still charges for the art that measuring it copies, once for
+/// all the type and reads that show it.
+#[test]
+fn measuring_an_inline_graphic_charges_for_the_art_it_copies() {
+    let hidden = 100;
+    let mut d = document();
+    let blank = Arc::new(square(40, Rect::new(0.0, 0.0, 1.0, 1.0), Paint::None));
+    let mut bulk = Node::group(NodeId(41), vec![blank; hidden]);
+    bulk.visible = false;
+    let shown = square(42, Rect::new(0.0, 0.0, 10.0, 10.0), Paint::solid(red()));
+    let bulky = Node::group(NodeId(43), vec![Arc::new(bulk), Arc::new(shown)]);
+    let copies = 3 * bulky.count();
+    let instance = Arc::new(Node::new(NodeId(44), NodeKind::SymbolInstance { symbol: "Bulky".into(), xf: Affine::scale(2.0) }));
+    let placing = Node::group(NodeId(45), vec![instance; 3]);
+    d.symbols.push(Symbol { dynamic: false, name: "Bulky".into(), art: Arc::new(bulky) });
+    d.symbols.push(Symbol { dynamic: false, name: "Placing".into(), art: Arc::new(placing) });
+    d.symbols.extend([clipped_by_type("One", "Placing", 1), clipped_by_type("Two", "Placing", 2)]);
+    let work_for = |names: &[&str]| {
+        let mut symbols = SymbolArt::new(Some(&d));
+        for name in names {
+            assert_eq!(symbols.pieces(name).unwrap().map(|p| p.len()), Ok(1), "{name}");
+        }
+        symbols.work
+    };
+    let one = work_for(&["One"]);
+    assert_eq!(work_for(&["Two"]), one, "a second graphic of the same symbol is not measured again");
+    // The second read charges only what it draws.
+    let measured = 2 * one - work_for(&["One", "Two"]);
+    assert!(measured >= copies, "{measured} charged for {copies} copied objects");
+    let mut symbols = SymbolArt::new(Some(&d));
+    symbols.work = MAX_WORK - (measured - 1);
+    let Err(error) = symbols.pieces("One").unwrap() else { panic!("the measured art was not charged") };
+    assert_eq!((error.as_str(), symbols.work), (TOO_MANY_OBJECTS, MAX_WORK));
 }
 
 /// A document whose symbol "Frame", with 9-slice guides, holds a hidden instance of "Bulk"

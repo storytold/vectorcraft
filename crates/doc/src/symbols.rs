@@ -231,6 +231,11 @@ pub struct SymbolBoxes<'a> {
     stroke_scaled: RefCell<HashMap<StrokeScaledPlacing, Option<Rect>>>,
     /// The most objects of symbol art [`Self::sliced_visual`] places: [`MAX_SYMBOL_NODES`].
     sliced_most: u64,
+    /// How many more objects of symbol art these boxes may copy to measure it, when they have such a
+    /// limit ([`Self::copying_at_most`]).
+    copy_room: Cell<Option<u64>>,
+    /// Whether a copy was refused for passing that limit ([`Self::may_copy`]).
+    copy_limited: Cell<bool>,
     /// The widths [`Self::measured_width`] has measured, by kind and symbol name.
     widths: RefCell<HashMap<(&'static str, String), Option<f64>>>,
     /// The boxes [`Self::outline_placement`] has measured, by the placement and whether layer
@@ -445,6 +450,8 @@ impl Document {
             sliced_placed: Cell::new(0),
             stroke_scaled: RefCell::default(),
             sliced_most: MAX_SYMBOL_NODES,
+            copy_room: Cell::new(None),
+            copy_limited: Cell::new(false),
             widths: RefCell::default(),
             outline_placements: RefCell::default(),
             empty: RefCell::default(),
@@ -676,6 +683,41 @@ impl<'a> SymbolBoxes<'a> {
         self
     }
 
+    /// Makes these boxes copy at most `room` objects of symbol art to measure it. Past that, what
+    /// they measure is an estimate, and [`Self::spent_of`] returns `None`.
+    pub(crate) fn copying_at_most(self, room: u64) -> Self {
+        self.copy_room.set(Some(room));
+        self
+    }
+
+    /// Takes `most` objects, which measuring is about to copy, from what these boxes may copy
+    /// ([`Self::copying_at_most`]). False when they may not. Without a limit, `most` is not counted.
+    fn may_copy(&self, most: impl FnOnce() -> u64) -> bool {
+        let Some(room) = self.copy_room.get() else { return true };
+        if self.copy_limited.get() {
+            return false;
+        }
+        let left = room.checked_sub(most());
+        match left {
+            Some(_) => self.copy_room.set(left),
+            None => self.copy_limited.set(true),
+        }
+        left.is_some()
+    }
+
+    /// [`Self::may_copy`] for a copy of `art`.
+    fn may_copy_art(&self, art: &Node) -> bool {
+        self.may_copy(|| copied_objects(art))
+    }
+
+    /// How many of the `room` objects given to [`Self::copying_at_most`] these boxes have used: the
+    /// objects of symbol art they copied, and those they read to find how deep symbols nest. `None`
+    /// when they needed more.
+    pub(crate) fn spent_of(&self, room: u64) -> Option<u64> {
+        let left = self.copy_room.get().filter(|_| !self.copy_limited.get())?;
+        Some(room.saturating_sub(left).saturating_add(self.depth_objects.get())).filter(|spent| *spent <= room)
+    }
+
     /// Measure transformed symbol geometry through nested placements for exact sizing.
     /// Callers must check [`Self::geometric_work_limit_hit`] before using the result.
     pub fn with_exact_geometry(mut self) -> Self {
@@ -819,6 +861,9 @@ impl<'a> SymbolBoxes<'a> {
         }
         let drawn = self.depth(name).and(self.symbol_art(name)).and_then(|art| {
             let [a, b, c, d] = linear;
+            if !self.may_copy_art(art) {
+                return None;
+            }
             let mut placed = Node::clone(&self.drawn_art(name, art));
             self.doc.inline_placement(name, Affine::new([a, b, c, d, 0.0, 0.0])).place(&mut placed);
             let mut work = MAX_INLINE_ART_WORK;
@@ -838,6 +883,9 @@ impl<'a> SymbolBoxes<'a> {
         if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
             let Some(art) = self.depth(symbol).and(self.symbol_art(symbol)) else { return };
             let Some(left) = work.checked_sub(placement_work(art, false, true, false)) else { return };
+            if !self.may_copy_art(art) {
+                return;
+            }
             *work = left;
             let art = crate::symbol_overrides::dynamic_art(art, n);
             let shown = transformed(&pruned_drawn_art(&art).unwrap_or(art), *xf);
@@ -961,10 +1009,23 @@ impl<'a> SymbolBoxes<'a> {
             let measured = self
                 .measure_art(name, |art| {
                     self.charge_geometric_work(placement_work(art, self.measures_exact_geometry(), true, self.exact_geometry))?;
+                    if !self.may_copy_art(art) {
+                        return None;
+                    }
                     // Overrides use member positions in the whole art, and slicing uses its bounds.
                     let art = crate::symbol_overrides::dynamic_art(art, inst);
                     // The pieces of art placed through 9-slice guides are charged too.
-                    let placed = self.doc.place_symbol_art_reserving(name, &art, linear, |most| self.charge_geometric_work(most).is_some());
+                    let reserve = |most| self.charge_geometric_work(most).is_some() && self.may_copy(|| most);
+                    // The boxes that measure the guides' art copy and read within the same limit.
+                    let boxes = self.doc.symbol_boxes().quick();
+                    let room = self.copy_room.get();
+                    boxes.copy_room.set(room);
+                    let placed = self.doc.place_symbol_art_with(&boxes, name, &art, linear, reserve);
+                    if let Some(room) = room
+                        && !self.may_copy(|| boxes.spent_of(room).unwrap_or(u64::MAX))
+                    {
+                        return None;
+                    }
                     let Some(placed) = placed else {
                         self.mark_preview_work_limit();
                         return None;
@@ -1304,6 +1365,8 @@ impl<'a> SymbolBoxes<'a> {
         self.charge_geometric_work(placement_work(&art, self.measures_exact_geometry(), true, self.exact_geometry))?;
         if visual || map.is_some() {
             self.measure_rebuilt(&art, map, xf, axes, visual)
+        } else if !self.may_copy_art(&art) {
+            None
         } else if axes == Affine::IDENTITY {
             art.bounds_in(self, xf, false)
         } else {
@@ -1320,7 +1383,8 @@ impl<'a> SymbolBoxes<'a> {
     /// Reserve the work of copying and measuring a group of symbol art that an override shows.
     fn charge_group(&self, group: &Node) -> Option<()> {
         self.geometric_work.get()?;
-        self.charge_geometric_work(placement_work(group, self.measures_exact_geometry(), true, self.exact_geometry))
+        self.charge_geometric_work(placement_work(group, self.measures_exact_geometry(), true, self.exact_geometry))?;
+        self.may_copy_art(group).then_some(())
     }
 
     /// Whether [`Self::measuring_frames`] runs.
@@ -1898,8 +1962,11 @@ impl<'a> SymbolBoxes<'a> {
 
     fn place_for_measurement(&self, name: &str, art: &Arc<Node>, xf: Affine, most: u64) -> Option<(Node, u64)> {
         let map = self.slice_map(name, xf);
+        let pieces = map.map(|m| self.in_art(|| m.most_placed_with(art, self)));
+        if pieces.is_some_and(|pieces| pieces > most) || !self.may_copy(|| copied_objects(art).max(pieces.unwrap_or(0))) {
+            return None;
+        }
         let placed = match map {
-            Some(m) if self.in_art(|| m.most_placed_with(art, self)) > most => return None,
             Some(m) => self.in_art(|| m.place_with(art, self)),
             None => transformed(&self.drawn_art(name, art), xf),
         };
@@ -1923,6 +1990,9 @@ impl<'a> SymbolBoxes<'a> {
                 // Reserve the expanded tree before copying it into the cells. Its Repeat nodes
                 // may themselves generate copies during measurement.
                 self.charge_geometric_work(most)?;
+                if !self.may_copy(|| copied_objects(art).max(most)) {
+                    return None;
+                }
                 let whole = self.in_art(|| map.place_with(art, self));
                 placed = pruned_drawn_art(&whole).unwrap_or(whole);
                 self.charge_geometric_work(placement_work(&placed, self.measures_exact_geometry(), false, self.exact_geometry))?;
@@ -1931,6 +2001,9 @@ impl<'a> SymbolBoxes<'a> {
             // The placement cache handles translation outside this measurement.
             None if xf == Affine::IDENTITY => art,
             None => {
+                if !self.may_copy_art(art) {
+                    return None;
+                }
                 placed = transformed(art, xf);
                 &placed
             }
@@ -2072,6 +2145,13 @@ fn unlinked_mask_work(node: &Node, outer: MaskScope) -> u64 {
         own.saturating_add(unlinked_mask_work(&m.art, scope.mask_art()))
     });
     node.children().into_iter().flatten().fold(mask, |total, child| total.saturating_add(unlinked_mask_work(child, scope)))
+}
+
+/// The objects in a copy of `art`, with its ruler guides and the art of its opacity masks.
+fn copied_objects(art: &Node) -> u64 {
+    let mut count = 0;
+    art.walk(&mut |n| count += 1 + n.extras().mask.as_ref().map_or(0, |m| copied_objects(&m.art)));
+    count
 }
 
 // Sliced placements reserve their expanded node count, including masks, before placing art.

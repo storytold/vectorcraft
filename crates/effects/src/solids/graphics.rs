@@ -349,12 +349,15 @@ pub struct SymbolArt<'a> {
     boxes: Option<SymbolBoxes<'a>>,
     /// The symbols whose art `boxes` may measure, already charged to `work`.
     measured: HashSet<String>,
+    /// The bounds that type lays its inline graphics out with, measured once for all reads.
+    inline_bounds: Option<InlineBounds<'a>>,
 }
 
 impl<'a> SymbolArt<'a> {
     /// Start an evaluation with the document that supplies its symbols, if available.
     pub fn new(doc: Option<&'a Document>) -> Self {
-        Self { doc, work: 0, read: HashMap::new(), boxes: doc.map(|d| d.symbol_boxes().quick()), measured: HashSet::new() }
+        let boxes = doc.map(|d| d.symbol_boxes().quick());
+        Self { doc, work: 0, read: HashMap::new(), boxes, measured: HashSet::new(), inline_bounds: doc.map(Document::inline_bounds) }
     }
 
     /// The document used to resolve the effect's graphics.
@@ -367,10 +370,10 @@ impl<'a> SymbolArt<'a> {
         if let Some(read) = self.read.get(name) {
             return Some(read.clone());
         }
-        let (doc, boxes) = (self.doc?, self.boxes.as_ref()?);
+        let (doc, boxes, inline_bounds) = (self.doc?, self.boxes.as_ref()?, self.inline_bounds.as_ref()?);
         let symbol = doc.symbols.iter().find(|s| s.name == name)?;
         // Keep the work spent even when the read fails. Exceeding the limit exhausts the budget.
-        let read = pieces_in(doc, symbol, &mut Reading::new(doc, &mut self.work, boxes, &mut self.measured)).map(Arc::new);
+        let read = pieces_in(doc, symbol, &mut Reading::new(&mut self.work, boxes, inline_bounds, &mut self.measured)).map(Arc::new);
         self.read.insert(symbol.name.as_str(), read.clone());
         Some(read)
     }
@@ -387,9 +390,11 @@ impl<'a> SymbolArt<'a> {
 /// compound path, and for each symbol instance and inline graphic the objects of the symbol's art,
 /// counted before that art is copied, plus the estimated objects created by 9-slice placement. The
 /// first instance of a symbol with 9-slice guides also counts the objects of every symbol art its
-/// guides are measured from, hidden ones included, once for all reads that share `cx`'s boxes.
-/// Callers that read several graphics share the count. Exceeding [`MAX_WORK`] exhausts the budget
-/// and returns an error, whether or not the art paints anything.
+/// guides are measured from, hidden ones included, once for all reads that share `cx`'s boxes. The
+/// first inline graphic of a symbol also counts what the layout copies and reads to measure it
+/// ([`InlineBounds::measure_within`]), whether or not the graphic is drawn, once for all reads that
+/// share `cx`'s inline bounds. Callers that read several graphics share the count. Exceeding
+/// [`MAX_WORK`] exhausts the budget and returns an error, whether or not the art paints anything.
 fn pieces_in(doc: &Document, symbol: &Symbol, cx: &mut Reading<'_, '_>) -> Result<Vec<Piece>, String> {
     fn spend(work: &mut usize, steps: u64) -> Result<(), String> {
         let total = u64::try_from(*work).unwrap_or(u64::MAX).saturating_add(steps);
@@ -476,7 +481,10 @@ fn pieces_in(doc: &Document, symbol: &Symbol, cx: &mut Reading<'_, '_>) -> Resul
                 spend(cx.work, u64::try_from(children.len()).unwrap_or(u64::MAX))?;
                 Some((PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.iter().cloned()).collect()), *rule))
             }
-            NodeKind::Text(_) => {
+            NodeKind::Text(t) => {
+                // The layout measures every inline graphic, those left out below included.
+                let room = u64::try_from(MAX_WORK.saturating_sub(*cx.work)).unwrap_or(u64::MAX);
+                spend(cx.work, cx.inline_bounds.measure_within(t, room).unwrap_or(u64::MAX))?;
                 // The type is placed before it is outlined: the strokes of its characters and of its
                 // inline graphics scale with it, and those of the object keep their width.
                 let mut placed = n.clone();
@@ -506,7 +514,7 @@ fn pieces_in(doc: &Document, symbol: &Symbol, cx: &mut Reading<'_, '_>) -> Resul
                 };
                 let rows = crate::InstanceRowEffects::default();
                 if let Some(mut outlined) =
-                    crate::outline_text_with_inlines(cx.boxes, &cx.inline_bounds, &placed, &rows, |_| Ok::<_, String>(()), place)?
+                    crate::outline_text_with_inlines(cx.boxes, cx.inline_bounds, &placed, &rows, |_| Ok::<_, String>(()), place)?
                 {
                     // The outlines take the type's place, with its opacity.
                     outlined.visible = true;
@@ -603,7 +611,7 @@ struct Reading<'r, 'a> {
     /// Whether the tile of each pattern met so far is [`blank`].
     blanks: HashMap<String, bool>,
     /// The bounds that type lays its inline graphics out with.
-    inline_bounds: InlineBounds<'a>,
+    inline_bounds: &'r InlineBounds<'a>,
     /// How many inline graphics, one inside another, hold the art being read.
     inlines: u32,
     /// Whether the art being read is a clipping path that paints no fill or stroke.
@@ -611,9 +619,9 @@ struct Reading<'r, 'a> {
 }
 
 impl<'r, 'a> Reading<'r, 'a> {
-    /// Start a read of one symbol of `doc` that charges `work`.
-    fn new(doc: &'a Document, work: &'r mut usize, boxes: &'r SymbolBoxes<'a>, measured: &'r mut HashSet<String>) -> Self {
-        Self { work, boxes, measured, blanks: HashMap::new(), inline_bounds: doc.inline_bounds(), inlines: 0, only_clips: false }
+    /// Start a read of one symbol that charges `work`, with the measurements that reads share.
+    fn new(work: &'r mut usize, boxes: &'r SymbolBoxes<'a>, inline_bounds: &'r InlineBounds<'a>, measured: &'r mut HashSet<String>) -> Self {
+        Self { work, boxes, measured, blanks: HashMap::new(), inline_bounds, inlines: 0, only_clips: false }
     }
 }
 
