@@ -1,9 +1,10 @@
 //! Distort & Transform effects.
 
-use craft_geom::kurbo::ParamCurveArclen;
-use craft_geom::{Affine, Anchor, ParamCurve, PathData, Point, Rect, SubPath, Vec2};
+use craft_geom::kurbo::ParamCurveDeriv;
+use craft_geom::{Affine, Anchor, CubicBez, ParamCurve, PathData, PathSeg, Point, Rect, SubPath, Vec2};
 use craft_pathops::addons::pathtools::insert_at;
 use serde_json::{Map, Value};
+use vectorcraft_doc::segment_length::{segment_length, segment_param, segment_point};
 use vectorcraft_doc::{Appearance, Effect};
 
 use crate::util::{
@@ -64,6 +65,18 @@ pub fn pucker_bloat(path: &PathData, b: Rect, amount: f64) -> PathData {
     res
 }
 
+/// `sp` with anchors added at `places` ([`insert_at`]). A subpath within a factor 1024 of the
+/// largest number is cut on a copy 1024 times smaller, as sums of its coordinates would pass it.
+fn cut_at(sp: &SubPath, places: &[(usize, f64)]) -> SubPath {
+    const ROOM: f64 = 1.0 / 1024.0;
+    let far = sp.anchors.iter().flat_map(|a| [a.p, a.h_in, a.h_out]).fold(0.0, |far: f64, q| far.max(q.x.abs()).max(q.y.abs()));
+    if far <= f64::MAX * ROOM || !far.is_finite() {
+        return insert_at(sp, places).0;
+    }
+    let scaled = |sp: &SubPath, scale: f64| SubPath::new(sp.anchors.iter().map(|a| a.transform(Affine::scale(scale))).collect(), sp.closed);
+    scaled(&insert_at(&scaled(sp, ROOM), places).0, 1.0 / ROOM)
+}
+
 /// Most points Roughen resamples one segment into.
 const MAX_ROUGHEN_POINTS: usize = 2000;
 
@@ -77,7 +90,8 @@ pub fn roughen(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
     let detail = num(p, "detail", 10.0).clamp(0.0, 100.0);
     let spacing = if detail > 0.0 { 72.0 / detail } else { f64::INFINITY };
     // A segment of k points adds k - 1 anchors to the path.
-    let lens: Vec<f64> = path.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(|i| sp.segment(i).arclen(0.1))).collect();
+    let lens: Vec<f64> =
+        path.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(|i| segment_length(&PathSeg::Cubic(sp.segment(i)), 0.1))).collect();
     let spacing = fit_piece(&lens, spacing, MAX_ROUGHEN_POINTS, max.saturating_sub(path.anchor_count()));
     let mut lens = lens.iter();
     if amp == 0.0 {
@@ -90,13 +104,14 @@ pub fn roughen(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
                 if k <= 1 {
                     continue;
                 }
-                let c = sp.segment(i);
-                let len = c.arclen(ROUGHEN_ARCLEN_ACCURACY);
-                if len > 1e-9 && len.is_finite() {
-                    places.extend((1..k).map(|j| (i, c.inv_arclen(len * j as f64 / k as f64, ROUGHEN_ARCLEN_ACCURACY))));
+                let c = PathSeg::Cubic(sp.segment(i));
+                let len = segment_length(&c, ROUGHEN_ARCLEN_ACCURACY);
+                if len > 1e-9 {
+                    // The share comes first: `len * j` can pass the largest number.
+                    places.extend((1..k).map(|j| (i, segment_param(&c, len, len * (j as f64 / k as f64), ROUGHEN_ARCLEN_ACCURACY))));
                 }
             }
-            subs.push(insert_at(sp, &places).0);
+            subs.push(cut_at(sp, &places));
         }
         return PathData::new(subs);
     }
@@ -106,10 +121,10 @@ pub fn roughen(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
     for (si, sp) in path.subpaths.iter().enumerate() {
         let mut pts = vec![];
         for (i, &len) in (0..sp.segment_count()).zip(&mut lens) {
-            let c = sp.segment(i);
+            let c = PathSeg::Cubic(sp.segment(i));
             let k = pieces(len, spacing, MAX_ROUGHEN_POINTS);
             for j in 0..k {
-                pts.push(c.eval(j as f64 / k as f64));
+                pts.push(segment_point(&c, j as f64 / k as f64));
             }
         }
         if !sp.closed
@@ -597,20 +612,38 @@ pub fn twist(path: &PathData, b: Rect, angle: f64, max: usize) -> PathData {
 
 const ZIGZAG_ARCLEN_ACCURACY: f64 = 1e-4;
 
-/// A Zig Zag ridge: where it sits, the path's unit direction there, and the length along the
-/// path to the ridges before and after it (zero at an open path's ends).
+/// Does `c` run straight from its start to its end: do its handles, if any, lie on the line between
+/// them, within what a file's rounding to two decimals leaves?
+fn is_straight(c: &CubicBez) -> bool {
+    let d = c.p3 - c.p0;
+    let len = d.hypot();
+    let off = 0.02 * len.min(1.0);
+    let on = |q: Point| {
+        let v = q - c.p0;
+        v.cross(d).abs() <= off * len && (-off * len..=(len + off) * len).contains(&v.dot(d))
+    };
+    len > 0.0 && on(c.p1) && on(c.p2)
+}
+
+/// A Zig Zag ridge: where it sits, the path's unit direction there, and how long its handles
+/// toward the ridges before and after it are (zero at an open path's ends).
 struct Ridge {
     p: Point,
     dir: Vec2,
-    gap_in: f64,
-    gap_out: f64,
+    h_in: f64,
+    h_out: f64,
 }
 
 /// Zig Zag: `ridges` extra points per segment, evenly spaced along its length and alternately
-/// displaced along the normal. Corner points join them with straight lines. Smooth points make a
-/// wave: every peak and valley is a smooth point whose handles run along the path, a third of the
-/// way to the next ridge, so each span between them follows a half cosine (an S through the path)
-/// whatever the size of the ridges (#2343). Where `ridges` would make more than `max` anchors,
+/// displaced along the normal. The ridge on a corner between straight segments stands square to the
+/// line between the points one step before and after it, so it leans toward the segment with the
+/// shorter steps. A curved segment counts with its direction at the corner instead, so the ridge on
+/// a smooth point stands square to the path, however uneven the curves beside it are. Corner points
+/// join the ridges with straight lines. Smooth points make a wave: every peak and valley is a smooth
+/// point whose handles run along the path, whatever the size of the ridges (#2343). On a straight
+/// segment they reach halfway to the next ridge; on a curve they are as long as those of the piece
+/// of it between the two ridges, and at least a sixth of the step, so ridges of no size leave a
+/// curve as it is except next to a short handle. Where `ridges` would make more than `max` anchors,
 /// each segment gets as many as fit (stacked Zig Zags multiply their points, #3578).
 pub fn zig_zag(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
     let size = num(p, "size", 10.0).clamp(-1e4, 1e4);
@@ -625,21 +658,40 @@ pub fn zig_zag(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
     let mut subs = vec![];
     for sp in &path.subpaths {
         let segs = sp.segment_count();
-        let gap = |i: usize| sp.segment(i).arclen(ZIGZAG_ARCLEN_ACCURACY) / (ridges + 1) as f64;
+        let length = |i: usize| segment_length(&PathSeg::Cubic(sp.segment(i)), ZIGZAG_ARCLEN_ACCURACY);
+        let gap = |i: usize| length(i) / (ridges + 1) as f64;
         let mut pts: Vec<Ridge> = vec![];
         let mut k = 0usize;
+        // The length of the next ridge's handle toward the one before it.
+        let mut h_in = 0.0;
         for i in 0..segs {
             let c = sp.segment(i);
             // Ridges are spaced by length, not by `t`: a line's retracted handles bunch `t` up
             // near the anchors, and so does any uneven curve.
-            let len = c.arclen(ZIGZAG_ARCLEN_ACCURACY);
+            let len = length(i);
             let step = len / (ridges + 1) as f64;
+            let line = is_straight(&c);
+            // The length of the handle at `t` of the piece of `c` that spans `dt` from there, either
+            // way. Next to a short or retracted handle of the curve it is a sixth of the step, so
+            // that ridge is round as well. Where the curve is so long that its derivative passes the
+            // largest number, it is a third of the step.
+            let handle = |t: f64, dt: f64| {
+                let along = c.deriv().eval(t).to_vec2().hypot() * dt / 3.0;
+                if line {
+                    step / 2.0
+                } else if along.is_finite() {
+                    along.max(step / 6.0)
+                } else {
+                    step / 3.0
+                }
+            };
+            let mut t = 0.0;
             for j in 0..=ridges {
-                let s = j as f64 / (ridges + 1) as f64;
-                let t = if j > 0 && len > 1e-9 { c.inv_arclen(s * len, ZIGZAG_ARCLEN_ACCURACY).clamp(0.0, 1.0) } else { s };
-                let mut gap_in = step;
+                let s = (j + 1) as f64 / (ridges + 1) as f64;
+                let next = if j < ridges && len > 1e-9 { segment_param(&PathSeg::Cubic(c), len, s * len, ZIGZAG_ARCLEN_ACCURACY).max(t) } else { s };
                 let nrm = if j == 0 {
-                    // Average the normals of the segments meeting at the anchor.
+                    // Average the normals of the segments meeting at the anchor, each weighted by
+                    // its step.
                     let prev = if i > 0 {
                         Some(i - 1)
                     } else if sp.closed {
@@ -647,12 +699,12 @@ pub fn zig_zag(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
                     } else {
                         None
                     };
-                    gap_in = prev.map_or(0.0, gap);
                     let n1 = normal_at(&c, 0.0);
                     match prev {
                         Some(pi) => {
-                            let s = n1 + normal_at(&sp.segment(pi), 1.0);
-                            if s.hypot() > 1e-9 { s / s.hypot() } else { n1 }
+                            let before = gap(pi);
+                            let s = n1 * step + normal_at(&sp.segment(pi), 1.0) * before;
+                            if s.hypot() > 1e-9 * (step + before) { s / s.hypot() } else { n1 }
                         }
                         None => n1,
                     }
@@ -660,22 +712,29 @@ pub fn zig_zag(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
                     normal_at(&c, t)
                 };
                 let sign = if k.is_multiple_of(2) { 1.0 } else { -1.0 };
-                pts.push(Ridge { p: c.eval(t) + nrm * (amp * sign), dir: Vec2::new(-nrm.y, nrm.x), gap_in, gap_out: step });
+                let h_out = handle(t, next - t);
+                let p = segment_point(&PathSeg::Cubic(c), t) + nrm * (amp * sign);
+                pts.push(Ridge { p, dir: Vec2::new(-nrm.y, nrm.x), h_in, h_out });
+                h_in = handle(next, next - t);
+                t = next;
                 k += 1;
             }
         }
-        if !sp.closed {
-            if segs > 0 {
-                let c = sp.segment(segs - 1);
-                let sign = if k.is_multiple_of(2) { 1.0 } else { -1.0 };
-                let nrm = normal_at(&c, 1.0);
-                pts.push(Ridge { p: c.p3 + nrm * (amp * sign), dir: Vec2::new(-nrm.y, nrm.x), gap_in: gap(segs - 1), gap_out: 0.0 });
-            } else {
-                pts.extend(sp.anchors.iter().map(|a| Ridge { p: a.p, dir: Vec2::ZERO, gap_in: 0.0, gap_out: 0.0 }));
+        if sp.closed {
+            // The last piece ends at the first ridge.
+            if let Some(first) = pts.first_mut() {
+                first.h_in = h_in;
             }
+        } else if segs > 0 {
+            let c = sp.segment(segs - 1);
+            let sign = if k.is_multiple_of(2) { 1.0 } else { -1.0 };
+            let nrm = normal_at(&c, 1.0);
+            pts.push(Ridge { p: c.p3 + nrm * (amp * sign), dir: Vec2::new(-nrm.y, nrm.x), h_in, h_out: 0.0 });
+        } else {
+            pts.extend(sp.anchors.iter().map(|a| Ridge { p: a.p, dir: Vec2::ZERO, h_in: 0.0, h_out: 0.0 }));
         }
         subs.push(if smooth {
-            let anchors = pts.iter().map(|r| Anchor::with_handles(r.p, r.p - r.dir * (r.gap_in / 3.0), r.p + r.dir * (r.gap_out / 3.0))).collect();
+            let anchors = pts.iter().map(|r| Anchor::with_handles(r.p, r.p - r.dir * r.h_in, r.p + r.dir * r.h_out)).collect();
             SubPath::new(anchors, sp.closed)
         } else {
             SubPath::polyline(&pts.iter().map(|r| r.p).collect::<Vec<_>>(), sp.closed)
