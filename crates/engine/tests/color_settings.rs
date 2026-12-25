@@ -4947,6 +4947,58 @@ fn an_opened_image_does_not_take_the_cmyk_profile_of_the_front_document() {
     }
 }
 
+/// A linked file whose inks became RGB as a document was read shows the pixels of a read under the
+/// working CMYK space in force when the document opens. The profiles of the document in front do not
+/// color it. A document that links to a file without inks has nothing left to do.
+#[test]
+fn a_linked_file_whose_inks_became_rgb_opens_in_the_cmyk_space_in_force() {
+    use vectorcraft_engine::cmd::fileio::{open_read, read_for_open_asking};
+    use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let dir = fresh_dir("linked-inks");
+    // Larger than a preview, so that the document saves one and opening it reads the file.
+    let data = [0u8, 255, 0, 0, 128].repeat(300 * 20);
+    let image = Image { width: 300, height: 20, data: &data, photometric: Photometric::Separated, samples: 5, bits: 8, alpha: true };
+    let inks = write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None, xmp: None }).unwrap();
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbImage::from_pixel(300, 20, image::Rgb([90, 20, 200])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    for (name, file, converted) in [("inks.tif", inks, true), ("plain.png", png.into_inner(), false)] {
+        let (path, document) = (dir.join(name), dir.join(format!("{name}.vectorcraft")));
+        std::fs::write(&path, &file).unwrap();
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK, "bpc": true}));
+        exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
+        exec(&mut s, "file.saveAs", json!({"path": document.to_str().unwrap()}));
+        let open = json!({"path": document.to_str().unwrap()});
+        let opened = |s: &mut Session| {
+            exec(s, "document.open", open.clone());
+            only_image(s).0
+        };
+        let old = opened(&mut session());
+        assert!(!old.is_proxy(), "{name}: the file is read");
+        // With a document in front that is assigned another CMYK profile.
+        let mut assigned = session();
+        exec(&mut assigned, "edit.assignProfile", json!({"cmyk": cms::DEVICE_CMYK}));
+        assert!(opened(&mut assigned).bytes == old.bytes, "{name}: not colored by the document in front");
+
+        let mut s = session();
+        let bytes = std::fs::read(&document).unwrap();
+        let at = document.to_str().map(str::to_string);
+        let mut read = read_for_open_asking("linked.vectorcraft", &bytes, at, &json!({}), false, false, false).unwrap();
+        assert!(!read.read_left(), "{name}: read through");
+        exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::DEVICE_CMYK}));
+        assert_eq!(read.read_left(), converted, "{name}");
+        read.finish_read().unwrap();
+        assert!(!read.read_left(), "{name}: done");
+        let r = open_read(&mut s, read).unwrap();
+        assert_eq!((&r["missingLinks"], &r["modifiedLinks"]), (&json!([]), &json!([])), "{name}");
+        let shown = only_image(&s).0;
+        assert!(shown.bytes == opened(&mut session()).bytes, "{name}: the pixels of a read under the new settings");
+        assert_eq!(shown.bytes != old.bytes, converted, "{name}");
+    }
+}
+
 /// A CMYK image converts without black-point compensation when a profile's black point can't be
 /// measured, and the reply says so, in an image small enough to convert color by color and in a
 /// larger one.

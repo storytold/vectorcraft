@@ -4059,7 +4059,9 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   profile question was answered stays as chosen, an image file whose question was answered keeps the answer (`convert`
   goes into the new working space), and a file whose inks were converted to RGB when it was read (below) is decoded
   again when the working CMYK space or the black point compensation those inks went through changed, or
-  opens in the colors it was read with, with a warning, when that fails. That is VectorCraft's own rule. The policies also apply
+  opens in the colors it was read with, with a warning, when that fails. A CDR, FreeHand or Affinity drawing with
+  bitmaps whose inks were converted to RGB when it was read is decoded again the same way, and the linked files of a
+  document are read again when the settings their inks went through changed. That is VectorCraft's own rule. The policies also apply
   when a document takes in an RGB or CMYK image as an embedded one (`file.place` without a link,
   `clipboard.importImage`, `links.replaceEmbedded` and `links.embed`) and its file embeds a profile other than the
   document's (the profile it is assigned, else the working space). `off` and
@@ -4086,8 +4088,11 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   front is assigned, with the CMYK profile that `profileChoice` assigns the file, if any. For an image that is placed,
   embedded or pasted they are those of the document that takes it in. When they changed since the image was read, it is
   decoded again, or keeps the colors it was read with, with a warning, when that fails. That is VectorCraft's own rule.
-  The images of an RGB PSD or PSB file, its layers included, follow the policies when they carry the
-  file's profile. The policies don't act on what is converted to sRGB from that profile when the file is read: the color
+  The CMYK bitmaps with
+  transparency of a CDR, FreeHand or Affinity drawing, and the 1-bit bitmaps of a CDR drawing that show a CMYK color,
+  are stored as RGB the same way when the drawing is opened, and through the document's settings when it is placed. An
+  Affinity document that embeds a usable CMYK profile converts its pixel layers through that profile. The images of an RGB PSD
+  or PSB file, its layers included, follow the policies when they carry the file's profile. The policies don't act on what is converted to sRGB from that profile when the file is read: the color
   of a shape that comes in as a path, and the images stored without the profile. An RGB JPEG 2000
   or HEIC file keeps the RGB ICC profile it embeds with its own color numbers, and the policies act on it as on any RGB
   image. When the profile can be read but an image can't be tagged with it (for example, its length is not the size its header declares), the colors

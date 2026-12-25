@@ -4,8 +4,9 @@
 //! status bar shows it, and opens in a new tab once it is ready, as it would at once: the same notes,
 //! recent files and errors. When Color Settings changed meanwhile so that the color policies do
 //! otherwise with the images of a raster image file, or with the profiles a document is tagged with,
-//! they are applied again on such a thread first. An image whose CMYK inks became RGB as it was
-//! decoded is decoded again there when the working CMYK space changed. A file that takes longer than
+//! they are applied again on such a thread first. An image or a drawing whose CMYK inks became RGB as
+//! it was decoded is decoded again there when the working CMYK space changed, and linked files whose
+//! inks did are read again. A file that takes longer than
 //! [`crate::export_progress::DELAY`] shows a progress window ([`shown`]): its name, a bar (for a PDF
 //! of several pages, the pages read and "Page n of N"; else a bar that moves while it is read),
 //! Cancel (also Esc, `file.cancelOpen`: the file doesn't open, and a PDF's import stops before its

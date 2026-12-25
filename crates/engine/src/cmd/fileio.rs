@@ -256,6 +256,8 @@ mod tests_cdr;
 #[cfg(test)]
 mod tests_cmx;
 #[cfg(test)]
+mod tests_drawinginks;
+#[cfg(test)]
 mod tests_freehand;
 #[cfg(test)]
 mod tests_pdf;
