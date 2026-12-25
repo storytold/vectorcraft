@@ -8,14 +8,15 @@ use serde_json::{Value, json};
 use vectorcraft_brush::BrushLookup;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, ArrowAlign, Arrowhead, Document, Effect, FillLayer, Node, NodeId, PatternDef, StrokeAlign, StrokeLayer, WidthProfile,
+    Appearance, AppearanceItem, ArrowAlign, Arrowhead, Document, Effect, FillLayer, Node, NodeId, NodeKind, PatternDef, StrokeAlign, StrokeLayer,
+    WidthProfile,
 };
 use vectorcraft_effects::{
     addons::halftone::{HALFTONE, Halftone},
     try_live_outlines,
 };
 
-use super::{SAMPLED, art, drafted_art};
+use super::{KEPT, SAMPLED, art, drafted_art};
 use crate::{RenderOptions, Renderer};
 
 /// A document with a mid-grey square of side `side` at (`x`, 10) carrying Vector Halftone with
@@ -54,6 +55,7 @@ fn the_effect_draws_the_grey_as_black_dots_on_white() {
     let mut plain = d.clone();
     let id = d.layers[0].children().unwrap()[0].id;
     plain.node_mut(id).unwrap().appearance.effects.clear();
+    assert_eq!(square_pixels(&plain, 10.0, 60.0).len(), 60 * 60);
     assert!(square_pixels(&plain, 10.0, 60.0).iter().all(|p| (100..=160).contains(&p[0])));
 }
 
@@ -97,6 +99,43 @@ fn unchanged_art_is_not_sampled_again() {
     let (moved, m) = doc(31.0, 50.0, json!({"frequency": 12}));
     art(&moved, &m).unwrap();
     assert_eq!(sampled(), before + 3);
+}
+
+/// Art made on another thread, as other tests make it, leaves the art kept on this one, while as
+/// much new art on this thread pushes it out.
+#[test]
+fn halftones_of_another_thread_do_not_push_out_the_art_kept_on_this_one() {
+    let fill_cache = || {
+        for k in 0..KEPT {
+            let (other, m) = doc(60.0 + k as f64, 20.0, json!({"frequency": 12}));
+            assert!(art(&other, &m).is_some(), "halftone {k} is made");
+        }
+    };
+    let (d, n) = doc(35.0, 50.0, json!({"frequency": 12}));
+    let first = art(&d, &n);
+    assert!(first.is_some());
+    std::thread::scope(|s| {
+        s.spawn(fill_cache);
+    });
+    let before = sampled();
+    assert_eq!(art(&d, &n), first);
+    assert_eq!(sampled(), before, "the art is still kept");
+    fill_cache();
+    let before = sampled();
+    assert_eq!(art(&d, &n), first);
+    assert_eq!(sampled(), before + 1, "the art used longest ago is let go");
+}
+
+/// The dots kept for an open path are not those of the path with Don't Fill Open Paths turned on.
+#[test]
+fn art_kept_with_the_fill_of_an_open_path_is_not_used_without_it() {
+    let (mut d, mut n) = doc(30.0, 50.0, json!({"frequency": 12}));
+    let NodeKind::Path { path, .. } = &mut n.kind else { panic!("a path") };
+    path.subpaths[0].closed = false;
+    let filled = art(&d, &n);
+    assert!(filled.is_some());
+    d.setup.dont_fill_open_paths = true;
+    assert_ne!(art(&d, &n), filled, "the path has no fill to make dots of");
 }
 
 /// The profiled body fails to outline, but the ordinary renderer can still use the arrowhead.
@@ -154,6 +193,7 @@ fn too_many_cells_draw_the_object_as_it_is() {
     let (d, n) = doc(40.0, 10_000.0, json!({"frequency": 300}));
     assert!(art(&d, &n).is_none());
     // Drawn without dots, and without a panic.
+    assert_eq!(square_pixels(&d, 40.0, 100.0).len(), 100 * 100);
     assert!(square_pixels(&d, 40.0, 100.0).iter().all(|p| (100..=160).contains(&p[0])));
     let (d, n) = doc(40.0, 0.0, json!({}));
     assert!(art(&d, &n).is_none(), "no area");
@@ -505,6 +545,27 @@ fn live_halftone_rerenders_after_a_brush_colorization_edit() {
     let after = pixels(&mut r, &d);
     assert!(after != before, "the brush edit changes the rendered halftone");
     assert!(after == pixels(&mut Renderer::new(), &d), "the reused renderer draws the updated halftone");
+}
+
+/// The dots are made from the art as an export draws it, on screen too: a clipping layer whose Preview
+/// is off, with a clip at x 0 to 50 and a square at x 500 to 550, gets no dots past the clip. Inverted,
+/// the white paper there would take full dots.
+#[test]
+fn a_layer_whose_preview_is_off_gets_no_dots_past_its_clip_on_screen() {
+    let square = |id, x: f64, fill| {
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 50.0, 50.0)), Appearance::basic(fill, Paint::None, 0.0)))
+    };
+    let mut layer = Node::layer(NodeId(910), "Outlined", vectorcraft_doc::LayerColor::Preset(0));
+    let vectorcraft_doc::NodeKind::Layer { children, clip, preview, .. } = &mut layer.kind else { panic!("a layer") };
+    *children = vec![square(911, 0.0, Paint::None), square(912, 500.0, Paint::solid(Color::BLACK))];
+    (*clip, *preview) = (true, false);
+    let mut group = Node::group(NodeId(913), vec![Arc::new(layer)]);
+    group.appearance.effects.push(Effect { id: HALFTONE.into(), params: json!({"frequency": 6, "invert": true, "clip": false}), visible: true });
+    let d = Document::new(600.0, 100.0);
+    let ht = Halftone::of(&group).unwrap();
+    let _screen = crate::placed_document::LayerMode { options: true, outline: false, images: false }.enter();
+    let dots = super::make(&d, &group, &ht, false).and_then(|art| art.visual_bounds()).unwrap();
+    assert!(dots.x1 < 100.0, "{dots:?} stays at the clip");
 }
 
 #[test]
