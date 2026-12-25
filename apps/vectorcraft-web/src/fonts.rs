@@ -10,17 +10,18 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use craft::ui::fonts::{FetchDone, FetchWake, FontFetcher};
-use vectorcraft_text::{FontDb, WEB_FONTS, WebFont};
+use vectorcraft_text::{FontDb, SERVED_FONTS, WEB_FONTS, WebFont};
+use vectorcraft_ui_egui::i18n;
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::JsFuture;
 
-use crate::font_manifest;
+use crate::{font_manifest, font_timeout};
 
 /// Per startup face: the page shows its loading text meanwhile.
 const STARTUP_TIMEOUT_MS: i32 = 20_000;
 /// Per background face.
-const BACKGROUND_TIMEOUT_MS: i32 = 120_000;
+const BACKGROUND_TIMEOUT_MS: i32 = font_timeout::MIN_TIMEOUT_MS;
 /// Background fetches at once, leaving the connection to the app's own requests.
 const BACKGROUND_PARALLEL: usize = 4;
 const MAX_HOST_FONT_BYTES: usize = 64 * 1024 * 1024;
@@ -37,9 +38,14 @@ pub struct BrowserFetcher;
 impl FontFetcher for BrowserFetcher {
     fn fetch(&self, url: &'static str, integrity: &'static str, done: FetchDone) {
         wasm_bindgen_futures::spawn_local(async move {
-            let result = fetch(url, integrity, BACKGROUND_TIMEOUT_MS).await;
-            // The interface stops offering a language while the face it needs fails to load.
-            vectorcraft_ui_egui::i18n::note_served_face(url, result.is_ok());
+            let size = SERVED_FONTS.iter().find(|f| f.url == url).map_or(0, |f| f.size);
+            let context = i18n::face_context();
+            let result = fetch(url, integrity, font_timeout::for_size(size)).await;
+            // The interface stops offering a language while the face it needs fails to load. After a
+            // graphics restart the file goes to the old context, which says nothing about the new one.
+            if context == i18n::face_context() {
+                i18n::note_served_face(url, result.is_ok());
+            }
             done(result)
         });
     }

@@ -612,7 +612,7 @@ impl<'a> CharacterOutlines<'a> {
             // pieces came from character strokes so they still take the instance's stroke effects.
             let result = if clipping {
                 // Clip geometry is independent of the text artwork's drawing limit.
-                self.charge(1).map(|()| effects::outline_clip_glyphs(node, Some(self.inline_bounds)))
+                effects::clipping_type_art(node, self.inline_bounds, |nodes| self.charge(nodes))
             } else if depth.remaining == 0 {
                 self.check_outline_depth(node, depth, inline_depth).map(|()| None)
             } else {

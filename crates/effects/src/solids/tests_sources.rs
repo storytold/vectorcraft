@@ -216,6 +216,34 @@ fn a_gradient_on_type_fits_the_layout() {
     }
 }
 
+/// The original shapes of a Shaper group make no solid, hidden or not, when the group holds art that
+/// is resolved first or lies in a clipping group, and the face it draws makes one.
+#[test]
+fn a_resolved_shaper_group_builds_from_what_it_draws() {
+    let d = document();
+    let shaper = |shown: bool, members: Vec<Node>| {
+        let mut originals = Node::group(NodeId(81), vec![Arc::new(rect(82, 0.0, 0.0, 50.0, 50.0, 0.0))]);
+        originals.visible = shown;
+        let mut g = Node::group(NodeId(80), std::iter::once(originals).chain(members).map(Arc::new).collect());
+        g.extras_mut().shaper = Some(Box::default());
+        g
+    };
+    let face = || rect(83, 100.0, 100.0, 150.0, 150.0, 0.0);
+    let clipped = || clip_group(84, Rect::new(200.0, 100.0, 250.0, 150.0), rect(86, 200.0, 100.0, 300.0, 150.0, 0.0));
+    for shown in [true, false] {
+        let resolving = || shaper(shown, vec![face(), clipped()]);
+        let in_clip = clip_group(90, Rect::new(0.0, 0.0, 120.0, 200.0), shaper(shown, vec![face()]));
+        for (case, n, want) in [
+            ("alone", resolving(), Rect::new(100.0, 100.0, 250.0, 150.0)),
+            ("in a group", Node::group(NodeId(91), vec![Arc::new(resolving())]), Rect::new(100.0, 100.0, 250.0, 150.0)),
+            ("in a clipping group", in_clip, Rect::new(100.0, 100.0, 120.0, 150.0)),
+        ] {
+            let got = union_bounds(&members(&resolve(Some(&d), &n, "").unwrap(), "").unwrap()).unwrap();
+            assert!(close(got, want, 0.01), "{case}, originals shown: {shown}: {got:?}");
+        }
+    }
+}
+
 /// A clipping group: `art` inside a rectangular clipping path covering `clip`.
 fn clip_group(id: u64, clip: Rect, art: Node) -> Node {
     Node::new(NodeId(id), NodeKind::Group { children: vec![Arc::new(clipping_path(id + 1, clip)), Arc::new(art)], clip: true })
@@ -439,6 +467,42 @@ fn a_symbol_instances_solid_keeps_the_color_a_repeater_gave_it() {
         assert!(!drawn(&colored).is_empty(), "{id}");
         assert_eq!(drawn(&colored), drawn(&same), "{id}");
         assert_ne!(drawn(&colored), drawn(&plain), "{id}");
+    }
+}
+
+/// A visible Pathfinder effect on an instance, before or after its 3D effect, leaves the instance's
+/// 3D art as it is without the Pathfinder effect: the art holds no Pathfinder effect that would
+/// combine its faces, the instance's other effects stay, and a rendered image is not refused for it.
+/// The art is the same as that of the group Break Link makes, and the 3D effect keeps its index.
+#[test]
+fn an_instances_pathfinder_effect_does_not_combine_the_faces_of_its_three_d_art() {
+    let d = document();
+    let xf = Affine::translate((300.0, 0.0));
+    let of = |effects: &[(&str, Value)]| effects.iter().fold(instance(30, "Box", xf), |n, (id, p)| with(n, id, p.clone()));
+    let add = || ("pathfinder.add", json!({}));
+    let shadow = || ("stylize.dropShadow", json!({}));
+    for id in TYPES {
+        let effect = || (id, json!({}));
+        let alone = of(&[effect(), shadow()]);
+        let plain = art(&d, &alone, id).unwrap();
+        assert_eq!(plain.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"], "{id}");
+        for (index, effects) in [(1, [add(), effect(), shadow()]), (0, [effect(), add(), shadow()])] {
+            let n = of(&effects);
+            let mine = art(&d, &n, id).unwrap();
+            assert!(!crate::has_pathfinder(&mine), "{id} at {index}");
+            assert!(mine == plain, "{id} at {index} draws as without the Pathfinder effect");
+            assert_eq!(graphic_frame_at(Some(&d), &n, None, index), graphic_frame_at(Some(&d), &alone, None, 0), "{id} at {index}");
+
+            let placed = d.place_symbol_art("Box", &d.symbols[0].art, xf).unwrap();
+            let mut unlinked = Node::group(NodeId(30), vec![Arc::new(placed)]);
+            unlinked.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(&n);
+            assert!(art(&d, &unlinked, id).unwrap() == mine, "{id} at {index} draws as its unlinked art");
+        }
+    }
+    for id in [EXTRUDE, crate::REVOLVE] {
+        let rendered = || (id, json!({"render": {"mode": "rendered", "quality": "low"}}));
+        let warning = |n: &Node| rendered::rendered_warning(&d, n);
+        assert_eq!(warning(&of(&[rendered(), add()])), warning(&of(&[rendered()])), "{id}");
     }
 }
 

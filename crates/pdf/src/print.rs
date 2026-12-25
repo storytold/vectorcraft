@@ -750,7 +750,7 @@ impl Placing {
         // each other out.
         g.knockout = vectorcraft_doc::Knockout::Off;
         g.knockout_shape = n.knockout_shape;
-        g.appearance.effects = n.appearance.effects.clone();
+        g.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(n);
         g.extras_mut().mask = n.extras().mask.clone();
         g.extras_mut().attrs = n.extras().attrs.clone();
         self.check_limit((level.is_none_or(|at| self.heights.deepest(doc, &g, at) <= vectorcraft_doc::depth::MAX_DRAWN_DEPTH)).then_some(()))?;

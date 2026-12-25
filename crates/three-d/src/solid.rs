@@ -26,7 +26,7 @@ mod side;
 pub(crate) use build::EXTRUDED;
 #[cfg(test)]
 pub(crate) use build::PLANES;
-pub(crate) use build::{Attrs, Face3, Keep, PlaneUv, extrude_faces, plane_faces, rings_bounds};
+pub(crate) use build::{Attrs, Face3, Keep, PlaneUv, extrude_faces, extrude_surface_faces, plane_faces, rings_bounds};
 #[cfg(test)]
 use build::{Camera, cuts, edge_distance, newell, section};
 pub use build::{extrude, extrude_side_size, extrude_surfaces, plane, plane_lines};
