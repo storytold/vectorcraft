@@ -1402,19 +1402,24 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
         if legacy_art_strokes {
             options["symbolArtStrokes"] = json!(false);
         }
-        // A saved repeat without repeaterExtent did not resize every Repeater by its copy count, whatever the
-        // transform it repeats did.
-        if legacy_extent
-            && bool_or(&options, "repeaterExtent", false)
-            && let Some(o) = options.as_object_mut()
-        {
+        // A saved repeat without repeaterExtent resized each Repeater as its own option says, whatever the transform
+        // it repeats did.
+        if legacy_extent && let Some(o) = options.as_object_mut() {
             o.remove("repeaterExtent");
         }
         options
     };
+    // The journal keeps a `repeaterExtent: false` taken from the transform repeated: without it, a replay after
+    // another transform would follow each Repeater's own option. `ExtentUse::note` keeps a true one.
+    let keep_whole = |s: &mut Session, options: &Value| {
+        if repeater_extent_option(options) == Some(false) {
+            s.note_journal("repeaterExtent", json!(false));
+        }
+    };
     match last {
         LastTransform::Matrix(m, options) => {
             let options = merge(options);
+            keep_whole(s, &options);
             let guides = point_param(&options, crate::history::GUIDE_STEP).map(Point::to_vec2);
             // A move by canvas offset repeats on the canvas, also in a key that its blend turns.
             let moves = m.with_translation(Vec2::ZERO) == Affine::IDENTITY;
@@ -1430,7 +1435,11 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
             let ids = selected_roots_to_transform(s)?;
             apply_transform_moving_guides(s, "Transform Again", ids, m, &options, true, Placing { guides, ..Placing::default() })
         }
-        LastTransform::Each(params) => crate::cmd::menucmds::transform_each_again(s, &merge(params)),
+        LastTransform::Each(params) => {
+            let params = merge(params);
+            keep_whole(s, &params);
+            crate::cmd::menucmds::transform_each_again(s, &params)
+        }
     }
 }
 

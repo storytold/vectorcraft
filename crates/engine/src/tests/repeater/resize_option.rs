@@ -239,6 +239,45 @@ fn transform_again_follows_the_option_as_it_is_then() {
     assert_eq!((wide, same), (2.0 * w, count));
 }
 
+/// Transform Again of a stretch with `repeaterExtent: false` records it, so the step scales the whole Repeater when
+/// it plays after another stretch too.
+#[test]
+fn a_recorded_transform_again_keeps_scaling_the_whole_repeater() {
+    let stretch = |command: &str, params: &Value| {
+        let mut s = session();
+        shapes(&mut s);
+        s.execute("object.repeater.make", &json!({"resizeChangesCount": true})).unwrap();
+        s.execute(command, params).unwrap();
+        s
+    };
+    for (command, params) in [("object.scale", json!({"sx": 200, "sy": 100})), ("object.transformEach", json!({"scaleH": 200, "scaleV": 100}))] {
+        let mut whole = params.clone();
+        whole["repeaterExtent"] = json!(false);
+        let mut live = stretch(command, &whole);
+        live.execute("object.transformAgain", &json!({})).unwrap();
+        let recorded = last_params(&live);
+        assert_eq!(recorded["repeaterExtent"], json!(false), "{command}");
+
+        let mut other = stretch(command, &params);
+        let (w, h, copies) = cells_and_copies(&mut other);
+        other.replay("object.transformAgain", &recorded).unwrap();
+        assert_eq!(cells_and_copies(&mut other), (2.0 * w, h, copies), "{command}");
+
+        // One that followed the option follows it after a stretch of the whole Repeater too.
+        let mut live = stretch(command, &params);
+        live.execute("object.transformAgain", &json!({})).unwrap();
+        let recorded = last_params(&live);
+        assert!(recorded.get("repeaterExtent").is_none(), "{command}: {recorded}");
+
+        let mut other = stretch(command, &whole);
+        let (w, h, copies) = cells_and_copies(&mut other);
+        other.replay("object.transformAgain", &recorded).unwrap();
+        let (same_w, same_h, count) = cells_and_copies(&mut other);
+        assert_eq!((same_w, same_h), (w, h), "{command}");
+        assert!(count > copies, "{command}: {count} copies from {copies}");
+    }
+}
+
 #[test]
 fn pasted_geometry_brings_its_option_and_leaves_the_targets_without_one() {
     for source_choice in [None, Some(false), Some(true)] {

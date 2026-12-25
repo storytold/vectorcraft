@@ -12849,8 +12849,8 @@ preference's value as its own in the same undo step. A stretch with `repeaterExt
 `object.setBounds` to 0, and `object.setLength` leave it without one. The transform commands take
 `repeaterExtentDefault`, and `object.repeater.options` and the geometry apply and paste commands take
 `resizeChangesCountDefault`, in place of the preference for such a Repeater, and the journal records them. A replayed
-step without `repeaterExtentDefault` scales such a Repeater whole and leaves it without the option. A
-stretch scales along two perpendicular axes, the page's or a turned bounding box's, by positive factors, without a
+step without `repeaterExtentDefault`, or a stretch that a running filter plug-in calls without it, scales such a
+Repeater whole and leaves it without the option. A stretch scales along two perpendicular axes, the page's or a turned bounding box's, by positive factors, without a
 turn, skew or reflection. The cells keep their size, spacing and angle, so more or fewer copies fit. The repeated
 shapes keep their size and move as far as the center of the boundary's bounds moves, and the Repeater's own strokes
 and effects keep their size. Fixed Tile Count fits the steps to the new boundary. A stretch is refused and changes
