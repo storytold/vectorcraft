@@ -1316,6 +1316,88 @@ fn the_image_of_a_symbol_instance_moves_about_the_center_of_its_art() {
     assert_eq!((&placed.kind, &placed.appearance.effects[..]), (&n.kind, &effects[..2]));
 }
 
+/// A document with the symbols "Mark", with the art `inner`, "Outer", which shows an instance of "Mark"
+/// 4 pt to the right, and "Flat", with the paths of "Outer" in place of that instance.
+fn nested_symbols(inner: PathData) -> Document {
+    let by = Affine::translate((4.0, 0.0));
+    let path = |id, path| Node::path(NodeId(id), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let flat = path(901, inner.transformed(by));
+    let nested = Node::new(NodeId(902), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: by });
+    let group = |id, member| Node::group(NodeId(id), vec![Arc::new(member)]);
+    let mut d = Document::new(200.0, 200.0);
+    for (name, art) in [("Mark", path(900, inner)), ("Outer", group(903, nested)), ("Flat", group(904, flat))] {
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+    }
+    d
+}
+
+/// An instance of `symbol` at (50, 50) with `effects`.
+fn instance_of(symbol: &str, effects: &[Effect]) -> Node {
+    let mut n = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::translate((50.0, 50.0)) });
+    n.appearance.effects = effects.to_vec();
+    n
+}
+
+/// Where the first instance of the symbol "Mark" in `art` is.
+fn mark_in(art: &Node) -> Affine {
+    let mut found = None;
+    art.walk(&mut |n| {
+        if let NodeKind::SymbolInstance { symbol, xf } = &n.kind
+            && symbol == "Mark"
+        {
+            found = found.or(Some(*xf));
+        }
+    });
+    found.expect("an instance of the nested symbol")
+}
+
+/// A Transform effect of an instance whose art shows an instance of another symbol turns it about the
+/// center of the art that instance draws: the image of a Rasterize effect before it, and the art without
+/// one. So does the Transform effect of a group with such an instance in it.
+#[test]
+fn a_nested_symbol_instance_counts_by_its_art_in_the_center_of_a_transform() {
+    let d = nested_symbols(shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 10.0)));
+    // The art covers (54, 50) to (84, 60).
+    let want = Affine::translate((69.0, 55.0)) * Affine::rotate(-30f64.to_radians()) * Affine::translate((-69.0, -55.0));
+    let turn = transform(json!({"rotate": 30}));
+    let places = |n: &Node| {
+        let at = crate::rasterize_stage(n).unwrap();
+        crate::art_stage_maps(Some(&d), &crate::staged(n, &at), n, &at).unwrap()
+    };
+    let image = places(&instance_of("Outer", &[fx(crate::RASTERIZE, json!({})), turn.clone()]));
+    assert!(same_maps(&image, &[want]), "the image: {image:?}");
+
+    let n = instance_of("Outer", std::slice::from_ref(&turn));
+    let art = crate::reshape(Some(&d), &n, Some(&d.symbols[1].art)).unwrap();
+    assert!(same_map(mark_in(&art), want * Affine::translate((54.0, 50.0))), "the art: {:?}", mark_in(&art));
+
+    let mark = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::translate((54.0, 50.0)) });
+    let mut group = Node::group(NodeId(2), vec![Arc::new(mark)]);
+    group.appearance.effects = vec![turn];
+    let art = crate::evaluate_container(Some(&d), &group).unwrap();
+    assert!(same_map(mark_in(&art), want * Affine::translate((54.0, 50.0))), "in a group: {:?}", mark_in(&art));
+}
+
+/// After a turn that is not square to the page, the next Transform effect takes the paths of a nested
+/// instance, not the box around them: the image moves as that of a symbol with those paths in its own art.
+#[test]
+fn a_nested_symbol_instance_counts_by_its_paths_after_a_turn() {
+    let corner = |x, y| Anchor::corner(Point::new(x, y));
+    let d = nested_symbols(PathData::single(SubPath::new(vec![corner(0.0, 0.0), corner(40.0, 0.0), corner(0.0, 20.0)], true)));
+    let effects = [fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 30})), transform(json!({"scaleH": 200, "scaleV": 50}))];
+    let places = |symbol: &str| {
+        let n = instance_of(symbol, &effects);
+        let at = crate::rasterize_stage(&n).unwrap();
+        crate::art_stage_maps(Some(&d), &crate::staged(&n, &at), &n, &at).unwrap()
+    };
+    let (nested, flat) = (places("Outer"), places("Flat"));
+    assert_eq!(flat.len(), 1);
+    assert!(same_maps(&nested, &flat), "{nested:?}, not {flat:?}");
+    // The center of the triangle stays where the first effect turns it about its box.
+    let center = Point::new(74.0, 60.0);
+    assert!((flat[0] * center).distance(center) > 0.1, "the second effect takes the turned triangle: {flat:?}");
+}
+
 /// A symbol instance in perspective, one whose active fill or stroke has a Rasterize effect of its own,
 /// one with a color adjustment and one whose symbol the document does not have place no image.
 #[test]

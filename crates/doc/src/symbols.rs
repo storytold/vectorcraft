@@ -6,6 +6,7 @@ mod empty_instances;
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::{ControlFlow, Deref};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect};
@@ -392,7 +393,7 @@ pub(crate) struct KeptBoxes<'a> {
     also: Option<&'a SymbolBoxes<'a>>,
 }
 
-impl<'a> std::ops::Deref for KeptBoxes<'a> {
+impl<'a> Deref for KeptBoxes<'a> {
     type Target = SymbolBoxes<'a>;
 
     fn deref(&self) -> &SymbolBoxes<'a> {
@@ -511,6 +512,17 @@ impl Document {
     /// have changed since. Measurements for the last [`KEPT_SETS`] sets of symbols are kept.
     pub(crate) fn kept_symbol_boxes(&self) -> KeptBoxes<'_> {
         self.kept_boxes(false)
+    }
+
+    /// The boxes to measure `art` by when it shows a symbol instance, its opacity masks left out, and
+    /// `None` for any other art. They start with the measurements that the last such boxes made on this
+    /// thread for the same symbols kept, and keep theirs when dropped.
+    pub fn symbol_boxes_for<'a>(&'a self, art: &Node) -> Option<impl Deref<Target = SymbolBoxes<'a>> + use<'a>> {
+        let instance = art.try_walk(&mut |n| match n.kind {
+            NodeKind::SymbolInstance { .. } => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        });
+        instance.is_break().then(|| self.kept_symbol_boxes())
     }
 
     /// [`Self::symbol_boxes`] that start with a copy of the measurements

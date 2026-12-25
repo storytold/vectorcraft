@@ -1361,6 +1361,27 @@ fn the_turned_image_of_a_symbol_instance_follows_an_edit_of_its_symbol() {
     }
 }
 
+/// A symbol instance whose art the frame has no room for paints nothing: neither the white image of a
+/// Rasterize effect after its Transform effect, nor a shadow.
+#[test]
+fn a_symbol_instance_past_the_symbol_budget_paints_nothing_around_its_placed_image() {
+    use crate::renderer::SYMBOL_START;
+
+    let turn = || ("distort.transform", json!({"rotate": 30}));
+    for (what, last) in [("a shadow", hard_shadow()), ("a white image", white_raster())] {
+        let d = art_doc(Art::Symbol, &[vec![white_raster(), turn(), last]]);
+        // The symbol holds a group of two boxes.
+        for (room, draws) in [(3, true), (2, false)] {
+            let start = SYMBOL_START.replace(vectorcraft_doc::MAX_SYMBOL_NODES - room);
+            let mut renderer = Renderer::new();
+            renderer.threads = 1;
+            let r = draw_with(&mut renderer, &d);
+            SYMBOL_START.set(start);
+            assert_eq!(r.pixels.iter().any(|p| *p != 0), draws, "{what}, with room for {room} objects");
+        }
+    }
+}
+
 /// The places of the image of a symbol instance charge the objects of its symbol, and of one nested in
 /// it, to the frame once.
 #[test]

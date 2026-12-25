@@ -2163,7 +2163,7 @@ fn evaluate_container_carrying(doc: Option<&Document>, n: &Node, keep: fn(&Appea
         let charges = RepeaterCharges::now();
         let shapes = member_shapes(doc, &m);
         drop_shaper_sources(&mut m);
-        let bounds = crate::reshape::clip_bounds(&m);
+        let bounds = crate::reshape::clip_bounds(doc, &m);
         charges.take_back();
         // The members went through the effects once already, and the budgets were charged for it.
         let closed = before_effects.map(|(m, refusals)| vectorcraft_doc::live::without_second_charge(refusals, || closed_shapes(doc, n, m)));
@@ -2261,14 +2261,14 @@ fn copied_container_source(doc: Option<&Document>, n: &Node, t: usize, keep: fn(
 /// `source`, whose own fills or strokes paint: without the art of those, which has the group's id,
 /// in the art itself or in each copy that an earlier Transform effect made
 /// ([`crate::reshape::copied_container_art`]).
-fn faces_bounds(source: &Node, piece: &Node) -> Option<Rect> {
+fn faces_bounds(doc: Option<&Document>, source: &Node, piece: &Node) -> Option<Rect> {
     let members = piece.children()?;
     if let Some(t) = crate::reshape::copied_container_raster_at(source) {
         let mut before = source.clone();
         before.appearance.effects.truncate(t);
-        return members.iter().fold(None, |b, copy| craft_geom::union_opt(b, faces_bounds(&before, copy)));
+        return members.iter().fold(None, |b, copy| craft_geom::union_opt(b, faces_bounds(doc, &before, copy)));
     }
-    Node::group(source.id, members.iter().filter(|c| c.id != source.id).cloned().collect()).geometric_bounds()
+    Node::group(source.id, members.iter().filter(|c| c.id != source.id).cloned().collect()).geometric_bounds_in(doc)
 }
 
 /// `n`, a group or layer whose own effects split at `t` ([`crate::reshape::copied_container_raster_at`]),
@@ -2303,7 +2303,7 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
     // The copies are made about the piece's bounds, measured first: a layer leaves its hidden
     // members out of them, and a group does not. A Shaper group's are those of the shapes it draws,
     // without the art of its own fills and strokes, which paint its original shapes too.
-    let measure = |piece: &Node| if source.extras().shaper.is_some() { faces_bounds(&source, piece) } else { piece.geometric_bounds() };
+    let measure = |piece: &Node| if source.extras().shaper.is_some() { faces_bounds(doc, &source, piece) } else { piece.geometric_bounds_in(doc) };
     // Its reference point counts the raster effects before it as the Transform effects that ran left them.
     let mut ran = n.appearance.effects.clone();
     left.hide_skipped(&mut ran);
@@ -2346,7 +2346,7 @@ pub fn pinned_container_appearance(doc: &Document, n: &Node) -> Option<Appearanc
     }
     let PreparedContainer { mut m, carry, .. } = prepare_container(Some(doc), n, paints)?;
     drop_shaper_sources(&mut m);
-    let bounds = crate::reshape::clip_bounds(&m)?;
+    let bounds = crate::reshape::clip_bounds(Some(doc), &m)?;
     let mut out = (*n.appearance).clone();
     let mut changed = false;
     for (item, original) in out.items.iter_mut().zip(&n.appearance.items) {

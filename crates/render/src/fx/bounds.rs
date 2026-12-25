@@ -37,6 +37,9 @@ struct SymbolExtentKey {
     source: *const Node,
     // Unmodified instances share source bounds; overrides keep their authored instance key.
     instance: Option<vectorcraft_doc::NodeId>,
+    // An instance in symbol art scales its strokes and counts the images around it as the outer
+    // instance that shows it does: its stroke scale, and the draws and the images it is in.
+    shown_by: (u64, usize, usize),
     placed_depth: usize,
     placed_prefix: String,
     after_reshape: bool,
@@ -2196,7 +2199,8 @@ fn placed_fallback_bounds(
 }
 
 /// Symbol fallback keeps loaded placements in its art too. Unmodified instances share native
-/// source bounds; overrides and scaled art strokes keep separate measurements. Each placement maps those bounds afresh.
+/// source bounds; overrides, scaled art strokes and the images around an instance whose art can place
+/// images keep separate measurements. Each placement maps those bounds afresh.
 fn symbol_fallback_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, brush: bool, work: &OutputWork) -> Option<Rect> {
     let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
     let reach = art_effects_reach(symbols, n, true).max(placed_type_reach(symbols, n));
@@ -2208,13 +2212,15 @@ fn symbol_fallback_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, 
         .and_then(|(guides, art)| vectorcraft_doc::NineSliceMap::new(guides, art, symbols.document().symbol_natural_xf(symbol), *xf));
     let extent = symbols
         .measure_art(symbol, |source| {
-            let changed = !n.extras().symbol_overrides.is_empty()
-                || vectorcraft_doc::symbol_overrides::scales_art_strokes(n)
-                || vectorcraft_doc::symbol_overrides::counts_images(source, n);
+            let counts = vectorcraft_doc::symbol_overrides::counts_images(source, n);
+            let changed = !n.extras().symbol_overrides.is_empty() || vectorcraft_doc::symbol_overrides::scales_art_strokes(n) || counts;
+            let extras = n.extras();
+            let (draws, images) = extras.image_marks.as_deref().filter(|_| counts).map_or((1, 0), |marks| (marks.draws, marks.images));
             let key = SymbolExtentKey {
                 document: std::ptr::from_ref(symbols.document()),
                 source: Arc::as_ptr(source),
                 instance: changed.then_some(n.id),
+                shown_by: (n.art_stroke_scale().to_bits(), draws, images),
                 placed_depth: work.depth.get(),
                 placed_prefix: work.placed_prefix.borrow().clone(),
                 after_reshape,

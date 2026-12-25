@@ -1291,7 +1291,7 @@ pub fn image_paint(doc: Option<&Document>, n: &Node) -> Vec<(BezPath, FillRule, 
             return out;
         }
         // The art that the canvas draws of such a fill, each shape given with the effects of the fill.
-        let bounds = clip_bounds(n);
+        let bounds = clip_bounds(doc, n);
         for fill in with_effects {
             let at = out.len();
             if let Some(art) = crate::group::item_art(n.id, fill, &shapes, bounds) {
@@ -3503,10 +3503,11 @@ pub(crate) fn painted_clip_inner(n: &Node) -> Option<&Node> {
     })
 }
 
-/// The geometric bounds of `n` ([`Node::geometric_bounds`]) with each group or layer in it that
-/// [`painted_clip_inner`] finds measured as its clip group, so the strokes of a clipping type
-/// outside the clip do not widen them.
-pub(crate) fn clip_bounds(n: &Node) -> Option<Rect> {
+/// The geometric bounds of `n`, its symbol instances measured by their art in `doc`
+/// ([`Node::geometric_bounds_in`]), with each group or layer in it that [`painted_clip_inner`]
+/// finds measured as its clip group, so the strokes of a clipping type outside the clip do not
+/// widen them.
+pub(crate) fn clip_bounds(doc: Option<&Document>, n: &Node) -> Option<Rect> {
     fn holds(n: &Node) -> bool {
         n.clip_paint_bounds().is_some() || painted_clip_inner(n).is_some() || n.children().into_iter().flatten().any(|c| holds(c))
     }
@@ -3528,11 +3529,11 @@ pub(crate) fn clip_bounds(n: &Node) -> Option<Rect> {
         }
     }
     if !holds(n) {
-        return n.geometric_bounds();
+        return n.geometric_bounds_in(doc);
     }
     let mut probe = n.clone();
     unwrap(&mut probe);
-    probe.geometric_bounds()
+    probe.geometric_bounds_in(doc)
 }
 
 /// Replace type anywhere inside `n` by its outlines, with its inline graphics when `doc` is
@@ -4160,8 +4161,8 @@ fn copied_raster_art(
     // Type's effects measure its letters.
     let is_type = matches!(n.kind, NodeKind::Text(_));
     let measure = |art: &Node| {
-        let letters = if is_type { letter_bounds(art, Node::geometric_bounds) } else { None };
-        letters.or_else(|| art.geometric_bounds())
+        let letters = if is_type { letter_bounds(art, |letters| letters.geometric_bounds_in(doc)) } else { None };
+        letters.or_else(|| art.geometric_bounds_in(doc))
     };
     let later: Vec<&Effect> = ran.iter().skip(t + 1).filter(|e| e.visible && is_geometry(&e.id)).collect();
     if let (Some(e), Some(bounds)) = (ran.get(t), measure(&art)) {
@@ -4293,28 +4294,99 @@ pub fn places_art_images(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Text(_) | NodeKind::Image(_) | NodeKind::SymbolInstance { .. })
 }
 
-/// Add to `out` paths with the box of `n`, the art of type, of an image or of a symbol instance, as it is
-/// and turned: its paths, the clipping path of a clip group, and the frame or the box of any other
-/// object.
-fn push_measured_paths(n: &Node, out: &mut PathData) {
-    let paths = match &n.kind {
-        NodeKind::Group { clip: false, .. } if n.clip_paint_bounds().is_none() && painted_clip_inner(n).is_none() => {
-            return n.editing_children().iter().for_each(|c| push_measured_paths(c, out));
+/// How many objects in the art of nested symbol instances [`MeasuredPaths`] takes the paths of. The
+/// instances past it count by their boxes.
+const MEASURED_SYMBOL_OBJECTS: usize = 4_096;
+
+/// How many anchors those paths can have together.
+const MEASURED_SYMBOL_ANCHORS: usize = 200_000;
+
+/// The anchors of the paths in `art`.
+fn anchors_in(art: &Node) -> usize {
+    let mut anchors = 0usize;
+    art.walk(&mut |n| {
+        if let NodeKind::Path { path, .. } = &n.kind {
+            anchors = anchors.saturating_add(path.anchor_count());
         }
-        NodeKind::Group { children, clip: true } if children.first().is_some_and(|c| leaf_geometry(c).is_some()) => {
-            children.first().and_then(|c| leaf_geometry(c)).map(|(path, _)| path)
+    });
+    anchors
+}
+
+/// Paths with the box of art, as it is and turned ([`Self::push`]).
+struct MeasuredPaths<'a, 'd> {
+    /// The document, when the art is measured with one.
+    doc: Option<&'d Document>,
+    /// The symbols of `doc`, when the art shows an instance.
+    symbols: Option<&'a SymbolBoxes<'d>>,
+    /// How many more objects in the art of nested instances their paths can be taken of.
+    room: usize,
+    /// How many more anchors those paths can have.
+    anchors: usize,
+    out: PathData,
+}
+
+impl MeasuredPaths<'_, '_> {
+    /// The paths of `art`, the art of type, of an image or of a symbol instance in `doc`.
+    fn of(doc: Option<&Document>, art: &Node) -> PathData {
+        let symbols = doc.and_then(|doc| doc.symbol_boxes_for(art));
+        let (room, anchors) = (MEASURED_SYMBOL_OBJECTS, MEASURED_SYMBOL_ANCHORS);
+        let mut paths = MeasuredPaths { doc, symbols: symbols.as_deref(), room, anchors, out: PathData::default() };
+        paths.push(art);
+        paths.out
+    }
+
+    /// Add those of `n`: its paths, the clipping path of a clip group, the paths of the art that a
+    /// nested symbol instance shows, and the frame or the box of any other object.
+    fn push(&mut self, n: &Node) {
+        let paths = match &n.kind {
+            NodeKind::Group { clip: false, .. } if n.clip_paint_bounds().is_none() && painted_clip_inner(n).is_none() => {
+                return n.editing_children().iter().for_each(|c| self.push(c));
+            }
+            NodeKind::Group { children, clip: true } if children.first().is_some_and(|c| leaf_geometry(c).is_some()) => {
+                children.first().and_then(|c| leaf_geometry(c)).map(|(path, _)| path)
+            }
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => leaf_geometry(n).map(|(path, _)| path),
+            NodeKind::Image(_) => n.image_frame().map(|frame| PathData::from_bezpath(&frame)),
+            NodeKind::SymbolInstance { .. } => {
+                if let Some(art) = self.nested_art(n) {
+                    return self.push(&art);
+                }
+                self.symbols.map_or_else(|| n.geometric_bounds(), |symbols| n.geometric_bounds_with(symbols)).map(shapes::rectangle)
+            }
+            _ => clip_bounds(self.doc, n).map(shapes::rectangle),
+        };
+        self.out.subpaths.extend(paths.into_iter().flat_map(|path| path.subpaths));
+    }
+
+    /// The art that instance `n` shows, where it places it, without the hidden objects in it. The effects
+    /// of the objects in it do not count, as in the box of `n` ([`Node::geometric_bounds_with`]). `None`
+    /// for an instance in perspective, when `n` is measured without its art
+    /// ([`SymbolBoxes::art_bounds`]), and past [`Self::room`] or [`Self::anchors`].
+    fn nested_art(&mut self, n: &Node) -> Option<Node> {
+        let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
+        let symbols = self.symbols.filter(|_| n.projection().is_none())?;
+        symbols.art_bounds(symbol)?;
+        let source = &symbols.symbol(symbol)?.art;
+        let objects = source.count();
+        let room = self.room.checked_sub(objects)?;
+        if anchors_in(source) > self.anchors {
+            return None;
         }
-        NodeKind::Path { .. } | NodeKind::Compound { .. } => leaf_geometry(n).map(|(path, _)| path),
-        NodeKind::Image(_) => n.image_frame().map(|frame| PathData::from_bezpath(&frame)),
-        _ => clip_bounds(n).map(shapes::rectangle),
-    };
-    out.subpaths.extend(paths.into_iter().flat_map(|path| path.subpaths));
+        let art = vectorcraft_doc::symbol_overrides::dynamic_art(source, n);
+        let shown = vectorcraft_doc::without_hidden_members(&art, false).filter(|shown| shown.geometric_bounds().is_some());
+        let fits = |pieces: u64| usize::try_from(pieces).is_ok_and(|pieces| pieces <= self.room);
+        let placed = symbols.document().place_symbol_art_reserving(symbol, shown.as_ref().unwrap_or(&art), *xf, fits)?;
+        self.anchors = self.anchors.checked_sub(anchors_in(&placed))?;
+        self.room = room.saturating_sub(placed.count().saturating_sub(objects));
+        Some(placed)
+    }
 }
 
 /// What the effects `fx` make of the art of `n`, type, an image or a symbol instance, as one path with
 /// the box that the next effect takes its reference point from ([`reshape_leaves_checked`]): type by its
 /// letters and its painted frame, without its inline graphics when it has either, an image by its frame,
-/// and an instance by `symbol_art`, its symbol's art as it shows it, where it places it. The effects of
+/// and an instance by `symbol_art`, its symbol's art as it shows it, where it places it, with the
+/// symbol instances in it measured by their own art in `doc` ([`MeasuredPaths`]). The effects of
 /// the fills and strokes of `n` leave that box as it is. With the [`crate::Carry`] of that pass.
 fn measured_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>, fx: &[Effect]) -> (PathData, crate::Carry) {
     let mut one = n.clone();
@@ -4332,11 +4404,7 @@ fn measured_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>, fx:
     if undrawn {
         crate::group::instance_members_as_drawn(doc, n, &mut art);
     }
-    let paths = |art: &Node| {
-        let mut out = PathData::default();
-        push_measured_paths(art, &mut out);
-        out
-    };
+    let paths = |art: &Node| MeasuredPaths::of(doc, art);
     let letters = if matches!(n.kind, NodeKind::Text(_)) { letters_of(&art) } else { None };
     let letters = letters.map(|letters| paths(&letters)).filter(|path| path.bounds().is_some());
     (letters.unwrap_or_else(|| paths(&art)), carry)
@@ -5293,7 +5361,7 @@ pub(crate) fn reshape_leaves_as(art: &mut Node, mut drawn: Node, fx: &[&Effect],
     // `owner` with the Transform effects left out so far hidden ([`reshape_linked_leaves`]).
     let mut applied = Cow::Borrowed(owner);
     for (i, e) in fx.iter().enumerate() {
-        let measure = |n: &Node| WarpedImages::new().bounds(n);
+        let measure = |n: &Node| WarpedImages::new().bounds(doc, n);
         let Some((measured, bounds)) = measure(&drawn).map(|b| (&drawn, b)).or_else(|| Some((&*art, measure(art)?))) else { break };
         let effect = owner.iter().position(|x| std::ptr::eq(x, *e));
         let e = effect.and_then(|i| applied.get(i)).unwrap_or(e);
@@ -5786,8 +5854,8 @@ fn reshape_linked_leaves(
         let _later = (!held).then(|| crate::raster::LaterGroups::enter_listed(fx.get(i + 1..).unwrap_or_default(), seed));
         warped.refuse_unmeasured(art);
         let measure = |art: &Node| {
-            let letters = if letters_box { letter_bounds(art, |letters| warped.bounds(letters)) } else { None };
-            letters.or_else(|| warped.bounds(art))
+            let letters = if letters_box { letter_bounds(art, |letters| warped.bounds(doc, letters)) } else { None };
+            letters.or_else(|| warped.bounds(doc, art))
         };
         // Empty outlines (including art emptied by an earlier effect) have nothing left to reshape.
         let Some(bounds) = measure(art) else { break };
@@ -6050,14 +6118,14 @@ impl Step<'_> {
         }
         let mut groups = vec![];
         if follows {
-            group_marks(art, &mut vec![], None, &mut groups);
+            group_marks(self.doc, art, None, &mut groups);
             // The images earlier Warps bend are measured by their pieces only when a group's
             // gradient needs the bounds.
             if !groups.is_empty()
                 && let Some(images) = warped.as_deref().and_then(|w| w.when_cut(art))
             {
                 groups.clear();
-                group_marks(art, &mut vec![], Some(images), &mut groups);
+                group_marks(self.doc, art, Some(images), &mut groups);
             }
         }
         // The places of the paths that kept their shape (past the budget), in the order
@@ -6334,14 +6402,14 @@ impl Step<'_> {
         // Each stays when a path under it that its bounds measure kept its shape (past the budget).
         let mut after = vec![];
         let images = if groups.is_empty() { None } else { warped.as_deref().and_then(|w| w.when_cut(art)) };
-        let held = (!groups.is_empty() || kept) && group_marks(art, &mut vec![], images, &mut after).1;
+        let held = (!groups.is_empty() || kept) && group_marks(self.doc, art, images, &mut after).1;
         if kept {
             unmark_kept(art);
         }
         if !groups.is_empty() {
             carry_groups(art, groups, after, &|from, to| crate::Carry::of(&e.id, params, bounds, from, to, seed));
         }
-        let drawn = warped.as_deref().map_or_else(|| clip_bounds(art), |w| w.bounds(art));
+        let drawn = warped.as_deref().map_or_else(|| clip_bounds(self.doc, art), |w| w.bounds(self.doc, art));
         let whole = (follows && !held).then(|| crate::Carry::of(&e.id, params, bounds, Some(bounds), drawn, seed));
         Ran { kept, took, masks, short, whole }
     }
@@ -8369,14 +8437,23 @@ fn is_member_group(n: &Node) -> bool {
 /// whether a path below it that its bounds measure kept its shape.
 type GroupMark = (Vec<usize>, Option<Rect>, bool);
 
-/// The geometric bounds of `n` (as [`Node::geometric_bounds`] gives them) and whether an object below
-/// it that those bounds measure kept its shape ([`vectorcraft_doc::NodeExtras::kept_shape`]), measured
-/// in one walk. Each group below `n` that [`GroupMark`] describes goes into `out`, reached from `n`
-/// through `at`; all those in an object left as it was count as kept. An image that `images` lists is
-/// measured by the pieces it will be cut into ([`WarpedImages::image_bounds`]).
-fn group_marks(n: &Node, at: &mut Vec<usize>, images: Option<&WarpedImages>, out: &mut Vec<GroupMark>) -> (Option<Rect>, bool) {
+/// The geometric bounds of `n` ([`clip_bounds`]) and whether an object below it that those bounds
+/// measure kept its shape ([`vectorcraft_doc::NodeExtras::kept_shape`]), measured in one walk. Each
+/// group below `n` that [`GroupMark`] describes goes into `out`; all those in an object left as it was
+/// count as kept. A symbol instance is measured by its art in `doc`, and an image that `images` lists
+/// by the pieces it will be cut into ([`WarpedImages::image_bounds`]).
+fn group_marks(doc: Option<&Document>, n: &Node, images: Option<&WarpedImages>, out: &mut Vec<GroupMark>) -> (Option<Rect>, bool) {
+    let symbols = doc.and_then(|doc| doc.symbol_boxes_for(n));
+    group_marks_at(n, &mut vec![], (symbols.as_deref(), images), out)
+}
+
+/// What [`group_marks_at`] measures the symbol instances and the bent images in the art by.
+type MarkedBy<'a, 'd> = (Option<&'a SymbolBoxes<'d>>, Option<&'a WarpedImages>);
+
+/// [`group_marks`] of `n`, an object that `at` leads to from the art, measured by `by`.
+fn group_marks_at(n: &Node, at: &mut Vec<usize>, by: MarkedBy, out: &mut Vec<GroupMark>) -> (Option<Rect>, bool) {
     let first = out.len();
-    let (bounds, held) = group_marks_within(n, at, images, out);
+    let (bounds, held) = group_marks_within(n, at, by, out);
     if n.extras().kept_shape {
         for (_, _, held) in &mut out[first..] {
             *held = true;
@@ -8385,8 +8462,10 @@ fn group_marks(n: &Node, at: &mut Vec<usize>, images: Option<&WarpedImages>, out
     (bounds, held || n.extras().kept_shape)
 }
 
-/// [`group_marks`] without the mark of `n` itself.
-fn group_marks_within(n: &Node, at: &mut Vec<usize>, images: Option<&WarpedImages>, out: &mut Vec<GroupMark>) -> (Option<Rect>, bool) {
+/// [`group_marks_at`] without the mark of `n` itself.
+fn group_marks_within(n: &Node, at: &mut Vec<usize>, by: MarkedBy, out: &mut Vec<GroupMark>) -> (Option<Rect>, bool) {
+    let (symbols, images) = by;
+    let measured = || symbols.map_or_else(|| n.geometric_bounds(), |symbols| n.geometric_bounds_with(symbols));
     match &n.kind {
         NodeKind::Image(_) => (images.map_or_else(|| n.geometric_bounds(), |w| w.image_bounds(n)), false),
         NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } if !n.extras().type_outlines => {
@@ -8400,7 +8479,7 @@ fn group_marks_within(n: &Node, at: &mut Vec<usize>, images: Option<&WarpedImage
             let (mut bounds, mut held) = (None, false);
             for (i, c) in children.iter().enumerate() {
                 at.push(i);
-                let (b, h) = group_marks(c, at, images, out);
+                let (b, h) = group_marks_at(c, at, by, out);
                 if is_member_group(c) && (c.appearance.has_positioned_gradient() || c.appearance.has_unplaced_gradient()) {
                     out.push((at.clone(), b, h));
                 }
@@ -8420,21 +8499,21 @@ fn group_marks_within(n: &Node, at: &mut Vec<usize>, images: Option<&WarpedImage
         }
         // Type's outlines: measured as a whole, with each outline that kept its shape counted.
         NodeKind::Group { .. } | NodeKind::Layer { .. } => {
-            inline_marks(n, at, images, out);
-            (n.geometric_bounds(), holds_kept(n))
+            inline_marks(n, at, by, out);
+            (measured(), holds_kept(n))
         }
-        _ => (n.geometric_bounds(), false),
+        _ => (measured(), false),
     }
 }
 
-/// [`group_marks`] of the groups in the art of each inline graphic in `n`, type's outlines.
-fn inline_marks(n: &Node, at: &mut Vec<usize>, images: Option<&WarpedImages>, out: &mut Vec<GroupMark>) {
+/// [`group_marks_at`] of the groups in the art of each inline graphic in `n`, type's outlines.
+fn inline_marks(n: &Node, at: &mut Vec<usize>, by: MarkedBy, out: &mut Vec<GroupMark>) {
     for (i, c) in n.children().into_iter().flatten().enumerate() {
         at.push(i);
         if c.extras().inline_art {
-            group_marks(c, at, images, out);
+            group_marks_at(c, at, by, out);
         } else {
-            inline_marks(c, at, images, out);
+            inline_marks(c, at, by, out);
         }
         at.pop();
     }
@@ -8676,16 +8755,16 @@ impl WarpedImages {
     /// The geometric bounds of `art` as it draws after the effects so far: each image this table
     /// lists measured by the pieces the warps and moves it took would cut it into, when the art
     /// has room for them ([`cut_warped_images`]). The strokes of clipping type outside its clip
-    /// are left out ([`clip_bounds`]).
-    pub(crate) fn bounds(&self, art: &Node) -> Option<Rect> {
+    /// are left out, and its symbol instances measured by their art in `doc` ([`clip_bounds`]).
+    pub(crate) fn bounds(&self, doc: Option<&Document>, art: &Node) -> Option<Rect> {
         if !self.measures(art) {
-            return clip_bounds(art);
+            return clip_bounds(doc, art);
         }
         // The pieces the images would be cut into now: each group of pieces is shown or hidden as
         // its image is, and hidden objects are left out of a layer's bounds.
         let mut probe = art.clone();
         restore_warped_images(&mut probe, self, true);
-        clip_bounds(&probe)
+        clip_bounds(doc, &probe)
     }
 
     /// The geometric bounds of image `n`: when this table lists it, measured by the pieces the
@@ -9072,6 +9151,25 @@ mod review11_marks {
         let mut drawn = Node::group(NodeId(1), fill.into_iter().chain([image]).map(Arc::new).collect());
         drawn.extras_mut().drawn_object = true;
         drawn
+    }
+
+    /// The paths of nested symbol instances are taken while they have room for their anchors. An
+    /// instance past that room counts by its box, and the box of all of them stays the same.
+    #[test]
+    fn nested_symbol_instances_past_the_anchor_limit_count_by_their_boxes() {
+        let each = MEASURED_SYMBOL_ANCHORS / 2 + 1;
+        let zigzag = (0..each).map(|i| craft_geom::Anchor::corner(Point::new(i as f64 * 1e-3, (i % 2) as f64))).collect();
+        let dense = Node::path(NodeId(1), PathData::single(craft_geom::SubPath::new(zigzag, false)), Appearance::default());
+        let mut doc = Document::new(200.0, 200.0);
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Dense".into(), art: Arc::new(dense) });
+        let instance = |y: f64| {
+            let xf = Affine::translate((0.0, y));
+            Arc::new(Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Dense".into(), xf }))
+        };
+        let art = Node::group(NodeId(3), vec![instance(0.0), instance(20.0)]);
+        let paths = MeasuredPaths::of(Some(&doc), &art);
+        assert_eq!(paths.anchor_count(), each + 4);
+        assert_eq!(paths.bounds(), art.geometric_bounds_in(Some(&doc)));
     }
 
     /// An image drawn in a frame, or with the shape its fill paints, that a Transform effect cannot
@@ -9738,11 +9836,11 @@ mod review11_marks {
         inner.set_clips(true);
         let wrapper = Node::group(NodeId(2), vec![frame, Arc::new(inner)]);
         let ancestor = Node::group(NodeId(3), vec![Arc::new(wrapper)]);
-        let actual = group_marks(&ancestor, &mut vec![], None, &mut vec![]).0;
-        assert_eq!(actual, clip_bounds(&ancestor));
+        let actual = group_marks(None, &ancestor, None, &mut vec![]).0;
+        assert_eq!(actual, clip_bounds(None, &ancestor));
         assert!(actual.unwrap().width() < 200.0);
         let empty = Node::group(NodeId(4), vec![]);
-        assert!(group_marks(&empty, &mut vec![], None, &mut vec![]).0.is_none());
+        assert!(group_marks(None, &empty, None, &mut vec![]).0.is_none());
 
         let mut frame = Node::group(NodeId(5), vec![shape(10, Rect::new(0.0, 0.0, 200.0, 100.0))]);
         frame.set_clips(true);
@@ -9755,24 +9853,24 @@ mod review11_marks {
         let mut wrapper = Node::group(NodeId(9), vec![paint, Arc::new(inner), later_art]);
         wrapper.extras_mut().clip_paint_bounds = Some(Box::new(vectorcraft_doc::ClipPaintBounds { clip: NodeId(7), paint: vec![NodeId(11)] }));
         let expected = Some(Rect::new(20.0, 10.0, 80.0, 60.0));
-        assert_eq!(clip_bounds(&wrapper), expected);
+        assert_eq!(clip_bounds(None, &wrapper), expected);
         wrapper.children_mut().unwrap()[0] = frame;
         wrapper.extras_mut().clip_paint_bounds.as_mut().unwrap().paint[0] = NodeId(5);
-        assert_eq!(clip_bounds(&wrapper), expected);
-        assert_eq!(group_marks(&wrapper, &mut vec![], None, &mut vec![]).0, expected);
+        assert_eq!(clip_bounds(None, &wrapper), expected);
+        assert_eq!(group_marks(None, &wrapper, None, &mut vec![]).0, expected);
         let shapes = crate::group::member_shapes(None, &wrapper);
         assert_eq!(shapes.len(), 2);
         assert_eq!(shapes.iter().fold(None, |bounds, (path, _)| craft_geom::union_opt(bounds, path.bounds())), expected);
 
         let separated = Arc::clone(&wrapper.children().unwrap()[0]);
         wrapper.children_mut().unwrap()[0] = Arc::new(Node::group(NodeId(12), vec![separated]));
-        assert_eq!(clip_bounds(&wrapper), expected, "a group containing only separated paint still contributes no bounds");
-        assert_eq!(group_marks(&wrapper, &mut vec![], None, &mut vec![]).0, expected);
+        assert_eq!(clip_bounds(None, &wrapper), expected, "a group containing only separated paint still contributes no bounds");
+        assert_eq!(group_marks(None, &wrapper, None, &mut vec![]).0, expected);
         let new_art = shape(13, Rect::new(250.0, 150.0, 270.0, 160.0));
         Arc::make_mut(&mut wrapper.children_mut().unwrap()[0]).children_mut().unwrap().push(new_art);
         let mixed = Some(Rect::new(0.0, 0.0, 270.0, 160.0));
-        assert_eq!(clip_bounds(&wrapper), mixed, "ordinary artwork added to the group contributes to the effect bounds");
-        assert_eq!(group_marks(&wrapper, &mut vec![], None, &mut vec![]).0, mixed);
+        assert_eq!(clip_bounds(None, &wrapper), mixed, "ordinary artwork added to the group contributes to the effect bounds");
+        assert_eq!(group_marks(None, &wrapper, None, &mut vec![]).0, mixed);
         let shapes = crate::group::member_shapes(None, &wrapper);
         assert_eq!(shapes.iter().fold(None, |bounds, (path, _)| craft_geom::union_opt(bounds, path.bounds())), mixed);
     }

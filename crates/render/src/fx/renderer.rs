@@ -157,6 +157,16 @@ fn measure_shape_bounds(symbols: &SymbolBoxes, node: &Node) -> Option<Rect> {
     drawn_bounds(symbols, node)
 }
 
+/// The most objects that the art of `a` can take of the frame's symbol budget
+/// ([`Renderer::charge_fx_instance`]). `None` when `a` is no symbol instance.
+fn fx_instance_objects(symbols: &SymbolBoxes, a: &Node) -> Option<u64> {
+    let NodeKind::SymbolInstance { symbol, xf } = &a.kind else { return None };
+    Some(symbols.symbol(symbol).map_or(0, |s| match symbols.slice_map(symbol, *xf) {
+        Some(map) => map.most_placed_with(&crate::brush_fx::instance_art(&s.art, a), symbols),
+        None => s.art.count() as u64,
+    }))
+}
+
 /// The path and its paints supply the geometry. Brush art, plug-ins and 3D use other inputs.
 fn keeps_painted_bounds(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
@@ -1077,11 +1087,15 @@ impl Renderer {
         }
         // A path whose Transform effects after its Rasterize effect hold options that reach its
         // fills and strokes: its image moves with them as for any other path, and raster effects
-        // after those paint around the image. The member of the group is charged when it is drawn.
+        // after those paint around the image. The member of the group is charged when it is drawn, and
+        // nothing is painted around a symbol instance that the frame has no room for.
         if !f.opts.outline
             && let Some((group, kept)) = self.placed_group_of(a, cache.then(|| a.clone()))
         {
-            return self.draw_placed_group(ctx, f, &group, kept);
+            if self.fits_fx_instance(f.symbols, a) {
+                self.draw_placed_group(ctx, f, &group, kept);
+            }
+            return;
         }
         // Charged once for the image of a symbol instance, however many places it is drawn in.
         if !self.charge_fx_instance(f.symbols, a) {
@@ -1296,11 +1310,7 @@ impl Renderer {
     /// can make ([`vectorcraft_doc::NineSliceMap::most_placed`]), since the art made for the
     /// instance ([`Self::fx_art`]) does not tell how many it holds. True for any other object.
     pub(crate) fn charge_fx_instance(&mut self, symbols: &SymbolBoxes, a: &Node) -> bool {
-        let NodeKind::SymbolInstance { symbol, xf } = &a.kind else { return true };
-        let count = symbols.symbol(symbol).map_or(0, |s| match symbols.slice_map(symbol, *xf) {
-            Some(map) => map.most_placed_with(&crate::brush_fx::instance_art(&s.art, a), symbols),
-            None => s.art.count() as u64,
-        });
+        let Some(count) = fx_instance_objects(symbols, a) else { return true };
         let mut used = self.symbol_nodes;
         let room = vectorcraft_doc::charge_symbol_art(&mut used, count, || ((), count)).is_some();
         if room {
@@ -1309,6 +1319,18 @@ impl Renderer {
             self.note_symbol_left_out();
         }
         self.symbol_nodes = used;
+        room
+    }
+
+    /// [`Self::charge_fx_instance`] without charging the art: for an instance that a group draws, which
+    /// is charged when the group draws it.
+    fn fits_fx_instance(&mut self, symbols: &SymbolBoxes, a: &Node) -> bool {
+        let Some(count) = fx_instance_objects(symbols, a) else { return true };
+        let mut used = self.symbol_nodes;
+        let room = vectorcraft_doc::charge_symbol_art(&mut used, count, || ((), count)).is_some();
+        if !room {
+            self.note_symbol_left_out();
+        }
         room
     }
 

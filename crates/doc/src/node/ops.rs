@@ -651,6 +651,16 @@ impl Node {
         self.geometric(Some(symbols))
     }
 
+    /// [`Node::geometric_bounds_with`] the symbols of `doc` for art that shows a symbol instance, and
+    /// [`Node::geometric_bounds`] for any other art and without a document
+    /// ([`crate::Document::symbol_boxes_for`]).
+    pub fn geometric_bounds_in(&self, doc: Option<&crate::Document>) -> Option<Rect> {
+        match doc.and_then(|doc| doc.symbol_boxes_for(self)) {
+            Some(symbols) => self.geometric_bounds_with(&symbols),
+            None => self.geometric_bounds(),
+        }
+    }
+
     /// Children that contribute to a container's editing bounds. A live trace retains a hidden bitmap for
     /// re-tracing/release; only source-image views measure that bitmap. Selection highlights outline
     /// [`Node::drawn_children`].
