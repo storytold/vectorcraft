@@ -230,7 +230,8 @@ and segments of its art. Together the envelopes may project twice as many as the
 limits allow. The art of an envelope past that is left out, with a warning. The blends of one
 drawing may make 100_000 steps in all. Their art has an allowance as large as the segment limit.
 Each step counts its objects, the subpaths, segments, gradient stops and dash lengths of the two
-objects it goes between, and the work of giving two paths the same number of segments. Layer names, gradient stops and dash arrays share an additional attribute byte budget of 256 MiB. The text budget covers expanded text,
+objects it goes between, and the work of giving two paths the same number of segments and of
+choosing where two closed ones start. Layer names, gradient stops and dash arrays share an additional attribute byte budget of 256 MiB. The text budget covers expanded text,
 run metadata and storage needed to resolve UTF-16 offsets. A spent budget keeps the runs
 already read. The files of placed images share 256 MiB when they are joined from their pieces, or the
 size of all the pieces stored in the drawing when that is larger. A
