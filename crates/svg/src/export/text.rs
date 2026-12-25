@@ -172,19 +172,26 @@ impl Writer<'_> {
             self.warn("Ruby readings were omitted to keep text layout bounded");
         }
         // Fonts the file was to embed that can't be, or that draw the type differently once they are,
-        // leave the own paint on the outlines.
+        // leave the own paint on the outlines, and so do substitute fonts in a file without embedded fonts.
         let to_user = self.xf * t.xf;
-        let own = (!outlined && !self.tiny())
-            .then(|| own_paint::own_paint(n, t, &lay, to_user, self.opts.fewer_tspans))
-            .flatten()
-            .filter(|_| !self.opts.embed_fonts || self.left_out_font(db, &lay, |_| true).is_none() && embedded_fonts_draw(t, &lay));
+        let own = (!outlined && !self.tiny()).then(|| own_paint::own_paint(n, t, &lay, to_user, self.opts.fewer_tspans)).flatten().filter(|_| {
+            if self.opts.embed_fonts {
+                self.left_out_font(db, &lay, |_| true).is_none() && embedded_fonts_draw(t, &lay)
+            } else {
+                own_paint::named_fonts_draw(t, &lay)
+            }
+        });
         let t = own.as_ref().map_or(t, |own| &own.text);
         let fade = own.as_ref().map_or(1.0, |own| own.opacity);
         let stroke_first = own.as_ref().is_some_and(|own| own.stroke_first);
         // Text that stands for the outlines is placed as exactly as they are, as type on a path always is.
         let [a, b, c, d, ..] = to_user.as_coeffs();
         let exact = own.is_some() && !matches!(t.kind, TextKind::OnPath { .. }) && [a, b, c, d] != [1.0, 0.0, 0.0, 1.0];
-        let extra_decimals = stroke_scale(to_user).filter(|_| exact).map_or(0, |s| s.extra_decimals);
+        // A reader adds up the size and the letter spacing over a line, and their rounding with them:
+        // two lengths for each glyph.
+        let summed = || lay.glyphs.len().saturating_mul(2).saturating_sub(1).checked_ilog10().map_or(0, |d| d as u8 + 1);
+        let scaled = stroke_scale(to_user).filter(|_| exact).map_or(0, |s| s.extra_decimals);
+        let extra_decimals = if own.is_some() { summed().saturating_add(scaled) } else { 0 };
         let chars = |w: &mut Self, n: &Node| {
             let saved = (w.stroke_first, w.exact_type, w.decimals);
             (w.stroke_first, w.exact_type) = (stroke_first, exact);

@@ -4,11 +4,12 @@
 use craft_geom::{Affine, BezPath, PathData, Point, Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, CharStyle, Dash, Document, Effect, FillLayer, Justify, LineJoin, Node, NodeKind, StrokeAlign, StrokeLayer, TextKind,
-    TextObject,
+    Appearance, AppearanceItem, CharAlign, CharStyle, Composer, Dash, Document, Effect, FillLayer, Justify, LineJoin, Node, NodeKind, StrokeAlign,
+    StrokeLayer, TextKind, TextObject,
 };
 use vectorcraft_svg::{ExportOptions, Profile, Styling, export, import};
 use vectorcraft_testkit::raster::{assert_similar, render_artboard};
+use vectorcraft_text::test_fonts::{CONJUNCT_FAMILY, OPTICAL_SIZE_FAMILY, conjunct_font, named_copy, optical_size_font};
 
 fn red() -> Paint {
     Paint::solid(Color::rgb8(255, 0, 0))
@@ -139,6 +140,19 @@ fn own_painted_type_is_placed_exactly() {
     }
 }
 
+/// The rounding of the size and the letter spacing doesn't add up along a line.
+#[test]
+fn a_long_line_of_own_painted_type_keeps_its_length() {
+    let mut t = unpainted("A line of type long enough to run on for a while.", 50.0);
+    t.runs[0].style.size = 9.04;
+    let d = page(t, vec![AppearanceItem::Fill(fill(1.0))]);
+    let svg = export(&d, &ExportOptions { decimals: 1, ..whole_page() });
+    let tag = text_tag(&svg);
+    assert!(tag.contains(" font-size=\"9.04\"") && tag.contains(" letter-spacing=\"0.452\""), "{svg}");
+    assert!(tag.contains(" fill=\"#ff0000\"") && !svg.contains("<path"), "{svg}");
+    opens_alike(&svg, &d);
+}
+
 #[test]
 fn an_own_fill_and_stroke_are_those_of_the_text_in_either_order() {
     let items = [AppearanceItem::Fill(fill(1.0)), AppearanceItem::Stroke(stroke(4.0))];
@@ -237,8 +251,31 @@ fn type_a_reader_sets_differently_keeps_its_fill_on_outlines() {
         t.xf = Affine::IDENTITY;
         t.kind = TextKind::OnPath { path: PathData::from_bezpath(&line), start, end: None };
     };
+    // A copy of Inter, which has contextual alternates.
+    const ALTERNATING: &str = "SVGOwnPaintAlternating";
+    for font in [optical_size_font(), conjunct_font(), named_copy(true, (ALTERNATING, "Regular", "1.0", ALTERNATING))] {
+        vectorcraft_text::FontDb::global().add_font(font.expect("the test font builds"));
+    }
+    let alternating = |t: &mut TextObject, tracking: f64| {
+        (t.runs[0].style.font_family, t.runs[0].style.tracking) = (ALTERNATING.into(), tracking);
+    };
+    // "fi" is one glyph in Source Serif 4, tracked by up to 55 too.
+    let ligature = |t: &mut TextObject, tracking: f64| {
+        t.runs[0].text = "fi".into();
+        (t.runs[0].style.font_family, t.runs[0].style.tracking) = ("Source Serif 4".into(), tracking);
+    };
+    let two_sizes = |t: &mut TextObject, align: CharAlign| {
+        let mut small = t.runs[0].clone();
+        (small.style.size, small.style.char_align) = (10.0, align);
+        t.runs.push(small);
+    };
+    // The Devanagari letter Ka.
+    let ka = |t: &mut TextObject, composer: Composer| {
+        (t.runs[0].text, t.runs[0].style.font_family) = ("\u{915}".into(), CONJUNCT_FAMILY.into());
+        t.para.composer = composer;
+    };
     type Change<'a> = &'a dyn Fn(&mut TextObject);
-    let cases: [(&str, bool, bool, Change); 11] = [
+    let cases: [(&str, bool, bool, Change); 26] = [
         ("as it is", false, true, &|_| {}),
         ("fewer tspans", true, true, &|_| {}),
         ("fewer tspans, justified", true, false, &|t| t.para.justify = Justify::JustifyLeft),
@@ -247,10 +284,22 @@ fn type_a_reader_sets_differently_keeps_its_fill_on_outlines() {
         ("whole-point advances", false, false, &|t| t.fractional_widths = false),
         ("on a closed path", false, true, &|t| circle(t, 0.1)),
         ("over the start of a closed path", false, false, &|t| circle(t, 0.95)),
-        ("underlined on a closed path", false, false, &|t| {
-            circle(t, 0.1);
-            t.runs[0].style.underline = true;
-        }),
+        ("underlined", false, false, &|t| t.runs[0].style.underline = true),
+        ("struck through", false, false, &|t| t.runs[0].style.strikethrough = true),
+        ("in a missing font", false, false, &|t| t.runs[0].style.font_family = "No Such Family".into()),
+        ("in a missing style", false, false, &|t| t.runs[0].style.font_style = "No Such Style".into()),
+        ("with a character its font lacks", false, false, &|t| t.runs[0].text = "O\u{6f22}".into()),
+        ("with a tab", false, true, &|t| t.runs[0].text = "a\tb".into()),
+        ("in All Caps", false, false, &|t| t.runs[0].style.all_caps = true),
+        ("with a ligature", false, true, &|t| ligature(t, 0.0)),
+        ("with a letter-spaced ligature", false, false, &|t| ligature(t, 20.0)),
+        ("with contextual alternates", false, true, &|t| alternating(t, 0.0)),
+        ("with letter-spaced contextual alternates", false, false, &|t| alternating(t, 20.0)),
+        ("in two sizes", false, true, &|t| two_sizes(t, CharAlign::RomanBaseline)),
+        ("in two sizes aligned by the em box", false, false, &|t| two_sizes(t, CharAlign::EmBoxCenter)),
+        ("with an optical size", false, false, &|t| t.runs[0].style.font_family = OPTICAL_SIZE_FAMILY.into()),
+        ("in a complex script", false, true, &|t| ka(t, Composer::EveryLine)),
+        ("in an unshaped complex script", false, false, &|t| ka(t, Composer::StandardEveryLine)),
         // Readers hide the characters before an open path, as the layout does.
         ("from before an open path", false, true, &|t| open(t, 200.0, -0.1)),
         ("too long for its path", false, false, &|t| open(t, 40.0, 0.0)),
@@ -264,6 +313,26 @@ fn type_a_reader_sets_differently_keeps_its_fill_on_outlines() {
         // The other paint of the file is on the outlines.
         assert_eq!(svg.matches("#ff0000").count(), 1, "{name}: {svg}");
     }
+}
+
+/// The own fill of type in a font that only the document has, from a file of its own, stays on the
+/// outlines: no reader finds that font.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_own_fill_stays_on_outlines_in_a_font_of_the_document() {
+    const FAMILY: &str = "SVGOwnPaintDocument";
+    let dir = vectorcraft_testkit::temp_dir("svg-own-paint-document-font");
+    let path = dir.join("Document.ttf");
+    std::fs::write(&path, named_copy(false, (FAMILY, "Regular", "1.0", FAMILY)).unwrap()).unwrap();
+    let db = vectorcraft_text::FontDb::global();
+    assert!(db.use_document_fonts(u64::MAX, db.read_unloaded_file(&path, u64::MAX).faces));
+    std::fs::remove_file(path).unwrap();
+    let mut t = unpainted("Own", 0.0);
+    t.runs[0].style.font_family = FAMILY.into();
+    let svg = export(&page(t, vec![AppearanceItem::Fill(fill(1.0))]), &whole_page());
+    db.release_document_fonts(u64::MAX);
+    assert!(text_tag(&svg).contains(FAMILY) && text_tag(&svg).contains(" fill=\"none\""), "{svg}");
+    assert!(svg.contains("<path") && svg.contains("#ff0000"), "{svg}");
 }
 
 /// Paint that text can't show as the canvas does stays on the glyph outlines, beside the text. An
