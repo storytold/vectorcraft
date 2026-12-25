@@ -228,7 +228,10 @@ impl<'a> Reader<'a> {
             // Some files mark every group so, the plain one holding the subpaths too (#980): one
             // paint for all its paths keeps it one compound path, its holes cut.
             Kind::Compound if kids.iter().any(|k| self.looks.contains(&k.id) && paints_apart(k)) => {
-                let (children, clip) = self.clip_first(kids, &clips, true, self.nesting() + 1)?;
+                let nested = self.nested_type_paint(&kids)?;
+                let (mut children, clip) = self.clip_first(kids, &clips, true, self.nesting() + 1)?;
+                let at = usize::from(clip);
+                children.splice(at..at, nested.into_iter().map(Arc::new));
                 let mut look = self.new_node(NodeKind::Group { children, clip }, &gs);
                 show_look_members(&mut look, &self.own_states, &self.joined_hidden);
                 look
@@ -236,11 +239,18 @@ impl<'a> Reader<'a> {
             Kind::Compound => {
                 // A compound path draws paths alone: type that doesn't clip with them goes beside them, with its paint.
                 let hidden = opened_hidden || hidden;
-                let (mut under, mut over) = (self.nested_type_paint(&kids)?, vec![]);
+                let (mut under, mut over) = (vec![], vec![]);
                 let clips_as_type = type_shape.is_some();
-                if !clips_as_type && kids.iter().any(|k| members_drawn(k).0 > 0) {
+                if clips_as_type {
+                    under = self.nested_type_paint(&kids)?;
+                } else if !self.type_paints.is_empty() || kids.iter().any(|k| members_drawn(k).0 > 0) {
                     let mut paths = Vec::with_capacity(kids.len());
-                    take_type(kids, &mut paths, &mut under, &mut over);
+                    for k in kids {
+                        let mut paint = self.nested_type_paint(std::slice::from_ref(&k))?;
+                        let to = if paths.is_empty() { &mut under } else { &mut over };
+                        to.append(&mut paint);
+                        take_type(vec![k], &mut paths, &mut under, &mut over);
+                    }
                     kids = paths;
                 }
                 let has_type = !under.is_empty() || !over.is_empty();
@@ -251,7 +261,8 @@ impl<'a> Reader<'a> {
                 }
                 match made {
                     Some(n) if has_type && clips_as_type => {
-                        self.type_paints.entry(n.id).or_default().under.append(&mut under);
+                        // Under what the other parts paint.
+                        self.type_paints.entry(n.id).or_default().under.splice(0..0, under);
                         n
                     }
                     // The type is art that the paths clip, in the file's order with their fill.
@@ -265,7 +276,7 @@ impl<'a> Reader<'a> {
                         n
                     }
                     made if has_type => {
-                        let mut members: Vec<Node> = under.into_iter().chain(made).chain(over).collect();
+                        let mut members: Vec<Node> = under.into_iter().chain(painted.take()).chain(made).chain(over).collect();
                         let mut group = self.new_node(NodeKind::Group { children: vec![], clip: false }, &gs);
                         // Transparency that they all have is the group's: what is written after the compound path replaces it.
                         if members.windows(2).all(|w| transparency_of(&w[0]) == transparency_of(&w[1])) {
@@ -783,7 +794,7 @@ impl<'a> Reader<'a> {
         }
         let parts = [(path, FillRule::NonZero), (area, FillRule::NonZero)];
         let Ok(apart) = craft_pathops::try_boolean_n(&parts, |inside| inside.len() == 1) else { return false };
-        let slivers = path.bounds().map_or(0.0, |b| b.area()) * 1e-4;
+        let slivers = path.bounds().map_or(0.0, |b| b.area()) * 1e-6;
         apart.subpaths.iter().map(SubPath::signed_area).sum::<f64>().abs() <= slivers
     }
 
@@ -996,7 +1007,12 @@ impl<'a> Reader<'a> {
         let transparency = (paint.before != Some(transparency_of(shape))).then(|| transparency_of(shape));
         for n in paint.behind.iter_mut().chain(&mut paint.under).chain(&mut paint.over) {
             if let Some(transparency) = transparency {
-                take_transparency(n, transparency);
+                if paint.before == Some(transparency_of(n)) {
+                    // The one the clipping path had too, which the new one replaces there.
+                    (n.opacity, n.blend, n.isolate, n.knockout_shape) = transparency;
+                } else {
+                    take_transparency(n, transparency);
+                }
             }
             n.visible &= shape.visible;
             n.locked |= shape.locked;
@@ -2954,7 +2970,8 @@ fn take_type(kids: Vec<Node>, paths: &mut Vec<Node>, under: &mut Vec<Node>, over
                 let children = k.children_mut().map(std::mem::take).unwrap_or_default();
                 let (after_paths, mut types, mut types_over) = (!paths.is_empty(), vec![], vec![]);
                 take_type(children.into_iter().map(Arc::unwrap_or_clone).collect(), paths, &mut types, &mut types_over);
-                let to = if after_paths || types.is_empty() { &mut *over } else { &mut *under };
+                // Over the paths when any of the type is, so that no path covers it.
+                let to = if after_paths || !types_over.is_empty() { &mut *over } else { &mut *under };
                 types.append(&mut types_over);
                 if let Some(children) = k.children_mut() {
                     children.extend(types.into_iter().map(Arc::new));
