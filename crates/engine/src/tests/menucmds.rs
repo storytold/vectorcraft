@@ -234,6 +234,7 @@ fn lock_and_hide_all_artwork_above_take_what_overlaps_a_selected_object_below_in
         sel(&mut s, &[a, c, m, i]);
         let steps = undo_len(&s);
         assert_eq!(s.execute(cmd, &json!({})).unwrap(), json!({"count": 6}), "{cmd}");
+        // test-lint: allow all-unguarded `taken` is an array of six ids
         assert!(taken.iter().all(|id| done(&s, *id)), "{cmd}");
         assert!(!kept.iter().any(|id| done(&s, *id)), "{cmd}");
         assert_eq!((undo_len(&s), selected(&s)), (steps + 1, vec![a, c, m, i]), "{cmd}");
@@ -262,6 +263,8 @@ fn tiles_under_squares() -> (Session, Vec<NodeId>, Vec<NodeId>) {
 #[test]
 fn lock_and_hide_all_artwork_above_1000_tiles_under_50000_objects_take_few_tree_walks() {
     let (mut s, tiles, squares) = tiles_under_squares();
+    assert_eq!(tiles.len(), 1000);
+    assert_eq!(squares.len(), 50_000);
     sel(&mut s, &tiles);
     let before = s.doc().unwrap().doc.clone();
     let (mut s, r) = run_soon(s, "object.lock.above", json!({}));
@@ -1488,6 +1491,58 @@ fn rasterize_replaces_selection_with_image() {
     assert_eq!(selected(&s), vec![img]);
 }
 
+/// Object › Rasterize draws no guides, so the image of a group ends at the group's other art.
+#[test]
+fn rasterize_leaves_the_guides_of_a_group_out_of_its_image() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 10.0, 20.0, 40.0, 30.0), rect(&mut s, 400.0, 20.0, 40.0, 30.0));
+    let shown = s.doc().unwrap().doc.bounds_of(&[a], true).unwrap();
+    sel(&mut s, &[a, b]);
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    s.edit("Fixture", |d, _| {
+        let NodeKind::Path { guide, .. } = &mut d.node_mut(b).unwrap().kind else { panic!("a path") };
+        *guide = true;
+        Ok(())
+    })
+    .unwrap();
+    sel(&mut s, &[group]);
+    let img = id_of(&s.execute("object.rasterize", &json!({"ppi": 72, "background": "white"})).unwrap());
+    let NodeKind::Image(im) = &node(&s, img).kind else { panic!("an image") };
+    assert_eq!((im.width as f64, im.height as f64), (shown.width().ceil(), shown.height().ceil()));
+}
+
+/// Expand Appearance of a white Rasterize effect makes no image of a group that holds only a guide, as
+/// the canvas and exports draw none. It makes one of the dots that an inverted Vector Halftone fills
+/// the blank paper with.
+#[test]
+fn expanding_rasterize_makes_no_image_of_a_guide_alone() {
+    for (inverted, expected) in [(false, 0), (true, 1)] {
+        let mut s = session();
+        let a = rect(&mut s, 10.0, 20.0, 40.0, 30.0);
+        sel(&mut s, &[a]);
+        if inverted {
+            let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+            let dots = json!({"effect": "addon.color.halftone","params": {"invert": true, "clip": false}});
+            s.execute("effect.apply", &dots).unwrap();
+            sel(&mut s, &[group]);
+        }
+        let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": {"background": "white"}})).unwrap();
+        s.edit("Fixture", |d, _| {
+            let NodeKind::Path { guide, .. } = &mut d.node_mut(a).unwrap().kind else { panic!("a path") };
+            *guide = true;
+            Ok(())
+        })
+        .unwrap();
+        let doc = &s.doc().unwrap().doc;
+        assert!(doc.node(group).unwrap().appearance.effects.iter().any(|e| e.id == "rasterize"), "the group has the effect");
+        let flat = crate::cmd::rasterfx::flatten_raster_effects(doc).unwrap();
+        let mut images = 0;
+        flat.layers.iter().for_each(|l| l.walk(&mut |n| images += usize::from(matches!(n.kind, NodeKind::Image(_)))));
+        assert_eq!(images, expected, "inverted dots: {inverted}");
+    }
+}
+
 /// Rasterize refuses art that would be longer than the renderer draws (32,768 pixels a side), and
 /// the art stays as it was; at a resolution that fits, the image covers all of it.
 #[test]
@@ -1682,6 +1737,7 @@ fn crop_image_resamples_the_cut_to_the_resolution_asked_for() {
     // Resampled in 16 bits a channel: within a level of the 8-bit resampling.
     let want = image::imageops::resize(&cut, 15, 10, image::imageops::FilterType::Lanczos3);
     assert_eq!(out.dimensions(), want.dimensions());
+    // test-lint: allow all-unguarded the dimensions asserted above give 15 by 10 pixels
     assert!(out.as_raw().iter().zip(want.as_raw()).all(|(a, b)| a.abs_diff(*b) <= 1));
 }
 

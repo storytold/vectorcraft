@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use craft_geom::{PathData, Point, Rect, shapes};
-use kurbo::{PathEl, Shape as _};
+use kurbo::PathEl;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, LayerColor, Node, NodeKind, TextObject};
 
@@ -221,15 +221,69 @@ fn meshes_in_blends_are_outlines_and_clear_meshes_draw_nothing() {
     assert_eq!(t.matches("PD").count(), 3, "{t}");
 }
 
+/// A path whose stroke has a gradient of only clear stops and `brush`.
+fn clear_brushed(d: &mut Document, brush: &str) -> Node {
+    let paint = Paint::Gradient(Box::new(clear_gradient()));
+    let mut n = Node::path(d.alloc_id(), rect(10.0, 10.0, 40.0, 40.0), Appearance::basic(Paint::None, paint, 1.0));
+    if let Some(s) = n.appearance.stroke_mut() {
+        s.brush = Some(brush.into());
+    }
+    n
+}
+
 /// `plots_nothing` picks the objects and layers that a plot draws nothing of: a path that paints
-/// nothing, objects at 0% opacity, placed images, meshes with every point at 0% opacity and
-/// non-printing layers, and not a painted path or a mesh.
+/// nothing (one with a gradient of only clear stops included, unless a brush draws its own art
+/// along it), type that paints nothing, objects at 0% opacity, placed images, meshes with every
+/// point at 0% opacity and non-printing layers. Painted paths, type and meshes stay in the plot.
 #[test]
 fn plots_nothing_picks_what_a_plot_draws_nothing_of() {
     type Make = fn(&mut Document) -> Node;
-    let cases: [(&str, Make, bool); 7] = [
+    let cases: [(&str, Make, bool); 14] = [
         ("stroked", |d| stroked(d, rect(10.0, 10.0, 40.0, 40.0), Color::BLACK), false),
         ("unpainted", |d| Node::path(d.alloc_id(), rect(10.0, 10.0, 40.0, 40.0), Appearance::basic(Paint::None, Paint::None, 1.0)), true),
+        (
+            "clear gradients",
+            |d| {
+                let paint = Paint::Gradient(Box::new(clear_gradient()));
+                Node::path(d.alloc_id(), rect(10.0, 10.0, 40.0, 40.0), Appearance::basic(paint.clone(), paint, 1.0))
+            },
+            true,
+        ),
+        (
+            "gradient with one shown stop",
+            |d| {
+                let mut g = clear_gradient();
+                g.gradient.stops[1].opacity = 0.5;
+                Node::path(d.alloc_id(), rect(10.0, 10.0, 40.0, 40.0), Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 1.0))
+            },
+            false,
+        ),
+        ("brush art under a clear gradient", |d| clear_brushed(d, "Leaves"), false),
+        ("calligraphic brush in a clear gradient", |d| clear_brushed(d, "3 pt. Round"), true),
+        (
+            "type in a clear gradient",
+            |d| {
+                let style = CharStyle { size: 30.0, fill: Paint::Gradient(Box::new(clear_gradient())), ..CharStyle::default() };
+                Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 60.0), "O", style))))
+            },
+            true,
+        ),
+        (
+            "unpainted type",
+            |d| {
+                let style = CharStyle { size: 30.0, fill: Paint::None, ..CharStyle::default() };
+                Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 60.0), "O", style))))
+            },
+            true,
+        ),
+        (
+            "type with a solid fill",
+            |d| {
+                let style = CharStyle { size: 30.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+                Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 60.0), "O", style))))
+            },
+            false,
+        ),
         (
             "clear",
             |d| {
@@ -292,17 +346,47 @@ fn plots_nothing_picks_what_a_plot_draws_nothing_of() {
             vec![n]
         });
         let Some(n) = held else { panic!("{name}") };
-        assert_eq!(plots_nothing(&d, &n), nothing, "{name}");
+        assert_eq!(plots_nothing(&d, &Default::default(), &n), nothing, "{name}");
         assert_eq!(text(&plot(&d, &opts(&d))) == "IN;PU;SP0;", nothing, "{name}");
     }
     let mut d = doc_with(|d| vec![stroked(d, rect(10.0, 10.0, 40.0, 40.0), Color::BLACK)]);
     let layer = d.layers[0].id;
-    assert!(!plots_nothing(&d, &d.layers[0]));
+    assert!(!plots_nothing(&d, &Default::default(), &d.layers[0]));
     if let Some(NodeKind::Layer { printable, .. }) = d.node_mut(layer).map(|n| &mut n.kind) {
         *printable = false;
     }
-    assert!(plots_nothing(&d, &d.layers[0]));
+    assert!(plots_nothing(&d, &Default::default(), &d.layers[0]));
     assert_eq!(text(&plot(&d, &opts(&d))), "IN;PU;SP0;");
+}
+
+/// A hidden effect draws nothing, so `plots_nothing` still picks unpainted paths and type that have
+/// one, on the object, a fill of its own or its type path. Those with a visible effect are not picked.
+#[test]
+fn plots_nothing_picks_unpainted_art_with_a_hidden_effect() {
+    for visible in [false, true] {
+        let blur = || vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible };
+        let unpainted = || Appearance::basic(Paint::None, Paint::None, 1.0);
+        let mut d = Document::new(200.0, 100.0);
+        let mut path = Node::path(d.alloc_id(), rect(10.0, 10.0, 40.0, 40.0), unpainted());
+        path.appearance.effects.push(blur());
+        let style = CharStyle { size: 30.0, fill: Paint::None, ..CharStyle::default() };
+        let mut area = TextObject::point(Point::ZERO, "O", style);
+        area.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 60.0)) };
+        let mut own = Node::new(d.alloc_id(), NodeKind::Text(Box::new(area.clone())));
+        own.appearance.effects.push(blur());
+        let mut on_fill = Node::new(d.alloc_id(), NodeKind::Text(Box::new(area.clone())));
+        let mut look = unpainted();
+        look.fill_mut().unwrap().effects.push(blur());
+        on_fill.appearance = look.into();
+        // A type path without paint has no look at all, so this one has a clear gradient.
+        let mut frame = Appearance::basic(Paint::Gradient(Box::new(clear_gradient())), Paint::None, 1.0);
+        frame.effects.push(blur());
+        area.type_path_paint = Some(Box::new(frame));
+        let on_frame = Node::new(d.alloc_id(), NodeKind::Text(Box::new(area)));
+        for (what, n) in [("a path", path), ("type", own), ("a fill of type", on_fill), ("a type path", on_frame)] {
+            assert_eq!(plots_nothing(&d, &Default::default(), &n), !visible, "{what}, effect visible: {visible}");
+        }
+    }
 }
 
 /// Live art that makes more objects than the plot's limit (1,000 in tests) is left out with a
@@ -471,6 +555,86 @@ fn a_gradient_takes_the_average_of_its_stops() {
     assert_eq!(plot(&d, &opts(&d)).pens, [[128, 0, 128]]);
 }
 
+/// A white to black gradient with both stops at 0% opacity.
+fn clear_gradient() -> vectorcraft_color::GradientPaint {
+    let mut g = vectorcraft_color::GradientPaint::new(Default::default());
+    g.gradient.stops.iter_mut().for_each(|s| s.opacity = 0.0);
+    g
+}
+
+/// A fill or stroke whose gradient has only stops at 0% opacity plots as one without a paint: it
+/// draws no line, gives no color and closes no open path.
+#[test]
+fn a_gradient_of_clear_stops_plots_as_no_paint() {
+    let doc = |clear: Paint| {
+        doc_with(|d| {
+            let (red, blue) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)));
+            let mut open = BezPath::new();
+            open.move_to((100.0, 10.0));
+            open.line_to((120.0, 10.0));
+            open.line_to((120.0, 30.0));
+            let paths = [
+                (rect(10.0, 10.0, 20.0, 20.0), clear.clone(), Paint::None),
+                (rect(30.0, 10.0, 40.0, 20.0), Paint::None, clear.clone()),
+                (rect(50.0, 10.0, 60.0, 20.0), blue, clear.clone()),
+                (PathData::from_bezpath(&open), clear.clone(), red),
+            ];
+            paths.into_iter().map(|(p, fill, stroke)| Node::path(d.alloc_id(), p, Appearance::basic(fill, stroke, 1.0))).collect()
+        })
+    };
+    let (clear, none) = (doc(Paint::Gradient(Box::new(clear_gradient()))), doc(Paint::None));
+    let (clear, none) = (plot(&clear, &opts(&clear)), plot(&none, &opts(&none)));
+    assert_eq!(clear.pens, [[0, 0, 255], [255, 0, 0]]);
+    assert_eq!(text(&clear), text(&none));
+}
+
+/// Explicit points determine freeform gradient opacity even without stops. A linear gradient
+/// without stops draws regardless of stored freeform points.
+#[test]
+fn a_gradient_with_stored_freeform_points_plots_according_to_its_kind() {
+    use vectorcraft_color::{Freeform, FreeformPoint, GradientKind};
+    for (kind, stop, point, plots) in [
+        (GradientKind::Freeform, Some(0.0), 1.0, true),
+        (GradientKind::Freeform, Some(1.0), 0.0, false),
+        (GradientKind::Freeform, None, 0.0, false),
+        (GradientKind::Linear, None, 0.0, true),
+    ] {
+        let mut g = clear_gradient();
+        g.gradient.kind = kind;
+        match stop {
+            Some(opacity) => g.gradient.stops.iter_mut().for_each(|s| s.opacity = opacity),
+            None => g.gradient.stops.clear(),
+        }
+        let points = vec![FreeformPoint { opacity: point, ..FreeformPoint::new(Point::new(30.0, 20.0), Color::BLACK) }];
+        g.freeform = Some(Freeform { points, ..Freeform::default() });
+        let appearance = Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 1.0);
+        let d = doc_with(|d| vec![Node::path(d.alloc_id(), rect(10.0, 10.0, 60.0, 40.0), appearance)]);
+        assert_eq!(text(&plot(&d, &opts(&d))) != "IN;PU;SP0;", plots, "{kind:?}, stops at {stop:?}, point at {point}");
+    }
+}
+
+/// A clipping path, or clipping type, whose stroke is a gradient of only clear stops is drawn in
+/// its fill, below the art it clips.
+#[test]
+fn a_clear_gradient_stroke_leaves_a_clipping_path_to_its_fill() {
+    let (blue, clear) = (Paint::solid(Color::rgb8(0, 0, 255)), Paint::Gradient(Box::new(clear_gradient())));
+    for is_type in [false, true] {
+        let d = doc_with(|d| {
+            let clip = if is_type {
+                let style = CharStyle { size: 30.0, fill: blue.clone(), stroke: clear.clone(), stroke_width: 1.0, ..CharStyle::default() };
+                Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 60.0), "O", style))))
+            } else {
+                Node::path(d.alloc_id(), rect(20.0, 20.0, 60.0, 60.0), Appearance::basic(blue.clone(), clear.clone(), 1.0))
+            };
+            let clipped = stroked(d, line((0.0, 50.0), (200.0, 50.0)), Color::BLACK);
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(clipped)]);
+            group.set_clips(true);
+            vec![group]
+        });
+        assert_eq!(plot(&d, &opts(&d)).pens, [[0, 0, 255], [0, 0, 0]], "type: {is_type}");
+    }
+}
+
 /// An object or group at 0% opacity shows nothing, and a fill or stroke at 0% opacity gives a
 /// path no color: here only the blue fill's outline is drawn.
 #[test]
@@ -594,6 +758,904 @@ fn type_is_drawn_as_its_outlines() {
     // A pen-up move to each contour (the O's two and the l's one), and the two around the pen.
     let t = text(&out);
     assert!(t.matches("PU").count() >= 5, "{t}");
+}
+
+/// Black 20 pt type "Plan A" of `kind`, with a left indent, alone, in a group, in a symbol or in
+/// an Intertwine object.
+fn type_in(holder: &str, kind: vectorcraft_doc::TextKind, left_indent: f64) -> Document {
+    let style = CharStyle { size: 20.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+    let mut t = TextObject::point(Point::ZERO, "Plan A", style);
+    t.kind = kind;
+    t.para.left_indent = left_indent;
+    let type_node = |d: &mut Document| Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    match holder {
+        "type" => doc_with(|d| vec![type_node(d)]),
+        "group" => doc_with(|d| {
+            let text = Arc::new(type_node(d));
+            vec![Node::group(d.alloc_id(), vec![text])]
+        }),
+        "symbol" => {
+            let art = type_node(&mut Document::new(200.0, 100.0));
+            symbol_doc(art, |_| {})
+        }
+        "intertwine" => doc_with(|d| {
+            let text = Arc::new(type_node(d));
+            vec![Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![text] })]
+        }),
+        other => panic!("no holder {other}"),
+    }
+}
+
+/// Area type whose frame is right of the artboard, and whose negative left indent sets its
+/// characters on it, is plotted, alone and in a group and a symbol. Type that stays in its frame,
+/// and type that hangs past its frame without reaching the artboard, is left out without a warning.
+#[test]
+fn area_type_whose_glyphs_hang_past_its_frame_onto_the_artboard_is_plotted() {
+    let area = |frame: Rect| vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(frame) };
+    let (right, above) = (Rect::new(210.0, 10.0, 300.0, 60.0), Rect::new(60.0, -60.0, 160.0, -10.0));
+    for holder in ["type", "group", "symbol"] {
+        for (frame, indent, plotted) in [(right, -60.0, true), (right, 0.0, false), (above, -60.0, false)] {
+            let d = type_in(holder, area(frame), indent);
+            let out = plot(&d, &opts(&d));
+            if plotted {
+                assert!(text(&out).contains("PD"), "{holder}: {}", text(&out));
+                assert_eq!(out.warnings, [TEXT_OUTLINES], "{holder}");
+            } else {
+                assert_eq!(text(&out), "IN;PU;SP0;", "{holder}, {frame:?}");
+                assert!(out.warnings.is_empty(), "{holder}, {frame:?}: {:?}", out.warnings);
+            }
+        }
+    }
+}
+
+/// Type on a path below the artboard is plotted when its characters, which stand on the path, reach
+/// the artboard.
+#[test]
+fn type_on_a_path_off_the_artboard_is_plotted_where_its_glyphs_reach_it() {
+    for holder in ["type", "group", "symbol"] {
+        for (y, plotted) in [(105.0, true), (150.0, false)] {
+            let kind = vectorcraft_doc::TextKind::OnPath { path: line((10.0, y), (190.0, y)), start: 0.0, end: None };
+            let d = type_in(holder, kind, 0.0);
+            assert_eq!(text(&plot(&d, &opts(&d))).contains("PD"), plotted, "{holder}, path at {y}");
+        }
+    }
+}
+
+/// Area type past the plotter's range whose frame is right of the region asked for, and whose
+/// characters hang onto that region, is cut off with a warning. Type that stays in its frame, and
+/// type below the region that hangs past its frame beside it, gives no warning. No case warns that
+/// type is drawn as outlines, as none is drawn.
+#[test]
+fn area_type_that_hangs_onto_the_region_past_the_plotter_range_warns() {
+    for holder in ["type", "group", "symbol"] {
+        for (top, indent, warned) in [(10.0, -60.0, true), (10.0, 0.0, false), (120.0, -60.0, false)] {
+            let frame = shapes::rectangle(Rect::new(700_010.0, top, 700_100.0, top + 50.0));
+            let d = type_in(holder, vectorcraft_doc::TextKind::Area { frame }, indent);
+            let out = plot(&d, &HpglOptions { region: Rect::new(0.0, 0.0, 700_000.0, 100.0), ..HpglOptions::default() });
+            let case = format!("{holder}, top {top}, indent {indent}: {:?}", out.warnings);
+            assert_eq!(out.warnings.iter().any(|w| w == OUT_OF_RANGE), warned, "{case}");
+            assert!(!out.warnings.iter().any(|w| w == TEXT_OUTLINES), "{case}");
+            assert_eq!(text(&out), "IN;PU;SP0;", "{case}");
+        }
+    }
+}
+
+/// An opacity mask and a blur on `n`, which a plot leaves out with a warning each.
+fn masked_and_blurred(n: &mut Node) {
+    let mask =
+        Node::path(vectorcraft_doc::NodeId(0), rect(-500.0, -500.0, 500.0, 500.0), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+    n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+    n.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+}
+
+/// The warnings of `out` are `expected`, in any order.
+#[track_caller]
+fn assert_warnings(out: &HpglOutput, expected: &[&str], context: &str) {
+    let mut warnings: Vec<&str> = out.warnings.iter().map(String::as_str).collect();
+    let mut expected = expected.to_vec();
+    warnings.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(warnings, expected, "{context}");
+}
+
+/// The opacity mask and the blur of area type, or of a group, a symbol instance or a layer that holds
+/// it, off the artboard give their warnings when the type hangs past its frame and is plotted. There
+/// is no warning when it hangs toward no part of the artboard. When only the space left of its first
+/// character, which its line's box holds, lies on the artboard, the blur of the character next to
+/// the artboard is all that is left out.
+#[test]
+fn a_mask_and_a_blur_off_the_artboard_warn_only_when_type_under_them_is_plotted() {
+    let (right, above) = (Rect::new(210.0, 10.0, 300.0, 60.0), Rect::new(60.0, -60.0, 160.0, -10.0));
+    for holder in ["type", "group", "symbol", "layer"] {
+        let cases: [(Rect, f64, bool, &[&str]); 3] =
+            [(right, -60.0, true, &[TEXT_OUTLINES, MASKS, RASTER_FX]), (above, -60.0, false, &[]), (right, -10.5, false, &[RASTER_FX])];
+        for (frame, indent, plotted, expected) in cases {
+            let kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(frame) };
+            let mut d = type_in(if holder == "layer" { "type" } else { holder }, kind, indent);
+            let layer = Arc::make_mut(&mut d.layers[0]);
+            if holder == "layer" {
+                masked_and_blurred(layer);
+            } else {
+                masked_and_blurred(Arc::make_mut(&mut layer.children_mut().unwrap()[0]));
+            }
+            let out = plot(&d, &opts(&d));
+            assert_eq!(text(&out).contains("PD"), plotted, "{holder}, {frame:?}, indent {indent}: {}", text(&out));
+            assert_warnings(&out, expected, &format!("{holder}, {frame:?}, indent {indent}"));
+        }
+    }
+}
+
+/// The shadow of a layer whose art lies just off the artboard can fall on it, so it gives its warning
+/// though nothing is plotted. That of a layer farther off gives none. The art is measured where it
+/// lies: type where it hangs past its frame, symbol art where a Transform effect moves it, and clipped
+/// art inside its clipping path. A clipping mask around the object with the shadow cuts the shadow.
+#[test]
+fn a_shadow_warns_only_when_it_can_fall_on_the_artboard() {
+    let shadow = |n: &mut Node, x: f64| {
+        n.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "stylize.dropShadow".into(),
+            params: serde_json::json!({ "x": x, "y": 0.0, "blur": 0.0 }),
+            visible: true,
+        });
+    };
+    let near = |x: f64| {
+        let mut d = doc_with(|d| vec![stroked(d, line((x - 20.0, 50.0), (x, 50.0)), Color::BLACK)]);
+        shadow(Arc::make_mut(&mut d.layers[0]), 10.0);
+        d
+    };
+    let hanging = |indent: f64| {
+        let frame = shapes::rectangle(Rect::new(260.0, 10.0, 350.0, 60.0));
+        let mut d = type_in("type", vectorcraft_doc::TextKind::Area { frame }, indent);
+        shadow(Arc::make_mut(&mut d.layers[0]), -20.0);
+        d
+    };
+    let moved = |by: f64| {
+        let mut art = stroked(&mut Document::new(200.0, 100.0), line((-30.0, 10.0), (-20.0, 10.0)), Color::BLACK);
+        art.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: serde_json::json!({ "moveH": by }),
+            visible: true,
+        });
+        symbol_doc(art, |n| shadow(n, 10.0))
+    };
+    // A line across the artboard's right edge in a layer that clips it to a rectangle right of the
+    // artboard, from `left` on. The layer has the shadow, or a group around the line inside the clip.
+    let clipped = |left: f64, on_layer: bool| {
+        let mut d = doc_with(|d| {
+            let clip = Node::path(d.alloc_id(), rect(left, 0.0, 400.0, 100.0), Appearance::default());
+            let art = Arc::new(stroked(d, line((100.0, 50.0), (400.0, 50.0)), Color::BLACK));
+            let mut group = Node::group(d.alloc_id(), vec![art]);
+            if !on_layer {
+                shadow(&mut group, 10.0);
+            }
+            vec![clip, group]
+        });
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        layer.set_clips(true);
+        if on_layer {
+            shadow(layer, 10.0);
+        }
+        d
+    };
+    // The document of `near`, with its layer or its line changed.
+    let near_with = |x: f64, change: &dyn Fn(&mut Node)| {
+        let mut d = near(x);
+        change(Arc::make_mut(&mut d.layers[0]));
+        d
+    };
+    let in_line = |layer: &mut Node, change: &dyn Fn(&mut Node)| change(Arc::make_mut(&mut layer.children_mut().unwrap()[0]));
+    // Either shadow alone ends 8 pt short of the artboard.
+    let shadowed_line = near_with(-18.0, &|layer| in_line(layer, &|n| shadow(n, 10.0)));
+    let brushed_line = near_with(-30.0, &|layer| in_line(layer, &|n| n.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into())));
+    let hidden_shadow = near_with(-60.0, &|layer| {
+        let mut items = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).items;
+        for item in &mut items {
+            if let AppearanceItem::Fill(f) = item {
+                f.visible = false;
+                let params = serde_json::json!({ "x": 100.0, "y": 0.0, "blur": 0.0 });
+                f.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+            }
+        }
+        layer.appearance.items = items;
+    });
+    let unpainted = {
+        let mut d = doc_with(|d| {
+            let path = Node::path(d.alloc_id(), line((-28.0, 50.0), (-8.0, 50.0)), Appearance::default());
+            vec![Node::group(d.alloc_id(), vec![Arc::new(path)])]
+        });
+        shadow(Arc::make_mut(&mut d.layers[0]), 10.0);
+        d
+    };
+    // `art` in a symbol, whose instance is in a layer with a shadow.
+    let in_symbol = |art: Node| {
+        let mut d = symbol_doc(art, |_| {});
+        shadow(Arc::make_mut(&mut d.layers[0]), 10.0);
+        d
+    };
+    // Symbol art is measured to the end of its line, so either shadow alone ends 8 pt short.
+    let shadowed_symbol = {
+        let mut art = stroked(&mut Document::new(200.0, 100.0), line((-38.0, 50.0), (-18.0, 50.0)), Color::BLACK);
+        shadow(&mut art, 10.0);
+        in_symbol(art)
+    };
+    // A group right of the artboard that clips a line with a shadow of its own, from `from` on, to a
+    // rectangle from `left` on, which has the look `paint` and a shadow of its own.
+    let (no_paint, fill, stroke) = (
+        Appearance::default(),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0),
+    );
+    let clip_group = |left: f64, from: f64, paint: &Appearance| {
+        let mut d = Document::new(200.0, 100.0);
+        let mut clip = Node::path(d.alloc_id(), rect(left, 0.0, 400.0, 100.0), paint.clone());
+        shadow(&mut clip, 10.0);
+        let mut art = stroked(&mut d, line((from, 50.0), (400.0, 50.0)), Color::BLACK);
+        shadow(&mut art, 10.0);
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(art)]);
+        group.set_clips(true);
+        group
+    };
+    let in_layer = |group: Node| {
+        let mut d = doc_with(|_| vec![group]);
+        shadow(Arc::make_mut(&mut d.layers[0]), 10.0);
+        d
+    };
+    // The document of `clipped`, whose layer's clipping path has the look `paint` and a shadow.
+    let clipped_by = |paint: &Appearance| {
+        let mut d = clipped(215.0, true);
+        let clip = Arc::make_mut(&mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0]);
+        clip.appearance = paint.clone().into();
+        shadow(clip, 10.0);
+        d
+    };
+    // Type in a symbol that hangs 50 pt left of its frame, which starts 80 pt right of the artboard,
+    // with a shadow of its own.
+    let hanging_symbol = {
+        let frame = shapes::rectangle(Rect::new(280.0, 10.0, 370.0, 60.0));
+        let mut d = type_in("symbol", vectorcraft_doc::TextKind::Area { frame }, -50.0);
+        shadow(Arc::make_mut(&mut d.symbols[0].art), -20.0);
+        shadow(Arc::make_mut(&mut d.layers[0]), -20.0);
+        d
+    };
+    // A path of a compound path has a shadow, which nothing draws.
+    let compound = in_layer({
+        let mut d = Document::new(200.0, 100.0);
+        let mut part = filled(&mut d, rect(-40.0, 10.0, -18.0, 40.0), Color::BLACK);
+        let look = part.appearance.clone();
+        shadow(&mut part, 10.0);
+        let mut n = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(part)], rule: Default::default() });
+        n.appearance = look;
+        n
+    });
+    // The path without paint has a white background of its own.
+    let white_background = {
+        let mut d = unpainted.clone();
+        let group = Arc::make_mut(&mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0]);
+        let params = serde_json::json!({ "background": "white" });
+        let effect = vectorcraft_doc::Effect { id: vectorcraft_effects::RASTERIZE.into(), params, visible: true };
+        Arc::make_mut(&mut group.children_mut().unwrap()[0]).appearance.effects.push(effect);
+        d
+    };
+    // The line has a fill at 0% opacity with a longer shadow.
+    let clear_fill = near_with(-60.0, &|layer| {
+        in_line(layer, &|n| {
+            let mut items = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).items;
+            for item in &mut items {
+                if let AppearanceItem::Fill(f) = item {
+                    f.opacity = 0.0;
+                    let params = serde_json::json!({ "x": 100.0, "y": 0.0, "blur": 0.0 });
+                    f.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+                }
+            }
+            n.appearance.items.extend(items);
+        });
+    });
+    let filled_type = |fill: Paint| {
+        let style = CharStyle { size: 20.0, fill, ..CharStyle::default() };
+        let text = TextObject::point(Point::new(205.0, 50.0), "Plan A", style);
+        let mut d = doc_with(|d| vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))]);
+        shadow(Arc::make_mut(&mut d.layers[0]), -20.0);
+        d
+    };
+    // A frame that starts 10 pt right of the artboard, with type that starts 60 pt inside it. The
+    // frame has no fill, a hidden one or a shown one.
+    let framed = |fill: Option<bool>| {
+        let frame = shapes::rectangle(Rect::new(210.0, 10.0, 400.0, 60.0));
+        let mut d = type_in("type", vectorcraft_doc::TextKind::Area { frame }, 60.0);
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        if let NodeKind::Text(t) = &mut Arc::make_mut(&mut layer.children_mut().unwrap()[0]).kind
+            && let Some(shown) = fill
+        {
+            let mut paint = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            paint.fill_mut().unwrap().visible = shown;
+            t.type_path_paint = Some(Box::new(paint));
+        }
+        shadow(layer, -20.0);
+        d
+    };
+    // A square that ends at `right`, whose fill has a shadow of its own.
+    let square = |right: f64, by: f64| {
+        let mut n = filled(&mut Document::new(200.0, 100.0), rect(right - 10.0, 40.0, right, 50.0), Color::BLACK);
+        shadow(&mut n, by);
+        n
+    };
+    // Placing the art at a quarter of its size leaves its shadow at 20 pt.
+    let small_symbol = {
+        let mut d = symbol_doc(square(-100.0, 20.0), |n| {
+            if let NodeKind::SymbolInstance { xf, .. } = &mut n.kind {
+                *xf = Affine::scale(0.25);
+            }
+        });
+        shadow(Arc::make_mut(&mut d.layers[0]), 10.0);
+        d
+    };
+    // A 10 pt square placed at ten times its size, which ends 50 pt left of the artboard. A zoom blur
+    // reaches as far as 70 pt from the large square, and 7 pt from the small one.
+    let large_symbol = |effect: &str, params: serde_json::Value| {
+        let mut art = filled(&mut Document::new(200.0, 100.0), rect(-15.0, 0.0, -5.0, 10.0), Color::BLACK);
+        art.appearance.effects.push(vectorcraft_doc::Effect { id: effect.into(), params, visible: true });
+        let mut d = symbol_doc(art, |n| {
+            if let NodeKind::SymbolInstance { xf, .. } = &mut n.kind {
+                *xf = Affine::scale(10.0);
+            }
+        });
+        shadow(Arc::make_mut(&mut d.layers[0]), 10.0);
+        d
+    };
+    let zoomed_symbol = large_symbol("blur.radial", serde_json::json!({ "method": "zoom", "amount": 100.0 }));
+    let large_shadow = large_symbol("stylize.dropShadow", serde_json::json!({ "x": 20.0, "y": 0.0, "blur": 0.0 }));
+    // The instance shows a square that is at 0% opacity in the symbol.
+    let changed_symbol = |shows: bool| {
+        let mut art = square(-25.0, 20.0);
+        art.opacity = 0.0;
+        let mut d = symbol_doc(Node::group(vectorcraft_doc::NodeId(901), vec![Arc::new(art)]), |n| {
+            if shows {
+                let change = vectorcraft_doc::SymbolOverride { path: vec![0], opacity: Some(1.0), ..Default::default() };
+                n.extras_mut().symbol_overrides.push(change);
+            }
+        });
+        d.symbols[0].dynamic = true;
+        shadow(Arc::make_mut(&mut d.layers[0]), 10.0);
+        d
+    };
+    let hidden_keys = {
+        let mut d = Document::new(200.0, 100.0);
+        let keys = [-65.0, -25.0].map(|right| {
+            let mut key = square(right, 20.0);
+            key.visible = false;
+            key
+        });
+        let blend = blend_of(&mut d, keys.to_vec(), 3);
+        in_layer(blend)
+    };
+    // A square with a 50 pt shadow, repeated within a boundary that ends 30 pt left of the artboard.
+    let repeater = |clipped: bool| {
+        let boundary = filled(&mut Document::new(200.0, 100.0), rect(-80.0, 20.0, -30.0, 70.0), Color::BLACK);
+        let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(square(-50.0, 50.0))], Arc::new(boundary));
+        let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.clipped = clipped;
+        in_layer(Node::new(vectorcraft_doc::NodeId(901), NodeKind::Repeat(spec)))
+    };
+    let brushed = {
+        let mut n = stroked(&mut Document::new(200.0, 100.0), line((0.0, 45.0), (10.0, 45.0)), Color::BLACK);
+        n.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        n
+    };
+    // A chain of nine symbols, whose last has a square with a shadow. The first is placed far off the
+    // artboard, where the eighth is too deep to draw the ninth, and the eighth is placed near it.
+    let deep = {
+        let instance = |of: usize, x: f64| {
+            let kind = NodeKind::SymbolInstance { symbol: format!("s{of}"), xf: Affine::translate((x, 0.0)) };
+            Node::new(vectorcraft_doc::NodeId(901 + of as u64), kind)
+        };
+        let mut d = doc_with(|_| vec![instance(1, -1000.0), instance(8, 0.0)]);
+        for i in 1..10 {
+            let art = if i == 9 { square(-25.0, 20.0) } else { instance(i + 1, 0.0) };
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: format!("s{i}"), art: Arc::new(art) });
+        }
+        shadow(Arc::make_mut(&mut d.layers[0]), 10.0);
+        d
+    };
+    // Only the fill of the clipping path is near the artboard: a Transform effect moves its stroke away.
+    let moved_stroke = {
+        let mut paint = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0);
+        let params = serde_json::json!({ "moveH": 100 });
+        let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true };
+        paint.stroke_mut().unwrap().effects.push(effect);
+        let mut d = doc_with(|d| {
+            let clip = Node::path(d.alloc_id(), rect(205.0, 0.0, 245.0, 100.0), paint);
+            vec![clip, stroked(d, line((320.0, 50.0), (340.0, 50.0)), Color::BLACK)]
+        });
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        layer.set_clips(true);
+        shadow(layer, 10.0);
+        d
+    };
+    // A document placed 25 pt left of the artboard, whose box is 10 pt a side.
+    let placed = |what: &str, art: Node| {
+        let placed = vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("/art/shadow.vectorcraft"),
+            key: format!("hpgl-placed-{what}"),
+            bounding: true,
+            page_box: Default::default(),
+            width: 10.0,
+            height: 10.0,
+            xf: Affine::translate((-35.0, 40.0)),
+            placement: Default::default(),
+        };
+        let art = Node::group(vectorcraft_doc::NodeId(0), vec![Arc::new(art)]);
+        let file = (Document::new(0.0, 0.0), art, Rect::new(0.0, 40.0, 10.0, 50.0));
+        vectorcraft_doc::placed_document::prime(&placed, Default::default(), file);
+        in_layer(Node::new(vectorcraft_doc::NodeId(901), NodeKind::PlacedDocument(Box::new(placed))))
+    };
+    // The clipping path of a layer near the artboard has a stroke, and a fill with a shadow.
+    let fill_and_stroke = {
+        let mut paint = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0);
+        let params = serde_json::json!({ "x": 20.0, "y": 0.0, "blur": 0.0 });
+        paint.fill_mut().unwrap().effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+        let mut d = clipped(215.0, true);
+        let clip = Arc::make_mut(&mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0]);
+        clip.appearance = paint.into();
+        d
+    };
+    for (what, d, warned) in [
+        ("a small instance of art with a shadow", small_symbol, true),
+        ("a large instance of art with a zoom blur", zoomed_symbol, true),
+        ("a large instance of art with a shadow", large_shadow, false),
+        ("an instance that shows a clear square with a shadow", changed_symbol(true), true),
+        ("an instance of a clear square with a shadow", changed_symbol(false), false),
+        ("a blend between hidden keys with shadows", hidden_keys, true),
+        ("a clipped Repeater of a square with a shadow", repeater(true), false),
+        ("a Repeater of a square with a shadow", repeater(false), true),
+        ("a placed document whose art has a shadow", placed("shadow", square(10.0, 20.0)), true),
+        ("a placed document whose shadow is short", placed("short shadow", square(10.0, 1.0)), false),
+        ("a placed document of a line with a brush", placed("brush", brushed), true),
+        ("a symbol first measured where it nests too deep", deep, true),
+        ("a layer whose clipping path has a stroke moved away from its fill", moved_stroke, true),
+        ("a layer whose clipping path has a stroke, and a shadow on its fill", fill_and_stroke, false),
+        ("a line with a shadow of its own under the layer's", shadowed_line, true),
+        ("a line with a brush", brushed_line, true),
+        ("a layer whose longer shadow is on a hidden fill", hidden_shadow, false),
+        ("a group of a path without paint", unpainted, false),
+        ("a path without paint that has a white background", white_background, true),
+        ("a line whose longer shadow is on a clear fill", clear_fill, false),
+        ("a symbol of a line with a shadow", shadowed_symbol, true),
+        ("a clip group near the artboard", in_layer(clip_group(205.0, 100.0, &no_paint)), true),
+        ("a clip group that cuts the shadow of its line", in_layer(clip_group(215.0, 100.0, &no_paint)), false),
+        ("a clip group whose line lies far inside", in_layer(clip_group(205.0, 300.0, &no_paint)), false),
+        ("a clip group that cuts the shadow of its fill", in_layer(clip_group(215.0, 300.0, &fill)), false),
+        ("a clip group whose filled clipping path is near the artboard", in_layer(clip_group(205.0, 300.0, &fill)), true),
+        ("a clip group whose stroked clipping path has a shadow", in_layer(clip_group(215.0, 300.0, &stroke)), true),
+        ("a symbol of a clip group near the artboard", in_symbol(clip_group(205.0, 100.0, &no_paint)), true),
+        ("a symbol of a clip group that cuts the shadow of its line", in_symbol(clip_group(215.0, 100.0, &no_paint)), false),
+        ("a symbol of a clip group that cuts the shadow of its fill", in_symbol(clip_group(215.0, 100.0, &fill)), false),
+        ("a symbol of a clip group whose stroked clipping path has a shadow", in_symbol(clip_group(215.0, 100.0, &stroke)), true),
+        ("a layer that clips the shadow of its clipping path's fill", clipped_by(&fill), false),
+        ("a layer whose stroked clipping path has a shadow", clipped_by(&stroke), true),
+        ("a symbol of hanging type with a shadow", hanging_symbol, true),
+        ("a compound path with a shadow on one of its paths", compound, false),
+        ("two shadows on the layer", near_with(-18.0, &|layer| shadow(layer, 10.0)), true),
+        ("two shadows on the layer that end 2 pt short", near_with(-22.0, &|layer| shadow(layer, 10.0)), false),
+        ("one shadow on the layer", near(-18.0), false),
+        ("type in a filled frame near the artboard", framed(Some(true)), true),
+        ("type in a frame with a hidden fill", framed(Some(false)), false),
+        ("type in an unpainted frame near the artboard", framed(None), false),
+        ("painted type near the artboard", filled_type(Paint::solid(Color::BLACK)), true),
+        ("type without paint near the artboard", filled_type(Paint::None), false),
+        ("a layer near the artboard", near(-8.0), true),
+        ("a layer far off", near(-500.0), false),
+        ("type that hangs near the artboard", hanging(-50.0), true),
+        ("type in its frame", hanging(0.0), false),
+        ("symbol art moved near the artboard", moved(12.0), true),
+        ("symbol art moved away from it", moved(-4.0), false),
+        ("a layer clipped near the artboard", clipped(205.0, true), true),
+        ("a layer clipped far off", clipped(300.0, true), false),
+        ("a group in a layer clipped near the artboard", clipped(205.0, false), false),
+    ] {
+        let out = plot(&d, &opts(&d));
+        assert_eq!(text(&out), "IN;PU;SP0;", "{what}");
+        assert_warnings(&out, if warned { &[RASTER_FX] } else { &[] }, what);
+    }
+}
+
+/// Measuring the shadows in nested instances that each change their art copies the art of up to 100,000
+/// objects. Past that, the art is measured as the symbols have it.
+#[test]
+fn measuring_shadows_in_changed_symbols_copies_a_limited_amount_of_art() {
+    let shadow = || vectorcraft_doc::Effect {
+        id: "stylize.dropShadow".into(),
+        params: serde_json::json!({ "x": 20.0, "y": 0.0, "blur": 0.0 }),
+        visible: true,
+    };
+    let instance = |of: usize| {
+        let mut n = Node::new(vectorcraft_doc::NodeId(901), NodeKind::SymbolInstance { symbol: format!("s{of}"), xf: Affine::IDENTITY });
+        n.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { opacity: Some(0.5), ..Default::default() });
+        n
+    };
+    let mut d = doc_with(|_| vec![instance(1)]);
+    for i in 1..9 {
+        let art = if i == 8 {
+            let mut n = filled(&mut Document::new(200.0, 100.0), rect(-35.0, 40.0, -25.0, 50.0), Color::BLACK);
+            n.appearance.effects.push(shadow());
+            n
+        } else {
+            Node::group(vectorcraft_doc::NodeId(900), (0..8).map(|_| Arc::new(instance(i + 1))).collect())
+        };
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: format!("s{i}"), art: Arc::new(art) });
+    }
+    Arc::make_mut(&mut d.layers[0]).appearance.effects.push(shadow());
+    let mut walk = Walk::new(&d, d.artboards[0].rect, 0.1);
+    walk.node(&d.layers[0], false);
+    assert_eq!(walk.copies_left.get(), 0);
+    assert_eq!(walk.warnings, [RASTER_FX]);
+    assert!(walk.runs.is_empty());
+}
+
+/// Looking at whether the shadow of a stroke off the artboard draws, to measure how far a shadow around
+/// it can fall, takes nothing from what the plot may look at.
+#[test]
+fn measuring_a_shadow_off_the_artboard_takes_nothing_from_what_the_plot_may_look_at() {
+    let shadow = || vectorcraft_doc::Effect {
+        id: "stylize.dropShadow".into(),
+        params: serde_json::json!({ "x": 10.0, "y": 0.0, "blur": 0.0 }),
+        visible: true,
+    };
+    let mut d = doc_with(|d| {
+        let mut n = stroked(d, line((-320.0, 50.0), (-300.0, 50.0)), Color::BLACK);
+        let stroke = n.appearance.stroke_mut().unwrap();
+        stroke.brush = Some("3 pt. Round".into());
+        stroke.effects.push(shadow());
+        vec![n]
+    });
+    Arc::make_mut(&mut d.layers[0]).appearance.effects.push(shadow());
+    let mut walk = Walk::new(&d, d.artboards[0].rect, 0.1);
+    walk.node(&d.layers[0], false);
+    assert_eq!(walk.look_left, vectorcraft_effects::MAX_LOOKED_AT);
+    assert!(walk.range_walks.look_left < vectorcraft_effects::MAX_LOOKED_AT, "the brushed stroke was looked at");
+    assert!(walk.warnings.is_empty(), "{:?}", walk.warnings);
+}
+
+/// The opacity mask and the blur of an instance off the artboard, whose symbol's art a Transform
+/// effect moves, give their warnings only when that art reaches the artboard.
+#[test]
+fn a_mask_and_a_blur_on_symbol_art_an_effect_moves_warn_only_when_it_is_plotted() {
+    for (moved, plotted) in [(40.0, true), (5.0, false)] {
+        let mut art = stroked(&mut Document::new(200.0, 100.0), line((-30.0, 10.0), (-20.0, 10.0)), Color::BLACK);
+        art.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: serde_json::json!({ "moveH": moved }),
+            visible: true,
+        });
+        let d = symbol_doc(art, masked_and_blurred);
+        let out = plot(&d, &opts(&d));
+        assert_eq!(text(&out).contains("PD"), plotted, "moved {moved}: {}", text(&out));
+        assert_warnings(&out, if plotted { &[MASKS, RASTER_FX] } else { &[] }, &format!("moved {moved}"));
+    }
+}
+
+/// The opacity mask and the blur of a group across the artboard's edge give their warnings only when
+/// the clipping mask around it leaves some of it on the artboard.
+#[test]
+fn a_mask_and_a_blur_in_a_clipping_mask_warn_only_when_art_in_it_is_plotted() {
+    for (left, plotted) in [(20.0, true), (300.0, false)] {
+        let mut d = doc_with(|d| {
+            let clip = Node::path(d.alloc_id(), rect(left, 0.0, 400.0, 100.0), Appearance::default());
+            let art = Arc::new(stroked(d, line((100.0, 50.0), (400.0, 50.0)), Color::BLACK));
+            let mut group = Node::group(d.alloc_id(), vec![art]);
+            masked_and_blurred(&mut group);
+            vec![clip, group]
+        });
+        Arc::make_mut(&mut d.layers[0]).set_clips(true);
+        let out = plot(&d, &opts(&d));
+        assert_eq!(text(&out).contains("PD"), plotted, "clipped from {left}: {}", text(&out));
+        assert_warnings(&out, if plotted { &[MASKS, RASTER_FX] } else { &[] }, &format!("clipped from {left}"));
+    }
+}
+
+/// A triangular clipping mask can hide a line that lies in the triangle's box. The opacity mask of the
+/// line's group then gives no warning, and nor does type that would be drawn as outlines.
+#[test]
+fn an_opacity_mask_gives_no_warning_where_a_triangle_clips_all_of_its_art() {
+    for (y, plotted) in [(20.0, true), (90.0, false)] {
+        let mut d = doc_with(|d| {
+            let mut triangle = BezPath::new();
+            triangle.move_to((20.0, 0.0));
+            triangle.line_to((190.0, 0.0));
+            triangle.line_to((20.0, 95.0));
+            triangle.close_path();
+            let clip = Node::path(d.alloc_id(), PathData::from_bezpath(&triangle), Appearance::default());
+            let style = CharStyle { size: 10.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+            let type_node = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(100.0, y), "O", style))));
+            let art = stroked(d, line((100.0, y), (120.0, y)), Color::BLACK);
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(art), Arc::new(type_node)]);
+            masked_and_blurred(&mut group);
+            group.appearance.effects.clear();
+            vec![clip, group]
+        });
+        Arc::make_mut(&mut d.layers[0]).set_clips(true);
+        let out = plot(&d, &opts(&d));
+        assert_eq!(text(&out).contains("PD"), plotted, "at {y}: {}", text(&out));
+        assert_warnings(&out, if plotted { &[MASKS, TEXT_OUTLINES] } else { &[] }, &format!("at {y}"));
+    }
+}
+
+/// The opacity mask of a line gives no warning when the clipping mask around it leaves less of the line
+/// than a plotter unit, which is not written.
+#[test]
+fn an_opacity_mask_gives_no_warning_where_less_than_a_plotter_unit_is_left_of_its_art() {
+    for (right, plotted) in [(50.02, false), (51.0, true)] {
+        let mut d = doc_with(|d| {
+            let clip = Node::path(d.alloc_id(), rect(50.0, 0.0, 150.0, 100.0), Appearance::default());
+            let mut art = stroked(d, line((20.0, 50.0), (right, 50.0)), Color::BLACK);
+            masked_and_blurred(&mut art);
+            art.appearance.effects.clear();
+            vec![clip, art]
+        });
+        Arc::make_mut(&mut d.layers[0]).set_clips(true);
+        let out = plot(&d, &opts(&d));
+        assert_eq!(text(&out).contains("PD"), plotted, "to {right}: {}", text(&out));
+        assert_warnings(&out, if plotted { &[MASKS] } else { &[] }, &format!("to {right}"));
+    }
+}
+
+/// A zoom blur of 100 reaches as far past a square as half its diagonal. In a symbol it is measured
+/// from the square as large as the instance places it, up to a fifth further: enlarged, enlarged in an
+/// instance that is made smaller, and in the center cell of 9-slice guides, which takes all of the
+/// stretch.
+#[test]
+fn a_zoom_blur_in_a_symbol_is_measured_from_the_square_as_placed() {
+    let instance = |symbol: &str, scale: f64| {
+        Node::new(vectorcraft_doc::NodeId(901), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::scale(scale) })
+    };
+    for (what, scale, sliced, nested, side) in [
+        ("natural size", 1.0, false, None, 20.0),
+        ("enlarged", 10.0, false, None, 200.0),
+        ("made smaller again", 16.0, false, Some(1.0 / 16.0), 20.0),
+        // The guides leave the outer 40 pt on each side as they are, so the center is 120 pt wide.
+        ("center cell", 2.0, true, None, 120.0),
+    ] {
+        let mut d = Document::new(200.0, 100.0);
+        let frame = Node::path(d.alloc_id(), rect(0.0, 0.0, 100.0, 100.0), Appearance::default());
+        let mut square = filled(&mut d, rect(40.0, 40.0, 60.0, 60.0), Color::BLACK);
+        let params = serde_json::json!({ "method": "zoom", "amount": 100.0 });
+        square.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.radial".into(), params, visible: true });
+        let art = Node::group(d.alloc_id(), vec![Arc::new(frame), Arc::new(square)]);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "s".into(), art: Arc::new(art) });
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "outer".into(), art: Arc::new(instance("s", scale)) });
+        if sliced {
+            d.set_symbol_nine_slice("s", vectorcraft_doc::SymbolNineSlice::new(0.4, 0.4, 0.4, 0.4));
+        }
+        let walk = Walk::new(&d, d.artboards[0].rect, 0.1);
+        let placed = nested.map_or_else(|| instance("s", scale), |outer| instance("outer", outer));
+        let reach = walk.inner_effects_reach(&placed, 0, 0);
+        let expected = side * std::f64::consts::FRAC_1_SQRT_2;
+        assert!((expected - 1e-6..expected * 1.2).contains(&reach), "{what}: {reach}, not {expected}");
+    }
+}
+
+/// The points of a line shorter than a plotter unit come off the plot's budget, though the line is not
+/// kept to be written.
+#[test]
+fn a_line_shorter_than_a_plotter_unit_takes_its_points_off_the_budget() {
+    for (right, kept) in [(50.02, 0), (51.0, 1)] {
+        let d = doc_with(|d| vec![stroked(d, line((50.0, 50.0), (right, 50.0)), Color::BLACK)]);
+        let mut walk = Walk::new(&d, d.artboards[0].rect, 0.1);
+        walk.origin = Some(Point::ZERO);
+        walk.node(&d.layers[0], false);
+        assert_eq!((walk.runs.len(), walk.points), (kept, 2), "to {right}");
+    }
+}
+
+/// Changed symbol art that holds more objects than may still be copied is not copied to measure it:
+/// the shadow in the symbol's own art counts, and nothing more is copied.
+#[test]
+fn changed_symbol_art_past_the_limit_on_copies_is_measured_as_the_symbol_has_it() {
+    for (left, warned) in [(1, true), (2, false)] {
+        let mut square = filled(&mut Document::new(200.0, 100.0), rect(-35.0, 40.0, -25.0, 50.0), Color::BLACK);
+        let params = serde_json::json!({ "x": 20.0, "y": 0.0, "blur": 0.0 });
+        let shadow = vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true };
+        square.appearance.effects.push(shadow.clone());
+        let mut d = symbol_doc(Node::group(vectorcraft_doc::NodeId(901), vec![Arc::new(square)]), |n| {
+            // The instance hides the square, which only a copy of its art shows.
+            let change = vectorcraft_doc::SymbolOverride { path: vec![0], opacity: Some(0.0), ..Default::default() };
+            n.extras_mut().symbol_overrides.push(change);
+        });
+        d.symbols[0].dynamic = true;
+        Arc::make_mut(&mut d.layers[0]).appearance.effects.push(shadow);
+        let mut walk = Walk::new(&d, d.artboards[0].rect, 0.1);
+        walk.copies_left.set(left);
+        walk.node(&d.layers[0], false);
+        assert_eq!(walk.copies_left.get(), 0, "{left} left");
+        assert_eq!(walk.warnings.iter().any(|w| w == RASTER_FX), warned, "{left} left: {:?}", walk.warnings);
+    }
+}
+
+/// A hidden object on the artboard, or one at 0% opacity, does not make the opacity mask and the blur
+/// of its group or layer, whose other art lies far off the artboard, give their warnings.
+#[test]
+fn a_hidden_object_on_the_artboard_gives_no_mask_or_blur_warning() {
+    for in_group in [true, false] {
+        for (visible, opacity) in [(true, 1.0), (false, 1.0), (true, 0.0)] {
+            let context = format!("in a group {in_group}, visible {visible}, opacity {opacity}");
+            let mut d = doc_with(|d| {
+                let mut on = stroked(d, line((10.0, 50.0), (60.0, 50.0)), Color::BLACK);
+                on.visible = visible;
+                on.opacity = opacity;
+                let off = stroked(d, line((-500.0, 50.0), (-480.0, 50.0)), Color::BLACK);
+                if !in_group {
+                    return vec![off, on];
+                }
+                let mut group = Node::group(d.alloc_id(), vec![Arc::new(off), Arc::new(on)]);
+                masked_and_blurred(&mut group);
+                vec![group]
+            });
+            if !in_group {
+                masked_and_blurred(Arc::make_mut(&mut d.layers[0]));
+            }
+            let plotted = visible && opacity > 0.0;
+            let out = plot(&d, &opts(&d));
+            assert_eq!(text(&out).contains("PD"), plotted, "{context}: {}", text(&out));
+            assert_warnings(&out, if plotted { &[MASKS, RASTER_FX] } else { &[] }, &context);
+        }
+    }
+}
+
+/// A distorted Repeater that stays live gives its warning only when the clipping mask around it leaves
+/// some of its copies on the artboard.
+#[test]
+fn a_distorted_repeater_in_a_clipping_mask_warns_only_when_copies_are_plotted() {
+    use vectorcraft_doc::repeater::BoundaryDistortion;
+    let square = |d: &mut Document, side: f64| Arc::new(filled(d, rect(0.0, 0.0, side, side), Color::BLACK));
+    for (left, plotted) in [(0.0, true), (300.0, false)] {
+        let mut d = doc_with(|d| {
+            let clip = Node::path(d.alloc_id(), rect(left, 0.0, left + 100.0, 100.0), Appearance::default());
+            let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![square(d, 10.0)], square(d, 60.0));
+            let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+            grid.distorted = true;
+            let effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({ "moveH": 5 }), visible: true }];
+            grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects }));
+            vec![clip, Node::new(d.alloc_id(), NodeKind::Repeat(spec))]
+        });
+        Arc::make_mut(&mut d.layers[0]).set_clips(true);
+        // The walk by itself: an export bakes the distortion of a Repeater this small first.
+        let mut walk = Walk::new(&d, d.artboards[0].rect, 0.1);
+        walk.node(&d.layers[0], false);
+        assert_eq!(!walk.runs.is_empty(), plotted, "clipped from {left}");
+        let expected: &[&str] = if plotted { &[vectorcraft_effects::REPEATER_UNDISTORTED] } else { &[] };
+        assert_eq!(walk.warnings, expected, "clipped from {left}");
+    }
+}
+
+/// Area type past the plotter's range in a frame above the region asked for hangs left of that
+/// frame, so none of it is cut off: there is no warning, alone and in a group and a symbol.
+#[test]
+fn type_past_the_plotter_range_that_hangs_away_from_the_region_gives_no_warning() {
+    for holder in ["type", "group", "symbol"] {
+        let frame = shapes::rectangle(Rect::new(650_060.0, -60.0, 650_160.0, -10.0));
+        let d = type_in(holder, vectorcraft_doc::TextKind::Area { frame }, -60.0);
+        let out = plot(&d, &HpglOptions { region: Rect::new(0.0, 0.0, 700_000.0, 100.0), ..HpglOptions::default() });
+        assert!(out.warnings.is_empty(), "{holder}: {:?}", out.warnings);
+        assert_eq!(text(&out), "IN;PU;SP0;", "{holder}");
+    }
+}
+
+/// Symbols and live art placed only to measure the type in them past the plotter's range take nothing
+/// from the plot's limits, plot nothing and leave its other warnings as they are.
+#[test]
+fn measuring_type_past_the_plotter_range_takes_nothing_from_the_plot() {
+    for (holder, top, reaches) in [("symbol", -60.0, false), ("symbol", 10.0, true), ("intertwine", -60.0, false), ("intertwine", 10.0, true)] {
+        let context = format!("{holder}, top {top}");
+        // Above the region asked for, or right of it.
+        let left = if reaches { 700_010.0 } else { 650_060.0 };
+        let frame = shapes::rectangle(Rect::new(left, top, left + 100.0, top + 50.0));
+        let d = type_in(holder, vectorcraft_doc::TextKind::Area { frame }, -60.0);
+        let object = d.layers[0].children().unwrap()[0].clone();
+        let region = Rect::new(0.0, 0.0, 700_000.0, 100.0);
+        let mut walk = Walk::new(&d, Rect::new(0.0, 0.0, 590_000.0, 100.0), 0.1);
+        walk.range = Some((Rect::new(-590_000.0, -590_000.0, 590_000.0, 590_000.0), region));
+        walk.asked = Region::new(vec![corners(region)], FillRule::NonZero);
+        let spent = |w: &Walk| (w.symbol_nodes, w.generated, w.clip_tests, w.look_left, w.points);
+        let before = spent(&walk);
+        walk.node(&object, false);
+        assert_eq!(spent(&walk), before, "{context}");
+        assert!(walk.runs.is_empty() && !walk.range_walking, "{context}");
+        let measured = if holder == "symbol" { walk.range_walks.symbol_nodes } else { walk.range_walks.generated };
+        assert!(measured > 0, "{context}: its art was made to be measured");
+        let expected: &[&str] = if reaches { &[OUT_OF_RANGE] } else { &[] };
+        assert_eq!(walk.warnings, expected, "{context}");
+    }
+}
+
+/// Type and paths past the plotter's range on the region asked for are cut off with a warning when
+/// they paint, and give none when their fills and strokes paint nothing: type that hangs onto the
+/// region, type whose frame lies on it, and a path on it, each alone, in a group and in a symbol.
+#[test]
+fn art_that_paints_nothing_past_the_plotter_range_gives_no_warning() {
+    let hanging = Rect::new(700_010.0, 10.0, 700_100.0, 60.0);
+    let inside = Rect::new(690_000.0, 10.0, 690_090.0, 60.0);
+    for holder in ["type", "group", "symbol"] {
+        for (what, painted) in [("hanging", true), ("hanging", false), ("inside", true), ("inside", false), ("path", true), ("path", false)] {
+            let (frame, indent) = if what == "hanging" { (hanging, -60.0) } else { (inside, 0.0) };
+            let mut d = type_in(holder, vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(frame) }, indent);
+            let change = |n: &mut Node| {
+                if what == "path" {
+                    let fill = if painted { Paint::solid(Color::BLACK) } else { Paint::None };
+                    *n = Node::path(n.id, shapes::rectangle(inside), Appearance::basic(fill, Paint::None, 0.0));
+                } else if let NodeKind::Text(t) = &mut n.kind
+                    && !painted
+                {
+                    t.runs.iter_mut().for_each(|r| (r.style.fill, r.style.stroke) = (Paint::None, Paint::None));
+                }
+            };
+            if holder == "symbol" {
+                change(Arc::make_mut(&mut d.symbols[0].art));
+            } else {
+                let mut n = Arc::make_mut(&mut d.layers[0]).children_mut().and_then(|c| c.last_mut()).map(Arc::make_mut).expect("art");
+                if holder == "group" {
+                    n = n.children_mut().and_then(|c| c.last_mut()).map(Arc::make_mut).expect("a member");
+                }
+                change(n);
+            }
+            let out = plot(&d, &HpglOptions { region: Rect::new(0.0, 0.0, 700_000.0, 100.0), ..HpglOptions::default() });
+            let warnings: &[&str] = if painted { &[OUT_OF_RANGE] } else { &[] };
+            assert_eq!(out.warnings, warnings, "{holder}, {what}, painted: {painted}");
+            assert_eq!(text(&out), "IN;PU;SP0;", "{holder}, {what}, painted: {painted}");
+        }
+    }
+}
+
+/// An image on the region asked for past the plotter's range is left out with the warning that any
+/// image gives, alone, in a group and in a symbol, and a path that shows only the white background
+/// of its Rasterize effect with the warning of raster effects. Off that region they give none.
+#[test]
+fn art_without_lines_past_the_plotter_range_is_left_out_with_its_warning() {
+    let backed = |x: f64| {
+        let mut n = Node::path(vectorcraft_doc::NodeId(900), rect(x, 20.0, x + 20.0, 30.0), Appearance::basic(Paint::None, Paint::None, 0.0));
+        let params = serde_json::json!({"background": "white"});
+        n.appearance.effects.push(vectorcraft_doc::Effect { id: vectorcraft_effects::RASTERIZE.into(), params, visible: true });
+        n
+    };
+    let image = |x: f64| {
+        let image = vectorcraft_doc::ImageObject {
+            key: "raster-1".into(),
+            width: 4,
+            height: 2,
+            xf: Affine::translate((x, 20.0)) * Affine::scale(5.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        Node::new(vectorcraft_doc::NodeId(900), NodeKind::Image(Box::new(image)))
+    };
+    let (on, off) = (690_000.0, 700_100.0);
+    for (art, x, warnings) in [(image(on), on, &[IMAGES][..]), (image(off), off, &[]), (backed(on), on, &[RASTER_FX]), (backed(off), off, &[])] {
+        let alone = doc_with(|_| vec![art.clone()]);
+        let group = doc_with(|d| vec![Node::group(d.alloc_id(), vec![Arc::new(art.clone())])]);
+        for (holder, d) in [("alone", alone), ("group", group), ("symbol", symbol_doc(art, |_| {}))] {
+            let out = plot(&d, &HpglOptions { region: Rect::new(0.0, 0.0, 700_000.0, 100.0), ..HpglOptions::default() });
+            assert_eq!(out.warnings, warnings, "{holder} at {x}");
+            assert_eq!(text(&out), "IN;PU;SP0;", "{holder} at {x}");
+        }
+    }
+}
+
+/// Walking art that is not plotted, to see whether it crosses the region past the plotter's range,
+/// spends none of the objects that plotted symbol art may hold.
+#[test]
+fn art_walked_for_the_range_warning_leaves_the_plots_limits_alone() {
+    let frame = shapes::rectangle(Rect::new(700_010.0, 120.0, 700_100.0, 170.0));
+    let mut d = type_in("symbol", vectorcraft_doc::TextKind::Area { frame }, -60.0);
+    let art = stroked(&mut d, rect(10.0, 10.0, 60.0, 40.0), Color::BLACK);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "plotted".into(), art: Arc::new(art) });
+    let layer = d.layers[0].id;
+    let id = d.alloc_id();
+    d.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::SymbolInstance { symbol: "plotted".into(), xf: Affine::IDENTITY })).unwrap();
+    // Room for the one object of the plotted symbol.
+    crate::expansion_test::with_used(vectorcraft_doc::MAX_SYMBOL_NODES - 1, || {
+        let out = plot(&d, &HpglOptions { region: Rect::new(0.0, 0.0, 700_000.0, 100.0), ..HpglOptions::default() });
+        assert!(text(&out).contains("PD"), "{}", text(&out));
+        assert!(!out.warnings.iter().any(|w| w == SYMBOLS_LEFT_OUT || w == OUT_OF_RANGE), "{:?}", out.warnings);
+    });
 }
 
 #[test]

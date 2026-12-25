@@ -26,9 +26,37 @@ const MAX_DEPTH: usize = 32;
 /// holding instances: past it, an estimate stands in ([`SymbolBoxes::effects_reach`]).
 const MAX_REACHES: usize = 4096;
 
-/// Whether an effect reach is Outline view's ([`SymbolBoxes::outline_reach`]), and the name of
-/// the symbol it is measured for.
-type ReachKey = (bool, String);
+/// Most effect reaches one set of boxes measures without keeping them, inside another such measure,
+/// for the art of symbols holding instances ([`SymbolBoxes::measure_unkept_reach`]).
+const MAX_UNKEPT_REACHES: usize = 16_384;
+
+/// What an effect reach measures ([`SymbolBoxes::effects_reach`], [`SymbolBoxes::outline_reach`],
+/// [`SymbolBoxes::part_reach`]), the name of the symbol it is measured for, and what the instance
+/// overrides in the art.
+type ReachPart = (&'static str, String, crate::symbol_overrides::ReachPaints);
+
+/// What an effect reach measures and the bits of the scale of the art's strokes.
+type ReachKey = (ReachPart, u64);
+
+/// What an instance changes in its symbol's art before the reach of the effects in that art is
+/// measured ([`SymbolBoxes::effects_reach`]).
+#[derive(Clone, Copy, Debug)]
+pub struct ArtChange<'a> {
+    /// The instance's paint overrides.
+    pub overrides: &'a [crate::SymbolOverride],
+    /// Whether the art has effects whose reach depends on the paint they are given, so every value in
+    /// the overrides counts.
+    pub by_value: bool,
+    /// The scale of the art's strokes ([`Node::art_stroke_scale`]).
+    pub strokes: f64,
+}
+
+impl ArtChange<'_> {
+    /// Art without overrides whose strokes are scaled by `strokes`.
+    pub const fn scaled(strokes: f64) -> Self {
+        Self { overrides: &[], by_value: false, strokes }
+    }
+}
 
 /// Most transformed symbol measurements retained within one query.
 const MAX_MEASURED_PLACEMENTS: usize = 4096;
@@ -80,6 +108,12 @@ pub(crate) struct ArtBox {
     /// direction ([`crate::live::max_char_reach`]). They stretch with the transform that places the
     /// art, where the other paint keeps its reach.
     pub(crate) char_reach: f64,
+    /// How far the letters of the area type and type on a path in the art can stand from the frames
+    /// and paths that `geometric` measures them by ([`Node::letters_past_bounds`]).
+    pub(crate) letters_past: f64,
+    /// Whether letters in the art can paint outside their frames or away from their paths, however
+    /// the instance turns them ([`leaves_frame`]).
+    pub(crate) letters_leave: bool,
     /// Whether an instance in the art, at any depth, scales the strokes in its art
     /// ([`crate::symbol_overrides::scales_art_strokes`]).
     scales_art_strokes: bool,
@@ -128,6 +162,11 @@ struct WholeReach {
     reach: f64,
     /// How far character paint reaches ([`ArtBox::char_reach`]).
     char_reach: f64,
+    /// How far letters can stand from their frames and paths ([`ArtBox::letters_past`]).
+    letters_past: f64,
+    /// Whether letters can paint outside their frames or away from their paths
+    /// ([`ArtBox::letters_leave`]).
+    letters_leave: bool,
     /// The widest brushed stroke ([`ArtBox::brush`]).
     brush: Option<f64>,
     /// How far the characters reach once an override strokes them.
@@ -188,17 +227,21 @@ pub struct SymbolBoxes<'a> {
     /// The boxes [`Self::place_shown`] has measured, by the placement and what the paint overrides
     /// of the instances change.
     shown_placements: RefCell<HashMap<(PlacementMeasure, crate::symbol_overrides::PaintKey), Rect>>,
-    /// The effect reaches measured so far, by whether they are Outline view's
-    /// ([`Self::outline_reach`]) or not ([`Self::effects_reach`]), symbol name, and the bits of the
-    /// linear part of the transform that places the art.
+    /// The effect reaches measured so far, by what they measure, symbol name and the paints that the
+    /// instance overrides ([`ReachKey`]), and the bits of the linear part of the transform that
+    /// places the art.
     reaches: RefCell<HashMap<(ReachKey, [u64; 4]), f64>>,
     /// How many of them are of symbols whose art holds instances.
     holders: Cell<usize>,
-    /// The farthest effect reach measured so far for each symbol, in each mode.
+    /// The farthest effect reach measured so far for each symbol and set of overridden paints, of
+    /// each kind.
     farthest: RefCell<HashMap<ReachKey, f64>>,
-    /// The effect reach of each symbol's art with no transform, in each mode, measured past
-    /// [`MAX_REACHES`] ([`Self::unplaced_reach`]).
+    /// The effect reach of each symbol's art with no transform, for each set of overridden paints
+    /// and of each kind, measured past [`MAX_REACHES`] ([`Self::unplaced_reach`]).
     unplaced: RefCell<HashMap<ReachKey, f64>>,
+    /// The farthest effect reach measured so far with no transform for each [`ReachPart`], at any
+    /// stroke scale.
+    farthest_at_any_scale: RefCell<HashMap<ReachPart, f64>>,
     /// How many times [`Self::measure_art`] has run a measure on symbol art ([`Self::art_measured`]).
     runs: Cell<usize>,
     /// Geometric or visual bounds of symbol art placed by the linear part of its transform.
@@ -206,9 +249,9 @@ pub struct SymbolBoxes<'a> {
     /// Remaining measurement work, including live Repeat layout and cache misses.
     geometric_work: Cell<Option<u64>>,
     preview_work_limited: Cell<bool>,
-    /// The boxes [`Self::sliced_visual`] has measured, by symbol name and the bits of the linear
-    /// part of the transform that placed the art.
-    sliced: RefCell<HashMap<Placing, Option<Rect>>>,
+    /// What [`Self::measure_sliced`] has measured, by symbol name and the bits of the linear part of
+    /// the transform that placed the art.
+    sliced: RefCell<HashMap<Placing, (Option<Rect>, f64)>>,
     /// How many objects of symbol art [`Self::sliced_visual`] has placed, the art of opacity masks
     /// included.
     sliced_placed: Cell<u64>,
@@ -218,6 +261,14 @@ pub struct SymbolBoxes<'a> {
     stroke_scaled: RefCell<HashMap<StrokeScaledPlacing, Option<Rect>>>,
     /// The most objects of symbol art [`Self::sliced_visual`] places: [`MAX_SYMBOL_NODES`].
     sliced_most: u64,
+    /// How many more objects of symbol art [`Self::place_for_reach`] can place, the art of opacity
+    /// masks included.
+    reach_left: Cell<u64>,
+    /// How many measures [`Self::measure_unkept_reach`] has run inside another one, for symbols
+    /// whose art holds instances.
+    unkept: Cell<usize>,
+    /// Whether such a measure is running.
+    in_unkept: Cell<bool>,
     /// The widths [`Self::measured_width`] has measured, by kind and symbol name.
     widths: RefCell<HashMap<(&'static str, String), Option<f64>>>,
     /// The boxes [`Self::outline_placement`] has measured, by the placement and whether layer
@@ -234,9 +285,11 @@ pub struct SymbolBoxes<'a> {
     /// linear map.
     inline_drawn: RefCell<HashMap<Placing, Option<Rect>>>,
     /// What [`Self::placed_resources`] gave last, with the [`crate::placed_document::reads_revision`]
-    /// it was made at.
-    placed_resources: RefCell<Option<(u64, Option<Arc<Document>>)>>,
+    /// it was made at and whether [`crate::placed_document::BrushOwners`] was alive.
+    placed_resources: RefCell<Option<PlacedResources>>,
 }
+
+type PlacedResources = ((u64, bool), Option<Arc<Document>>);
 
 /// What a measure reads from [`SymbolBoxes`], each kind including those before it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -422,6 +475,7 @@ impl Document {
             holders: Cell::new(0),
             farthest: RefCell::default(),
             unplaced: RefCell::default(),
+            farthest_at_any_scale: RefCell::default(),
             runs: Cell::new(0),
             measured_placements: RefCell::default(),
             geometric_work: Cell::new(Some(MAX_SYMBOL_NODES)),
@@ -430,6 +484,9 @@ impl Document {
             sliced_placed: Cell::new(0),
             stroke_scaled: RefCell::default(),
             sliced_most: MAX_SYMBOL_NODES,
+            reach_left: Cell::new(MAX_SYMBOL_NODES),
+            unkept: Cell::new(0),
+            in_unkept: Cell::new(false),
             widths: RefCell::default(),
             outline_placements: RefCell::default(),
             empty: RefCell::default(),
@@ -551,13 +608,14 @@ impl<'a> SymbolBoxes<'a> {
     /// or a live object expands it. Files are not read for it. `None` when the document holds all of
     /// them, and while placed documents show as crossed boxes ([`crate::placed_document::Crossed`]).
     /// Made once, and again after a file is read or a read is let go
-    /// ([`crate::placed_document::reads_revision`]).
+    /// ([`crate::placed_document::reads_revision`]), or when the brushed strokes in the symbols and
+    /// patterns start or stop naming their file ([`crate::placed_document::BrushOwners`]).
     pub fn placed_resources(&self) -> Option<Arc<Document>> {
         if crate::placed_document::crossed() {
             return None;
         }
         let doc = self.document();
-        let revision = crate::placed_document::reads_revision();
+        let revision = (crate::placed_document::reads_revision(), crate::placed_document::names_brush_owners());
         let mut kept = self.placed_resources.borrow_mut();
         match &*kept {
             Some((made_at, d)) if *made_at == revision => d.clone(),
@@ -1102,6 +1160,53 @@ impl<'a> SymbolBoxes<'a> {
         shown
     }
 
+    /// How far the letters in the art that symbol instance `inst` shows can stand from the frames and
+    /// paths its box measures them by, stretched as the instance places them
+    /// ([`ArtBox::letters_past`]). 0 for anything else, and for an instance in perspective, whose
+    /// letters are left out as those of type in perspective are.
+    pub(crate) fn instance_letters_past(&self, inst: &Node) -> f64 {
+        let NodeKind::SymbolInstance { symbol, xf } = &inst.kind else { return 0.0 };
+        let shared = self.shown_boxes(inst).map(|b| b.letters_past).fold(0.0, f64::max);
+        let past = self.changed_type(inst).map(|part| letters_past(&part, self)).fold(shared, f64::max);
+        // Most art has no such letters, and then its placement is not looked at.
+        if past <= 0.0 {
+            return 0.0;
+        }
+        // The guides of an instance in the art can stretch it more than the two transforms together.
+        let placed = self.measure_sliced(symbol, *xf).map_or(0.0, |(_, placed)| placed);
+        placed.max(past * self.placed_stretch(symbol, *xf))
+    }
+
+    /// Whether letters in the art that symbol instance `inst` shows can paint outside its box
+    /// ([`ArtBox::letters_leave`]). `false` for anything else and for an instance in perspective.
+    pub(crate) fn letters_leave(&self, inst: &Node) -> bool {
+        self.shown_boxes(inst).any(|b| b.letters_leave) || self.changed_type(inst).any(|part| leaves_frame(&part, self))
+    }
+
+    /// The type in the art of symbol instance `inst` that its overrides change, with the changes: a
+    /// stroke they paint can take the letters out of the frame. Nothing for an instance in
+    /// perspective.
+    fn changed_type<'b>(&'b self, inst: &'b Node) -> impl Iterator<Item = Node> + 'b {
+        let overrides = &inst.extras().symbol_overrides;
+        let art = match &inst.kind {
+            NodeKind::SymbolInstance { symbol, .. } if !overrides.is_empty() && inst.projection().is_none() => self.symbol_art(symbol),
+            _ => None,
+        };
+        art.into_iter()
+            .flat_map(move |art| crate::symbol_overrides::changed_parts(art, overrides))
+            .filter(|part| matches!(part.kind, NodeKind::Text(_)))
+    }
+
+    /// The art box of the symbol that instance `inst` shows ([`Self::art`]) and that of the groups its
+    /// overrides show ([`Self::shown_art`]). Nothing for an instance in perspective.
+    fn shown_boxes(&self, inst: &Node) -> impl Iterator<Item = ArtBox> {
+        let boxes = match &inst.kind {
+            NodeKind::SymbolInstance { symbol, .. } if inst.projection().is_none() => [self.art(symbol), self.shown_art(inst, symbol)],
+            _ => [None, None],
+        };
+        boxes.into_iter().flatten()
+    }
+
     /// The groups in the art `art` of the symbol named `name` that draw only with the paint overrides
     /// of instance `inst` ([`crate::symbol_overrides::groups_shown_by_paint`]), charged to the measuring
     /// work. `None` when that runs out.
@@ -1133,7 +1238,17 @@ impl<'a> SymbolBoxes<'a> {
         // A group an override paints goes round the paint its members already have.
         let (reach, char_reach) = (all.reach + painted, all.char_reach.max(characters));
         let room = reach.max(char_reach);
-        ArtBox { geometric: whole.frame, visual: whole.frame.inflate(room, room), reach, char_reach, brush: all.brush, estimated: true, ..whole }
+        ArtBox {
+            geometric: whole.frame,
+            visual: whole.frame.inflate(room, room),
+            reach,
+            char_reach,
+            letters_past: all.letters_past,
+            letters_leave: all.letters_leave,
+            brush: all.brush,
+            estimated: true,
+            ..whole
+        }
     }
 
     /// How far paint reaches in all of the art `art` of the symbol named `name`, whose frame is
@@ -1149,6 +1264,8 @@ impl<'a> SymbolBoxes<'a> {
             WholeReach {
                 reach: outset.max(past),
                 char_reach: crate::live::max_char_reach(art, self),
+                letters_past: letters_past(art, self),
+                letters_leave: leaves_frame(art, self),
                 brush: widest_brush(art, self),
                 typed: crate::symbol_overrides::TypeReach::of(art),
             }
@@ -1499,36 +1616,48 @@ impl<'a> SymbolBoxes<'a> {
         Some(measured)
     }
 
-    /// How far the effects in the art of the symbol named `name` paint past that art when a
-    /// transform with the linear part `linear` places it, as `measure` measures it for a linear
-    /// part. `measure` runs once for each symbol and linear part. For symbols whose art holds
-    /// instances, it runs [`MAX_REACHES`] times at most for these boxes. After that, a linear part
-    /// not measured yet takes the reach with no transform, times √2 and the larger of 1 and the
-    /// linear part's Frobenius norm, or the farthest reach measured for the symbol when that is
-    /// farther; `measure` runs once more for each of those symbols whose reach with no transform
-    /// was not measured yet. The estimate holds for effects that paint a fixed distance past the
-    /// art, or a distance in proportion to its size.
-    pub fn effects_reach(&self, name: &str, linear: [f64; 4], measure: &dyn Fn([f64; 4]) -> f64) -> f64 {
-        self.reach_in(name, false, linear, measure)
+    /// How far the effects in the art of the symbol named `name` paint past that art when an instance
+    /// makes `change` to it and a transform with the linear part `linear` places it, as `measure`
+    /// measures the art with the overrides in `change` for a stroke scale and a linear part. `measure`
+    /// runs once for each symbol, set of overridden paints, stroke scale and linear part. For symbols
+    /// whose art holds instances, it runs [`MAX_REACHES`] times at most for these boxes. After that, a
+    /// linear part not measured yet takes the reach with no transform, times √2 and the larger of 1
+    /// and the linear part's Frobenius norm, or the farthest reach measured for the symbol, paints and
+    /// stroke scale when that is farther; `measure` runs once more for each of those whose reach with
+    /// no transform was not measured yet. That also stops at [`MAX_REACHES`] for scales other than 1:
+    /// the reach at a scale of 1, times the scale when it is above 1, or the farthest reach measured
+    /// with no transform for the symbol and paints at any stroke scale when that is farther, then
+    /// stands in for the reach with no transform.
+    /// The estimate holds for effects that paint a fixed distance past the art, or a distance in
+    /// proportion to its size; past the second limit it can miss effects that show only at smaller
+    /// stroke scales.
+    ///
+    /// Two sets of overridden paints differ by what in a paint can change a box: a solid paint counts
+    /// whatever its color, and an opacity and a blend mode do not count. With
+    /// [`ArtChange::by_value`], two sets differ by every value in them.
+    pub fn effects_reach(&self, name: &str, change: ArtChange, linear: [f64; 4], measure: &dyn Fn(f64, [f64; 4]) -> f64) -> f64 {
+        self.part_reach("effects", name, change, linear, measure)
     }
 
     /// [`Self::effects_reach`] for Outline view: how far the art of the symbol named `name` draws
     /// past its visual box there, as `measure` measures it. These reaches are kept apart from the
     /// ones [`Self::effects_reach`] keeps, and count toward the same [`MAX_REACHES`] limit, past
     /// which the same estimate stands in.
-    pub fn outline_reach(&self, name: &str, linear: [f64; 4], measure: &dyn Fn([f64; 4]) -> f64) -> f64 {
-        self.reach_in(name, true, linear, measure)
+    pub fn outline_reach(&self, name: &str, change: ArtChange, linear: [f64; 4], measure: &dyn Fn(f64, [f64; 4]) -> f64) -> f64 {
+        self.part_reach("outline", name, change, linear, measure)
     }
 
-    /// [`Self::outline_reach`] of the symbol named `name` when `outline` is true, otherwise
-    /// [`Self::effects_reach`].
-    fn reach_in(&self, name: &str, outline: bool, linear: [f64; 4], measure: &dyn Fn([f64; 4]) -> f64) -> f64 {
-        let key: ReachKey = (outline, name.to_string());
+    /// [`Self::effects_reach`] of the part of the effects in the symbol's art that `kind` names.
+    /// The reaches of each kind are kept apart and count toward the same [`MAX_REACHES`] limit,
+    /// past which the same estimate stands in.
+    pub fn part_reach(&self, kind: &'static str, name: &str, change: ArtChange, linear: [f64; 4], measure: &dyn Fn(f64, [f64; 4]) -> f64) -> f64 {
+        let ArtChange { overrides, by_value, strokes } = change;
+        let key: ReachKey = ((kind, name.to_string(), crate::symbol_overrides::ReachPaints::of(overrides, by_value)), strokes.to_bits());
         let placed = (key.clone(), linear.map(f64::to_bits));
         if let Some(r) = self.reaches.borrow().get(&placed) {
             return *r;
         }
-        let holder = self.depth(name) != Some(0);
+        let holder = self.depth(&key.0.1) != Some(0);
         if holder && self.holders.get() >= MAX_REACHES {
             let norm = linear.iter().map(|v| v * v).sum::<f64>().sqrt();
             let estimate = self.unplaced_reach(&key, measure) * std::f64::consts::SQRT_2 * norm.max(1.0);
@@ -1537,27 +1666,80 @@ impl<'a> SymbolBoxes<'a> {
         if holder {
             self.holders.set(self.holders.get() + 1);
         }
-        let r = measure(linear);
+        let r = measure(strokes, linear);
         self.reaches.borrow_mut().insert(placed, r);
+        if linear == IDENTITY_LINEAR {
+            self.note_farthest(&key.0, r);
+        }
         let mut farthest = self.farthest.borrow_mut();
         let f = farthest.entry(key).or_insert(r);
         *f = f.max(r);
         r
     }
 
-    /// [`Self::effects_reach`] or [`Self::outline_reach`], as `key` says, with no transform,
-    /// measured once for each symbol, also past [`MAX_REACHES`].
-    fn unplaced_reach(&self, key: &ReachKey, measure: &dyn Fn([f64; 4]) -> f64) -> f64 {
-        const IDENTITY: [f64; 4] = [1.0, 0.0, 0.0, 1.0];
-        if let Some(r) = self.reaches.borrow().get(&(key.clone(), IDENTITY.map(f64::to_bits))) {
+    /// Runs `measure` on the art of the symbol named `name` ([`Self::measure_art`]) for an effect
+    /// reach these boxes do not keep, such as that of an instance with overrides. Symbols whose art
+    /// holds instances can lie one inside the other, and each is measured again for every way down to
+    /// it, so the measures of these that run inside another one stop after [`MAX_UNKEPT_REACHES`]:
+    /// `None` past that limit, and when [`Self::measure_art`] is `None`. A symbol whose art holds no
+    /// instances does not count toward it, as its measure goes through that art and no other symbol's.
+    pub fn measure_unkept_reach(&self, name: &str, measure: impl FnOnce(&Arc<Node>) -> f64) -> Option<f64> {
+        if self.depth(name)? == 0 {
+            return self.measure_art(name, measure);
+        }
+        let inside = self.in_unkept.get();
+        if inside {
+            let used = self.unkept.get();
+            if used >= MAX_UNKEPT_REACHES {
+                return None;
+            }
+            self.unkept.set(used + 1);
+        }
+        self.in_unkept.set(true);
+        let r = self.measure_art(name, measure);
+        self.in_unkept.set(inside);
+        r
+    }
+
+    /// Symbol art `art` placed through the 9-slice guides in `map` ([`NineSliceMap::place`]), to
+    /// measure how far its effects reach. `None` when the objects placed this way for these boxes
+    /// could pass [`MAX_SYMBOL_NODES`].
+    pub fn place_for_reach(&self, map: &NineSliceMap, art: &Node) -> Option<Node> {
+        let most = self.in_art(|| map.most_placed_with(art, self));
+        self.reach_left.set(self.reach_left.get().checked_sub(most)?);
+        Some(self.in_art(|| map.place_with(art, self)))
+    }
+
+    /// [`Self::part_reach`] of `key` with no transform, measured once for each key, also past
+    /// [`MAX_REACHES`]. The scales of nested instances multiply, so art can hold a symbol at many
+    /// stroke scales: past [`MAX_REACHES`] of these reaches, a scale other than 1 takes the reach at a
+    /// scale of 1, times the scale when it is above 1, or the farthest reach measured with no transform
+    /// at any scale of the same art when that is farther.
+    fn unplaced_reach(&self, key: &ReachKey, measure: &dyn Fn(f64, [f64; 4]) -> f64) -> f64 {
+        if let Some(r) = self.reaches.borrow().get(&(key.clone(), IDENTITY_LINEAR.map(f64::to_bits))) {
             return *r;
         }
         if let Some(r) = self.unplaced.borrow().get(key) {
             return *r;
         }
-        let r = measure(IDENTITY);
+        let strokes = f64::from_bits(key.1);
+        if strokes != 1.0 && self.unplaced.borrow().len() >= MAX_REACHES {
+            // The farthest reach already grew with the scale it was measured at.
+            let grown = self.unplaced_reach(&(key.0.clone(), 1f64.to_bits()), measure) * strokes.max(1.0);
+            return self.farthest_at_any_scale.borrow().get(&key.0).map_or(grown, |f| f.max(grown));
+        }
+        let r = measure(strokes, IDENTITY_LINEAR);
         self.unplaced.borrow_mut().insert(key.clone(), r);
+        self.note_farthest(&key.0, r);
         r
+    }
+
+    /// Counts reach `r` of `part`, measured with no transform, toward the farthest one measured so at
+    /// any stroke scale.
+    fn note_farthest(&self, part: &ReachPart, r: f64) {
+        let mut farthest = self.farthest_at_any_scale.borrow_mut();
+        let f = farthest.entry(part.clone()).or_insert(r);
+        *f = f.max(r);
     }
 
     /// The widest stroke of the objects with a visible brushed stroke in the art of the symbol
@@ -1729,14 +1911,22 @@ impl<'a> SymbolBoxes<'a> {
     /// for it past [`MAX_SYMBOL_NODES`], the art placed to measure the instances in placed art
     /// included. The renderer draws no more objects of symbol art than that in one frame.
     pub(crate) fn sliced_visual(&self, name: &str, xf: Affine) -> Option<Rect> {
+        let [.., e, f] = xf.as_coeffs();
+        self.measure_sliced(name, xf)?.0.map(|v| Affine::translate((e, f)).transform_rect_bbox(v))
+    }
+
+    /// What [`Self::sliced_visual`] measures, placed by the linear part of `xf`: the visual box of the
+    /// art, and how far the letters in it can stand from their frames and paths
+    /// ([`ArtBox::letters_past`]). `None` where [`Self::sliced_visual`] does not place the art.
+    fn measure_sliced(&self, name: &str, xf: Affine) -> Option<(Option<Rect>, f64)> {
         if !self.art(name)?.sliced {
             return None;
         }
-        let [a, b, c, d, e, f] = xf.as_coeffs();
-        let (linear, moved) = (Affine::new([a, b, c, d, 0.0, 0.0]), Affine::translate((e, f)));
+        let [a, b, c, d, ..] = xf.as_coeffs();
+        let linear = Affine::new([a, b, c, d, 0.0, 0.0]);
         let key = (name.to_string(), [a, b, c, d].map(f64::to_bits));
         let cached = self.sliced.borrow().get(&key).copied();
-        let v = match cached {
+        Some(match cached {
             Some(v) => v,
             None => {
                 // The most objects placing makes, the art of opacity masks included, is set aside
@@ -1751,13 +1941,13 @@ impl<'a> SymbolBoxes<'a> {
                     return None;
                 }
                 self.sliced_placed.set(used + most);
-                let (v, placed) = self.place_and_count(name, linear, MAX_SYMBOL_NODES).unwrap_or((None, 0));
+                let measure = |art: &Node| (art.visual(Some(self)), letters_past(art, self));
+                let (v, placed) = self.place_and_count(name, linear, MAX_SYMBOL_NODES, measure).unwrap_or(((None, 0.0), 0));
                 self.sliced_placed.set(self.sliced_placed.get().saturating_sub(most.saturating_sub(placed)));
                 self.sliced.borrow_mut().insert(key, v);
                 v
             }
-        };
-        v.map(|v| moved.transform_rect_bbox(v))
+        })
     }
 
     /// [`Document::symbol_slice_map`] with the guides cutting the art box these boxes measure for
@@ -1771,15 +1961,16 @@ impl<'a> SymbolBoxes<'a> {
 
     /// The box [`Self::placed_visual_within`] returns outside quick boxes.
     fn place_and_measure(&self, name: &str, xf: Affine, most: u64) -> Option<Rect> {
-        self.place_and_count(name, xf, most).and_then(|(v, _)| v)
+        self.place_and_count(name, xf, most, |art| art.visual(Some(self))).and_then(|(v, _)| v)
     }
 
-    /// [`Self::place_and_measure`], with the number of objects of the placed art, the art of
-    /// opacity masks included. `None` when the art is not placed.
-    fn place_and_count(&self, name: &str, xf: Affine, most: u64) -> Option<(Option<Rect>, u64)> {
+    /// What `measure` finds of the art placed as [`Self::place_and_measure`] places it, with the
+    /// number of objects of the placed art, the art of opacity masks included. `None` when the art is
+    /// not placed.
+    fn place_and_count<T>(&self, name: &str, xf: Affine, most: u64, measure: impl Fn(&Node) -> T) -> Option<(T, u64)> {
         self.measure_art(name, |art| {
             let (art, placed) = self.place_for_measurement(name, art, xf, most)?;
-            Some((self.in_art(|| art.visual(Some(self))), placed))
+            Some((self.in_art(|| measure(&art)), placed))
         })
         .flatten()
     }
@@ -2136,8 +2327,15 @@ fn unclipped_reach(n: &Node, symbols: &SymbolBoxes) -> Option<(Option<Rect>, f64
 
 /// `n` without its hidden members ([`without_hidden_members`]): `None` when it has none to leave
 /// out, or when what is left has no geometric box.
-fn pruned_drawn_art(n: &Node) -> Option<Node> {
+pub(crate) fn pruned_drawn_art(n: &Node) -> Option<Node> {
     without_hidden_members(n, false).filter(|pruned| pruned.geometric_bounds().is_some())
+}
+
+/// Two copies of the same art with different paints, both without the members that neither of them
+/// draws ([`without_undrawn_members`]). `None` when there is no such member, or when what is left has
+/// no geometric box.
+pub(crate) fn pruned_alike(copies: [&Node; 2]) -> Option<[Node; 2]> {
+    without_undrawn_members(copies, false).filter(|pruned| pruned.iter().all(|n| n.geometric_bounds().is_some()))
 }
 
 /// `n` without the hidden members of its groups, layers and intertwines at every depth, which the
@@ -2149,37 +2347,62 @@ fn pruned_drawn_art(n: &Node) -> Option<Node> {
 /// The sources of a repeat stay whole, since its layout spaces the copies by them. `None` when
 /// nothing changes.
 pub(crate) fn without_hidden_members(n: &Node, painted: bool) -> Option<Node> {
+    without_undrawn_members([n], painted).map(|[n]| n)
+}
+
+/// [`without_hidden_members`] for `copies` of the same art that differ only in their paints: each
+/// loses the same members. A clip group or clip layer goes only when it draws nothing in every copy
+/// and no copy of an ancestor paints its members along their shapes.
+fn without_undrawn_members<const N: usize>(copies: [&Node; N], painted: bool) -> Option<[Node; N]> {
+    let n = *copies.first()?;
     if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Intertwine { .. }) {
         return None;
     }
-    let children = n.children()?;
-    let painted = painted || (matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && n.appearance.paints_members());
+    let count = n.children()?.len();
+    let paints = |n: &&Node| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && n.appearance.paints_members();
+    let painted = painted || copies.iter().any(paints);
     let kept = usize::from(n.clips() || n.extras().shaper.is_some() || n.extras().trace.is_some());
     let mut changed = false;
-    let mut members = Vec::with_capacity(children.len());
-    for (i, c) in children.iter().enumerate() {
-        if i >= kept && !c.visible {
+    let mut members: [Vec<Arc<Node>>; N] = std::array::from_fn(|_| Vec::with_capacity(count));
+    for i in 0..count {
+        let mut here = [n; N];
+        for (c, copy) in here.iter_mut().zip(copies) {
+            *c = copy.children()?.get(i)?;
+        }
+        if i >= kept && here.iter().all(|c| !c.visible) {
             changed = true;
             continue;
         }
-        let pruned = without_hidden_members(c, painted || (i == 0 && n.clips()));
-        if i >= kept && !painted && pruned.as_ref().unwrap_or(c).is_clip_without_art() {
+        let pruned = without_undrawn_members(here, painted || (i == 0 && n.clips()));
+        let left = pruned.as_ref().map_or(here, |p| p.each_ref());
+        if i >= kept && !painted && left.iter().all(|c| c.is_clip_without_art()) {
             changed = true;
+            continue;
+        }
+        changed |= pruned.is_some();
+        if let Some(pruned) = pruned {
+            for (list, c) in members.iter_mut().zip(pruned) {
+                list.push(Arc::new(c));
+            }
         } else {
-            changed |= pruned.is_some();
-            members.push(pruned.map_or_else(|| Arc::clone(c), Arc::new));
+            for (list, copy) in members.iter_mut().zip(copies) {
+                list.push(Arc::clone(copy.children()?.get(i)?));
+            }
         }
     }
     if !changed {
         return None;
     }
-    let mut out = n.clone();
-    *out.children_mut()? = members;
+    let mut out = copies.map(Node::clone);
+    for (n, list) in out.iter_mut().zip(members) {
+        *n.children_mut()? = list;
+    }
     Some(out)
 }
 
-/// [`ArtBox::brush`] of `art`: the widest stroke of the objects in it with a visible brushed
-/// stroke, their type paths' included, and of the brushed strokes its instances draw
+/// [`ArtBox::brush`] of `art`: the widest stroke ([`crate::StrokeLayer::brush_weight`]) of the
+/// objects in it with a visible brushed stroke, their type paths' included, and of the brushed
+/// strokes its instances draw
 /// ([`SymbolBoxes::instance_brush_width`]). `None` when nothing in it has one.
 fn widest_brush(art: &Node, symbols: &SymbolBoxes) -> Option<f64> {
     let mut brush: Option<f64> = None;
@@ -2191,7 +2414,7 @@ fn widest_brush(art: &Node, symbols: &SymbolBoxes) -> Option<f64> {
         for ap in std::iter::once(&*n.appearance).chain(type_path) {
             let strokes = || ap.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None });
             if strokes().any(|s| s.visible && s.brush.is_some()) {
-                brush = Some(strokes().fold(brush.unwrap_or(0.0), |w, s| w.max(s.width)));
+                brush = Some(strokes().fold(brush.unwrap_or(0.0), |w, s| w.max(s.brush_weight())));
             }
         }
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
@@ -2201,6 +2424,28 @@ fn widest_brush(art: &Node, symbols: &SymbolBoxes) -> Option<f64> {
         }
     });
     brush
+}
+
+/// [`ArtBox::letters_past`] of `art`: 0 when it is not finite.
+fn letters_past(art: &Node, symbols: &SymbolBoxes) -> f64 {
+    Some(art.letters_past_bounds(Some(symbols))).filter(|past| past.is_finite()).unwrap_or(0.0)
+}
+
+/// [`ArtBox::letters_leave`] of `art`: whether it holds type whose letters can paint outside its
+/// frame or away from its path ([`crate::TextObject::letters_leave_frame`]), or an instance that
+/// shows such art. Type and instances in perspective are left out, as in
+/// [`Node::letters_past_bounds`].
+fn leaves_frame(art: &Node, symbols: &SymbolBoxes) -> bool {
+    use std::ops::ControlFlow::{Break, Continue};
+    art.try_walk(&mut |n| {
+        let leaves = match &n.kind {
+            NodeKind::Text(t) => t.letters_leave_frame() && n.projection().is_none(),
+            NodeKind::SymbolInstance { .. } => symbols.letters_leave(n),
+            _ => false,
+        };
+        if leaves { Break(()) } else { Continue(()) }
+    })
+    .is_break()
 }
 
 /// Measures symbol art `art`, with the instances in it measured by `symbols`: its art box and the
@@ -2286,6 +2531,8 @@ fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<
         visual,
         reach,
         char_reach,
+        letters_past: letters_past(shown, symbols),
+        letters_leave: leaves_frame(shown, symbols),
         scales_art_strokes,
         effects,
         brush,
@@ -3376,6 +3623,23 @@ mod tests {
     }
 
     #[test]
+    fn art_placed_for_reaches_shares_one_limit() {
+        // The guides cut a filled rectangle around them into one path, in the art's group.
+        let mut d = Document::new(200.0, 200.0);
+        let frame = rect(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), 0.0);
+        symbol(&mut d, "Panel", vec![frame]);
+        d.set_symbol_nine_slice("Panel", Some(crate::SymbolNineSlice::default()));
+        let s = d.symbol_boxes();
+        let map = s.slice_map("Panel", Affine::scale_non_uniform(2.0, 1.0)).unwrap();
+        let art = &d.symbols[0].art;
+        s.reach_left.set(5);
+        assert_eq!(s.place_for_reach(&map, art).map(|n| n.count()), Some(2));
+        assert!(s.place_for_reach(&map, art).is_some());
+        assert!(s.place_for_reach(&map, art).is_none(), "2 objects do not fit in the 1 left");
+        assert_eq!(s.reach_left.get(), 1);
+    }
+
+    #[test]
     fn unmeasured_boxes_share_the_index_and_nothing_measured() {
         // 2,000 symbols, then a 9-slice frame held, scaled, by "Holder", whose instances spend
         // the boxes' budget of placed objects.
@@ -3565,6 +3829,22 @@ mod tests {
         assert_eq!(s.brush_width("Plain"), None);
     }
 
+    /// A brush that follows width points widens with them, so the room for its art in a symbol does
+    /// too; a profile the brush leaves unused adds none.
+    #[test]
+    fn a_brush_that_follows_width_points_counts_at_its_widest() {
+        for (follows, width) in [(true, 24.0), (false, 3.0)] {
+            let mut d = Document::new(200.0, 200.0);
+            let mut line = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 3.0);
+            let stroke = line.appearance.stroke_mut().unwrap();
+            stroke.brush = Some("3 pt. Round".into());
+            stroke.set_width_profile(Some(crate::WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 8.0, 2.0), (1.0, 1.0, 1.0)] }));
+            stroke.brush_uses_width_profile = follows;
+            symbol(&mut d, "Brushed", vec![line]);
+            assert_eq!(d.symbol_boxes().brush_width("Brushed"), Some(width), "follows {follows}");
+        }
+    }
+
     #[test]
     fn boxes_with_brush_art_grow_instances_of_brushed_art_once() {
         let mut d = Document::new(200.0, 200.0);
@@ -3608,30 +3888,150 @@ mod tests {
         let runs = &Cell::new(0);
         // A measure that finds `reach` for every linear part.
         let measure = |reach: f64| {
-            move |_: [f64; 4]| {
+            move |_: f64, _: [f64; 4]| {
                 runs.set(runs.get() + 1);
                 reach
             }
         };
         let unscaled = [1.0, 0.0, 0.0, 1.0];
-        assert_eq!(s.effects_reach("Holder", unscaled, &measure(3.0)), 3.0);
-        assert_eq!(s.effects_reach("Holder", unscaled, &measure(5.0)), 3.0, "measured once");
+        let plain = ArtChange::scaled(1.0);
+        assert_eq!(s.effects_reach("Holder", plain, unscaled, &measure(3.0)), 3.0);
+        assert_eq!(s.effects_reach("Holder", plain, unscaled, &measure(5.0)), 3.0, "measured once");
         assert_eq!(runs.get(), 1);
         for i in 1..MAX_REACHES {
-            s.effects_reach("Holder", [1.0, 0.0, 0.0, 1.0 + i as f64], &measure(1.0));
+            s.effects_reach("Holder", plain, [1.0, 0.0, 0.0, 1.0 + i as f64], &measure(1.0));
         }
         assert_eq!(runs.get(), MAX_REACHES);
         // Past the limit: the reach with no transform, times √2 and the larger of 1 and the
         // Frobenius norm (√8 for a scale of 2, √2 with no transform, √0.5 for a scale of 0.5). That
         // reach is measured once more for a symbol not measured before.
         let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
-        assert!(near(s.effects_reach("Holder", [2.0, 0.0, 0.0, 2.0], &measure(9.0)), 12.0));
-        assert!(near(s.effects_reach("Other", unscaled, &measure(9.0)), 18.0));
-        assert!(near(s.effects_reach("Other", [0.5, 0.0, 0.0, 0.5], &measure(7.0)), 9.0 * std::f64::consts::SQRT_2));
+        assert!(near(s.effects_reach("Holder", plain, [2.0, 0.0, 0.0, 2.0], &measure(9.0)), 12.0));
+        assert!(near(s.effects_reach("Other", plain, unscaled, &measure(9.0)), 18.0));
+        assert!(near(s.effects_reach("Other", plain, [0.5, 0.0, 0.0, 0.5], &measure(7.0)), 9.0 * std::f64::consts::SQRT_2));
         assert_eq!(runs.get(), MAX_REACHES + 1);
         // A symbol whose art holds no instance is measured past the limit too.
-        assert_eq!(s.effects_reach("Leaf", [2.0, 0.0, 0.0, 2.0], &measure(7.0)), 7.0);
+        assert_eq!(s.effects_reach("Leaf", plain, [2.0, 0.0, 0.0, 2.0], &measure(7.0)), 7.0);
         assert_eq!(runs.get(), MAX_REACHES + 2);
+    }
+
+    #[test]
+    fn effect_reaches_are_kept_apart_for_each_scale_of_the_strokes_in_the_art() {
+        let mut d = Document::new(10.0, 10.0);
+        let square = rect(&mut d, Rect::new(0.0, 0.0, 1.0, 1.0), 0.0);
+        symbol(&mut d, "Leaf", vec![square]);
+        let s = d.symbol_boxes();
+        let unscaled = [1.0, 0.0, 0.0, 1.0];
+        let scaled = ArtChange::scaled;
+        assert_eq!(s.effects_reach("Leaf", scaled(1.0), unscaled, &|k, _| 3.0 / k), 3.0);
+        assert_eq!(s.effects_reach("Leaf", scaled(0.5), unscaled, &|k, _| 3.0 / k), 6.0, "another scale");
+        assert_eq!(s.effects_reach("Leaf", scaled(0.5), unscaled, &|_, _| 7.0), 6.0, "measured once for each scale");
+        assert_eq!(s.effects_reach("Leaf", scaled(1.0), unscaled, &|_, _| 7.0), 3.0);
+    }
+
+    #[test]
+    fn effect_reaches_are_kept_apart_for_the_paints_that_overrides_change() {
+        let mut d = Document::new(10.0, 10.0);
+        let square = rect(&mut d, Rect::new(0.0, 0.0, 1.0, 1.0), 0.0);
+        symbol(&mut d, "Leaf", vec![square]);
+        let s = d.symbol_boxes();
+        let unscaled = [1.0, 0.0, 0.0, 1.0];
+        let with_stroke = |paint| [crate::SymbolOverride { path: vec![0], stroke: Some(paint), ..Default::default() }];
+        let faded = [crate::SymbolOverride { path: vec![0], opacity: Some(0.5), ..Default::default() }];
+        let reach = |overrides: &[crate::SymbolOverride], found: f64| {
+            s.effects_reach("Leaf", ArtChange { overrides, ..ArtChange::scaled(1.0) }, unscaled, &|_, _| found)
+        };
+        assert_eq!(reach(&[], 3.0), 3.0);
+        assert_eq!(reach(&with_stroke(Paint::None), 8.0), 8.0, "a stroke taken away");
+        assert_eq!(reach(&with_stroke(Paint::solid(Color::BLACK)), 5.0), 5.0, "a stroke given");
+        assert_eq!(reach(&with_stroke(Paint::solid(Color::WHITE)), 9.0), 5.0, "the color does not count");
+        assert_eq!(reach(&faded, 9.0), 3.0, "the opacity does not count");
+    }
+
+    #[test]
+    fn effect_reaches_at_many_stroke_scales_are_measured_up_to_a_limit() {
+        // `Leaf` holds a square; `Holder` and `Other` each hold an instance of `Leaf`.
+        let mut d = Document::new(10.0, 10.0);
+        let square = rect(&mut d, Rect::new(0.0, 0.0, 1.0, 1.0), 0.0);
+        symbol(&mut d, "Leaf", vec![square]);
+        for name in ["Holder", "Other"] {
+            let leaf = instance(&mut d, "Leaf", Affine::IDENTITY);
+            symbol(&mut d, name, vec![leaf]);
+        }
+        let s = d.symbol_boxes();
+        let runs = &Cell::new(0);
+        let measure = |reach: f64| {
+            move |_: f64, _: [f64; 4]| {
+                runs.set(runs.get() + 1);
+                reach
+            }
+        };
+        let unscaled = [1.0, 0.0, 0.0, 1.0];
+        // The reach of art placed 100 times larger does not count as one with no transform.
+        let scaled = ArtChange::scaled;
+        assert_eq!(s.effects_reach("Other", scaled(3.0), [100.0, 0.0, 0.0, 100.0], &measure(900.0)), 900.0);
+        assert_eq!(s.effects_reach("Other", scaled(1000.0), unscaled, &measure(6.0)), 6.0);
+        for i in 2..2 * MAX_REACHES {
+            s.effects_reach("Holder", scaled(1.0 + i as f64), unscaled, &measure(3.0));
+        }
+        assert_eq!(runs.get(), 2 * MAX_REACHES, "one measure for each scale, with the transform and then without one");
+        // Past both limits, art is measured once more, with its strokes unscaled. The estimate is that
+        // reach times the scale above 1, or the farthest reach at any scale when that is farther, times
+        // √2 for the norm of the linear part and √2.
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(near(s.effects_reach("Holder", scaled(0.5), unscaled, &measure(5.0)), 10.0));
+        assert!(near(s.effects_reach("Holder", scaled(1.5), unscaled, &measure(9.0)), 15.0));
+        assert!(near(s.effects_reach("Holder", scaled(1.0), unscaled, &measure(9.0)), 10.0));
+        assert_eq!(runs.get(), 2 * MAX_REACHES + 1);
+        assert!(near(s.effects_reach("Other", scaled(2.0), unscaled, &|k, _| 4.0 * k), 16.0), "measured at a scale of 1");
+        assert!(near(s.effects_reach("Other", scaled(0.5), unscaled, &|k, _| 4.0 * k), 12.0), "the farthest at another scale");
+    }
+
+    #[test]
+    fn effect_reaches_are_kept_apart_for_each_set_of_overridden_paints() {
+        let mut d = Document::new(10.0, 10.0);
+        let square = rect(&mut d, Rect::new(0.0, 0.0, 1.0, 1.0), 0.0);
+        symbol(&mut d, "Leaf", vec![square]);
+        let s = d.symbol_boxes();
+        let runs = &Cell::new(0);
+        let reach = |overrides: &[crate::SymbolOverride], found: f64| {
+            s.effects_reach("Leaf", ArtChange { overrides, ..ArtChange::scaled(1.0) }, [1.0, 0.0, 0.0, 1.0], &|_, _| {
+                runs.set(runs.get() + 1);
+                found
+            })
+        };
+        let fill = |paint: Paint| [crate::SymbolOverride { path: vec![0], fill: Some(paint), ..Default::default() }];
+        assert_eq!(reach(&[], 1.0), 1.0);
+        assert_eq!(reach(&fill(Paint::solid(Color::BLACK)), 2.0), 2.0, "a painted fill");
+        assert_eq!(reach(&fill(Paint::None), 3.0), 3.0, "a fill without paint");
+        assert_eq!(runs.get(), 3);
+        // A solid paint counts whatever its color, and an opacity does not count.
+        assert_eq!(reach(&fill(Paint::solid(Color::WHITE)), 9.0), 2.0);
+        assert_eq!(reach(&[crate::SymbolOverride { path: vec![0], opacity: Some(0.5), ..Default::default() }], 9.0), 1.0);
+        assert_eq!(runs.get(), 3);
+    }
+
+    #[test]
+    fn effect_reaches_kept_by_value_tell_colors_and_opacities_apart() {
+        let mut d = Document::new(10.0, 10.0);
+        let square = rect(&mut d, Rect::new(0.0, 0.0, 1.0, 1.0), 0.0);
+        symbol(&mut d, "Leaf", vec![square]);
+        let s = d.symbol_boxes();
+        let reach = |outline: bool, change: crate::SymbolOverride, found: f64| {
+            let change = ArtChange { overrides: &[crate::SymbolOverride { path: vec![0], ..change }], by_value: true, strokes: 1.0 };
+            let measure = |_: f64, _: [f64; 4]| found;
+            let linear = [1.0, 0.0, 0.0, 1.0];
+            if outline { s.outline_reach("Leaf", change, linear, &measure) } else { s.effects_reach("Leaf", change, linear, &measure) }
+        };
+        let fill = |color: Color, opacity: Option<f32>| crate::SymbolOverride { fill: Some(Paint::solid(color)), opacity, ..Default::default() };
+        for outline in [false, true] {
+            assert_eq!(reach(outline, fill(Color::BLACK, None), 1.0), 1.0);
+            assert_eq!(reach(outline, fill(Color::WHITE, None), 2.0), 2.0, "another color, outline {outline}");
+            assert_eq!(reach(outline, fill(Color::BLACK, Some(0.0)), 3.0), 3.0, "another opacity, outline {outline}");
+            let clear = crate::SymbolOverride { opacity: Some(0.0), ..Default::default() };
+            assert_eq!(reach(outline, clear, 4.0), 4.0, "an opacity alone, outline {outline}");
+            assert_eq!(reach(outline, fill(Color::BLACK, None), 9.0), 1.0, "the same values are measured once, outline {outline}");
+        }
     }
 
     #[test]
@@ -3645,24 +4045,25 @@ mod tests {
         let s = d.symbol_boxes();
         let runs = &Cell::new(0);
         let measure = |reach: f64| {
-            move |_: [f64; 4]| {
+            move |_: f64, _: [f64; 4]| {
                 runs.set(runs.get() + 1);
                 reach
             }
         };
         let unscaled = [1.0, 0.0, 0.0, 1.0];
-        assert_eq!(s.effects_reach("Holder", unscaled, &measure(3.0)), 3.0);
-        assert_eq!(s.outline_reach("Holder", unscaled, &measure(0.0)), 0.0, "measured apart from the effect reach");
-        assert_eq!(s.outline_reach("Holder", unscaled, &measure(5.0)), 0.0, "measured once");
+        let plain = ArtChange::scaled(1.0);
+        assert_eq!(s.effects_reach("Holder", plain, unscaled, &measure(3.0)), 3.0);
+        assert_eq!(s.outline_reach("Holder", plain, unscaled, &measure(0.0)), 0.0, "measured apart from the effect reach");
+        assert_eq!(s.outline_reach("Holder", plain, unscaled, &measure(5.0)), 0.0, "measured once");
         assert_eq!(runs.get(), 2);
         for i in 2..MAX_REACHES {
-            s.outline_reach("Holder", [1.0, 0.0, 0.0, 1.0 + i as f64], &measure(1.0));
+            s.outline_reach("Holder", plain, [1.0, 0.0, 0.0, 1.0 + i as f64], &measure(1.0));
         }
         assert_eq!(runs.get(), MAX_REACHES);
         // Past the limit the estimate stands in: the outline reach with no transform (0), times
         // √2 × √8, or the farthest outline reach measured (1) when that is farther. The effect
         // reach of 3 is not used.
-        assert_eq!(s.outline_reach("Holder", [2.0, 0.0, 0.0, 2.0], &measure(9.0)), 1.0);
+        assert_eq!(s.outline_reach("Holder", plain, [2.0, 0.0, 0.0, 2.0], &measure(9.0)), 1.0);
         assert_eq!(runs.get(), MAX_REACHES, "no measure runs past the limit");
     }
 
@@ -3900,6 +4301,173 @@ mod tests {
         assert!(reach >= 2.4 * std::f64::consts::SQRT_2 - 1e-6, "{reach}");
     }
 
+    /// The letters of [`type_symbol`] in its text space.
+    const LETTERS: Rect = Rect::new(4.0, -20.0, 60.0, 16.0);
+
+    /// A symbol "Type" of area type 200 wide and 100 high, whose letters start `up` above its frame
+    /// and are drawn at [`LETTERS`] when `up` is 20.
+    fn type_symbol(d: &mut Document, up: f64) {
+        let mut t = crate::TextObject::point(Point::ZERO, "Tall", Default::default());
+        t.kind = crate::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)) };
+        let lines = Rect::new(0.0, -up, 80.0, 40.0 - up);
+        t.cached_bounds = Some(lines);
+        t.cached_ink = Some((lines, Some(LETTERS + craft_geom::Vec2::new(0.0, 20.0 - up))));
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        symbol(d, "Type", vec![text]);
+    }
+
+    /// The letters of the type in the art that instance `n` shows, where the canvas draws them.
+    fn drawn_letters(d: &Document, n: &Node) -> Rect {
+        match &n.kind {
+            NodeKind::Text(t) => t.xf.transform_rect_bbox(t.letters_box().unwrap()),
+            NodeKind::SymbolInstance { symbol, xf } => {
+                let art = d.symbol_boxes().symbol_art(symbol).cloned().unwrap();
+                let placed = d.place_symbol_art(symbol, &art, *xf).unwrap();
+                let shown = |c: &&Arc<Node>| matches!(c.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. });
+                drawn_letters(d, placed.children().unwrap().iter().find(shown).unwrap())
+            }
+            _ => panic!("neither type nor an instance"),
+        }
+    }
+
+    /// The reach of an instance holds the letters above the frame of the type in its art where the
+    /// instance draws them: moved, turned, enlarged and in the art of another symbol. Its visual box
+    /// does not take them in, and letters inside the frame leave the reach as it is.
+    #[test]
+    fn the_reach_of_an_instance_holds_the_letters_outside_the_frames_in_its_art() {
+        let mut d = Document::new(400.0, 400.0);
+        type_symbol(&mut d, 20.0);
+        let large = Affine::translate((5.0, 9.0)) * Affine::scale(3.0);
+        let inner = instance(&mut d, "Type", large);
+        symbol(&mut d, "Outer", vec![inner]);
+        let (moved, turned) = (Affine::translate((50.0, 60.0)), Affine::rotate(1.0));
+        for (name, xf) in [("Type", moved), ("Type", turned), ("Type", large), ("Outer", moved), ("Outer", turned)] {
+            let n = instance(&mut d, name, xf);
+            let letters = drawn_letters(&d, &n);
+            let boxes = d.symbol_boxes();
+            let reach = n.reach_bounds_with(&boxes).unwrap();
+            assert!(holds(reach, letters), "{name} by {xf:?}: {reach:?} holds {letters:?}");
+            assert!(!holds(n.visual_bounds_with(&boxes).unwrap(), letters), "setup: {name} by {xf:?} shows letters outside its box");
+        }
+
+        let mut d = Document::new(400.0, 400.0);
+        type_symbol(&mut d, 0.0);
+        let n = instance(&mut d, "Type", moved);
+        assert_eq!(n.reach_bounds_with(&d.symbol_boxes()), n.visual_bounds_with(&d.symbol_boxes()), "letters inside the frame");
+    }
+
+    /// 9-slice guides stretch the cell between them more than the instance's scale, and those of an
+    /// instance in the art stretch by the scales of both instances together: the reach holds the
+    /// letters there too.
+    #[test]
+    fn the_reach_of_an_instance_holds_letters_that_its_guides_stretch() {
+        let mut d = Document::new(400.0, 400.0);
+        type_symbol(&mut d, 60.0);
+        // The frame fills the cell between the guides of the art, which is twice as wide and high.
+        let back = Arc::new(rect(&mut d, Rect::new(-100.0, -50.0, 300.0, 150.0), 0.0));
+        Arc::make_mut(&mut d.symbols[0].art).children_mut().unwrap().insert(0, back);
+        d.set_symbol_nine_slice("Type", Some(crate::SymbolNineSlice::default()));
+        let inner = instance(&mut d, "Type", Affine::IDENTITY);
+        symbol(&mut d, "Outer", vec![inner]);
+        for name in ["Type", "Outer"] {
+            let n = instance(&mut d, name, Affine::scale(3.0));
+            let letters = drawn_letters(&d, &n);
+            assert!(letters.y0 < -390.0, "setup: the cell between the guides is 5 times as high: {letters:?}");
+            let reach = n.reach_bounds_with(&d.symbol_boxes()).unwrap();
+            assert!(holds(reach, letters), "{name}: {reach:?} holds {letters:?}");
+        }
+    }
+
+    /// A stroke that an override paints on the letters can take them out of the frame.
+    #[test]
+    fn the_reach_of_an_instance_holds_the_strokes_its_overrides_paint_on_letters() {
+        let mut d = Document::new(400.0, 400.0);
+        type_symbol(&mut d, 0.0);
+        let art = Arc::make_mut(&mut d.symbols[0].art);
+        let type_ = Arc::make_mut(&mut art.children_mut().unwrap()[0]);
+        let NodeKind::Text(t) = &mut type_.kind else { panic!("type") };
+        t.runs[0].style.stroke_width = 40.0;
+        t.runs[0].style.stroke = Paint::None;
+        let plain = instance(&mut d, "Type", Affine::scale(2.0));
+        let mut stroked = plain.clone();
+        stroked.extras_mut().symbol_overrides =
+            vec![crate::SymbolOverride { path: vec![0], stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
+        let boxes = d.symbol_boxes();
+        assert!(!boxes.letters_leave(&plain) && boxes.letters_leave(&stroked));
+        assert_eq!(plain.letters_past_bounds(Some(&boxes)), 0.0);
+        // The letters start at the top of the frame, and half of the stroke is above them.
+        let top = stroked.reach_bounds_with(&boxes).unwrap().y0;
+        assert!(top <= -40.0, "{top}");
+
+        // An instance draws the root of its art even when that is hidden.
+        let root = hidden((*d.symbols[0].art.children().unwrap()[0]).clone());
+        d.symbols[0].art = Arc::new(root);
+        stroked.extras_mut().symbol_overrides[0].path.clear();
+        let boxes = d.symbol_boxes();
+        assert!(boxes.letters_leave(&stroked) && stroked.reach_bounds_with(&boxes).unwrap().y0 <= -40.0, "hidden root");
+    }
+
+    /// Whether letters leave their frame does not depend on how the type is turned, though the upright
+    /// box of a turned frame can hold them. They can cross a slanted edge of a frame inside its box.
+    #[test]
+    fn letters_leave_a_turned_frame_whose_upright_box_holds_them() {
+        let mut d = Document::new(400.0, 400.0);
+        type_symbol(&mut d, 20.0);
+        let type_ = d.symbols[0].art.children().unwrap()[0].clone();
+        let mut turned = (*type_).clone();
+        turned.transform(Affine::rotate(std::f64::consts::FRAC_PI_4), false);
+        let text = |n: &Node| if let NodeKind::Text(t) = &n.kind { t.letters_leave_frame() } else { false };
+        assert!(text(&type_) && text(&turned));
+        d.symbols.clear();
+        type_symbol(&mut d, 0.0);
+        let mut inside = (*d.symbols[0].art.children().unwrap()[0]).clone();
+        assert!(!text(&inside), "letters inside the frame");
+        // The same box cut along its diagonal, which leaves the letters at its top left outside.
+        let corners = [Point::new(200.0, 0.0), Point::new(200.0, 100.0), Point::new(0.0, 100.0)];
+        let NodeKind::Text(t) = &mut inside.kind else { panic!("type") };
+        t.kind = crate::TextKind::Area { frame: craft_geom::PathData::single(craft_geom::SubPath::polyline(&corners, true)) };
+        assert!(text(&inside), "letters past the slanted edge");
+    }
+
+    /// Letters in the art of an instance in perspective are left out, as those of type in perspective
+    /// are.
+    #[test]
+    fn the_reach_of_an_instance_in_perspective_leaves_the_letters_out() {
+        let mut d = Document::new(400.0, 400.0);
+        type_symbol(&mut d, 20.0);
+        let mut n = instance(&mut d, "Type", Affine::IDENTITY);
+        let boxes = d.symbol_boxes();
+        assert!(boxes.letters_leave(&n) && n.letters_past_bounds(Some(&boxes)) >= 20.0, "setup: letters outside the frame");
+        let projection = Some(craft_geom::Homography::from_affine(Affine::IDENTITY).to_array());
+        n.extras_mut().perspective = Some(Box::new(crate::PerspectiveAttachment { projection, ..crate::PerspectiveAttachment::new("left", 0.0) }));
+        assert!(!boxes.letters_leave(&n));
+        assert_eq!(n.letters_past_bounds(Some(&boxes)), 0.0);
+        assert_eq!(n.reach_bounds_with(&boxes), n.visual_bounds_with(&boxes));
+    }
+
+    /// An instance whose override shows a group has room for the letters in the whole art once the
+    /// measuring work has run out, since the group is then not looked at.
+    #[test]
+    fn an_estimate_of_the_groups_an_override_shows_has_room_for_letters() {
+        let mut d = Document::new(400.0, 400.0);
+        type_symbol(&mut d, 20.0);
+        let type_ = hidden((*d.symbols[0].art.children().unwrap()[0]).clone());
+        let frame = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let mask = Node::path(d.alloc_id(), shapes::rectangle(frame), Appearance::basic(Paint::None, Paint::None, 0.0));
+        let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(type_)], clip: true });
+        let shown = rect(&mut d, frame, 0.0);
+        symbol(&mut d, "Masked type", vec![shown, clip]);
+        let plain = instance(&mut d, "Masked type", Affine::scale(2.0));
+        let mut painted = plain.clone();
+        painted.extras_mut().symbol_overrides =
+            vec![crate::SymbolOverride { path: vec![1, 0], fill: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
+        let boxes = d.symbol_boxes();
+        assert_eq!(plain.letters_past_bounds(Some(&boxes)), 0.0, "hidden type");
+        boxes.geometric_work.set(Some(0));
+        assert!(painted.letters_past_bounds(Some(&boxes)) >= 40.0, "twice the 20 pt the letters stand out");
+        assert!(boxes.letters_leave(&painted));
+    }
+
     /// Type stretched unevenly squeezes the room of a graphic, stroke included, where the stroke
     /// keeps an even width: art without a recorded size reaches past it too.
     #[test]
@@ -4024,6 +4592,7 @@ mod tests {
         let d = ten_symbols();
         drop(hit::hit_test(&d, Point::new(20.0, 20.0), HitOptions::default()));
         assert!(KEPT.with_borrow(|k| !k.is_empty()));
+        assert_eq!(d.symbols.len(), 10);
         assert!(d.symbols.iter().all(|s| Arc::strong_count(&s.art) == 1), "only the document holds the symbols' art");
     }
 
