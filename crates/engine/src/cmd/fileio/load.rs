@@ -1388,7 +1388,7 @@ pub struct ReadFile {
     answered: Option<Value>,
     /// The profile question as it was last asked ([`ReadFile::ask`]): an answer is taken only while
     /// the question is still the same.
-    asked: Option<crate::cmd::colormgmt::ProfileQuestion>,
+    asked: Option<AskedQuestion>,
     /// What is left to do after the answer ([`ReadFile::finish_read`]), before the type.
     left: Option<Left>,
     /// Whether the type is left to do once the linked files are read: stays set when the search for
@@ -1403,6 +1403,13 @@ pub struct ReadFile {
     tagged: Option<Box<TaggedDocument>>,
     /// A raster image file as it was before the policies, unless it has an answer.
     decoded: Option<Box<DecodedImages>>,
+}
+
+/// A profile question as it was asked ([`ReadFile::ask`]).
+struct AskedQuestion {
+    question: crate::cmd::colormgmt::ProfileQuestion,
+    /// The working spaces it was asked with: a profile loaded over one of them keeps its name.
+    working: std::sync::Arc<vectorcraft_color::cms::Cms>,
 }
 
 /// A document tagged with an RGB or CMYK profile as it was read, to apply Color Settings' policies
@@ -1757,12 +1764,16 @@ impl ReadFile {
     /// When Opening box of that kind is on), while the file waits for the answer
     /// ([`read_for_open_asking`]); none once it is answered or read through.
     pub fn question(&self) -> Option<crate::cmd::colormgmt::ProfileQuestion> {
+        self.question_with(&vectorcraft_color::cms::working())
+    }
+
+    /// [`Self::question`] with the working settings `working`.
+    fn question_with(&self, working: &vectorcraft_color::cms::Cms) -> Option<crate::cmd::colormgmt::ProfileQuestion> {
         self.rest.as_ref()?;
         if self.choice.is_some() {
             return None;
         }
-        let working = vectorcraft_color::cms::working();
-        self.profile_question(&working).filter(|q| q.asked(working.settings()))
+        self.profile_question(working).filter(|q| q.asked(working.settings()))
     }
 
     /// The profile question of this file under the working settings `working`, whether or not they
@@ -1791,25 +1802,37 @@ impl ReadFile {
             }
             self.wait_with_images();
         }
-        self.asked = self.question();
-        self.asked.clone()
+        let working = vectorcraft_color::cms::working();
+        let question = self.question_with(&working);
+        self.asked = question.clone().map(|question| AskedQuestion { question, working });
+        question
+    }
+
+    /// Did Color Settings change since the file's profile question was last asked ([`Self::ask`]) so
+    /// that the question, its model, the profile it is about or the working space of that model
+    /// differ? Another profile loaded under the working space's name counts. False once the file is
+    /// answered, and before a question was asked.
+    pub fn question_changed(&self) -> bool {
+        use vectorcraft_color::cms::ProfileKind;
+        let Some(asked) = self.asked.as_ref().filter(|_| self.rest.is_some()) else { return false };
+        let working = vectorcraft_color::cms::working();
+        let now = self.profile_question(&working);
+        let key = |q: &crate::cmd::colormgmt::ProfileQuestion| (q.issue, q.model, q.profile.clone(), q.working.clone());
+        let kind = match asked.question.model {
+            vectorcraft_doc::ColorMode::Rgb => ProfileKind::Rgb,
+            vectorcraft_doc::ColorMode::Cmyk => ProfileKind::Cmyk,
+        };
+        now.as_ref().map(key) != Some(key(&asked.question)) || !working.same_source_profile(&asked.working, kind)
     }
 
     /// Answer the profile question with `choice` and apply it: the policies (the answer in place of
     /// the one of the question's model, for this file only) and the color mode. The colors of a
     /// raster image file, the linked files and the type are left for [`Self::finish_read`] or
     /// [`open_read`]. An error leaves the file waiting: a profile to assign that is not one of that
-    /// model, or Color Settings changed since the question was asked ([`Self::ask`]) so that the
-    /// question, its model, the profile it is about or the working space differ.
+    /// model, or a question that changed since it was asked ([`Self::question_changed`]).
     pub fn answer(&mut self, choice: crate::cmd::colormgmt::ProfileChoice) -> Result<()> {
-        if let Some(asked) = &self.asked
-            && self.rest.is_some()
-        {
-            let now = self.profile_question(&vectorcraft_color::cms::working());
-            let key = |q: &crate::cmd::colormgmt::ProfileQuestion| (q.issue, q.model, q.profile.clone(), q.working.clone());
-            if now.as_ref().map(key) != Some(key(asked)) {
-                return Err(bad("document.open", "the profile question changed since it was asked: answer the question it asks now"));
-            }
+        if self.question_changed() {
+            return Err(bad("document.open", "the profile question changed since it was asked: answer the question it asks now"));
         }
         let before = self.choice.replace(choice);
         let r = self.apply_answer();
