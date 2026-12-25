@@ -17183,6 +17183,51 @@ fn a_cmyk_documents_live_art_of_rgb_colors_stays_live_where_it_draws_the_same() 
     assert!(sample::same(&graphs[0].0, &again[0].0), "saved again");
 }
 
+/// In a CMYK document, a mesh from RGB black to a black of C, M and Y is written as it is drawn, with
+/// the warning: its corners show the same, but black ink and those inks mix to a gray between them.
+/// From RGB black to black ink it stays a mesh.
+#[test]
+fn a_cmyk_documents_mesh_of_two_separations_of_black_is_written_as_drawn() {
+    use vectorcraft_color::cms::{Cms, ColorSettings, DEVICE_CMYK, with_active};
+    use vectorcraft_doc::ColorMode;
+
+    let settings = ColorSettings { cmyk: DEVICE_CMYK.into(), ..ColorSettings::default() };
+    with_active(Arc::new(Cms::new(&settings).unwrap()), || {
+        for (to, live) in [(Color::cmyk(1.0, 1.0, 1.0, 0.0), false), (Color::cmyk(0.0, 0.0, 0.0, 1.0), true)] {
+            assert_eq!(to.to_rgb(), [0.0; 3], "{to:?}");
+            let from = Color::rgb(0.0, 0.0, 0.0);
+            let mesh = grid_mesh(Rect::new(20.0, 50.0, 120.0, 150.0), 1, 1, |_, c| if c == 0 { from } else { to });
+            let mut doc = mesh_document(|doc| mesh_node(doc, mesh));
+            doc.color_mode = ColorMode::Cmyk;
+            let out = export_ai_editing(&doc, &opts()).unwrap();
+            let warned = out.warnings.iter().any(|w| w == writer::MESHES);
+            assert_eq!((!warned, holds_a_mesh(&read_back(&doc))), (live, live), "to {to:?}: {:?}", out.warnings);
+        }
+    });
+}
+
+/// In a CMYK document, the RGB color of a black-and-white image written as an image mask is written
+/// as its CMYK equivalent, as other fills are, and the image reads back colorized with it.
+#[test]
+fn a_cmyk_documents_image_mask_is_painted_in_cmyk() {
+    use vectorcraft_doc::ColorMode;
+
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    let mut doc = Document::new(200.0, 100.0);
+    doc.color_mode = ColorMode::Cmyk;
+    let im = colorized_image(&mut doc, &lines_pixels(), 10, solid(blue), false);
+    put(&mut doc, im);
+    let text = image_program(&doc);
+    assert!(text.contains(" k\n0 O\n%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceGray XN\n"), "{text}");
+    assert!(!text.contains(" Xa\n"), "{text}");
+    let (n, pixels, _) = colorized_read_back(&doc);
+    assert_eq!(pixels, LINES);
+    let Some(Paint::Solid { color, swatch: None, .. }) = n.extras().colorize.as_deref() else { panic!("{:?}", n.extras().colorize) };
+    let Color::Cmyk { c, m, y, k } = crate::ai_ops::in_mode(blue, ColorMode::Cmyk) else { panic!("{blue:?} isn't converted") };
+    let Color::Cmyk { c: c2, m: m2, y: y2, k: k2 } = *color else { panic!("{color:?}") };
+    assert!([(c, c2), (m, m2), (y, y2), (k, k2)].iter().all(|(a, b)| (a - b).abs() < 1e-3), "{color:?}");
+}
+
 /// In a CMYK document, a graph whose lines have the default colors beside markers without a stroke
 /// stays live, with the colors in black ink and with the RGB ones, which are written in CMYK.
 #[test]
@@ -17207,6 +17252,8 @@ fn a_cmyk_documents_default_graph_lines_stay_live() {
 /// equivalents of the colors it shows.
 #[test]
 fn a_cmyk_documents_rgb_freeform_gradient_is_a_mesh_of_cmyk_colors() {
+    use vectorcraft_doc::ColorMode;
+
     let red_to_blue = [(0.0, Color::rgb(1.0, 0.0, 0.0), 1.0, 0.5), (1.0, Color::rgb(0.0, 0.0, 1.0), 1.0, 0.5)];
     let g = GradientPaint::new(ramp(GradientKind::Freeform, &red_to_blue));
     let at = Rect::new(10.0, 10.0, 90.0, 50.0);

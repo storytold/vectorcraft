@@ -75,8 +75,8 @@ const SETTLE_POINT: f64 = 1e-4;
 const SETTLE_COLOR: f32 = 1e-4;
 /// How far a color shown between two points may move: three 8-bit steps.
 const SETTLE_SHOWN: f32 = 3.0 / 255.0;
-/// How far apart (a display channel) the corners of a patch may show for their mix in RGB and in CMYK
-/// to show nearly the same ([`same_between`]). A channel shows (1 − ink) × (1 − black) with the device
+/// How far apart (a display channel) the corners of a patch without CMYK points may show for their mix
+/// in RGB and in CMYK to show nearly the same ([`same_between`]). A channel shows (1 − ink) × (1 − black) with the device
 /// formulas, so the two mixes differ by at most a quarter of what the corners' black does, which is
 /// no more than the corners show: [`SETTLE_SHOWN`] at most.
 const CLOSE_CORNERS: f32 = 4.0 * SETTLE_SHOWN;
@@ -487,7 +487,8 @@ fn same_mesh(read: &GradientMesh, m: &GradientMesh, tol: f64) -> bool {
 /// mix in RGB: a dark, saturated Lab swatch beside a light tint of it mixes to other colors there.
 /// In a CMYK document, one with an RGB or Lab point mixes in RGB, and as written in CMYK; where its
 /// corners show colors within [`CLOSE_CORNERS`] a channel, the two mixes show nearly the same, and it isn't
-/// looked at, as each color in between takes a separation of its own.
+/// looked at, as each color in between takes a separation of its own. One that also has a CMYK point
+/// is always looked at: black in C, M and Y shows as black ink does, and halfway they mix to a gray.
 fn same_between(read: &GradientMesh, m: &GradientMesh, mode: ColorMode) -> bool {
     let (rows, cols) = (m.rows as usize, m.cols as usize);
     let at = |r: usize, c: usize| m.points.get(r * (cols + 1) + c);
@@ -502,7 +503,7 @@ fn same_between(read: &GradientMesh, m: &GradientMesh, mode: ColorMode) -> bool 
             if one_color || !(converted || linked_lab) {
                 return true;
             }
-            if !linked_lab {
+            if !linked_lab && !any(|p| matches!(p.color, Color::Cmyk { .. })) {
                 let shown = corners.map(|p| p.map_or([0.0; 3], |p| p.color.to_rgb()));
                 let spread = |i: usize| shown.iter().map(|c| c[i]).fold(0.0, f32::max) - shown.iter().map(|c| c[i]).fold(1.0, f32::min);
                 if (0..3).all(|i| spread(i) <= CLOSE_CORNERS) {
