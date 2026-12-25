@@ -18,8 +18,11 @@
 //!   the cells after it can continue the set that it starts.
 //! - A nested table's cells and rows end with paragraph marks that say so, and `sprmPItap` is how deep
 //!   they are. A table ends at a paragraph that is less deep, unless one of its rows has begun.
-//! - A cell whose mark is deleted starts no set. A row whose mark is deleted is no row of its table: the
-//!   cells above and below it are next to each other.
+//! - A cell whose mark is deleted starts no set: the cell after it starts the rest of a set merged across.
+//!   The first cell of a set merged across that the set above covers, with the edges of all its cells,
+//!   stays in it when it is deleted, so that the set goes on below. A row whose mark is deleted is no row
+//!   of its table: the cells above and below it are next to each other, as they are when the marks of all
+//!   its cells are deleted.
 //! - The cells of a row merge only when it has as many of them as definitions. A definition whose
 //!   operand is damaged, or that names a cell the row doesn't have, is not read.
 //! - `sprmTDxaLeft` is not read: a row without `sprmTDefTable` starts at 0, so its cells can have other
@@ -32,8 +35,9 @@
 //! That the rows of tables nested deeper than [`MAX_NESTED`], and those after [`MAX_READ`] bytes of
 //! properties, keep the text of all their cells is VectorCraft's own rule. So are that the cell above is
 //! the one with the same edges, that the value that starts a row's sets says which specification its
-//! `horzMerge` values follow, that tables without a paragraph between them are one, and that a floating
-//! picture or a text box anchored in a covered cell, and a note referred to in one, are left out with it.
+//! `horzMerge` values follow, what deleted cells and rows do to a set, that tables without a paragraph
+//! between them are one, and that a floating picture or a text box anchored in a covered cell, and a note
+//! referred to in one, are left out with it.
 //!
 //! - <https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/5b45f0e7-7760-4fdb-af88-0146de2feb4c>
 //! - <https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/b39a6648-501c-4361-8366-4f042f579469>
@@ -240,12 +244,13 @@ struct Ended {
     deleted: bool,
 }
 
-/// A cell, or the first one of a set of cells merged across a row.
+/// A cell of a row that has ended.
 struct Placed {
     ended: Ended,
-    down: Merge,
-    /// The edges of all the set's cells.
+    cell: Cell,
     edges: Edges,
+    /// The right edge of a set merged across the row that starts with it.
+    end: i32,
 }
 
 /// The table being read at one depth.
@@ -270,33 +275,53 @@ impl Table {
         if ended.len() != row.cells.len() {
             return covered;
         }
-        let mut placed: Vec<Placed> = vec![];
-        let (mut right, mut in_set) = (row.left, false);
-        for (ended, cell) in ended.into_iter().zip(&row.cells) {
-            let left = right;
-            right = left.saturating_add(cell.width);
-            if in_set
-                && cell.across == Merge::Next
-                && let Some(first) = placed.last_mut()
-            {
-                first.edges.1 = right;
-                covered.push(Covered { text: ended.text, blank: false });
+        let all_deleted = ended.iter().all(|cell| cell.deleted);
+        let mut right = row.left;
+        let mut placed: Vec<Placed> = ended
+            .into_iter()
+            .zip(&row.cells)
+            .map(|(ended, &cell)| {
+                let left = right;
+                right = left.saturating_add(cell.width);
+                Placed { ended, cell, edges: (left, right), end: right }
+            })
+            .collect();
+        let mut next = None;
+        for Placed { cell, end, .. } in placed.iter_mut().rev() {
+            *end = next.filter(|_| cell.across != Merge::No).unwrap_or(*end);
+            next = (cell.across == Merge::Next).then_some(*end);
+        }
+        let mut left_above = above.iter().peekable();
+        let mut covers = |down: Merge, edges: Edges| {
+            // A cell can have no width: a set at its own edges is not before it.
+            while left_above.next_if(|set| set.1 <= edges.0 && **set != edges).is_some() {}
+            down == Merge::Next && left_above.peek().is_some_and(|set| **set == edges)
+        };
+        // Whether the cell before is in a set merged across, and whether the cells of a set that the one
+        // above covers have all been deleted so far, so that the next one is its blank cell.
+        let (mut in_set, mut blank) = (false, false);
+        for Placed { ended, cell, edges: own, end } in placed {
+            if in_set && cell.across == Merge::Next {
+                covered.push(Covered { text: ended.text, blank });
+                blank &= ended.deleted;
                 continue;
             }
-            in_set = cell.across != Merge::No && !ended.deleted;
-            placed.push(Placed { ended, down: cell.down, edges: (left, right) });
-        }
-        let mut above = above.iter().peekable();
-        for Placed { ended, down, edges } in placed {
-            // A cell can have no width: a set at its own edges is not before it.
-            while above.next_if(|set| set.1 <= edges.0 && **set != edges).is_some() {}
-            let continues = down == Merge::Next && above.peek().is_some_and(|set| **set == edges);
-            if continues || (down != Merge::No && !ended.deleted) {
+            let set = (own.0, end);
+            // Its own edges first: they can be those of a set without a width, which is before the others.
+            let alone = ended.deleted && (covers(cell.down, own) || !covers(cell.down, set));
+            let edges = if alone { own } else { set };
+            let continues = covers(cell.down, edges);
+            if continues || (cell.down != Merge::No && !ended.deleted) {
                 self.sets.push(edges);
             }
             if continues {
                 covered.push(Covered { text: ended.text, blank: true });
             }
+            in_set = cell.across != Merge::No && edges == set && (continues || !ended.deleted);
+            blank = continues && ended.deleted;
+        }
+        if all_deleted {
+            self.sets = above;
         }
         covered
     }

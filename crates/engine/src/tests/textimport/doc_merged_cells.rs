@@ -515,6 +515,126 @@ fn a_covered_cell_does_not_format_its_row() {
     assert_eq!(placed(0), ("a\tb\nc\t\nAfter".into(), "\t".into(), vec![left, left, left]));
 }
 
+/// The text and the warnings that a table places from a `.doc` document, and the text it places from a
+/// `.docx` one. The cells have the TCGRFs `merges` and their row and column as text ("r0c1"), and
+/// `deleted` are the rows and columns of the deleted ones. A row itself is column 3 there.
+fn in_both_formats(merges: &[[u16; 3]], deleted: &[(usize, usize)]) -> (String, Vec<String>, String) {
+    let word = |r: usize, c: usize| format!("r{r}c{c}");
+    let rows: Vec<Row> = merges
+        .iter()
+        .enumerate()
+        .map(|(r, merges)| Row { cells: (0..3).map(|c| word(r, c)).collect(), ..row(&merges.map(|tcgrf| (tcgrf, ""))) })
+        .collect();
+    let mut doc = document(&rows);
+    for &(r, c) in deleted {
+        // Each row has three cells and its mark.
+        let at = 4 * r + c;
+        let start = if at == 0 { 0 } else { doc.papx[at - 1].0 + 1 };
+        doc.chpx.push((start, doc.papx[at].0 + 1, prls(&[(0x0800, &[1])])));
+    }
+    let (doc, warnings) = place(&mut session(), &doc);
+
+    let cell = |r: usize, c: usize| {
+        let across = ["", "<w:hMerge/>", r#"<w:hMerge w:val="restart"/>"#][usize::from(merges[r][c] & 3)];
+        let down = ["", "<w:vMerge/>", "", r#"<w:vMerge w:val="restart"/>"#][usize::from(merges[r][c] >> 5)];
+        let gone = if deleted.contains(&(r, c)) { r#"<w:cellDel w:id="1" w:author="A"/>"# } else { "" };
+        let text = docx_pictures::paragraph(&docx_pictures::words(&word(r, c)));
+        format!("<w:tc><w:tcPr>{across}{down}{gone}</w:tcPr>{text}</w:tc>")
+    };
+    let rows: String = (0..merges.len())
+        .map(|r| {
+            let gone = if deleted.contains(&(r, 3)) { r#"<w:trPr><w:del w:id="2" w:author="A"/></w:trPr>"# } else { "" };
+            format!("<w:tr>{gone}{}</w:tr>", (0..3).map(|c| cell(r, c)).collect::<String>())
+        })
+        .collect();
+    let after = docx_pictures::paragraph(&docx_pictures::words("After"));
+    let body = format!("<w:tbl><w:tblGrid>{}</w:tblGrid>{rows}</w:tbl>{after}", "<w:gridCol/>".repeat(3));
+    let docx = docx_pictures::package(&docx_pictures::main_part(&body), &[], &[]);
+    let (docx, _) = docx_pictures::place(&mut docx_pictures::session(), &docx);
+    (doc.plain_text(), warnings, docx.plain_text())
+}
+
+/// The TCGRFs of a table's cells, the rows and columns of the deleted ones, and the text it places.
+type Case<'a> = (&'a [[u16; 3]], &'a [(usize, usize)], &'a str);
+
+/// A deleted cell of a set merged across doesn't end the set down the table that it is in, also when it is
+/// the first one of its row.
+#[test]
+fn a_deleted_cell_of_a_block_does_not_end_it() {
+    let (first, below) = ([ACROSS | DOWN, AFTER | DOWN, 0], [ACROSS | BELOW, AFTER | BELOW, 0]);
+    let block = [first, below, below];
+    let all_below = [ACROSS | BELOW, AFTER | BELOW, AFTER | BELOW];
+    let wide = [[ACROSS | DOWN, AFTER | DOWN, AFTER | DOWN], all_below, all_below];
+    let down = [[DOWN, 0, 0], [BELOW, 0, 0], [BELOW, 0, 0]];
+    let whole = "r0c0\tr0c2\n\tr1c2\n\tr2c2";
+    let cases: [Case<'_>; 14] = [
+        (&block, &[], whole),
+        // One cell of the second row, and of the third.
+        (&block, &[(1, 0)], whole),
+        (&block, &[(1, 1)], whole),
+        (&block, &[(2, 0)], whole),
+        (&block, &[(2, 1)], whole),
+        (&block, &[(1, 0), (2, 0)], whole),
+        (&block, &[(0, 1)], whole),
+        // Without the first cell of the block, the one after it has other edges than the sets below it.
+        (&block, &[(0, 0)], "r0c1\tr0c2\nr1c0\tr1c2\n\tr2c2"),
+        (&block, &[(0, 0), (1, 0)], "r0c1\tr0c2\n\tr1c2\nr2c0\tr2c2"),
+        // All cells of the set, which leave no blank cell, and the whole row.
+        (&block, &[(1, 0), (1, 1)], "r0c0\tr0c2\nr1c2\n\tr2c2"),
+        (&block, &[(1, 0), (1, 1), (1, 2), (1, 3)], "r0c0\tr0c2\n\tr2c2"),
+        // The first two cells of three.
+        (&wide, &[(1, 0), (1, 1)], "r0c0\n\n"),
+        (&wide, &[(0, 0), (1, 0), (1, 1)], "r0c1\n\nr2c0"),
+        // A cell in no set.
+        (&down, &[(1, 1)], "r0c0\tr0c1\tr0c2\n\tr1c2\n\tr2c1\tr2c2"),
+    ];
+    for (merges, deleted, text) in cases {
+        let (doc, _, docx) = in_both_formats(merges, deleted);
+        assert_eq!(doc, format!("{text}\nAfter"), "{merges:?} {deleted:?}");
+        assert_eq!(docx, doc, "{merges:?} {deleted:?}");
+    }
+}
+
+/// A row whose cells are all deleted, but not its own mark, ends no set and leaves a blank line.
+#[test]
+fn a_row_of_deleted_cells_ends_no_set() {
+    let block = [[ACROSS | DOWN, AFTER | DOWN, 0], [ACROSS | BELOW, AFTER | BELOW, 0], [ACROSS | BELOW, AFTER | BELOW, 0]];
+    let plain = [[DOWN, 0, 0], [0, 0, 0], [BELOW, 0, 0]];
+    let deleted = [(1, 0), (1, 1), (1, 2)];
+    assert_eq!(in_both_formats(&block, &deleted).0, "r0c0\tr0c2\n\n\tr2c2\nAfter");
+    assert_eq!(in_both_formats(&plain, &deleted).0, "r0c0\tr0c1\tr0c2\n\n\tr2c1\tr2c2\nAfter");
+}
+
+/// A deleted cell without a width doesn't end the set above it, when it is the first of a set merged across.
+#[test]
+fn a_deleted_cell_without_a_width_ends_no_set() {
+    let edges = [0, 0, 1000];
+    let first = row_at(&edges, &[(DOWN, "a"), (0, "b")]);
+    let middle = row_at(&edges, &[(ACROSS | BELOW, "x"), (AFTER, "c")]);
+    let mut doc = document(&[first, middle, row_at(&edges, &[(BELOW, "y"), (0, "d")])]);
+    // The first cell of the second row, after the two cells and the mark of the first one.
+    let start = doc.papx[2].0 + 1;
+    doc.chpx = vec![(start, doc.papx[3].0 + 1, prls(&[(0x0800, &[1])]))];
+    assert_eq!(place(&mut session(), &doc).0.plain_text(), "a\tb\nc\n\td\nAfter");
+}
+
+/// The tab to the blank cell of a covered set isn't underlined like the mark of the cell that gives it, when
+/// the first cell of the set is deleted.
+#[test]
+fn the_blank_cell_after_a_deleted_one_has_no_line() {
+    let mut doc = document(&[
+        row(&[(0, "a"), (ACROSS | DOWN, "b"), (AFTER | DOWN, "")]),
+        row(&[(0, "c"), (ACROSS | BELOW, ""), (AFTER | BELOW, "")]),
+    ]);
+    // The marks of the last row's cells.
+    let c = doc.papx[4].0;
+    doc.chpx = vec![(c + 1, c + 2, prls(&[(0x0800, &[1])])), (c + 2, c + 3, prls(&[(0x2A3E, &[1])]))];
+    let (t, _) = place(&mut session(), &doc);
+    assert_eq!(t.plain_text(), "a\tb\nc\t\nAfter");
+    let lined: String = t.runs.iter().filter(|run| run.style.underline).map(|run| run.text.replace('\n', "")).collect();
+    assert_eq!(lined, "");
+}
+
 /// The same table places the same text from a `.docx` document.
 #[test]
 fn a_table_places_the_same_text_as_in_a_docx_document() {
@@ -526,24 +646,9 @@ fn a_table_places_the_same_text_as_in_a_docx_document() {
         [[ACROSS | DOWN, AFTER, AFTER], [ACROSS | BELOW, AFTER, AFTER]],
         [[BELOW, ACROSS | BELOW, AFTER], [BELOW, ACROSS | BELOW, AFTER]],
     ];
-    let word = |r: usize, c: usize| format!("r{r}c{c}");
     for merges in tables {
-        let rows: Vec<Row> =
-            (0..2).map(|r| Row { cells: (0..3).map(|c| word(r, c)).collect(), ..row(&merges[r].map(|tcgrf| (tcgrf, ""))) }).collect();
-        let (doc, warnings) = place(&mut session(), &document(&rows));
+        let (doc, warnings, docx) = in_both_formats(&merges, &[]);
         assert_eq!(warnings, [TABLES]);
-
-        let cell = |r: usize, c: usize| {
-            let across = ["", "<w:hMerge/>", r#"<w:hMerge w:val="restart"/>"#][usize::from(merges[r][c] & 3)];
-            let down = ["", "<w:vMerge/>", "", r#"<w:vMerge w:val="restart"/>"#][usize::from(merges[r][c] >> 5)];
-            let text = docx_pictures::paragraph(&docx_pictures::words(&word(r, c)));
-            format!("<w:tc><w:tcPr>{across}{down}</w:tcPr>{text}</w:tc>")
-        };
-        let rows: String = (0..2).map(|r| format!("<w:tr>{}</w:tr>", (0..3).map(|c| cell(r, c)).collect::<String>())).collect();
-        let after = docx_pictures::paragraph(&docx_pictures::words("After"));
-        let body = format!("<w:tbl><w:tblGrid>{}</w:tblGrid>{rows}</w:tbl>{after}", "<w:gridCol/>".repeat(3));
-        let docx = docx_pictures::package(&docx_pictures::main_part(&body), &[], &[]);
-        let (docx, _) = docx_pictures::place(&mut docx_pictures::session(), &docx);
-        assert_eq!(doc.plain_text(), docx.plain_text(), "{merges:?}");
+        assert_eq!(doc, docx, "{merges:?}");
     }
 }
