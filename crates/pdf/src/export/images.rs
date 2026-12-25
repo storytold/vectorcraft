@@ -21,6 +21,9 @@ pub(super) struct ImageKey {
     size: Option<String>,
     /// Viewers are asked not to smooth it, in a file whose other images they may smooth.
     pixelated: bool,
+    /// It is written for opacity mask art, whose CMYK images keep their inks
+    /// ([`Exporter::keeps_mask_inks`]).
+    mask_art: bool,
 }
 
 /// The pixels of an [`ImageKey`].
@@ -39,7 +42,7 @@ enum ImageSource {
 impl ImageKey {
     /// The key of a font's bitmap glyph whose image file has the hash `content`.
     pub(super) fn glyph(content: String) -> Self {
-        Self { source: ImageSource::Glyph(content), size: None, pixelated: false }
+        Self { source: ImageSource::Glyph(content), size: None, pixelated: false, mask_art: false }
     }
 
     /// The key of the image among the document's images, `None` for a font's glyph.
@@ -261,7 +264,8 @@ impl Exporter<'_> {
         let key = im.key.as_str();
         let c = self.compression;
         let interpolate = interpolate && self.interpolate;
-        let cache = self.image_key(ImageSource::Placed(key.to_string()), size, interpolate);
+        let keep_inks = self.keeps_mask_inks();
+        let cache = ImageKey { mask_art: keep_inks, ..self.image_key(ImageSource::Placed(key.to_string()), size, interpolate) };
         if let Some(i) = self.images.get(&cache) {
             return i.clone();
         }
@@ -282,7 +286,7 @@ impl Exporter<'_> {
                 !cmyk_image && self.convert && doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && !crate::images::is_grey(&blob.bytes);
             let to_cmyk = matches!(out.pixels(), Some(crate::output::Pixels::Cmyk(_)));
             let r = if cmyk_image {
-                out.recode_cmyk_image(blob, size, c, interpolate, None)
+                out.recode_cmyk_image(blob, size, c, interpolate, None, keep_inks)
             } else {
                 crate::images::recode(
                     &blob.bytes,
@@ -348,6 +352,12 @@ impl Exporter<'_> {
         img
     }
 
+    /// Whether opacity mask art is being written whose CMYK images are not separated again as those
+    /// of the page are ([`crate::output::ColorOut::separate_images`]): masks keep their source colors.
+    fn keeps_mask_inks(&self) -> bool {
+        self.image_left_out.is_some() && self.out.separates_cmyk_images()
+    }
+
     /// CMYK image `im` with the alpha of its opacity mask `m`, when the mask is a greyscale image
     /// on the image's own pixel grid (an image's soft mask as it opens): the alpha is written as the
     /// image's soft mask, as an RGBA image's is, rather than as a luminosity soft mask over it,
@@ -380,7 +390,8 @@ impl Exporter<'_> {
         let size = self.image_size(shown);
         let interpolate = interpolate && self.interpolate;
         let source = ImageSource::Masked { key: im.key.clone(), shown: shown.key.clone(), mask: mi.key.clone(), clip: m.clip };
-        let cache = self.image_key(source, size, interpolate);
+        let keep_inks = self.keeps_mask_inks();
+        let cache = ImageKey { mask_art: keep_inks, ..self.image_key(source, size, interpolate) };
         if let Some(i) = self.images.get(&cache) {
             if i.is_none() || !retain_alpha {
                 return i.clone().map(|i| (i, None));
@@ -405,7 +416,7 @@ impl Exporter<'_> {
                     *a = ((u32::from(*a) * u32::from(s) + 127) / 255) as u8;
                 }
             }
-            let r = self.out.recode_cmyk_image(blob, size, self.compression, interpolate, Some(alpha));
+            let r = self.out.recode_cmyk_image(blob, size, self.compression, interpolate, Some(alpha), keep_inks);
             for w in [r.warning, r.note].into_iter().flatten().filter(|_| r.image.is_some()) {
                 self.warn(w);
             }
@@ -478,7 +489,7 @@ impl Exporter<'_> {
     /// smooth it, the export's own setting included.
     fn image_key(&self, source: ImageSource, size: (f64, f64), interpolate: bool) -> ImageKey {
         let size = self.downsampled().then(|| format!("{:.3}x{:.3}", size.0, size.1));
-        ImageKey { source, size, pixelated: !interpolate && self.interpolate }
+        ImageKey { source, size, pixelated: !interpolate && self.interpolate, mask_art: false }
     }
 
     /// Whether the Compression settings resample any kind of image.

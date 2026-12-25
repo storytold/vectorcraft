@@ -1917,7 +1917,7 @@ fn image_doc(img: &image::RgbaImage, scale: f64) -> Document {
 }
 
 /// The image data after the first image procedure, ASCII85-decoded.
-fn image_data(page: &str) -> Vec<u8> {
+pub(crate) fn image_data(page: &str) -> Vec<u8> {
     let at = page.find("} exec\n").unwrap() + 7;
     let end = page[at..].find("~>").unwrap() + at + 2;
     ps::ascii85_decode(&page[at..end]).unwrap()
@@ -4324,8 +4324,7 @@ fn eps_contour_coverage_budgets_the_cached_image_reference() {
 
 /// Type of a hundredth of a point stretched to 84 by 42 looks as the same type set at 14 pt does on
 /// the canvas: its fitted dashes and its pattern stroke are outlined at the size they are shown at.
-/// A pattern whose art has strokes is stretched evenly here: the reader gives a stroke drawn under an
-/// uneven scale one weight.
+/// A pattern's art shows the same with strokes and without.
 #[test]
 fn tiny_stretched_type_keeps_its_outlined_strokes() {
     use vectorcraft_doc::{CharStyle, PatternDef, TextObject};
@@ -4342,16 +4341,17 @@ fn tiny_stretched_type_keeps_its_outlined_strokes() {
             text.xf *= Affine::scale_non_uniform(w / size, h / size);
             vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))]
         });
-        // A filled square whose stroke is as heavy for its size however large the tiles are.
+        // A filled square of 3, with its stroke when it has one, which is as heavy for its size however
+        // large the tiles are.
         let black = Paint::solid(Color::BLACK);
-        let line = if stroked == Some(true) { black.clone() } else { Paint::None };
-        let dot = path(&mut d, shapes::rectangle(Rect::new(0.5, 0.5, 2.5, 2.5)), black, line, 1.0);
+        let (inset, line) = if stroked == Some(true) { (0.5, black.clone()) } else { (0.0, Paint::None) };
+        let dot = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 3.0, 3.0).inset(-inset)), black, line, 1.0);
         let mut dots = PatternDef::new("Dots", vec![Arc::new(dot)]);
         dots.tile = Rect::new(0.0, 0.0, 6.0, 6.0);
         d.patterns.push(dots);
         d
     };
-    for (at, stroked) in [((84.0, 42.0), None), ((84.0, 42.0), Some(false)), ((84.0, 84.0), Some(true))] {
+    for (at, stroked) in [((84.0, 42.0), None), ((84.0, 42.0), Some(false)), ((84.0, 84.0), Some(true)), ((84.0, 42.0), Some(true))] {
         let tiny = shown(0.014, at, stroked);
         let back = import_with(&export(&tiny, &opts(&tiny), None, None).unwrap().bytes, false).unwrap().document;
         let canvas = vectorcraft_testkit::raster::render_artboard(&shown(14.0, at, stroked));
