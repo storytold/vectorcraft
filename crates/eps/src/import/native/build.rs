@@ -369,14 +369,24 @@ fn left_out_of_comparisons(page: Page, mut restyled: Vec<Rect>, placeholders: Ve
 }
 
 /// The boxes of `doc`'s symbol instances and groups `ids`, instances measured by their symbols' art. One
-/// on a layer that the page doesn't draw ([`off_page`]; `non_printing` as in [`Frame`]) has none, so
-/// the other art there is compared.
+/// on a layer that the page doesn't draw ([`off_page`]; `non_printing` as in [`Frame`]) has none, nor
+/// has one that is hidden or at 0% opacity, itself or by a layer or group round it, so the other art
+/// there is compared.
 fn instance_boxes(doc: &Document, ids: &[NodeId], non_printing: bool) -> Vec<Rect> {
     if ids.is_empty() {
         return vec![];
     }
     let (symbols, undrawn) = (doc.symbol_boxes(), off_page(doc, non_printing));
-    ids.iter().filter(|id| !undrawn.contains(id)).filter_map(|id| doc.node(*id)?.visual_bounds_with(&symbols)).collect()
+    let paths = doc.index_paths(ids.iter().copied());
+    let shown = |id| {
+        let path = paths.get(id)?;
+        let shows = |n: &Node| n.visible && n.opacity > 0.0;
+        if !(1..=path.len()).all(|depth| doc.node_at(&path[..depth]).is_some_and(shows)) {
+            return None;
+        }
+        doc.node_at(path)?.visual_bounds_with(&symbols)
+    };
+    ids.iter().filter(|id| !undrawn.contains(id)).filter_map(shown).collect()
 }
 
 /// A single PDF page capped at the format's 14,400-unit limit, without user-space scaling.
@@ -4339,6 +4349,34 @@ mod candidate_tests {
         }
     }
 
+    /// The box of an instance that is hidden or at 0% opacity, itself or by a group or layer round it,
+    /// isn't left out of the comparison with the page.
+    #[test]
+    fn an_instance_that_does_not_show_has_no_box() {
+        // GUARDS: the box hid a difference of other art there from the page check.
+        for (case, drawn) in [("shown", 1), ("instance", 0), ("group", 0), ("layer", 0)] {
+            for (visible, opacity) in [(false, 1.0), (true, 0.0)] {
+                let mut doc = Document::new(100.0, 100.0);
+                let boxed = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default());
+                doc.symbols.push(Symbol { name: "Box".into(), art: Arc::new(boxed), dynamic: false });
+                let (id, layer) = (doc.alloc_id(), doc.layers[0].id);
+                let instance = Node::new(id, NodeKind::SymbolInstance { symbol: "Box".into(), xf: Affine::IDENTITY });
+                let group = Node::group(doc.alloc_id(), vec![Arc::new(instance)]);
+                let group = doc.insert(Some(layer), 0, group).unwrap();
+                let faded = match case {
+                    "instance" => Some(id),
+                    "group" => Some(group),
+                    "layer" => Some(layer),
+                    _ => None,
+                };
+                if let Some(n) = faded.and_then(|id| doc.node_mut(id)) {
+                    (n.visible, n.opacity) = (visible, opacity);
+                }
+                assert_eq!(super::instance_boxes(&doc, &[id], false).len(), drawn, "{case}, visible: {visible}, opacity: {opacity}");
+            }
+        }
+    }
+
     /// Symbols drawn ten times as large keep every instance where and as large as it was (on a layer,
     /// in an opacity mask's art, linked or not, and in a pattern's tile), and an instance in a
     /// symbol's art keeps its own scale and turn, moved with the art.
@@ -6333,7 +6371,10 @@ mod candidate_tests {
             assert_eq!(notes.iter().filter(|n| *n == ai::ENVELOPE_DRAWN).count(), 1, "{notes:?}");
             assert!(!notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY)), "{notes:?}");
             assert_eq!(image_place(&doc), at);
-            assert!(doc.node(live).is_none() && doc.node(art).is_some(), "the drawn art is in the envelope's place, with the file at {at:?}");
+            // The drawn art, 50 points to the right of the live one, has the envelope's id.
+            let drawn = doc.node(live).and_then(Node::geometric_bounds).map(|b| b.center().x.round());
+            assert_eq!(drawn, Some(70.0), "the drawn art is in the envelope's place, with the file at {at:?}");
+            assert!(doc.node(art).is_none(), "the drawn art takes the envelope's id");
         }
     }
 

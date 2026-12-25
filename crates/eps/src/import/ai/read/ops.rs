@@ -1086,11 +1086,13 @@ impl<'a> Reader<'a> {
                 self.blend_art.forget(&p.group);
                 p.group
             });
-            let left_out = look.visual_bounds().filter(|_| !hidden && object.visible && look.visible);
+            // A look at 0% opacity shows nothing that could draw apart from the page.
+            let shows = !hidden && look.visible && look.opacity > 0.0;
+            let left_out = look.visual_bounds().filter(|_| shows && object.visible);
             if let Some(b) = left_out {
                 self.restyled.push(b);
             }
-            note_instance(&mut self.restyled_instances, &object, !hidden && look.visible);
+            note_instance(&mut self.restyled_instances, &object, shows);
             // Warped type is checked against its look once it is laid out. The look stands in for
             // the type only when it holds all that the object draws: not when it draws nothing or
             // draws type of its own, in its opacity masks too.
@@ -1937,17 +1939,17 @@ fn style_drawn_envelope(drawn: &mut [(NodeId, Node)], object: &Node) {
 
 /// Add `object`, read with its art style, to `instances` ([`super::Structure::restyled_instances`]) when
 /// it is a visible symbol instance or a group that shows one, and its look `shows`: the look may hold
-/// the instance itself, whose box is known only with its symbol's art.
+/// the instance itself, whose box is known only with its symbol's art. A member at 0% opacity shows no
+/// instance; `object`'s own opacity is its look's.
 fn note_instance(instances: &mut Vec<NodeId>, object: &Node, shows: bool) {
     fn shows_instance(n: &Node) -> bool {
-        n.visible
-            && match &n.kind {
-                NodeKind::SymbolInstance { .. } => true,
-                NodeKind::Group { children, .. } => children.iter().any(|c| shows_instance(c)),
-                _ => false,
-            }
+        match &n.kind {
+            NodeKind::SymbolInstance { .. } => true,
+            NodeKind::Group { children, .. } => children.iter().any(|c| c.visible && c.opacity > 0.0 && shows_instance(c)),
+            _ => false,
+        }
     }
-    if shows && shows_instance(object) {
+    if shows && object.visible && shows_instance(object) {
         instances.push(object.id);
     }
 }

@@ -1171,7 +1171,7 @@ impl WarpedType {
             }
             let group = grouped.get(&one.slot).copied().filter(|g| doc.parent_of(id) == Some(*g));
             let Ok(look) = doc.remove(one.look) else { continue };
-            if shown.contains(&one.look) && shown.contains(&id) {
+            if look.opacity > 0.0 && shown.contains(&one.look) && shown.contains(&id) {
                 restyled.extend(look.visual_bounds().and_then(|b| clipped_box(doc, id, b)));
             }
             let Some(text) = doc.node_mut(id) else { continue };

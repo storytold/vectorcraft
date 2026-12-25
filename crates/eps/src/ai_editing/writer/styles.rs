@@ -1560,7 +1560,8 @@ impl Writer<'_> {
     /// The look's group, the object itself and in a copy of art the style's name are counted first
     /// ([`Self::take_art`]), and an image written before is checked against the limit on image data
     /// after writing: without room for the objects, the name or all the image's pixels, nothing is
-    /// written ([`Styling::NoRoom`], and with `live` [`Styling::Cut`]), and the object counts neither as
+    /// written ([`Styling::NoRoom`], and [`Styling::Cut`] without room for the name, with `live` and for
+    /// an instance), and the object counts neither as
     /// written with its graphic style nor as written with a brush on its stroke. So too when some of the
     /// look's art, of the object or of its opacity mask's art is left out for a limit after that
     /// ([`Styling::Cut`]), or a gradient mesh, blend, envelope or instance, `live` itself or one that a
@@ -1596,13 +1597,20 @@ impl Writer<'_> {
             false
         };
         let charges = self.charges();
-        if !self.take_art(1 + own, long_text(name.len())) {
-            // One object, such as a mesh, may still fit without its look.
-            if let Some(start) = start.filter(|_| live.is_some()) {
-                self.undo_style(orig.id, start);
-                return Styling::Cut;
+        // In a copy of art, an object may still fit without its style's name.
+        let named = self.has_art_room(0, long_text(name.len()));
+        if !named {
+            self.warn(super::OBJECT_LIMIT);
+        }
+        if !named || !self.take_art(1 + own, long_text(name.len())) {
+            // One object, such as a mesh or an instance, may still fit without its look.
+            if named && live.is_none() && !matches!(orig.kind, NodeKind::SymbolInstance { .. }) {
+                return Styling::NoRoom;
             }
-            return Styling::NoRoom;
+            if let Some(start) = start {
+                self.undo_style(orig.id, start);
+            }
+            return Styling::Cut;
         }
         let begins = self.body.len();
         let (state, gs, block_start, block_end) = (self.state, self.gs, self.block_start, self.block_end);
@@ -1920,11 +1928,12 @@ const MAX_RETRY_NEST: u32 = 2;
 enum Styling {
     /// Written with its style.
     Written,
-    /// Left out: no room for its look's group, the object and in a copy of art the style's name
-    /// ([`Writer::take_art`]), or for the pixels of all its copies ([`Writer::payload_bytes`]).
+    /// Left out: no room for its look's group and the object ([`Writer::take_art`]), or for the pixels
+    /// of all its copies ([`Writer::payload_bytes`]).
     NoRoom,
-    /// Taken out again, as some of its look, of the object or of its opacity mask had no room, or the
-    /// object itself or a member of the group isn't written live: it is written without its style.
+    /// Taken out again, as some of its look, of the object, of its opacity mask or in a copy of art its
+    /// style's name had no room, or the object itself or a member of the group isn't written live: it is
+    /// written without its style.
     Cut,
 }
 
