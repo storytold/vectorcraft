@@ -28,7 +28,7 @@ fn names(d: &Document, layer: NodeId) -> Vec<String> {
 }
 
 /// Admits every effect record as it is (the host's checks are the engine's).
-fn keep(fx: &[Effect], _: &Node) -> std::result::Result<Vec<Effect>, String> {
+fn keep(_: &Document, fx: &[Effect], _: &Node) -> std::result::Result<Vec<Effect>, String> {
     Ok(fx.to_vec())
 }
 
@@ -390,9 +390,12 @@ fn stroke_styles_and_effect_records_round_trip() {
     let (stroke, effects) = (&input["objects"][0]["strokes"][0], &input["objects"][0]["effects"]);
     assert_eq!((&stroke["join"], &stroke["cap"], &stroke["miterLimit"]), (&json!("miter"), &json!("butt"), &json!(10.0)));
     assert_eq!(*effects, json!([{"id": "distort.roughen", "params": {"size": 5.0}, "visible": true}]));
-    // Handed back unchanged, nothing changes; the host sees the records and what the object had.
+    // Handed back unchanged, nothing changes; the host sees the records and what the object had,
+    // with the document the output is applied to.
+    let layer = d.layers[0].id;
     let seen = std::cell::RefCell::new(vec![]);
-    let admit = |fx: &[Effect], n: &Node| -> std::result::Result<Vec<Effect>, String> {
+    let admit = |doc: &Document, fx: &[Effect], n: &Node| -> std::result::Result<Vec<Effect>, String> {
+        assert_eq!(doc.layers[0].id, layer);
         seen.borrow_mut().push((fx.to_vec(), n.appearance.effects.clone()));
         Ok(fx.to_vec())
     };
@@ -411,13 +414,12 @@ fn stroke_styles_and_effect_records_round_trip() {
     assert_eq!(n.appearance.effects, [Effect { id: "x.y".into(), params: json!({"k": 1}), visible: false }, z]);
     // A new object's stroke takes what it is given; the rest is a new stroke's default.
     let out = json!({"objects": [{"path": square(0.0), "strokes": [{"paint": null, "cap": "round"}]}]});
-    let layer = d.layers[0].id;
     let new = apply_output(&mut d, &[], decode_json(out).unwrap(), Some(layer), &admit).unwrap();
     let st = d.node(new[0]).unwrap().appearance.stroke().unwrap().clone();
     assert_eq!((st.cap, st.join, st.width, st.miter_limit), (LineCap::Round, LineJoin::Miter, 1.0, 10.0));
     // What the host refuses changes nothing.
     let before = d.clone();
-    let refuse = |_: &[Effect], _: &Node| -> std::result::Result<Vec<Effect>, String> { Err("not an effect".into()) };
+    let refuse = |_: &Document, _: &[Effect], _: &Node| -> std::result::Result<Vec<Effect>, String> { Err("not an effect".into()) };
     let out = json!({"objects": [{"id": a.0, "effects": [{"id": "x.y"}]}]});
     let e = apply_output(&mut d, &[a], decode_json(out).unwrap(), None, &refuse).unwrap_err();
     assert_eq!((e.to_string().contains("objects[0].effects: not an effect"), &d), (true, &before), "{e}");

@@ -1214,7 +1214,7 @@ exports `vc_event`, and VectorCraft calls it after each change of those kinds:
 |---|---|---|
 | `selection.changed` | The selection in a document changed: other objects, anchors or segments, or nothing (`count` 0). | `{"type", "document", "count", "ids", "truncated"}`: `ids` lists the selected objects, at most 2,048 of them (`truncated` is then `true`), and is `null` without `doc.read`. |
 | `document.opened` | A file opened as a document (File › Open, Open Recent, New from Template). A new blank document is not one. | `{"type", "document"}` |
-| `document.saved` | Save or Save As wrote the document's own file, or Save put an edited library graphic back into its library. Save a Copy, a template and an export are not. | `{"type", "document"}` |
+| `document.saved` | Save or Save As wrote the document's own file, or Save put an edited library graphic or text item back into its library. Save a Copy, a template and an export are not. | `{"type", "document"}` |
 | `layer.changed` | The current layer changed, or a layer or sublayer was added, deleted, moved or given other options. | `{"type", "document", "layer", "reasons"}`: `layer` is the current layer's id (`null` when there is none), `reasons` lists any of `current`, `added`, `deleted`, `reordered` and `options`. `reordered` means a layer's or sublayer's place among the rows beside it changed, also when an object moved past it. |
 | `document.changed` | Settled persistent content of any open document changed, as defined by `DocState::same_content`: artwork, resources and document settings, including Undo and Redo that change content. Transient selection, view, active-layer state and save timestamps do not count. | `{"type", "document"}` |
 | `document.activated` | A different document became active, including a new document or the document revealed by closing the current one. | `{"type", "document"}` |
@@ -1775,7 +1775,15 @@ For an **object filter**, the output is the new state of the input objects:
   live-effect plug-in, with parameters it takes (filled in to their defaults; a plug-in's checked against its
   manifest), at most one 3D effect (its fills' and strokes' own effects counted), which must fit the object, and a
   Glass `textureImage` as Glass stores it (base64 of a PNG: a plug-in can't have the host read a file). A tool can
-  then set up objects for a live effect in one step.
+  then set up objects for a live effect in one step. The symbols a 3D effect's `graphics` and `mapArt` name must be in
+  the document, unless a 3D effect of an object the plug-in can be given already names them (for a filter, before its
+  calls), or generated art that maps a symbol is drawn again (the symbol may be renamed since); the new document an importer makes has none. A name in the
+  output means the document's symbol of that name once the filter's calls have run. When it has none because a call
+  renamed the symbol, the name the filter was given stands for the renamed symbol, unless a call also redefined the
+  symbol's art: the output then has to give the new name. A symbol that a call deleted may still be named. Checking the
+  symbol art that the visible 3D effects of one output map may take as much work as cutting 64,000,000 points at the
+  objects' faces, reading or outlining an anchor of the art counting as 16. One effect alone has only the limits
+  `effect.apply` has.
 - An object without an `id` is new and needs a `path`. It goes just above the object listed before it, or, listed
   before any input object, just below the first one listed after it. New objects take a path's defaults: no fills or
   strokes, full opacity.
@@ -1906,7 +1914,10 @@ is a piece drawn by itself, in the order returned, with paints of its own:
   path or compound path is hit-tested on its source path and appearance. On an object with no geometry effect of its
   own, Pathfinder effects and compound shapes use the object's path for an effect on a fill or stroke, as they do for
   every other effect on a fill or stroke; on an object that has one, they also use the pieces of a painted effect on a
-  fill or stroke. A 3D effect later in the stack uses the object's input path when the pieces name a swatch or pattern.
+  fill or stroke. A compound shape among the objects they combine gives the pieces of a painted effect in its own list,
+  unless that list also has a visible Pathfinder effect other than Trap, and stays one shape when only its fills or
+  strokes have a painted effect. A 3D effect later in the stack uses the object's input path when the pieces name a
+  swatch or pattern.
   Each piece counts against the budget of the object's geometry effects as well as its anchors, so all the painted
   effects in a stack make at most 100,000 pieces together; a run whose pieces would pass the budget draws its input as
   it was.

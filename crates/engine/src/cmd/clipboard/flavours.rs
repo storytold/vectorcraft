@@ -422,6 +422,25 @@ impl Clipboard {
         Some(lines.join("\n"))
     }
 
+    /// The bytes of [`Self::text`], counted without making the text.
+    pub(crate) fn text_len(&self) -> Option<usize> {
+        let nodes = &self.nodes;
+        if nodes.is_empty() || !nodes.iter().all(type_only) {
+            return None;
+        }
+        // Each object after the first adds a line break.
+        let (mut bytes, mut objects) = (0, 0);
+        for n in nodes {
+            n.walk(&mut |c| {
+                if let NodeKind::Text(t) = &c.kind {
+                    bytes += t.runs.iter().map(|r| r.text.len()).sum::<usize>();
+                    objects += 1;
+                }
+            });
+        }
+        Some(bytes + objects - 1)
+    }
+
     /// The objects as a document whose one artboard is the box of their pictures: what they draw,
     /// brush art and effects included ([`fileio::svg_art_page_bounds`]). Objects that draw nothing,
     /// and art that reaches past the largest canvas, get their visual bounds ([`Self::bounds`], which

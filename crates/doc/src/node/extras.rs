@@ -89,7 +89,7 @@ pub struct NodeExtras {
     /// Copies keep it. Documents do not save it.
     pub mask_copied_whole: Option<bool>,
     /// While an effect runs on the art of a group: this group is what one path, image or symbol
-    /// instance draws with its own geometry effects. A Transform effect treats it as that object: it
+    /// instance draws with its own geometry and 3D effects. A Transform effect treats it as that object: it
     /// copies an image, a symbol instance ([`Self::drawn_instance`]), and a path with a linked
     /// opacity mask, whole, mask included, and without copies it scales its raster
     /// effects and moves its SVG filters. Copies keep it. Documents do not save it.
@@ -97,6 +97,10 @@ pub struct NodeExtras {
     /// With [`Self::drawn_object`]: the object is a symbol instance, whose pieces have the ids of its
     /// symbol's art. Copies keep it. Documents do not save it.
     pub drawn_instance: bool,
+    /// While a group's effects run on the art for clicks: this group holds an object that keeps its 3D
+    /// effect and, last, the art that effect draws. The effects around it take only that art into their
+    /// reference box. Copies keep it. Documents do not save it.
+    pub measured_by_last: bool,
     /// While a Pathfinder operation makes the art of symbols: the names of the symbols, outermost
     /// first, whose art this symbol instance is in, for an instance drawn after the effects around it.
     /// Copies keep them. Documents do not save them.
@@ -313,6 +317,11 @@ pub struct NodeExtras {
     /// The clip group holds the tiles of a pattern fill that an envelope bent. Only art expanded
     /// with [`crate::live::Hooks::mark_pattern_tiles`] has the mark; documents do not save it.
     pub pattern_tiles: bool,
+    /// Whether the meshes of a 3D effect show the gradients, the freeform gradients and the patterns
+    /// that paint this path in one color each: a piece that a clipping path left of a shape does not
+    /// tell where they are on that shape. Only the pieces that meshes are built from have the marks;
+    /// documents do not save them.
+    pub mesh_one_color: [bool; 3],
     /// The group holds the art given in place of a symbol instance. Pathfinder operations draw
     /// its paths with the group's opacity and blend mode, as they do an instance's. Expand Envelope
     /// keeps such groups in the document, so files save it.
@@ -332,6 +341,11 @@ pub struct NodeExtras {
     /// ([`Node::geometric_bounds`]), so the guide path that stands for a template layer has the box
     /// with those squares here. Documents do not save it.
     pub layout_box: Option<Rect>,
+    /// The box that the freeform gradients painting this path fit, when it is not the box of the
+    /// path: a piece that a clipping path leaves of a shape has the box of the whole shape, by whose
+    /// size the gradient's points spread. A 3D effect sets it on the pieces its meshes are built
+    /// from; documents do not save it.
+    pub gradient_box: Option<Rect>,
 }
 
 /// No extras: what [`Node::extras`] gives for a node without any.
@@ -343,6 +357,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     mask_copied_whole: None,
     drawn_object: false,
     drawn_instance: false,
+    measured_by_last: false,
     inside_symbols: None,
     kept_shape: false,
     mesh_grid: None,
@@ -408,10 +423,12 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     object_pieces: false,
     bent_type: None,
     pattern_tiles: false,
+    mesh_one_color: [false; 3],
     instance_art: false,
     placed_around: None,
     slicing_box: None,
     layout_box: None,
+    gradient_box: None,
 };
 
 /// A node's [`NodeExtras`], if it has any ([`Node::extras`]). Extras that are all unset equal
