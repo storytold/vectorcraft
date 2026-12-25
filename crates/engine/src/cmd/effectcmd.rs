@@ -2405,6 +2405,9 @@ fn expanded_art(
             }
             return expanded;
         }
+        if !listed_n {
+            out.push((id, 0));
+        }
         return Some(m);
     }
     // Vector Halftone: the object becomes its dots, a group (with `id`) of paths with ids of their own.
