@@ -834,7 +834,7 @@ impl Studio {
         }
     }
 
-    /// The glyphs of these settings in `doc`, checked for an export in the format `ext`. The preview has the format "".
+    /// The glyphs of these settings in `doc`, checked for an export in the format `ext`.
     fn compile_letters(&mut self, doc: &vectorcraft_doc::Document, ext: &str) -> Result<Letters, String> {
         let baseline = self.baseline.unwrap_or(800);
         let mut letters = collect_with_metrics(doc, &self.sequence, baseline, self.auto_space, self.margin, &self.features, ext)?;
@@ -853,7 +853,7 @@ impl Studio {
     fn proof_picture(&self, letters: &Letters) -> Result<(Vec<u8>, live_preview::Picture), String> {
         let bytes = export(letters, &self.family, &self.pairs, "ttf")?;
         let art = vectorcraft_engine::font_sample::SampleArt::new(&bytes, self.sample_text(), letters, &self.features)?;
-        Ok((bytes, live_preview::Picture::new(art)))
+        Ok((bytes, live_preview::Picture::new(art, letters)))
     }
 
     /// Checks the outlines, then whether the font builds as TTF. The outline report shows also when the font does not
@@ -1144,12 +1144,10 @@ impl Studio {
         }
         let doc = &app.session.active().ok_or("Open a document first.")?.doc;
         let letters = self.compile_letters(doc, ext)?;
-        if ext.is_empty() || ext == "spacing" {
+        if ext == "spacing" {
             let (bytes, picture) = self.proof_picture(&letters)?;
-            if ext == "spacing" {
-                self.spacing = Some(vectorcraft_engine::font_export::spacing_proof(&bytes, self.sample_text(), &letters, &self.features)?);
-                self.show_results = Some(Results::SpacingProof);
-            }
+            self.spacing = Some(vectorcraft_engine::font_export::spacing_proof(&bytes, self.sample_text(), &letters, &self.features)?);
+            self.show_results = Some(Results::SpacingProof);
             self.preview = Some(picture.art.clone());
             self.live.settle(Ok(picture));
             return Ok(());
@@ -5155,7 +5153,7 @@ mod tests {
         family_drawing(&mut app, "bold")?;
         let mut studio = family_drawing(&mut app, "regular")?;
         let picker = crate::tests::picks::scripted(&mut app);
-        for action in ["", "spacing", "validate"] {
+        for action in ["spacing", "validate"] {
             studio.specimen_sizes = Some(vec![72., 36.]);
             studio.perform_action(&mut app, action);
             assert!(studio.error.is_empty(), "{action}: {}", studio.error);

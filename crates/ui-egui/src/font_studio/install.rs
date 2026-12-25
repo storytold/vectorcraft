@@ -114,7 +114,7 @@ impl Failed {
         Failed { error: NOT_THIS_DRAWING.into(), again: Asked::Install, glyph: None }
     }
 
-    /// The cause as one line, which starts with the glyph that it is about.
+    /// The cause as one line, which starts with the glyph that it is about unless its sentence names it.
     fn text(&self, lang: Lang) -> String {
         match (self.glyph, self.error.split_once('\n')) {
             (Some((glyph, _)), Some((cause, _))) => {
@@ -740,7 +740,7 @@ fn remove(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, c
 
 /// The glyph that `error` from the build of `doc` names, with the index of its artboard.
 fn glyph_of(error: &str, doc: &Document, sequence: &str) -> Option<(char, usize)> {
-    let mut detail = error.split_once('\n')?.1.chars();
+    let mut detail = vectorcraft_engine::font_export::error_subject(error)?.chars();
     let named = detail.next().filter(|_| detail.next().is_none())?;
     glyph_artboards(doc, sequence).ok()?.into_iter().find(|(ch, _)| *ch == named)
 }
@@ -1902,7 +1902,9 @@ mod tests {
     fn only_a_mapped_glyph_can_be_shown() {
         let mut doc = vectorcraft_doc::Document::new(100., 100.);
         doc.artboards[0].name = "A".into();
-        assert_eq!(super::glyph_of("Close the path.\nA", &doc, ""), Some(('A', 0)));
+        for error in ["Close the path.\nA", "The artboard for A has no filled shape. Draw a closed path with a fill on it."] {
+            assert_eq!(super::glyph_of(error, &doc, ""), Some(('A', 0)), "{error:?}");
+        }
         for error in ["Close the path.\nB", "Close the path.\nA B", "Close the path.\n", "Close the path."] {
             assert_eq!(super::glyph_of(error, &doc, ""), None, "{error:?}");
         }

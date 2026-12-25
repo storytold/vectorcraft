@@ -1,9 +1,11 @@
 //! What the Create Font window shows: the preview and its sample, the settings on tabs, and the check and export row.
 
 use craft::behavior::IconId;
+use craft::theme::TypeRole;
 use craft::theme::variant::{Emphasis, Variant};
 use craft::ui::buttons::{IconButton, SplitButton};
 use craft::ui::contract::{FieldLayout, Gap, PopupKind, Trigger};
+use craft::ui::display::Shade;
 use craft::ui::layout::RowAlign;
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::IconSpec;
@@ -146,6 +148,36 @@ pub(super) struct Contents<'a> {
     pub(super) asked: Asked,
 }
 
+/// Shows `add` in `scroll`, a view as wide as `ui`, with the scroll bar in the dialog's padding beside it. The bar covers
+/// neither the last letters of the grid nor a button, and the settings keep their width whether or not it shows.
+/// `fill` keeps the view as high as it may be where the settings are shorter.
+fn scroll_beside_bar(ui: &mut egui::Ui, scroll: egui::ScrollArea, fill: bool, add: impl FnOnce(&mut egui::Ui)) -> Scrolled {
+    let bar = ui.spacing().scroll;
+    let room = bar.bar_inner_margin + bar.bar_width + bar.bar_outer_margin;
+    let (body, clip) = (ui.available_rect_before_wrap(), ui.clip_rect());
+    let mut view = body;
+    if ui.style().right_to_left {
+        view.min.x -= room;
+    } else {
+        view.max.x += room;
+    }
+    // The view takes in the bar, so that the wheel scrolls over it too. The dialog clips its body at the settings' edges.
+    let mut beside = ui.new_child(egui::UiBuilder::new().max_rect(view));
+    beside.set_clip_rect(clip.expand2(egui::vec2(room, 0.)));
+    let shown = scroll.auto_shrink([false, !fill]).show(&mut beside, |ui| {
+        let place = egui::Rect::from_x_y_ranges(body.x_range(), ui.max_rect().y_range());
+        let settings = ui.scope_builder(egui::UiBuilder::new().max_rect(place), |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(clip));
+            add(ui);
+        });
+        settings.response.rect.width()
+    });
+    let content = egui::vec2(shown.inner, shown.content_size.y);
+    // Beside the settings, the bar takes no room from the dialog.
+    ui.advance_cursor_after_rect(egui::Rect::from_min_size(body.min, egui::vec2(content.x, shown.inner_rect.height())));
+    Scrolled { content, inner: shown.inner_rect }
+}
+
 /// Whether this pass draws, and does not only measure.
 pub(super) fn painted(ui: &egui::Ui) -> bool {
     !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx())
@@ -179,11 +211,10 @@ impl Contents<'_> {
         let scroll = egui::ScrollArea::vertical();
         let scrolled = if self.st.is_none() {
             let scroll = scroll.id_salt("create-font-body").max_height(room).min_scrolled_height(room.min(64.));
-            let shown = scroll.show(ui, |ui| {
+            scroll_beside_bar(ui, scroll, false, |ui| {
                 self.region(ui, "import", Self::no_drawing);
                 reveal_focused(ui, &mut self.s.reveal);
-            });
-            Scrolled { content: shown.content_size, inner: shown.inner_rect }
+            })
         } else if !painted || self.s.parts.scroll_together(room, gap) {
             let scroll = scroll.id_salt("create-font-body").max_height(room).min_scrolled_height(room.min(64.));
             if painted && self.s.parts.grew {
@@ -191,27 +222,26 @@ impl Contents<'_> {
                 // control in use.
                 self.s.reveal = ui.memory(|memory| memory.focused()).map(|id| super::FocusReveal { id, last_attempt: None });
             }
-            let shown = scroll.show(ui, |ui| {
+            scroll_beside_bar(ui, scroll, false, |ui| {
                 parts.header = self.region(ui, "header", |contents, ui| contents.header(ui, true));
                 parts.content = self.tab(ui);
                 parts.footer = self.region(ui, "footer", |contents, ui| contents.footer(ui, true));
                 reveal_focused(ui, &mut self.s.reveal);
-            });
-            Scrolled { content: shown.content_size, inner: shown.inner_rect }
+            })
         } else {
             parts.pinned = true;
             parts.header = self.region(ui, "header", |contents, ui| contents.header(ui, false));
             let room = (bottom - ui.cursor().top() - self.s.parts.footer - gap).max(0.);
             // The view keeps its height where the settings are shorter, so the footer stays at the window's bottom.
-            let scroll = scroll.id_salt(("create-font-settings", self.tab_name())).auto_shrink([true, false]);
-            let shown = scroll.max_height(room).min_scrolled_height(room.min(64.)).show(ui, |ui| {
+            let scroll = scroll.id_salt(("create-font-settings", self.tab_name())).max_height(room).min_scrolled_height(room.min(64.));
+            let scrolled = scroll_beside_bar(ui, scroll, true, |ui| {
                 parts.content = self.tab(ui);
                 reveal_focused(ui, &mut self.s.reveal);
             });
             parts.footer = self.region(ui, "footer", |contents, ui| contents.footer(ui, false));
             let last = self.s.parts;
             parts.grew = last.pinned && parts.header + parts.content + parts.footer > last.header + last.content + last.footer + 1.;
-            Scrolled { content: shown.content_size, inner: shown.inner_rect }
+            scrolled
         };
         if painted && parts != self.s.parts {
             self.s.parts = parts;
@@ -268,7 +298,7 @@ impl Contents<'_> {
         if self.manual_preview && Button::new(self.tr("Preview")).show(ui).clicked() {
             self.asked.preview = true;
         }
-        self.preview_error(ui);
+        self.preview_note(ui);
         self.tabs(ui);
     }
 
@@ -298,12 +328,15 @@ impl Contents<'_> {
     }
 
     /// Shows why the settings could not be drawn; the last picture stays in the well. Where the preview waits for its
-    /// button, an error shows only for the settings it was drawn with.
-    fn preview_error(&self, ui: &mut egui::Ui) {
+    /// button, an error shows only for the settings it was drawn with. Without an error, says which letters of the picture
+    /// are not drawn yet.
+    fn preview_note(&self, ui: &mut egui::Ui) {
         let live = &self.s.live;
         if let Some(error) = live.error.as_ref().filter(|_| live.settled || !self.manual_preview) {
             let notice = Notice::new(Tone::Neutral, error_text(self.lang, error)).layout(NoticeLayout::Inline);
             notice.announce(Politeness::Polite).show(ui);
+        } else if let Some(undrawn) = live.shown.as_ref().and_then(|picture| picture.undrawn.as_ref()) {
+            Text::new(undrawn.text(self.lang)).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
         }
     }
 
