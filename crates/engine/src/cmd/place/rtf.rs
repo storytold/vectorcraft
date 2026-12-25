@@ -302,6 +302,8 @@ struct Group {
     uc: usize,
     /// A `\upr` group: of its two groups, the ANSI one is skipped and the `\*\ud` one is read.
     upr: bool,
+    /// The skipped ANSI text of a `\upr` group.
+    ansi: bool,
     /// A `\field` group of the text: the [`Reader::items`] before it.
     field: Option<usize>,
     /// The text is a list item's number or bullet ([`Reader::marker`]).
@@ -318,6 +320,7 @@ impl Default for Group {
             inserted: false,
             uc: 1,
             upr: false,
+            ansi: false,
             field: None,
             marker: false,
         }
@@ -575,6 +578,7 @@ impl Reader {
             self.group.field = None;
             if std::mem::take(&mut self.group.upr) {
                 self.group.dest = Dest::Skip;
+                self.group.ansi = true;
             }
         }
     }
@@ -1011,6 +1015,7 @@ impl Reader {
             && let Some(parent) = self.stack.last().filter(|g| g.upr)
         {
             self.group.dest = parent.dest;
+            self.group.ansi = parent.ansi;
             return;
         }
         if self.group.dest == Dest::Body
@@ -1027,7 +1032,7 @@ impl Reader {
         if self.group.dest == Dest::Skip {
             // A number before a note that is left out is not that of the next one, but a note in the
             // ANSI group of a `\upr` group is read from the Unicode one.
-            if w == "footnote" && !self.stack.iter().any(|g| g.upr) {
+            if w == "footnote" && !self.group.ansi {
                 self.reference = None;
             }
             return;
@@ -1780,6 +1785,9 @@ mod tests {
         assert_eq!(text_of(&read(r"{\rtf1\mac a{\footnote\'8e}}")), "a\né", "Mac Roman");
         let upr = r"a\chftn{\upr{\footnote\chftn  caf?}{\*\ud{\footnote\chftn  caf\u233?}}}b";
         assert_eq!(placed(upr), ("a1b\n1 café".to_string(), vec![]), "the Unicode one of a `\\upr` group's notes");
+        // The number before a note that the Unicode group leaves out is not that of the next note.
+        let upr = r"a\chftn{\upr{{\footnote x}}{\*\ud{\*\zz{\footnote x}}}}b*{\footnote * y}c\chftn{\footnote z}";
+        assert_eq!(placed(upr).0, "ab*c1\n* y\nz");
     }
 
     #[test]

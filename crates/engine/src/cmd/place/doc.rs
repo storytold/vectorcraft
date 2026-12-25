@@ -30,9 +30,9 @@
 //!   note from a new paragraph, in the order of their references ([`notes`]). The references of
 //!   automatically numbered notes, and the places of the numbers in the notes' own text, are placed
 //!   as numbers in their own formatting: 1, 2, 3 for footnotes and i, ii, iii for endnotes. A note
-//!   referred to in hidden or deleted text or in a field's instructions is left out with that
-//!   reference. When the notes of one kind can't be read, the rest is placed without them. This
-//!   order and numbering are VectorCraft's own.
+//!   referred to in hidden or deleted text or in a field's instructions, or at the start of a field
+//!   without a result, is left out with that reference. When the notes of one kind can't be read,
+//!   the rest is placed without them. This order and numbering are VectorCraft's own.
 //! - Character formatting: the font (`sprmCRgFtc0`, named by the font table SttbfFfn), the size,
 //!   bold, italic, underline (every style but none), strikethrough and double strikethrough, all
 //!   caps, small caps, superscript and subscript, raised and lowered text (`sprmCHpsPos`) and the
@@ -1363,6 +1363,9 @@ struct Reader<'a> {
     fields: Vec<bool>,
     /// The fields of `fields` whose instructions are being read.
     in_instructions: usize,
+    /// The start of the outermost of those fields, where a note's reference can be: the note is shown
+    /// once the field has a result.
+    field_start: Option<usize>,
     /// Fields begun past [`MAX_FIELDS`] and not yet ended.
     field_overflow: usize,
     /// The text, in runs of one character formatting; paragraphs end with `\n`.
@@ -1400,6 +1403,7 @@ impl<'a> Reader<'a> {
             cell_tab: false,
             fields: vec![],
             in_instructions: 0,
+            field_start: None,
             field_overflow: 0,
             spans: vec![],
             len: 0,
@@ -1425,26 +1429,24 @@ impl<'a> Reader<'a> {
         let mut paragraphs_read = 0usize;
         // The text boxes and notes whose start has been reached.
         let mut parts_read = 0;
+        // The story being read is left out.
+        let mut left_out = false;
         let mut start = 0;
         while start < text.len() && !self.full {
-            let next = self.part_after(parts_read).filter(|(at, ..)| *at == start);
-            if let Some((_, _, part)) = next {
+            if let Some((_, shown, part)) = self.part_after(parts_read).filter(|(at, ..)| *at == start) {
                 self.end_story();
                 self.part = part;
                 parts_read += 1;
-            }
-            let story_end = self.part_after(parts_read).map_or(text.len(), |(at, ..)| at);
-            // A text box anchored in text that is left out, or a note whose reference is in such
-            // text, is left out with it.
-            if let Some((_, false, part)) = next {
+                // A text box anchored in text that is left out, or a note whose reference is in such
+                // text, is left out with it.
+                left_out = !shown;
                 match part {
+                    _ if shown => {}
                     Part::Note { kind, .. } => set(&mut self.seen.hidden_notes, kind),
                     _ => self.seen.hidden_boxes = true,
                 }
-                start = story_end;
-                self.at = start;
-                continue;
             }
+            let story_end = self.part_after(parts_read).map_or(text.len(), |(at, ..)| at);
             // A paragraph runs to its mark: a paragraph or cell mark, or a page or section break at
             // the end of its paragraph properties.
             let ends = |&(c, fc, width, _): &Char| {
@@ -1457,6 +1459,11 @@ impl<'a> Reader<'a> {
             if paragraphs_read > MAX_PARAGRAPHS {
                 self.full = true;
                 return Ok(());
+            }
+            if left_out {
+                start = end;
+                self.at = start;
+                continue;
             }
             let (mark_fc, mark_prm) = segment.last().map(|&(_, fc, _, prm)| (fc, prm)).unwrap_or_default();
             let run = run_at(papx, mark_fc).and_then(|i| Some((papx.get(i)?, paragraphs.get_mut(i)?)));
@@ -1580,6 +1587,7 @@ impl<'a> Reader<'a> {
         self.seen.unread_fields |= self.in_instructions > 0;
         self.fields.clear();
         self.in_instructions = 0;
+        self.field_start = None;
         self.field_overflow = 0;
         self.cell_tab = false;
         let from = std::mem::take(&mut self.story);
@@ -1681,11 +1689,11 @@ impl<'a> Reader<'a> {
         if chars.deleted {
             return;
         }
-        // A note is placed with its reference, whatever character that is: its mark can start with
-        // a field.
+        // A note is placed with its reference, whatever character that is. Its mark can start with a
+        // field, and then it is placed with the field's result.
         let left_out = self.field_overflow > 0 || self.in_instructions > 0 || chars.hidden;
         let number = match self.part {
-            Part::Main if !left_out => notes::refer(&mut self.notes, self.at),
+            Part::Main if !left_out && c != '\u{13}' => notes::refer(&mut self.notes, self.at),
             Part::Note { kind, index } if c == '\u{2}' => self.notes.get(kind).and_then(|n| n.number(index)).map(str::to_string),
             _ => None,
         };
@@ -1693,6 +1701,9 @@ impl<'a> Reader<'a> {
             '\u{13}' => {
                 if self.fields.len() < MAX_FIELDS && self.field_overflow == 0 {
                     self.fields.push(true);
+                    if self.in_instructions == 0 {
+                        self.field_start = (!left_out && matches!(self.part, Part::Main)).then_some(self.at);
+                    }
                     self.in_instructions += 1;
                 } else {
                     self.seen.unread_fields = true;
@@ -1707,6 +1718,13 @@ impl<'a> Reader<'a> {
                     }
                     self.seen.fields = true;
                 }
+                if self.in_instructions == 0
+                    && let Some(at) = self.field_start.take()
+                {
+                    // The reference of an automatically numbered note is never a field's start, so
+                    // there is no number to write.
+                    notes::refer(&mut self.notes, at);
+                }
                 return;
             }
             '\u{15}' => {
@@ -1715,6 +1733,9 @@ impl<'a> Reader<'a> {
                 } else if self.fields.pop() == Some(true) {
                     // A field that ends without a separator has no result.
                     self.in_instructions = self.in_instructions.saturating_sub(1);
+                    if self.in_instructions == 0 {
+                        self.field_start = None;
+                    }
                     self.seen.unread_fields = true;
                 }
                 return;
