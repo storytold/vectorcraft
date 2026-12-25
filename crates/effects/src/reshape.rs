@@ -2882,12 +2882,14 @@ fn draw_on_plane(doc: Option<&Document>, n: &mut Node, h: craft_geom::Homography
                 return None;
             }
         }
-        if !fits() || !live::reserve_placement_work(|| characters(n)) {
+        if !fits() || !reserve_type(n) {
             return None;
         }
         outline_nested_text(doc, n, false);
         transform_items(n, doc);
-        project_leaves(n, &h, doc);
+        // As `project_leaves` projects it, with the type in each mask reserved as well.
+        let outlined = |m: &Node| if fits() { crate::group::as_painted(|| outlined_unreserved(doc, m, &reserve_type)) } else { m.clone() };
+        linking_design_masks(n, Some(&h), &outlined, |art| project_art(art, &h, false, None));
         project_instances(n, &h, &|_| {});
         Some(n.count_with_masks())
     };
@@ -2904,6 +2906,12 @@ fn characters(n: &Node) -> usize {
         }
     });
     count
+}
+
+/// Does the placement limit running here have room for the characters of the type under `n`? They are
+/// reserved in it, before the type is outlined.
+fn reserve_type(n: &Node) -> bool {
+    vectorcraft_doc::live::reserve_placement_work(|| characters(n))
 }
 
 thread_local! {
@@ -4638,21 +4646,41 @@ pub(crate) fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Opt
     crate::group::as_painted(|| outlined_painted_art(doc, art, reserve))
 }
 
+/// [`outlined_mask_art`] without `reserve`, for painted art. `room` is asked about the art before the
+/// type under it is outlined, once the live objects in it are evaluated, and the type stays type when it
+/// says no.
+fn outlined_unreserved(doc: Option<&Document>, art: &Node, room: &dyn Fn(&Node) -> bool) -> Node {
+    let outlined = |mut out: Node| {
+        if room(&out) {
+            outline_nested_text(doc, &mut out, false);
+        }
+        out
+    };
+    if matches!(art.kind, NodeKind::Text(_)) {
+        if !room(art) {
+            return art.clone();
+        }
+        let mut out = as_art(doc, art, None).unwrap_or_else(|| art.clone());
+        outline_nested_text(doc, &mut out, false);
+        return out;
+    }
+    if vectorcraft_doc::live::is_live(art)
+        && let Some(out) = live_member_art(doc, doc, art, &outline_text, (&SymbolNodes::default(), &[], None), None)
+    {
+        return outlined(out);
+    }
+    let _later = later_effects_of(art);
+    outlined(evaluated(doc, art))
+}
+
 fn outlined_painted_art(doc: Option<&Document>, art: &Node, reserve: Option<ReserveArtwork<'_>>) -> Node {
+    let Some(charge) = reserve else { return outlined_unreserved(doc, art, &|_| true) };
     let nodes = SymbolNodes::default();
     let live_member = |m: &Node, reserve| live_member_art(doc, doc, m, &outline_text, (&nodes, &[], reserve), None);
     let whole = |reserve| match art.kind {
         NodeKind::Text(_) => Some(as_art(doc, art, None).unwrap_or_else(|| art.clone())),
         _ if vectorcraft_doc::live::is_live(art) => live_member(art, reserve),
         _ => None,
-    };
-    let Some(charge) = reserve else {
-        let Some(mut out) = whole(None) else {
-            let _later = later_effects_of(art);
-            return outlined_members(doc, art);
-        };
-        outline_nested_text(doc, &mut out, false);
-        return out;
     };
     let before = art.count_with_masks();
     // What the live-art hooks reserve while they generate it, so the growth charge leaves it out.

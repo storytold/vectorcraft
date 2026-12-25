@@ -815,6 +815,51 @@ fn flat_art_on_planes_shares_one_limit() {
     assert_eq!(none, [1, 1, 1]);
 }
 
+/// The characters of type in a linked opacity mask, also in a mask of that mask and in the copies of a
+/// Repeat, are counted before the plane outlines them: without room for them, they take nothing from the
+/// limit. Type in an unlinked mask stays type.
+#[test]
+fn type_in_a_mask_on_a_plane_is_counted_before_it_is_outlined() {
+    let masked = |mut n: Node, art: Node, linked: bool| {
+        let mask = vectorcraft_doc::OpacityMask { linked, ..vectorcraft_doc::OpacityMask::new(art, true) };
+        n.extras_mut().mask = Some(Box::new(mask));
+        n
+    };
+    let square = |id: u64| rect(id, 0.0, 0.0, 10.0, 10.0, 0.0);
+    let text = || {
+        let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(0.0, 10.0), &"x".repeat(1000), Default::default());
+        Node::new(NodeId(60), NodeKind::Text(Box::new(t)))
+    };
+    // What the limit of `left` gives, what it is charged and whether type is left in the masks.
+    let drawn = |member: &Node, mut left: usize| {
+        let mut n = Node::group(NodeId(50), vec![Arc::new(member.clone())]);
+        n.extras_mut().flat_of = Some(Box::new(craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]])));
+        let group = Node::group(NodeId(49), vec![Arc::new(n)]);
+        let (room, mut art) = (left, None);
+        let fits = vectorcraft_doc::live::with_inner_placement_work(&mut left, || {
+            art = crate::reshape::flat_art_drawn(None, &group);
+            ((), 0)
+        });
+        let (art, mut typed) = (art.unwrap(), false);
+        vectorcraft_doc::swatches::walk_with_masks(&art, &mut |n| typed |= matches!(n.kind, NodeKind::Text(_)));
+        (fits.is_some(), room - left, art.children().unwrap()[0].count_with_masks(), typed)
+    };
+    let inside = masked(square(51), text(), true);
+    for (what, member) in [("a mask", inside.clone()), ("a mask of a mask", masked(square(52), inside, true))] {
+        let (fits, used, size, typed) = drawn(&member, 10_000);
+        assert!(fits && used >= 1000 && size > 2 && !typed, "{what}: {fits} {used} {size} {typed}");
+        assert_eq!(drawn(&member, 100), (false, 0, 1, false), "{what}: refused before the type is outlined");
+    }
+    // The type of all 20 copies of a Repeat, which are made by then.
+    let mut spec = RepeatSpec::grid(vec![Arc::new(text())], 1.0, 1.0);
+    let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid") };
+    (*rows, *cols) = (4, 5);
+    let (fits, used, size, _) = drawn(&masked(square(51), repeat(spec), true), 10_000);
+    assert!(!fits && (20..1000).contains(&used) && size == 1, "a Repeat: {fits} {used} {size}");
+    let unlinked = masked(square(51), text(), false);
+    assert_eq!(drawn(&unlinked, 100), (true, 0, 3, true), "an unlinked mask");
+}
+
 /// An envelope around a Repeat of more copies, or a blend of more steps, than a 3D effect takes is
 /// refused before any is made, however deep in the envelope it is. A hidden one doesn't count, nor
 /// do the copies of a hidden source.
