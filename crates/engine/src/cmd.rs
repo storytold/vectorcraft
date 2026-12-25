@@ -86,7 +86,7 @@ pub mod packs;
 mod paint;
 mod panelcmds;
 pub use panelcmds::FONT_REFLOW_SELECTION_WARNING;
-pub(crate) use panelcmds::{font_reflow_selection, restore_font_reflow_selection, story_frames_in};
+pub(crate) use panelcmds::{follow_paste, font_reflow_selection, paste_place, restore_font_reflow_selection, story_frames_in};
 pub mod params;
 pub mod patch;
 mod path;
@@ -136,6 +136,7 @@ pub(crate) mod tags;
 mod textedit;
 
 pub use textedit::effective_kerning;
+pub(crate) use textedit::selection_scope;
 mod retype;
 mod stepandrepeat;
 pub mod textstyles;

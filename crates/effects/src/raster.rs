@@ -315,21 +315,21 @@ impl Rasterize {
             let weight = if straight {
                 let (a, b) = (to_image(space.to_doc * Point::new(x, y)), to_image(space.to_doc * Point::new(x + 1.0, y + 1.0)));
                 let (u0, u1, v0, v1) = (a.0.min(b.0), a.0.max(b.0), a.1.min(b.1), a.1.max(b.1));
-                let (i0, i1) = (u0.floor().max(c0), u1.ceil().min(c1));
-                let (j0, j1) = (v0.floor().max(r0), v1.ceil().min(r1));
-                let mut j = j0;
-                while j < j1 {
-                    let mut i = i0;
-                    while i < i1 {
-                        let share = (u1.min(i + 1.0) - u0.max(i)).max(0.0) * (v1.min(j + 1.0) - v0.max(j)).max(0.0);
-                        if let Some(q) = at(i, j) {
+                // Counted from the part's own corner: past 2^53, adding 1 to a whole-image column no
+                // longer changes it.
+                let (left, right, top, bottom) = (u0 - c0, u1 - c0, v0 - r0, v1 - r0);
+                let within = |from: f64, to: f64, len: usize| from.floor().max(0.0) as usize..to.ceil().min(len as f64) as usize;
+                for row in within(top, bottom, rows) {
+                    let j = row as f64;
+                    for col in within(left, right, cols) {
+                        let i = col as f64;
+                        let share = (right.min(i + 1.0) - left.max(i)).max(0.0) * (bottom.min(j + 1.0) - top.max(j)).max(0.0);
+                        if let Some(q) = src.get(row * cols + col) {
                             for (s, v) in acc.iter_mut().zip(q) {
-                                *s += share * f64::from(v);
+                                *s += share * f64::from(*v);
                             }
                         }
-                        i += 1.0;
                     }
-                    j += 1.0;
                 }
                 (u1 - u0) * (v1 - v0)
             } else {
@@ -1457,6 +1457,29 @@ fn placed_art(
 /// around the art: the image moves with those Transform effects instead ([`rasterize_stage`]).
 pub(crate) fn follows(id: &str) -> bool {
     crate::is_raster(id) && id != crate::SVG_FILTER && id != RASTERIZE
+}
+
+/// Does each copy that an object's or a group's own Transform effect makes carry raster effect `id`
+/// when it is listed before that effect? It carries the ones that follow a Transform effect
+/// ([`follows`]) and an SVG filter, whose user space each copy maps with it
+/// ([`crate::svg_filter::map_user_space`]).
+pub(crate) fn carried(id: &str) -> bool {
+    follows(id) || id == crate::SVG_FILTER
+}
+
+/// Is `e` a visible raster effect that each copy carries ([`carried`]) and that paints? An SVG filter
+/// without a filter to draw ([`crate::svg_filter::draws`]) paints nothing.
+pub(crate) fn paints_on_copies(e: &Effect) -> bool {
+    e.visible && (follows(&e.id) || (e.id == crate::SVG_FILTER && crate::svg_filter::draws(&e.params)))
+}
+
+/// Do the copies that a Transform effect makes carry the raster effects among `before`, the effects
+/// listed before it, and with `rows` those of the object's fills and strokes? They do when every
+/// visible effect in `before` is a geometry effect or one that copies carry ([`carried`]), and there
+/// is a raster effect that paints: one in `before` ([`paints_on_copies`]) or, with `rows`, one on a
+/// fill or stroke.
+pub(crate) fn carried_by_copies<'a>(before: impl Iterator<Item = &'a Effect> + Clone, rows: bool) -> bool {
+    before.clone().all(|e| !e.visible || crate::is_geometry(&e.id) || carried(&e.id)) && (rows || before.clone().any(paints_on_copies))
 }
 
 /// Read a stored [`RASTER_BEFORE`]: a list of raster effects ([`follows`]) and Transform effects, none

@@ -417,6 +417,23 @@ fn the_caret_follows_text_placed_inline_into_the_next_frame() {
     assert_eq!(named, r);
 }
 
+/// Text put inline over all the text of a frame, its last paragraph break included, joins the
+/// paragraph the next frame starts with and takes that paragraph's attributes.
+#[test]
+fn text_placed_inline_over_a_frame_joins_the_next_frames_paragraph() {
+    let (mut s, _) = sale();
+    let story = ["one"; 12].join("\n");
+    let (a, b) = threaded(&mut s, &story);
+    let (first, second) = (obj(&s, a).plain_text(), obj(&s, b));
+    assert!(first.ends_with('\n'), "{first:?}");
+    let style = second.para_at(0).style_name.clone();
+    assert_ne!(style.as_deref(), Some("Head"));
+    run(&mut s, "library.use", json!({"kind": "text", "item": "Sale now", "place": "inline", "id": a.0, "start": 0, "end": first.len()}));
+    let t = obj(&s, a);
+    assert!(t.plain_text().starts_with("Sale nowone\n"), "{:?}", t.plain_text());
+    assert_eq!(t.para_at(0).style_name, style);
+}
+
 /// After Select All in threaded text the item takes the place of the whole text.
 #[test]
 fn text_placed_inline_replaces_the_whole_story_selected() {
