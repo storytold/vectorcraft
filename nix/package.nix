@@ -45,6 +45,8 @@
   libglvnd,
   # rfd opens libdbus-1 at run time to reach the xdg-desktop-portal file chooser (Open/Save dialogs).
   dbus,
+  # fontique opens libfontconfig at run time to list the installed fonts.
+  fontconfig,
   # Validates the desktop file and the AppStream metadata we install (as CI does).
   desktop-file-utils,
   appstream,
@@ -70,8 +72,9 @@ let
 
   # Libraries the binaries open at run time with dlopen(): nothing links them, so no RPATH points at
   # them. winit loads libwayland-client, libxkbcommon(-x11) and the X11 libraries; wgpu loads the
-  # Vulkan loader or libEGL (libglvnd); rfd loads libdbus-1 for the file chooser portal. NixOS patches the loader to find the drivers in
-  # /run/opengl-driver. The wrapper below points LD_LIBRARY_PATH here.
+  # Vulkan loader or libEGL (libglvnd); rfd loads libdbus-1 for the file chooser
+  # portal; fontique loads libfontconfig to list the installed fonts. NixOS patches the loader to
+  # find the drivers in /run/opengl-driver. The wrapper below points LD_LIBRARY_PATH here.
   runtimeLibs = lib.optionals isLinux [
     libxkbcommon
     wayland
@@ -83,6 +86,7 @@ let
     vulkan-loader
     libglvnd
     dbus
+    fontconfig
   ];
 
   # The two native binaries. The wasm app (apps/vectorcraft-web) is built by `cargo xtask`, not here.
