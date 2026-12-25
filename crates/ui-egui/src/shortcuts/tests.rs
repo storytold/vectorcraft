@@ -1661,6 +1661,26 @@ fn typing_with(set: &[(&str, &str)]) -> (VectorcraftApp, egui::Context, u64) {
     (app, ctx, id)
 }
 
+/// A shortcut that a set gives to one of the Type tool's own commands in the application's scope never runs that command:
+/// outside typing the command is off, and while the tool types no shortcut of that scope runs. So the same chord, saved
+/// for the tool's copy of Highlight Kerning, goes to Highlight Kerning and runs it in both places.
+#[test]
+fn an_application_shortcut_of_a_type_tool_command_leaves_the_chord_to_the_type_command() {
+    let chord = "Cmd+Shift+F13";
+    let app_wide = format!("Application: {chord}");
+    for typing in [false, true] {
+        let (mut app, ctx, id) = typing_with(&[("typeEditor.step_right", &app_wide), ("typeEditor.highlight_kerning", chord)]);
+        if !typing {
+            app.select_tool("selection");
+        }
+        assert_eq!(app.session.tool_wants_text(), typing);
+        key_frame(&mut app, &ctx, vec![]);
+        key_frame(&mut app, &ctx, tap(Key::F13, cmd() | Modifiers::SHIFT));
+        assert_eq!(app.character_focus, Some(crate::panels::character::Field::Kerning), "typing {typing}: {}", app.ui.status);
+        assert_eq!(last_style(&mut app, id, "tracking"), json!(0.0), "typing {typing}");
+    }
+}
+
 /// A double press given to one of the Type tool's own commands runs beside the single press of an app command on the same
 /// chord: the first press underlines and the second raises the characters, as the step does with Shift.
 #[test]
@@ -1722,6 +1742,20 @@ fn a_sets_shortcuts_of_the_type_tools_commands_are_its_own_keys() {
     let platform = crate::keymap::platform();
     let keys = |texts: &[&str]| texts.iter().map(|text| craft::keymap::Binding::parse(text).unwrap().trigger.effective(platform)).collect();
     assert_eq!(crate::type_editing::own_keys(&set), keys(&["Cmd+Shift+O", "Alt+Up", "F9", "Alt+Left"]));
+}
+
+/// A default of a Type tool command beside a shortcut that the keymap drops, on a chord the system reserves or in a scope
+/// the app does not have, is the only one that acts, so it is the command's while the tool types. The dropped one is not.
+#[test]
+fn a_shortcut_the_keymap_drops_does_not_count_beside_a_type_tool_commands_default() {
+    let platform = crate::keymap::platform();
+    let reserved = craft::keymap::reserved::system(platform)[0].to_string();
+    let up = craft::keymap::Binding::parse("Alt+Up").unwrap().trigger.effective(platform);
+    for dropped in [reserved.as_str(), "No Such Panel: F9"] {
+        let mut set = craft::keymap::Overrides::new();
+        assert!(set.insert("typeEditor.step_up", vec!["Alt+Up".to_string(), dropped.to_string()]));
+        assert_eq!(crate::type_editing::own_keys(&set).into_iter().collect::<Vec<_>>(), [up], "{dropped}");
+    }
 }
 
 /// A set can give Underline a shortcut that the keymap drops, in a scope the app does not have, on a chord the system
