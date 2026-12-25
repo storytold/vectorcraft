@@ -13,7 +13,7 @@
 //! Only or Both), as one undo step. Each field's copy button puts its value on the clipboard, with
 //! its unit when Copy with Units is on.
 
-use craft::behavior::{IconId, NavShape};
+use craft::behavior::{EditEvent, IconId, NavShape};
 use craft::menu::Node;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, IconButton};
@@ -71,6 +71,9 @@ pub(crate) struct Converter {
     /// The estimate From Selection put in [`Converter::points`], kept while an edit in a field
     /// changes the length: Escape puts the estimate back.
     pub estimate: Option<f64>,
+    /// The edit under way in a field has changed the length, also when the length is back at the
+    /// number it started from.
+    pub edited: bool,
     /// The selection's width and height (points) From Selection last read.
     pub size: Option<(f64, f64)>,
     /// The width and the height as From Selection read them, each while it is an estimate that no
@@ -92,6 +95,7 @@ impl Converter {
             let (points, estimate) = if side == Side::Width { (w, self.estimates.0) } else { (h, self.estimates.1) };
             self.points = Some(points);
             self.estimate = estimate;
+            self.edited = false;
         }
     }
 
@@ -101,13 +105,18 @@ impl Converter {
         self.estimate.is_some() && self.points == self.estimate
     }
 
-    /// An edit in a field ended with its value kept: the estimate it replaced, if any, can no
-    /// longer come back.
+    /// An edit in a field ended with its value kept: when it changed the length, the estimate it
+    /// replaced, if any, can no longer come back, also when the length kept is the same number.
     pub fn committed(&mut self) {
-        if !self.approximate() {
+        if std::mem::take(&mut self.edited) || !self.approximate() {
             self.estimate = None;
             *(if self.side == Side::Width { &mut self.estimates.0 } else { &mut self.estimates.1 }) = None;
         }
+    }
+
+    /// An edit in a field ended with nothing entered: a length still at the estimate stays marked.
+    pub fn canceled(&mut self) {
+        self.edited = false;
     }
 
     /// A length typed in a field: after From Selection it replaces the side shown, so picking the
@@ -128,6 +137,7 @@ impl Converter {
             && finite_in_every_unit(pt)
         {
             self.set(pt);
+            self.edited = true;
         }
     }
 
@@ -198,14 +208,21 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     conv.follow(document_now(app));
 
     let mut typed = conv.points;
-    let mut committed = false;
+    let (mut began, mut committed, mut canceled) = (false, false, false);
     let mut copy = None;
     for unit in Unit::EAST_ASIAN {
         let lengths = LengthUnits::new(UnitKind::Points, unit_kind(unit), 72.0);
         Row::new().show(ui, |ui, _| {
             Field::new(tl!(unit.label())).show(ui, |ui, _| {
                 let out = NumberField::length(tl!(unit.label()), Bind::bound(&mut typed), lengths).show(ui);
-                committed |= out.edit.events.committed().is_some();
+                let events = &out.edit.events;
+                began |= events.began();
+                match events.ended() {
+                    // A field emptied and left blank puts back the length from before the edit, as Escape does.
+                    Some(EditEvent::Cancel { .. } | EditEvent::Commit { after: None, .. } | EditEvent::Set { after: None, .. }) => canceled = true,
+                    Some(_) => committed = true,
+                    None => {}
+                }
             });
             // The button's name carries the row's unit ("Copy Millimeters").
             let name = format!("{} {}", tl!("Copy"), tl!(unit.label()));
@@ -214,9 +231,21 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         });
     }
-    conv.typed(typed);
-    if committed {
-        conv.committed();
+    if began {
+        // The commit is of another field, whose edit ended as this one began. An edit that ended while
+        // the panel was hidden reports no end.
+        if committed {
+            conv.committed();
+        }
+        conv.edited = false;
+        conv.typed(typed);
+    } else {
+        conv.typed(typed);
+        if committed {
+            conv.committed();
+        } else if canceled {
+            conv.canceled();
+        }
     }
 
     Checkbox::new(Bind::bound(&mut conv.with_units)).label(tl!("Copy with Units")).show(ui);

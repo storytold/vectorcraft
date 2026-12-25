@@ -228,6 +228,10 @@ fn each_side_keeps_whether_it_is_an_estimate() {
     st.typed(Some(100.0));
     assert!(!st.approximate());
     st.typed(Some(72.0));
+    st.canceled();
+    assert!(st.approximate());
+    // An edit that changed nothing keeps it.
+    st.committed();
     assert!(st.approximate());
     // Once a length is kept, the same number as the estimate is a length of the user's own.
     st.typed(Some(100.0));
@@ -250,6 +254,60 @@ fn each_side_keeps_whether_it_is_an_estimate() {
     assert!(st.approximate(), "the length shown is still the estimate");
     st.typed(Some(72.0));
     assert!(!st.approximate(), "a typed length, though the estimated width was as long");
+}
+
+/// The notice for an estimate.
+const NOTICE: &str = "Bounds measurement reached its work limit. The length shown is approximate.";
+
+/// An app whose panel shows the estimated width 72; the height, 36, is an estimate too.
+fn app_with_a_marked_width() -> VectorcraftApp {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = app();
+    let read_at = document_now(&app);
+    let mut st = Converter { size: Some((72.0, 36.0)), estimates: (Some(72.0), Some(36.0)), read_at, ..Converter::default() };
+    st.pick(Side::Width);
+    app.addon_panels.units = st;
+    app
+}
+
+/// Types 5 over the estimate in Points and leaves the edit under way.
+fn type_over_the_estimate(p: &mut Panel) {
+    p.frame();
+    assert!(p.shows(NOTICE));
+    p.click_role("Points", craft::ui::contract::Role::SPIN_BUTTON);
+    p.key(egui::Key::A, egui::Modifiers::COMMAND);
+    p.type_text("5");
+    p.frame();
+    assert_eq!(p.app().addon_panels.units.points, Some(5.0));
+}
+
+/// An edit that changes the estimate and then types its number again keeps an exact length, and the
+/// notice goes when the edit ends. The other side is still an estimate.
+#[test]
+fn the_number_of_the_estimate_typed_again_in_one_edit_is_exact() {
+    let mut p = Panel::new(app_with_a_marked_width(), show);
+    type_over_the_estimate(&mut p);
+    p.key(egui::Key::A, egui::Modifiers::COMMAND);
+    p.type_text("72");
+    p.key(egui::Key::Enter, egui::Modifiers::NONE);
+    p.frame();
+    assert_eq!(p.app().addon_panels.units.points, Some(72.0));
+    assert!(!p.shows(NOTICE), "a typed length is exact");
+    p.click("Height");
+    p.frame();
+    assert!(p.shows(NOTICE), "the height is still the estimate");
+}
+
+/// A field emptied and left blank gets the estimate back, and the notice with it.
+#[test]
+fn a_field_left_blank_keeps_the_estimate() {
+    let mut p = Panel::new(app_with_a_marked_width(), show);
+    type_over_the_estimate(&mut p);
+    p.key(egui::Key::Backspace, egui::Modifiers::NONE);
+    p.key(egui::Key::Enter, egui::Modifiers::NONE);
+    p.frame();
+    assert_eq!(p.app().addon_panels.units.points, Some(72.0));
+    assert!(p.shows(NOTICE), "nothing was entered");
 }
 
 /// An app with two objects: a selected group of turned symbol instances with more art than
@@ -287,7 +345,6 @@ fn app_with_estimated_size() -> (VectorcraftApp, u64, u64) {
 /// another object is selected, until a length is typed or an exact size is read.
 #[test]
 fn the_panel_says_when_the_length_shown_is_an_estimate() {
-    const NOTICE: &str = "Bounds measurement reached its work limit. The length shown is approximate.";
     crate::i18n::set_current(crate::i18n::Lang::EN);
     let (app, estimated, exact) = app_with_estimated_size();
     let mut p = Panel::new(app, show);
