@@ -639,9 +639,13 @@ impl VectorcraftApp {
         // The output collects every pass of the last frame, so each fired command runs once here
         // whatever number of passes fired it.
         if let Some(ctx) = self.ui_ctx.clone() {
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::artcraft_account::relays(self, true);
             for fired in &out.fired {
                 shortcuts::run_fired(self, &ctx, fired);
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::artcraft_account::relays(self, false);
             for fired in &out.dimmed {
                 shortcuts::run_dimmed(self, &ctx, fired);
             }

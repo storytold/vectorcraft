@@ -22,14 +22,19 @@ use craft::artcraft_ui::{
     Account, AccountAction, Balance, LibraryAction, LibraryFolder, LibraryFolderId, LibraryFolders, LibraryPanel, LibraryPicture, LibraryPictureId,
     LibraryPlacing, LibraryShown, LibraryStage, LibraryState, LibraryTrouble, LibraryView, PlaceProblem, SignedIn, SmallPicture,
 };
+use craft::automation::access::{AMBIGUOUS, MAX_INDEX};
 use craft::behavior::IconId;
 use craft::i18n::{DateTime, TimeZone};
 use craft::theme::variant::Tone;
 use craft::ui::contract::{Show as _, ShowContainer as _};
 use craft::ui::notices::{Notice, NoticeAction, NoticeIcon, NoticeLayout};
 use craft::ui::primitives::IconSpec;
+use craft::ui::runtime::access::Role;
+use craft::ui::runtime::egui::access::{Declared, NodeKey, name};
+use craft::ui::runtime::windows::WindowHost;
 use craft::ui::sections::Panel;
-use egui::{ColorImage, Context, LayerId, Rect, TextureOptions, Ui};
+use egui::accesskit::Role as NodeRole;
+use egui::{ColorImage, Context, LayerId, Pos2, Rect, TextureOptions, Ui};
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::fileio::ImagePolicies;
 use vectorcraft_engine::cmd::place::PlaceRead;
@@ -142,6 +147,22 @@ pub(super) struct Shelf {
     focused: bool,
     /// Where the panel stands in the main window. `None` in a window of its own.
     body: Option<(LayerId, Rect)>,
+    lead: Lead,
+}
+
+/// Who acts on the window: the person or automation.
+#[derive(Default)]
+struct Lead {
+    /// Whether automation, and not the person, last gave input or changed which panels show.
+    automated: bool,
+    /// The main window's pass in which automation last did.
+    acted: Option<u64>,
+    /// Whether the panel was in view when the window was last drawn, or when automation took over from the person.
+    showed: bool,
+    /// A pass since the last frame began had injected input.
+    injected: bool,
+    /// The commands that run now were fired in a frame with injected input.
+    relays: bool,
 }
 
 impl Shelf {
@@ -171,8 +192,8 @@ impl Shelf {
 
     /// Gives up every request and forgets the lists and the small pictures.
     fn clear(&mut self) {
-        let Self { of, opened, refused, drawn, focused, body, .. } = std::mem::take(self);
-        *self = Self { of, opened, refused, drawn, focused, body, ..Self::default() };
+        let Self { of, opened, refused, drawn, focused, body, lead, .. } = std::mem::take(self);
+        *self = Self { of, opened, refused, drawn, focused, body, lead, ..Self::default() };
     }
 
     /// Makes the shelf about the account `signed_in`.
@@ -256,9 +277,9 @@ impl Shelf {
         self.view.folders == LibraryFolders::Failed
     }
 
-    /// The panel has no place in the window until it is drawn again.
-    pub(super) fn forget_place(&mut self) {
-        self.body = None;
+    /// The last pass had injected input.
+    pub(super) fn note_injected_input(&mut self) {
+        self.lead.injected = true;
     }
 
     /// Whether the whole list was read.
@@ -368,36 +389,204 @@ fn fetch(library: &Library, picture: &Picture, cancel: &CancelToken) -> Result<V
     }
 }
 
-/// Whether the shown panel lists a picture or a folder named `text`.
-pub(crate) fn names(app: &VectorcraftApp, text: &str) -> bool {
-    let view = &app.artcraft_account.library.view;
-    let folder = matches!(&view.folders, LibraryFolders::Ready(folders) if folders.iter().any(|folder| folder.name == text));
-    !text.is_empty()
-        && crate::panel_docking::panel_body_shown(app, ARTCRAFT_LIBRARY_ID)
-        && (folder || view.pictures.iter().any(|picture| picture.title.as_deref() == Some(text)))
+/// How many passes run, at most, until the window shows what a pass or a command changed.
+const TAKES_EFFECT: u64 = 2;
+
+/// The number of the main window's pass that runs or comes next.
+fn main_pass(app: &VectorcraftApp) -> u64 {
+    app.ui_ctx.as_ref().map_or(0, |ctx| ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT))
 }
 
-/// Whether the control that `ui.find` describes as `found` is one of the panel's, or names a picture or a folder in it
-/// or the account: the rows of the Show menu lie over other parts of the window.
-pub(crate) fn hides(app: &VectorcraftApp, ctx: &Context, found: &Value) -> bool {
-    if !crate::panel_docking::panel_body_shown(app, ARTCRAFT_LIBRARY_ID) {
-        return false;
+/// Whether what automation did last may still have to take effect.
+fn automation_just_acted(app: &VectorcraftApp) -> bool {
+    app.artcraft_account.library.lead.acted.is_some_and(|at| main_pass(app) <= at + TAKES_EFFECT)
+}
+
+/// [`by_person`] for a command that can open the panel. A command that injected input chose in a menu or in the command
+/// palette runs after the pass of that input, and is not the person's.
+pub(crate) fn opened_by_person(app: &VectorcraftApp) -> bool {
+    by_person(app) && !app.artcraft_account.library.lead.relays
+}
+
+/// Before (`begins`) and after the commands run that the last frame fired.
+pub(crate) fn relays(app: &mut VectorcraftApp, begins: bool) {
+    let lead = &mut app.artcraft_account.library.lead;
+    lead.relays = std::mem::take(&mut lead.injected) && begins;
+}
+
+/// The person (`person`) or automation changes which panels show.
+pub(crate) fn led_by(app: &mut VectorcraftApp, person: bool) {
+    let (pass, shows) = (main_pass(app), crate::panel_docking::panel_body_shown(app, ARTCRAFT_LIBRARY_ID));
+    let lead = &mut app.artcraft_account.library.lead;
+    if !person {
+        lead.showed = shows && (lead.showed || !lead.automated);
+        lead.acted = Some(pass);
     }
-    let runtime = &app.artcraft_account;
-    let account = match &runtime.account {
-        Some(Account::SignedIn(signed_in)) => Some(signed_in.name.as_str()),
-        _ => None,
+    lead.automated = !person;
+}
+
+/// A pass begins to draw the window's panels, with input when `has_input`. The person's input takes over from
+/// automation once what that did has taken effect.
+pub(crate) fn panels_begin(app: &mut VectorcraftApp, ctx: &Context, has_input: bool) {
+    if !by_person(app) {
+        led_by(app, false);
+    } else if has_input && !automation_just_acted(app) {
+        led_by(app, true);
+    }
+    let hidden = crate::panel_docking::open(&app.ui, ARTCRAFT_LIBRARY_ID) && !app.artcraft_account.library.lead.showed;
+    if hidden && automation_just_acted(app) {
+        ctx.request_repaint();
+    }
+}
+
+/// Whether the panel comes into view in this pass by what automation did: a key, the pointer at the window's edge or a
+/// command that shows hidden panels.
+pub(crate) fn comes_by_automation(app: &VectorcraftApp) -> bool {
+    let lead = &app.artcraft_account.library.lead;
+    lead.automated && !lead.showed && crate::panel_docking::panel_body_shown(app, ARTCRAFT_LIBRARY_ID)
+}
+
+/// Keeps whether the panel is in view, once the window's panels were drawn.
+pub(crate) fn panels_drawn(app: &mut VectorcraftApp) {
+    app.artcraft_account.library.lead.showed = crate::panel_docking::panel_body_shown(app, ARTCRAFT_LIBRARY_ID);
+}
+
+/// Whether the window's access tree can hold the panel: it is in view, or it was a moment ago.
+fn is_in_tree(app: &VectorcraftApp) -> bool {
+    let shelf = &app.artcraft_account.library;
+    let drawn = shelf.body.is_some() && shelf.drawn.is_some_and(|at| main_pass(app) <= at + TAKES_EFFECT);
+    drawn || crate::panel_docking::panel_body_shown(app, ARTCRAFT_LIBRARY_ID)
+}
+
+/// `text` as `ui.find` compares it: without outer spaces and one colon at its end.
+fn plain(text: &str) -> &str {
+    let text = text.trim();
+    text.strip_suffix(':').unwrap_or(text).trim()
+}
+
+/// Whether `text` is the title of a listed picture or the name of a folder.
+fn is_listed(app: &VectorcraftApp, text: &str) -> bool {
+    let view = &app.artcraft_account.library.view;
+    let wanted = plain(text);
+    let is = |name: &str| plain(name) == wanted;
+    let folder = matches!(&view.folders, LibraryFolders::Ready(folders) if folders.iter().any(|folder| is(&folder.name)));
+    !wanted.is_empty() && (folder || view.pictures.iter().any(|picture| picture.title.as_deref().is_some_and(is)))
+}
+
+/// Whether `text` names the account that is signed in.
+fn names_account(app: &VectorcraftApp, text: &str) -> bool {
+    let Some(Account::SignedIn(signed_in)) = &app.artcraft_account.account else { return false };
+    // The name has its "@".
+    text.to_lowercase().contains(&signed_in.name.as_str().to_lowercase())
+}
+
+/// How far up the window's access tree a control is looked for.
+const DEEPEST: usize = 256;
+
+/// Whether the point `center` of the main window lies in the panel. A dialog, a menu or another panel can lie over it.
+fn lies_in_panel(app: &VectorcraftApp, ctx: &Context, center: Pos2) -> bool {
+    app.artcraft_account.library.body.is_some_and(|(layer, body)| body.contains(center) && ctx.layer_id_at(center).is_none_or(|top| top == layer))
+}
+
+/// How a request of automation is answered when controls of the shown panel match it.
+pub(crate) enum Reach {
+    /// As when no control matches.
+    Missing,
+    /// With the one control outside the panel, which this names in the request's place.
+    Outside(Value),
+    /// With this error about the controls outside the panel.
+    Refused(String),
+}
+
+/// How a request of automation that names a control with `target` (`name`, `role`, `within` and `index`, or `label` or
+/// `id`) is answered, so that it neither reaches a control of the shown panel nor tells that there is one. `clicks` is
+/// whether it is a click. `None` when no control of the panel matches: the request goes on as it is.
+pub(crate) fn reach(app: &VectorcraftApp, ctx: &Context, target: &Value, clicks: bool) -> Option<Reach> {
+    // The lookup refuses an index past its limit whatever matches.
+    if !is_in_tree(app) || target["index"].as_u64().is_some_and(|index| index > MAX_INDEX as u64) {
+        return None;
+    }
+    let tree = WindowHost::of(ctx).access_tree(egui::ViewportId::ROOT)?;
+    let lies_in = |key: NodeKey| tree.bounds_of(key).is_some_and(|rect| lies_in_panel(app, ctx, rect.center()));
+    let is_part = |key: NodeKey| {
+        // A picture that is scrolled out of view lies outside the panel, in a list that lies in it.
+        let body = app.artcraft_account.library.body.map(|(_, body)| body.expand(1.0));
+        let holds = |above: NodeKey| lies_in(above) && tree.bounds_of(above).zip(body).is_some_and(|(rect, body)| body.contains_rect(rect));
+        lies_in(key) || std::iter::successors(tree.parent_of_key(key), |above| tree.parent_of_key(*above)).take(DEEPEST).any(holds)
     };
-    // No button or tab outside the panel names a picture or a folder: one with the same words is another control.
-    let other = matches!(found["role"].as_str(), Some("Button" | "Tab"));
-    let private = |text: &str| (!other && names(app, text)) || account.is_some_and(|account| text.contains(account));
-    let side = |at: usize| found["rect"][at].as_f64().map(|side| side as f32);
-    let center = || Some(egui::pos2(side(0)? + side(2)? * 0.5, side(1)? + side(3)? * 0.5));
-    let in_panel = |(layer, body): (LayerId, Rect)| {
-        // A dialog, a menu or another panel can lie over it.
-        center().is_some_and(|center| body.contains(center) && ctx.layer_id_at(center).is_none_or(|top| top == layer))
+    // While the Show menu is open, its rows name folders and lie over other parts of the window.
+    let menu_is_open = tree.keys().into_iter().any(|key| tree.expanded_of(key) == Some(true) && is_part(key));
+    let is_row = |key: NodeKey| menu_is_open && tree.role_of(key) == Some(Role::Node(NodeRole::ListBoxOption));
+    // Another panel can lie over this one, whose words then stay in the tree.
+    let is_below =
+        |key: NodeKey| app.artcraft_account.library.body.zip(tree.bounds_of(key)).is_some_and(|((_, body), rect)| body.contains(rect.center()));
+    let names_picture = |key: NodeKey, name: &str| (is_row(key) || is_below(key)) && is_listed(app, name);
+    let is_hidden = |key: NodeKey| is_part(key) || name(&tree, key).is_some_and(|name| names_account(app, name) || names_picture(key, name));
+    let text = |field: &str| target[field].as_str();
+    let is_named = |key: NodeKey, wanted: &str| name(&tree, key).is_some_and(|name| plain(name) == plain(wanted));
+    let has_role =
+        |key: NodeKey, wanted: &str| matches!(tree.role_of(key), Some(Role::Node(role)) if format!("{role:?}").eq_ignore_ascii_case(wanted));
+    let lies_within = |key: NodeKey, wanted: &str| {
+        std::iter::successors(tree.parent_of_key(key), |above| tree.parent_of_key(*above)).take(DEEPEST).any(|above| is_named(above, wanted))
     };
-    runtime.library.body.is_some_and(in_panel) || [&found["name"], &found["value"]].into_iter().filter_map(Value::as_str).any(private)
+    let label = text("label").map(str::to_lowercase);
+    let raw = target["id"].as_u64().or_else(|| text("id")?.parse().ok());
+    let is_meant = |key: NodeKey| {
+        if let Some(wanted) = text("name") {
+            is_named(key, wanted)
+                && text("role").is_none_or(|role| has_role(key, role))
+                && text("within").is_none_or(|within| lies_within(key, within))
+        } else if let Some(wanted) = &label {
+            tree.name_of(key).is_some_and(|name| name.to_lowercase() == *wanted)
+        } else {
+            raw == Some(key.raw()) || text("id").is_some_and(|id| tree.key_of(key) == Some(id))
+        }
+    };
+    let matching: Vec<NodeKey> = tree.keys().into_iter().filter(|key| is_meant(*key)).collect();
+    let outside: Vec<NodeKey> = matching.iter().copied().filter(|key| !is_hidden(*key)).collect();
+    if outside.len() == matching.len() {
+        return None;
+    }
+    if text("name").is_some() {
+        // The place of the control among all that match, which the lookup counts.
+        let at = |key: NodeKey| matching.iter().position(|other| *other == key);
+        let named = |key: NodeKey| at(key).map_or(Reach::Missing, |at| Reach::Outside(with(target, "index", json!(at))));
+        return Some(match (target["index"].as_u64(), outside.as_slice()) {
+            (_, []) => Reach::Missing,
+            (None, [only]) => named(*only),
+            (None, several) => Reach::Refused(format!("{AMBIGUOUS} ({}): add `role`, `within` or `index`", several.len())),
+            (Some(index), several) => match several.get(index as usize) {
+                Some(key) => named(*key),
+                None => Reach::Refused(format!("index {index} is past the {} matching controls", several.len())),
+            },
+        });
+    }
+    if outside.is_empty() {
+        return Some(Reach::Missing);
+    }
+    // The answers of the lookup. A click by its label goes to the one control that takes it.
+    let takes_click = |key: &NodeKey| tree.declares_key(*key, Declared::Click);
+    let by_label = text("label");
+    let usable: Vec<NodeKey> = match by_label {
+        Some(_) if clicks => outside.iter().copied().filter(|key| !tree.is_disabled_key(*key) && takes_click(key)).collect(),
+        _ => outside.clone(),
+    };
+    Some(match (usable.as_slice(), by_label) {
+        ([only], _) => Reach::Outside(with(&with(target, "label", Value::Null), "id", json!(only.raw().to_string()))),
+        ([], _) => {
+            let why = if outside.iter().any(takes_click) { "disabled" } else { "not clickable" };
+            Reach::Refused(format!("the widget labelled {:?} is {why}", by_label.unwrap_or_default()))
+        }
+        (several, Some(label)) => Reach::Refused(format!("{} widgets are labelled {label:?}; name one by id", several.len())),
+        (several, None) => Reach::Refused(format!("{} widgets are keyed {:?}; name one by id", several.len(), text("id").unwrap_or_default())),
+    })
+}
+
+/// `target` with `value` as its `field`.
+fn with(target: &Value, field: &str, value: Value) -> Value {
+    let mut target = target.clone();
+    target[field] = value;
+    target
 }
 
 /// Draws the panel.
@@ -506,6 +695,7 @@ fn load_first(app: &mut VectorcraftApp, ctx: &Context) {
 
 /// Once a frame: follows the account, forgets the lists of a closed panel and goes on with a picture that is being placed.
 pub(super) fn tick(app: &mut VectorcraftApp, ctx: &Context) {
+    app.artcraft_account.library.lead.injected |= !by_person(app);
     follow(app);
     let shelf = &app.artcraft_account.library;
     let used = shelf.list.is_some() || shelf.view.stage != LibraryStage::Loading;

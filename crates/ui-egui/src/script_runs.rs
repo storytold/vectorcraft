@@ -192,6 +192,7 @@ pub(crate) fn take_views(app: &mut VectorcraftApp, shared: &[((u64, u64), Window
     if let (Some((_, before)), Some((_, now))) = (shared.first(), app.session.window_views.first())
         && now.screen_mode != before.screen_mode
     {
+        crate::panel_docking::note_who_shows_panels(app, true);
         app.ui.screen_mode = now.screen_mode.min(3);
     }
 }

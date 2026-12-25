@@ -245,9 +245,10 @@ pub(crate) fn reconcile(ws: &mut Arc<Workspace<String>>) {
 /// closed panels; otherwise they apply at once and this returns the panels they closed.
 pub(crate) fn apply(app: &mut VectorcraftApp, ctx: Option<&egui::Context>, actions: Vec<Action<String>>) -> Result<Vec<String>, String> {
     #[cfg(not(target_arch = "wasm32"))]
-    if !crate::artcraft_account::by_person(app) {
+    if !crate::artcraft_account::opened_by_person(app) {
         let id = crate::panels::ARTCRAFT_LIBRARY_ID;
-        let front = |layout: &Layout<String>| layout.panel_state(&id.to_owned()) == PanelState::Front && !group_minimized(layout, id);
+        let flyout = app.ui.open_panel.clone();
+        let front = |layout: &Layout<String>| artcraft_library_shows(layout, flyout.as_deref());
         // Many actions open a closed panel or bring one to the front, Float and closing the tab before it among them.
         let shows = |app: &VectorcraftApp| {
             let layout = layout_of(&app.ui);
@@ -316,6 +317,7 @@ pub(crate) fn tab_hidden(app: &VectorcraftApp) -> bool {
 
 /// Ends Tab and Shift+Tab hiding the panels in the main window; nothing while they show.
 pub(crate) fn show_panels(app: &mut VectorcraftApp) {
+    note_who_shows_panels(app, false);
     let Some(ctx) = &app.ui_ctx else { return };
     let chrome = chrome_state(ctx, egui::ViewportId::ROOT);
     if chrome.hidden || chrome.chrome_hidden || chrome.panels_hidden {
@@ -689,23 +691,63 @@ const ONLY_THE_PERSON: &str = "Only the person using the app can open their ArtC
 /// Scripts, control requests, AI agents and injected input do not open the ArtCraft Library panel.
 fn check_artcraft_library(app: &VectorcraftApp, panel: &str) -> Result<(), String> {
     #[cfg(not(target_arch = "wasm32"))]
-    if panel == crate::panels::ARTCRAFT_LIBRARY_ID && !crate::artcraft_account::by_person(app) {
+    if panel == crate::panels::ARTCRAFT_LIBRARY_ID && !crate::artcraft_account::opened_by_person(app) {
         return Err(ONLY_THE_PERSON.into());
     }
     let _ = (app, panel);
     Ok(())
 }
 
+/// Whether `layout` has the ArtCraft Library panel in front of its group and not minimized, or, in a column collapsed to
+/// icons, in the flyout of the icon `flyout`.
+#[cfg(not(target_arch = "wasm32"))]
+fn artcraft_library_shows(layout: &Layout<String>, flyout: Option<&str>) -> bool {
+    let id = crate::panels::ARTCRAFT_LIBRARY_ID.to_owned();
+    if layout.opens_in_flyout(&id) {
+        // The flyout keeps the name of its icon when another of its tabs is clicked.
+        flyout.and_then(|icon| flyout_tab(layout, icon)).is_some_and(|front| front == id)
+    } else {
+        layout.panel_state(&id) == PanelState::Front && !group_minimized(layout, &id)
+    }
+}
+
+/// Before a command that can show hidden panels: keeps whether the person gives it or a script (`script`) or other
+/// automation does. When automation brings the ArtCraft Library panel into view, [`show`] closes it before it is drawn.
+/// The person opens it again from the Window menu.
+pub(crate) fn note_who_shows_panels(app: &mut VectorcraftApp, script: bool) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let person = !script && crate::artcraft_account::opened_by_person(app);
+        crate::artcraft_account::led_by(app, person);
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (app, script);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn close_artcraft_library(app: &mut VectorcraftApp) {
+    let ctx = app.ui_ctx.clone();
+    if let Err(error) = apply(app, ctx.as_ref(), vec![Action::close(crate::panels::ARTCRAFT_LIBRARY_ID.to_owned())]) {
+        app.status(error);
+    }
+}
+
 /// Runs `change`, which puts another layout in use. When a script made the change (`script`) or automation is acting, an
-/// ArtCraft Library panel that was closed before it stays closed.
+/// ArtCraft Library panel that was closed before it stays closed, and one that was covered closes when it would show.
 pub(crate) fn keeping_artcraft_library_shut<R>(app: &mut VectorcraftApp, script: bool, change: impl FnOnce(&mut VectorcraftApp) -> R) -> R {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let id = crate::panels::ARTCRAFT_LIBRARY_ID;
-        let shut = !open(&app.ui, id) && (script || !crate::artcraft_account::by_person(app));
+        let shows = |app: &VectorcraftApp| artcraft_library_shows(layout_of(&app.ui), app.ui.open_panel.as_deref());
+        let automated = script || !crate::artcraft_account::opened_by_person(app);
+        let (was_open, showed) = (open(&app.ui, id), shows(app));
         let changed = change(app);
-        if shut
-            && open(&app.ui, id)
+        if automated {
+            // The change of a script ended Tab hiding the panels as the person's.
+            crate::artcraft_account::led_by(app, false);
+        }
+        if automated
+            && ((!was_open && open(&app.ui, id)) || (!showed && shows(app)))
             && let Err(error) = apply(app, None, vec![Action::close(id.to_owned())])
         {
             app.status(error);
@@ -941,7 +983,6 @@ pub(crate) fn hide_group(app: &mut VectorcraftApp, panel: &str) -> Result<Value,
 /// workspace would bring back the tabs closed with it, which only the shortcut restores
 /// ([`restore_hidden_group`]).
 fn show_alone(app: &mut VectorcraftApp, panel: &str) {
-    let ws = &app.ui.dock_workspace;
     let grouped = app.ui.docking_hidden_groups.iter().any(|group| group.iter().any(|p| p == panel));
     if grouped {
         forget_closed_with(app, panel);
@@ -1897,8 +1938,9 @@ impl PanelSpecs<String> for Specs {
         };
         let spec =
             if browser { spec.heights(DockHeights::new(GLYPHS_DEFAULT_HEIGHT).compact(GLYPHS_MIN_HEIGHT).fill(GLYPHS_DEFAULT_HEIGHT)) } else { spec };
-        // The Fonts panel pads its own parts and draws its rules to the group's edges.
-        let spec = if panel == crate::panels::FONTS_ID { spec.body_pad(Pad::None) } else { spec };
+        // The Fonts and ArtCraft Library panels pad their own parts and draw their rules to the group's edges.
+        let pads_itself = [crate::panels::FONTS_ID, crate::panels::ARTCRAFT_LIBRARY_ID].contains(&panel.as_str());
+        let spec = if pads_itself { spec.body_pad(Pad::None) } else { spec };
         let spec = if panel == "color" { spec.flyout_growth(self.color_growth) } else { spec };
         let spec = match self.float_sizes.iter().find(|(floated, _)| floated == panel) {
             Some((_, [width, height])) => spec.float_size(egui::vec2(*width, *height)),
@@ -2218,10 +2260,19 @@ pub(crate) fn continue_move(app: &mut VectorcraftApp, panel: &str, grab: egui::V
 /// [`chrome_state`] is for code outside its pass.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&ShellCx>) {
     let keeps_tools = shell.is_some_and(|shell| shell.panels_hidden());
+    let ctx = ui.ctx().clone();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let has_input = ctx.input(|i| !i.events.is_empty());
+        crate::artcraft_account::panels_begin(app, &ctx, has_input);
+    }
     app.dock_rt.shell = shell.cloned();
     app.dock_rt.floating_visible = Some((app.ui.screen_mode, shell.is_none_or(|shell| shell.panels_hidden() || shell.floating_visible())));
     app.dock_rt.visibility_pending = false;
-    let ctx = ui.ctx().clone();
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::artcraft_account::library_comes_by_automation(app) {
+        close_artcraft_library(app);
+    }
     if std::mem::take(&mut app.dock_rt.release_keys) {
         focus::release_keyboard(&ctx);
     }
@@ -2310,7 +2361,19 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     // pass's edits were to the one it replaced. Installing them acknowledges the floating windows'
     // native placement reports, so a pass whose edits are dropped leaves its reports for the next
     // pass to apply instead of moving the windows back.
-    if app.ui.dock_workspace.revision() == revision {
+    // Injected input on a tab, an icon or a title bar does not uncover the ArtCraft Library panel.
+    #[cfg(not(target_arch = "wasm32"))]
+    let uncovers = !crate::artcraft_account::by_person(app)
+        && !artcraft_library_shows(before.layout(), flyout_before.as_deref())
+        && artcraft_library_shows(output.edit.landed().map_or(before.layout(), |after| after.layout()), flyout.as_deref());
+    #[cfg(not(target_arch = "wasm32"))]
+    if uncovers {
+        flyout.clone_from(&flyout_before);
+        app.status(ONLY_THE_PERSON);
+    }
+    #[cfg(target_arch = "wasm32")]
+    let uncovers = false;
+    if app.ui.dock_workspace.revision() == revision && !uncovers {
         let os_windows = float_host(app);
         // Read the departing windows' placements while the reports still belong to the workspace the dock drew.
         if os_windows && let Some(after) = output.edit.landed() {
@@ -2397,6 +2460,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     app.dock_rt.columns = output.columns;
     app.dock_rt.windows = output.windows;
     settle(app);
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::artcraft_account::panels_drawn(app);
 }
 
 /// Is a modal window open in this pass: a modal dialog, Preferences, Keyboard Shortcuts or a file

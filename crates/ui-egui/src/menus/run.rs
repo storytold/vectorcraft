@@ -580,6 +580,7 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "view.nextArtboard" => go_to_artboard(app, &json!({ "index": "next" })),
         "view.lastArtboard" => go_to_artboard(app, &json!({ "index": "last" })),
         "view.presentation" => {
+            crate::panel_docking::note_who_shows_panels(app, false);
             app.ui.screen_mode = if app.ui.screen_mode == 3 { 0 } else { 3 };
             Ok(json!(app.ui.screen_mode))
         }
@@ -588,6 +589,8 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 Ok(mode) => mode,
                 Err(e) => return Some(Err(e)),
             };
+            // Panels that Tab hid show again in another mode too.
+            crate::panel_docking::note_who_shows_panels(app, false);
             app.ui.screen_mode = match mode {
                 Some(m) => m.min(3) as u8,
                 // F cycles the three screen modes. Without a mode, the command also goes from
@@ -845,6 +848,7 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             // hid; the window's shell applies it in its next pass.
             Some(ctx) => {
                 let hidden = crate::panel_docking::tab_hidden(app);
+                crate::panel_docking::note_who_shows_panels(app, false);
                 request_chrome_toggle(&ctx, egui::ViewportId::ROOT, if hidden { ChromeToggle::ShowPanels } else { ChromeToggle::Panels });
                 crate::panel_docking::invalidate_visibility(app);
                 Ok(json!(hidden))
@@ -855,6 +859,7 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             // Shift+Tab: hide or show the panels, leaving the toolbars and the Control bar.
             Some(ctx) => {
                 let hidden = craft::ui::shell::chrome_state(&ctx, egui::ViewportId::ROOT).panels_hidden;
+                crate::panel_docking::note_who_shows_panels(app, false);
                 request_chrome_toggle(&ctx, egui::ViewportId::ROOT, if hidden { ChromeToggle::ShowPanels } else { ChromeToggle::PanelsKeepTools });
                 crate::panel_docking::invalidate_visibility(app);
                 if !hidden {

@@ -1673,6 +1673,70 @@ fn invoke_as_menu(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str, param
 }
 
 fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
+    #[cfg(not(target_arch = "wasm32"))]
+    if (method == "ui.find" || INPUT_METHODS.contains(&method))
+        && let Some(answer) = without_library(app, ctx, method, p)
+    {
+        return answer;
+    }
+    dispatch_known(app, ctx, method, p)
+}
+
+/// What a request for a control of the ArtCraft Library panel asks for instead: a name, or the number of an id, that no
+/// control has.
+#[cfg(not(target_arch = "wasm32"))]
+const NO_SUCH_CONTROL: &str = "no-such-control-7d1f0c52";
+#[cfg(not(target_arch = "wasm32"))]
+const NO_SUCH_ID: u64 = 7_310_552_904_416_623_981;
+
+/// The answer to a request whose control matches one of the ArtCraft Library panel, as if the panel's were not there. A
+/// control outside the panel is reached. For no control, the request runs with [`NO_SUCH_CONTROL`] or [`NO_SUCH_ID`] in
+/// place of the one it names, so that it gets the error of that. `None` when no control of the panel matches.
+#[cfg(not(target_arch = "wasm32"))]
+fn without_library(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Option<Reply> {
+    use crate::artcraft_account::Reach;
+    let nested = method != "ui.find" && p.get("control").is_some_and(Value::is_object);
+    let target = if nested { &p["control"] } else { p };
+    let mut request = p.clone();
+    match crate::artcraft_account::library_reach(app, ctx, target, method == "ui.click")? {
+        Reach::Refused(error) => return Some(err(error)),
+        Reach::Outside(outside) if nested => request["control"] = outside,
+        Reach::Outside(outside) => request = outside,
+        Reach::Missing => {
+            let asked = name_no_control(if nested { &mut request["control"] } else { &mut request });
+            return Some(naming_again(dispatch_known(app, ctx, method, &request), &asked));
+        }
+    }
+    Some(dispatch_known(app, ctx, method, &request))
+}
+
+/// Puts [`NO_SUCH_CONTROL`] or [`NO_SUCH_ID`] in place of the control that `target` names, and gives what it named.
+#[cfg(not(target_arch = "wasm32"))]
+fn name_no_control(target: &mut Value) -> String {
+    let mut named = None;
+    for field in ["name", "label", "id"] {
+        let Some(asked) = target.get_mut(field).filter(|asked| asked.is_string() || asked.is_u64()) else { continue };
+        let text = asked.as_str().map_or_else(|| asked.to_string(), str::to_owned);
+        let numbered = field == "id" && text.parse::<u64>().is_ok();
+        *asked = if numbered { json!(NO_SUCH_ID.to_string()) } else { json!(NO_SUCH_CONTROL) };
+        named.get_or_insert(text);
+    }
+    named.unwrap_or_default()
+}
+
+/// `reply` with `asked` in its error where [`NO_SUCH_CONTROL`], quoted or not, or [`NO_SUCH_ID`] stands.
+#[cfg(not(target_arch = "wasm32"))]
+fn naming_again(mut reply: Reply, asked: &str) -> Reply {
+    if let Reply::Done(done) = &mut reply
+        && let Some(Value::String(error)) = done.get_mut("error")
+    {
+        let named = error.replace(&format!("{NO_SUCH_CONTROL:?}"), &format!("{asked:?}")).replace(NO_SUCH_CONTROL, asked);
+        *error = named.replace(&NO_SUCH_ID.to_string(), asked);
+    }
+    reply
+}
+
+fn dispatch_known(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     match method {
         "engine.execute" | "ui.menu.invoke" | "command" => {
@@ -1733,11 +1797,6 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             synthetic_input(app, ctx, method, &input_params(method, p))
         }
         "ui.find" => match craft::automation::access::access_method(method, p, &WindowHost::of(ctx), egui::ViewportId::ROOT) {
-            #[cfg(not(target_arch = "wasm32"))]
-            Some(Ok(found)) if crate::artcraft_account::library_hides(app, ctx, &found) => err(no_control(p)),
-            // The error of several matches or of an index past them tells that there are some.
-            #[cfg(not(target_arch = "wasm32"))]
-            Some(Err(_)) if p["name"].as_str().is_some_and(|name| crate::artcraft_account::library_names(app, name)) => err(no_control(p)),
             Some(r) => wrap(r),
             None => err(format!("unknown method `{method}`")),
         },
@@ -2295,21 +2354,6 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
 fn document_map(app: &VectorcraftApp) -> impl Fn(usize, egui::Pos2) -> Option<egui::Pos2> + use<> {
     let canvas = app.canvas_view();
     move |page, at| canvas.filter(|_| page == 0).map(|view| view.to_screen(craft_geom::Point::new(f64::from(at.x), f64::from(at.y))))
-}
-
-/// What `ui.find` answers when no control matches `target`.
-#[cfg(not(target_arch = "wasm32"))]
-fn no_control(target: &Value) -> String {
-    let mut error = craft::automation::access::NO_CONTROL.to_owned();
-    for (lead, field) in [(":", "name"), ("", "role"), ("", "within")] {
-        if let Some(text) = target[field].as_str() {
-            error.push_str(&format!("{lead} {field} `{text}`"));
-        }
-    }
-    if let Some(index) = target["index"].as_u64() {
-        error.push_str(&format!(" index {index}"));
-    }
-    error
 }
 
 /// The params of an input method in the window host's spelling: `cmd`, which agents still send, is

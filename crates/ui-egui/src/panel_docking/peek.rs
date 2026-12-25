@@ -97,6 +97,7 @@ pub(super) fn command(app: &mut VectorcraftApp, params: &Value) -> Result<Value,
     {
         return Err(format!("no panels are docked on the {} side", edge.id()));
     }
+    super::note_who_shows_panels(app, false);
     if let Some(ctx) = app.ui_ctx.clone() {
         // A flyout opened from the panels shown closes with them.
         if edge.is_none() && craft::ui::shell::chrome_state(&ctx, egui::ViewportId::ROOT).revealed.is_some() {

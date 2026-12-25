@@ -1,6 +1,9 @@
 //! Window › ArtCraft Library, over the stand-in service.
 
 use craft::automation::{ControlRequest, Reply as Answered};
+use craft::keymap::CommandRef;
+use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
+use craft::ui::runtime::frame::FrameOutput;
 use vectorcraft_doc::{Node, NodeKind};
 
 use super::super::library::no_side_over;
@@ -147,6 +150,37 @@ impl Rig {
 
     fn library_open(&self) -> bool {
         crate::panel_docking::open(&self.app.ui, ARTCRAFT_LIBRARY_ID)
+    }
+
+    fn library_showing(&self) -> bool {
+        crate::panel_docking::panel_body_shown(&self.app, ARTCRAFT_LIBRARY_ID)
+    }
+
+    /// An AI agent clicks where the control named `name` is.
+    #[track_caller]
+    fn agent_clicks_at(&mut self, name: &str) {
+        let tree = self.settle();
+        let (_, at) = named(&tree).into_iter().rfind(|(label, _)| label == name).expect("the control");
+        self.agent_sends("ui.click", json!({"x": at.x, "y": at.y}));
+    }
+
+    /// An AI agent sends input.
+    #[track_caller]
+    fn agent_sends(&mut self, method: &str, params: Value) {
+        let ctx = self.app.ui_ctx.clone().expect("a window context");
+        let (request, _reply) = ControlRequest::new(method, params);
+        let answered = self.app.with_control_origin(|app| crate::control::handle(app, &ctx, &request));
+        assert!(matches!(answered, Ok(Answered::AfterInput)), "`{method}` is refused");
+        self.settle();
+    }
+
+    /// The library docked at the right edge of the window, in front and in view.
+    fn with_docked_library() -> Self {
+        let mut rig = Self::with_lakes(1);
+        rig.app.run("window.panel.dock", json!({"panel": ARTCRAFT_LIBRARY_ID, "side": "End"})).unwrap();
+        rig.settle();
+        assert!(rig.library_showing());
+        rig
     }
 }
 
@@ -560,7 +594,6 @@ fn automation_neither_opens_the_panel_nor_uses_it() {
 #[test]
 fn automation_does_not_find_the_pictures_in_the_panel() {
     let mut rig = Rig::library(1);
-    let lake = json!({"name": "Lake 1", "index": 0});
     for index in [0, 99] {
         let answered = rig.agent_asks("ui.find", json!({"name": "Lake 1", "index": index}));
         assert_ne!(answered["ok"], true, "{answered}");
@@ -569,10 +602,200 @@ fn automation_does_not_find_the_pictures_in_the_panel() {
     }
     assert_ne!(rig.agent_asks("ui.find", json!({"name": "Refresh"}))["ok"], true);
 
-    // Its names are kept back where they stand outside the panel, as the rows of the Show menu do.
-    rig.app.artcraft_account.library.forget_place();
-    assert_ne!(rig.agent_asks_now("ui.find", lake)["ok"], true);
-    assert_eq!(rig.agent_asks_now("ui.find", json!({"name": "Refresh"}))["ok"], true, "a word that is not the account's");
+    // The rows of the open Show menu are not found either.
+    rig.until(|rig| rig.app.artcraft_account.library.folders_are_named());
+    rig.open_show_menu();
+    rig.settle();
+    assert!(rig.says("Foxes"));
+    let answered = rig.agent_asks_now("ui.find", json!({"name": "Foxes"}));
+    let missing = rig.agent_asks_now("ui.find", json!({"name": "Wolves"}));
+    assert_eq!(answered["ok"], false, "{answered}");
+    assert_eq!(answered.to_string(), missing.to_string().replace("Wolves", "Foxes"));
+}
+
+#[test]
+fn automation_does_not_find_the_pictures_right_after_it_hid_the_panel() {
+    let mut rig = Rig::with_docked_library();
+    rig.until(|rig| rig.app.artcraft_account.library.is_listed());
+    rig.settle();
+    rig.agent_asks_now("command", json!({"command": "view.presentation", "params": {}}));
+    assert!(!rig.library_showing());
+    // The window was not drawn again, so its controls are still the ones from before.
+    let answered = rig.agent_asks_now("ui.find", json!({"name": "Lake 1"}));
+    let missing = rig.agent_asks_now("ui.find", json!({"name": "Lake 7"}));
+    assert_eq!(answered["ok"], false, "{answered}");
+    assert_eq!(answered.to_string(), missing.to_string().replace("Lake 7", "Lake 1"));
+}
+
+#[test]
+fn automation_is_answered_the_same_for_a_name_in_the_panel_as_for_one_that_is_not_there() {
+    let mut rig = Rig::library(1);
+    // Each name in the panel, and one of the same form that nothing has.
+    for (there, missing) in
+        [("Lake 1:", "Lake 7:"), ("lake 1", "lake 7"), ("Lake 1", "Lake 7"), ("@mira's pictures", "@nora's pictures"), ("Refresh", "Refind")]
+    {
+        for (method, params) in [
+            ("ui.find", json!({"name": there})),
+            ("ui.find", json!({"name": there, "index": 99})),
+            ("ui.find", json!({"name": "Close", "within": there})),
+            ("ui.move", json!({"label": there})),
+            ("ui.click", json!({"label": there})),
+            ("ui.click", json!({"control": {"name": there}})),
+        ] {
+            let other: Value = serde_json::from_str(&params.to_string().replace(there, missing)).unwrap();
+            let answered = rig.agent_asks_now(method, params.clone());
+            let expected = rig.agent_asks_now(method, other);
+            assert_eq!(answered["ok"], false, "{method} {params}: {answered}");
+            assert_eq!(answered.to_string(), expected.to_string().replace(missing, there), "{method} {params}");
+        }
+    }
+}
+
+#[test]
+fn automation_does_not_reach_a_control_of_the_panel_by_its_id() {
+    let mut rig = Rig::library(1);
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    let tree = craft::ui::runtime::windows::WindowHost::of(&ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+    let id = tree.keys().into_iter().find(|key| tree.name_of(*key) == Some("Lake 1")).unwrap().raw().to_string();
+    let answered = rig.agent_asks_now("ui.click", json!({"id": id}));
+    let missing = rig.agent_asks_now("ui.click", json!({"id": "12"}));
+    assert_eq!(answered["ok"], false, "{answered}");
+    assert_eq!(answered.to_string(), missing.to_string().replace("id 12 ", &format!("id {id} ")));
+}
+
+#[test]
+fn hidden_panels_that_automation_shows_again_do_not_bring_the_library() {
+    for (hide, show) in [
+        (("window.dock", json!({})), ("window.dock", json!({}))),
+        (("window.panels", json!({})), ("window.panels", json!({}))),
+        (("window.panels", json!({})), ("window.panels.peek", json!({"side": "right"}))),
+        (("view.presentation", json!({})), ("view.presentation", json!({}))),
+        (("view.screenMode", json!({"mode": 3})), ("view.screenMode", json!({"mode": 0}))),
+        (("view.screenMode", json!({"mode": 2})), ("view.screenMode", json!({"mode": 0}))),
+        (("window.dock", json!({})), ("view.screenMode", json!({"mode": 1}))),
+    ] {
+        for by_agent in [true, false] {
+            let mut rig = Rig::with_docked_library();
+            rig.app.run(hide.0, hide.1.clone()).unwrap();
+            rig.settle();
+            assert!(rig.library_open() && !rig.library_showing(), "{hide:?}");
+            if by_agent {
+                rig.agent_runs(show.0, show.1.clone());
+            } else {
+                rig.app.run(show.0, show.1.clone()).unwrap();
+            }
+            rig.settle();
+            assert_eq!(rig.library_showing(), !by_agent, "{show:?}");
+        }
+    }
+}
+
+#[test]
+fn hidden_panels_that_injected_input_shows_do_not_bring_the_library() {
+    // Tab, and the pointer at rest at the window's right edge.
+    for (method, params) in [("ui.key", json!({"key": "Tab"})), ("ui.move", json!({"x": 1398, "y": 500}))] {
+        let mut rig = Rig::with_docked_library();
+        rig.app.run("window.dock", json!({})).unwrap();
+        rig.settle();
+        assert!(rig.library_open() && !rig.library_showing());
+        rig.agent_sends(method, params);
+        rig.settle();
+        assert!(!rig.library_open(), "{method} shows the panels, and the library closes");
+    }
+
+    // The person's own Tab shows it, also after a request of an agent.
+    let mut rig = Rig::with_docked_library();
+    rig.app.run("window.dock", json!({})).unwrap();
+    rig.settle();
+    rig.agent_asks("ui.find", json!({"name": "Refresh"}));
+    for pressed in [true, false] {
+        rig.frame(0.05, true, vec![Event::Key { key: Key::Tab, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]);
+    }
+    rig.settle();
+    assert!(rig.library_showing());
+}
+
+#[test]
+fn the_persons_mouse_does_not_bring_the_library_with_panels_that_automation_shows() {
+    let mut rig = Rig::with_docked_library();
+    rig.app.run("window.dock", json!({})).unwrap();
+    rig.settle();
+    rig.agent_asks_now("command", json!({"command": "window.dock", "params": {}}));
+    rig.frame(0.05, true, vec![Event::PointerMoved(Pos2::new(600.0, 400.0))]);
+    rig.settle();
+    assert!(!rig.library_open());
+}
+
+#[test]
+fn a_command_of_automation_that_shows_no_panels_leaves_the_library_open() {
+    let mut rig = Rig::with_docked_library();
+    rig.app.run("window.dock", json!({})).unwrap();
+    rig.settle();
+    rig.agent_runs("window.panels", json!({}));
+    assert!(rig.library_open() && !rig.library_showing());
+    rig.app.run("window.dock", json!({})).unwrap();
+    rig.settle();
+    assert!(rig.library_showing());
+}
+
+#[test]
+fn a_menu_item_that_injected_input_picks_does_not_open_the_library() {
+    for injected in [true, false] {
+        let mut rig = Rig::with_lakes(1);
+        rig.settle();
+        if injected {
+            rig.app.artcraft_account.library.note_injected_input();
+        }
+        // A menu's command runs before the next frame.
+        let command = CommandRef::with_params("window.panel", json!({"panel": ARTCRAFT_LIBRARY_ID}));
+        let mut output = FrameOutput::default();
+        output.fired.push(Fired::new(command, FireSource::Menu, FirePhase::Press, 0.0));
+        rig.app.frame_input(output);
+        rig.settle();
+        assert_eq!(rig.library_open(), !injected);
+        // The next one is the person's.
+        rig.open_library();
+        assert!(rig.library_open());
+    }
+}
+
+#[test]
+fn a_picture_with_the_name_of_another_control_does_not_change_the_answers_about_that_control() {
+    let answers = |title: &str| {
+        let mut rig = Rig::with_lakes(1);
+        rig.service.always(ALL, numbered(&[entry(&rig.service, title)], 0, 1));
+        rig.app.run("window.panel", json!({"panel": "layers"})).unwrap();
+        rig.open_library();
+        rig.until(|rig| rig.app.artcraft_account.library.is_listed());
+        rig.settle();
+        [
+            ("ui.find", json!({"name": "Layers"})),
+            ("ui.find", json!({"name": "Layers", "index": 0})),
+            ("ui.find", json!({"name": "Layers", "index": 99})),
+            ("ui.find", json!({"name": "Layers", "role": "ListBoxOption"})),
+            ("ui.click", json!({"control": {"name": "Layers", "role": "ListBoxOption"}})),
+        ]
+        .map(|(method, params)| rig.agent_asks_now(method, params).to_string())
+    };
+    let (same, other) = (answers("Layers"), answers("Lake 1"));
+    assert_eq!(same, other);
+    assert!(same[1].contains(r#""ok":true"#), "the panel's tab is found: {}", same[1]);
+}
+
+#[test]
+fn a_script_that_ends_presentation_mode_does_not_bring_the_library() {
+    let mut rig = Rig::with_lakes(1);
+    rig.open_library();
+    rig.app.run("view.presentation", json!({})).unwrap();
+    rig.settle();
+    let source = "app.activeDocument.views[0].screenMode = ScreenMode.DESKTOP;";
+    crate::menus::run_ui_command(&mut rig.app, "ui.runScript", &json!({"source": source, "name": "v.js"})).unwrap().unwrap();
+    while rig.app.session.script_running() {
+        crate::script_runs::poll(&mut rig.app);
+    }
+    rig.settle();
+    assert_ne!(rig.app.ui.screen_mode, 3);
+    assert!(!rig.library_open());
 }
 
 #[test]
@@ -594,6 +817,36 @@ fn automation_does_not_uncover_a_library_that_is_behind_a_tab_or_minimized() {
     assert!(!showing(&rig));
     rig.app.run("window.panel.minimize", minimize(false)).unwrap();
     assert!(showing(&rig));
+}
+
+#[test]
+fn an_injected_click_on_the_tab_does_not_uncover_the_library() {
+    let mut rig = Rig::with_lakes(1);
+    rig.open_library();
+    rig.app.run("window.panel", json!({"panel": "layers"})).unwrap();
+    rig.app.run("window.panel.move", json!({"panel": "layers", "anchor": ARTCRAFT_LIBRARY_ID, "zone": "tab"})).unwrap();
+    rig.agent_clicks_at("ArtCraft Library");
+    assert!(!rig.library_showing());
+    // The person's own click on it does.
+    rig.click("ArtCraft Library");
+    assert!(rig.library_showing());
+}
+
+#[test]
+fn automation_does_not_open_the_library_from_its_icon() {
+    let mut rig = Rig::with_lakes(1);
+    rig.app.run("window.panel.dock", json!({"panel": ARTCRAFT_LIBRARY_ID, "icon": true})).unwrap();
+    rig.settle();
+    rig.app.ui.open_panel = None;
+    rig.agent_clicks_at("ArtCraft Library");
+    assert!(rig.library_open() && !rig.library_showing());
+    let expand = json!({"action": {"SetIconic": {"panel": ARTCRAFT_LIBRARY_ID, "iconic": false}}});
+    let answered = rig.agent_runs("window.panel.layout", expand);
+    assert!(answered.contains("Only the person using the app can open their ArtCraft library."), "{answered}");
+    assert!(!rig.library_showing());
+    // The person's own click on the icon does.
+    rig.click("ArtCraft Library");
+    assert!(rig.library_showing());
 }
 
 #[test]
@@ -638,6 +891,19 @@ fn a_workspace_change_of_a_script_does_not_bring_the_panel() {
     // The person's own reset does.
     rig.app.run("window.workspace.reset", json!({})).unwrap();
     assert!(rig.library_open());
+
+    // Nor does it come with the panels that the person hid, which a workspace change shows again.
+    rig.settle();
+    assert!(rig.library_showing());
+    rig.app.run("window.dock", json!({})).unwrap();
+    rig.settle();
+    assert!(rig.library_open() && !rig.library_showing());
+    crate::menus::run_ui_command(&mut rig.app, "ui.runScript", &json!({"source": "app.resetWorkspace();", "name": "w.js"})).unwrap().unwrap();
+    while rig.app.session.script_running() {
+        crate::script_runs::poll(&mut rig.app);
+    }
+    rig.settle();
+    assert!(!crate::panel_docking::tab_hidden(&rig.app) && !rig.library_open());
 }
 
 #[test]
@@ -656,6 +922,16 @@ fn a_workspace_that_automation_switches_to_does_not_bring_the_panel() {
     rig.app.run("window.workspace", json!({"name": other})).unwrap();
     rig.app.run("window.workspace", json!({"name": home})).unwrap();
     assert!(rig.library_open());
+
+    // The panel that is behind a tab in one workspace does not come to the front with the other.
+    rig.app.run("window.workspace", json!({"name": other})).unwrap();
+    rig.open_library();
+    rig.app.run("window.panel", json!({"panel": "layers"})).unwrap();
+    rig.app.run("window.panel.move", json!({"panel": "layers", "anchor": ARTCRAFT_LIBRARY_ID, "zone": "tab"})).unwrap();
+    assert!(rig.library_open() && !rig.library_showing());
+    rig.agent_runs("window.workspace", json!({"name": home}));
+    assert_eq!(crate::workspaces::current_name(&rig.app.ui), home);
+    assert!(!rig.library_showing());
 }
 
 #[test]

@@ -28,7 +28,10 @@ mod desktop;
 #[cfg(not(target_arch = "wasm32"))]
 pub use desktop::{ArtCraftHost, OpenPage, Runtime, SharedSignIn, SharedStore};
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use desktop::{answers, by_person, library_hides, library_names, show_library, tick};
+pub(crate) use desktop::{
+    Reach, answers, by_person, led_by, library_comes_by_automation, library_reach, opened_by_person, panels_begin, panels_drawn, relays,
+    show_library, tick,
+};
 
 /// The Preferences page's id (its English title), beside the categories of the engine's preference table.
 pub const PAGE: &str = "ArtCraft Account";
