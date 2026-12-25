@@ -17527,6 +17527,51 @@ fn a_mask_is_written_without_room_for_its_arts_style() {
     }
 }
 
+/// An object with an art style and an opacity mask of its own is never written with the style and
+/// without the mask. A path or a group without room for both is its drawn look with its name and all
+/// of its mask, as long as those have room.
+#[test]
+fn a_styled_object_without_room_for_its_mask_is_its_drawn_look_with_the_mask() {
+    type Make = fn(&mut Document) -> Node;
+    let makes: [(&str, Make); 3] = [
+        ("path", |doc| square(doc, Rect::new(10.0, 10.0, 70.0, 50.0), SKY)),
+        ("group", |doc| squares_with(doc, 0.0, vec![])),
+        ("type", |doc| label(doc, 10.0, 40.0, "Words")),
+    ];
+    for (kind, make) in makes {
+        let masked = |effects: Vec<vectorcraft_doc::Effect>| {
+            let mut doc = one_swatch_document(200.0, 100.0);
+            let mut n = named(make(&mut doc), "Badge");
+            n.appearance.effects = effects;
+            let at = |i: i32| 10.0 * f64::from(i);
+            let row = (0..6).map(|i| square(&mut doc, Rect::new(at(i), 20.0, at(i) + 5.0, 40.0), Color::WHITE)).collect();
+            let art = group(&mut doc, row, false);
+            put(&mut doc, with_mask(n, art));
+            doc
+        };
+        let read = |doc: &Document| crate::import::objects_read(&export_ai_editing(doc, &opts()).unwrap().program).unwrap();
+        let doc = masked(vec![drop_shadow()]);
+        let (bare, all) = (read(&masked(vec![])), read(&doc));
+        assert!(bare < all, "{kind}: {bare} {all}");
+        let (text, styled) = with_a_style(&export_ai_editing(&doc, &opts()).unwrap().program);
+        assert!(styled && text.contains("(AI9_Mask)"), "{kind}: {text}");
+        for max in 1..all {
+            let out = export_within(&doc, &opts(), max).unwrap();
+            let (text, styled) = with_a_style(&out.program);
+            assert!(!styled, "{kind}, room for {max} of {all}: {text}");
+            assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{kind}, room for {max}: {:?}", out.warnings);
+            // Type's drawn look is its outlines, which take more objects than the type.
+            if kind != "type" && max >= bare {
+                let back = crate::ai_alone(&out.program).unwrap().0;
+                let art = mask_art_in(&back.layers[0]).unwrap_or_else(|| panic!("{kind}, room for {max} of {all}: no mask in {text}"));
+                assert_eq!(art.children().map(Vec::len), Some(6), "{kind}, room for {max} of {all}");
+                let n = &back.layers[0].children().unwrap()[0];
+                assert_eq!(n.name.as_deref(), Some("Badge"), "{kind}, room for {max} of {all}");
+            }
+        }
+    }
+}
+
 /// An image with a Warp.
 fn arched_photo(doc: &mut Document) -> Node {
     warped_photo(doc, vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))])
@@ -18608,6 +18653,49 @@ fn art_the_object_limit_takes_out_gives_its_comparisons_back() {
     let marks = with_a_style(&out.program).0.lines().filter(|l| l.trim_start_matches("%_").starts_with("1 (") && l.ends_with(") XW")).count();
     assert_eq!(marks, fit, "the paths' styles, without the group's");
     assert!(!drawn(&out), "{:?}", out.warnings);
+}
+
+/// A brush in Tints and Shades whose colors were too much to compare in a mask's art, after paths with
+/// another such brush, is live on the path after it when the object limit leaves the mask out: the
+/// comparisons its art took are given back, and the colors are collected then.
+#[test]
+fn a_shaded_brush_is_live_after_art_that_left_too_few_comparisons_is_taken_out() {
+    let make = |masked: bool, after: bool| {
+        let mut doc = one_swatch_document(300.0, 200.0);
+        vectorcraft_brush::store(&mut doc, &[many_shades("First"), many_shades("Second")]);
+        if masked {
+            for i in 0..7 {
+                let y = 20.0 + 10.0 * f64::from(i);
+                brushed(&mut doc, if i < 6 { "First" } else { "Second" }, (20.0, y), (280.0, y), 1.0);
+            }
+            let layer = Arc::make_mut(&mut doc.layers[0]);
+            let mut art: Vec<Node> = layer.children_mut().unwrap().drain(..).map(|n| (*n).clone()).collect();
+            art.push(square(&mut doc, Rect::new(20.0, 180.0, 40.0, 190.0), Color::WHITE));
+            let art = group(&mut doc, art, false);
+            let sq = masked_square(&mut doc, art);
+            put(&mut doc, sq);
+        }
+        if after {
+            brushed(&mut doc, "Second", (20.0, 150.0), (280.0, 150.0), 1.0);
+        }
+        doc
+    };
+    let read = |doc: &Document| crate::import::objects_read(&export_ai_editing(doc, &opts()).unwrap().program).unwrap();
+    let marks = |out: &AiEditingOutput| {
+        with_a_style(&out.program).0.lines().filter(|l| l.trim_start_matches("%_").starts_with("1 (") && l.ends_with(") XW")).count()
+    };
+    let whole = export_ai_editing(&make(true, true), &opts()).unwrap();
+    assert!((1..6).contains(&marks(&whole)), "the first brush's paths take the comparisons: {}", marks(&whole));
+    // The brushes' art is written after the layers' objects: without room for one of these, the mask
+    // is left out.
+    let room = read(&make(true, false)) - read(&make(false, false)) - 1;
+    let out = export_within(&make(true, true), &opts(), room).unwrap();
+    let (text, _) = with_a_style(&out.program);
+    assert!(!text.contains("(AI9_Mask)"), "the mask is left out");
+    assert_eq!(marks(&out), 1, "the path after the mask: {:?}", out.warnings);
+    let back = crate::ai_alone(&out.program).unwrap().0;
+    let line = back.layers[0].children().unwrap().last().unwrap();
+    assert_eq!(line.appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Second"), "{line:?}");
 }
 
 /// A save looks at the art of a brush in Tints and Shades as often for many paths past the reader's

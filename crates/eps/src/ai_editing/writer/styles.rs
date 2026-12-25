@@ -1155,7 +1155,7 @@ impl Writer<'_> {
     fn with_applied_style(&mut self, n: &Node, applied: &Node, name: &str) -> bool {
         let (charges, body, state, gs) = (self.charges(), self.body.len(), self.state, self.gs);
         let (bound, assets, defined, texts) = (self.bound.len(), self.asset_order.len(), self.defined_symbols.len(), self.texts.written());
-        if self.styled_object(&pieces(n), applied, name, None) == Styling::Written && !self.art_left_out_since(charges) {
+        if self.styled_object(&pieces(n), applied, name, None) == Styling::Written {
             return true;
         }
         let lines = self.body.split_off(body);
@@ -1341,9 +1341,9 @@ impl Writer<'_> {
     /// ([`Self::take_art`]), and an image written before is checked against the limit on image data
     /// after writing: without room for the objects, the name or all the image's pixels, nothing is
     /// written ([`Styling::NoRoom`]), and the object counts neither as written with its graphic style
-    /// nor as written with a brush on its stroke. So too when some of the look's art or of the object
-    /// is left out for a limit after that ([`Styling::Cut`]): what was written is taken out again, with
-    /// what it counted. An image written as an image takes one of the reader's checks
+    /// nor as written with a brush on its stroke. So too when some of the look's art, of the object or
+    /// of its opacity mask's art is left out for a limit after that ([`Styling::Cut`]): what was written
+    /// is taken out again, with what it counted. An image written as an image takes one of the reader's checks
     /// ([`Self::check_left`]).
     fn styled_object(&mut self, n: &Node, orig: &Node, name: &str, typed: Option<&StyledType>) -> Styling {
         let own = match &orig.kind {
@@ -1369,6 +1369,7 @@ impl Writer<'_> {
         let (placed, was_typed, wrap_moved, deform) = (self.placed, self.typed, self.wrap_moved, self.deform);
         let (wrote_fixed, wrote_pattern, inner_scale) = (self.wrote_fixed, self.wrote_pattern, self.inner_scale);
         let entries = (self.root_entries.clone(), self.instance_entries.clone(), self.blend_role.clone());
+        let on_path = self.on_path.member();
         let clip = self.clip.clone();
         let windowed = copied.then(|| self.windowed.take());
         // Type's dictionary finds its own variables, text variables among them ([`Self::bound_type`]).
@@ -1457,10 +1458,12 @@ impl Writer<'_> {
             }
         }
         self.images_fit = images_fit;
-        let cut = self.art_left_out_since(charges);
+        let mut cut = self.art_left_out_since(charges);
         if !cut {
             self.lent_bound = lent.map(|names| (orig.id, names));
             self.dictionary(orig);
+            // Its opacity mask is left out when its art has no room.
+            cut = self.art_left_out_since(charges);
         }
         self.bound_type = None;
         self.hidden -= 1;
@@ -1481,6 +1484,7 @@ impl Writer<'_> {
         (self.placed, self.typed, self.wrap_moved, self.deform) = (placed, was_typed, wrap_moved, deform);
         (self.wrote_fixed, self.wrote_pattern, self.inner_scale) = (wrote_fixed, wrote_pattern, inner_scale);
         (self.root_entries, self.instance_entries, self.blend_role) = entries;
+        self.on_path.member_back(on_path);
         self.clip = clip;
         if let Some(windowed) = windowed {
             self.windowed = windowed;
@@ -1587,8 +1591,8 @@ enum Styling {
     /// Left out: no room for its look's group, the object and in a copy of art the style's name
     /// ([`Writer::take_art`]), or for the pixels of all its copies ([`Writer::payload_bytes`]).
     NoRoom,
-    /// Taken out again, as some of its look or of the object had no room: it is written as its drawn
-    /// look, without its style.
+    /// Taken out again, as some of its look, of the object or of its opacity mask had no room: it is
+    /// written as its drawn look, without its style.
     Cut,
 }
 
