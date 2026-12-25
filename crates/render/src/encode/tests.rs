@@ -524,12 +524,15 @@ fn art_bounds_take_in_the_effects_of_groups_type_and_images() {
     let cut_off: Vec<_> = [("group", group), ("type", text), ("image", image)]
         .into_iter()
         .filter_map(|(what, mut n)| {
-            let mut d = d.clone();
-            let plain = n.visual_bounds().unwrap();
+            let bounds = |n: Node| {
+                let mut d = d.clone();
+                let l = d.layers[0].id;
+                d.insert(Some(l), 0, n).unwrap();
+                art_bounds(&d).unwrap()
+            };
+            let plain = bounds(n.clone());
             n.appearance.effects.push(shadow_right());
-            let l = d.layers[0].id;
-            d.insert(Some(l), 0, n).unwrap();
-            let b = art_bounds(&d).unwrap();
+            let b = bounds(n);
             (b.x0 > plain.x0 || b.x1 < plain.x1 + 8.0).then(|| format!("{what}: {b:?}, the shadow 8 pt right of {plain:?}"))
         })
         .collect();
