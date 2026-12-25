@@ -1130,6 +1130,33 @@ fn an_intertwine_group_in_a_layers_drawn_art_is_hit_in_its_woven_order() {
     assert_eq!(hit_at(&d, 60.0, 125.0, opt), Some((b_id, HitKind::Fill)), "where the upper member is drawn over");
 }
 
+/// An Intertwine group whose own geometry effect moves its members is clicked and marqueed where they
+/// are drawn, and in outline at their own places.
+#[test]
+fn an_intertwine_group_with_a_geometry_effect_is_hit_where_its_art_is_drawn() {
+    set_drawn_art(shifted_art);
+    let mut d = Document::new(300.0, 200.0);
+    let l = d.layers[0].id;
+    let mut a = square(&mut d, 0.0, 0.0);
+    a.extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(25.0, 0.0, 50.0, 50.0))));
+    let b = square(&mut d, 25.0, 0.0);
+    let (a_id, b_id, g) = (a.id, b.id, d.alloc_id());
+    let mut woven = Node::new(g, NodeKind::Intertwine { children: vec![Arc::new(a), Arc::new(b)] });
+    woven.appearance.effects.push(effect("test.shift"));
+    d.insert(Some(l), 0, woven).unwrap();
+    let opt = HitOptions::default();
+    assert_eq!(hit_at(&d, 110.0, 25.0, opt), Some((a_id, HitKind::Fill)), "where it is drawn");
+    assert_eq!(hit_at(&d, 165.0, 25.0, opt), Some((b_id, HitKind::Fill)), "where it is drawn");
+    assert_eq!(hit_at(&d, 10.0, 25.0, opt), None, "its own place");
+    let (drawn, own) = (Rect::new(95.0, 20.0, 105.0, 30.0), Rect::new(-5.0, 20.0, 5.0, 30.0));
+    assert_eq!(marquee(&d, drawn, None, false), [g], "a marquee where it is drawn");
+    assert_eq!(marquee(&d, drawn, None, true), [a_id], "the object it touches there");
+    assert!(marquee(&d, own, None, false).is_empty(), "a marquee at its own place");
+    let outline = HitOptions { outline: true, ..opt };
+    assert_eq!(hit_at(&d, 0.5, 25.0, outline), Some((a_id, HitKind::Outline)), "outline: its own place");
+    assert_eq!(hit_at(&d, 100.5, 25.0, outline), None, "outline: no drawn art");
+}
+
 /// The clipping path of a clip group and of a clipping layer is still marqueed by its own geometry
 /// when a geometry effect moves what it draws.
 #[test]
