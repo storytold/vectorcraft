@@ -1,7 +1,8 @@
 use serde_json::json;
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{
-    CharStyle, ColumnDesign, ColumnType, Dash, Fractions, GraphKind, GraphSpec, LineCap, LineJoin, NodeKind, SeriesPaint, SeriesStrokeStyle,
+    CharStyle, ColorMode, ColumnDesign, ColumnType, Dash, Fractions, GraphKind, GraphSpec, LineCap, LineJoin, NodeKind, SeriesPaint,
+    SeriesStrokeStyle,
 };
 
 use crate::{NodeId, Session};
@@ -236,7 +237,7 @@ fn painting_a_series_is_one_undoable_edit() {
     assert!(s.doc().unwrap().doc.node(id).unwrap().extras().graph.as_ref().unwrap().series_paints.is_empty());
     assert_eq!(
         group(s.doc().unwrap().doc.node(id).unwrap(), "2024").children().unwrap()[0].appearance.fill_paint().color(),
-        Some(super::default_series_color(0))
+        Some(super::default_series_color(0, ColorMode::Rgb))
     );
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(
@@ -5016,7 +5017,7 @@ fn a_column_stroke_stays_a_stroke_and_a_marker_fill_does_not_recolour_its_line()
     assert_eq!(spec.series_paints[0].stroke, Some(blue.clone()));
     assert!(spec.series_paints[0].fill.is_none());
     let bar = &group(s.doc().unwrap().doc.node(id).unwrap(), "2024").children().unwrap()[0];
-    assert_eq!(bar.appearance.fill_paint().color(), Some(super::default_series_color(0)));
+    assert_eq!(bar.appearance.fill_paint().color(), Some(super::default_series_color(0, ColorMode::Rgb)));
     assert_eq!(bar.appearance.stroke_paint(), blue);
 
     let id = graph(&mut s, "line");
@@ -5026,7 +5027,7 @@ fn a_column_stroke_stays_a_stroke_and_a_marker_fill_does_not_recolour_its_line()
     let spec = s.doc().unwrap().doc.node(id).unwrap().extras().graph.as_deref().unwrap().clone();
     assert!(spec.series_paints[0].stroke.is_none());
     let series = group(s.doc().unwrap().doc.node(id).unwrap(), "2024").children().unwrap();
-    assert_eq!(series[0].appearance.stroke_paint().color(), Some(super::default_series_color(0)));
+    assert_eq!(series[0].appearance.stroke_paint().color(), Some(super::default_series_color(0, ColorMode::Rgb)));
     assert_eq!(series[1].appearance.fill_paint().color(), Some(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)));
 }
 
@@ -11412,9 +11413,287 @@ fn a_color_mode_change_keeps_the_default_legend_fill_of_other_graphs() {
         assert_eq!(before.legend.as_ref().map(|st| st.fill.clone()), Some(black.clone()), "{kind}: {before:?}");
         s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
         let after = spec(&s, id).label_styles;
-        assert_eq!(after.legend.as_ref().map(|st| st.fill.clone()), Some(black), "{kind}: {after:?}");
+        let ink = Paint::solid(super::default_series_color(0, ColorMode::Cmyk));
+        assert_eq!(after.legend.as_ref().map(|st| st.fill.clone()), Some(ink), "{kind}: {after:?}");
         assert!(!after.legend_fill_set && !after.legend_fill_is_own(), "{kind}: still the default: {after:?}");
     }
+}
+
+/// The colors graph `id` draws: its art's visible fills and strokes and its labels' characters.
+fn drawn_colors(s: &Session, id: NodeId) -> Vec<vectorcraft_color::Color> {
+    let mut paints = vec![];
+    s.doc().unwrap().doc.node(id).unwrap().walk(&mut |n| {
+        paints.extend(n.appearance.items.iter().filter(|it| it.visible()).map(|it| it.paint().clone()));
+        if let NodeKind::Text(t) = &n.kind {
+            paints.extend(t.runs.iter().flat_map(|r| [r.style.fill.clone(), r.style.stroke.clone()]));
+        }
+    });
+    paints.iter().filter_map(Paint::color).collect()
+}
+
+/// `c`'s black ink when it is a CMYK color without cyan, magenta and yellow.
+fn black_ink(c: &vectorcraft_color::Color) -> Option<f32> {
+    match *c {
+        vectorcraft_color::Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k } => Some(k),
+        _ => None,
+    }
+}
+
+/// Every color a graph starts with (marks, the lines between them, axes, rings, labels, band outlines and drop shadows) is
+/// black ink alone in a CMYK document and an RGB color in an RGB one.
+#[test]
+fn a_graph_starts_in_the_colors_of_the_documents_color_mode() {
+    let types = ["column", "stackedColumn", "bar", "stackedBar", "line", "area", "scatter", "pie", "radar"];
+    every_case(["cmyk", "rgb"].into_iter().flat_map(|mode| types.map(|ty| (mode, ty))), |(mode, ty)| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": mode})).unwrap();
+        let id = graph(&mut s, ty);
+        s.execute("graph.setType", &json!({"id": id.0, "dropShadow": true, "filledLines": true, "legend": true})).unwrap();
+        if *ty == "pie" {
+            s.execute("graph.setType", &json!({"id": id.0, "pieLegend": "wedges"})).unwrap();
+        }
+        let colors = drawn_colors(&s, id);
+        assert!(colors.len() > 6, "{colors:?}");
+        if *mode == "rgb" {
+            assert!(colors.iter().all(|c| matches!(c, vectorcraft_color::Color::Rgb { .. })), "{colors:?}");
+            return;
+        }
+        assert!(colors.iter().all(|c| black_ink(c).is_some()), "{colors:?}");
+        // The series differ: the first is solid black and the second is lighter.
+        let marks = |i: u32| marks_of(&s, id, i).into_iter().flat_map(|m| [m.0, m.1]).filter_map(|p| black_ink(&p.color()?)).collect::<Vec<_>>();
+        assert!(marks(0).contains(&1.0), "{:?}", marks(0));
+        if *ty != "scatter" {
+            assert!(marks(1).iter().any(|k| *k > 0.0 && *k < 1.0), "{:?}", marks(1));
+        }
+    });
+}
+
+/// A pie with Legends in Wedges that keeps a legend size, set in a CMYK document or before its document was converted to
+/// CMYK, is drawn again in black ink alone: white without ink on the dark wedge and black on the light one. Setting the
+/// size the labels have already changes nothing the graph keeps.
+#[test]
+fn a_kept_legend_size_draws_in_black_ink_in_a_cmyk_document() {
+    every_case(["cmyk", "rgb"], |mode| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": mode})).unwrap();
+        let id = make(&mut s, "pie", ",a,b\nP1,1,2");
+        s.execute("graph.setType", &json!({"id": id.0, "pieLegend": "wedges"})).unwrap();
+        s.execute("text.setStyle", &json!({"ids": [text_id(&s, id, "Legend", "a").0], "size": 11})).unwrap();
+        if *mode == "rgb" {
+            s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+        }
+        let kept = spec(&s, id).label_styles;
+        assert!(kept.legend.is_some(), "the size is kept");
+        s.execute("text.setStyle", &json!({"ids": [text_id(&s, id, "Legend", "a").0], "size": 11})).unwrap();
+        assert_eq!(spec(&s, id).label_styles, kept, "the size the labels have already");
+        s.execute("graph.setData", &json!({"id": id.0, "rows": [[2, 1]]})).unwrap();
+        let ink = |text: &str| label_run_style(&s, id, "Legend", text).fill.color().and_then(|c| black_ink(&c));
+        let colors = drawn_colors(&s, id);
+        assert_eq!((ink("a"), ink("b")), (Some(0.0), Some(1.0)), "{colors:?}");
+        assert!(colors.len() > 4, "{colors:?}");
+        assert!(colors.iter().all(|c| black_ink(c).is_some()), "{colors:?}");
+    });
+}
+
+/// Value labels that keep a size and lines that keep a weight follow the color mode their document is converted to when
+/// the graph is drawn again, as the ones that keep nothing do. A color given to them is converted instead, or stays as it
+/// is when the colors are not converted (`convert` false).
+#[test]
+fn kept_sizes_and_weights_follow_a_color_mode_change() {
+    every_case([("cmyk", "rgb", true), ("rgb", "cmyk", true), ("cmyk", "rgb", false), ("rgb", "cmyk", false)], |(from, to, convert)| {
+        let change = json!({"mode": to, "convert": convert});
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": from})).unwrap();
+        let id = graph(&mut s, "column");
+        s.execute("text.setStyle", &json!({"ids": [text_id(&s, id, "Axes", "4").0], "size": 11})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [text_id(&s, id, "Axes", "Q1").0], "color": "#ff0000"})).unwrap();
+        s.execute("stroke.set", &json!({"ids": [line_nodes(&s, id)[0].id.0], "weight": 2})).unwrap();
+        let red = label_run_style(&s, id, "Axes", "Q1").fill.color();
+        s.execute("file.documentColorMode", &change).unwrap();
+        redrawn_line_looks(&mut s, id);
+        let mode = if *to == "cmyk" { ColorMode::Cmyk } else { ColorMode::Rgb };
+        let black = Some(super::default_series_color(0, mode));
+        let value = label_run_style(&s, id, "Axes", "4");
+        assert_eq!((value.size, value.fill.color()), (11.0, black));
+        let lines: Vec<_> = line_nodes(&s, id).iter().map(|n| (n.appearance.stroke_width(), n.appearance.stroke_paint().color())).collect();
+        assert!(lines.iter().all(|l| *l == (2.0, black)), "{lines:?}");
+        let kept_red = label_run_style(&s, id, "Axes", "Q1").fill.color();
+        assert_ne!(kept_red, black, "the red is kept");
+        assert_eq!(kept_red == red, !convert, "{red:?} is {kept_red:?} now");
+        // The first line of a line graph, which keeps its color with the weight.
+        s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": from})).unwrap();
+        let id = graph(&mut s, "line");
+        let line = line_parts(&s, id).0.id;
+        s.execute("stroke.set", &json!({"ids": [line.0], "weight": 3})).unwrap();
+        s.execute("file.documentColorMode", &change).unwrap();
+        s.execute("graph.setData", &json!({"id": id.0, "rows": [[2, 1], [3, 4]]})).unwrap();
+        assert!(marks_of(&s, id, 0).iter().any(|(_, stroke, width)| (stroke.color(), *width) == (black, 3.0)), "the first series is black");
+    });
+}
+
+/// The white lines between a pie's wedges that a series keeps with a weight are drawn without ink after a change to CMYK,
+/// and black strokes set on two column series convert to one color.
+#[test]
+fn kept_series_strokes_follow_a_color_mode_change_by_graph_type() {
+    let after = |ty: &str, cmd: &str, params: serde_json::Value| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = make(&mut s, ty, ",a,b\nP1,1,2");
+        for i in 0..2 {
+            let mut p = params.clone();
+            p["ids"] = json!([series_parts(&s, id, i)[0].id.0]);
+            s.execute(cmd, &p).unwrap();
+        }
+        s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+        s.execute("graph.setData", &json!({"id": id.0, "rows": [[2, 3]]})).unwrap();
+        [0, 1].map(|i| marks_of(&s, id, i)[0].1.color())
+    };
+    let clear = Some(vectorcraft_color::Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    assert_eq!(after("pie", "stroke.set", json!({"weight": 2})), [clear, clear], "the lines between the wedges");
+    let [first, second] = after("column", "paint.setStroke", json!({"color": "#000000"}));
+    assert!(matches!(first, Some(vectorcraft_color::Color::Cmyk { .. })), "{first:?}");
+    assert_eq!(first, second, "the same black on both series");
+}
+
+/// Labels that keep a size and lines that keep a weight, copied from a CMYK document into an RGB one, are drawn again in
+/// RGB black there, as the ones that keep nothing are.
+#[test]
+fn kept_defaults_pasted_into_an_rgb_document_are_drawn_in_rgb() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "cmyk"})).unwrap();
+    let id = graph(&mut s, "column");
+    s.execute("text.setStyle", &json!({"ids": [text_id(&s, id, "Axes", "4").0], "size": 11})).unwrap();
+    s.execute("stroke.set", &json!({"ids": [line_nodes(&s, id)[0].id.0], "weight": 2})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let pasted = NodeId(s.execute("edit.paste", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+    redrawn_line_looks(&mut s, pasted);
+    let black = Some(vectorcraft_color::Color::BLACK);
+    let value = label_run_style(&s, pasted, "Axes", "4");
+    assert_eq!((value.size, value.fill.color()), (11.0, black));
+    assert!(line_nodes(&s, pasted).iter().all(|n| n.appearance.stroke_width() == 2.0 && n.appearance.stroke_paint().color() == black));
+}
+
+/// The gray a series of a line graph keeps with a weight becomes the RGB document's also when the first edit that draws
+/// the pasted graph again gives it another type, whose default stroke is another color or none.
+#[test]
+fn a_kept_series_gray_is_drawn_in_rgb_when_the_pasted_graph_changes_type() {
+    every_case(["column", "pie"], |ty| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "cmyk"})).unwrap();
+        let id = graph(&mut s, "line");
+        let line = line_parts(&s, id).0.id;
+        s.execute("stroke.set", &json!({"ids": [line.0], "weight": 3})).unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let pasted = NodeId(s.execute("edit.paste", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+        s.execute("graph.setType", &json!({"id": pasted.0, "type": ty})).unwrap();
+        assert_eq!(spec(&s, pasted).series_paints[0].stroke, Some(Paint::solid(Color::BLACK)));
+        assert!(drawn_colors(&s, pasted).iter().all(|c| matches!(c, Color::Rgb { .. })), "{:?}", drawn_colors(&s, pasted));
+    });
+}
+
+/// Overprint Black on a category label that shows another black, of black ink alone or a rich one, than the solid black ink
+/// its kind keeps leaves the kind without overprint: the graph draws that label in the kept black again.
+#[test]
+fn overprint_black_on_a_label_in_another_black_leaves_the_kept_one() {
+    every_case([json!({"c": 0, "m": 0, "y": 0, "k": 90}), json!({"c": 20, "m": 0, "y": 0, "k": 90})], |other| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "cmyk"})).unwrap();
+        let id = graph(&mut s, "column");
+        for (label, color) in [("Q1", other.clone()), ("Q2", json!({"c": 0, "m": 0, "y": 0, "k": 100}))] {
+            let on = text_id(&s, id, "Axes", label);
+            s.execute("paint.setFill", &json!({"ids": [on.0], "color": color})).unwrap();
+        }
+        let on = text_id(&s, id, "Axes", "Q1");
+        s.execute("edit.colors.overprintBlack", &json!({"ids": [on.0], "percentage": 85, "includeCmyBlacks": true})).unwrap();
+        assert!(label_run_style(&s, id, "Axes", "Q1").overprint_fill, "the label itself");
+        assert!(!spec(&s, id).label_styles.categories.is_some_and(|st| st.overprint_fill), "the kept black");
+    });
+}
+
+/// A graph in the art of a symbol that comes into an RGB document from a CMYK one, by a paste or in a placed file, draws
+/// the value labels that keep a size and the axis lines that keep a weight in RGB black once the symbol's graph is drawn
+/// again, which adding the graph design it names does.
+#[test]
+fn kept_defaults_in_a_symbol_from_a_cmyk_document_are_drawn_in_rgb() {
+    every_case(["edit.paste", "file.place"], |cmd| {
+        let mut s = Session::new();
+        let lib = load_coin_library(&mut s);
+        s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "cmyk"})).unwrap();
+        save_design(&mut s, "Coin");
+        let id = graph(&mut s, "column");
+        s.execute("text.setStyle", &json!({"ids": [text_id(&s, id, "Axes", "4").0], "size": 11})).unwrap();
+        s.execute("stroke.set", &json!({"ids": [line_nodes(&s, id)[0].id.0], "weight": 2})).unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+        s.execute("graph.design", &json!({"delete": "Coin"})).unwrap();
+        let instance = s.execute("symbol.new", &json!({"name": "Chart", "ids": [id.0]})).unwrap()["id"].as_u64().unwrap();
+        let bytes = vectorcraft_format::save_file(&s.doc().unwrap().doc);
+        s.execute("select.set", &json!({"ids": [instance]})).unwrap();
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let params = match *cmd {
+            "file.place" => json!({"name": "chart.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&bytes)}),
+            _ => json!({}),
+        };
+        s.execute(cmd, &params).unwrap();
+        s.execute("graph.design", &json!({"library": lib, "add": "Coin"})).unwrap();
+
+        let art = &s.doc().unwrap().doc.symbols.iter().find(|x| x.name == "Chart").expect("the symbol came in").art;
+        let mut graphs = vec![];
+        art.walk(&mut |m| {
+            if m.extras().graph.is_some() {
+                graphs.push(m.clone());
+            }
+        });
+        assert!(paints_with_swatch(series(&graphs[0], 0), "Gold"), "drawn again with the library's design");
+        let (mut values, mut lines) = (vec![], vec![]);
+        for n in group(&graphs[0], "Axes").children().unwrap() {
+            match &n.kind {
+                NodeKind::Text(t) => values.extend(t.runs.iter().map(|r| &r.style).filter(|st| st.size == 11.0).map(|st| st.fill.color())),
+                _ => lines.push((n.appearance.stroke_width(), n.appearance.stroke_paint().color())),
+            }
+        }
+        assert!(values.len() > 1 && lines.len() > 1, "{values:?} {lines:?}");
+        assert!(values.iter().all(|c| *c == Some(Color::BLACK)), "{values:?}");
+        assert!(lines.iter().all(|l| *l == (2.0, Some(Color::BLACK))), "{lines:?}");
+    });
+}
+
+/// A weight given to one axis line of a graph in a CMYK document is kept with the black ink the lines are drawn in, and
+/// given back the default weight, the kind keeps nothing.
+#[test]
+fn a_weight_set_on_an_axis_line_keeps_its_black_ink() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "cmyk"})).unwrap();
+    let id = graph(&mut s, "column");
+    let line = line_nodes(&s, id)[0].id;
+    s.execute("stroke.set", &json!({"ids": [line.0], "weight": 2})).unwrap();
+    redrawn_line_looks(&mut s, id);
+    let lines: Vec<_> =
+        line_nodes(&s, id).iter().map(|n| (n.appearance.stroke_paint().color().and_then(|c| black_ink(&c)), n.appearance.stroke_width())).collect();
+    assert!(lines.iter().all(|l| *l == (Some(1.0), 2.0)), "{lines:?}");
+    let line = line_nodes(&s, id)[0].id;
+    s.execute("stroke.set", &json!({"ids": [line.0], "weight": 0.5})).unwrap();
+    assert_eq!(spec(&s, id).label_styles.axis_rows, None, "the default line again");
+}
+
+/// Paste without Formatting into a CMYK document sets the labels of a graph from an RGB one in that document's defaults.
+#[test]
+fn labels_pasted_without_formatting_take_the_documents_black_ink() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = make(&mut s, "pie", ",a,b\nP1,1,2");
+    s.execute("graph.setType", &json!({"id": id.0, "pieLegend": "wedges"})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "cmyk"})).unwrap();
+    let pasted = NodeId(s.execute("edit.pasteWithoutFormatting", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+    let ink = |text: &str| label_run_style(&s, pasted, "Legend", text).fill.color().and_then(|c| black_ink(&c));
+    assert_eq!((ink("a"), ink("b")), (Some(0.0), Some(1.0)), "on the dark wedge and the light one");
 }
 
 /// Past the limit on wedge measurements, a legend label of a pie with Legends in Wedges takes the contrast most of the

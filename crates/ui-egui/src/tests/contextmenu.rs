@@ -630,6 +630,63 @@ fn selected_type_has_apply_bullets() {
     assert!(text.para_at(0).list.is_some());
 }
 
+/// Selected type has Add to Library in the context menu, which adds it to the current library as a text item, making a
+/// library when there is none. Other art, alone or selected with type, has no such item, and two type objects that are
+/// not one threaded text give the command's message.
+#[test]
+fn selected_type_has_add_to_library() {
+    let mut app = app();
+    let r = rect(&mut app, 0.0, 0.0);
+    let add = |app: &VectorcraftApp| menus::context_entries(app).into_iter().find(|e| e.command.as_deref() == Some("library.add"));
+    app.run("select.set", json!({"ids": [r.0]})).unwrap();
+    assert!(add(&app).is_none(), "a rectangle is not text");
+    let text = |app: &mut VectorcraftApp, y: f64, text: &str| {
+        app.run("text.create", json!({"x": 10, "y": y, "text": text})).unwrap()["id"].as_u64().unwrap()
+    };
+    let (sale, price) = (text(&mut app, 200.0, "Sale"), text(&mut app, 250.0, "Price"));
+    app.run("select.set", json!({"ids": [r.0, sale]})).unwrap();
+    assert!(add(&app).is_none(), "type selected with other art");
+
+    app.run("select.set", json!({"ids": [sale]})).unwrap();
+    let e = add(&app).expect("Add to Library");
+    assert_eq!((e.path.is_empty(), e.label.as_str(), e.enabled), (true, "Add to Library", true));
+    assert!(app.session.libraries.current().is_none(), "no library yet");
+    menus::invoke(&mut app, "library.add", e.params.clone());
+    let current = app.session.libraries.current().expect("a library is made").to_string();
+    let names = |app: &VectorcraftApp, id: &str| app.session.libraries.get(id).unwrap().texts.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&app, &current), ["Sale"]);
+
+    let brand = app.run("library.create", json!({"name": "Brand"})).unwrap()["id"].as_str().unwrap().to_string();
+    assert_eq!(app.session.libraries.current(), Some(brand.as_str()));
+    app.run("select.set", json!({"ids": [price]})).unwrap();
+    menus::invoke(&mut app, "library.add", e.params.clone());
+    assert_eq!(names(&app, &brand), ["Price"], "the current library takes it");
+    assert_eq!(names(&app, &current), ["Sale"], "the other library keeps its items");
+
+    app.run("select.set", json!({"ids": [sale, price]})).unwrap();
+    let e = add(&app).expect("Add to Library on two type objects");
+    let said = app.run("library.add", e.params.clone()).expect_err("two texts are not one item");
+    menus::invoke(&mut app, "library.add", e.params);
+    assert_eq!(app.ui.status, said, "the status bar shows the command's message");
+    assert_eq!(names(&app, &brand), ["Price"]);
+}
+
+/// A right-click on type with the Selection tool offers Add to Library in the menu that opens.
+#[test]
+fn right_click_on_type_offers_add_to_library() {
+    let mut app = app();
+    let id = NodeId(app.run("text.create", json!({"x": 20, "y": 60, "text": "Sale", "size": 24})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.none", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    assert!(!has(&app, "Add to Library"), "nothing is selected");
+    let p = word_at(&app, id, 0, 4);
+    click(&mut app, &ctx, p, PointerButton::Secondary);
+    assert!(app.ui.context_menu_at.is_some(), "the menu is open");
+    assert_eq!(app.session.active().unwrap().selection.objects, [id]);
+    assert!(has(&app, "Add to Library"), "{:?}", labels(&app));
+}
+
 /// Selected type has Bullets and Numbering › Apply Numbers in the context menu and the Type menu,
 /// after Apply Bullets, which makes its paragraphs a numbered list; other art has no such item.
 #[test]

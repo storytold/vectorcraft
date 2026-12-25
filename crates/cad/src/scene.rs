@@ -1633,8 +1633,9 @@ impl<'a> Scene<'a> {
         i
     }
 
-    /// Image `im` as a file in the chosen format, and its size in pixels. A CMYK image has the
-    /// colors the canvas shows, through the profile its file embeds with `embedded`.
+    /// Image `im` as a file in the chosen format, and its size in pixels. The file holds the colors
+    /// the image shows, in sRGB, and carries no profile; a CMYK image shows through the profile its
+    /// file embeds with `embedded`.
     fn encode_image(&self, im: &ImageObject, embedded: bool) -> Result<(DxfImage, (u32, u32)), String> {
         use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image as CodecImage, SampleType};
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty()).ok_or_else(|| "an image has no pixels and was left out".to_string())?;
@@ -1649,7 +1650,7 @@ impl<'a> Scene<'a> {
             Some(shown) => shown,
             None => {
                 let decoded = vectorcraft_doc::decode::decode_stored(&blob.bytes, &Default::default()).map_err(|_| UNDECODED.to_string())?;
-                (decoded.width(), decoded.height(), decoded.to_rgba8())
+                (decoded.width(), decoded.height(), vectorcraft_doc::source_icc::shown_rgba8(&decoded))
             }
         };
         let size = (w, h);

@@ -810,8 +810,12 @@ fn knockout_groups(d: &Document) -> Vec<usize> {
     all(d).iter().filter(|n| n.knockout == Knockout::On).map(|n| n.children().unwrap().len()).collect()
 }
 
-/// A clipping path that cuts the top corners of the page off.
-const CORNERS_CUT: &str = "-20 0 m 120 0 l 50 140 l h W n";
+/// A clipping path within the page that cuts its top corners off.
+const CORNERS_CUT: &str = "0 0 m 100 0 l 100 40 l 70 100 l 30 100 l 0 40 l h W n";
+
+/// The same corners cut off by a triangle that reaches past the page. Art that does is clipped to the
+/// page's box too.
+const CORNERS_CUT_FROM_OUTSIDE: &str = "-20 0 m 120 0 l 50 140 l h W n";
 
 /// Objects of different opacities or blend modes in a clipping path of a knockout group are elements of
 /// that group, as those drawn with no clip are (ISO 32000-1, 8.5.4 and 11.4.6): each hides the art of the
@@ -823,12 +827,20 @@ fn objects_of_different_opacities_in_a_clip_replace_the_art_of_a_knockout_group_
     let blue = "/H gs 0 0 1 rg 10 40 40 20 re f";
     let green = "/Q gs 0 1 0 rg 30 40 40 20 re f";
     type Colors = Vec<(u32, [u8; 3])>;
-    let cases: [(&str, bool, String, Vec<usize>, Colors); 5] = [
+    let cases: [(&str, bool, String, Vec<usize>, Colors); 6] = [
         (
             "two opacities",
             false,
             format!("q {CORNERS_CUT} {blue} {green} Q"),
             vec![1, 1],
+            vec![(5, red), (20, half_blue), (40, light_green), (60, light_green), (80, red)],
+        ),
+        (
+            // The first clip group is the page's box, round the knockout group.
+            "a clip that reaches past the page",
+            false,
+            format!("q {CORNERS_CUT_FROM_OUTSIDE} {blue} {green} Q"),
+            vec![1, 1, 1],
             vec![(5, red), (20, half_blue), (40, light_green), (60, light_green), (80, red)],
         ),
         (

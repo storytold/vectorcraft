@@ -712,12 +712,16 @@ impl ImportedImage {
         [Some(&self.read), latest.as_ref()].into_iter().flatten().find(|t| !t.policies.differ_from(policies)).cloned()
     }
 
-    /// The image as `policies` take it. An error when the work is canceled.
+    /// The image as `policies` take it. The pixels of one made here are kept for the first frame that
+    /// draws them ([`links::keep_pixels`]). An error when the work is canceled.
     fn taken(&self, policies: fileio::ImagePolicies) -> Result<Arc<TakenImage>> {
         if let Some(made) = self.made(&policies) {
             return Ok(made);
         }
         let (img, note) = policies.embedded(self.image.clone())?;
+        if img.key != self.image.key {
+            links::keep_pixels(&img.blob);
+        }
         let warnings = img.note.into_iter().chain(note).collect();
         let taken = Arc::new(TakenImage { policies, key: img.key, blob: img.blob, warnings });
         *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(taken.clone());

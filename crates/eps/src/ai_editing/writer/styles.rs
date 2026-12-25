@@ -663,7 +663,7 @@ impl Writer<'_> {
         if st.brush.is_some() {
             return self.brush_filter(s, st, visible);
         }
-        if !matches!(st.paint, Paint::Solid { .. }) || st.overprint || !ai_ops::dash_fits(st) || (self.v14 && st.profile.is_some()) {
+        if !matches!(st.paint, Paint::Solid { .. }) || st.overprint || !ai_ops::dash_fits(st) || (!self.version.holds(15) && st.profile.is_some()) {
             return None;
         }
         let rotated: Option<Cow<'_, vectorcraft_doc::WidthProfile>> = match &st.profile {
@@ -1153,8 +1153,12 @@ impl Writer<'_> {
     /// is such a part, because the pieces alone may leave room for it. Groups in one another's masks
     /// aren't each tried again.
     fn with_applied_style(&mut self, n: &Node, applied: &Node, name: &str) -> bool {
+        // The definitions that the group's masks ask for stay when it is taken out again, so they are
+        // written before the marks: the stories of type in those masks go with the group.
+        self.define_asked_symbols(n);
         let (charges, body, state, gs) = (self.charges(), self.body.len(), self.state, self.gs);
-        let (bound, assets, defined, texts) = (self.bound.len(), self.asset_order.len(), self.defined_symbols.len(), self.texts.written());
+        let (bound, assets) = (self.bound.len(), self.asset_order.len());
+        let (texts, typed) = (self.texts.written(), self.typed_definitions);
         if self.styled_object(&pieces(n), applied, name, None) && !self.left_out_since(charges) {
             return true;
         }
@@ -1163,10 +1167,7 @@ impl Writer<'_> {
         self.forget_left_out(charges);
         self.bound.truncate(bound);
         self.assets_back(assets);
-        // A definition written since may name some of the stories.
-        if self.defined_symbols.len() == defined {
-            self.texts.take_back(texts);
-        }
+        self.texts_back(texts, typed);
         (self.state, self.gs, self.block_end) = (state, gs, usize::MAX);
         self.applied_groups.remove(&n.id);
         false
@@ -1260,7 +1261,7 @@ impl Writer<'_> {
         if on_layers && type_style_reads(orig) {
             #[cfg(test)]
             TYPE_STYLES_TRIED.set(TYPE_STYLES_TRIED.get() + 1);
-            let before = self.texts.written();
+            let (before, definitions) = (self.texts.written(), self.typed_definitions);
             let typed = self.styled_type(orig.id, t);
             name = typed.as_ref().and_then(|_| self.object_style(n, orig));
             let written = match (&name, &typed) {
@@ -1268,7 +1269,7 @@ impl Writer<'_> {
                 _ => false,
             };
             if !written {
-                self.texts.take_back(before);
+                self.texts_back(before, definitions);
             }
         }
         if name.is_none() && !holds_type(n) {
@@ -1331,7 +1332,7 @@ impl Writer<'_> {
         };
         let copied = if let NodeKind::Image(im) = &orig.kind {
             let im = self.doc.shown_image(orig, im);
-            let placed = im.link.is_some() && !self.v14 && self.hidden == 0 && !self.in_symbol;
+            let placed = im.link.is_some() && self.version.number().is_none() && self.hidden == 0 && !self.in_symbol;
             self.image_written(self.doc.image_blob(&im).map(|b| &b.bytes), placed)
         } else {
             false
@@ -1477,7 +1478,7 @@ impl Writer<'_> {
             self.warn(super::DYNAMIC_TEXT);
         }
         self.set_object_xy(xy.object());
-        texts::stub(&mut self.body, typed.story, 0, &typed.text, self.to_art, !self.v14);
+        texts::stub(&mut self.body, typed.story, 0, &typed.text, self.to_art, self.version.holds(15));
     }
 
     /// A styled path's or compound path's points: painted with nothing, or with its gradient fill

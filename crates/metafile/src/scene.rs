@@ -817,9 +817,10 @@ impl<'a> Scene<'a> {
         self.paint(Op::Image { image: img, xf, opacity: self.opacity.clamp(0.0, 1.0) });
     }
 
-    /// Image `im`'s pixels (scaled down to what a metafile stores), `None` with a warning when it
-    /// has none or can't be decoded. A CMYK image has the colors the canvas shows, through the
-    /// profile its file embeds with `embedded`.
+    /// Image `im`'s pixels in sRGB, converted from the profile it embeds, as a metafile carries none
+    /// (scaled down to what a metafile stores). A CMYK image has the colors the canvas shows, through
+    /// the CMYK profile its file embeds with `embedded`. `None` with a warning when it has none or
+    /// can't be decoded.
     fn decoded(&mut self, im: &ImageObject, embedded: bool) -> Option<Arc<Image>> {
         let key = (im.key.clone(), embedded);
         if let Some(i) = self.images.get(&key).cloned() {
@@ -835,7 +836,7 @@ impl<'a> Scene<'a> {
             .and_then(|b| {
                 vectorcraft_render::cmyk_rgba(b, embedded).or_else(|| {
                     let i = vectorcraft_doc::decode::decode_stored(&b.bytes, &Default::default()).ok()?;
-                    Some((i.width(), i.height(), i.to_rgba8()))
+                    Some((i.width(), i.height(), vectorcraft_doc::source_icc::shown_rgba8(&i)))
                 })
             })
             .and_then(|(w, h, rgba)| image::RgbaImage::from_raw(w, h, rgba))
