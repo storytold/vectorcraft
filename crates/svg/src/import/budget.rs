@@ -193,6 +193,13 @@ pub(super) fn is_part(n: &XNode) -> bool {
     svg_name(*n).is_some_and(|name| name != "style")
 }
 
+/// The value of attribute `name` of `n`, in a namespace usvg reads attributes of: none, SVG, XLink or
+/// XML.
+pub(super) fn value<'a>(n: XNode<'a, '_>, name: &str) -> Option<&'a str> {
+    let read = |ns: Option<&str>| matches!(ns, None | Some(SVG_NS | XLINK_NS | roxmltree::NS_XML_URI));
+    n.attributes().find(|a| a.name() == name && read(a.namespace())).map(|a| a.value())
+}
+
 /// The link of `n`, as usvg reads it: its `href`, else its `xlink:href`, whichever comes first.
 pub(super) fn link_of<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
     let given = |ns: Option<&str>| n.attributes().find(|a| a.name() == "href" && a.namespace() == ns);

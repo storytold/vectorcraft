@@ -953,17 +953,22 @@ fn clip_props(css: &Styles, t: Option<XNode>, u: Option<XNode>) -> String {
     style
 }
 
+/// Write the conditions of element `n` that usvg reads ([`budget::value`]) as attributes.
+fn conditions(out: &mut String, n: XNode) {
+    for a in ["systemLanguage", "requiredFeatures", "requiredExtensions"] {
+        if let Some(v) = budget::value(n, a) {
+            let _ = write!(out, " {a}=\"{}\"", xml_escape(v));
+        }
+    }
+}
+
 /// Write the placeholder of a text in a clip path: a path over the text's bounds `b` with id `id`,
 /// transform `transform`, properties `props` ([`clip_props`]) and the conditions of element `n`.
 /// usvg drops a group in a clip path and paints clip path content black whatever its fill, so the
 /// placeholder is a path, and the importer finds it by its id ([`TextSlots::find`]).
 fn clip_placeholder(out: &mut String, q: &str, id: &str, transform: &str, props: &str, n: XNode, b: Rect) {
     let _ = write!(out, "<{q}path{} id=\"{}\"", binding(q, n), xml_escape(id));
-    for a in ["systemLanguage", "requiredFeatures", "requiredExtensions"] {
-        if let Some(v) = n.attribute(a) {
-            let _ = write!(out, " {a}=\"{}\"", xml_escape(v));
-        }
-    }
+    conditions(out, n);
     // In `style`, so no rule that matches the path moves it.
     let transform = if transform.trim().is_empty() { IDENTITY } else { transform };
     let _ = write!(out, " style=\"transform:{};{}display:inline\"", xml_escape(transform), xml_escape(props));
@@ -1023,11 +1028,10 @@ fn placeholder(
     with_id: bool,
 ) {
     let _ = write!(out, "<{q}g{}", binding(q, t));
-    for a in ["id", "systemLanguage", "requiredFeatures", "requiredExtensions"].into_iter().skip(usize::from(!with_id)) {
-        if let Some(v) = t.attribute(a) {
-            let _ = write!(out, " {a}=\"{}\"", xml_escape(v));
-        }
+    if let Some(id) = t.attribute("id").filter(|_| with_id) {
+        let _ = write!(out, " id=\"{}\"", xml_escape(id));
     }
+    conditions(out, t);
     // The text's own non-inherited properties, overriding any rule that matches the `<g>`. The
     // transform too: a `transform` declaration in a rule or `style` beats the attribute.
     let transform = own_transform(css, style_t);

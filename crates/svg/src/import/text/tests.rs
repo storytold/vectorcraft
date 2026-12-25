@@ -128,9 +128,12 @@ fn uses_in_definitions_that_show_pass_their_properties_on() {
         // The paint of a span, and of a text usvg doesn't read.
         format!(r##"<pattern id="p">{shows}</pattern><text>a<tspan fill="url(#p)">b</tspan></text>"##),
         format!(r##"<pattern id="p">{shows}</pattern><flowRoot>{region}<flowPara fill="url(#p)">b</flowPara></flowRoot>"##),
+        format!(r##"<pattern id="p">{shows}</pattern><flowRoot>{region}<flowDiv fill="url(#p)"><flowPara>b</flowPara></flowDiv></flowRoot>"##),
         // The first child of a switch whose conditions hold, also after a flowed text that is left out.
         format!(r#"<switch><g systemLanguage="de"/><o/>{shows}<g/></switch>"#),
         format!("<switch><flowRoot><flowPara>b</flowPara></flowRoot>{shows}</switch>"),
+        // An attribute in another namespace is no condition.
+        r##"<switch xmlns:m="urn:m"><use m:systemLanguage="de" href="#g" font-size="30"/><g/></switch>"##.to_string(),
     ] {
         assert!(copies(&body), "{body}");
     }
@@ -147,6 +150,10 @@ fn uses_in_definitions_that_show_pass_their_properties_on() {
         format!("<path>{shows}</path>"),
         format!("<text>a{shows}</text>"),
         format!("<use>{shows}</use>"),
+        // The paint of what is in a text and is no span of it, or no first paragraph.
+        format!(r##"<pattern id="p">{shows}</pattern><text>a<o fill="url(#p)">b</o></text>"##),
+        format!(r##"<pattern id="p">{shows}</pattern><text>a<tspan>b<path fill="url(#p)"/></tspan></text>"##),
+        format!(r##"<pattern id="p">{shows}</pattern><flowRoot>{region}<o fill="url(#p)"/><flowPara>b</flowPara></flowRoot>"##),
         format!("<switch><g/>{shows}</switch>"),
         format!("<switch><flowRoot>{region}<flowPara>b</flowPara></flowRoot>{shows}</switch>"),
     ] {

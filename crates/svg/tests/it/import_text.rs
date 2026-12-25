@@ -420,6 +420,36 @@ fn a_use_of_a_container_past_the_limit_leaves_the_others_theirs() {
         assert_eq!(sizes.len(), 2, "{unseen} {sizes:?}");
         assert!(close(sizes[0], 12.0, 1e-9) && close(sizes[1], 40.0, 1e-9), "{unseen} {sizes:?} {w:?}");
     }
+    // Nor does one that doesn't show in a group that is copied: in a switch after its first child, and in a shape.
+    for hidden in [format!("<switch><g/>{unseen}</switch>"), format!(r#"<path d="M0 0H9V9Z">{unseen}</path>"#)] {
+        let (d, w) = import_with_report(&svg(&format!(
+            r##"<defs>{}{}<g id="h"><text y="50">HI</text>{hidden}</g></defs><use href="#h" font-size="20"/><use href="#b" font-size="40"/>"##,
+            group("a"),
+            group("b")
+        )))
+        .unwrap();
+        let sizes: Vec<f64> = texts(&d).iter().map(|t| t.first_style().size).collect();
+        assert_eq!(sizes.len(), 2, "{hidden} {sizes:?}");
+        assert!(close(sizes[0], 20.0, 1e-9) && close(sizes[1], 40.0, 1e-9), "{hidden} {sizes:?} {w:?}");
+    }
+}
+
+/// A condition such as `systemLanguage` in a namespace of its own is none: the element shows, and its
+/// text takes the properties of the `<use>` that shows it.
+#[test]
+fn conditions_in_another_namespace_hide_nothing() {
+    let conditions = r#"xmlns:m="urn:m" m:systemLanguage="de" m:requiredFeatures="none" m:requiredExtensions="none""#;
+    for body in [
+        r##"<text GIVEN y="50">HI</text>"##,
+        r##"<clipPath id="c"><text GIVEN y="50">HI</text></clipPath><rect width="99" height="99" clip-path="url(#c)"/>"##,
+        r##"<defs><g id="g"><text y="50">HI</text></g></defs><switch><use GIVEN href="#g" fill="red"/><g/></switch>"##,
+        r##"<defs><g id="g"><switch><text GIVEN y="50">HI</text><g/></switch></g></defs><use href="#g" fill="red"/>"##,
+    ] {
+        let plain = open(&body.replace("GIVEN ", ""));
+        assert!(!texts(&plain).is_empty(), "{body}");
+        // The texts alone: the object of a `<use>` keeps the attributes of other namespaces.
+        assert_eq!(texts(&open(&body.replace("GIVEN", conditions))), texts(&plain), "{body}");
+    }
 }
 
 /// A container that can't be copied takes nothing from the limit on what is copied.
@@ -429,6 +459,17 @@ fn a_container_that_is_not_copied_leaves_the_limit_to_the_others() {
     // The elements around the first give a prefix of the root another meaning.
     let (d, w) = import_with_report(&svg(&format!(
         r##"<defs><g xmlns:xlink="urn:other">{}</g>{}</defs><use href="#a" font-size="30"/><use href="#b" font-size="40"/>"##,
+        group("a"),
+        group("b")
+    )))
+    .unwrap();
+    let sizes: Vec<f64> = texts(&d).iter().map(|t| t.first_style().size).collect();
+    assert_eq!(sizes.len(), 2, "{sizes:?}");
+    assert!(close(sizes[0], 12.0, 1e-9) && close(sizes[1], 40.0, 1e-9), "{sizes:?} {w:?}");
+    // Nor does what a `<use>` in it shows.
+    let (d, w) = import_with_report(&svg(&format!(
+        r##"<defs>{}{}<g xmlns:xlink="urn:other"><g id="h"><use href="#a"/></g></g></defs>
+        <use href="#h" font-size="30"/><use href="#b" font-size="40"/>"##,
         group("a"),
         group("b")
     )))

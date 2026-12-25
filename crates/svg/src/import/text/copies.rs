@@ -155,43 +155,48 @@ fn displayed<'a, 'i>(
     shown: &HashMap<&'a str, XNode<'a, 'i>>,
     slot_of: &HashMap<roxmltree::NodeId, usize>,
 ) -> HashSet<roxmltree::NodeId> {
-    let is_read = |n: &XNode| is_part(n) || slot_of.contains_key(&n.id());
     let named = depth::by_id(xml);
     let mut todo = vec![xml.root_element()];
     for sheet in xml.descendants().filter(|n| n.has_tag_name("style")) {
         todo.extend(sheet.children().filter_map(|c| c.text()).flat_map(urls).filter_map(|id| named.get(id).copied()));
     }
-    let (mut found, mut read, mut spans) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let (mut found, mut read) = (HashSet::new(), HashSet::new());
     while let Some(n) = todo.pop() {
-        if !is_read(&n) || !found.insert(n.id()) {
+        if !is_read(&n, slot_of) || !found.insert(n.id()) {
             continue;
         }
         todo.extend(link_target(n, if n.tag_name().name() == "use" { shown } else { &named }));
+        let flowed = is_text(&n) && n.tag_name().name() == "flowRoot";
+        // Flowed text takes its style from its first paragraph.
+        let paragraph = if flowed { n.descendants().find(|c| c.is_element() && c.tag_name().name() == "flowPara") } else { None };
         // What the elements around it name can be inherited. Those around one already read are read too.
-        for a in n.ancestors().take_while(|a| read.insert(a.id())) {
+        for a in paragraph.unwrap_or(n).ancestors().take_while(|a| read.insert(a.id())) {
             todo.extend(a.attributes().flat_map(|a| urls(a.value())).filter_map(|id| named.get(id).copied()));
         }
-        // The spans of a text name paints of their own. Those in a text in another are read once.
-        let mut inside = if is_text(&n) { vec![n] } else { vec![] };
+        // The spans of a text name paints of their own.
+        let mut inside = if is_text(&n) && !flowed { vec![n] } else { vec![] };
         while let Some(span) = inside.pop() {
-            if spans.insert(span.id()) {
-                todo.extend(span.attributes().flat_map(|a| urls(a.value())).filter_map(|id| named.get(id).copied()));
-                inside.extend(span.children().filter(XNode::is_element));
-            }
+            todo.extend(span.attributes().flat_map(|a| urls(a.value())).filter_map(|id| named.get(id).copied()));
+            inside.extend(span.children().filter(|c| matches!(svg_name(*c), Some("tspan" | "textPath" | "a"))));
         }
-        todo.extend(shown_children(n, is_read));
+        todo.extend(shown_children(n, slot_of));
     }
     found
 }
 
-/// The children of `n` that show in it, of those that are read (`is_read`): none in a shape, a text or
-/// a `<use>`, and in a `<switch>` only the first whose conditions hold.
-fn shown_children<'a, 'i>(n: XNode<'a, 'i>, is_read: impl Fn(&XNode) -> bool) -> impl Iterator<Item = XNode<'a, 'i>> {
+/// Is element `n` read: by usvg, or as a text with a slot (`slot_of`)?
+fn is_read(n: &XNode, slot_of: &HashMap<roxmltree::NodeId, usize>) -> bool {
+    is_part(n) || slot_of.contains_key(&n.id())
+}
+
+/// The children of `n` that show in it, of those that are read ([`is_read`]): none in a shape, a text
+/// or a `<use>`, and in a `<switch>` only the first whose conditions hold.
+fn shown_children<'a, 'i>(n: XNode<'a, 'i>, slot_of: &HashMap<roxmltree::NodeId, usize>) -> impl Iterator<Item = XNode<'a, 'i>> {
     let name = svg_name(n);
     let holds = name.is_some_and(|name| name != "use" && !SHAPES.contains(&name));
     let is_switch = name == Some("switch");
     n.children()
-        .filter(move |c| holds && is_read(c) && (!is_switch || usvg_reads(*c)))
+        .filter(move |c| holds && is_read(c, slot_of) && (!is_switch || usvg_reads(*c)))
         .take(if is_switch { 1 } else { usize::MAX })
         .filter(|c| !is_definition(c.tag_name().name()))
 }
@@ -250,8 +255,8 @@ enum Part {
     Nothing,
     /// The placeholder of this slot, for a text.
     Text(usize),
-    /// What a `<use>` shows there.
-    Use(Option<Shown>),
+    /// What a `<use>` shows there ([`Uses::shown`]).
+    Use,
 }
 
 /// What [`text_uses`] reads and makes. `'a` is the XML usvg's text comes from, `'b` the one the
@@ -403,6 +408,8 @@ impl<'a, 'i> Uses<'_, 'a, 'i, '_, '_> {
         let mut parts = vec![];
         let mut differs = false;
         let mut past = range.start;
+        // The one child, if any, that each shape and each `<switch>` shows ([`shown_children`]).
+        let mut only = HashMap::new();
         for n in c.descendants().filter(XNode::is_element) {
             let r = n.range();
             if !holds(&range, &r) {
@@ -417,7 +424,10 @@ impl<'a, 'i> Uses<'_, 'a, 'i, '_, '_> {
                 continue;
             }
             let q = qualifier(self.svg, n)?;
-            let part = if let Some(&shared) = self.slot_of.get(&n.id()) {
+            let hidden = n.parent().and_then(|p| only.get(&p.id())).is_some_and(|shown| *shown != Some(n.id()));
+            let part = if hidden {
+                Part::Nothing
+            } else if let Some(&shared) = self.slot_of.get(&n.id()) {
                 let style_t = *self.styled.get(&n.id())?;
                 let i = instance_slot(cx, self.style_xml, self.slots, self.inst, shared, style_t, self.warnings);
                 differs |= i != shared;
@@ -430,9 +440,12 @@ impl<'a, 'i> Uses<'_, 'a, 'i, '_, '_> {
                     Part::Nothing
                 } else {
                     differs |= self.differs(cx, n);
-                    Part::Use(self.shown(cx, n))
+                    Part::Use
                 }
             } else {
+                if svg_name(n).is_some_and(|name| name == "switch" || SHAPES.contains(&name)) {
+                    only.insert(n.id(), shown_children(n, self.slot_of).next().map(|c| c.id()));
+                }
                 Part::Element
             };
             // What is in the others is replaced with them, or usvg doesn't read it.
@@ -462,26 +475,30 @@ impl<'a, 'i> Uses<'_, 'a, 'i, '_, '_> {
             self.rebound.insert(around.id());
             return None;
         };
+        // Only what is written counts towards the limit, and what this links to is copied only now: an
+        // element that is not copied leaves no copies of that behind.
+        self.copied = copied;
         let k = self.made;
+        self.made += 1;
         let id = self.copy_id(k);
         let mut edits = vec![];
         for (n, q, part) in parts {
             let id = (n == c).then_some(id.as_str());
             match part {
-                Part::Element | Part::Use(None) => self.start_tag(n, id, &mut edits),
-                Part::Use(Some(Shown::Copy(shown))) => {
-                    self.start_tag(n, id, &mut edits);
-                    edits.extend(self.link(n, shown));
-                }
-                Part::Use(Some(Shown::Text(i))) => edits.push((n.range(), self.text_group(q, cx, n, i, id)?)),
+                Part::Element => self.start_tag(n, id, &mut edits),
+                Part::Use => match self.shown(cx, n) {
+                    None => self.start_tag(n, id, &mut edits),
+                    Some(Shown::Copy(shown)) => {
+                        self.start_tag(n, id, &mut edits);
+                        edits.extend(self.link(n, shown));
+                    }
+                    Some(Shown::Text(i)) => edits.push((n.range(), self.text_group(q, cx, n, i, id)?)),
+                },
                 Part::Text(i) => edits.push((n.range(), self.text(q, n, i)?)),
                 Part::Nothing => edits.push((n.range(), String::new())),
             }
         }
         self.edits.push((at..at, format!("<{q}defs{declared}>{}</{q}defs>", edited(self.svg, range, edits))));
-        // Only what is written counts towards the limit.
-        self.copied = copied;
-        self.made += 1;
         self.slots.has_copies = true;
         Some(k)
     }

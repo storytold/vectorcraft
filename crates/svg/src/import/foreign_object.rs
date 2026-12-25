@@ -16,7 +16,7 @@ use std::str::FromStr;
 use craft_svg::tree::usvg::roxmltree;
 
 use super::SVG_NS;
-use super::budget::{Measure, Shows, is_part, svg_name};
+use super::budget::{Measure, Shows, is_part, svg_name, value};
 use super::convert::href;
 use super::css::{Styles, XNode, top_level_commas};
 use super::depth::MAX_ELEMENT_DEPTH;
@@ -340,19 +340,19 @@ fn imported_child<'a, 'i>(s: XNode<'a, 'i>) -> Option<XNode<'a, 'i>> {
 /// Does `systemLanguage` of `n` allow English, the language usvg has and we assume of a browser?
 fn is_english(n: XNode) -> bool {
     let english = |l: &str| l.trim() == "en" || l.trim().starts_with("en-");
-    n.attribute("systemLanguage").is_none_or(|l| l.split(',').any(english))
+    value(n, "systemLanguage").is_none_or(|l| l.split(',').any(english))
 }
 
 /// Do the conditions on element `n` hold in a browser? SVG 2 has no `requiredFeatures`.
 fn browser_shows(n: XNode) -> bool {
     let known = |e: &str| !e.trim().is_empty() && e.split_whitespace().all(|e| EXTENSIONS.contains(&e));
-    n.attribute("requiredExtensions").is_none_or(known) && is_english(n)
+    value(n, "requiredExtensions").is_none_or(known) && is_english(n)
 }
 
 /// Do the conditions on element `n` hold in usvg?
 pub(super) fn usvg_reads(n: XNode) -> bool {
     let known = |f: &str| f.split(' ').all(|f| f.strip_prefix(FEATURE).is_some_and(|f| FEATURES.contains(&f)));
-    !n.has_attribute("requiredExtensions") && n.attribute("requiredFeatures").is_none_or(known) && is_english(n)
+    value(n, "requiredExtensions").is_none() && value(n, "requiredFeatures").is_none_or(known) && is_english(n)
 }
 
 #[cfg(test)]
