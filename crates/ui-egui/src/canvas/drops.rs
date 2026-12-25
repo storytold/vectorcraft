@@ -459,6 +459,19 @@ pub(crate) fn apply_drop(app: &mut VectorcraftApp, drop: &Dropped) -> Result<(),
         {
             run(app, "pattern.placeArt", json!({"name": pattern, "x": at.x, "y": at.y}))
         }
+        // Swatch rows from the Swatches panel dropped where there is no art stamp
+        // a 20x10mm rectangle per row (see below): more than one row stamps a row
+        // of them. A lone row takes the single path after the pattern arm instead.
+        Payload::Panel(PanelDrag::Paint { rows: Some(rows), .. }) if rows.names.len() > 1 && hit().is_none() && no_art_at(app, at, zoom) => {
+            place_swatch_rects(app, rows, at)
+        }
+        // One swatch row from the Swatches panel dropped where there is no art: a
+        // 20x10mm rectangle of it (a lone pattern swatch is placed by the arm above).
+        Payload::Panel(PanelDrag::Paint { paint, rows: Some(rows), .. })
+            if rows.names.len() == 1 && !matches!(paint, vectorcraft_color::Paint::Pattern { .. }) && hit().is_none() && no_art_at(app, at, zoom) =>
+        {
+            place_swatch_rects(app, rows, at)
+        }
         Payload::Panel(drag @ PanelDrag::Paint { params, paint, rows, .. }) if !params.is_null() => {
             let destination = app.session.active().map(|st| st.uid);
             if rows.as_ref().is_some_and(|rows| !rows.unlinked_process_color && destination.is_some_and(|uid| uid != rows.document))
@@ -513,6 +526,83 @@ pub(crate) fn apply_drop(app: &mut VectorcraftApp, drop: &Dropped) -> Result<(),
         }
         Payload::Panel(_) => Ok(()),
     }
+}
+
+/// A swatch stamp: 20x10mm in document points.
+const SWATCH_STAMP_W: f64 = 20.0 * 72.0 / 25.4;
+/// A swatch stamp: 20x10mm in document points.
+const SWATCH_STAMP_H: f64 = 10.0 * 72.0 / 25.4;
+
+/// Stamps a 20x10mm rectangle per swatch row that still names a paint, edge to
+/// edge in `rows` order and centred on `at`, each filled with its row's paint
+/// and no stroke, all selected in one "Place Swatch Art" undo step. Rows of
+/// this document keep their swatch link (global swatches keep updating them;
+/// plain swatches apply flat, as on art) and rows of another document that is
+/// still open are flattened to the shown color. Rows that name no paint
+/// (groups, deleted swatches, another document's patterns) place nothing, as
+/// does a drop with no rows left.
+fn place_swatch_rects(app: &mut VectorcraftApp, rows: &crate::panel_drag::SwatchRows, at: Point) -> Result<(), String> {
+    let run = |app: &mut VectorcraftApp, id: &str, params: Value| app.run(id, params).map(drop_value).map_err(|e| e.to_string());
+    // Each row resolved live: this document's swatch, or the other document's
+    // when the drag started there and it is still open.
+    let fills: Vec<Value> = {
+        let Some(st) = app.session.active() else { return Ok(()) };
+        let home = st.uid == rows.document;
+        rows.names
+            .iter()
+            .filter_map(|name| {
+                let doc = if home { &st.doc } else { app.session.documents().iter().find(|d| d.uid == rows.document).map(|d| &d.doc)? };
+                let paint = doc.swatch(name).map(|w| w.paint.clone())?;
+                if paint.is_none() {
+                    return None;
+                }
+                if home || name.as_str() == vectorcraft_color::swatch::REGISTRATION {
+                    return Some(json!({"swatch": name}));
+                }
+                match &paint {
+                    vectorcraft_color::Paint::Solid { .. } | vectorcraft_color::Paint::Gradient(_) => {
+                        Some(crate::panel_drag::unlinked_params(&paint).unwrap_or_else(|| crate::panels::paint_params(&paint)))
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    };
+    if fills.is_empty() {
+        return Ok(());
+    }
+    run(app, "edit.undoGroup.begin", json!({"label": "Place Swatch Art"}))?;
+    let cancel = |app: &mut VectorcraftApp| {
+        run(app, "edit.undoGroup.end", json!({"cancel": true})).ok();
+    };
+    let (w, h, n) = (SWATCH_STAMP_W, SWATCH_STAMP_H, fills.len() as f64);
+    let mut ids: Vec<u64> = Vec::new();
+    for (i, mut fill) in fills.into_iter().enumerate() {
+        let placed: Result<u64, String> = (|| {
+            let id = app
+                .run(
+                    "shape.rectangle",
+                    json!({"x": at.x - n * w / 2.0 + i as f64 * w, "y": at.y - h / 2.0, "width": w, "height": h, "select": false}),
+                )
+                .map_err(|e| e.to_string())?["id"]
+                .as_u64()
+                .ok_or_else(|| "shape.rectangle returned no id".to_string())?;
+            fill["ids"] = json!([id]);
+            fill["focus"] = json!(false);
+            run(app, "paint.setFill", fill)?;
+            run(app, "paint.setStroke", json!({"ids": [id], "none": true, "focus": false}))?;
+            Ok(id)
+        })();
+        match placed {
+            Ok(id) => ids.push(id),
+            Err(e) => {
+                cancel(app);
+                return Err(e);
+            }
+        }
+    }
+    run(app, "select.set", json!({"ids": ids}))?;
+    run(app, "edit.undoGroup.end", json!({})).map(|_| ())
 }
 
 /// A command's result is no use to a drop.
