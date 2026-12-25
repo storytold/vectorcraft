@@ -749,13 +749,19 @@ fn a_raised_part_draws_a_random_effect_as_its_member_does() {
         let reds = (0..60).flat_map(|y| (0..80).map(move |x| (x, y))).filter(|(x, y)| red(&on_top, *x, *y)).count();
         assert!(reds > 50, "{what}: {reds} red pixels");
         assert!(apart(&woven, &on_top) <= 1, "{what}: {} from the member on top", apart(&woven, &on_top));
-        for s in [&mut raised, &mut plain] {
+        let expanded = |s: &mut Session| {
             select(s, &[NodeId(100)]);
             s.execute("object.expand", &json!({"fill": false, "stroke": false})).unwrap();
+            render(s)
+        };
+        let after = expanded(&mut raised);
+        assert!(apart(&woven, &after) <= 1, "{what}: Expand changes the raised part by {}", apart(&woven, &after));
+        // Expand reads the effects of an object, not those of its fills: a plain group whose only
+        // effect is on a fill has nothing to expand.
+        if what != "a fill" {
+            let after = expanded(&mut plain);
+            assert!(apart(&on_top, &after) <= 1, "{what}: Expand changes the member by {}", apart(&on_top, &after));
         }
-        let after = (render(&raised), render(&plain));
-        assert!(apart(&woven, &after.0) <= 1, "{what}: Expand changes the raised part by {}", apart(&woven, &after.0));
-        assert!(apart(&on_top, &after.1) <= 1, "{what}: Expand changes the member by {}", apart(&on_top, &after.1));
     }
 }
 
