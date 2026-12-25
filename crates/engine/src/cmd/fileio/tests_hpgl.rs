@@ -1841,6 +1841,53 @@ fn a_placed_document_s_pens_are_those_of_its_file_s_art() {
     assert!(plot.contains("SP1;") && plot.contains("PD"), "{plot}");
 }
 
+/// A stroke with a clear gradient plots when its brush has art of its own. In a placed file, that
+/// is the brush of the file, whatever the document's brush of the same name is.
+#[test]
+fn a_placed_file_s_stroke_plots_by_the_brush_of_its_file() {
+    use crate::tests_links::{Folder, session, write};
+    use vectorcraft_brush::{Brush, BrushKind, Calligraphic, Scatter};
+    use vectorcraft_color::{GradientPaint, Paint};
+    use vectorcraft_doc::{Appearance, Document, Node};
+
+    let dir = Folder::new("hpgl-placed-brush");
+    let dots = || Brush { name: "Trim".into(), kind: BrushKind::Scatter(Scatter::default()) };
+    let nib = || Brush { name: "Trim".into(), kind: BrushKind::Calligraphic(Calligraphic::default()) };
+    let source = |name: &str, brush: Brush| {
+        let src = dir.file(name);
+        let mut d = Document::new(100.0, 60.0);
+        vectorcraft_brush::store(&mut d, &[brush]);
+        let mut clear = GradientPaint::new(Default::default());
+        clear.gradient.stops.iter_mut().for_each(|s| s.opacity = 0.0);
+        let mut look = Appearance::basic(Paint::None, Paint::Gradient(Box::new(clear)), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Trim".into());
+        let line = Node::path(d.alloc_id(), craft_geom::shapes::line((10.0, 30.0).into(), (90.0, 30.0).into()), look);
+        d.insert(Some(d.layers[0].id), 0, line).unwrap();
+        write(&src, &vectorcraft_format::save_file(&d));
+        src
+    };
+    let (dotted, inked) = (source("dots.vectorcraft", dots()), source("nib.vectorcraft", nib()));
+    for (case, src, own, plotted) in [
+        ("dots in the file, a nib in the document", &dotted, vec![nib()], true),
+        ("dots in the file, no such brush in the document", &dotted, vec![], true),
+        ("a nib in the file, dots in the document", &inked, vec![dots()], false),
+    ] {
+        for moved in [false, true] {
+            let mut s = session();
+            let id = s.execute("file.place", &json!({"path": src, "at": [200, 150]})).unwrap()["ids"][0].clone();
+            vectorcraft_brush::store(std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc), &own);
+            if moved {
+                let params = json!({"moveH": 10});
+                s.execute("effect.apply", &json!({"ids": [id], "item": null, "effect": "distort.transform", "params": params})).unwrap();
+            }
+            let pens = hpgl::automatic_pens(&s.doc().unwrap().doc, &json!({})).unwrap();
+            assert_eq!(pens.len(), usize::from(plotted), "{case}, moved: {moved}: {pens:?}");
+            let plot = String::from_utf8(bytes(&s.execute("document.export", &json!({"format": "hpgl"})).unwrap())).unwrap();
+            assert_eq!(plot.matches("PD").count(), usize::from(plotted), "{case}, moved: {moved}: {plot}");
+        }
+    }
+}
+
 /// `insideFirst` draws the square inside the other one first, though it was made last.
 #[test]
 fn inside_first_draws_the_inner_square_first() {
