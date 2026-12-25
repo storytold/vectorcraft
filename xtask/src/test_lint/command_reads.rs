@@ -31,8 +31,8 @@ use super::flow::{Span, arguments, callables, path_start, plain_let, type_name, 
 use super::shared_process::type_head;
 use super::{
     File, Lines, Rule, allows, angle_end, blank, bound_at, calls_at, cfg_requires_test, closure_param_patterns, closure_params_end, command_params,
-    contains, find, in_regions, is_assignment, is_ident, is_scanned, is_test_file, mask, matching, parallel, read_all, skip_ws, split_args,
-    statement_start, test_regions, tests_in, words,
+    contains, enclosing_block, find, in_regions, is_assignment, is_ident, is_scanned, is_test_file, mask, matching, parallel, read_all, skip_ws,
+    split_args, statement_start, test_regions, tests_in, words,
 };
 
 const ENGINE: &str = "crates/engine/src/";
@@ -101,6 +101,33 @@ type Next = (usize, usize, Given, bool);
 /// The reads of a command: where each key is written, the key, and whether only a saved step reads it.
 type Reads = HashSet<(Site, String, bool)>;
 
+/// What an import names. Each item of `use {serde_json::Value, super::b};` has a path of its own and counts
+/// as an import of its own.
+#[derive(Clone, Copy)]
+struct Import {
+    /// Its path, without the `use`.
+    path: Span,
+    /// The block that gets its names, or the whole file.
+    scope: Span,
+    /// Whether it has no `cfg`, and so is in every build.
+    always: bool,
+}
+
+impl Import {
+    /// Whether the code at `at` gets its names. `None` is a place that is not known, which can get them.
+    fn reaches(&self, at: Option<usize>) -> bool {
+        at.is_none_or(|at| self.scope.0 <= at && at <= self.scope.1)
+    }
+}
+
+/// The imports of a file outside its test code.
+struct Imports {
+    /// From the engine.
+    own: Vec<Import>,
+    /// From elsewhere.
+    others: Vec<Import>,
+}
+
 struct Engine {
     codes: Vec<Code>,
     /// [`Code::m`] without test code, imports and macros that [`command_specs`] writes out.
@@ -111,8 +138,8 @@ struct Engine {
     modules: HashSet<String>,
     /// The names that imports from the engine give with `as`.
     aliases: HashSet<String>,
-    /// What each file imports ([`import_paths`]) outside its test code: from the engine, and from elsewhere.
-    imports: Vec<(Vec<Span>, Vec<Span>)>,
+    /// The imports of each file.
+    imports: Vec<Imports>,
     /// The imports of each file from other crates.
     foreign: Vec<Vec<Span>>,
     /// The names of the constants of each file.
@@ -241,21 +268,21 @@ impl Engine {
         codes.extend(more.map(|(path, src)| Code { path: path.clone(), used_at: None, src: src.clone(), m: mask(src) }));
         let read = |code: &Code| {
             let tests = test_code(code);
-            let imports: Vec<Span> = import_paths(&code.m).into_iter().filter(|&(from, _)| !in_regions(&tests, from)).collect();
+            let imports: Vec<Import> = import_paths(&code.m).into_iter().filter(|import| !in_regions(&tests, import.path.0)).collect();
             (shipped(code, &tests), imports)
         };
-        let (shipped, imported): (Vec<Vec<u8>>, Vec<Vec<Span>>) = parallel::map(&codes, read).into_iter().unzip();
+        let (shipped, imported): (Vec<Vec<u8>>, Vec<Vec<Import>>) = parallel::map(&codes, read).into_iter().unzip();
         let modules: HashSet<String> =
             codes.iter().flat_map(|code| modules(&code.m).into_iter().chain([module_name(&code.path).to_owned()])).collect();
-        let split = |(code, all): (&Code, &Vec<Span>)| {
+        let split = |(code, all): (&Code, &Vec<Import>)| {
             let (own, others): (Vec<usize>, Vec<usize>) = (0..all.len()).partition(|&i| starts_in_engine(&code.m, all, i, &modules, &mut vec![]));
-            let spans = |of: Vec<usize>| -> Vec<Span> { of.into_iter().map(|i| all[i]).collect() };
-            (spans(own), spans(others))
+            let pick = |of: Vec<usize>| -> Vec<Import> { of.into_iter().map(|i| all[i]).collect() };
+            Imports { own: pick(own), others: pick(others) }
         };
-        let imports_of: Vec<(Vec<Span>, Vec<Span>)> = codes.iter().zip(&imported).map(split).collect();
+        let imports_of: Vec<Imports> = codes.iter().zip(&imported).map(split).collect();
         let mut aliases = HashSet::<String>::new();
-        for (code, (own, _)) in codes.iter().zip(&imports_of) {
-            aliases.extend(own.iter().flat_map(|&span| new_names(&code.m, span)));
+        for (code, imports) in codes.iter().zip(&imports_of) {
+            aliases.extend(imports.own.iter().flat_map(|import| new_names(&code.m, import.path)));
         }
         let functions: Vec<Function> = (0..codes.len()).filter(|&i| codes[i].used_at.is_none()).flat_map(|i| functions(i, &shipped[i])).collect();
         let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
@@ -274,7 +301,10 @@ impl Engine {
         let common = common.into_iter().filter_map(|(name, text)| Some((name, text?))).collect();
         let (followed, callers, uses) = (HashSet::new(), HashMap::new(), HashMap::new());
         let is_foreign = |m: &[u8], span: Span| !matches!(&*import_root(m, span), "super" | "crate" | "self");
-        let foreign = codes.iter().map(|code| import_paths(&code.m).into_iter().filter(|&span| is_foreign(&code.m, span)).collect()).collect();
+        let foreign_of = |code: &Code| -> Vec<Span> {
+            import_paths(&code.m).into_iter().map(|import| import.path).filter(|&span| is_foreign(&code.m, span)).collect()
+        };
+        let foreign = codes.iter().map(foreign_of).collect();
         Engine {
             codes,
             shipped,
@@ -318,64 +348,90 @@ impl Engine {
         if nearer.is_empty() { all } else { nearer }
     }
 
-    /// The function that the path `path` in `code` names. `None` when it can name several, or something
-    /// that is not a function of the engine.
-    fn only(&self, path: &str, code: usize) -> Option<usize> {
+    /// The function that the path `path` at `at` in `code` names. `None` when it can name several, or
+    /// something that is not a function of the engine.
+    fn only(&self, path: &str, code: usize, at: usize) -> Option<usize> {
         let named = self.named(path, Some(code));
-        (named.len() == 1 && self.is_of_engine(path, named[0], code)).then(|| named[0])
+        (named.len() == 1 && self.is_of_engine(path, named[0], code, at)).then(|| named[0])
     }
 
-    /// Whether the first name of `path` in `code` is one of the engine, so that the path can lead to
-    /// `function`: `serde_json::to_value` is not the engine's `to_value`.
-    fn is_of_engine(&self, path: &str, function: usize, code: usize) -> bool {
+    /// Whether the first name of `path` at `at` in `code` is one of the engine, so that the path can lead
+    /// to `function`: `serde_json::to_value` is not the engine's `to_value`.
+    fn is_of_engine(&self, path: &str, function: usize, code: usize, at: usize) -> bool {
         let root = path.split("::").next().unwrap_or_default();
-        let file = self.codes[code].path.as_str();
-        let is_module = root != path && !root.starts_with(char::is_uppercase);
-        let here = !is_module && self.codes[self.functions[function].code].path == file;
-        if here || matches!(root, "crate" | "super" | "self" | "Self") {
+        if matches!(root, "crate" | "super" | "self" | "Self") {
             return true;
         }
-        let Some((m, (own, foreign))) = self.imports_of(code) else { return false };
-        let gives = |imports: &[Span]| imports.iter().any(|&(from, to)| !words(m, root.as_bytes(), from, to).is_empty());
+        let Some((m, imports)) = self.imports_of(code) else { return false };
         // `::serde_json::to_value` starts at another crate.
         if root.is_empty() {
             return false;
         }
-        let given = gives(own);
-        if given || gives(foreign) {
-            return given;
+        let at = self.place(code, at);
+        let is_module = root != path && !root.starts_with(char::is_uppercase);
+        let Function { code: its_code, span: (its_start, _), .. } = self.functions[function];
+        // `use serde_json::to_value;` in a function comes before the `to_value` of the file around it.
+        let hides =
+            |import: &Import| at.is_some() && import.always && import.reaches(at) && !import.reaches(Some(its_start)) && gives_first(m, import, path);
+        if !is_module && self.codes[its_code].path == self.codes[code].path && !imports.others.iter().any(hides) {
+            return true;
         }
-        if is_module { self.modules.contains(root) } else { own.iter().any(|&span| gives_items(m, span)) }
+        // Where the innermost block that imports the name starts. An import in a block comes before those
+        // around it.
+        let nearest = |of: &[Import]| {
+            let giving = of.iter().filter(|import| import.reaches(at) && gives_first(m, import, path));
+            giving.map(|import| at.map_or(0, |_| import.scope.0)).max()
+        };
+        let (own, other) = (nearest(&imports.own), nearest(&imports.others));
+        if own.is_some() || other.is_some() {
+            return own >= other;
+        }
+        if is_module { self.modules.contains(root) } else { imports.own.iter().any(|import| import.reaches(at) && gives_items(m, import.path)) }
     }
 
     /// The masked source of the file of `code`, and its imports. The code a macro stands for has those of
     /// its file.
-    fn imports_of(&self, code: usize) -> Option<(&[u8], &(Vec<Span>, Vec<Span>))> {
+    fn imports_of(&self, code: usize) -> Option<(&[u8], &Imports)> {
         let file = &self.codes[code].path;
         let of_file = self.codes.iter().position(|code| code.used_at.is_none() && code.path == *file)?;
         Some((self.codes[of_file].m.as_slice(), &self.imports[of_file]))
     }
 
-    /// Whether `path` in `code` can lead to the engine by a name that another file gives a module:
-    /// `use super::*; use helper::size;`, where the parent has `use b as helper;`.
-    fn can_be_renamed(&self, path: &str, code: usize) -> bool {
-        let Some((m, (own, others))) = self.imports_of(code) else { return false };
-        if !own.iter().any(|&span| gives_items(m, span)) {
-            return false;
-        }
-        let renamed = |span: Span| self.aliases.contains(&import_root(m, span));
-        let (root, rest) = path.split_once("::").map_or((path, None), |(root, rest)| (root, Some(rest)));
-        let given: Vec<Span> = others.iter().copied().filter(|&span| gives_name(m, span, root)).collect();
-        if given.iter().copied().any(renamed) {
+    /// Where `at` in `code` is in its file. The code a macro stands for has no place there.
+    fn place(&self, code: usize, at: usize) -> Option<usize> {
+        self.codes[code].used_at.is_none().then_some(at)
+    }
+
+    /// Whether `path` at `at` in `code` can still lead to `function` when [`Engine::is_of_engine`] does not
+    /// find that it does. An import from the engine can be next to one for some builds only, or start at a
+    /// name that another file gives a module: `use super::*; use helper::size;`, where the parent has
+    /// `use b as helper;`.
+    fn can_be_of_engine(&self, path: &str, function: usize, code: usize, at: usize) -> bool {
+        let Some((m, imports)) = self.imports_of(code) else { return false };
+        let at = self.place(code, at);
+        let root = path.split("::").next().unwrap_or_default();
+        let own = imports.own.iter().filter(|import| import.reaches(at));
+        let others = imports.others.iter().filter(|import| import.reaches(at));
+        let gets_items = own.clone().any(|import| gives_items(m, import.path));
+        let renamed = |import: &&Import| gets_items && self.aliases.contains(&import_root(m, import.path));
+        // `use serde_json::to_value;` gives the name before a `use helper::*;` next to it can, and before
+        // any import of a block around its own.
+        let hidden = |block: usize, all: bool| {
+            others.clone().any(|other| {
+                let nearer = other.scope.0 > block || (all && other.scope.0 == block);
+                nearer && other.always && (at.is_some() || other.scope.0 == 0) && gives_first(m, other, path)
+            })
+        };
+        let here = root == path && self.codes[self.functions[function].code].path == self.codes[code].path;
+        if here && !hidden(0, false) {
             return true;
         }
-        // `use serde_json::to_value;` gives the name before a `use helper::*;` next to it can. One in a
-        // function gives it only there, and a `use helper::*;` in a function comes before both.
-        let named = given.iter().any(|&span| is_for_whole_file(m, span));
-        match rest {
-            Some(_) => !named && self.aliases.contains(root),
-            None => others.iter().any(|&span| gives_items(m, span) && renamed(span) && !(named && is_for_whole_file(m, span))),
-        }
+        // The first name of a longer path is one of a module.
+        let can_be_item = root == path || self.modules.contains(root) || self.aliases.contains(root);
+        others.clone().filter(renamed).chain(own).any(|import| {
+            let block = import.scope.0;
+            (gives_first(m, import, path) && !hidden(block, false)) || (can_be_item && gives_items(m, import.path) && !hidden(block, true))
+        })
     }
 
     /// The keys that the code of a command reads, with where each is written.
@@ -393,7 +449,7 @@ impl Engine {
             self.step(&uses, None, (&Given::new(), false), &mut found, &mut next);
         } else {
             let path = self.codes[spec.code].src[from..to].to_owned();
-            let Some(run) = self.only(&path, spec.code).filter(|&run| self.functions[run].params.len() > 1) else { return found };
+            let Some(run) = self.only(&path, spec.code, from).filter(|&run| self.functions[run].params.len() > 1) else { return found };
             let name = to - path.rsplit("::").next().unwrap_or_default().len();
             self.followed.insert((spec.code, name));
             self.callers.entry(run).or_default().insert(None);
@@ -490,7 +546,7 @@ impl Engine {
             });
             let Some(param) = passed else { continue };
             let path = String::from_utf8_lossy(&m[path_start(m, at)..at + callee.len()]).into_owned();
-            let Some(callee) = self.only(&path, code) else { continue };
+            let Some(callee) = self.only(&path, code, at) else { continue };
             let f = &self.functions[callee];
             if f.params.len() != args.len() || !f.values[param] {
                 continue;
@@ -549,8 +605,9 @@ impl Engine {
                 let given = used_at.is_some() || can_be_of_another_file(all, &imports, &path);
                 let here = |i: usize| self.codes[self.functions[i].code].path == *file;
                 // The engine can give a type of another crate functions of its own, in an `impl` of a trait.
-                let reaches =
-                    |i: usize| path.starts_with(char::is_uppercase) || self.is_of_engine(&path, i, code) || self.can_be_renamed(&path, code);
+                let reaches = |i: usize| {
+                    path.starts_with(char::is_uppercase) || self.is_of_engine(&path, i, code, at) || self.can_be_of_engine(&path, i, code, at)
+                };
                 open.extend(functions.iter().copied().filter(|&i| named.contains(&i) && (given || here(i)) && reaches(i)));
             }
         }
@@ -689,7 +746,8 @@ fn test_code(code: &Code) -> Vec<Span> {
     let start = |from: usize| m[..from].iter().rposition(|&c| c == b'#').filter(|_| m[from..].starts_with(b"cfg")).unwrap_or(from);
     // `#[cfg(test)] use super::draw;` has no block, and is in none of the regions.
     let import = |(from, to): Span| {
-        let only_test = |&(open, close): &Span| cfg_requires_test(&m[open + 1..close]);
+        // In `#[cfg_attr(windows, cfg(test))]` the `cfg` counts for some builds only.
+        let only_test = |&(open, close): &Span| is_attribute(m, open) && cfg_requires_test(&m[open + 1..close]);
         import_cfgs(m, from).iter().any(only_test).then(|| (item_start(m, from), to))
     };
     let imports = if code.used_at.is_none() { imports(m) } else { vec![] };
@@ -716,10 +774,19 @@ fn imports(m: &[u8]) -> Vec<Span> {
     words(m, b"use", 0, m.len()).into_iter().filter_map(import).collect()
 }
 
-/// What the imports of a file name, each without its `use`. Each item of `use {serde_json::Value, super::b};`
-/// has a path of its own and counts as an import of its own.
-fn import_paths(m: &[u8]) -> Vec<Span> {
-    imports(m).into_iter().flat_map(|(from, to)| items(m, (from + "use".len(), to))).collect()
+/// What the imports of a file name. A `use super::*;` in a `mod a { … }` of the file is left out: it gives the
+/// names of the file, whose imports reach the code in the module here anyway.
+fn import_paths(m: &[u8]) -> Vec<Import> {
+    let read = |(from, to): Span| {
+        let around = enclosing_block(m, from);
+        let block = around.and_then(|(open, _)| Some((open, matching(m, open)?)));
+        let (scope, always) = (block.unwrap_or((0, m.len())), import_cfgs(m, from).is_empty());
+        let in_module = around.is_some_and(|(open, start)| !words(m, b"mod", start, open).is_empty());
+        let of_file = move |&(from, to): &Span| in_module && m[from..to].iter().filter(|c| !c.is_ascii_whitespace()).eq(b"super::*");
+        let paths = items(m, (from + "use".len(), to)).into_iter().filter(move |path| !of_file(path));
+        paths.map(move |path| Import { path, scope, always })
+    };
+    imports(m).into_iter().flat_map(read).collect()
 }
 
 /// The items of the import `from..to` when it is a list, or the import itself.
@@ -734,7 +801,7 @@ fn item_start(m: &[u8], from: usize) -> usize {
     m[..from].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |end| end + 1)
 }
 
-/// The brackets of each `cfg(…)` of the import whose `use` is at `from`.
+/// The brackets of each `cfg(…)` of the import whose `use` is at `from`, also of one in a `cfg_attr`.
 fn import_cfgs(m: &[u8], from: usize) -> Vec<Span> {
     let brackets = |at: usize| {
         let open = skip_ws(m, at + "cfg".len());
@@ -743,11 +810,10 @@ fn import_cfgs(m: &[u8], from: usize) -> Vec<Span> {
     words(m, b"cfg", item_start(m, from), from).into_iter().filter_map(brackets).collect()
 }
 
-/// Whether an import is in no function and no module inside the file, and in every build.
-fn is_for_whole_file(m: &[u8], (from, _): Span) -> bool {
-    let count = |bracket: u8, to: usize| m[..to].iter().filter(|&&c| c == bracket).count();
-    let around = imports(m).into_iter().find(|&(start, end)| start <= from && from <= end);
-    around.is_some_and(|(start, _)| count(b'{', start) == count(b'}', start) && import_cfgs(m, start).is_empty())
+/// Whether the `cfg(…)` with its bracket at `open` is an attribute itself: `#[cfg(…)]`.
+fn is_attribute(m: &[u8], open: usize) -> bool {
+    let head = m[..open].trim_ascii_end().strip_suffix(b"cfg").and_then(|head| head.trim_ascii_end().strip_suffix(b"["));
+    head.is_some_and(|head| head.trim_ascii_end().ends_with(b"#"))
 }
 
 /// The first name of the path of an import. Empty for `use ::serde_json::Value`.
@@ -759,13 +825,13 @@ fn import_root(m: &[u8], (from, _): Span) -> String {
 /// Whether the import `at` of the imports `all` of a file starts at a module of the engine. Another import
 /// can give the first name of its path: `use super::size as other; use other::read;`. `modules` are the
 /// names of the engine's modules, and `seen` the imports that led here.
-fn starts_in_engine(m: &[u8], all: &[Span], at: usize, modules: &HashSet<String>, seen: &mut Vec<usize>) -> bool {
-    let root = import_root(m, all[at]);
+fn starts_in_engine(m: &[u8], all: &[Import], at: usize, modules: &HashSet<String>, seen: &mut Vec<usize>) -> bool {
+    let root = import_root(m, all[at].path);
     if matches!(&*root, "crate" | "super" | "self") || modules.contains(&root) {
         return true;
     }
     seen.push(at);
-    !root.is_empty() && (0..all.len()).any(|i| !seen.contains(&i) && gives_name(m, all[i], &root) && starts_in_engine(m, all, i, modules, seen))
+    !root.is_empty() && (0..all.len()).any(|i| !seen.contains(&i) && gives_name(m, all[i].path, &root) && starts_in_engine(m, all, i, modules, seen))
 }
 
 /// Whether an import gives its file all items of a module: `use super::*;`, but not `use Kind::*;`, which
@@ -789,6 +855,30 @@ fn gives_name(m: &[u8], (from, to): Span, name: &str) -> bool {
         let itself = list.map(|open| skip_ws(m, open + 1)).filter(|&first| words(m, b"self", first, to).first() == Some(&first));
         ends(next) || itself.is_some_and(|first| ends(first + "self".len()))
     })
+}
+
+/// Whether an import gives the first name of `path`. For a name alone it has to give a function: a module or
+/// a macro can have the same name, as in `use vectorcraft_render::size; size::reset(); size(p);`.
+fn gives_first(m: &[u8], import: &Import, path: &str) -> bool {
+    let name = path.split("::").next().unwrap_or_default();
+    let given = gives_name(m, import.path, name);
+    if !given || name != path {
+        return given;
+    }
+    let imports = imports(m);
+    // `use a::{size::b, c};` has a `size::` that is not the name imported here.
+    let is_part = |at: usize| {
+        let around = imports.iter().find(|&&(from, to)| from <= at && at <= to);
+        m[..at].trim_ascii_end().ends_with(b"::") || around.is_some_and(|&(from, _)| skip_ws(m, from + "use".len()) != at)
+    };
+    let is_no_function = |at: usize| {
+        let next = skip_ws(m, at + name.len());
+        let is_macro = m.get(next) == Some(&b'!') && m.get(next + 1) != Some(&b'=');
+        // `size::<f64>(v)` calls a function.
+        let is_module = m[next..].starts_with(b"::") && m.get(skip_ws(m, next + 2)) != Some(&b'<');
+        (is_macro || is_module) && !is_part(at)
+    };
+    !words(m, name.as_bytes(), import.scope.0, import.scope.1).into_iter().any(is_no_function)
 }
 
 /// The names that an import gives with `as`.
@@ -939,6 +1029,8 @@ mod tests {
             ("use super::*;\nuse serde_json::{Value, to_value};", "to_value(p)"),
             ("use vectorcraft_doc::size;", "size::to_value(p)"),
             ("use vectorcraft_doc::Size;", "Size::read(p)"),
+            // Whether the module has the function is not told.
+            ("use serde_json::to_value;", "use super::color::*; to_value(p)"),
             // A closure, and an import of the test code only.
             ("", "let to_value = |p: &Value| s.put(p); to_value(p)"),
             ("#[cfg(test)]\nmod tests {\n    use super::*;\n}", "let to_value = |p: &Value| s.put(p); to_value(p)"),
@@ -955,11 +1047,30 @@ mod tests {
             ("mod size;\nuse size::to_value;", "to_value(p)"),
             ("use super::*;", "to_value(p)"),
             ("use super::size::Size;", "Size::read(p)"),
+            // An import from a module gives other names than the one of the module.
+            ("use super::size;", "use vectorcraft_doc::size::Kind; size::to_value(p)"),
         ] {
             assert_eq!(read(imports, call), ["height"], "{imports} {call}");
         }
         let own = "fn set(s: &mut Session, p: &Value) { serde_json::to_value(p); }\nfn to_value(p: &Value) { p.get(\"height\"); }";
         assert!(keys(SET, own).is_empty(), "the function of the file is not the one of the crate");
+        let own = "fn set(s: &mut Session, p: &Value) { use serde_json::to_value; to_value(p); }\nfn to_value(p: &Value) { p.get(\"height\"); }";
+        assert!(keys(SET, own).is_empty(), "the import in the function comes before the function of the file");
+        let own = "fn set(s: &mut Session, p: &Value) { to_value(p); }\nfn to_value(p: &Value) { p.get(\"height\"); }\nfn other() { use serde_json::to_value; }";
+        assert_eq!(keys(SET, own), ["height"], "the import is in another function");
+        let own = |call: &str| {
+            format!(
+                "fn set(s: &mut Session, p: &Value) {{ size(p); }}\nfn size(p: &Value) {{ p.get(\"height\"); }}\nfn draw() {{ use vectorcraft_render::size; {call}size(&json!({{\"height\": 1}})); }}"
+            )
+        };
+        assert_eq!(keys(SET, &own("")), ["height"], "the import gives the function");
+        assert_eq!(keys(SET, &own("size::<f64>(1.0); ")), ["height"], "a function can have types");
+        for call in ["size::reset(); ", "size!(1); "] {
+            assert!(keys(SET, &own(call)).is_empty(), "the import gives no function, and the call is to the one of the file: {call}");
+        }
+        let own =
+            "fn set(s: &mut Session, p: &Value) { use vectorcraft_render::size; size::reset(); size(p); }\nfn size(p: &Value) { p.get(\"height\"); }";
+        assert_eq!(keys(SET, own), ["height"], "the import gives a module");
     }
 
     #[test]
@@ -1050,6 +1161,11 @@ mod tests {
             // An import for some builds only, and one that comes before those of the file.
             (renamed, "use super::*;\n#[cfg(windows)]\nuse serde_json::size;\n#[cfg(not(windows))]\nuse helper::*;", "size"),
             (renamed, "use super::*;\nuse serde_json::size;\nfn other(v: &Value) { use helper::*; size(v); }", "size"),
+            ("mod b;", "use super::b::*;\nfn other(v: &Value) { use serde_json::size; size(v); }", "size"),
+            ("mod b;", "use super::b::*;\n#[cfg(windows)]\nuse serde_json::size;", "size"),
+            ("mod b;", "use serde_json::size;", "use super::b::*; size"),
+            // The `cfg` counts for the builds of the `cfg_attr` only.
+            ("mod b;", "#[cfg_attr(any(), cfg(test))]\nuse super::b::size;", "size"),
             ("mod b;\nuse crate::cmd as up;\nuse b as helper;", "use super::*;\nuse up::helper;", "helper::size"),
             // Each item of a list has a path of its own.
             ("mod b;", "use {super::b as helper};\nuse helper::*;", "size"),
@@ -1067,6 +1183,16 @@ mod tests {
             // An import of the name comes before one of all items.
             (renamed, "use super::*;\nuse helper::*;\nuse serde_json::size;", "size"),
             ("mod b;", "use {super::b, serde_json::size};", "size"),
+            // An import in the function that has the call comes before those of the file, and one in another
+            // function gives nothing.
+            (renamed, "use super::*;\nuse helper::*;", "use serde_json::size; size"),
+            (renamed, "use super::*;\nuse helper::size;", "use serde_json::size; size"),
+            ("mod b;", "use super::b::size;", "use serde_json::size; size"),
+            ("mod b;", "use serde_json::size;\nfn other() { use super::b::size; }", "size"),
+            // The `size::` is one of another path.
+            ("mod b;", "use super::b::*;\nuse serde_json::size;\nuse vectorcraft_doc::{size::Kind, Node};", "size"),
+            // The module gets the names of the file.
+            ("mod b;", "use serde_json::size;\nmod needs {\n    use super::*;\n    fn draw(v: &Value) { size(v); }\n}", "size"),
             // The variants of an enum are no functions.
             ("mod b;", "use super::Kind;\nuse Kind::*;", "size"),
         ] {
