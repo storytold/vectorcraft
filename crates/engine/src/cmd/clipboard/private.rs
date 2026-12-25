@@ -13,7 +13,7 @@ use std::sync::Arc;
 use craft_geom::Rect;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use vectorcraft_doc::{Artboard, CanvasKind, Guide, NodeId, TypeFragment, Unit};
+use vectorcraft_doc::{Artboard, CanvasKind, ColorMode, Guide, NodeId, TypeFragment, Unit};
 
 #[cfg(feature = "craft-objects")]
 use craft_objects::Report;
@@ -53,6 +53,9 @@ struct Side {
     guides: Vec<Guide>,
     set_densities: BTreeMap<NodeId, Value>,
     source_profiles: Option<[String; 2]>,
+    /// None in a copy from a version that did not write it.
+    #[serde(default)]
+    source_mode: Option<ColorMode>,
     colors_converted: bool,
     units: Unit,
     type_range: Option<TypeFragment>,
@@ -119,6 +122,7 @@ impl Clipboard {
             guides: self.guides.clone(),
             set_densities: self.set_densities.clone(),
             source_profiles: self.source_profiles.clone(),
+            source_mode: self.source_mode,
             colors_converted: self.colors_converted,
             units: self.units,
             type_range: self.type_range.as_deref().cloned(),
@@ -192,6 +196,7 @@ impl Clipboard {
             guides: side.guides,
             set_densities: side.set_densities,
             source_profiles: side.source_profiles,
+            source_mode: side.source_mode,
             colors_converted: side.colors_converted,
             units: side.units,
             dont_fill_open_paths: d.setup.dont_fill_open_paths,

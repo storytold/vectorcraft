@@ -4519,6 +4519,14 @@ lists of numbers and nulls; `graph.setData` also refuses a `transpose` or `switc
 `graph.create` a `type` that is not a string or a `width` or `height` that is not a number. A null is read as a key
 left out.
 
+What a graph draws in its default colors (series, axis lines, tick marks, rings, labels, the outlines of Filled Lines
+bands, drop shadows and the white lines and labels of pies and stacked series) follows the document's color mode when
+the graph is drawn: RGB black, grays and white in an RGB document, and black ink alone, with no cyan, magenta or yellow,
+in a CMYK one. The grays are VectorCraft's own. `file.documentColorMode` converts a graph's colors like other art, and
+the graph takes the defaults of the new mode when it is next drawn again. So do labels that keep a size and lines and
+series that keep a weight, where the color they start with counts as the default also when it was set. Other colors the
+graph keeps are converted and stay.
+
 The transform, Align, Object Properties and Live Shape Properties commands refuse a string, a number or another value
 that is not true or false with `` `strokes` must be true or false ``, naming the key, and leave the document and its
 undo history as they were: the options `copy`, `strokes`, `corners`, `patterns`, `objects`, `typeAreas` and `drawn` in

@@ -27,6 +27,7 @@ use vectorcraft_render::proof;
 #[cfg(not(target_arch = "wasm32"))]
 use super::EngineError;
 use super::dimension::cmyk_ink;
+use super::graph::{each_kept_paint, kept_defaults_in_rgb};
 use super::{CommandSpec, Result, Session, always, bad, cmd, color_value, has_doc, switch_or, targets, text_param};
 
 pub mod proof_file;
@@ -1103,9 +1104,15 @@ pub(crate) fn convert_art_and_style_colors(d: &mut vectorcraft_doc::Document, co
 /// swatches, symbols, patterns and brushes placement brings along, `place::adopt`), with their
 /// RGB colors in CMYK when `d`, the document they go into, is in CMYK mode, as a paste brings them
 /// ([`paste_profiles`]). A tint of a global swatch is the converted swatch's color at its tint.
-/// Nothing changes in an RGB `d`. The layers of `src` are left as they are.
+/// In an RGB `d` only the default colors that graphs from a CMYK `src` keep change, to RGB. The
+/// layers of `src` are left as they are.
 pub(crate) fn place_colors(d: &vectorcraft_doc::Document, src: &mut vectorcraft_doc::Document, nodes: &mut [vectorcraft_doc::Node]) {
-    let Some(store) = super::paint::StoreIn::document(d) else { return };
+    let Some(store) = super::paint::StoreIn::document(d) else {
+        if src.color_mode == ColorMode::Cmyk {
+            nodes.iter_mut().for_each(kept_defaults_in_rgb);
+        }
+        return;
+    };
     let conv = |c: &Color| super::paint::stored_color(Some(&store), *c);
     let original_brushes = vectorcraft_brush::library(src);
     let layers = std::mem::take(&mut src.layers);
@@ -1523,33 +1530,20 @@ fn map_effect_colors(a: &mut vectorcraft_doc::Appearance, f: &mut dyn FnMut(&Col
 }
 
 /// `f` applied to the series paints, the label styles and the line rows that graph `g` keeps, which
-/// its marks, labels and lines take each time it is drawn again.
+/// its marks, labels and lines take each time it is drawn again. A default color kept with a size, a
+/// weight or an opacity becomes the default of the color mode that `f` converts it to.
 fn map_graph_colors(g: &mut vectorcraft_doc::GraphSpec, f: &mut dyn FnMut(&Color, proof::Link) -> Color) {
-    for p in g.series_paints.iter_mut() {
-        for paint in [&mut p.fill, &mut p.stroke].into_iter().flatten() {
-            map_paint_colors(paint, f);
+    // A legend fill of the labels' own stays theirs when `f` makes it black. The default black legend fill stays the
+    // default, so the labels on dark pie wedges are still drawn white.
+    g.label_styles.mark_own_legend_fill();
+    each_kept_paint(g, &mut |paint, defaults| match defaults.and_then(|d| Some((d, d.shown(paint)?))) {
+        Some((d, shown)) => {
+            if let Some(color) = d.like(&f(&shown, None)) {
+                *paint = Paint::solid(color);
+            }
         }
-    }
-    let styles = &mut g.label_styles;
-    // A legend fill of the labels' own stays theirs when `f` makes it black. The default black legend fill stays black,
-    // so the labels on dark pie wedges are still drawn white.
-    styles.mark_own_legend_fill();
-    let own = styles.legend_fill_is_own();
-    for (st, fill) in [(&mut styles.values, true), (&mut styles.categories, true), (&mut styles.legend, own)] {
-        let Some(st) = st else { continue };
-        if fill {
-            map_paint_colors(&mut st.fill, f);
-        }
-        map_paint_colors(&mut st.stroke, f);
-    }
-    for r in [&mut styles.values_rows, &mut styles.categories_rows, &mut styles.legend_rows, &mut styles.axis_rows, &mut styles.ring_rows]
-        .into_iter()
-        .flatten()
-    {
-        for paint in [&mut r.paint.fill, &mut r.paint.stroke].into_iter().flatten() {
-            map_paint_colors(paint, f);
-        }
-    }
+        None => map_paint_colors(paint, f),
+    });
 }
 
 /// `f` applied to solid, gradient-stop and freeform-control colors, with any swatch link.

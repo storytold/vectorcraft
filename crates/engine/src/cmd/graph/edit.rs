@@ -8,6 +8,7 @@ use vectorcraft_doc::pattern::MaskScope;
 use super::axis::{MAX_TICK_MARKS, count_given, one_line};
 use super::data::apply_data;
 use super::generate::{calculated_axes, children_bounds, generate};
+use super::labels::defaults_in_mode;
 use super::series::{picked_series, reselect_series};
 use super::{
     Affine, Document, EngineError, GraphKind, GraphSpec, Node, NodeId, Paint, Rect, Result, Session, TickLength, Value, ValueAxisSide, bad, f64_req,
@@ -180,9 +181,11 @@ fn place_design_patterns(n: &mut Node, a: Affine, in_design: bool) {
 /// The art of a graph drawn again from `spec` (whose plot rect has taken any move or scale since the last generation,
 /// [`carry_moves`]) in the frame of the graph's own axes, and turned with the graph onto the page, so a rotated graph
 /// stays rotated; the boxes of the new art stand at the graph's own box angle. `spec` takes the frame's angle, and its
-/// kept bounds become those of the new art in that frame.
+/// kept bounds become those of the new art in that frame. The default colors it keeps become black ink in
+/// a CMYK `d`.
 fn redrawn(d: &mut Document, spec: &mut GraphSpec, frame: &Frame) -> Vec<Arc<Node>> {
     spec.angle = frame.angle;
+    defaults_in_mode(spec, d.color_mode);
     let mut children = generate(d, spec);
     spec.placed = children_bounds(&children);
     spec.placed_art = art_bounds(&children);

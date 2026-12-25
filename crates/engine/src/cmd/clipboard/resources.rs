@@ -25,8 +25,8 @@ use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::text::{KINSOKU_NAME_MAX, KINSOKU_SETS_MAX};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, CompositeFont, Document, Effect, GraphDesign, GraphicStyle, Kinsoku, KinsokuSet, Node, NodeKind, PatternDef, Symbol,
-    SymbolExportType, SymbolNineSlice, SymbolRegistration, TextStyleDef, comparable_art,
+    Appearance, AppearanceItem, ColorMode, CompositeFont, Document, Effect, GraphDesign, GraphicStyle, Kinsoku, KinsokuSet, Node, NodeKind,
+    PatternDef, Symbol, SymbolExportType, SymbolNineSlice, SymbolRegistration, TextStyleDef, comparable_art,
 };
 
 use super::super::brushsym::{set_natural_size, stored_natural_size};
@@ -858,6 +858,8 @@ struct Relink {
     redefined: BTreeSet<String>,
     /// Leave graphic style links as they are ([`Clipboard::show_merged_colors`]).
     keep_styles: bool,
+    /// The document's color mode, which a pie's legend labels take their black or white in ([`Self::node`]).
+    color_mode: ColorMode,
 }
 
 impl Relink {
@@ -978,7 +980,7 @@ impl Relink {
     fn node(&self, n: &mut Node) {
         let shades = crate::cmd::graph::wedge_shades(n);
         self.links(n);
-        crate::cmd::graph::follow_wedge_shades(n, &shades);
+        crate::cmd::graph::follow_wedge_shades(n, &shades, self.color_mode);
     }
     /// [`Self::node`] without the legend labels' contrast.
     fn links(&self, n: &mut Node) {
@@ -1430,6 +1432,8 @@ pub(crate) struct Imported {
     relinks: bool,
     /// [`Clipboard::unformatted`]: the objects' own type keeps the default family.
     unformatted: bool,
+    /// The objects were copied from a document that was in CMYK ([`Clipboard::source_mode`]).
+    from_cmyk: bool,
     /// Resources added to the document (renamed ones included).
     pub added: usize,
     /// Swatch conflicts resolved by merging.
@@ -1466,7 +1470,9 @@ impl Imported {
         }
     }
     /// Point a pasted copy at the document's resources. A pie's legend labels in wedges that now show a color of the
-    /// other darkness take the contrast a redraw sets there. Fonts the copy carries are bound to the faces `d` holds.
+    /// other darkness take the contrast a redraw sets there. Graph labels pasted without formatting take the default black
+    /// or white of `d`'s color mode. The default colors that a graph from a CMYK document keeps are RGB in an RGB `d`, for
+    /// its next redraw. Fonts the copy carries are bound to the faces `d` holds.
     pub(crate) fn apply(&mut self, n: &mut Node, d: &Document) {
         if self.relinks {
             if self.unformatted {
@@ -1476,6 +1482,12 @@ impl Imported {
             if self.unformatted {
                 swap_reset_family(n, false);
             }
+        }
+        if self.unformatted {
+            crate::cmd::graph::plain_label_colors(n, d.color_mode);
+        }
+        if self.from_cmyk && d.color_mode == ColorMode::Rgb {
+            crate::cmd::graph::kept_defaults_in_rgb(n);
         }
         for note in vectorcraft_text::FontDb::global().bind_node_file_fonts(n, &|key| d.images.get(key)) {
             if !self.warnings.contains(&note) {
@@ -1624,7 +1636,7 @@ impl Clipboard {
         if colors.is_empty() {
             return;
         }
-        let relink = Relink { colors, keep_styles: true, ..Default::default() };
+        let relink = Relink { colors, keep_styles: true, color_mode: d.color_mode, ..Default::default() };
         for n in &mut self.nodes {
             relink.node(n);
         }
@@ -1649,7 +1661,9 @@ impl Clipboard {
         same_doc: bool,
         same_doc_images: bool,
     ) -> Result<Imported> {
-        let mut out = Imported { unformatted: self.unformatted, ..Imported::default() };
+        let from_cmyk = self.source_mode == Some(ColorMode::Cmyk);
+        let mut out = Imported { unformatted: self.unformatted, from_cmyk, ..Imported::default() };
+        out.relink.color_mode = d.color_mode;
         out.relink.filters = self.filter_links(d, same_doc)?;
         let held = |name: &str| d.graph_designs.iter().any(|x| x.name == name);
         let new_designs = self.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name) && !held(&g.name)).count();

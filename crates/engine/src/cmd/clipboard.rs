@@ -151,6 +151,8 @@ pub struct Clipboard {
     /// Paste compares them with the destination's
     /// ([`super::colormgmt::paste_mismatches`]).
     pub source_profiles: Option<[String; 2]>,
+    /// The color mode of the document the objects were copied from, then.
+    pub source_mode: Option<vectorcraft_doc::ColorMode>,
     /// The colors were converted for this paste ([`super::colormgmt::paste_profiles`]): back in the
     /// source document its resources of the same names are compared with them, as another
     /// document's are, while its layers are still found by id.
@@ -467,6 +469,7 @@ impl Clipboard {
             source_layers,
             source_doc: Some(st.uid),
             source_profiles: Some(super::colormgmt::effective_profiles(d)),
+            source_mode: Some(d.color_mode),
             type_measured: d.type_measured.clone(),
             source_canvas: d.canvas,
             ..Self::gather(d, nodes)
@@ -617,6 +620,7 @@ impl Clipboard {
             guides: self.guides.clone(),
             set_densities: self.set_densities.clone(),
             source_profiles: self.source_profiles.clone(),
+            source_mode: self.source_mode,
             colors_converted: self.colors_converted,
             unformatted: self.unformatted,
             units: self.units,
