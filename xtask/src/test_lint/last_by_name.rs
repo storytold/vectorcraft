@@ -49,6 +49,9 @@ struct Listed {
     code: Vec<Span>,
     /// What a function gives: whether it compares the label. `None` for the nodes themselves.
     given: Option<bool>,
+    /// The code that can put the list in an order or make sure that it has one control: from the `let` of a
+    /// local to its use, and the function that gives the list.
+    checks: Vec<Span>,
 }
 
 pub(super) fn hits(file: &File) -> Vec<Hit> {
@@ -68,7 +71,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         if m[skip_ws(m, statement_start(m, 0, list.0))..].starts_with(b"while let") {
             continue;
         }
-        let Some(Listed { mut code, given }) = listed(file, &all, list, 0) else { continue };
+        let Some(Listed { mut code, given, checks }) = listed(file, &all, list, 0) else { continue };
         code.push((at, end));
         let by_name = match given {
             None => code.iter().any(|&span| compares_a_label(m, span)),
@@ -80,6 +83,8 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         let note = format!("`{name}` takes one of the controls of a name, and the tree lists them in no order");
         let mut hit = file.hit(at, Rule::LastByName, file.test_at(at), note);
         (hit.first, hit.last) = (file.lines.of(list.0), file.lines.of(end - 1));
+        // An `assert_eq!(found.len(), 1)` that becomes a 2, or a sort that is removed, does not change the pick.
+        hit.gates.extend(checks.into_iter().flat_map(|(from, to)| file.lines.of(from)..=file.lines.of(to)));
         hits.push(hit);
     }
     hits
@@ -131,7 +136,7 @@ fn listed(file: &File, all: &[Callable], span: Span, steps: usize) -> Option<Lis
         return None;
     }
     if let Some(at) = nodes {
-        return keeps(at).then(|| Listed { code: vec![(at, to)], given: None });
+        return keeps(at).then(|| Listed { code: vec![(at, to)], given: None, checks: vec![] });
     }
     if !keeps(from) || steps > STEPS {
         return None;
@@ -145,18 +150,19 @@ fn listed(file: &File, all: &[Callable], span: Span, steps: usize) -> Option<Lis
         }
         let mut list = listed(file, all, value, steps + 1)?;
         list.code.push((from, to));
+        list.checks.push((skip_ws(m, statement_start(m, 0, value.0)), from));
         return Some(list);
     }
     let (at, name, _) = calls.iter().find(|(at, _, method)| !method && path_start(m, *at) == from)?;
-    let given = called(file, all, name, *at).into_iter().find_map(|own| {
+    let (given, function) = called(file, all, name, *at).into_iter().find_map(|own| {
         let Callable { body, span, .. } = &all[own];
         let methods = calls_at(m, body.0, body.1);
         let has = |own: &str| methods.iter().any(|(_, name, method)| *method && name == own);
         // A walk from one control to its children has an order.
         let own_order = has("children") || methods.iter().any(|(_, name, method)| *method && name.starts_with("sort")) || ordered(m, *span);
-        (has("label") && !own_order && !words(m, b"nodes", body.0, body.1).is_empty()).then(|| compares_a_label(m, *body))
+        (has("label") && !own_order && !words(m, b"nodes", body.0, body.1).is_empty()).then(|| (compares_a_label(m, *body), *span))
     })?;
-    Some(Listed { code: vec![(from, to)], given: Some(given) })
+    Some(Listed { code: vec![(from, to)], given: Some(given), checks: vec![function] })
 }
 
 /// Whether the test only gets from `from` to `to` when the list `name` has the length 1: after an
@@ -321,6 +327,26 @@ mod tests {
         let shipped = "fn find(nodes: &[Node], name: &str) -> Option<&Node> {\nnodes.iter().rfind(|n| n.label() == Some(name))\n}\n";
         assert!(hits("crates/x/src/lib.rs", shipped).is_empty(), "code that ships");
         assert_eq!(hits("crates/x/src/tests.rs", shipped).len(), 1);
+    }
+
+    #[test]
+    fn a_change_of_what_makes_the_control_the_only_one_counts() {
+        // The function on lines 1 to 3, the list on line 7, the length on line 8 and the pick on line 9.
+        let test = |check: &str| format!("{OF}#[test]\nfn t() {{\nlet nodes = settle();\nlet found = of(&nodes, name);\n{check}\n}}\n");
+        for (only, several) in [
+            (
+                "assert_eq!(found.len(), 1);\nlet last = found.last();\ncheck(last);",
+                "assert_eq!(found.len(), 2);\nlet last = found.last();\ncheck(last);",
+            ),
+            ("if found.len() == 1 {\nlet last = found.last();\ncheck(last);\n}", "if found.len() == 2 {\nlet last = found.last();\ncheck(last);\n}"),
+        ] {
+            assert!(hits("crates/x/src/tests.rs", &test(only)).is_empty(), "{only}");
+            let found = hits("crates/x/src/tests.rs", &test(several));
+            assert_eq!(found.iter().map(|h| h.line).collect::<Vec<_>>(), [9], "{several}");
+            for (line, touched) in [(2, true), (4, false), (6, false), (7, true), (8, true), (9, true), (10, false)] {
+                assert_eq!(touches(&found[0], Some(&[line].into())), touched, "{several}, line {line}");
+            }
+        }
     }
 
     #[test]

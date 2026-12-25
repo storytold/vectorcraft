@@ -3786,7 +3786,7 @@ fn thread_with_named_carried_font(story: &str, family: &str) -> (Document, NodeI
     };
     let blob = vectorcraft_doc::ImageBlob::new(vectorcraft_doc::FILE_FONT_MIME, vectorcraft_text::build_file_font(&info, &glyphs).unwrap());
     doc.images.insert("carried".into(), blob);
-    let images = doc.images.clone();
+    let images = std::mem::take(&mut doc.images);
     let db = vectorcraft_text::FontDb::global();
     for id in [a, b] {
         let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("not text") };
@@ -3800,7 +3800,26 @@ fn thread_with_named_carried_font(story: &str, family: &str) -> (Document, NodeI
         }
     }
 
-    (doc, a, b)
+    (with_bound_images(doc, images, &[a]), a, b)
+}
+
+/// `doc` with `images`, whose fonts its threaded type is bound to, put back. Type holds only a weak
+/// reference to a font that its image resource owns, so a document returned without the images its
+/// type was bound through would draw in a substitute. `bound` lists the frames bound to such fonts.
+fn with_bound_images(mut doc: Document, images: std::collections::BTreeMap<String, vectorcraft_doc::ImageBlob>, bound: &[NodeId]) -> Document {
+    doc.images = images;
+    for id in bound {
+        let t = imported_frame(&doc, *id);
+        let faces = vectorcraft_text::FontDb::global().file_faces(t);
+        assert_eq!(faces.iter().flatten().count(), t.runs.len(), "each run of frame {id:?} draws in a font the document carries");
+        for font in t.file_fonts_in_use() {
+            let owned = doc.images[&font.key].file_font.lock().unwrap().as_ref().map(|face| face.id());
+            let drawn = t.file_fonts.as_ref().and_then(|fonts| fonts.face(&font.key)).map(|face| face.id());
+            assert!(owned.is_some(), "the document owns the font {}", font.key);
+            assert_eq!(drawn, owned, "frame {id:?} draws in the document's font {}", font.key);
+        }
+    }
+    doc
 }
 
 fn imported_frame(doc: &Document, id: NodeId) -> &vectorcraft_doc::TextObject {
@@ -4065,7 +4084,7 @@ fn thread_with_two_subsets(first_part: &str, second_part: &str, advance: f64) ->
     };
     let bytes = vectorcraft_text::build_file_font(&info, &glyphs).unwrap();
     doc.images.insert(second.key.clone(), vectorcraft_doc::ImageBlob::new(vectorcraft_doc::FILE_FONT_MIME, bytes));
-    let images = doc.images.clone();
+    let images = std::mem::take(&mut doc.images);
     let db = vectorcraft_text::FontDb::global();
     for (id, text, font) in [(a, first_part, first), (b, second_part, second)] {
         let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
@@ -4073,7 +4092,7 @@ fn thread_with_two_subsets(first_part: &str, second_part: &str, advance: f64) ->
         t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font], text)));
         assert!(db.bind_file_fonts(t, |key| images.get(key)));
     }
-    (doc, a, b)
+    (with_bound_images(doc, images, &[a, b]), a, b)
 }
 
 #[test]
@@ -4356,14 +4375,14 @@ fn thread_in_many_fonts(families: usize) -> (Document, NodeId, NodeId, vectorcra
         fonts.push(vectorcraft_doc::FileFont { family: family.clone(), style: last.style.clone(), key });
         runs.push(vectorcraft_doc::TextRun::new("n", vectorcraft_doc::CharStyle { font_family: family, ..style.clone() }));
     }
-    let images = doc.images.clone();
+    let images = std::mem::take(&mut doc.images);
     for (id, runs, fonts) in [(a, runs, fonts), (b, vec![vectorcraft_doc::TextRun::new(format!(" {story}"), style)], vec![last.clone()])] {
         let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
         t.runs = runs;
         t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(fonts, &t.plain_text())));
         assert!(vectorcraft_text::FontDb::global().bind_file_fonts(t, |key| images.get(key)));
     }
-    (doc, a, b, last)
+    (with_bound_images(doc, images, &[a, b]), a, b, last)
 }
 
 /// A frame draws in at most [`vectorcraft_doc::text::MAX_FILE_FONTS`] carried fonts, so a story that

@@ -79,10 +79,10 @@ pub use adjust::{
 pub use bake::with_repeater_allowance;
 pub use bake::{
     GROUP_EFFECTS_LEFT_OUT, REPEATER_UNDISTORTED, StrokeArt, UndistortedCopies, WrittenArt, WrittenLayers, bake_appearance, bake_art,
-    bake_container_appearance, bake_document, bake_document_placing_symbols, bake_type_appearance, bake_whole_appearance, builds_faces, expand_art,
-    expand_carrying_solids, expand_leaf, expand_with_undistorted_copies, fresh_ids, fresh_ids_with, group_effects_left_out, holds_distorted_repeater,
-    in_faces, is_undistorted_group, needs_bake, needs_reshaping, separate_type_path, settle_object_pieces, settle_object_pieces_in,
-    take_group_effects, take_live_effects, try_bake_appearance,
+    bake_container_appearance, bake_document, bake_document_placing_symbols, bake_isolated_document, bake_type_appearance, bake_whole_appearance,
+    builds_faces, expand_art, expand_carrying_solids, expand_leaf, expand_with_undistorted_copies, fresh_ids, fresh_ids_with, group_effects_left_out,
+    holds_distorted_repeater, in_faces, is_undistorted_group, needs_bake, needs_reshaping, separate_type_path, settle_object_pieces,
+    settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance,
 };
 pub use clip::{
     PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paint_effects, clip_paints, expand_clipping,
@@ -97,9 +97,10 @@ pub use drawn::{BrushArt, MAX_LOOKED_AT, art_draws};
 pub use group::{
     OutlineHook, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PathfinderEffectOptions,
     SharedSymbolArt, compound_shape_area, compound_shape_art, cuts_members, drawing_three_d_members, draws_effects, evaluate_container,
-    evaluate_container_rows, evaluate_container_unprojected, finish_solids, has_container_appearance, has_pathfinder, has_plain_group_paint,
-    is_pathfinder, measuring_three_d_members, member_leaves, member_shapes, paint_groups, paints, paints_when_shown, pathfinder_children,
-    pinned_container_appearance, shape_art, solids_may_carry_raster, takes_part, takes_pathfinder_options, within_budget as pathfinder_within_budget,
+    evaluate_container_rows, evaluate_container_unprojected, finish_solids, has_container_appearance, has_pathfinder, has_paths_only_effects_around,
+    has_plain_group_paint, is_pathfinder, keeps_members_three_d, measuring_three_d_members, member_leaves, member_shapes, paint_groups, paints,
+    paints_when_shown, pathfinder_children, pinned_container_appearance, reshapes_three_d_members, shape_art, solids_may_carry_raster, takes_part,
+    takes_pathfinder_options, within_budget as pathfinder_within_budget,
 };
 pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
@@ -132,7 +133,7 @@ pub use revolve::{
     CLASSIC_REVOLVE, REVOLVE, has_revolve, is_revolve, revolve_art, revolve_art_draft_in, revolve_art_drawn_in, revolve_art_in, revolve_options,
     validate_revolve, validate_revolve_in,
 };
-pub use solids::rendered::{members_rendered_warning, own_rendered_warning, rendered_warning, three_d_bounds_art_in};
+pub use solids::rendered::{members_rendered_warning, own_rendered_warning, rendered_warning, reshapes_paths_only, three_d_bounds_art_in};
 pub use solids::{
     BEVEL_NAME, BEVEL_PROFILE, CLASSIC_EXTRUDE, CLASSIC_ROTATE, EXTRUDE, GRAPHICS, GraphicFrame, INFLATE, MATERIAL, MAX_GRAPHICS, MappedGraphic,
     MeshGraphics, MeshPaint, RENDER, RENDER_BACKGROUNDS, RENDER_COLOR_MODELS, RENDER_MODES, RENDER_QUALITIES, ROTATE, ROTATE_SURFACES,
