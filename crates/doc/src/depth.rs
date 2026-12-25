@@ -651,11 +651,10 @@ impl Document {
     }
 
     /// [`Self::limit_depth`], adding [`merged_note`] and [`symbols_note`] to an importer's
-    /// `warnings` for what it did.
+    /// `warnings` for what it did, each once however often an import does it.
     pub fn limit_depth_noting(&mut self, warnings: &mut Vec<String>) {
         let (merged, left_out) = self.limit_depths();
-        warnings.extend(merged.then(merged_note));
-        warnings.extend(left_out.then(symbols_note));
+        note_once(merged, left_out, warnings);
     }
 
     /// Brings `nodes` within the caps for a place in this document's layers where each is `depth`
@@ -667,12 +666,18 @@ impl Document {
             let heights = heights(&self.symbols, &self.patterns);
             strip(nodes, depth, &|used: Def, at: usize| undrawable(&heights, used, at))
         };
-        for note in [merged.then(merged_note), left_out.then(symbols_note)].into_iter().flatten() {
-            if !warnings.contains(&note) {
-                warnings.push(note);
-            }
-        }
+        note_once(merged, left_out, warnings);
         merged || left_out
+    }
+}
+
+/// Adds [`merged_note`] when objects were `merged`, and [`symbols_note`] when uses of symbols or
+/// patterns were `left_out`, to `warnings`, unless it has them.
+fn note_once(merged: bool, left_out: bool, warnings: &mut Vec<String>) {
+    for note in [merged.then(merged_note), left_out.then(symbols_note)].into_iter().flatten() {
+        if !warnings.contains(&note) {
+            warnings.push(note);
+        }
     }
 }
 
@@ -1304,6 +1309,20 @@ mod tests {
             assert!(!nested_deeper(&art, depth), "{depth}");
         }
         assert_eq!(warnings, [symbols_note(), merged_note()]);
+    }
+
+    /// An import can bring its document within the caps again after it adds objects.
+    #[test]
+    fn a_document_limited_twice_has_the_note_once() {
+        let mut d = Document::new(10.0, 10.0);
+        let mut warnings = vec![];
+        for id in [1, 2] {
+            d.layers = vec![Arc::new(Node::group(NodeId(id), vec![nested(MAX_DEPTH + 3)]))];
+            assert!(d.too_deep(None), "{id}");
+            d.limit_depth_noting(&mut warnings);
+            assert!(!d.too_deep(None), "{id}");
+        }
+        assert_eq!(warnings, [merged_note()]);
     }
 
     #[test]

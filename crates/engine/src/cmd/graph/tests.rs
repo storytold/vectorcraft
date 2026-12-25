@@ -13185,7 +13185,8 @@ fn a_native_file_keeps_a_series_overprint() {
 }
 
 /// A graph whose series overprints, saved as `.ai` in either form, opens as the same graph, and a data change draws the series
-/// with it again. One whose marks differ opens as plain art. Overprint on the axis lines and labels leaves it a graph.
+/// with it again. One whose marks differ opens as plain art from a version 7 file, and as the same graph from the PDF form,
+/// which carries the document itself. Overprint on the axis lines and labels leaves it a graph.
 #[test]
 fn an_overprinting_series_saved_as_ai_overprints_after_a_data_change() {
     let dir = vectorcraft_testkit::temp_dir("graph-ai-overprint");
@@ -13211,10 +13212,12 @@ fn an_overprinting_series_saved_as_ai_overprints_after_a_data_change() {
                 let mut again = Session::new();
                 again.execute("document.open", &json!({"path": path})).unwrap();
                 let graphs = graph_ids(&again);
-                // Without a redraw only the first of the series' marks overprints, unless the whole graph was set.
-                assert_eq!(graphs.len(), usize::from(redrawn || whole), "{case}");
+                // Without a redraw only the first of the series' marks overprints, unless the whole graph was set. The PDF form
+                // carries the document itself, so its graph opens with such marks too.
+                assert_eq!(graphs.len(), usize::from(redrawn || whole || version.is_none()), "{case}");
                 let Some(gid) = graphs.first().copied() else { continue };
                 assert_eq!(kept_overprint(&again, gid, 0), (true, true), "{case}");
+                assert_eq!(overprints(&series_parts(&again, gid, 0)), overprints(&series_parts(&s, id, 0)), "{case}: as saved");
                 again.execute("select.set", &json!({"ids": [gid.0]})).unwrap();
                 again.execute("graph.setData", &json!({"id": gid.0, "csv": ",2024,2025\nQ1,1,2\nQ2,2,4\nQ3,3,6"})).unwrap();
                 assert_eq!(overprints(&series_parts(&again, gid, 0)), vec![(true, true); 4], "{case}");
