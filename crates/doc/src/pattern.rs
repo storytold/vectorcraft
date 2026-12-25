@@ -1206,10 +1206,10 @@ impl<'a> NestedCount<'a> {
     /// Charges copying and measuring `node` in `copies` copies, with the art of its symbols, which
     /// every copy that is not placed upright measures again. Repeats that this walk lays out are
     /// charged there. The others (`outside`) are charged the art of every copy they lay out: those in
-    /// an Envelope, a symbol or a clipping path of overlapping members, and those among sources that a
-    /// Repeater without a hex grid places one at a time. None when the work ran out, or when one of
-    /// the others is a hex grid of Repeats, which sets a limit of its own. `depth` stops symbols that
-    /// hold themselves.
+    /// an Envelope, a symbol, a clipping path of overlapping members or live art that clips only in
+    /// part, and those among sources that a Repeater without a hex grid places one at a time. None when
+    /// the work ran out, or when one of the others is a hex grid of Repeats, which sets a limit of its
+    /// own. `depth` stops symbols that hold themselves.
     fn charge_placed_art(&self, node: &Node, outside: bool, mut copies: u64, depth: usize) -> Option<()> {
         if depth > crate::depth::MAX_DRAWN_DEPTH {
             return None;
@@ -1221,7 +1221,14 @@ impl<'a> NestedCount<'a> {
                 return art.map_or(Some(()), |art| self.charge_placed_art(art, true, copies, depth + 1));
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                outside || children.first().is_some_and(|clip| clip.extras().clip_intersect)
+                let clip = children.first();
+                let overlap = clip.is_some_and(|clip| clip.extras().clip_intersect);
+                if !outside && !overlap {
+                    // The shapes these clip by are evaluated, on top of the copy charged below.
+                    let mut in_part = clip.into_iter().flat_map(|clip| clip.clip_objects()).filter(|c| c.clips_in_part());
+                    in_part.try_for_each(|c| self.charge_placed_art(c, true, copies, depth + 1))?;
+                }
+                outside || overlap
             }
             NodeKind::Repeat(r) if outside => {
                 if r.fits_symbol_art() && r.repeated().iter().any(|n| holds_repeat(n)) {
@@ -2133,13 +2140,20 @@ fn fitted_node_bounds(n: &Arc<Node>, m: Affine, drawn_repeats: bool, count: &Nes
         }
         // A clipped Repeater measures as its boundary.
         NodeKind::Repeat(r) if drawn_repeats && !matches!(&r.kind, RepeatKind::Repeater(g) if g.clipped) => r.drawn_bounds_in(m, count, interrupted),
-        // The Repeats in a clipping path, as [`measured_node_bounds`] finds them.
+        // The Repeats in a clipping path, as [`measured_node_bounds`] finds them. Live art that clips
+        // only in part ([`Node::clips_in_part`]) is measured there, by the shapes it clips by.
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
             if drawn_repeats && children.first().is_some_and(|c| !c.extras().clip_intersect) =>
         {
-            clip_objects_of(children)
-                .iter()
-                .fold(None, |acc, c| craft_geom::union_opt(acc, fitted_node_bounds(c, m, drawn_repeats, count, interrupted)))
+            clip_objects_of(children).iter().fold(None, |acc, c| {
+                let bounds = if c.clips_in_part() {
+                    let clip = Node::new(c.id, NodeKind::Group { children: vec![c.clone()], clip: true });
+                    measured_node_bounds(&Arc::new(clip), m, count, None, interrupted)
+                } else {
+                    fitted_node_bounds(c, m, drawn_repeats, count, interrupted)
+                };
+                craft_geom::union_opt(acc, bounds)
+            })
         }
         NodeKind::Repeat(_) | NodeKind::Envelope { .. } | NodeKind::Group { .. } | NodeKind::Layer { .. } => {
             measured_node_bounds(n, m, count, None, interrupted)
@@ -5050,6 +5064,43 @@ mod tests {
         }
     }
 
+    /// A square of 10 points at `x`, 0 that is a guide, which clips nothing.
+    fn guide_at(x: f64) -> Arc<Node> {
+        let mut square = sq(x, 0.0, 10.0);
+        let NodeKind::Path { guide, .. } = &mut Arc::make_mut(&mut square).kind else { panic!("expected a path") };
+        *guide = true;
+        square
+    }
+
+    #[test]
+    fn a_hex_grid_measures_a_repeat_that_clips_in_part_by_its_shapes() {
+        let doc = Document::new(200.0, 200.0);
+        let mut row = row_of(sq(0.0, 0.0, 20.0), 1, false);
+        row.source.push(guide_at(300.0));
+        let row = repeat_node(row);
+        assert_box(fitted_source(&doc, &row, 0.0, true), Rect::new(0.0, 0.0, 310.0, 20.0), "the Repeat on its own");
+
+        // Beside a Repeat that clips in full, whose flipped copy draws up to 80 points across.
+        let flipped = repeat_node(row_of(repeat_node(row_of(sq(0.0, 0.0, 10.0), 3, false)), 2, true));
+        let both = Arc::new(Node::group(NodeId(9), vec![row.clone(), flipped]));
+        let (square, tiles) = (Rect::new(0.0, 0.0, 20.0, 20.0), Rect::new(0.0, 0.0, 80.0, 10.0));
+        for (mask, shapes) in [(row, vec![square]), (both, vec![square, tiles])] {
+            let members = vec![mask, sq(0.0, 0.0, 400.0)];
+            let group = Node::new(NodeId(8), NodeKind::Group { children: members.clone(), clip: true });
+            let mut layer = Node::layer(NodeId(8), "Clipped", crate::LayerColor::Preset(0));
+            let NodeKind::Layer { children, clip, .. } = &mut layer.kind else { panic!("expected a layer") };
+            (*children, *clip) = (members, true);
+            for (case, node) in [("a clip group", Arc::new(group)), ("a clipping layer", Arc::new(layer))] {
+                for angle in [0.0, 30.0] {
+                    let frame = Affine::rotate(-f64::to_radians(angle));
+                    let clips = shapes.iter().map(|shape| frame.transform_rect_bbox(*shape)).reduce(|a, b| a.union(b)).unwrap();
+                    let case = format!("{case} of {} shapes at {angle} degrees", shapes.len());
+                    assert_box(fitted_source(&doc, &node, angle, true), clips, &case);
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_hex_grid_measures_a_nested_grid_scaled_below_the_minimum_pitch_where_it_draws() {
         let doc = Document::new(200.0, 200.0);
@@ -5202,6 +5253,15 @@ mod tests {
         overlap.extras_mut().clip_intersect = true;
         let clipped = NodeKind::Group { children: vec![Arc::new(overlap), sq(0.0, 0.0, 10.0)], clip: true };
         assert!(by_layout(Arc::new(Node::new(NodeId(9), clipped))), "in a clipping path of overlapping members");
+        let row = repeat_node(row_of(sq(0.0, 0.0, 10.0), 3, false));
+        let in_part = repeat_node(hex_repeater(Arc::new(Node::group(NodeId(10), vec![row, guide_at(40.0)])), 15.0));
+        let clipped = NodeKind::Group { children: vec![in_part, sq(0.0, 0.0, 10.0)], clip: true };
+        assert!(by_layout(Arc::new(Node::new(NodeId(9), clipped))), "in a clipping path that clips in part");
+        // Only what clips in part is measured apart, not the art beside it or the art it clips.
+        let square = sq(0.0, 0.0, 10.0);
+        let in_part = repeat_node(row_of(Arc::new(Node::group(NodeId(10), vec![square, guide_at(40.0)])), 3, false));
+        let clipped = NodeKind::Group { children: vec![in_part, hex.clone()], clip: true };
+        assert!(!by_layout(Arc::new(Node::new(NodeId(9), clipped))), "a hex grid clipped by a path that clips in part");
         // 90,000 copies of a square for each turned copy, laid out by Repeats in a symbol, are more than the limit.
         assert!(by_layout(many), "Repeats of Repeats in a symbol");
         assert!(!by_layout(hex), "placed by the radial itself");
