@@ -264,8 +264,10 @@ fn plan_keeping(
     tmp.separate_placed_swatches();
     vectorcraft_brush::scope_placed_brushes(&mut tmp);
     let reads = tmp.nest_placed_reads();
-    // Geometry effects first: what is left on the art are raster effects.
-    let baked = effects::bake_document(&tmp).unwrap_or(tmp);
+    // Geometry effects first: what is left on the art are raster effects. The groups and layers around
+    // each root, which `tmp` leaves out, choose between the image and the faces of rendered 3D effects.
+    let faces: Vec<bool> = roots.iter().filter_map(|id| src.node(*id)).map(|n| effects::has_paths_only_effects_around(src, n)).collect();
+    let baked = effects::bake_isolated_document(&tmp, &faces).unwrap_or(tmp);
     let placed_swatches = baked.private_placed_swatches().clone();
     let art: Vec<Node> = baked.layers[0].children().into_iter().flatten().map(|a| (**a).clone()).collect();
     let mut resources = baked.clone();
@@ -5589,6 +5591,104 @@ mod tests {
                 // A repeat in the plan is its copies.
                 assert_eq!((images > 0, paths > 0), (image, !image), "{what} in a {holder}");
             }
+        }
+    }
+
+    /// An object with a rendered 3D effect, a group with a Transform around one and an instance of a symbol
+    /// that holds that group are flattened as an image. On a layer with an effect that reshapes paths
+    /// only, they are flattened as the shaded faces, as without Rendered mode, also in a clip group. The
+    /// objects of one plan each follow their own layer. Where the canvas runs that effect before the 3D
+    /// effect, they stay an image: on a layer with a fill of its own, in a group with one, as the object
+    /// of a symbol, in the symbol of an instance without a geometry effect and as a clipping path.
+    #[test]
+    fn flattening_draws_rendered_3d_effects_as_the_layer_around_them_does() {
+        use serde_json::json;
+        use vectorcraft_doc::{Effect, Symbol};
+
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let offset = || effect("path.offsetPath", json!({"offset": 2}));
+        // `what` in a layer with Offset Path and in one without.
+        let doc_with = |what: &str, layer_paints: bool, rendered: bool| {
+            let mut d = Document::new(400.0, 200.0);
+            let first = d.layers[0].id;
+            let second = d.alloc_id();
+            d.layers.push(Arc::new(Node::layer(second, "plain", vectorcraft_doc::LayerColor::Preset(1))));
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let layer = d.node_mut(first).unwrap();
+            if layer_paints {
+                layer.appearance = look.clone().into();
+            }
+            layer.appearance.effects.push(offset());
+            let mut params = json!({"depth": 60, "position": "isometricTop"});
+            if rendered {
+                params["render"] = json!({"mode": "rendered", "quality": "low"});
+            }
+            let mut ids = vec![];
+            for (layer, x) in [(first, 50.0), (second, 250.0)] {
+                let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 50.0, x + 50.0, 100.0)), look.clone());
+                art.appearance.effects.push(effect("threeD.extrude", params.clone()));
+                if what == "group" || what.ends_with("of a group") {
+                    art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+                    art.appearance.effects.push(effect("distort.transform", json!({"moveV": 5})));
+                }
+                if what.starts_with("painted group") {
+                    art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+                    art.appearance = look.clone().into();
+                }
+                if what.starts_with("clip group") {
+                    let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x - 30.0, 10.0, x + 90.0, 150.0)), Appearance::default());
+                    clip.set_clipping_path(true);
+                    if what == "clip group with crop marks" {
+                        clip.appearance.effects.push(effect(effects::CROP_MARKS, json!({})));
+                    } else if what == "clip group with a 3D clipping path" {
+                        clip = Node::path(clip.id, shapes::rectangle(Rect::new(x, 50.0, x + 50.0, 100.0)), look.clone());
+                        clip.set_clipping_path(true);
+                        clip.appearance.effects.push(effect("threeD.extrude", params.clone()));
+                    }
+                    art = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(art)]);
+                    art.set_clips(true);
+                }
+                if what.contains("instance") {
+                    let name = format!("Solid {x}");
+                    d.symbols.push(Symbol { name: name.clone(), art: Arc::new(art), dynamic: false });
+                    art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf: Default::default() });
+                    art.appearance.effects.push(if what.starts_with("adjusted") {
+                        effect("adjust.brightnessContrast", json!({"brightness": 20}))
+                    } else {
+                        effect("distort.transform", json!({"moveH": 10}))
+                    });
+                }
+                art.opacity = 0.5;
+                ids.push(art.id);
+                d.insert(Some(layer), 0, art).unwrap();
+            }
+            (d, ids)
+        };
+        // Line art stays vector art, and an image is rasterized.
+        let o = FlattenOptions::preset("high").unwrap();
+        let parts = |what: &str, layer_paints: bool, rendered: bool| -> Vec<(bool, usize)> {
+            let (d, ids) = doc_with(what, layer_paints, rendered);
+            let p = plan(&d, &ids, &o, false, None).unwrap();
+            let of = |id: &NodeId| p.flat.iter().find(|f| f.roots == [*id]).unwrap_or_else(|| panic!("{what} is flattened on its own"));
+            ids.iter().map(of).map(|f| (f.area.is_some(), f.regions.len())).collect()
+        };
+        for what in ["object", "group", "instance of a group"] {
+            let shaded = parts(what, false, false);
+            assert!(shaded.iter().all(|(raster, regions)| !raster && *regions > 0), "{what}: {shaded:?}");
+            assert_eq!(parts(what, false, true), [shaded[0], (true, 0)], "{what}");
+        }
+        for (what, layer_paints, image) in [
+            ("clip group", false, false),
+            ("clip group with crop marks", false, false),
+            ("object", true, true),
+            ("painted group", false, true),
+            ("painted group of a group", false, true),
+            ("instance of an object", false, true),
+            ("adjusted instance of a group", false, true),
+            ("clip group with a 3D clipping path", false, true),
+        ] {
+            let rasters: Vec<bool> = parts(what, layer_paints, true).iter().map(|(raster, _)| *raster).collect();
+            assert_eq!(rasters, [image, true], "{what}, on a layer that paints: {layer_paints}");
         }
     }
 

@@ -29,10 +29,10 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKi
 use crate::reshape::SymbolNodes;
 
 mod three_d;
-pub use three_d::{drawing_three_d_members, evaluate_container_unprojected, measuring_three_d_members};
+pub use three_d::{drawing_three_d_members, evaluate_container_unprojected, has_paths_only_effects_around, measuring_three_d_members};
 pub(crate) use three_d::{
-    has_paths_only_effects_around, keeping_three_d_members, limiting_dropped_work, measured_bounds, measuring_beside_members, take_measured_art,
-    with_three_d_members_drawn,
+    ends_paths_only, keeping_three_d_members, limiting_dropped_work, measured_bounds, measuring_beside_members, reshapes_three_d_members,
+    take_measured_art, taken_from_around, with_three_d_members_drawn,
 };
 
 /// Effect ids of the Pathfinder submenu with their operation, in Illustrator's menu order.

@@ -3911,8 +3911,8 @@ pub(crate) fn reshape_leaves_as(art: &mut Node, mut drawn: Node, fx: &[&Effect],
     for (i, e) in fx.iter().enumerate() {
         let Some(bounds) = WarpedImages::new().bounds(&drawn).or_else(|| WarpedImages::new().bounds(art)) else { break };
         let effect = owner.iter().position(|x| std::ptr::eq(x, *e));
-        let (seed, room) = (art.id.0, copy_room(art));
         let e = effect.and_then(|i| applied.get(i)).unwrap_or(e);
+        let (seed, room) = (art.id.0, copy_room(art));
         let params = crate::raster::geometry_params(&applied, e, None, seed);
         let step = Step { e, params: &params, bounds, seed, effect, apart: false, rows: false, doc, wholes: &wholes, held: false, strict, room };
         let ran = step.run(art, max, &mut used, copy_whole, None, false, 0);

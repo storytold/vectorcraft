@@ -78,8 +78,8 @@ pub use adjust::{
 pub use bake::with_repeater_allowance;
 pub use bake::{
     REPEATER_UNDISTORTED, StrokeArt, UndistortedCopies, WrittenArt, WrittenLayers, bake_appearance, bake_art, bake_document,
-    bake_document_placing_symbols, bake_type_appearance, bake_whole_appearance, expand_art, expand_leaf, expand_with_undistorted_copies, fresh_ids,
-    fresh_ids_with, holds_distorted_repeater, is_undistorted_group, needs_bake, try_bake_appearance,
+    bake_document_placing_symbols, bake_isolated_document, bake_type_appearance, bake_whole_appearance, expand_art, expand_leaf,
+    expand_with_undistorted_copies, fresh_ids, fresh_ids_with, holds_distorted_repeater, is_undistorted_group, needs_bake, try_bake_appearance,
 };
 pub use clip::{
     PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paints, expand_clipping, expanded_clip,
@@ -90,8 +90,8 @@ pub use drawn::{BrushArt, MAX_LOOKED_AT, art_draws};
 pub use group::{
     OutlineHook, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PathfinderEffectOptions,
     compound_shape_area, compound_shape_art, drawing_three_d_members, draws_effects, evaluate_container, evaluate_container_unprojected,
-    has_container_appearance, has_pathfinder, is_pathfinder, measuring_three_d_members, member_leaves, member_shapes, paints, pathfinder_children,
-    pinned_container_appearance, shape_art, takes_pathfinder_options, within_budget as pathfinder_within_budget,
+    has_container_appearance, has_pathfinder, has_paths_only_effects_around, is_pathfinder, measuring_three_d_members, member_leaves, member_shapes,
+    paints, pathfinder_children, pinned_container_appearance, shape_art, takes_pathfinder_options, within_budget as pathfinder_within_budget,
 };
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
 pub use live::{
@@ -102,7 +102,7 @@ pub use live::{
 pub use marks::{CROP_MARKS, crop_marks_art, has_crop_marks};
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
 pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace};
-pub use placed::{draw_mask_art, effect_reach, place_from_file};
+pub use placed::{draw_mask_art, draw_rendered_mask_art, effect_reach, place_from_file};
 pub use placement::pinned_gradient_item;
 pub use raster::{
     GAUSSIAN_BLUR_MAX_RADIUS, RASTERIZE, RasterFx, Rasterize, blend_mode, color_param, follow_items, has_raster_effects, item_effects_in, outset,
