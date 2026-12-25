@@ -213,13 +213,18 @@ impl Exporter<'_> {
         parts.iter().map(written).collect()
     }
 
-    /// Whether the file can't hold a fraction of a point somewhere in `b`, as where parts meet: PDF 1.3,
-    /// PDF 1.4 and PDF/A files hold them only so far from the origin.
+    /// Whether the file holds a fraction of a point only up to [`MAX_PDF14_REAL`] from the origin, as
+    /// PDF 1.3, PDF 1.4 and PDF/A files do.
+    pub(super) fn limits_reals(&self) -> bool {
+        !self.sixteen_bit || !self.sweeps
+    }
+
+    /// Whether the file can't hold a fraction of a point somewhere in `b`, as where parts meet
+    /// ([`Self::limits_reals`]).
     pub(super) fn past_reals(&self, s: &Surface, b: Rect) -> bool {
         let b = ctm(s).transform_rect_bbox(b);
-        let limited = !self.sixteen_bit || !self.sweeps;
         // A page counts up from its bottom, and a form down from its top.
-        limited && [b.x0, b.x1, b.y0, b.y1, self.page_height - b.y0, self.page_height - b.y1].iter().any(|v| v.abs() > MAX_PDF14_REAL)
+        self.limits_reals() && [b.x0, b.x1, b.y0, b.y1, self.page_height - b.y0, self.page_height - b.y1].iter().any(|v| v.abs() > MAX_PDF14_REAL)
     }
 
     /// Draws the art `rest` of a clip group in the clipping path `clip` part by part. `false`, with

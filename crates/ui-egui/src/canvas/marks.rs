@@ -22,7 +22,7 @@ use craft::ui::runtime::env::Label;
 use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx};
 use craft_geom::{BezPath, Point, Rect};
 use egui::{Color32, Pos2, Response, Vec2};
-use vectorcraft_doc::{Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_engine::DocState;
 use vectorcraft_pdf::TilingPage;
 use vectorcraft_plugins::overlay::Overlay as PluginOverlay;
@@ -73,13 +73,12 @@ const MISSING_BADGE_TEXT: f32 = 11.0;
 
 /// The marks Show Hidden Characters drew on each text object in the last pass
 /// ([`crate::CanvasCache::hidden_chars`]). Each is kept with the node it was laid out from: an edited
-/// object is a new `Arc` and is laid out again, and all type is laid out again when the fonts or the
-/// hyphenation exceptions change.
+/// object is a new `Arc` and is laid out again, and all type is laid out again when the fonts, the
+/// hyphenation exceptions or the Language packs change.
 #[derive(Default)]
 pub struct HiddenChars {
-    /// The fonts' generation ([`vectorcraft_text::FontDb::generation`]) and the hyphenation
-    /// exceptions the marks were laid out with.
-    pub(super) inputs: (u64, String),
+    /// The [`vectorcraft_text::layout_inputs`] the marks were laid out with.
+    pub(super) inputs: u64,
     /// Each text object shown, by id: the node it was laid out from and its marks in document space.
     pub(super) marks: HashMap<NodeId, (Arc<Node>, Arc<Vec<PlacedMark>>)>,
 }
@@ -350,7 +349,18 @@ pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) ->
         }
     }
     if slices_gate {
-        let layout = cached(&mut app.canvas.slices, key, || st.doc.slice_layout());
+        let inputs = [
+            vectorcraft_render::effects::stroke::trim_key(),
+            vectorcraft_render::effects::plugin_revision(),
+            vectorcraft_text::shared_layout_inputs(),
+            vectorcraft_doc::placed_document::reads_revision(),
+        ];
+        let interaction = st.interaction.is_some();
+        let layout = cached(&mut app.canvas.slices, crate::SliceKey { doc: key, inputs, interaction }, || {
+            // Plug-in effects are measured as the canvas draws them: a deferred one by its input art.
+            let reach = || slice_reach(&mut app.canvas.slice_reach, st.uid, &st.doc, inputs, interaction);
+            st.doc.slice_layout_with(|| st.plugin_effects.view(reach))
+        });
         // A single explicit slice needs only one membership check. For multiple slices, index the
         // selection once rather than scanning it separately for each slice (auto slices have no id).
         let selected = layout
@@ -454,6 +464,32 @@ fn cached<K: PartialEq, T>(slot: &mut Option<(K, Arc<T>)>, key: K, make: impl Fn
     v
 }
 
+/// The brush art and effects that the auto slices of `doc` hold ([`crate::SliceReach`]), measured
+/// again when `doc` or `inputs` changed. During an `interaction` they reach as far past the art as
+/// when last measured for the document `uid`, or not at all.
+fn slice_reach(kept: &mut Option<crate::SliceReach>, uid: u64, doc: &Arc<Document>, inputs: [u64; 4], interaction: bool) -> Option<Rect> {
+    let last = kept.as_ref().filter(|k| k.uid == uid);
+    if let Some(k) = last
+        && std::ptr::eq(k.doc.as_ptr(), Arc::as_ptr(doc))
+        && k.inputs == inputs
+    {
+        return k.reach;
+    }
+    let art = doc.art_bounds();
+    if interaction {
+        let (was, reach, art) = last.and_then(|k| Some((k.art?, k.reach?, art?)))?;
+        return Some(Rect::new(
+            reach.x0 + (art.x0 - was.x0),
+            reach.y0 + (art.y0 - was.y0),
+            reach.x1 + (art.x1 - was.x1),
+            reach.y1 + (art.y1 - was.y1),
+        ));
+    }
+    let reach = vectorcraft_render::encode::slice_reach(doc);
+    *kept = Some(crate::SliceReach { uid, doc: Arc::downgrade(doc), inputs, art, reach });
+    reach
+}
+
 /// The text objects in `layers`, depth first in paint order, leaving out hidden objects and what
 /// is inside them.
 fn text_nodes(layers: &[Arc<Node>]) -> Vec<Arc<Node>> {
@@ -497,7 +533,7 @@ fn collect_hidden(texts: &[Arc<Node>], view: &CanvasView, kept: &mut HiddenChars
     let mut last = std::mem::take(&mut kept.marks);
     // The inputs are read before any layout: when fonts load during this pass, the next pass lays
     // all type out again.
-    let inputs = (vectorcraft_text::FontDb::global().generation(), vectorcraft_text::hyphenation_exceptions());
+    let inputs = vectorcraft_text::layout_inputs();
     if kept.inputs != inputs {
         last.clear();
         kept.inputs = inputs;

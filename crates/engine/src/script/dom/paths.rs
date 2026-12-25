@@ -15,7 +15,9 @@
 //! - `Document.pathItems` lists the document's paths in the order of `pageItems`, paths inside
 //!   groups and compound paths included. A layer's or group's `pathItems` list the paths directly in
 //!   it, topmost first, and make their paths on top of its contents; a layer or group that is hidden
-//!   or locked, or that is in a hidden or locked layer or group, throws [`CONTAINER_LOCKED`].
+//!   or locked, or that is in a hidden or locked layer or group, throws [`CONTAINER_LOCKED`], and a
+//!   group that takes no new art ([`refuses_art`]) throws, with nothing made. A compound path and a
+//!   compound shape take the path as a new member.
 //! - A change to the geometry or paint of a path that is hidden or locked, or that is in a hidden
 //!   or locked layer or group, or that is on a locked artboard, throws `Cannot edit` with nothing
 //!   changed, and `pathItems.removeAll()` deletes nothing when one of the paths is on a locked
@@ -83,7 +85,8 @@ use super::{
     point, point_get, point_method, point_property, property, returns, this_doc, typed, whole, with_doc,
 };
 use crate::cmd::appearance_owner;
-use crate::{DocState, NodeId, NodeKind};
+use crate::cmd::create::refuses_art;
+use crate::{DocState, Document, NodeId, NodeKind};
 
 /// The error of a point whose index is past the end of its path, or that was read before the run
 /// removed or replaced points of its path.
@@ -477,10 +480,16 @@ fn new_path_layer(st: &crate::DocState) -> Option<NodeId> {
     st.current_layer().filter(|l| d.is_editable(*l)).or_else(|| d.default_layer())
 }
 
-/// Runs a path creation command with its layer placement recorded.
-fn drawing_normally(h: &super::Host, parent: Option<NodeId>, id: &str, params: &Value) -> std::result::Result<(Data, Value), HostError> {
+/// Runs the path creation command `id` in `doc` with its place recorded: `memberOf` or `parent` names
+/// `container` ([`takes_members`]), and without one `onLayer` names [`new_path_layer`].
+fn drawing_in(h: &super::Host, doc: Doc, container: Option<NodeId>, id: &str, params: &Value) -> std::result::Result<(Data, Value), HostError> {
     let mut params = params.clone();
-    params["onLayer"] = json!(parent.map(|p| p.0));
+    let (key, place) = with_doc(h, doc, |_, st| match container {
+        Some(c) if takes_members(&st.doc, c) => ("memberOf", Some(c)),
+        Some(c) => ("parent", Some(c)),
+        None => ("onLayer", new_path_layer(st)),
+    });
+    params[key] = json!(place.map(|p| p.0));
     super::command_value(h, id, &params)
 }
 
@@ -942,60 +951,53 @@ pub(super) fn is_live_paint_group(st: &DocState, id: NodeId) -> bool {
     st.doc.node(id).is_some_and(vectorcraft_tools::builder::is_live_paint)
 }
 
-/// Runs `make`, which makes a path in `doc` on top of the current layer and gives its id, with the
-/// selection and the current layer kept. With a layer or group `container`, the container's layer
-/// is the current one while `make` runs (`layer.setCurrent`, not an undo step), and a path made
-/// outside the container then moves on top of its contents in the same step; a container that is
-/// hidden or locked, or that is in a hidden or locked layer or group, throws [`CONTAINER_LOCKED`]
-/// before anything is made, and a Live Paint group throws [`LIVE_PAINT_CONTAINER`]. → the new path.
-fn make_in(
-    h: &super::Host,
-    doc: Doc,
-    container: Option<NodeId>,
-    make: impl FnOnce(&super::Host) -> std::result::Result<NodeId, HostError>,
-) -> Answer {
+/// Whether a creation command makes a path for `container` with `memberOf` instead of `parent`, which
+/// refuses a compound path, a compound shape, a group inside one and a group on a locked artboard.
+fn takes_members(d: &Document, container: NodeId) -> bool {
+    let in_shape = || d.ancestry(container).unwrap_or_default().into_iter().any(|id| d.node(id).is_some_and(crate::doc::Node::is_compound_shape));
+    match d.node(container).map(|n| &n.kind) {
+        Some(NodeKind::Compound { .. }) => true,
+        Some(NodeKind::Group { .. }) => d.artboards.iter().any(|a| a.locked) || in_shape(),
+        _ => false,
+    }
+}
+
+/// Runs the command `id` that makes a path in `doc`, on top of the active layer or of `container`'s
+/// contents ([`drawing_in`]), with the new path's direction reversed when `reversed`, and keeps the
+/// selection and the current layer. One edit makes the path where it stays, so a symbol being edited
+/// never holds it beside its container. A container that is hidden or locked, or that is in a hidden
+/// or locked layer or group, throws [`CONTAINER_LOCKED`] before anything is made, a Live Paint group
+/// throws [`LIVE_PAINT_CONTAINER`], and any other group that takes no new art throws the reason
+/// ([`refuses_art`]). → the new path.
+/// Selecting the new path and putting the selection back load the selected objects' paint and
+/// stroke width into new art, so new art's paint from before, the defaults a script set included,
+/// is put back.
+fn make(h: &super::Host, doc: Doc, container: Option<NodeId>, id: &str, mut params: Value, reversed: bool) -> Answer {
     if let Some(c) = container {
-        let (open, live) = with_doc(h, doc, |_, st| (editable(&st.doc, c), is_live_paint_group(st, c)));
+        let (open, live, refused) = with_doc(h, doc, |_, st| {
+            let d = &st.doc;
+            let is_compound = d.node(c).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }));
+            let refused = if is_compound { None } else { refuses_art(d, c, true) };
+            (editable(d, c), is_live_paint_group(st, c), refused)
+        });
         if !open {
             return Err(HostError::Error(CONTAINER_LOCKED.into()));
         }
         if live {
             return Err(HostError::Error(LIVE_PAINT_CONTAINER.into()));
         }
+        if let Some(why) = refused {
+            return Err(HostError::Error(why));
+        }
     }
-    let made = match container {
-        // Making a path can take more than one command (a stroke, a reversal): a failure of a later
-        // one undoes the path too.
-        None => super::atomically(h, |h| on_doc(h, doc.uid, true, make))?,
-        Some(c) => super::atomically(h, |h| {
-            let id = on_doc(h, doc.uid, true, |h| {
-                command(h, "layer.setCurrent", &json!({"id": c.0, "keepRows": true}))?;
-                make(h)
-            })?;
-            super::place(h, doc, id, &super::Destination { parent: c, beside: None, how: super::Placement::Top })?;
-            Ok(id)
-        })?,
-    };
-    let s = h.session.borrow();
-    let st = s.documents().iter().find(|d| d.uid == doc.uid).ok_or_else(|| HostError::Error(super::STALE_DOCUMENT.into()))?;
-    Ok(super::item_ref(h, st, made))
-}
-
-/// Runs the command `id` that makes a path in `doc`, on top of the active layer or of `container`'s
-/// contents ([`make_in`]), and reverses the new path's direction when `reversed`. → the new path.
-/// Selecting the new path and putting the selection back load the selected objects' paint and
-/// stroke width into new art, so new art's paint from before, the defaults a script set included,
-/// is put back.
-fn make(h: &super::Host, doc: Doc, container: Option<NodeId>, id: &str, params: &Value, reversed: bool) -> Answer {
+    if reversed {
+        params["reversed"] = json!(true);
+    }
     keeping_paint(h, || {
-        make_in(h, doc, container, |h| {
-            let parent = with_doc(h, doc, |_, st| new_path_layer(st));
-            let id = made_id(&drawing_normally(h, parent, id, params)?)?;
-            if reversed {
-                command(h, "path.reverse", &json!({"ids": [id.0]}))?;
-            }
-            Ok(id)
-        })
+        let made = on_doc(h, doc.uid, true, |h| made_id(&drawing_in(h, doc, container, id, &params)?))?;
+        let s = h.session.borrow();
+        let st = s.documents().iter().find(|d| d.uid == doc.uid).ok_or_else(|| HostError::Error(super::STALE_DOCUMENT.into()))?;
+        Ok(super::item_ref(h, st, made))
     })
 }
 
@@ -1043,7 +1045,7 @@ fn items_rectangle(h: &super::Host, a: &[Data]) -> Answer {
     let (w, ht) = (size(a, 3, None, "width")?, size(a, 4, None, "height")?);
     let reversed = flag(a, 5, "reversed")?;
     let p = corner(h, doc, left, top)?;
-    make(h, doc, into, "shape.rectangle", &json!({"x": p.x, "y": p.y, "width": w, "height": ht}), reversed)
+    make(h, doc, into, "shape.rectangle", json!({"x": p.x, "y": p.y, "width": w, "height": ht}), reversed)
 }
 
 /// The anchors of a rectangle `r` with elliptical corners of radii `rx` and `ry`, clockwise on the
@@ -1091,7 +1093,7 @@ fn items_rounded_rectangle(h: &super::Host, a: &[Data]) -> Answer {
     let reversed = flag(a, 7, "reversed")?;
     let p = corner(h, doc, left, top)?;
     let anchors: Vec<Value> = rounded(Rect::new(p.x, p.y, p.x + w, p.y + ht), rx, ry).iter().map(anchor_json).collect();
-    make(h, doc, into, "path.create", &json!({"anchors": anchors, "closed": true}), reversed)
+    make(h, doc, into, "path.create", json!({"anchors": anchors, "closed": true}), reversed)
 }
 
 /// `ellipse(top = 100, left = 100, width = 50, height = 100, reversed = false, inscribed)`.
@@ -1105,7 +1107,7 @@ fn items_ellipse(h: &super::Host, a: &[Data]) -> Answer {
         return Err(HostError::Error("ellipse with inscribed true is not available yet".into()));
     }
     let p = corner(h, doc, left, top)?;
-    make(h, doc, into, "shape.ellipse", &json!({"x": p.x, "y": p.y, "width": w, "height": ht}), reversed)
+    make(h, doc, into, "shape.ellipse", json!({"x": p.x, "y": p.y, "width": w, "height": ht}), reversed)
 }
 
 /// The center of a polygon or star, in document coordinates.
@@ -1122,7 +1124,7 @@ fn items_polygon(h: &super::Host, a: &[Data]) -> Answer {
     let r = size(a, 3, Some(50.0), "radius")?;
     let sides = count(a, 4, 8.0, 3.0, 1000.0, "sides")?;
     let reversed = flag(a, 5, "reversed")?;
-    make(h, doc, into, "shape.polygon", &json!({"cx": c.x, "cy": c.y, "radius": r, "sides": sides}), reversed)
+    make(h, doc, into, "shape.polygon", json!({"cx": c.x, "cy": c.y, "radius": r, "sides": sides}), reversed)
 }
 
 /// `star(centerX = 200, centerY = 300, radius = 50, innerRadius = 20, points = 5, reversed =
@@ -1134,33 +1136,15 @@ fn items_star(h: &super::Host, a: &[Data]) -> Answer {
     let r2 = size(a, 4, Some(20.0), "innerRadius")?;
     let points = count(a, 5, 5.0, 2.0, 1000.0, "points")?;
     let reversed = flag(a, 6, "reversed")?;
-    make(h, doc, into, "shape.star", &json!({"cx": c.x, "cy": c.y, "radius1": r1, "radius2": r2, "points": points}), reversed)
+    make(h, doc, into, "shape.star", json!({"cx": c.x, "cy": c.y, "radius1": r1, "radius2": r2, "points": points}), reversed)
 }
 
 /// `pathItems.add()`: a path with no points on top of the active layer, or of the layer's or
-/// group's contents ([`make_in`]), from `path.create` with empty path data, painted as new art.
-/// When new art has no fill and no stroke, the black stroke `path.create` gives an open path is set
-/// back to none in the same step, and new art keeps the paint it had before.
+/// group's contents ([`make`]), from `path.create` with empty path data, painted as new art. When
+/// new art has no fill and no stroke, neither has the path.
 fn items_add(h: &super::Host, a: &[Data]) -> Answer {
-    let (doc, into) = items_scope(h, a)?;
-    // New art's paint is read with the document active, since activating a document can load its
-    // selection's appearance into new art. Selecting the new path loads its temporary stroke into
-    // new art, and putting the selection back does not undo that, so new art's paint from before
-    // the path is put back.
-    keeping_paint(h, || {
-        make_in(h, doc, into, |h| {
-            let unpainted = {
-                let ap = h.session.borrow().new_art();
-                ap.fill_paint().is_none() && ap.stroke_paint().is_none()
-            };
-            let parent = with_doc(h, doc, |_, st| new_path_layer(st));
-            let id = made_id(&drawing_normally(h, parent, "path.create", &json!({"d": ""}))?)?;
-            if unpainted {
-                command(h, "paint.setStroke", &json!({"none": true, "ids": [id.0], "objectOnly": true}))?;
-            }
-            Ok(id)
-        })
-    })
+    let (doc, container) = items_scope(h, a)?;
+    make(h, doc, container, "path.create", json!({"d": "", "keepUnpainted": true}), false)
 }
 
 // ---- PathItem geometry ----
@@ -2284,7 +2268,8 @@ const HANDLE_SELECTIONS: &[&str] = &["PathPointSelection.LEFTDIRECTION", "PathPo
 /// `selected = PathPointSelection.ANCHORPOINT` adds the point to the direct-selected anchors, and
 /// `NOSELECTION` removes it, with `select.anchorsMany`; the other selected objects and anchors stay
 /// selected, except that selecting an anchor of a path with selected segments replaces that path's
-/// segment selection, as `select.anchorsMany` does. A value the point has already runs no command.
+/// segment selection, as `select.anchorsMany` does. A value the point has already runs no command;
+/// `ANCHORPOINT` leaves no text of the document selected then too, as `PageItem.selected` does.
 /// Direction handles cannot be selected, so `LEFTDIRECTION`, `RIGHTDIRECTION` and
 /// `LEFTRIGHTPOINT` throw an error, and so does `NOSELECTION` on a path selected through a group or
 /// compound path that holds it, and `ANCHORPOINT` on a guide while guides are locked. The setter
@@ -2308,6 +2293,9 @@ fn pt_set_selected(h: &super::Host, a: &[Data]) -> Answer {
         (anchor_selected(&st.selection, item.id, held, subs, i), locate(subs, i), selectable, held, guide)
     });
     if now == on {
+        if on {
+            super::text::selection::end_in(h, item.doc.uid);
+        }
         return Ok(Data::Undefined);
     }
     let Some((s, j)) = at else { return Err(HostError::Error(STALE_POINT.into())) };
@@ -2325,6 +2313,7 @@ fn pt_set_selected(h: &super::Host, a: &[Data]) -> Answer {
     }
     let params = json!({"items": [{"id": item.id.0, "anchors": [[s, j]]}], "mode": if on { "add" } else { "subtract" }});
     on_doc(h, item.doc.uid, false, |h| command(h, "select.anchorsMany", &params))?;
+    super::text::selection::end_in(h, item.doc.uid);
     Ok(Data::Undefined)
 }
 

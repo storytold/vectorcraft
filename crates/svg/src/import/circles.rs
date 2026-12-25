@@ -80,6 +80,7 @@ use std::rc::Rc;
 use usvg::roxmltree;
 
 use super::budget::{Cost, ELEMENT_BYTES, MAX_WALKED, Measure, Shows, XLINK_NS, is_part, link_of, rule_matches, shown_id, svg_name};
+use super::scan::Names;
 use super::{MAX_NODES, SVG_NS, XNode};
 use crate::MAX_ELEMENT_DEPTH;
 use curves::Curves;
@@ -965,6 +966,11 @@ fn is_drawn(name: &str, place: Place, clip: bool, hidden: bool) -> bool {
     }
 }
 
+/// Is the `display` an element gives itself `none`?
+fn is_hidden(own: &[Own; PROPS.len()]) -> bool {
+    own[DISPLAY].value == Some("none") && !own[DISPLAY].inherits
+}
+
 /// The ids `value` of the property at index `prop` refers to, as usvg parses it.
 fn urls(prop: usize, value: &str) -> Vec<&str> {
     match prop {
@@ -1021,15 +1027,21 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
     }
 
     /// Notes the elements the `feImage`s of `elements` show whose `filter` names the filter the
-    /// `feImage` is in: usvg drops that `filter`. Each `filter` is read once.
+    /// `feImage` is in: usvg drops that `filter`. Each `filter`, and the id of each filter, is read once.
     fn drop_filters(&mut self, elements: &[XNode<'a, 'i>]) {
-        let mut named: HashMap<roxmltree::NodeId, HashSet<&str>> = HashMap::new();
+        let mut names = Names::default();
+        // The id of each element that holds a `feImage`, and the ids in the `filter` of each one shown.
+        let mut holders: HashMap<roxmltree::NodeId, Option<usize>> = HashMap::new();
+        let mut named: HashMap<roxmltree::NodeId, HashSet<usize>> = HashMap::new();
         for image in elements.iter().filter(|n| svg_name(**n) == Some("feImage")) {
-            let Some(filter) = image.parent_element().and_then(id_of) else { continue };
+            let Some(holder) = image.parent_element() else { continue };
+            let id = || id_of(holder).map(|id| names.number(id.as_bytes()));
+            let Some(filter) = *holders.entry(holder.id()).or_insert_with(id) else { continue };
             let Some(shown) = self.shown_by(*image) else { continue };
             let own = self.own(shown)[FILTER];
-            let read = || own.value.filter(|_| !own.inherits).map(|v| urls(FILTER, v)).into_iter().flatten().collect();
-            if named.entry(shown.id()).or_insert_with(read).contains(filter) {
+            let ids = || own.value.filter(|_| !own.inherits).map(|v| urls(FILTER, v)).into_iter().flatten();
+            let read = || ids().map(|id| names.number(id.as_bytes())).collect();
+            if named.entry(shown.id()).or_insert_with(read).contains(&filter) {
                 self.unfiltered.insert(shown.id());
             }
         }
@@ -1092,6 +1104,12 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
     /// What reading the long values of the element at `id` counts as.
     fn reads_of(&self, id: roxmltree::NodeId) -> Reads {
         self.reads.get(&id).copied().unwrap_or_default()
+    }
+
+    /// Does usvg read what is in `n`, standing at `place`, in a clip path when `clip` ([`is_drawn`])?
+    fn is_made(&mut self, n: XNode<'a, 'i>, place: Place, clip: bool) -> bool {
+        // The name before the values, which are found by matching the style sheets' rules.
+        svg_name(n).is_some_and(|name| is_drawn(name, place, clip, is_hidden(&self.own(n))))
     }
 
     /// What reading the long values of `n` counts as each time usvg converts it, in [`SHARES`] of an
@@ -1329,7 +1347,12 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
                 let own = self.size(step.node, filter);
                 size = size.add(own, times);
                 self.add_more(&mut more, step.node, filter, times);
-                more.converting = more.converting.saturating_add(self.read_values(step.node).saturating_mul(times));
+                // usvg passes over the others by their names, such as a resource among what is drawn. A
+                // `<switch>` reads the conditions of each element in it before that.
+                let tested = step.place == Place::Child && step.node.parent_element().is_some_and(|p| svg_name(p) == Some("switch"));
+                if tested || self.is_made(step.node, step.place, clip) {
+                    more.converting = more.converting.saturating_add(self.read_values(step.node).saturating_mul(times));
+                }
                 if at == 0 {
                     let made = if step.copied { (own.made - 1).saturating_mul(SHARES) } else { shares_of(self.shared(step.node, false)) };
                     more.size = more.size.add(Size { made, read: 0 }, times);
@@ -1712,13 +1735,9 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
     /// inherited properties it takes, by index, with what gives each.
     fn element(&mut self, at: usize, step: Step<'a, 'i>, clip: bool, times: Times, next: &mut Vec<Step<'a, 'i>>) -> Vec<(usize, Giver<'a, 'i>)> {
         let Step { node: n, place, mut around, taken, copied } = step;
-        // Before the values, which are found by matching the style sheets' rules.
-        let Some(name) = svg_name(n) else { return vec![] };
+        let Some(name) = svg_name(n).filter(|_| self.is_made(n, place, clip)) else { return vec![] };
         let own = self.own(n);
-        let hidden = own[DISPLAY].value == Some("none") && !own[DISPLAY].inherits;
-        if !is_drawn(name, place, clip, hidden) {
-            return vec![];
-        }
+        let hidden = is_hidden(&own);
         let (inside, copy): (Vec<_>, _) = match name {
             "use" => match self.measure.shows(n) {
                 Shows::All(target) if !(clip && svg_name(target) == Some("symbol")) => (vec![(target, Place::Used)], true),
@@ -2541,6 +2560,18 @@ mod tests {
         assert_read(&format!("{copy}<defs><rect id='y' width='5' height='5'/></defs>"));
     }
 
+    /// The id of a filter is looked up once, however many images are in it, and so are the ids in the
+    /// `filter` of what they show.
+    #[test]
+    fn a_filter_id_is_looked_up_once_for_all_its_images() {
+        let id = "f".repeat(1000);
+        let images = "<feImage href='#x'/>".repeat(100);
+        let shown = "<g id='x' filter='url(#g)'><rect width='5' height='5'/></g>";
+        let read = crate::import::scan::bytes_read(|| assert_read(&format!("<filter id='{id}'>{images}</filter>{shown}<filter id='g'/>")));
+        assert!(read >= id.len(), "the lookup of the id is counted: {read}");
+        assert!(read <= 2 * id.len(), "{read} bytes of names read, for an id of {}", id.len());
+    }
+
     #[test]
     fn circles_of_markers_end() {
         let marker = |id: &str| format!("<marker id='{id}' markerWidth='3' markerHeight='3'><path d='M0 0h1v1'/></marker>");
@@ -3283,6 +3314,22 @@ mod tests {
         let chain = format!("{}<linearGradient id='g160'><stop/><stop offset='1'/></linearGradient>", (0..160).map(into).collect::<String>());
         let along = |id: &str| counted(&format!("{chain}{}", filled(id))).1;
         assert_eq!(along("g0") - along("g160"), 160 * 10 / 16, "hrefs");
+    }
+
+    /// The conditions of an element in a `<switch>` are read each time the `<switch>` is made, also of
+    /// one that is never drawn. Outside a `<switch>`, usvg doesn't read those of such an element.
+    #[test]
+    fn long_conditions_of_what_a_switch_holds_count() {
+        let long = long_value();
+        let shown = |held: &str, name: &str| {
+            let uses = "<use href='#s'/>".repeat(5);
+            counted(&format!("<defs><{name} id='s'>{held}<rect width='2' height='2'/></{name}></defs>{uses}")).1
+        };
+        for undrawn in ["defs", "clipPath", "rect display='none'"] {
+            let held = |languages: &str| format!("<{undrawn} systemLanguage='{languages}'/>");
+            assert_eq!(shown(&held(&long), "switch") - shown(&held("xx"), "switch"), 5 * 100, "{undrawn}");
+            assert_eq!(shown(&held(&long), "g") - shown(&held("xx"), "g"), 0, "{undrawn}");
+        }
     }
 
     /// For each length of a font size usvg goes through all the elements around it, 16 looks counting

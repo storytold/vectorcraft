@@ -109,10 +109,11 @@ impl OutStroke {
 }
 
 /// How the host admits the effect records a filter returns for object `n` (written with the
-/// output, its effects still its own): the records to give it, or why they are refused. The
+/// output, its effects still its own), given the document the output is applied to, which has the
+/// symbols the records may name: the records to give it, or why they are refused. The
 /// plug-in crate checks their form; which effects exist and what parameters they take is the
 /// host's to say.
-pub type AdmitEffects<'a> = &'a dyn Fn(&[Effect], &Node) -> std::result::Result<Vec<Effect>, String>;
+pub type AdmitEffects<'a> = &'a dyn Fn(&Document, &[Effect], &Node) -> std::result::Result<Vec<Effect>, String>;
 
 /// The name plug-ins use for line join `j`, as SVG's `stroke-linejoin`.
 fn join_name(j: LineJoin) -> &'static str {
@@ -544,8 +545,8 @@ thread_local! {
     static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The pixels of image `b` as straight RGBA, when it is `w` × `h` pixels and they fit `max`
-/// characters of base64; the size is checked, and read from the header, before anything is decoded.
+/// The pixels of image `b` as straight sRGB RGBA, converted from the gray or RGB profile it embeds,
+/// when it is `w` × `h` pixels and they fit `max` characters of base64; the size is checked, and read from the header, before anything is decoded.
 /// `charged` gets the characters of base64 an image that reaches the decoder takes from the total,
 /// which it takes even when decoding fails.
 fn rgba_pixels(b: &ImageBlob, w: u32, h: u32, max: usize, charged: &mut usize) -> Option<Vec<u8>> {
@@ -569,7 +570,7 @@ fn rgba_pixels(b: &ImageBlob, w: u32, h: u32, max: usize, charged: &mut usize) -
     // The decoder's own buffers besides the RGBA it gives.
     opts.limits.max_alloc = 64 << 20;
     let img = vectorcraft_doc::decode::decode_stored(&b.bytes, &opts).ok()?;
-    (img.dimensions() == (w, h)).then(|| img.to_rgba8())
+    (img.dimensions() == (w, h)).then(|| vectorcraft_doc::source_icc::shown_rgba8(&img))
 }
 
 /// The inks → XYZ table of [`cmyk_rgba`] and the color settings it was built with.
@@ -1305,7 +1306,7 @@ fn write(doc: &mut Document, n: &mut Node, o: OutObject, at: &str, admit: AdmitE
         n.name = Some(name).filter(|s| !s.trim().is_empty());
     }
     if let Some(effects) = o.effects {
-        n.appearance.effects = admit(&effects, n).map_err(|why| out_err(&format!("{at}.effects"), why))?;
+        n.appearance.effects = admit(doc, &effects, n).map_err(|why| out_err(&format!("{at}.effects"), why))?;
     }
     if let Some(on) = o.guide {
         set_guide(n, on);

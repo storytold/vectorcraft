@@ -1224,13 +1224,20 @@ fn type_path_transparency_refuses_object_properties() {
         json!({"item": 0, "opacity": 20, "knockout": "on"}),
         json!({"item": 0, "opacity": 20, "knockoutShape": true}),
         json!({"item": 0, "opacity": 20, "target": "contents"}),
-        json!({"item": 0, "opacity": 20, "visible": false}),
     ] {
         let err = s.execute("transparency.set", &params).unwrap_err().to_string();
         assert!(err.contains("type path"), "{params}: {err}");
         assert_eq!(type_path(&s, id), before);
         assert_eq!(undo_len(&s), n);
     }
+    // A key of `object.setProps` alone is no parameter of the command. A saved step can hold one.
+    let params = json!({"item": 0, "opacity": 20, "visible": false});
+    let err = s.execute("transparency.set", &params).unwrap_err().to_string();
+    assert!(err.contains("unknown parameter `visible`"), "{err}");
+    let err = s.replay("transparency.set", &params).unwrap_err().to_string();
+    assert!(err.contains("`visible` is not supported on a selected type path row"), "{err}");
+    assert_eq!(type_path(&s, id), before);
+    assert_eq!(undo_len(&s), n);
 }
 
 /// Mixed type path stacks match rows by kind and rank, skip absent fills, and edit strokes at
