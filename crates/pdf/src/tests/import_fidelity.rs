@@ -311,29 +311,49 @@ fn a_black_ink_background_of_a_soft_mask_is_the_clip_option() {
 }
 
 /// Blending in the art of a mask doesn't reach its gray backdrop, and a backdrop hidden by the art
-/// is left out of it.
+/// is left out of it. Blended art with nothing below it in the mask opens in Normal mode instead.
 #[test]
 fn a_gray_backdrop_of_a_soft_mask_is_apart_from_its_art() {
     let g = first_extra(1);
-    let blended = |mode: &str| {
+    let mask = |mode: BlendMode, content: &str| {
         let group = stream(
             &format!(
                 "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >> \
-                 /Resources << /ExtGState << /B << /BM /{mode} >> >> >>"
+                 /Resources << /ExtGState << /B << /BM /{mode:?} >> >> >>"
             ),
-            "/B gs 0.5 0.5 0.5 rg 40 40 20 20 re f",
+            content,
         );
-        one_page(
+        let page = one_page(
             "/GS0 gs 1 0 0 rg 0 0 100 100 re f",
             &format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /BC [0.4 0.4 0.4] /G {g} 0 R >> >> >>"),
             &[&group],
-        )
+        );
+        the_mask(&open(&page)).1.art
     };
-    for mode in ["Normal", "Multiply", "Screen"] {
-        let (_, m) = the_mask(&open(&blended(mode)));
-        let art = m.art.children().expect("the backdrop and the art");
-        assert_eq!(art.len(), 2, "{mode}");
-        assert_eq!(art[1].isolate, mode != "Normal", "{mode}");
+    // The blend modes in `n` other than Normal.
+    let blends = |n: &Node| {
+        let mut out = vec![];
+        n.walk(&mut |n| out.extend(Some(n.blend).filter(|b| *b != BlendMode::Normal)));
+        out
+    };
+    let square = "/B gs 0.5 0.5 0.5 rg 40 40 20 20 re f";
+    for mode in [BlendMode::Normal, BlendMode::Multiply, BlendMode::Screen] {
+        // Over another square: the two are in an isolated group on the backdrop.
+        let art = mask(mode, &format!("0.7 0.7 0.7 rg 30 30 20 20 re f {square}"));
+        assert_eq!(mask_fills(&art).len(), 3, "{mode:?}");
+        let above = art.children().expect("the backdrop and the art").get(1..).unwrap_or_default();
+        if mode == BlendMode::Normal {
+            assert!(blends(&art).is_empty() && !above.iter().any(|n| n.isolate));
+        } else {
+            let [group] = above else { panic!("{mode:?}: one group: {above:#?}") };
+            assert!(group.isolate && mask_fills(group).len() == 2, "{mode:?}");
+            assert_eq!(blends(group), [mode]);
+        }
+        // Alone: the square on the backdrop.
+        let art = mask(mode, square);
+        let [_, alone] = art.children().expect("the backdrop and the art").as_slice() else { panic!("{mode:?}: {art:#?}") };
+        assert!(!alone.isolate && blends(&art).is_empty(), "{mode:?}");
+        assert_eq!(mask_fills(&art).len(), 2, "{mode:?}");
     }
     let hidden = masked("/S /Luminosity /BC [0.4 0.4 0.4]", "0.7 0.7 0.7 rg 0 0 100 100 re f 1 1 1 rg 40 40 20 20 re f");
     assert_eq!(mask_fills(&the_mask(&open(&hidden)).1.art).len(), 2);
