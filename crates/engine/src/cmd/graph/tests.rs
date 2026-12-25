@@ -11550,6 +11550,52 @@ fn a_picked_paragraph_styles_characters_are_kept_when_the_graph_is_drawn_again()
     }
 }
 
+/// An edit of a style that a graph's labels are in also changes the formats the graph keeps for them,
+/// so drawing the graph again brings back neither the style's old attributes nor its old name.
+#[test]
+fn labels_keep_an_edit_of_their_styles_when_the_graph_is_drawn_again() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let source = s.execute("text.create", &json!({"x": 500, "y": 500, "text": "Source"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paraStyle.new", &json!({"name": "Wide", "attrs": {"space_before": 2.0}, "charAttrs": {"tracking": 40.0}})).unwrap();
+    s.execute("paraStyle.apply", &json!({"name": "Wide", "id": source})).unwrap();
+    let label = text_id(&s, id, "Axes", "4");
+    let picks = json!({"appearance": false, "character": false, "paragraph": true});
+    s.execute("appearance.copyFrom", &json!({"source": source, "ids": [label.0], "apply": picks})).unwrap();
+    let look = |s: &Session, text: &str| {
+        let label = text_id(s, id, "Axes", text);
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(label).unwrap().kind else { panic!("not text") };
+        (t.para.style_name.clone(), t.para.space_before, t.runs[0].style.tracking)
+    };
+    let redrawn = |s: &mut Session, first: &str, wide: (Option<&str>, f64, f64), plain: (Option<&str>, f64, f64)| {
+        s.execute("graph.setData", &json!({"id": id.0, "csv": format!(",2024,2025\nQ1,{first}\nQ2,5,4\nQ3,-1,6")})).unwrap();
+        for (text, (style, space, tracking)) in [("4", wide), ("0", wide), ("Q1", plain)] {
+            assert_eq!(look(s, text), (style.map(str::to_string), space, tracking), "{text} with {first}");
+        }
+    };
+    let edit = json!({"name": "Wide", "to": "Wider", "attrs": {"space_before": 5.0}, "charAttrs": {"tracking": 60.0}});
+    s.execute("paraStyle.edit", &edit).unwrap();
+    redrawn(&mut s, "4,2", (Some("Wider"), 5.0, 60.0), (None, 0.0, 0.0));
+    // The Normal character style reaches the labels that no other style gives the attribute.
+    s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": {"tracking": 15.0}})).unwrap();
+    redrawn(&mut s, "3,2", (Some("Wider"), 5.0, 60.0), (None, 0.0, 15.0));
+    s.execute("paraStyle.rename", &json!({"name": "Wider", "to": "Widest"})).unwrap();
+    redrawn(&mut s, "4,2", (Some("Widest"), 5.0, 60.0), (None, 0.0, 15.0));
+    s.execute("paraStyle.delete", &json!({"name": "Widest"})).unwrap();
+    redrawn(&mut s, "3,2", (None, 5.0, 60.0), (None, 0.0, 15.0));
+    // A pie still colors the labels in its wedges itself, and keeps the other attributes.
+    let pie = make(&mut s, "pie", ",a,b\nP,1,1");
+    s.execute("graph.setType", &json!({"id": pie.0, "pieLegend": "wedges"})).unwrap();
+    let attrs = json!({"baseline_shift": 3.0, "fill": Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0))});
+    s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": attrs})).unwrap();
+    s.execute("graph.setData", &json!({"id": pie.0, "rows": [[2, 1]]})).unwrap();
+    let n = s.doc().unwrap().doc.node(pie).unwrap().clone();
+    let NodeKind::Text(t) = &group(&n, "Legend").children().unwrap()[0].kind else { panic!("not text") };
+    let st = &t.runs[0].style;
+    assert_eq!((st.fill.color().unwrap().to_hex(), st.baseline_shift), ("#ffffff".into(), 3.0), "on the black wedge");
+}
+
 #[test]
 fn a_legend_across_top_spaces_its_labels_by_their_kept_paragraph_settings() {
     let mut s = Session::new();

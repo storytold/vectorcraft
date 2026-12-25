@@ -1398,6 +1398,38 @@ pub(crate) fn capture_label_paragraphs(
     Ok(changed)
 }
 
+/// Run `change` on type in the character style and paragraph attributes labels of each kind are drawn with, and keep in
+/// graph `g` those it changed, so that labels a style edit changed look the same when the graph is drawn again. On a
+/// graph that colors its legend labels itself ([`picks_legend_fill`]), their fill stays the graph's black or white.
+pub(crate) fn update_kept_labels(g: &mut GraphSpec, change: &mut dyn FnMut(&mut vectorcraft_doc::TextObject)) {
+    let picks_fill = picks_legend_fill(g);
+    let styles = &mut g.label_styles;
+    for role in [Role::Value, Role::Category, Role::Legend] {
+        let (style, para) = (label_style(styles, role), label_para(styles, role));
+        let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "0", style.clone());
+        t.para = para.clone();
+        change(&mut t);
+        if let Some(r) = t.runs.first_mut().filter(|_| picks_fill && role == Role::Legend) {
+            r.style.fill.clone_from(&style.fill);
+        }
+        let now = t.runs.into_iter().next().map(|r| r.style).filter(|st| *st != style);
+        if now.is_some() && role == Role::Legend {
+            styles.mark_own_legend_fill();
+        }
+        let (kept, kept_para) = match role {
+            Role::Value => (&mut styles.values, &mut styles.values_para),
+            Role::Category => (&mut styles.categories, &mut styles.categories_para),
+            Role::Legend => (&mut styles.legend, &mut styles.legend_para),
+        };
+        if now.is_some() {
+            *kept = now;
+        }
+        if t.para != para {
+            *kept_para = Some(t.para);
+        }
+    }
+}
+
 /// The object rows graph label `n` shows ([`vectorcraft_doc::LabelRows`]): the paint, weight, opacity and blend mode of
 /// its topmost visible fill and stroke row, its object opacity and blend mode, and where those rows paint. A placed
 /// gradient is kept without its placement, so it fits each label it lands on. `None`: no visible row, opaque and Normal.

@@ -173,7 +173,7 @@ macro_rules! style_cmds {
                 concat!($p, ".setAttrs"),
                 concat!($what, " Style Options"),
                 &[],
-                concat!("{name, ", $set, "} replace the style's attributes; users keep their overrides", $fonts, $bounds),
+                concat!("{name, ", $set, "} replace the style's attributes, each map as a whole: one left out of it is no longer set; users keep their overrides", $fonts, $bounds),
                 |s, p| set_attrs(s, p, $kind),
                 true,
             ),
@@ -729,7 +729,8 @@ fn uses_of(uses: &std::collections::HashMap<Option<String>, usize>, kind: Kind, 
 }
 
 /// Update every user of `name` from `old` to `new` attributes (overrides kept), in one pass over the
-/// document's type. The definition already holds `new`, under `name` or a new name.
+/// document's type and the formats its graphs keep for their labels. The definition already holds
+/// `new`, under `name` or a new name.
 fn update_users(d: &mut Document, kind: Kind, name: &str, old: &StyleAttrs, new: &StyleAttrs) -> Result<()> {
     let styles = TypeStyles::of(d);
     let (was, now) = match kind {
@@ -765,7 +766,8 @@ fn update_users(d: &mut Document, kind: Kind, name: &str, old: &StyleAttrs, new:
         given
     };
     let given = given_over(&base, new);
-    each_text_mut(d, &mut |t| {
+    // Whether the attributes of `t` were set again, and its first character that got another leading.
+    let mut update = |t: &mut TextObject| {
         let mut changed = false;
         // The first character whose leading the new definition changed.
         let mut leading_at = None;
@@ -856,11 +858,42 @@ fn update_users(d: &mut Document, kind: Kind, name: &str, old: &StyleAttrs, new:
                 }
             }
         }
-        if changed {
+        (changed, leading_at)
+    };
+    each_node_with_text_mut(d, &mut |n| {
+        // The labels of a graph follow when it is drawn again too.
+        if let Some(g) = n.extras_if_any().and_then(|e| e.graph.as_deref_mut()) {
+            super::graph::update_kept_labels(g, &mut |t| {
+                update(t);
+            });
+        }
+        if let NodeKind::Text(t) = &mut n.kind {
             // With Block on, a leading the new definition gives goes to the frame's line gap.
-            match leading_at {
-                Some(at) => super::typecmd::refresh_with_given_leading(t, at),
-                None => refresh_bounds(t),
+            match update(t) {
+                (true, Some(at)) => super::typecmd::refresh_with_given_leading(t, at),
+                (true, None) => refresh_bounds(t),
+                (false, _) => {}
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Change the style name of every run (char) or paragraph (para) in the document's type, and those
+/// that graphs keep for their labels.
+fn each_style_name_mut(d: &mut Document, kind: Kind, f: &mut impl FnMut(&mut Option<String>)) -> Result<()> {
+    each_node_with_text_mut(d, &mut |n| {
+        if let Some(g) = n.extras_if_any().and_then(|e| e.graph.as_deref_mut()) {
+            let l = &mut g.label_styles;
+            match kind {
+                Kind::Char => [&mut l.values, &mut l.categories, &mut l.legend].into_iter().flatten().for_each(|st| f(&mut st.style_name)),
+                Kind::Para => super::kinsokusets::label_paras(l).for_each(|pa| f(&mut pa.style_name)),
+            }
+        }
+        if let NodeKind::Text(t) = &mut n.kind {
+            match kind {
+                Kind::Char => t.runs.iter_mut().for_each(|r| f(&mut r.style.style_name)),
+                Kind::Para => t.para_styles_mut().for_each(|pa| f(&mut pa.style_name)),
             }
         }
         Ok(())
@@ -939,7 +972,8 @@ fn selection_attrs_as(
 
 /// The character attributes that a paragraph style made from the text of `t` at `at` gives its
 /// characters: those of the first character of `at..end` when it holds any, else of the character
-/// before `at`, or of the first one when `at` starts a paragraph. An `end` before `at` leaves `at`
+/// before `at`, or of the first one when `at` starts a paragraph. An empty last paragraph gives those
+/// of type typed in it ([`vectorcraft_text::edit::typed_style`]). An `end` before `at` leaves `at`
 /// where it is, as the paragraph's attributes are those at `at`. An attribute that the character's
 /// own style sets stays with that style, so it takes the value it has without it in that paragraph,
 /// that of `without`. `char_map` reads a character's attributes.
@@ -954,7 +988,12 @@ fn paragraph_chars(
     let end = end.unwrap_or(at);
     let at = vectorcraft_text::edit::floor_char(&text, at);
     let starts = at == 0 || text.as_bytes().get(at - 1) == Some(&b'\n');
-    let style = vectorcraft_text::edit::insertion_style(&t.runs, at, if starts { end.max(at + 1) } else { end });
+    let style = if starts && at < text.len() {
+        vectorcraft_text::edit::insertion_style(&t.runs, at, end.max(at + 1))
+    } else {
+        // An empty last paragraph has no character of its own: it has the look type typed in it takes.
+        vectorcraft_text::edit::typed_style(t, at, end.max(at), || styles.clone())
+    };
     let mut attrs = char_map(&style);
     if style.style_name.is_none() {
         return attrs;
@@ -1676,17 +1715,10 @@ fn edit_style(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
         define(d, kind, &name, &to, &attrs);
         update_users(d, kind, &name, &old, &attrs)?;
         if to != name {
-            each_text_mut(d, &mut |t| {
-                let fix = |style_name: &mut Option<String>| {
-                    if style_name.as_deref() == Some(name.as_str()) {
-                        *style_name = Some(to.clone());
-                    }
-                };
-                match kind {
-                    Kind::Char => t.runs.iter_mut().for_each(|r| fix(&mut r.style.style_name)),
-                    Kind::Para => t.para_styles_mut().for_each(|pa| fix(&mut pa.style_name)),
+            each_style_name_mut(d, kind, &mut |style_name| {
+                if style_name.as_deref() == Some(name.as_str()) {
+                    *style_name = Some(to.clone());
                 }
-                Ok(())
             })?;
         }
         Ok(())
@@ -1724,19 +1756,11 @@ fn rename(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
         if let Some(def) = kind.defs_mut(d).iter_mut().find(|s| s.name == name) {
             def.name = to.clone();
         }
-        each_text_mut(d, &mut |t| {
-            let fix = |n: &mut Option<String>| {
-                if n.as_deref() == Some(name.as_str()) {
-                    *n = Some(to.clone());
-                }
-            };
-            match kind {
-                Kind::Char => t.runs.iter_mut().for_each(|r| fix(&mut r.style.style_name)),
-                Kind::Para => t.para_styles_mut().for_each(|pa| fix(&mut pa.style_name)),
+        each_style_name_mut(d, kind, &mut |n| {
+            if n.as_deref() == Some(name.as_str()) {
+                *n = Some(to.clone());
             }
-            Ok(())
-        })?;
-        Ok(())
+        })
     })?;
     ok()
 }
@@ -1759,19 +1783,11 @@ fn delete(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
     }
     s.edit(if names.len() > 1 { "Delete Styles" } else { "Delete Style" }, |d, _| {
         kind.defs_mut(d).retain(|s| !names.contains(&s.name));
-        each_text_mut(d, &mut |t| {
-            let fix = |n: &mut Option<String>| {
-                if n.as_ref().is_some_and(|n| names.contains(n)) {
-                    *n = None;
-                }
-            };
-            match kind {
-                Kind::Char => t.runs.iter_mut().for_each(|r| fix(&mut r.style.style_name)),
-                Kind::Para => t.para_styles_mut().for_each(|pa| fix(&mut pa.style_name)),
+        each_style_name_mut(d, kind, &mut |n| {
+            if n.as_ref().is_some_and(|n| names.contains(n)) {
+                *n = None;
             }
-            Ok(())
-        })?;
-        Ok(())
+        })
     })?;
     ok()
 }

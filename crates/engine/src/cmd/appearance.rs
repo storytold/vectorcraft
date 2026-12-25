@@ -2973,13 +2973,7 @@ impl Picked {
     /// picked paragraph attributes: their characters follow from their paragraph style to the picked one.
     /// Character attributes the pick copies go over that. With Block on, a leading the picked style gives
     /// goes to the frame's line gap, which a pick of character attributes leaves as it is.
-    fn follow_paragraphs(
-        &self,
-        t: &mut vectorcraft_doc::TextObject,
-        range: Option<(usize, usize)>,
-        a: &EyedropperAttrs,
-        changes: &mut TypeChanges,
-    ) {
+    fn follow_paragraphs(&self, t: &mut vectorcraft_doc::TextObject, range: Option<(usize, usize)>, a: &EyedropperAttrs, changes: &mut TypeChanges) {
         let Some((_, para)) = self.text.as_ref().filter(|_| a.paragraph) else { return };
         let paras = range.map(|(start, end)| t.paragraphs_in(start, end));
         let given = super::textstyles::follow_paragraph_style(t, changes, paras.clone().unwrap_or(0..usize::MAX), &para.style_name);

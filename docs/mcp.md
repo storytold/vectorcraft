@@ -23466,7 +23466,10 @@ language, font_family, font_style, fill, …}`), and `paraStyle.list` and `libra
   Redefining [Normal Paragraph Style] takes only those that differ from what [Normal
   Character Style] gives new type, so a later change of that style still reaches the type. Where no style sets
   `charAlign`, new type has the `charAlign` given, else the interface's. `paraStyle.new` given `attrs` or `charAttrs`
-  sets only what they hold. `paraStyle.setAttrs` and `paraStyle.edit` keep the one of the two that is left out.
+  sets only what they hold. `paraStyle.setAttrs` and `paraStyle.edit` keep the one of the two that is left out. The one
+  given replaces the style's whole map, as `attrs` of `charStyle.setAttrs` and `charStyle.edit` does: include every
+  attribute the style is to keep, since one left out of the map is no longer set.
+- At an empty last paragraph, `paraStyle.new` and `paraStyle.redefine` take the look of type typed there.
 - A character's look is [Normal Character Style], then the paragraph style's `charAttrs`, then its character style, then
   what is set on the character itself. A named paragraph style takes what it leaves out from the `charAttrs` of [Normal
   Paragraph Style], which new type gets too. `features` is one attribute: the list of the topmost style that sets it
@@ -23478,6 +23481,8 @@ language, font_family, font_style, fill, …}`), and `paraStyle.list` and `libra
   every character attribute that the old or the new style sets becomes what the new style and the character's own style
   give; the others stay. Where no style sets a language, a character in the document's language counts as following its
   styles.
+- An edit of a character or paragraph style, its new name and its deletion also reach the character and paragraph
+  attributes a graph keeps for its labels, so `graph.setData` and `graph.setType` draw the labels with them.
 - Characters that an edit moves to a paragraph in another style, and text typed there, follow the style of that
   paragraph, and so does what `type.insert` and the Glyphs panel insert, in a `font` of its own too. Type pasted with its formatting keeps its look. Paragraph attributes picked with the Eyedropper bring the
   character attributes of the paragraph's style.

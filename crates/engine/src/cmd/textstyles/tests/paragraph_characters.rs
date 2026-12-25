@@ -669,6 +669,31 @@ fn a_paragraph_style_made_from_type_takes_its_character_attributes() {
     assert_eq!(given(&s, &copy), given(&s, "Plain"));
 }
 
+/// A paragraph style made or redefined at an empty last paragraph takes the look of type typed there:
+/// not what the style of the paragraph before gives, but an attribute set on the break before it.
+#[test]
+fn a_style_made_in_an_empty_last_paragraph_takes_the_look_of_type_there() {
+    let (mut s, id) = session_with_text("One\nTwo\n");
+    s.execute("paraStyle.new", &json!({"name": "Body", "attrs": {}, "charAttrs": {"size": 36.0}})).unwrap();
+    s.execute("paraStyle.apply", &json!({"name": "Body", "id": id, "start": 4, "end": 7})).unwrap();
+    // The break before the empty paragraph is in Body and has a tracking of its own.
+    s.execute("text.setRangeStyle", &json!({"id": id, "start": 7, "end": 8, "tracking": 70.0})).unwrap();
+    assert_eq!(looks(&s, id), look(&[("One\n", 12.0, 0.0), ("Two", 36.0, 0.0), ("\n", 36.0, 70.0)]));
+    s.execute("paraStyle.new", &json!({"name": "Last", "id": id, "start": 8})).unwrap();
+    s.execute("paraStyle.new", &json!({"name": "Head", "attrs": {}, "charAttrs": {"size": 50.0}})).unwrap();
+    s.execute("paraStyle.redefine", &json!({"name": "Head", "id": id, "start": 8})).unwrap();
+    // An `end` before `start` leaves `start` where it is.
+    s.execute("paraStyle.new", &json!({"name": "Back", "id": id, "start": 8, "end": 4})).unwrap();
+    for name in ["Last", "Head", "Back"] {
+        let given = given(&s, name);
+        assert_eq!((&given["size"], &given["tracking"]), (&json!(12.0), &json!(70.0)), "{name}");
+    }
+    s.execute("text.editRange", &json!({"id": id, "start": 8, "end": 8, "insert": "Three"})).unwrap();
+    let typed = runs(&s, id).pop().unwrap();
+    assert!(typed.text.ends_with("Three"));
+    assert_eq!((typed.style.size, typed.style.tracking), (12.0, 70.0), "type typed there has the same look");
+}
+
 /// Deleting a paragraph style leaves the look it gave.
 #[test]
 fn deleting_a_paragraph_style_keeps_the_look_of_its_characters() {
