@@ -3408,6 +3408,8 @@ mod tests {
             assert_eq!(row(&mut app, "tool:pen").unwrap()["shortcut"], spelled("Shift+A"), "{own:?}");
             assert_eq!(row(&mut app, "tool:sharedPoints").unwrap()["shortcut"], want, "{own:?}");
             assert_eq!(app.run("shortcuts.conflicts", json!({})).unwrap(), json!([]), "{own:?}");
+            // The dialog starts from the keymap of the window's last frame.
+            crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
             open(&mut app);
             dialog_pass(&mut app, &ctx);
             let keymap = app.shortcuts_dialog.as_ref().and_then(|d| d.keymap.as_ref()).expect("the dialog's keymap");
