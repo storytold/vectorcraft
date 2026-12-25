@@ -174,16 +174,22 @@ impl<'a> Reader<'a> {
     }
 
     /// The text object whose frame (the `/Art` of its `/ConfiningPath`) is being read, and the frame's
-    /// dictionary. Not one on `%_` lines (the look before it can draw the frame), or one in another
-    /// object's dictionary (an envelope's type), unless that is in the art of text that was never
-    /// updated, which takes the text's place.
+    /// dictionary. Not one on `%_` lines (the look before it can draw the frame), unless the opacity
+    /// mask it is in is on them, where every object is ([`Self::style_marker`] leaves out the paint of
+    /// a frame that a look there draws). Nor one in another object's dictionary (an envelope's type),
+    /// unless that is in the art of text that was never updated, which takes the text's place, or in
+    /// an opacity mask's art.
     fn text_frame(&mut self) -> Option<(&mut Frame, &mut Frame)> {
         let [around @ .., text, art] = self.frames.as_mut_slice() else { return None };
         let is = |f: &Frame, ty: &str| matches!(&f.kind, Kind::Obj(o) if o.ty == ty);
+        // The art of the innermost opacity mask is art wherever its object is: only the dictionaries in it count.
+        let mask = around.iter().rposition(|f| matches!(f.kind, Kind::Mask));
+        let around = around.get(mask.unwrap_or(0)..).unwrap_or_default();
+        let hidden = text.hidden && !around.first().is_some_and(|f| mask.is_some() && f.hidden);
         // A dictionary's art is one frame in it.
         let in_place = |f: &Frame, inner: Option<&Frame>| is(f, LEGACY_TEXT) && inner.is_some_and(|i| matches!(i.kind, Kind::LegacyText));
         let mut dictionaries = around.iter().enumerate().filter(|(_, f)| matches!(f.kind, Kind::Obj(_)));
-        let own = is(text, "AI11Text") && is(art, "Art") && !text.hidden && dictionaries.all(|(i, f)| in_place(f, around.get(i + 1)));
+        let own = is(text, "AI11Text") && is(art, "Art") && !hidden && dictionaries.all(|(i, f)| in_place(f, around.get(i + 1)));
         own.then_some((text, art))
     }
 

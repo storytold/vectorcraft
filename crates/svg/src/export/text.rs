@@ -8,6 +8,8 @@ use super::{
 
 use crate::import::FACE;
 
+mod own_paint;
+
 /// `chars` (sorted) as a CSS `unicode-range` (`U+41-5A,U+61`).
 fn unicode_range(chars: &BTreeSet<char>) -> String {
     let mut runs: Vec<(u32, u32)> = Vec::new();
@@ -108,7 +110,9 @@ impl Writer<'_> {
     /// Type: its characters (live text, or glyph outlines when text is exported as outlines) and,
     /// as the canvas paints them, the object's own fills and strokes on the glyph outlines: those
     /// below the Characters row under the characters, the others over them. The type path paints
-    /// behind the characters through the path writer, including its stack filters.
+    /// behind the characters through the path writer, including its stack filters. The object's own
+    /// fill and stroke over characters without paint, and its own stroke under filled ones, are the
+    /// paint of the live text where that draws the same picture ([`own_paint::own_paint`]).
     ///
     /// Inline graphics ([`vectorcraft_doc::TextRun::inline`]) are written after the characters as
     /// instances of their symbols (a `<use>` of the symbol's def where it can be shared), all in
@@ -167,16 +171,55 @@ impl Writer<'_> {
         if lay.ruby_omitted {
             self.warn("Ruby readings were omitted to keep text layout bounded");
         }
-        let chars = |w: &mut Self, n: &Node| if outlined { w.text_outlines(n, t, &lay) } else { w.text(n, t, &lay) };
-        let painted = n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
+        // Fonts the file was to embed that can't be, or that draw the type differently once they are,
+        // leave the own paint on the outlines, and so do substitute fonts in a file without embedded fonts.
+        let to_user = self.xf * t.xf;
+        let own = (!outlined && !self.tiny()).then(|| own_paint::own_paint(n, t, &lay, to_user, self.opts.fewer_tspans)).flatten().filter(|_| {
+            if self.opts.embed_fonts {
+                self.left_out_font(db, &lay, |_| true).is_none() && embedded_fonts_draw(t, &lay)
+            } else {
+                own_paint::named_fonts_draw(t, &lay)
+            }
+        });
+        let t = own.as_ref().map_or(t, |own| &own.text);
+        let fade = own.as_ref().map_or(1.0, |own| own.opacity);
+        let stroke_first = own.as_ref().is_some_and(|own| own.stroke_first);
+        // Text that stands for the outlines is placed as exactly as they are, as type on a path always is.
+        let [a, b, c, d, ..] = to_user.as_coeffs();
+        let exact = own.is_some() && !matches!(t.kind, TextKind::OnPath { .. }) && [a, b, c, d] != [1.0, 0.0, 0.0, 1.0];
+        // A reader adds up the size and the letter spacing over a line, and their rounding with them:
+        // two lengths for each glyph.
+        let summed = || lay.glyphs.len().saturating_mul(2).saturating_sub(1).checked_ilog10().map_or(0, |d| d as u8 + 1);
+        let scaled = stroke_scale(to_user).filter(|_| exact).map_or(0, |s| s.extra_decimals);
+        let extra_decimals = if own.is_some() { summed().saturating_add(scaled) } else { 0 };
+        let chars = |w: &mut Self, n: &Node| {
+            let saved = (w.stroke_first, w.exact_type, w.decimals);
+            (w.stroke_first, w.exact_type) = (stroke_first, exact);
+            w.decimals = w.decimals.saturating_add(extra_decimals);
+            if outlined {
+                w.text_outlines(n, t, &lay);
+            } else {
+                w.text(n, t, &lay);
+            }
+            (w.stroke_first, w.exact_type, w.decimals) = saved;
+        };
+        let painted = own.is_none() && n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
         // Live type with an inside or outside character stroke writes that stroke apart from the
         // text, in the group.
         let apart = !outlined && t.runs.iter().any(|r| aligned(&r.style));
         // The type path's own fills and strokes paint behind the characters, in the group.
         let framed = n.type_path_shape();
-        if !painted && !inline && !apart && framed.is_none() {
+        // SVG Source shows the object's opacity alone on the element that stands for the object, so
+        // the opacity of its fill or stroke goes on the text inside a group there.
+        let nested = self.opts.editor_markers && fade < 1.0;
+        if !painted && !inline && !apart && !nested && framed.is_none() {
             #[cfg(test)]
             DRAW_HANDED.with(|d| d.set(true));
+            if fade < 1.0 {
+                let mut faded = n.clone();
+                faded.opacity *= fade;
+                return chars(self, &faded);
+            }
             return chars(self, n);
         }
         let id = self.id_attr(n);
@@ -196,7 +239,7 @@ impl Writer<'_> {
         let pd = PathData::from_bezpath(&all).transformed(t.xf);
         let d = self.path_d(&pd, self.xf);
         let tb = Some(t.xf.transform_rect_bbox(lay.bounds));
-        let (below, above) = n.appearance.split_contents();
+        let (below, above) = if own.is_none() { n.appearance.split_contents() } else { (&[][..], &[][..]) };
         let glyphs = |w: &mut Self, items: &[AppearanceItem]| {
             if !items.is_empty() {
                 let ap = vectorcraft_doc::Appearance { items: items.to_vec(), ..Default::default() };
@@ -208,7 +251,7 @@ impl Writer<'_> {
         glyphs(self, below);
         // The group carries the id and the object's transparency.
         let mut bare = n.clone();
-        (bare.opacity, bare.blend, bare.isolate) = (1.0, BlendMode::Normal, false);
+        (bare.opacity, bare.blend, bare.isolate) = (fade, BlendMode::Normal, false);
         let anonymous = std::mem::replace(&mut self.anonymous, true);
         chars(self, &bare);
         for ig in &lay.inlines {
@@ -373,7 +416,11 @@ impl Writer<'_> {
                 self.depth += 1;
                 self.glyph_space(xf, scale);
             }
-            self.glyphs_path(bp, run.style.appearance(), lay.bounds, scale);
+            let mut appearance = run.style.appearance();
+            if self.stroke_first {
+                appearance.items.reverse();
+            }
+            self.glyphs_path(bp, appearance, lay.bounds, scale);
             if matrix.is_some() {
                 (self.xf, self.decimals) = (xf, saved.1);
                 self.depth -= 1;
@@ -569,16 +616,26 @@ impl Writer<'_> {
     /// transparency. It carries the first line's position `at` too, so readers that place text by
     /// its own x/y start where the first line does.
     fn text_tag(&mut self, n: &Node, t: &TextObject, mut props: Props, at: Option<(f64, f64)>) -> String {
+        self.paint_order(&mut props);
         props.extend(css::transparency(n));
         let id = self.id_attr(n);
         let a = self.attrs(&props);
         let m = self.xf * t.xf;
-        let tr = if m == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(m)) };
+        let matrix = if self.exact_type { super::paint::exact_matrix(m) } else { self.matrix(m) };
+        let tr = if m == Affine::IDENTITY { String::new() } else { format!(" transform=\"{matrix}\"") };
         let at = match at {
             Some((x, y)) => format!(" x=\"{}\" y=\"{}\"", self.num(x), self.num(y)),
             None => String::new(),
         };
         format!("<text{id}{tr}{at} xml:space=\"preserve\"{a}>")
+    }
+
+    /// Paint the stroke of a `<text>` under its fill, when the type being written has it there
+    /// (<https://www.w3.org/TR/SVG2/painting.html#PaintOrder>).
+    fn paint_order(&self, props: &mut Props) {
+        if self.stroke_first {
+            props.push(("paint-order", "stroke".into()));
+        }
     }
 
     /// Bidirectional point and area type `t`, laid out as `lay`: its `lines` ([`bidi_lines`]) in
@@ -909,6 +966,7 @@ impl Writer<'_> {
         // As for straight text, decorations belong to individual runs, not their ancestor.
         base.retain(|(k, _)| *k != "text-decoration");
         let mut props = base.clone();
+        self.paint_order(&mut props);
         let (from, to) = t.kind.path_span().unwrap_or((start, 1.0));
         // Type on an open path may start before the path: a negative `startOffset`, and a reader
         // does not draw the characters before the path's start, as the layout does not.
@@ -1649,6 +1707,21 @@ fn bidi_line(t: &TextObject, line: BidiSource, rtl: bool) -> BidiLine {
 /// left-to-right line of one run has neither: it is drawn as in left-to-right type, which is live with
 /// a subset whether the font kerns it or not.
 fn embedded_fonts_draw_bidi(t: &TextObject, lay: &vectorcraft_text::TextLayout) -> bool {
+    embedded_fonts_draw_lines(t, lay, |line| line.iter().all(|g| !g.rtl) && line.windows(2).all(|w| matches!(w, [a, b] if a.run == b.run)))
+}
+
+/// Whether the embedded fonts draw every character of type `t` as its layout `lay` does, as
+/// [`embedded_fonts_draw_bidi`] asks of all but its plain lines.
+fn embedded_fonts_draw(t: &TextObject, lay: &vectorcraft_text::TextLayout) -> bool {
+    !lay.lines.is_empty() && embedded_fonts_draw_lines(t, lay, |_| false)
+}
+
+/// [`embedded_fonts_draw_bidi`], with the lines that `spared` picks out taken to be drawn alike.
+fn embedded_fonts_draw_lines(
+    t: &TextObject,
+    lay: &vectorcraft_text::TextLayout,
+    spared: impl Fn(&[&vectorcraft_text::PositionedGlyph]) -> bool,
+) -> bool {
     use vectorcraft_text::embed::Embedding;
     let db = FontDb::global();
     let plain = t.plain_text();
@@ -1695,8 +1768,7 @@ fn embedded_fonts_draw_bidi(t: &TextObject, lay: &vectorcraft_text::TextLayout) 
         let end = line.start + written_text(&plain, line).unwrap_or("").len();
         let glyphs = lay.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or_default();
         let written: Vec<_> = glyphs.iter().filter(|g| g.byte < end).collect();
-        let alone = written.iter().all(|g| !g.rtl) && written.windows(2).all(|w| matches!(w, [a, b] if a.run == b.run));
-        alone || written.iter().enumerate().all(|(i, g)| draws(&written, i, g))
+        spared(&written) || written.iter().enumerate().all(|(i, g)| draws(&written, i, g))
     })
 }
 
