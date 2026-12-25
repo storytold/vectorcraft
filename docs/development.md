@@ -589,6 +589,16 @@ The rule does not report an object that has no fill either, because a symbol ins
 
 The rule does not report a closure that reads the appearance, the id or the name of the object, that reads a field of the path or passes the object or its path to a function, that takes other objects than paths too, that takes only clipping paths, that has a `match`, an `else`, a `return` or a `!`, or that only counts paths. When a path without paint is the point of the test, write `// test-lint: allow unpainted-bounds <reason>` above the `walk`.
 
+### Limits and counters of one thread
+
+A `thread_local!` value such as `TEST_MAX_OBJECTS` holds only on the thread of the test. `import_with_report` reads the file inside `with_deep_stack`, on another thread, where the limit still has its usual value and a counter of the test stays 0. The lint also fails on a hit of `thread-limit`, which reports a call between the line that sets such a value and the line that restores it, or between two reads of a counter, when the call goes to another thread: `with_deep_stack`, the `with_stack` of `crates/testkit`, a function of the crate that calls `with_deep_stack` or only returns what such a function returns, or a helper of the test's file that calls one of these. Call the function that does the same work on the thread that asks, such as `crate::import::read`, or set the value inside the closure that the other thread runs.
+
+The rule reads the values that a `thread_local!` in test code declares. It does not report a function in another folder of the crate than the value, such as a call of `src/import` with a counter of `src/export`, or a function that calls `with_deep_stack` in a loop and does a part of the work on the thread that asks. It does not follow the helpers of other test files, methods, a value that a guard object sets, or a thread that the code under test starts with `std::thread`. When the thread of the call does not matter to the test, write `// test-lint: allow thread-limit <reason>` above the call.
+
+### Guides a tool draws
+
+`tool.snap.guides()` is what the snapping of a tool keeps, and `tool.overlays(&cx)` is what the canvas shows, which can leave a guide out or move it. The lint also fails on a hit of `private-guides`, which reports a test that reads `….snap.guides()` and calls `overlays` neither itself nor through a function of the file. Compare the labels, the lines and their places in what `overlays(&cx)` returns. The rule does not report the tests of the snapping itself, where no tool holds the `snap`. When the list is the point of the test, write `// test-lint: allow private-guides <reason>` above the call.
+
 ### Objects a test looks up by id
 
 A new document counts ids from 2, and `Document::insert` does not raise the count to the id of the object it takes. `bake_document` and `bake` give the art they make the next ids, so `out.node(NodeId(900))` can be a piece of another object once there is enough art. The lint also fails on a hit of `written-id`, which reports two lookups:

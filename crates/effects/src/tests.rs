@@ -306,8 +306,12 @@ fn new_warps_take_the_nets_version() {
 fn transform_copies_and_move() {
     let out = run("distort.transform", json!({"moveH": 20, "copies": 3}), &square());
     assert_eq!(out.subpaths.len(), 4);
-    let b = out.bounds().unwrap();
-    assert!(close(b.x1, 160.0, 1e-9));
+    // The square, then three copies, each 20 to the right of the one before.
+    for (k, copy) in out.subpaths.iter().enumerate() {
+        let want = square().transformed(Affine::translate((20.0 * k as f64, 0.0)));
+        let (got, want) = (&copy.anchors, &want.subpaths[0].anchors);
+        assert!(got.len() == want.len() && got.iter().zip(want).all(|(a, b)| a.p.distance(b.p) < 1e-9), "copy {k}: {got:?}");
+    }
     let r = run("distort.transform", json!({"scaleH": 50, "scaleV": 50}), &square()).bounds().unwrap();
     assert!(close(r.width(), 50.0, 1e-9) && close(r.center().x, 50.0, 1e-9));
     let f = run("distort.transform", json!({"reflectX": true, "moveV": 5}), &square()).bounds().unwrap();
@@ -1879,6 +1883,15 @@ fn zigzag_ridge_count_and_amplitude() {
     assert_eq!(out.anchor_count(), 4 * 5);
     let b = out.bounds().unwrap();
     assert!(b.width() > 100.0 && b.width() <= 120.0 + 1e-6, "{b:?}");
+    // Four ridges to a side, a fifth of it apart, each 10 from the side and across it from the one before.
+    let corners: Vec<Point> = square().subpaths[0].anchors.iter().map(|a| a.p).collect();
+    let ridges: Vec<Point> = out.subpaths[0].anchors.iter().map(|a| a.p).collect();
+    for (side, own) in ridges.chunks(5).enumerate() {
+        let (from, to) = (corners[side], corners[(side + 1) % 4]);
+        let off: Vec<_> = (1..5).map(|j| own[j] - from.lerp(to, j as f64 / 5.0)).collect();
+        assert!(off.iter().all(|v| close(v.hypot(), 10.0, 1e-3)), "side {side}: {own:?}");
+        assert!(off.windows(2).all(|pair| pair[0].dot(pair[1]) < 0.0), "side {side}: {own:?}");
+    }
 }
 
 #[test]

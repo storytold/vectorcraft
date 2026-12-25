@@ -48,7 +48,7 @@ fn pencil_follows_the_hand_and_shows_no_smart_guides() {
         t.pointer(cx, &PointerEvent::new(PointerKind::Down, hand[0].0, hand[0].1));
         for &(x, y) in &hand[1..] {
             t.pointer(cx, &PointerEvent::new(PointerKind::Drag, x, y));
-            assert!(t.snap.guides().is_empty(), "drawing: {:?}", t.snap.guides());
+            assert!(t.overlays(cx).is_empty(), "drawing: {:?}", t.overlays(cx));
         }
         let last = hand[hand.len() - 1];
         let acts = t.pointer(cx, &PointerEvent::new(PointerKind::Up, last.0, last.1));
@@ -918,7 +918,7 @@ fn pencil_shift_line_shows_no_guides_and_stays_open_with_alt() {
     let shift = Mods { shift: true, ..Default::default() };
     let mut t = GestureTool::new("pencil");
     t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 102.0, 98.0).with_mods(shift));
-    assert!(t.snap.guides().is_empty(), "the press: {:?}", t.snap.guides());
+    assert!(t.overlays(&cx).is_empty(), "the press: {:?}", t.overlays(&cx));
     t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 300.0, 140.0).with_mods(shift));
     assert!(t.overlays(&cx).is_empty(), "{:?}", t.overlays(&cx));
     let shift_alt = Mods { shift: true, alt: true, ..Default::default() };

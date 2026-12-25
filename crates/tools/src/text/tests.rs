@@ -31,11 +31,17 @@ fn idle_type_hover_guides_clear_when_leaving_canvas() {
     let mut tool = TypeTool::new("type");
     let hover = PointerEvent::new(PointerKind::Move, 98.0, 102.0);
     tool.pointer(&context, &hover);
-    assert!(!tool.snap.guides().is_empty());
+    assert!(says_anchor(&tool, &context), "{:?}", tool.overlays(&context));
     tool.hover_ended(&context);
-    assert!(tool.snap.guides().is_empty());
+    assert_eq!(tool.overlays(&context), []);
     tool.pointer(&context, &hover);
-    assert!(!tool.snap.guides().is_empty());
+    assert!(says_anchor(&tool, &context), "{:?}", tool.overlays(&context));
+}
+
+/// Whether the tool draws the Smart Guides' "anchor" label at the rectangle's corner (100, 100).
+fn says_anchor(tool: &TypeTool, context: &ToolContext) -> bool {
+    let corner = |o: &Overlay| matches!(o, Overlay::Label { p, text, .. } if text == "anchor" && *p == Point::new(100.0, 100.0));
+    tool.overlays(context).iter().any(corner)
 }
 
 #[test]
@@ -51,8 +57,9 @@ fn type_hover_exit_preserves_the_caret_edit() {
     tool.start_editing(text_id, 1);
     let hover = PointerEvent::new(PointerKind::Move, 98.0, 102.0);
     tool.pointer(&context, &hover);
-    assert!(!tool.snap.guides().is_empty());
+    assert!(says_anchor(&tool, &context), "{:?}", tool.overlays(&context));
     tool.hover_ended(&context);
+    assert!(!says_anchor(&tool, &context), "{:?}", tool.overlays(&context));
     assert!(tool.snap.guides().is_empty());
     assert_eq!(tool.editing, Some(text_id));
     assert_eq!(tool.caret, 1);

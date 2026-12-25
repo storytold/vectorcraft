@@ -1,0 +1,400 @@
+//! The `thread-limit` rule: a test sets a limit of its own thread, then calls code that does its work
+//! on another thread.
+//!
+//! A limit such as `TEST_MAX_OBJECTS` is a `thread_local!` that tests lower. `import_with_report`
+//! reads the file on a thread with a deep stack (`with_deep_stack`), where the limit still has its
+//! usual value, so the test runs without the limit it is about. `crate::import::read` does the same work
+//! on the thread that asks. A counter of the thread is the same: it stays 0 whatever the other thread
+//! does.
+//!
+//! The rule reads the `static`s of each `thread_local!` that only test builds have. It follows them in
+//! test code from where one is set to where it is restored, or to its last use, and from one read of a
+//! counter to the next. It reports a call there that goes to another thread:
+//!
+//! - `with_deep_stack` and the `with_stack` of `crates/testkit`;
+//! - a function of the crate that calls `with_deep_stack`, or that only gives what such a function of
+//!   its file gives;
+//! - a function or a closure of the test's file that calls one of these.
+//!
+//! A function that sets the limit and runs a closure it is given counts too, at the calls that give it
+//! one of these calls.
+//!
+//! The rule leaves out a function that is in another folder of the crate than the limit, as reading a
+//! file (`src/import`) does not come to a limit of writing one (`src/export`), and one that calls
+//! `with_deep_stack` in a loop, which does a part of the work on the thread that asks. It does not follow
+//! the helpers of other test files, methods, a limit that a guard value sets, and threads that the code
+//! under test starts in another way.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use super::flow::{Callable, Source, Span, arguments, callables, called, holder, path_start, source, unborrowed, value_of};
+use super::{
+    File, Hit, Rule, calls_at, crate_of, in_regions, is_ident, is_test_file, mask, matching, norm, parallel, skip_ws, test_regions, tests_in, words,
+};
+
+/// The functions that run a closure on a thread of its own.
+const DEEP: &[&str] = &["with_deep_stack", "with_stack"];
+
+/// How many functions of the test's file a call is followed through.
+const STEPS: usize = 4;
+
+/// Names of functions or `static`s, each with the folder of the crate that it is in ([`folder`]).
+type Names = BTreeMap<String, String>;
+
+/// What the rule knows of each crate ([`crate_of`]).
+pub type Threads = HashMap<String, Known>;
+
+#[derive(Default)]
+pub struct Known {
+    /// The `thread_local!` values that only test builds have.
+    limits: Names,
+    /// The functions that do their work on another thread.
+    entries: Names,
+    /// The functions that set one of the limits while they run a closure they are given, with the folder of
+    /// that limit.
+    scoped: Names,
+    /// The other functions with the name of one of `entries`, each as `module::name`.
+    others: HashSet<String>,
+}
+
+/// The limits and the functions of the crates that `files` belong to.
+pub(super) fn threads(files: &[(String, String)]) -> Threads {
+    let mut found = Threads::new();
+    let read = parallel::map(files, |(path, src)| {
+        let deep = !is_test_file(path) && DEEP.iter().any(|name| src.contains(name));
+        if !deep && !src.contains("thread_local!") {
+            return (vec![], vec![]);
+        }
+        let m = mask(src);
+        let limits = limits(path, &m);
+        (limits, if deep { entries(path, &m) } else { vec![] })
+    });
+    for ((path, _), (limits, entries)) in files.iter().zip(read) {
+        let known = found.entry(crate_of(path)).or_default();
+        known.limits.extend(limits.into_iter().map(|name| (name, folder(path))));
+        known.entries.extend(entries.into_iter().map(|name| (name, folder(path))));
+    }
+    // A crate without a limit has nothing to report.
+    found.retain(|_, known| !known.limits.is_empty());
+    let more = parallel::map(files, |(path, src)| {
+        let Some(known) = found.get(&crate_of(path)) else { return (vec![], vec![]) };
+        let limited = known.limits.keys().any(|name| src.contains(name.as_str()));
+        let same = |name: &String| known.entries.contains_key(name);
+        if !limited && (is_test_file(path) || !known.entries.keys().any(|name| src.contains(&format!("fn {name}")))) {
+            return (vec![], vec![]);
+        }
+        let m = mask(src);
+        let all = callables(&m);
+        let own = entries(path, &m);
+        let other = all.iter().filter(|c| c.scope.is_none() && same(&c.name) && !own.contains(&c.name) && !is_method(c));
+        let others = other.map(|c| format!("{}::{}", module(path), c.name)).collect();
+        (scoped(&m, &all, &known.limits), others)
+    });
+    for ((path, _), (scoped, others)) in files.iter().zip(more) {
+        if let Some(known) = found.get_mut(&crate_of(path)) {
+            known.scoped.extend(scoped);
+            known.others.extend(others);
+        }
+    }
+    found
+}
+
+/// The folder of the crate's source that the file `path` is in: `import` for `crates/pdf/src/import/entry.rs`.
+/// Empty for a file in `src` itself.
+fn folder(path: &str) -> String {
+    let inside = path.split_once("/src/").and_then(|(_, inside)| inside.split_once('/'));
+    inside.map_or(String::new(), |(folder, _)| folder.to_owned())
+}
+
+/// The name of the module that the file `path` holds.
+fn module(path: &str) -> &str {
+    let path = path.strip_suffix(".rs").unwrap_or(path);
+    path.strip_suffix("/mod").unwrap_or(path).rsplit('/').next().unwrap_or_default()
+}
+
+fn is_method(c: &Callable) -> bool {
+    c.params.first().is_some_and(|first| first.ends_with("self"))
+}
+
+/// The names of the `static`s in the `thread_local!` blocks of test code.
+fn limits(path: &str, m: &[u8]) -> Vec<String> {
+    let regions = test_regions(path, m, &tests_in(m));
+    let mut names = vec![];
+    for at in words(m, b"thread_local", 0, m.len()).into_iter().filter(|&at| in_regions(&regions, at)) {
+        let bang = skip_ws(m, at + "thread_local".len());
+        let Some(close) = (m.get(bang) == Some(&b'!')).then(|| matching(m, skip_ws(m, bang + 1))).flatten() else { continue };
+        names.extend(words(m, b"static", bang, close).into_iter().map(|at| {
+            let from = skip_ws(m, at + "static".len());
+            String::from_utf8_lossy(&m[from..from + m[from..].iter().take_while(|&&c| is_ident(c)).count()]).into_owned()
+        }));
+    }
+    names
+}
+
+/// The functions of a file that hand their work to [`DEEP`], and those that only give what one of them
+/// gives (`import_with_report(…).map(|r| r.document)`). A function with a loop is left out: it goes back
+/// and forth between the two threads.
+fn entries(path: &str, m: &[u8]) -> Vec<String> {
+    let tests = test_regions(path, m, &tests_in(m));
+    let all: Vec<Callable> = callables(m).into_iter().filter(|c| c.scope.is_none() && !in_regions(&tests, c.body.0) && !is_method(c)).collect();
+    let direct = |c: &&Callable| goes_deep(m, c) && !loops(m, c);
+    let mut found: Vec<String> = all.iter().filter(direct).map(|c| c.name.clone()).collect();
+    loop {
+        let gives = |c: &&Callable| {
+            let Some(value) = value_of(m, c).filter(|_| !found.contains(&c.name)) else { return false };
+            let (from, to) = unborrowed(m, value);
+            calls_at(m, from, to).into_iter().any(|(at, name, method)| !method && path_start(m, at) == from && found.contains(&name))
+        };
+        let more: Vec<String> = all.iter().filter(gives).map(|c| c.name.clone()).collect();
+        if more.is_empty() {
+            return found;
+        }
+        found.extend(more);
+    }
+}
+
+/// Whether the body calls one of [`DEEP`].
+fn goes_deep(m: &[u8], c: &Callable) -> bool {
+    calls_at(m, c.body.0, c.body.1).iter().any(|(_, name, method)| !method && DEEP.contains(&name.as_str()))
+}
+
+fn loops(m: &[u8], c: &Callable) -> bool {
+    [&b"loop"[..], b"while", b"for"].iter().any(|word| !words(m, word, c.body.0, c.body.1).is_empty())
+}
+
+/// The functions and closures that run a parameter of theirs (`f()`) while one of `limits` is set, with
+/// the folder of the limit.
+fn scoped(m: &[u8], all: &[Callable], limits: &Names) -> Vec<(String, String)> {
+    let mut found = vec![];
+    for (limit, (from, to)) in spans(m, all, limits) {
+        let Some(own) = holder(all, from).map(|own| &all[own]) else { continue };
+        if calls_at(m, from, to).iter().any(|(_, name, method)| !method && own.params.contains(name)) {
+            found.push((own.name.clone(), limits[&limit].clone()));
+        }
+    }
+    found
+}
+
+/// What a mention of a limit does.
+enum Use {
+    /// It gives the limit a value of the test.
+    Set,
+    /// It gives the limit back the value from before.
+    Restore,
+    Read,
+}
+
+/// The code that runs while a limit of the test is in effect, or between two reads of a counter, with the
+/// name of the limit.
+fn spans(m: &[u8], all: &[Callable], limits: &Names) -> Vec<(String, Span)> {
+    let mut found = vec![];
+    for name in limits.keys() {
+        // The uses in each function or closure, in order.
+        let mut uses: BTreeMap<usize, Vec<(usize, Use)>> = BTreeMap::new();
+        for at in words(m, name.as_bytes(), 0, m.len()) {
+            if let (Some(own), Some(used)) = (holder(all, at), used(m, all, name, at)) {
+                uses.entry(own).or_default().push((at, used));
+            }
+        }
+        for (own, uses) in uses {
+            for (i, (at, used)) in uses.iter().enumerate() {
+                let later = &uses[i + 1..];
+                let next = later.iter().find(|(_, used)| !matches!(used, Use::Read)).map(|&(at, _)| at);
+                let end = match used {
+                    Use::Restore => continue,
+                    Use::Set => next.or(later.last().map(|&(at, _)| at)).unwrap_or(all[own].body.1),
+                    Use::Read => match later.first() {
+                        Some(&(at, Use::Read)) => at,
+                        _ => continue,
+                    },
+                };
+                found.push((name.clone(), (*at, end)));
+            }
+        }
+    }
+    found.sort_by_key(|&(_, span)| span);
+    found
+}
+
+/// What the mention of the limit `name` at `at` does: `N.set(1)`, `N.with(|n| n.replace(1))`, `N.get()`.
+/// `None` for an import, the declaration and a borrow.
+fn used(m: &[u8], all: &[Callable], name: &str, at: usize) -> Option<Use> {
+    let dot = skip_ws(m, at + name.len());
+    let method = skip_ws(m, dot + 1);
+    if m.get(dot) != Some(&b'.') {
+        return None;
+    }
+    let sets = |method: &str| matches!(method, "set" | "replace" | "replace_with" | "swap" | "take" | "update" | "borrow_mut" | "with_borrow_mut");
+    let end = method + m[method..].iter().take_while(|&&c| is_ident(c)).count();
+    let own = String::from_utf8_lossy(&m[method..end]).into_owned();
+    let set = if sets(&own) {
+        method
+    } else if own == "with" {
+        let (from, to) = arguments(m, method).first().copied()?;
+        match calls_at(m, from, to).into_iter().find(|(_, name, method)| *method && sets(name)) {
+            Some((at, ..)) => at,
+            None => return Some(Use::Read),
+        }
+    } else {
+        return matches!(own.as_str(), "get" | "with_borrow").then_some(Use::Read);
+    };
+    let Some(&value) = arguments(m, set).first() else { return Some(Use::Set) };
+    let text = norm(&m[value.0..value.1]);
+    let last = text.rsplit("::").next().unwrap_or_default();
+    // `None`, the usual value (`MAX_OBJECTS`), a field of a guard (`self.0`), or a local that a call on the limit gave.
+    let constant = last.bytes().any(|c| c.is_ascii_uppercase()) && last.bytes().all(|c| is_ident(c) && !c.is_ascii_lowercase());
+    let before = || match source(m, all, &text, value.0) {
+        Some(Source::Let((from, to))) => !words(m, name.as_bytes(), from, to).is_empty(),
+        _ => false,
+    };
+    Some(if text == "None" || constant || text.starts_with("self.") || before() { Use::Restore } else { Use::Set })
+}
+
+pub(super) fn hits(file: &File, threads: &Threads) -> Vec<Hit> {
+    let m = &file.m;
+    let Some(known) = threads.get(&crate_of(file.path)) else { return vec![] };
+    if !known.limits.keys().chain(known.scoped.keys()).any(|name| !words(m, name.as_bytes(), 0, m.len()).is_empty()) {
+        return vec![];
+    }
+    let all = callables(m);
+    let mut hits = vec![];
+    let mut report = |span: Span, limit: &str, folder: &str| {
+        let Some((at, name, through)) = goes_away(file, &all, known, folder, span, 0) else { return };
+        let note = format!("{limit} holds on this thread, and `{name}` does its work on another one");
+        let mut hit = file.hit(at, Rule::ThreadLimit, file.test_at(at), note);
+        (hit.first, hit.last) = (file.lines.of(span.0), file.lines.of(span.1).max(hit.line));
+        hit.gates.extend(through.into_iter().flat_map(|(from, to)| file.lines.of(from)..=file.lines.of(to)));
+        hits.push(hit);
+    };
+    for (name, span) in spans(m, &all, &known.limits).into_iter().filter(|(_, span)| in_regions(&file.regions, span.0)) {
+        report(span, &format!("`{name}`"), &known.limits[&name]);
+    }
+    for (at, name, method) in calls_at(m, 0, m.len()) {
+        let Some(folder) = known.scoped.get(&name).filter(|_| !method && in_regions(&file.regions, at)) else { continue };
+        if m[..at].trim_ascii_end().ends_with(b"fn") {
+            continue;
+        }
+        for span in arguments(m, at) {
+            report(span, &format!("the limit of `{name}`"), folder);
+        }
+    }
+    hits.sort();
+    hits.dedup_by(|a, b| a.line == b.line);
+    hits
+}
+
+/// The first call in the code that goes to another thread: where it is, its name, and the functions of
+/// the file that lead there. The limit is in `limit_folder`.
+fn goes_away(file: &File, all: &[Callable], known: &Known, limit_folder: &str, (from, to): Span, steps: usize) -> Option<(usize, String, Vec<Span>)> {
+    let m = &file.m;
+    calls_at(m, from, to).into_iter().filter(|(_, _, method)| !method).find_map(|(at, name, _)| {
+        let helpers = called(file, all, &name, at);
+        if helpers.is_empty() {
+            let path = String::from_utf8_lossy(&m[path_start(m, at)..at]);
+            let module = path.strip_suffix("::").map(|path| path.rsplit("::").next().unwrap_or_default());
+            // `Kit::import(…)` is a function of a type, and `import::import(…)` can be another function.
+            let kind = module.is_some_and(|module| module.starts_with(|c: char| c.is_ascii_uppercase()));
+            let other = module.is_some_and(|module| known.others.contains(&format!("{module}::{name}")));
+            // Reading a file (`src/import`) does not come to a limit of writing one (`src/export`).
+            let reaches = |folder: &String| folder.is_empty() || limit_folder.is_empty() || folder == limit_folder;
+            let away = DEEP.contains(&name.as_str()) || known.entries.get(&name).is_some_and(reaches) && !kind && !other;
+            return away.then(|| (at, name, vec![]));
+        }
+        let inside = |&own: &usize| {
+            let Callable { body, span, .. } = &all[own];
+            // Not the function around the code itself, nor one that goes back and forth.
+            let followed = steps < STEPS && !(body.0 <= at && at <= body.1) && !(loops(m, &all[own]) && goes_deep(m, &all[own]));
+            let (_, _, mut through) = followed.then(|| goes_away(file, all, known, limit_folder, *body, steps + 1)).flatten()?;
+            through.push(*span);
+            Some(through)
+        };
+        let through = helpers.iter().find_map(inside)?;
+        Some((at, name, through))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Ctx, finish, lint_file, touches};
+    use std::collections::BTreeSet;
+
+    /// The limits and the functions of a crate that reads files on a thread of its own.
+    const ENTRY: &str = "const MAX: usize = 9;\n\
+        #[cfg(test)]\nthread_local! {\n    pub(crate) static TEST_MAX: Cell<usize> = const { Cell::new(MAX) };\n    \
+        pub(crate) static READS: Cell<usize> = const { Cell::new(0) };\n}\n\
+        thread_local! {\n    static SHIPPED: Cell<usize> = const { Cell::new(0) };\n}\n\
+        fn on_deep_stack(read: impl Fn() -> R + Sync) -> R {\n    check()?;\n    with_deep_stack(|| read())\n}\n\
+        pub fn open_with(b: &[u8], n: u8) -> R {\n    // The thread has room.\n    on_deep_stack(|| read(b, n))\n}\n\
+        pub fn open(b: &[u8]) -> D {\n    open_with(b, 0).map(|r| r.document)\n}\n\
+        pub(crate) fn read(b: &[u8], n: u8) -> R {\n    inner(b)\n}\n\
+        pub fn build(b: &[u8]) -> D {\n    let d = open(b);\n    finish(d)\n}\n\
+        pub fn sample(b: &[u8]) -> D {\n    loop {\n        let r = with_deep_stack(|| read(b, 0));\n        load(r);\n    }\n}\n\
+        #[cfg(test)]\npub(crate) fn within<T>(n: usize, f: impl FnOnce() -> T) -> T {\n    let old = TEST_MAX.replace(n);\n    \
+        let out = f();\n    TEST_MAX.set(old);\n    out\n}\n";
+
+    fn hits(body: &str) -> Vec<super::Hit> {
+        let test = format!("#[test]\nfn t() {{\n    {body}\n}}\n");
+        hits_in(&test)
+    }
+
+    fn hits_in(test: &str) -> Vec<super::Hit> {
+        let inner = "pub(crate) fn open(b: &[u8]) -> D {\n    parse(b)\n}\n";
+        let write = "#[cfg(test)]\nthread_local! {\n    pub(crate) static WRITES: Cell<usize> = const { Cell::new(0) };\n}\n";
+        let files = [("import/entry", ENTRY), ("import/inner", inner), ("export/write", write), ("tests/a", test)];
+        let files = files.map(|(name, src)| (format!("crates/x/src/{name}.rs"), src.to_owned()));
+        let ctx = Ctx { threads: super::threads(&files), ..Ctx::default() };
+        lint_file("crates/x/src/tests/a.rs", test, &ctx).into_iter().filter(|h| h.rule.id() == "thread-limit").collect()
+    }
+
+    #[test]
+    fn a_limit_of_the_thread_before_a_call_that_works_on_another_is_found() {
+        let found =
+            hits("let old = crate::TEST_MAX.replace(2);\n    let r = open_with(&b, 1);\n    crate::TEST_MAX.set(old);\n    assert_eq!(r.n, 2);");
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].line, found[0].first, found[0].last), (4, 3, 5));
+        assert_eq!(found[0].note, "`TEST_MAX` holds on this thread, and `open_with` does its work on another one");
+        assert!(finish(&found, 0, 1, "main").is_err());
+        for call in ["crate::entry::open(&b)", "with_deep_stack(|| read(&b, 0))", "vectorcraft_testkit::with_stack(9, || read(&b, 0))"] {
+            assert_eq!(hits(&format!("TEST_MAX.with(|m| m.set(2));\n    let r = {call};\n    TEST_MAX.with(|m| m.set(MAX));")).len(), 1, "{call}");
+        }
+        for pass in ["crate::entry::read(&b, 0)", "inner::open(&b)", "Kit::open(&b)", "kit.open(&b)", "sample(&b)"] {
+            assert_eq!(hits(&format!("let old = TEST_MAX.replace(2);\n    let r = {pass};\n    TEST_MAX.set(old);")), [], "{pass}");
+        }
+    }
+
+    #[test]
+    fn a_call_outside_the_limit_passes() {
+        let around =
+            "let whole = open(&b);\n    let old = TEST_MAX.replace(2);\n    let r = read(&b, 0);\n    TEST_MAX.set(old);\n    let after = open(&b);";
+        assert_eq!(hits(around), []);
+        assert_eq!(hits("TEST_MAX.set(1);\n    let r = read(&b, 0);\n    TEST_MAX.set(crate::MAX);\n    open(&b);"), []);
+        // A second limit is set before the first is taken back.
+        assert_eq!(hits("TEST_MAX.set(1);\n    read(&b, 0);\n    TEST_MAX.set(2);\n    open(&b);\n    TEST_MAX.set(MAX);").len(), 1);
+        assert_eq!(hits("with_deep_stack(|| {\n        TEST_MAX.set(1);\n        read(&b, 0)\n    });"), []);
+        assert_eq!(hits("SHIPPED.set(1);\n    open(&b);"), [], "not a value that tests alone have");
+    }
+
+    #[test]
+    fn a_counter_that_the_other_thread_does_not_reach_is_found() {
+        assert_eq!(hits("READS.set(0);\n    open(&b);\n    assert_eq!(READS.get(), 0);").len(), 1);
+        assert_eq!(hits("let before = READS.with(Cell::get);\n    open(&b);\n    assert_eq!(READS.get(), before);").len(), 1);
+        assert_eq!(hits("READS.set(0);\n    read(&b, 0);\n    assert_eq!(READS.get(), 1);\n    open(&b);"), []);
+        assert_eq!(hits("WRITES.set(0);\n    let d = open(&write(&d));\n    assert_eq!(WRITES.get(), 1);"), [], "a counter of writing files");
+    }
+
+    #[test]
+    fn helpers_of_the_file_and_functions_that_set_the_limit_are_followed() {
+        let helper = "fn opened(b: &[u8]) -> D {\n    open_with(b, 0).unwrap()\n}\n#[test]\nfn t() {\n    let old = TEST_MAX.replace(2);\n    \
+                      let d = opened(&b);\n    TEST_MAX.set(old);\n}\n";
+        let found = hits_in(helper);
+        assert_eq!(found.iter().map(|h| h.line).collect::<Vec<_>>(), [7]);
+        assert!(touches(&found[0], Some(&BTreeSet::from([2]))), "a change of the helper is a change of the hit");
+        assert_eq!(hits_in(&helper.replace("open_with(", "read(")), []);
+        let closure = "let within = |n: usize| {\n        let old = TEST_MAX.replace(n);\n        let r = open(&b);\n        TEST_MAX.set(old);\n        \
+                       r\n    };\n    assert_eq!(within(2).n, 2);";
+        assert_eq!(hits(closure).len(), 1);
+        assert_eq!(hits(&closure.replace("open(&b)", "read(&b, 0)")), []);
+        assert_eq!(hits("let d = crate::entry::within(2, || open(&b));").len(), 1);
+        assert_eq!(hits("let d = crate::entry::within(2, || read(&b, 0));\n    open(&b);"), []);
+    }
+}
