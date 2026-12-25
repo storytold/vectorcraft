@@ -1688,6 +1688,7 @@ fn pick_library(app: &mut VectorcraftApp, opening: Arc<()>) {
                 }
             });
         }
+        crate::panels::library_panel::show_load_notes(app, &r);
         Ok(r)
     });
 }
@@ -4136,6 +4137,18 @@ mod tests {
         let selected = rc.fields().str("limitTo");
         assert!(!selected.is_empty(), "Other Library selects the imported library");
         assert!(swatchlib::limit_palette(&rc.app().session, &selected).is_some());
+    }
+
+    #[test]
+    fn other_library_shows_the_import_notes_of_the_document_it_loads() {
+        let (mut rc, _, _) = two_red_drawings();
+        let picker = crate::tests::picks::scripted(&mut rc.app());
+        rc.settled().click_label("Other Library…").frame();
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="10" height="10"/><foreignObject width="50" height="50"><p xmlns="http://www.w3.org/1999/xhtml">Hi</p></foreignObject></svg>"##;
+        picker.answer_contents(&[("Kit.svg", svg)]);
+        crate::file_asks::poll(&mut rc.app());
+        let note = "1 object with HTML content (foreignObject) was left out";
+        assert_eq!(rc.app().ui.status, crate::io::opened_with_notes(1, note));
     }
 
     #[test]
