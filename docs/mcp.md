@@ -21021,9 +21021,13 @@ become the active one since the dialog opened, OK closes it and writes nothing.
 its line: a filled shape is its closed outline and a stroked path is its center line. Guides and hidden objects are
 left out. Clipping masks, opacity masks, live effects and compound shapes are not applied: a clip group's art and
 its clipping path are cut whole, masked art is cut whole, a path with effects is cut along its own line, and each
-path of a compound shape is cut along its own line, each with a warning. Type,
-placed images, symbols, blends, envelopes, repeats, gradient meshes and placed documents are left out too, each kind
-with a warning; create outlines or expand them to cut them. Curves become straight moves no further
+path of a compound shape is cut along its own line, each with a warning. Editable text contributes glyph
+outlines, ruby and decoration bars in place. Text on a perspective plane keeps its projection even while
+`perspective.editText` shows it flat for editing. A text frame is cut
+only when a visible fill or stroke has paint. If no cuttable paths remain, the command returns a
+`nothing to cut` error. Otherwise the job warns about omitted ruby readings, overflow text, color glyphs,
+inline graphics, placed images, symbols, blends, envelopes, repeats, gradient meshes and placed documents
+that it leaves out. Curves become straight moves no further
 than `tolerance` mm from the curve on the media (default 0.05, from 0.005 to 1), measured after `scale`. Neither
 command changes the document or records an undo step.
 
@@ -21127,6 +21131,12 @@ cut, each copy counted and the passes not), `cutLength` and `travelLength` in mm
 line without its line ending (at most 10,000 lines; `lines` counts them all), with `language`, `bytes`, `pathCount`, `cutLength`, `seconds`
 and `warnings`. It writes and sends nothing. The `seconds` of `cut.dryRun` and `cut.export` count the language's
 travel the same way as `cut.preview`.
+
+`cut.preview`, `cut.dryRun` and `cut.export` return `usesTextLayout`. When true, changes to available fonts or
+line breaking can affect the cut even if the document has not changed. The Cut dialog then refreshes
+the preview and clears the old Dry Run. Before writing or sending a text job, the dialog checks that
+the fonts and line breaking still match the preview or Dry Run. If they changed during encoding,
+review the refreshed preview and try again. Path-only jobs keep their preview and Dry Run across font changes.
 
 `cut.export` takes the same keys and writes the job to `path` in `language`: `"hpgl"` (the default: `IN;`, `SP1;`,
 then `PUx,y;` and `PDx,y,…;` for each path, then `PU;` and `SP0;`, 40 units to the millimeter, `x` from the media's

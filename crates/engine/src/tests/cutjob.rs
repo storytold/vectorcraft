@@ -25,6 +25,88 @@ fn point(v: &Value) -> (f64, f64) {
 }
 
 #[test]
+fn editable_type_cuts_like_outlines_and_stays_editable() {
+    let mut s = session();
+    let text = id_of(&s.execute("text.create", &json!({"x": 80, "y": 120, "size": 48, "text": "O"})).unwrap());
+    let params = json!({"ids": [text]});
+    let preview = s.execute("cut.preview", &params).unwrap();
+    assert!(preview["paths"].as_array().unwrap().len() > 1, "{preview}");
+    assert_eq!(preview["warnings"], json!([]));
+    let line_id = line(&mut s, &[(10., 10.), (40., 10.)]);
+    let group = id_of(&s.execute("object.group", &json!({"ids": [line_id, text]})).unwrap());
+    s.execute("select.set", &json!({"ids": [group]})).unwrap();
+    let doc = std::sync::Arc::clone(&s.doc().unwrap().doc);
+    let (plan, live) = crate::cmd::cutjob::program(&s, &json!({"ids": [group, text]}), None).unwrap();
+    assert!(plan.toolpaths.len() > preview["paths"].as_array().unwrap().len());
+    assert!(std::sync::Arc::ptr_eq(&doc, &s.doc().unwrap().doc));
+    s.execute("type.createOutlines", &json!({})).unwrap();
+    let outlined = s.execute("cut.export", &json!({"ids": [group]})).unwrap();
+    assert_eq!(live.to_stream(), vectorcraft_format::base64_decode(outlined["dataBase64"].as_str().unwrap()).unwrap());
+}
+
+#[test]
+fn perspective_type_cuts_like_outlines_on_its_plane() {
+    let mut s = session();
+    s.execute("perspective.grid.preset", &json!({"kind": 2})).unwrap();
+    let text = id_of(&s.execute("text.create", &json!({"x": 430, "y": 400, "size": 48, "text": "GO"})).unwrap());
+    s.execute("text.setFormat", &json!({"ids": [text], "underline": true})).unwrap();
+    s.execute("type.ruby", &json!({"id": text, "text": "go"})).unwrap();
+    let params = json!({"ids": [text]});
+    let flat = s.execute("cut.preview", &params).unwrap();
+    s.execute("perspective.attach", &json!({"ids": [text], "plane": "right"})).unwrap();
+    let projected = s.execute("cut.preview", &params).unwrap();
+    assert_ne!(projected["paths"], flat["paths"]);
+    let program = s.execute("cut.export", &params).unwrap();
+    s.execute("perspective.editText", &json!({"id": text})).unwrap();
+    let editing = std::sync::Arc::clone(&s.doc().unwrap().doc);
+    assert_eq!(s.execute("cut.preview", &params).unwrap()["paths"], projected["paths"]);
+    assert_eq!(s.execute("cut.export", &params).unwrap()["dataBase64"], program["dataBase64"]);
+    assert!(std::sync::Arc::ptr_eq(&editing, &s.doc().unwrap().doc));
+    assert_eq!(s.doc().unwrap().isolation, Some(NodeId(text)));
+    let outlines = s.execute("type.createOutlines", &json!({})).unwrap();
+    let cut = s.execute("cut.preview", &json!({"ids": outlines["ids"]})).unwrap();
+    assert_eq!(projected["paths"], cut["paths"]);
+}
+
+#[test]
+fn cut_traces_a_type_frame_only_while_a_painted_row_is_visible() {
+    let mut s = session();
+    let area = json!({"x": 20, "y": 20, "area": {"width": 120, "height": 60}, "size": 12, "text": "Cut"});
+    let text = id_of(&s.execute("text.create", &area).unwrap());
+    let params = json!({"ids": [text]});
+    let bare = s.execute("cut.preview", &params).unwrap();
+    s.execute("select.typePath", &params).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+    s.execute("appearance.setItem", &json!({"index": 0, "visible": false})).unwrap();
+    let stroked = s.execute("cut.preview", &params).unwrap();
+    assert!(stroked["pathCount"].as_u64().unwrap() > bare["pathCount"].as_u64().unwrap());
+    s.execute("appearance.setItem", &json!({"index": 1, "visible": false})).unwrap();
+    assert_eq!(s.execute("cut.preview", &params).unwrap()["paths"], bare["paths"]);
+}
+
+#[test]
+fn cut_warns_when_layout_omits_ruby_and_keeps_the_base_letters() {
+    let mut s = session();
+    let text = id_of(&s.execute("text.create", &json!({"x": 80, "y": 120, "text": "A"})).unwrap());
+    let params = json!({"ids": [text]});
+    let base = s.execute("cut.preview", &params).unwrap();
+    s.execute("type.ruby", &json!({"id": text, "text": "a".repeat(250_000)})).unwrap();
+    let preview = s.execute("cut.preview", &params).unwrap();
+    assert_eq!(preview["paths"], base["paths"]);
+    assert!(preview["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("ruby")));
+}
+
+#[test]
+fn cut_warns_when_text_runs_out_of_its_frame() {
+    let mut s = session();
+    let params = json!({"x": 20, "y": 20, "area": {"width": 120, "height": 40}, "size": 12, "text": "Test ".repeat(50)});
+    let text = id_of(&s.execute("text.create", &params).unwrap());
+    let preview = s.execute("cut.preview", &json!({"ids": [text]})).unwrap();
+    assert!(preview["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("overflow")));
+}
+
+#[test]
 fn preview_gives_the_cut_in_document_space_and_changes_nothing() {
     let mut s = session();
     let r = id_of(&s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 72, "height": 72})).unwrap());

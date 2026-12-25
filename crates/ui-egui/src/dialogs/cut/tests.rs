@@ -574,6 +574,90 @@ fn closing_the_last_document_clears_its_preview_error() {
 }
 
 #[test]
+fn a_font_change_keeps_a_path_only_dry_run_and_allows_export() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-path-font-change");
+    let file = dir.join("path.plt");
+    set(&mut app, PATH, json!(file.to_string_lossy()));
+    let dry = app.run("ui.cutDryRun", json!({})).unwrap();
+    let font = vectorcraft_doc::CompositeFont::new("Cut path test font", "Source Sans 3", "Regular");
+    {
+        let _loan = vectorcraft_text::FontDb::global().lend_composite_fonts(&[font]);
+        frame(&mut app);
+        assert_eq!(reply(&app, TRANSCRIPT), dry);
+    }
+    // Dropping the loan changes the fonts again, just as the user presses OK.
+    confirm(&mut app);
+    assert!(file.exists());
+}
+
+#[test]
+fn a_path_preview_does_not_hide_a_stale_text_dry_run_on_export() {
+    let dir = vectorcraft_testkit::TempDir::new("cut-switch-to-text");
+    for (dry_run, change_font) in [(false, false), (true, false), (true, true)] {
+        let mut app = opened();
+        let file = dir.join(format!("text-{dry_run}-{change_font}.plt"));
+        set(&mut app, PATH, json!(file.to_string_lossy()));
+        // Change selection and press OK before the dialog has drawn the new preview.
+        app.run("text.create", json!({"x": 20, "y": 60, "text": "Cut"})).unwrap();
+        if dry_run {
+            app.run("ui.cutDryRun", json!({})).unwrap();
+        }
+        let font = vectorcraft_doc::CompositeFont::new("Cut switch test", "Source Sans 3", "Regular");
+        let _loan = change_font.then(|| vectorcraft_text::FontDb::global().lend_composite_fonts(&[font]));
+        confirm(&mut app);
+        if change_font {
+            assert!(!file.exists());
+            assert_eq!(reply(&app, PREVIEW)["usesTextLayout"], true);
+            confirm(&mut app);
+        }
+        assert!(file.exists());
+    }
+}
+
+#[test]
+fn a_font_change_during_encoding_discards_the_program() {
+    let mut app = opened();
+    app.run("text.create", json!({"x": 20, "y": 60, "text": "Cut"})).unwrap();
+    frame(&mut app);
+    frame(&mut app);
+    let build = |app: &mut VectorcraftApp| {
+        let (plan, program) = vectorcraft_engine::cmd::cutjob::program(&app.session, &json!({}), None).unwrap();
+        Ok((program, plan.uses_text_layout))
+    };
+    assert!(reviewed_program(&mut app, build).is_ok());
+    // Publish a change on this thread during the build, without relying on thread scheduling.
+    let mut loan = None;
+    let result = reviewed_program(&mut app, |app| {
+        let font = vectorcraft_doc::CompositeFont::new("Cut build test", "Source Sans 3", "Regular");
+        loan = Some(vectorcraft_text::FontDb::global().lend_composite_fonts(&[font]));
+        build(app)
+    });
+    assert!(result.is_err());
+}
+
+#[test]
+fn a_font_change_invalidates_the_cut_preview_and_dry_run_before_export() {
+    let mut app = opened();
+    app.run("text.create", json!({"x": 20, "y": 60, "text": "Cut"})).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("cut-font-change");
+    let file = dir.join("text.plt");
+    set(&mut app, PATH, json!(file.to_string_lossy()));
+    app.run("ui.cutDryRun", json!({})).unwrap();
+    assert!(fields(&app).get(TRANSCRIPT).is_some());
+
+    // Change the font database for this thread only, between the preview and OK.
+    let font = vectorcraft_doc::CompositeFont::new("Cut test font", "Source Sans 3", "Regular");
+    let _loan = vectorcraft_text::FontDb::global().lend_composite_fonts(&[font]);
+    confirm(&mut app);
+    assert!(!file.exists());
+    assert!(fields(&app).get(TRANSCRIPT).is_none());
+    assert!(fields(&app).get(PREVIEW).is_some());
+    confirm(&mut app);
+    assert!(file.exists());
+}
+
+#[test]
 fn a_dry_run_for_settings_changed_back_is_not_shown_beside_the_preview() {
     let mut app = opened();
     assert_eq!(reply(&app, PREVIEW)["pathCount"], 1);
@@ -1023,6 +1107,30 @@ fn send_does_not_write_a_file_outside_the_folders_automation_may_write() {
     assert!(started.is_err(), "the send started");
     assert!(app.cut_dialog.as_ref().unwrap().sending.is_none(), "nothing was started");
     assert!(!target.exists());
+}
+
+#[test]
+fn send_refuses_a_stale_text_dry_run_beside_a_path_preview() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-send-switch");
+    let target = dir.join("text.plt");
+    set(&mut app, "connection", json!("file"));
+    set(&mut app, "devicePath", json!(target.to_string_lossy()));
+    app.run("text.create", json!({"x": 20, "y": 60, "text": "Cut"})).unwrap();
+    app.run("ui.cutDryRun", json!({})).unwrap();
+    let font = vectorcraft_doc::CompositeFont::new("Cut send test", "Source Sans 3", "Regular");
+    let _loan = vectorcraft_text::FontDb::global().lend_composite_fonts(&[font]);
+    // Capture the layout shown when the action was taken, as the pump does for Send.
+    frame(&mut app);
+    send_pressed(&mut app);
+    assert!(app.cut_dialog.as_ref().unwrap().sending.is_none());
+    assert_eq!(reply(&app, SENT)["ok"], false);
+    assert!(!target.exists());
+    frame(&mut app);
+    frame(&mut app);
+    send_pressed(&mut app);
+    wait_for_send(&mut app);
+    assert!(!std::fs::read(&target).unwrap().is_empty());
 }
 
 #[test]

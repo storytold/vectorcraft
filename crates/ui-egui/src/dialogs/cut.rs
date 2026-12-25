@@ -17,7 +17,7 @@
 //! (`keep`, or an offset the panel lists, in micrometers), `panelForce` (grams), `panelQuality`,
 //! `panelSmoothing` and `panelAutoUnroll` (places in the panel's lists, from 0); unset, a setting
 //! is left as the panel has it. The `preview` row draws `cut.preview`'s
-//! toolpaths, which [`pump`] runs again whenever the fields, the selection or the document change,
+//! toolpaths, which [`pump`] updates when the fields, selection, document or relevant text layout inputs change,
 //! and shows the program text of the last Dry Run and the progress or result of Send.
 //!
 //! OK (Export Cut File) asks where to save and runs `cut.export`; Dry Run (`ui.cutDryRun`) runs
@@ -58,6 +58,7 @@ use egui::{Color32, Rect, Stroke, pos2};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Selection;
 use vectorcraft_engine::cmd::fileio;
+use vectorcraft_text::LayoutStamp;
 
 use super::dxf_options::{check_param, choice_param};
 use super::form;
@@ -302,7 +303,7 @@ fn chosen_tool<'a>(machine: &'a MachineRow, fields: &'a DialogFields) -> Option<
     fields.text("tool").filter(|t| machine.tools.iter().any(|m| m == t)).or(machine.tools.first().map(String::as_str))
 }
 
-/// What a preview or a Dry Run is made from: the params, the document's identity and the selection.
+/// What a preview or a Dry Run is made from.
 struct Made {
     /// The params of `cut.preview` or `cut.dryRun`.
     params: Value,
@@ -310,18 +311,44 @@ struct Made {
     document: Weak<vectorcraft_doc::Document>,
     /// The selection.
     selection: Selection,
+    /// Only plans that consult text layout depend on fonts and line breaking.
+    layout: Option<LayoutStamp>,
 }
 
-impl PartialEq for Made {
-    fn eq(&self, other: &Self) -> bool {
-        self.params == other.params && Weak::ptr_eq(&self.document, &other.document) && self.selection == other.selection
+impl Made {
+    fn matches(&self, current: &Self) -> bool {
+        self.params == current.params
+            && Weak::ptr_eq(&self.document, &current.document)
+            && self.selection == current.selection
+            && (self.layout.is_none() || self.layout == current.layout)
+    }
+
+    /// Preserve the stamp taken before planning unless the planner ruled out text.
+    fn for_reply(mut self, reply: &Value) -> Self {
+        if reply["usesTextLayout"].as_bool() == Some(false) {
+            self.layout = None;
+        }
+        self
     }
 }
 
 /// What `params` are made from in the active document now.
 fn preview_key(app: &VectorcraftApp, params: &Value) -> Option<Made> {
     let st = app.session.active()?;
-    Some(Made { params: params.clone(), document: Arc::downgrade(&st.doc), selection: st.selection.clone() })
+    Some(Made { params: params.clone(), document: Arc::downgrade(&st.doc), selection: st.selection.clone(), layout: Some(LayoutStamp::now()) })
+}
+
+/// Build in memory. A font can arrive while the engine lays out the text, so check the
+/// finished program before passing its bytes to a file writer or the sender.
+fn reviewed_program<T>(app: &mut VectorcraftApp, build: impl FnOnce(&mut VectorcraftApp) -> Result<(T, bool), String>) -> Result<T, String> {
+    // A selection change alone does not require confirmation. With no prior text
+    // layout to compare, still catch a font change during encoding.
+    let expected = app.cut_dialog.as_ref().and_then(|open| open.reviewed_layout).unwrap_or_else(LayoutStamp::now);
+    let (program, uses_text_layout) = build(app)?;
+    if uses_text_layout && expected != LayoutStamp::now() {
+        return Err(tl!("Text layout changed. Review the updated cut preview and try again.").into());
+    }
+    Ok(program)
 }
 
 /// The open Cut dialog: what its preview and Dry Run were last made from, and the machine its fields were set up
@@ -330,6 +357,8 @@ pub(crate) struct Open {
     catalog: Arc<Catalog>,
     /// What the shown preview was made from.
     shown: Option<Made>,
+    /// Text layout of the preview or Dry Run shown before the frame's actions.
+    reviewed_layout: Option<LayoutStamp>,
     /// What the shown Dry Run was made from.
     transcript: Option<Made>,
     /// The machine whose tool settings the fields hold.
@@ -771,7 +800,8 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     if open_held(app, dialog, move |app, result: &ParamResult| confirm(app, &ok_catalog, &result.fields)).is_none() {
         return Err("no window".into());
     }
-    app.cut_dialog = Some(Open { catalog, shown: None, transcript: None, machine, tools, sending: None, panel: None, panel_target });
+    app.cut_dialog =
+        Some(Open { catalog, shown: None, reviewed_layout: None, transcript: None, machine, tools, sending: None, panel: None, panel_target });
     Ok(Value::Null)
 }
 
@@ -837,43 +867,44 @@ fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFiel
         }
     }
     let fields = &fields;
-    let mut p = params(catalog, fields);
+    let p = params(catalog, fields);
     let machine = catalog.machine(fields).cloned().unwrap_or_default();
     let ext = machine.file_extension.as_deref().or_else(|| catalog.language(&machine, fields).map(|l| l.extension.as_str())).unwrap_or("plt");
-    if let Some(path) = fields.text(PATH).filter(|p| !p.is_empty()) {
-        // `io::run_to_file` writes the bytes itself, so `cut.export` never sees the path: the file the
-        // document was read from, when reading it left things out, is refused here as `cut.export` refuses it.
-        if let Some(losses) = app.session.active().and_then(|st| fileio::overwrite_losses(st, path, &p)) {
-            let what = fileio::losses_summary(losses);
-            return Err(format!(
-                "{path} is the file this document was read from, and reading it left things out ({what}): writing over it would lose them for good. Write another file instead"
-            ));
-        }
-        p["path"] = json!(path);
-        io::run_to_file(app, "cut.export", ext, p, exported)?;
-    } else {
-        // Encoded before the save panel opens, so a refused setting keeps the dialog open. The
-        // document it was made from is the one whose source file is checked, and the bytes encoded
-        // now are the ones written: the panel and the question can answer after another document,
-        // or another selection, is active, or after that document has closed.
-        let st = app.session.active().ok_or("no document")?;
-        let (uid, source) = (st.uid, fileio::lossy_source(st, &p));
+    let st = app.session.active().ok_or("no document")?;
+    let path = fields.text(PATH).filter(|p| !p.is_empty());
+    // The engine only returns bytes, so check a typed destination here.
+    if let Some(path) = path
+        && let Some(losses) = fileio::overwrite_losses(st, path, &p)
+    {
+        let what = fileio::losses_summary(losses);
+        return Err(format!(
+            "{path} is the file this document was read from, and reading it left things out ({what}): writing over it would lose them for good. Write another file instead"
+        ));
+    }
+    // Keep the original document's source and the checked bytes across the save panel.
+    let (uid, source) = (st.uid, fileio::lossy_source(st, &p));
+    let (mut reply, recorded) = reviewed_program(app, |app| {
         let at = app.session.journal.len();
-        let mut reply = app.session.execute("cut.export", &p).map_err(|e| e.to_string())?;
-        // The cutter language comes from the job settings. The picked file's extension does not select it.
+        let reply = app.session.execute("cut.export", &p).map_err(|e| e.to_string())?;
         let recorded = io::export::take_back_step(app, at, "cut.export", None);
-        let bytes = io::export::take_output(&mut reply)?;
+        let uses_text_layout = reply["usesTextLayout"].as_bool() != Some(false);
+        Ok(((reply, recorded), uses_text_layout))
+    })?;
+    let bytes = io::export::take_output(&mut reply)?;
+    let write = |app: &mut VectorcraftApp, picked: String, bytes: &[u8], reply: Value, recorded: Option<(String, Value, WriteSnapshot)>| {
+        let step = io::export::written_step(app, recorded.as_ref(), &picked)?;
+        io::save::write_reporting(app, &picked, bytes)?;
+        let r = exported(app, picked, reply);
+        // After the status: a recording whose steps no longer fit names its limit there.
+        if let Some(step) = step {
+            step.journal(app);
+        }
+        r
+    };
+    if let Some(path) = path {
+        write(app, path.to_string(), &bytes, reply, recorded)?;
+    } else {
         io::save::target_path(app, None, ext, move |app, picked| {
-            let write = |app: &mut VectorcraftApp, picked: String, bytes: &[u8], reply: Value, recorded: Option<(String, Value, WriteSnapshot)>| {
-                let step = io::export::written_step(app, recorded.as_ref(), &picked)?;
-                io::save::write_reporting(app, &picked, bytes)?;
-                let r = exported(app, picked, reply);
-                // After the status: a recording whose steps no longer fit names its limit there.
-                if let Some(step) = step {
-                    step.journal(app);
-                }
-                r
-            };
             let (later, path) = ((bytes.clone(), reply.clone(), recorded.clone()), picked.clone());
             let then: crate::dialogs::confirm::Then = Box::new(move |app| write(app, path, &later.0, later.1, later.2));
             if let Some(asked) = io::save::ask_before_losing_then(app, uid, source.as_ref(), &picked, then) {
@@ -922,12 +953,12 @@ pub(crate) fn dry_run(app: &mut VectorcraftApp) -> Result<Value, String> {
     // A machine chosen since the last frame: its tool settings are loaded before they are remembered under it.
     let fields = sync_machine(app, fields);
     let p = params(&catalog, &fields);
+    let made = preview_key(app, &p);
     let reply = app.session.execute("cut.dryRun", &p).map_err(|e| e.to_string())?;
     remember(app, &catalog, &fields);
     set_field(app, TRANSCRIPT, Some(FieldValue::Json(reply.clone())));
-    let made = preview_key(app, &p);
     if let Some(open) = app.cut_dialog.as_mut() {
-        open.transcript = made;
+        open.transcript = made.map(|key| key.for_reply(&reply));
     }
     Ok(reply)
 }
@@ -956,7 +987,11 @@ fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
     if let Some(file) = &file {
         vectorcraft_engine::file_access::check_write(file)?;
     }
-    let (plan, program) = vectorcraft_engine::cmd::cutjob::program(&app.session, &p, file.as_deref()).map_err(|e| e.to_string())?;
+    let (plan, program) = reviewed_program(app, |app| {
+        let (plan, program) = vectorcraft_engine::cmd::cutjob::program(&app.session, &p, file.as_deref()).map_err(|e| e.to_string())?;
+        let uses_text_layout = plan.uses_text_layout;
+        Ok(((plan, program), uses_text_layout))
+    })?;
     let (before_registration_wait, _) = program.split_at_registration();
     if file.is_some() && !before_registration_wait.is_empty() {
         return Err(vectorcraft_cut::send::SendError::NoReplies.to_string());
@@ -1355,9 +1390,12 @@ pub(crate) fn sync(app: &mut VectorcraftApp) {
 }
 
 /// Once per frame while Cut is open: answers Dry Run, loads a newly chosen machine's tool settings, and
-/// runs `cut.preview` again when the fields, the selection or the document have changed.
+/// runs `cut.preview` again when its inputs have changed.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    let Some(open) = app.cut_dialog.take() else { return };
+    let Some(mut open) = app.cut_dialog.take() else { return };
+    // Send runs here and the host handles OK after this pump has updated the preview.
+    // A path-only preview has no stamp and may sit beside a newer text Dry Run.
+    open.reviewed_layout = open.shown.as_ref().and_then(|m| m.layout).or_else(|| open.transcript.as_ref().and_then(|m| m.layout));
     let Some(action) =
         app.dialogs().and_then(|dialogs| dialogs.with(|h| h.get_mut_by_id::<HostedParamDialog>(dialog_id(KIND)).map(|d| d.take_action())))
     else {
@@ -1407,25 +1445,26 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(open) = app.cut_dialog.as_mut() else { return };
     // A program shown from other settings, art or selection is no longer the one OK would write, even
     // when the preview shown is still the current one.
-    let stale = open.transcript.as_ref().is_some_and(|made| *made != key);
+    let stale = open.transcript.as_ref().is_some_and(|made| !made.matches(&key));
     if stale {
         open.transcript = None;
     }
-    if open.shown.as_ref() == Some(&key) {
+    if open.shown.as_ref().is_some_and(|made| made.matches(&key)) {
         if stale {
             set_field(app, TRANSCRIPT, None);
         }
         return;
     }
-    open.shown = Some(key);
     match app.session.execute("cut.preview", &p) {
         Ok(reply) => {
+            open.shown = Some(key.for_reply(&reply));
             set_field(app, PREVIEW, Some(FieldValue::Json(reply)));
             if !refused {
                 set_field(app, ERROR, None);
             }
         }
         Err(e) => {
+            open.shown = Some(key);
             set_field(app, PREVIEW, None);
             set_field(app, ERROR, Some(FieldValue::Text(e.to_string())));
         }

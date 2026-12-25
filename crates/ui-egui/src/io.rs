@@ -22,7 +22,7 @@ mod tests_read_only_save;
 
 pub use export::{EXPORT_CANCELLED, cancel_exports, export, export_for_screens, export_pdf, hide_exports, reveal, save_command_output};
 pub(crate) use export::{
-    EXPORT_SELECTION, export_files, export_files_then, exported_with_notes, file_url, open_in_app, open_original, reveal_path, run_to_file,
+    EXPORT_SELECTION, export_files, export_files_then, exported_with_notes, file_url, open_in_app, open_original, reveal_path,
     save_command_output_named, selection_path, take_selection,
 };
 #[cfg(not(target_arch = "wasm32"))]

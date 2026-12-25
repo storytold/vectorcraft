@@ -9090,6 +9090,7 @@ dependencies = [
  "thiserror 2.0.21",
  "vectorcraft-cut",
  "vectorcraft-doc",
+ "vectorcraft-text",
  "winapi-util",
 ]
 
