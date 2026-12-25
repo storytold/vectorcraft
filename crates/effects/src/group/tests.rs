@@ -6786,6 +6786,25 @@ fn a_collapsed_member_with_point_free_leaves_takes_part_without_area() {
     assert!((got - 100.0).abs() < 0.01, "{got}");
 }
 
+/// A member of a compound shape that only has paths without points takes no part, alone or in an
+/// Intertwine. One that its effect shrinks to nothing takes part without area.
+#[test]
+fn a_member_without_points_takes_no_part_in_a_compound_shape() {
+    let empty = || Arc::new(Node::path(NodeId(2), PathData::default(), black()));
+    let woven = |member| Arc::new(Node::new(NodeId(11), NodeKind::Intertwine { children: vec![member] }));
+    let gone = sq_with_fill_effect(2, 0.0, effect("path.offsetPath", serde_json::json!({"offset": -10})));
+    let gone = Arc::new(with_effect(Node::group(NodeId(12), vec![gone]), effect("pathfinder.add", serde_json::json!({}))));
+    for (what, mut member, want) in
+        [("a path", empty(), 100.0), ("an Intertwine", woven(empty()), 100.0), ("an Intertwine shrunk to nothing", woven(gone), 0.0)]
+    {
+        Arc::make_mut(&mut member).extras_mut().shape_mode = ShapeMode::Intersect;
+        let mut shape = Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), member]);
+        shape.extras_mut().compound_shape = true;
+        let got = po::area(&compound_shape_area(None, &shape, None).unwrap(), FillRule::NonZero).abs();
+        assert!((got - want).abs() < 0.01, "{what}: {got}, not {want}");
+    }
+}
+
 /// A fill whose Transform copies each carry a shadow keeps both effects on the result.
 #[test]
 fn a_fill_effect_that_copies_its_shadow_stays_on_the_result() {
