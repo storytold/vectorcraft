@@ -9,7 +9,7 @@ use kurbo::{Affine, CubicBez, ParamCurveExtrema, Point, Rect, Vec2};
 use crate::Error;
 use crate::arrow::Arrowhead;
 use crate::container::{self, Limits};
-use crate::perspective::{Bend, Projection, art_box, art_size, has_unsized_text};
+use crate::perspective::{Bend, Projection, SLANTED_TEXT, art_box, art_size, has_unsized_text};
 use crate::records::{
     ColorRec, FillRec, GradNote, IDENTITY, ImageRec, Matrix, Node3, PerspectiveRec, Prop, RawFile, Rec, ShapeRec, StrokeRec, TextRec,
 };
@@ -331,6 +331,20 @@ impl<'a> Builder<'a> {
         self.note(msg);
     }
 
+    /// Count an object that has nothing to draw, such as a path with one point. It has no warning of its
+    /// own, but the objects of a blend or the art of an envelope are not whole without it.
+    fn skip_empty(&mut self) {
+        self.lost += 1;
+    }
+
+    /// Record `msg` for text that is drawn. A mask that holds text cannot be imported and has its own
+    /// warning, so its text gets none.
+    fn note_text(&mut self, msg: &str) {
+        if !self.mask_only {
+            self.note(msg);
+        }
+    }
+
     /// Record `msg` a single time. Further hits leave the count at 1.
     fn note_once(&mut self, msg: &str) {
         self.notes.entry(msg.to_string()).or_insert(1);
@@ -642,7 +656,7 @@ impl<'a> Builder<'a> {
         let mut items = items?;
         if self.envelopes == 0 {
             for text in std::mem::take(&mut self.page_text) {
-                self.note(PATHLESS_TEXT);
+                self.note_text(PATHLESS_TEXT);
                 items.push(text);
             }
         }
@@ -685,7 +699,11 @@ impl<'a> Builder<'a> {
         self.lost += lost;
         self.added += halvings - self.halvings;
         for note in notes {
-            self.note(note);
+            if note == SLANTED_TEXT {
+                self.note_text(note);
+            } else {
+                self.note(note);
+            }
         }
         Ok(items)
     }
@@ -777,7 +795,10 @@ impl<'a> Builder<'a> {
                     self.refund_geometry(segs - used);
                     subpaths.push(sub);
                 }
-                None => self.refund_geometry(segs),
+                None => {
+                    self.refund_geometry(segs);
+                    self.skip_empty();
+                }
             }
         }
         if subpaths.is_empty() {
@@ -800,6 +821,7 @@ impl<'a> Builder<'a> {
         };
         let Some(sub) = built else {
             self.refund_geometry(segs);
+            self.skip_empty();
             return Ok(None);
         };
         let used = sub.cubics.len();
@@ -814,7 +836,10 @@ impl<'a> Builder<'a> {
     fn shape_item(&mut self, shape: &ShapeRec, matrix: Matrix) -> Result<Option<Item>, Error> {
         // Rectangles, ovals and polygons allocate a bounded point list (a polygon is at most 720).
         // Charge that upper bound before building it. Repeated visits of one shape still add up.
-        let Some(bound) = shape_segment_bound(shape) else { return Ok(None) };
+        let Some(bound) = shape_segment_bound(shape) else {
+            self.skip_empty();
+            return Ok(None);
+        };
         self.charge_geometry(bound)?;
         let built = match shape {
             ShapeRec::Rect { style, xform, b, rx, ry, .. } => rect_sub(*b, *rx, *ry).map(|sub| (*style, self.xform(*xform), sub, false)),
@@ -825,6 +850,7 @@ impl<'a> Builder<'a> {
         };
         let Some((style, local, sub, even_odd)) = built else {
             self.refund_geometry(bound);
+            self.skip_empty();
             return Ok(None);
         };
         let m = mul(matrix, local);
@@ -839,6 +865,7 @@ impl<'a> Builder<'a> {
         }
         self.refund_geometry(bound - used);
         if used == 0 {
+            self.skip_empty();
             return Ok(None);
         }
         let (path, contents) = self.paint(style, m, vec![sub], even_odd)?;
@@ -1013,10 +1040,11 @@ impl<'a> Builder<'a> {
         }
         let runs = self.runs(text.text, text.attrs);
         if runs.iter().all(|r| r.text.is_empty()) {
+            self.skip_empty();
             return Ok(None);
         }
         if on_path {
-            self.note("text whose path could not be read was placed at its stored frame");
+            self.note_text("text whose path could not be read was placed at its stored frame");
         }
         // Glyph and frame coordinates run downwards from the FreeHand box top.
         Ok(Some(Item::Text(Text { x: origin[0], y: origin[1], width, height, axes, runs, path: None })))
@@ -1045,13 +1073,14 @@ impl<'a> Builder<'a> {
         let mut runs = self.runs(text.text, text.attrs);
         let joined = join_lines(&mut runs);
         if runs.is_empty() {
+            self.skip_empty();
             return None;
         }
-        self.note(
+        self.note_text(
             "text on a path was laid out again from the start of its path, without its stored letter positions, and letters past the end of the path are hidden",
         );
         if joined {
-            self.note("text on a path with more than one line was joined into one line");
+            self.note_text("text on a path with more than one line was joined into one line");
         }
         line.start = [0.0, 0.0];
         for p in line.cubics.iter_mut().flatten() {
@@ -1065,6 +1094,7 @@ impl<'a> Builder<'a> {
     fn unplaced_text(&mut self, text: &TextRec) -> Option<Item> {
         let runs = self.runs(text.text, text.attrs);
         if runs.iter().all(|r| r.text.is_empty()) {
+            self.skip_empty();
             return None;
         }
         let size = runs.iter().map(|r| r.size).fold(0.0, f64::max);
@@ -1077,7 +1107,7 @@ impl<'a> Builder<'a> {
             self.lost += 1;
             return None;
         }
-        self.note(PATHLESS_TEXT);
+        self.note_text(PATHLESS_TEXT);
         Some(item)
     }
 
@@ -2361,6 +2391,54 @@ mod tests {
     }
 
     #[test]
+    fn a_blend_of_objects_with_a_part_that_draws_nothing_has_no_steps() {
+        let list = |ids: &[u32]| Rec::List { ids: ids.to_vec() };
+        let text = |props| Rec::Text(TextRec { xform: 0, text: 0, attrs: 0, props });
+        let corners = Some([[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]]);
+        let fitted = "perspective envelopes were fitted without art that was left out or text without a size, so the art can be too large";
+        for compound in [false, true] {
+            for (what, empty, name, in_compound) in [
+                ("no points", line_through(&[], true), "Path", true),
+                ("one point", line_through(&[[3.0, 3.0]], false), "Path", true),
+                ("no height", Rec::Shape(ShapeRec::Rect { style: 0, xform: 0, b: [0., 4., 8., 4.], rx: 0., ry: 0. }), "Rectangle", false),
+                ("no letters", text(vec![]), "TextColumn", false),
+                ("no letters on a path", text(vec![line_id(1)]), "TFOnPath", false),
+                ("no letters and no path", text(vec![]), "TFOnPath", false),
+            ] {
+                if compound && !in_compound {
+                    continue;
+                }
+                let holder = |elements| {
+                    if compound { Rec::Composite { style: 0, elements } } else { Rec::Group { style: 0, elements, xform: 0, clip: false } }
+                };
+                // Both objects keep one path. It is the second part of the first object and the first
+                // part of the last one.
+                let recs = vec![
+                    line_through(&[[1.0, 0.0], [6.0, 9.0]], false),
+                    line_through(&[[2.0, 0.0], [7.0, 9.0]], false),
+                    empty,
+                    list(&[3, 1]),
+                    list(&[2, 3]),
+                    holder(4),
+                    holder(5),
+                    list(&[6, 7]),
+                    Rec::Blend { lists: [8, 0, 0], steps: Some(3) },
+                    Rec::Perspective(PerspectiveRec { style: 0, art: 6, corners, plain: true }),
+                ];
+                let names = ["", "", name].map(Into::into).to_vec();
+                let file = RawFile { version: 10, names, block_id: 0, props_id: 0, fallback: None, recs };
+                let mut builder = Builder::new(&file, &Limits::default());
+                let items = builder.one(9, IDENTITY).expect("blend");
+                assert_eq!(items.len(), 2, "{what}, compound {compound}: {items:?}");
+                assert!(builder.notes.contains_key("blends were drawn without their steps"), "{what}, compound {compound}: {:?}", builder.notes);
+                let mut builder = Builder::new(&file, &Limits::default());
+                builder.one(10, IDENTITY).expect("envelope");
+                assert!(builder.notes.contains_key(fitted), "{what}, compound {compound}: {:?}", builder.notes);
+            }
+        }
+    }
+
+    #[test]
     fn a_blend_of_shapes_without_their_content_fills_keeps_its_steps() {
         let path = |x| {
             let node = |a| Node3 { a, cin: a, cout: a };
@@ -3163,6 +3241,44 @@ mod tests {
             assert!(matches!(items.as_slice(), [Item::Path(_) | Item::Group(_)]), "{id}: {items:?}");
             assert!(builder.notes.contains_key(warning), "{id}: {:?}", builder.notes);
             assert!(!builder.notes.contains_key(PATHLESS_TEXT), "{id}: {:?}", builder.notes);
+        }
+    }
+
+    /// A mask that holds text is not drawn, so nothing is said about where its text went.
+    #[test]
+    fn text_in_a_mask_has_no_warning_of_its_own() {
+        let corners = Some([[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]]);
+        let left = Prop { kind: 0, id: 0x134C, num: 30 << 16 };
+        for (what, props, note) in [
+            ("no path", vec![], PATHLESS_TEXT),
+            ("a stored frame", vec![left], "text whose path could not be read was placed at its stored frame"),
+            ("a path", vec![line_id(1)], "text on a path with more than one line was joined into one line"),
+        ] {
+            let mut file = path_text_file(line_through(&[[0.0, 0.0], [90.0, 0.0]], false));
+            file.recs[3] = Rec::Story { paras: vec![3, 3] };
+            // The mask of the group 10 is the text 5, and that of the group 12 is the envelope 8,
+            // which holds the text and the square 6.
+            file.recs.extend([
+                Rec::Text(on_line(props)),
+                line_through(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], true),
+                Rec::Group { style: 0, elements: 13, xform: 0, clip: false },
+                Rec::Perspective(PerspectiveRec { style: 0, art: 7, corners, plain: true }),
+                Rec::List { ids: vec![5, 6] },
+                Rec::Group { style: 0, elements: 9, xform: 0, clip: true },
+                Rec::List { ids: vec![8, 6] },
+                Rec::Group { style: 0, elements: 11, xform: 0, clip: true },
+                Rec::List { ids: vec![5, 6] },
+            ]);
+            for (id, masked) in [(5, false), (8, false), (10, true), (12, true)] {
+                let mut builder = Builder::new(&file, &Limits::default());
+                let items = builder.one(id, IDENTITY).unwrap();
+                assert_eq!(builder.notes.contains_key(note), !masked, "{what}, {id}: {:?}", builder.notes);
+                if masked {
+                    assert!(matches!(items.as_slice(), [Item::Group(kids)] if matches!(kids.as_slice(), [Item::Path(_)])), "{what}, {id}: {items:?}");
+                    assert!(builder.notes.contains_key("a clipping mask could not be imported"), "{what}, {id}: {:?}", builder.notes);
+                    assert!(!builder.notes.keys().any(|note| note.starts_with("text ")), "{what}, {id}: {:?}", builder.notes);
+                }
+            }
         }
     }
 

@@ -17,6 +17,8 @@ const TOLERANCE: f64 = 0.01;
 const HALVINGS: u8 = 6;
 /// The warning for a curve that is still outside [`TOLERANCE`] after [`HALVINGS`].
 const TOO_ROUGH: &str = "curves in perspective that need more than 64 pieces were approximated";
+/// The warning for text in an envelope.
+pub(crate) const SLANTED_TEXT: &str = "text in perspective was slanted and scaled, without its perspective";
 
 /// A projection of the plane, with y down on both sides.
 pub(crate) struct Projection {
@@ -405,7 +407,7 @@ impl<'a> Bend<'a> {
     /// Text stays text. Text with no box of its own starts in the envelope wherever it was before.
     fn text(&mut self, text: Text) -> Option<Text> {
         if !self.map.is_flat() {
-            self.notes.insert("text in perspective was slanted and scaled, without its perspective");
+            self.notes.insert(SLANTED_TEXT);
         }
         let start = Point::new(text.x, text.y);
         let shown = text_box(&text);

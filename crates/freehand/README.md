@@ -48,8 +48,9 @@ When the referenced art is missing or empty, the shape stays and one warning is 
 zero id is no paint. A blend opens as the objects it blends, without its steps and with a warning,
 when it has more than two objects, when its objects are not made of the same paths, compound paths
 and groups in the same order, when a compound path has more subpaths in one object than in the
-other, when an object holds text, an image or a blend, when a part of an object was left out and
-the rest was kept, when its first or last step is not spaced like the others, when it has more than
+other, when an object holds text, an image or a blend, when a part of an object was left out or has
+nothing to draw (a path with one point, a shape without a size, text without letters) and the rest
+was kept, when its first or last step is not spaced like the others, when it has more than
 1000 steps, when it is nested deeper than a VectorCraft document allows, or when its steps are past
 the safety limit.
 Arrowheads drawn as an outline (`ArrowPath` kinds 2 and 6) are left off, because an arrowhead in
@@ -64,13 +65,13 @@ the end of its last, with a warning. Brushes, other envelopes (`Envelope`), extr
 glows and other filters are not applied. Guides are not drawn.
 In a perspective envelope, strokes keep one width, and the steps of a blend are spaced evenly
 between its projected objects. A blend opens without its steps when a part of an object was left
-out, or when its two objects hold envelopes with curves. A clip group is measured by its clipping
-path. A path that reaches too far outside the envelope to be projected is left out whole, also when
-a clipping path would hide that part. A fill or stroke of the envelope itself is not drawn. When
-some of the art was left out, or is text on a path or without a stored size, the art can be too
-large. An envelope with bent sides, or with more than four nodes, is drawn from its four corners.
-Art stays as it was drawn when its box has no area, or when the four corners do not go around a
-convex shape. Each of these cases gives a warning.
+out or has nothing to draw, or when its two objects hold envelopes with curves. A clip group is
+measured by its clipping path. A path that reaches too far outside the envelope to be projected is
+left out whole, also when a clipping path would hide that part. A fill or stroke of the envelope
+itself is not drawn. When some of the art was left out, has nothing to draw, or is text on a path or
+without a stored size, the art can be too large. An envelope with bent sides, or with more than four
+nodes, is drawn from its four corners. Art stays as it was drawn when its box has no area, or when
+the four corners do not go around a convex shape. Each of these cases gives a warning.
 Text on a path is laid out again from the start of its path with its baseline on the path, and a
 warning says so. The letter positions the file stores and the other placement properties of
 `TFOnPath` are not used, and letters past the end of the path are hidden. In the one FreeHand 9
