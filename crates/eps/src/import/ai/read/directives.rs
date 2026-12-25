@@ -1073,8 +1073,9 @@ impl<'a> Reader<'a> {
 
     /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends,
     /// checking envelopes, aligned dashes, Transform's copies, the colors of drawn looks and groups
-    /// with drawn looks put back in them, listing the type beside type that lost its look, keeping
-    /// placed PDFs in symbols, cutting type into horizontal blocks and the styles of its runs
+    /// with drawn looks put back in them, listing the type beside type that lost its look, finding the
+    /// areas that compound paths with type clip to, keeping placed PDFs in symbols, cutting type into
+    /// horizontal blocks and the styles of its runs
     /// ([`Reader::take_back_budgets`] takes back what is left).
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
         sub.type_state.totals = self.type_state.totals;
@@ -1085,6 +1086,7 @@ impl<'a> Reader<'a> {
         sub.dash_checks = self.dash_checks;
         sub.copy_checks = self.copy_checks;
         sub.look_comparisons = self.look_comparisons;
+        sub.type_cut_work = self.type_cut_work;
         sub.member_looks.left = self.member_looks.left;
         std::mem::swap(&mut sub.symbol_pdfs, &mut self.symbol_pdfs);
     }
@@ -1109,6 +1111,7 @@ impl<'a> Reader<'a> {
         self.dash_checks = sub.dash_checks;
         self.copy_checks = sub.copy_checks;
         self.look_comparisons = sub.look_comparisons;
+        self.type_cut_work = sub.type_cut_work;
         self.member_looks.left = sub.member_looks.left;
         std::mem::swap(&mut sub.symbol_pdfs, &mut self.symbol_pdfs);
     }
