@@ -66,6 +66,19 @@ fn open(app: &mut VectorcraftApp) {
     assert_eq!(kind(app).as_deref(), Some(export_for_screens::KIND));
 }
 
+/// In a pane too narrow for both tabs, the More tabs menu opens the tab that does not fit.
+#[test]
+fn the_more_tabs_menu_opens_the_assets_tab() {
+    let fields = Rc::new(RefCell::new(Map::new()));
+    let drawn = Rc::clone(&fields);
+    let app = VectorcraftApp::new(Session::new(), Services::default());
+    let mut panel = crate::tests::panel_harness::Panel::showing(app, move |_, ui| {
+        export_for_screens::item_tabs(ui, &mut drawn.borrow_mut(), false);
+    });
+    panel.pick_hidden_tab("Assets");
+    assert_eq!(fields.borrow().get("tab"), Some(&json!("assets")));
+}
+
 #[test]
 fn filename_pattern_numbers_the_artboards_and_reopens_with_the_exported_value() {
     let (mut app, log) = app(2, true);

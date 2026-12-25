@@ -1688,6 +1688,7 @@ fn pick_library(app: &mut VectorcraftApp, opening: Arc<()>) {
                 }
             });
         }
+        crate::panels::library_panel::show_load_notes(app, &r);
         Ok(r)
     });
 }
@@ -2321,25 +2322,26 @@ fn toggle_field(ui: &mut Ui, d: &mut Fields, key: &str, label: &'static str, ico
     }
 }
 
+/// The Assign and Edit tabs; a pick writes `tab`.
+fn tab_row(ui: &mut Ui, d: &mut Fields) {
+    let titles = [tl!("Assign").to_owned(), tl!("Edit").to_owned()];
+    let tabs = [0usize, 1];
+    let source = keyed(&tabs, |k| *k).with_text(|k| Cow::Owned(titles.get(*k).cloned().unwrap_or_default()));
+    let shown = usize::from(d.str("tab") == "edit");
+    let strip = TabStrip::new(tl!(TITLE))
+        .kind(TabKind::Text)
+        .shown(shown)
+        .show_items(ui, &source, &mut |key, _| Tab::new(titles.get(*key).cloned().unwrap_or_default()));
+    if let Some(k) = crate::tab_picks::picked_tab(strip, Some(&shown)) {
+        d.fields.insert("tab".into(), json!(if k == 1 { "edit" } else { "assign" }));
+    }
+}
+
 /// The toolbar: the Assign and Edit tabs, the Color Theme Picker, Undo Changes and Redo Changes
 /// (`can` says whether each has a step), Show Color Groups and the preset menu.
 fn toolbar(ui: &mut Ui, d: &mut Fields, feed: &Feed, filed: &mut Filed, (can_undo, can_redo): (bool, bool)) {
     Row::new().show(ui, |ui, _| {
-        let titles = [tl!("Assign").to_owned(), tl!("Edit").to_owned()];
-        let tabs = [0usize, 1];
-        let source = keyed(&tabs, |k| *k).with_text(|k| Cow::Owned(titles.get(*k).cloned().unwrap_or_default()));
-        let shown = usize::from(d.str("tab") == "edit");
-        let strip = TabStrip::new(tl!(TITLE))
-            .kind(TabKind::Text)
-            .shown(shown)
-            .show_items(ui, &source, &mut |key, _| Tab::new(titles.get(*key).cloned().unwrap_or_default()));
-        for event in strip.response.events {
-            if let CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } = event
-                && let Some(&k) = keys.last()
-            {
-                d.fields.insert("tab".into(), json!(if k == 1 { "edit" } else { "assign" }));
-            }
-        }
+        tab_row(ui, d);
         toggle_field(ui, d, THEME_PICKER, tl!("Color Theme Picker"), "pipette", true);
         if IconButton::new(IconId::new("undo-2")).label(tl!("Undo Changes")).enabled(can_undo).show(ui).clicked() {
             filed.step = Some(true);
@@ -2797,11 +2799,12 @@ fn channels(mode: ColorPanelMode) -> &'static [(&'static str, f64, f64, ChannelU
     }
 }
 
-/// `c`'s values in `mode` (HSB °/%/% and RGB 0 to 255 of the working RGB, CMYK %, Lab L*a*b*).
+/// `c`'s values in `mode` (HSB °/%/% and RGB 0 to 255 of the working RGB, CMYK % through the color settings, Lab
+/// L*a*b*).
 fn values_in(mode: ColorPanelMode, c: &Color) -> Vec<f32> {
     match mode {
         ColorPanelMode::RgbSliders => working_rgb(c).iter().map(|v| (v * 255.0).clamp(0.0, 255.0)).collect(),
-        ColorPanelMode::CmykSliders => c.to_cmyk().iter().map(|v| v * 100.0).collect(),
+        ColorPanelMode::CmykSliders => c.inks().iter().map(|v| v * 100.0).collect(),
         ColorPanelMode::LabSliders => {
             let l = c.to_lab();
             vec![l.l, l.a, l.b]
@@ -3462,7 +3465,7 @@ fn added_color(base: Option<Color>, h: f32, t: f32, segmented: bool, radius: Dis
         DiscRadius::Brightness => [h, s, t],
         _ => [h, t, v],
     };
-    Color::from_display_rgb_in(hsb_to_rgb(hsb), base.map_or(Model::Rgb, |b| b.model()))
+    base.unwrap_or(Color::BLACK).changed_to(hsb_to_rgb(hsb))
 }
 
 /// Add new color `c` as a row with no current colors, marked `added`, after the others. Returns
@@ -3703,7 +3706,7 @@ fn apply_rule(rows: &mut [Value], rule: Harmony, base: usize, b: Color, active: 
     let order = std::iter::once(base).chain(active.iter().copied().filter(|i| *i != base));
     for (n, i) in order.enumerate() {
         let old = to_color(&rows[i]).unwrap_or(b);
-        let c = keep_model(old, colors[n % colors.len()]);
+        let c = colors[n % colors.len()].in_model_separated(old.model());
         if key(&c) != rows[i]["to"] {
             set_to(&mut rows[i], &c);
         }
@@ -3715,6 +3718,17 @@ mod tests {
     use super::fixture::Recolor;
     use super::*;
     use vectorcraft_engine::Session;
+
+    /// In a row too narrow for both tabs, the More tabs menu opens the tab that does not fit.
+    #[test]
+    fn the_more_tabs_menu_opens_the_edit_tab() {
+        let fields = std::rc::Rc::new(RefCell::new(Fields::new(json!({"tab": "assign"}))));
+        let drawn = std::rc::Rc::clone(&fields);
+        let app = VectorcraftApp::new(Session::new(), Default::default());
+        let mut panel = crate::tests::panel_harness::Panel::showing(app, move |_, ui| tab_row(ui, &mut drawn.borrow_mut()));
+        panel.pick_hidden_tab("Edit");
+        assert_eq!(fields.borrow().str("tab"), "edit");
+    }
 
     fn real_key(rc: &mut Recolor, key: egui::Key) {
         for pressed in [true, false] {
@@ -4155,6 +4169,18 @@ mod tests {
     }
 
     #[test]
+    fn other_library_shows_the_import_notes_of_the_document_it_loads() {
+        let (mut rc, _, _) = two_red_drawings();
+        let picker = crate::tests::picks::scripted(&mut rc.app());
+        rc.settled().click_label("Other Library…").frame();
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="10" height="10"/><foreignObject width="50" height="50"><p xmlns="http://www.w3.org/1999/xhtml">Hi</p></foreignObject></svg>"##;
+        picker.answer_contents(&[("Kit.svg", svg)]);
+        crate::file_asks::poll(&mut rc.app());
+        let note = "1 object with HTML content (foreignObject) was left out";
+        assert_eq!(rc.app().ui.status, crate::io::opened_with_notes(1, note));
+    }
+
+    #[test]
     fn recolor_preview_does_not_change_the_other_drawings_art() {
         let (mut rc, opening, other) = two_red_drawings();
         rc.app().run("document.activate", json!({"index": 1})).unwrap();
@@ -4582,6 +4608,22 @@ mod tests {
         let mut r = rows();
         apply_rule(&mut r, Harmony::Triad, 0, Color::rgb(1.0, 0.0, 0.0), &[0, 1, 2]);
         assert_eq!([&r[0]["to"], &r[1]["to"], &r[2]["to"]], ["rgb 255 0 0", "rgb 0 255 0", "rgb 0 0 255"]);
+    }
+
+    /// The CMYK sliders and a harmony rule on a CMYK row give an RGB color the inks of the color settings; a CMYK color
+    /// shows its own.
+    #[test]
+    fn rgb_colors_take_the_inks_of_the_color_settings() {
+        let shown = |c: Color| values_in(ColorPanelMode::CmykSliders, &c);
+        let green = Color::rgb(0.0, 1.0, 0.0);
+        assert_ne!(green.separated(), keep_model(Color::cmyk(0.0, 0.0, 0.0, 1.0), green), "not by the profile-free formula");
+        assert_eq!(shown(green), green.inks().map(|v| v * 100.0));
+        assert_eq!(shown(Color::cmyk(0.5, 0.25, 0.0, 1.0)), [50.0, 25.0, 0.0, 100.0]);
+        let mut r = rows();
+        r[1]["to"] = json!("cmyk 0 0 0 100");
+        apply_rule(&mut r, Harmony::Triad, 0, Color::rgb(1.0, 0.0, 0.0), &[0, 1, 2]);
+        assert_eq!(r[1]["to"], key(&green.separated()));
+        assert_eq!(r[2]["to"], "rgb 0 0 255");
     }
 
     /// The base color is the row marked `base`, else the first row shown; Set As Base Color moves the
