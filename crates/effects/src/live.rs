@@ -1013,8 +1013,7 @@ mod tests {
 
     /// The pieces of [`envelopes_keep_the_fills_of_a_path_apart_that_its_pathfinder_effect_leaves_alone`]
     /// stay apart in flat art drawn on a plane for a 3D effect, and the Pathfinder effect of a path
-    /// with a 3D effect stays to combine the faces: on the group for one on the path, also after the
-    /// path's geometry effect ran, and on the piece with it for one on a fill.
+    /// with a 3D effect on a fill goes on the piece with it, whose faces it combines.
     #[test]
     fn the_pieces_of_a_path_on_a_plane_keep_its_pathfinder_effect_for_faces_only() {
         let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
@@ -1032,14 +1031,6 @@ mod tests {
         assert!(boxes(&flat).len() > 1, "the fills are objects of their own");
         flat.walk(&mut |n| assert!(!crate::group::has_pathfinder(n), "{n:?}"));
 
-        let mut raised = united.clone();
-        let offset = effect("path.offsetPath", serde_json::json!({"offset": 1}));
-        raised.appearance.effects.splice(0..0, [offset, extrude()]);
-        let pieces = crate::reshape::item_pieces(None, &raised).unwrap();
-        let reshaped = crate::group::evaluate_container(None, &pieces).unwrap();
-        assert!(!crate::has_geometry(&reshaped.appearance.effects), "the geometry effect ran");
-        assert!(reshaped.awaits_faces() && combines(&reshaped), "{reshaped:?}");
-
         let mut face = united;
         face.appearance.items[1].effects_mut().push(extrude());
         let pieces = crate::reshape::item_pieces(None, &face).unwrap();
@@ -1050,6 +1041,32 @@ mod tests {
             solids += usize::from(crate::has_solid(n));
         });
         assert_eq!(solids, 1);
+    }
+
+    /// A path with a 3D effect, whose fill a Transform effect makes an object on the plane of an
+    /// instance, bends as the path moved there does: its geometry effects run before and after the
+    /// solid as listed, and its Pathfinder effect stays for the faces.
+    #[test]
+    fn envelopes_build_the_solid_of_a_path_on_a_plane_between_its_geometry_effects() {
+        let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        let options = EnvelopeOptions { distort_appearance: true, ..Default::default() };
+        let offset = effect("path.offsetPath", serde_json::json!({"offset": 4}));
+        let extrude = effect("threeD.extrude", serde_json::json!({"depth": 10}));
+        for (what, own) in [("offset first", [offset.clone(), extrude.clone()]), ("offset last", [extrude, offset])] {
+            let mut look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            look.effects.extend(own);
+            look.effects.push(effect("pathfinder.add", serde_json::json!({})));
+            let moved = Node::path(NodeId(31), shapes::rectangle(Rect::new(15.0, 5.0, 40.0, 30.0)), look.clone());
+            look.items[0].effects_mut().push(effect("distort.transform", serde_json::json!({"moveH": 10, "strokes": true})));
+            let group = |n: Node| Node::group(NodeId(30), vec![Arc::new(n)]);
+            let doc = doc_with_symbols(vec![("Moved", group(moved)), ("Pieces", group(square(31, look)))]);
+            let drawn = |symbol: &str| bent(&doc, on_plane(instance(10, symbol)), options);
+            let (pieces, whole) = (drawn("Pieces"), drawn("Moved"));
+            assert_drawn_alike(&pieces, &whole, what);
+            let mut combining = 0;
+            pieces.walk(&mut |n| combining += usize::from(n.appearance.effects.iter().any(|e| crate::is_pathfinder(&e.id))));
+            assert!(combining > 0, "{what}: {pieces:?}");
+        }
     }
 
     /// The geometry effect of a painted clipping path in the symbol of an instance in perspective
