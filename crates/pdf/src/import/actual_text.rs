@@ -42,6 +42,7 @@ pub(super) struct ActualText {
     pending: Option<Range<usize>>,
     /// The part each filled glyph took, by where it is drawn ([`SpanGlyph::place`]), until it is
     /// stroked: a stroke that can't go on the line of its fill is type of its own with that part.
+    /// One stroke takes it, so strokes repeated over a glyph don't repeat a long replacement.
     unstroked: HashMap<(u128, u64, u64), Range<usize>>,
     /// The part placed last, in characters of the replacement.
     part: Range<usize>,
@@ -492,10 +493,8 @@ impl Builder<'_> {
             && g.strokes()
             && line.stroke_actual(g.font, g.at, g.opacity, stroke.clone(), g.look.overprint_stroke)
         {
-            self.actual.unstroked.remove(&g.place());
             return;
         }
-        self.take_filled_part(g);
         self.push_span_glyph(g, spaces, Self::flush_text);
         if let Some(line) = &mut self.text {
             line.has_type3 = true;

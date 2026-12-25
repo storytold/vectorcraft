@@ -680,6 +680,18 @@ fn a_stroke_apart_from_the_fill_of_its_actual_text_span_is_type_of_its_own() {
     }
 }
 
+/// The replacement text of a span goes to one stroke over its glyphs: a second one, after other art,
+/// doesn't repeat the text, whether the first one is on the line of the fill or type of its own.
+#[test]
+fn the_text_of_an_actual_text_span_goes_to_one_stroke() {
+    let show = |mode: u8| format!("BT {mode} Tr /F1 48 Tf 1 0 0 1 20 80 Tm (AB) Tj 0 Tr ET 100 20 m 150 20 l S");
+    let look = |characters| -> TypeLook { ("one".to_string(), 1.0, characters, vec![]) };
+    for (modes, want) in [([2, 1, 1], vec![look((true, true))]), ([0, 1, 1], vec![look((true, false)), look((false, true))])] {
+        let content = format!("/Span << /ActualText (one) >> BDC {} EMC", modes.map(show).join(" "));
+        assert_eq!(type_looks(&with_states("", &content)), want, "{content}");
+    }
+}
+
 /// The strokes of the spans on a line come off it in at most eight opacities, each an object laid out
 /// on its own. Those of further opacities stay on the characters of the filled line.
 #[test]
