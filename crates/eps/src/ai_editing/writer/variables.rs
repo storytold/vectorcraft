@@ -4,17 +4,18 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
+use vectorcraft_doc::graph::{MAX_GRAPH_CSV, drop_blank_data, parse_csv, value_csv};
 use vectorcraft_doc::{DataValue, Document, Node, NodeId, NodeKind, VariableKind};
 
 use super::Writer;
 use crate::ps;
 
 pub(in crate::ai_editing) const BINDINGS: &str = "variable bindings to type written as outlines, to graphs written as their art, and to linked images written as other objects are left out of the editing data for other apps";
-pub(in crate::ai_editing) const VALUES: &str = "data set values of graphs, values that don't fit their variable, linked files that aren't absolute paths or that would read back as other paths, and values of variables whose names have a colon are left out of the editing data for other apps";
+pub(in crate::ai_editing) const VALUES: &str = "graph values without rows or series, values that don't fit their variable, linked files that aren't absolute paths or that would read back as other paths, and values of variables whose names have a colon are left out of the editing data for other apps";
 pub(in crate::ai_editing) const ACTIVE: &str =
     "the data set shown is left out of the editing data for other apps when it isn't one of the data sets written";
 
-pub(in crate::ai_editing) const LIMITS: &str = "variables and data sets whose names are empty, repeated, longer than 255 characters or start or end with white space, variables past 256, data sets past 1,000, bindings past 100,000, bindings to objects whose XML ids are longer than 255 characters, values past 200,000 text lines and values in all, and names and values past 8,388,608 bytes in all are left out of the editing data for other apps";
+pub(in crate::ai_editing) const LIMITS: &str = "variables and data sets whose names are empty, repeated, longer than 255 characters or start or end with white space, variables past 256, data sets past 1,000, bindings past 100,000, bindings to objects whose XML ids are longer than 255 characters, values past 200,000 text lines and values in all, names and values past 8,388,608 bytes in all, and graph values of more than 10,000 rows, 256 series or 262,144 bytes, or past 300,000 XML nodes or 8,388,608 bytes in all, are left out of the editing data for other apps";
 
 /// The most bytes of a string literal on one line; a longer string is written across lines.
 const LITERAL: usize = 64;
@@ -29,13 +30,19 @@ const MAX_BYTES: usize = 8 << 20;
 /// The most XML nodes the data sets' values are written with: a value's element, and a text value's
 /// `p` element and text for each line.
 const MAX_VALUE_NODES: usize = 200_000;
+/// The most XML nodes the graph values are written with, attributes included, which leaves room for
+/// one with as many cells as [`MAX_GRAPH_CSV`] bytes hold.
+const MAX_GRAPH_NODES: usize = 300_000;
 
 /// The bytes of names and values written so far, as the reader counts them, the XML nodes of the
-/// values, and whether anything was left out past the caps.
+/// values, and whether anything was left out past the caps. Graph values are counted apart, so that
+/// they take no room from names and other values.
 #[derive(Default)]
 struct Budget {
     bytes: usize,
     nodes: usize,
+    graph_bytes: usize,
+    graph_nodes: usize,
     past: bool,
 }
 
@@ -52,6 +59,16 @@ impl Budget {
         if fits {
             self.bytes += len;
             self.nodes += nodes;
+        }
+        fits
+    }
+
+    /// [`Self::keep_value`] for a graph value, whose nodes are capped at [`MAX_GRAPH_NODES`].
+    fn keep_graph(&mut self, len: usize, nodes: usize) -> bool {
+        let fits = self.graph_bytes.saturating_add(len) <= MAX_BYTES && self.graph_nodes.saturating_add(nodes) <= MAX_GRAPH_NODES;
+        if fits {
+            self.graph_bytes += len;
+            self.graph_nodes += nodes;
         }
         fits
     }
@@ -125,6 +142,124 @@ fn element(name: &str, attributes: &[(&str, Value)], children: &[String]) -> Str
 /// A text node (`#text`) holding `v`, up to the `;` that closes it.
 fn text(v: Value) -> String {
     node(3, "#text", v, &[], &[])
+}
+
+/// Whether the label `l` is a finite number, so not a word such as `NaN` or `Infinity`.
+fn is_number(l: &str) -> bool {
+    l.trim().parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+/// A `value` element of a graph's `data` element.
+struct Cell {
+    /// Whether it is a row's name: `key="name"`.
+    name: bool,
+    /// Whether it is marked as text: `type="string"`.
+    string: bool,
+    text: String,
+}
+
+impl Cell {
+    /// The series name `l`, marked as text unless it is blank or a number.
+    fn series(l: &str) -> Self {
+        Self { name: false, string: !l.is_empty() && !is_number(l), text: l.to_string() }
+    }
+
+    /// The name of a row: its category `l`, marked as text unless it is a number (a blank one too), or
+    /// blank and not marked when the graph has no categories.
+    fn category(l: Option<&str>) -> Self {
+        Self { name: true, string: l.is_some_and(|l| !is_number(l)), text: l.unwrap_or_default().to_string() }
+    }
+
+    /// A number, or a blank.
+    fn number(v: Option<f64>) -> Self {
+        Self { name: false, string: false, text: v.map(|v| v.to_string()).unwrap_or_default() }
+    }
+
+    /// The XML nodes it is written with: the element, its attributes and its text.
+    fn nodes(&self) -> usize {
+        1 + usize::from(self.name) + usize::from(self.string) + usize::from(!self.text.is_empty())
+    }
+
+    fn element(&self) -> String {
+        let mut attributes = vec![];
+        if self.name {
+            attributes.push(("key", Value::Str("name")));
+        }
+        if self.string {
+            attributes.push(("type", Value::Str("string")));
+        }
+        let words = if self.text.is_empty() { vec![] } else { vec![text(Value::Unicode(&self.text))] };
+        element("value", &attributes, &words)
+    }
+}
+
+/// A graph value as a variable library holds it: the `data` element of Save Variable Library's XML,
+/// with its number of columns (`numDataColumns`), a `propertyRow` of a blank corner cell and the
+/// series names when the graph has any, and `values` of a `row` per category, its name in a first
+/// `value` and then its numbers. The rows are as long as the longest one, and shorter than the
+/// `propertyRow` when there are more series names than numbers, so that no blank series is added.
+struct GraphTable {
+    series: Vec<String>,
+    categories: Vec<String>,
+    rows: Vec<Vec<Option<f64>>>,
+    /// The cells of the longest row.
+    width: usize,
+    /// The bytes of the value the reader makes of it.
+    len: usize,
+}
+
+impl GraphTable {
+    /// The graph value `csv`, or `None` when it is past what a graph value holds ([`value_csv`]).
+    fn read(csv: &str) -> Option<Self> {
+        if csv.len() > MAX_GRAPH_CSV {
+            return None;
+        }
+        let (mut series, mut categories, mut rows) = parse_csv(csv);
+        drop_blank_data(&mut series, &mut categories, &mut rows);
+        let len = value_csv(series.clone(), categories.clone(), rows.clone())?.len();
+        let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+        Some(Self { series, categories, rows, width, len })
+    }
+
+    /// Whether it has neither rows nor series, which reads back as no value.
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty() && self.series.is_empty()
+    }
+
+    /// The cells of the `propertyRow`: none when the graph has no series names.
+    fn header(&self) -> Vec<Cell> {
+        if self.series.is_empty() {
+            return vec![];
+        }
+        std::iter::once(Cell::number(None)).chain(self.series.iter().map(|s| Cell::series(s))).collect()
+    }
+
+    /// The cells of row `i`, whose numbers are `row`.
+    fn row(&self, i: usize, row: &[Option<f64>]) -> Vec<Cell> {
+        let category = (!self.categories.is_empty()).then(|| self.categories.get(i).map(String::as_str).unwrap_or_default());
+        let numbers = (0..self.width).map(|s| Cell::number(row.get(s).copied().flatten()));
+        std::iter::once(Cell::category(category)).chain(numbers).collect()
+    }
+
+    /// The XML nodes the value is written with: the variable's element, `data` and its attribute,
+    /// the `propertyRow` and its attribute, `values`, the rows and the cells.
+    fn nodes(&self) -> usize {
+        let cells = |cells: Vec<Cell>| cells.iter().map(Cell::nodes).sum::<usize>();
+        let header = if self.series.is_empty() { 0 } else { 2 + cells(self.header()) };
+        4 + header + self.rows.iter().enumerate().map(|(i, r)| 1 + cells(self.row(i, r))).sum::<usize>()
+    }
+
+    fn element(&self) -> String {
+        let cells = |cells: Vec<Cell>| cells.iter().map(Cell::element).collect::<Vec<_>>();
+        let mut parts = vec![];
+        if !self.series.is_empty() {
+            parts.push(element("propertyRow", &[("key", Value::Str("name"))], &cells(self.header())));
+        }
+        let rows: Vec<String> = self.rows.iter().enumerate().map(|(i, r)| element("row", &[], &cells(self.row(i, r)))).collect();
+        parts.push(element("values", &[], &rows));
+        let columns = (self.width.max(self.series.len()) + usize::from(!self.categories.is_empty())).to_string();
+        element("data", &[("numDataColumns", Value::Str(&columns))], &parts)
+    }
 }
 
 /// A linked file's path as a data set holds it: a path from the root (`/…`) as a `file://` URL
@@ -330,6 +465,14 @@ impl Writer<'_> {
                     left_out |= vars.variable(name).is_none();
                     continue;
                 };
+                if let (DataValue::Graph(csv), VariableKind::Graph, false) = (v, kind, name.contains(':')) {
+                    match GraphTable::read(csv) {
+                        Some(graph) if graph.is_empty() => left_out = true,
+                        Some(graph) if budget.keep_graph(graph.len, graph.nodes()) => values.push(element(name, &[], &[graph.element()])),
+                        _ => budget.past = true,
+                    }
+                    continue;
+                }
                 // The value's bytes as the reader counts them, and the nodes it is written with.
                 let (len, nodes) = match (v, kind) {
                     _ if name.contains(':') => {
@@ -423,6 +566,44 @@ mod tests {
         assert_eq!(file_value("/C:/x.png"), None);
         assert_eq!(file_value("/1:b/x.png").as_deref(), Some("file:////1:b/x.png"));
         assert_eq!(file_value("/ab:c/x.png").as_deref(), Some("file:////ab:c/x.png"));
+    }
+
+    /// Labels are marked as text unless they are finite numbers; a blank series name isn't marked, and
+    /// neither is the name of a row in a graph without categories.
+    #[test]
+    fn labels_that_arent_numbers_are_marked_as_text() {
+        for (label, series, category) in
+            [("North", true, true), ("NaN", true, true), ("Infinity", true, true), (" 2025 ", false, false), ("", false, true)]
+        {
+            assert_eq!((Cell::series(label).string, Cell::category(Some(label)).string), (series, category), "{label}");
+        }
+        assert!(!Cell::category(None).string);
+    }
+
+    /// A graph value's count is the XML nodes it is written with, with its variable's element.
+    #[test]
+    fn a_graph_values_nodes_are_counted() {
+        for csv in [",Sales,2025\nNorth,1,\n\"\",2,3\n", ",\n1\n2\n", ",A,B\n", ",A,B\nNorth,1\nSouth,\n"] {
+            let graph = GraphTable::read(csv).unwrap();
+            assert_eq!(graph.nodes(), 1 + graph.element().matches("%_/XMLNode :").count(), "{csv}");
+        }
+    }
+
+    /// Graph values are counted apart from names and other values, up to caps of their own. A value of
+    /// 10,000 rows of 13 numbers, 260,014 bytes, fits.
+    #[test]
+    fn graph_values_have_caps_of_their_own() {
+        let full = GraphTable::read(&format!("{}\n{}", ",".repeat(13), "1,1,1,1,1,1,1,1,1,1,1,1,1\n".repeat(10_000))).unwrap();
+        assert_eq!((full.len, full.nodes()), (260_014, 290_004));
+        let mut budget = Budget::default();
+        assert!(budget.keep_graph(full.len, full.nodes()));
+        assert!(!budget.keep_graph(1, MAX_GRAPH_NODES - 290_004 + 1));
+        assert!(budget.keep_graph(1, MAX_GRAPH_NODES - 290_004));
+        let mut budget = Budget::default();
+        assert!(budget.keep_graph(MAX_BYTES, 1));
+        assert!(!budget.keep_graph(1, 1));
+        assert!(budget.keep_value(MAX_BYTES, MAX_VALUE_NODES));
+        assert!(!budget.keep_value(1, 0));
     }
 
     #[test]

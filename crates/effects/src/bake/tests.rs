@@ -3835,6 +3835,24 @@ fn type_in_a_group_is_copied_only_with_the_rest_of_the_group() {
     assert_eq!(baked(copies.anchors - 1), (1, BakedCopies { anchors: 0, left_out: true }));
 }
 
+/// Each fill and stroke of a group's own that paints counts the anchors of the group's members again,
+/// as a writer makes art of it; a hidden one doesn't.
+#[test]
+fn a_groups_own_paint_counts_towards_the_anchors_written() {
+    let square = |id| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default_art()));
+    let mut group = Node::group(NodeId(70), vec![square(71), square(72)]);
+    let written = |n: &Node| crate::written_anchors(&doc_with(n.clone()), n, &HashSet::new(), usize::MAX);
+    assert_eq!(written(&group), 8);
+    group.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0);
+    assert_eq!(written(&group), 24);
+    for item in &mut group.appearance.items {
+        if let AppearanceItem::Stroke(s) = item {
+            s.visible = false;
+        }
+    }
+    assert_eq!(written(&group), 16);
+}
+
 /// The copies that an effect of the frame of type makes stay within the limit.
 #[test]
 fn copies_of_the_frame_of_type_stay_within_the_anchor_limit() {

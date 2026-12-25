@@ -14,6 +14,7 @@ use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::{GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, NESTED_DROPPED, NESTED_NODES, REPEATER_LEFT, item_effects, needs_bake, needs_own_bake};
+use crate::group::{has_plain_group_paint, paints};
 use crate::reshape::geometry_makes_copies;
 
 /// Once the copies left out were made with this many times the anchors that may be kept, no more are
@@ -203,9 +204,11 @@ impl Spent {
 
 /// The anchors that `n`, art of `doc`, holds once a writer has evaluated the live objects left in it,
 /// such as those in its opacity masks: type in an envelope and a placed document hold none before. A
-/// gradient mesh stays one. The copies that those live objects make are left out, as the writer counts
-/// them when it evaluates the objects, and so is the art in place of the symbol instances with the ids
-/// `instances`. Art that holds more than `most` isn't counted further.
+/// gradient mesh stays one. Each fill and stroke that a group such as a blend's step has of its own
+/// ([`has_plain_group_paint`]) counts as many again as the group's members hold: a writer makes art in
+/// the shape of the members of it. The copies that those live objects make are left out, as the writer
+/// counts them when it evaluates the objects, and so is the art in place of the symbol instances with
+/// the ids `instances`. Art that holds more than `most` isn't counted further.
 pub fn written_anchors(doc: &Document, n: &Node, instances: &HashSet<NodeId>, most: usize) -> usize {
     fn add(doc: &Document, n: &Node, instances: &HashSet<NodeId>, most: usize, total: &mut usize) {
         if *total > most {
@@ -221,8 +224,13 @@ pub fn written_anchors(doc: &Document, n: &Node, instances: &HashSet<NodeId>, mo
         let evaluated = live.then(|| without_copies(|| crate::live::expand_live_deep(Some(doc), n)));
         let art = evaluated.as_ref().unwrap_or(n);
         *total = total.saturating_add(own_anchors(art));
+        let before = *total;
         for c in art.children().into_iter().flatten() {
             add(doc, c, instances, most, total);
+        }
+        if has_plain_group_paint(art) {
+            let rows = art.appearance.items.iter().filter(|i| paints(i)).count();
+            *total = total.saturating_add(rows.saturating_mul(*total - before));
         }
     }
     let mut total = 0;

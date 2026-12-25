@@ -41,19 +41,23 @@
 //!   `v:sampleDataSets` (`i:activeDataSet`, the data set shown) of `v:sampleDataSet` elements
 //!   (`dataSetName`), each holding an element named after each variable it gives a value: a `p`
 //!   element for each line of a text value, a `/Bool` text whether the objects show, a linked file's
-//!   `file://` URL or path. An object bound to a variable without a name gets an XML id and an empty
-//!   `AIArtName`. An object with Crop Marks is written in a group with its marks: the group is bound
+//!   `file://` URL or path, or a graph's `data` element (`numDataColumns`) as a saved variable library
+//!   has it: a `propertyRow` of a corner cell and the series names, and `values` of `row`s, each a
+//!   `value` with the `key` `name` for the category and a `value` for each number, with text for its
+//!   content and the `type` `string` for a label that isn't a number. An object bound to a variable
+//!   without a name gets an XML id and an empty `AIArtName`. An object with Crop Marks is written in a group with its marks: the group is bound
 //!   to its visibility variables, and the type, image or graph in it to its other ones. Bindings to
 //!   type written as outlines, to graphs written as their art and to linked images written as other
-//!   objects, and graph values, values that don't fit their variable, linked files
+//!   objects, and graph values without rows or series, values that don't fit their variable, linked files
 //!   that aren't absolute paths, paths from the root that the reader reads as other paths (`/`
 //!   alone, `/C:…`), drive and network paths with white space at either end, values of variables
 //!   whose names have a colon, and a data set shown that isn't written, are left out, as is what
 //!   the reader leaves out
 //!   (variables and data sets whose names are empty, repeated, longer than 255 characters or start
 //!   or end with white space, variables past 256, data sets past 1,000, bindings past 100,000 or to XML ids longer than
-//!   255 characters, names and values past 8,388,608 bytes in all), and values past 200,000 text
-//!   lines and values in all.
+//!   255 characters, names and values past 8,388,608 bytes in all, and graph values of more than
+//!   10,000 rows, 256 series or 262,144 bytes, or past 8,388,608 bytes of their own), values past
+//!   200,000 text lines and values in all, and graph values past 300,000 XML nodes in all.
 //! - Layers: `%AI5_BeginLayer`, `visible preview unlocked printing dimmed 0 1 colorIndex r g b
 //!   template dimPercent clipping Lb` (14 operands; a color that isn't one of the preset layer colors
 //!   has the index -1; `template` is 1 for a template layer, which is written as not printing and
@@ -222,10 +226,12 @@
 //! the first artboard's top-left corner. On the canvas ([`CANVAS_SIZE`] points square, y down) the
 //! artboards together are centered; each artboard's `RulerOrigin` is its top-left corner there, and
 //! `%AI3_TemplateBox` holds the canvas's center in art space. What the form above can't hold is written as plain filled and stroked paths, each such
-//! loss a warning: type the text document can't hold (in opacity masks, pattern tiles, symbols and
-//! art cut to a clipping object, mirrored, turned or unevenly scaled area type and type on a path, inline graphics, ruby,
-//! gradient paint, paint of a pattern that can't be written as a pattern, an appearance of its own that no art style holds or
-//! that is on type in perspective, a thread, a graph, an envelope or a symbol or on a large canvas) as its outlines and its inline graphics'
+//! loss a warning: type the text document can't hold (threaded in opacity masks or there with
+//! attributes the text document doesn't hold, in the opacity masks of symbols' art, in pattern tiles,
+//! large-canvas symbols and art cut to a clipping object, mirrored, turned or unevenly scaled area type
+//! and type on a path, inline graphics, ruby, gradient paint, paint of a pattern that can't be written
+//! as a pattern, an appearance of its own that no art style holds or
+//! that is on type in perspective, a thread, a graph, an envelope, an opacity mask or a symbol or on a large canvas) as its outlines and its inline graphics'
 //! art, the character and paragraph attributes the text document doesn't hold, freeform gradients as
 //! gradient meshes clipped to the shape, gradients along or across a stroke as pieces of the stroke
 //! filled with linear gradients and clipped to its outline, freeform gradients on a large canvas, in

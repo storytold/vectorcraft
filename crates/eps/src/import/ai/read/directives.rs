@@ -7,7 +7,7 @@ use super::ops::{Dictionaries, show_members};
 use super::raster::{end_hex, push_hex};
 use super::types::{
     FLIP, GState, Kind, MAX_DEPTH, MAX_LISTED, MAX_NODES, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS, MAX_SYMBOLS,
-    PatternHead, Place, Raster, SKIPPED, SymbolHead, TypeLeftPlain, VERSIONED_UNENDED,
+    PatternHead, Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
 };
 use super::{Affine, Arc, BrushArtColors, FillRule, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj, paint};
 use vectorcraft_doc::{NodeId, Symbol, SymbolExportType, SymbolRegistration, cancel};
@@ -854,9 +854,11 @@ impl<'a> Reader<'a> {
         let mut ids = HashMap::new();
         pair_ids(read_art, art, &mut ids, 0);
         // Type that isn't in the art any more doesn't come in, nor does a slot beside it that isn't.
-        self.type_left_plain.extend(sub.type_left_plain.drain(..).filter_map(|t| {
-            Some(TypeLeftPlain { slot: *ids.get(&t.slot)?, beside: t.beside.iter().filter_map(|id| ids.get(id).copied()).collect() })
-        }));
+        self.type_left_plain.extend(
+            sub.type_left_plain
+                .drain()
+                .filter_map(|(slot, beside)| Some((*ids.get(&slot)?, beside.iter().filter_map(|id| ids.get(id).copied()).collect()))),
+        );
         self.slot_names.extend(sub.slot_names.drain().filter_map(|(id, name)| Some((*ids.get(&id)?, name))));
         self.slot_frames.extend(sub.slot_frames.drain().filter_map(|(id, path)| Some((*ids.get(&id)?, path))));
         self.symbol_frames.extend(sub.symbol_frames.drain().filter_map(|(id, text)| Some((*ids.get(&id)?, text))));
@@ -1315,7 +1317,7 @@ fn holds_look_slot(n: &Node, depth: usize) -> bool {
 
 /// Whether the opacity mask of `n` or of an object in it holds a text object's slot: the import
 /// fills the slots of a symbol's art, not of its masks.
-fn masks_with_text_slot(n: &Node, depth: usize) -> bool {
+pub(super) fn masks_with_text_slot(n: &Node, depth: usize) -> bool {
     if depth > MAX_DEPTH {
         return true;
     }
@@ -1325,7 +1327,7 @@ fn masks_with_text_slot(n: &Node, depth: usize) -> bool {
 
 /// Each id of `old` and its descendants → the id of the object in its place in `new`, a copy of
 /// `old` with new ids ([`vectorcraft_doc::Document::reid`]).
-fn pair_ids(old: &Node, new: &Node, ids: &mut HashMap<NodeId, NodeId>, depth: usize) {
+pub(super) fn pair_ids(old: &Node, new: &Node, ids: &mut HashMap<NodeId, NodeId>, depth: usize) {
     ids.insert(old.id, new.id);
     if depth > MAX_DEPTH {
         return;
