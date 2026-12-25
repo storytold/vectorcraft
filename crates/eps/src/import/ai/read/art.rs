@@ -394,6 +394,7 @@ impl<'a> Reader<'a> {
         // that there is no room for is left out, and the rest of the file still reads.
         let nodes = art.iter().fold(self.nodes, |sum, n| sum.saturating_add(n.count_with_masks()));
         if nodes >= MAX_NODES {
+            self.refused_nodes = self.refused_nodes.min(nodes.saturating_add(1));
             self.foreign_left_out(&format!("{NON_NATIVE_ART_UNREAD} (the file has more than {MAX_NODES} objects with it)"));
             return Ok(());
         }

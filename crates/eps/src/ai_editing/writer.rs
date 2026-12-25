@@ -587,6 +587,10 @@ pub(super) struct Writer<'a> {
     /// Graphs with graph designs may be written live; false on a large canvas, where a definition would
     /// hold the design's art at another scale than its copies.
     pub(super) designs_live: bool,
+    /// The symbols of the instances beside a graph's painted axis lines may be defined before the graph's art
+    /// ([`Self::kept_instances`]), and whether one was.
+    pub(super) symbols_ahead: bool,
+    symbol_ahead: bool,
     /// Blends may be written live; false on a large canvas, where they are written as their steps.
     pub(super) blends_live: bool,
     /// How many more objects the reader's blends may lay out ([`crate::import::BLEND_BUDGET`]).
@@ -767,6 +771,8 @@ impl<'a> Writer<'a> {
             designs: crate::ai_graph::Designs::new(doc),
             design_definitions: BTreeMap::new(),
             designs_live: true,
+            symbols_ahead: true,
+            symbol_ahead: false,
             blends_live: true,
             blend_budget: crate::import::BLEND_BUDGET,
             typed_blends: (0, 0),
@@ -789,10 +795,10 @@ impl<'a> Writer<'a> {
         self.wrapped_typed && self.left_out_objects() > 0
     }
 
-    /// Was a graph's design defined, and art left out at the object limit ([`Self::take_objects`])?
-    /// Without the definitions there may be room for that art.
+    /// Was a graph's design defined, or a symbol before the art of the graph it is in, and art left out at the
+    /// object limit ([`Self::take_objects`])? Without those definitions there may be room for that art.
     pub(super) fn designs_cut_art(&self) -> bool {
-        !self.design_definitions.is_empty() && self.left_out > 0
+        (self.symbol_ahead || !self.design_definitions.is_empty()) && self.left_out_objects() > 0
     }
 
     /// Whether `count` more objects stay within [`Self::max_objects`]. It counts nothing
@@ -1441,8 +1447,10 @@ impl<'a> Writer<'a> {
             return None;
         }
         let mut kept = HashSet::new();
-        if n.extras().graph.as_ref().is_some_and(|g| g.label_styles.axis_rows.is_some()) {
+        if self.symbols_ahead && n.extras().graph.as_ref().is_some_and(|g| g.label_styles.axis_rows.is_some()) {
+            let defined = self.symbol_defs.len();
             self.kept_instances(n, &mut kept);
+            self.symbol_ahead |= self.symbol_defs.len() > defined;
         }
         let mut records = crate::ai_graph::records(n, self.to_art, &mut self.designs, Some(&kept))?;
         if !records.labels_as_text(n, &|label, t| texts::holds(label, t, false)) {

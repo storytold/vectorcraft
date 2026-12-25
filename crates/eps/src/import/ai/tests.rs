@@ -20306,6 +20306,22 @@ fn a_graph_design_takes_no_room_from_the_art_after_the_graph() {
     assert!(open(whole - design - 1).is_err(), "no room for the art");
 }
 
+/// A placed PDF that has room without the design a graph uses is read, and the graph is plain: art left
+/// out at the object limit doesn't count as read, so the count alone doesn't show that the design took its
+/// room.
+#[test]
+fn a_graph_design_takes_no_room_from_a_placed_pdf_after_the_graph() {
+    let after = placed_pdf(&tiny_pdf(10.0, "1 0 0 rg 1 2 4 6 re f"), 0.0, 30.0);
+    let graph = designed_columns("%_(Bars) 6 16 0 GD\n%_1 2 Gx\n%_GX\n");
+    let data = pattern_stream7(&pattern7("Bars", DESIGN_LAYERS), &layer7("Graph", &(graph + &after)));
+    let whole = objects_read(data.as_bytes()).unwrap();
+    for (room, live) in [(whole, true), (whole - 1, false)] {
+        let s = super::read::read_after(data.as_bytes(), MAX_EDITING_OBJECTS - room).unwrap();
+        assert_eq!(live_graphs(&s.doc).0.len() == 1, live, "{room} of {whole}: {:?}", s.warnings);
+        assert!(!s.warnings.iter().any(|w| w.starts_with(read::NON_NATIVE_ART_UNREAD)), "{room} of {whole}: {:?}", s.warnings);
+    }
+}
+
 /// Editing data in the legacy format (`%AI5_FileFormat 2.0`, ten `Lb` operands), then `body`.
 fn mask_stream7(body: &str) -> String {
     format!(
