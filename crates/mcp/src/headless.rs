@@ -4,7 +4,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use craft::platform::open::same_file;
-use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::rasterfx::{png_export_render_options, with_png_export_warnings};
 use vectorcraft_engine::file_access::{self, AutomationRoots};
@@ -282,9 +281,7 @@ impl Headless {
                 if s(e, "space") == Some("screen") {
                     return Err("screen-space pointer events need the desktop app; use document coordinates".to_string());
                 }
-                let x = e.get("x").and_then(Value::as_f64).ok_or("pointer event needs numeric `x`")?;
-                let y = e.get("y").and_then(Value::as_f64).ok_or("pointer event needs numeric `y`")?;
-                Ok((e, kind, Point::new(x, y), mods, backquote))
+                Ok((e, kind, PointerEvent::json_position(e)?, mods, backquote))
             })
             .collect::<Result<Vec<_>, String>>()?;
         self.ensure_document();

@@ -62,6 +62,16 @@ pub(crate) fn frame_draws() -> u64 {
     FRAME_DRAWS.get()
 }
 
+/// [`Document::with_open_fills_hidden`], or `None` when that is `doc` itself. On the heap: drawing a
+/// document can read the files placed in it, which are drawn in turn.
+#[inline(never)]
+fn open_fills_hidden(doc: &Document) -> Option<Box<Document>> {
+    match doc.with_open_fills_hidden() {
+        std::borrow::Cow::Borrowed(_) => None,
+        std::borrow::Cow::Owned(drawn) => Some(Box::new(drawn)),
+    }
+}
+
 /// What [`Renderer::render_as`] returns: screen colors, ink amounts in the working CMYK space
 /// ([`Renderer::render_region_inks`]) or the black coverage of a CMYK document
 /// ([`Renderer::render_region_black_coverage`]). A sample collects the applicable ink buffers
@@ -307,8 +317,8 @@ impl Renderer {
         patch: Option<&std::cell::Cell<bool>>,
     ) -> Rendered<P> {
         let start = now();
-        let drawn = doc.with_open_fills_hidden();
-        let doc: &Document = &drawn;
+        let drawn = open_fills_hidden(doc);
+        let doc = drawn.as_deref().unwrap_or(doc);
         let adjusted = proof::document_separations(doc, opts);
         let opts = adjusted.as_ref().unwrap_or(opts);
         let exact_pans = exact_pans || opts.supersample;
@@ -652,33 +662,34 @@ impl Renderer {
         self.masks_retried = 0;
         self.placed_frame = None;
         self.stack_work = self.stack_spent;
-        // Swept here because the renderer of pattern tiles starts frames that `end_frame` never ends.
+        // Swept here because a frame can be started and never ended.
         self.sweep_blends();
     }
 
-    /// Drop stale bounds and paths, including old versions of edited nodes.
-    fn sweep_node_geometry(&mut self) {
-        let g = self.stamp;
+    /// Drop stale bounds and paths, including old versions of edited nodes: those last used more
+    /// than three frames before frame `g`.
+    fn sweep_node_geometry(&mut self, g: u64) {
+        let recent = |stamp: u64| g.saturating_sub(stamp) <= 3;
         // Swept however few the entries: each keeps its node alive, and an object dragged or
         // edited makes a new node (with its layer) in every frame. Kept until there were 1,024 of
         // them, a drag left up to that many old copies of the object alive, each with all its
         // members (and, for a compound path, its assembled path).
-        self.geom.retain(|_, e| g - e.stamp <= 3);
+        self.geom.retain(|_, e| recent(e.stamp));
         // A wide layer's member boxes stay while its own bounds stay in `geom`: a frame that culls
         // the whole layer does not look at them.
         let geom = &self.geom;
         self.wide_layers.retain(|&(_, mode), versions| {
             versions.retain(|e| {
                 let bounds = geom.get(&(Arc::as_ptr(&e.layer) as usize | mode));
-                g - e.stamp <= 3 || bounds.is_some_and(|k| Arc::ptr_eq(&k.node, &e.layer) && k.raster_ppi == e.raster_ppi)
+                recent(e.stamp) || bounds.is_some_and(|k| Arc::ptr_eq(&k.node, &e.layer) && k.raster_ppi == e.raster_ppi)
             });
             !versions.is_empty()
         });
-        self.outline_plain.retain(|_, e| g - e.2 <= 3);
-        self.outline_sources.retain(|_, e| g - e.2 <= 3);
+        self.outline_plain.retain(|_, e| recent(e.2));
+        self.outline_sources.retain(|_, e| recent(e.2));
         // A kept path stays while its object is in `geom`, which keeps the objects still drawn.
         let geom = &self.geom;
-        self.kept.retain(|_, e| g - e.stamp <= 3 || geom.get(&(Arc::as_ptr(&e.node) as usize)).is_some_and(|k| Arc::ptr_eq(&k.node, &e.node)));
+        self.kept.retain(|_, e| recent(e.stamp) || geom.get(&(Arc::as_ptr(&e.node) as usize)).is_some_and(|k| Arc::ptr_eq(&k.node, &e.node)));
     }
 
     /// Finish measuring an edit whose frame is drawn elsewhere or needs no pixel update.
@@ -690,7 +701,7 @@ impl Renderer {
             return;
         }
         self.stamp += 1;
-        self.sweep_node_geometry();
+        self.sweep_node_geometry(self.stamp);
         self.sweep_blends();
         self.let_go_of_measured();
     }
@@ -698,33 +709,45 @@ impl Renderer {
     /// End a frame: drop cache entries not used for a few frames (every render, thumbnails too,
     /// so the nodes they hold go with them).
     fn end_frame(&mut self) {
-        self.placed_proof_art.retain(|_, entry| entry.stamp == self.stamp);
-        let g = self.stamp;
-        self.sweep_node_geometry();
+        self.sweep_frames(self.stamp, self.stamp);
+    }
+
+    /// End frames that were drawn as parts of whole renders, such as the tiles of a page, which each
+    /// start one: drop the cache entries last used before stamp `oldest`.
+    pub(crate) fn end_frames_since(&mut self, oldest: u64) {
+        self.sweep_frames(oldest + 3, oldest);
+    }
+
+    /// Drop cache entries last used more than three frames before frame `g`, and filtered rasters and
+    /// proofed placed art last used before frame `first`.
+    fn sweep_frames(&mut self, g: u64, first: u64) {
+        let recent = |stamp: u64| g.saturating_sub(stamp) <= 3;
+        self.placed_proof_art.retain(|_, entry| entry.stamp >= first);
+        self.sweep_node_geometry(g);
         if self.strokes.len() > 1024 {
-            self.strokes.retain(|_, e| g - e.stamp <= 3);
+            self.strokes.retain(|_, e| recent(e.stamp));
             let strokes = &self.strokes;
             self.moved_strokes.retain(|_, k| strokes.contains_key(k));
         }
         if self.stroke_slices.len() > 256 {
-            self.stroke_slices.retain(|_, e| g - e.stamp <= 3);
+            self.stroke_slices.retain(|_, e| recent(e.stamp));
             let slices = &self.stroke_slices;
             self.moved_slices.retain(|_, k| slices.contains_key(k));
         }
         if self.shadows.len() > 256 {
-            self.shadows.retain(|_, e| g - e.stamp <= 3);
+            self.shadows.retain(|_, e| recent(e.stamp));
         }
         if self.fx_geom.len() > 256 {
-            self.fx_geom.retain(|_, e| g - e.stamp <= 3);
+            self.fx_geom.retain(|_, e| recent(e.stamp));
         }
         if self.fx_stages.len() > 256 {
-            self.fx_stages.retain(|_, e| g - e.3 <= 3);
+            self.fx_stages.retain(|_, e| recent(e.3));
         }
         if self.bilevel.len() > 1024 {
-            self.bilevel.retain(|_, e| g - e.1 <= 3);
+            self.bilevel.retain(|_, e| recent(e.1));
         }
-        // Filtered rasters are large: only those of the last frame stay.
-        self.pixel_fx.retain(|_, e| e.stamp == g);
+        // Filtered rasters are large: after a frame, only those of that frame stay.
+        self.pixel_fx.retain(|_, e| e.stamp >= first);
         self.type_edges.sweep(g);
         self.texts.sweep(g);
         self.text_ids.retain(|_, key| self.texts.contains_key(key));
@@ -736,7 +759,7 @@ impl Renderer {
         // Only the 3D art still kept (in `fx_arts`) keeps its bounds.
         self.let_go_of_measured();
         self.placed_arts.sweep(g);
-        self.brushes.entries.sweep(g);
+        self.brushes.sweep(g);
         self.live.sweep(g);
     }
 
@@ -984,8 +1007,8 @@ impl Renderer {
         opts: &RenderOptions,
         display: bool,
     ) -> Option<Rendered<P>> {
-        let drawn = doc.with_open_fills_hidden();
-        let doc: &Document = &drawn;
+        let drawn = open_fills_hidden(doc);
+        let doc = drawn.as_deref().unwrap_or(doc);
         let n = &doc.held_with_open_fills_hidden(n);
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         self.check_plugins(doc);
@@ -1211,8 +1234,8 @@ impl Renderer {
         background: Option<[u8; 4]>,
         opts: &RenderOptions,
     ) -> Option<Rendered<P>> {
-        let drawn = doc.with_open_fills_hidden();
-        let doc: &Document = &drawn;
+        let drawn = open_fills_hidden(doc);
+        let doc = drawn.as_deref().unwrap_or(doc);
         let n: &Node = &doc.with_open_fills_hidden_in(n);
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         self.check_plugins(doc);

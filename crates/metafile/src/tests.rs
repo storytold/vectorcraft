@@ -451,6 +451,22 @@ fn type_is_written_as_outlines() {
     assert!(out.warnings.iter().any(|w| w.contains("type is written as outlines")), "{:?}", out.warnings);
 }
 
+/// The inline graphics of type are written with its outlines.
+#[test]
+fn inline_graphics_are_written_with_their_type() {
+    let style = CharStyle { fill: red(), ..CharStyle::default() };
+    let mut t = TextObject::point(Point::new(10.0, 50.0), "Hi", style.clone());
+    let filled = |t: &TextObject| {
+        let mut d = doc_with(100.0, 100.0, vec![Node::new(NodeId(0), NodeKind::Text(Box::new(t.clone())))]);
+        let art = path(shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), blue(), Paint::None, 0.0);
+        d.symbols.push(vectorcraft_doc::Symbol { name: "mark".into(), art: Arc::new(art), dynamic: false });
+        count(&kinds(&emf_records(&emf(&d).bytes)), 62)
+    };
+    let letters = filled(&t);
+    t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("mark"), style));
+    assert_eq!(filled(&t), letters + 1);
+}
+
 /// Type left of the region whose character stroke's miter spike reaches onto it is written, alone
 /// and in a group and a symbol. Without the stroke, the type is left out.
 #[test]
@@ -875,7 +891,201 @@ fn export_baking_each_region(doc: &Document, region: Rect, kind: Kind) -> Result
     let doc = baked.as_ref().unwrap_or(doc);
     let (ops, mut warnings) = crate::scene::Scene::new(doc, r, kind == Kind::Emf).run();
     let bytes = crate::encode::write(ops, r, kind, doc.info_title(), &mut warnings)?;
-    Ok(Output { bytes, warnings })
+    Ok(Output { bytes, warnings, ..Output::default() })
+}
+
+/// The writer tells art it draws as it looks, a pattern written as its tiles included, from art
+/// whose picture looks different.
+#[test]
+fn a_metafile_says_whether_it_changes_the_look_of_the_art() {
+    let square = |fill: Paint| path(shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), fill, Paint::None, 0.0);
+    let mut faint = square(red());
+    faint.opacity = 0.5;
+    let mut blended = square(red());
+    blended.blend = vectorcraft_color::BlendMode::Multiply;
+    let mut d = doc_with(100.0, 100.0, vec![square(pattern("dots"))]);
+    d.patterns.push(point_tiles("dots", path(shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), red(), Paint::None, 0.0)));
+    let tiled = emf(&d);
+    assert!(!tiled.warnings.is_empty() && !tiled.changes_look, "{:?}", tiled.warnings);
+    for (what, art, changes) in [("a plain fill", square(red()), false), ("50% opacity", faint, true), ("a blending mode", blended, true)] {
+        let out = emf(&doc_with(100.0, 100.0, vec![art]));
+        assert_eq!(out.changes_look, changes, "{what}: {:?}", out.warnings);
+    }
+    let mut d = doc_with(100.0, 100.0, vec![]);
+    let image = image_node(&mut d, b"not a png".to_vec(), 10, 10, Affine::IDENTITY);
+    add(&mut d, image);
+    let out = emf(&d);
+    assert!(out.changes_look, "an image left out: {:?}", out.warnings);
+}
+
+/// Type with an inline graphic keeps its look: the graphic is drawn with the type, and one whose
+/// symbol is missing draws nothing anywhere.
+#[test]
+fn inline_graphics_of_type_keep_its_look() {
+    for symbol in ["Dot", "Missing"] {
+        let style = CharStyle { fill: red(), ..CharStyle::default() };
+        let mut t = TextObject::point(Point::new(10.0, 50.0), "Hi", style.clone());
+        t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new(symbol), style));
+        let mut d = doc_with(100.0, 100.0, vec![Node::new(NodeId(0), NodeKind::Text(Box::new(t)))]);
+        let dot = path(shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), blue(), Paint::None, 0.0);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(dot) });
+        let out = emf(&d);
+        assert!(!out.warnings.iter().any(|w| w.contains("inline graphics")), "{symbol}: {:?}", out.warnings);
+        assert!(!out.changes_look, "{symbol}: {:?}", out.warnings);
+    }
+}
+
+/// An image colored with a fill is written in its own colors, which is reported where the image is
+/// written and not for the shapes of a CMX file, which leave images out.
+#[test]
+fn an_image_colored_with_a_fill_changes_its_look() {
+    for colored in [false, true] {
+        let mut d = doc_with(100.0, 100.0, vec![]);
+        let mut image = image_node(&mut d, png(4, 4, [90, 90, 90, 255]), 4, 4, Affine::translate((20.0, 20.0)));
+        if colored {
+            image.extras_mut().colorize = Some(Box::new(red()));
+        }
+        add(&mut d, image);
+        let out = emf(&d);
+        assert_eq!(out.changes_look, colored, "{:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w.contains("colored with a fill")), colored, "{:?}", out.warnings);
+        let shapes = painted_layers(&d, d.artboards[0].rect).unwrap();
+        assert!(shapes.images && shapes.warnings.is_empty(), "{:?}", shapes.warnings);
+    }
+}
+
+/// The images of a see-through group show through one another only in the metafile, and only where
+/// they overlap. A knockout group with a see-through image differs as well.
+#[test]
+fn overlapping_images_of_a_group_drawn_as_one_picture_change_its_look() {
+    for (what, at, opacity, knockout, warning) in [
+        ("opaque", 10.0, 1.0, false, None),
+        ("see-through", 10.0, 0.5, false, Some("overlapping images")),
+        ("see-through, side by side", 40.0, 0.5, false, None),
+        ("knockout", 10.0, 1.0, true, Some("knockout")),
+    ] {
+        let mut d = doc_with(100.0, 100.0, vec![]);
+        let below = image_node(&mut d, png(20, 20, [255, 0, 0, 255]), 20, 20, Affine::IDENTITY);
+        let mut above = image_node(&mut d, png(20, 20, [0, 0, 255, 255]), 20, 20, Affine::translate((at, 0.0)));
+        if knockout {
+            above.opacity = 0.5;
+        }
+        let mut group = Node::group(NodeId(0), vec![Arc::new(below), Arc::new(above)]);
+        group.opacity = opacity;
+        group.knockout = if knockout { vectorcraft_doc::Knockout::On } else { vectorcraft_doc::Knockout::Neutral };
+        add(&mut d, group);
+        let out = emf(&d);
+        assert_eq!(out.changes_look, warning.is_some(), "{what}: {:?}", out.warnings);
+        assert!(warning.is_none_or(|warning| out.warnings.iter().any(|w| w.contains(warning))), "{what}: {:?}", out.warnings);
+    }
+}
+
+/// An object at 0% opacity in a knockout group is left out, but cuts a hole in the art below it
+/// that the metafile lacks, unless its opacity defines its knockout shape.
+#[test]
+fn a_clear_object_in_a_knockout_group_changes_its_look() {
+    for (knockout, shape, changes) in [(true, false, true), (true, true, false), (false, false, false)] {
+        let square = |inset: f64| path(shapes::rectangle(Rect::new(inset, inset, 80.0 - inset, 80.0 - inset)), red(), Paint::None, 0.0);
+        let mut hole = square(20.0);
+        (hole.opacity, hole.knockout_shape) = (0.0, shape);
+        let mut group = Node::group(NodeId(0), vec![Arc::new(square(0.0)), Arc::new(hole)]);
+        group.knockout = if knockout { vectorcraft_doc::Knockout::On } else { vectorcraft_doc::Knockout::Neutral };
+        let out = emf(&doc_with(100.0, 100.0, vec![group]));
+        assert_eq!(out.changes_look, changes, "knockout {knockout}, shape {shape}: {:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w.contains("knockout")), changes, "knockout {knockout}, shape {shape}: {:?}", out.warnings);
+    }
+}
+
+/// The pieces of a distorted image reach over one another: they look different when the image is
+/// see-through as an object or in its pixels.
+#[test]
+fn a_distorted_see_through_image_changes_its_look() {
+    for (what, opacity, alpha, warning) in
+        [("opaque", 1.0, 255, None), ("see-through", 0.5, 255, Some("overlapping images")), ("see-through pixels", 1.0, 128, Some("knockout"))]
+    {
+        let mut d = doc_with(100.0, 100.0, vec![]);
+        let image = image_node(&mut d, png(4, 4, [10, 20, 30, alpha]), 4, 4, Affine::scale(10.0));
+        add(&mut d, image);
+        let id = d.layers[0].children().unwrap()[0].id;
+        let image = d.node_mut(id).unwrap();
+        image.set_image_corners([(16.0, 0.0), (24.0, 0.0), (40.0, 40.0), (0.0, 40.0)].map(|(x, y)| Point::new(x, y))).unwrap();
+        image.opacity = opacity;
+        let out = emf(&d);
+        assert_eq!(out.changes_look, warning.is_some(), "{what}: {:?}", out.warnings);
+        assert!(warning.is_none_or(|warning| out.warnings.iter().any(|w| w.contains(warning))), "{what}: {:?}", out.warnings);
+    }
+}
+
+/// The overlapping gradients of one see-through fill or stroke, a pattern's or a brush's, show
+/// through one another as those of a see-through object do.
+#[test]
+fn overlapping_gradients_of_a_see_through_fill_or_stroke_change_its_look() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    // A 20 pt square every 10 pt, along the stroke and in the pattern's tiles.
+    let art = path(shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), gradient, Paint::None, 0.0);
+    for (what, fill, stroke) in [("pattern", pattern("Squares"), Paint::None), ("brush", Paint::None, red())] {
+        for opacity in [1.0, 0.5] {
+            let mut n = path(shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), fill.clone(), stroke.clone(), 1.0);
+            if what == "brush" {
+                let stroke = n.appearance.stroke_mut().unwrap();
+                (stroke.brush, stroke.opacity) = (Some("Squares".into()), opacity);
+            } else {
+                n.appearance.fill_mut().unwrap().opacity = opacity;
+            }
+            let mut d = doc_with(100.0, 100.0, vec![n]);
+            let mut tiles = PatternDef::new("Squares", vec![Arc::new(art.clone())]);
+            tiles.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+            d.patterns.push(tiles);
+            let brush = Scatter { art: art.clone(), spacing: (50.0, 50.0), ..Default::default() };
+            store(&mut d, &[Brush { name: "Squares".into(), kind: BrushKind::Scatter(brush) }]);
+            let out = emf(&d);
+            let see_through = opacity < 1.0;
+            let warned = out.warnings.iter().any(|w| w.contains("overlapping images or gradients"));
+            assert_eq!(warned, see_through, "{what} at {opacity}: {:?}", out.warnings);
+            assert_eq!(out.changes_look, see_through, "{what} at {opacity}: {:?}", out.warnings);
+        }
+    }
+}
+
+/// Past the number of images compared with one another, images count as overlapping.
+#[test]
+fn many_images_count_as_overlapping_without_comparing_them() {
+    use crate::scene::{MAX_COMPARED_IMAGES, Op, images_overlap};
+    let image = Arc::new(craft_metafile::write::Image { width: 1, height: 1, rgba: vec![0, 0, 0, 255] });
+    let apart = |n: usize| -> Vec<Op> {
+        (0..n).map(|i| Op::Image { image: image.clone(), xf: Affine::translate((2.0 * i as f64, 0.0)), opacity: 0.5 }).collect()
+    };
+    assert!(!images_overlap(&apart(MAX_COMPARED_IMAGES)));
+    assert!(images_overlap(&apart(MAX_COMPARED_IMAGES + 1)));
+}
+
+/// Art in symbols nested past the writer's limit is left out, and a brush stroke at the limit is
+/// written plain: both are reported as visible differences. One level less is written whole.
+#[test]
+fn symbols_and_brushes_nested_past_the_limit_change_the_look() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    let square = || path(shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), red(), Paint::None, 0.0);
+    let mut brushed = path(shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), Paint::None, red(), 1.0);
+    brushed.appearance.stroke_mut().unwrap().brush = Some("Dots".into());
+    // How many symbols deep the art is, the most the writer holds first.
+    for (what, art, deepest) in [("a fill", square(), 8), ("a brush stroke", brushed, 7)] {
+        for depth in [deepest, deepest + 1] {
+            let instance = |i: usize| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: format!("S{i}"), xf: Affine::IDENTITY });
+            let mut d = doc_with(100.0, 100.0, vec![]);
+            let dot = path(shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), blue(), Paint::None, 0.0);
+            store(&mut d, &[Brush { name: "Dots".into(), kind: BrushKind::Scatter(Scatter { art: dot, ..Default::default() }) }]);
+            for i in 1..=depth {
+                let art = if i == 1 { art.clone() } else { instance(i - 1) };
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: format!("S{i}"), art: Arc::new(art) });
+            }
+            add(&mut d, instance(depth));
+            let out = emf(&d);
+            let past = depth > deepest;
+            assert_eq!(out.warnings.iter().any(|w| w.contains("nested more than 8 deep")), past, "{what}, {depth} deep: {:?}", out.warnings);
+            assert_eq!(out.changes_look, past, "{what}, {depth} deep: {:?}", out.warnings);
+        }
+    }
 }
 
 /// A Zig Zag effect with its default settings.
