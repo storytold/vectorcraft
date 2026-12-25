@@ -22,10 +22,10 @@ use vectorcraft_doc::live::{
     Coons, EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoint, PreserveShape, WARP_NET, envelope_content_boxes,
     envelope_grid, envelope_stroke_margin, top_object_orientation, top_object_subpath, warp_grid,
 };
-use vectorcraft_doc::{Document, Node, NodeKind};
+use vectorcraft_doc::{Node, NodeKind};
 
 use super::{EnvelopeContents, MAX_NEST, Writer, Xy, hide};
-use crate::import::{DEFORM_PLUGIN, EnvelopeGridPoint as GridPoint, envelope_outline, envelope_upright, warp_number};
+use crate::import::{DEFORM_PLUGIN, EnvelopeGridPoint as GridPoint, envelope_outline, envelope_upright, holds_type, warp_number};
 use crate::ps;
 
 pub(in crate::ai_editing) const ENVELOPES: &str = "envelopes whose type is threaded, has text wrap options or is written as its outlines, envelopes without contents, envelopes in opacity masks, pattern tiles, art cut to a clipping object or other envelopes' contents, envelopes in a turned or mirrored frame, warps drawn without their style's net, meshes and top objects that the data would open in another shape, envelopes with a Fidelity that isn't a whole number, envelopes that map from a box other than their contents' bounds with or without strokes or keep bounds margins with Distort Appearance off, envelopes after the first 256 envelopes and images with a Warp, and envelopes nested more than 8 deep are written as their art in the editing data for other apps";
@@ -52,20 +52,6 @@ struct Record {
 /// The `XP` that ends an envelope, after its distorted art.
 pub(super) fn plugin_line() -> String {
     format!("{} 1 0 0 XP", ps::bytes(DEFORM_PLUGIN.as_bytes()))
-}
-
-/// Does `n`, or anything in it, hold type?
-fn holds_type(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Text(_)) || n.children().is_some_and(|c| c.iter().any(|k| holds_type(k)))
-}
-
-/// Is all the type in `n`, and in anything in it, type the reader can make an envelope's contents
-/// of: none of it is a frame of threaded type or has text wrap options.
-fn type_reads_back(n: &Node, doc: &Document) -> bool {
-    match &n.kind {
-        NodeKind::Text(_) => n.extras().wrap.is_none() && !doc.text_threads.iter().any(|th| th.contains(&n.id)),
-        _ => n.children().is_none_or(|c| c.iter().all(|k| type_reads_back(k, doc))),
-    }
 }
 
 /// The record of envelope `n` (its parts given), or `None` where the reader would open it in
@@ -355,6 +341,15 @@ fn top_object_grid(path: &PathData, corners: Option<[u32; 4]>) -> Option<(usize,
 }
 
 impl Writer<'_> {
+    /// Is all the type in `n`, and in anything in it, type the reader can make an envelope's contents
+    /// of: none of it is a frame of threaded type or has text wrap options.
+    fn enveloped_type_reads_back(&mut self, n: &Node) -> bool {
+        match &n.kind {
+            NodeKind::Text(_) => n.extras().wrap.is_none() && self.thread_of(n.id).is_none(),
+            _ => n.children().is_none_or(|c| c.iter().all(|k| self.enveloped_type_reads_back(k))),
+        }
+    }
+
     /// Envelope `n`, of transparency `xy`, as a live envelope (see the module's form), outside opacity
     /// masks' art, pattern tiles and art cut to a clipping object. On a large canvas it is written at
     /// the document's reduced size, its saved box size included, which the reader reads at the
@@ -369,7 +364,7 @@ impl Writer<'_> {
         if self.hidden > 0 || self.clip.is_some() || self.nest >= MAX_NEST || self.checks_left == 0 {
             return false;
         }
-        if content.iter().any(|c| holds_type(c)) && !content.iter().all(|c| type_reads_back(c, self.doc)) {
+        if content.iter().any(|c| holds_type(c)) && !content.iter().all(|c| self.enveloped_type_reads_back(c)) {
             return false;
         }
         let Some(record) = record(n, content, kind, *fidelity, *editing, options, **frame) else { return false };
@@ -385,7 +380,7 @@ impl Writer<'_> {
         let start = self.body.len();
         let (state, gs, charges, bound, assets) = (self.state, self.gs, self.charges(), self.bound.len(), self.asset_order.len());
         let (outlined, texts, warnings) = (self.outlined, self.texts.written(), self.warnings.len());
-        let defined = self.defined_symbols.len();
+        let typed = self.typed_definitions;
         self.nest += 1;
         self.hidden += 1;
         // The group before the dictionary: the grid, or the contents while they are edited.
@@ -438,10 +433,8 @@ impl Writer<'_> {
             self.give_back(charges, &lines);
             self.bound.truncate(bound);
             self.assets_back(assets);
-            // A committed definition may still refer to stories written after the mark.
-            if self.defined_symbols.len() == defined {
-                self.texts.take_back(texts);
-            }
+            self.replaced_since(charges);
+            self.texts_back(texts, typed);
             // The warnings of art written as its art again are that art's.
             if !self.left_out_since(charges) {
                 self.warnings.truncate(warnings);

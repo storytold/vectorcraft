@@ -1936,11 +1936,12 @@ fn rectangle_tool() -> (VectorcraftApp, egui::Context, craft::behavior::CanvasVi
     (app, ctx, xf)
 }
 
-/// The bounds of the paths in the active document.
+/// The bounds of the paths in the active document. Each of them has to have a fill or a stroke that draws.
 fn drawn_paths(app: &VectorcraftApp) -> Vec<Rect> {
     let mut found = vec![];
     app.session.active().unwrap().doc.walk(|n| {
         if n.path_data().is_some() {
+            assert!(n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke(), "a path draws nothing: {:?}", n.geometric_bounds());
             found.extend(n.geometric_bounds());
         }
     });
@@ -4918,6 +4919,7 @@ fn appearance_of_black_on_screen_shows_pure_black_as_rgb_black() {
     fill(&mut app, [0, 0, 0, 100]);
     let accurate = middle(&mut app).expect("the first frame renders the art");
     assert!(near(accurate, shown([0.0, 0.0, 0.0, 1.0])), "accurate: through the CMYK profile, {accurate:?}");
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(accurate[..3].iter().all(|v| *v > 10), "accurate: a dark grey, {accurate:?}");
     app.run("prefs.set", json!({"key": "blackOnScreen", "value": "rich"})).unwrap();
     assert_eq!(middle(&mut app).expect("the preference change re-renders"), [0, 0, 0, 255], "rich: RGB black");
@@ -5990,6 +5992,40 @@ fn double_clicking_type_with_the_direct_selection_tool_puts_the_caret_there() {
     timed(&mut app, 1.2, vec![esc(true), esc(false)]);
     assert_eq!(app.session.tool_id(), "directSelection");
     assert!(!app.session.tool_wants_text());
+}
+
+/// A double-click with Direct Selection on area type's frame where a port is edits the text: the
+/// click handed to the Type tool puts the caret in it and loads no text from the port.
+#[test]
+fn double_clicking_type_on_a_port_with_the_direct_selection_tool_puts_the_caret_there() {
+    use vectorcraft_tools::text::{Port, port_centre};
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let params = json!({"x": 100, "y": 100, "text": "HHHHHHHH", "size": 48, "area": {"width": 300, "height": 100}});
+    let id = app.session.execute("text.create", &params).unwrap()["id"].as_u64().unwrap();
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    app.select_tool("directSelection");
+    let ctx = crate::testing::ui_context();
+    let timed = |app: &mut VectorcraftApp, time: f64, events: Vec<egui::Event>| {
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ui| show(app, ui));
+        out.textures_delta.clear();
+    };
+    timed(&mut app, 0.0, vec![]);
+    let xf = app.canvas_view().unwrap();
+    let doc = app.session.active().unwrap().doc.clone();
+    let NodeKind::Text(t) = &doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind else { panic!("not text") };
+    let at = xf.to_screen(port_centre(t, Port::In, 1.0 / app.view_info().zoom).unwrap());
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    timed(&mut app, 1.0, vec![egui::Event::PointerMoved(at), button(true), button(false), button(true), button(false)]);
+    timed(&mut app, 1.05, vec![]);
+    timed(&mut app, 1.1, vec![]);
+    timed(&mut app, 1.15, vec![]);
+    assert_eq!(app.session.tool_id(), "type");
+    assert!(app.session.tool_wants_text() && !app.session.tool_busy());
+    let o = app.session.tool_options();
+    // The in port is at the start of the first line.
+    assert_eq!((&o["editing"], &o["caret"]), (&json!(id), &json!(0)));
 }
 
 /// Double-clicking type set in a family that isn't available asks before the Type tool edits it:
