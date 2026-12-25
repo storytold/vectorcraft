@@ -546,6 +546,35 @@ pub fn placed_copy(a: &Node, m: Affine, scaling: impl Into<crate::node::Scaling>
     n
 }
 
+/// The work of placing one turned copy of `art` and measuring it, for
+/// [`SymbolBoxes::charge_placed_copy`]: its objects, path points and nested copies, the shapes that
+/// live clipping paths in it are evaluated to, and, for each Repeat in it, the objects in the art of
+/// every symbol it shows, which laying out the Repeat can measure again.
+pub(crate) fn placed_copy_work(art: &[Arc<Node>], symbols: &SymbolBoxes<'_>) -> u64 {
+    let own = art.iter().fold(0_u64, |work, n| work.saturating_add(crate::symbols::copy_measurement_cost(n, false)));
+    let (mut clips, mut repeats, mut objects) = (0_u64, 0_u64, 0_u64);
+    let mut seen = HashSet::new();
+    let mut left: Vec<&Arc<Node>> = art.iter().collect();
+    while let Some(n) = left.pop() {
+        objects += 1;
+        match &n.kind {
+            NodeKind::Repeat(_) => repeats += 1,
+            NodeKind::SymbolInstance { symbol, .. } if seen.insert(symbol.as_str()) => left.extend(symbols.symbol_art(symbol)),
+            _ => {}
+        }
+        if n.clips()
+            && let Some(mask) = n.children().and_then(|children| children.first())
+        {
+            for c in mask.clip_objects().into_iter().filter(|c| c.clips_in_part()) {
+                let size = c.evaluated_clip().map_or(crate::hit::LIVE_KEPT_SIZE, |shapes| shapes.size);
+                clips = clips.saturating_add(size as u64);
+            }
+        }
+        left.extend(n.children().into_iter().flatten());
+    }
+    own.saturating_add(clips).saturating_add(objects.saturating_mul(repeats))
+}
+
 /// The paint that stands in for the tiles of a pattern fill ([`PatternDef::stand_in_paint`]), and how
 /// the art it comes from draws it.
 #[derive(Clone, Debug, PartialEq)]
@@ -1223,7 +1252,7 @@ pub fn transform_character_patterns(n: &mut Node, m: Affine) {
 
 /// Apply `m` to the pattern placement of each pattern paint of `items`, a stroke's plate source
 /// included.
-fn move_pattern_tiles<'a>(items: impl Iterator<Item = &'a mut AppearanceItem>, m: Affine) {
+pub fn move_pattern_tiles<'a>(items: impl Iterator<Item = &'a mut AppearanceItem>, m: Affine) {
     let transform = |p: &mut Paint| {
         if let Paint::Pattern { xf, .. } = p {
             *xf = m * *xf;
@@ -1953,6 +1982,11 @@ struct ReachMemo {
     symbols: HashMap<String, Option<f64>>,
     /// By Repeat address and scale range, for sources shared by several Repeats.
     repeats: HashMap<(usize, u64, u64), f64>,
+    /// When set, symbol art is walked at the scale its instance places it at, not at any scale
+    /// below 1: holds the symbols whose art is being walked. Reaches are kept in `scaled`.
+    scaled_symbols: Option<HashSet<String>>,
+    /// By symbol name and the least scale its art is placed at.
+    scaled: HashMap<(String, u64), f64>,
 }
 
 /// How far the Grid Repeats in `nodes`, placed at a scale from `least` to `most`, can reach past
@@ -1970,6 +2004,40 @@ fn clamped_grid_reach(nodes: &[Arc<Node>], least: f64, most: f64, count: &Nested
     reach
 }
 
+/// For a placement `m` that shrinks art in some direction, the scale that [`shrunk_grid_reach`]
+/// measures its reach at: the power of two at or below an even scale, so that nearby scales share one
+/// measurement, and 0 for an uneven scale. `None` when `m` shrinks no direction, up to rounding.
+pub(crate) fn shrinking_scale(m: Affine) -> Option<f64> {
+    let (even, det) = (Placing::of(m).even, m.determinant().abs());
+    let least = if even { det.sqrt() } else { det / crate::image_quad::max_stretch(m) };
+    if least >= 1.0 - 1e-9 {
+        return None;
+    }
+    Some(if even && least > 0.0 { least.log2().floor().exp2() } else { 0.0 })
+}
+
+/// How far the Grid Repeats in `art`, placed at any scale from `least` ([`shrinking_scale`]) to 1,
+/// can reach past their placed box because they keep the minimum pitch ([`clamped_grid_reach`]).
+pub(crate) fn shrunk_grid_reach(art: &[Arc<Node>], least: f64, symbols: &SymbolBoxes<'_>) -> f64 {
+    let layout = symbols.unmeasured();
+    let count = NestedCount::new(Some(symbols.document())).with_template_symbols(Some(&layout));
+    clamped_grid_reach(art, least, 1.0, &count, &mut ReachMemo { scaled_symbols: Some(HashSet::new()), ..ReachMemo::default() })
+}
+
+/// Whether `m` only moves and evenly scales art, so that the Grid Repeats in it keep their layout.
+pub(crate) fn keeps_layout(m: Affine) -> bool {
+    Placing::of(m).keeps_layout()
+}
+
+/// How far across and down `art` can draw past its placed box because a placement that stretches it by
+/// up to 1, however it turns, flips or slants it, lays out the Grid Repeats in it again
+/// ([`turned_grid_excess`]).
+pub(crate) fn most_turned_excess(art: &[Arc<Node>], symbols: &SymbolBoxes<'_>) -> (f64, f64) {
+    let layout = symbols.unmeasured();
+    let count = NestedCount::new(Some(symbols.document())).with_template_symbols(Some(&layout));
+    turned_grid_excess(art, Placing { most: [1.0; 4], keeps_x: false, keeps_y: false, even: false }, count.geometry())
+}
+
 /// [`clamped_grid_reach`] for one node.
 fn node_grid_reach(n: &Node, least: f64, most: f64, count: &NestedCount, memo: &mut ReachMemo) -> f64 {
     match &n.kind {
@@ -1984,7 +2052,10 @@ fn node_grid_reach(n: &Node, least: f64, most: f64, count: &NestedCount, memo: &
         }
         // Each symbol's art is walked once, at any scale below 1, and its reach is kept by name;
         // a symbol inside its own art counts as none while it is walked.
-        NodeKind::SymbolInstance { symbol, .. } => {
+        NodeKind::SymbolInstance { symbol, xf } => {
+            if memo.scaled_symbols.is_some() {
+                return scaled_symbol_reach(symbol, *xf, least, count, memo);
+            }
             if let Some(reach) = memo.symbols.get(symbol) {
                 return reach.unwrap_or(0.0);
             }
@@ -2010,6 +2081,29 @@ fn node_grid_reach(n: &Node, least: f64, most: f64, count: &NestedCount, memo: &
         }
         _ => n.children().map_or(0.0, |children| clamped_grid_reach(children, least, most, count, memo)),
     }
+}
+
+/// [`node_grid_reach`] for an instance of `symbol` placed by `xf`, in art placed at a scale of `least`
+/// or more ([`ReachMemo::scaled_symbols`]). A symbol with 9-slice guides counts at any scale, since
+/// its guides can shrink the middle of the art. A symbol inside its own art counts as none.
+fn scaled_symbol_reach(symbol: &str, xf: Affine, least: f64, count: &NestedCount, memo: &mut ReachMemo) -> f64 {
+    let Some(sym) = count.doc.and_then(|d| d.symbols.iter().find(|s| s.name == symbol)) else { return 0.0 };
+    let sliced = count.doc.is_some_and(|d| d.symbol_nine_slice(symbol).is_some());
+    // An instance that enlarges the art takes back some of the shrinking around it.
+    let least = if sliced { 0.0 } else { shrinking_scale(xf * Affine::scale(least)).unwrap_or(1.0) };
+    let key = (symbol.to_string(), least.to_bits());
+    if let Some(reach) = memo.scaled.get(&key) {
+        return *reach;
+    }
+    if !memo.scaled_symbols.as_mut().is_some_and(|walked| walked.insert(symbol.to_string())) {
+        return 0.0;
+    }
+    let reach = node_grid_reach(&sym.art, least, 1.0, count, memo);
+    if let Some(walked) = &mut memo.scaled_symbols {
+        walked.remove(symbol);
+    }
+    memo.scaled.insert(key, reach);
+    reach
 }
 
 /// [`clamped_grid_reach`] for one Repeat.
@@ -2456,6 +2550,11 @@ impl RepeatSpec {
             RepeatKind::Repeater(_) => &self.source[..self.source.len().saturating_sub(1)],
             _ => &self.source,
         }
+    }
+
+    /// Whether this is a Repeater that clips its copies to its boundary.
+    pub(crate) fn clips_copies(&self) -> bool {
+        matches!(&self.kind, RepeatKind::Repeater(grid) if grid.clipped)
     }
 
     /// The art the instances can draw: [`Self::repeated`], without a Template's sources that share
@@ -3355,6 +3454,49 @@ impl RepeatSpec {
         self.placed_boxes(if clipped { Rect::ZERO } else { source()? }, &transforms)
     }
 
+    /// The bounds of all instances. For the copies that only move and evenly scale a source, the
+    /// source is measured once with `symbols` and its box placed by each copy's transform. A copy
+    /// that turns, flips or stretches the source is measured as it is placed, since a Grid in it lays
+    /// its tiles out again. So is a copy that shrinks a Grid whose tiles could then keep the minimum
+    /// pitch ([`shrunk_grid_reach`]). Once the work for that runs out
+    /// ([`SymbolBoxes::charge_placed_copy`]), such a copy has the box of the placed source box, grown by
+    /// how far the Grids can reach past it. The copies are laid out as [`Self::unclipped_copy_reach`]
+    /// does, so what envelopes draw past their surfaces does not move them. A clipped Repeater
+    /// measures as in [`Self::copies_bounds`].
+    pub(crate) fn drawn_copies_bounds(&self, symbols: &SymbolBoxes<'_>) -> Option<Rect> {
+        let layout = symbols.unmeasured();
+        if matches!(&self.kind, RepeatKind::Repeater(g) if g.clipped) {
+            return if self.template_layout() { self.template_bounds(&layout, Affine::IDENTITY, 0.0) } else { self.copies_bounds(|| None, &layout) };
+        }
+        // The art is a part of the repeat's sources, so its place among them names it.
+        let (mut boxes, mut works) = (HashMap::new(), HashMap::new());
+        let mut shrunk = HashMap::new();
+        let mut estimate = None;
+        self.unclipped_copy_reach(symbols, |art, m| {
+            let key = (art.as_ptr(), art.len());
+            let placing = Placing::of(m);
+            let relaid = !placing.keeps_layout();
+            let past = shrinking_scale(m)
+                .map_or(0.0, |least| *shrunk.entry((key, least.to_bits())).or_insert_with(|| shrunk_grid_reach(art, least, symbols)));
+            let mut work = || *works.entry(key).or_insert_with(|| placed_copy_work(art, symbols));
+            // A copy that only shrinks leaves the work it does not fit in to the turned copies.
+            if (relaid && symbols.charge_placed_copy(work())) || (!relaid && past > 0.0 && symbols.charge_shrunk_copy(work())) {
+                return art.iter().fold(None, |acc, n| craft_geom::union_opt(acc, placed_copy(n, m, false).geometric(Some(symbols))));
+            }
+            let measure = || art.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.geometric(Some(symbols))));
+            let source: Option<Rect> = *boxes.entry(key).or_insert_with(measure);
+            let placed = m.transform_rect_bbox(source?);
+            if !relaid {
+                return if past > 0.0 { finite_estimate(placed.inflate(past, past), placed).or(Some(placed)) } else { Some(placed) };
+            }
+            let count = estimate.get_or_insert_with(|| NestedCount::new(Some(symbols.document())).with_template_symbols(Some(&layout)));
+            // The art is walked for one unit bound of each kind, however many copies there are.
+            let (unit, scale) = placing.unit();
+            let (x, y) = turned_grid_excess(art, unit, count.geometry());
+            finite_estimate(placed.inflate(x * scale + past, y * scale + past), placed).or(Some(placed))
+        })
+    }
+
     fn placed_boxes(&self, source: Rect, transforms: &[Affine]) -> Option<Rect> {
         if let RepeatKind::Repeater(g) = &self.kind
             && g.clipped
@@ -3365,14 +3507,18 @@ impl RepeatSpec {
     }
 
     /// Reach of the actual placements without clipping the copies to the boundary.
-    /// Measure each source and linear transform once, then move its box to each cell.
+    /// Measure each source and linear transform once, then move its box to each cell. The copies are
+    /// laid out with boxes of their own, whose measuring work nothing measured before has used, as
+    /// [`Self::expand`] lays them out.
     pub(crate) fn unclipped_copy_reach(
         &self,
         symbols: &SymbolBoxes<'_>,
         mut reach: impl FnMut(&[Arc<Node>], Affine) -> Option<Rect>,
     ) -> Option<Rect> {
-        let layout = symbols.document().symbol_boxes();
-        let count = NestedCount::new(Some(symbols.document())).with_template_symbols(Some(&layout));
+        // The kept boxes measure as those [`Self::expand`] uses, and share the symbol art measured
+        // for layout with the Repeats in the art of nested symbols.
+        let layout = symbols.document().kept_symbol_boxes();
+        let count = NestedCount::new(Some(symbols.document())).with_template_symbols(Some(&*layout));
         let mut measured = HashMap::new();
         let mut bounds = None;
         let mut placed_any = false;
@@ -3389,7 +3535,7 @@ impl RepeatSpec {
             let (source, interrupted) = self.budget_source_bounds(count.geometry());
             let kept = self.kept(&count, count.nodes(self.repeated()));
             let placements = self.placed_in(source, interrupted, count.geometry(), kept)?;
-            let choices = self.source_choices(placements.grid_source, count.geometry(), Some(&layout));
+            let choices = self.source_choices(placements.grid_source, count.geometry(), Some(&*layout));
             for instance in &placements.kept {
                 let (m, source) = choices.as_ref().map_or((instance.transform, instance.source), |choices| choices.place(instance));
                 add(m, source);
@@ -6841,6 +6987,149 @@ mod tests {
                 assert!(drawn.inflate(1e-6, 1e-6).contains_rect(reach));
             }
         }
+    }
+
+    /// A turned copy of a Grid is measured as it is drawn. Without work left to place it, its box is an
+    /// estimate that holds the drawn copy.
+    #[test]
+    fn drawn_copies_are_measured_as_placed_within_a_limit() {
+        let doc = Document::new(200.0, 200.0);
+        let mut column = RepeatSpec::grid(vec![sq(100.0, 0.0, 20.0)], 0.0, 0.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut column.kind else { panic!("a Grid") };
+        (*rows, *cols) = (5, 1);
+        let column = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(column)));
+        let mirror = RepeatSpec { kind: RepeatKind::Mirror { angle: 45.0, center: Point::ZERO }, source: vec![column] };
+        // The copy's first tile is at (0, 100), and the others are below it.
+        let drawn = Rect::new(0.0, 0.0, 120.0, 200.0);
+        let symbols = doc.symbol_boxes().quick().with_drawn_envelopes();
+        let exact = mirror.drawn_copies_bounds(&symbols).unwrap();
+        assert!(exact.inflate(1e-9, 1e-9).contains_rect(drawn) && drawn.inflate(1e-9, 1e-9).contains_rect(exact), "{exact:?}");
+
+        assert!(!symbols.charge_placed_copy(u64::MAX));
+        assert!(!symbols.charge_placed_copy(0), "the work stays used up");
+        let estimate = mirror.drawn_copies_bounds(&symbols).unwrap();
+        assert!(estimate.inflate(1e-9, 1e-9).contains_rect(drawn), "{estimate:?}");
+    }
+
+    /// A Grid keeps its tiles at least [`MIN_GRID_PITCH`] apart, so a copy or an instance that shrinks
+    /// it below that pitch draws past the shrunk box of its source.
+    #[test]
+    fn drawn_boxes_hold_grids_shrunk_below_the_minimum_pitch() {
+        let mut doc = Document::new(200.0, 200.0);
+        let row = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(row_of(sq(0.0, 0.0, 10.0), 20, false))));
+        doc.symbols.push(crate::Symbol { name: "Row".into(), art: row.clone(), dynamic: false });
+        let instance = |xf| Arc::new(Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Row".into(), xf }));
+        let drawn_boxes = || doc.symbol_boxes().quick().with_drawn_envelopes();
+        let holds = |a: Rect, b: Rect| a.inflate(1e-9, 1e-9).contains_rect(b);
+
+        for (case, source) in [("a Grid", row.clone()), ("an instance of a Grid", instance(Affine::IDENTITY))] {
+            // The one copy is fitted to a width of 0.01, for a pitch of 0.0005.
+            let mut template = template_of(&source, 0.01, 0.01);
+            *template.source.last_mut().unwrap() = sq(-0.004, -0.004, 0.008);
+            let exact = doc.symbol_boxes().with_exact_geometry();
+            let drawn = template.expand(Some(&doc)).iter().filter_map(|copy| copy.geometric_bounds_with(&exact)).reduce(|a, b| a.union(b)).unwrap();
+            assert!(!exact.geometric_work_limit_hit() && drawn.width() > 0.019, "{case}: {drawn:?}");
+            let symbols = drawn_boxes();
+            let measured = template.drawn_copies_bounds(&symbols).unwrap();
+            assert!(holds(measured, drawn) && measured.width() < 0.05, "{case}: {measured:?} {drawn:?}");
+            assert!(!symbols.charge_placed_copy(u64::MAX));
+            let estimate = template.drawn_copies_bounds(&symbols).unwrap();
+            assert!(holds(estimate, drawn) && estimate.width() < 0.05, "{case}, no work left: {estimate:?} {drawn:?}");
+        }
+        // The copy of the Grid itself is measured as it is placed.
+        let mut template = template_of(&row, 0.01, 0.01);
+        *template.source.last_mut().unwrap() = sq(-0.004, -0.004, 0.008);
+        let measured = template.drawn_copies_bounds(&drawn_boxes()).unwrap();
+        assert!((measured.width() - (19.0 * MIN_GRID_PITCH + 0.0005)).abs() < 1e-9, "{measured:?}");
+
+        // So is the art of an instance, which has the shrunk box alone when the pitch stays above the
+        // minimum.
+        let width = |scale| instance(Affine::scale(scale)).geometric_bounds_with(&drawn_boxes()).unwrap().width();
+        for (scale, expected) in [(0.5, 100.0), (0.00005, 19.0 * MIN_GRID_PITCH + 0.0005)] {
+            assert!((width(scale) - expected).abs() < 1e-9, "scale {scale}: {}", width(scale));
+        }
+    }
+
+    /// The box of an instance whose art shrinks nested Grids holds the tiles that keep the minimum
+    /// pitch, and reaches no farther than the art draws while their pitch stays above it.
+    #[test]
+    fn shrunk_instances_of_nested_grids_are_measured_as_placed() {
+        let mut doc = Document::new(200.0, 200.0);
+        let show = |symbol: &str, xf| Arc::new(Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: symbol.into(), xf }));
+        let row = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(row_of(sq(0.0, 0.0, 10.0), 20, false))));
+        let ring = RepeatSpec::radial(vec![show("Row", Affine::IDENTITY)], 1, Some(300.0));
+        let ring = Arc::new(Node::new(NodeId(5), NodeKind::Repeat(ring)));
+        let mut hidden = Node::clone(&ring);
+        hidden.visible = false;
+        let symbols = [
+            ("Row", row),
+            ("Ring", ring),
+            ("Flipped", show("Row", Affine::scale_non_uniform(-0.0005, 0.0005))),
+            ("Hidden", Arc::new(Node::group(NodeId(6), vec![sq(0.0, 0.0, 10.0), Arc::new(hidden)]))),
+        ];
+        for (name, art) in symbols {
+            doc.symbols.push(crate::Symbol { name: name.into(), art, dynamic: false });
+        }
+        let bounds = |symbol: &str, xf| show(symbol, xf).geometric_bounds_with(&doc.symbol_boxes().quick().with_drawn_envelopes()).unwrap();
+
+        // The flipped row has a pitch of 0.005, which a tenth of it takes below the minimum. Its first
+        // tile ends at 0, and the others are to the right of it.
+        let flipped = bounds("Flipped", Affine::scale(0.1));
+        assert!((flipped.x1 - 19.0 * MIN_GRID_PITCH).abs() < 1e-9, "{flipped:?}");
+        // Without work left to place the art, the box still holds the tiles.
+        let spent = doc.symbol_boxes().quick().with_drawn_envelopes();
+        assert!(!spent.charge_placed_copy(u64::MAX));
+        let estimate = show("Row", Affine::scale_non_uniform(-0.00005, 0.00005)).geometric_bounds_with(&spent).unwrap();
+        assert!(estimate.x1 >= 19.0 * MIN_GRID_PITCH, "{estimate:?}");
+        // The pitch in the ring stays at 5 or more, so its radius adds nothing to its box.
+        for (xf, expected) in [(Affine::scale(0.9), 180.0), (Affine::scale_non_uniform(0.5, 1.0), 100.0)] {
+            let width = bounds("Ring", xf).width();
+            assert!((width - expected).abs() < 1e-6, "{width}, expected {expected}");
+        }
+        let hidden = bounds("Hidden", Affine::scale_non_uniform(0.5, 1.0));
+        assert!((hidden.width() - 5.0).abs() < 1e-9 && (hidden.height() - 10.0).abs() < 1e-9, "{hidden:?}");
+    }
+
+    /// Where the box of an instance of a Grid overflows on one side, it still holds the tiles at finite
+    /// coordinates that lie past the placed box of the symbol's art.
+    #[test]
+    fn overflowing_boxes_of_shrunk_instances_hold_the_finite_tiles() {
+        let mut doc = Document::new(200.0, 200.0);
+        for (name, shape, spacing) in [("Grid", (2, 3), (1e307, 2e307)), ("Column", (4, 1), (0.0, 1e307))] {
+            let mut grid = RepeatSpec::grid(vec![sq(0.0, 0.0, 1.0)], spacing.0, spacing.1);
+            let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a Grid") };
+            (*rows, *cols) = shape;
+            let art = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(grid)));
+            doc.symbols.push(crate::Symbol { name: name.into(), art, dynamic: false });
+        }
+        let show = |symbol: &str, xf| Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: symbol.into(), xf });
+        let stretched = Affine::scale_non_uniform(100.0, 0.5);
+        let both = vec![Arc::new(show("Tall", Affine::scale(2.0))), Arc::new(show("Grid", Affine::scale_non_uniform(-1.0, 0.5)))];
+        for (name, art) in [("Tall", show("Column", stretched)), ("Both", Node::group(NodeId(5), both))] {
+            doc.symbols.push(crate::Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
+        let drawn_boxes = || doc.symbol_boxes().quick().with_drawn_envelopes();
+
+        // The flipped Grid lays its tiles out to the right again, past its placed box, which ends at 0.
+        // The estimate made without work left overflows below the Grid only.
+        let flipped = show("Grid", Affine::new([-1.0, 0.0, 0.0, 0.5, 0.0, 1.6e308]));
+        let drawn = flipped.geometric_bounds_with(&drawn_boxes()).unwrap();
+        assert!(drawn.is_finite() && drawn.x1 > 1.4e307, "{drawn:?}");
+        let spent = drawn_boxes();
+        assert!(!spent.charge_placed_copy(u64::MAX));
+        let estimate = flipped.geometric_bounds_with(&spent).unwrap();
+        assert!(estimate.is_finite() && estimate.contains_rect(drawn), "{estimate:?} {drawn:?}");
+
+        // The last tiles go past the largest finite number, here because of where the Grid is placed.
+        let far = show("Grid", Affine::new([-1.0, 0.0, 0.0, 0.5, 1.79e308, 0.0])).geometric_bounds_with(&drawn_boxes()).unwrap();
+        assert!(far.is_finite() && far.x1 > 1.79e308, "{far:?}");
+        // Here the stretch spaces the tiles about 7.07e307 apart, so the third is at about 1.41e308 and
+        // the fourth overflows.
+        let tall = show("Column", stretched).geometric_bounds_with(&drawn_boxes()).unwrap();
+        assert!(tall.is_finite() && tall.y1 > 1.41e308, "{tall:?}");
+        // In one symbol, the overflowing column leaves the reach of the flipped Grid beside it.
+        let both = show("Both", Affine::IDENTITY).geometric_bounds_with(&drawn_boxes()).unwrap();
+        assert!(both.is_finite() && both.x1 > 1.4e307, "{both:?}");
     }
 
     #[test]

@@ -312,6 +312,24 @@ fn immediate_pack_errors_reach_the_status_bar() {
     assert!(a.ui.status.contains("Couldn't remove") && a.ui.status.contains(remove_error), "{}", a.ui.status);
 }
 
+/// The warning that the selected characters must be selected again stays in the status bar beside the message
+/// about the pack, whether the command's reply has it or the window showed it before the install was announced.
+#[test]
+fn a_packs_message_keeps_the_warning_to_select_again() {
+    let mut a = app();
+    let both = |a: &VectorcraftApp| a.ui.status.contains("is installed") && a.ui.status.contains("Select them again.");
+    announce_end(&mut a, "kok", None, Some(FONT_REFLOW_SELECTION_WARNING));
+    assert!(both(&a), "from the reply: {}", a.ui.status);
+    a.status(FONT_REFLOW_SELECTION_WARNING);
+    announce_end(&mut a, "kok", None, None);
+    assert!(both(&a), "shown before: {}", a.ui.status);
+    announce_end(&mut a, "sv", None, None);
+    assert!(both(&a) && a.ui.status.contains("Swedish"), "a second install ended: {}", a.ui.status);
+    a.status("Saved");
+    announce_end(&mut a, "kok", None, None);
+    assert!(a.ui.status.ends_with("is installed."), "no warning: {}", a.ui.status);
+}
+
 #[test]
 fn a_deferred_install_schedules_its_completion_frame() {
     if !crate::testing::in_own_process("language_packs::desktop::tests::a_deferred_install_schedules_its_completion_frame") {
@@ -396,9 +414,13 @@ fn the_bar_names_hyphenation_only_where_it_needs_the_pack() {
 #[test]
 fn a_pack_row_names_hyphenation_only_where_type_gets_it() {
     let pack = |locale: &str, hyphenation| Pack { locale: locale.into(), hyphenation, ..konkani() };
-    assert_eq!(provides(&pack("de", true)), "Spelling and hyphenation");
-    assert_eq!(provides(&pack("de", false)), "Spelling");
-    assert_eq!(provides(&pack("hi", true)), "Spelling");
+    for locale in ["de", "sv", "tr"] {
+        assert_eq!(provides(&pack(locale, true)), "Spelling and hyphenation", "{locale}");
+        assert_eq!(provides(&pack(locale, false)), "Spelling", "{locale}");
+    }
+    for locale in ["hi", "nl"] {
+        assert_eq!(provides(&pack(locale, true)), "Spelling", "{locale}");
+    }
 }
 
 #[test]

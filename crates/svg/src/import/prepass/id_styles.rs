@@ -1,5 +1,6 @@
 use super::{Edits, UNCLIPPED, XNode, css_transform, roxmltree};
 use crate::SvgError;
+use crate::import::budget;
 
 /// The most bytes of declarations written in `style` attributes in place of the style sheets of one SVG.
 pub(in crate::import) const MAX_STYLES: usize = crate::MAX_SVGZ as usize;
@@ -47,9 +48,10 @@ fn append_resolved(out: &mut String, declaration: &simplecss::Declaration<'_>, r
     Ok(())
 }
 
-/// Only declarations that place root coordinates. Keep their order and importance for usvg
-/// to resolve, using the same selector adapter as the artwork pre-pass.
-pub(in crate::import) fn root_geometry_style(xml: &roxmltree::Document) -> Result<String, SvgError> {
+/// The root element's declarations of the properties that are `relevant`, escaped for XML. Keep
+/// their order and importance for usvg to resolve, using the same selector adapter as the artwork
+/// pre-pass.
+pub(in crate::import) fn root_style(xml: &roxmltree::Document, relevant: impl Fn(&str) -> bool) -> Result<String, SvgError> {
     let mut sheet = simplecss::StyleSheet::new();
     // This XML has already passed through the artwork pre-pass. Read the same stylesheet
     // text node as usvg, including its handling of comments within a style element.
@@ -58,10 +60,10 @@ pub(in crate::import) fn root_geometry_style(xml: &roxmltree::Document) -> Resul
             sheet.parse_more(text);
         }
     }
+    budget::check_whole(&sheet)?;
     let root = xml.root_element();
     let mut out = String::new();
     let mut remaining = MAX_STYLES;
-    let relevant = |name: &str| matches!(name, "transform" | "transform-origin" | "font" | "font-size");
     for rule in sheet.rules.iter().filter(|r| r.selector.matches(&Element(root))) {
         for declaration in rule.declarations.iter().filter(|d| relevant(d.name)) {
             append_resolved(&mut out, declaration, &mut remaining)?;
@@ -81,7 +83,8 @@ pub(super) fn preserve_matches(svg: &str, xml: &roxmltree::Document, edits: &mut
 
 /// Write what the style sheets of `xml` (the text `svg`) set in the `style` attributes of the elements
 /// they match, and empty the sheets. The declarations written take their bytes from `remaining`: an
-/// error, with none left, when there are too few.
+/// error, with none left, when there are too few. [`SvgError::TooManyStyles`] when the texts of the sheets,
+/// read as one, have more rules and declarations than `simplecss` keeps.
 pub(super) fn preserve_within(
     svg: &str,
     xml: &roxmltree::Document,
@@ -95,6 +98,7 @@ pub(super) fn preserve_within(
     for text in &texts {
         sheet.parse_more(text);
     }
+    budget::check_whole(&sheet)?;
     let element_count = xml.descendants().filter(XNode::is_element).count();
     // Too much matching: the file opens without this pass (nothing is edited yet), as it did before it.
     if element_count.checked_mul(sheet.rules.len()).is_none_or(|work| work > 1_000_000) {
