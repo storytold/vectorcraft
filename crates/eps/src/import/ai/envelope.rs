@@ -148,8 +148,8 @@ pub(crate) fn copies(appearance: &Appearance) -> usize {
 /// repeats along that outline, and the anchors of its arrowheads on every subpath. A stroke with a
 /// width profile or inside or outside the path counts [`OUTLINED_STROKE`] times, and one with a brush
 /// for more than any import draws: [`Shared`] has no brushes to compare it with. A compound path's
-/// subpaths are painted by its own appearance, and a group's members by theirs. Every object counts
-/// for at least 1. A dash pattern is counted as `list` gives it.
+/// subpaths are painted by its own appearance, and a group's members by theirs and by the group's own
+/// fills and strokes. Every object counts for at least 1. A dash pattern is counted as `list` gives it.
 fn painted_parts(n: &Node, appearance: &Appearance, list: fn(&[f64]) -> &[f64]) -> usize {
     let parts = match &n.kind {
         NodeKind::Path { path, .. } => appearance.items.iter().filter(|i| !i.paint().is_none()).fold(0usize, |all, i| {
@@ -170,9 +170,22 @@ fn painted_parts(n: &Node, appearance: &Appearance, list: fn(&[f64]) -> &[f64]) 
             all.saturating_add(painted)
         }),
         NodeKind::Compound { children, .. } => children.iter().fold(0usize, |all, c| all.saturating_add(painted_parts(c, appearance, list))),
-        _ => n.children().into_iter().flatten().fold(0usize, |all, c| all.saturating_add(painted_parts(c, &c.appearance, list))),
+        _ => {
+            let members = n.children().into_iter().flatten().fold(0usize, |all, c| all.saturating_add(painted_parts(c, &c.appearance, list)));
+            let paints = appearance.items.iter().any(|i| !i.paint().is_none());
+            if paints { members.saturating_add(parts_by_group(n, appearance, list)) } else { members }
+        }
     };
     parts.max(1)
+}
+
+/// What the fills and strokes of `appearance`, a group's own, take to paint the outlines in `n`, the
+/// group or a member of it, at any depth ([`painted_parts`]).
+fn parts_by_group(n: &Node, appearance: &Appearance, list: fn(&[f64]) -> &[f64]) -> usize {
+    match n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => painted_parts(n, appearance, list),
+        _ => n.children().into_iter().flatten().fold(0usize, |all, c| all.saturating_add(parts_by_group(c, appearance, list))),
+    }
 }
 
 /// The most entries of dash pattern `pattern` that lie along `path`, its length taken as that of
@@ -1965,7 +1978,17 @@ mod tests {
         // A group's members paint with their own appearances, under the group's effect.
         let mut group = Node::group(NodeId(5), vec![Arc::new(square_node(2, Some(1.0))), Arc::new(square_node(3, Some(1.0)))]);
         group.appearance = Appearance { effects: copying(1, None).appearance.effects.clone(), ..Appearance::default() }.into();
-        assert!(parts(&group) > one);
+        let unpainted = parts(&group);
+        assert!(unpainted > one);
+        // The group's own fill paints every member's outline once more, in a group in it too.
+        let mut fill = (*group.appearance).clone();
+        fill.set_fill(Paint::solid(Color::BLACK));
+        group.appearance = fill.into();
+        let painted = parts(&group);
+        assert!(painted > unpainted, "the group's fill counts: {painted} parts, {unpainted} without it");
+        let mut nested = Node::group(NodeId(6), vec![Arc::new(Node { appearance: Default::default(), ..group.clone() })]);
+        nested.appearance = group.appearance.clone();
+        assert_eq!(parts(&nested), painted);
         // A brushed stroke, which the comparison would draw without its brush, never fits.
         let brushed = StrokeLayer { brush: Some("Brush".into()), ..stroke() };
         for heavy in [copying(1000, Some(dashed(0.08))), copying(1000, Some(headed(4000))), copying(1, Some(brushed))] {
