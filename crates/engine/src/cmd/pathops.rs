@@ -2624,14 +2624,15 @@ pub(crate) fn outlined_stroke(
     st: &StrokeLayer,
 ) -> Result<Option<Node>> {
     if let Some(b) = stroke_brush(d, brushes, st) {
-        let mut pieces = vectorcraft_brush::stroke_pieces(d, &b, &path.to_bezpath(), st);
+        // On a print plate the art of the brush takes the plate's ink as it is made.
+        let (mut pieces, blend) = vectorcraft_brush::drawing_pieces(d, &b, &path.to_bezpath(), st, d.brush_plate.as_ref());
         let art = match pieces.len() {
             0 => return Ok(None),
             1 => pieces.remove(0),
             _ => Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect()),
         };
         let art = d.reid(&art);
-        let mut art = with_transparency(d, art, st.opacity, st.blend);
+        let mut art = with_transparency(d, art, st.opacity, blend);
         if !st.effects.is_empty() {
             if !art.appearance.effects.is_empty() {
                 art = Node::group(d.alloc_id(), vec![Arc::new(art)]);

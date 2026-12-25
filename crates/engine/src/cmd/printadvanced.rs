@@ -3,6 +3,7 @@
 //! or the document's raster effects resolution), and a flattener preset
 //! flattens transparency, both on the document as it prints (only the layers that print,
 //! overprints discarded or simulated in composite output) before it is laid out on paper.
+//! PostScript separations flatten each plate instead ([`flatten_plates`]).
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -26,8 +27,8 @@ use vectorcraft_text::{FontDb, decorations, layout};
 
 use super::fileio::pdf::pdf_error;
 use super::flatten::{
-    FlattenOptions, FlattenerPreset, OverWhite, brush_art_shows_transparency, flatten_document_noting_undecoded, has_transparent_tile_images,
-    mask_drops_on, placed_art_shows_transparency, symbol_art_shows_transparency,
+    FlattenOptions, FlattenerPreset, OutputNotes, OverWhite, brush_art_shows_transparency, flatten_document_noting_undecoded,
+    has_transparent_tile_images, mask_drops_on, placed_art_shows_transparency, symbol_art_shows_transparency,
 };
 use super::menucmds::{MAX_PIXELS, unique_key};
 use super::{EngineError, Result, bad};
@@ -145,16 +146,7 @@ pub(crate) fn prepare_noting(
     // bounds, which flattening can change: a damaged image is then checked again on the new sheets.
     let pages = vectorcraft_pdf::preview(&printed, set).ok().map(|pv| super::print::areas(&pv));
     let (flat, output_notes) = flatten_document_noting_undecoded(&printed, &o, pages.as_deref())?;
-    // See-through images over bare paper are not flattened, and neither is a pattern fill that is
-    // not expanded when nothing else is flattened.
-    output.images_flattened = format.level().is_some()
-        && (output_notes.expanded
-            || (output_notes.flattened
-                && (has_transparent_tile_images(&printed, &o)
-                    || printed.layers.iter().any(|l| o.draws_see_through_image(l))
-                    || placed_art_shows_transparency(&printed, &o)
-                    || symbol_art_shows_transparency(&printed, &o)
-                    || brush_art_shows_transparency(&printed, &o))));
+    output.images_flattened = format.level().is_some() && images_flattened(&printed, &o, &output_notes);
     let undecoded = if matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore) {
         let after = vectorcraft_pdf::preview(flat.as_ref().unwrap_or(&printed), set).ok().map(|pv| super::print::areas(&pv));
         match (pages.as_deref(), after.as_deref()) {
@@ -177,6 +169,73 @@ pub(crate) fn prepare_noting(
         output.losses.push(super::rasterfx::UNDECODED.to_owned());
     }
     Ok(Some(flat.unwrap_or_else(|| printed.into_owned())))
+}
+
+/// Whether flattening `doc` with `o` (`notes`) expanded pattern fills for the images in their tiles,
+/// or flattened images with see-through pixels with the art under them. See-through images over
+/// bare paper are not flattened, and neither is a pattern fill that is not expanded when nothing
+/// else is flattened.
+fn images_flattened(doc: &Document, o: &FlattenOptions, notes: &OutputNotes) -> bool {
+    notes.expanded
+        || (notes.flattened
+            && (has_transparent_tile_images(doc, o)
+                || doc.layers.iter().any(|l| o.draws_see_through_image(l))
+                || placed_art_shows_transparency(doc, o)
+                || symbol_art_shows_transparency(doc, o)
+                || brush_art_shows_transparency(doc, o)))
+}
+
+/// The document as it prints that separations of `set` start from when they flatten each plate with
+/// `preset`: placed documents are groups of their art, so that their colors take each plate's ink
+/// where they flatten, and nothing overprints when `preset` doesn't preserve overprints
+/// ([`FlattenOptions::preserve_overprints`]). A plate shows no overprint that put none of its ink
+/// down, so they can't be dropped once the plates are made. `None` when that leaves `doc` as it is.
+/// `output.losses` takes what the printed copy lost.
+pub(crate) fn separation_source(doc: &Document, set: &PrintSettings, preset: &FlattenOptions, output: &mut PreparedNotes) -> Option<Document> {
+    let drops = !preset.preserve_overprints && doc.has_overprint();
+    if !drops && !doc.has_placed() {
+        return None;
+    }
+    let (printed, losses) = vectorcraft_pdf::printed_document_noting(doc, set);
+    output.losses.extend(losses);
+    let mut out = printed.into_owned();
+    out.placed_as_groups();
+    if !preset.preserve_overprints {
+        let symbols = out.symbols.iter_mut().map(|s| &mut s.art);
+        let tiles = out.patterns.iter_mut().flat_map(|p| p.art.iter_mut());
+        out.layers.iter_mut().chain(symbols).chain(tiles).for_each(clear_overprints);
+    }
+    Some(out)
+}
+
+/// Flatten the transparency of each of `plates`, the grays of one ink each, with `preset` for
+/// PostScript of `level`, one after another in place. Each ink is composited by itself, so art in
+/// a spot ink stays on that ink's plate. `pages` gives the parts of the document that the sheets of
+/// a plate print. What the plates report goes to `output` once.
+pub(crate) fn flatten_plates(
+    plates: &mut [Document],
+    preset: &FlattenOptions,
+    level: Level,
+    pages: impl Fn(usize) -> Vec<Rect>,
+    output: &mut PreparedNotes,
+) -> Result<()> {
+    let mut undecoded = false;
+    for (i, plate) in plates.iter_mut().enumerate() {
+        cancel::check()?;
+        // The overprints left on a plate put its ink down, and the art they show is composited here.
+        let mut o = FlattenOptions { preserve_overprints: true, plate: true, ..preset.clone() };
+        o.over_white = Some(OverWhite::of(plate, level == Level::Three)?);
+        let (flat, notes) = flatten_document_noting_undecoded(plate, &o, Some(&pages(i)))?;
+        output.images_flattened |= images_flattened(plate, &o, &notes);
+        undecoded |= notes.undecoded;
+        if let Some(flat) = flat {
+            *plate = flat;
+        }
+    }
+    if undecoded {
+        output.losses.push(super::rasterfx::UNDECODED.to_owned());
+    }
+    Ok(())
 }
 
 /// Shared limit on artwork copied or generated while outlining simulated character overprints.

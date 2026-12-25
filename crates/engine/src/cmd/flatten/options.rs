@@ -151,6 +151,11 @@ pub struct FlattenOptions {
     /// differs. Off for exports. Not a preset option.
     #[serde(skip)]
     pub in_layers: bool,
+    /// The document is a plate of PostScript separations: every color is the gray of one ink's
+    /// coverage. Overprinting gradients and images that flatten leave the ink under them where they
+    /// have none, and flat colors stay grays. Not a preset option.
+    #[serde(skip)]
+    pub plate: bool,
 }
 
 impl Default for FlattenOptions {
@@ -205,6 +210,7 @@ impl FlattenOptions {
             converted_spots: BTreeSet::new(),
             clip_layer_groups: vec![],
             in_layers: false,
+            plate: false,
         }
     }
 

@@ -273,7 +273,7 @@ pub(super) struct Separator<'a> {
     postscript: bool,
 }
 
-/// Finds the colorized images that a PDF separation hides on every plate it prints.
+/// Finds the colorized images that separations hide on every plate they print.
 pub struct InklessImages<'a> {
     separator: Separator<'a>,
     discard_white: DiscardWhite,
@@ -537,7 +537,9 @@ impl<'a> Separator<'a> {
 
     /// The document as plate `plate`: art, symbols, pattern tiles and images in the grey of the
     /// ink's coverage. Opacity masks keep their source pixels. Overprinting fills and strokes
-    /// darken so the underlying plate shows through where they have none of this ink.
+    /// darken so the underlying plate shows through where they have none of this ink. On a
+    /// PostScript plate they keep their overprint setting and blending mode: those with none of
+    /// this ink are cleared already.
     pub fn plate(&self, plate: &str) -> Document {
         self.plate_inner(plate, false)
     }
@@ -578,7 +580,9 @@ impl<'a> Separator<'a> {
             }
             keep_brush_paints(Arc::make_mut(n), false);
             self.clear_inkless_overprints(plate, Arc::make_mut(n), &discard_white, &defer_stroke, tile);
-            darken_overprints_except(n, &discard_white, &d.images, &defer_stroke);
+            if !self.postscript {
+                darken_overprints_except(n, &discard_white, &d.images, &defer_stroke);
+            }
             self.node(plate, Arc::make_mut(n));
             keep_colorized_pixels(n, &d.images, &mut colorized, &mut masks.taken);
         }
