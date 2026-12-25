@@ -857,7 +857,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.panels",
         "Panels Except Tools and Control",
         "Shift+Tab",
-        "{} show/hide the dock and the floating panels (hiding them closes a panel popped out of the icon column), leaving the toolbar and the Control bar as they are; returns whether the panels show",
+        "{} show/hide the dock and the floating panels (hiding them closes a panel popped out of the icon column), leaving the toolbar and the Control bar as they are; in Full Screen Mode, show/hide the docked panels over the canvas, without the toolbar, the Control bar and the floating panels; outside Full Screen Mode, returns whether the panels show",
     ),
     (
         "window.panels.peek",

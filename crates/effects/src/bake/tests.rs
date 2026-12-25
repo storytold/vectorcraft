@@ -3142,6 +3142,54 @@ fn baked_copies_of_a_repeat_have_their_own_ids_and_keep_their_random_effects() {
     assert_eq!(boxes(&written), kept);
 }
 
+/// A blend with a spot color in its keys stays live for separations unless all its paints use that one,
+/// whichever members pair. A distorted Repeater in it still becomes its copies: writers leave the
+/// distortion out of a live one.
+#[test]
+fn blends_of_several_spot_colors_are_kept_live() {
+    let ink = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+    let mut d = Document::new(400.0, 400.0);
+    for name in ["Ink A", "Ink B"] {
+        d.swatches.push(vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(ink), global: true, spot: true });
+    }
+    let layer = d.layers[0].id;
+    let square = |id, look| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look);
+    let paint = |name: &str| match name {
+        "" => Appearance::default(),
+        "black" => Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        _ => Appearance::basic(Paint::Solid { color: ink, swatch: Some(name.into()), tint: 1.0 }, Paint::None, 0.0),
+    };
+    for (from, to, live) in [
+        // The same links in the same order, but the second members pair Ink B with Ink A.
+        (["Ink A", "Ink B", ""], ["", "Ink A", "Ink B"], true),
+        (["Ink A", "black", ""], ["", "Ink A", "black"], true),
+        (["Ink A", "Ink A", ""], ["", "Ink A", "Ink A"], false),
+        (["black", "", ""], ["black", "", ""], false),
+    ] {
+        let key = |id: u64, names: [&str; 3]| {
+            let mut members: Vec<_> = (id + 1..).zip(names).map(|(id, name)| Arc::new(square(id, paint(name)))).collect();
+            let mut tile = square(id + 5, if live { paint("black") } else { paint(from[0]) });
+            tile.appearance.effects.push(fx("path.offsetPath", json!({"offset": 2})));
+            members.push(Arc::new(Node { id: NodeId(id + 4), ..grid(tile) }));
+            Node::group(NodeId(id), members)
+        };
+        let mut n = blend(key(820, from));
+        let NodeKind::Blend { children, .. } = &mut n.kind else { panic!("a blend") };
+        *children = vec![Arc::new(key(820, from)), Arc::new(key(840, to))];
+        let mut d = d.clone();
+        d.insert(Some(layer), 0, n).unwrap();
+        d.fix_next_id();
+        let out = keeping_spot_blends(|| bake_document(&d)).unwrap();
+        assert_eq!(matches!(out.node(NodeId(810)).unwrap().kind, NodeKind::Blend { .. }), live, "{from:?} to {to:?}");
+        if live {
+            d.node_mut(NodeId(820)).unwrap().children_mut().unwrap().push(Arc::new(distorted_repeater(860)));
+            d.fix_next_id();
+            let out = keeping_spot_blends(|| bake_document(&d)).unwrap();
+            assert!(!found(&out, out.node(NodeId(810)).unwrap()), "a writer would leave the distortion out");
+        }
+    }
+}
+
 /// A Repeat whose copies fit in the allowance but not with what their effects add stays live, and its
 /// source is baked.
 #[test]

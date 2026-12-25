@@ -476,7 +476,7 @@ impl Writer<'_> {
         // In a symbol's art, corners are written in the space a gradient mesh's are written in there.
         let to_art = if self.in_symbol { self.instance_space } else { self.to_art };
         // Version 1, which version 14 data has, holds no opacity.
-        let (version, look) = if self.v14 { (1, "[0") } else { (2, "[0 1") };
+        let (version, look) = if self.version.holds(15) { (2, "[0 1") } else { (1, "[0") };
         let s = &mut self.body;
         let _ = writeln!(s, "/Mesh X!\n{version} /Version X#\n/Cartesian /Type X#\n[{cols} {rows}] /Size X#\n/Data X#\n/DeviceGray /CS X#");
         let num = |s: &mut String, v: f64| {

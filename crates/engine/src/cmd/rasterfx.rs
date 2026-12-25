@@ -691,7 +691,7 @@ pub(crate) fn raster_pixels(d: &Document, n: &Node, below: bool, members: bool) 
         let side = f64::from(vectorcraft_render::MAX_RASTER_SIDE);
         let size = vectorcraft_render::rasterize_bounds(d, &art).map(|b| {
             let b = b.inflate(r.add_around, r.add_around);
-            ((b.width() * scale).ceil().max(1.0), (b.height() * scale).ceil().max(1.0))
+            (effects::Rasterize::whole_pixels(b.width() * scale), effects::Rasterize::whole_pixels(b.height() * scale))
         });
         // Past Object › Rasterize's limits that image is not made, and the effect's image is.
         if let Some((w, h)) = size

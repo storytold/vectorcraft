@@ -66,6 +66,20 @@ fn selectors_and_precedence() {
     );
 }
 
+/// Each at-rule is read up to its own end, whichever of `;` and `{` the rest of the sheet lacks.
+#[test]
+fn at_rules_are_read_once() {
+    const RULES: usize = 500;
+    for (at_rule, end) in [("@a{}", ""), ("@a;", ""), ("@a;", "rect{fill:red}")] {
+        let sheet = format!("{}{end}", at_rule.repeat(RULES));
+        let (mut rules, mut unsupported) = (vec![], vec![]);
+        let read = super::super::scan::bytes_read(|| parse_sheet(&sheet, &mut rules, &mut unsupported));
+        assert_eq!((rules.len(), unsupported.len()), (usize::from(!end.is_empty()), 0), "{at_rule} {end}");
+        assert!(read >= "@a;".len() * RULES, "the search for each end is counted: {read}");
+        assert!(read <= 2 * sheet.len(), "{read} bytes read of {}", sheet.len());
+    }
+}
+
 #[test]
 fn descendant_matching_does_not_backtrack_combinatorially() {
     // Many nested groups share class `a` and the first rule stacks eight descendant

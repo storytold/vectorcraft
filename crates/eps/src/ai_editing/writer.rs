@@ -69,12 +69,12 @@ pub(super) use images::PAYLOAD;
 #[cfg(test)]
 pub(super) use images::{
     COLORIZED, COLORIZED_LINKS, COLORIZED_OVERPRINT, IMAGE_DATA, IMAGE_DATA_LIMIT, IMAGE_DEPTH, IMAGES, LAST_SAMPLES_ONLY, LINKS_EMBEDDED,
-    LINKS_EMBEDDED_14, SAMPLE_LIMITS, SAMPLE_READS, SAMPLES_KEPT, file_name_start,
+    LINKS_EMBEDDED_OLDER, SAMPLE_LIMITS, SAMPLE_READS, SAMPLES_KEPT, file_name_start,
 };
 #[cfg(test)]
 pub(super) use paints::{
     GRADIENT_COMPARISONS, GRADIENT_DITHER, GRADIENT_HUE, GRADIENT_PERCEPTUAL, GRADIENT_SHAPES, GRADIENTS, GRADIENTS_UNDONE, MAX_NAME,
-    SCANNED_DEFINITIONS, STOP_LINKS, SWATCH_PLACEMENT, free_gradient_name, written_name,
+    MAX_TILE_CHECKS, SCANNED_DEFINITIONS, STOP_LINKS, SWATCH_PLACEMENT, TILE_CHECK_LIMIT, free_gradient_name, written_name,
 };
 #[cfg(test)]
 pub(super) use styles::EARLIER_WARPS;
@@ -236,8 +236,8 @@ pub(super) struct Writer<'a> {
     doc: &'a Document,
     /// The document → art space.
     to_art: Affine,
-    /// The data is version 14's ([`super::AiVersion::V14`]).
-    pub(super) v14: bool,
+    /// Which `.ai` files' form the data takes.
+    pub(super) version: super::AiVersion,
     cms: Arc<Cms>,
     /// Reduction applied to the document canvas; definitions keep their coordinate spaces.
     pub(super) mask_canvas_scale: f64,
@@ -619,7 +619,7 @@ impl<'a> Writer<'a> {
             template_settings: false,
             doc,
             to_art,
-            v14: false,
+            version: super::AiVersion::Current,
             mask_canvas_scale: 1.0,
             expanded_mask_art: false,
             pattern_mask_art: false,
@@ -795,6 +795,25 @@ impl<'a> Writer<'a> {
         true
     }
 
+    /// Group `n` of drawn art with its own fills and strokes as art among its members
+    /// ([`vectorcraft_effects::evaluate_container`]), as baking makes them for the document's own
+    /// groups: a step of a blend can have such paint when no key does. `None` for other objects and
+    /// art, and, with a warning, when the group and that paint do not fit within the object limit:
+    /// the group is then written without it. The objects count when they are written
+    /// ([`Self::take_objects`]).
+    fn drawn_group(&mut self, n: &Node) -> Option<Node> {
+        if self.drawn == 0 || !vectorcraft_effects::has_plain_group_paint(n) || !self.has_room(1) {
+            return None;
+        }
+        let paint = own_paint_objects(self.doc, n);
+        if !self.has_room(paint.saturating_add(1)) {
+            self.warn(OBJECT_LIMIT);
+            self.left_out += 1;
+            return None;
+        }
+        vectorcraft_effects::evaluate_container(Some(self.doc), n)
+    }
+
     /// Start a group with `op` (`u`, or `q` for a clipping group), counted as one object
     /// ([`Self::take_objects`]). False, writing nothing, when there is no room for it.
     fn open_group(&mut self, op: &str) -> bool {
@@ -951,9 +970,9 @@ impl<'a> Writer<'a> {
         self.body.push('\n');
     }
 
-    /// The `0 Ae` line before a blend's parts, which version 14 data doesn't have.
+    /// The `0 Ae` line before a blend's parts, which an older version's data doesn't have.
     fn blend_state(&mut self) {
-        if !self.v14 {
+        if self.version.number().is_none() {
             self.line("0 Ae");
         }
     }
@@ -1193,6 +1212,8 @@ impl<'a> Writer<'a> {
         if n.is_ruler_guide() {
             return;
         }
+        let painted = self.drawn_group(n);
+        let n = painted.as_ref().unwrap_or(n);
         if self.in_symbol {
             self.wrote_fixed |= symbols::redrawn(n);
         }
@@ -2557,7 +2578,7 @@ impl<'a> Writer<'a> {
         // The stub takes the transparency set before it, as a path does. Its isolation and knockout
         // are read only from a state block after it, as a group's are.
         self.set_object_xy(xy.object());
-        texts::stub(&mut self.body, story, frame, t, self.to_art, !self.v14);
+        texts::stub(&mut self.body, story, frame, t, self.to_art, self.version.holds(15));
         if xy.isolate || xy.knockout != Knockout::Neutral {
             self.state_block(xy);
         }
@@ -2929,6 +2950,22 @@ fn object_count(subpaths: usize) -> usize {
         1 => 1,
         n => n + 1,
     }
+}
+
+/// The objects that group `n`'s own fills and strokes
+/// ([`vectorcraft_effects::has_plain_group_paint`]) are written as, at least: for each that paints,
+/// the shapes of `n`'s members ([`object_count`]), in a group when there are several.
+fn own_paint_objects(doc: &Document, n: &Node) -> usize {
+    let shapes = vectorcraft_effects::member_shapes(Some(doc), n);
+    let count = |p: &PathData| object_count(p.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count());
+    let each = shapes.iter().map(|(p, _)| count(p)).fold(usize::from(shapes.len() > 1), usize::saturating_add);
+    n.appearance.items.iter().filter(|i| vectorcraft_effects::paints(i)).count().saturating_mul(each)
+}
+
+/// [`own_paint_objects`] of `n` and of the groups in it.
+fn paint_objects_in(doc: &Document, n: &Node) -> usize {
+    let own = if vectorcraft_effects::has_plain_group_paint(n) { own_paint_objects(doc, n) } else { 0 };
+    n.children().into_iter().flatten().map(|c| paint_objects_in(doc, c)).fold(own, usize::saturating_add)
 }
 
 /// The objects the reader counts for clipping path `subpaths` (those with points) painted with
