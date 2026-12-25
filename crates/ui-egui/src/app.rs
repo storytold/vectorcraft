@@ -1053,14 +1053,14 @@ impl VectorcraftApp {
 
     /// [`Self::ui`]'s work, inside its guard: the window's shell with its bars and the panels and
     /// canvas, then the windows, dialogs and messages over them → the pass's start time and whether
-    /// it draws the last step of an action playing at Step by Step, for [`Self::note_presented`].
+    /// an action playing waits for it to show its last step, for [`Self::note_presented`].
     fn ui_frame(&mut self, ui: &mut egui::Ui) -> (f64, bool) {
         let ctx = ui.ctx().clone();
         // A copy made by injected input is not the user's: the clipboard keeps it inside the app.
         self.clipboard.set_synthetic(WindowHost::of(&ctx).injected_pass());
         // A modal window opened between passes (the macOS menu bar, automation) closes the popups before they draw.
         panel_docking::close_overlays_for_modal(self, &ctx);
-        // Whether this pass draws the last step of an action playing at Step by Step.
+        // Whether an action playing waits for this pass to show its last step.
         let step_held = crate::panels::actions::playback_held(self);
         let t0 = monotonic_ms();
         panels::library_panel::tidy(self);
@@ -1171,15 +1171,16 @@ impl VectorcraftApp {
     }
 
     /// After [`Self::ui_frame`] and the commands the pass's keys fired, `pass` being the pass's start time and
-    /// whether it draws the last step of an action playing at Step by Step: a pass egui will discard and rerun is not
+    /// whether an action playing waited for it to show its last step: a pass egui will discard and rerun is not
     /// a presented frame, so it does not become the frame-time sample and does not issue a capture of what it drew.
     fn note_presented(&mut self, ctx: &egui::Context, (t0, step_held): (f64, bool)) {
         if !ctx.will_discard() {
             self.perf.frame_ms = monotonic_ms() - t0 + std::mem::take(&mut self.perf.early_events_ms);
             self.issue_captures(ctx);
-            // A hidden window's pass shows nothing, so the step waits for a pass the user sees.
-            if step_held && !self.viewport_hidden(ctx) {
-                crate::panels::actions::playback_shown(self, ctx.cumulative_frame_nr());
+            // A hidden window's pass shows nothing, so a step at Step by Step waits for a pass the user sees.
+            if step_held {
+                let hidden = self.viewport_hidden(ctx);
+                crate::panels::actions::playback_shown(self, ctx.cumulative_frame_nr(), hidden);
             }
         }
     }

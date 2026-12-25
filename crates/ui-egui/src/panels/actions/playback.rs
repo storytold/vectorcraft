@@ -824,13 +824,14 @@ pub struct Playing {
     /// With Pause For, when the next step runs (seconds on the app's clock); none until the frame
     /// after each step, which starts the pause before the next one.
     next_at: Option<f64>,
-    /// With Step by Step, and at Accelerated after a Window menu step that shows the panels Tab hid
-    /// when another one follows, set after the step until the window shows a frame drawn after it
+    /// With Step by Step, set after each step until the window shows a frame drawn after it
     /// ([`playback_drawn`]): no step runs while it is set, so the window shows each step's result
     /// before the next one runs, also when Play in the panel ran after the canvas drew and while the
-    /// window is minimized or covered.
+    /// window is minimized or covered. At Accelerated, set after a Window menu step that shows the
+    /// panels Tab hid when another one follows, until a UI pass has shown the panels, also a pass of a
+    /// covered window.
     pub(super) hold: bool,
-    /// With Step by Step, the frame whose pass showed the last step ([`playback_shown`]): the hold
+    /// The frame whose pass ended the wait of [`Playing::hold`] ([`playback_shown`]): the hold
     /// ends in a later frame, not in a pass egui runs again within that frame.
     shown_in: Option<u64>,
     /// The [`uid`](vectorcraft_engine::DocState::uid) of the document that was active after the
@@ -970,7 +971,7 @@ fn tick_step_dialog(app: &mut VectorcraftApp, token: &Arc<()>, shown: Option<Dia
     app.ui.action_playing.as_ref().and_then(|p| p.asking.as_ref()).filter(|asking| asking.shown.is_none()).map(|_| DIALOG_WAIT)
 }
 
-/// Whether a Step by Step playback waits for a frame that shows its last step ([`playback_drawn`]).
+/// Whether a playback waits for a UI pass that shows its last step ([`Playing::hold`]).
 pub fn playback_held(app: &VectorcraftApp) -> bool {
     app.ui.action_playing.as_ref().is_some_and(|p| p.hold)
 }
@@ -986,11 +987,13 @@ pub fn playback_drawn(app: &mut VectorcraftApp) {
     }
 }
 
-/// Called after a UI pass that the window shows, when [`playback_held`] was true as the pass began:
-/// the Step by Step playback runs its next step in the next frame ([`playback_drawn`] there), which
-/// it asks for. A pass egui runs again in this frame runs no step.
-pub fn playback_shown(app: &mut VectorcraftApp, frame: u64) {
-    if let Some(playing) = app.ui.action_playing.as_mut().filter(|p| p.hold) {
+/// Called after a UI pass, when [`playback_held`] was true as the pass began, `hidden` being whether the window
+/// is minimized or covered: the playback runs its next step in the next frame, which it asks for. A pass egui
+/// runs again in this frame runs no step. Step by Step waits for a pass the user sees. At Accelerated the pass
+/// has shown the panels again in the dock, which is all the next step needs, also in a hidden window whose
+/// floating panel shows. A hidden window with no other window showing runs no UI pass, so the step waits for one.
+pub fn playback_shown(app: &mut VectorcraftApp, frame: u64, hidden: bool) {
+    if let Some(playing) = app.ui.action_playing.as_mut().filter(|p| p.hold && !(hidden && p.options.speed == PlaybackSpeed::Step)) {
         playing.shown_in = Some(frame);
         if let Some(ctx) = &app.ui_ctx {
             ctx.request_repaint();

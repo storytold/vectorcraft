@@ -9694,7 +9694,8 @@ already walks Image Trace. Short agent entry points:
   `window.workspace` or `window.toolbar.custom` step names its workspace or toolbar, and playback fails at the step when
   none has that name then. `window.workspace.reset` resets the workspace that is current when it plays.
   When a Window menu step shows the panels that Tab or Shift+Tab hid and another Window menu step follows, the steps
-  after it play once the window has drawn the panels, at Accelerated too. The command returns before they play:
+  after it play once the window has drawn the panels, at Accelerated too. While the window is minimized or fully
+  covered it may not draw, and then they wait until it shows again. The command returns before they play:
   `results` holds only the results so far, and `pending` counts the steps left. Their results are not returned. If one
   of them fails, playback ends and the status bar shows the error, which names the step.
 - Actions: `ui.action.playAt {set, action}` plays the action at `action` in set `set` (0 is the top set) as

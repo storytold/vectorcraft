@@ -780,26 +780,27 @@ fn window_steps_played_from_the_panel_wait_for_the_dock_to_finish_drawing() {
 }
 
 /// With the panels hidden by Tab, a Window panel step shows them in the next UI pass, and the Window
-/// step after it plays on what that pass shows: the second of two Layers steps hides Layers.
+/// step after it plays on what that pass shows: the second of two Layers steps hides Layers. A UI
+/// pass of a covered window, as one runs while a floating panel shows, plays the second step too.
 #[test]
 fn a_window_step_after_one_that_shows_hidden_panels_waits_for_them() {
-    let (mut app, _) = app_with_three_moves();
-    let ctx = app.ui_ctx.clone().unwrap();
-    let draw = |app: &mut VectorcraftApp| drop(crate::testing::app_frame(app, &ctx, egui::RawInput::default()));
-    let layers = ("window.panel", json!({"panel": "layers", "toggle": true}));
-    push_set(&mut app, "Windows", vec![action("Twice", &[layers.clone(), layers])]);
-    app.run("window.dock", json!({})).unwrap();
-    draw(&mut app);
-    assert!(!crate::panel_docking::panels_shown(&app), "Tab hides the panels");
-    let played = play(&mut app, 1, 0).unwrap();
-    assert_eq!(played["pending"], json!(1), "the second step waits for the panels");
-    draw(&mut app);
-    assert!(crate::panel_docking::visible(&app, "layers"), "the first step shows Layers");
-    draw(&mut app);
-    draw(&mut app);
-    assert!(app.ui.action_playing.is_none(), "the second step played");
-    assert!(crate::panel_docking::panels_shown(&app));
-    assert!(!crate::panel_docking::visible(&app, "layers"), "and hides Layers");
+    for covered in [false, true] {
+        let (mut app, _) = app_with_three_moves();
+        let layers = ("window.panel", json!({"panel": "layers", "toggle": true}));
+        push_set(&mut app, "Windows", vec![action("Twice", &[layers.clone(), layers])]);
+        app.run("window.dock", json!({})).unwrap();
+        host_frame(&mut app, covered);
+        assert!(!crate::panel_docking::panels_shown(&app), "Tab hides the panels, covered: {covered}");
+        let played = play(&mut app, 1, 0).unwrap();
+        assert_eq!(played["pending"], json!(1), "the second step waits for the panels, covered: {covered}");
+        host_frame(&mut app, covered);
+        assert!(crate::panel_docking::visible(&app, "layers"), "the first step shows Layers, covered: {covered}");
+        host_frame(&mut app, covered);
+        host_frame(&mut app, covered);
+        assert!(app.ui.action_playing.is_none(), "the second step played, covered: {covered}");
+        assert!(crate::panel_docking::panels_shown(&app), "covered: {covered}");
+        assert!(!crate::panel_docking::visible(&app, "layers"), "and hides Layers, covered: {covered}");
+    }
 }
 
 /// A step for a workspace deleted since it was inserted ends the playback with an error that names
