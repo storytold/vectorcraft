@@ -1684,16 +1684,22 @@ fn placed_live_effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// its box moves out as far as the copy reaches past that side of its own box, and the sides that
 /// Flip Row or Flip Column swaps move out as far as the farther of the two. All of its copies are
 /// measured when its clips leave it without visual bounds, and when it flips copies that hold a
-/// Repeat, which is laid out again in each flipped copy. `None` for any other object.
+/// Repeat, which is laid out again in each flipped copy. The copies take from the count of
+/// [`sharing_measured_art`], and past it the box is [`ALL_ART`]. `None` for any other object.
 fn whole_clip_bounds(symbols: &SymbolBoxes, n: &Node, measure: &dyn Fn(&Node) -> Option<Rect>) -> Option<Rect> {
     // In Preview a clipped Repeater clips its copies, whatever the layers in them draw past a clip.
     if !vectorcraft_doc::live::is_live(n) || is_clipped_repeater(n) && !draws_in_outline() || !draws_clips_whole(symbols, n) {
         return None;
     }
     let placed = |n: &Node| {
-        effects::measuring_effects(|| {
-            let pieces = effects::expand_live(Some(symbols.document()), n);
-            pieces.iter().filter(|c| c.visible).fold(None, |acc, c| craft_geom::union_opt(acc, measure(c)))
+        let united = || {
+            let pieces = expand_to_measure(symbols, n)?;
+            Some(pieces.iter().filter(|c| c.visible).fold(None, |acc, c| craft_geom::union_opt(acc, measure(c))))
+        };
+        sharing_measured_art(|| {
+            let whole = effects::measuring_effects(united);
+            // Art that was not made can draw anywhere: a piece may be measured without it.
+            if MEASURED_ART_LEFT.get() == Some(0) { Some(ALL_ART) } else { whole.flatten() }
         })
     };
     let Some(copy) = one_grid_copy(n) else { return placed(n) };
@@ -1790,6 +1796,14 @@ fn placed_drawn_bounds(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> Op
 /// effects in them.
 const MAX_MEASURED_ART: usize = 1 << 20;
 
+/// The box that holds the art of any document, on an infinite canvas too. [`whole_clip_bounds`] takes
+/// it past [`MAX_MEASURED_ART`]: an envelope can bend the members past a clip far out of its own box,
+/// and a repeat in a turned copy is laid out again.
+const ALL_ART: Rect = {
+    let far = vectorcraft_doc::MAX_COORD_INFINITE;
+    Rect::new(-far, -far, far, far)
+};
+
 thread_local! {
     /// How many objects the measure under way can still make ([`MAX_MEASURED_ART`]), or `None`
     /// outside one.
@@ -1827,8 +1841,9 @@ fn measuring_kept_art<T>(measure: impl FnOnce() -> T) -> T {
 
 /// One level of evaluation of live object `n` ([`effects::expand_live`]), for a measure of its art.
 /// `None` when it would make more objects than [`sharing_measured_art`] has left, which leaves none
-/// for the objects after it. The first object of a measure is evaluated whatever it takes. Without a
-/// limit outside [`sharing_measured_art`].
+/// for the objects after it. The first object of a measure is evaluated whatever it takes, and leaves
+/// at least one, so that a count of 0 means that art was refused or that nothing is left for more.
+/// Without a limit outside [`sharing_measured_art`].
 fn expand_to_measure(symbols: &SymbolBoxes, n: &Node) -> Option<Vec<Node>> {
     let expand = || effects::expand_live(Some(symbols.document()), n);
     let Some(left) = MEASURED_ART_LEFT.get() else { return Some(expand()) };
@@ -1843,7 +1858,8 @@ fn expand_to_measure(symbols: &SymbolBoxes, n: &Node) -> Option<Vec<Node>> {
         let used = art.iter().map(Node::count_with_masks).sum::<usize>().max(1);
         (art, used)
     });
-    MEASURED_ART_LEFT.set(Some(if made.is_some() { left.saturating_sub(limit - room) } else { 0 }));
+    let after = if made.is_some() { left.saturating_sub(limit - room) } else { 0 };
+    MEASURED_ART_LEFT.set(Some(after.max(usize::from(first))));
     match made {
         Some((art, _)) => Some(art),
         None => first.then(expand),
@@ -2010,7 +2026,8 @@ fn steps_pass_keys(n: &Node) -> bool {
 /// adds twice as much to art that an envelope makes twice as wide, and so does a zoom Radial Blur.
 /// Without effects inside it, the renderer keeps the quick bounds without evaluating the copies or
 /// steps; `n`'s own effects run on the placed whole and are measured by the caller. `None` too past
-/// [`MAX_MEASURED_ART`] in a measure of what is drawn. Culling outside such a measure has no limit.
+/// [`MAX_MEASURED_ART`] in a measure of what is drawn or of clips that draw whole
+/// ([`whole_clip_bounds`]). Culling outside such a measure has no limit.
 fn placed_effect_bounds(symbols: &SymbolBoxes, n: &Node, measure: &dyn Fn(&Node) -> Option<Rect>) -> Option<Rect> {
     // With Distorted on, the boundary's geometry effects run on the copies as one group, clipped
     // or not, so they can move the copies past the boundary.
@@ -4140,6 +4157,43 @@ mod tests {
 
         // A measure with none around it ends its count.
         assert_eq!(blend_steps_reach(&symbols, &grid, TypeArt::Live), whole);
+        assert!(MEASURED_ART_LEFT.get().is_none());
+    }
+
+    /// The copies measured for the clips that Outline view draws whole take from one count, through the
+    /// repeats inside one another in flipped grids. Past it, the box still holds all that is drawn.
+    #[test]
+    fn whole_clips_in_flipped_grids_share_one_count_of_measured_objects() {
+        let doc = Document::new(600.0, 200.0);
+        let symbols = doc.symbol_boxes();
+        let flipped = |art: Node| {
+            let mut grid = in_grid(art);
+            let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Grid { rows, cols, flip_cols, .. }, .. }) = &mut grid.kind else {
+                panic!("a grid")
+            };
+            (*rows, *cols, *flip_cols) = (2, 2, true);
+            grid
+        };
+        let radial = RepeatSpec::radial(vec![Arc::new(outlined_layer_with_far_square())], 8, Some(200.0));
+        let nested = flipped(flipped(Node::new(NodeId(95), NodeKind::Repeat(radial))));
+        let _outline = crate::placed_document::LayerMode { options: true, outline: true, images: false }.enter();
+        let within = |limit: usize| {
+            MEASURED_ART_LEFT.set(Some(limit));
+            let whole = whole_clip_bounds(&symbols, &nested, &|c| cull_bounds(&symbols, c)).expect("the clip draws whole");
+            let left = MEASURED_ART_LEFT.take().expect("the measure around this one keeps the count");
+            (whole, limit - left)
+        };
+        let (whole, made) = within(MAX_MEASURED_ART);
+        assert!(made > 4 * 4 * 8, "16 radial repeats of 8 copies make {made} objects");
+        assert_eq!(within(made + 1), (whole, made), "a count with room for all of it gives the same box");
+        for limit in [made / 2, 1, 0] {
+            let (estimate, taken) = within(limit);
+            assert_eq!(taken, limit, "the measure stops at the limit");
+            assert!(estimate.contains_rect(whole), "{estimate:?} with room for {limit} objects, {whole:?} with all of them");
+        }
+
+        // Culling, with no measure around it, shares one count as well and ends it.
+        assert!(cull_bounds(&symbols, &nested).unwrap().contains_rect(whole));
         assert!(MEASURED_ART_LEFT.get().is_none());
     }
 
