@@ -445,6 +445,34 @@ fn the_display_category_and_the_display_preferences_are_translated_apart() {
     assert_ne!(words.get(category), crate::i18n::tr(ja, category.english));
 }
 
+/// "Variable" is a kind of font in the panel and the font pickers and a value that changes per data set in the Variables
+/// dialogs, so the panel and the pickers share a translation that is not the dialogs'.
+#[test]
+fn variable_fonts_and_data_variables_are_translated_apart() {
+    use craft::font_manager::{FontsBrowseWords, picker::FontPickerWords};
+    use craft::i18n::{WordSet as _, Words};
+    let ja = crate::i18n::tests::lang("ja");
+    let words = Words::from_i18n(crate::i18n::shared(), ja);
+    let panel = FontsBrowseWords::word("fontsBrowse.variable").expect("the panel's mark");
+    let picker = FontPickerWords::word("fontPicker.formatVariable").expect("the pickers' format");
+    assert_ne!(words.get(panel), panel.english, "the mark has a Japanese name");
+    assert_eq!(words.get(panel), words.get(picker));
+    assert_ne!(words.get(panel), crate::i18n::tr(ja, panel.english));
+}
+
+/// Font Studio, the composite fonts and the font menu label a sample with the word the panel's cards use. In Swedish the
+/// verb "to sample" is another word.
+#[test]
+fn the_sample_label_is_the_same_word_across_the_font_windows() {
+    use craft::font_manager::FontsBrowseWords;
+    use craft::i18n::{WordSet as _, Words};
+    let sv = crate::i18n::tests::lang("sv");
+    let words = Words::from_i18n(crate::i18n::shared(), sv);
+    let card = FontsBrowseWords::word("fontsBrowse.cardSample").expect("the cards' sample");
+    assert_ne!(words.get(card), card.english, "the sample has a Swedish name");
+    assert_eq!(words.get(card), crate::i18n::tr(sv, card.english));
+}
+
 /// The text of an empty Installed tab names the Browse tab with the name the tab shows.
 #[test]
 fn the_empty_installed_tab_names_the_browse_tab_as_it_is_shown() {

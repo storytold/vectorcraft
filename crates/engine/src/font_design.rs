@@ -1,11 +1,61 @@
 use craft_geom::{BezPath, Rect};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 pub struct Letters {
     pub(crate) plan: crate::font_opentype::Plan,
     pub(crate) baseline: i16,
     pub(crate) glyphs: BTreeMap<char, (BezPath, u16)>,
     pub(crate) named_glyphs: BTreeMap<String, (BezPath, u16)>,
     pub(crate) fitted_offsets: BTreeMap<char, f64>,
+    /// The glyphs a preview fills in; `None` for a font to export, which needs every glyph drawn.
+    pub(crate) stand_ins: Option<StandIns>,
+}
+
+/// The mapped glyphs of a preview that are not drawn yet. Each has an outline that takes the place of the drawing.
+#[derive(Default)]
+pub(crate) struct StandIns {
+    pub(crate) characters: BTreeSet<char>,
+    pub(crate) named: BTreeSet<String>,
+}
+
+impl Letters {
+    /// The mapped characters that are drawn, or built from drawn ones, in the order of their code points.
+    pub fn drawn(&self) -> impl Iterator<Item = char> + '_ {
+        self.glyphs.keys().copied().filter(|&ch| !self.stands_in(ch))
+    }
+
+    /// Whether a preview fills in the glyph of `ch`, because it is mapped and not drawn yet.
+    pub(crate) fn stands_in(&self, ch: char) -> bool {
+        self.stand_ins.as_ref().is_some_and(|stand_ins| stand_ins.characters.contains(&ch))
+    }
+
+    /// The names of the glyphs without a character that a preview fills in.
+    pub fn undrawn_names(&self) -> impl Iterator<Item = &str> {
+        self.stand_ins.iter().flat_map(|stand_ins| &stand_ins.named).map(String::as_str)
+    }
+
+    /// The glyphs of the compiled font that take the place of missing ones, the font's own box for them included.
+    pub(crate) fn stand_in_glyphs(&self) -> BTreeSet<u16> {
+        let Some(stand_ins) = &self.stand_ins else { return BTreeSet::new() };
+        // [`compile`] numbers the box and the space first, then the characters, then the named glyphs.
+        let characters = self.glyphs.keys().map(|ch| stand_ins.characters.contains(ch));
+        let named = self.named_glyphs.keys().map(|name| stand_ins.named.contains(name));
+        let missing = [true, false].into_iter().chain(characters).chain(named);
+        (0..=u16::MAX).zip(missing).filter_map(|(glyph, missing)| missing.then_some(glyph)).collect()
+    }
+}
+
+/// Why a font cannot be exported while the artboard of the glyph `name` has no filled shape.
+pub(crate) fn empty_glyph(name: impl std::fmt::Display) -> String {
+    format!("{EMPTY_GLYPH_START}{name}{EMPTY_GLYPH_END}")
+}
+
+const EMPTY_GLYPH_START: &str = "The artboard for ";
+const EMPTY_GLYPH_END: &str = " has no filled shape. Draw a closed path with a fill on it.";
+
+/// What the font error `error` is about: the glyph named in its sentence, or the detail on its second line.
+pub fn error_subject(error: &str) -> Option<&str> {
+    let empty = error.strip_prefix(EMPTY_GLYPH_START).and_then(|rest| rest.strip_suffix(EMPTY_GLYPH_END));
+    empty.or_else(|| error.split_once('\n').map(|(_, detail)| detail))
 }
 
 impl std::ops::Deref for Letters {
@@ -18,7 +68,14 @@ impl std::ops::Deref for Letters {
 #[cfg(test)]
 impl<const N: usize> From<[(char, (BezPath, u16)); N]> for Letters {
     fn from(entries: [(char, (BezPath, u16)); N]) -> Self {
-        Self { baseline: 800, glyphs: entries.into(), named_glyphs: BTreeMap::new(), plan: Default::default(), fitted_offsets: BTreeMap::new() }
+        Self {
+            baseline: 800,
+            glyphs: entries.into(),
+            named_glyphs: BTreeMap::new(),
+            plan: Default::default(),
+            fitted_offsets: BTreeMap::new(),
+            stand_ins: None,
+        }
     }
 }
 

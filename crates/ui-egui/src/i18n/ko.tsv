@@ -2184,6 +2184,8 @@ antiAlias	Sharp	날카롭게
 @id	fontsPanel.display	제목용
 @id	fontPicker.scriptFilter	문자 체계
 @id	fontPicker.classScript	필기체
+@id	fontsBrowse.variable	가변
+@id	fontPicker.formatVariable	가변
 	Search fonts	글꼴 검색
 	Search installed fonts	설치된 글꼴 검색
 	Selected text	선택한 텍스트

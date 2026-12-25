@@ -11,9 +11,10 @@ use vectorcraft_brush::PieceRoom;
 use vectorcraft_color::gradient::GradientGeom;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
 use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeKind, PatternDef, StrokeLayer, SymbolBoxes, TileType};
 
-use super::folds::{Fold, TileForm};
+use super::folds::{Fold, NestedForm, TileForm};
 use super::{MAX_NEST, Writer, Xy};
 use crate::ai_ops::{self, average, unit};
 use crate::gradient_key::gradient_key;
@@ -701,22 +702,24 @@ impl Writer<'_> {
 
     /// Can pattern `name` be written as a definition and painted with from here: the document has
     /// it, its tile ([`tile_holds_art`]) or one period of its tiling ([`Fold`]) can be the
-    /// definition's, and it isn't used in another pattern's tile or nested more than [`MAX_NEST`]
-    /// deep? A large canvas's symbol art uses the original document, whose same-name tiles can
-    /// differ from the reduced page's.
+    /// definition's, and it isn't used in another pattern's definition or nested more than
+    /// [`MAX_NEST`] deep? A definition shows all the patterns in its art, so in the tiles of others
+    /// it can't hold one that is nested past [`MAX_TILE_DEPTH`] there. A large canvas's symbol art
+    /// uses the original document, whose same-name tiles can differ from the reduced page's.
     pub(super) fn pattern_writable(&self, name: &str) -> bool {
         if !self.defining.is_empty() || self.nest >= MAX_NEST || (self.in_symbol && !self.symbols_live) {
             return false;
         }
-        if self.patterns.find(name).is_some() {
+        if self.pattern_depth == 0 && self.patterns.find(name).is_some() {
             return true;
         }
-        self.tile_form(name).is_some()
+        self.tile_form(name).is_some_and(|(_, levels)| self.pattern_depth == 0 || self.pattern_depth + levels <= MAX_TILE_DEPTH)
     }
 
-    /// What pattern `name`'s definition holds; `None` when neither its tile nor one period of its
-    /// tiling can be the definition's. Worked out once for each pattern.
-    fn tile_form(&self, name: &str) -> Option<TileForm> {
+    /// What pattern `name`'s definition holds and how deep its tiles nest ([`tile_levels`]); `None`
+    /// when neither its tile nor one period of its tiling can be the definition's. Worked out once
+    /// for each pattern.
+    fn tile_form(&self, name: &str) -> NestedForm {
         let mut checked = self.pattern_forms.borrow_mut();
         let forms = checked.entry(std::ptr::from_ref(self.doc)).or_default();
         if let Some(&form) = forms.get(name) {
@@ -724,7 +727,8 @@ impl Writer<'_> {
         }
         let form = self.doc.pattern(name).and_then(|def| {
             let tile = tile_holds_art(def, self.doc).then_some(TileForm::Tile);
-            tile.or_else(|| Fold::of(def, self.doc).map(|_| TileForm::Period))
+            let form = tile.or_else(|| Fold::of(def, self.doc).map(|_| TileForm::Period))?;
+            Some((form, tile_levels(self.doc, name)))
         });
         forms.insert(name.to_string(), form);
         form
@@ -758,7 +762,8 @@ impl Writer<'_> {
         // The tile's box is an object of the definition ([`Self::take_objects`]).
         let (before, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
         let Some(def) = doc.pattern(name) else { return false };
-        let fold = if self.tile_form(name) == Some(TileForm::Period) { Fold::of(def, doc) } else { None };
+        let period = self.tile_form(name).is_some_and(|(form, _)| form == TileForm::Period);
+        let fold = if period { Fold::of(def, doc) } else { None };
         // The anchors of the copies of its art in one period, which count as copies made.
         let repeated = fold.as_ref().and_then(|fold| fold.repeated_anchors(def));
         if repeated.is_some_and(|anchors| !self.take_made(anchors)) {
@@ -805,6 +810,8 @@ impl Writer<'_> {
         }
         self.line("n\n%_/ArtDictionary :\n%_1 /Bool (AIPattern_Editor_Backing_Tile_Rect) ,\n%_;\n%_");
         self.nest += 1;
+        // The definition serves every use, so it is written as one on the page.
+        let pattern_depth = std::mem::replace(&mut self.pattern_depth, 1);
         self.hidden += 1;
         // The tile's effects are its own, not those of a drawn look that first uses it, and it isn't a
         // copy, whatever copy of art first uses it. One period that repeats the art holds copies of it.
@@ -818,6 +825,7 @@ impl Writer<'_> {
         (self.in_look, self.copied) = used_in;
         self.on_path.rebound = rebound;
         self.hidden -= 1;
+        self.pattern_depth = pattern_depth;
         self.nest -= 1;
         let art;
         (
@@ -1025,6 +1033,82 @@ fn placement(geom: &GradientGeom, radial: bool, path: &BezPath, canvas: Affine) 
     let focal = if off.hypot() > 1e-9 { ((-off.y).atan2(off.x).to_degrees(), off.hypot()) } else { (0.0, 0.0) };
     let bg = [(c.x - b.center().x) / b.width(), (c.y - b.center().y) / b.height(), 0.0, 1.0 / unit];
     Placement { bg, transform: m, focal }
+}
+
+/// How deep the tiles of pattern `name` of `doc` and those of the patterns in its art nest, the
+/// symbols, brushes and placed documents its art uses included: at most one past
+/// [`MAX_TILE_DEPTH`], also for a pattern that holds itself.
+pub(super) fn tile_levels(doc: &Document, name: &str) -> u32 {
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    enum Used {
+        Pattern(String),
+        Symbol(String),
+        Brush(String),
+    }
+    fn paint(p: &Paint, used: &mut Vec<Used>) {
+        if let Paint::Pattern { pattern, .. } = p {
+            used.push(Used::Pattern(pattern.clone()));
+        }
+    }
+    fn items(items: &[AppearanceItem], used: &mut Vec<Used>) {
+        for i in items {
+            paint(i.paint(), used);
+            if let AppearanceItem::Stroke(StrokeLayer { brush: Some(brush), .. }) = i {
+                used.push(Used::Brush(brush.clone()));
+            }
+        }
+    }
+    fn uses(doc: &Document, art: &Node, used: &mut Vec<Used>) {
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+            items(&n.appearance.items, used);
+            match &n.kind {
+                NodeKind::Text(t) => {
+                    items(t.type_path_paint.as_deref().map_or(&[][..], |a| a.items.as_slice()), used);
+                    for r in &t.runs {
+                        paint(&r.style.fill, used);
+                        paint(&r.style.stroke, used);
+                        used.extend(r.inline.as_ref().map(|art| Used::Symbol(art.symbol.clone())));
+                    }
+                }
+                NodeKind::SymbolInstance { symbol, .. } => {
+                    used.push(Used::Symbol(symbol.clone()));
+                    // The instance can paint its symbol's art with patterns of its own.
+                    for o in &n.extras().symbol_overrides {
+                        o.fill.iter().chain(&o.stroke).for_each(|p| paint(p, used));
+                    }
+                }
+                NodeKind::PlacedDocument(p) => p.art_in(n, Some(doc)).iter().for_each(|shown| uses(doc, shown, used)),
+                _ => {}
+            }
+        });
+    }
+    let brushes = OnceCell::new();
+    let mut levels = 0;
+    let mut seen = HashSet::new();
+    let mut todo = vec![(Used::Pattern(name.to_string()), 0)];
+    while let Some((next, mut depth)) = todo.pop() {
+        if matches!(next, Used::Pattern(_)) {
+            depth += 1;
+            levels = levels.max(depth);
+            if depth > MAX_TILE_DEPTH {
+                return depth;
+            }
+        }
+        if !seen.insert((next.clone(), depth)) {
+            continue;
+        }
+        let mut used = vec![];
+        match &next {
+            Used::Pattern(name) => doc.pattern(name).into_iter().flat_map(|d| &d.art).for_each(|a| uses(doc, a, &mut used)),
+            Used::Symbol(name) => doc.symbols.iter().filter(|s| &s.name == name).for_each(|s| uses(doc, &s.art, &mut used)),
+            Used::Brush(name) => {
+                let brushes: &Vec<vectorcraft_brush::Brush> = brushes.get_or_init(|| vectorcraft_brush::library(doc));
+                brushes.iter().filter(|b| &b.name == name).flat_map(|b| b.art()).for_each(|a| uses(doc, a, &mut used));
+            }
+        }
+        todo.extend(used.into_iter().map(|u| (u, depth)));
+    }
+    levels
 }
 
 /// The most objects of symbol and brush art, including opacity mask art, placed to see whether a pattern's art is within its tile.
@@ -1290,6 +1374,35 @@ mod tests {
             defs.push(PatternOut { name: name.into(), written: name.into(), text: String::new(), height: 10.0, used: false });
         }
         assert_eq!((defs.find("Dots"), defs.find("Checks"), defs.find("Stripes")), (Some(0), Some(1), None));
+    }
+
+    /// A tile that shows a placed document nests as deep as the patterns of that file take it.
+    #[test]
+    fn the_patterns_of_a_placed_document_count_toward_a_tiles_depth() {
+        use vectorcraft_doc::placed_document::{PlacedDocument, prime};
+        let mut file = Document::new(20.0, 20.0);
+        file.patterns.push(PatternDef::new("Inner", vec![Arc::new(dot())]));
+        let mut art = dot();
+        art.appearance = Appearance::basic(Paint::Pattern { pattern: "Inner".into(), xf: Affine::IDENTITY }, Paint::None, 0.0).into();
+        let placed = PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("tile.vectorcraft"),
+            key: "a tile's placed document".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 20.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = vectorcraft_doc::ImageBlob::new("application/json", vec![48]);
+        prime(&placed, blob.bytes.clone(), (file, art, Rect::new(0.0, 0.0, 20.0, 20.0)));
+        let mut doc = Document::new(100.0, 100.0);
+        doc.images.insert(placed.key.clone(), blob);
+        let shown = Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(placed)));
+        doc.patterns.push(PatternDef::new("Plain", vec![Arc::new(dot())]));
+        doc.patterns.push(PatternDef::new("Outer", vec![Arc::new(shown)]));
+        let doc = doc.with_placed_art();
+        assert_eq!((tile_levels(&doc, "Plain"), tile_levels(&doc, "Outer")), (1, 2));
     }
 
     /// A 2 × 2 square.
