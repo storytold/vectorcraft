@@ -1397,6 +1397,29 @@ fn images_of_art_with_many_anchors_are_placed_as_often_as_asked() {
     assert!(crate::try_whole_effects(|| crate::stage_maps(&nested, &[3], &geometry, 1)).is_ok());
 }
 
+/// In art that a placement turned, a Transform effect after many places of an image keeps the
+/// reference point it has in the file: a corner of the box of all the places, not of the box around
+/// the turned ones.
+#[test]
+fn a_reference_point_stays_for_the_many_places_of_a_turned_image() {
+    let side = (0..3000).map(|i| Point::new(10.0, 10.0 + 20.0 * f64::from(i) / 2999.0));
+    let corners = [Point::new(30.0, 30.0), Point::new(30.0, 10.0)];
+    let turn = Affine::rotate(0.5);
+    let staged = PathData::single(SubPath::polyline(&side.chain(corners).collect::<Vec<_>>(), true)).transformed(turn);
+    let geometry = |fx: &[Effect]| apply_geometry_carrying(fx, &staged, staged.bounds().unwrap(), &GeomContext::default());
+    let [a, b, c, d, ..] = turn.as_coeffs();
+    let map = [a, b, c, d];
+    let copies = transform(json!({"moveH": 1, "copies": 1000, "moveMap": map}));
+    let grow = transform(json!({"scaleH": 200, "scaleV": 200, "reference": 0, "referenceMap": map}));
+    assert!(staged.anchor_count() * 1001 > crate::distort::MAX_COPY_ANCHORS);
+
+    let maps = crate::stage_maps(&[fx(crate::RASTERIZE, json!({})), copies, grow], &[1, 2], &geometry, 1).unwrap();
+    assert_eq!(maps.len(), 1001);
+    let corner = (turn * Point::new(10.0, 10.0)).to_vec2();
+    let grown = Affine::translate(corner) * Affine::scale(2.0) * Affine::translate(-corner);
+    assert!(same_map(maps[1000], grown), "{:?}, expected {grown:?}", maps[1000]);
+}
+
 /// Art too complex to resolve into one area for all its places is covered by its subpaths in each
 /// place, all one way round, and a subpath that is too complex on its own by its box. So is art whose
 /// area can't be verified. Nothing that is painted is left out.
@@ -2871,6 +2894,22 @@ fn the_shape_art_of_a_skipped_transform_keeps_its_shadows() {
     assert!(near(&shadows_in(&art), &[(10.0, 5.0), (1.0, 0.5)]), "{:?}", shadows_in(&art));
 }
 
+/// The same goes for a symbol instance, also with a Pathfinder effect listed first, which its art does
+/// not have.
+#[test]
+fn the_shape_art_of_an_instances_skipped_transform_keeps_its_shadow() {
+    let mut d = Document::new(800.0, 800.0);
+    d.symbols.push(Symbol { name: "Wavy".into(), art: Arc::new(path_node(35, wavy(30_000), vec![])), dynamic: false });
+    let hook = |c: &Node| crate::outline_object(Some(&d), c);
+    for first in [vec![], vec![fx("pathfinder.add", json!({}))]] {
+        let mut n = Node::new(NodeId(36), NodeKind::SymbolInstance { symbol: "Wavy".into(), xf: Affine::IDENTITY });
+        n.appearance.effects = [first, vec![shadow(10.0, 5.0, 4.0), thousandfold()]].concat();
+        let art = crate::shape_art(Some(&d), &n, Some(&hook)).unwrap();
+        assert!(near(&shadows_in(&art), &[(10.0, 5.0)]), "{:?}", shadows_in(&art));
+        assert!(!art.appearance.effects.iter().any(|e| e.id == "pathfinder.add"));
+    }
+}
+
 /// A path whose own Transform effect is left out past the budget, in a group whose geometry effect
 /// (a move, which leaves offsets as they are) runs after its members' own, is drawn with its shadow
 /// at its own offset; one within the budget scales the shadow with the path.
@@ -3797,6 +3836,261 @@ fn crop_marks_stay_around_objects_whose_copies_carry_no_effects() {
     }
 }
 
+/// The document's axes, for [`has_spaces`].
+const UPRIGHT: [f64; 4] = [1.0, 0.0, 0.0, 1.0];
+
+/// An SVG filter whose user space starts at (10, 10) and has 2 pt units.
+fn placed_filter() -> Effect {
+    let xml = r#"<filter id="Shift"><feOffset dx="3"/></filter>"#;
+    fx(crate::SVG_FILTER, json!({"name": "Shift", "xml": xml, "scale": 2.0, "origin": [10.0, 10.0]}))
+}
+
+/// Do the SVG filters under `art` have exactly the user spaces `want`: each one's `scale`, `origin`
+/// and `axes`, in the order [`filters_in`] lists them?
+fn has_spaces(art: &Node, want: &[(f64, [f64; 2], [f64; 4])]) -> bool {
+    let numbers = |v: &Value| -> Vec<f64> { v.as_array().into_iter().flatten().filter_map(Value::as_f64).collect() };
+    let same = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9);
+    let drawn = filters_in(art);
+    drawn.len() == want.len()
+        && drawn.iter().zip(want).all(|(e, (scale, origin, axes))| {
+            let stored = e.params.get("axes").map_or(UPRIGHT.to_vec(), numbers);
+            e.params["scale"].as_f64().is_some_and(|s| (s - scale).abs() < 1e-9) && same(&numbers(&e.params["origin"]), origin) && same(&stored, axes)
+        })
+}
+
+/// A Transform effect that makes copies gives each copy the SVG filter listed before it, its user
+/// space moved, turned, reflected and scaled with that copy, the last copy lowest: on a path drawn,
+/// expanded and baked, and on a group and a layer drawn and baked. The object keeps the filter as
+/// it is and paints none around the copies. With Scale Strokes & Effects on, the filter is not
+/// scaled a second time.
+#[test]
+fn each_copy_of_a_transform_effect_carries_the_svg_filter_listed_before_it() {
+    let own = (2.0, [10.0, 10.0], UPRIGHT);
+    let cases = [
+        (json!({"moveH": 100, "copies": 2}), vec![(2.0, [210.0, 10.0], UPRIGHT), (2.0, [110.0, 10.0], UPRIGHT), own]),
+        // A turn of 90° counterclockwise on screen about (25, 25) takes the x axis upward.
+        (json!({"rotate": 90, "copies": 1}), vec![(2.0, [10.0, 40.0], [0.0, -1.0, 1.0, 0.0]), own]),
+        (json!({"reflectX": true, "moveH": 100, "copies": 1}), vec![(2.0, [140.0, 10.0], [-1.0, 0.0, 0.0, 1.0]), own]),
+        (json!({"scaleH": 200, "scaleV": 200, "moveH": 100, "copies": 1}), vec![(4.0, [95.0, -5.0], UPRIGHT), own]),
+        (json!({"scaleH": 200, "scaleV": 200, "moveH": 100, "copies": 1, "strokes": true}), vec![(4.0, [95.0, -5.0], UPRIGHT), own]),
+        (json!({"scaleH": 200, "scaleV": 50, "copies": 1}), vec![(2.0, [-5.0, 17.5], [2.0, 0.0, 0.0, 0.5]), own]),
+    ];
+    for (params, want) in cases {
+        let effects = || vec![placed_filter(), transform(params.clone())];
+        let path = square(301, effects());
+        let holders = [group(302, vec![square(303, vec![])], effects()), layer(304, vec![square(305, vec![])], effects())];
+        for n in std::iter::once(&path).chain(&holders) {
+            assert!(crate::outer_effects(n).iter().all(|e| e.id != crate::SVG_FILTER), "{params}: {:?}", n.id);
+        }
+        let mut arts = vec![
+            ("path drawn", crate::reshape(None, &path, None).unwrap()),
+            ("path expanded", expand_outlined(None, &path, None).unwrap()),
+            ("path baked", baked(path)),
+        ];
+        for (how, n) in ["group", "layer"].into_iter().zip(holders) {
+            arts.push((how, crate::evaluate_container(None, &n).unwrap()));
+            arts.push((how, baked(n)));
+        }
+        for (how, art) in arts {
+            assert!(has_spaces(&art, &want), "{params}: {how} {:?}", filters_in(&art));
+        }
+    }
+}
+
+/// An SVG filter and Crop Marks listed before a Transform effect that makes copies both go to each
+/// copy, in either order: the filter's user space is mapped with the copy beside its marks, on a
+/// path and on a group, drawn and baked, also when a later Transform effect copies those copies. A
+/// color adjustment beside them does not keep them off the copies.
+#[test]
+fn each_copy_carries_the_svg_filter_beside_its_crop_marks() {
+    let scaled = || vec![transform(json!({"scaleH": 200, "scaleV": 200, "moveH": 100, "copies": 1}))];
+    let twice = || vec![transform(json!({"moveH": 100, "copies": 1})), transform(json!({"rotate": 90, "copies": 1}))];
+    let square_at = |x: f64, y: f64| framed(Rect::new(x, y, x + 50.0, y + 50.0), 1.0);
+    let turned = [0.0, -1.0, 1.0, 0.0];
+    let own = (2.0, [10.0, 10.0], UPRIGHT);
+    let cases = [
+        (scaled(), vec![framed(Rect::new(75.0, -25.0, 175.0, 75.0), 2.0), square_at(0.0, 0.0)], vec![(4.0, [95.0, -5.0], UPRIGHT), own]),
+        // The turn is about the center of the first two placements, (75, 25).
+        (
+            twice(),
+            vec![square_at(50.0, -50.0), square_at(50.0, 50.0), square_at(100.0, 0.0), square_at(0.0, 0.0)],
+            vec![(2.0, [60.0, -10.0], turned), (2.0, [60.0, 90.0], turned), (2.0, [110.0, 10.0], UPRIGHT), own],
+        ),
+    ];
+    for (copies, frames, spaces) in cases {
+        for before in [vec![crop_marks(), placed_filter()], vec![placed_filter(), crop_marks()]] {
+            let effects = [before, copies.clone()].concat();
+            for (kind, n) in [("path", square(306, effects.clone())), ("group", group(307, vec![square(308, vec![])], effects))] {
+                assert!(!crate::has_outer_crop_marks(&n), "{kind}");
+                for (how, art) in [("drawn", evaluated(&n)), ("baked", baked(n.clone()))] {
+                    let marks = marks_in(&art);
+                    assert!(rects_near(&marks, &frames), "{kind} {how}: {marks:?}, not {frames:?}");
+                    assert!(has_spaces(&art, &spaces), "{kind} {how}: {:?}", filters_in(&art));
+                }
+            }
+        }
+    }
+    let hue = fx("adjust.hueSaturation", json!({"hue": 120}));
+    let effects = [vec![crop_marks(), hue, placed_filter()], scaled()].concat();
+    for n in [square(309, effects.clone()), group(310, vec![square(311, vec![])], effects)] {
+        assert_eq!(crate::outer_effects(&n), scaled(), "{:?}", n.id);
+    }
+}
+
+/// An SVG filter listed after a Transform effect that makes copies paints once around all of them,
+/// and one listed before it, with the shadow beside it, on each copy. A Transform effect that makes
+/// no copies, or has Transform Objects off, leaves the filter on the object as it is.
+#[test]
+fn an_svg_filter_after_a_copying_transform_paints_once_around_the_copies() {
+    let list = || vec![placed_filter(), shadow(10.0, 0.0, 0.0), transform(json!({"moveH": 100, "copies": 1})), placed_filter()];
+    let own = (2.0, [10.0, 10.0], UPRIGHT);
+    let want = [own, (2.0, [110.0, 10.0], UPRIGHT), own];
+    let (path, holder) = (square(311, list()), group(312, vec![square(313, vec![])], list()));
+    for (n, art) in [(&path, crate::reshape(None, &path, None).unwrap()), (&holder, crate::evaluate_container(None, &holder).unwrap())] {
+        assert_eq!(crate::outer_effects(n).len(), 2, "{:?}", n.id);
+        assert_eq!(art.appearance.effects, vec![placed_filter()], "{:?}", n.id);
+        assert!(has_spaces(&art, &want), "{:?}: {:?}", n.id, filters_in(&art));
+        assert!(near(&shadows_in(&art), &[(10.0, 0.0), (10.0, 0.0)]), "{:?}: {:?}", n.id, shadows_in(&art));
+    }
+    for params in [json!({"rotate": 90}), json!({"rotate": 90, "copies": 1, "objects": false})] {
+        let effects = || vec![placed_filter(), transform(params.clone())];
+        for n in [square(314, effects()), group(315, vec![square(316, vec![])], effects())] {
+            assert_eq!(crate::outer_effects(&n).len(), 2, "{params}: {:?}", n.id);
+        }
+    }
+}
+
+/// A hidden SVG filter beside a shadow that the copies carry is mapped with each copy too, on a
+/// path and on a group, so it draws with its copy once shown.
+#[test]
+fn a_hidden_svg_filter_follows_the_copies_that_carry_a_shadow() {
+    let hidden = Effect { visible: false, ..placed_filter() };
+    let effects = || vec![hidden.clone(), shadow(10.0, 0.0, 0.0), transform(json!({"scaleH": 200, "scaleV": 200, "moveH": 100, "copies": 1}))];
+    // The copy scales about the center of the square and its shadow, (30, 25).
+    let want = [(4.0, [90.0, -5.0], UPRIGHT), (2.0, [10.0, 10.0], UPRIGHT)];
+    let path = crate::reshape(None, &square(317, effects()), None).unwrap();
+    let holder = crate::evaluate_container(None, &group(318, vec![square(319, vec![])], effects())).unwrap();
+    for (how, art) in [("path", path), ("group", holder)] {
+        assert!(has_spaces(&art, &want), "{how}: {:?}", filters_in(&art));
+        assert!(filters_in(&art).iter().all(|e| !e.visible), "{how}");
+    }
+}
+
+/// An SVG filter effect left without a filter to draw, as when its filter was deleted from the
+/// document, paints nothing, so it alone does not split the copies: they stay under the object's
+/// own effects. Beside a shadow, the copies carry both.
+#[test]
+fn an_svg_filter_without_a_filter_to_draw_does_not_split_the_copies() {
+    let empty = fx(crate::SVG_FILTER, json!({"name": "Gone", "xml": "", "scale": 2.0, "origin": [10.0, 10.0]}));
+    let copies = || transform(json!({"moveH": 100, "copies": 1}));
+    let holders = |id: u64, effects: Vec<Effect>| [square(id, effects.clone()), group(id + 1, vec![square(id + 2, vec![])], effects)];
+    for n in holders(341, vec![empty.clone(), copies()]) {
+        assert_eq!(crate::outer_effects(&n).len(), 2, "{:?}", n.id);
+    }
+    for n in holders(344, vec![empty, shadow(10.0, 0.0, 0.0), copies()]) {
+        assert_eq!(crate::outer_effects(&n), [copies()], "{:?}", n.id);
+    }
+}
+
+/// Each copy of a compound shape, of a group with a Pathfinder effect listed on either side of the
+/// filter, and of a Shaper group carries the SVG filter listed before the Transform effect. With a
+/// fill of the Shaper group's own and a geometry effect after the copies, the group keeps it.
+#[test]
+fn each_copy_of_combined_members_carries_the_svg_filter_listed_before_the_transform() {
+    let copies = || transform(json!({"moveH": 100, "copies": 1}));
+    let add = || fx("pathfinder.add", json!({}));
+    let mut compound = group(350, overlapping(351), vec![placed_filter(), copies()]);
+    compound.extras_mut().compound_shape = true;
+    let cases = [
+        ("compound shape", compound),
+        ("Pathfinder first", group(350, overlapping(351), vec![add(), placed_filter(), copies()])),
+        ("Pathfinder between", group(350, overlapping(351), vec![placed_filter(), add(), copies()])),
+        ("Shaper group", shaper(360, vec![placed_filter(), copies()])),
+    ];
+    let want = [(2.0, [110.0, 10.0], UPRIGHT), (2.0, [10.0, 10.0], UPRIGHT)];
+    for (what, n) in cases {
+        assert!(crate::outer_effects(&n).iter().all(|e| e.id != crate::SVG_FILTER), "{what}");
+        let art = crate::evaluate_container(None, &n).unwrap();
+        assert!(has_spaces(&art, &want), "{what}: {:?}", filters_in(&art));
+    }
+    let mut kept = shaper(370, vec![placed_filter(), copies(), transform(json!({"rotate": 90}))]);
+    kept.appearance.items = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0).items;
+    assert_eq!(crate::outer_effects(&kept).len(), 3);
+}
+
+/// The SVG filters that the copies of an earlier copying Transform effect carry move and turn with
+/// each copy of a later one, on a path and on a group.
+#[test]
+fn a_later_copying_transform_maps_the_svg_filters_of_earlier_copies() {
+    let effects = || vec![placed_filter(), transform(json!({"moveH": 100, "copies": 1})), transform(json!({"rotate": 90, "copies": 1}))];
+    let turned = [0.0, -1.0, 1.0, 0.0];
+    // The turn is about the center of the first two placements, (75, 25).
+    let want = [(2.0, [60.0, -10.0], turned), (2.0, [60.0, 90.0], turned), (2.0, [110.0, 10.0], UPRIGHT), (2.0, [10.0, 10.0], UPRIGHT)];
+    let path = crate::reshape(None, &square(321, effects()), None).unwrap();
+    assert!(has_spaces(&path, &want), "path {:?}", filters_in(&path));
+    let holder = group(322, vec![square(323, vec![])], effects());
+    let art = crate::evaluate_container(None, &holder).unwrap();
+    assert!(has_spaces(&art, &want), "group {:?}", filters_in(&art));
+    let art = baked(holder);
+    assert!(has_spaces(&art, &want), "group baked {:?}", filters_in(&art));
+}
+
+/// The object's own Transform effect without copies, listed after the one that copies, leaves the
+/// SVG filters that the copies carry as they are, on a path and on a group, whatever its options.
+/// The Transform effect of a group that holds the object moves each copy's filter with the copy.
+#[test]
+fn a_later_transform_without_copies_moves_the_svg_filters_of_copies_only_from_an_outer_group() {
+    let copies = || transform(json!({"moveH": 100, "copies": 1}));
+    let spaces = |by: f64| [(2.0, [110.0 + by, 10.0], UPRIGHT), (2.0, [10.0 + by, 10.0], UPRIGHT)];
+    for options in [json!({}), json!({"strokes": true}), json!({"patterns": true}), json!({"strokes": true, "objects": false})] {
+        let mut params = json!({"scaleH": 200, "scaleV": 200, "moveH": 300});
+        params.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+        let effects = || vec![placed_filter(), copies(), transform(params.clone())];
+        let path = square(324, effects());
+        let holder = group(325, vec![square(326, vec![])], effects());
+        let arts = [
+            ("path drawn", crate::reshape(None, &path, None).unwrap()),
+            ("path expanded", expand_outlined(None, &path, None).unwrap()),
+            ("group", crate::evaluate_container(None, &holder).unwrap()),
+        ];
+        for (how, art) in arts {
+            assert!(has_spaces(&art, &spaces(0.0)), "{options}: {how} {:?}", filters_in(&art));
+        }
+    }
+    for option in ["strokes", "patterns"] {
+        let member = square(327, vec![placed_filter(), copies()]);
+        let outer = group(328, vec![member], vec![transform(json!({"moveH": 300, option: true}))]);
+        let art = crate::evaluate_container(None, &outer).unwrap();
+        assert!(has_spaces(&art, &spaces(300.0)), "outer group, {option}: {:?}", filters_in(&art));
+    }
+}
+
+/// Copies of an image, a symbol instance and type each carry the SVG filter listed before the
+/// Transform effect that makes them, also of an instance and type in perspective. Built without
+/// fonts, type lays out no glyphs and only the image and the instances are checked.
+#[test]
+fn each_copy_of_type_an_image_or_a_symbol_instance_carries_the_svg_filter_listed_before_it() {
+    let effects = || vec![placed_filter(), transform(json!({"moveH": 100, "copies": 1}))];
+    let (inst, symbol) = instance(331, effects());
+    let projected = in_perspective(inst.clone());
+    let mut objects =
+        vec![("image", image(332, effects()), None), ("instance in perspective", projected, Some(symbol.clone())), ("instance", inst, Some(symbol))];
+    if fonts() {
+        objects.push(("type", type_node(333, effects()), None));
+        objects.push(("type in perspective", in_perspective(type_node(334, effects())), None));
+    } else {
+        eprintln!("type skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+    }
+    let want = [(2.0, [110.0, 10.0], UPRIGHT), (2.0, [10.0, 10.0], UPRIGHT)];
+    for (kind, n, symbol) in objects {
+        assert!(crate::outer_effects(&n).iter().all(|e| e.id != crate::SVG_FILTER), "{kind}");
+        for (how, art) in [("drawn", crate::reshape(None, &n, symbol.as_ref())), ("expanded", expand_outlined(None, &n, symbol.as_ref()))] {
+            let art = art.unwrap_or_else(|| panic!("{kind}: {how}"));
+            assert!(has_spaces(&art, &want), "{kind}: {how} {:?}", filters_in(&art));
+        }
+    }
+}
+
 /// `n` with only its fill (or only a 4 pt blue stroke, with `stroke`), whose own effects are
 /// `effects`.
 fn one_row(mut n: Node, stroke: bool, effects: Vec<Effect>) -> Node {
@@ -4252,6 +4546,30 @@ fn a_groups_fill_shadow_turns_with_each_copy_beside_the_groups_other_effects() {
     }
 }
 
+/// Each copy of a group or layer carries the SVG filter listed before the Transform effect, its user
+/// space turned with the copy, beside the shadow of the object's own fill. A filter effect without a
+/// filter to draw does not keep the copies from carrying that shadow.
+#[test]
+fn a_groups_copies_carry_its_svg_filter_beside_its_fills_shadow() {
+    let turn = || transform(json!({"rotate": 90, "copies": 1}));
+    let holders = |filter: Effect| {
+        let effects = vec![filter, turn()];
+        [group(214, vec![square(215, vec![])], effects.clone()), layer(216, vec![square(217, vec![])], effects)]
+            .map(|n| with_row(n, false, vec![shadow(10.0, 0.0, 0.0)]))
+    };
+    for n in holders(placed_filter()) {
+        assert_eq!(crate::outer_effects(&n), [turn()], "{:?}", n.id);
+        let art = crate::evaluate_container(None, &n).unwrap();
+        assert!(has_spaces(&art, &[(2.0, [10.0, 40.0], [0.0, -1.0, 1.0, 0.0]), (2.0, [10.0, 10.0], UPRIGHT)]), "{:?}: {:?}", n.id, filters_in(&art));
+        assert!(near(&shadows_in(&art), &[(0.0, -10.0), (10.0, 0.0)]), "{:?}: {:?}", n.id, shadows_in(&art));
+    }
+    for n in holders(fx(crate::SVG_FILTER, json!({"name": "Gone", "xml": "", "scale": 2.0, "origin": [10.0, 10.0]}))) {
+        assert_eq!(crate::outer_effects(&n), [turn()], "{:?}", n.id);
+        let art = crate::evaluate_container(None, &n).unwrap();
+        assert!(near(&shadows_in(&art), &[(0.0, -10.0), (10.0, 0.0)]), "{:?}: {:?}", n.id, shadows_in(&art));
+    }
+}
+
 /// Each copy that the Transform effect of a compound shape, of a group with a Pathfinder effect
 /// listed before or after it, or of a Shaper group makes has the object's own fill, which carries its
 /// shadow turned with that copy: on the united shape, or on each of a Shaper group's two original
@@ -4328,9 +4646,9 @@ fn each_copy_of_type_an_image_or_a_symbol_instance_carries_its_fills_shadow() {
     }
 }
 
-/// The copies of an object's solids carry its shadow when a Transform effect listed after both the 3D
-/// effect and the shadow makes them, and the object's effects tell what its built solids do. Crop
-/// Marks stay around the object itself, so the copies have none.
+/// The copies of an object's solids carry its shadow or SVG filter when a Transform effect listed
+/// after both the 3D effect and the shadow or filter makes them, and the object's effects tell what
+/// its built solids do. Crop Marks stay around the object itself, so the copies have none.
 #[test]
 fn an_objects_effects_tell_whether_its_copied_solids_carry_its_shadow() {
     let solid = || fx("threeD.extrude", json!({"depth": 10, "rotationX": 0, "rotationY": 0, "rotationZ": 0}));
@@ -4350,6 +4668,8 @@ fn an_objects_effects_tell_whether_its_copied_solids_carry_its_shadow() {
         ("the shadow after the copies", vec![solid(), copied(), cast()], false),
         ("the solid after the copies", vec![cast(), copied(), solid()], false),
         ("no copies", vec![solid(), cast(), moved], false),
+        ("an SVG filter after the solid", vec![solid(), placed_filter(), copied()], true),
+        ("an SVG filter before the solid", vec![placed_filter(), solid(), copied()], true),
         ("an image before the copies", vec![solid(), cast(), image, copied()], false),
         ("no solid", vec![cast(), copied()], false),
     ] {

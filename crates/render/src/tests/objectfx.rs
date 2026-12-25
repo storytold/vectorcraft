@@ -1983,6 +1983,38 @@ fn each_copy_of_a_transform_effect_draws_its_own_shadow() {
     assert!(b.x1 >= 70.0 - 1e-9, "{b:?}");
 }
 
+/// Each copy of a path's or group's Transform effect draws the SVG filter listed before the effect
+/// in its own place: a filter that casts a green shadow 20 pt to the right of the red square
+/// (10..30) casts it 40 pt to the right of a copy scaled 200 % (0..40 across, 60..100 down), and
+/// 20 pt above a copy turned 90° counterclockwise (10..30 across, 70..90 down).
+#[test]
+fn each_copy_of_a_transform_effect_draws_its_own_svg_filter() {
+    let xml = r##"<filter id="Cast" x="0" y="0" width="3" height="1" color-interpolation-filters="sRGB"><feFlood flood-color="#00ff00"/><feComposite in2="SourceGraphic" operator="in"/><feOffset dx="20"/><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter>"##;
+    let scaled = json!({"scaleH": 200, "scaleV": 200, "moveV": 60, "copies": 1});
+    let turned = json!({"rotate": 90, "moveV": 60, "copies": 1});
+    let is = |p: [u8; 4], want: [u8; 4]| p.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 4);
+    let (red, green, white) = ([255, 0, 0, 255], [0, 255, 0, 255], [255, 255, 255, 255]);
+    for (params, at, clear) in [(scaled, (70, 80), (85, 80)), (turned, (20, 60), (40, 80))] {
+        for grouped in [false, true] {
+            let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+            let mut n = Node::path(NodeId(0), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), look);
+            let mut d = Document::new(100.0, 100.0);
+            if grouped {
+                n.id = d.alloc_id();
+                n = Node::group(NodeId(0), vec![Arc::new(n)]);
+            }
+            n.appearance.effects = vec![fx("svg.filter", json!({"xml": xml})), fx("distort.transform", params.clone())];
+            let img = render(&doc_with(d, n));
+            let what = format!("{params}, grouped {grouped}");
+            assert!(is(img.pixel(20, 20), red), "{what}: the square {:?}", img.pixel(20, 20));
+            assert!(is(img.pixel(45, 20), green), "{what}: the square's shadow {:?}", img.pixel(45, 20));
+            assert!(is(img.pixel(20, 80), red), "{what}: the copy {:?}", img.pixel(20, 80));
+            assert!(is(img.pixel(at.0, at.1), green), "{what}: the copy's shadow {:?}", img.pixel(at.0, at.1));
+            assert!(is(img.pixel(clear.0, clear.1), white), "{what}: beside the copy {:?}", img.pixel(clear.0, clear.1));
+        }
+    }
+}
+
 /// Each copy of a fill's own Transform effect, and each copy of its object's Transform effect,
 /// draws the fill's drop shadow under itself, scaled with it: as for the object's own shadow
 /// above, the copy's green shadow is 40 pt to its right. The fill's own Transform effect scales

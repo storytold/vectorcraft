@@ -174,6 +174,28 @@ fn an_importer_adds_a_read_only_format_while_it_is_installed() {
     assert!(s.documents().is_empty());
 }
 
+/// The new document an importer's objects go into has no symbols, so a 3D effect with a graphic is
+/// refused and nothing opens, also when the active document has a symbol of that name. Without the
+/// graphic the object opens with its 3D effect.
+#[test]
+fn an_imported_3d_effect_cannot_name_a_symbol() {
+    let mut s = Session::new();
+    echo(&mut s, "test.graphics", r#"["tsgr"]"#);
+    s.execute("file.new", &json!({"width": 300, "height": 300})).unwrap();
+    let mark = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 10, "height": 10})).unwrap();
+    s.execute("threeD.addGraphic", &json!({"name": "Mark", "ids": [mark["id"]]})).unwrap();
+    let before = state(&mut s);
+    let mut file: Value = serde_json::from_str(RECT).unwrap();
+    file["objects"][0]["effects"] = json!([{"id": "threeD.extrude", "params": {"graphics": [{"symbol": "Mark"}]}}]);
+    let e = open(&mut s, "Solid.tsgr", file.to_string().as_bytes(), json!({})).unwrap_err().to_string();
+    assert!(e.contains("objects[0].effects") && e.contains("no symbol named `Mark`"), "{e}");
+    assert_eq!(state(&mut s), before);
+    file["objects"][0]["effects"] = json!([{"id": "threeD.extrude"}]);
+    open(&mut s, "Solid.tsgr", file.to_string().as_bytes(), json!({})).unwrap();
+    let layer = &s.doc().unwrap().doc.layers[0];
+    assert_eq!(layer.children().unwrap()[0].appearance.effects[0].id, "threeD.extrude");
+}
+
 /// A file of an extension only the importer lists opens as a new document of editable art, its
 /// artboard the art's bounds, with the importer's warnings; Save then asks for a name.
 #[test]
