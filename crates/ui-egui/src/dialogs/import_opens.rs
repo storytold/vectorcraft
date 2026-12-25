@@ -1,7 +1,8 @@
 //! The import options File › Open asks for before some files open: Import PDF, DXF Import Options,
 //! Text Import Options and PSD Import Options. Each dialog has one key, and opening it again replaces
 //! the one shown with the file it asks about, so a file that comes while one of them is open waits
-//! until it closes.
+//! until it closes. A DWG drawing converted off the UI thread asks after the files that wait here
+//! when its conversion ends ([`crate::opening::poll`]).
 
 use craft::ui::dialog::DialogId;
 use serde_json::Value;
@@ -9,6 +10,7 @@ use vectorcraft_engine::cmd::fileio;
 use vectorcraft_engine::file_access::ScopeHandle;
 
 use super::{dxf_import, host, import_pdf, psd_import, text_import};
+use crate::graphics::context_tag;
 use crate::{VectorcraftApp, file_asks, io};
 
 /// The dialogs that ask for import options.
@@ -62,6 +64,9 @@ struct Waiting {
 #[derive(Debug)]
 struct Asked {
     path: String,
+    /// The egui context whose dialog host shows the dialog ([`context_tag`]): each host numbers its
+    /// openings from the start.
+    context: u64,
     dialog: DialogId,
     serial: u64,
 }
@@ -119,7 +124,8 @@ pub(crate) fn open_next(app: &mut VectorcraftApp) {
 /// dialog asks about.
 pub(crate) fn waits_for(app: &VectorcraftApp, same: impl Fn(&str) -> bool) -> bool {
     let opens = &app.import_opens;
-    let open = |a: &&Asked| app.dialogs().is_some_and(|d| d.with(|h| h.open_serial(a.dialog)) == Some(a.serial));
+    let context = app.ui_ctx.as_ref().map(context_tag);
+    let open = |a: &&Asked| context == Some(a.context) && app.dialogs().is_some_and(|d| d.with(|h| h.open_serial(a.dialog)) == Some(a.serial));
     let asked = opens.asked.iter().filter(open).map(|a| a.path.as_str());
     opens.waiting.iter().filter_map(|w| w.path.as_deref()).chain(asked).any(same)
 }
@@ -128,7 +134,7 @@ pub(crate) fn waits_for(app: &VectorcraftApp, same: impl Fn(&str) -> bool) -> bo
 pub(super) fn note_asked(app: &mut VectorcraftApp, path: Option<&str>) {
     let asked = host::top_dialog(app).and_then(|dialog| {
         let serial = app.dialogs()?.with(|h| h.open_serial(dialog))?;
-        Some(Asked { path: path?.to_string(), dialog, serial })
+        Some(Asked { path: path?.to_string(), context: context_tag(app.ui_ctx.as_ref()?), dialog, serial })
     });
     app.import_opens.asked = asked;
 }
@@ -272,6 +278,34 @@ mod tests {
         assert!(!asking(&app));
         io::open_path(&mut app, "/art/two.pdf").unwrap();
         assert!(asking(&app), "a canceled file can be opened again");
+    }
+
+    /// The dialogs of a new graphics context are numbered from the start, so one of them can have the
+    /// number of the dialog that asked about a file before.
+    #[test]
+    fn a_path_asked_about_in_an_old_graphics_context_can_be_opened_again() {
+        let mut app = dialog::app();
+        let bytes = pages(&[100.0, 200.0]);
+        let placed = vectorcraft_format::base64_encode(&bytes);
+        app.services.read = Some(Box::new(move |_: &str| Ok(bytes.clone())));
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        io::open_path(&mut app, "/art/one.pdf").unwrap();
+        let shown = |app: &VectorcraftApp| {
+            let dialog = host::top_dialog(app).expect("a dialog is open");
+            (dialog, app.dialogs().unwrap().with(|h| h.open_serial(dialog)))
+        };
+        let before = shown(&app);
+        app.adopt_context(&crate::testing::ui_context());
+        app.run("file.place", json!({"name": "placed.pdf", "dataBase64": placed})).unwrap();
+        assert_eq!(shown(&app), before, "the new dialog has the old one's number");
+        for _ in 0..2 {
+            io::open_path(&mut app, "/art/one.pdf").unwrap();
+        }
+        assert_eq!(app.import_opens.len(), 1, "the file waits for the place, once");
+        cancel(&mut app, import_pdf::KIND);
+        assert_eq!(dialog::fields(&app, import_pdf::KIND)["name"], "/art/one.pdf");
+        io::open_path(&mut app, "/art/one.pdf").unwrap();
+        assert!(app.import_opens.is_empty(), "its dialog is open");
     }
 
     /// Cancel Opening drops the files that wait and leaves the open dialog to its own answer.

@@ -467,7 +467,8 @@ pub fn poll(app: &mut VectorcraftApp) {
     if !drain_activations(app) {
         return;
     }
-    // A DWG drawing that has been converted asks for its import options.
+    // A DWG drawing that has been converted asks for its import options. `drain_activations` returned
+    // above while another file asks for its own or waits to, so no open dialog is replaced.
     let mut i = 0;
     while let Some(c) = app.opening.converting.get(i) {
         let r = match c.done.try_recv() {
@@ -549,9 +550,8 @@ pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
     json!({ "cancelled": cancelled.len() + placing.len() + unanswered })
 }
 
-/// Drops the files that have not asked for their import options yet: those that wait their turn
-/// ([`files_wait`]) and the DWG drawings being converted to open. Returns how many there were. The
-/// files being read still open, and the drawings being placed are still placed.
+/// Drops the files that wait ([`files_wait`]) and returns how many there were. The files being read
+/// still open, and the drawings being placed are still placed.
 pub(crate) fn cancel_unanswered(app: &mut VectorcraftApp) -> usize {
     let (opening, placing): (Vec<_>, Vec<_>) = std::mem::take(&mut app.opening.converting).into_iter().partition(Converting::opens);
     app.opening.converting = placing;
@@ -571,10 +571,11 @@ pub fn can_cancel(app: &VectorcraftApp) -> bool {
     !app.opening.pending.is_empty() || !app.opening.converting.is_empty() || files_wait(app)
 }
 
-/// Do files wait their turn: files picked together ([`queue`]), or files that ask for their import
-/// options once another one's dialog closes?
+/// Do files wait their turn: files picked together ([`queue`]), files that ask for their import
+/// options once another one's dialog closes, or DWG drawings being converted to open, which ask after
+/// that?
 pub(crate) fn files_wait(app: &VectorcraftApp) -> bool {
-    !app.opening.queued.is_empty() || !app.import_opens.is_empty()
+    !app.opening.queued.is_empty() || !app.import_opens.is_empty() || app.opening.converting.iter().any(Converting::opens)
 }
 
 /// The progress window's Continue in Background: the files go on being read, and the drawings

@@ -1395,11 +1395,40 @@ pub(super) mod tests {
             app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
             crate::place::run_for_user(&mut app, &json!({ "path": plan })).unwrap();
             crate::io::open_file(&mut app, &plan, true).unwrap();
+            assert!(crate::opening::files_wait(&app), "Import PDF shows Cancel Opening for the drawing being opened");
             assert_eq!(crate::opening::cancel_unanswered(&mut app), 1);
+            assert!(!crate::opening::files_wait(&app), "but not for the one being placed");
             let opens: Vec<bool> = app.opening.converting.iter().map(crate::opening::Converting::opens).collect();
             assert_eq!(opens, [false], "only the drawing being placed is left");
             finish_conversions(&mut app);
             assert_eq!(host::fields(&app, KIND)["mode"], "place");
+        });
+    }
+
+    /// A DWG drawing whose conversion ends while DXF Import Options asks about another file leaves
+    /// that dialog open, and asks after the files that wait for it.
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn a_converted_drawing_asks_after_the_files_that_wait() {
+        vectorcraft_engine::dwg::allow_in_process();
+        let (_dir, plan) = dwg_file("dxf-import-dwg-waits");
+        crate::opening::tests::with_threads(|| {
+            let mut app = host::app();
+            app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+            for path in ["/art/first.dxf", "/art/second.dxf"] {
+                io::open_bytes(&mut app, path, &drawing(), Some(path.to_string())).unwrap();
+            }
+            io::open_file(&mut app, &plan, true).unwrap();
+            finish_conversions(&mut app);
+            let asked = |app: &VectorcraftApp| app.dialogs().unwrap().with(|h| h.get::<DxfImportDialog>().and_then(|d| d.path.clone()));
+            for path in ["/art/first.dxf", "/art/second.dxf", plan.as_str()] {
+                assert_eq!(asked(&app).as_deref(), Some(path));
+                host::cancel(&app, KIND);
+                super::super::import_opens::open_next(&mut app);
+                crate::opening::poll(&mut app);
+            }
+            assert_eq!(asked(&app), None);
+            assert!(!crate::opening::files_wait(&app));
         });
     }
 
