@@ -43,6 +43,14 @@ use super::{Chars, Dest, Justify, MAX_RUNS, MAX_TABLE, Para, Reader, Script, tex
 /// units.
 const MAX_LEVEL_TEXT: usize = 1024;
 
+/// The control words of the `\pn` number formats that VectorCraft's lists don't have.
+#[rustfmt::skip]
+const OTHER_FORMATS: &[&str] = &[
+    "pncard", "pnord", "pnordt", "pnbidia", "pnbidib", "pnaiu", "pnaiud", "pnaiueo", "pnaiueod", "pnchosung", "pncnum", "pndbnum",
+    "pndbnumd", "pndbnumk", "pndbnuml", "pndbnumt", "pndecd", "pnganada", "pngbnum", "pngbnumd", "pngbnumk", "pngbnuml", "pniroha",
+    "pnirohad", "pnzodiac", "pnzodiacd", "pnzodiacl",
+];
+
 /// A part of a marker's text as the file writes it, before the marker's font is known: a byte and
 /// its code page, or a character.
 #[derive(Clone, Copy, Debug)]
@@ -192,6 +200,8 @@ struct Pn {
     /// The paragraph has no number, and the numbers go on after it (`\pnlvlcont`).
     skipped: bool,
     format: Option<Format>,
+    /// Where the control word of a format [`Format::Other`] is in [`OTHER_FORMATS`].
+    other: Option<usize>,
     start: Option<i32>,
     /// The texts before and after the number, or a bullet's text in the first; those that a
     /// paragraph takes from its section are shared, and [`FileLists::pns`] keeps none.
@@ -214,7 +224,21 @@ struct Pn {
 impl Pn {
     /// Are the numbers of `other` this list's?
     fn goes_on(&self, other: &Pn) -> bool {
-        (self.format, self.start, self.previous) == (other.format, other.start, other.previous) && self.text == other.text
+        let numbering = |pn: &Pn| {
+            let format = pn.effective_format();
+            (format, pn.other.filter(|_| format == Format::Other), pn.first_number(), pn.previous && pn.index > 0)
+        };
+        numbering(self) == numbering(other) && self.text == other.text
+    }
+
+    /// The format of its numbers, Arabic digits when the file gives none.
+    fn effective_format(&self) -> Format {
+        self.format.unwrap_or(Format::Number(NumberStyle::Arabic))
+    }
+
+    /// The number it starts at, 1 when the file gives none.
+    fn first_number(&self) -> u32 {
+        self.start.map_or(1, count_from)
     }
 
     /// The text of the list level this numbering is, as [`Level::text`] has it; `before` is the
@@ -231,8 +255,8 @@ impl Pn {
         let left = self.indent.filter(|_| self.hangs).map(f64::from);
         Level {
             index: self.index,
-            start: self.start.map_or(1, count_from),
-            format: self.format.unwrap_or(Format::Number(NumberStyle::Arabic)),
+            start: self.first_number(),
+            format: self.effective_format(),
             text,
             suffix: "\t",
             right: self.right,
@@ -586,9 +610,9 @@ impl Reader {
             "pnucrm" => pn.format = number(NumberStyle::UpperRoman),
             "pnlcltr" => pn.format = number(NumberStyle::LowerLetters),
             "pnlcrm" => pn.format = number(NumberStyle::LowerRoman),
-            "pncard" | "pnord" | "pnordt" | "pnbidia" | "pnbidib" | "pnaiu" | "pnaiud" | "pnaiueo" | "pnaiueod" | "pnchosung" | "pncnum"
-            | "pndbnum" | "pndbnumd" | "pndbnumk" | "pndbnuml" | "pndbnumt" | "pndecd" | "pnganada" | "pngbnum" | "pngbnumd" | "pngbnumk"
-            | "pngbnuml" | "pniroha" | "pnirohad" | "pnzodiac" | "pnzodiacd" | "pnzodiacl" => pn.format = Some(Format::Other),
+            _ if OTHER_FORMATS.contains(&w) => {
+                (pn.format, pn.other) = (Some(Format::Other), OTHER_FORMATS.iter().position(|f| *f == w));
+            }
             "pnstart" => pn.start = Some(v),
             "pnindent" => pn.indent = Some(v),
             "pnhang" => pn.hangs = on,
@@ -957,18 +981,22 @@ impl Reader {
         let text: String = if list.older || untold { drawn.iter().map(|(s, _)| s.as_str()).collect() } else { String::new() };
         let text = text.trim();
         if list.other && !text.is_empty() {
+            // The paragraph after it can have no text of its own, and goes on from this one's number.
+            self.lists.lists.count(list.num, list.level);
             return None;
         }
         // The text of a bullet is in the font's own codes, so only a missing one is told from it.
         let is_drawn = |m: &docx::Marker| text.is_empty() || if list.bullet { !m.text.is_empty() } else { m.text.trim() == text };
-        let marker = self.lists.lists.marker(list.num, list.level, font, &self.lists.font_names)?;
-        if is_drawn(&marker) {
-            return Some(marker);
+        let mut marker = self.lists.lists.marker(list.num, list.level, font, &self.lists.font_names)?;
+        if !is_drawn(&marker) {
+            if untold || list.bullet || !self.lists.lists.count_again(list.num, list.level, text) {
+                return None;
+            }
+            marker = self.lists.lists.marker(list.num, list.level, font, &self.lists.font_names).filter(is_drawn)?;
         }
-        if untold || list.bullet || !self.lists.lists.count_again(list.num, list.level, text) {
-            return None;
-        }
-        self.lists.lists.marker(list.num, list.level, font, &self.lists.font_names).filter(is_drawn)
+        // Where the text in the file is placed instead, nothing in it changed.
+        self.lists.lists.tell(marker.changed);
+        Some(marker)
     }
 
     /// Makes `pn` its level of list instance `num`, which starts again when the level was another.
@@ -1640,6 +1668,58 @@ mod tests {
         // A numbering that goes on after a paragraph without one.
         let body = [item(dec, "1."), item(dec, "2."), r"\pard plain\par ".into(), item(dec, "3."), item(dec, "4.")].concat();
         assert_eq!(shown(&read(&file(&[], "", &body)).0), ["1. x", "2. x", "- plain", "3. x", "4. x"]);
+    }
+
+    #[test]
+    fn an_older_text_sets_the_count_only_where_it_is_a_number_of_its_format() {
+        let texts = [(r"\pnlcrm", "iiii.", "iii. x"), (r"\pnlcltr", "ab.", "c. x"), (r"\pndec", "07.", "8. x"), (r"\pnlcrm", "IV.", "v. x")];
+        for (format, odd, third) in texts {
+            let item = |drawn: &str| format!(r"\pard{drawn}{{\*\pn\pnlvlbody{format}\pnstart1{{\pntxta .}}}}x\par ");
+            let (story, _) = read(&file(&[], "", &[item(""), item(&format!(r"{{\pntext {odd}\tab}}")), item("")].concat()));
+            let lines = shown(&story);
+            assert_eq!(lines.get(1..), Some(&[format!("- {odd}\tx"), third.to_string()][..]), "{format} {odd}");
+        }
+    }
+
+    #[test]
+    fn older_numbering_that_leaves_out_its_defaults_goes_on_from_the_same_numbering_with_them() {
+        for (first, second) in [(r"\pndec\pnstart1", r"\pndec"), (r"\pndec\pnstart1", r"\pnstart1"), (r"\pndec\pnprev", r"\pndec")] {
+            let item = |words: &str| format!(r"\pard{{\*\pn\pnlvlbody{words}{{\pntxta .}}}}x\par ");
+            for words in [[first, second], [second, first]] {
+                let (story, _) = read(&file(&[], "", &words.map(item).concat()));
+                assert_eq!(shown(&story), ["1. x", "2. x"], "{words:?}");
+            }
+            // The first level of the multilevel numbering.
+            let item = |words: &str| format!(r"\pard{{\*\pn\pnlvl1{words}{{\pntxta .}}}}x\par ");
+            let (story, _) = read(&file(&[], "", &[first, second].map(item).concat()));
+            assert_eq!(shown(&story), ["1. x", "2. x"], "{first} and {second} at a level");
+        }
+        // Another start is another numbering.
+        let item = |start: usize| format!(r"\pard{{\*\pn\pnlvlbody\pndec\pnstart{start}{{\pntxta .}}}}x\par ");
+        assert_eq!(shown(&read(&file(&[], "", &[item(1), item(5)].concat())).0), ["1. x", "5. x"]);
+    }
+
+    #[test]
+    fn an_older_number_kept_as_its_text_counts_and_gives_no_warning() {
+        let changed = "the RTF file's list numbers in a format VectorCraft doesn't have were written in Arabic digits";
+        let item = |drawn: &str| format!(r"\pard{drawn}{{\*\pn\pnlvlbody\pnord\pnstart1{{\pntxta .}}}}x\par ");
+        let (first, second) = (item(r"{\pntext 1st.\tab}"), item(r"{\pntext 2nd.\tab}"));
+        let (story, warnings) = read(&file(&[], "", &format!("{first}{second}")));
+        assert_eq!(shown(&story), ["- 1st.\tx", "- 2nd.\tx"]);
+        assert_eq!(warnings, Vec::<String>::new());
+        let (story, warnings) = read(&file(&[], "", &format!("{first}{second}{}", item(""))));
+        assert_eq!(shown(&story), ["- 1st.\tx", "- 2nd.\tx", "3. x"]);
+        assert_eq!(warnings, [changed]);
+        // Two formats that lists don't have are two numberings.
+        let cardinal = item("").replace(r"\pnord", r"\pncard");
+        let (story, _) = read(&file(&[], "", &[&*first, &second, &cardinal, &item(""), &cardinal].concat()));
+        assert_eq!(shown(&story), ["- 1st.\tx", "- 2nd.\tx", "1. x", "3. x", "2. x"]);
+        // A second level's number with the first level's, which only its text has in its own format.
+        let levels = r"\sectd{\*\pnseclvl1\pnord{\pntxta .}}{\*\pnseclvl2\pndec\pnprev{\pntxta .}}";
+        let level = |n: usize, drawn: &str| format!(r"\pard{{\pntext {drawn}\tab}}{{\*\pn\pnlvl{n}}}x\par ");
+        let (story, warnings) = read(&file(&[], "", &[levels, &level(1, "1st."), &level(2, "1st.1.")].concat()));
+        assert_eq!(shown(&story), ["- 1st.\tx", "- 1st.1.\tx"]);
+        assert_eq!(warnings, Vec::<String>::new());
     }
 
     #[test]

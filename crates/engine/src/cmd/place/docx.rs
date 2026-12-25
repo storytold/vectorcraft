@@ -1102,6 +1102,8 @@ impl<'a> Reader<'a> {
                 (m.list, m.right) = (None, false);
                 m.text = std::iter::repeat_n(INLINE_CHAR, characters).collect();
             }
+        } else {
+            self.lists.tell(m.changed);
         }
         if m.text.is_empty() {
             // The tab after a blank marker takes the first line's text to the start indent.

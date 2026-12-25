@@ -128,7 +128,7 @@ pub(in crate::cmd::place) struct Lists {
 
 /// What the text of a marker changed.
 #[derive(Clone, Copy, Default)]
-pub(super) struct Changed {
+pub(in crate::cmd::place) struct Changed {
     /// A number is in Arabic digits instead of its own format ([`Format::Other`]).
     number: bool,
     /// A symbol font's bullet that no list bullet is like is a dot.
@@ -144,9 +144,9 @@ pub(in crate::cmd::place) struct Marker {
     /// The number of the picture bullet that replaces the marker's characters, and how many it
     /// replaces.
     pub(super) picture: Option<(u32, usize)>,
-    /// What `text` changed. A marker with a picture bullet has the text placed, and a warning of this
-    /// ([`Lists::tell`]), only when the picture isn't.
-    pub(super) changed: Changed,
+    /// What `text` changed, for the reader to give to [`Lists::tell`] when it places the text. A marker
+    /// with a picture bullet has the text placed only when the picture isn't.
+    pub(in crate::cmd::place) changed: Changed,
     /// What is between the marker and the paragraph's text.
     pub(in crate::cmd::place) suffix: &'static str,
     /// The marker ends at the first line's start instead of starting there.
@@ -181,7 +181,7 @@ impl Lists {
     }
 
     /// A marker is placed whose text `changed` something.
-    pub(super) fn tell(&mut self, changed: Changed) {
+    pub(in crate::cmd::place) fn tell(&mut self, changed: Changed) {
         self.changed.number |= changed.number;
         self.changed.bullet |= changed.bullet;
     }
@@ -299,7 +299,7 @@ impl Lists {
     /// A level before this one that no paragraph has counted is at its start, and the next
     /// paragraph there counts on from it. The levels after this one start again, unless their
     /// `w:lvlRestart` says otherwise.
-    fn count(&mut self, num: usize, index: usize) -> Option<u32> {
+    pub(in crate::cmd::place) fn count(&mut self, num: usize, index: usize) -> Option<u32> {
         let start = self.start(num, index);
         let level_starts: [u32; LIST_LEVELS] = std::array::from_fn(|l| self.start(num, l));
         let restarts: [bool; LIST_LEVELS] =
@@ -374,11 +374,7 @@ impl Lists {
         let symbols = text.chars().all(|c| matches!(c, '\0'..='\u{FF}' | '\u{F000}'..='\u{F0FF}'));
         run.font = run.font.filter(|_| symbols || symbol_font(name(run.font)).is_none());
         let not_in_mark_font = !symbols && symbol_font(name(mark)).is_some();
-        let marker = Marker { list, text, picture, changed, suffix: level.suffix, right: level.right, run, not_in_mark_font };
-        if picture.is_none() {
-            self.tell(changed);
-        }
-        Some(marker)
+        Some(Marker { list, text, picture, changed, suffix: level.suffix, right: level.right, run, not_in_mark_font })
     }
 
     /// What `text`, the text of `level` or a part of it, is in a paragraph numbered `number` at that
@@ -484,8 +480,8 @@ pub(in crate::cmd::place) fn marker_stop(marker_tab: bool, first: f64, left: f64
     })
 }
 
-/// The number that `text` is in `style` (that of [`NumberStyle::format`], which writes any other
-/// text of the number another way). None: it is none.
+/// The number that `text` is in `style`: digits with any zeros before them, or the letters of
+/// [`NumberStyle::format`] in either case. None: it is none, as with `iiii`.
 fn number_of(text: &str, style: NumberStyle) -> Option<u32> {
     // Large letter and roman numbers are written in Arabic digits.
     if let Some(number) = text.parse().ok().filter(|&n| style.format(n) == text) {
@@ -501,13 +497,13 @@ fn number_of(text: &str, style: NumberStyle) -> Option<u32> {
         'I' => Some(1),
         _ => None,
     };
-    match style {
-        NumberStyle::Arabic | NumberStyle::TwoDigits | NumberStyle::ThreeDigits => text.parse().ok(),
+    let number = match style {
+        NumberStyle::Arabic | NumberStyle::TwoDigits | NumberStyle::ThreeDigits => return text.parse().ok(),
         NumberStyle::UpperLetters | NumberStyle::LowerLetters => {
             let letter = text.chars().next()?.to_ascii_uppercase();
             let of = u32::from(letter).checked_sub(u32::from('A')).filter(|n| *n < 26)?;
             let round = u32::try_from(text.len()).ok()?.checked_sub(1)?;
-            round.checked_mul(26)?.checked_add(of + 1)
+            round.checked_mul(26)?.checked_add(of + 1)?
         }
         NumberStyle::UpperRoman | NumberStyle::LowerRoman => {
             let (mut number, mut largest) = (0_u32, 0);
@@ -516,9 +512,10 @@ fn number_of(text: &str, style: NumberStyle) -> Option<u32> {
                 number = if value < largest { number.checked_sub(value)? } else { number.checked_add(value)? };
                 largest = largest.max(value);
             }
-            Some(number)
+            number
         }
-    }
+    };
+    Some(number).filter(|&n| style.format(n).eq_ignore_ascii_case(text))
 }
 
 /// The symbol font that `font` names. Wingdings 2 and 3 are both "Wingdings 2": [`bullet`] knows no
@@ -765,6 +762,17 @@ mod tests {
         // A smaller number in digits is no letter or roman number.
         for style in [NumberStyle::UpperLetters, NumberStyle::LowerLetters, NumberStyle::UpperRoman, NumberStyle::LowerRoman] {
             assert_eq!(number_of("3999", style), None, "{style:?}");
+        }
+        for (text, style, number) in [
+            ("IV", NumberStyle::LowerRoman, Some(4)),
+            ("B", NumberStyle::LowerLetters, Some(2)),
+            ("07", NumberStyle::Arabic, Some(7)),
+            ("7", NumberStyle::TwoDigits, Some(7)),
+            ("iiii", NumberStyle::LowerRoman, None),
+            ("", NumberStyle::LowerRoman, None),
+            ("ab", NumberStyle::LowerLetters, None),
+        ] {
+            assert_eq!(number_of(text, style), number, "{text:?} in {style:?}");
         }
     }
 
