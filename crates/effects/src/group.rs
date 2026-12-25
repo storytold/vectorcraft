@@ -439,7 +439,7 @@ fn draw_left_instances(doc: Option<&Document>, n: &mut Node, hook: OutlineHook, 
             let around = c.extras().inside_symbols.clone().unwrap_or_default();
             let art = in_symbols(&around, || instance_as_drawn(doc, c, hook, nodes));
             let mut art = crate::reshape::in_place_of(art.unwrap_or_else(|| Node::group(c.id, vec![])), c);
-            transparency_onto_members(&mut art);
+            transparency_onto_objects(&mut art);
             *c = Arc::new(art);
         } else if is_container(c) {
             draw_left_instances(doc, Arc::make_mut(c), hook, nodes);
@@ -720,6 +720,14 @@ fn transparency_into_members(n: &mut Node) {
         transparency_onto_members(c);
         transparency_into_members(c);
     }
+}
+
+/// Move the opacity and blend mode of group or layer `n`, and of the groups and layers inside it, onto
+/// the objects they hold, however many groups deep: a Pathfinder operation around `n` gives its result
+/// the transparency of the objects and not that of the groups between.
+pub(crate) fn transparency_onto_objects(n: &mut Node) {
+    transparency_onto_members(n);
+    transparency_into_members(n);
 }
 
 /// Move the opacity and blend mode of group or layer `n` onto its members ([`drawn_in`]). A compound
@@ -2357,8 +2365,9 @@ fn drawn_image(doc: Option<&Document>, n: &Node, masks: bool) -> Option<Node> {
 /// [`DrawnPlaced`] before it is made, and what the instance's effects make of it after, with the
 /// instances nested in the symbol counting their own art. `None`, for an instance that stays as it is
 /// with its effects and those in its mask, when `doc` has no such symbol, when the art would pass
-/// that total, which then takes no more art, and when an effect around the art could not reach every
-/// object in it ([`crate::reshape::holds_placed_mask`]). The same goes for an instance inside the art
+/// that total, with what the nested instances past the depth limit place
+/// ([`crate::reshape::nested_art_nodes`]), which then takes no more art, and when an effect around the
+/// art could not reach every object in it ([`crate::reshape::holds_placed_mask`]). The same goes for an instance inside the art
 /// of its own symbol ([`SHOWN`]), and for one inside the art of another symbol whose art would pass the
 /// limit of an export on such art ([`crate::bake::nested_reaches`]). A limit on the work
 /// ([`vectorcraft_doc::live::counts_work`]) stands in for both: it takes the symbol's art before that is
@@ -2392,6 +2401,9 @@ fn drawn_instance(doc: &Document, n: &Node, masks: bool) -> Option<Node> {
     };
     // Counting the symbol's art takes as long as it is large, so an instance past the total does not.
     let nodes = if work || DrawnPlaced::has_room(1) { crate::reshape::instance_art_nodes(doc, n)? } else { u64::MAX };
+    // An instance whose nested instances place more than the total is not made in part: the depth
+    // limit would leave thousands of them in the art, each drawn and measured on its own.
+    let nodes = if work || nodes == u64::MAX || DrawnPlaced::has_room(crate::reshape::nested_art_nodes(doc, n)) { nodes } else { u64::MAX };
     if !fits(nodes, false) {
         return None;
     }
@@ -2706,6 +2718,23 @@ impl PlacedTotal {
 impl Drop for PlacedTotal {
     fn drop(&mut self) {
         PLACED_TOTAL.set(false);
+    }
+}
+
+/// While it lives, the art that effects make of the symbol instances and images nested in what
+/// [`crate::reshape()`] and [`evaluate_container`] are given counts toward one limit of
+/// [`crate::SYMBOL_ART_MAX_NODES`] objects, over all of those calls. An instance whose art does not fit
+/// in what is left stays an instance with its own effects. For a measure that evaluates the art of the
+/// same symbols many times, each time placed in another way.
+#[must_use]
+pub struct SharedSymbolArt {
+    _total: Option<PlacedTotal>,
+}
+
+impl SharedSymbolArt {
+    /// Start the limit, or go on with the one that is counted already.
+    pub fn enter() -> Self {
+        Self { _total: PlacedTotal::enter() }
     }
 }
 
