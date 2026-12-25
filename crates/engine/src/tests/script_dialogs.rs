@@ -250,6 +250,30 @@ fn files_open_outside_the_roots_are_held_to_them_after_an_answer_in_them() {
     }
 }
 
+/// Of two objects open on one file outside the automation roots, the one opened last keeps what it wrote there at an
+/// answer given in them: the other, whose write failed then, does not write its older contents over it at the run's end.
+#[test]
+fn a_write_that_fails_at_an_answer_does_not_replace_a_newer_one_later() {
+    let dir = vectorcraft_testkit::TempDir::new("script-two-objects-roots");
+    let outside = vectorcraft_testkit::TempDir::new("script-two-objects-outside");
+    let roots = crate::file_access::AutomationRoots::new(&[&dir], &[&dir]).unwrap();
+    let mut s = one_doc();
+    framed(
+        &mut s,
+        "var d = Folder.selectDialog('p').fsName, a = new File(d + '/out.txt'), b = new File(d + '/out.txt');\
+         a.open('w'); b.open('w'); a.write('older'); b.write('newer'); confirm('Go?'); vc.log([a.write('x'), b.write('x')]);",
+    );
+    let paths = vec![outside.to_string_lossy().into_owned()];
+    assert!(s.script_pick(crate::script::files::PickAnswer::Allow { paths, always: false }));
+    assert!(pump(&mut s).is_none(), "the run waits at its confirm");
+    crate::script::files::FLUSH_WRITE_FAILS.set(1);
+    crate::file_access::confine(roots.as_ref(), || assert!(s.script_answer(DialogAnswer::Confirm(true))));
+    assert_eq!(crate::script::files::FLUSH_WRITE_FAILS.replace(0), 0, "the first write at the answer fails");
+    let r = pump(&mut s).expect("the run ends").unwrap();
+    assert_eq!(r["log"], json!([[false, false]]), "neither object takes more writes");
+    assert_eq!(std::fs::read_to_string(outside.join("out.txt")).unwrap(), "newer");
+}
+
 /// A file that the run has open inside the write roots and outside the read roots gives no more of the text it had after
 /// an answer given in the roots, and can still be written, and one that a file was copied over gives none of the copy.
 /// What the script wrote to a new file it can still read.

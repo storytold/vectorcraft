@@ -2309,6 +2309,35 @@ fn a_held_ok_from_a_request_stays_confined_until_it_is_answered() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A pump that closes the dialog whose held OK a request gave and then stops with a panic did not do all that the OK left:
+/// the next pump is confined as well, and the one after it is not.
+#[test]
+fn a_pump_that_panics_after_closing_a_requests_held_dialog_confines_the_next_one() {
+    use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamDialog};
+    const KEY: &str = "testHeldThenPanic";
+    let (mut app, tx, base) = confined("held-then-panic");
+    let ctx = app.ui_ctx.clone().unwrap();
+    let host = app.dialogs().unwrap();
+    let dialog = HostedParamDialog::new(&ctx, KEY, DialogFields::new(), |_| ParamDialog::new(KEY, "Test dialog", vec![])).held_ok();
+    let id = host.with(|h| h.open(dialog));
+    let (req, _reply) = ControlRequest::new("ui.dialog.confirm", json!({}));
+    tx.send(req).unwrap();
+    app.run_control(&ctx);
+    app.with_dialog_origin(|_| {});
+    // The app goes on after the panic; in a test it stops there again, which this takes.
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        app.with_dialog_origin(|_| {
+            assert!(host.with(|h| h.cancel_by_id(&ctx, id)));
+            panic!("the rest of the pump does not run");
+        });
+    }));
+    assert!(stopped.is_err(), "the pump stopped with a panic");
+    for (pump, confined) in [("next", true), ("one after", false)] {
+        app.with_dialog_origin(|_| assert_eq!(vectorcraft_engine::file_access::current().is_some(), confined, "the {pump} pump"));
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// A dialog request that is refused leaves nothing for a pump, so what the person answers next keeps the person's access,
 /// also when the window drew no frame in between.
 #[test]

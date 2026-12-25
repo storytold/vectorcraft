@@ -465,6 +465,7 @@ impl Disk {
         // In the order the files were opened, as `flush_all` writes them.
         ids.sort_unstable();
         for id in ids {
+            let changed = self.open.get(&id).filter(|o| o.dirty).and_then(|o| o.target.clone());
             let written = self.flush(id).is_ok();
             if let Some(o) = self.open.get_mut(&id) {
                 // Changes that could not be written stay, so the run's end tries them again and
@@ -472,6 +473,12 @@ impl Disk {
                 o.withdrawn = true;
                 if written {
                     o.target = None;
+                }
+            }
+            // An object opened earlier on the same file would write its older contents over these then: it is done.
+            if let Some(real) = changed.filter(|_| written) {
+                for (_, o) in self.open.iter_mut().filter(|(i, o)| **i < id && o.withdrawn && o.target.as_ref() == Some(&real)) {
+                    (o.dirty, o.target) = (false, None);
                 }
             }
         }
@@ -892,7 +899,7 @@ impl Disk {
         let mut out = std::fs::File::create(&real).map_err(|_| WRITE_FAILED)?;
         let written = std::io::Write::write_all(&mut out, &file.bytes).is_ok();
         #[cfg(test)]
-        let written = written && !FLUSH_WRITE_FAILS.with(std::cell::Cell::get);
+        let written = written && !FLUSH_WRITE_FAILS.with(|f| f.replace(f.get().saturating_sub(1)) > 0);
         if written {
             file.dirty = false;
         }
@@ -2861,8 +2868,8 @@ thread_local! {
     /// Tests: what the next `createAlias` does with the real path of its link, after looking it up
     /// and before making the link.
     pub(crate) static BEFORE_ALIAS_LINK: std::cell::RefCell<Option<AliasHook>> = const { std::cell::RefCell::new(None) };
-    /// Tests: while set, the bytes `flush` writes fail after the file was opened for them.
-    pub(crate) static FLUSH_WRITE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: how many of the next writes of `flush` fail, each after the file was opened for its bytes.
+    pub(crate) static FLUSH_WRITE_FAILS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Tests: while set, `xmpWrite` fails after its checks and before it writes.
     pub(crate) static XMP_WRITE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(unix)]

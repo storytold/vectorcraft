@@ -233,8 +233,9 @@ impl VectorcraftApp {
                 pump(app);
             })
         };
-        // The rest of a pump that stopped with a panic did not run: the next one still finds what the request left.
-        self.dialog_work.due &= pumped.is_err();
+        // The rest of a pump that stopped with a panic did not run: the next one still finds what the request left, also
+        // when the pump ran for a held OK and had already closed its dialog. Only a pump run as a request's gives `Err`.
+        self.dialog_work.due = pumped.is_err();
         self.note_held_oks(automated);
         if let Err(message) = pumped {
             self.caught_panic(&message);
