@@ -59,12 +59,14 @@ fn read_profile(icc: Option<&[u8]>, color: bool) -> Option<(&[u8], IccProfile)> 
 pub fn cmyk_source(icc: Option<&[u8]>) -> Arc<Cms> {
     let active = vectorcraft_color::cms::active();
     let own = icc.filter(|icc| crate::cmyk::valid_icc(icc, *b"CMYK")).and_then(|icc| active.with_cmyk_icc(icc).ok());
-    let source = InkSource { own: own.is_some(), cms: own.map_or(active, Arc::new) };
+    let source = InkSource { own: own.is_some(), working: own.is_none(), cms: own.map_or(active, Arc::new) };
     let cms = Arc::clone(&source.cms);
     WATCHED.with(|watched| {
-        // A read that used the CMYK space of the settings once depends on it, whatever else it used.
-        if let Some(noted) = watched.borrow_mut().as_mut().filter(|noted| matches!(noted, None | Some(InkSource { own: true, .. }))) {
-            *noted = Some(source);
+        if let Some(noted) = watched.borrow_mut().as_mut() {
+            *noted = Some(match noted.take() {
+                Some(before) => before.with(source),
+                None => source,
+            });
         }
     });
     cms
@@ -73,16 +75,25 @@ pub fn cmyk_source(icc: Option<&[u8]>) -> Arc<Cms> {
 /// The color settings a read turned ink amounts into RGB with ([`watch_inks`]).
 #[derive(Clone)]
 pub struct InkSource {
+    /// With the CMYK space of the settings when `working`, else with that of a profile a file embeds.
     cms: Arc<Cms>,
-    /// The CMYK space is the profile the file embeds.
+    /// Inks went through the CMYK space of the settings.
+    working: bool,
+    /// Inks went through a profile a file embeds.
     own: bool,
 }
 
 impl InkSource {
-    /// Would the inks become other colors in the color settings `now`? With the file's own profile,
-    /// only black-point compensation counts.
+    /// Would the inks become other colors in the color settings `now`? For those that went through a
+    /// file's own profile, only black-point compensation counts.
     pub fn changed(&self, now: &Cms) -> bool {
-        if self.own { self.cms.settings().bpc != now.settings().bpc } else { !self.cms.shows_inks_as(now) }
+        (self.own && self.cms.settings().bpc != now.settings().bpc) || (self.working && !self.cms.shows_inks_as(now))
+    }
+
+    /// This source and `next`, which the same read used after it.
+    fn with(self, next: Self) -> Self {
+        let (working, own) = (self.working || next.working, self.own || next.own);
+        Self { cms: if self.working { self.cms } else { next.cms }, working, own }
     }
 }
 
@@ -93,7 +104,7 @@ std::thread_local! {
 
 /// Runs `read` → its result, and the color settings [`cmyk_source`] gave it on this thread: `None`
 /// when it turned no inks into RGB. When it used both the CMYK space of the settings and a profile
-/// of the file, the settings with that space.
+/// of a file, the source depends on both.
 pub fn watch_inks<R>(read: impl FnOnce() -> R) -> (R, Option<InkSource>) {
     /// Puts back what was noted around this call, when it returns or unwinds.
     struct Restore(Option<Option<InkSource>>);
@@ -308,6 +319,32 @@ mod tests {
         assert!(source_profile(Some(&srgb), true).is_none(), "sRGB");
         let wide = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
         assert!(source_profile(Some(&wide), true).is_some(), "wide-gamut RGB");
+    }
+
+    /// A read that turned inks into RGB through both an uncalibrated working space and an embedded
+    /// profile depends on both, in either order: on black-point compensation, which only the
+    /// profile uses, and on the working space, which only the other inks use.
+    #[test]
+    fn a_read_through_the_settings_and_a_profile_depends_on_both() {
+        let settings = |cmyk: &str, bpc: bool| Arc::new(Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), bpc, ..Default::default() }).unwrap());
+        let icc = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
+        // Whether a change of black-point compensation, and one of the CMYK space, changes the colors.
+        let changed = |profiles: &[Option<&[u8]>]| {
+            let read = || {
+                for icc in profiles {
+                    cmyk_source(*icc);
+                }
+            };
+            let noted = watch_inks(|| cms::with_active(settings(cms::DEVICE_CMYK, true), read)).1.unwrap();
+            assert!(!noted.changed(&settings(cms::DEVICE_CMYK, true)), "the same settings");
+            (noted.changed(&settings(cms::DEVICE_CMYK, false)), noted.changed(&settings(cms::GENERIC_CMYK, true)))
+        };
+        let own = Some(&icc[..]);
+        assert_eq!(changed(&[None]), (false, true), "the working space alone");
+        assert_eq!(changed(&[own]), (true, false), "the profile alone");
+        assert_eq!(changed(&[None, own]), (true, true), "the working space first");
+        assert_eq!(changed(&[own, None]), (true, true), "the profile first");
+        assert!(watch_inks(|| ()).1.is_none(), "no inks");
     }
 
     /// Only a well-formed RGB profile is stored beside RGB samples.
