@@ -114,6 +114,8 @@ pub(super) struct Asked {
     pub(super) add: Option<char>,
     /// Whether to assign the selected glyph artboards.
     pub(super) assign: bool,
+    /// Whether to make characters of the selected art.
+    pub(super) add_art: bool,
     /// What to do with the installed font, and who asked.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) install: Option<(install::Asked, crate::font_downloads::Caller)>,
@@ -350,6 +352,7 @@ impl Contents<'_> {
             changed |= text_row(ui, tr("Family"), &mut s.family);
             changed |= text_row(ui, tr("Characters"), &mut s.sequence);
         });
+        self.asked.add_art |= add_art::button(ui, !st.selection.objects.is_empty());
         self.assign_artboards(ui, st);
         if changed {
             self.s.settings_changed();

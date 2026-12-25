@@ -129,6 +129,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{} opens Create Font. Import outlines from TTF, OTF, WOFF or WOFF2 into a new drawing. With a drawing open, preview text or export character artboards as TTF, OTF, WOFF, WOFF2, SVG or UFOZ.",
     ),
+    (
+        "type.addSelectionAsCharacters",
+        "Add Selection as Characters…",
+        "",
+        "{} opens Create Font and a dialog that shows the selected objects in reading order. Type one character for each object, move or copy the art, and set its scale or fit it to the glyph artboards. To add the characters without the dialog, use document.addSelectionAsCharacters.",
+    ),
     ("type.findFont", "Find Font…", "", "{} open the Find Font dialog (engine: text.fonts / text.replaceFont / select.font)"),
     (
         "type.compareFonts",

@@ -1,0 +1,408 @@
+use super::*;
+
+/// A document of `width` by `height` points with one empty artboard.
+fn session(width: f64, height: f64) -> Session {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": width, "height": height})).unwrap();
+    s
+}
+
+/// A document whose artboard, 600 by 1000 points, holds the character A.
+fn font_session() -> Session {
+    let mut s = session(600., 1000.);
+    s.execute("artboard.rename", &json!({"index": 0, "name": "A"})).unwrap();
+    s
+}
+
+fn rectangle(s: &mut Session, x: f64, y: f64, width: f64, height: f64) -> u64 {
+    let made = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": width, "height": height})).unwrap();
+    made["id"].as_u64().unwrap()
+}
+
+fn select(s: &mut Session, ids: &[u64]) {
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+}
+
+fn doc(s: &Session) -> &Document {
+    &s.doc().unwrap().doc
+}
+
+fn bounds(s: &Session, id: u64) -> Rect {
+    doc(s).node(NodeId(id)).unwrap().geometric_bounds().unwrap()
+}
+
+fn steps(s: &Session) -> usize {
+    s.doc().unwrap().history.undo.len()
+}
+
+/// The object and the artboard of `ch` in the reply of the command.
+fn placed(s: &Session, reply: &Value, ch: char) -> (u64, Rect) {
+    let entry = reply["characters"].as_array().unwrap().iter().find(|entry| entry["character"] == json!(ch)).unwrap();
+    let board = &doc(s).artboards[usize::try_from(entry["index"].as_u64().unwrap()).unwrap()];
+    assert_eq!(board.name, format!("U+{:04X}", u32::from(ch)));
+    (entry["id"].as_u64().unwrap(), board.rect)
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-6
+}
+
+/// Two rows of letters drawn in no special order.
+struct Drawn {
+    a: u64,
+    g: u64,
+    o: u64,
+    b: u64,
+    dot: u64,
+}
+
+fn two_rows(s: &mut Session) -> Drawn {
+    let dot = rectangle(s, 70., 290., 10., 10.);
+    // Round letters reach past the baseline and the top of the others.
+    let o = rectangle(s, 150., -2., 60., 104.);
+    let b = rectangle(s, 0., 200., 60., 100.);
+    let g = rectangle(s, 80., 40., 50., 90.);
+    let a = rectangle(s, 0., 0., 60., 100.);
+    select(s, &[dot, o, b, g, a]);
+    Drawn { a, g, o, b, dot }
+}
+
+#[test]
+fn art_is_read_in_rows_from_the_left() {
+    let mut s = session(600., 400.);
+    let drawn = two_rows(&mut s);
+    let undo = steps(&s);
+    let order = s.execute(ORDER, &json!({})).unwrap();
+    let listed: Vec<_> = order["objects"].as_array().unwrap().iter().map(|o| (o["id"].as_u64().unwrap(), o["row"].as_u64().unwrap())).collect();
+    assert_eq!(listed, [(drawn.a, 0), (drawn.g, 0), (drawn.o, 0), (drawn.b, 1), (drawn.dot, 1)]);
+    assert_eq!(order["objects"][1]["bounds"], json!([80., 40., 50., 90.]));
+    assert_eq!(steps(&s), undo);
+}
+
+#[test]
+fn selected_art_becomes_characters_on_one_baseline() {
+    let mut s = session(600., 400.);
+    let drawn = two_rows(&mut s);
+    let before: Vec<Rect> = [drawn.a, drawn.g, drawn.o, drawn.b, drawn.dot].iter().map(|id| bounds(&s, *id)).collect();
+    let undo = steps(&s);
+    let reply = s.execute(ADD, &json!({"characters": "Ag O\nB."})).unwrap();
+    assert_eq!(reply["scale"], json!(100.));
+    assert_eq!(reply["issues"], json!([]));
+    let glyphs = ['A', 'g', 'O', 'B', '.'].map(|ch| placed(&s, &reply, ch));
+    assert_eq!(glyphs.map(|(id, _)| id), [drawn.a, drawn.g, drawn.o, drawn.b, drawn.dot]);
+
+    let height = glyphs[0].1.height();
+    // The parts below the baseline: only the g and the round O have one.
+    for ((id, board), below) in glyphs.iter().zip([0., 30., 2., 0., 0.]) {
+        let art = bounds(&s, *id);
+        let (outside, slack) = (board.union(art), board.inflate(1e-6, 1e-6));
+        assert!(slack.intersect(outside) == outside, "{board:?} holds {art:?}");
+        assert!(close(board.height(), height), "the artboards have one height");
+        assert!(close(art.y1 - below, board.y0 + 0.8 * height), "{art:?} stands on the baseline of {board:?}");
+        let margins = (art.x0 - board.x0, board.x1 - art.x1);
+        assert!(close(margins.0, 0.05 * height) && close(margins.1, margins.0), "{margins:?}");
+    }
+    let boards: Vec<Rect> = doc(&s).artboards.iter().map(|board| board.rect).collect();
+    for (index, board) in boards.iter().enumerate() {
+        assert!(boards[index + 1..].iter().all(|other| board.intersect(*other).size().min_side() <= 0.), "{boards:?}");
+    }
+    let coverage = s.execute("document.fontCoverage", &json!({"characters": "AgOB."})).unwrap();
+    assert_eq!(coverage["missing"], json!([]));
+    assert_eq!(s.doc().unwrap().selection.objects.len(), 5);
+
+    assert_eq!(steps(&s), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(doc(&s).artboards.len(), 1);
+    let after: Vec<Rect> = [drawn.a, drawn.g, drawn.o, drawn.b, drawn.dot].iter().map(|id| bounds(&s, *id)).collect();
+    assert_eq!(after, before);
+}
+
+#[test]
+fn a_group_is_one_character() {
+    let mut s = session(600., 400.);
+    let dot = rectangle(&mut s, 0., 0., 10., 10.);
+    let stem = rectangle(&mut s, 0., 20., 10., 80.);
+    select(&mut s, &[dot, stem]);
+    let error = s.execute(ADD, &json!({"characters": "i"})).unwrap_err().to_string();
+    assert!(error.contains("Objects: 2, characters: 1"), "{error}");
+    s.execute("object.group", &json!({})).unwrap();
+    let reply = s.execute(ADD, &json!({"characters": "i"})).unwrap();
+    let (_, board) = placed(&s, &reply, 'i');
+    let (dot, stem) = (bounds(&s, dot), bounds(&s, stem));
+    assert!(close(stem.y0 - dot.y1, 10.) && close(stem.x0, dot.x0), "the parts keep their places: {dot:?} {stem:?}");
+    assert!(board.x0 < dot.x0 && board.y0 < dot.y0 && board.y1 > stem.y1, "{board:?}");
+}
+
+#[test]
+fn art_takes_the_size_of_the_font_it_joins() {
+    let mut s = font_session();
+    // 1,600 points do not fit the 800 above the baseline.
+    let tall = rectangle(&mut s, 3000., 0., 400., 1600.);
+    let low = rectangle(&mut s, 3500., 1000., 200., 600.);
+    select(&mut s, &[tall, low]);
+    let error = s.execute(ADD, &json!({"characters": "Bn", "scale": 60})).unwrap_err().to_string();
+    assert!(error.contains("The largest scale that fits is"), "{error}");
+    let stroke = doc(&s).node(NodeId(low)).unwrap().appearance.stroke_width();
+    let reply = s.execute(ADD, &json!({"characters": "Bn"})).unwrap();
+    let scale = reply["scale"].as_f64().unwrap();
+    assert!(close(scale, 50.), "{scale}");
+    let (_, board) = placed(&s, &reply, 'B');
+    assert!(close(board.height(), doc(&s).artboards[0].rect.height()));
+    assert!(close(bounds(&s, tall).height(), 1600. * scale / 100.) && close(bounds(&s, low).height(), 600. * scale / 100.));
+    let scaled = doc(&s).node(NodeId(low)).unwrap().appearance.stroke_width();
+    assert!(stroke > 0. && close(scaled, stroke * scale / 100.), "{stroke} {scaled}");
+
+    assert_eq!(reply["issues"], json!([]), "art that fills its artboard stays inside it");
+
+    // Art that fits keeps its size, and a given scale is used.
+    let small = rectangle(&mut s, 3000., 3000., 50., 100.);
+    let again = rectangle(&mut s, 3000., 4000., 50., 100.);
+    let reply = s.execute(ADD, &json!({"characters": "C", "ids": [small]})).unwrap();
+    assert_eq!(reply["scale"], json!(100.));
+    assert!(close(bounds(&s, small).height(), 100.));
+    s.execute(ADD, &json!({"characters": "D", "ids": [again], "scale": 300})).unwrap();
+    assert!(close(bounds(&s, again).height(), 300.));
+}
+
+#[test]
+fn a_copy_leaves_the_art_where_it_is() {
+    let mut s = session(600., 400.);
+    let art = rectangle(&mut s, 0., 0., 60., 100.);
+    select(&mut s, &[art]);
+    let before = bounds(&s, art);
+    let reply = s.execute(ADD, &json!({"characters": "I", "art": "copy"})).unwrap();
+    let (id, board) = placed(&s, &reply, 'I');
+    assert_ne!(id, art);
+    assert_eq!(bounds(&s, art), before);
+    assert!(board.contains(bounds(&s, id).center()));
+    assert_eq!(s.doc().unwrap().selection.objects, [NodeId(id)]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(doc(&s).node(NodeId(id)).is_none() && doc(&s).artboards.len() == 1);
+}
+
+#[test]
+fn given_objects_take_the_characters_in_the_order_given() {
+    let mut s = session(600., 400.);
+    let left = rectangle(&mut s, 0., 0., 60., 100.);
+    let right = rectangle(&mut s, 80., 0., 60., 100.);
+    let reply = s.execute(ADD, &json!({"characters": "AB", "ids": [right, left]})).unwrap();
+    assert_eq!((placed(&s, &reply, 'A').0, placed(&s, &reply, 'B').0), (right, left));
+}
+
+/// Objects inside another one of them belong to its character, and the order is that on the page.
+#[test]
+fn dropped_objects_are_read_like_the_selection() {
+    let mut s = session(600., 400.);
+    let dot = rectangle(&mut s, 80., 0., 10., 10.);
+    let stem = rectangle(&mut s, 80., 20., 10., 80.);
+    select(&mut s, &[dot, stem]);
+    s.execute("object.group", &json!({})).unwrap();
+    let group = s.doc().unwrap().selection.objects[0];
+    let left = NodeId(rectangle(&mut s, 0., 0., 60., 100.));
+    let items = art_in_reading_order(&s, Some(&[NodeId(stem), group, left])).unwrap();
+    assert_eq!(items.iter().map(|item| item.id).collect::<Vec<_>>(), [left, group]);
+}
+
+/// A path of a compound path that is dropped, as the Direct Selection tool drags it, brings the whole of it.
+#[test]
+fn a_dropped_part_of_a_compound_path_brings_the_whole() {
+    let mut s = session(600., 400.);
+    let outer = rectangle(&mut s, 0., 0., 60., 100.);
+    let inner = rectangle(&mut s, 20., 20., 20., 60.);
+    s.execute("object.compoundPath.make", &json!({"ids": [outer, inner]})).unwrap();
+    let compound = doc(&s).parent_of(NodeId(outer)).unwrap();
+    let items = art_in_reading_order(&s, Some(&[NodeId(outer)])).unwrap();
+    assert_eq!(items.iter().map(|item| item.id).collect::<Vec<_>>(), [compound]);
+}
+
+/// Letters aligned to the pixel grid stand on the baseline too, which is seldom on a whole pixel.
+#[test]
+fn pixel_aligned_art_stands_on_the_baseline() {
+    let mut s = session(600., 400.);
+    let art = rectangle(&mut s, 0., 0., 60., 101.);
+    let inside = rectangle(&mut s, 80., 0., 60., 101.);
+    s.execute("object.setPixelAligned", &json!({"ids": [art, inside]})).unwrap();
+    select(&mut s, &[inside]);
+    s.execute("object.group", &json!({})).unwrap();
+    let group = s.doc().unwrap().selection.objects[0].0;
+    let reply = s.execute(ADD, &json!({"characters": "HI", "ids": [art, group]})).unwrap();
+    for (ch, id) in [('H', art), ('I', inside)] {
+        let (_, board) = placed(&s, &reply, ch);
+        assert!(close(bounds(&s, id).y1, board.y0 + 0.8 * board.height()), "{ch}: {:?} on {board:?}", bounds(&s, id));
+    }
+}
+
+#[test]
+fn given_font_settings_replace_the_saved_ones() {
+    let mut s = session(600., 400.);
+    let art = rectangle(&mut s, 0., 0., 60., 100.);
+    for (p, message) in [
+        (json!({"characters": "A", "ids": [art], "baseline": 1001}), "baseline must be a whole number from 0 to 1000"),
+        (json!({"characters": "A", "ids": [art], "margin": "50"}), "margin must be a whole number from 0 to 500"),
+        (json!({"characters": "A", "ids": [art], "autoSpace": 1}), "`autoSpace` must be true or false"),
+    ] {
+        refused(&mut s, &p, message);
+    }
+    let reply = s.execute(ADD, &json!({"characters": "A", "ids": [art], "baseline": 700, "margin": 100})).unwrap();
+    let (_, board) = placed(&s, &reply, 'A');
+    let art = bounds(&s, art);
+    assert!(close(art.y1, board.y0 + 0.7 * board.height()), "{art:?} on {board:?}");
+    assert!(close(art.x0 - board.x0, 0.1 * board.height()), "{art:?} on {board:?}");
+}
+
+#[test]
+fn art_that_cannot_export_yet_is_reported() {
+    let mut s = session(600., 400.);
+    let open = s.execute("path.create", &json!({"d": "M 200 0 L 260 0 L 260 100"})).unwrap()["id"].as_u64().unwrap();
+    let text = s.execute("text.create", &json!({"x": 300, "y": 100, "text": "w", "size": 100})).unwrap()["id"].as_u64().unwrap();
+    let ready = rectangle(&mut s, 0., 0., 60., 100.);
+    let reply = s.execute(ADD, &json!({"characters": "VWI", "ids": [open, text, ready]})).unwrap();
+    let issues: Vec<_> =
+        reply["issues"].as_array().unwrap().iter().map(|issue| (issue["character"].as_str().unwrap(), issue["message"].as_str().unwrap())).collect();
+    assert_eq!(issues, [("V", "Close all paths on this artboard."), ("W", "Convert the artwork to paths.")]);
+}
+
+/// Runs the command and checks that it fails with `message` and changes nothing.
+fn refused(s: &mut Session, p: &Value, message: &str) {
+    let (before, undo) = (s.doc().unwrap().doc.clone(), steps(s));
+    let error = s.execute(ADD, p).unwrap_err().to_string();
+    assert!(error.contains(message), "{p}: {error}");
+    assert!(*doc(s) == *before && steps(s) == undo, "{p} changed the document");
+}
+
+#[test]
+fn wrong_characters_and_options_change_nothing() {
+    let mut s = font_session();
+    let first = rectangle(&mut s, 2000., 0., 60., 100.);
+    let second = rectangle(&mut s, 2100., 0., 60., 100.);
+    select(&mut s, &[first, second]);
+    for (p, message) in [
+        (json!({}), "Enter a character for each object."),
+        (json!({"characters": 5}), "`characters` must be a string"),
+        (json!({"characters": "B"}), "Objects: 2, characters: 1"),
+        (json!({"characters": "BCD"}), "Objects: 2, characters: 3"),
+        (json!({"characters": "BB"}), "B is there twice"),
+        (json!({"characters": "BA"}), "An artboard already maps to A."),
+        (json!({"characters": "B\u{7}"}), "U+0007"),
+        (json!({"characters": "BC", "art": "link"}), "`art` must be one of move, copy"),
+        (json!({"characters": "BC", "scale": 0}), "from 1 to 10,000"),
+        (json!({"characters": "BC", "scale": "50"}), "`scale` must be a number"),
+        (json!({"characters": "BC", "ids": [first, first]}), "List each object once"),
+        (json!({"characters": "B", "ids": [999_999]}), "no such object id"),
+        (json!({"characters": "BC", "ids": []}), "Select the art to add."),
+    ] {
+        refused(&mut s, &p, message);
+    }
+    select(&mut s, &[]);
+    refused(&mut s, &json!({"characters": "BC"}), "Select the art to add.");
+}
+
+#[test]
+fn art_that_is_no_loose_object_is_refused() {
+    let mut s = session(600., 400.);
+    let locked = rectangle(&mut s, 0., 0., 60., 100.);
+    s.execute("object.setProps", &json!({"ids": [locked], "locked": true})).unwrap();
+    let hidden = rectangle(&mut s, 100., 0., 60., 100.);
+    s.execute("object.setProps", &json!({"ids": [hidden], "visible": false})).unwrap();
+    let guide = rectangle(&mut s, 200., 0., 60., 100.);
+    select(&mut s, &[guide]);
+    s.execute("view.guides.make", &json!({})).unwrap();
+    let clipped = rectangle(&mut s, 300., 0., 60., 100.);
+    let clip = rectangle(&mut s, 300., 0., 60., 100.);
+    let clip_group = s.execute("object.clippingMask.make", &json!({"ids": [clipped, clip]})).unwrap();
+    let layer = doc(&s).layers[0].id.0;
+    for (id, message) in [
+        (locked, "is locked or hidden"),
+        (hidden, "is locked or hidden"),
+        (guide, "is a guide"),
+        (clipped, "is part of a clipping group"),
+        (layer, "A layer can't be a character"),
+    ] {
+        refused(&mut s, &json!({"characters": "A", "ids": [id]}), message);
+    }
+    // The whole clipping group is loose art.
+    let group = doc(&s).ancestry(NodeId(clipped)).unwrap().iter().rev().nth(1).copied().unwrap();
+    assert!(s.execute(ADD, &json!({"characters": "A", "ids": [group.0]})).is_ok(), "{clip_group}");
+}
+
+/// The opacity mask of a group stays where it is, so art moved out of its reach would not show.
+#[test]
+fn art_in_masked_art_is_refused_while_the_mask_is_on() {
+    let mut s = session(600., 400.);
+    let art = rectangle(&mut s, 0., 0., 60., 100.);
+    let other = rectangle(&mut s, 80., 0., 60., 100.);
+    let mask = rectangle(&mut s, 0., 0., 140., 100.);
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [art, other, mask]})).unwrap();
+    let p = json!({"characters": "A", "ids": [art]});
+    refused(&mut s, &p, "is part of a clipping group, masked art");
+    let group = doc(&s).parent_of(NodeId(art)).unwrap();
+    s.execute("transparency.disableOpacityMask", &json!({"ids": [group.0]})).unwrap();
+    let reply = s.execute(ADD, &p).unwrap();
+    assert_eq!(placed(&s, &reply, 'A').0, art);
+}
+
+#[test]
+fn a_font_that_leaves_no_room_for_the_art_refuses_it() {
+    let mut s = session(600., 400.);
+    let square = rectangle(&mut s, 0., 0., 100., 100.);
+    let wide = rectangle(&mut s, 0., 200., 10_000., 1.);
+    refused(&mut s, &json!({"characters": "A", "ids": [wide]}), "too wide or too narrow");
+    let settings = |s: &mut Session, value: Value| {
+        s.edit("Font settings", |d, _| {
+            d.unknown.insert(KEY.into(), value);
+            Ok(())
+        })
+        .unwrap();
+    };
+    settings(&mut s, json!({"baseline": 0}));
+    refused(&mut s, &json!({"characters": "A", "ids": [square]}), "baseline leaves no room");
+    settings(&mut s, json!({"margin": 900}));
+    refused(&mut s, &json!({"characters": "A", "ids": [square]}), "margin must be a whole number from 0 to 500");
+    settings(&mut s, json!({"sequence": "B"}));
+    refused(&mut s, &json!({"characters": "A", "ids": [square]}), "Rename each glyph artboard");
+}
+
+#[test]
+fn at_most_a_thousand_objects_are_added_at_a_time() {
+    let mut s = session(600., 400.);
+    let ids: Vec<u64> = s
+        .edit("Draw", |d, _| {
+            let layer = d.layers[0].id;
+            (0..=MAX_ADDED_GLYPH_ARTBOARDS)
+                .map(|n| {
+                    let square = craft_geom::shapes::rectangle(Rect::new(n as f64, 0., n as f64 + 1., 1.));
+                    let node = Node::path(d.alloc_id(), square, vectorcraft_doc::Appearance::default_art());
+                    Ok(d.insert(Some(layer), usize::MAX, node)?.0)
+                })
+                .collect::<Result<_>>()
+        })
+        .unwrap();
+    let characters: String = ('\u{4E00}'..).take(ids.len()).collect();
+    refused(&mut s, &json!({"characters": characters, "ids": ids}), "at most 1,000");
+}
+
+/// The new artboards stay clear of the typing in progress, also where its edit is not in the document yet.
+#[test]
+fn the_artboards_avoid_typing_in_progress() {
+    for applied in [true, false] {
+        let mut s = font_session();
+        s.prefs.real_time_drawing = false;
+        let art = rectangle(&mut s, 0., 2000., 60., 100.);
+        // Right of the artboard, where the next one would go.
+        let id = s.execute("text.create", &json!({"x": 580, "y": 500, "text": "I", "size": 100})).unwrap()["id"].as_u64().unwrap();
+        let view = crate::ViewInfo::default();
+        s.select_tool("type", view).unwrap();
+        s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 1, "caret": 1}));
+        let short = bounds(&s, id);
+        s.tool_text(&"W".repeat(20), view).unwrap();
+        if !applied {
+            crate::tests::unapply_typing(&mut s);
+        }
+        assert!(edit::typing_in_progress(&s), "still typing");
+        s.execute(ADD, &json!({"characters": "B", "ids": [art]})).unwrap();
+        let grown = bounds(&s, id);
+        assert!(grown.x1 > short.x1 + 100., "the typing is kept: {short:?} {grown:?}");
+        let board = doc(&s).artboards[1].rect;
+        assert!(board.intersect(grown).area() <= 0., "{board:?} overlaps {grown:?}");
+    }
+}

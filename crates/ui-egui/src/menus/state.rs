@@ -534,7 +534,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         | "view.lastArtboard"
         | "type.findFont"
         | "ui.bulletsAndNumbering" => document_shown() || app.session.active().is_none(),
-        "view.rotateToSelection" | crate::addons::arrange::ZOOM => {
+        "view.rotateToSelection" | crate::addons::arrange::ZOOM | crate::font_studio::add_art::CMD => {
             document_shown() && app.session.active().is_some_and(|d| !d.selection.objects.is_empty())
         }
         crate::dialogs::compare_fonts::CMD => {

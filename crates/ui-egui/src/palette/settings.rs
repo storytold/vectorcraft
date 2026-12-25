@@ -1055,6 +1055,7 @@ const DIALOGS: &[Dialog] = &[
         "ui.hpglOptionsDialog",
         &["Version:", "Curve Tolerance:", "Origin:", "Pens:", "Pen color", "Draw the Nearest Path Next", "Draw Inner Paths First"],
     ),
+    dialog("type.addSelectionAsCharacters", &["Characters in order", "Fit the glyph artboards"]),
     dialog("type.findFont", &["Replace With Font From", "Find In"]),
     dialog(
         "ui.newCharStyle",

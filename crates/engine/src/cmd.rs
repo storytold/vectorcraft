@@ -45,6 +45,7 @@ pub mod findfiles;
 pub mod flare;
 pub mod flatten;
 pub mod fontfiles;
+pub mod fontfromart;
 pub(crate) mod fonts;
 pub(crate) mod freeform;
 pub mod globaledit;
@@ -387,6 +388,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(clipboard::specs());
         v.extend(recolor::specs());
         v.extend(fileio::specs());
+        v.extend(fontfromart::specs());
         v.extend(create::specs());
         v.extend(dimension::specs());
         v.extend(object::specs());

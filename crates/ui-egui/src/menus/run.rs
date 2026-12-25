@@ -271,6 +271,12 @@ fn run_ui_part1(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             app.ui.font_studio.get_or_insert_with(Default::default).open = true;
             Ok(Value::Null)
         }
+        crate::font_studio::add_art::CMD => {
+            if !p.is_null() && !p.as_object().is_some_and(|params| params.is_empty()) {
+                return Some(Err("Add Selection as Characters… takes no parameters. See document.addSelectionAsCharacters.".into()));
+            }
+            crate::font_studio::add_art::open(app, None).inspect(|_| app.ui.font_studio.get_or_insert_with(Default::default).open = true)
+        }
         "type.findFont" => {
             crate::find_font::open(app);
             Ok(Value::Null)

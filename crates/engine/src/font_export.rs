@@ -306,7 +306,7 @@ pub struct Coverage {
     pub unsupported: Vec<char>,
 }
 
-fn supported_glyph(ch: char) -> bool {
+pub(crate) fn supported_glyph(ch: char) -> bool {
     !ch.is_whitespace() && !ch.is_control() && !matches!(ch, '\u{fffe}' | '\u{ffff}')
 }
 
@@ -527,7 +527,7 @@ fn plan_glyph_artboards(doc: &Document, characters: &str, auto_space: bool) -> c
     Ok(planned)
 }
 
-fn new_glyph_artboard(id: u32, ch: char, rect: Rect) -> vectorcraft_doc::Artboard {
+pub(crate) fn new_glyph_artboard(id: u32, ch: char, rect: Rect) -> vectorcraft_doc::Artboard {
     vectorcraft_doc::Artboard {
         id,
         name: format!("U+{:04X}", u32::from(ch)),
@@ -589,7 +589,7 @@ fn plan_glyph_artboard(doc: &Document, ch: char, auto_space: bool) -> crate::Res
 }
 
 /// The artboard a new glyph copies its size from: the first mapped character in Unicode order, or the first artboard.
-fn glyph_source(doc: &Document, mapped: &[(char, usize)]) -> Rect {
+pub(crate) fn glyph_source(doc: &Document, mapped: &[(char, usize)]) -> Rect {
     let index = mapped.first().map_or(0, |&(_, index)| index);
     doc.artboards.get(index).map_or(Rect::new(0., 0., 612., 792.), |board| board.rect)
 }
@@ -636,7 +636,7 @@ fn glyph_copy_width(doc: &Document, source: Rect, rect: Rect, artwork_bounds: &[
     width
 }
 
-fn glyph_artwork_bounds(doc: &Document) -> Vec<Rect> {
+pub(crate) fn glyph_artwork_bounds(doc: &Document) -> Vec<Rect> {
     let mut obstacles = Vec::new();
     let mut container_bounds = Vec::new();
     let limit = doc.coord_limit();
@@ -675,7 +675,9 @@ fn glyph_artwork_bounds(doc: &Document) -> Vec<Rect> {
     obstacles
 }
 
-fn glyph_artboard_room(doc: &Document, source: Rect, artwork_bounds: &[Rect]) -> crate::Result<Rect> {
+/// Room for an artboard of the size of `source`, clear of the artboards and `artwork_bounds`: right of the last
+/// artboard at the height of `source`, else next to another artboard, else the nearest free place.
+pub(crate) fn glyph_artboard_room(doc: &Document, source: Rect, artwork_bounds: &[Rect]) -> crate::Result<Rect> {
     let (width, height) = (source.width(), source.height());
     if !side_in_range(width) || !side_in_range(height) {
         return Err(side_error("artboard.new", doc.units));
