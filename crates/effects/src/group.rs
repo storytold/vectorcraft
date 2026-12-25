@@ -215,6 +215,7 @@ fn is_empty_operand(l: &Node) -> bool {
 /// while the symbol art budget permits the check. `n` is inside the art of the symbols that it names
 /// ([`vectorcraft_doc::NodeExtras::inside_symbols`]).
 fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, out: &mut Vec<Node>) {
+    let _operand = OperandArt::enter();
     let around = n.extras().inside_symbols.as_deref().unwrap_or_default();
     in_symbols(around, || leaves_inside(doc, n, hook, nodes, out));
 }
@@ -761,6 +762,7 @@ pub(crate) fn transparency_onto_members(n: &mut Node) {
 /// art, a group of its pieces, whose swatches and patterns must be in `doc` (without one, pieces
 /// that name one are refused and the path stays as it is).
 pub fn shape_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Option<Node> {
+    let _operand = OperandArt::enter();
     shape_art_in(doc, n, hook, &SymbolNodes::default())
 }
 
@@ -998,6 +1000,78 @@ fn compound_shape_art_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineH
     let mut art = Node::path(n.id, area, Appearance { items: n.appearance.items.clone(), ..Default::default() });
     (art.opacity, art.blend) = (n.opacity, n.blend);
     Some(art)
+}
+
+thread_local! {
+    /// Is the art being made what an object takes part in a Pathfinder operation or a compound shape
+    /// as ([`OperandArt`])?
+    static OPERAND_ART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Until it is dropped, [`members_as_drawn`] gives a compound shape as the one path it takes part in
+/// an operation as ([`compound_shape_operand`]), not as the art it draws. [`leaves`] and [`shape_art`]
+/// hold it for all the art they make, the inline graphics of type and the live objects in a symbol
+/// included. The art of an opacity mask is no operand ([`as_painted`]).
+struct OperandArt(bool);
+
+impl OperandArt {
+    fn enter() -> Self {
+        Self(OPERAND_ART.replace(true))
+    }
+
+    /// The other way round: until it is dropped, a compound shape is given as the art it draws.
+    fn leave() -> Self {
+        Self(OPERAND_ART.replace(false))
+    }
+}
+
+impl Drop for OperandArt {
+    fn drop(&mut self) {
+        OPERAND_ART.set(self.0);
+    }
+}
+
+/// While the art of an operand is made ([`OperandArt`]): compound shape `n` as one path of its area,
+/// reshaped by its own geometry effects, with its fills and strokes, its opacity mask and its other
+/// attributes, for the effects around it to reshape. [`evaluate_container`] gives the area without
+/// paint and a path for each fill and stroke instead, and each of them would be a shape of its own in
+/// the operation. A live-effect plug-in in its own effect list that paints its pieces gives a group of
+/// them ([`crate::reshape::own_effects_art`]); one on a fill or stroke stays on it. An empty area gives
+/// a group without objects, which the effects around it leave empty. Past the budget
+/// ([`compound_shape_area`]), its members take part as those of a group do, without the fills and
+/// strokes of the compound shape. `None` for a compound shape with a visible Pathfinder effect of its
+/// own other than Trap, which can make several shapes of the area.
+fn compound_shape_operand(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    let operates = n.appearance.effects.iter().any(|e| e.visible && op_of(&e.id).is_some());
+    if !OPERAND_ART.get() || !n.is_compound_shape() || operates {
+        return None;
+    }
+    let hook = |c: &Node| crate::outline_object(doc, c);
+    let area = compound_shape_area(doc, n, Some(&hook));
+    let mut m = n.clone();
+    m.extras_mut().compound_shape = false;
+    m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
+    // Neither a path nor the members alone have contents between the fills and strokes.
+    m.appearance.contents_index = None;
+    let Some(path) = area else {
+        crate::note_incomplete_effect();
+        m.appearance.items.clear();
+        return Some(evaluate_container(doc, &m).unwrap_or_else(|| {
+            members_as_drawn(doc, &mut m);
+            m
+        }));
+    };
+    if path.is_empty() {
+        return Some(Node::group(n.id, vec![]));
+    }
+    m.kind = NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: false, guide: false };
+    if crate::reshape::geometry_effects(&m).is_empty() {
+        return Some(m);
+    }
+    if crate::reshape::paints_pieces(&m.appearance.effects) {
+        return crate::reshape::own_effects_art(doc, &m);
+    }
+    Some(reshaped(&m, &m, doc))
 }
 
 /// A result path styled like `src` (its appearance, opacity and blend mode).
@@ -2394,7 +2468,7 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
             if !is_container(c) {
                 crate::reshape::own_effects_art(doc, c)
             } else if has_pathfinder(c) || !crate::reshape::geometry_effects(c).is_empty() {
-                evaluate_container(doc, c)
+                compound_shape_operand(doc, c).or_else(|| evaluate_container(doc, c))
             } else {
                 None
             }
@@ -2685,8 +2759,10 @@ pub(crate) fn in_region<T>(region: bool, f: impl FnOnce() -> T) -> T {
 }
 
 /// Run `f` for painted art, such as that of an opacity mask, also inside a clipping path that an export
-/// bakes ([`crate::bake::with_clipping_path`]) or that other art is made for ([`in_region`]).
+/// bakes ([`crate::bake::with_clipping_path`]) or that other art is made for ([`in_region`]). A compound
+/// shape in it draws its art, also while the art of an operand is made ([`OperandArt`]).
 pub(crate) fn as_painted<T>(f: impl FnOnce() -> T) -> T {
+    let _operand = OperandArt::leave();
     in_region(false, || crate::bake::with_clipping_path(false, f))
 }
 
