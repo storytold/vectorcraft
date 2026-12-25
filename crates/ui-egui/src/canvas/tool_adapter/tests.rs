@@ -449,11 +449,17 @@ fn slow_frames_add_nothing_to_a_click_or_a_drag() {
         assert_eq!(drag(0.2), fast, "{tool}: a drag in slow frames");
         let rested = press_brush(tool, &[(0.01, 12.0), (0.01, 12.0), (0.2, 0.0), (0.01, 12.0)], 0.01).points;
         assert!(rested.len() > fast.len(), "{tool}: a rest during the drag counts: {rested:?}");
-        let click = press_brush(tool, &[(0.01, 4.0), (0.02, 0.0), (0.02, 0.0)], 0.01).points;
+        // Farther than the pointer moves at rest ([`REST_SLOP`]), and within the click distance (`size.hit.slop`, 3).
+        const SLIP: f32 = 2.5;
+        let click = press_brush(tool, &[(0.01, SLIP), (0.02, 0.0), (0.02, 0.0)], 0.01).points;
         assert_eq!(click.len(), 1, "{tool}: a click whose pointer slips: {click:?}");
         // A slip after the press too short for a drag: the brush works where the pointer came to rest.
-        let slipped = press_brush(tool, &[(0.01, 4.0), (0.2, 0.0), (0.2, 0.0)], 0.01).points;
+        let slipped = press_brush(tool, &[(0.01, SLIP), (0.2, 0.0), (0.2, 0.0)], 0.01).points;
         assert!(slipped.len() > 2 && slipped.last() != slipped.first(), "{tool}: a rest after a slip counts: {slipped:?}");
+        // Past the click distance the press is a drag, and the point it moved to joins the stroke.
+        let dragged = press_brush(tool, &[(0.01, 4.0), (0.02, 0.0), (0.02, 0.0)], 0.01).points;
+        assert_eq!(dragged.len(), 2, "{tool}: a short drag: {dragged:?}");
+        assert_ne!(dragged[0], dragged[1], "{tool}: a short drag ends where the pointer went");
     }
 }
 

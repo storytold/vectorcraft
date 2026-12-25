@@ -499,6 +499,8 @@ pub(super) struct SymbolHead {
     /// `AI13PatternRegistrationType` in the dictionary after the art.
     pub(super) registration: Option<f64>,
     pub(super) dynamic: bool,
+    /// The base symbol and the replacements that make it a variant, by their names in the file.
+    pub(super) variant: Option<vectorcraft_doc::SymbolVariant>,
     /// The objects of its art that have an id for the instances' changes, with that id
     /// ([`super::dynamic`]).
     pub(super) parts: Vec<(NodeId, String)>,
