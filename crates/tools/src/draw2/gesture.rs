@@ -1416,7 +1416,9 @@ impl GestureTool {
         let (a, b) = (self.controls_of_point(j), self.controls_of_point(j + 1));
         [(Variation::Bearing, 2), (Variation::Rotation, 3)].map(|(mode, i)| {
             let (from, turn) = angle_step(a[i], b[i]);
-            let passes = from + turn > 180.0 || from + turn <= -180.0;
+            // The readings round an end at ±180° to a little less or more.
+            let end = from + turn;
+            let passes = end > 180.0 + 1e-9 || (turn < 0.0 && end <= -180.0 + 1e-9);
             (self.tip_modes().contains(&mode) && passes).then(|| ((180.0f64.copysign(turn) - from) / turn).clamp(0.0, 1.0))
         })
     }
@@ -1543,21 +1545,22 @@ impl GestureTool {
         let poses = || self.poses.iter().flatten();
         let wheeled = self.poses.len() == n && poses().any(|q| q.wheel.is_some());
         let posed = wheeled || (self.poses.len() == n && poses().any(|q| q.tilt.is_some() || q.rotation.is_some()));
-        let round = |v: f32, k: f64| (f64::from(v) * k).round() / k;
+        // The tip outlines read the pen rounded the same way ([`super::pen_controls`]).
+        let fraction = |v: f32| super::sent_fraction(f64::from(v));
         if posed {
             let points = samples.map(|(i, p)| {
                 let q = self.poses.get(i).copied().flatten().unwrap_or_default();
-                let (tilt, rotation) = (q.tilt.map(|t| t.map(|v| round(v, 100.0))), q.rotation.map(|r| round(r, 100.0)));
-                let pressure = self.pressures.get(i).filter(|_| pressed).map(|f| round(*f, 1000.0));
+                let (tilt, rotation) = (q.tilt.map(|t| t.map(super::sent_degrees)), q.rotation.map(super::sent_degrees));
+                let pressure = self.pressures.get(i).filter(|_| pressed).map(|f| fraction(*f));
                 if wheeled {
-                    json!([p.x, p.y, pressure, tilt.map(|t| t[0]), tilt.map(|t| t[1]), rotation, q.wheel.map(|w| round(w, 1000.0))])
+                    json!([p.x, p.y, pressure, tilt.map(|t| t[0]), tilt.map(|t| t[1]), rotation, q.wheel.map(fraction)])
                 } else {
                     json!([p.x, p.y, pressure, tilt.map(|t| t[0]), tilt.map(|t| t[1]), rotation])
                 }
             });
             Value::Array(points.collect())
         } else if pressed {
-            let pressure = |i: usize| self.pressures.get(i).map_or(1.0, |f| round(*f, 1000.0));
+            let pressure = |i: usize| self.pressures.get(i).map_or(1.0, |f| fraction(*f));
             Value::Array(samples.map(|(i, p)| json!([p.x, p.y, pressure(i)])).collect())
         } else {
             Value::Array(samples.map(|(_, p)| json!([p.x, p.y])).collect())

@@ -4312,7 +4312,8 @@ fn the_blob_brush_drag_area_follows_the_tip_along_a_step() {
     // At 180° the tip is turned 45°. A barrel that passes 180° there, at the start or the end of the
     // step, shows that tip and the one turned -45° crossed, with nothing between their arms.
     let arm = 10.0 * 45f64.to_radians().cos();
-    for (from, to, x) in [(180.0, 170.0, 100.0 - arm), (170.0, 180.0, 200.0 + arm)] {
+    // The release sends 180.001° as 180°.
+    for (from, to, x) in [(180.0, 170.0, 100.0 - arm), (170.0, 180.0, 200.0 + arm), (179.98, 180.001, 200.0 + arm)] {
         step(&mut t, barrel(from), barrel(to));
         let lines = shown(&t);
         for y in [150.0 - arm, 150.0 + arm] {
@@ -4375,18 +4376,19 @@ fn the_blob_brush_drag_area_keeps_the_edges_of_a_thin_crossed_step() {
     for (k, v) in [("size", json!(100)), ("sizeMode", json!("pressure")), ("sizeVariation", json!(100))] {
         t.set_option(k, &v);
     }
-    // About 2 pt wide, a little wider at each point: across by 11 pt steps, then back and down
-    // through the middle of the third step.
+    // 2 pt wide at the first point and 0.2 pt wider at each next one: across by 11 pt steps, then
+    // back and down through the middle of the third step.
     let path = [(100.0, 150.0), (111.0, 150.0), (122.0, 150.0), (133.0, 150.0), (144.0, 150.0), (144.0, 130.0), (127.5, 130.0), (127.5, 170.0)];
     for (i, (x, y)) in path.into_iter().enumerate() {
         let kind = if i == 0 { PointerKind::Down } else { PointerKind::Drag };
-        t.pointer(&cx, &PointerEvent { pressure: 0.01 + 0.0001 * i as f32, ..PointerEvent::new(kind, x, y) });
+        t.pointer(&cx, &PointerEvent { pressure: 0.01 + 0.001 * i as f32, ..PointerEvent::new(kind, x, y) });
     }
     drain_area(&t, &cx);
     let lines = shown_points(&t.overlays(&cx));
     let gap = |x: f64, y: f64| lines.iter().map(|l| distance_to_line(Point::new(x, y), *l)).fold(f64::INFINITY, f64::min);
     for x in [123.0, 125.0, 130.0, 132.0] {
-        assert!(gap(x, 149.0) < 0.1 && gap(x, 151.0) < 0.1, "both edges of the crossed step at {x}");
+        let half = 1.0 + 0.1 * (x - 100.0) / 11.0;
+        assert!(gap(x, 150.0 - half) < 0.1 && gap(x, 150.0 + half) < 0.1, "both edges of the crossed step at {x}");
     }
     assert!(gap(127.5, 150.0) > 0.9, "nothing inside where they cross");
 }
@@ -4415,7 +4417,7 @@ fn the_blob_brush_drag_area_keeps_a_short_straight_edge_a_thin_step_crosses() {
     // barely pressed, and down across the middle of the first step's upper edge, 1 pt wide at most.
     let path = [
         (1000.0, 1500.0, 0.5),
-        (1020.0, 1500.0, 0.5002),
+        (1020.0, 1500.0, 0.501),
         (3000.0, 3500.0, 0.001),
         (3000.0, 1000.0, 0.001),
         (1010.0, 1000.0, 0.001),
@@ -4466,6 +4468,62 @@ fn a_flat_blob_brush_tip_shows_as_thick_as_it_is_painted() {
         let points = shown_points(&t.overlays(&precise)).into_iter().map(|(a, _)| a.y);
         let (low, high) = points.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), y| (low.min(y), high.max(y)));
         assert!((high - low - thick).abs() < 0.1 * thick, "{mode_key} {mode}: the area is {} thick", high - low);
+    }
+}
+
+/// The Blob Brush and the Eraser show the tip that the readings their release sends give, also where
+/// the pen reads finer than those: a barrel at 179.999° is sent as 180°, where the tip has jumped
+/// from -45° to 45°, and one at 179.99° is sent as it is, before the jump.
+#[test]
+fn the_shown_tip_reads_the_pen_as_the_release_sends_it() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let none = PenPose::default();
+    let barrel = |r: f32| PenPose { rotation: Some(r), ..none };
+    let leaning = |x: f32, y: f32| PenPose { tilt: Some([x, y]), ..none };
+    // A Variation of 45° moves the angle by a quarter of the bearing or the rotation.
+    let cases: [(&str, f32, PenPose, f64); 9] = [
+        ("rotation", 1.0, barrel(179.999), 45.0),
+        ("rotation", 1.0, barrel(180.001), 45.0),
+        ("rotation", 1.0, barrel(179.99), -44.9975),
+        ("rotation", 1.0, barrel(180.01), 44.9975),
+        // Leaning left, and down the page by less than the release sends.
+        ("bearing", 1.0, leaning(-30.0, 0.004), 45.0),
+        // Nearer upright than 1°, and at 1.002° as sent.
+        ("bearing", 1.0, leaning(0.9, 0.4352), -6.513),
+        ("tilt", 1.0, leaning(0.0, 30.004), 15.0),
+        ("pressure", 0.2504, none, -22.5),
+        ("stylusWheel", 1.0, PenPose { wheel: Some(0.7496), ..none }, 22.5),
+    ];
+    for id in ["blobBrush", "eraser"] {
+        for (mode, pressure, pose, want) in cases {
+            // The tip at the pointer, along the drag and as drawn, and the last point sent.
+            let stroke = |pressure: f32, pose: PenPose| {
+                let mut t = GestureTool::new(id);
+                for (k, v) in [("size", json!(20)), ("roundness", json!(10)), ("angleMode", json!(mode)), ("angleVariation", json!(45))] {
+                    t.set_option(k, &v);
+                }
+                let at = |kind, x| PointerEvent { pen: Some(pose), pressure, ..PointerEvent::new(kind, x, 50.0) };
+                t.pointer(&cx, &at(PointerKind::Down, 100.0));
+                t.pointer(&cx, &at(PointerKind::Drag, 200.0));
+                drain_area(&t, &cx);
+                let tips = [t.tip_now(), t.tip_along(0, 0.0), t.tip_between(0), t.tip_along(0, 1.0)];
+                let shown = shown_points(&t.overlays(&cx));
+                let acts = t.pointer(&cx, &at(PointerKind::Up, 200.0));
+                let Some(Action::Exec(_, v)) = acts.first() else { panic!("{acts:?}") };
+                (tips, shown, v["points"][1].clone())
+            };
+            let (tips, shown, sent) = stroke(pressure, pose);
+            for [angle, ..] in tips {
+                assert!((angle - want).abs() < 0.01, "{id} {mode} {pose:?}: the tip is turned {angle}°, not {want}°");
+            }
+            // A pen that gives exactly what the release sent shows the same.
+            let read = |i: usize| sent.get(i).and_then(Value::as_f64).map(|v| v as f32);
+            let resent = PenPose { tilt: read(3).zip(read(4)).map(|(x, y)| [x, y]), rotation: read(5), wheel: read(6) };
+            assert_eq!(stroke(read(2).unwrap_or(1.0), resent), (tips, shown, sent.clone()), "{id} {mode} {pose:?}");
+        }
     }
 }
 

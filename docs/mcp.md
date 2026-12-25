@@ -13915,7 +13915,9 @@ start to the tip they give at its end. A Random value shows as the value itself 
 set to another mode during the drag, the tip and the release follow the readings of the drag if it has recorded them
 from its start, and otherwise keep the size. A drag that starts with Angle, Roundness or Size on Tilt, Bearing,
 Rotation or Stylus Wheel and a Variation above 0 records all the pen's readings, and one that starts with a value on
-Pressure records the pressure. Pressure is followed only when the pen pressed less than fully anywhere in the drag.
+Pressure and a Variation above 0 records the pressure. Pressure is followed only when the pen pressed less than fully
+anywhere in the drag. The outlines and the release read the same rounded readings: tilt and rotation to 0.01°, pressure
+and the wheel to 0.001.
 `tool.setOption {tool: "blobBrush"}` takes the same six keys.
 In the desktop app, when a Blob Brush or Eraser stroke with a value on Pressure and a Variation above 0, or a
 Paintbrush stroke with a brush that varies with pressure (a Bristle brush always does), has full pressure at every

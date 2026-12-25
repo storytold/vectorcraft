@@ -118,10 +118,24 @@ pub const MIN_BRUSH_SIZE: f64 = 0.1;
 /// the area between neighboring tips. A thinner sliver is below what uniting those areas resolves.
 pub const MIN_HALF_AXIS: f64 = 0.005;
 
-/// A pen's tilt as a lean on the page (each tilt's tangent) and its angle from upright in degrees,
-/// as Pointer Events' tiltX and tiltY convert to an altitude and an azimuth.
+/// A pen's tilt or rotation, in degrees, as a stroke sends it to its command: to a hundredth. The tip
+/// outlines read it so too ([`pen_controls`], [`pen_bearing`]). A bearing and a rotation make a value
+/// jump at 180°, where a hundredth decides between the two ends of its range.
+pub(crate) fn sent_degrees(v: f32) -> f64 {
+    (f64::from(v) * 100.0).round() / 100.0
+}
+
+/// A pen's pressure or wheel (0..1) as a stroke sends it to its command: to a thousandth. The tip
+/// outlines read it so too ([`pen_controls`]).
+pub(crate) fn sent_fraction(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+/// A pen's tilt, as a stroke sends it ([`sent_degrees`]), as a lean on the page (each tilt's tangent)
+/// and its angle from upright in degrees, as Pointer Events' tiltX and tiltY convert to an altitude
+/// and an azimuth.
 fn pen_lean(tilt: [f32; 2]) -> ([f64; 2], f64) {
-    let [x, y] = tilt.map(|d| f64::from(d).to_radians().tan());
+    let [x, y] = tilt.map(|d| sent_degrees(d).to_radians().tan());
     ([x, y], x.hypot(y).atan().to_degrees())
 }
 
@@ -141,12 +155,13 @@ pub(crate) fn pen_bearing(q: PenPose) -> Option<f64> {
 /// upright and 0 lying flat;
 /// Bearing and Rotation read ½ plus the angle over 360°, the rotation turned counter-clockwise;
 /// Stylus Wheel reads the pen's wheel (0..1). What the pen does not give reads ½, the value itself.
+/// Every reading is the rounded one a stroke sends ([`sent_fraction`], [`sent_degrees`]).
 pub(crate) fn pen_controls(pressure: f64, pose: Option<PenPose>, bearing: Option<f64>) -> [f64; 5] {
     let tilt = pose.and_then(|q| q.tilt).map_or(0.5, |t| 1.0 - pen_lean(t).1 / 90.0);
-    let rotation = pose.and_then(|q| q.rotation).map_or(0.5, |r| 0.5 + craft_geom::normalize_deg(-f64::from(r)) / 360.0);
+    let rotation = pose.and_then(|q| q.rotation).map_or(0.5, |r| 0.5 + craft_geom::normalize_deg(-sent_degrees(r)) / 360.0);
     let bearing = bearing.map_or(0.5, |b| 0.5 + b / 360.0);
-    let wheel = pose.and_then(|q| q.wheel).map_or(0.5, f64::from);
-    [pressure, tilt, bearing, rotation, wheel].map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.5 })
+    let wheel = pose.and_then(|q| q.wheel).map_or(0.5, |w| sent_fraction(f64::from(w)));
+    [sent_fraction(pressure), tilt, bearing, rotation, wheel].map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.5 })
 }
 
 /// Create a drawing tool by id (None = not one of ours).
