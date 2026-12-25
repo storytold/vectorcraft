@@ -50,7 +50,7 @@ pub(super) use layers::DEFAULT_FONT_SIZE;
 pub(crate) use layers::SUBLAYER;
 use layers::{RootUnits, apply_settings, inkscape_pages, promote_sublayers, root_layer_name, root_title, saved_settings};
 pub(super) use prepass::Edits;
-use prepass::{Extras, Label, labels, prepass};
+use prepass::{Extras, Label, MAX_STYLES, labels, prepass};
 pub use prepass::{MAX_FOREIGN, MAX_FOREIGN_VALUE};
 
 mod budget;
@@ -138,7 +138,8 @@ impl<'t> Source<'t> {
                 }
             }
         }
-        *resolved = variables::resolve(source.svg, &source.scan.markers, &source.xml);
+        let mut room = MAX_STYLES;
+        *resolved = variables::resolve(source.svg, &source.scan.markers, &source.xml, &mut room);
         let Some(variables::Resolved { svg, warnings, unread }) = resolved else { return Ok(source) };
         Ok(match Source::of(svg) {
             Ok(resolved) => {

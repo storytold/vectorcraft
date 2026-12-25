@@ -6,7 +6,7 @@ use super::{
 };
 
 mod id_styles;
-pub(super) use id_styles::root_geometry_style;
+pub(super) use id_styles::{MAX_STYLES, root_geometry_style};
 
 /// What usvg would lose, found in the XML before it runs ([`prepass`]).
 #[derive(Default)]
@@ -317,7 +317,8 @@ pub(super) fn prepass<'s>(
         let css = css::Styles::new(xml);
         // First: an undisplayed object shown for usvg is shown after these.
         if not && css.has_not_rules() {
-            not_rules(svg, xml, &css, &mut edits);
+            let mut unlimited = usize::MAX;
+            not_rules(svg, xml, &css, &mut edits, &mut unlimited);
         }
         if display {
             hidden_objects(svg, xml, &css, &mut edits, &mut found.hidden);
@@ -397,14 +398,15 @@ fn mixing(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) -> HashSet<St
 }
 
 /// [`mixing`] in an SVG image, `svg`, which has no prepass of its own: its style sheets keep matching what
-/// they matched. `None` when that takes too much text.
-pub(super) fn mixing_in_image(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) -> Option<HashSet<String>> {
+/// they matched. The text that takes comes out of `room`, in bytes; `None`, with none left, when it is
+/// more.
+pub(super) fn mixing_in_image(svg: &str, xml: &roxmltree::Document, edits: &mut Edits, room: &mut usize) -> Option<HashSet<String>> {
     if !svg.contains(crate::export::MIXES) {
         return Some(HashSet::new());
     }
     let ids = mixing(svg, xml, edits);
     if rules_reach_marks(xml, &ids) {
-        id_styles::preserve_matches(svg, xml, edits, &mut vec![]).ok()?;
+        id_styles::preserve_within(svg, xml, edits, &mut vec![], room).ok()?;
     }
     Some(ids)
 }
@@ -416,22 +418,29 @@ fn has_css_transform(markers: &str) -> bool {
 
 /// usvg's style sheets drop rules with a `:not()` or `:root` selector (#1557). The properties such rules set
 /// on an element go in its `style` attribute, with the value that wins the cascade there (which
-/// can be another rule's or the attribute's own), so usvg reads what CSS would.
-fn not_rules(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits: &mut Edits) {
+/// can be another rule's or the attribute's own), so usvg reads what CSS would. The declarations written
+/// take their bytes from `room`: `None`, with none left, when there are too few.
+fn not_rules(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits: &mut Edits, room: &mut usize) -> Option<()> {
     for n in xml.descendants().filter(XNode::is_element) {
         for (name, value) in css.set_by_not_rules(n) {
             let value = if name == "transform" { css_transform::to_svg(&value).unwrap_or(value) } else { value };
-            edits.style(svg, n, &crate::xml_escape(&format!("{name}:{value}")));
+            let decl = crate::xml_escape(&format!("{name}:{value}"));
+            let left = room.checked_sub(decl.len());
+            *room = left.unwrap_or_default();
+            left?;
+            edits.style(svg, n, &decl);
         }
     }
+    Some(())
 }
 
 /// `svg` (its XML `xml`) with what its style sheets set in `style` attributes instead, so that attributes
-/// written later don't change what the selectors match. `None` when that is too much text.
-pub(super) fn without_sheets(svg: &str, xml: &roxmltree::Document, warnings: &mut Vec<String>) -> Option<String> {
+/// written later don't change what the selectors match. The text that takes comes out of `room`, in
+/// bytes; `None`, with none left, when it is more.
+pub(super) fn without_sheets(svg: &str, xml: &roxmltree::Document, warnings: &mut Vec<String>, room: &mut usize) -> Option<String> {
     let mut edits = Edits::default();
-    not_rules(svg, xml, &css::Styles::new(xml), &mut edits);
-    id_styles::preserve_matches(svg, xml, &mut edits, warnings).ok()?;
+    not_rules(svg, xml, &css::Styles::new(xml), &mut edits, room)?;
+    id_styles::preserve_within(svg, xml, &mut edits, warnings, room).ok()?;
     Some(edits.apply(svg).into_owned())
 }
 

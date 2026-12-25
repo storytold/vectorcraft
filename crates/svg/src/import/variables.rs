@@ -679,15 +679,15 @@ pub(super) fn content(svg: &str, n: XNode) -> Option<std::ops::Range<usize>> {
 
 /// `svg` (its XML `xml`) with `edits` made, which take the variables out of its style sheets, without
 /// those in its `style` attributes, and with what the sheets set in the attributes ([`without_sheets`]).
-/// `None` when it can't be read then or has other elements.
-fn inline(svg: &str, xml: &roxmltree::Document, mut edits: Edits, warnings: &mut Vec<String>) -> Option<String> {
+/// `None` when it can't be read then, has other elements, or takes more than `room`.
+fn inline(svg: &str, xml: &roxmltree::Document, mut edits: Edits, warnings: &mut Vec<String>, room: &mut usize) -> Option<String> {
     for n in xml.descendants().filter(XNode::is_element) {
         if let Some(css) = css::style(n).and_then(without_variables) {
             edits.set(svg, n, "style", &crate::xml_escape(&css));
         }
     }
     let plain = edits.apply(svg);
-    let text = without_sheets(&plain, &super::parse(&plain).ok()?, warnings)?;
+    let text = without_sheets(&plain, &super::parse(&plain).ok()?, warnings, room)?;
     let count = |xml: &roxmltree::Document| xml.descendants().filter(XNode::is_element).count();
     (count(&super::parse(&text).ok()?) == count(xml)).then_some(text)
 }
@@ -724,8 +724,11 @@ pub(super) struct Resolved {
 }
 
 /// `svg`, whose XML is `xml`, with its custom properties worked out (see the module); `None` when it
-/// has none. `markers`: `svg`, or [`Prescan::markers`](super::depth::Prescan::markers) of it.
-pub(super) fn resolve(svg: &str, markers: &str, xml: &roxmltree::Document) -> Option<Resolved> {
+/// has none. `markers`: `svg`, or [`Prescan::markers`](super::depth::Prescan::markers) of it. `room` is
+/// how many bytes of its style sheets may be written in `style` attributes ([`without_sheets`]), and
+/// becomes how many are left: none when they take more, and the sheets then stay as they are. Values
+/// worked out for an SVG that then stays as it is written take from it too.
+pub(super) fn resolve(svg: &str, markers: &str, xml: &roxmltree::Document, room: &mut usize) -> Option<Resolved> {
     let elements = || xml.descendants().filter(XNode::is_element);
     let has_any = |n: XNode| css::style(n).is_some_and(|css| css.contains("--"));
     let sheets: Vec<(XNode, String)> = elements()
@@ -752,7 +755,7 @@ pub(super) fn resolve(svg: &str, markers: &str, xml: &roxmltree::Document) -> Op
     // The text to write in, whose elements are those of `xml`.
     let mut inlined = None;
     if sheets.iter().any(|(_, css)| select_written(css)) {
-        inlined = inline(svg, xml, edits.clone(), &mut warnings);
+        inlined = inline(svg, xml, edits.clone(), &mut warnings, room);
         match inlined {
             Some(_) => edits = Edits::default(),
             None => warnings.push("CSS rules that select by an attribute with a variable may not apply".into()),
@@ -785,6 +788,8 @@ pub(super) fn resolve(svg: &str, markers: &str, xml: &roxmltree::Document) -> Op
         warnings.push(format!("CSS variables set on or around a <use> don't change what it shows: {names}"));
     }
     if edits.conflict() {
+        // The values were written all the same.
+        *room = room.saturating_sub(MAX_ADDED - walk.scope.room);
         return Some(Resolved { svg: svg.to_string(), warnings: vec![UNRESOLVED.into()], unread: Unread::default() });
     }
     let unread = walk.colors.unread;
@@ -798,9 +803,47 @@ pub(super) fn resolve(svg: &str, markers: &str, xml: &roxmltree::Document) -> Op
 mod tests {
     use super::*;
 
+    /// `svg` with its custom properties worked out, with no limit on what its style sheets take.
+    fn resolve_all(svg: &str) -> Option<Resolved> {
+        let mut room = usize::MAX;
+        resolve(svg, svg, &roxmltree::Document::parse(svg).unwrap(), &mut room)
+    }
+
     fn resolved(style: &str, body: &str) -> Resolved {
-        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" style="{style}">{body}</svg>"#);
-        resolve(&svg, &svg, &roxmltree::Document::parse(&svg).unwrap()).unwrap()
+        resolve_all(&format!(r#"<svg xmlns="http://www.w3.org/2000/svg" style="{style}">{body}</svg>"#)).unwrap()
+    }
+
+    /// The style sheets go in `style` attributes within the room given, and take their bytes from it.
+    #[test]
+    fn style_sheets_written_in_attributes_take_from_the_room_given() {
+        // usvg's reader of style sheets takes no `:not()`.
+        for (selector, taken) in [("path", 2 * "opacity:1;".len()), ("path:not(.a)", 2 * "opacity:1".len())] {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" style="--c:red"><style>path[style]{{stroke:red}}{selector}{{opacity:1}}</style><path fill="var(--c)"/><path/></svg>"#
+            );
+            let xml = roxmltree::Document::parse(&svg).unwrap();
+            for (room, left, sheets) in [(100, 100 - taken, 0), (taken - 1, 0, 1)] {
+                let mut room = room;
+                let out = resolve(&svg, &svg, &xml, &mut room).unwrap();
+                assert_eq!((room, out.svg.matches("path[style]").count()), (left, sheets), "{}", out.svg);
+                assert!(out.svg.contains(r#"fill="red""#), "{}", out.svg);
+                assert_eq!(out.warnings.len(), sheets, "{:?}", out.warnings);
+            }
+        }
+    }
+
+    /// Values worked out for an element an entity repeats, where they differ, take from the room given:
+    /// the SVG stays as it is written.
+    #[test]
+    fn values_that_cannot_be_written_take_from_the_room_given() {
+        let (a, b) = ("a".repeat(1000), "b".repeat(1000));
+        let svg = format!(
+            r#"<!DOCTYPE svg [<!ENTITY r "<path font-family='var(--f)'/>">]><svg xmlns="http://www.w3.org/2000/svg"><g style="--f:{a}">&r;</g><g style="--f:{b}">&r;</g></svg>"#
+        );
+        let xml = crate::import::parse(&svg).unwrap();
+        let mut room = 5000;
+        let out = resolve(&svg, &svg, &xml, &mut room).unwrap();
+        assert_eq!((out.svg == svg, out.warnings, room), (true, vec![UNRESOLVED.to_string()], 3000));
     }
 
     /// Each property holds the one before twice: 2^60 bytes, never made.
@@ -861,7 +904,7 @@ mod tests {
         }
         let copied: usize = walk.uses.at_use.iter().map(|(_, name, _)| name.len()).sum();
         assert!(copied > 0 && copied <= MAX_AT_USES, "{copied}");
-        let warnings = resolve(&svg, &svg, &xml).unwrap().warnings;
+        let warnings = resolve_all(&svg).unwrap().warnings;
         assert!(warnings.len() == 1 && warnings[0].len() < 200, "{warnings:?}");
     }
 
@@ -874,9 +917,9 @@ mod tests {
     #[test]
     fn an_svg_without_variables_is_left_as_it_is() {
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><!-- a:b --><style>.a--b{fill:red}</style><path class="a--b" style="font-family:'a--b'" d="M0 0h1"/></svg>"#;
-        assert!(resolve(svg, svg, &roxmltree::Document::parse(svg).unwrap()).is_none());
+        assert!(resolve_all(svg).is_none());
         // Nor when a selector would match what is written.
         let svg = svg.replace("<path", "<style>path[style]{stroke:red}</style><path");
-        assert!(resolve(&svg, &svg, &roxmltree::Document::parse(&svg).unwrap()).is_none());
+        assert!(resolve_all(&svg).is_none());
     }
 }
