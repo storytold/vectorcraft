@@ -236,10 +236,11 @@ pub(super) struct Warper<'a> {
     pub(super) eps: f64,
     /// Rows and columns of the pieces an image is cut into.
     pub(super) cells: usize,
-    /// The box of the clip of the image piece ([`crate::NodeExtras::warp_piece`]) whose art is being
-    /// mapped, before the bend: an image in it is cut only where it reaches into this box. `None`
-    /// also when an effect between the clip and the art can show more of it.
-    pub(super) shown: Option<Rect>,
+    /// The corners of the triangle that clips the image piece ([`warp_piece_corners`]) whose art is
+    /// being mapped, before the bend: an image in it is cut only where it reaches into the box of the
+    /// triangle in its pixels. `None` also when an effect between the clip and the art can show more
+    /// of it.
+    pub(super) shown: Option<[Point; 3]>,
     pub(super) hooks: Hooks<'a>,
     pub(super) options: EnvelopeOptions,
     /// How many hooks the art being mapped came through.
@@ -532,8 +533,8 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
             let geometry_children = geometry_children(n);
             let clips = n.clips();
             let piece_clip = n.children().filter(|_| clips && n.extras().warp_piece).and_then(|c| c.first());
-            // An effect on the clip, or on what it clips, can show the image outside the clip's box.
-            let shown = piece_clip.map_or(w.shown, |clip| clip.geometric_bounds().filter(|_| !has_effects(clip)));
+            // An effect on the clip, or on what it clips, can show the image outside the clip.
+            let shown = piece_clip.map_or(w.shown, |clip| warp_piece_corners(n).filter(|_| !has_effects(clip)));
             // In a clipping path, a clip group gives only its first member's region.
             let visible_only = w.hooks.visible_appearance_only || w.hooks.geometry_only;
             let region_only = visible_only && w.hooks.clipping && matches!(n.kind, NodeKind::Group { clip: true, .. });
@@ -600,15 +601,17 @@ fn warp_image(n: &Node, im: &ImageObject, w: &Warper) -> Node {
 /// The columns and the rows of an image's cells that a raster mesh warp makes.
 type Cells = (Range<usize>, Range<usize>);
 
-/// The cells of image `n` (`im`), cut into `k`² cells, that reach into `shown`, a box of the page
-/// before the warp. `None`, for all of them, when the image is distorted ([`Node::image_quad`]) or
-/// its placement has no inverse.
-fn cells_in(n: &Node, im: &ImageObject, k: usize, shown: Rect) -> Option<Cells> {
+/// The cells of image `n` (`im`), cut into `k`² cells, that reach into the box, in its pixels, of
+/// `shown`, a triangle of the page before the warp. `None`, for all of them, when the image is
+/// distorted ([`Node::image_quad`]) or its placement has no inverse.
+fn cells_in(n: &Node, im: &ImageObject, k: usize, shown: [Point; 3]) -> Option<Cells> {
     let det = im.xf.determinant();
     if n.is_distorted_image() || !det.is_finite() || det == 0.0 {
         return None;
     }
-    let b = im.xf.inverse().transform_rect_bbox(shown);
+    let to_pixels = im.xf.inverse();
+    let [p, q, r] = shown.map(|p| to_pixels * p);
+    let b = Rect::from_points(p, q).union_pt(r);
     if !b.is_finite() {
         return None;
     }
@@ -1492,6 +1495,8 @@ std::thread_local! {
     /// What is left of [`MAX_GENERATED`] for the evaluation running on this thread; `None` outside
     /// one.
     static GENERATED_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// What [`GENERATED_LEFT`] started at.
+    static GENERATED_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_GENERATED) };
     /// How often [`Generating::charge`] has refused objects on this thread.
     static GENERATION_REFUSALS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -1589,10 +1594,15 @@ pub fn fits_placement_work(count: usize) -> bool {
     !PlacementBudget::refused()
 }
 
-/// Can the evaluation running here still make `count` objects ([`MAX_GENERATED`])? Nothing is spent.
-/// The answer `false` counts as a refusal ([`generation_refusals`]), as the caller leaves art out.
+/// Can the evaluation running here still spend `count` objects ([`MAX_GENERATED`]), and as many again
+/// as it has spent so far? The pieces an envelope makes of an image are spent when they are made, and
+/// once more with the finished art that holds them. Nothing is spent here. The answer `false` counts
+/// as a refusal ([`generation_refusals`]), as the caller leaves art out.
 pub fn fits_generation(count: usize) -> bool {
-    let fits = GENERATED_LEFT.get().is_none_or(|left| count <= left);
+    let fits = GENERATED_LEFT.get().is_none_or(|left| {
+        let spent = GENERATED_LIMIT.get().saturating_sub(left);
+        count.saturating_add(spent) <= left
+    });
     if !fits {
         PlacementBudget::refuse();
         GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
@@ -1610,8 +1620,10 @@ pub fn without_second_charge<T>(refusals: u64, f: impl FnOnce() -> T) -> T {
     }
     let _charged = PlacementBudget(PLACEMENT_BUDGET.replace(None));
     let generated_left = GENERATED_LEFT.replace(None);
+    let generated_limit = GENERATED_LIMIT.get();
     let out = f();
     GENERATED_LEFT.set(generated_left);
+    GENERATED_LIMIT.set(generated_limit);
     out
 }
 
@@ -1646,6 +1658,7 @@ impl Generating {
         let outermost = GENERATED_LEFT.get().is_none();
         if outermost {
             GENERATED_LEFT.set(Some(limit.min(MAX_GENERATED)));
+            GENERATED_LIMIT.set(limit.min(MAX_GENERATED));
         }
         Self(outermost)
     }

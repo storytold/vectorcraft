@@ -25489,8 +25489,8 @@ image under its own affine map; SVG shares the pixels between the pieces), symbo
 as its art), and with Distort Appearance the strokes of paths (as their filled outlines) and geometry effects. With
 Distort Appearance, an image or gradient mesh with geometry effects bends as the art those effects make of it outside
 an envelope: each copy of a Transform effect bends where it stands, and the gradient mesh bends as flat pieces.
-When the bent pieces of an object's images would pass the 4,000,000 objects that one evaluation makes, a Warp effect
-on it leaves its images unwarped.
+When the bent pieces of an object's images need more room than one evaluation has left of its 4,000,000 objects, a
+Warp effect on it leaves its images unwarped. The pieces count when they are made and again in the finished art.
 Without Distort Appearance, the effects apply to the bent image or mesh. Also with Distort Appearance, Distort Linear
 Gradients bends linear gradients and Distort Pattern Fills the pattern tiles. The strokes and pattern
 fills of a clipping path bend the same way: the path clips to its bent shape, its fill paints behind the clipped art

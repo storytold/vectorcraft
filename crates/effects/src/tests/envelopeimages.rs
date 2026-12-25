@@ -184,28 +184,42 @@ fn geometry_effects_of_images_and_meshes_apply_before_the_bend() {
 
 /// The envelope cuts the image again in each piece a Warp effect cut it into, only where that piece
 /// shows it: a piece shows half of one of the image's 10 × 10 cells, which reaches into at most
-/// 3 × 3 of the envelope's.
+/// 3 × 3 of the envelope's, also in an image ten times as wide as high that is turned.
 #[test]
 fn a_piece_of_a_warped_image_is_cut_only_where_it_shows() {
-    let art = expand_live_deep(None, &enveloped(with_effects(image(), &[arch()]), squeeze(), bending()));
-    let mut pieces = 0;
-    art.walk(&mut |n| {
-        let Some(clip) = clip_of(n).filter(|_| n.extras().warp_piece) else { return };
-        let Some(image) = n.children().and_then(|c| c.get(1)).filter(|c| matches!(c.kind, NodeKind::Group { .. })) else { return };
-        pieces += 1;
-        let cut = image.children().map_or(0, Vec::len);
-        assert!((1..=2 * 3 * 3).contains(&cut), "{cut} pieces");
-        let (clip, shown) = (clip.geometric_bounds().unwrap(), image.geometric_bounds().unwrap());
-        assert!(shown.inflate(0.5, 0.5).contains_rect(clip), "{shown:?} covers {clip:?}");
-    });
-    assert_eq!(pieces, 2 * WARP_IMAGE_CELLS * WARP_IMAGE_CELLS);
+    let turned = Affine::rotate(std::f64::consts::FRAC_PI_4) * Affine::scale_non_uniform(1.0, 0.1);
+    for (what, xf) in [("upright", Affine::IDENTITY), ("turned", turned)] {
+        let mut image = image();
+        if let NodeKind::Image(im) = &mut image.kind {
+            im.xf = xf;
+        }
+        let art = expand_live_deep(None, &enveloped(with_effects(image, &[arch()]), squeeze(), bending()));
+        let mut pieces = 0;
+        art.walk(&mut |n| {
+            let Some(clip) = clip_of(n).filter(|_| n.extras().warp_piece) else { return };
+            let Some(image) = n.children().and_then(|c| c.get(1)).filter(|c| matches!(c.kind, NodeKind::Group { .. })) else { return };
+            pieces += 1;
+            let cut = image.children().map_or(0, Vec::len);
+            assert!((1..=2 * 3 * 3).contains(&cut), "{what}: {cut} pieces");
+            let (clip, shown) = (clip.geometric_bounds().unwrap(), image.geometric_bounds().unwrap());
+            assert!(shown.inflate(0.5, 0.5).contains_rect(clip), "{what}: {shown:?} covers {clip:?}");
+        });
+        assert_eq!(pieces, 2 * WARP_IMAGE_CELLS * WARP_IMAGE_CELLS, "{what}");
+    }
+}
+
+/// The clipping path of a piece in the corner of the image of [`image`]: a triangle, as a Warp
+/// effect gives each piece.
+fn corner() -> Node {
+    let triangle = [(0.0, 0.0), (5.0, 0.0), (5.0, 5.0)].map(Point::from);
+    Node::path(NodeId(20), PathData::single(SubPath::polyline(&triangle, true)), Appearance::default())
 }
 
 /// An effect on the image in a piece, on the piece's clip or on neither: only without one is the
 /// image cut only where the clip shows it, as an effect can bring its other cells into view.
 #[test]
 fn a_piece_whose_art_has_an_effect_is_cut_whole() {
-    let clip = Node::path(NodeId(20), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default());
+    let clip = corner();
     let blur = fx("blur.gaussian", json!({ "radius": 4 }));
     for (on_clip, on_image, whole) in [(false, false, false), (true, false, true), (false, true, true)] {
         let with = |n: Node, on: bool| Arc::new(if on { with_effects(n, std::slice::from_ref(&blur)) } else { n });
@@ -229,10 +243,9 @@ fn a_piece_whose_art_has_an_effect_is_cut_whole() {
 /// cut only where the clip shows it, and an image in its mask is cut whole.
 #[test]
 fn the_opacity_mask_of_a_piece_is_cut_whole() {
-    let clip = Node::path(NodeId(20), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default());
     let mut masked = image();
     masked.extras_mut().mask = Some(Box::new(OpacityMask::new(Node { id: NodeId(107), ..image() }, true)));
-    let mut piece = Node::new(NodeId(21), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(masked)], clip: true });
+    let mut piece = Node::new(NodeId(21), NodeKind::Group { children: vec![Arc::new(corner()), Arc::new(masked)], clip: true });
     piece.extras_mut().warp_piece = true;
     let art = expand_live(None, &enveloped(piece, squeeze(), EnvelopeOptions::default()));
     let cut = |n: &Node| n.children().into_iter().flatten().filter(|c| c.extras().warp_piece).count();
@@ -304,6 +317,32 @@ fn images_stay_whole_when_their_bent_pieces_pass_the_object_limit() {
         if !fits {
             assert_eq!(image_pieces(&drawn).1, 3);
         }
+    }
+}
+
+/// Two warped images in one envelope share the room of the evaluation. Whatever room there is for the
+/// second after the first, both are drawn: the finished art, which spends the pieces once more, fits.
+#[test]
+fn every_image_is_drawn_when_the_room_runs_out_between_them() {
+    let keyed = |id: u64, key: &str| {
+        let mut n = with_effects(image(), &[arch()]);
+        n.id = NodeId(id);
+        if let NodeKind::Image(im) = &mut n.kind {
+            im.key = key.into();
+        }
+        Arc::new(n)
+    };
+    let art = enveloped(Node::group(NodeId(110), vec![keyed(111, "a"), keyed(112, "b")]), squeeze(), bending());
+    let room = 2 * WARP_IMAGE_CELLS * WARP_IMAGE_CELLS * BENT_PIECE_OBJECTS;
+    for limit in [room, room * 3 / 2, 2 * room, 3 * room] {
+        let drawn = with_generation_budget(limit, || expand_live_deep(None, &art));
+        let mut keys = std::collections::BTreeSet::new();
+        drawn.walk(&mut |n| {
+            if let NodeKind::Image(im) = &n.kind {
+                keys.insert(im.key.clone());
+            }
+        });
+        assert_eq!(keys.into_iter().collect::<Vec<_>>(), ["a", "b"], "with {limit} objects");
     }
 }
 
