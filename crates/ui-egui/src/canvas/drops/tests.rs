@@ -888,6 +888,46 @@ fn swatch_drop_inside_an_open_undo_group_keeps_it_open() {
     assert_eq!(st.history.undo.last().unwrap().label, "Outer");
 }
 
+/// With New Art Has Basic Appearance off, stamping a swatch clears inherited extra strokes and effects.
+#[test]
+fn swatch_drop_clears_inherited_extra_strokes() {
+    let (mut app, _ctx) = app_with_canvas();
+    app.run("prefs.set", json!({"key": "newArtBasic", "value": false})).unwrap();
+    let multi = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setStroke", json!({"ids": [multi], "color": "#0000ff"})).unwrap();
+    app.run("appearance.addStroke", json!({"ids": [multi]})).unwrap();
+    app.run("paint.setStroke", json!({"ids": [multi], "color": "#00ff00"})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("swatch.new", json!({"name": "Brick", "color": "#ed1c24"})).unwrap();
+    let payload = swatch_drop(&app, vec!["Brick"]);
+    drop_at(&mut app, payload, Point::new(250.0, 220.0), DropOperation::Move).unwrap();
+    let st = app.session.active().unwrap();
+    let [placed] = st.selection.objects.as_slice() else { panic!("one object selected: {:?}", st.selection.objects) };
+    let node = st.doc.node(*placed).unwrap();
+    let painted_strokes =
+        node.appearance.items.iter().filter(|it| matches!(it, vectorcraft_doc::appearance::AppearanceItem::Stroke(s) if !s.paint.is_none())).count();
+    assert_eq!(painted_strokes, 0, "{:?}", node.appearance.items);
+    assert!(matches!(node.appearance.fill_paint(), Paint::Solid { swatch: None, color, .. } if color == Color::from_hex("#ed1c24").unwrap()));
+}
+
+/// When a multi-swatch drop fails partway (e.g. second stamp past canvas limit), paint defaults stay unchanged.
+#[test]
+fn failed_multi_swatch_drop_preserves_paint_defaults() {
+    let (mut app, _ctx) = app_with_canvas();
+    app.run("swatch.new", json!({"name": "Brick", "color": "#ed1c24"})).unwrap();
+    app.run("swatch.new", json!({"name": "Leaf", "color": "#00a651"})).unwrap();
+    app.run("paint.setFill", json!({"color": "#112233", "defaultsOnly": true})).unwrap();
+    app.run("paint.setStroke", json!({"color": "#445566", "defaultsOnly": true})).unwrap();
+    let before = app.session.paint.clone();
+    let n = undo_len(&app);
+    // Standard canvas limit is 4,000,000 pt; place the pair so the 1st stamp fits and the 2nd exceeds it.
+    let payload = swatch_drop(&app, vec!["Brick", "Leaf"]);
+    assert!(drop_at(&mut app, payload, Point::new(3_999_990.0, 0.0), DropOperation::Move).is_err());
+    assert_eq!(undo_len(&app), n, "failed drop records no undo step");
+    assert_eq!(app.session.paint.fill, before.fill, "default fill unchanged");
+    assert_eq!(app.session.paint.stroke, before.stroke, "default stroke unchanged");
+}
+
 /// A pattern row in a multi-drop fills its rectangle with the pattern instead of placing tile art
 /// (a plain swatch stamps flat, as on art), whichever row was grabbed first.
 #[test]

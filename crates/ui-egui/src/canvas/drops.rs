@@ -636,10 +636,14 @@ fn place_swatch_rects(app: &mut VectorcraftApp, rows: &crate::panel_drag::Swatch
                 .map_err(|e| e.to_string())?["id"]
                 .as_u64()
                 .ok_or_else(|| "shape.rectangle returned no id".to_string())?;
+            // Clear any inherited appearance (e.g. extra strokes when New Art Has Basic Appearance is off)
+            // so the stamp always has a single plain fill and no stroke.
+            run(app, "appearance.clear", json!({"ids": [id]}))?;
             fill["ids"] = json!([id]);
             fill["focus"] = json!(false);
+            fill["objectOnly"] = json!(true);
             run(app, "paint.setFill", fill)?;
-            run(app, "paint.setStroke", json!({"ids": [id], "none": true, "focus": false}))?;
+            run(app, "paint.setStroke", json!({"ids": [id], "none": true, "focus": false, "objectOnly": true}))?;
             ids.push(id);
         }
         run(app, "select.set", json!({"ids": ids}))
