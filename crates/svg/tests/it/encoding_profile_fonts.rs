@@ -491,6 +491,52 @@ fn embedding_a_carried_font_keeps_its_type_live_where_the_font_can_be_embedded()
     }
 }
 
+/// A font that can only be embedded whole and is refused is left out of the SVG: type in a carried
+/// font, and bidirectional type in any font, is outlined for it. Left-to-right type in an installed
+/// font stays live, and so does all of it with the font allowed.
+#[test]
+fn type_that_needs_a_font_left_out_of_the_file_is_outlined() {
+    let folder = "Refusd Sans 3";
+    vectorcraft_text::FontDb::global().add_font(licensed_font(folder, 0x0100));
+    assert!(vectorcraft_text::FontDb::global().has_family(folder));
+    let rtl = |st: CharStyle| CharStyle { char_direction: Some(vectorcraft_doc::ParaDirection::RightToLeft), ..st };
+    let carried = |st: CharStyle| carried_doc(carried_blocks(Some(0x0100)), &[("abab", st)], |_| {});
+    let installed = |st: CharStyle| {
+        let mut d = Document::new(300.0, 200.0);
+        add(&mut d, text(Point::new(20.0, 60.0), &[("abab", st)]));
+        d
+    };
+    for (name, d, why) in [
+        ("carried", carried(style(CARRIED, "Regular")), Some("type in a font only the document carries")),
+        ("carried, right to left", carried(rtl(style(CARRIED, "Regular"))), Some("type in a font only the document carries")),
+        ("installed, right to left", installed(rtl(style(folder, "Regular"))), Some("bidirectional text")),
+        ("installed", installed(style(folder, "Regular")), None),
+    ] {
+        let export = |check: fn(&vectorcraft_text::FontFace) -> bool| {
+            let may_embed_whole = Some(vectorcraft_svg::WholeFontCheck(check));
+            export_full(&d, &ExportOptions { embed_fonts: true, may_embed_whole, ..Default::default() }, None)
+        };
+        let allowed = export(|_| true);
+        assert!(allowed.svg.contains("<text") && embedded(&allowed.svg).len() == 1, "{name}: {:?}: {}", allowed.warnings, allowed.svg);
+        let refused = export(|_| false);
+        assert!(embedded(&refused.svg).is_empty(), "{name}: {}", refused.svg);
+        assert_eq!(refused.svg.contains("<text"), why.is_none(), "{name}: {:?}: {}", refused.warnings, refused.svg);
+        let scope = |w: &&String| w.contains("can only be embedded whole, and its file is outside the allowed read scope");
+        let warnings: Vec<_> = refused.warnings.iter().filter(scope).collect();
+        assert!(warnings.len() == 1 && why.is_none_or(|why| warnings[0].starts_with(why)), "{name}: {:?}", refused.warnings);
+    }
+    // A font the license keeps out of the file has the same effect on bidirectional type, and one that
+    // may be subset needs no whole file.
+    for (family, fs_type, live) in [("Forbid Sans 3", 0x0002, false), ("Subset Sans 3", 0, true)] {
+        vectorcraft_text::FontDb::global().add_font(licensed_font(family, fs_type));
+        let may_embed_whole = Some(vectorcraft_svg::WholeFontCheck(|_| false));
+        let o =
+            export_full(&installed(rtl(style(family, "Regular"))), &ExportOptions { embed_fonts: true, may_embed_whole, ..Default::default() }, None);
+        assert!(o.svg.contains("<text") == live && embedded(&o.svg).len() == usize::from(live), "{family}: {:?}: {}", o.warnings, o.svg);
+        assert_ne!(live, o.warnings.iter().any(|w| w.contains("license doesn't allow embedding")), "{family}: {:?}", o.warnings);
+    }
+}
+
 /// Edited type no longer takes the carried font, and type that Outline Text or another reason
 /// already writes as outlines says nothing of the font.
 #[test]
@@ -508,8 +554,10 @@ fn only_live_type_drawn_in_a_carried_font_is_outlined_for_it() {
     let vertical = carried_doc(carried_blocks(None), &[("abab", carried.clone())], |t| t.vertical = true);
     let mut rtl = carried.clone();
     rtl.char_direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
-    let rtl = carried_doc(carried_blocks(None), &[("abab", rtl)], |_| {});
     let line = shapes::line(Point::new(0.0, 0.0), Point::new(200.0, 40.0));
+    let rtl = carried_doc(carried_blocks(None), &[("abab", rtl)], |t| {
+        t.kind = vectorcraft_doc::TextKind::OnPath { path: line.clone(), start: 0.0, end: None };
+    });
     let bracketed = carried_doc(carried_blocks(None), &[("abab", carried)], |t| {
         t.kind = vectorcraft_doc::TextKind::OnPath { path: line, start: 0.0, end: Some(0.9) };
     });

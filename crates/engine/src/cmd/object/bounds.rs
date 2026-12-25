@@ -1631,7 +1631,13 @@ fn basis_box(d: &Document, ids: &[NodeId], how: effects::preview::Measure, page:
 }
 
 fn symbol_geometry_limit() -> EngineError {
-    bad("object.setBounds", "the exact bounds exceed the work limit for transformed art or preview effects")
+    bounds_work_limit("object.setBounds")
+}
+
+/// The error of command `cmd` when a size it needs can only be estimated
+/// ([`effects::preview::BoundsWorkLimit`]).
+pub(crate) fn bounds_work_limit(cmd: &str) -> EngineError {
+    bad(cmd, "the exact bounds exceed the work limit for transformed art or preview effects")
 }
 
 /// The one scale that gives a side whose geometry is `geo` long the visual length `size`: `scaling` is the side's
