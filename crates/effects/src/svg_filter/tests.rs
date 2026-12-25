@@ -143,6 +143,11 @@ fn filters_of_stops_at_the_room_left_and_skips_taken_and_styled_filters() {
         "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>@scope (#a) { :scope { color: red } }</style><filter id=\"a\"><feFlood/></filter></svg>",
         "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>svg { color-interpolation-filters: sRGB }</style><filter id=\"a\"><feGaussianBlur stdDeviation=\"2\"/></filter></svg>",
         "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>feFlood[data-t=\\;] { flood-color: red }</style><filter id=\"a\"><feFlood/></filter></svg>",
+        // The quote is in the comment, so it starts no string.
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>/*/ \" */ feFlood { flood-color: red }</style><filter id=\"a\"><feFlood/></filter></svg>",
+        // A comment and a string that a sheet leaves open end with that sheet.
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>/* open</style><style>feFlood { flood-color: red }</style><filter id=\"a\"><feFlood/></filter></svg>",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>.s { content: 'open</style><style>feFlood { flood-color: red }</style><filter id=\"a\"><feFlood/></filter></svg>",
     ] {
         let doc = roxmltree::Document::parse(styled).unwrap();
         assert_eq!(filters_of(&doc, styled, usize::MAX, |_| false), (vec![], 1), "{styled}");
@@ -173,6 +178,26 @@ fn deeply_nested_filters_are_refused_before_they_are_parsed() {
     assert_eq!(check(&quoted), Ok("a".into()));
     let gt = format!("<filter id=\"a\" title='{}'>{}<feOffset/></filter>", "x>".repeat(20), "<!-- > -->".repeat(3));
     assert_eq!(check(&gt), Ok("a".into()));
+}
+
+/// Tags in a comment or an instruction are its text, wherever the first `>` in it is.
+#[test]
+fn the_nesting_limit_skips_comments_and_instructions_whole() {
+    for (open, close) in [("<!-->", "-->"), ("<?a >", "?>")] {
+        let end = format!("{open}</feMerge>{close}");
+        let deep = format!("<filter id=\"a\">{}{}</filter>", format!("<feMerge>{end}").repeat(MAX_DEPTH), "</feMerge>".repeat(MAX_DEPTH));
+        // The parser finds the filter and every feMerge in it, one in another.
+        let (wrapped, _) = wrap(&deep);
+        let doc = roxmltree::Document::parse(&wrapped).unwrap();
+        let depth =
+            doc.descendants().filter(|n| n.has_tag_name((SVG_NS, "feMerge"))).map(|n| n.ancestors().filter(|a| a.is_element()).count() - 1).max();
+        assert_eq!(depth, Some(MAX_DEPTH + 1), "{open}");
+        assert!(check(&deep).is_err_and(|e| e.contains("nest at most 16 deep")), "{open}");
+        assert_eq!(with_id(&deep, "b"), None, "{open}");
+        // Start tags there add no depth.
+        let flat = format!("<filter id=\"a\">{open}{}{close}<feOffset/></filter>", "<g>".repeat(MAX_DEPTH));
+        assert_eq!(check(&flat), Ok("a".into()), "{open}");
+    }
 }
 
 #[test]
