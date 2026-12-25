@@ -1949,8 +1949,11 @@ mode: "set"|"add"|"toggle"|"subtract"}`:
 
 A click with Direct Selection or Group Selection on the frame of area type that is not selected, or with Direct
 Selection on an anchor of type on a path that is not selected, selects the type path: `select.typePath {ids, mode?:
-"set"|"add"|"toggle"}` (Shift adds it or removes an already selected type path on a click). With Direct Selection,
-a drag reshapes it. Point type has no type path, and `select.typePath` refuses it, type in
+"set"|"add"|"toggle"}` (Shift adds it or removes an already selected type path on a click). `add` and `toggle` keep
+the selected ruler guides, the key guide while a type path stays selected, and the key object while it stays selected
+itself; `set` starts a new selection. When `toggle` takes the last type path away, the guides stay selected and none is
+the key.
+With Direct Selection, a drag reshapes it. Point type has no type path, and `select.typePath` refuses it, type in
 perspective, other objects and targets that are hidden, locked or outside the isolated object. A rejected request
 leaves the previous selection unchanged. Attaching selected type to perspective ends type path mode and keeps the
 object selection. While only type paths are selected, `paint.setFill`, `paint.setStroke`, `paint.none`,
@@ -21142,7 +21145,7 @@ type object it transforms (other objects, type inside groups and point type tran
 text at its size, through its thread too. `text.reshapeArea {id, anchors: [[subpath, anchor]…], dx, dy}` moves
 frame anchors with their handles (Direct Selection dragging a corner, an edge's two ends or the frame anchors its
 marquee selected, and the arrow keys nudging those); `{items: [{id, anchors}…], dx, dy}` moves the anchors of several
-frames in one step, and
+frames in one step, `guides: [dx, dy]` moves the selected ruler guides too (Direct Selection moving picked frame anchors), and
 `text.areaOptions {width?, height?}` sizes the area from its top-left corner (the query returns both). Each is one
 undo step. Object › Transform › Scale, the Scale tool and the Transform panel still scale the type.
 `text.reshapePath {id, anchors: [[subpath, anchor]…], dx, dy}` does the same for the path of type on a path
@@ -21153,8 +21156,8 @@ of one of its anchors, as `path.setHandle` moves a path's (Direct Selection drag
 one undo step. With `symmetric: true` the other handle goes opposite the moved one at the same length, measured on
 the page, as in `path.setHandle`; `symmetric` and `independent` cannot both be true. With `proportional: true` both
 handles scale by one factor along their own lines, as in `path.setHandle`; it cannot go with either of the two. A call of `text.reshapeArea`,
-`text.reshapePath` or `text.setPathHandle` that changes nothing (`dx` and `dy` both 0, or handles left where they
-already are) adds no undo step and keeps redo.
+`text.reshapePath` or `text.setPathHandle` that changes nothing (`dx` and `dy` both 0 and no selected guide moved by
+`guides`, or handles left where they already are) adds no undo step and keeps redo.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.reshapeArea","params":{"id":42,"anchors":[[0,2]],"dx":40,"dy":60}}}
