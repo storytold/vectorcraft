@@ -15,10 +15,11 @@
 //! that of the vertical or concentric ones.
 //! Escape cancels the drag and puts back the options its keys and modifiers changed.
 
-use craft_geom::{Point, Vec2};
+use craft_geom::Point;
 use serde_json::{Value, json};
 
 use crate::guides::{DrawSnap, Leave};
+use crate::select::past_mark;
 use crate::shape::{box_params, turned_box, turned_ends};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -458,8 +459,7 @@ impl Tool for FamilyTool {
             // An arc's or a grid's along the Constrain Angle's axes, as it is drawn.
             let r = turned_box(s, self.last, self.mods, cx.constrain_angle).0;
             let (w, h) = if self.id == "spiral" { ((self.last - s).x.abs(), (self.last - s).y.abs()) } else { (r.width(), r.height()) };
-            // Past the pointer's mark.
-            o.push(Overlay::Measure { p: self.last + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: cx.size_label(w, h) });
+            o.push(Overlay::Measure { p: past_mark(cx, self.last), text: cx.size_label(w, h) });
         }
         o
     }
@@ -469,6 +469,7 @@ impl Tool for FamilyTool {
             "spiral" => Cursor::Spiral,
             "rectangularGrid" => Cursor::RectangularGrid,
             "polarGrid" => Cursor::PolarGrid,
+            // No tool of the family is without a mark today.
             _ => Cursor::Crosshair,
         }
     }
@@ -820,9 +821,32 @@ mod tests {
             assert_eq!(c, "shape.arc");
             assert_eq!((v["x1"].clone(), v["y1"].clone(), v["x2"].clone(), v["y2"].clone()), (json!(100.0), json!(100.0), json!(x), json!(y)), "{v}");
             let label = cx.size_label(60.0, 40.0);
-            // Below and right of the pointer, clear of the mark beside its crosshair.
-            let clear = |p: &Point| p.x > x && p.y > y;
-            assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Measure { p, text } if *text == label && clear(p))), "to ({x}, {y})");
+            assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Measure { text, .. } if *text == label)), "to ({x}, {y})");
+        }
+    }
+
+    /// The label of a drag is as far right of and below the pointer on screen in a turned view as in a straight one, so
+    /// it stays clear of the mark beside the crosshair: the arc, spiral and grid tools and the Line Segment tool.
+    #[test]
+    fn a_drags_label_stays_right_of_and_below_the_pointer_in_a_turned_view() {
+        let (d, _) = doc_with_rect();
+        let (s, p) = (Selection::default(), paint());
+        for id in ["arc", "spiral", "rectangularGrid", "polarGrid", "lineSegment"] {
+            let offset = |deg: f64| {
+                let c = ToolContext { smart_guides: false, measurement_labels: true, screen: turned_view(deg), ..cx(&d, &s, &p) };
+                let to = Point::new(160.0, 140.0);
+                let mut t = crate::create(id);
+                t.pointer(&c, &PointerEvent::new(PointerKind::Down, 100.0, 100.0));
+                t.pointer(&c, &PointerEvent::new(PointerKind::Drag, to.x, to.y));
+                let at = t.overlays(&c).iter().find_map(|o| if let Overlay::Measure { p, .. } = o { Some(*p) } else { None });
+                crate::select::screen_offset(&c, at.expect("a label") - to)
+            };
+            let straight = offset(0.0);
+            assert!(straight.0 > 0.0 && straight.1 > 0.0, "{id}: {straight:?}");
+            for deg in [90.0, 180.0] {
+                let turned = offset(deg);
+                assert!((turned.0 - straight.0).abs() < 1e-6 && (turned.1 - straight.1).abs() < 1e-6, "{id} at {deg}: {turned:?}, not {straight:?}");
+            }
         }
     }
 

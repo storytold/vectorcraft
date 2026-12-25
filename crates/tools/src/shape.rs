@@ -47,7 +47,9 @@ use crate::guides::level::LevelSnap;
 use crate::guides::ticks::{TickSnap, rotation_ticks};
 use crate::guides::{DrawSnap, Leave, PointSnap, ShownTargets, TangentLine, Targets, square};
 use crate::pie::{self, PieDrag};
-use crate::select::{MoveSnap, handle_cursor, handle_within, hit_center, is_area_type, matrix_json, rotate_zone, screen_offset, shown_box};
+use crate::select::{
+    MoveSnap, handle_cursor, handle_within, hit_center, is_area_type, matrix_json, past_mark, rotate_zone, screen_offset, shown_box,
+};
 use crate::sidewidget::{self, SideDrag};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -1118,7 +1120,7 @@ impl Tool for ShapeTool {
             o.push(Overlay::Measure { p: *p, text: text.clone() });
         }
         if let Some(s) = self.start.filter(|_| self.began && cx.measurement_labels) {
-            let p = self.last + Vec2::new(cx.tol(12.0), cx.tol(12.0));
+            let p = past_mark(cx, self.last);
             let text = if self.id == "lineSegment" {
                 let (a, b) = tangent.unwrap_or_else(|| line_endpoints(s, self.last, self.mods.alt));
                 cx.segment_measure_label(a, b)

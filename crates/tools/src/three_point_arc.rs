@@ -28,6 +28,7 @@ use vectorcraft_doc::NodeKind;
 use vectorcraft_doc::canvas::coord_limit;
 
 use crate::guides::{DrawSnap, Leave};
+use crate::select::past_mark;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 pub const ID: &str = "threePointArc";
@@ -479,9 +480,7 @@ impl Tool for ThreePointArcTool {
                         o.push(Overlay::Line { a: c - Vec2::new(arm, 0.0), b: c + Vec2::new(arm, 0.0), color, dashed: false });
                         o.push(Overlay::Line { a: c - Vec2::new(0.0, arm), b: c + Vec2::new(0.0, arm), color, dashed: false });
                         if cx.measurement_labels {
-                            // Past the pointer's mark.
-                            let p = p + Vec2::new(cx.tol(12.0), cx.tol(12.0));
-                            o.push(Overlay::Measure { p, text: format!("R: {}", cx.len(arc.radius)) });
+                            o.push(Overlay::Measure { p: past_mark(cx, p), text: format!("R: {}", cx.len(arc.radius)) });
                         }
                     }
                     // A pointer on an end gives no third point yet, so no label.
