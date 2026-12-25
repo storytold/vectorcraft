@@ -1323,7 +1323,9 @@ fn scatter_colorization_recolors_type() {
     };
     let out = stroke_pieces(&Document::new(1.0, 1.0), &b, &line(0.0, 0.0, 100.0, 0.0), &blue);
     assert!(!out.is_empty());
-    assert!(run_paints(&out).iter().all(|p| *p == (blue.paint.clone(), blue.paint.clone())));
+    let paints = run_paints(&out);
+    assert_eq!(paints.len(), out.len());
+    assert!(paints.iter().all(|p| *p == (blue.paint.clone(), blue.paint.clone())));
 }
 
 /// The Symbol Stainer mixes the characters' strokes of type toward the stain, as it mixes their fills.
@@ -1369,6 +1371,7 @@ fn hue_jitter_turns_each_copy_the_same_every_time() {
     assert_eq!(out.len(), 20);
     assert_eq!(stroke_pieces(&doc, &b, &path, &stroke(1.0)), out, "the same stroke draws the same colors");
     let colors = fill_colors(&out);
+    assert_eq!(colors.len(), 20);
     let hues: Vec<f32> = colors.iter().map(|c| c.to_hsb()[0]).collect();
     assert!(hues.iter().all(|h| hue_gap(*h, 0.0) <= 90.01), "{hues:?}");
     assert!(hues.iter().any(|h| hue_gap(*h, 0.0) > 10.0), "the copies turn: {hues:?}");
@@ -1388,7 +1391,9 @@ fn hue_jitter_turns_each_copy_the_same_every_time() {
 fn hue_jitter_of_zero_changes_nothing() {
     let red = Color::rgb(1.0, 0.0, 0.0);
     let out = stroke_pieces(&Document::new(1.0, 1.0), &jittered(red, Colorization::None, 0.0), &line(0.0, 0.0, 200.0, 0.0), &stroke(1.0));
-    assert!(!out.is_empty() && fill_colors(&out).iter().all(|c| *c == red));
+    let colors = fill_colors(&out);
+    assert_eq!(colors.len(), 20);
+    assert!(colors.iter().all(|c| *c == red));
     // A brush without hue jitter is saved as before, and one saved before reads as 0.
     let v = serde_json::to_value(jittered(red, Colorization::None, 0.0)).unwrap();
     assert!(v.get("hue_jitter").is_none(), "{v}");
@@ -1589,7 +1594,9 @@ fn saturation_jitter_moves_each_copy_the_same_every_time() {
 fn saturation_jitter_of_zero_changes_nothing() {
     let pink = Color::rgb(0.8, 0.4, 0.4);
     let out = stroke_pieces(&Document::new(1.0, 1.0), &sat_jittered(pink, Colorization::None, 0.0, 0.0), &line(0.0, 0.0, 200.0, 0.0), &stroke(1.0));
-    assert!(!out.is_empty() && fill_colors(&out).iter().all(|c| *c == pink));
+    let colors = fill_colors(&out);
+    assert_eq!(colors.len(), 20);
+    assert!(colors.iter().all(|c| *c == pink));
     // A brush without saturation jitter is saved as before, and one saved before reads as 0.
     let v = serde_json::to_value(sat_jittered(pink, Colorization::None, 0.0, 0.0)).unwrap();
     assert!(v.get("saturation_jitter").is_none(), "{v}");
@@ -1744,7 +1751,9 @@ fn brightness_jitter_of_zero_changes_nothing() {
     let pink = Color::rgb(0.8, 0.4, 0.4);
     let plain = sat_jittered(pink, Colorization::None, 0.0, 0.0);
     let out = stroke_pieces(&Document::new(1.0, 1.0), &bri_jittered(plain.clone(), 0.0), &line(0.0, 0.0, 200.0, 0.0), &stroke(1.0));
-    assert!(!out.is_empty() && fill_colors(&out).iter().all(|c| *c == pink));
+    let colors = fill_colors(&out);
+    assert_eq!(colors.len(), 20);
+    assert!(colors.iter().all(|c| *c == pink));
     // A brush without brightness jitter is saved as before, and one saved before reads as 0.
     let v = serde_json::to_value(&plain).unwrap();
     assert!(v.get("brightness_jitter").is_none(), "{v}");
@@ -2172,8 +2181,9 @@ fn pen_driven_nib_outline_follows_the_curve_between_vertices() {
         all_points(n, &mut pts);
     }
     // Away from the round caps at the two ends, every outline point is `half` from the curve.
-    let middle = pts.iter().filter(|p| ((p.y - c.y).atan2(p.x - c.x).abs() - std::f64::consts::FRAC_PI_2).abs() <= 1.2);
-    let worst = middle.map(|p| ((p.distance(c) - (r + half)).abs()).min((p.distance(c) - (r - half)).abs())).fold(0.0, f64::max);
+    let middle: Vec<&Point> = pts.iter().filter(|p| ((p.y - c.y).atan2(p.x - c.x).abs() - std::f64::consts::FRAC_PI_2).abs() <= 1.2).collect();
+    assert!(!middle.is_empty(), "no outline between the caps, of {} points", pts.len());
+    let worst = middle.iter().map(|p| ((p.distance(c) - (r + half)).abs()).min((p.distance(c) - (r - half)).abs())).fold(0.0, f64::max);
     assert!(worst < 0.05, "an outline point strays {worst:.4} pt from the nib's reach");
 }
 
@@ -2424,7 +2434,7 @@ fn scatter_values_follow_tilt_and_bearing() {
     let upright_to_flat = StrokeLayer { tilt: Some(vectorcraft_doc::PressureProfile { points: vec![(0.0, 0.0), (1.0, 1.0)] }), ..stroke(1.0) };
     let h: Vec<f64> = boxes(&sized_scatter(50.0, 300.0, Variation::Tilt), &upright_to_flat).iter().map(Rect::height).collect();
     assert!(near(h[0], 12.0, 0.2) && h[h.len() - 1] < 3.0, "{h:?}");
-    assert!(h.windows(2).all(|w| w[1] <= w[0] + 1e-9), "shrinks as the pen tips over: {h:?}");
+    assert!(h.len() > 1 && h.windows(2).all(|w| w[1] <= w[0] + 1e-9), "shrinks as the pen tips over: {h:?}");
     // Rotation on Bearing, −180° to 180°: the copies turn with the bearing, a quarter turn
     // standing the 10 × 4 pt art on end.
     let sc = Scatter {
@@ -2491,7 +2501,7 @@ fn junk_pressure_brushes_draw_finite_art() {
             for n in &out {
                 all_points(n, &mut pts);
             }
-            assert!(pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()), "{size} {var}");
+            assert!(!pts.is_empty() && pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()), "{size} {var}");
             drawn += usize::from(!pts.is_empty());
         }
     }
@@ -2515,15 +2525,21 @@ fn scatter_values_follow_their_modes() {
         stroke_pieces(&Document::new(1.0, 1.0), b, &bp, st).iter().map(|n| n.geometric_bounds().unwrap().height()).collect()
     };
     // Fixed: every copy at 50 %, whatever the second value.
-    assert!(heights(&sized_scatter(50.0, 300.0, Variation::Fixed), &stroke(1.0)).iter().all(|h| near(*h, 2.0, 1e-6)));
+    let fixed = heights(&sized_scatter(50.0, 300.0, Variation::Fixed), &stroke(1.0));
+    // A copy every 5 pt along 400 pt.
+    assert_eq!(fixed.len(), 80);
+    assert!(fixed.iter().all(|h| near(*h, 2.0, 1e-6)));
     // Pressure: light at the start (50 %: 2 pt tall), heavy at the end (300 %: 12 pt).
     let ramp = pressed(vec![(0.0, 0.0), (1.0, 1.0)]);
     let h = heights(&sized_scatter(50.0, 300.0, Variation::Pressure), &ramp);
     let (first, last) = (h[0], h[h.len() - 1]);
     assert!(near(first, 2.0, 0.1) && last > 10.0, "{h:?}");
-    assert!(h.windows(2).all(|w| w[1] >= w[0] - 1e-9), "grows with the pressure: {h:?}");
+    assert!(h.len() > 1 && h.windows(2).all(|w| w[1] >= w[0] - 1e-9), "grows with the pressure: {h:?}");
     // Without recorded pressure, half way between the two.
-    assert!(heights(&sized_scatter(50.0, 300.0, Variation::Pressure), &stroke(1.0)).iter().all(|h| near(*h, 7.0, 1e-6)));
+    let halfway = heights(&sized_scatter(50.0, 300.0, Variation::Pressure), &stroke(1.0));
+    // A copy every 17.5 pt from 8.75 pt on.
+    assert_eq!(halfway.len(), 23);
+    assert!(halfway.iter().all(|h| near(*h, 7.0, 1e-6)));
     // No modes saved: Random where the values differ, as before; Fixed and Random draw the same.
     let old = sized_scatter(50.0, 300.0, Variation::Random);
     let BrushKind::Scatter(sc) = &old.kind else { panic!("not a scatter brush") };
@@ -3169,7 +3185,7 @@ fn pattern_brush_scale_follows_the_pressure() {
     // Stretch to Fit fills the path, and the tiles grow longer along it.
     let spans = piece_spans(&out);
     assert!(near(bounds(&out).x0, 0.0, 1e-6) && near(bounds(&out).x1, 200.0, 1e-6), "{:?}", bounds(&out));
-    assert!(spans.windows(2).all(|w| w[1].width() > w[0].width()), "{spans:?}");
+    assert!(spans.len() > 1 && spans.windows(2).all(|w| w[1].width() > w[0].width()), "{spans:?}");
     assert!(spans.last().unwrap().width() > 4.0 * spans[0].width(), "{spans:?}");
     // The stroke weight scales it.
     let out =
@@ -4524,4 +4540,113 @@ fn art_and_pattern_brushes_use_explicit_profile_sides() {
         st.set_width_profile(None);
         assert_eq!(bounds(&stroke_pieces(&doc, &brush, &bp, &st)), legacy);
     }
+}
+
+/// `st` with the width points `points`, which its brush follows.
+fn following(mut st: StrokeLayer, points: &[(f64, f64, f64)]) -> StrokeLayer {
+    st.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: points.to_vec() }));
+    st
+}
+
+/// The width points scale each side of the nib the brush draws, so a point at the stroke's own
+/// weight leaves the brush's size there.
+#[test]
+fn a_calligraphic_stroke_follows_its_width_points_from_the_brush_size() {
+    let doc = Document::new(100.0, 100.0);
+    let (brush, bp) = (calli(0.0, 100.0, 10.0), line(0.0, 0.0, 100.0, 0.0));
+    let plain = bounds(&stroke_pieces(&doc, &brush, &bp, &stroke(1.0)));
+    let mut st = following(stroke(1.0), &[(0.0, 1.5, 0.5), (1.0, 1.5, 0.5)]);
+    let sides = bounds(&stroke_pieces(&doc, &brush, &bp, &st));
+    assert!(near(sides.y0, 1.5 * plain.y0, 0.05) && near(sides.y1, 0.5 * plain.y1, 0.05), "{sides:?} from {plain:?}");
+    st.brush_uses_width_profile = false;
+    assert_eq!(bounds(&stroke_pieces(&doc, &brush, &bp, &st)), plain, "a profile the stroke does not follow");
+
+    let bulge = stroke_pieces(&doc, &brush, &bp, &following(stroke(1.0), &[(0.0, 1.0, 1.0), (0.5, 3.0, 3.0), (1.0, 1.0, 1.0)]));
+    let (end, middle) = (half_width(&bulge, -5.0, 0.0), half_width(&bulge, 49.5, 50.5));
+    assert!(near(end, 5.0, 0.1), "the end keeps the brush's size: {end}");
+    assert!(near(middle, 15.0, 0.1), "the middle is three times as wide: {middle}");
+}
+
+/// A flat nib keeps its thick and thin directions under a width profile.
+#[test]
+fn a_width_profile_keeps_the_nibs_angle_and_roundness() {
+    let doc = Document::new(100.0, 100.0);
+    // Along the nib and across it, the nib at 45° counter-clockwise.
+    for bp in [line(0.0, 60.0, 60.0, 0.0), line(0.0, 0.0, 60.0, 60.0)] {
+        let doubled = bounds(&stroke_pieces(&doc, &calli(45.0, 20.0, 10.0), &bp, &following(stroke(1.0), &[(0.0, 2.0, 2.0), (1.0, 2.0, 2.0)])));
+        let larger = bounds(&stroke_pieces(&doc, &calli(45.0, 20.0, 20.0), &bp, &stroke(1.0)));
+        assert!([doubled.x0 - larger.x0, doubled.y0 - larger.y0, doubled.x1 - larger.x1, doubled.y1 - larger.y1].iter().all(|d| d.abs() < 1e-6));
+    }
+}
+
+/// Under a width profile the pen still turns and flattens the nib, and no longer sizes it.
+#[test]
+fn a_width_profile_replaces_the_pens_size_only() {
+    let doc = Document::new(1.0, 1.0);
+    let bp = line(0.0, 0.0, 100.0, 0.0);
+    let even = |st: StrokeLayer| following(st, &[(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)]);
+    let light_to_heavy = pressed(vec![(0.0, 0.0), (1.0, 1.0)]);
+    let sized = stroke_pieces(&doc, &pressure_calli(10.0, 4.0), &bp, &even(light_to_heavy.clone()));
+    for x in [1.0, 99.0] {
+        let half = half_width(&sized, x - 0.5, x + 0.5);
+        assert!(near(half, 5.0, 0.1), "the brush's size at {x}: {half}");
+    }
+    let flattened = Calligraphic {
+        roundness: 50.0,
+        size: 10.0,
+        variation: [0.0, 40.0, 0.0],
+        modes: Some([Variation::Fixed, Variation::Pressure, Variation::Fixed]),
+        ..Default::default()
+    };
+    let flattened = Brush { name: "f".into(), kind: BrushKind::Calligraphic(flattened) };
+    let out = stroke_pieces(&doc, &flattened, &bp, &even(light_to_heavy));
+    let (light, heavy) = (half_width(&out, 0.5, 1.5), half_width(&out, 98.5, 99.5));
+    assert!(near(light, 0.5, 0.1) && near(heavy, 4.5, 0.1), "the roundness follows the pressure: {light}, {heavy}");
+}
+
+/// A size drawn at random for the stroke stays when the stroke starts to follow its width points.
+#[test]
+fn a_width_profile_keeps_the_strokes_random_size() {
+    let c = Calligraphic {
+        size: 20.0,
+        variation: [0.0, 0.0, 15.0],
+        modes: Some([Variation::Fixed, Variation::Fixed, Variation::Random]),
+        ..Default::default()
+    };
+    let brush = Brush { name: "r".into(), kind: BrushKind::Calligraphic(c) };
+    let (doc, bp) = (Document::new(1.0, 1.0), line(0.0, 0.0, 100.0, 0.0));
+    let plain = bounds(&stroke_pieces(&doc, &brush, &bp, &stroke(1.0)));
+    assert!((plain.height() - 20.0).abs() > 0.1, "the stroke drew a size of its own: {plain:?}");
+    let even = bounds(&stroke_pieces(&doc, &brush, &bp, &following(stroke(1.0), &[(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)])));
+    assert!(near(even.height(), plain.height(), 1e-6), "{even:?}, not {plain:?}");
+}
+
+/// Two width points at one place step the nib's size there, and on a closed path the profile runs
+/// from where it starts on the path.
+#[test]
+fn a_calligraphic_stroke_draws_profile_steps_and_a_moved_start() {
+    let doc = Document::new(100.0, 100.0);
+    let brush = calli(0.0, 100.0, 10.0);
+    let step = following(stroke(1.0), &[(0.0, 1.0, 1.0), (0.503, 1.0, 1.0), (0.503, 3.0, 3.0), (1.0, 3.0, 3.0)]);
+    let out = stroke_pieces(&doc, &brush, &line(0.0, 0.0, 100.0, 0.0), &step);
+    // Between the even samples the outline changes at the step itself.
+    let (before, after) = (half_width(&out, 50.26, 50.299), half_width(&out, 50.301, 50.34));
+    assert!(near(before, 5.0, 0.1) && near(after, 15.0, 0.1), "{before} then {after}");
+
+    let (r, c) = (50.0, Point::new(50.0, 50.0));
+    let ring = shapes::ellipse(Rect::new(0.0, 0.0, 2.0 * r, 2.0 * r)).to_bezpath();
+    let mut st = following(stroke(1.0), &[(0.0, 1.0, 1.0), (0.25, 3.0, 3.0), (0.5, 1.0, 1.0), (1.0, 1.0, 1.0)]);
+    st.profile_start = 0.5;
+    let mut pts = vec![];
+    for n in &stroke_pieces(&doc, &brush, &ring, &st) {
+        all_points(n, &mut pts);
+    }
+    let ends: Vec<Point> = ring.elements().iter().filter_map(|el| if let kurbo::PathEl::CurveTo(_, _, p) = el { Some(*p) } else { None }).collect();
+    let [quarter, _, three_quarters, _] = ends[..] else { panic!("four quarter arcs: {ends:?}") };
+    let reach = |at: Point| {
+        let along = (at - c).normalize();
+        pts.iter().filter(|p| (**p - c).normalize().dot(along) > 0.9999).map(|p| p.distance(c) - r).fold(0.0, f64::max)
+    };
+    let (narrow, wide) = (reach(quarter), reach(three_quarters));
+    assert!(near(narrow, 5.0, 0.2) && near(wide, 15.0, 0.2), "the widest point is a quarter past the profile's start: {narrow}, {wide}");
 }

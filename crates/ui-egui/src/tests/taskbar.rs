@@ -8,6 +8,8 @@
 use std::cell::{RefCell, RefMut};
 use std::rc::Rc;
 
+use craft::ui::layout::measure_slot;
+use craft::ui::runtime::measure;
 use craft::ui::testing::{Fixture, Target};
 use craft_geom::Point;
 use egui::{Key, Modifiers, Pos2, Rect, Ui, Vec2, vec2};
@@ -2029,6 +2031,305 @@ fn the_task_bar_follows_the_active_document() {
     assert!(!locked(&app, rect), "the button doesn't lock the shape");
 }
 
+/// The layers of [`windows_and_bar`]: the first window, the second window and the bar.
+fn window_and_bar_layers() -> [egui::LayerId; 3] {
+    ["First", "Second", "Task Bar"].map(|name| egui::LayerId::new(egui::Order::Middle, egui::Id::unique(name)))
+}
+
+/// The [`window_and_bar_layers`] from back to front.
+fn window_and_bar_order(panel: &crate::tests::panel_harness::Panel) -> Vec<egui::LayerId> {
+    let layers = window_and_bar_layers();
+    panel.ctx().memory(|m| m.layer_ids().filter(|layer| layers.contains(layer)).collect())
+}
+
+/// Two floating windows, the second in front, and a bar over parts of both that shows once the cell is set.
+fn windows_and_bar() -> (crate::tests::panel_harness::Panel, Rc<std::cell::Cell<bool>>) {
+    let WindowsAndBar { panel, visible, .. } = windows_and_bar_in(None);
+    (panel, visible)
+}
+
+/// The windows and the bar of [`windows_and_bar_in`].
+struct WindowsAndBar {
+    panel: crate::tests::panel_harness::Panel,
+    /// Whether the bar shows.
+    visible: Rc<std::cell::Cell<bool>>,
+    /// Whether the second window shows.
+    second_open: Rc<std::cell::Cell<bool>>,
+    /// The names of the windows whose control was clicked, in order.
+    clicked: Rc<std::cell::RefCell<Vec<&'static str>>>,
+}
+
+/// [`windows_and_bar`] with the layer the bar's canvas is drawn in (none: the main window's).
+fn windows_and_bar_in(host: Option<egui::LayerId>) -> WindowsAndBar {
+    let [first, second, bar] = window_and_bar_layers();
+    let visible = Rc::new(std::cell::Cell::new(false));
+    let show_bar = visible.clone();
+    let second_open = Rc::new(std::cell::Cell::new(true));
+    let show_second = second_open.clone();
+    let clicked = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let clicks = clicked.clone();
+    let mut was_visible = false;
+    let mut panel = crate::tests::panel_harness::Panel::showing(app(), move |_, ui| {
+        if show_bar.get() {
+            let pressed = canvas::task_bar::pressed_layer(ui.ctx());
+            let shown = egui::Area::new(bar.id).order(bar.order).fixed_pos(egui::pos2(250., 200.)).show(ui.ctx(), |ui| {
+                ui.allocate_exact_size(vec2(300., 80.), egui::Sense::click());
+            });
+            let host = host.unwrap_or(ui.layer_id());
+            canvas::task_bar::place_among_windows(ui.ctx(), shown.response.layer_id, host, !was_visible, pressed);
+        }
+        was_visible = show_bar.get();
+        for (name, layer, at) in [("First", first, egui::pos2(50., 50.)), ("Second", second, egui::pos2(150., 100.))] {
+            if layer == second && !show_second.get() {
+                continue;
+            }
+            egui::Window::new(name).id(layer.id).fixed_pos(at).fixed_size(vec2(250., 180.)).show(ui.ctx(), |ui| {
+                // One control fills the window.
+                if ui.allocate_exact_size(vec2(240., 150.), egui::Sense::click()).1.clicked() {
+                    clicks.borrow_mut().push(name);
+                }
+            });
+        }
+    });
+    panel.room(CANVAS_ROOM).frame();
+    panel.frame();
+    assert_eq!(window_and_bar_order(&panel), vec![first, second]);
+    WindowsAndBar { panel, visible, second_open, clicked }
+}
+
+/// A newly visible bar stays below the floating windows in the order the user left them.
+#[test]
+fn dialogs_keep_their_order_when_the_task_bar_appears() {
+    let [first, second, bar] = window_and_bar_layers();
+    let (mut panel, visible) = windows_and_bar();
+    // Press the exposed part of the first window to bring it above the second.
+    panel.click_at(egui::pos2(80., 80.));
+    panel.frame();
+    assert_eq!(window_and_bar_order(&panel), vec![second, first]);
+    visible.set(true);
+    panel.frame();
+    panel.frame();
+    panel.frame();
+    assert_eq!(window_and_bar_order(&panel), vec![bar, second, first]);
+    // A later press on the exposed part of the bar brings it to the front.
+    panel.click_at(egui::pos2(500., 240.));
+    panel.frame();
+    assert_eq!(window_and_bar_order(&panel), vec![second, first, bar]);
+}
+
+/// A press in the frame the bar appears, or in the next one, brings the rear window it hits above the other window and
+/// the bar. The first frame of a new bar measures it unseen, so a press where it will show leaves it below the windows
+/// until a frame has drawn it. The next press brings it above both.
+#[test]
+fn a_press_while_the_task_bar_appears_keeps_its_target_in_front() {
+    let [first, second, bar] = window_and_bar_layers();
+    let (rear_window, bar_only) = (egui::pos2(80., 80.), egui::pos2(500., 240.));
+    for (frames_before, at, expected) in [
+        (0, rear_window, vec![bar, second, first]),
+        (1, rear_window, vec![bar, second, first]),
+        (1, bar_only, vec![bar, first, second]),
+        (2, bar_only, vec![first, second, bar]),
+    ] {
+        let (mut panel, visible) = windows_and_bar();
+        visible.set(true);
+        for _ in 0..frames_before {
+            panel.frame();
+        }
+        panel.click_at_next_frame(at);
+        for _ in 0..3 {
+            panel.frame();
+        }
+        assert_eq!(window_and_bar_order(&panel), expected, "press at {at:?} after {frames_before} frames of the bar");
+    }
+}
+
+/// A press on a window at the place where a bar that was in front returns in the same frame goes to the window.
+#[test]
+fn a_press_where_the_task_bar_returns_goes_to_the_window() {
+    let [first, second, bar] = window_and_bar_layers();
+    let WindowsAndBar { mut panel, visible, clicked, .. } = windows_and_bar_in(None);
+    visible.set(true);
+    panel.frame();
+    panel.frame();
+    panel.click_at(egui::pos2(500., 240.));
+    panel.frame();
+    assert_eq!(window_and_bar_order(&panel), vec![first, second, bar]);
+    visible.set(false);
+    panel.frame();
+    panel.frame();
+    visible.set(true);
+    assert!(clicked.borrow().is_empty());
+    // The second window and the returning bar both cover this point.
+    panel.click_at_next_frame(egui::pos2(300., 240.));
+    for _ in 0..3 {
+        panel.frame();
+    }
+    assert_eq!(*clicked.borrow(), ["Second"], "the window's control takes the click");
+    assert_eq!(window_and_bar_order(&panel), vec![bar, first, second]);
+}
+
+/// A window the app brings to the front in the frame the bar appears, or in the next one, goes above the other window.
+#[test]
+fn a_window_raised_while_the_task_bar_appears_comes_to_the_front() {
+    let [first, second, bar] = window_and_bar_layers();
+    for frames_before in [0, 1] {
+        let (mut panel, visible) = windows_and_bar();
+        visible.set(true);
+        for _ in 0..frames_before {
+            panel.frame();
+        }
+        // The raise counts for the frame that runs next, as one made while it runs does.
+        panel.ctx().move_to_top(first);
+        panel.frame();
+        assert_eq!(window_and_bar_order(&panel), vec![bar, second, first], "raised after {frames_before} frames of the bar");
+    }
+}
+
+/// The bar of a document in a floating window stays right above that window: it goes below the windows in front, and a
+/// press that brings its window to the front leaves the bar over it.
+#[test]
+fn the_task_bar_of_a_floating_window_stays_right_above_that_window() {
+    let [first, second, bar] = window_and_bar_layers();
+    for (host, expected) in [(first, vec![first, bar, second]), (second, vec![first, second, bar])] {
+        let WindowsAndBar { mut panel, visible, .. } = windows_and_bar_in(Some(host));
+        visible.set(true);
+        for frame in 0..3 {
+            panel.frame();
+            assert_eq!(window_and_bar_order(&panel), expected, "frame {frame} of the bar over {host:?}");
+        }
+        // Only the first window covers this point.
+        panel.click_at(egui::pos2(80., 80.));
+        panel.frame();
+        let pressed = if host == first { vec![second, first, bar] } else { vec![second, bar, first] };
+        assert_eq!(window_and_bar_order(&panel), pressed, "the first window pressed, the bar over {host:?}");
+    }
+}
+
+/// A press on the bar of a document in a floating window brings that window to the front, below its bar.
+#[test]
+fn a_press_on_the_task_bar_of_a_floating_window_raises_that_window() {
+    let [first, second, bar] = window_and_bar_layers();
+    // Only the bar covers this point.
+    let at = egui::pos2(500., 240.);
+    for (host, other) in [(first, second), (second, first)] {
+        let WindowsAndBar { mut panel, visible, .. } = windows_and_bar_in(Some(host));
+        visible.set(true);
+        panel.frame();
+        panel.frame();
+        assert_eq!(panel.ctx().layer_id_at(at), Some(bar));
+        panel.click_at(at);
+        panel.frame();
+        assert_eq!(window_and_bar_order(&panel), vec![other, host, bar], "the bar over {host:?} pressed");
+    }
+}
+
+/// A window that closes in the frame the bar appears, or in the next one, takes no more presses after that frame.
+#[test]
+fn a_window_that_closes_while_the_task_bar_appears_stays_closed() {
+    let [_, second, _] = window_and_bar_layers();
+    // Only the second window covers this point.
+    let at = egui::pos2(380., 120.);
+    for frames_before in [0, 1] {
+        let WindowsAndBar { mut panel, visible, second_open, .. } = windows_and_bar_in(None);
+        assert_eq!(panel.ctx().layer_id_at(at), Some(second));
+        visible.set(true);
+        for _ in 0..frames_before {
+            panel.frame();
+        }
+        second_open.set(false);
+        panel.frame();
+        assert_ne!(panel.ctx().layer_id_at(at), Some(second), "closed after {frames_before} frames of the bar");
+    }
+}
+
+/// A bar that comes back when the canvas grows goes below the floating windows, as a bar that first appears does.
+#[test]
+fn the_task_bar_returns_below_the_windows_when_the_canvas_grows() {
+    // One room has no space for floating bars. The other has some space between the scroll bar and the gaps at the
+    // canvas's edges, which is less than the bar's height.
+    for no_space in [true, false] {
+        let mut app = app();
+        app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
+        let show = |app: &mut VectorcraftApp, ui: &mut Ui| {
+            canvas::show(app, ui);
+            egui::Area::new(egui::Id::unique("Floating window")).fixed_pos(egui::pos2(0.0, 0.0)).show(ui.ctx(), |ui| {
+                ui.allocate_exact_size(vec2(6.0, 6.0), egui::Sense::click());
+            });
+        };
+        driven(&mut app, CANVAS_ROOM, show, |rig| {
+            let bar = rig.target(BAR).expect("the bar initially shows").rect;
+            let short = if no_space { vec2(8.0, 8.0) } else { vec2(CANVAS_ROOM.x, bar.height() + 24.0) };
+            rig.fx.room(short);
+            assert!(rig.target(BAR).is_none(), "{short:?}: no room for the bar");
+            rig.fx.room(CANVAS_ROOM);
+            assert!(rig.target(BAR).is_some(), "{short:?}: the bar shows once there is room");
+            let floating: Vec<egui::Id> = rig.fx.ctx().memory(|m| {
+                m.layer_ids()
+                    .filter(|layer| layer.order == egui::Order::Middle && m.areas().visible_last_frame(layer))
+                    .map(|layer| layer.id)
+                    .collect()
+            });
+            assert!(floating.len() > 1, "{short:?}: the bar and the window share an order");
+            assert_eq!(floating.last(), Some(&egui::Id::unique("Floating window")), "{short:?}: the window is in front");
+        });
+    }
+}
+
+/// A bar that comes back after the Home screen, which draws no canvas, goes below the floating windows too.
+#[test]
+fn the_task_bar_returns_below_the_windows_after_the_home_screen() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
+    let show = |app: &mut VectorcraftApp, ui: &mut Ui| {
+        canvas::show(app, ui);
+        egui::Area::new(egui::Id::unique("Floating window")).fixed_pos(egui::pos2(0.0, 0.0)).show(ui.ctx(), |ui| {
+            ui.allocate_exact_size(vec2(6.0, 6.0), egui::Sense::click());
+        });
+    };
+    driven(&mut app, CANVAS_ROOM, show, |rig| {
+        assert!(rig.target(BAR).is_some(), "the bar initially shows");
+        let home = crate::menus::home_key(&rig.app());
+        rig.app().ui.home = Some(home);
+        assert!(rig.target(BAR).is_none(), "the Home screen shows no bar");
+        rig.app().ui.home = None;
+        assert!(rig.target(BAR).is_some(), "the bar shows with the canvas");
+        let front = rig.fx.ctx().memory(|m| {
+            m.layer_ids().filter(|layer| layer.order == egui::Order::Middle && m.areas().visible_last_frame(layer)).last().map(|layer| layer.id)
+        });
+        assert_eq!(front, Some(egui::Id::unique("Floating window")), "the window is in front");
+    });
+}
+
+/// A bar brought to the front stays there while a container measures the canvas before each run that shows it: a
+/// measuring run does not make the bar count as one that appears again.
+#[test]
+fn the_task_bar_keeps_its_place_when_the_canvas_is_measured() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
+    let show = |app: &mut VectorcraftApp, ui: &mut Ui| {
+        let (ctx, room) = (ui.ctx().clone(), ui.available_size());
+        measure::run(&ctx, || {
+            measure_slot(ui, room.x, |unseen| {
+                unseen.set_max_height(room.y);
+                canvas::show(app, unseen);
+            })
+        });
+        canvas::show(app, ui);
+        egui::Area::new(egui::Id::unique("Floating window")).fixed_pos(egui::pos2(0.0, 0.0)).show(ui.ctx(), |ui| {
+            ui.allocate_exact_size(vec2(6.0, 6.0), egui::Sense::click());
+        });
+    };
+    driven(&mut app, CANVAS_ROOM, show, |rig| {
+        let at = rig.target(BAR).expect("the bar shows").rect.center();
+        let bar = rig.fx.ctx().layer_id_at(at).expect("the bar has a layer");
+        assert_eq!(bar.order, egui::Order::Middle, "the bar and the window share an order");
+        rig.fx.ctx().move_to_top(bar);
+        assert!(rig.target(BAR).is_some(), "the bar still shows");
+        let front = rig.fx.ctx().memory(|m| m.layer_ids().filter(|layer| layer.order == bar.order && m.areas().visible_last_frame(layer)).last());
+        assert_eq!(front, Some(bar), "the bar stays in front of the window");
+    });
+}
+
 /// Draw (Pencil) switches to the Pencil tool; Place Image is offered beside it.
 #[test]
 fn the_blank_canvas_bar_draws_with_the_pencil_and_places_an_image() {
@@ -2344,6 +2645,35 @@ fn the_task_bar_chips_follow_the_proxies_and_show_swatches_anywhere() {
     click(&mut app, "Stroke");
     assert!(!app.session.fill_active, "the Stroke proxy is in front");
     assert!(crate::panel_docking::showing(&app.ui, "swatches"), "the Swatches panel shows");
+}
+
+/// With two objects selected whose fills and strokes both differ, the Fill and the Stroke chip each show "?" and the
+/// Stroke chip keeps its ring, whether or not the chips open their color palette. When only the strokes differ, only the
+/// Stroke chip shows "?".
+#[test]
+fn the_task_bars_mixed_chips_show_a_question_mark_and_the_stroke_keeps_its_ring() {
+    use super::panel_harness::{assert_mixed_fill_and_ring, assert_only_the_stroke_mixed};
+    let painted = |palettes: bool, second_fill: &str| -> Vec<_> {
+        let mut app = app();
+        app.run("prefs.set", json!({"key": "taskBarPaintPopover", "value": palettes})).unwrap();
+        let shapes = two_shapes(&mut app);
+        for (shape, fill, stroke) in [(shapes[0], "#cc3322", "#2244cc"), (shapes[1], second_fill, "#22cc44")] {
+            app.run("paint.setFill", json!({"ids": [shape], "color": fill})).unwrap();
+            app.run("paint.setStroke", json!({"ids": [shape], "color": stroke})).unwrap();
+        }
+        app.select_tool("selection");
+        select(&mut app, &shapes);
+        on_canvas(&mut app, |rig| {
+            let bar = rig.target(BAR).expect("the bar shows").rect;
+            rig.fx.frame_shapes().into_iter().filter(|shape| bar.contains(shape.visual_bounding_rect().center())).collect()
+        })
+    };
+    for palettes in [false, true] {
+        let case = format!("palettes {palettes}");
+        let both = painted(palettes, "#ffcc00");
+        assert_mixed_fill_and_ring(&both, &case);
+        assert_only_the_stroke_mixed(&painted(palettes, "#cc3322"), &both, &case);
+    }
 }
 
 /// While a Type tool edits type, the Fill chip shows the selected characters' fill, and "?" where

@@ -82,7 +82,7 @@ impl ScreenFrame {
     pub fn to_screen(&self, p: Point) -> Option<(f64, f64)> {
         let (r, d, v) = (self.right, self.down, p - self.origin);
         let det = r.x * d.y - d.x * r.y;
-        (det.is_finite() && det.abs() > 1e-12).then(|| ((v.x * d.y - d.x * v.y) / det, (r.x * v.y - v.x * r.y) / det))
+        (det.is_finite() && det.abs() > 1e-12).then_some(((v.x * d.y - d.x * v.y) / det, (r.x * v.y - v.x * r.y) / det))
     }
 }
 
@@ -516,13 +516,17 @@ pub struct ToolContext<'a> {
     /// which each preview of the interaction replaces the document with before it applies. None
     /// outside an interaction.
     pub interaction_doc: Option<&'a Document>,
+    /// While an interaction is in progress: the selection its previews start from, without the objects
+    /// that a command run during it removed, hid or locked, and the document revision
+    /// ([`Self::revision`]) at which it began or such a command last changed [`Self::interaction_doc`].
+    pub interaction_base: Option<(&'a Selection, u64)>,
 }
 
 impl<'a> ToolContext<'a> {
     /// The art snap targets are gathered from: the document, limited as Smart Guides › Snapping
-    /// Scope asks ([`Self::snap_scope`]).
+    /// Scope asks ([`Self::snap_scope`]), with the art its clipping masks show in the current view.
     pub fn snap_art(&self) -> guides::SnapArt<'a> {
-        guides::SnapArt { doc: self.doc, scope: self.snap_scope }
+        guides::SnapArt { doc: self.doc, scope: self.snap_scope, masks: self.hit_options() }
     }
 }
 

@@ -21,6 +21,8 @@ pub mod css_properties;
 pub mod discover;
 pub mod doc_info;
 pub mod flattener_preview;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod fonts;
 pub mod glyphs;
 pub mod gradient;
 pub mod graphic_styles;
@@ -86,7 +88,7 @@ use craft::ui::menu::PanelRow;
 use craft::ui::notices::{Notice, NoticeIcon, NoticeLayout};
 use craft::ui::pickers::Select;
 use craft::ui::popover::Popover;
-use craft::ui::primitives::IconSpec;
+use craft::ui::primitives::{IconSpec, MixedMark};
 use craft::ui::runtime::commands::CommandStates;
 use craft::ui::runtime::env::{Label, with_env};
 use craft::ui::sections::{HeaderStrength, Section};
@@ -569,6 +571,9 @@ fn corners_popup(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
+/// The Fonts panel. The web build has no font store, so it has no such panel.
+pub(crate) const FONTS_ID: &str = "fonts";
+
 /// Number of selected objects.
 pub(crate) fn selection_len(app: &VectorcraftApp) -> usize {
     app.session.active().map(|d| d.selection.len()).unwrap_or(0)
@@ -613,6 +618,8 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         "character" => character::show(app, ui),
         "paragraph" => paragraph::show(app, ui),
         "glyphs" => glyphs::show(app, ui),
+        #[cfg(not(target_arch = "wasm32"))]
+        FONTS_ID => fonts::show(app, ui),
         "navigator" => navigator::show(app, ui),
         "brushes" => brushes::show(app, ui),
         "symbols" => symbols::show(app, ui),
@@ -1159,10 +1166,12 @@ pub(crate) fn proxy_wells(app: &VectorcraftApp, ctx: &egui::Context) -> [PairWel
     paint_wells(&fill, &stroke, mixed_paints(app, ctx), &proxy_names(ctx))
 }
 
-/// The Fill and Stroke wells of `fill` and `stroke`, each "?" where `mixed` (the fill's and the stroke's) holds.
+/// The Fill and Stroke wells of `fill` and `stroke`, each "?" where `mixed` (the fill's and the stroke's) holds. The
+/// stroke's "?" is in the open middle of its ring.
 fn paint_wells(fill: &Paint, stroke: &Paint, mixed: (bool, bool), names: &[String; 4]) -> [PairWell; 2] {
     let well = |label: &str, paint: &Paint, mixed: bool| {
         PairWell::paint(label.to_owned(), if mixed { Mixed::Mixed } else { Mixed::Same(well_paint(paint, &|_| None)) })
+            .mixed_mark(MixedMark::Question)
     };
     [well(&names[0], fill, mixed.0), well(&names[1], stroke, mixed.1).ring(true)]
 }
@@ -1502,6 +1511,7 @@ fn paint_chip_with_host(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool, pai
         .chip_size(PaintChipSize::Compact)
         .popover(false)
         .ring(stroke)
+        .mixed_mark(MixedMark::Question)
         .selected(task_bar && app.session.fill_active != stroke)
         .popup_mark(PopupMark::Menu)
         .tooltip(tip)

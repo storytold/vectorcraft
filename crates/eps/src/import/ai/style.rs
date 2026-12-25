@@ -50,8 +50,11 @@
 //! A stroke's style paints with a pattern as a fill's does, `(name) … [matrix] P`, and with a
 //! gradient in an instance on the stroke, `1 Bb` … `flag (name) x y angle length … Bg` … `BB`.
 //!
+//! A fill with a freeform gradient is its own basic filter, `(Smooth Shading Style Filter)`, with
+//! the gradient's points and lines as an entry (see [`freeform`]).
+//!
 //! A style is *plain* when every filter in it is one read here: fills and strokes (in a colour, a
-//! gradient or a pattern; strokes with a Calligraphic or Art brush or aligned inside or outside too), each with its own
+//! gradient or a pattern; fills with a freeform gradient too; strokes with a Calligraphic or Art brush or aligned inside or outside too), each with its own
 //! transparency and effects, and the effects of
 //! [`effect`]. A gradient on a stroke is read on type and in graphic styles; other objects with one
 //! keep their drawn look. Such objects are read as themselves with an appearance of those fills, strokes and
@@ -62,7 +65,7 @@
 use std::collections::HashMap;
 
 use serde_json::json;
-use vectorcraft_color::{BlendMode, Paint};
+use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Dash, Effect, Knockout, LineCap, LineJoin, StrokeAlign, WidthProfile};
 use vectorcraft_effects::is_pathfinder;
 
@@ -103,6 +106,8 @@ const CHAIN: &str = "Chain Style Filter";
 const STACK: &str = "Stack Style Filter";
 const FILL: &str = "Fill Style Filter";
 const STROKE: &str = "Stroke Style Filter";
+/// A fill with a freeform gradient ([`freeform`]).
+const FREEFORM: &str = "Smooth Shading Style Filter";
 const CONDUIT: &str = "Conduit Filter";
 const BLEND: &str = "Blend Style Filter";
 
@@ -283,6 +288,8 @@ impl ArtStyle {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum StyleItem {
     Fill(Paint),
+    /// A fill with a freeform gradient, placed by the object's box.
+    Freeform(freeform::FreeformFill),
     /// A fill with a gradient: the swatch `name` at `angle` degrees, fitted to the object (the
     /// object's own gradient when it is the style's only one).
     Gradient {
@@ -398,7 +405,7 @@ struct Filter {
     /// The gradient's swatch and angle (`Bg`).
     gradient_of: Option<(Option<String>, f64)>,
     /// Inside a gradient instance on the stroke (`1 Bb` … `BB`).
-    on_stroke: bool,
+    in_stroke_instance: bool,
     /// The swatch and angle of a named gradient on the stroke, when it is the stroke's last paint.
     stroke_gradient: Option<(String, f64)>,
     /// `(name) … [matrix] p`, and the numbers between the name and the matrix.
@@ -407,6 +414,10 @@ struct Filter {
     stroke_pattern: Option<StylePattern>,
     /// Its last fill paint, which replaces those before it.
     fill_last: LastPaint,
+    /// Its freeform gradient (`/SmoothShadingStyle :`), `Err` when it isn't read.
+    freeform: Option<Result<freeform::FreeformFill, ()>>,
+    /// It says it paints the stroke (`2 /FillOrStroke ,`).
+    on_stroke: bool,
     /// The plug-in object it refers to (`/GObjRef : (name) (plug-in) /PluginObject`): its name and
     /// plug-in name.
     plugin_object: Option<(String, String)>,
@@ -443,11 +454,13 @@ impl Default for Filter {
             paints: (false, false),
             gradient: false,
             gradient_of: None,
-            on_stroke: false,
+            in_stroke_instance: false,
             stroke_gradient: None,
             pattern: None,
             stroke_pattern: None,
             fill_last: LastPaint::None,
+            freeform: None,
+            on_stroke: false,
             plugin_object: None,
             symbols: HashMap::new(),
             xy: None,
@@ -583,6 +596,8 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names) -> HashMap<String, A
     let mut other_entry: Option<Option<String>> = None;
     // The last name was `/Binary`.
     let mut binary = false;
+    // The fill color the section wrote last, which a freeform gradient's points leave out.
+    let mut fill_color: Option<Color> = None;
     let mut lex = Lexer::new(data);
     while let Some(t) = lex.next_token() {
         if let (Some(a), Tok::Num(v)) = (array.as_mut(), &t.tok) {
@@ -614,7 +629,13 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names) -> HashMap<String, A
                     (pending, in_basic, style_entry, other_entry) = (None, false, None, None);
                 }
                 b"SimpleStyle" if filters.is_empty() => (simple, one_paint) = (Some(SimplePaint::default()), Some(OnePaint::default())),
+                b"SmoothShadingStyle" if in_basic => {
+                    keep_freeform(&mut lex, names, &mut fill_color, filters.last_mut());
+                    operands.clear();
+                    other_entry = Some(None);
+                }
                 b"FillStyle" => style_entry = Some(Kind::Fill),
+                b"FillOrStroke" => keep_side(&operands, filters.last_mut()),
                 b"StrokeStyle" | b"BlendStyle" => style_entry = Some(Kind::Other),
                 b"Name" if name.is_none() && filters.is_empty() => name = operands.iter().rev().find_map(|v| names.text(v)),
                 b"All" | b"[Registration]" | b"Registration" => operands.push(V::Name(obj::text(n))),
@@ -648,10 +669,7 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names) -> HashMap<String, A
                     continue;
                 }
                 b"PluginObject" if in_basic => {
-                    let mut texts = operands.iter().rev().filter_map(|v| names.text(v));
-                    if let (Some(plugin), Some(name), Some(f)) = (texts.next(), texts.next(), filters.last_mut()) {
-                        f.plugin_object = Some((name, plugin));
-                    }
+                    keep_plugin_object(&operands, names, filters.last_mut());
                     other_entry = Some(None);
                 }
                 b"Int" | b"Real" | b"Bool" => {
@@ -718,7 +736,7 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names) -> HashMap<String, A
                         f.repeated |= f.kinds.insert(key, kind).is_some();
                     }
                 }
-                style_paint_op(&mut filters, &mut simple, &mut one_paint, op, &operands, names);
+                fill_color = style_paint_op(&mut filters, &mut simple, &mut one_paint, op, &operands, names).unwrap_or(fill_color);
                 if op == "," || op == ";" || op.starts_with('X') || op.starts_with('B') || op.len() <= 2 {
                     operands.clear();
                 }
@@ -732,6 +750,32 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names) -> HashMap<String, A
     }
     finish(name, &mut filters, simple.take().unwrap_or_default(), one_paint.take());
     styles
+}
+
+/// Reads the freeform gradient whose `/SmoothShadingStyle` `lex` has just read ([`freeform::read`])
+/// into `filter`'s `freeform`; a second one on one filter leaves it `Err`.
+fn keep_freeform(lex: &mut Lexer, names: &mut Names, fill_color: &mut Option<Color>, filter: Option<&mut Filter>) {
+    let mut named = vec![];
+    let read = freeform::read(lex, names, fill_color, &mut named);
+    if let Some(f) = filter {
+        f.named.extend(named);
+        f.freeform = Some(if f.freeform.is_some() { Err(()) } else { read });
+    }
+}
+
+/// Keeps which side `filter` paints, from its `/FillOrStroke` line's `operands`: 1 the fill, 2 the stroke.
+fn keep_side(operands: &[V], filter: Option<&mut Filter>) {
+    if let Some(f) = filter {
+        f.on_stroke = operands.last().and_then(V::num) == Some(2.0);
+    }
+}
+
+/// Keeps the plug-in object `operands` name (its name, then its plug-in's) as `filter`'s.
+fn keep_plugin_object(operands: &[V], names: &mut Names, filter: Option<&mut Filter>) {
+    let mut texts = operands.iter().rev().filter_map(|v| names.text(v));
+    if let (Some(plugin), Some(name), Some(f)) = (texts.next(), texts.next(), filter) {
+        f.plugin_object = Some((name, plugin));
+    }
 }
 
 /// Reads the settings block that `lex` (over `data_len` bytes) has just reached into `filter`'s
@@ -794,15 +838,24 @@ fn block_data(lex: &mut Lexer, encoded: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// A paint operator of a fill's or stroke's style, the names it gives read by `names`.
-fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) {
+/// Is `op` an operator that sets the fill to a color?
+fn is_fill_color(op: &str) -> bool {
+    matches!(op, "Xa" | "k" | "g" | "x" | "Xx" | "Xk" | "Xs" | "Xz" | "xa" | "xx" | "xk" | "xs" | "xz")
+}
+
+/// A paint operator of a fill's or stroke's style, the names it gives read by `names`. The fill
+/// color it leaves in force (`Some(None)` after a pattern, a gradient or a color that isn't read);
+/// `None` when it leaves the fill as it was.
+fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) -> Option<Option<Color>> {
     let last = vals.iter().rev().find_map(V::num);
+    let mut left = matches!(op, "p" | "Bb" | "Bg").then_some(None);
     match op {
         "Xa" | "k" | "g" | "x" | "Xx" | "Xk" | "Xs" | "Xz" | "XA" | "K" | "G" | "X" | "XX" | "XK" | "XS" | "XZ" | "xa" | "xx" | "xk" | "xs"
         | "xz" => {
-            let Some((p, named)) = paint::color_op_in(op, vals, names) else { return };
+            let Some((p, named)) = paint::color_op_in(op, vals, names) else { return is_fill_color(op).then_some(None) };
             f.named.extend(named);
-            if op.ends_with(|c: char| c.is_ascii_lowercase()) {
+            if is_fill_color(op) {
+                left = Some(p.color());
                 (f.fill, f.fill_last) = (Some(p), LastPaint::Color);
             } else {
                 (f.stroke, f.stroke_pattern, f.stroke_gradient) = (Some(p), None, None);
@@ -865,13 +918,13 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) {
             let name = at.and_then(|i| vals.get(i)).and_then(|v| names.text(v));
             let n: Vec<f64> = at.map_or(&[][..], |i| vals.get(i + 1..).unwrap_or_default()).iter().filter_map(V::num).collect();
             let angle = n.get(2).copied().filter(|a| a.is_finite()).unwrap_or(0.0);
-            if f.on_stroke {
+            if f.in_stroke_instance {
                 (f.stroke_gradient, f.stroke_pattern) = (name.clone().map(|name| (name, angle)), None);
             }
             f.gradient_of = Some((name, angle));
         }
-        "Bb" => f.on_stroke = last == Some(1.0),
-        "BB" => f.on_stroke = false,
+        "Bb" => f.in_stroke_instance = last == Some(1.0),
+        "BB" => f.in_stroke_instance = false,
         "p" => {
             if let Some(pattern) = pattern_operands(vals, names) {
                 (f.pattern, f.fill_last) = (Some(pattern), LastPaint::Pattern);
@@ -881,6 +934,7 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) {
         "P" => (f.stroke, f.stroke_pattern, f.stroke_gradient) = (None, pattern_operands(vals, names), None),
         _ => {}
     }
+    left
 }
 
 /// The operands of `(name) … [matrix] p`: the pattern's name read by `names`, its matrix (six
@@ -900,7 +954,8 @@ fn pattern_operands(vals: &[V], names: &mut Names) -> Option<StylePattern> {
 }
 
 /// A paint operator in a style being read: one of the last filter's (`filters`), else one of a style
-/// that is one paint (`simple` and `one_paint`, while one is read).
+/// that is one paint (`simple` and `one_paint`, while one is read). What it leaves the fill color as
+/// is [`paint_op`]'s.
 fn style_paint_op(
     filters: &mut [Filter],
     simple: &mut Option<SimplePaint>,
@@ -908,16 +963,16 @@ fn style_paint_op(
     op: &str,
     vals: &[V],
     names: &mut Names,
-) {
+) -> Option<Option<Color>> {
     if let Some(f) = filters.last_mut() {
-        paint_op(f, op, vals, names);
-        return;
+        return paint_op(f, op, vals, names);
     }
     if let Some(paint) = simple.as_mut() {
         simple_paint_op(paint, op, vals, names);
     }
-    if let Some(one) = one_paint.as_mut() {
-        one.op(op, vals, names);
+    match one_paint.as_mut() {
+        Some(one) => one.op(op, vals, names),
+        None => is_fill_color(op).then_some(None),
     }
 }
 
@@ -944,7 +999,8 @@ struct OnePaint {
 }
 
 impl OnePaint {
-    fn op(&mut self, op: &str, vals: &[V], names: &mut Names) {
+    /// The fill color it leaves in force is [`paint_op`]'s.
+    fn op(&mut self, op: &str, vals: &[V], names: &mut Names) -> Option<Option<Color>> {
         match op {
             "Xd" => self.xd |= vals.iter().filter_map(V::num).count() >= 2,
             "p" => {
@@ -970,7 +1026,7 @@ impl OnePaint {
             }
             _ => {}
         }
-        paint_op(&mut self.paint, op, vals, names);
+        let left = paint_op(&mut self.paint, op, vals, names);
         // A gradient instance's `Bg` names the swatch its fill or stroke paints with; any other
         // paint of that side replaces it. Outside an instance, which side it paints isn't known.
         let named = || match (op, &self.paint.gradient_of) {
@@ -985,6 +1041,7 @@ impl OnePaint {
             "P" | "XA" | "K" | "G" | "X" | "XX" | "XK" | "XS" | "XZ" => self.stroke_gradient = None,
             _ => {}
         }
+        left
     }
 
     /// Its fill and stroke ([`ArtStyle::one_paint`]). A gradient fill is its [`StyleItem::Gradient`];
@@ -1618,6 +1675,8 @@ fn paint_item(f: &Filter) -> Result<Option<StyleItem>, ()> {
             (None, None, Some(p)) => Ok(Some(StyleItem::Fill(p.clone()))),
             (None, None, None) => Err(()),
         },
+        FREEFORM if f.on_stroke => Err(()),
+        FREEFORM => f.freeform.clone().unwrap_or(Err(())).map(|fill| Some(StyleItem::Freeform(fill))),
         STROKE => stroke_item(f, StrokeAlign::Center),
         CALLIGRAPHIC => calligraphic_stroke(f).map(Some).ok_or(()),
         STROKE_OFFSET => offset_stroke(f),
@@ -1927,7 +1986,7 @@ impl Builder<'_> {
             let c = &filters[k];
             match c.name.as_str() {
                 _ if c.compound => {}
-                FILL | STROKE | STROKE_OFFSET | CALLIGRAPHIC | ART_BRUSH => match paint_item(c) {
+                FILL | FREEFORM | STROKE | STROKE_OFFSET | CALLIGRAPHIC | ART_BRUSH => match paint_item(c) {
                     Ok(Some(StyleItem::Stroke { pattern, .. })) => {
                         under.strokes = true;
                         under.patterns |= pattern.is_some();
@@ -1944,7 +2003,7 @@ impl Builder<'_> {
             let c = &filters[k];
             match c.name.as_str() {
                 _ if c.compound => self.plain = false,
-                FILL | STROKE | STROKE_OFFSET | CALLIGRAPHIC | ART_BRUSH => {
+                FILL | FREEFORM | STROKE | STROKE_OFFSET | CALLIGRAPHIC | ART_BRUSH => {
                     paints += 1;
                     look.visible &= c.visible;
                     match paint_item(c) {
@@ -1995,10 +2054,10 @@ impl Builder<'_> {
 }
 
 /// Is `e`, on the whole object, an effect any object is read with? Of the Distort & Transform
-/// effects: Transform without copies (Random is never read), Twist, a Tweak that moves nothing,
-/// Pucker & Bloat at 0, Free Distort when its corners make a parallelogram (an affine map), and Zig
-/// Zag (on objects other than type only where it draws its drawn look's outline: `read::ops`'
-/// `styled`). Which objects Transform, Twist and Free Distort are read on is
+/// effects: Transform without copies (Random is never read), Twist, a Tweak that moves nothing, Free
+/// Distort when its corners make a parallelogram (an affine map), and Pucker & Bloat and Zig Zag (on
+/// objects other than type only where they draw their drawn look's outlines, Pucker & Bloat at 0
+/// aside: `read::ops`' `styled`). Which objects Transform, Twist and Free Distort are read on is
 /// `read::ops`' `moves_with`.
 fn any_object_takes(e: &Effect) -> bool {
     match e.id.as_str() {
@@ -2014,13 +2073,13 @@ fn any_object_takes(e: &Effect) -> bool {
         | "path.offsetPath"
         | "path.outlineObject"
         | "path.outlineStroke"
+        | "distort.puckerBloat"
         | "distort.twist"
         | "distort.tweak"
         | "distort.zigZag" => true,
         // Copies are drawn as one path, its fills under all its strokes, where the file paints each
         // copy's fill and stroke in turn.
         "distort.transform" => e.params["copies"].as_i64() == Some(0),
-        "distort.puckerBloat" => e.params["amount"].as_f64() == Some(0.0),
         "distort.freeDistort" => affine(&e.params),
         id => is_pathfinder(id),
     }
@@ -2067,7 +2126,7 @@ fn style(filters: &[Filter]) -> ArtStyle {
         let f = &filters[id];
         match f.name.as_str() {
             STACK if f.compound => b.stack(id, &mut st),
-            FILL | STROKE | STROKE_OFFSET | CALLIGRAPHIC | ART_BRUSH | CHAIN => {
+            FILL | FREEFORM | STROKE | STROKE_OFFSET | CALLIGRAPHIC | ART_BRUSH | CHAIN => {
                 if let Some((item, look)) = b.item(id) {
                     st.items.push(item);
                     st.looks.push(look);
@@ -2101,7 +2160,7 @@ fn style(filters: &[Filter]) -> ArtStyle {
     let simple = st.plain
         && count(true) <= 1
         && count(false) <= 1
-        && st.items.iter().all(|i| matches!(i, StyleItem::Fill(_) | StyleItem::Stroke { pattern: None, .. } | StyleItem::Gradient { .. }))
+        && st.items.iter().all(|i| matches!(i, StyleItem::Fill(_) | StyleItem::Freeform(_) | StyleItem::Stroke { pattern: None, .. } | StyleItem::Gradient { .. }))
         && !st.items.iter().any(gradient_stroke)
         && st.looks.iter().all(|l| l.visible && l.opacity >= 1.0 && l.blend == BlendMode::Normal && l.effects.is_empty())
         && st.effects.iter().all(|e| object_takes(e, bas_relief))
@@ -2118,7 +2177,7 @@ fn style(filters: &[Filter]) -> ArtStyle {
         && !st.pathfinder
         && !st.moves_outline()
         && st.items.iter().all(|i| {
-            matches!(i, StyleItem::Fill(_) | StyleItem::Gradient { .. } | StyleItem::Pattern { .. } | StyleItem::Stroke { brush: None, pattern: None, .. })
+            matches!(i, StyleItem::Fill(_) | StyleItem::Freeform(_) | StyleItem::Gradient { .. } | StyleItem::Pattern { .. } | StyleItem::Stroke { brush: None, pattern: None, .. })
         })
         && !st.items.iter().any(gradient_stroke)
         && st.looks.iter().all(|l| l.effects.is_empty())
@@ -2161,5 +2220,6 @@ fn centered_widths(f: &Filter) -> bool {
 }
 
 mod adapter;
+pub(super) mod freeform;
 #[cfg(test)]
 mod tests;

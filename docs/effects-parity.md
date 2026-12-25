@@ -193,22 +193,35 @@ which give no numbers for the ranges and defaults; those are VectorCraft's own. 
 
 Charcoal, Photocopy and Stamp (`sketch.charcoal`, `sketch.photocopy`,
 `sketch.stamp`, Effect › Sketch; `pixel/sketch_ink.rs`) redraw the object in black ink on white paper
-and keep its coverage. Charcoal draws bold edges and sketches the midtones in diagonal strokes (Thickness,
-Detail, Light/Dark Balance); Photocopy prints only where a pixel is darker than its surroundings, so large
-dark areas copy around their edges (Detail, Darkness); Stamp reduces the object to solid black and
-white (Light/Dark Balance, Smoothness). Sizes are in document points at any Document Raster Effects
+and keep its coverage. Charcoal smears dark areas with detail in them along both diagonals and draws thin
+lines along edges in light areas; flat areas stay paper (Thickness, Detail, Light/Dark Balance).
+Photocopy prints where a pixel is darker than its surroundings, so large dark areas copy darkest along
+their edges and fade to paper inside (Detail widens the surroundings, Darkness sets the density of the
+black). Stamp reduces the object to solid black and white (Light/Dark Balance, Smoothness). Sizes are in document points at any Document Raster Effects
 resolution, strokes and noise lie in document space around the object's centre, and all three preview
 live. Behaviour is an original visual approximation based on
 [Illustrator's public effects reference](https://helpx.adobe.com/illustrator/using/summary-effects.html)
 and the [public Sketch filters guide](https://helpx.adobe.com/photoshop-elements/using/sketch-filters.html),
 not a pixel-identical proprietary implementation; the parameter ranges and defaults are chosen for
 VectorCraft, not asserted as measured proprietary defaults. Tests: `pixel::tests_sketch::*`,
-`tests_rasterfilters`, `command_sweep`, `dialogs::tests::raster_filter_dialogs_preview_and_apply` and
+`pixel::tests_ink::*`, `tests_rasterfilters`, `command_sweep`, `dialogs::tests::raster_filter_dialogs_preview_and_apply` and
 `tests_labels::effect_menu_lists_the_sketch_filters_*`.
 
-Effect › Sketch › Halftone Pattern (`sketch.halftonePattern`) is an
-original black-and-white filter guided by [Illustrator's public Sketch effects summary](https://helpx.adobe.com/illustrator/using/summary-effects.html)
-and [effects overview](https://helpx.adobe.com/illustrator/using/effects.html) (Halftone Size in points at any Document Raster Effects resolution).
+Effect › Sketch › Chalk & Charcoal, Graphic Pen, Reticulation and Water Paper (`sketch.chalkCharcoal`,
+`sketch.graphicPen`, `sketch.reticulation`, `sketch.waterPaper`; `pixel/sketch.rs` and
+`pixel/brushstrokes.rs`) keep the object's coverage and draw nothing beyond it. Chalk & Charcoal draws the
+light areas in strokes of white chalk that rise to the right and the dark areas in strokes of black
+charcoal that fall to the right, on mid-gray paper. Graphic Pen fills the dark areas with black ink, leaves
+the light ones white and breaks the midtones into fine lines. Reticulation gathers the shadows into dark
+clumps with a gray grain and leaves light areas lightly speckled. Water Paper blends the object's colors
+into each other and lets the dark ones creep along horizontal and vertical fibers. Sizes are in document
+points at any Document Raster Effects resolution. The filters are original visual approximations guided by
+the same public pages; the ranges and defaults are VectorCraft's own. Tests: `pixel::tests_ink::*`.
+
+Effect › Sketch › Halftone Pattern (`sketch.halftonePattern`) redraws the object in grays under a soft
+screen of dots, lines or rings, with its darkest tone black and its lightest white; the marks repeat every
+4 × Size + 2 points and Contrast 50 draws pure black and white. It is an original filter guided by [Illustrator's public Sketch effects summary](https://helpx.adobe.com/illustrator/using/summary-effects.html)
+and [effects overview](https://helpx.adobe.com/illustrator/using/effects.html) (at any Document Raster Effects resolution).
 The public help pages name each control but publish no numeric defaults or slider limits; VectorCraft's ranges
 follow those control names and the halftone behaviour described there, while dialog defaults are chosen
 for VectorCraft and are not verified against proprietary defaults. Evidence: `crates/effects/src/pixel/sketch.rs`,
@@ -217,17 +230,17 @@ for VectorCraft and are not verified against proprietary defaults. Evidence: `cr
 `tests_labels::effect_menu_lists_the_sketch_filters_between_sharpen_and_stylize`.
 
 Effect › Sketch › Conté Crayon (`sketch.conteCrayon`; `pixel/sketch.rs`) redraws the object in a dense
-black crayon where it is dark and a pure white crayon where it is light, on mid-grey paper, as
+black crayon where it is dark and a pure white crayon where it is light, on mid-gray paper, as
 [Illustrator's public effects summary](https://helpx.adobe.com/illustrator/using/summary-effects.html) describes
 (black for dark areas, white for light areas). Its controls follow the public
 [Photoshop filter reference](https://helpx.adobe.com/photoshop/using/filter-effects-reference.html) and the
 [Photoshop Elements Sketch filters guide](https://helpx.adobe.com/photoshop-elements/using/sketch-filters.html)
 (foreground and background levels, texture options): Foreground Level and Background Level (0–20) set how far
 each crayon reaches into the midtones; Texture (Brick, Burlap, Canvas, Sandstone, the surfaces Texturizer
-draws), Scaling, Relief, Light Direction and Invert make the paper's tooth, which breaks the diagonal crayon
-strokes, and its relief. The public pages publish no slider ranges or defaults, so those are unverified
-VectorCraft choices; an original approximation, never compared with another application's output. Tests:
-`pixel::tests_sketch::conte_crayon_*`, `tests_rasterfilters`, `command_sweep`,
+draws), Scaling, Relief, Light Direction and Invert make the paper's tooth: the slopes facing the light take
+more white and those behind them more black, in long marks across the light. The public pages publish no
+slider ranges or defaults, so those are VectorCraft's own; an original approximation. Tests:
+`pixel::tests_sketch::conte_crayon_*`, `pixel::tests_ink::*`, `tests_rasterfilters`, `command_sweep`,
 `dialogs::tests::raster_filter_dialogs_preview_and_apply` and
 `tests_labels::effect_menu_lists_the_sketch_filters_between_sharpen_and_stylize`.
 
@@ -240,12 +253,12 @@ VectorCraft choices; an original approximation, never compared with another appl
 | Materials panel, lighting, ray-traced render | Window › 3D and Materials panel with the object types (Plane, Extrude, Revolve, Inflate) and the Object, Rotation and Lighting settings of the applied effect, Render Settings › Wireframe, which draws the live effect as the edges of its faces, Render Settings › Rendered with Low, Medium and High Quality and Raster Settings…, which draws the solid as one lit image with a depth buffer and, with Shadows on, the shadows of every light with an Intensity above 0, and Quick Actions › Expand as Wireframes ([three-d.md](three-d.md#3d-and-materials-panel)); one to ten directional lights with per-light Color (opaque RGB, white by default), Intensity, Rotation, Height, Softness and neutral Ambient Light, Revolve and colored Inflate use smooth vector shading; Extrude & Bevel and Rotate retain planar shading; original Standard, Diffuse, Top Left and Right lighting rigs; in the shaded faces, shadows behind or below the object from the first light, blurred by its Softness ([three-d.md](three-d.md#shadows)), and in Rendered from every light; the Materials tab's Graphics, document symbols mapped onto Extrude & Bevel's caps and onto a plane, moved with an artboard handle, and wrapped around Extrude & Bevel's walls and bevels and around Revolve's side, and carried onto Inflate's puffed front and back ([three-d.md](three-d.md#graphics)); the Materials tab's Properties, Roughness and Metallic from 0 to 1, shaded with glTF 2.0's metallic-roughness BRDF and written into glTF and USD exports ([three-d.md](three-d.md#material-properties)); document and local material libraries with import, apply, delete and export of PBR texture sets, MaterialX and glTF/GLB, and texture sampling in Rendered mode ([three-d.md](three-d.md#material-library)); ray tracing remains a separate gap |
 | 3D (Classic): Extrude & Bevel, Revolve, Rotate | Extrude & Bevel (Classic) initial: live, round seam joins, Extrude Depth, Cap, five original bevel shapes and the custom bevels with Height and Bevel Extent In or Out, Position presets and rotation gizmo, Perspective, Wireframe, No Shading, Diffuse and Plastic surfaces with one to ten lights, Light Intensity, Ambient Light, Highlight Intensity and Size, Blend Steps, Black, Custom, Black Overprint or no Shading Color ([Black Overprint](https://web.archive.org/web/20210601162814/https://helpx.adobe.com/pdf/illustrator_reference.pdf#page=188)), Draw Hidden Faces ([create 3D objects](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/create-3d-objects.html)); Revolve (Classic) initial: live, round seam joins, Angle, Cap, Offset from the left or right edge, Position presets and rotation gizmo, Perspective, the same four surfaces, lights, highlight, Blend Steps and Shading Color, groups and layers revolved about one shared axis (same page); Rotate (Classic) initial: live, round seam joins, every fill and stroke turned as one plane, Position presets and rotation gizmo, Perspective, No Shading and Diffuse surfaces with lights, Ambient Light, Blend Steps and Shading Color ([rotate objects in 3D](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/rotate-objects-in-3d.html)); Preserve Spot Colors in all three, unavailable with a Custom Shading Color ([Preserve Spot Color](https://help.adobe.com/archive/en_US/illustrator/cs5/illustrator_cs5_help.pdf#page=260)); all three: a lighting sphere on the Lighting tab whose lights drag, move to the back or front, and are added at the front center or deleted down to one ([lighting options](https://help.adobe.com/archive/en_US/illustrator/cs5/illustrator_cs5_help.pdf#page=272)); all three: the track cube (face, edge, Shift and ring drags, keyboard steps; [three-d.md](three-d.md#track-cube)); Map Art for Extrude & Bevel (Classic) and Revolve (Classic): one document symbol on each numbered surface, surface navigation with visible and hidden marks and a red outline on the artboard, move, scale and rotate on the surface laid out flat, Scale to Fit, Clear, Clear All, Shade Artwork, Invisible Geometry, kept by Expand Appearance and exports, `threeD.mapArt` ([map artwork to a 3D object](https://web.archive.org/web/20210601162814/https://helpx.adobe.com/pdf/illustrator_reference.pdf#page=189)) |
 | Turntable (30.0 beta) | none. Future work depends on the shared AI capability and provider integration; no model selection is established. |
-| Export 3D objects (OBJ, USDA, glTF) | initial: Asset Export's Export 3D Object, and the 3D and Materials panel's Export 3D Object button (which then shows Asset Export with the new assets selected, [three-d.md](three-d.md#3d-and-materials-panel)), collect an object with Extrude & Bevel, Revolve, Inflate or Rotate as a 3D asset, and Export writes its solids as a USDA (the default), USDZ, glTF or OBJ mesh with a material in each solid's paint color (`assets.add3D`, `assets.set3DFormat`, `assets.export3D`); graphics mapped onto a plane or Extrude & Bevel's caps are exported as PNG textures of those faces, flat and unlit, and the graphics on Revolve's side as a texture of the side unrolled; every corner carries texture coordinates and a normal, smoothed across a curved bevel and over Inflate's puff ([three-d.md](three-d.md#3d-meshes)); glTF and USD carry each solid's Roughness and Metallic as its roughness and metallic factors ([three-d.md](three-d.md#material-properties)); glTF exports the library material textures, while library surfaces currently cannot export to OBJ or USD ([three-d.md](three-d.md#material-library)); lighting is not exported ([3D export help](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/export-3d-vector-artwork.html)) |
+| Export 3D objects (OBJ, USDA, glTF) | initial: Asset Export's Export 3D Object, and the 3D and Materials panel's Export 3D Object button (which then shows Asset Export with the new assets selected, [three-d.md](three-d.md#3d-and-materials-panel)), collect an object with Extrude & Bevel, Revolve, Inflate or Rotate as a 3D asset, and Export writes its solids as a USDA (the default), USDZ, glTF or OBJ mesh with a material in each solid's paint color, or a PNG texture of its gradient or pattern (`assets.add3D`, `assets.set3DFormat`, `assets.export3D`); graphics mapped onto a plane or Extrude & Bevel's caps are exported as PNG textures of those faces, flat and unlit, and the graphics on Revolve's side as a texture of the side unrolled; every corner carries texture coordinates and a normal, smoothed across a curved bevel and over Inflate's puff ([three-d.md](three-d.md#3d-meshes)); glTF and USD carry each solid's Roughness and Metallic as its roughness and metallic factors ([three-d.md](three-d.md#material-properties)); all four formats carry the textures and factors of library materials ([three-d.md](three-d.md#material-library)); lighting is not exported ([3D export help](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/export-3d-vector-artwork.html)) |
 
 The `three-d` crate (depends on `geom` and `pathops`, with no UI or GPU dependencies) builds, rotates, projects, shades and depth-sorts the surfaces;
 the effects crate turns them into art. Remaining depth includes Substance materials and a counterpart to the documented material library,
 ray-traced rendering, exact visibility in the shaded view, Render Settings › Rendered for gradients, patterns, mapped graphics and group masks,
-OBJ, USDA and USDZ export of objects with a library material, and gradient, pattern and side graphics in 3D export: 20–37 h (estimated 2026-12-22).
+and side graphics in 3D export: 20–37 h (estimated 2026-12-22).
 Turntable is counted with the generative AI features. In the shaded view, only the first light casts a shadow.
 
 ## Revision history

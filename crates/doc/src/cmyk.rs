@@ -1925,6 +1925,16 @@ mod tests {
         assert_eq!([r0, g0, b0], [r1, g1, b1], "both pixels have the new color");
     }
 
+    /// A CMYK image with alpha is already CMYK, so a conversion to CMYK leaves it as it is.
+    #[test]
+    fn converting_an_alpha_cmyk_tiff_to_cmyk_leaves_it_as_it_is() {
+        use vectorcraft_color::cms;
+
+        let b = ImageBlob::new("image/tiff", extras_tiff::<Cmyk6x8>(&[2, 0], &[0, 255, 0, 0, 128, 11]));
+        assert!(!b.is_cmyk(), "the color type names the alpha");
+        assert!(b.convert_to_cmyk(false, |c| c.in_model(cms::Model::Cmyk)).is_ok_and(|new| new.is_none()));
+    }
+
     fn assert_alpha_cmyk_recolor_uses_enabled_profile<C: tiff::encoder::colortype::ColorType>(
         extra: &[u16],
         samples: &[C::Inner],
@@ -2084,6 +2094,7 @@ mod tests {
         assert!(u64::from(width * rows) * u64::from(samples) > 256 << 20);
         let px = extra_samples_tiff_rgba(&tall_gray_tiff(width, rows, samples), |_| [0.0; 3]).expect("reads");
         assert_eq!((px.width(), px.height()), (width, rows));
+        // test-lint: allow all-unguarded the image has the width and height asserted above
         assert!(px.pixels().all(|p| p.0 == [255, 255, 255, 128]), "white at an alpha of 128");
     }
 
@@ -2975,6 +2986,7 @@ mod tests {
         assert!(b.is_cmyk());
         let back = b.cmyk().unwrap();
         assert_eq!((back.width, back.height), (16, 16));
+        assert_eq!(back.data.len(), 16 * 16 * 4);
         for p in back.data.as_chunks::<4>().0 {
             assert!(p.iter().zip(flat).all(|(a, b)| a.abs_diff(b) <= 2), "{p:?}");
         }
