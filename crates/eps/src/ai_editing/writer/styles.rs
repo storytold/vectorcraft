@@ -1152,8 +1152,11 @@ impl Writer<'_> {
     /// is such a part, because the pieces alone may leave room for it. Groups in one another's masks
     /// aren't each tried again.
     fn with_applied_style(&mut self, n: &Node, applied: &Node, name: &str) -> bool {
+        // The definitions that the group's masks ask for stay when it is taken out again, so they are
+        // written before the marks: the stories of type in those masks go with the group.
+        self.define_asked_symbols(n);
         let (charges, body, state, gs) = (self.charges(), self.body.len(), self.state, self.gs);
-        let (bound, assets, defined, texts) = (self.bound.len(), self.asset_order.len(), self.defined_symbols.len(), self.texts.written());
+        let (bound, assets, texts) = (self.bound.len(), self.asset_order.len(), self.texts.written());
         if self.styled_object(&pieces(n), applied, name, None) && !self.left_out_since(charges) {
             return true;
         }
@@ -1162,10 +1165,7 @@ impl Writer<'_> {
         self.left_out = charges.left_out;
         self.bound.truncate(bound);
         self.assets_back(assets);
-        // A definition written since may name some of the stories.
-        if self.defined_symbols.len() == defined {
-            self.texts.take_back(texts);
-        }
+        self.texts.take_back(texts);
         (self.state, self.gs, self.block_end) = (state, gs, usize::MAX);
         self.applied_groups.remove(&n.id);
         false

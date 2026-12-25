@@ -15189,6 +15189,42 @@ fn an_applied_pathfinder_group_that_does_not_fit_twice_keeps_its_pieces() {
     }
 }
 
+/// A Pathfinder group with a shadow that doesn't fit within the object limit with its style takes the
+/// story of the type in its hidden member's opacity mask out of the text document, also when that mask
+/// is the first to use a symbol, whose definition stays: the pieces alone add the story again.
+#[test]
+fn an_applied_pathfinder_group_written_again_as_its_pieces_adds_a_masks_story_once() {
+    for symbol in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let label = ann(&mut doc);
+        let mut n = with_member(&mut doc, label, vec![fx("pathfinder.trim", serde_json::json!({})), drop_shadow()]);
+        let mut art = vec![black_type(&mut doc, (12.0, 40.0), "Masked words")];
+        if symbol {
+            art.push(boxed_instance(&mut doc, false));
+        }
+        let art = group(&mut doc, art, false);
+        let mut hidden = masked_square(&mut doc, art);
+        hidden.visible = false;
+        n.children_mut().unwrap().push(Arc::new(hidden));
+        // The group's own mask is written after its members.
+        let squares = (0..4).map(|i| square(&mut doc, Rect::new(f64::from(i) * 10.0, 10.0, f64::from(i) * 10.0 + 8.0, 60.0), Color::WHITE)).collect();
+        let squares = group(&mut doc, squares, false);
+        put(&mut doc, with_mask(n, squares));
+        let all = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(String::from_utf8_lossy(&all.program).contains("1 (Anon 1) XW"), "symbol {symbol}: the group with its style");
+        let read = crate::import::objects_read(&all.program).unwrap();
+        let mut again = 0;
+        for max in 1..read {
+            let out = export_within(&doc, &opts(), max).unwrap();
+            let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
+            // Each story is named by one text object.
+            let stories = named_stories(&text, &["Masked words"], &format!("symbol {symbol}, room for {max}"));
+            again += usize::from(!stories.is_empty() && !text.contains("1 (Anon 1) XW"));
+        }
+        assert!(again > 0, "symbol {symbol}: the pieces alone with the type in the mask");
+    }
+}
+
 /// The group at the root of an opacity mask's art whose shadow no style can hold is written as its
 /// members, with no object of its own.
 #[test]
