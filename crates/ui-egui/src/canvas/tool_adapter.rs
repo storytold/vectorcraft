@@ -1155,10 +1155,29 @@ fn drop_lost_press(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) {
     if app.canvas.grab.is_none() || ToolHost::in_gesture(ui.ctx(), pass.id) || ui.input(|i| i.pointer.any_down()) {
         return;
     }
+    drop_press(app);
+}
+
+/// Drops the press the canvas gave the tool, as the tool drops a press the framework cancels.
+pub(crate) fn drop_press(app: &mut VectorcraftApp) {
     app.canvas.grab = None;
     let view = app.view_info();
     let r = app.session.drop_tool_press(view).map(|()| vec![]);
     apply_requests(app, r);
+}
+
+/// Ends what the tool started between presses, such as the picks of a dimension, as Escape does. The Circle tool's
+/// first Escape only empties the value typed for the circle, so a tool that is still busy gets a second one.
+pub(crate) fn end_picks(app: &mut VectorcraftApp) {
+    for _ in 0..2 {
+        let view = app.view_info();
+        let r = app.session.tool_key(EngineKey::Escape, Mods::default(), view);
+        apply_requests(app, r);
+        // A key made while the tool computes an edit waits for that edit.
+        if !busy_tool(app) || app.session.tool_editing() {
+            break;
+        }
+    }
 }
 
 /// The optional Space-and-move gesture. Pressed buttons still belong to the tool host.
