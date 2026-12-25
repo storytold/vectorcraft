@@ -67,9 +67,9 @@ pub use expand::{
     DepthOutliner, Hooks, MAX_GENERATED, MAX_HOOK_DEPTH, Outliner, PatternTiles, affine_near, charge_generated, charging_unreserved, counts_work,
     expand_deep, expand_deep_hooks, expand_deep_mounted_hooks, expand_live, expand_live_hooks, expand_live_with, expanded_group,
     expanded_group_bounded, expanded_group_charged, expanded_group_hooks, expanded_group_with_children, expanded_repeat_group_charged,
-    expanded_repeat_group_drawing, generation_refusals, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image,
-    reserve_copy_work, reserve_placement_work, subtree_has_live, with_generation_budget, with_inner_placement_work, with_placement_work,
-    without_second_charge,
+    expanded_repeat_group_drawing, generation_refusals, has_work_room, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost,
+    mesh_warp_image, move_warp_piece, reserve_copy_work, reserve_placement_work, subtree_has_live, warp_piece_corners, with_generation_budget,
+    with_inner_placement_work, with_placement_work, without_second_charge,
 };
 pub(crate) use expand::{
     expanded_clip_group, expanded_with_placed_frames, max_char_reach, max_outset, max_outset_enveloped, max_outset_turned, warp_image_pieces,
@@ -1660,6 +1660,38 @@ mod tests {
         n.appearance.effects.extend(kept.clone());
         for masked in [false, true] {
             assert_eq!(mesh_warp_image(&n, &im, &|p| p, 2, false, masked).appearance.effects, kept, "masked {masked}");
+        }
+    }
+
+    /// A bending map moves the pieces of a mesh-warped image with the pixels at their corners, so that
+    /// the pieces still meet. The overlap of a thin, sheared piece reaches across several cells.
+    #[test]
+    fn moved_warp_pieces_keep_their_corners_where_the_map_takes_them() {
+        let bend = |p: Point| Point::new(p.x, p.y + p.x * p.x / 400.0);
+        let next = |p: Point| Point::new(p.x + p.x * p.x / 900.0, p.y + p.x * p.x / 300.0);
+        for xf in [Affine::IDENTITY, Affine::new([1.0, 0.0, -0.5, 0.001, 0.0, 0.0])] {
+            let im = crate::ImageObject { key: "pic".into(), width: 400, height: 400, xf, link: None, placement: Default::default(), pixels: None };
+            let n = Node::new(NodeId(3), NodeKind::Image(Box::new(im.clone())));
+            // The pieces as they were cut, and scaled out of proportion since.
+            for since in [Affine::IDENTITY, Affine::scale_non_uniform(3.0, 0.5)] {
+                let mut g = mesh_warp_image(&n, &im, &bend, 10, false, false);
+                g.transform(since, true);
+                let pieces = g.children().unwrap();
+                assert_eq!(pieces.len(), 200);
+                for (at, piece) in pieces.iter().enumerate() {
+                    let mut piece = (**piece).clone();
+                    move_warp_piece(&mut piece, &next, 10);
+                    let NodeKind::Image(moved) = &piece.children().unwrap()[1].kind else { panic!("an image") };
+                    // Two pieces a cell of 40 by 40 pixels, by rows.
+                    let (x, y) = (40.0 * (at / 2 % 10) as f64, 40.0 * (at / 20) as f64);
+                    let corner = if at % 2 == 0 { (40.0, 0.0) } else { (0.0, 40.0) };
+                    for (dx, dy) in [(0.0, 0.0), (40.0, 40.0), corner] {
+                        let p = Point::new(x + dx, y + dy);
+                        let want = next(since * bend(xf * p));
+                        assert!((moved.xf * p).distance(want) < 1e-6, "{xf:?} {since:?} piece {at}: {:?} {want:?}", moved.xf * p);
+                    }
+                }
+            }
         }
     }
 

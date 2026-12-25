@@ -584,6 +584,32 @@ fn a_groups_effects_after_its_members_own_expand_as_the_canvas_draws_them() {
     assert!((w - 60.0).abs() < 1e-6, "{w}");
 }
 
+/// A group's Transform effect runs after the own Offset Path of an image in it in Expand Appearance
+/// as on the canvas: the 100 pt image cut to 80 pt and scaled by half shows 40 pt.
+#[test]
+fn a_groups_effects_after_its_images_own_expand_as_the_canvas_draws_them() {
+    let mut s = session();
+    let red = [255, 0, 0, 255].repeat(100 * 100);
+    let pixels =
+        craft_image_codecs::Image::from_raw(100, 100, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, red).unwrap();
+    let png = craft_image_codecs::encode(&pixels, craft_image_codecs::Format::Png, &Default::default()).unwrap();
+    run(&mut s, "file.place", json!({"name": "red.png", "dataBase64": vectorcraft_format::base64_encode(&png), "at": [100, 100]}));
+    run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": -10}}));
+    run(&mut s, "object.group", json!({}));
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 50, "scaleV": 50}}));
+    let before = render(&s);
+    // The image shows from 80 to 120 pt.
+    let shown: Vec<bool> = [70, 85, 100, 115, 130].map(|x| before.pixel(x, 100) == [255, 0, 0, 255]).to_vec();
+    assert_eq!(shown, [false, true, true, true, false]);
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let after = render(&s);
+    let diff = differing(&before, &after, 64);
+    assert_eq!(diff, 0, "{diff} pixels differ");
+    let doc = &s.doc().unwrap().doc;
+    let w = doc.node(doc.layers[0].id).and_then(|l| l.geometric_bounds()).unwrap().width();
+    assert!((w - 40.0).abs() < 1e-6, "{w}");
+}
+
 /// A group's Transform effect runs after the own Offset Path of a member with a linked opacity mask
 /// in Expand Appearance as on the canvas. The mask covers part of the member, so the expanded art
 /// has to keep it.

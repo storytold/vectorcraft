@@ -62,6 +62,51 @@ fn a_piece_of_a_groups_own_fill_is_given_with_its_own_look() {
     assert_eq!(item.blend(), vectorcraft_color::BlendMode::Multiply);
 }
 
+/// A group's painting plug-in leaves an image with an effect of its own, the frame it is drawn in and
+/// the shape its fill paints as they are, and paints the paths beside it.
+#[test]
+fn a_groups_painted_effect_leaves_the_frame_of_an_image_with_its_own_effect() {
+    let id = "test.effects.imageframe";
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let ink = serde_json::to_value(Paint::solid(Color::BLACK)).unwrap();
+    install_painting(id, &json!({"objects": [{"path": square, "fills": [ink]}]}));
+    let pixels = vectorcraft_doc::ImageObject {
+        key: "k".into(),
+        width: 10,
+        height: 10,
+        xf: craft_geom::Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut image = Node::new(NodeId(1), NodeKind::Image(Box::new(pixels)));
+    // A fill that paints a 30 pt rectangle around the image, which is not clipped.
+    let mut filled = image.clone();
+    let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+    fill.effects = vec![Effect { id: "convertToShape.rectangle".into(), params: json!({"extraW": 20, "extraH": 20}), visible: true }];
+    filled.appearance.items = vec![vectorcraft_doc::AppearanceItem::Fill(fill)];
+    image.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": -2}), visible: true });
+    let path = Node::path(NodeId(2), shapes::rectangle(Rect::new(30.0, 0.0, 35.0, 5.0)), Appearance::default());
+    let mut masked = image.clone();
+    masked.extras_mut().mask =
+        Some(Box::new(vectorcraft_doc::OpacityMask { art: path.clone().into(), clip: true, invert: false, linked: true, disabled: false }));
+    // The path beside an image with a linked mask is painted as well.
+    for (image, drawn) in [(image, (6.0, true)), (masked, (6.0, true)), (filled, (30.0, false))] {
+        let mut g = Node::group(NodeId(10), vec![image.into(), path.clone().into()]);
+        g.appearance.effects.push(Effect { id: format!("plugin.{id}"), params: json!({}), visible: true });
+        let art = crate::group::evaluate_container(Some(&vectorcraft_doc::Document::new(100.0, 100.0)), &g).unwrap();
+        // The width of every path, with whether it clips.
+        let mut paths = vec![];
+        art.walk(&mut |c| {
+            if let NodeKind::Path { path, clipping, .. } = &c.kind {
+                paths.push((path.bounds().unwrap().width().round(), *clipping));
+            }
+        });
+        assert_eq!(paths, [drawn, (20.0, false)]);
+    }
+    vectorcraft_plugins::registry::remove(id);
+}
+
 /// An open path of `curves` tall curves, each drawn with about 5,200 lines.
 fn tall_curves(curves: u32) -> PathData {
     let h = 3_000_000.0;

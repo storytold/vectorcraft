@@ -185,10 +185,10 @@ pub(crate) const MAX_REACH: f64 = 1.0e9;
 /// a 2000-anchor path. Stacked Transform effects multiply their copies (three of 1000 copies make
 /// a thousand million of one square), so the limit is on the result, not on each effect's count.
 pub(crate) const MAX_COPY_ANCHORS: usize = 2_000_000;
-/// Most image and symbol instance nodes a Transform effect's copies make of an art, the originals
-/// included: 1000 copies of a 2000-image art. Stacked Transform effects multiply their copies
-/// (three of 1000 copies make a thousand million of one image), so the limit is on the result,
-/// not on each effect's count.
+/// Most nodes a Transform effect's copies of objects make of an art, the originals, the art of
+/// opacity masks and the groups that hold the copies included: about 1000 copies of 2000 images.
+/// Stacked Transform effects multiply their copies (three of 1000 copies make a thousand million of
+/// one image), so the limit is on the result, not on each effect's count.
 pub(crate) const MAX_COPY_OBJECTS: usize = 2_000_000;
 
 #[cfg(test)]
@@ -214,8 +214,16 @@ pub fn transform(path: &PathData, b: Rect, p: &Value, seed: u64) -> PathData {
     transform_within(path, b, p, seed, MAX_COPY_ANCHORS)
 }
 
+/// Remove the subpaths of `path` that have no anchors. They draw nothing, and a limit on anchors does
+/// not count them, so a Transform effect that makes copies leaves them out of the path and of each
+/// copy. Roughen and Tweak number the subpaths, so they give a copy the shape they give the original.
+pub(crate) fn drop_empty_subpaths(path: &mut PathData) {
+    path.subpaths.retain(|sp| !sp.anchors.is_empty());
+}
+
 /// [`transform`] whose copies make at most `max` anchors of the path, the original included, and
-/// stop once the placement limit refuses one ([`vectorcraft_doc::live::reserve_copy_work`]).
+/// stop once the placement limit refuses one ([`vectorcraft_doc::live::reserve_copy_work`]). With
+/// copies, the result has no subpath without anchors ([`drop_empty_subpaths`]).
 pub(crate) fn transform_within(path: &PathData, b: Rect, p: &Value, seed: u64, max: usize) -> PathData {
     let (m, copies) = transform_map(b, p, seed);
     if copies == 0 {
@@ -226,7 +234,8 @@ pub(crate) fn transform_within(path: &PathData, b: Rect, p: &Value, seed: u64, m
     let each = path.anchor_count();
     let mut anchors = each;
     let mut out = path.clone();
-    let mut cur = path.clone();
+    drop_empty_subpaths(&mut out);
+    let mut cur = out.clone();
     for _ in 0..copies {
         anchors = anchors.saturating_add(each);
         if anchors > max {

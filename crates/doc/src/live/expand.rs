@@ -582,6 +582,98 @@ pub fn mesh_warp_image(n: &Node, im: &ImageObject, f: &dyn Fn(Point) -> Point, c
     warp_image_pieces(n, im, f, cells, (pixelated, masked), None, None)
 }
 
+/// The corners of the triangle that clips `n`, a piece that [`mesh_warp_image`] cut from an image.
+/// `None` for other objects, for a piece masked by its triangle, and for one whose clipping path is
+/// not a triangle of straight sides.
+pub fn warp_piece_corners(n: &Node) -> Option<[Point; 3]> {
+    let NodeKind::Group { children, clip: true } = &n.kind else { return None };
+    let [clip, image] = children.as_slice() else { return None };
+    if n.warp_piece_image().is_none() || image.extras().image_quad.is_some() {
+        return None;
+    }
+    let [triangle] = clip.path_data()?.subpaths.as_slice() else { return None };
+    let mut anchors = triangle.anchors.iter();
+    let (Some(a), Some(b), Some(c), None) = (anchors.next(), anchors.next(), anchors.next(), anchors.next()) else { return None };
+    let straight = [a, b, c].iter().all(|x| x.h_in == x.p && x.h_out == x.p);
+    (triangle.closed && straight).then_some([a.p, b.p, c.p])
+}
+
+/// Move piece `n` of an image that [`mesh_warp_image`] cut into `cells`² cells
+/// ([`warp_piece_corners`]) through point map `f`, as that function places a piece: the image takes
+/// the affine map from the corners of the piece in its pixels to where `f` takes them, so pieces
+/// that share a corner still meet there, and the triangle that clips it reaches past them again. A
+/// piece whose triangle does not match one of a cell takes `f` at the triangle's own corners. Other
+/// objects, a piece without an area and one that `f` takes out of the finite plane stay as they are.
+pub fn move_warp_piece(n: &mut Node, f: &dyn Fn(Point) -> Point, cells: usize) {
+    let Some(clipped) = warp_piece_corners(n) else { return };
+    let Some([clip, image]) = n.children_mut().map(Vec::as_mut_slice) else { return };
+    let NodeKind::Image(im) = &image.kind else { return };
+    let (triangle, xf) = match piece_pixels(im, clipped, cells) {
+        Some(pixels) => {
+            let to = pixels.map(|p| f(im.xf * p));
+            (overlapped_triangle(to), affine_between(pixels, to))
+        }
+        None => {
+            let to = clipped.map(f);
+            (to, affine_between(clipped, to).map(|m| m * im.xf))
+        }
+    };
+    let Some(xf) = xf.filter(|xf| xf.is_finite() && triangle.iter().all(|p| p.is_finite())) else { return };
+    if let NodeKind::Path { path, .. } = &mut Arc::make_mut(clip).kind {
+        *path = PathData::single(SubPath::polyline(&triangle, true));
+    }
+    if let NodeKind::Image(im) = &mut Arc::make_mut(image).kind {
+        im.xf = xf;
+    }
+}
+
+/// The corners, in the pixels of `im`, of the piece that triangle `clipped` clips, when it is one of
+/// the two triangles that [`mesh_warp_image`] cuts a cell into. [`overlapped_triangle`] moves each
+/// corner away from the center of its triangle, and a corner of a thin, sheared piece can move
+/// across several cells of the image. It stays on its line through the center under every affine
+/// map, so the three lines meet at the center of the piece in the pixels, which names the cell.
+fn piece_pixels(im: &ImageObject, clipped: [Point; 3], cells: usize) -> Option<[Point; 3]> {
+    /// How far, in cells, a corner can be off its line.
+    const OFF: f64 = 0.1;
+    let k = cells.max(1) as f64;
+    let (w, h) = (f64::from(im.width) / k, f64::from(im.height) / k);
+    let inverse = im.xf.inverse();
+    let at = clipped.map(|p| {
+        let p = inverse * p;
+        Point::new(p.x / w, p.y / h)
+    });
+    let mut best: Option<(f64, [Point; 3])> = None;
+    for corners in [[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)], [(0.0, 0.0), (1.0, 1.0), (0.0, 1.0)]] {
+        let corners = corners.map(Point::from);
+        let center = Point::new((corners[0].x + corners[1].x + corners[2].x) / 3.0, (corners[0].y + corners[1].y + corners[2].y) / 3.0);
+        let lines = corners.map(|p| p - center);
+        // Where the lines of the first two corners meet, to the nearest cell.
+        let met = at[0] + lines[0] * ((at[1] - at[0]).cross(lines[1]) / lines[0].cross(lines[1]));
+        let cell = Vec2::new((met.x - center.x).round(), (met.y - center.y).round());
+        let reach = [0, 1, 2].map(|i| at[i] - (center + cell));
+        let off = [0, 1, 2].map(|i| reach[i].cross(lines[i]).abs() / lines[i].hypot()).into_iter().fold(0.0, f64::max);
+        // The overlap is at most 2% of a side, and one corner is at least half the longest side from
+        // the center, so that corner moves by at most 4% of its distance.
+        let grown = [0, 1, 2].map(|i| reach[i].dot(lines[i]) / lines[i].hypot2()).into_iter().fold(f64::INFINITY, f64::min);
+        if off <= OFF && (grown - 1.0).abs() <= OFF && best.is_none_or(|(least, _)| off < least) {
+            best = Some((off, corners.map(|p| Point::new((p.x + cell.x) * w, (p.y + cell.y) * h))));
+        }
+    }
+    best.map(|(_, pixels)| pixels)
+}
+
+/// Triangle `t` with each corner moved away from its center by 2% of the longer of its first two
+/// sides, at most half a point.
+fn overlapped_triangle(t: [Point; 3]) -> [Point; 3] {
+    let c = Point::new((t[0].x + t[1].x + t[2].x) / 3.0, (t[0].y + t[1].y + t[2].y) / 3.0);
+    let grow = (t[0].distance(t[1]).max(t[1].distance(t[2])) * 0.02).min(0.5);
+    t.map(|p| {
+        let v = p - c;
+        let len = v.hypot();
+        if len > 1e-12 { p + v * (grow / len) } else { p }
+    })
+}
+
 /// Spend the shared budget before allocating each surviving triangle and stop on refusal.
 pub(crate) fn warp_image_pieces(
     n: &Node,
@@ -635,19 +727,9 @@ pub(crate) fn warp_image_pieces(
                 if !reserve.is_none_or(|charge| charge(if masked { 2 } else { 3 })) {
                     break 'rows;
                 }
-                let c = Point::new((dt[0].x + dt[1].x + dt[2].x) / 3.0, (dt[0].y + dt[1].y + dt[2].y) / 3.0);
-                let tri: Vec<Point> = match overlap {
+                let tri = match overlap {
                     Some(g) => grown_triangle(dt, g),
-                    None => {
-                        let grow = (dt[0].distance(dt[1]).max(dt[1].distance(dt[2])) * 0.02).min(0.5);
-                        dt.iter()
-                            .map(|p| {
-                                let v = *p - c;
-                                let len = v.hypot();
-                                if len > 1e-12 { *p + v * (grow / len) } else { *p }
-                            })
-                            .collect()
-                    }
+                    None => overlapped_triangle(dt).to_vec(),
                 };
                 let shape = PathData::single(SubPath::polyline(&tri, true));
                 let mut image = Node::new(n.id, NodeKind::Image(Box::new(ImageObject { xf, ..im.clone() })));
@@ -1390,6 +1472,12 @@ pub fn reserve_copy_work(subpaths: usize) -> bool {
     !counts_work() || PlacementBudget::reserve(subpaths)
 }
 
+/// Does the placement limit running here have room for `count` more objects, when it limits the work
+/// ([`counts_work`])? Takes nothing from it, and does not make it refuse art.
+pub fn has_work_room(count: usize) -> bool {
+    !counts_work() || PlacementBudget::left() >= count && !PlacementBudget::refused()
+}
+
 /// The outermost live evaluation on this thread: it starts [`GENERATED_LEFT`] and ends it.
 struct Generating(bool);
 
@@ -1659,6 +1747,15 @@ mod placement_tests {
         assert_eq!(left, 10, "a limit on the objects of the result");
         assert!(with_inner_placement_work(&mut left, || (reserve_copy_work(4), 0)).is_some());
         assert_eq!(left, 6, "a limit on the work");
+    }
+
+    #[test]
+    fn asking_for_work_room_takes_nothing_and_refuses_nothing() {
+        let mut left = 10;
+        assert!(with_placement_work(&mut left, || (assert!(has_work_room(11)), 0)).is_some(), "a limit on the objects of the result");
+        assert!(with_inner_placement_work(&mut left, || (assert!(!has_work_room(11) && has_work_room(10)), 0)).is_some());
+        assert_eq!(left, 10, "nothing is taken");
+        assert!(with_inner_placement_work(&mut left, || (assert!(!reserve_copy_work(11) && !has_work_room(1)), 0)).is_none());
     }
 
     #[test]

@@ -207,7 +207,8 @@ fn is_empty_operand(l: &Node) -> bool {
 /// [`empty_operand`] for each object whose Pathfinder operation or geometry effects leave nothing
 /// while the symbol art budget permits the check.
 fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, out: &mut Vec<Node>) {
-    if !n.visible {
+    // An image drawn with its own effects adds nothing, as one without effects does.
+    if !n.visible || crate::reshape::is_drawn_image(n) {
         return;
     }
     let is_instance_art = matches!(n.kind, NodeKind::Group { .. }) && n.extras().instance_art && !n.is_compound_shape();
@@ -650,7 +651,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
             let later = crate::raster::LaterGroups::enter(n);
             let mut art = instance_art(doc, &art, h, nodes, symbol);
             crate::reshape::outline_nested_text(doc, &mut art, false);
-            members_as_drawn(doc, &mut art);
+            instance_members_as_drawn(doc, n, &mut art);
             crate::reshape::add_instance_row_effects(doc, n, &mut art);
             drop(later);
             let carry = crate::reshape::reshape_leaves_carrying(&mut art, &fx, &n.appearance.effects, doc);
@@ -1245,11 +1246,13 @@ fn member_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
 /// objects evaluated; a compound shape as its area, with the symbol instances among its members
 /// as their symbols' art from `doc`; a clip group or clipping layer (`n` itself or one among its
 /// members) as the region its clipping path clips to ([`crate::clip::clip_outline`]), so members
-/// it hides add nothing. Images, other symbol instances and guides add nothing. A Repeat counts the
-/// Repeats in the art of `doc`'s symbols that its instances show toward its instance budget.
+/// it hides add nothing. Images, also those drawn with their own effects
+/// ([`crate::reshape::is_drawn_image`]), other symbol instances and guides add nothing. A Repeat
+/// counts the Repeats in the art of `doc`'s symbols that its instances show toward its instance
+/// budget.
 pub fn member_shapes(doc: Option<&Document>, n: &Node) -> Vec<(PathData, FillRule)> {
     fn push(doc: Option<&Document>, n: &Node, out: &mut Vec<(PathData, FillRule)>) {
-        if !n.visible {
+        if !n.visible || crate::reshape::is_drawn_image(n) {
             return;
         }
         match &n.kind {
@@ -1826,17 +1829,22 @@ pub fn pinned_container_appearance(doc: &Document, n: &Node) -> Option<Appearanc
 /// ([`crate::clip::with_clip_effects_applied_while`]), and the members of a clipping group or
 /// compound path count toward the limit below. A group or layer in a clipping path that has
 /// geometry effects of its own is walked twice, once for its members' effects and once for its
-/// own, and its members count each time. Images, symbol instances and the other objects
+/// own, and its members count each time. Symbol instances and the other objects
 /// that `own_effects_art` leaves alone stay as they are, and so does a group or layer with a 3D
-/// effect with everything in it. Calls nested in one another, through the
+/// effect with everything in it. Without `doc`, which evaluates only the region that clipping art
+/// covers, images stay too. Calls nested in one another, through the
 /// groups and layers it walks and the art it evaluates (symbol art, Pathfinder members and mask
 /// art included), stop at [`vectorcraft_doc::depth::MAX_DEPTH`] deep, and together they replace at
 /// most [`crate::SYMBOL_ART_MAX_NODES`] members: past either limit, members stay as they are. Once
 /// a placement limit ([`vectorcraft_doc::live::reserve_placement_work`]) refuses art, the members
-/// left stay as they are too. One left with an effect this applies ([`is_undrawn`]) in an inline
-/// graphic makes that graphic incomplete ([`crate::reshape::note_inline_art_left`]). A limit on the
-/// work ([`vectorcraft_doc::live::counts_work`]) also takes the objects that each replacement adds,
-/// in masks too, and making it did not reserve.
+/// left stay as they are too. The art of the images among them keeps to a total of its own
+/// ([`DrawnImages`]), and an image it has no room for keeps its effects and those in its mask. A
+/// member that a limit leaves with an effect this applies ([`is_undrawn`]) in an inline graphic
+/// makes that graphic incomplete ([`crate::reshape::note_inline_art_left`]). An image that stays by
+/// rule, without `doc` or for its mask or a symbol instance's effects ([`DrawnImages::stays`]), does
+/// not: its effects run after those of `n`, as those of a symbol instance do. A limit on the work
+/// ([`vectorcraft_doc::live::counts_work`]) also takes the objects that each replacement adds, in
+/// masks too, and making it did not reserve.
 pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
     draw_members(doc, n, true);
 }
@@ -1879,8 +1887,20 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
             crate::reshape::note_inline_art_left(|| is_undrawn(c) || members.any(|c| is_undrawn(c)));
             return;
         }
+        let image = matches!(c.kind, NodeKind::Image(_)) && crate::reshape::has_own_effects_art(c);
+        if image && (doc.is_none() || DrawnImages::stays(c)) {
+            continue;
+        }
+        if image {
+            if let Some(art) = replaced(c, &|| drawn_image(doc, c, masks)) {
+                *c = Arc::new(art);
+            }
+            continue;
+        }
         if masks && has_undrawn_mask(c) {
-            let Some(art) = c.extras().mask.as_deref().and_then(|m| replaced(&m.art, &|| drawn_mask(doc, &m.art))) else {
+            let art = c.extras().mask.as_deref().and_then(|m| replaced(&m.art, &|| drawn_mask(doc, &m.art)));
+            // Refused: the members left stay as they are, this one included.
+            let Some(art) = art else {
                 crate::reshape::note_inline_art_left(|| true);
                 return;
             };
@@ -1910,13 +1930,73 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
     }
 }
 
+/// The art of image `n` with its own geometry effects applied ([`crate::reshape::own_effects_art`]),
+/// its linked opacity mask drawn as those of other members are ([`has_undrawn_mask`]). `None`, for an
+/// image that stays as it is with its effects and those in its mask, when that art, its mask included,
+/// would pass the total of [`DrawnImages`]: checked before it is made
+/// ([`crate::reshape::image_art_nodes`]) and again after, as the effects of its fills and strokes and
+/// those in its mask can make more objects. Art that is made counts toward the total even when it does
+/// not fit, so the images after it do not make more. `None` too when the art of its mask is not made
+/// ([`drawn_mask`]). With `masks` off, its mask stays as it is.
+fn drawn_image(doc: Option<&Document>, n: &Node, masks: bool) -> Option<Node> {
+    let fits = |nodes: u64| {
+        let fits = DrawnImages::has_room(nodes);
+        if !fits {
+            crate::reshape::note_inline_art_left(|| true);
+        }
+        fits
+    };
+    if !fits(crate::reshape::image_art_nodes(n)) {
+        return None;
+    }
+    let mut source = std::borrow::Cow::Borrowed(n);
+    if masks && has_undrawn_mask(n) && !draw_mask(doc, source.to_mut()) {
+        return None;
+    }
+    let art = crate::reshape::own_effects_art(doc, &source)?;
+    let nodes = art.count_with_masks() as u64;
+    let fits = fits(nodes);
+    DrawnImages::take(nodes);
+    fits.then_some(art)
+}
+
+/// [`members_as_drawn`] of `art`, the art that symbol instance `n` places, before the effects of
+/// `n`'s active fill and stroke are added to it ([`crate::reshape::add_instance_row_effects`]). When
+/// those of its fill give the fills of images a shape to paint, an image with a fill that has none of
+/// its own stays as it is: its drawn art would leave that fill out. The same goes for strokes.
+pub(crate) fn instance_members_as_drawn(doc: Option<&Document>, n: &Node, art: &mut Node) {
+    let (made, outer) = DrawnImages::state();
+    let (fills, strokes) = crate::reshape::instance_shapes_images(n);
+    DRAWN_IMAGES.set((made, (outer.0 || fills, outer.1 || strokes)));
+    members_as_drawn(doc, art);
+    DRAWN_IMAGES.set((DrawnImages::state().0, outer));
+}
+
+/// Does the linked opacity mask of image `n` hold, at any depth, art other than paths, groups and
+/// type without inline graphics? An image or symbol instance in a mask takes only Transform effects,
+/// and an effect that a mask cannot take leaves the whole art as it is, the objects beside `n`
+/// included.
+fn has_placed_mask(n: &Node) -> bool {
+    n.extras().mask.as_deref().filter(|m| m.linked).is_some_and(|m| {
+        let mut placed = false;
+        vectorcraft_doc::swatches::walk_with_masks(&m.art, &mut |c| {
+            placed |= match &c.kind {
+                NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. } | NodeKind::Layer { .. } => false,
+                NodeKind::RulerGuide { .. } => false,
+                NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some()),
+                _ => true,
+            };
+        });
+        placed
+    })
+}
+
 /// Does the art of the linked opacity mask of `n` hold a live object ([`holds_live`]) or an object
 /// that [`members_as_drawn`] replaces ([`is_undrawn`]), itself or in a linked mask inside it? Hidden
 /// members of the art and unlinked masks inside it do not count; the art's own root draws, shown or
 /// hidden. `false` when `n` itself keeps its own geometry effects past the effects around it (3D art,
-/// and images and symbol instances with such effects on the object or on a fill or stroke that gives
-/// its art a shape, [`crate::reshape::has_item_geometry`]), so that its mask keeps its effects as `n`
-/// does.
+/// and symbol instances with such effects on the object or on a fill or stroke that gives its art a
+/// shape, [`crate::reshape::has_item_geometry`]), so that its mask keeps its effects as `n` does.
 fn has_undrawn_mask(n: &Node) -> bool {
     let Some(mask) = n.extras().mask.as_deref().filter(|m| m.linked) else { return false };
     let keeps = crate::has_solid(n)
@@ -1936,16 +2016,32 @@ fn holds_live(n: &Node) -> bool {
 
 /// What `art`, the art of a linked opacity mask, draws: type and live objects outlined and
 /// evaluated, with the own effects of its objects applied ([`members_as_drawn`]). The root of a
-/// mask's art draws whether it is shown or hidden, and keeps its visibility.
+/// mask's art draws whether it is shown or hidden, and keeps its visibility. `None` when the calls
+/// running have no more members to visit ([`DrawnFrame::spent`]) before all of the art is drawn.
 fn drawn_mask(doc: Option<&Document>, art: &Node) -> Option<Node> {
     let mut shown = art.clone();
     shown.visible = true;
     let outlined = crate::reshape::outlined_mask_art(doc, &shown, None);
     let mut holder = Node::group(outlined.id, vec![Arc::new(outlined)]);
     crate::bake::with_clipping_path(false, || members_as_drawn(doc, &mut holder));
+    if DrawnFrame::spent() && holds_undrawn(&holder) {
+        return None;
+    }
     let mut drawn = Arc::unwrap_or_clone(holder.children_mut()?.pop()?);
     drawn.visible = art.visible;
     Some(drawn)
+}
+
+/// Replace the art of the opacity mask of `n` by the art it draws ([`drawn_mask`]). `false` when that
+/// art is not made, which [`crate::reshape::note_inline_art_left`] notes, and the mask stays as it is.
+fn draw_mask(doc: Option<&Document>, n: &mut Node) -> bool {
+    let Some(mask) = n.extras_if_any().and_then(|x| x.mask.as_mut()) else { return true };
+    let Some(art) = drawn_mask(doc, &mask.art) else {
+        crate::reshape::note_inline_art_left(|| true);
+        return false;
+    };
+    mask.art = Arc::new(art);
+    true
 }
 
 /// Is `n`, a member of a group or layer, one that [`members_as_drawn`] replaces, or does it hold one?
@@ -1974,6 +2070,11 @@ thread_local! {
     /// How many [`members_as_drawn`] calls are running, one inside another, and how many members
     /// they have visited since the outermost one started.
     static DRAWN: std::cell::Cell<(usize, u64)> = const { std::cell::Cell::new((0, 0)) };
+
+    /// How many objects the art of images has that those calls made, and whether images whose fills,
+    /// and images whose strokes, wait for the effects of a symbol instance stay as they are
+    /// ([`instance_members_as_drawn`]).
+    static DRAWN_IMAGES: std::cell::Cell<(u64, (bool, bool))> = const { std::cell::Cell::new((0, (false, false))) };
 }
 
 /// One running [`members_as_drawn`] call, counted in [`DRAWN`] until it is dropped.
@@ -1981,11 +2082,14 @@ struct DrawnFrame;
 
 impl DrawnFrame {
     /// Count one more call; `None` when [`vectorcraft_doc::depth::MAX_DEPTH`] are running. The
-    /// outermost call starts the count of members again.
+    /// outermost call starts the counts of members and of the objects in the art of images again.
     fn enter() -> Option<Self> {
         let (frames, members) = DRAWN.with(|d| d.get());
         if frames >= vectorcraft_doc::depth::MAX_DEPTH {
             return None;
+        }
+        if frames == 0 {
+            DRAWN_IMAGES.set((0, DrawnImages::state().1));
         }
         DRAWN.with(|d| d.set((frames + 1, if frames == 0 { 0 } else { members })));
         Some(DrawnFrame)
@@ -1999,6 +2103,38 @@ impl DrawnFrame {
         }
         DRAWN.with(|d| d.set((frames, members + 1)));
         true
+    }
+
+    /// Have the calls running visited all the members they may ([`Self::take_member`])?
+    fn spent() -> bool {
+        DRAWN.with(|d| d.get()).1 >= crate::SYMBOL_ART_MAX_NODES
+    }
+}
+
+/// The total of the art that the [`members_as_drawn`] calls running make of images
+/// ([`DRAWN_IMAGES`]).
+struct DrawnImages;
+
+impl DrawnImages {
+    fn state() -> (u64, (bool, bool)) {
+        DRAWN_IMAGES.get()
+    }
+
+    /// Does image `n` keep its own effects after those around it: for its mask ([`has_placed_mask`]),
+    /// or for the effects of a symbol instance ([`instance_members_as_drawn`])?
+    fn stays(n: &Node) -> bool {
+        has_placed_mask(n) || crate::reshape::has_shapeless_row(n, Self::state().1)
+    }
+
+    /// Would `nodes` more objects keep to [`crate::SYMBOL_ART_MAX_NODES`]?
+    fn has_room(nodes: u64) -> bool {
+        Self::state().0.saturating_add(nodes) <= crate::SYMBOL_ART_MAX_NODES
+    }
+
+    /// Count `nodes` objects of the art made of an image.
+    fn take(nodes: u64) {
+        let (made, stay) = Self::state();
+        DRAWN_IMAGES.set((made.saturating_add(nodes), stay));
     }
 }
 
@@ -2014,9 +2150,26 @@ impl Drop for DrawnFrame {
 /// Run `f` as if the [`members_as_drawn`] call running had visited all the members it may.
 #[cfg(test)]
 pub(crate) fn with_members_spent<T>(f: impl FnOnce() -> T) -> T {
-    let before = DRAWN.replace((1, crate::SYMBOL_ART_MAX_NODES));
+    with_members_left(0, f)
+}
+
+/// Run `f` as if the [`members_as_drawn`] call running may visit `left` more members.
+#[cfg(test)]
+fn with_members_left<T>(left: u64, f: impl FnOnce() -> T) -> T {
+    let before = DRAWN.replace((1, crate::SYMBOL_ART_MAX_NODES - left));
     let out = f();
     DRAWN.set(before);
+    out
+}
+
+/// Run `f` inside a [`members_as_drawn`] call that has room for `left` more objects in the art of
+/// images.
+#[cfg(test)]
+fn with_image_room<T>(left: u64, f: impl FnOnce() -> T) -> T {
+    let before = (DRAWN.replace((1, 0)), DRAWN_IMAGES.replace((crate::SYMBOL_ART_MAX_NODES - left, (false, false))));
+    let out = f();
+    DRAWN.set(before.0);
+    DRAWN_IMAGES.set(before.1);
     out
 }
 
