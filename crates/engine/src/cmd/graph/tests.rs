@@ -9246,6 +9246,35 @@ fn a_size_given_to_a_sheared_graphs_labels_stays_when_drawn_again() {
     assert!((st.size - 0.1).abs() < 1e-6 && (st.leading.unwrap() - 0.1).abs() < 1e-6, "{} pt on {:?}", st.size, st.leading);
 }
 
+/// The labels of a steeply sheared graph show the least size and leading and the greatest horizontal scale that the
+/// commands give, also when the graph is drawn again: the graph keeps them past those limits along its own axes.
+#[test]
+fn a_steeply_sheared_graphs_labels_keep_the_least_size_and_greatest_horizontal_scale() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.shear", &json!({"angle": 85})).unwrap();
+    s.execute("text.setStyle", &json!({"size": 0.1, "leading": 0.1})).unwrap();
+    s.execute("text.setFormat", &json!({"hScale": 10000})).unwrap();
+    let shown = |s: &Session| {
+        let label = s.doc().unwrap().doc.node(text_id(s, id, "Axes", "Q2")).unwrap().clone();
+        let NodeKind::Text(t) = &label.kind else { panic!("not type") };
+        let st = t.effective_char_style(&t.first_style()).unwrap();
+        [st.size, st.leading.unwrap(), st.h_scale]
+    };
+    let check = |shown: [f64; 3], when: &str| {
+        for (now, given) in shown.into_iter().zip([0.1, 0.1, 10000.0]) {
+            assert!((now - given).abs() < 1e-6 * given, "{when}: a label shows {shown:?}");
+        }
+    };
+    check(shown(&s), "given");
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4"})).unwrap();
+    check(shown(&s), "drawn again");
+    let kept = spec(&s, id).label_styles.categories.unwrap();
+    assert!(kept.size < 0.01 && kept.h_scale > 100_000.0, "{} pt at {}% along the graph's axes", kept.size, kept.h_scale);
+}
+
 /// The size and horizontal scale that the characters of label `text` of graph `id` show on the page.
 fn shown_type(s: &Session, id: NodeId, text: &str) -> [f64; 2] {
     let label = s.doc().unwrap().doc.node(text_id(s, id, "Axes", text)).unwrap().clone();

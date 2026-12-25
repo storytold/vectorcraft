@@ -10,7 +10,7 @@ pub(super) use vectorcraft_doc::{default_gray, default_series_color};
 
 use super::axis::radar_axis;
 use super::generate::is_dark;
-use super::labels::{Line, Role, filled_lines_on, kept_line_rows, label_para, label_size, label_style, line_slot};
+use super::labels::{Line, Role, filled_lines_on, kept_line_rows, label_para, label_size, label_style, line_slot, type_stretch};
 use super::{
     Affine, Arc, CharStyle, Color, ColorMode, Document, GraphKind, GraphSpec, HashMap, Node, NodeId, NodeKind, Paint, Rect, Result, Session, Value,
     bad, default_black, default_white, refresh_bounds,
@@ -999,11 +999,11 @@ pub(crate) fn plain_labels(n: &mut Node, other: &dyn Fn(&mut Node)) {
     fn visit(c: &mut Node, p: &Plain) {
         let role = p.roles.get(&c.id).copied();
         if let (Some(role), NodeKind::Text(t)) = (role, &mut c.kind) {
-            let plain = vectorcraft_doc::LabelStyles::default();
+            let plain = GraphSpec::default();
             let justify = t.para_at(0).justify;
             let text = t.plain_text();
             t.runs = vec![vectorcraft_doc::TextRun { text, style: label_style(&plain, role, ColorMode::Rgb), inline: None }];
-            let mut para = label_para(&plain, role);
+            let mut para = label_para(&plain.label_styles, role);
             para.justify = justify;
             t.set_all_paras(para);
             // The label loses its scale and keeps its rotation (and a reflection) and the graph's slant, so it stays
@@ -1061,7 +1061,7 @@ fn set_legend_fills(n: &mut Node, on_dark: &HashMap<NodeId, bool>, mode: ColorMo
     if on_dark.is_empty() {
         return;
     }
-    let overprint = n.extras().graph.as_deref().is_some_and(|g| label_style(&g.label_styles, Role::Legend, mode).overprint_fill);
+    let overprint = n.extras().graph.as_deref().is_some_and(|g| label_style(g, Role::Legend, mode).overprint_fill);
     // The legend labels are in the graph's Legend group.
     for c in n.children_mut().into_iter().flatten() {
         if !c.children().into_iter().flatten().any(|t| on_dark.contains_key(&t.id)) {
@@ -1386,7 +1386,7 @@ fn redrawn_on_dark(n: &Node, g: &GraphSpec) -> Option<HashMap<NodeId, bool>> {
     // place does not matter.
     let uniform: HashMap<u32, Option<bool>> =
         by_series.iter().map(|(s, ws)| (*s, ws.first().map(|w| w.dark).filter(|d| ws.iter().all(|w| w.dark == *d)))).collect();
-    let ls = label_size(&g.label_styles, Role::Legend);
+    let ls = label_size(g, Role::Legend);
     let mut out = HashMap::new();
     for (t, j) in legend.iter().zip(matched) {
         let (Some(r), Some((s, name))) = (redrawn.get(j), series.get(j).copied()) else { return None };
@@ -1503,7 +1503,7 @@ fn wedge_contrast(legend: &[&Node], wedges: &[Wedge], g: &GraphSpec) -> HashMap<
     for name in &g.series {
         series_names.entry(name.replace('|', "\n")).or_insert(name.as_str());
     }
-    let ls = label_size(&g.label_styles, Role::Legend);
+    let ls = label_size(g, Role::Legend);
     // The search for the nearest wedge looks at this many wedges in all; past it, a label takes the contrast most of the
     // wedges of its series show.
     let mut budget = wedge_budget();
@@ -1618,9 +1618,9 @@ fn lengths(style: &mut CharStyle) -> [Option<&mut f64>; 6] {
     ]
 }
 
-/// How much taller the slant of graph `graph` draws the type of its labels than the graph keeps it along its own axes.
+/// The [`type_stretch`] of graph `graph`.
 fn label_stretch(doc: &Document, graph: NodeId) -> f64 {
-    doc.node(graph).and_then(|n| n.extras().graph.as_deref()).map_or(1.0, |g| g.shear.hypot(1.0))
+    doc.node(graph).and_then(|n| n.extras().graph.as_deref()).map_or(1.0, type_stretch)
 }
 
 /// `change`, which sets sizes as a graph's labels show them, as a change to a style the graph keeps along its own axes,
@@ -1653,7 +1653,7 @@ fn change_shown_sizes(points: f64, change: &dyn Fn(&mut CharStyle)) -> impl Fn(&
 fn store_label_style(doc: &mut Document, graph: NodeId, role: Role, change: &dyn Fn(&mut CharStyle), unless_default: bool) -> bool {
     let mode = doc.color_mode;
     let Some(spec) = doc.node_mut(graph).and_then(|n| n.extras_if_any().and_then(|e| e.graph.as_deref_mut())) else { return false };
-    let was = label_style(&spec.label_styles, role, mode);
+    let was = label_style(spec, role, mode);
     let mut style = was.clone();
     // The kept fill can already be the one `change` sets (black, the default): `change` sets the fill when it gives one
     // of two different fills something else.
@@ -2315,7 +2315,7 @@ fn stale_paints(doc: &Document, id: NodeId, own: &mut HashMap<NodeId, HashMap<No
         Role::Category => &l.categories_rows,
         Role::Legend => &l.legend_rows,
     };
-    let style = label_style(l, role, doc.color_mode);
+    let style = label_style(g, role, doc.color_mode);
     // White in any color mode: Document Color Mode converts the white the graph gave them.
     let white = |fill: &Paint| vectorcraft_doc::overprint::is_paper_white(fill, &std::collections::BTreeSet::new());
     let whitens = role == Role::Legend && picks_legend_fill(g);

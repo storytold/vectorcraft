@@ -363,15 +363,15 @@ impl<'a> Plot<'a> {
         let kinds: Vec<GraphKind> = (0..nser).map(|s| g.series_kind(s)).collect();
         Plot {
             g,
-            b: Gen { d, out: vec![], styles: &g.label_styles, columns: Allowance::new(), bands: HashSet::new() },
+            b: Gen { d, out: vec![], g, columns: Allowance::new(), bands: HashSet::new() },
             column_looks,
             designs,
             r: g.rect,
             nser,
             ncat: g.rows.len().clamp(1, vectorcraft_doc::MAX_GRAPH_CATEGORIES),
-            vs: label_size(&g.label_styles, Role::Value),
-            cs: label_size(&g.label_styles, Role::Category),
-            ls: label_size(&g.label_styles, Role::Legend),
+            vs: label_size(g, Role::Value),
+            cs: label_size(g, Role::Category),
+            ls: label_size(g, Role::Legend),
             cells: g.cells(),
             kinds,
             horizontal: matches!(g.kind, GraphKind::Bar | GraphKind::StackedBar),
@@ -994,7 +994,7 @@ impl<'a> Plot<'a> {
 
     fn legend_label(&mut self, (x, y): (f64, f64), label: &str) -> Arc<Node> {
         let ls = self.ls;
-        let (dx, dy) = label_shift(&self.g.label_styles, label, self.b.d.setup.system_layout);
+        let (dx, dy) = label_shift(self.g, label, self.b.d.setup.system_layout);
         let (x, y) = (x + dx, y + dy);
         self.b.label(Role::Legend, Point::new(x + 12.0, y + 7.5 + (ls - LABEL_SIZE) * 0.35), label, Justify::Left, false)
     }
@@ -1007,8 +1007,8 @@ impl<'a> Plot<'a> {
         let mut rows: Vec<Vec<(usize, String, f64, f64)>> = vec![vec![]];
         let mut used = 0.0;
         for (s, label) in entries {
-            let w = 12.0 + label_width(&g.label_styles, &label, system_layout) + 12.0;
-            let h = ls * 1.8 * label.split('|').count() as f64 + label_extra_height(&g.label_styles, &label, system_layout);
+            let w = 12.0 + label_width(g, &label, system_layout) + 12.0;
+            let h = ls * 1.8 * label.split('|').count() as f64 + label_extra_height(g, &label, system_layout);
             // The gap after an entry may run past the plot's edge.
             if used + w - 12.0 > r.width() && rows.last().is_some_and(|row| !row.is_empty()) {
                 rows.push(vec![]);
@@ -1050,7 +1050,7 @@ impl<'a> Plot<'a> {
                 y += ls * 1.8;
                 continue;
             }
-            y += ls * 1.8 * label.split('|').count() as f64 + label_extra_height(&self.g.label_styles, &label, self.b.d.setup.system_layout);
+            y += ls * 1.8 * label.split('|').count() as f64 + label_extra_height(self.g, &label, self.b.d.setup.system_layout);
             self.legend_swatch(s, (x, row_y));
             labels.push(self.legend_label((x, row_y), &label));
         }

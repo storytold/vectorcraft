@@ -758,18 +758,20 @@ impl GraphSpec {
 
     /// Takes the graph's axes ([`Self::axes`]) to where `a`, a transform of its art, moves them. What is left of `a` in
     /// the new frame is a move and a scale along each axis. A transform that flattens the graph to a line leaves the
-    /// slant as it is.
+    /// slant as it is, whichever axis it collapses.
     pub fn transform_axes(&mut self, a: Affine) {
         let [xx, xy, yx, yy, _, _] = a.as_coeffs();
         if (xx, xy, yx, yy) == (1.0, 0.0, 0.0, 1.0) {
             return;
         }
-        let [_, _, x, y, _, _] = self.axes().as_coeffs();
-        let down = Vec2::new(xx * x + yx * y, xy * x + yy * y);
+        let [ax, ay, x, y, _, _] = self.axes().as_coeffs();
+        let moved = |x: f64, y: f64| Vec2::new(xx * x + yx * y, xy * x + yy * y);
+        let (along, down) = (moved(ax, ay), moved(x, y));
         self.angle = crate::orient::transformed_angle(self.angle, a);
         let (sin, cos) = (-self.angle.to_radians()).sin_cos();
         let (slide, drop) = (down.x * cos + down.y * sin, down.y * cos - down.x * sin);
-        if drop.abs() > 1e-9 * down.hypot() {
+        // An x axis no longer than this has no direction, and [`crate::orient::transformed_angle`] keeps the angle.
+        if along.hypot() > 1e-12 && drop.abs() > 1e-9 * down.hypot() {
             let shear = slide / drop;
             self.shear = if shear.abs() <= EPS_SHEAR { 0.0 } else { shear };
         }
@@ -1120,6 +1122,10 @@ mod tests {
         assert!(slanted.abs() > 0.1, "{g:?}");
         g.transform_axes(Affine::scale(0.0));
         assert_eq!(g.shear, slanted, "flattened to a point");
+        // The x axis collapses to a point while the y axis stays as long and points another way.
+        let mut square = GraphSpec::default();
+        square.transform_axes(Affine::new([0.0, 0.0, 1.0, 1.0, 0.0, 0.0]));
+        assert_eq!((square.angle, square.shear), (0.0, 0.0), "flattened to a line across the axes");
         g.transform_axes(slant.inverse());
         assert_eq!(g.shear, 0.0);
         assert!((g.angle - 0.3_f64.to_degrees()).abs() < 1e-6, "{g:?}");
