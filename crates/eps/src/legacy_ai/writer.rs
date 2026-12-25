@@ -1,13 +1,13 @@
 use super::encoding::{
-    Ink, average, direct_fill, direct_stroke, draws_nothing, finite, font_of, holds_as_text, in_japanese, invertible, latin_string, lost_attributes,
-    near_color, plain_line, rotated, segment_point, shown_text, unit, writable,
+    Ink, SpotColor, average, direct_fill, direct_stroke, draws_nothing, finite, font_of, holds_as_text, in_japanese, invertible, latin_string,
+    lost_attributes, near_color, plain_line, rotated, segment_point, shown_text, unit, writable,
 };
 use super::{
-    Affine, AppearanceItem, Arc, BezPath, BlendMode, CharStyle, Cms, Color, DYNAMIC_TEXT, Document, ELLIPTICAL, FREEFORM, FillLayer, FillRule,
-    Gradient, GradientKind, GradientPaint, HEX_LINE, HIDDEN, HIDDEN_LAYER, HIDDEN_SHOWN, HiddenObjects, IMAGE_ALPHA, ImageBlob, JAPANESE, Justify,
-    LARGE_IMAGE, LAYER_NAME, LIVE, LegacyAiOptions, MAX_IMAGE_PIXELS, MAX_NEST, NAMES, Node, NodeKind, PATTERNS, Paint, ParaDirection, ParaStyle,
-    PathData, ROTATED_TYPE, Rect, STROKES, SUBLAYERS, Shape, StrokeLayer, SubPath, TITLE_AND_COLOR_NAMES, TRANSPARENCY, TYPE, TYPE_ATTRIBUTES,
-    TextKind, TextObject, UNDECODED, Vec2, Write, ai_ops, japanese_code, latin, ps, stroke, with_selectors,
+    Affine, AppearanceItem, Arc, BezPath, BlendMode, CharStyle, Cms, Color, ColorMode, DYNAMIC_TEXT, Document, ELLIPTICAL, FREEFORM, FillLayer,
+    FillRule, Gradient, GradientKind, GradientPaint, HEX_LINE, HIDDEN, HIDDEN_LAYER, HIDDEN_SHOWN, HiddenObjects, IMAGE_ALPHA, ImageBlob, JAPANESE,
+    Justify, LARGE_IMAGE, LAYER_NAME, LIVE, LegacyAiOptions, MAX_IMAGE_PIXELS, MAX_NEST, NAMES, Node, NodeKind, PATTERNS, Paint, ParaDirection,
+    ParaStyle, PathData, ROTATED_TYPE, Rect, STROKES, SUBLAYERS, Shape, StrokeLayer, SubPath, TITLE_AND_COLOR_NAMES, TRANSPARENCY, TYPE,
+    TYPE_ATTRIBUTES, TextKind, TextObject, UNDECODED, Vec2, Write, ai_ops, japanese_code, latin, ps, stroke, with_selectors,
 };
 use super::{CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, PERCEPTUAL_STOPS, SPREAD, SPREAD_CAPPED, TYPE_STROKES};
 use crate::gradient_key::gradient_key;
@@ -95,8 +95,8 @@ pub(super) struct Writer<'a> {
     pub(super) body: String,
     /// Gradient definitions, by the name objects use.
     pub(super) gradients: Vec<(String, Gradient)>,
-    /// Spot colors used: the name written and full CMYK equivalent.
-    pub(super) spots: Vec<(String, [f32; 4])>,
+    /// Spot colors used: the name written and the full color.
+    pub(super) spots: Vec<(String, SpotColor)>,
     /// The name each spot color (by its swatch's name) is written with ([`Self::spot`]).
     spot_names: std::collections::HashMap<String, String>,
     pub(super) warnings: Vec<String>,
@@ -235,11 +235,11 @@ impl<'a> Writer<'a> {
         latin_string(&self.latin_name(name, LAYER_NAME))
     }
 
-    /// Note spot color `name` (its swatch's name), of full CMYK equivalent `cmyk`, as a custom
+    /// Note spot color `name` (its swatch's name), of full color `full`, as a custom
     /// color of the document, and give the name it is written with. Its characters outside
     /// Windows-1252 are written as `?` (with a warning), and it is numbered when another spot color
     /// is already written with that name; the name is the same each time.
-    fn spot(&mut self, name: &str, cmyk: [f32; 4]) -> String {
+    fn spot(&mut self, name: &str, full: SpotColor) -> String {
         let written = match self.spot_names.get(name) {
             Some(w) => w.clone(),
             None => {
@@ -251,7 +251,7 @@ impl<'a> Writer<'a> {
         };
         if !self.spot_set.contains(&written) {
             self.spot_set.insert(written.clone());
-            self.spots.push((written.clone(), cmyk));
+            self.spots.push((written.clone(), full));
         }
         written
     }
@@ -822,7 +822,12 @@ impl<'a> Writer<'a> {
             && let Some(full) = sw.paint.color()
         {
             let full = doc.linked_color(full, true);
-            return Ink::Spot { cmyk: self.cms.to_cmyk(&full, intent).map(unit), name: name.clone(), tint: unit(*tint) };
+            // In an RGB document, a color that a plain fill writes in RGB is an RGB custom color.
+            let full = match self.ink(&Paint::solid(full)) {
+                Ink::Rgb(cmyk, rgb) if doc.color_mode == ColorMode::Rgb => SpotColor { cmyk, rgb: Some(rgb) },
+                _ => SpotColor { cmyk: self.cms.to_cmyk(&full, intent).map(unit), rgb: None },
+            };
+            return Ink::Spot { full, name: name.clone(), tint: unit(*tint) };
         }
         match *color {
             // Grey is ink coverage; the format's grey is lightness.
@@ -837,7 +842,7 @@ impl<'a> Writer<'a> {
     /// Set the fill (or with `stroke`, the stroke) colour to solid paint `p`.
     fn color(&mut self, p: &Paint, stroke: bool) {
         let ink = match self.ink(p) {
-            Ink::Spot { cmyk, name, tint } => Ink::Spot { name: self.spot(&name, cmyk), cmyk, tint },
+            Ink::Spot { full, name, tint } => Ink::Spot { name: self.spot(&name, full), full, tint },
             ink => ink,
         };
         let op = |fill: &'static str, line: &'static str| if stroke { line } else { fill };
@@ -855,12 +860,16 @@ impl<'a> Writer<'a> {
                 ps::push_nums(s, &rgb.map(f64::from));
                 let _ = writeln!(s, "{}", op("Xa", "XA"));
             }
-            Ink::Spot { cmyk, name, tint } => {
-                ps::push_nums(s, &cmyk.map(f64::from));
+            Ink::Spot { full, name, tint } => {
+                match full.rgb {
+                    Some(rgb) => ps::push_nums(s, &rgb.map(f64::from)),
+                    None => ps::push_nums(s, &full.cmyk.map(f64::from)),
+                }
                 let _ = write!(s, "{} ", latin_string(&name));
                 // The format's tint is how much lighter than the full colour (0: full).
                 ps::push_num(s, f64::from(1.0 - tint));
-                let _ = writeln!(s, " {}", op("x", "X"));
+                // `Xx` has the type of the custom color after its tint (1: RGB).
+                let _ = writeln!(s, " {}", if full.rgb.is_some() { op("1 Xx", "1 XX") } else { op("x", "X") });
             }
         }
     }
@@ -906,8 +915,8 @@ impl<'a> Writer<'a> {
             if let Some(sw) = &stop.swatch {
                 // Spot colours in stops are custom colours too.
                 let p = Paint::Solid { color: stop.color, swatch: Some(sw.clone()), tint: stop.tint };
-                if let Ink::Spot { cmyk, name, .. } = self.ink(&p) {
-                    self.spot(&name, cmyk);
+                if let Ink::Spot { full, name, .. } = self.ink(&p) {
+                    self.spot(&name, full);
                 }
             }
         }

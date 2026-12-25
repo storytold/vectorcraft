@@ -364,6 +364,10 @@ impl Obj {
     pub fn content_text(&self) -> Option<String> {
         self.content.iter().find_map(V::text)
     }
+    /// The XML id (`AI10_ArtUID`) in an object's or a layer's dictionary, unless it is empty.
+    pub fn xml_uid(&self) -> Option<String> {
+        self.obj("AI10_ArtUID").and_then(Obj::content_text).filter(|u| !u.is_empty())
+    }
 }
 
 /// Add the values on `stack` above `base` to `o` as one entry (`,`): the last is the key, except
