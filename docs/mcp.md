@@ -3343,6 +3343,12 @@ side divided by 3, rounded down to the next thousandth, so that the short side i
 longer than 14,400 units. Each such page adds a warning with its size and how it is written. File › Print writes pages in
 points, 14,400 pt at most.
 
+The editing data of a saved `.ai` file writes a layer's opacity mask on one group that holds the layer's art. VectorCraft
+opens that group as the layer's mask and art again; other apps open the masked group. The sublayers in that group are
+written as groups, with a warning. VectorCraft opens them as sublayers, and other apps open them as groups without their
+color and their Template, Print, Preview and Dim Images settings. A layer with Crop Marks loses its opacity mask in the
+editing data, with a warning.
+
 An Illustrator EPS (version 9 on) or `.ai` file opens from the editing data it carries (after the EPS page; in the
 `.ai` file's PDF private data): layers and sublayers (name, order, visibility, lock, printing, preview, dimming,
 colour), groups as they were nested, compound paths, clipping groups, object names, hidden and locked objects, fills and
