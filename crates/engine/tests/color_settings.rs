@@ -2406,6 +2406,125 @@ fn placing_an_rgb_image_embedded_follows_the_rgb_policy() {
     }
 }
 
+/// The RGB policy acts on the profile a JPEG 2000 image embeds as it does on a PNG's.
+#[test]
+fn placing_a_jpeg_2000_image_follows_the_rgb_policy() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    // sRGB with its red and green primaries exchanged.
+    let mut icc = cms::icc_bytes(cms::SRGB).unwrap().to_vec();
+    let tags = u32::from_be_bytes(icc[128..132].try_into().unwrap()) as usize;
+    for entry in icc[132..132 + tags * 12].as_chunks_mut::<12>().0 {
+        match &entry[..4] {
+            b"rXYZ" => entry[0] = b'g',
+            b"gXYZ" => entry[0] = b'r',
+            _ => {}
+        }
+    }
+    // The 2 × 2 checker, red at its top left and white at its bottom right, with that profile in
+    // place of its 15-byte color box, the last one of the image header box.
+    let mut file = include_bytes!("fixtures/jpeg2000/checker.jp2").to_vec();
+    let at = |name: &[u8]| file.windows(4).position(|w| w == name).unwrap() - 4;
+    let (header, color) = (at(b"jp2h"), at(b"colr"));
+    let size = |bytes: usize| u32::try_from(bytes).unwrap().to_be_bytes();
+    let colr = [&size(11 + icc.len())[..], b"colr", &[2, 0, 0], &icc].concat();
+    let header_size = size(color - header + colr.len());
+    file.splice(color..color + 15, colr);
+    file[header..header + 4].copy_from_slice(&header_size);
+
+    let (red, green, white) = ([255, 0, 0], [0, 255, 0], [255; 3]);
+    for (policy, first, profile) in [("preserveEmbedded", red, Some(&icc)), ("off", red, None), ("convert", green, None)] {
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": policy}));
+        let r = exec(&mut s, "file.place", json!({"name": "checker.jp2", "dataBase64": b64(&file)}));
+        assert_eq!(r["warnings"], json!([]), "{policy}");
+        let (_, pixels, kept) = only_image(&s);
+        assert_eq!(kept.as_ref(), profile, "{policy}: the profile");
+        let [start, end] = end_pixels(&pixels);
+        assert!(near_rgb(start, first) && near_rgb(end, white), "{policy}: {start:?} and {end:?}");
+    }
+}
+
+/// In a document whose RGB profile is not sRGB, Image Trace and Concept to Vector fill with the
+/// document's numbers for the color a tagged image shows, one tagged sRGB included, and keep the
+/// numbers of one in the document's own space.
+#[test]
+fn traced_art_shows_the_color_of_a_tagged_image() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let doc_cms = cms::for_document(Some(cms::DISPLAY_P3), None);
+    for name in [cms::SRGB, cms::WIDE_GAMUT_RGB, cms::DISPLAY_P3] {
+        let icc = cms::icc_bytes(name).unwrap();
+        let want = if name == cms::DISPLAY_P3 {
+            GREEN.map(i32::from)
+        } else {
+            let pixel = image::RgbImage::from_pixel(1, 1, image::Rgb(GREEN));
+            let shown = vectorcraft_doc::source_icc::in_srgb(pixel.into(), Some(&icc)).to_rgb8().get_pixel(0, 0).0;
+            let want = doc_cms.srgb_to_rgb(shown.map(|v| f32::from(v) / 255.0)).map(|v| (v * 255.0).round() as i32);
+            assert!(!near_rgb(GREEN.map(i32::from), want), "{name}: the document's numbers differ: {want:?}");
+            want
+        };
+        // The green over the whole image but a white strip at its right, so that there is an edge.
+        let white_from = GREEN_SIDE - 16;
+        let art = image::RgbImage::from_fn(GREEN_SIDE, GREEN_SIDE, |x, _| image::Rgb(if x < white_from { GREEN } else { [255; 3] }));
+        let png = tagged_png(&art.into(), &icc);
+        for command in ["trace", "concept"] {
+            let mut s = session();
+            exec(&mut s, "edit.assignProfile", json!({"rgb": cms::DISPLAY_P3}));
+            exec(&mut s, "file.place", json!({"name": "green.png", "dataBase64": b64(&png)}));
+            let id = image_nodes(&s)[0].id;
+            select(&mut s, &[id]);
+            if command == "trace" {
+                exec(&mut s, "imageTrace.makeAndExpand", json!({"params": {"mode": "color", "palette": "limited", "colors": 2}}));
+            } else {
+                let job = exec(&mut s, "conceptVector.generate", json!({"provider": "offline.traceStyles", "styles": ["flatColor"]}))["job"].clone();
+                exec(&mut s, "conceptVector.insert", json!({"job": job, "variations": ["flatColor"]}));
+            }
+            let mut fills = vec![];
+            s.doc().unwrap().doc.walk(|n| {
+                if let Some(Color::Rgb { r, g, b }) = n.appearance.fill().and_then(|f| f.paint.color()) {
+                    fills.push([r, g, b].map(|v| (v * 255.0).round() as i32));
+                }
+            });
+            assert!(fills.iter().any(|c| near_rgb(*c, want)), "{command}, {name}: {fills:?}, not {want:?}");
+        }
+    }
+}
+
+/// Variations made in one RGB profile and inserted once the document has another, with the front
+/// settings different while they were made, keep the color the image shows.
+#[test]
+fn inserted_variations_keep_their_colors_when_the_document_profile_changes() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let p3 = cms::icc_bytes(cms::DISPLAY_P3).unwrap();
+    let shown = cms::for_document(Some(cms::DISPLAY_P3), None).rgb_to_srgb(GREEN.map(|v| f32::from(v) / 255.0));
+    let want = shown.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as i32);
+    assert!(!near_rgb(GREEN.map(i32::from), want), "{want:?}");
+    let white_from = GREEN_SIDE - 16;
+    let art = image::RgbImage::from_fn(GREEN_SIDE, GREEN_SIDE, |x, _| image::Rgb(if x < white_from { GREEN } else { [255; 3] }));
+    let mut s = session();
+    exec(&mut s, "edit.assignProfile", json!({"rgb": cms::DISPLAY_P3}));
+    exec(&mut s, "file.place", json!({"name": "green.png", "dataBase64": b64(&tagged_png(&art.into(), &p3))}));
+    let id = image_nodes(&s)[0].id;
+    select(&mut s, &[id]);
+    let params = json!({"provider": "offline.traceStyles", "styles": ["flatColor"]});
+    let run = vectorcraft_engine::cmd::conceptvector::ConceptRun::prepare(&s, &params).unwrap();
+    // Another document's settings are active while the provider runs.
+    let made = cms::with_active(cms::for_document(Some(cms::SRGB), None), || run.run(&|_, _| true)).unwrap();
+    assert!(made.iter().any(|v| v.working_rgb), "read in the source document's own space");
+    let job = run.finish(&mut s, made).unwrap()["job"].clone();
+    exec(&mut s, "edit.assignProfile", json!({"rgb": cms::SRGB}));
+    exec(&mut s, "conceptVector.insert", json!({"job": job, "variations": ["flatColor"]}));
+    let mut fills = vec![];
+    s.doc().unwrap().doc.walk(|n| {
+        if let Some(Color::Rgb { r, g, b }) = n.appearance.fill().and_then(|f| f.paint.color()) {
+            fills.push([r, g, b].map(|v| (v * 255.0).round() as i32));
+        }
+    });
+    assert!(fills.iter().any(|c| near_rgb(*c, want)), "{fills:?}, not {want:?}");
+}
+
 /// In a document whose RGB profile is not sRGB a changed image carries that profile, and keeps its
 /// 16 bits, its transparency and its resolution. An image already in that profile stays as it is.
 #[test]

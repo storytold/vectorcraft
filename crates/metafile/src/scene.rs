@@ -799,8 +799,9 @@ impl<'a> Scene<'a> {
         self.paint(Op::Image { image: img, xf, opacity: self.opacity.clamp(0.0, 1.0) });
     }
 
-    /// Image `im`'s pixels (scaled down to what a metafile stores), `None` with a warning when it
-    /// has none or can't be decoded.
+    /// Image `im`'s pixels in sRGB, converted from the profile it embeds, as a metafile carries none
+    /// (scaled down to what a metafile stores). `None` with a warning when it has none or can't be
+    /// decoded.
     fn decoded(&mut self, im: &ImageObject) -> Option<Arc<Image>> {
         let key = im.key.as_str();
         if let Some(i) = self.images.get(key).cloned() {
@@ -814,7 +815,7 @@ impl<'a> Scene<'a> {
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty());
         let img = blob
             .and_then(|b| vectorcraft_doc::decode::decode_stored(&b.bytes, &Default::default()).ok())
-            .and_then(|i| image::RgbaImage::from_raw(i.width(), i.height(), i.to_rgba8()))
+            .and_then(|i| image::RgbaImage::from_raw(i.width(), i.height(), vectorcraft_doc::source_icc::shown_rgba8(&i)))
             .map(crate::dib::fitted)
             .filter(|i| i.width > 0 && i.height > 0)
             .map(Arc::new);

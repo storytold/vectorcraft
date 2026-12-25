@@ -10,7 +10,7 @@ mod mask;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use mask::{MaskPixels, hides_its_colors, recolored as recolored_color_mask, refresh as refresh_color_masks};
+pub(crate) use mask::{MaskPixels, hides_its_colors, recolored as recolored_color_mask, refresh as refresh_color_masks, set_hidden_colors};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};

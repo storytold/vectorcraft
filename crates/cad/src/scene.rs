@@ -1626,7 +1626,8 @@ impl<'a> Scene<'a> {
         i
     }
 
-    /// Image `im` as a file in the chosen format, and its size in pixels.
+    /// Image `im` as a file in the chosen format, and its size in pixels. The file holds the colors
+    /// the image shows, in sRGB, and carries no profile.
     fn encode_image(&self, im: &ImageObject) -> Result<(DxfImage, (u32, u32)), String> {
         use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image as CodecImage, SampleType};
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty()).ok_or_else(|| "an image has no pixels and was left out".to_string())?;
@@ -1637,7 +1638,7 @@ impl<'a> Scene<'a> {
         }
         let decoded = vectorcraft_doc::decode::decode_stored(&blob.bytes, &Default::default()).map_err(|_| UNDECODED.to_string())?;
         let size = decoded.dimensions();
-        let mut rgba = decoded.to_rgba8();
+        let mut rgba = vectorcraft_doc::source_icc::shown_rgba8(&decoded);
         let bytes = match self.o.raster {
             RasterFormat::Png => {
                 let img = CodecImage::from_raw(size.0, size.1, ChannelLayout::Rgba, SampleType::U8, rgba)

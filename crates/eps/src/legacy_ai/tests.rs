@@ -1230,6 +1230,37 @@ fn an_opaque_cmyk_image_tints_inks_before_rgb_conversion() {
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
 }
 
+/// An opaque colorized image takes its tints from the numbers the image stores, not from the
+/// colors its profile shows them in: the ProPhoto RGB gray 109, sRGB 128, gives a tint of 146 of
+/// 255. A pixel half transparent shows that tint half over paper.
+#[test]
+fn an_opaque_colorized_image_is_tinted_by_its_stored_numbers() {
+    let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::PROPHOTO_RGB).unwrap().to_vec();
+    let pixels = vec![109, 109, 109, 255, 109, 109, 109, 128];
+    let img = craft_image_codecs::Image::from_u8(2, 1, craft_image_codecs::ChannelLayout::Rgba, pixels).unwrap().with_icc(Some(icc));
+    let encode = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
+    let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &encode).unwrap();
+    let mut doc = Document::new(200.0, 100.0);
+    let color = Color::rgb(1.0, 0.0, 0.0);
+    let mut n = colorized_image(&mut doc, (2, 1), vec![0; 2], &Paint::solid(color), (10.0, 10.0));
+    n.extras_mut().colorize_opaque = true;
+    let NodeKind::Image(im) = &n.kind else { panic!("{:?}", n.kind) };
+    doc.images.insert(im.key.clone(), ImageBlob::new("image/png", png));
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, n).unwrap();
+    let text = String::from_utf8(write(&doc).bytes).unwrap();
+    let images = rasters(&text);
+    assert_eq!(images.len(), 1);
+    let hex: String = images[0].iter().filter_map(|l| l.strip_prefix('%')).filter(|l| l.bytes().all(|b| b.is_ascii_hexdigit())).collect();
+    let samples: Vec<u8> =
+        hex.as_bytes().as_chunks::<2>().0.iter().map(|s| u8::from_str_radix(std::str::from_utf8(s).unwrap(), 16).unwrap()).collect();
+    let tint = color.tinted(146.0 / 255.0).to_rgb().map(|v| (v * 255.0).round());
+    let over = tint.map(|v| (v * 128.0 + 255.0 * 127.0) / 255.0);
+    let expected: Vec<u8> = tint.into_iter().chain(over).map(|v| v.round() as u8).collect();
+    assert_eq!(samples.len(), 6);
+    assert!(samples.iter().zip(&expected).all(|(s, e)| s.abs_diff(*e) <= 1), "{samples:?}, expected {expected:?}");
+}
+
 /// An opaque colorized image in a spot color is written in RGB, so the export warns that the
 /// spot color is left out.
 #[test]
