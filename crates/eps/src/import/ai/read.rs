@@ -405,13 +405,19 @@ impl<'a> Reader<'a> {
         r.finish_boxed()
     }
 
-    /// The reader `new` gives, run over its data. When the data has more than [`MAX_NODES`] objects with
-    /// the graph designs the reader made among them, it is read again without making any: the graphs that
+    /// Whether the graph designs made took the room of other art: the data has more than [`MAX_NODES`]
+    /// objects with them, or art was left out for that limit that has room without them.
+    fn designs_cut_art(&self) -> bool {
+        self.design_objects > 0 && (self.nodes > MAX_NODES || self.refused_nodes.saturating_sub(self.design_objects) <= MAX_NODES)
+    }
+
+    /// The reader `new` gives, run over its data. When the graph designs it made took the room of other art
+    /// ([`Self::designs_cut_art`]), the data is read again without making any: the graphs that
     /// use designs come in as their art, and the designs take no room from the rest.
     fn read_whole(new: impl Fn() -> Box<Self>) -> Result<Box<Self>, String> {
         let mut r = new();
         let read = r.run();
-        if r.design_objects == 0 || r.nodes <= MAX_NODES {
+        if !r.designs_cut_art() {
             return read.map(|()| r);
         }
         drop(r);
@@ -433,7 +439,7 @@ impl<'a> Reader<'a> {
 pub(crate) fn designs_read_within(data: &[u8], max_objects: usize) -> bool {
     let mut r = Reader::boxed(data, NameEncoding::default(), &[]);
     r.legacy_ai = true;
-    r.run().is_ok() && r.nodes <= max_objects && !r.design_past_limit
+    r.run().is_ok() && r.nodes <= max_objects && !r.design_past_limit && !r.designs_cut_art()
 }
 
 /// How many objects [`read`] counts against [`MAX_NODES`] in the editing data `data`.
@@ -1137,6 +1143,9 @@ struct Reader<'a> {
     design_past_limit: bool,
     /// The objects counted for the graph designs made.
     design_objects: usize,
+    /// How many objects there would have been with art that was left out because they are past
+    /// [`MAX_NODES`], the fewest of all such art; `usize::MAX` when there was none.
+    refused_nodes: usize,
     /// Graph designs aren't made: the graphs that use them come in as their art ([`Self::read_whole`]).
     designs_plain: bool,
     /// The graph designs made from patterns, by the pattern's name in the file: the name each has in
@@ -1444,6 +1453,7 @@ impl<'a> Reader<'a> {
             built_designs: HashMap::new(),
             design_past_limit: false,
             design_objects: 0,
+            refused_nodes: usize::MAX,
             designs_plain: false,
             graph_designs: HashMap::new(),
             design_copies: crate::ai_graph::Copies::default(),
