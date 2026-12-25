@@ -1318,12 +1318,13 @@ impl<'s, 'd> Drawn<'s, 'd> {
         out
     }
 
-    /// Keep what is made of `node`, and of the first member of a group (the path whose image a
-    /// [`placed_image_group`] places), until the measurement of the places ends.
+    /// Keep what is made of `node`, and of the first member of a group and the others with the group's
+    /// id (the paths whose images a [`placed_image_group`] places), until the measurement of the places
+    /// ends.
     fn share(&self, node: &Arc<Node>) {
-        let first = node.children().and_then(|c| c.first());
+        let members = node.children().into_iter().flatten().enumerate().filter(|(i, c)| *i == 0 || c.id == node.id).map(|(_, c)| c);
         let mut placed = self.placed.borrow_mut();
-        for n in std::iter::once(node).chain(first) {
+        for n in std::iter::once(node).chain(members) {
             placed.entry(Arc::as_ptr(n)).or_insert_with(|| Rc::new(PlacedNode::of(n.clone())));
         }
     }
@@ -2339,8 +2340,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
             let g = if let Some(item) = item { apply_geometry_with(item.effects(), &g, g.bounds().unwrap_or_default(), &ctx.item(item)) } else { g };
             return Some(g.to_bezpath());
         }
-        // The images that a [`placed_image_group`] places are the outline of the group: it has one
-        // member, with its id. The copies of art that each carry raster effects have that id as well.
+        // The images that a [`placed_image_group`] with one member, which has the group's id, places
+        // are the outline of the group. The copies of art that each carry raster effects have that id
+        // as well.
         if let Some([member]) = n.children().map(|c| &c[..])
             && member.id == n.id
             && let Some(images) = self.image_outline(member)
@@ -2372,7 +2374,11 @@ impl<'s, 'd> Drawn<'s, 'd> {
             crate::white_image_outline(effects, self.raster_extent(n), ppi, n.id.0).map(|outline| (outline, vec![Affine::IDENTITY]))
         };
         if let Some(group) = self.placed_group(n) {
-            return white(&group).or_else(|| self.image_places(group.children()?.first()?));
+            return white(&group).or_else(|| match group.children().map(|c| &c[..])? {
+                [image] => self.image_places(image),
+                // The images and paths of several fills and strokes, each where its effects put it.
+                _ => Some((crate::clip_outline(self.art_of(&group).as_deref().unwrap_or(&group))?, vec![Affine::IDENTITY])),
+            });
         }
         if let Some(RasterStage { node, maps }) = self.raster_stage(n).as_deref() {
             let outline = || match leaf_geometry(node) {
@@ -2687,6 +2693,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if let Some(art) = self.projected_art(n) {
             return Some((art, false));
         }
+        if let Some(art) = self.item_image_art(n) {
+            return Some((art, false));
+        }
         let inner = |trim| n.children().is_some_and(|ch| ch.iter().any(|c| self.needs_drawn_art(c, false, trim)));
         let required = |art: Option<Node>| art.map(|art| (art, false));
         match &n.kind {
@@ -2734,6 +2743,15 @@ impl<'s, 'd> Drawn<'s, 'd> {
             }
             _ => None,
         }
+    }
+
+    /// The shape of path or compound path `n` where Transform effects move the image of a fill's or
+    /// stroke's own Rasterize effect: each fill and stroke after its own effects and then `n`'s Transform
+    /// effects ([`crate::item_image_group`]). `None` for any other object.
+    fn item_image_art(&self, n: &Node) -> Option<Node> {
+        let group = crate::item_image_group(n)?;
+        let shape = |c: &Arc<Node>| Some(Arc::new(self.own_art(c).map(|(art, _)| art).or_else(|| path_art(c))?));
+        Some(Node::group(n.id, group.children()?.iter().filter_map(shape).collect()))
     }
 
     /// Text with its painted type path measured separately, applying the frame's geometry effects.

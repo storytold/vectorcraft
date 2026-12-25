@@ -8,7 +8,7 @@ use crate::view_items::ViewItems;
 
 use super::bounds::{
     brush_art_bounds_before_raster_without, cull_bounds, dotted, drawn_bounds, drawn_bounds_without, drawn_box, effected_path_carrying,
-    holds_view_items, image_outline, node_bezpath, rasterize_stage, stages_art, three_d_art_bounds_without, with_brush_art,
+    group_outline, holds_view_items, node_bezpath, rasterize_stage, stages_art, three_d_art_bounds_without, with_brush_art,
 };
 use super::entries::{
     Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Made, PlacedImages, PlacedReach, Reads, Shadow, ShadowEntry, StagePlaces,
@@ -906,9 +906,9 @@ impl Renderer {
         let mut entry = found.unwrap_or_else(|| {
             #[cfg(test)]
             PLACED_MEASURES.set(PLACED_MEASURES.get() + 1);
-            let member = group.children().and_then(|c| c.first());
+            let members = group.children().into_iter().flatten().filter_map(|c| cull_bounds(symbols, c)).reduce(|a, b| a.union(b));
             let bounds = drawn_bounds(symbols, group);
-            let reach = craft_geom::union_opt(member.and_then(|c| cull_bounds(symbols, c)), bounds);
+            let reach = craft_geom::union_opt(members, bounds);
             PlacedReach { group: group.clone(), at, own: !Reads::of(group).any(), reach, bounds, stamp }
         });
         entry.stamp = stamp;
@@ -922,7 +922,7 @@ impl Renderer {
         (measured.0, measured.1, outline)
     }
 
-    /// The outline of the images in `group` ([`image_outline`]), kept with the clip regions
+    /// The outline of the images in `group` ([`group_outline`]), kept with the clip regions
     /// ([`Self::clip_of`]) and within their byte budget while `group` is `kept`: it can hold as many
     /// anchors as geometry effects may make. [`Self::placed_reach`] drops it when it measures
     /// `group` again. The places of a stage that is not kept share it ([`StagePlaces`]).
@@ -943,10 +943,9 @@ impl Renderer {
             }
             return region.clone();
         }
-        let image = group.children().and_then(|c| c.first())?;
         #[cfg(test)]
         PLACED_OUTLINES.set(PLACED_OUTLINES.get() + 1);
-        let (outline, fallback) = with_lobe_fallback(|| image_outline(symbols, image).map(Arc::new));
+        let (outline, fallback) = with_lobe_fallback(|| group_outline(symbols, group).map(Arc::new));
         if let Some(places) = &places {
             let _ = places.outline.set((outline.clone(), fallback));
         }
@@ -1110,7 +1109,8 @@ impl Renderer {
         let images = match draws {
             FxDraw::Object => None,
             FxDraw::Stage => Some(GroupImages { image, inside: None, group: false }),
-            FxDraw::Group => Some(GroupImages { image, inside, group: true }),
+            // The images that placements share are those of one member.
+            FxDraw::Group => Some(GroupImages { image, inside: inside.filter(|_| a.children().is_some_and(|c| c.len() == 1)), group: true }),
         };
         let places = self.fx_places.clone().filter(|p| p.holds(a) || p.is_unkept_stage(a));
         let art = match &places {

@@ -19178,7 +19178,8 @@ and the rectangle is a 40%-opaque child, that same pixel becomes transparent
 where the rectangle is the only art. When Rasterize is on a fill or stroke, another visible raster effect stays
 on the same object, or its own grid exceeds the size limits, Expand Appearance renders the appearance and
 finishes the resulting image with Document Raster Effects Settings. A coarser grid can retain partial alpha in
-dark pixels before the document's color model and background are applied.
+dark pixels before the document's color model and background are applied. The one fill or stroke that a path paints
+uses its Rasterize effect's own options when a Transform effect moves the image, as described below.
 When only Transform effects follow Rasterize in the object's effects of a path, a compound path, type or an image,
 they move the image that Rasterize makes of the art before them. When they make copies, with Random on or off, each
 copy carries the image, copies of copies included, for up to 1,001 places in all with the original. Past that, or
@@ -19188,6 +19189,14 @@ raster effects listed before it (for example, Drop Shadow, Transform with copies
 images in perspective, and for type whose frame has effects, a brush, transparency, more than one fill or stroke, or
 a hidden one. The Transform effects turn and scale type about the box of its letters and its painted frame, without
 its inline graphics.
+On a path or a compound path, Transform effects after Rasterize in the effects of a fill or stroke (`item`) move the
+image that Rasterize makes of that fill or stroke alone. The object's own Transform effects come after those of its
+fills and strokes, so they move that image too, with the reference point they have on the object. A
+fill or stroke without a moved image takes the object's Transform effects before its own. The fills and strokes of
+one object share the limits on places and draws. One past the limits is drawn as an image of its moved art, and so is
+each fill and stroke of an object that has a live-effect plug-in, has Outline Stroke on the object or on a fill, or
+has more than one fill or stroke that its own Transform effect copies. A fill's or stroke's own Rasterize on type, an
+image, a symbol instance, a group or a layer makes its image of the moved art.
 Where each copy carries the image, Expand Appearance makes a group with the image in each place if Rasterize is the
 object's only visible raster effect and the image is within the size limits above. The group leaves out a copy that a
 Transform flattens to a line or a point, such as with `scaleH: 0`; when one place is left, the result is that

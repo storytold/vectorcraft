@@ -214,6 +214,24 @@ pub(super) fn image_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath,
 /// An outline with its fill rule.
 type Outline = (BezPath, FillRule);
 
+/// The member of `group` ([`effects::placed_image_group`]) that places an image, when it is the only
+/// one. The images and the paths of several fills and strokes are measured together.
+fn one_image(group: &Node) -> Option<&Arc<Node>> {
+    match &group.children()?[..] {
+        [image] => Some(image),
+        _ => None,
+    }
+}
+
+/// The outline of what the raster effects of `group` ([`effects::placed_image_group`]) paint around:
+/// [`image_outline`] of the image in it, or the outline of the art of its members.
+pub(super) fn group_outline(symbols: &SymbolBoxes, group: &Node) -> Option<Outline> {
+    match one_image(group) {
+        Some(image) => image_outline(symbols, image),
+        None => art_outline(symbols, group),
+    }
+}
+
 /// The outline [`image_outline`] places and its places, those of the images around it included.
 fn image_places(symbols: &SymbolBoxes, n: &Node) -> Option<(Outline, Vec<Affine>)> {
     let doc = symbols.document();
@@ -224,7 +242,10 @@ fn image_places(symbols: &SymbolBoxes, n: &Node) -> Option<(Outline, Vec<Affine>
             .map(|outline| (outline, vec![Affine::IDENTITY]))
     };
     if let Some(group) = effects::placed_image_group(n) {
-        return white(&group).or_else(|| image_places(symbols, group.children()?.first()?));
+        return white(&group).or_else(|| match one_image(&group) {
+            Some(image) => image_places(symbols, image),
+            None => Some((art_outline(symbols, &group)?, vec![Affine::IDENTITY])),
+        });
     }
     if let Some((stage, maps)) = rasterize_stage(doc, n) {
         let (outline, inner) = image_places(symbols, &stage).or_else(|| Some((stage_outline(symbols, &stage)?, vec![Affine::IDENTITY])))?;
@@ -1249,7 +1270,7 @@ fn art_outline(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
 /// included. `None` when no Transform effect places an image of `n`.
 fn drawn_places(symbols: &SymbolBoxes, n: &Node) -> Option<(Option<Outline>, Vec<Affine>)> {
     if let Some(group) = effects::placed_image_group(n) {
-        let image = group.children()?.first()?;
+        let Some(image) = one_image(&group) else { return Some((art_outline(symbols, &group), vec![Affine::IDENTITY])) };
         return drawn_places(symbols, image).or_else(|| Some((art_outline(symbols, image), vec![Affine::IDENTITY])));
     }
     let (stage, maps) = rasterize_stage(symbols.document(), n)?;

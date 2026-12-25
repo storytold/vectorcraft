@@ -467,6 +467,27 @@ pub(crate) fn pin_reference(id: &str, p: &mut Value, seed: u64, measure: impl Fn
     }
 }
 
+/// Keeps in Transform effect `e` of the object `seed` names the reference point it has on the geometry
+/// that `measure` gives the bounds of, moved by the map it is given ([`pin_reference`]): the effect then
+/// turns about that point after other effects reshape or move the geometry first. `None`, with `e` as
+/// it was, when the geometry is empty or the point is not a number.
+pub(crate) fn fix_reference(e: &mut Effect, seed: u64, measure: impl Fn(Affine) -> Option<Rect>) -> Option<()> {
+    let mut p = crate::merged_params(&e.id, &e.params);
+    pin_reference(&e.id, &mut p, seed, &measure);
+    let on_box = || {
+        let b = crate::raster::reference_box(measure(Affine::IDENTITY)?, &p, seed, Affine::IDENTITY);
+        Some(craft_geom::reference_point(b, reference(&p)))
+    };
+    let at = pinned_reference(&p).or_else(on_box).filter(|at| at.is_finite())?;
+    if !e.params.is_object() {
+        e.params = Value::Object(Map::new());
+    }
+    let params = e.params.as_object_mut()?;
+    params.remove(REFERENCE_MAP);
+    params.insert(REFERENCE_POINT.into(), serde_json::json!([at.x, at.y]));
+    Some(())
+}
+
 /// The point [`pin_reference`] found for params `p`, at most [`MAX_REACH`] along each axis.
 fn pinned_reference(p: &Value) -> Option<Point> {
     let [x, y] = numbers(p.get(REFERENCE_POINT)?)?.map(|v| v.clamp(-MAX_REACH, MAX_REACH));

@@ -848,8 +848,9 @@ enum ImageStep {
     Other,
 }
 
-/// A flag among the params of a Transform effect in the effects [`within_image_limits`] makes: it
-/// moves the art that a later Rasterize effect makes its image of, not the image of an earlier one.
+/// A flag among the params of a Transform effect in the effects [`within_image_limits`] and
+/// [`move_art`] make: it moves the art that a Rasterize effect makes its image of, not the image of an
+/// earlier one.
 /// Documents do not hold it.
 const MOVES_ART: &str = "movesArt";
 
@@ -1012,13 +1013,108 @@ pub(crate) fn within_image_limits(effects: &[Effect], seed: u64) -> Vec<Effect> 
     let mut out = effects.to_vec();
     for i in last_image_run(effects, seed).map(|run| run.art).unwrap_or_default() {
         if let Some(e) = out.get_mut(i) {
-            if !e.params.is_object() {
-                e.params = Value::Object(Default::default());
-            }
-            e.params[MOVES_ART] = Value::Bool(true);
+            note_moves_art(e);
         }
     }
     out
+}
+
+/// Set [`MOVES_ART`] on Transform effect `e`.
+fn note_moves_art(e: &mut Effect) {
+    if !e.params.is_object() {
+        e.params = Value::Object(Map::new());
+    }
+    e.params[MOVES_ART] = Value::Bool(true);
+}
+
+/// Make the Transform effects of `effects` move the art that a Rasterize effect before them makes its
+/// image of, instead of that image ([`MOVES_ART`]).
+pub(crate) fn move_art(effects: &mut [Effect]) {
+    effects.iter_mut().filter(|e| e.id == "distort.transform").for_each(note_moves_art);
+}
+
+/// Is `e` a visible Transform effect that can move the image of a Rasterize effect before it: one
+/// without [`MOVES_ART`]?
+pub(crate) fn moves_image(e: &Effect) -> bool {
+    e.visible && e.id == "distort.transform" && !e.params.get(MOVES_ART).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// A pair among the params of the last Transform effect of a run that places an image, in the effects
+/// [`staged_effects`] and [`crate::placed_image_group`] make: how often the placed images around what
+/// the list draws draw it, and how many they are. Documents do not hold it.
+const IMAGES_AROUND: &str = "imagesAround";
+
+/// The [`IMAGES_AROUND`] of Transform effect `e`: one draw in no image when it holds none.
+fn images_around(e: &Effect) -> (usize, usize) {
+    let part = |i: usize| e.params.get(IMAGES_AROUND)?.get(i)?.as_u64().and_then(|n| usize::try_from(n).ok());
+    (part(0).unwrap_or(1), part(1).unwrap_or(0))
+}
+
+/// Keep `around` on Transform effect `e` ([`IMAGES_AROUND`]).
+fn note_images_around(e: &mut Effect, (draws, images): (usize, usize)) {
+    if !e.params.is_object() {
+        e.params = Value::Object(Map::new());
+    }
+    e.params[IMAGES_AROUND] = json!([draws, images]);
+}
+
+/// Note on the last effect of `placed`, those that place an image of an object with the effects
+/// `effects` ([`placed_image_end`]), how often `paints` raster effects around it and the images around
+/// the object draw it ([`IMAGES_AROUND`]).
+pub(crate) fn note_paints_around(placed: &mut [Effect], effects: &[Effect], paints: usize) {
+    let (draws, images) = ImageRoom::around(effects);
+    if let Some(e) = placed.last_mut() {
+        note_images_around(e, (draws.saturating_mul(paints.saturating_add(1)), images));
+    }
+}
+
+/// What is left of [`MAX_IMAGE_DRAWS`] and [`MAX_IMAGE_DEPTH`] for the images that the fills and
+/// strokes of one object place.
+pub(crate) struct ImageRoom {
+    /// The draws left, those of the images around the object and of its own raster effects counted.
+    draws: usize,
+    /// How often each place of an image is drawn for those.
+    each: usize,
+    /// The images around the object.
+    images: usize,
+}
+
+impl ImageRoom {
+    /// How often the placed images around an object with the effects `effects` draw it, and how many
+    /// they are: the Transform effects that place them are hidden in its list ([`staged_effects`]).
+    fn around(effects: &[Effect]) -> (usize, usize) {
+        effects.iter().rev().find(|e| !e.visible && e.params.get(IMAGES_AROUND).is_some()).map_or((1, 0), images_around)
+    }
+
+    /// The room for an object with the effects `effects`, `paints` of which are raster effects drawn
+    /// around its fills and strokes.
+    pub(crate) fn of(effects: &[Effect], paints: usize) -> Self {
+        let (draws, images) = Self::around(effects);
+        Self { draws: MAX_IMAGE_DRAWS, each: draws.saturating_mul(paints.saturating_add(1)), images }
+    }
+
+    /// Take the room for the images that the effects `effects` of the object `seed` names place.
+    /// `false`, with nothing taken, when they place none or do not fit.
+    pub(crate) fn take(&mut self, effects: &[Effect], seed: u64) -> bool {
+        let Some((draws, inside)) = image_draws(effects, seed) else { return false };
+        let left = self.draws.checked_sub(draws.saturating_mul(self.each));
+        let Some(left) = left.filter(|_| self.images.saturating_add(inside) <= MAX_IMAGE_DEPTH) else { return false };
+        self.draws = left;
+        true
+    }
+}
+
+/// How often the innermost image that the Transform effects of `effects`, those of the object `seed`
+/// names, place is drawn ([`ImageDraws::drawn`]), and how many placed images are nested in the last
+/// one. `None` when they place none ([`rasterize_stage`], [`placed_image_end`]).
+pub(crate) fn image_draws(effects: &[Effect], seed: u64) -> Option<(usize, usize)> {
+    let run = last_image_run(effects, seed)?;
+    if !run.tail.iter().all(|s| matches!(s, ImageStep::Paint | ImageStep::Image)) {
+        return None;
+    }
+    let steps = image_steps(&within_image_limits(effects, seed), seed)?;
+    let draws = ImageDraws::of(&steps, steps.len());
+    Some((draws.drawn(), draws.depth))
 }
 
 /// The Transform effects of `effects` that move the image of its Rasterize effect instead of the
@@ -1217,12 +1313,20 @@ fn one_way_outline(outline: &BezPath, rule: FillRule, places: usize) -> Option<B
 
 /// `effects` with the Transform effects at `at` hidden ([`rasterize_stage`]): what the image of
 /// the Rasterize effect before them is made from ([`within_image_limits`]). `seed` names their object.
+/// The last of them holds how often the image and those around it are drawn ([`IMAGES_AROUND`]).
 pub fn staged_effects(effects: &[Effect], at: &[usize], seed: u64) -> Vec<Effect> {
     let mut out = within_image_limits(effects, seed);
+    let mut places = 1_usize;
     for &i in at {
         if let Some(e) = out.get_mut(i) {
+            let copies = crate::distort::transform_map(Rect::ZERO, &merged_params(&e.id, &e.params), seed).1;
+            places = places.saturating_mul(copies.saturating_add(1));
             e.visible = false;
         }
+    }
+    if let Some(e) = at.last().and_then(|&i| out.get_mut(i)) {
+        let (draws, images) = images_around(e);
+        note_images_around(e, (draws.saturating_mul(places), images.saturating_add(1)));
     }
     out
 }

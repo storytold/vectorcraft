@@ -1106,6 +1106,128 @@ fn raster_effects_after_the_transform_split_the_list() {
     }
 }
 
+/// [`square`] with a fill for each list of effects in `fills`, the first lowest, and `own` as the
+/// object's effects.
+fn filled(fills: Vec<Vec<Effect>>, own: Vec<Effect>) -> Node {
+    let mut n = square(1, own);
+    let fill = |effects| AppearanceItem::Fill(FillLayer { effects, ..FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0))) });
+    n.appearance.items = fills.into_iter().map(fill).collect();
+    n
+}
+
+/// The ids of the effects on an object, and of those on each of its fills.
+type Listed = (Vec<String>, Vec<Vec<String>>);
+
+/// The effects on each member of the group that draws `n` and on the fills in it; none when `n` is
+/// drawn without one.
+fn members(n: &Node) -> Vec<Listed> {
+    let ids = |effects: &[Effect]| effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+    let group = crate::placed_image_group(n);
+    let members = group.iter().filter_map(|g| g.children()).flatten();
+    members.map(|c| (ids(&c.appearance.effects), c.appearance.items.iter().map(|i| ids(i.effects())).collect())).collect()
+}
+
+/// A fill whose own Rasterize image a Transform effect moves is a path of its own with those effects,
+/// between paths of the fills under and over it. The object's raster effects and its opacity are the
+/// group's, and its Transform effect comes after the fill's own effects.
+#[test]
+fn a_fill_with_a_moved_image_is_a_path_of_its_own() {
+    let rasterize = || fx(crate::RASTERIZE, json!({}));
+    let turn = || transform(json!({"rotate": 30}));
+    let [r, t] = [crate::RASTERIZE, "distort.transform"].map(String::from);
+    let mut n = filled(vec![vec![], vec![rasterize(), turn()], vec![shadow(1.0, 1.0, 0.0)]], vec![shadow(5.0, 5.0, 2.0)]);
+    n.opacity = 0.5;
+    let shadow_id = "stylize.dropShadow".to_string();
+    let want: Vec<Listed> = vec![(vec![], vec![vec![]]), (vec![r.clone(), t.clone()], vec![vec![]]), (vec![], vec![vec![shadow_id]])];
+    assert_eq!(members(&n), want);
+    let group = crate::placed_image_group(&n).unwrap();
+    assert_eq!((group.id, group.opacity), (n.id, 0.5));
+    assert_eq!(group.appearance.effects, vec![shadow(5.0, 5.0, 2.0)]);
+    let opaque = group.children().unwrap().iter().filter(|c| c.id == n.id && c.opacity == 1.0).count();
+    assert_eq!(opaque, 3);
+    // The object's own Transform effect, for every fill.
+    let n = filled(vec![vec![], vec![rasterize()]], vec![turn()]);
+    let want: Vec<Listed> = vec![(vec![t.clone()], vec![vec![]]), (vec![r, t], vec![vec![]])];
+    assert_eq!(members(&n), want);
+}
+
+/// A fill's Rasterize image that nothing moves stays with the object, and so does one of several fills
+/// that the object's own Transform effect copies together.
+#[test]
+fn a_fill_whose_image_stays_is_drawn_with_the_object() {
+    let rasterize = || fx(crate::RASTERIZE, json!({}));
+    let turn = || transform(json!({"rotate": 30}));
+    let copies = || transform(json!({"moveH": 10, "copies": 2}));
+    let mut hidden = turn();
+    hidden.visible = false;
+    let cases = [
+        filled(vec![vec![rasterize()]], vec![]),
+        filled(vec![vec![turn(), rasterize()]], vec![]),
+        filled(vec![vec![rasterize(), hidden]], vec![]),
+        filled(vec![vec![rasterize(), transform(json!({"rotate": 30, "objects": false}))]], vec![]),
+        filled(vec![vec![rasterize(), turn(), fx("distort.roughen", json!({}))]], vec![]),
+        filled(vec![vec![turn()]], vec![rasterize()]),
+        filled(vec![vec![rasterize()]], vec![turn(), fx("distort.roughen", json!({}))]),
+    ];
+    for n in &cases {
+        assert_eq!(members(n).len(), 0, "{:?}", n.appearance.items);
+        // The effects are not applied to the path to find that out.
+        assert!(!crate::reshape::has_item_image(n), "{:?}", n.appearance.items);
+    }
+    let copied = filled(vec![vec![rasterize()], vec![]], vec![copies()]);
+    assert_eq!(members(&copied).len(), 0);
+}
+
+/// The fills and strokes of one object place their images within the one limit of 4004 draws, the
+/// draws of the raster effects around them counted: the images past it stay as they were.
+#[test]
+fn the_images_of_an_objects_fills_share_the_limit_on_their_draws() {
+    let copied = || vec![fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 1, "copies": 1000}))];
+    // 1001 places for each fill, drawn once more for a shadow.
+    for (own, images) in [(vec![], 4), (vec![shadow(5.0, 5.0, 2.0)], 2)] {
+        let n = filled(vec![copied(); 5], own);
+        let found = members(&n);
+        let moved = found.iter().filter(|(effects, _)| effects.len() == 2).count();
+        assert_eq!((found.len(), moved), (images + 1, images));
+        assert_eq!(found[images].1.len(), 5 - images, "the other fills stay together");
+        let group = crate::placed_image_group(&n).unwrap();
+        assert_eq!(members(&group.children().unwrap()[images]).len(), 0, "they place no images of their own");
+    }
+}
+
+/// A fill's own shadow in its moved image follows the Transform effects of the object that apply before
+/// the fill's effects, as it does on a fill without an image: at 200% its offset and blur double.
+#[test]
+fn a_shadow_in_a_moved_image_follows_the_objects_earlier_transform() {
+    let double = || transform(json!({"scaleH": 200, "scaleV": 200}));
+    let own = vec![double(), fx("path.offsetPath", json!({"offset": 1}))];
+    let n = filled(vec![vec![fx(crate::RASTERIZE, json!({})), shadow(10.0, 0.0, 4.0), transform(json!({"rotate": 90}))]], own);
+    let group = crate::placed_image_group(&n).unwrap();
+    let list = &group.children().unwrap()[0].appearance.effects;
+    let drawn = raster_effects_of(list, n.id.0);
+    let shadows: Vec<_> = drawn
+        .iter()
+        .filter_map(|r| match r {
+            RasterFx::DropShadow { dx, dy, blur, .. } => Some((dx.hypot(*dy), *blur)),
+            _ => None,
+        })
+        .collect();
+    let [(offset, blur)] = shadows[..] else { panic!("one shadow: {shadows:?}") };
+    assert!((offset - 20.0).abs() < 1e-9 && (blur - 8.0).abs() < 1e-9, "{offset} {blur}");
+}
+
+/// A stroke of no weight whose Rasterize paints on white keeps its place over a fill with a moved image;
+/// one without effects draws nothing and takes none.
+#[test]
+fn a_stroke_of_no_weight_with_a_white_image_stays_over_a_moved_image() {
+    let stroke = |effects| AppearanceItem::Stroke(StrokeLayer { effects, ..StrokeLayer::new(Paint::solid(Color::BLACK), 0.0) });
+    for (effects, want) in [(vec![fx(crate::RASTERIZE, json!({"background": "white"}))], 2), (vec![], 1)] {
+        let mut n = filled(vec![vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 30}))]], vec![]);
+        n.appearance.items.push(stroke(effects));
+        assert_eq!(members(&n).len(), want);
+    }
+}
+
 /// The placed images that the image of a later Rasterize effect holds are drawn in each of its
 /// places: they are nested in it, up to 4004 draws and eight levels in all. Past either limit the
 /// first Transform effects copy the art instead, and as many of the later images as fit are nested.
