@@ -731,6 +731,55 @@ fn a_mask_that_defines_the_knockout_shape_keeps_the_blend_mode() {
     assert_eq!(channels_near(px, want), 3, "{px:?}, want {want:?}");
 }
 
+/// A masked Multiply member of a group multiplies with the member below it, and as strongly when an
+/// effect of the group filters the pixels of its members.
+#[test]
+fn masked_members_blend_in_a_group_with_a_pixel_effect() {
+    let want = [0, 1, 2].map(|i| (ORANGE[i] * (1.0 + VIOLET[i]) / 2.0 * 255.0).round() as i32);
+    for effect in [None, Some("blur.gaussian"), Some("stylize.feather")] {
+        let (r, _) = draw_new(|d| {
+            let cell = Rect::new(20.0, 20.0, 80.0, 80.0);
+            let (orange, mut violet) = (square(d, cell, ORANGE), square(d, cell, VIOLET));
+            violet.blend = Blend::Multiply;
+            half_mask(d, &mut violet);
+            let mut group = group_of(d, Knockout::Off, vec![orange, violet]);
+            if let Some(id) = effect {
+                let params = serde_json::json!({"radius": 3});
+                group.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params, visible: true });
+            }
+            group
+        });
+        let px = r.pixel(50, 50);
+        assert_eq!(channels_near(px, want), 3, "{effect:?}: {px:?}, want {want:?}");
+    }
+}
+
+/// A layer that its Layer Options draw in Outline ignores its blend mode in a knockout group, with an
+/// opacity mask too.
+#[test]
+fn masked_layers_in_outline_ignore_their_blend_mode() {
+    let [normal, screen] = [Blend::Normal, Blend::Screen].map(|blend| {
+        draw_new(|d| {
+            let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+            let orange = square(d, page, ORANGE);
+            let blue = square(d, Rect::new(10.5, 10.5, 90.5, 90.5), [0.0, 0.0, 1.0]);
+            let mut layer = Node::layer(d.alloc_id(), "Outline", LayerColor::Preset(1));
+            layer.blend = blend;
+            let white = square(d, page, [1.0; 3]);
+            layer.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(white, true)));
+            if let NodeKind::Layer { preview, children, .. } = &mut layer.kind {
+                *preview = false;
+                children.push(Arc::new(blue));
+            }
+            let knockout = group_of(d, Knockout::On, vec![layer]);
+            group_of(d, Knockout::Off, vec![orange, knockout])
+        })
+        .0
+    });
+    assert!(!close(normal.pixel(10, 50), normal.pixel(50, 50)), "the outline is visible: {:?}", normal.pixel(10, 50));
+    assert!(close(screen.pixel(10, 50), normal.pixel(10, 50)), "{:?}, want {:?}", screen.pixel(10, 50), normal.pixel(10, 50));
+}
+
 /// Type with a Multiply fill and a path with a Multiply shadow, as elements of a deeply nested
 /// knockout group, multiply with the art below that group.
 #[test]
@@ -781,6 +830,8 @@ fn deeply_nested_type_and_shadows_blend_with_the_backdrop() {
     }
 }
 
+/// The black guide of a Multiply element of a knockout group shows over the ink below the group in a
+/// single colored plate, with and without an opacity mask that shows the whole element.
 #[test]
 fn deeply_nested_knockout_elements_keep_blended_guides_visible_in_separations() {
     let proof = proof::ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() };
@@ -792,7 +843,7 @@ fn deeply_nested_knockout_elements_keep_blended_guides_visible_in_separations() 
         guide: ([0; 3], false),
         ..Default::default()
     };
-    for levels in [0, 7] {
+    for (levels, masked) in [(0, false), (7, false), (0, true), (7, true)] {
         let mut d = Document::new_with_mode(100.0, 100.0, vectorcraft_doc::ColorMode::Cmyk);
         let ink = Node::path(
             d.alloc_id(),
@@ -806,6 +857,10 @@ fn deeply_nested_knockout_elements_keep_blended_guides_visible_in_separations() 
         let inner = group_of(&mut d, Knockout::Off, vec![guide]);
         let mut blended = group_of(&mut d, Knockout::Off, vec![inner]);
         blended.blend = Blend::Multiply;
+        if masked {
+            let white = square(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), [1.0; 3]);
+            blended.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(white, true)));
+        }
         let knockout = group_of(&mut d, Knockout::On, vec![blended]);
         let mut n = group_of(&mut d, Knockout::Off, vec![ink, knockout]);
         (n.blend, n.isolate) = (Blend::Multiply, true);
@@ -817,8 +872,8 @@ fn deeply_nested_knockout_elements_keep_blended_guides_visible_in_separations() 
         d.insert(Some(d.layers[0].id), 0, n).unwrap();
         let r = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
         let [red, green, blue, _] = r.pixel(50, 44);
-        assert!(red.max(green).max(blue) < 50, "{levels} around: the guide is black, got {red}, {green}, {blue}");
+        assert!(red.max(green).max(blue) < 50, "{levels} around, masked {masked}: the guide is black, got {red}, {green}, {blue}");
         let [red, green, blue, _] = r.pixel(50, 50);
-        assert!(green > red + 20 && blue > red + 20, "{levels} around: the artwork shows Cyan, got {red}, {green}, {blue}");
+        assert!(green > red + 20 && blue > red + 20, "{levels} around, masked {masked}: the artwork shows Cyan, got {red}, {green}, {blue}");
     }
 }
