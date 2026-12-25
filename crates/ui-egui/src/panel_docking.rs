@@ -23,7 +23,7 @@ use craft::behavior::placement::Placement;
 use craft::behavior::{Axis, DockSide, IconId};
 use craft::color_ui::ui::ColorPanel;
 use craft::ui::buttons::IconButton;
-use craft::ui::contract::{Bind, BodyCx, PlainData, Props as _, Show as _, SizeLimits, Tracked};
+use craft::ui::contract::{Bind, BodyCx, Pad, PlainData, Props as _, Show as _, SizeLimits, Tracked};
 use craft::ui::docking::{
     ColumnCards, DockCommands, DockConfig, DockEvent, DockGrid, DockHeights, DockPanels, DockScene, DockSizes, DockTo, DragUnit, FloatSpace, GroupAt,
     GroupDrag, HeaderPlace, HidePanels, PanelDrag, PanelKey, PanelSpec, PanelSpecs, actions as command_actions, move_actions, request_actions,
@@ -1635,7 +1635,7 @@ pub(crate) fn floating_size(panel: &str) -> egui::Vec2 {
         // Tool's and Shared Edge Merge Tool's menu items open.
         crate::addons::pathtools::ID => egui::vec2(260.0, 660.0),
         // Tall enough to show every control above its Advanced section, and that section's heading.
-        "imageTrace" => egui::vec2(260.0, 420.0),
+        "imageTrace" => egui::vec2(260.0, 460.0),
         // Tall enough to show the CMYK sliders and the room of a full list of Recent Colors.
         "color" => egui::vec2(260.0, 440.0),
         crate::addons::packaging::preview::ID => egui::vec2(520.0, 440.0),
@@ -1799,6 +1799,8 @@ impl PanelSpecs<String> for Specs {
         };
         let spec =
             if browser { spec.heights(DockHeights::new(GLYPHS_DEFAULT_HEIGHT).compact(GLYPHS_MIN_HEIGHT).fill(GLYPHS_DEFAULT_HEIGHT)) } else { spec };
+        // The Fonts panel pads its own parts and draws its rules to the group's edges.
+        let spec = if panel == crate::panels::FONTS_ID { spec.body_pad(Pad::None) } else { spec };
         let spec = if panel == "color" { spec.flyout_growth(self.color_growth) } else { spec };
         let spec = match self.float_sizes.iter().find(|(floated, _)| floated == panel) {
             Some((_, [width, height])) => spec.float_size(egui::vec2(*width, *height)),
@@ -2018,6 +2020,7 @@ impl DockPanels<String> for Panels<'_> {
             matches!(at, GroupAt::Show(_)) && ui.ctx().viewport_id() != egui::ViewportId::ROOT && !craft::ui::runtime::measure::active(ui.ctx());
         if native {
             crate::shortcuts::leave_to_labels(self.app, ui.ctx());
+            crate::panels::layers::end_on_press(self.app, ui.ctx());
         }
         let height = crate::caught::rail_part(self.app, ui, &owner.panel(), at, |app, ui| crate::toolbar::rail_view(app, ui, owner, at, cx));
         if native {

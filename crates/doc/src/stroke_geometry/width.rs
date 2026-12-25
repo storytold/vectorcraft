@@ -119,6 +119,41 @@ pub(super) fn outline_spans(
     (out, lobes)
 }
 
+/// The outline of the two segments `segs` of a longer subpath (`closed`: a closed one), with the join
+/// the whole subpath's outline has where they meet, `at` a fraction of the subpath's length `total`
+/// (1 where a closed one closes). It stops square at the far ends of the two and keeps its inner lobes.
+pub(super) fn corner_outline(
+    segs: [PathSeg; 2],
+    (at, total): (f64, f64),
+    closed: bool,
+    width: f64,
+    profile: &WidthProfile,
+    st: &StrokeLayer,
+    tol: f64,
+) -> BezPath {
+    let ctx = Ctx { cap: LineCap::Butt, ..Ctx::new(width, profile, st, tol, false) };
+    let flat = ctx.flatten(&segs, false);
+    let mut out = BezPath::new();
+    let distances = chord_distances(&flat.pts, false);
+    let (Some(corner), Some(whole)) = (flat.seg_of.iter().position(|&seg| seg == 1), distances.last()) else { return out };
+    // Measured along the flattened pieces, so that the corner is exactly `at`, where the profile can step.
+    let before = distances[corner];
+    let span = (at - before / total, at + (whole - before) / total);
+    ctx.subpath(&mut out, &flat, &segs, (false, closed), span, Lobes::Cutoff);
+    out
+}
+
+/// Where each of the segments `segs` of a subpath (`closed`: a closed one) starts in the outline that
+/// [`corner_outline`] is part of: fractions of the length of the flattened subpath, and that length.
+pub(super) fn starts_along(segs: &[PathSeg], closed: bool, width: f64, profile: &WidthProfile, st: &StrokeLayer, tol: f64) -> (Vec<f64>, f64) {
+    let flat = Ctx::new(width, profile, st, tol, false).flatten(segs, closed);
+    let distances = chord_distances(&flat.pts, closed);
+    let total = distances.last().copied().unwrap_or_default().max(1e-12);
+    // The flattened pieces follow the segments' order.
+    let piece = |seg: usize| flat.seg_of.partition_point(|of| *of < seg);
+    ((0..segs.len()).map(|seg| distances.get(piece(seg)).map_or(1.0, |d| d / total)).collect(), total)
+}
+
 /// Left normal in y-down space (left of the direction of travel).
 pub(super) fn left(t: Vec2) -> Vec2 {
     Vec2::new(t.y, -t.x)
@@ -163,7 +198,8 @@ pub(super) fn flatten(segs: &[PathSeg], closed: bool, tol: f64) -> Flat {
 fn flatten_with_turns(segs: &[PathSeg], closed: bool, tol: f64, keep_turns: bool) -> Flat {
     let Some(s0) = segs.first() else { return Flat { pts: vec![], corner: vec![], seg_of: vec![], param: vec![] } };
     let mut flat = Flat { pts: vec![s0.start()], corner: vec![false], seg_of: vec![], param: vec![] };
-    // The last segment that drew something, and the last parameter it reached.
+    // The first and last segments that drew something, and the last parameter reached.
+    let mut first: Option<&PathSeg> = None;
     let mut prev: Option<&PathSeg> = None;
     let mut last_added: Option<(usize, f64)> = None;
     for (si, seg) in segs.iter().enumerate() {
@@ -221,6 +257,7 @@ fn flatten_with_turns(segs: &[PathSeg], closed: bool, tol: f64, keep_turns: bool
             if let Some(p) = prev {
                 flat.corner[at] = kink(p, seg);
             }
+            first = first.or(Some(seg));
             prev = Some(seg);
         }
     }
@@ -229,7 +266,8 @@ fn flatten_with_turns(segs: &[PathSeg], closed: bool, tol: f64, keep_turns: bool
             flat.pts.pop();
             flat.corner.pop();
         }
-        if let (Some(a), Some(b)) = (segs.last(), segs.first()) {
+        // A segment without length, as between two anchors at one point, has no direction.
+        if let (Some(a), Some(b)) = (prev, first) {
             flat.corner[0] = kink(a, b);
         }
         // The closing piece comes from the last source segment even when its endpoint is the
@@ -2021,6 +2059,39 @@ mod tests {
         let p = WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] };
         let a = area(&width_outline(&sq, 10.0, &p, &capped(LineCap::Butt), 0.01));
         assert!((a - (110.0 * 110.0 - 90.0 * 90.0)).abs() < 1e-6, "{a}");
+    }
+
+    /// Two anchors at one point have a segment without length between them. Where a closed path
+    /// starts, only the segments that draw decide whether it has a corner.
+    #[test]
+    fn a_closed_path_has_a_corner_at_its_start_where_the_segments_that_draw_meet_at_one() {
+        // One curve that leaves along +x and comes back along -y, and two that go straight on.
+        for (curves, corner) in [("C80 0 0 80 0 0", true), ("C0 -40 60 -40 60 0 C60 40 0 40 0 0", false)] {
+            for path in [format!("M0 0 {curves} Z"), format!("M0 0 {curves} L0 0 Z"), format!("M0 0 L0 0 {curves} L1e-10 0 Z")] {
+                let bp = BezPath::from_svg(&path).unwrap();
+                let flat = flatten(&segments(bp.elements()), true, OUTLINE_TOL);
+                assert!(flat.pts.len() > 2, "{path}");
+                assert_eq!(flat.corner[0], corner, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_loop_of_one_curve_that_leaves_along_x_has_the_join_at_its_corner() {
+        // The outside of the corner is up and to the left, and its miter ends at (-5, -5).
+        let bp = BezPath::from_svg("M0 0 C80 0 0 80 0 0 L0 0 Z").unwrap();
+        let uniform = WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] };
+        for (join, mitered) in [(LineJoin::Miter, true), (LineJoin::Bevel, false)] {
+            let mut st = capped(LineCap::Butt);
+            st.join = join;
+            let o = width_outline(&bp, 10.0, &uniform, &st, 0.01);
+            assert_eq!(o.contains(Point::new(-4.6, -4.6)), mitered, "{join:?}: {o:?}");
+        }
+        // With a gradient across the stroke, a slice covers the miter.
+        let mut st = capped(LineCap::Butt);
+        st.gradient_mode = crate::StrokeGradientMode::Across;
+        let slices = crate::stroke_geometry::gradient_slices(&bp, craft_geom::FillRule::NonZero, &st, 0.01, 0.5, 0.0);
+        assert!(slices.iter().any(|s| s.shape.contains(Point::new(-4.6, -4.1))), "{slices:?}");
     }
 
     #[test]
