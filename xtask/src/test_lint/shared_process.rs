@@ -123,7 +123,8 @@ pub(super) fn isolated(file: &File, t: &TestFn, at: usize) -> bool {
         let branch = (open, close);
         let variables = [given("var", (from, to), true), given("var_os", (from, to), true)];
         // `std::env::args().any(|a| a == NAME)` compares after the call.
-        let arguments: Vec<_> = words(m, b"args", from, to).into_iter().map(|at| names(file, (at, to))).collect();
+        let reads = [&b"args"[..], b"args_os"].into_iter().flat_map(|call| words(m, call, from, to));
+        let arguments: Vec<_> = reads.map(|at| names(file, (at, to))).collect();
         // The comparison decides alone: a closure's block holds nothing else.
         !["&&", "||", ";"].iter().any(|other| text.contains(other))
             && !any(&["if", "match"], (from, to))
@@ -220,7 +221,7 @@ fn unmarked_value(condition: &str) -> Option<bool> {
     }
     // `args().any(|a| a == NAME)`, and the same with `all` and `!=`. `args().skip(1)` passes over the
     // path of the program.
-    let (_, rest) = call_of(condition, &["args"]).filter(|(args, _)| args.is_empty())?;
+    let (_, rest) = call_of(condition, &["args", "args_os"]).filter(|(args, _)| args.is_empty())?;
     let rest = rest.strip_prefix(".skip(1)").unwrap_or(rest);
     let compares = |predicate: String, op: &str, value: bool| {
         let (argument, body) = predicate.strip_prefix('|')?.split_once('|')?;
@@ -1479,6 +1480,7 @@ mod tests {
             "!std::env::args().any(|a| a == NAME)",
             "std::env::args().all(|a| a != NAME)",
             "!std::env::args().skip(1).any(|a| a == NAME)",
+            "!std::env::args_os().any(|a| a == NAME)",
         ] {
             assert_eq!(when(unmarked), (0, 1), "the shared process takes the branch: {unmarked}");
         }
@@ -1495,6 +1497,7 @@ mod tests {
             "std::env::args().any(|a| a == NAME)",
             "std::env::args().any(|a| &a == NAME)",
             "std::env::args().skip(1).any(|a| a == NAME)",
+            "std::env::args_os().any(|a| a == NAME)",
         ] {
             assert_eq!(when(marked), (1, 0), "the shared process passes the branch over: {marked}");
         }
