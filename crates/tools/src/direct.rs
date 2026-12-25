@@ -1248,12 +1248,14 @@ impl SegmentEdit {
         Some(Self { id, subpath, segment, operation, revision: cx.revision, trim: vectorcraft_effects::stroke::trim_key() })
     }
 
-    fn action(self) -> Action {
+    /// The edit of the segment, and of the segments `shared` that lie on it.
+    fn action(self, shared: &[shared::SharedSegment]) -> Action {
         let operation = match self.operation {
             SegmentOperation::Delete => "delete",
             SegmentOperation::Straighten => "straighten",
         };
-        Action::Exec("path.editSegment".into(), json!({"id": self.id.0, "subpath": self.subpath, "segment": self.segment, "operation": operation}))
+        let params = json!({"id": self.id.0, "subpath": self.subpath, "segment": self.segment, "operation": operation});
+        Action::Exec("path.editSegment".into(), shared::with_segments(params, shared))
     }
 
     fn overlay(self, cx: &ToolContext) -> Option<Overlay> {
@@ -1375,13 +1377,14 @@ fn segment_at(cx: &ToolContext, id: NodeId, p: Point) -> Option<SegmentHit> {
 }
 
 /// With General › Double-Click Adds Anchor Points on, a plain
-/// double-click on a path segment adds an anchor there, the new anchor alone selected. The path is
+/// double-click on a path segment adds an anchor there, the new anchor alone selected: the path, its
+/// subpath and segment, and where on the segment. The path is
 /// the one whose stroke or outline a press at `p` hits, a clipping path included. An anchor or a
 /// center point under the pointer comes first, so nothing is added (the caller has already given
 /// way to the handles, mesh points and blend spine points a press takes first). The path's own
 /// line must pass within the pick tolerance of `p`: a click on a wide stroke or on the drawn
 /// outline of an effect farther from the path adds nothing.
-fn add_anchor_at(cx: &ToolContext, ev: &PointerEvent, p: Point) -> Option<Action> {
+fn add_anchor_at(cx: &ToolContext, ev: &PointerEvent, p: Point) -> Option<(NodeId, usize, usize, f64)> {
     let m = ev.mods;
     if !cx.double_click_adds_anchor || m.shift || m.alt || m.cmd || m.ctrl {
         return None;
@@ -1395,8 +1398,7 @@ fn add_anchor_at(cx: &ToolContext, ev: &PointerEvent, p: Point) -> Option<Action
     if !cx.doc.is_editable(id) || !cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { .. })) {
         return None;
     }
-    let (id, si, seg, t) = crate::draw2::segment_in(cx, [id], p, tol)?;
-    Some(Action::Exec("path.insertAnchor".into(), json!({"id": id.0, "subpath": si, "segment": seg, "t": t, "selectAnchor": true})))
+    crate::draw2::segment_in(cx, [id], p, tol)
 }
 
 impl Tool for DirectSelectionTool {
@@ -1427,6 +1429,9 @@ impl Tool for DirectSelectionTool {
             State::Segment { began: true, with, .. } => with.iter().map(|s| s.id).collect(),
             _ => vec![],
         }
+    }
+    fn nudged_along(&self, cx: &ToolContext) -> Vec<Value> {
+        if self.shared && matches!(self.state, State::Idle) { shared::items(&shared::nudged_along(cx)) } else { vec![] }
     }
     fn edits_on_release(&self) -> bool {
         !matches!(self.state, State::Marquee { .. })
@@ -1735,11 +1740,8 @@ impl Tool for DirectSelectionTool {
                     out.push(Action::Begin("Reshape".into()));
                 }
                 let d = p - start;
-                let mut params = json!({"id": id.0, "subpath": si, "segment": seg, "t": t, "dx": d.x, "dy": d.y, "perpendicular": ev.mods.shift});
-                if !with.is_empty() {
-                    let others = with.iter().map(|s| json!({"id": s.id.0, "subpath": s.subpath, "segment": s.segment, "reversed": s.reversed}));
-                    params["with"] = others.collect();
-                }
+                let params = json!({"id": id.0, "subpath": si, "segment": seg, "t": t, "dx": d.x, "dy": d.y, "perpendicular": ev.mods.shift});
+                let params = shared::with_segments(params, &with);
                 let ids = std::iter::once(id).chain(with.iter().map(|s| s.id));
                 out.push(Action::Preview("path.reshapeSegment".into(), drawn::on_canvas(cx, ids, params)));
                 self.state = State::Segment { id, si, seg, t, start, began: true, with };
@@ -2059,8 +2061,10 @@ impl DirectSelectionTool {
         }
         let h = hit?;
         let whole = in_selection(cx, h.leaf) && cx.selection.partial(h.leaf).is_none();
-        let curved = matches!(h.kind, HitKind::Stroke | HitKind::Outline) && segment_at(cx, h.leaf, p).is_some_and(|s| s.curved);
-        (!whole && curved).then_some(Cursor::ReshapeSegment)
+        let curve =
+            Some(&h).filter(|h| matches!(h.kind, HitKind::Stroke | HitKind::Outline)).and_then(|h| segment_at(cx, h.leaf, p)).filter(|s| s.curved)?;
+        // A press on an edge a shape selected whole shares picks the edge, as on one not selected.
+        (!whole || shared::parts_segment(cx, &self.segments_with(cx, h.leaf, (curve.si, curve.seg)))).then_some(Cursor::ReshapeSegment)
     }
 }
 
@@ -2421,7 +2425,10 @@ impl DirectSelectionTool {
             PointerKind::Drag if distance >= threshold => self.drag_pending_segment(cx, ev, press, target.operation),
             PointerKind::Up => {
                 self.state = State::Idle;
-                if distance < threshold && SegmentOperation::from_mods(ev.mods) == Some(target.operation) { vec![target.action()] } else { vec![] }
+                if distance >= threshold || SegmentOperation::from_mods(ev.mods) != Some(target.operation) {
+                    return vec![];
+                }
+                vec![target.action(&self.segments_with(cx, target.id, (target.subpath, target.segment)))]
             }
             _ => vec![],
         }
@@ -2529,8 +2536,11 @@ impl DirectSelectionTool {
         if crate::rulerguide::guide_at(cx, p).is_some() {
             return vec![];
         }
-        if let Some(a) = add_anchor_at(cx, ev, p).filter(|_| !self.takes_point(cx, p)) {
-            return vec![a];
+        if let Some((id, si, seg, t)) = add_anchor_at(cx, ev, p).filter(|_| !self.takes_point(cx, p)) {
+            let params = json!({"id": id.0, "subpath": si, "segment": seg, "t": t, "selectAnchor": true});
+            // An anchor in one shape alone would leave the edge no longer shared.
+            let with = self.segments_with(cx, id, (si, seg));
+            return vec![Action::Exec("path.insertAnchor".into(), shared::with_segments(params, &with))];
         }
         // A double-click edits what is drawn: not a clipping path's outline.
         let hit = hit_test(cx.doc, p, cx.double_click_hit_options());
@@ -2574,7 +2584,10 @@ impl DirectSelectionTool {
         let already = !connector_end
             && in_selection(cx, id)
             && !cx.selection.segments.contains_key(&id)
-            && cx.selection.partial(id).is_none_or(|s| s.contains(&(si, ai)));
+            && cx.selection.partial(id).is_none_or(|s| s.contains(&(si, ai)))
+            // With Shared Points, a point of a shape selected whole is picked in every shape, not held to
+            // move that shape away from the others.
+            && !(self.shared && !ev.mods.shift && shared::parts_anchor(cx, id, (si, ai)));
         // Paths all selected whole move as objects, held by this anchor, so Alt can turn
         // the copy on and off during the drag as with the Selection tool.
         self.state = if already && cx.selection.anchors.is_empty() {
@@ -2680,11 +2693,11 @@ impl DirectSelectionTool {
             && matches!(h.kind, HitKind::Stroke | HitKind::Outline)
             && let Some(s) = segment_at(cx, h.leaf, p)
         {
-            if whole && !ev.mods.shift {
+            let with = self.segments_with(cx, h.leaf, (s.si, s.seg));
+            if whole && !ev.mods.shift && !shared::parts_segment(cx, &with) {
                 self.click_segment = Some((h.leaf, s.si, s.seg));
             } else {
                 let selected = cx.selection.segments.get(&h.leaf).is_some_and(|sel| sel.contains(&(s.si, s.seg)));
-                let with = self.segments_with(cx, h.leaf, (s.si, s.seg));
                 let out = if ev.mods.shift {
                     let toggle = Action::Exec("select.segments".into(), json!({"id": h.leaf.0, "segments": [[s.si, s.seg]], "mode": "toggle"}));
                     std::iter::once(toggle).chain(shared::toggle_segments(cx, h.leaf, &with, selected)).collect()

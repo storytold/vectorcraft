@@ -3264,6 +3264,8 @@ fn select_tool_makes_the_named_tool_current_when_the_run_ends() {
     assert_eq!(s.tool_id(), "rectangle");
     log(&mut s, "app.selectTool('Adobe Ellipse Tool'); app.selectTool('Adobe Direct Select Tool');");
     assert_eq!(s.tool_id(), "directSelection");
+    log(&mut s, "app.selectTool('Shared Points Tool');");
+    assert_eq!(s.tool_id(), "sharedPoints");
     log(&mut s, "app.selectTool('Adobe Select Tool');");
     assert_eq!(s.tool_id(), "selection");
     // An unknown name throws, a caught error chooses nothing, and a run that fails leaves the tool.

@@ -2137,6 +2137,12 @@ impl Session {
         self.plane_key(key).is_some() || self.with_tool_cx(view, |t, cx| t.claims_key_with(cx, key, mods))
     }
 
+    /// The anchors of other paths that an arrow key moves with the direct-selected ones, as the `with`
+    /// of `object.nudge` (see `Tool::nudged_along`).
+    pub fn tool_nudged_along(&mut self, view: ViewInfo) -> Vec<Value> {
+        self.with_tool_cx(view, |t, cx| t.nudged_along(cx))
+    }
+
     /// The current state of a toggle the active tool can change with `key`.
     pub fn tool_key_toggle_state(&mut self, key: ToolKey, view: ViewInfo) -> Option<bool> {
         self.with_tool_cx(view, |t, cx| t.key_toggle_state(cx, key))

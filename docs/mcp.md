@@ -13605,7 +13605,10 @@ handles keep their directions and only change length, as that preference describ
 a path or segment that is not there or a path that is locked or hidden, is refused and nothing changes. `path.moveAnchors`
 takes `with: [{id, anchors: [[subpath, anchor], ...]}]`: anchors of other paths that move with the selection and are
 selected with it afterwards, in the same undo step. It is refused in the same way. A path locked or hidden during a
-drag stays, and the drag goes on without it.
+drag stays, and the drag goes on without it. `object.nudge` takes the same `with` while anchors or segments are
+direct-selected, and refuses it otherwise; a path in it that has a selected curved segment keeps its segments selected,
+and that segment bends, or moves when both its ends are listed. `path.insertAnchor` takes `with: [{id, subpath?, segment, reversed?}]`, segments that get an anchor at `t` too
+(at `1 - t` with `reversed: true`), each once, in the same undo step; their new anchors are selected when its own is.
 `path.reshapeSegment` refuses a delta of 1e9 pt or longer ("invalid delta"), as `object.blend.spine.reshapeSegment`
 does. `path.convertAnchor` (its `x`, `y`) and `path.freehand` (each of its `points`) refuse a point whose x or y is
 1e9 pt or more in size ("x and y must be finite"). The canvas check after an edit measures a segment of a selected
@@ -14005,12 +14008,17 @@ and also picks what other shapes share. A press on an anchor or a segment picks 
 segments with the same ends and handles, on other visible, unlocked paths too (in isolation mode, those in the isolated
 object), and a drag moves or bends them together in one undo step. Points count as shared within 0.002 pt, VectorCraft's
 own value. `mods.shift` at a click adds or removes the shared points together, and during a drag constrains it.
+A press on a point or an edge that a shape selected whole shares with one that isn't picks the point or the edge; a drag
+of the shape's fill moves the shape alone. The arrow keys also move the corners that a drag would take along, and with
+`doubleClickAddsAnchorPoints` on a double-click on a shared edge adds an anchor in every shape.
 `mods.alt` at a drag copies the selected shapes and leaves their neighbors where they are. A corner that touches the
 middle of another shape's edge has no point there to move with, and a drag of a direction handle moves that handle alone.
 A smooth point at the end of a bent curve turns its other handle as usual; a shape whose point there is a corner, or that
 shares only the next segment, does not follow that turn. Points picked at one place count as a single anchor for
-`showHandlesMultipleAnchors`. The drag runs `path.moveAnchors` or `path.reshapeSegment` with the other shapes' anchors or
-segments in `with`.
+`showHandlesMultipleAnchors`. The drag runs `path.moveAnchors` or `path.reshapeSegment`, an arrow key `object.nudge` and
+the double-click `path.insertAnchor`, each with the other shapes' anchors or segments in `with`. `mods.shift` and
+`mods.alt` at a click straighten a shared curve in every shape, and `mods.cmd` and `mods.alt` delete a shared edge in every
+shape (`path.editSegment` with `with`).
 
 ```json
 {"name":"pointer_gesture","arguments":{"tool":"pen","events":[{"kind":"down","x":100,"y":300},{"kind":"up","x":100,"y":300},{"kind":"down","x":200,"y":300},{"kind":"drag","x":250,"y":300},{"kind":"up","x":250,"y":300}]}}

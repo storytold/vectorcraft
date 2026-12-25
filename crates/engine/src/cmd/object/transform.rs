@@ -1062,9 +1062,12 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
         if dx == 0.0 && dy == 0.0 {
             return ok();
         }
-        let mut q = crate::cmd::passed_on(p, &["patterns", "interpolate"]);
+        let mut q = crate::cmd::passed_on(p, &["patterns", "interpolate", "with"]);
         (q["dx"], q["dy"], q["drawn"]) = (json!(dx), json!(dy), json!(true));
         return crate::cmd::path::nudge_anchors(s, &q);
+    }
+    if p.get("with").is_some_and(|v| !v.is_null()) {
+        return Err(bad("object.nudge", "`with` moves with direct-selected anchors, and none move"));
     }
     if objects && s.doc()?.selection.is_empty() {
         let copy = bool_or(p, "copy", false);

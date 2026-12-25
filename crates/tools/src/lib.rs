@@ -407,6 +407,11 @@ pub trait Tool: Send {
     fn dragged_paths(&self) -> Vec<NodeId> {
         vec![]
     }
+    /// The anchors of other paths that move with the direct-selected ones when an arrow key nudges
+    /// them, as the `with` of `object.nudge`.
+    fn nudged_along(&self, _cx: &ToolContext) -> Vec<Value> {
+        vec![]
+    }
     /// A press on the canvas did not reach the tool: it went to the view tools (held Space, the
     /// middle button), or with Cmd/Ctrl held to the selection tool the session lends. The Live Paint Bucket counts it among the clicks a triple-click compares.
     fn press_elsewhere(&mut self) {}

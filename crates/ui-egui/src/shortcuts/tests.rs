@@ -1671,6 +1671,25 @@ const DOWN: egui::Vec2 = egui::vec2(0.0, 1.0);
 const LEFT: egui::Vec2 = egui::vec2(-1.0, 0.0);
 const RIGHT: egui::Vec2 = egui::vec2(1.0, 0.0);
 
+/// With the Shared Points tool an arrow key moves the corner another shape has at a picked one too.
+/// With Direct Selection, and for a pattern-only nudge, the neighbor stays.
+#[test]
+fn arrows_move_the_corner_a_neighbor_shares() {
+    for (tool, patterns_only, neighbor) in [("sharedPoints", false, 101.0), ("directSelection", false, 100.0), ("sharedPoints", true, 100.0)] {
+        let mut app = new_app();
+        let mut square = |x: i32| {
+            let anchors = json!([{"x": x, "y": 100}, {"x": x + 50, "y": 100}, {"x": x + 50, "y": 150}, {"x": x, "y": 150}]);
+            app.session.execute("path.create", &json!({"anchors": anchors, "closed": true})).unwrap()["id"].as_u64().unwrap()
+        };
+        let (left, right) = (square(50), square(100));
+        app.select_tool(tool);
+        app.session.execute("select.anchorsMany", &json!({"items": [{"id": left, "anchors": [[0, 1]]}]})).unwrap();
+        super::nudge(&mut app, RIGHT, craft::keymap::Mods::default(), patterns_only);
+        let doc = &app.session.active().unwrap().doc;
+        assert_eq!(doc.node(NodeId(right)).unwrap().path_data().unwrap().subpaths[0].anchors[0].p.x, neighbor, "{tool} {}", app.ui.status);
+    }
+}
+
 /// Alt+arrows step the spacing of selected vertical type, Alt+Shift the baseline and Alt+Cmd by five.
 #[test]
 fn alt_arrows_rotate_for_selected_vertical_type() {

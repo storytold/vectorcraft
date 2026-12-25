@@ -536,6 +536,345 @@ fn alt_released_during_a_drag_moves_the_shared_corner_in_every_shape() {
     near(anchor(&s, square, 0).p, (520.0, 430.0));
 }
 
+/// With Alt-Drag Keeps the Copy on, Alt released before the button still copies, and the neighbors stay.
+#[test]
+fn a_kept_copy_leaves_the_neighbors_when_alt_is_released_first() {
+    let (mut s, ids, square) = map_and_square();
+    run(&mut s, "prefs.set", json!({"key": "altDragKeepsCopy", "value": true}));
+    let alt = Mods { alt: true, ..Mods::default() };
+    pointer(&mut s, PointerKind::Down, (530.0, 440.0), alt);
+    pointer(&mut s, PointerKind::Drag, (540.0, 450.0), alt);
+    pointer(&mut s, PointerKind::Drag, (550.0, 470.0), Mods::default());
+    pointer(&mut s, PointerKind::Up, (550.0, 470.0), Mods::default());
+    assert_eq!(s.doc().unwrap().selection.objects.len(), 2, "the copies are selected");
+    assert_eq!(stayed(&s, &map_and_square().0, &ids), [vec![0, 1, 2, 3], vec![0, 1, 2, 3], vec![0, 1, 2, 3, 4]]);
+    near(anchor(&s, square, 0).p, (500.0, 400.0));
+}
+
+/// Two squares whose shared edge, from (200, 100) to (200, 200), bulges right, drawn in opposite
+/// directions: segment 1 of the left one, segment 3 of the right one.
+fn curved_edge(s: &mut Session) -> [NodeId; 2] {
+    let left = shape(
+        s,
+        json!([{"x": 100, "y": 100}, {"x": 200, "y": 100, "out": [240, 130]}, {"x": 200, "y": 200, "in": [240, 170]}, {"x": 100, "y": 200}]),
+    );
+    let right = shape(
+        s,
+        json!([{"x": 200, "y": 100, "in": [240, 130]}, {"x": 300, "y": 100}, {"x": 300, "y": 200}, {"x": 200, "y": 200, "out": [240, 170]}]),
+    );
+    [left, right]
+}
+
+/// A double-click on a shared edge.
+fn double_click(s: &mut Session, at: (f64, f64)) {
+    click(s, at, Mods::default());
+    click(s, at, Mods::default());
+    pointer(s, PointerKind::DoubleClick, at, Mods::default());
+}
+
+/// With Double-Click Adds Anchor Points on, a double-click on an edge two shapes share adds one point
+/// to both, as one undo step, and a drag of it leaves no gap.
+#[test]
+fn a_double_click_adds_the_point_to_every_shape_that_shares_the_edge() {
+    let mut s = session();
+    let ids = curved_edge(&mut s);
+    ready(&mut s);
+    run(&mut s, "prefs.set", json!({"key": "doubleClickAddsAnchorPoints", "value": true}));
+    let (before, undo) = (document(&s), undo_len(&s));
+    // A quarter of the way along the edge from (200, 100).
+    double_click(&mut s, (222.5, 124.0625));
+    assert_eq!(picked(&s, &ids), [[(0, 2)], [(0, 4)]]);
+    let (a, b) = (anchor(&s, ids[0], 2), anchor(&s, ids[1], 4));
+    near(a.p, b.p.into());
+    near(a.h_in, b.h_out.into());
+    near(a.h_out, b.h_in.into());
+    assert!(a.p.distance(Point::new(222.5, 124.0625)) < 0.5, "{a:?}");
+    assert_eq!(undo_len(&s), undo + 1, "one undo step");
+    drag(&mut s, a.p.into(), (250.0, 130.0));
+    near(anchor(&s, ids[0], 2).p, anchor(&s, ids[1], 4).p.into());
+    assert!(anchor(&s, ids[0], 2).p.distance(a.p) > 20.0);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(document(&s), before);
+}
+
+/// `path.insertAnchor` splits each listed segment once, two of one path too, and selects what it adds.
+#[test]
+fn insert_anchor_splits_the_segments_listed_with_it() {
+    let (mut s, ids) = map();
+    let undo = undo_len(&s);
+    let with = json!([{"id": ids[1], "segment": 3, "reversed": true}, {"id": ids[1], "segment": 0}, {"id": ids[1], "segment": 0}, {"id": ids[0], "segment": 1}]);
+    let added = run(&mut s, "path.insertAnchor", json!({"id": ids[0], "segment": 1, "t": 0.25, "selectAnchor": true, "with": with}));
+    assert_eq!(added["anchor"], 2);
+    assert_eq!(picked(&s, &ids[..2]), [vec![(0, 2)], vec![(0, 1), (0, 5)]]);
+    // A straight edge's handles are at its ends, so a quarter of its parameter is 15.625% of its length.
+    near(anchor(&s, ids[0], 2).p, (200.0, 115.625));
+    near(anchor(&s, ids[1], 1).p, (215.625, 100.0));
+    near(anchor(&s, ids[1], 5).p, (200.0, 115.625));
+    assert_eq!(undo_len(&s), undo + 1, "one undo step");
+}
+
+/// Shift+Alt-click straightens a shared curve in both shapes, in one undo step.
+#[test]
+fn a_click_straightens_a_shared_curve_in_every_shape() {
+    let mut s = session();
+    let ids = curved_edge(&mut s);
+    ready(&mut s);
+    let (before, undo) = (document(&s), undo_len(&s));
+    click(&mut s, (230.0, 150.0), Mods { shift: true, alt: true, ..Mods::default() });
+    for (id, from, to) in [(ids[0], 1, 2), (ids[1], 3, 0)] {
+        let (a, b) = (anchor(&s, id, from), anchor(&s, id, to));
+        assert_eq!((a.h_out, b.h_in), (a.p, b.p));
+    }
+    assert_eq!(undo_len(&s), undo + 1, "one undo step");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(document(&s), before);
+}
+
+/// Cmd+Alt-click deletes a shared edge from both shapes, in one undo step.
+#[test]
+fn a_click_deletes_a_shared_edge_from_every_shape() {
+    let mut s = session();
+    let ids = curved_edge(&mut s);
+    ready(&mut s);
+    let undo = undo_len(&s);
+    click(&mut s, (230.0, 150.0), Mods { cmd: true, alt: true, ..Mods::default() });
+    for id in ids {
+        let path = s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().clone();
+        assert_eq!((path.subpaths.len(), path.subpaths[0].closed, path.subpaths[0].segment_count()), (1, false, 3));
+    }
+    assert_eq!(undo_len(&s), undo + 1, "one undo step");
+}
+
+/// A bad `with` of `path.insertAnchor` or `object.nudge` is refused, and nothing changes.
+#[test]
+fn insert_anchor_and_nudge_refuse_a_bad_with() {
+    let (mut s, ids) = map();
+    run(&mut s, "select.anchorsMany", json!({"items": [{"id": ids[0], "anchors": [[0, 2]]}]}));
+    let (before, undo) = (document(&s), undo_len(&s));
+    for (command, with, message) in [
+        ("path.insertAnchor", json!([{"id": ids[1], "segment": 9}]), "no such segment"),
+        ("path.insertAnchor", json!([{"id": ids[1], "segment": 3, "anchors": []}]), "unknown parameter `with[0].anchors`"),
+        ("object.nudge", json!([{"id": ids[1], "anchors": [[0, 9]]}]), ""),
+        ("object.nudge", json!([{"id": ids[1], "segment": 3}]), "unknown parameter `with[0].segment`"),
+    ] {
+        let p = json!({"id": ids[0], "segment": 1, "with": with});
+        let p = if command == "object.nudge" { json!({"dx": 1, "dy": 0, "with": p["with"]}) } else { p };
+        let error = s.execute(command, &p).unwrap_err().to_string();
+        assert!(error.contains(message), "{p}: {error}");
+        assert_eq!((document(&s), undo_len(&s)), (before.clone(), undo), "{p}");
+    }
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.add", json!({"ids": [ids[0]]}));
+    let error = s.execute("object.nudge", &json!({"dx": 1, "dy": 0, "with": [{"id": ids[1], "anchors": [[0, 3]]}]})).unwrap_err().to_string();
+    assert!(error.contains("none move"), "{error}");
+}
+
+/// An arrow key with the tool's own companions, as the canvas sends it.
+fn nudge(s: &mut Session, dx: f64) {
+    let mut p = json!({"dx": dx, "dy": 0});
+    let with = s.tool_nudged_along(view());
+    if !with.is_empty() {
+        p["with"] = json!(with);
+    }
+    run(s, "object.nudge", p);
+}
+
+/// An arrow key moves a picked straight edge with a third shape's corner at its end, in one undo step;
+/// with Direct Selection active nothing joins.
+#[test]
+fn an_arrow_key_takes_the_corner_at_the_end_of_an_edge_along() {
+    let (mut s, ids) = map();
+    click(&mut s, (200.0, 150.0), Mods::default());
+    let undo = undo_len(&s);
+    nudge(&mut s, 5.0);
+    for (id, i, y) in [(ids[0], 1, 100.0), (ids[0], 2, 200.0), (ids[1], 0, 100.0), (ids[1], 3, 200.0), (ids[2], 1, 200.0)] {
+        near(anchor(&s, id, i).p, (205.0, y));
+    }
+    assert_eq!(undo_len(&s), undo + 1, "one undo step");
+    let (mut s, _) = map();
+    click(&mut s, (200.0, 150.0), Mods::default());
+    s.select_tool("directSelection", view()).unwrap();
+    assert!(s.tool_nudged_along(view()).is_empty());
+}
+
+/// An arrow key bends a picked shared curve alike in both shapes. Its ends stay, and so does the
+/// corner a third shape has there; that shape's picked corner elsewhere takes the curve's shape along.
+#[test]
+fn an_arrow_key_bends_a_shared_curve_and_leaves_its_ends() {
+    let mut s = session();
+    let [left, right] = curved_edge(&mut s);
+    let below = shape(&mut s, json!([{"x": 200, "y": 200}, {"x": 300, "y": 200}, {"x": 300, "y": 300}, {"x": 100, "y": 300}, {"x": 100, "y": 200}]));
+    ready(&mut s);
+    click(&mut s, (222.5, 124.0625), Mods::default());
+    run(&mut s, "select.anchorsMany", json!({"items": [{"id": below, "anchors": [[0, 4]]}], "mode": "add"}));
+    nudge(&mut s, 5.0);
+    let (top, bottom) = (anchor(&s, left, 1), anchor(&s, left, 2));
+    assert!(top.h_out.x > 240.5, "the curve bends: {top:?}");
+    near(anchor(&s, right, 0).h_in, top.h_out.into());
+    near(anchor(&s, right, 3).h_out, bottom.h_in.into());
+    for p in [bottom.p, anchor(&s, right, 3).p, anchor(&s, below, 0).p] {
+        near(p, (200.0, 200.0));
+    }
+    near(anchor(&s, left, 3).p, (105.0, 200.0));
+    near(anchor(&s, below, 4).p, (105.0, 200.0));
+}
+
+/// A drag of a corner or an edge that a shape picked by its fill shares moves it in every shape; a
+/// drag of the fill moves that shape alone.
+#[test]
+fn a_shape_selected_whole_gives_way_to_its_shared_points() {
+    let whole = || {
+        let (mut s, ids) = map();
+        click(&mut s, (150.0, 150.0), Mods::default());
+        assert_eq!(s.doc().unwrap().selection.objects, [ids[0]]);
+        assert_eq!(picked(&s, &ids[..1]), [[]], "selected whole");
+        (s, ids)
+    };
+    let (mut s, ids) = whole();
+    drag(&mut s, (200.0, 200.0), (220.0, 230.0));
+    for (id, i) in ids.into_iter().zip([2, 3, 1]) {
+        near(anchor(&s, id, i).p, (220.0, 230.0));
+    }
+    assert_eq!(stayed(&s, &map().0, &ids), [vec![0, 1, 3], vec![0, 1, 2], vec![0, 2, 3, 4]], "the other corners");
+    let (mut s, ids) = whole();
+    drag(&mut s, (200.0, 150.0), (220.0, 150.0));
+    near(anchor(&s, ids[0], 1).p, (220.0, 100.0));
+    near(anchor(&s, ids[1], 0).p, (220.0, 100.0));
+    near(anchor(&s, ids[0], 0).p, (100.0, 100.0));
+    let (mut s, ids) = whole();
+    drag(&mut s, (150.0, 150.0), (170.0, 160.0));
+    assert_eq!(stayed(&s, &map().0, &ids), [vec![], vec![0, 1, 2, 3], vec![0, 1, 2, 3, 4]]);
+}
+
+/// After a selection box around the right square, which also takes its neighbors' shared corners, a drag
+/// by the shared edge moves everything selected.
+#[test]
+fn a_drag_by_an_edge_whose_ends_are_selected_moves_the_selection() {
+    let (mut s, ids) = map();
+    drag(&mut s, (310.0, 90.0), (195.0, 205.0));
+    assert_eq!(picked(&s, &ids), [vec![(0, 1), (0, 2)], vec![], vec![(0, 1), (0, 2)]]);
+    drag(&mut s, (200.0, 150.0), (210.0, 170.0));
+    assert_eq!(stayed(&s, &map().0, &ids), [vec![0, 3], vec![], vec![0, 3, 4]]);
+    near(anchor(&s, ids[1], 1).p, (310.0, 120.0));
+}
+
+/// An arrow key moves an edge with a tiny handle with the picked straight edge it lies on, as a drag does.
+#[test]
+fn an_arrow_key_moves_an_edge_with_a_tiny_handle_with_the_straight_edge_under_it() {
+    let mut s = session();
+    let left = shape(&mut s, json!([{"x": 100, "y": 100}, {"x": 200, "y": 100}, {"x": 200, "y": 200}, {"x": 100, "y": 200}]));
+    let right = shape(&mut s, json!([{"x": 200, "y": 100}, {"x": 300, "y": 100}, {"x": 300, "y": 200}, {"x": 200, "y": 200, "out": [200.001, 200]}]));
+    ready(&mut s);
+    click(&mut s, (200.0, 150.0), Mods::default());
+    nudge(&mut s, 5.0);
+    for (id, i, y) in [(left, 1, 100.0), (left, 2, 200.0), (right, 0, 100.0), (right, 3, 200.0)] {
+        near(anchor(&s, id, i).p, (205.0, y));
+    }
+    near(anchor(&s, right, 3).h_out, (205.001, 200.0));
+}
+
+/// An arrow key keeps a picked shared curve alike in both shapes when one of them has the straight edges
+/// beside it picked too, so that both its ends move.
+#[test]
+fn an_arrow_key_keeps_a_curve_between_two_picked_edges_shared() {
+    let mut s = session();
+    let ids = curved_edge(&mut s);
+    ready(&mut s);
+    click(&mut s, (230.0, 150.0), Mods::default());
+    run(&mut s, "select.segments", json!({"id": ids[0], "segments": [[0, 0], [0, 2]], "mode": "add"}));
+    nudge(&mut s, 5.0);
+    let (a, b) = ([anchor(&s, ids[0], 1), anchor(&s, ids[0], 2)], [anchor(&s, ids[1], 0), anchor(&s, ids[1], 3)]);
+    for (a, b) in [(a[0].p, b[0].p), (a[0].h_out, b[0].h_in), (a[1].h_in, b[1].h_out), (a[1].p, b[1].p)] {
+        near(a, b.into());
+    }
+    near(a[0].p, (205.0, 100.0));
+}
+
+/// A curved segment with both its ends listed moves instead of bending, also when its path is listed
+/// once for each.
+#[test]
+fn nudge_moves_a_curve_whose_ends_are_listed() {
+    let mut s = session();
+    let [left, _] = curved_edge(&mut s);
+    ready(&mut s);
+    run(&mut s, "select.segments", json!({"id": left, "segments": [[0, 1]], "mode": "add"}));
+    run(&mut s, "object.nudge", json!({"dx": 5, "dy": 0, "with": [{"id": left, "anchors": [[0, 1]]}, {"id": left, "anchors": [[0, 2]]}]}));
+    near(anchor(&s, left, 1).p, (205.0, 100.0));
+    near(anchor(&s, left, 1).h_out, (245.0, 130.0));
+}
+
+/// A point added to an edge that is straight in one shape and has a tiny handle in the other is a corner
+/// in both, so the halves stay shared.
+#[test]
+fn a_point_added_to_an_edge_with_a_tiny_handle_is_a_corner_in_both_shapes() {
+    let mut s = session();
+    let left = shape(&mut s, json!([{"x": 100, "y": 100}, {"x": 200, "y": 100}, {"x": 200, "y": 200}, {"x": 100, "y": 200}]));
+    let right = shape(&mut s, json!([{"x": 200, "y": 100}, {"x": 300, "y": 100}, {"x": 300, "y": 200}, {"x": 200, "y": 200, "out": [200.001, 200]}]));
+    ready(&mut s);
+    run(&mut s, "prefs.set", json!({"key": "doubleClickAddsAnchorPoints", "value": true}));
+    double_click(&mut s, (200.0, 150.0));
+    let (a, b) = (anchor(&s, left, 2), anchor(&s, right, 4));
+    near(a.p, b.p.into());
+    assert!([a, b].iter().all(|a| !a.has_in() && !a.has_out()), "{a:?} {b:?}");
+}
+
+/// Transform Again after an arrow key moves the neighbor's shared corner again, when that shape had a
+/// straight edge picked elsewhere.
+#[test]
+fn transform_again_repeats_an_arrow_key_in_every_shape() {
+    let (mut s, ids) = map();
+    run(&mut s, "select.anchorsMany", json!({"items": [{"id": ids[0], "anchors": [[0, 2]]}]}));
+    run(&mut s, "select.segments", json!({"id": ids[2], "segments": [[0, 2]], "mode": "add"}));
+    nudge(&mut s, 5.0);
+    run(&mut s, "object.transformAgain", json!({}));
+    for (id, i) in ids.into_iter().zip([2, 3, 1]) {
+        near(anchor(&s, id, i).p, (210.0, 200.0));
+    }
+}
+
+/// An action records an arrow key without the neighbors' ids, so it plays on other art.
+#[test]
+fn an_action_records_an_arrow_key_without_the_neighbors() {
+    let (mut s, _) = map();
+    click(&mut s, (200.0, 150.0), Mods::default());
+    let start = s.journal.len();
+    nudge(&mut s, 5.0);
+    let steps = s.journal_for_action(start);
+    let step = steps.iter().find(|(id, _)| id == "object.nudge").unwrap();
+    assert!(step.1.get("with").is_none() && step.1["dx"] == 5.0, "{step:?}");
+}
+
+/// A part of a compound path and a shape in a clipping mask take part as other shapes do, and the
+/// clipping path does too.
+#[test]
+fn compound_and_masked_neighbors_move_with_the_shared_corner() {
+    let (mut s, ids) = map();
+    let hole = shape(&mut s, json!([{"x": 240, "y": 130}, {"x": 260, "y": 130}, {"x": 260, "y": 150}]));
+    run(&mut s, "select.set", json!({"ids": [ids[1], hole]}));
+    run(&mut s, "object.compoundPath.make", json!({}));
+    let mask = shape(&mut s, json!([{"x": 200, "y": 200}, {"x": 320, "y": 200}, {"x": 320, "y": 320}, {"x": 90, "y": 320}, {"x": 90, "y": 200}]));
+    run(&mut s, "select.set", json!({"ids": [ids[2], mask]}));
+    run(&mut s, "object.clippingMask.make", json!({}));
+    ready(&mut s);
+    drag(&mut s, (200.0, 200.0), (220.0, 230.0));
+    let at = |s: &Session, to: (f64, f64)| {
+        let mut found = 0;
+        s.doc().unwrap().doc.walk(|n| {
+            found += n
+                .path_data()
+                .into_iter()
+                .flat_map(|p| &p.subpaths)
+                .flat_map(|sp| &sp.anchors)
+                .filter(|a| a.p.distance(Point::from(to)) < 1e-6)
+                .count();
+        });
+        found
+    };
+    assert_eq!((at(&s, (200.0, 200.0)), at(&s, (220.0, 230.0))), (0, 4));
+    assert_eq!(at(&s, (240.0, 130.0)), 1, "the hole stays");
+}
+
 /// An edge with a handle a thousandth of a point long moves with the straight edge it lies on: bent,
 /// the two would part.
 #[test]
