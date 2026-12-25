@@ -1803,7 +1803,7 @@ fn image_doc(img: &image::RgbaImage, scale: f64) -> Document {
 }
 
 /// The image data after the first image procedure, ASCII85-decoded.
-fn image_data(page: &str) -> Vec<u8> {
+pub(crate) fn image_data(page: &str) -> Vec<u8> {
     let at = page.find("} exec\n").unwrap() + 7;
     let end = page[at..].find("~>").unwrap() + at + 2;
     ps::ascii85_decode(&page[at..end]).unwrap()
