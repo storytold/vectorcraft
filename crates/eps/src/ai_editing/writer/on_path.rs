@@ -29,7 +29,7 @@ const START_TOLERANCE: f64 = 1e-6;
 #[derive(Default)]
 pub(super) struct OnPath {
     /// The entries of the dictionary of the group's member being written, and the member's id.
-    pub(super) role: Option<(NodeId, String)>,
+    role: Option<(NodeId, String)>,
     /// The member whose dictionary took its entries last is written with an art style.
     styled: bool,
     /// The member being written holds art written with other bounds than it has ([`Writer::rebound`]).
@@ -40,6 +40,19 @@ pub(super) struct OnPath {
     ids: usize,
     /// The groups' records.
     records: Vec<String>,
+}
+
+impl OnPath {
+    /// What an object's dictionary takes ([`Writer::on_path_role`]), for [`Self::member_back`].
+    pub(super) fn member(&self) -> (Option<(NodeId, String)>, bool) {
+        (self.role.clone(), self.styled)
+    }
+
+    /// The object written since [`Self::member`] was taken out: what its dictionary took is left for
+    /// the object written in its place.
+    pub(super) fn member_back(&mut self, member: (Option<(NodeId, String)>, bool)) {
+        (self.role, self.styled) = member;
+    }
 }
 
 /// The `Persistent ID` number `n`.

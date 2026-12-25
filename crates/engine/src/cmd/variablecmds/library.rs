@@ -521,10 +521,26 @@ pub(crate) fn svg_library(svg: &str) -> Option<Result<Library>> {
     Some(read())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The bytes [`find_in`] read on this thread.
+    static BYTES_SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Where the first `what` in `text` starts.
+fn find_in(text: &str, what: &str) -> Option<usize> {
+    let found = text.find(what);
+    #[cfg(test)]
+    BYTES_SEARCHED.set(BYTES_SEARCHED.get() + found.map_or(text.len(), |at| at + what.len()));
+    found
+}
+
 /// Where the first `variableSets` element of `svg` that is markup starts, and where the end tag
 /// that closes it ends (`None` when no end tag does), or `None` when there is no such element.
 /// Comments, CDATA sections, processing instructions and the document type declaration are
-/// skipped, so text inside them that looks like the element is not taken for it.
+/// skipped, so text inside them that looks like the element is not taken for it. No XML reader has
+/// accepted `svg` yet, so each search ends where the scan goes on or before it: the time taken is in
+/// proportion to the length of `svg`, however damaged it is.
 fn variable_sets_range(svg: &str) -> Option<(usize, Option<usize>)> {
     const NAME: &str = "variableSets";
     // The element's name ends at white space, `>` or `/`.
@@ -537,7 +553,7 @@ fn variable_sets_range(svg: &str) -> Option<(usize, Option<usize>)> {
         at += off;
         let rest = svg.get(at..).unwrap_or_default();
         // The end of a construct that holds text, or of the tag at `at`.
-        let past = |close: &str| rest.find(close).map(|e| at + e + close.len());
+        let past = |close: &str| find_in(rest, close).map(|e| at + e + close.len());
         let next = if rest.starts_with("<!--") {
             past("-->")
         } else if rest.starts_with("<![CDATA[") {
@@ -545,13 +561,13 @@ fn variable_sets_range(svg: &str) -> Option<(usize, Option<usize>)> {
         } else if rest.starts_with("<?") {
             past("?>")
         } else if rest.starts_with("<!DOCTYPE") {
-            // An internal subset ends at `]`, then the declaration at `>`.
-            match (rest.find('['), rest.find('>')) {
-                (Some(open), Some(gt)) if open < gt => {
-                    rest.get(open..).and_then(|s| s.find(']')).and_then(|c| rest.get(open + c..)?.find('>').map(|g| at + open + c + g + 1))
-                }
-                (_, gt) => gt.map(|g| at + g + 1),
-            }
+            // An internal subset opens before the first `>`. It ends at `]`, then the declaration
+            // at `>`.
+            find_in(rest, ">").and_then(|gt| {
+                let Some(open) = rest.get(..gt).and_then(|head| find_in(head, "[")) else { return Some(at + gt + 1) };
+                let close = open + find_in(rest.get(open..)?, "]")?;
+                Some(at + close + find_in(rest.get(close..)?, ">")? + 1)
+            })
         } else if let Some(close) = rest.strip_prefix("</") {
             let tag_end = past(">");
             if let Some(s) = start
@@ -985,4 +1001,39 @@ pub(super) fn save_library(s: &mut Session, p: &Value) -> Result<Value> {
         None => out["xml"] = json!(xml),
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The text of the library [`variable_sets_range`] finds in `svg`, and the bytes it searched.
+    fn found(svg: &str) -> (Option<&str>, usize) {
+        BYTES_SEARCHED.set(0);
+        let range = variable_sets_range(svg);
+        (range.and_then(|(start, end)| svg.get(start..end?)), BYTES_SEARCHED.get())
+    }
+
+    #[test]
+    fn the_library_is_found_past_a_document_type() {
+        const LIBRARY: &str = "<variableSets a=\"[]\"><b/></variableSets>";
+        for doctype in ["<!DOCTYPE svg>", "<!DOCTYPE svg [ <!ENTITY a \"<variableSets/>\"> ] >", "<!DOCTYPE svg []>"] {
+            assert_eq!(found(&format!("{doctype}<svg>{LIBRARY}</svg>")).0, Some(LIBRARY), "{doctype}");
+        }
+        for unclosed in ["<!DOCTYPE svg ", "<!DOCTYPE svg [ > ", "<!DOCTYPE svg [ > ] "] {
+            assert_eq!(variable_sets_range(&format!("{unclosed}<variableSets")), None, "{unclosed}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_file_is_searched_for_its_library_once() {
+        const LIBRARY: &str = "<variableSets/>";
+        for part in ["<!DOCTYPE svg>", "<!DOCTYPE svg [ ]>", "<!-- -->", "<g>"] {
+            let svg = format!("{}{LIBRARY}", part.repeat(500));
+            let (library, read) = found(&svg);
+            assert_eq!(library, Some(LIBRARY), "{part}");
+            assert!(read >= svg.len(), "{part}: each search is counted: {read}");
+            assert!(read <= 3 * svg.len(), "{part}: {read} bytes read of {}", svg.len());
+        }
+    }
 }

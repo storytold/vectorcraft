@@ -1542,7 +1542,7 @@
 	Hide installed fonts	ເຊື່ອງຟອນທີ່ຕິດຕັ້ງແລ້ວ
 	The font indexes can't be read: {error}	ບໍ່ສາມາດອ່ານດັດຊະນີຟອນໄດ້: {error}
 	Install {family}	ຕິດຕັ້ງ {family}
-	Fonts you install from Browse go here, for every Craft app.	ຟອນທີ່ທ່ານຕິດຕັ້ງຈາກ “Browse” ຈະຢູ່ບ່ອນນີ້ ແລະ ໃຊ້ໄດ້ໃນທຸກແອັບ Craft.
+	Fonts you install from Browse go here, for every Craft app.	ຟອນທີ່ທ່ານຕິດຕັ້ງຈາກ “ເລືອກເບິ່ງ” ຈະຢູ່ບ່ອນນີ້ ແລະ ໃຊ້ໄດ້ໃນທຸກແອັບ Craft.
 	Installed from {source}	ຕິດຕັ້ງຈາກ {source} ແລ້ວ
 	The {source} family of this name is installed. Install offers to replace it.	ຕະກູນຟອນຊື່ດຽວກັນນີ້ຈາກ {source} ຖືກຕິດຕັ້ງຢູ່ແລ້ວ. ເມື່ອກົດຕິດຕັ້ງ ແອັບຈະຖາມວ່າຈະປ່ຽນແທນຫຼືບໍ່.
 	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	ທຸກແອັບ Craft ໃຊ້ຟອນໃນຄັງຟອນ. ຟອນຂອງລະບົບຕ້ອງເພີ່ມ ແລະ ລຶບອອກດ້ວຍເຄື່ອງມືຟອນຂອງລະບົບເອງ.
@@ -1575,6 +1575,21 @@
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	ຟອນທີ່ຕິດຕັ້ງຢູ່ນອກຄັງຟອນໃຊ້ຊື່ນີ້ຢູ່ແລ້ວ. ລຶບຟອນນັ້ນອອກດ້ວຍເຄື່ອງມືຟອນຂອງລະບົບ ເພື່ອຕິດຕັ້ງຟອນນີ້.
 	Sample Text	ຂໍ້ຄວາມຕົວຢ່າງ
 @id	fontsBrowse.script	ລະບົບຕົວຂຽນ
+	Browse	ເລືອກເບິ່ງ
+	Category	ໝວດໝູ່
+	Install	ຕິດຕັ້ງ
+	Installed	ຕິດຕັ້ງແລ້ວ
+	Source	ແຫຼ່ງ
+	Sample	ຕົວຢ່າງ
+	Filters	ຕົວກັ່ນຕອງ
+	System	ລະບົບ
+	Numerals	ຕົວເລກ
+	Font Details	ລາຍລະອຽດຟອນ
+@id	fontsPanel.display	ສຳລັບຫົວຂໍ້
+@id	fontPicker.scriptFilter	ລະບົບຕົວຂຽນ
+@id	fontPicker.classScript	ຕົວຂຽນ
+@id	fontsBrowse.variable	ປ່ຽນແປງໄດ້
+@id	fontPicker.formatVariable	ປ່ຽນແປງໄດ້
 	Search fonts	ຄົ້ນຫາຟອນ
 	Search installed fonts	ຄົ້ນຫາຟອນທີ່ຕິດຕັ້ງແລ້ວ
 	Selected text	ຂໍ້ຄວາມທີ່ເລືອກ

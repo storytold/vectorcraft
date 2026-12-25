@@ -3674,7 +3674,8 @@ mod tests {
             for (left, whole) in [(100, true), (99, false)] {
                 b.below_frames_left = left;
                 let art = vec![square(b, far), square(b, far)];
-                let group = Node::group(b.id(), art);
+                let mut group = Node::group(b.id(), art);
+                group.knockout = Knockout::Off;
                 b.plain_groups.insert(group.id, vec![None; 2]);
                 // Art with no such group in it needs no look.
                 let other = square(b, far);
