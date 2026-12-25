@@ -1727,6 +1727,14 @@ fn a_search_result_opens_the_3d_panel_where_its_box_shows() {
     assert!(shown.shows("Trace Strokes as Single Lines"));
 }
 
+/// The button of a search result has the icon of the panel or dialog it opens.
+#[test]
+fn a_search_result_shows_the_icon_of_what_it_opens() {
+    let icon = |key| moved::icon(moved::of(key).expect("a moved preference"));
+    assert_eq!(icon("swatchGroupFolders"), crate::state::rail_panel("swatches").map(|(_, _, icon)| icon));
+    assert_eq!(icon("exportForScreensExtended"), Some("dc-export-for-screens"));
+}
+
 /// A change that Preferences cannot apply keeps the window open, and the panel does not open.
 #[test]
 fn a_refused_change_keeps_the_window_open_when_a_result_leads_elsewhere() {

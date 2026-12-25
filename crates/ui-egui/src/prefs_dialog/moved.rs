@@ -2,6 +2,7 @@
 //! ([`PrefControl::At`](vectorcraft_engine::cmd::prefscmds::PrefControl::At)). A search in the window still lists them,
 //! each with a button that opens the panel or dialog, and command search lists them under it.
 
+use craft::behavior::IconId;
 use craft::ui::buttons::Button;
 use craft::ui::contract::Show as _;
 use craft::ui::patterns::preferences::{GroupSpec, RowKind, RowSpec};
@@ -10,6 +11,7 @@ use vectorcraft_engine::cmd::prefscmds::spec;
 
 use super::model::{Live, intern, keywords};
 use crate::VectorcraftApp;
+use crate::custom_toolbars::icons;
 
 /// A preference changed on a panel or in a dialog. The texts are in English.
 #[derive(Debug)]
@@ -107,7 +109,22 @@ pub(super) fn group<'a>(live: &Live<'_>, page: &str) -> Option<GroupSpec<'a>> {
     (!rows.is_empty()).then(|| GroupSpec::new(Some(tl!("On Panels and in Dialogs")), rows))
 }
 
+/// The icon of the panel or dialog that `moved`'s button opens: the panel's in the icon column, or the command's on a
+/// toolbar.
+pub(super) fn icon(moved: &Moved) -> Option<&'static str> {
+    match moved.target.strip_prefix("panel:") {
+        Some(panel) => crate::state::rail_panel(panel).map(|(_, _, icon)| icon),
+        None => icons::ICONS.iter().find(|(command, _)| *command == moved.target).map(|(_, icon)| *icon),
+    }
+}
+
 /// The button of `moved`'s row → whether it was pressed.
 pub(super) fn button(ui: &mut egui::Ui, moved: &Moved) -> bool {
-    Button::new(tl!(moved.button)).show(ui).clicked()
+    let mut button = Button::new(tl!(moved.button));
+    if let Some(icon) = icon(moved) {
+        // A command's icon can be one of the set that only toolbars and the Properties panel register.
+        icons::register_for([moved.target]);
+        button = button.icon(IconId::new(icon));
+    }
+    button.show(ui).clicked()
 }
