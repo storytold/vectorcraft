@@ -53,8 +53,10 @@
 //!
 //! The format has one artboard, no transparency, sublayers, object names, hidden objects (only
 //! layers hide), live effects, symbols or appearances with several fills and strokes. Callers write
-//! one file per artboard and expand appearances first; what is left is written as the format can
-//! hold it, each loss a warning: transparent objects are written opaque, sublayers become groups,
+//! one file per artboard and expand appearances first. The writer applies the live geometry effects
+//! and color adjustments that are left, in the art of symbols and live objects too, but not in that
+//! of placed documents and pattern tiles. The rest is written as the format can hold it, each loss a
+//! warning: transparent objects are written opaque, sublayers become groups,
 //! live objects and symbols their art, other graphs their art, strokes a plain line can't draw
 //! their outlines, pattern fills their tiles clipped to the shape, freeform gradients their average
 //! colour, elliptical
@@ -73,6 +75,7 @@
 //! meaning in PostScript, so the file also prints and previews as a PostScript program (its
 //! gradients flat, without its type, which apps that read the format draw).
 
+use std::collections::HashSet;
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -80,8 +83,8 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape, SubPath, Vec2
 use vectorcraft_color::cms::Cms;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
-    AppearanceItem, AreaOptions, CharAlign, CharPosition, CharStyle, ColorMode, CompositeFont, Document, FillLayer, GlyphForm, ImageBlob, Justify,
-    LeadingModel, Node, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, StrokeLayer, TextKind, TextObject, TextRun,
+    Appearance, AppearanceItem, AreaOptions, CharAlign, CharPosition, CharStyle, ColorMode, CompositeFont, Document, FillLayer, GlyphForm, ImageBlob,
+    Justify, LeadingModel, Node, NodeId, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, StrokeLayer, TextKind, TextObject, TextRun,
 };
 use vectorcraft_effects::stroke;
 
@@ -211,6 +214,170 @@ pub fn export_legacy_ai(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyAiO
     Ok(out)
 }
 
+/// `doc` with the live geometry effects and color adjustments in the art that the file holds applied
+/// ([`vectorcraft_effects::bake_document_placing_symbols`]), a distorted Repeater's among them, and
+/// with the resources of its placed documents' art. `None` when there is nothing to do. Baking leaves
+/// template layers as they are, but the file holds their art, so they are baked as other layers.
+fn bake_written(doc: &Document, hidden: HiddenObjects) -> Option<Document> {
+    // A hidden layer is written with the hidden objects in it, whatever `hidden` says.
+    let hidden_objects = hidden != HiddenObjects::Omit || doc.layers.iter().any(|l| !l.visible);
+    let written = vectorcraft_effects::WrittenLayers { hidden: true, non_printing: true, hidden_objects };
+    // The symbols with template layers in their art, or in that of the symbols they show.
+    let mut sketched = HashSet::new();
+    while let Some(symbol) = doc.symbols.iter().find(|s| !sketched.contains(&s.name) && holds_template(&s.art, &sketched)) {
+        sketched.insert(symbol.name.clone());
+    }
+    let mut prepared = doc.clone();
+    // The symbols that hidden layers show, whose hidden objects are written there.
+    let mut in_hidden = HashSet::new();
+    let mut unseen: Vec<&Arc<Node>> = doc.layers.iter().filter(|l| !l.visible).collect();
+    while let Some(art) = unseen.pop() {
+        art.walk(&mut |n| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+                && in_hidden.insert(symbol.as_str())
+            {
+                unseen.extend(doc.symbols.iter().filter(|s| s.name == *symbol).map(|s| &s.art));
+            }
+        });
+    }
+    for symbol in &mut prepared.symbols {
+        // An instance draws its symbol's art also when the root of that art is hidden.
+        symbol.art = vectorcraft_doc::symbol_overrides::root_shown(&symbol.art);
+        if hidden == HiddenObjects::Omit && !in_hidden.contains(symbol.name.as_str()) {
+            empty_hidden(&mut symbol.art);
+        }
+        clear_templates(&mut symbol.art, &sketched, &mut HashSet::new());
+    }
+    let mut templates = HashSet::new();
+    for layer in &mut prepared.layers {
+        if hidden == HiddenObjects::Omit && layer.visible {
+            empty_hidden(layer);
+        }
+        clear_templates(layer, &sketched, &mut templates);
+    }
+    let mut baked = vectorcraft_effects::bake_document_placing_symbols(&prepared, true, written)?;
+    // The instances left as they are and those in pattern tiles show the art as it was.
+    for (symbol, was) in baked.symbols.iter_mut().zip(&doc.symbols) {
+        symbol.art = was.art.clone();
+    }
+    for (layer, was) in baked.layers.iter_mut().zip(&doc.layers) {
+        // Some effects of a layer (Crop Marks) make a group of it, which stays in the layer.
+        if was.is_layer() && !layer.is_layer() {
+            let mut holder = Node::clone(was);
+            holder.appearance = Appearance::default().into();
+            if let NodeKind::Layer { children, clip, .. } = &mut holder.kind {
+                *children = vec![layer.clone()];
+                *clip = false;
+            }
+            *layer = Arc::new(holder);
+        }
+        restore_templates(layer, &templates);
+    }
+    Some(baked)
+}
+
+/// Is `n` or an object in it a template layer, or an instance of one of the symbols `sketched`?
+fn holds_template(n: &Node, sketched: &HashSet<String>) -> bool {
+    let mut found = false;
+    n.walk(&mut |c| found |= c.is_template() || matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if sketched.contains(symbol)));
+    found
+}
+
+/// Make the template layers in `n` other layers, and add them to `templates`. A layer or group with
+/// template layers in it, in the art of the symbols `sketched` too, loses its own effects, fills and
+/// strokes, and an instance of such a symbol its effects: they would take in the art of those
+/// layers. The writer draws none of them either, and it writes a compound shape as its members.
+fn clear_templates(n: &mut Arc<Node>, sketched: &HashSet<String>, templates: &mut HashSet<NodeId>) {
+    if !holds_template(n, sketched) {
+        return;
+    }
+    let inner = n.children().into_iter().flatten().any(|c| holds_template(c, sketched));
+    let n = Arc::make_mut(n);
+    if n.is_template() {
+        templates.insert(n.id);
+    }
+    match &mut n.kind {
+        NodeKind::Layer { template, .. } => {
+            *template = false;
+            if inner {
+                n.appearance = Appearance::default().into();
+            }
+        }
+        NodeKind::Group { .. } => {
+            n.appearance = Appearance::default().into();
+            if n.extras().compound_shape {
+                n.extras_mut().compound_shape = false;
+            }
+        }
+        NodeKind::SymbolInstance { .. } => n.appearance.effects.clear(),
+        _ => {}
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        clear_templates(c, sketched, templates);
+    }
+}
+
+/// Make the layers `templates` in `n` template layers again.
+fn restore_templates(n: &mut Arc<Node>, templates: &HashSet<NodeId>) {
+    let mut found = false;
+    n.walk(&mut |c| found |= c.is_layer() && templates.contains(&c.id));
+    if !found {
+        return;
+    }
+    let n = Arc::make_mut(n);
+    if let NodeKind::Layer { template, .. } = &mut n.kind {
+        *template |= templates.contains(&n.id);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        restore_templates(c, templates);
+    }
+}
+
+/// Take the art out of the hidden objects in `n` that the file leaves out, so that it takes nothing
+/// from what distorted Repeaters may generate. They stay as empty hidden groups, which the writer
+/// still reports. Hidden objects that a clipping path, an effect or a live object can use stay.
+fn empty_hidden(n: &mut Arc<Node>) {
+    let mut found = false;
+    n.walk(&mut |c| found |= !c.visible);
+    let container = matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. });
+    let plain = n.appearance.items.is_empty() && n.appearance.effects.is_empty() && n.extras().shaper.is_none() && n.extras().graph.is_none();
+    if !found || !container || !plain {
+        return;
+    }
+    let clip = usize::from(n.clips());
+    let Some(children) = Arc::make_mut(n).children_mut() else { return };
+    for c in children.iter_mut().skip(clip) {
+        if c.visible {
+            empty_hidden(c);
+        } else if !c.is_ruler_guide() && c.children().is_none_or(|ch| !ch.is_empty()) {
+            let mut emptied = Node::group(c.id, vec![]);
+            emptied.visible = false;
+            emptied.opacity = c.opacity;
+            *c = Arc::new(emptied);
+        }
+    }
+}
+
+/// Does the file hold the art of a symbol instance or live object in `n`, outside other such objects?
+/// `in_hidden`: `n` is in a hidden layer, which is written with the hidden objects in it.
+fn writes_live_object(n: &Node, hidden: HiddenObjects, in_hidden: bool) -> bool {
+    if n.opacity.is_nan() || n.opacity <= 0.0 || (!n.visible && !in_hidden && hidden == HiddenObjects::Omit) {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => children.iter().any(|c| writes_live_object(c, hidden, in_hidden)),
+        NodeKind::Image(_) => n.is_distorted_image(),
+        NodeKind::SymbolInstance { .. }
+        | NodeKind::Blend { .. }
+        | NodeKind::Envelope { .. }
+        | NodeKind::Mesh(_)
+        | NodeKind::Repeat(_)
+        | NodeKind::PlacedDocument(_)
+        | NodeKind::Intertwine { .. } => true,
+        NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::RulerGuide { .. } => false,
+    }
+}
+
 /// Write the legacy editing program and its PostScript wrapper.
 fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyAiOutput, String> {
     let board = doc.artboards.first().ok_or("the document has no artboard")?.rect;
@@ -220,9 +387,9 @@ fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyA
     // Type in the document's composite fonts is drawn in them, whether or not an app has the document open.
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
     let drawn = doc.with_open_fills_hidden();
-    // The symbols, patterns and images that the art of placed documents uses.
-    let placed = drawn.with_placed_art();
-    let doc = placed.as_ref();
+    // Also adds the symbols, patterns and images that the art of placed documents uses.
+    let baked = bake_written(&drawn, o.hidden);
+    let doc = baked.as_ref().unwrap_or(&drawn);
     // The document is y down; art space y up from the artboard's left edge, its top on a whole point.
     let (width, height) = (board.width(), board.height());
     let top = if (height - height.round()).abs() < 1e-6 { height.round() } else { height.ceil() };
@@ -237,6 +404,11 @@ fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyA
         if w.hidden_layer(layer) {
             layers += 1;
         }
+    }
+    // The writer finds no symbol instance or live object where baking left plain art of one.
+    let warned = w.warnings.iter().any(|warning| warning == LIVE);
+    if baked.is_some() && !warned && drawn.layers.iter().any(|layer| writes_live_object(layer, o.hidden, !layer.visible)) {
+        w.warnings.push(LIVE.into());
     }
     let symbols = doc.symbol_boxes();
     let art = doc

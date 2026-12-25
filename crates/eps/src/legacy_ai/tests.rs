@@ -4089,7 +4089,7 @@ fn opaque_tint_alpha_flattens_after_rgb_conversion() {
     }
 }
 
-/// Baked frame strokes retain overprint through stroke-to-fill conversion.
+/// The strokes of a frame whose effects are applied stay strokes and keep their overprint.
 #[test]
 fn review6_baked_frame_preserves_printing() {
     for overprint in [false, true] {
@@ -4102,7 +4102,7 @@ fn review6_baked_frame_preserves_printing() {
         doc.node_mut(id).unwrap().locked = true;
         let out = write_with(&doc, LegacyAiOptions { outline_text: true, ..LegacyAiOptions::default() });
         let text = String::from_utf8(out.bytes).unwrap();
-        assert!(text.contains(&format!("\n{} O\n", u8::from(overprint))), "stroke conversion keeps overprint");
+        assert!(text.contains(&format!("\n{} R\n", u8::from(overprint))), "the frame's stroke keeps its overprint");
     }
 }
 
@@ -4195,6 +4195,223 @@ fn a_placed_documents_symbols_and_tiles_are_written() {
         }
     });
     assert_eq!(fills, [Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::rgb(1.0, 0.0, 0.0)], "the tiles, then the symbol");
+}
+
+/// The first and last columns of `doc`, 200 × 100, that are red halfway down.
+fn red_columns(doc: &Document) -> Option<(u32, u32)> {
+    let img = vectorcraft_testkit::raster::render_region(doc, Rect::new(0.0, 0.0, 200.0, 100.0), 1.0);
+    let red: Vec<u32> = (0..200).filter(|&x| vectorcraft_testkit::raster::channel_diff(img.pixel(x, 50), [255, 0, 0, 255]) < 24).collect();
+    Some((*red.first()?, *red.last()?))
+}
+
+/// A visible effect.
+fn effect(id: &str, params: serde_json::Value) -> vectorcraft_doc::Effect {
+    vectorcraft_doc::Effect { id: id.into(), params, visible: true }
+}
+
+/// A Repeater that fills a square 70 points wide, 15 points from the left, with red copies side by
+/// side. With `distorted`, the boundary's Transform effect moves them 40 points to the right.
+fn repeater(doc: &mut Document, distorted: bool) -> Node {
+    let boundary = shape(doc, shapes::rectangle(Rect::new(15.0, 15.0, 85.0, 85.0)), Paint::None, Paint::None);
+    let dot = shape(doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), red(), Paint::None);
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(dot)], Arc::new(boundary));
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    (grid.space_x, grid.space_y) = (0.0, 0.0);
+    grid.distorted = distorted;
+    let effects = vec![effect("distort.transform", serde_json::json!({"moveH": 40}))];
+    grid.boundary_distortion = distorted.then(|| Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects }));
+    Node::new(doc.alloc_id(), NodeKind::Repeat(spec))
+}
+
+/// A distorted Repeater's copies are written where its boundary's effects put them, in every layer the
+/// file holds and in a symbol. The layers keep how they show and print, and the file still says that
+/// live objects are written as their art.
+#[test]
+fn a_distorted_repeater_is_written_with_its_distortion() {
+    for place in ["a layer", "a template layer", "a template sublayer", "a hidden layer", "a symbol", "a layer in a symbol"] {
+        let file = |distorted: bool| {
+            let mut doc = Document::new(200.0, 100.0);
+            let mut art = repeater(&mut doc, distorted);
+            let mut layer = doc.layers[0].id;
+            if place == "a template sublayer" {
+                let sublayer = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(2));
+                let id = sublayer.id;
+                doc.insert(Some(layer), 0, sublayer).unwrap();
+                layer = id;
+            }
+            if place == "a layer in a symbol" {
+                let mut template = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(2));
+                if let NodeKind::Layer { template, children, .. } = &mut template.kind {
+                    (*template, *children) = (true, vec![Arc::new(art)]);
+                }
+                art = Node::group(doc.alloc_id(), vec![Arc::new(template)]);
+            }
+            if place.ends_with("a symbol") {
+                doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Copies".into(), art: Arc::new(art) });
+                art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Copies".into(), xf: Affine::IDENTITY });
+            }
+            // Hidden itself too: a hidden layer is written with its hidden objects, also when others are left out.
+            art.visible = place != "a hidden layer";
+            doc.insert(Some(layer), 0, art).unwrap();
+            let holder = doc.node_mut(layer).unwrap();
+            holder.visible = place != "a hidden layer";
+            if let NodeKind::Layer { template, .. } = &mut holder.kind {
+                *template = place.contains("template");
+            }
+            export_legacy_ai(&doc, &LegacyAiOptions { hidden: HiddenObjects::Omit, ..LegacyAiOptions::default() }).unwrap()
+        };
+        let (plain, moved) = (file(false), file(true));
+        let columns = |out: &LegacyAiOutput| {
+            let mut read = crate::import(&out.bytes).unwrap().document;
+            for layer in &mut read.layers {
+                let layer = Arc::make_mut(layer);
+                layer.visible = true;
+                if let NodeKind::Layer { template, .. } = &mut layer.kind {
+                    *template = false;
+                }
+            }
+            red_columns(&read)
+        };
+        let (left, right) = columns(&plain).unwrap();
+        assert_eq!(columns(&moved), Some((left + 40, right + 40)), "{place}");
+        let layers = |out: &LegacyAiOutput| -> Vec<String> {
+            String::from_utf8_lossy(&out.bytes).lines().filter(|l| l.ends_with(" Lb")).map(str::to_owned).collect()
+        };
+        assert_eq!(layers(&moved), layers(&plain), "{place}");
+        for out in [&plain, &moved] {
+            assert!(out.warnings.iter().any(|w| w == LIVE), "{place}: {:?}", out.warnings);
+            assert!(!out.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED), "{place}: {:?}", out.warnings);
+        }
+    }
+}
+
+/// A hidden distorted Repeater that the file leaves out takes nothing from what the shown one may
+/// generate, also when hidden art elsewhere is written. One that the file holds does.
+#[test]
+fn a_repeater_left_out_takes_nothing_from_the_allowance() {
+    // `hidden`: what happens to the hidden Repeater below the shown one, which is in a symbol's art
+    // when the flag is set. `None` without it.
+    let kept = |hidden: Option<(HiddenObjects, bool)>, limit: usize| {
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        let off = doc.add_layer(Some("Off"));
+        doc.node_mut(off).unwrap().visible = false;
+        if let Some((_, in_symbol)) = hidden {
+            let mut below = repeater(&mut doc, true);
+            below.visible = false;
+            if in_symbol {
+                let art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(below)]));
+                doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Hidden copies".into(), art });
+                below = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Hidden copies".into(), xf: Affine::IDENTITY });
+            }
+            doc.insert(Some(layer), usize::MAX, below).unwrap();
+        }
+        let shown = repeater(&mut doc, true);
+        doc.insert(Some(layer), usize::MAX, shown).unwrap();
+        let options = LegacyAiOptions { hidden: hidden.map_or(HiddenObjects::Omit, |(to, _)| to), ..LegacyAiOptions::default() };
+        let out = vectorcraft_effects::with_repeater_allowance(limit, || export_legacy_ai(&doc, &options)).unwrap();
+        !out.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED)
+    };
+    // The smallest allowance with room for one Repeater.
+    let (mut short, mut room) = (0, 1 << 14);
+    assert!(!kept(None, short) && kept(None, room));
+    while room - short > 1 {
+        let middle = usize::midpoint(short, room);
+        *(if kept(None, middle) { &mut room } else { &mut short }) = middle;
+    }
+    for in_symbol in [false, true] {
+        assert!(kept(Some((HiddenObjects::Omit, in_symbol)), room), "the hidden Repeater is left out, in a symbol: {in_symbol}");
+        assert!(!kept(Some((HiddenObjects::Layer, in_symbol)), room), "the file holds both, in a symbol: {in_symbol}");
+    }
+}
+
+/// A live effect in a symbol's art is written applied, as the instance shows it, also when the art's
+/// own root is hidden, which instances do not follow.
+#[test]
+fn an_effect_in_a_symbols_art_is_written_applied() {
+    for visible in [true, false] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut art = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), Paint::None);
+        art.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 40})));
+        art.visible = visible;
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Moved".into(), art: Arc::new(art) });
+        let shown = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Moved".into(), xf: Affine::IDENTITY });
+        doc.insert(doc.default_layer(), 0, shown).unwrap();
+        let back = crate::import(&write(&doc).bytes).unwrap().document;
+        assert_eq!(red_columns(&back), Some((60, 119)), "visible root: {visible}");
+    }
+}
+
+/// An effect still on a layer or symbol instance does not take in the art of the template layer in it,
+/// and neither does a compound shape that holds the instance.
+#[test]
+fn an_effect_leaves_the_template_layer_in_its_object_in_place() {
+    for (in_symbol, compound) in [(false, false), (true, false), (true, true)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let square = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), Paint::None);
+        let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(2));
+        if let NodeKind::Layer { template, children, .. } = &mut sketch.kind {
+            (*template, *children) = (true, vec![Arc::new(square)]);
+        }
+        let moved = effect("distort.transform", serde_json::json!({"moveH": 40}));
+        if in_symbol {
+            let art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(sketch)]));
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Sketched".into(), art });
+            let mut shown = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Sketched".into(), xf: Affine::IDENTITY });
+            shown.appearance.effects.push(moved);
+            if compound {
+                shown = Node::group(doc.alloc_id(), vec![Arc::new(shown)]);
+                shown.extras_mut().compound_shape = true;
+                // An effect beside the instance, so that the document is baked.
+                let mut other = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0)), red(), Paint::None);
+                other.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 9})));
+                doc.insert(doc.default_layer(), 0, other).unwrap();
+            }
+            doc.insert(doc.default_layer(), 0, shown).unwrap();
+        } else {
+            doc.insert(doc.default_layer(), 0, sketch).unwrap();
+            Arc::make_mut(&mut doc.layers[0]).appearance.effects.push(moved);
+        }
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        assert_eq!(red_columns(&crate::import(&out.bytes).unwrap().document), Some((20, 79)), "in a symbol: {in_symbol}, compound: {compound}");
+    }
+}
+
+/// A layer with Crop Marks is still written as a layer, which holds its art and the marks.
+#[test]
+fn a_layer_with_crop_marks_stays_a_layer() {
+    let mut doc = Document::new(200.0, 100.0);
+    let square = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), Paint::None);
+    doc.insert(doc.default_layer(), 0, square).unwrap();
+    let layer = Arc::make_mut(&mut doc.layers[0]);
+    layer.name = Some("Cut".into());
+    layer.appearance.effects.push(effect("cropMarks", serde_json::json!({})));
+    let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+    let back = crate::import(&out.bytes).unwrap().document;
+    assert_eq!(back.layers.iter().map(|l| l.name.clone().unwrap_or_default()).collect::<Vec<_>>(), ["Cut"]);
+    assert_eq!(red_columns(&back), Some((20, 79)), "the layer's art");
+    let mut paths = 0;
+    back.walk(|n| paths += usize::from(n.path_data().is_some()));
+    assert!(paths > 1, "the marks beside the square");
+}
+
+/// A symbol instance that the file leaves out, beside art whose effect is applied, is not reported as
+/// written as its art. One that goes to a hidden layer is.
+#[test]
+fn a_live_object_is_reported_only_when_the_file_holds_it() {
+    let mut doc = Document::new(200.0, 100.0);
+    let mut square = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), Paint::None);
+    let mark = square.clone();
+    square.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 40})));
+    doc.insert(doc.default_layer(), 0, square).unwrap();
+    doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+    let mut shown = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+    shown.visible = false;
+    doc.insert(doc.default_layer(), 0, shown).unwrap();
+    for (hidden, reported) in [(HiddenObjects::Omit, false), (HiddenObjects::Layer, true)] {
+        let out = export_legacy_ai(&doc, &LegacyAiOptions { hidden, ..LegacyAiOptions::default() }).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == LIVE), reported, "{hidden:?}: {:?}", out.warnings);
+    }
 }
 
 /// A foreign legacy file is checked against its printed page. Both process and spot

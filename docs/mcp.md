@@ -13026,9 +13026,9 @@ says so. The limit also counts the distorted Repeaters in a group, layer or live
 in a compound shape or in a group or layer with a Pathfinder effect. When they do not fit, that group, layer or live
 object is written without that effect too, and a compound shape as a group of its objects. Fills and strokes of the
 group, layer or compound shape itself then paint its objects without the effect. The distorted Repeaters in the art of a
-symbol instance count as well when the instance has a geometry effect of its own, and in PDF, print, SVG, EPS, DXF, EMF
-and WMF output also when a compound shape or a Pathfinder effect takes the instance in. An instance whose Repeaters do
-not fit is written as its symbol's art without its own geometry effects. When such an object or instance, or a Repeater
+symbol instance count as well when the instance has a geometry effect of its own, and in PDF, print, SVG, EPS, DXF, EMF,
+WMF and legacy `.ai` output also when a compound shape or a Pathfinder effect takes the instance in. An instance whose
+Repeaters do not fit is written as its symbol's art without its own geometry effects. When such an object or instance, or a Repeater
 in it, is at 0% opacity or is hidden and left out of the file, the Repeater does not count, unless a blend's steps can
 show it: in a blend of two or more keys, they can show a key that is hidden or at 0% opacity, and such an object in a
 group that is a key. A Repeater at 0% opacity that is in no such object or instance does count when the file includes
@@ -13036,10 +13036,9 @@ it. In a document whose raster effects are drawn before the file is written, hid
 ones. The limit does not count the Repeaters that an instance expands while it is in perspective, has a color adjustment
 of its own or has effects on its fill or stroke. It also does not count what is expanded only to find the shapes that the
 fill or stroke of a group or layer paints, or for a 3D or Vector Halftone effect, or Repeaters that are only in an
-opacity mask. Print as Bitmap draws each Repeater with its distortion and effects, so it gives no such warning. A legacy
-`.ai` file (`aiVersion`) holds each
-distorted Repeater that it includes undistorted, and other files hold those in the art of linked placed documents that
-way, with the same warning. Outside placed documents, the art of an EPS file keeps the distortion, as an image when
+opacity mask. Print as Bitmap draws each Repeater with its distortion and effects, so it gives no such warning. A file
+holds each distorted Repeater in the art of a linked placed document undistorted, with the same warning. Outside placed
+documents, the art of an EPS file keeps the distortion, as an image when
 the Repeater does not fit. Print as Bitmap and flattened transparency draw such a Repeater. The exception is a Repeater
 in color separations with `colorizer: "backdropContent"`, or one whose repeated art holds such a Repeater or a symbol
 instance that the separations recolor. It is expanded before the transparency is flattened, so it is written without the

@@ -241,7 +241,6 @@ fn every_vector_export_warns_of_a_distorted_repeater_that_stays_live() {
     select(&mut s, &[boundary, art]);
     s.execute("object.repeater.make", &json!({ "distorted": true })).unwrap();
     // With each: how often the export warns when the Repeater fits in the allowance, and when not.
-    // The legacy .ai writer doesn't bake, so it writes every distorted Repeater undistorted.
     // Flattening for EPS draws a live one with its distortion; the editing data doesn't.
     let mut wrong = vec![];
     for (params, fits, live) in [
@@ -249,7 +248,7 @@ fn every_vector_export_warns_of_a_distorted_repeater_that_stays_live() {
         (json!({ "format": "pdf" }), 0, 1),
         (json!({ "format": "ai" }), 0, 1),
         (json!({ "format": "ai", "pdfCompatible": false }), 0, 1),
-        (json!({ "format": "ai", "aiVersion": "7" }), 1, 1),
+        (json!({ "format": "ai", "aiVersion": "7" }), 0, 1),
         (json!({ "format": "eps" }), 0, 0),
         (json!({ "format": "eps", "editableEps": true }), 0, 1),
         (json!({ "format": "dxf" }), 0, 1),
@@ -384,8 +383,10 @@ fn exports_warn_of_a_live_distorted_repeater_only_where_they_write_it() {
         ("a pattern in colored copies", repeater(tiled.clone(), false, BackdropMode::BackdropContent), "pdf", false, false),
         ("a pattern in copies", repeater(tiled.clone(), false, BackdropMode::None), "svg", false, true),
         ("a pattern in copies", repeater(tiled, false, BackdropMode::None), "pdf", false, true),
-        // A legacy .ai file holds symbols as their art, 8 levels deep.
-        ("a chain of symbols", grid(shows("Link 0")), "ai7", false, false),
+        // A legacy .ai file holds the art of symbols with a distorted Repeater at any depth.
+        ("a symbol", grid(shows("Copies")), "ai7", true, false),
+        ("a chain of symbols", grid(shows("Link 0")), "ai7", true, false),
+        ("a chain of symbols", grid(shows("Link 0")), "ai7", false, true),
         ("the end of a chain of symbols", grid(shows("Link 8")), "ai7", false, true),
         // The writers that place a symbol's art still find the Repeater in it, through other symbols too.
         ("a symbol in a symbol", grid(shows("Link 9")), "svg", false, true),
