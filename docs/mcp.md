@@ -11635,7 +11635,7 @@ model. Colors that no row holds, such as preserved White and Black, and excluded
 {"name":"run_command","arguments":{"command":"recolor.apply","params":{"map":{"#ff0000":"#ff0000","#0000ff":"#0000ff"},"globalAdjust":{"saturation":-40,"temperature":25}}}}
 ```
 
-`recolor.pickTheme {picks, colors?}` is the dialog's Color Theme Picker: it returns the color palette of the art picked
+`recolor.pickTheme {picks, colors?, hideTemplates?}` is the dialog's Color Theme Picker: it returns the color palette of the art picked
 as `colors` (keys, the most used first), `objects` (how many objects it read), and `clipWorkLimited` (whether
 clipping visibility checks left artwork out for lack of work budget), and changes nothing. Each pick is
 `{at: [x, y]}`, a click that reads the object a Selection tool click there takes with everything inside it, or
@@ -11652,7 +11652,11 @@ elements, including bounding-box rejection and filled geometry. Artwork whose vi
 that limit is left out; `clipWorkLimited` is true and the dialog reports that the theme is incomplete.
 The pixels read inside clip groups are tested against at most
 4,000,000 clipping-path elements in all; the picks of an image inside clip groups that would pass that are left out. Hidden or fully transparent objects and fill or stroke items are left out, and locked
-objects are read. As VectorCraft's own rule, each object read weighs the same, shared among its colors (an image's
+objects are read. Template layers are read unless `hideTemplates` is true (default false), which leaves them out, in
+pattern tiles, symbols and mask art too; the dialog passes true while View > Hide Template hides them. A template
+layer that is itself the whole art of a symbol or of an opacity mask is still read, as the canvas draws it. Measuring
+blends, envelopes and repeats without them makes at most 4,000,000 objects in all; past that, such an object is
+measured with them. As VectorCraft's own rule, each object read weighs the same, shared among its colors (an image's
 among its pixels; the vector art a symbol instance places counts as one object, and each image it places counts on
 its own), and similar colors merge (k-means in Lab) into at most `colors` (1 to 64, default 5), each shown by its
 most used color in its own model. Picks that touch no art return no colors. In the Recolor Artwork dialog the picks are the `themePicks` field: the rows that aren't
