@@ -749,7 +749,7 @@ impl Writer<'_> {
         let freeform = g.gradient.kind == GradientKind::Freeform;
         // The box the paint covers: the painted box, and a stroke's outline, which reaches past it
         // with an outside stroke's outer band, miters, caps and arrowheads.
-        let cover = Some(b.union(area.abs())).filter(|r| r.is_finite()).unwrap_or(b);
+        let mut cover = Some(b.union(area.abs())).filter(|r| r.is_finite()).unwrap_or(b);
         let conic = g.gradient.kind == GradientKind::Conic;
         let opaque = g.gradient.stops.iter().all(|s| s.opacity >= 1.0);
         let wedges = conic && !g.draws_as_pixels(fill) && opaque;
@@ -764,7 +764,9 @@ impl Writer<'_> {
             None
         } else {
             let (rgba, cols, rows): (Vec<u8>, u16, u16) = if freeform {
-                freeform_pixels(g, b, cover)
+                let (rgba, cols, rows, covered) = freeform_pixels(g, b, cover);
+                cover = covered;
+                (rgba, cols, rows)
             } else {
                 let k = self.doc.raster_effects_ppi / 72.0;
                 let along = |len: f64| (len * k).ceil().clamp(1.0, MAX_GRADIENT_PX) as u16;
@@ -1228,19 +1230,30 @@ const MAX_GRADIENT_PX: f64 = 4096.0;
 /// Most pixels along a side of a freeform gradient's image.
 const MAX_FREEFORM_PX: f64 = 1024.0;
 
-/// The straight RGBA pixels of freeform gradient `g`, placed on the painted box `b`, over `cover`,
-/// with their columns and rows. Each pixel is the size of a cell of the grid the canvas samples on
-/// `b` at two pixels a point, or larger where `cover` would take more than [`MAX_FREEFORM_PX`] a
-/// side. Past `b` the edge cells run on, as the canvas pads them.
-fn freeform_pixels(g: &GradientPaint, b: Rect, cover: Rect) -> (Vec<u8>, u16, u16) {
+/// The straight RGBA pixels of freeform gradient `g`, placed on the painted box `b`, over `cover`
+/// (which holds `b`), with their columns and rows and the box they cover. The pixels are the cells
+/// of the grid the canvas samples on `b` at two pixels a point, and whole cells of that size past
+/// `b`, where the edge cells' colors run on as the canvas pads them: the box they cover can reach
+/// up to a cell past `cover` on each side. Along a side that would take more than
+/// [`MAX_FREEFORM_PX`], that many larger pixels cover `cover` itself.
+fn freeform_pixels(g: &GradientPaint, b: Rect, cover: Rect) -> (Vec<u8>, u16, u16, Rect) {
     use vectorcraft_color::freeform::{grid_size, spread_scale};
     let (cols, rows) = grid_size(b, 2.0 * b.width().max(b.height()));
     let (cell_w, cell_h) = (b.width() / f64::from(cols), b.height() / f64::from(rows));
     // The centers of the box's edge cells.
     let edge = b.inflate(-cell_w / 2.0, -cell_h / 2.0);
-    // A whole number of cells stays that number when the division rounds up.
-    let along = |len: f64, cell: f64| (len / cell - 1e-6).ceil().clamp(1.0, MAX_FREEFORM_PX) as u16;
-    let (cols, rows) = (along(cover.width(), cell_w), along(cover.height(), cell_h));
+    // The pixels along a side and where they start and end: `cells` of `cell` from `lo` to `hi`,
+    // and those that reach `from` before and `to` after them. A whole number of cells stays that
+    // number when the division rounds up.
+    let along = |cells: u16, cell: f64, (lo, hi): (f64, f64), (from, to): (f64, f64)| {
+        let past = |len: f64| (len / cell - 1e-6).ceil().max(0.0);
+        let (before, after) = (past(lo - from), past(to - hi));
+        let n = before + f64::from(cells) + after;
+        if n > MAX_FREEFORM_PX { (MAX_FREEFORM_PX as u16, from, to) } else { (n as u16, lo - before * cell, hi + after * cell) }
+    };
+    let (cols, x0, x1) = along(cols, cell_w, (b.x0, b.x1), (cover.x0, cover.x1));
+    let (rows, y0, y1) = along(rows, cell_h, (b.y0, b.y1), (cover.y0, cover.y1));
+    let cover = Rect::new(x0, y0, x1, y1);
     let (w, h) = (cover.width() / f64::from(cols), cover.height() / f64::from(rows));
     let field = g.freeform_on(b).model_field(spread_scale(b));
     let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -1253,7 +1266,7 @@ fn freeform_pixels(g: &GradientPaint, b: Rect, cover: Rect) -> (Vec<u8>, u16, u1
             rgba.extend([q(red), q(green), q(blue), q(a)]);
         }
     }
-    (rgba, cols, rows)
+    (rgba, cols, rows, cover)
 }
 
 /// Wedges a conic gradient with opaque stops is written as: one a degree.
@@ -1532,19 +1545,39 @@ mod freeform_pixel_tests {
     fn a_larger_cover_adds_cells_of_the_edge_colors() {
         let g = GradientPaint::new(vectorcraft_color::Gradient { kind: GradientKind::Freeform, ..Default::default() });
         let b = Rect::new(0.0, 0.0, 100.0, 50.0);
-        let (own, cols, rows) = freeform_pixels(&g, b, b);
+        let (own, cols, rows, covered) = freeform_pixels(&g, b, b);
+        assert_eq!((cols, rows, covered), (64, 32, b));
         assert_eq!((cols, rows), vectorcraft_color::freeform::grid_size(b, 200.0));
         // Twice as wide, to the right: each row is the box's row, then its last pixel repeated.
-        let (wide, wide_cols, wide_rows) = freeform_pixels(&g, b, Rect::new(0.0, 0.0, 200.0, 50.0));
-        assert_eq!((wide_cols, wide_rows), (cols * 2, rows));
-        let row = usize::from(cols) * 4;
+        let double = Rect::new(0.0, 0.0, 200.0, 50.0);
+        let (wide, wide_cols, wide_rows, covered) = freeform_pixels(&g, b, double);
+        assert_eq!((wide_cols, wide_rows, covered), (128, 32, double));
+        let row = 64 * 4;
+        assert_eq!((own.len(), wide.len()), (32 * row, 32 * row * 2));
         for (own, wide) in own.chunks(row).zip(wide.chunks(row * 2)) {
             let (inside, past) = wide.split_at(row);
             assert_eq!(inside, own);
-            assert!(past.chunks(4).all(|pixel| own.ends_with(pixel)), "{past:?} past {own:?}");
+            assert_eq!(past, own[row - 4..].repeat(64));
         }
-        let (_, capped, _) = freeform_pixels(&g, b, Rect::new(0.0, 0.0, 1e6, 50.0));
-        assert_eq!(f64::from(capped), MAX_FREEFORM_PX);
+        let (_, capped, _, covered) = freeform_pixels(&g, b, Rect::new(0.0, 0.0, 1e6, 50.0));
+        assert_eq!((f64::from(capped), covered), (MAX_FREEFORM_PX, Rect::new(0.0, 0.0, 1e6, 50.0)));
+    }
+
+    /// A cover that reaches a fraction of a cell past the box takes whole cells there, so the
+    /// pixels inside the box are the ones the box has on its own.
+    #[test]
+    fn a_cover_past_the_box_by_part_of_a_cell_keeps_the_boxs_pixels() {
+        let g = GradientPaint::new(vectorcraft_color::Gradient { kind: GradientKind::Freeform, ..Default::default() });
+        // 64 × 32 cells of 1.5625 points.
+        let b = Rect::new(0.0, 0.0, 100.0, 50.0);
+        let (own, ..) = freeform_pixels(&g, b, b);
+        // 1.28 cells to the left, 0.64 above and 0.32 to the right.
+        let (rgba, cols, rows, covered) = freeform_pixels(&g, b, Rect::new(-2.0, -1.0, 100.5, 50.0));
+        assert_eq!((cols, rows), (2 + 64 + 1, 1 + 32));
+        assert_eq!(covered, Rect::new(-3.125, -1.5625, 101.5625, 50.0));
+        let (row, wide_row) = (64 * 4, 67 * 4);
+        let inside: Vec<u8> = rgba.chunks(wide_row).skip(1).flat_map(|r| r[2 * 4..2 * 4 + row].to_vec()).collect();
+        assert_eq!(inside, own);
     }
 }
 
