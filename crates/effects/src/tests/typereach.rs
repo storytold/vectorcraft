@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect, Shape, shapes};
 use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
 use vectorcraft_doc::{
     Appearance, CharStyle, Document, LineJoin, Node, NodeId, NodeKind, PerspectiveAttachment, RepeatKind, RepeatSpec, Symbol, TextKind, TextObject,
 };
@@ -213,7 +214,7 @@ fn the_reach_of_type_holds_an_underline_below_its_lines() {
 
 /// Type clips by its glyphs without their bars, so an underline below its lines counts for a clip
 /// group only when a stroke of its characters or of the type paints the bar over the clipped art. The
-/// type in a clipping group paints nothing.
+/// type in a clipping group, repeat, blend or intertwined object paints nothing.
 #[test]
 fn a_clipping_types_underline_counts_only_where_a_stroke_paints_it() {
     let black = || Paint::solid(Color::BLACK);
@@ -233,12 +234,19 @@ fn a_clipping_types_underline_counts_only_where_a_stroke_paints_it() {
     let (laid, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), &beside);
     (beside.cached_bounds, beside.cached_ink) = (Some(laid.bounds), Some((laid.bounds, ink)));
     let grouped = Node::group(NodeId(5), vec![Arc::new(characters.clone())]);
+    let shared = Arc::new(plain.clone());
+    let repeat = Node::new(NodeId(6), NodeKind::Repeat(RepeatSpec::grid(vec![shared.clone()], 10.0, 10.0)));
+    let blend = Node::new(NodeId(7), NodeKind::Blend { children: vec![shared.clone(), shared.clone()], spec: Box::default() });
+    let intertwined = Node::new(NodeId(8), NodeKind::Intertwine { children: vec![shared.clone(), shared] });
     let cases = [
         ("no stroke", plain, false),
         ("stroked characters", characters, true),
         ("a stroke of the type's own", own, true),
         ("stroked characters beside the underline", node(beside), false),
         ("a group of stroked type", grouped, false),
+        ("a repeat of type", repeat, false),
+        ("a blend of type", blend, false),
+        ("intertwined type", intertwined, false),
     ];
     for (which, clip, counts) in cases {
         let text = Arc::new(clip);
@@ -253,6 +261,45 @@ fn a_clipping_types_underline_counts_only_where_a_stroke_paints_it() {
             // The strokes reach half a point.
             assert!(if counts { reach > 2.0 } else { reach < 1.0 }, "{what} by {which}: {reach}");
         }
+    }
+}
+
+/// An envelope bends clipping type as its glyphs and bars together, so the unpainted underline of
+/// the clipping path in it counts, in a symbol instance too, though the same symbol measured outside
+/// an envelope leaves the bar out. An envelope that is the clipping path keeps its bars, as the box
+/// of its contents places its shape.
+#[test]
+fn an_unpainted_underline_of_clipping_type_counts_in_an_envelope() {
+    let style = CharStyle { underline: true, baseline_shift: -80.0, ..Default::default() };
+    let text = Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(barred("nnn", style).0))));
+    let envelope = |content: Arc<Node>| {
+        Node::new(
+            NodeId(9),
+            NodeKind::Envelope {
+                content: vec![content],
+                kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(Affine::IDENTITY),
+                options: EnvelopeOptions::default(),
+                fidelity: 50.0,
+                editing: false,
+            },
+        )
+    };
+    let mut d = Document::new(400.0, 400.0);
+    let group = clip_group(vec![text.clone(), square()]);
+    d.symbols.push(Symbol { dynamic: false, name: "Clipped".into(), art: Arc::new(group.clone()) });
+    let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: Affine::IDENTITY });
+    let symbols = d.symbol_boxes();
+    for (what, n) in [("a clip group", group), ("a symbol instance", instance)] {
+        let flat = type_reach_within(&symbols, &n);
+        assert!(flat < 1.0, "{what}: {flat}");
+        let bent = type_reach_within(&symbols, &envelope(Arc::new(n)));
+        assert!(bent > 2.0, "{what} in an envelope: {bent}");
+    }
+    let bent = envelope(text);
+    let repeat = Node::new(NodeId(6), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(bent.clone())], 10.0, 10.0)));
+    for (what, clip) in [("an envelope", bent), ("a repeat of an envelope", repeat)] {
+        assert!(matches!(clipping_type(&clip), std::borrow::Cow::Borrowed(_)), "{what} keeps its bars");
     }
 }
 

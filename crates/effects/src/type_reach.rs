@@ -72,8 +72,9 @@ pub fn type_reach_past(symbols: &SymbolBoxes, n: &Node, projected: ProjectedBoun
 /// Clipping path `n` to measure for what the clip shows ([`type_reach_past`]). Type clips by its
 /// glyphs alone ([`crate::clip_outline`]), so of its underline and strikethrough bars only those
 /// that a stroke paints count, as strokes are not clipped ([`Node::clip_paint`]): every bar when the
-/// type has a stroke of its own, else those of the characters with one. The type in a clipping group
-/// or layer paints nothing, so none of its bars count. Any other clipping path as it is.
+/// type has a stroke of its own, else those of the characters with one. The type in a group, layer,
+/// blend, repeat or intertwined object that clips paints nothing, so none of its bars count. Any
+/// other clipping path as it is.
 pub fn clipping_type(n: &Node) -> Cow<'_, Node> {
     let own_stroke = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() && s.width > 0.0);
     match &n.kind {
@@ -83,7 +84,8 @@ pub fn clipping_type(n: &Node) -> Cow<'_, Node> {
     }
 }
 
-/// `n` without the underline and strikethrough bars of its type, that in groups and layers included.
+/// `n` without the underline and strikethrough bars of its type, that in groups, layers, blends,
+/// repeats and intertwined objects included. Envelopes and symbol instances keep theirs.
 pub fn without_bars(n: &Node) -> Cow<'_, Node> {
     bars_kept(n, |_| false)
 }
@@ -96,23 +98,20 @@ fn bars_kept(n: &Node, keep: fn(&TextRun) -> bool) -> Cow<'_, Node> {
     fn holds(n: &Node, keep: fn(&TextRun) -> bool) -> bool {
         match &n.kind {
             NodeKind::Text(t) => t.runs.iter().any(|r| dropped(r, keep)),
-            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().any(|c| holds(c, keep)),
-            _ => false,
+            // Its shape is placed by the box of its contents with their bars.
+            NodeKind::Envelope { .. } => false,
+            _ => n.children().is_some_and(|children| children.iter().any(|c| holds(c, keep))),
         }
     }
     fn drop_bars(n: &mut Node, keep: fn(&TextRun) -> bool) {
-        match &mut n.kind {
-            NodeKind::Text(t) => {
-                for r in t.runs.iter_mut().filter(|r| dropped(r, keep)) {
-                    (r.style.underline, r.style.strikethrough) = (false, false);
-                }
-                // The ink measured with every bar.
-                t.cached_ink = None;
+        if let NodeKind::Text(t) = &mut n.kind {
+            for r in t.runs.iter_mut().filter(|r| dropped(r, keep)) {
+                (r.style.underline, r.style.strikethrough) = (false, false);
             }
-            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
-                children.iter_mut().filter(|c| holds(c, keep)).for_each(|c| drop_bars(Arc::make_mut(c), keep));
-            }
-            _ => {}
+            // The ink measured with every bar.
+            t.cached_ink = None;
+        } else if let Some(children) = n.children_mut() {
+            children.iter_mut().filter(|c| holds(c, keep)).for_each(|c| drop_bars(Arc::make_mut(c), keep));
         }
     }
     if !holds(n, keep) {
@@ -191,7 +190,7 @@ fn reach_in_perspective(symbols: &SymbolBoxes, n: &Node, reach: f64) -> f64 {
 /// corners of its box up to √2 as far. The copies are laid out but not made. Every member of a clip
 /// group counts, as Outline view draws them past the clip.
 pub fn placed_type_reach(symbols: &SymbolBoxes, n: &Node, projected: ProjectedBounds) -> f64 {
-    placed_type_reach_inner(symbols, n, Counting { projected, paint: false, clips: false })
+    placed_type_reach_inner(symbols, n, Counting { projected, paint: false, clips: false, bent: false })
 }
 
 /// What [`placed_type_reach_inner`] counts.
@@ -203,10 +202,13 @@ struct Counting {
     paint: bool,
     /// Of a clip group, only the clipping path.
     clips: bool,
+    /// In an envelope, which bends clipping type as its glyphs and bars together
+    /// ([`crate::clipping_text_runs`]), so all of its bars count.
+    bent: bool,
 }
 
 fn placed_type_reach_inner(symbols: &SymbolBoxes, n: &Node, counting: Counting) -> f64 {
-    let Counting { projected, paint: count_paint, clips } = counting;
+    let Counting { projected, paint: count_paint, clips, bent } = counting;
     let members = |nodes: &[Arc<Node>]| nodes.iter().map(|c| placed_type_reach_inner(symbols, c, counting)).fold(0.0, f64::max);
     match &n.kind {
         NodeKind::Text(t) => {
@@ -236,11 +238,13 @@ fn placed_type_reach_inner(symbols: &SymbolBoxes, n: &Node, counting: Counting) 
         }
         NodeKind::SymbolInstance { symbol, xf } => {
             let measure = || symbols.measure_art(symbol, |art| placed_type_reach_inner(symbols, art, counting));
-            let key = match (count_paint, clips) {
-                (false, false) => "type reach",
-                (true, false) => "type paint reach",
-                (false, true) => "clipped type reach",
-                (true, true) => "clipped type paint reach",
+            let key = match (count_paint, clips, bent) {
+                (false, false, _) => "type reach",
+                (true, false, _) => "type paint reach",
+                (false, true, false) => "clipped type reach",
+                (true, true, false) => "clipped type paint reach",
+                (false, true, true) => "bent clipped type reach",
+                (true, true, true) => "bent clipped type paint reach",
             };
             let reach = symbols.measured_width(key, symbol, measure).unwrap_or(0.0);
             let overrides = &n.extras().symbol_overrides;
@@ -274,9 +278,14 @@ fn placed_type_reach_inner(symbols: &SymbolBoxes, n: &Node, counting: Counting) 
             let reach = members(children).max(blend_type_reach(n, clips));
             if spec.orientation == BlendOrientation::AlignToPath { reach * std::f64::consts::SQRT_2 } else { reach }
         }
-        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if clips => {
-            children.first().map_or(0.0, |c| placed_type_reach_inner(symbols, &clipping_type(c), counting))
+        NodeKind::Envelope { content, .. } => {
+            let counting = Counting { bent: true, ..counting };
+            content.iter().map(|c| placed_type_reach_inner(symbols, c, counting)).fold(0.0, f64::max)
         }
+        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if clips => children.first().map_or(0.0, |c| {
+            let clip = if bent { Cow::Borrowed(&**c) } else { clipping_type(c) };
+            placed_type_reach_inner(symbols, &clip, counting)
+        }),
         _ => members(counted_children(n, clips)),
     }
 }
@@ -289,7 +298,7 @@ fn placed_type_reach_inner(symbols: &SymbolBoxes, n: &Node, counting: Counting) 
 /// without clipping too: a clip group whose clipping path is off the page shows nothing on it.
 pub fn type_reach_within(symbols: &SymbolBoxes, n: &Node) -> f64 {
     let projected: ProjectedBounds = |symbols, n| crate::reshape(Some(symbols.document()), n, None)?.visual_bounds_with(symbols);
-    let placed = || placed_type_reach_inner(symbols, n, Counting { projected, paint: false, clips: true });
+    let placed = || placed_type_reach_inner(symbols, n, Counting { projected, paint: false, clips: true, bent: false });
     let members = match &n.kind {
         NodeKind::Text(_) => return type_reach_past(symbols, n, projected),
         NodeKind::SymbolInstance { .. } => return placed(),
