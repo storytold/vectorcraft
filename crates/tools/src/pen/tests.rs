@@ -341,6 +341,27 @@ fn a_turned_intertwine_tier_uncovers_an_end() {
     }
 }
 
+/// Alt over a selected clip group converts an anchor or a segment only where the clipping mask shows
+/// it, so the cursor does not offer the corner and the edge that the mask hides.
+#[test]
+fn alt_converts_nothing_a_clipping_mask_hides() {
+    let (d, g, _, _) = doc_with_masked_square();
+    let mut s = Selection::default();
+    s.add(g);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let outline = ToolContext { outline: true, ..c };
+    let alt = Mods { alt: true, ..Mods::default() };
+    // The hidden corner and edge of the art, then those of the clipping path.
+    for (x, y, cursor) in
+        [(350.0, 350.0, Cursor::Pen), (350.0, 450.0, Cursor::Pen), (400.0, 400.0, Cursor::AnchorPoint), (400.0, 450.0, Cursor::ReshapeSegment)]
+    {
+        assert_eq!(alt_converts(&c, Point::new(x, y), alt), cursor != Cursor::Pen, "at ({x}, {y})");
+        assert_eq!(PenTool::default().cursor(&c, Point::new(x, y), alt), cursor, "at ({x}, {y})");
+        assert!(alt_converts(&outline, Point::new(x, y), alt), "Outline view, at ({x}, {y})");
+    }
+}
+
 /// The clipping path of a group is not joined, selected or not: the join would remove it.
 #[test]
 fn a_join_leaves_a_clipping_path() {

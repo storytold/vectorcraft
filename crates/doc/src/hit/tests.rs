@@ -6836,8 +6836,12 @@ fn ancestor_clip_lines_keep_only_common_visible_portions() {
     assert_eq!(visible.len(), 1);
     assert!(visible[0].start().distance(Point::new(20.0, 50.0)) < 1e-6);
     assert!(visible[0].end().distance(Point::new(50.0, 50.0)) < 1e-6, "the triangular mask cuts inside its bounds");
+    let ranges = clips.shown_ranges(&across);
+    let [(from, to)] = ranges[..] else { panic!("one range: {ranges:?}") };
+    assert!((from - 40.0 / 140.0).abs() < 1e-6 && (to - 70.0 / 140.0).abs() < 1e-6, "where the piece is on the line: {ranges:?}");
     assert!(clips.clip_segment(line((60.0, 60.0), (80.0, 80.0))).is_empty());
     let inside = line((25.0, 10.0), (40.0, 20.0));
+    assert_eq!(clips.shown_ranges(&inside), [WHOLE_SEGMENT]);
     assert_eq!(clips.clip_segment(inside), [inside], "a line that shows whole is unchanged");
     let mut empty = Node::group(NodeId(2), vec![]);
     empty.extras_mut().clip_intersect = true;

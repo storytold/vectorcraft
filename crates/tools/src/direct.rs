@@ -75,11 +75,11 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
-use craft_geom::{Affine, Anchor, BezPath, PathData, PathSeg, Point, Rect, Shape, Vec2};
+use craft_geom::{Affine, Anchor, BezPath, CubicBez, ParamCurve, PathData, PathSeg, Point, Rect, Shape, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{
-    AncestorClips, Hit, HitKind, compound_part_hit, drawn_transform, hit_test, selected_hidden_at, symbol_part_at, symbol_part_outline_in_view,
-    walk_drawn,
+    AncestorClips, Hit, HitKind, WHOLE_SEGMENT, compound_part_hit, drawn_transform, hit_test, selected_hidden_at, symbol_part_at,
+    symbol_part_outline_in_view, walk_drawn,
 };
 use vectorcraft_doc::{AnchorRef, Node, NodeId, NodeKind, Selection, symbol_overrides};
 
@@ -792,8 +792,8 @@ fn anchor_owners(cx: &ToolContext, f: impl Fn(&Node) -> bool) -> Vec<NodeId> {
 /// mode only the masks inside the isolated container count, and in Outline view none do.
 ///
 /// One value serves one query: objects behind the same masks share them, prepared once.
-struct Masks<'a, 'd> {
-    cx: &'a ToolContext<'d>,
+pub(crate) struct Masks<'a, 'd> {
+    pub(crate) cx: &'a ToolContext<'d>,
     /// No mask counts, so every point shows.
     lifted: bool,
     /// By the innermost clipping container that counts, and whether the object is in its clipping
@@ -802,12 +802,12 @@ struct Masks<'a, 'd> {
 }
 
 impl<'a, 'd> Masks<'a, 'd> {
-    fn new(cx: &'a ToolContext<'d>) -> Self {
+    pub(crate) fn new(cx: &'a ToolContext<'d>) -> Self {
         Self { cx, lifted: false, prepared: RefCell::default() }
     }
 
     /// The masks that count for object `id`, or `None` when none does.
-    fn around(&self, id: NodeId) -> Option<Rc<AncestorClips>> {
+    pub(crate) fn around(&self, id: NodeId) -> Option<Rc<AncestorClips>> {
         if self.lifted {
             return None;
         }
@@ -832,9 +832,20 @@ impl<'a, 'd> Masks<'a, 'd> {
 
     /// Whether a press may take a point of object `id`, given where it is drawn. The masks are looked
     /// up for the first point asked about.
-    fn show(&self, id: NodeId) -> impl Fn(Point) -> bool {
+    pub(crate) fn show(&self, id: NodeId) -> impl Fn(Point) -> bool {
         let masks = OnceCell::new();
         move |a| masks.get_or_init(|| self.around(id)).as_ref().is_none_or(|masks| masks.contains_inclusive(a))
+    }
+
+    /// The segment of `path`, the drawn path of object `id`, whose shown part comes nearest to `p`,
+    /// within `tol`, and the nearest point's place on it: (subpath, segment, t). Of segments at the
+    /// same distance, the first one wins.
+    pub(crate) fn nearest_segment(&self, id: NodeId, path: &PathData, p: Point, tol: f64) -> Option<(usize, usize, f64)> {
+        let (si, seg, t, ..) = path.nearest(p).filter(|(.., d)| *d <= tol)?;
+        let Some(masks) = self.around(id) else { return Some((si, seg, t)) };
+        let segments = path.subpaths.iter().enumerate().flat_map(|(si, sp)| (0..sp.segment_count()).map(move |seg| (si, seg, sp.segment(seg))));
+        let shown = segments.filter_map(|(si, seg, c)| nearest_shown(Some(&masks), c, p, tol).map(|(t, d)| (si, seg, t, d)));
+        shown.min_by(|a, b| a.3.total_cmp(&b.3)).map(|(si, seg, t, _)| (si, seg, t))
     }
 }
 
@@ -1072,18 +1083,22 @@ fn nearest_anchor(masks: &Masks, id: NodeId, pd: &PathData, p: Point, tol: f64) 
         .min_by(|x, y| x.2.distance(p).total_cmp(&y.2.distance(p)).then_with(|| unpicked(x.0, x.1).cmp(&unpicked(y.0, y.1))))
 }
 
-/// The segment of `path` whose part inside `masks` comes nearest to `p`, within `tol`: (subpath,
-/// segment). Of segments at the same distance, the first one wins.
-fn nearest_shown_segment(path: &PathData, masks: &AncestorClips, p: Point, tol: f64) -> Option<(usize, usize)> {
+/// The point nearest to `p`, within `tol`, of the parts of segment `c` that `masks` show: (its place
+/// on the segment, its distance from `p`). With no masks, of the whole segment.
+pub(crate) fn nearest_shown(masks: Option<&AncestorClips>, c: CubicBez, p: Point, tol: f64) -> Option<(f64, f64)> {
     use craft_geom::kurbo::ParamCurveNearest;
-    let segments = path.subpaths.iter().enumerate().flat_map(|(si, sp)| (0..sp.segment_count()).map(move |seg| (si, seg, sp.segment(seg))));
-    segments
-        .flat_map(|(si, seg, c)| {
-            masks.clip_segment(PathSeg::Cubic(c)).into_iter().map(move |part| (si, seg, part.nearest(p, 1e-6).distance_sq.sqrt()))
-        })
-        .filter(|(.., d)| *d <= tol)
-        .min_by(|a, b| a.2.total_cmp(&b.2))
-        .map(|(si, seg, _)| (si, seg))
+    let near = c.nearest(p, 1e-6);
+    let whole = Some((near.t, near.distance_sq.sqrt())).filter(|(_, d)| *d <= tol)?;
+    let Some(masks) = masks else { return Some(whole) };
+    let of_part = |(from, to): (f64, f64)| {
+        if (from, to) == WHOLE_SEGMENT {
+            return whole;
+        }
+        let near = c.subsegment(from..to).nearest(p, 1e-6);
+        (from + near.t * (to - from), near.distance_sq.sqrt())
+    };
+    let parts = masks.shown_ranges(&PathSeg::Cubic(c)).into_iter().map(of_part);
+    parts.filter(|(_, d)| *d <= tol).min_by(|a, b| a.1.total_cmp(&b.1))
 }
 
 /// `select.typePath` for `id` in `mode` (set, add or toggle).
@@ -1097,13 +1112,7 @@ fn hit_frame_edge(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, Vec<A
     let masks = Masks::new(cx);
     anchor_owners(cx, is_area_type).into_iter().find_map(|id| {
         let frame = drawn_editable_path(cx, id)?;
-        let (mut si, mut seg, .., d) = frame.nearest(p)?;
-        if d > tol {
-            return None;
-        }
-        if let Some(masks) = masks.around(id) {
-            (si, seg) = nearest_shown_segment(&frame, &masks, p, tol)?;
-        }
+        let (si, seg, _) = masks.nearest_segment(id, &frame, p, tol)?;
         let n = frame.subpaths.get(si)?.anchors.len();
         (n > 0).then(|| (id, vec![(si, seg % n), (si, (seg + 1) % n)]))
     })
@@ -1198,10 +1207,7 @@ fn yields_to_point(cx: &ToolContext, p: Point, widget: Point) -> bool {
 /// handle ends, so an end with one of those anchors that [`hit_anchor`] picks no farther from
 /// `p` is left to the anchor; a press nearer to the end than to that anchor still takes the end.
 pub(crate) fn hit_handle(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize, bool)> {
-    let (handle, d) = nearest_handle_end(cx, p, tol)?;
-    let masks = Masks::new(cx);
-    let shown = |id, a| masks.show(id)(a);
-    (!selected_anchor_within(cx, p, d, picked_anchor_owners(cx), shown)).then_some(handle)
+    hit_handle_over(cx, p, tol, || picked_anchor_owners(cx))
 }
 
 /// The objects whose anchors [`hit_anchor`] picks, topmost first: the editable paths, area type
@@ -1212,15 +1218,9 @@ fn picked_anchor_owners(cx: &ToolContext) -> Vec<NodeId> {
 
 /// [`hit_handle`] for a tool whose anchor hit takes the anchors of the objects `owners` lists:
 /// only the anchors of those among the selected objects (members of a selected group included)
-/// leave a handle end to the anchor. `owners` runs only when a handle end is within reach.
+/// leave a handle end to the anchor, and only where no clipping mask hides them ([`Masks`]).
+/// `owners` runs only when a handle end is within reach.
 pub(crate) fn hit_handle_over(cx: &ToolContext, p: Point, tol: f64, owners: impl FnOnce() -> Vec<NodeId>) -> Option<(NodeId, usize, usize, bool)> {
-    let (handle, d) = nearest_handle_end(cx, p, tol)?;
-    (!selected_anchor_within(cx, p, d, owners(), |_, _| true)).then_some(handle)
-}
-
-/// The end of a shown direction handle nearest to `p` within `tol`, and nearer to it than the
-/// handle's anchor, with its distance from `p`.
-fn nearest_handle_end(cx: &ToolContext, p: Point, tol: f64) -> Option<((NodeId, usize, usize, bool), f64)> {
     let mut best: Option<((NodeId, usize, usize, bool), f64)> = None;
     for (id, si, ai, a) in handle_anchors(cx) {
         for (out, has, h) in [(true, a.has_out(), a.h_out), (false, a.has_in(), a.h_in)] {
@@ -1230,17 +1230,19 @@ fn nearest_handle_end(cx: &ToolContext, p: Point, tol: f64) -> Option<((NodeId, 
             }
         }
     }
-    best
+    let (handle, d) = best?;
+    (!selected_anchor_within(cx, p, d, owners())).then_some(handle)
 }
 
 /// Whether an anchor of one of `owners` that is selected (a member of a selected group included)
-/// and that `shown` accepts lies no farther than `d` from `p`.
-fn selected_anchor_within(cx: &ToolContext, p: Point, d: f64, owners: Vec<NodeId>, shown: impl Fn(NodeId, Point) -> bool) -> bool {
+/// and that no clipping mask hides lies no farther than `d` from `p`.
+fn selected_anchor_within(cx: &ToolContext, p: Point, d: f64, owners: Vec<NodeId>) -> bool {
     let selected = in_selection_all(cx);
-    owners
-        .into_iter()
-        .filter(|id| selected.contains(id))
-        .any(|id| drawn_editable_path(cx, id).is_some_and(|pd| pd.anchors().any(|(.., a)| a.p.distance(p) <= d && shown(id, a.p))))
+    let masks = Masks::new(cx);
+    owners.into_iter().filter(|id| selected.contains(id)).any(|id| {
+        let shows = masks.show(id);
+        drawn_editable_path(cx, id).is_some_and(|pd| pd.anchors().any(|(.., a)| a.p.distance(p) <= d && shows(a.p)))
+    })
 }
 
 fn anchors_json(v: &[AnchorRef]) -> Value {

@@ -2687,6 +2687,9 @@ pub fn object_outline(doc: &Document, id: NodeId, opt: HitOptions) -> bool {
     opt.outline || !opt.ignore_layer_preview && doc.node(id).is_some_and(|n| below_preview_off(doc, n, opt.scope))
 }
 
+/// The range of a segment's parameter from its start to its end ([`AncestorClips::shown_ranges`]).
+pub const WHOLE_SEGMENT: (f64, f64) = (0.0, 1.0);
+
 /// Clipping ancestors prepared once for a query over several document-coordinate points.
 /// The clipping path itself is exempt from its parent's mask. Layer Preview and isolation
 /// follow the same outline rules as hit testing. An unknown id has no clipping ancestors.
@@ -2766,24 +2769,30 @@ impl AncestorClips {
     /// of a mask shows. A segment that shows whole comes back unchanged, and one that only touches a mask
     /// gives nothing.
     pub fn clip_segment(&self, seg: PathSeg) -> Vec<PathSeg> {
-        const WHOLE: (f64, f64) = (0.0, 1.0);
-        if self.0.is_empty() {
+        let shown = self.shown_ranges(&seg);
+        if shown == [WHOLE_SEGMENT] {
             return vec![seg];
+        }
+        shown.into_iter().map(|(from, to)| seg.subsegment(from..to)).collect()
+    }
+
+    /// The pieces of `seg` that [`Self::clip_segment`] gives, as ranges of the segment's parameter:
+    /// [`WHOLE_SEGMENT`] alone when all of it shows.
+    pub fn shown_ranges(&self, seg: &PathSeg) -> Vec<(f64, f64)> {
+        if self.0.is_empty() {
+            return vec![WHOLE_SEGMENT];
         }
         if !seg.is_finite() || self.0.iter().any(|clip| clip.parts.is_empty()) {
             return vec![];
         }
-        let mut shown = vec![WHOLE];
+        let mut shown = vec![WHOLE_SEGMENT];
         for part in self.0.iter().flat_map(|clip| &clip.parts) {
-            shown = overlaps(&shown, &part.visible_ranges(&seg));
+            shown = overlaps(&shown, &part.visible_ranges(seg));
             if shown.is_empty() {
-                return vec![];
+                break;
             }
         }
-        if shown == [WHOLE] {
-            return vec![seg];
-        }
-        shown.into_iter().map(|(from, to)| seg.subsegment(from..to)).collect()
+        shown
     }
 
     /// Whether an anchor is visible, including the effective boundaries of every mask.
