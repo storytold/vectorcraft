@@ -2189,6 +2189,55 @@ fn a_guide_stays_on_the_sublayer_named_like_the_root_background() {
     assert_eq!(d.ruler_guides().iter().map(|g| g.layer).collect::<Vec<_>>(), [Some(sublayer.id)]);
 }
 
+/// A guide saved without a layer, or with one the file doesn't hold, goes to the topmost of the
+/// file's layers when all of them are hidden, not to the visible one of the root's background.
+#[test]
+fn a_guide_without_a_layer_stays_off_the_root_background() {
+    for layer in ["", r#"layer="Gone""#] {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" style="background-color:lime"><metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="12" {layer}/></vc:settings></metadata><g id="Low" display="none"><rect width="10" height="10"/></g><g id="Top" display="none"><rect width="5" height="5"/></g></svg>"#
+        );
+        let d = import(&svg).unwrap();
+        assert_eq!(
+            d.layers.iter().map(|l| (l.name.as_deref().unwrap(), l.visible)).collect::<Vec<_>>(),
+            [("Background", true), ("Low", false), ("Top", false)]
+        );
+        assert_eq!(d.ruler_guides().iter().map(|g| g.layer).collect::<Vec<_>>(), [Some(d.layers[2].id)], "{layer}");
+    }
+}
+
+/// A group around the layers that keeps them from blending with the root's background stays a group.
+/// One that keeps nothing from blending is no more than a wrapper.
+#[test]
+fn a_group_isolated_from_the_root_background_stays_isolated() {
+    let svg = |background: &str, group: &str, art: &str| {
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" background-color="{background}"><g {group}><g id="Art"><rect width="40" height="20" fill="#f00" {art}/></g></g></svg>"##
+        )
+    };
+    let (isolated, moved, multiply) = (r#"style="isolation:isolate""#, r#"transform="translate(0 .5)""#, r#"style="mix-blend-mode:multiply""#);
+    // The same art in a root that is isolated itself, and holds the background with the art.
+    let in_isolated = |svg: String| svg.replacen("<svg", &format!("<svg {isolated}"), 1);
+    let names = |d: &Document| d.layers.iter().map(|l| l.name.clone().unwrap()).collect::<Vec<_>>();
+    let plain = svg("lime", isolated, multiply);
+    for svg in [plain.clone(), in_isolated(plain)] {
+        let d = import(&svg).unwrap();
+        assert_eq!(names(&d), ["Layer 1"], "{svg}");
+        let [r, g, b, _] = render_artboard(&d).pixel(20, 10);
+        assert!(r > 250 && g < 4 && b < 4, "the red doesn't multiply with the lime: {r} {g} {b}: {svg}");
+    }
+    // Not isolated, it does, on layers of their own.
+    let plain = svg("lime", moved, multiply);
+    for svg in [plain.clone(), in_isolated(plain)] {
+        let d = import(&svg).unwrap();
+        assert_eq!(names(&d), ["Background", "Art"], "{svg}");
+        let [r, g, b, _] = render_artboard(&d).pixel(20, 10);
+        assert!(r < 4 && g < 4 && b < 4, "the red multiplies with the lime: {r} {g} {b}: {svg}");
+    }
+    assert_eq!(names(&import(&svg("lime", isolated, "")).unwrap()), ["Background", "Art"], "nothing blends");
+    assert_eq!(names(&import(&svg("transparent", isolated, multiply)).unwrap()), ["Art"], "no color to blend with");
+}
+
 /// What paints no background makes no layer for one, and a file's own rectangle under its groups is
 /// still art beside them.
 #[test]

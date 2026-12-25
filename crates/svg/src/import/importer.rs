@@ -1,5 +1,5 @@
 use super::convert::{aff, bezpath, blend, clip_shapes, drawn_ellipse, gradient_stops, made_up, only_clips, rule, uncut, unique_name, without_ids};
-use super::layers::filter_names;
+use super::layers::{Background, filter_names};
 use super::prepass::{Label, UNCLIPPED, link};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, Color, Dash, FillLayer, FillRule, Gradient, GradientGeom, GradientKind, GradientPaint,
@@ -65,6 +65,29 @@ impl Importer {
             [usvg::Node::Group(w)] if w.id().is_empty() && self.is_plain(w) && self.text_slot(w).is_none() => Some(w),
             _ => None,
         }
+    }
+
+    /// The layers in the groups that only wrap `art` ([`Self::wrapper`]), by `are_layers`, with the
+    /// transform on them: `base` and that of each group. `art` and `base` when there are none, or
+    /// when one of the groups keeps its art from blending with the `background` below it: layers
+    /// can't be isolated together, so that group stays.
+    pub(super) fn unwrapped<'g>(
+        &mut self,
+        art: &'g [usvg::Node],
+        base: Affine,
+        background: Option<Background>,
+        are_layers: impl Fn(&Self, &[usvg::Node]) -> bool,
+    ) -> (&'g [usvg::Node], Affine) {
+        let (mut inner, mut ts) = (art, base);
+        while !are_layers(self, inner) {
+            let Some(g) = self.wrapper(inner) else { return (art, base) };
+            if background.is_some_and(|b| !b.root.is_some_and(|root| std::ptr::eq(root, g))) && self.limits_blending(g) {
+                return (art, base);
+            }
+            ts *= aff(g.transform());
+            inner = g.children();
+        }
+        (inner, ts)
     }
 
     /// The mark our export left on `g` ([`crate::export::KNOCKOUT`]): by its id, or in a symbol by

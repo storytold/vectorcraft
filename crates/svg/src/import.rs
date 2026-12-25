@@ -387,21 +387,10 @@ pub(crate) fn import_finding(
     let is_layer = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if !g.id().is_empty() && !made_up(g.id()) && !im.links.contains_key(g.id()) && !im.uses.contains_key(g.id()) && !shared_images.contains(g.id()) && only_clips(g) && im.text_slot(g).is_none());
     let is_text = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if im.text_slot(g).is_some());
     let layer_mode = |im: &Importer, art: &[usvg::Node]| art.iter().any(|c| is_layer(im, c)) && art.iter().all(|c| is_layer(im, c) || is_text(im, c));
-    let (background, mut art) = match layers::root_background(&xml, top)? {
-        Some((path, art)) => (Some((path, base)), art),
-        None => (None, top.children()),
-    };
+    let (background, art) = layers::root_background(&xml, top)?;
+    let page = base;
     // The layers may sit in more wrappers (a transform on all the art, a `<switch>`'s group).
-    if !layer_mode(&im, art) {
-        let (mut inner, mut ts) = (art, base);
-        while let Some(g) = im.wrapper(inner) {
-            ts *= aff(g.transform());
-            inner = g.children();
-        }
-        if layer_mode(&im, inner) {
-            (art, base) = (inner, ts);
-        }
-    }
+    let (art, base) = im.unwrapped(art, base, background, layer_mode);
     // Reserve destinations in the same depth-first layer order used by attachment. A
     // later empty namesake has no destination role and must not consume the node budget.
     if let Some((_, guides)) = &settings {
@@ -429,7 +418,7 @@ pub(crate) fn import_finding(
             }
         }
     }
-    if layer_mode(&im, art) {
+    let background_layer = if layer_mode(&im, art) {
         im.doc.layers.clear();
         let mut loose = vec![];
         for c in art {
@@ -475,24 +464,12 @@ pub(crate) fn import_finding(
             im.keep_foreign(g.id(), &mut l);
             im.doc.layers.push(Arc::new(l));
         }
-        // A transparent color shows nothing.
-        if let Some((path, ts)) = background
-            && path.fill().is_some_and(|f| f.opacity().get() > 0.0)
-            && let Some(path) = im.path(path, ts)
-            && let Some(id) = im.alloc_id()
-        {
-            let preset = (im.doc.layers.len() % vectorcraft_doc::LAYER_COLORS.len()) as u8;
-            let guides = settings.as_ref().map_or(&[][..], |(_, guides)| guides);
-            let name = layers::background_name(&im.doc.layers, &im.sublayer_groups, guides);
-            let mut l = Node::layer(id, &name, LayerColor::Preset(preset));
-            if let Some(ch) = l.children_mut() {
-                ch.push(Arc::new(path));
-            }
-            im.doc.layers.insert(0, Arc::new(l));
-        }
+        let guides = settings.as_ref().map_or(&[][..], |(_, guides)| guides);
+        let background = layers::add_background(&mut im, background, page, guides);
         if let Some(err) = im.error.clone() {
             return Err(err);
         }
+        background
     } else {
         // An export of a one-layer document names the layer on the root element, its art (groups
         // among it) loose inside: the one layer takes that name. The elements of a page knockout
@@ -512,7 +489,8 @@ pub(crate) fn import_finding(
             }
             Importer::keep_imported_id(id, im.labels.get(id), l);
         }
-    }
+        None
+    };
     if let Some(err) = im.error {
         return Err(err);
     }
@@ -530,7 +508,7 @@ pub(crate) fn import_finding(
         if extra > im.max_nodes.saturating_sub(im.converted_nodes) {
             return Err(SvgError::TooLarge(im.max_nodes));
         }
-        apply_settings(&mut im.doc, settings);
+        apply_settings(&mut im.doc, settings, background_layer);
         // A retained layer can sit at MAX_DEPTH: its newly attached guides add another
         // level. Merge that branch with the same policy used for imported artwork.
         im.doc.limit_depth_noting(&mut im.warnings);
