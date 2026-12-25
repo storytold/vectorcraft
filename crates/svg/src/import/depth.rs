@@ -140,28 +140,136 @@ pub(crate) fn prescan(svg: &str) -> Prescan<'_> {
     prescan_with(svg, MAX_ELEMENT_DEPTH)
 }
 
+/// How deep the elements read so far nest.
+#[derive(Default)]
+struct Nested {
+    /// The elements open now.
+    now: usize,
+    deepest: usize,
+}
+
+impl Nested {
+    /// A start tag, of an element that ends with it when `empty`.
+    fn open(&mut self, empty: bool) {
+        self.deepest = self.deepest.max(self.now + 1);
+        self.now += usize::from(!empty);
+    }
+
+    /// An end tag.
+    fn close(&mut self) {
+        self.now = self.now.saturating_sub(1);
+    }
+}
+
+/// Past the first `what` in `b` at or after `from`; the end of `b` when there is none.
+fn past(b: &[u8], from: usize, what: &[u8]) -> usize {
+    let end = b.get(from..).and_then(|rest| rest.windows(what.len()).position(|w| w == what)).map_or(b.len(), |at| from + at + what.len());
+    scan::count(end.saturating_sub(from));
+    end
+}
+
+/// Past the comment, character data or instruction that starts at `at`, whose text holds no markup;
+/// `None` when none does.
+fn past_unread(b: &[u8], at: usize) -> Option<usize> {
+    const UNREAD: [(&[u8], &[u8]); 3] = [(b"<!--", b"-->"), (b"<![CDATA[", b"]]>"), (b"<?", b"?>")];
+    let rest = b.get(at..)?;
+    let (open, close) = UNREAD.iter().find(|(open, _)| rest.starts_with(open))?;
+    Some(past(b, at + open.len(), close))
+}
+
+/// Past the `>` of the tag that starts at `at`, and whether the tag closes itself. A `>` in a quoted
+/// value ends nothing.
+fn past_tag(b: &[u8], at: usize) -> (usize, bool) {
+    let mut i = at;
+    while let Some(&c) = b.get(i) {
+        i = match c {
+            b'"' | b'\'' => past(b, i + 1, &[c]),
+            b'>' => return (i + 1, b.get(i.wrapping_sub(1)) == Some(&b'/')),
+            _ => i + 1,
+        };
+    }
+    (b.len(), false)
+}
+
+/// Past the document type that starts at `at`, read as roxmltree reads it, with the markup in the
+/// values its internal subset (`[` … `]`) declares added to `entities`. What a quoted value, a
+/// comment or an instruction holds ends nothing, and an element, attribute list or notation
+/// declaration ends at its first `>`, one in quotes included.
+fn past_doctype(b: &[u8], at: usize, entities: &mut Nested) -> usize {
+    let skipped = |rest: &[u8]| [b"<!ELEMENT".as_slice(), b"<!ATTLIST", b"<!NOTATION"].iter().any(|kind| rest.starts_with(kind));
+    let mut subset = false;
+    let mut i = at;
+    while let Some(&c) = b.get(i) {
+        i = match c {
+            b'"' | b'\'' => {
+                let end = past(b, i + 1, &[c]);
+                if subset {
+                    measure_entity(b.get(i + 1..end).unwrap_or_default(), entities);
+                }
+                end
+            }
+            b'<' if subset => match past_unread(b, i) {
+                Some(end) => end,
+                None if b.get(i..).is_some_and(skipped) => past(b, i, b">"),
+                None => i + 1,
+            },
+            b'[' => {
+                subset = true;
+                i + 1
+            }
+            b']' => {
+                subset = false;
+                i + 1
+            }
+            b'>' if !subset => {
+                i += 1;
+                break;
+            }
+            _ => i + 1,
+        };
+    }
+    scan::count(i.saturating_sub(at));
+    i
+}
+
+/// Adds the markup in the entity value `value` to `entities`.
+fn measure_entity(value: &[u8], entities: &mut Nested) {
+    let mut i = 0;
+    while let Some(at) = value.get(i..).and_then(|rest| rest.iter().position(|c| *c == b'<')).map(|at| i + at) {
+        let rest = value.get(at..).unwrap_or_default();
+        i = if let Some(end) = past_unread(value, at) {
+            end
+        } else if rest.starts_with(b"<!") {
+            // Nothing XML has here.
+            at + 2
+        } else if rest.starts_with(b"</") {
+            entities.close();
+            past_tag(value, at).0
+        } else {
+            let (end, empty) = past_tag(value, at);
+            entities.open(empty);
+            end
+        };
+    }
+}
+
 /// The one pass, with elements allowed to nest `most` deep: tags are counted as the text has
 /// them; markup in the values of a document type's entities counts ten times (how deep entities
 /// may refer to one another), on top of the deepest element. Past the cap the pass stops, and
 /// the markers are the whole text.
 fn prescan_with(svg: &str, most: usize) -> Prescan<'_> {
     let b = svg.as_bytes();
-    let find = |from: usize, what: &[u8]| {
-        let end = b.get(from..).and_then(|rest| rest.windows(what.len()).position(|w| w == what)).map(|at| from + at + what.len());
-        scan::count(end.unwrap_or(b.len()).saturating_sub(from));
-        end
-    };
     // The `data:` attribute values seen: each from past its opening quote to its closing quote.
     let mut data_values: Vec<(usize, usize)> = vec![];
     let is = |at: usize, what: &[u8]| b.get(at..at + what.len()).is_some_and(|v| v.eq_ignore_ascii_case(what));
-    // The end of the tag starting at `from` (past its `>`), and whether it closes itself. An
-    // element's `data:` values are noted, and in its other values (a `style`, a `fill`) the data
-    // URL of each `url(…)`, up to its closing quote or `)`: what follows it, `display:none` say,
-    // stays. The document type's quoted values are entities, whose markup becomes elements, so
-    // none of them is. Where a URL's end is unclear, less is left out, never more.
     // The first `what` or `quote` at or after `at`: a data URL's end, or its value's.
     let next = |at: usize, what: u8, quote: u8| b.get(at..).and_then(|rest| rest.iter().position(|c| *c == what || *c == quote)).map(|n| at + n);
-    let mut tag_end = |from: usize, element: bool| {
+    // [`past_tag`] for an element's start tag. Its `data:` values are noted, and in its other values
+    // (a `style`, a `fill`) the data URL of each `url(…)`, up to its closing quote or `)`: what
+    // follows it, `display:none` say, stays. Where a URL's end is unclear, less is left out, never
+    // more. The document type's quoted values are entities, whose markup becomes elements, so none
+    // of them is noted.
+    let mut tag_end = |from: usize| {
         let mut quote = None;
         let mut i = from;
         while let Some(&c) = b.get(i) {
@@ -169,7 +277,7 @@ fn prescan_with(svg: &str, most: usize) -> Prescan<'_> {
                 None if c == b'"' || c == b'\'' => {
                     quote = Some(c);
                     // A `data:` value: one search for its closing quote, not a step a byte.
-                    if element && is(i + 1, b"data:") {
+                    if is(i + 1, b"data:") {
                         let Some(end) = next(i + 1, c, c) else { return (b.len(), false) };
                         data_values.push((i + 1, end));
                         i = end;
@@ -178,7 +286,7 @@ fn prescan_with(svg: &str, most: usize) -> Prescan<'_> {
                 }
                 None if c == b'>' => return (i + 1, b.get(i.wrapping_sub(1)) == Some(&b'/')),
                 Some(q) if c == q => quote = None,
-                Some(q) if element && is(i, b"url(") => {
+                Some(q) if is(i, b"url(") => {
                     let at = b.get(i + 4..).and_then(|rest| rest.iter().position(|c| !c.is_ascii_whitespace())).map_or(b.len(), |n| i + 4 + n);
                     let (at, close) = match b.get(at) {
                         Some(&inner @ (b'"' | b'\'')) if inner != q => (at + 1, inner),
@@ -200,49 +308,30 @@ fn prescan_with(svg: &str, most: usize) -> Prescan<'_> {
         }
         (b.len(), false)
     };
-    // (now, deepest) of the elements, and of the markup inside the document type.
-    let (mut elements, mut entities) = ((0usize, 0usize), (0usize, 0usize));
-    // Where the document type ends, once the scan is past its start.
-    let mut doctype_end = None;
+    let (mut elements, mut entities) = (Nested::default(), Nested::default());
+    let mut doctype_read = false;
     let mut i = 0;
     while let Some(at) = b.get(i..).and_then(|rest| rest.iter().position(|c| *c == b'<')).map(|at| i + at) {
         let rest = b.get(at..).unwrap_or_default();
-        let in_doctype = doctype_end.is_some_and(|end| at < end);
-        let depth = if in_doctype { &mut entities } else { &mut elements };
-        i = if rest.starts_with(b"<!--") {
-            find(at, b"-->").unwrap_or(b.len())
-        } else if rest.starts_with(b"<![CDATA[") {
-            find(at, b"]]>").unwrap_or(b.len())
-        } else if rest.starts_with(b"<?") {
-            find(at, b"?>").unwrap_or(b.len())
-        } else if doctype_end.is_none() && rest.starts_with(b"<!DOCTYPE") {
-            // Up to the `>` that ends it: after its internal subset (`[` … `]`) when it has one. XML
-            // has one document type at most, so another is not measured: it is text in this one's
-            // values, or the XML reader refuses the file.
-            let plain = tag_end(at, false).0;
-            scan::count(plain.saturating_sub(at));
-            let subset = b.get(at..plain).is_some_and(|head| head.contains(&b'['));
-            doctype_end = Some(if subset { find(at, b"]>").unwrap_or(b.len()) } else { plain });
-            at + 2
+        i = if let Some(end) = past_unread(b, at) {
+            end
+        } else if !doctype_read && rest.starts_with(b"<!DOCTYPE") {
+            // XML has one document type at most, so another is not measured: the XML reader refuses
+            // the file.
+            doctype_read = true;
+            past_doctype(b, at, &mut entities)
         } else if rest.starts_with(b"<!") {
-            // A declaration of the document type: the markup in its value is counted as it comes.
+            // Nothing XML has here.
             at + 2
         } else if rest.starts_with(b"</") {
-            depth.0 = depth.0.saturating_sub(1);
-            tag_end(at, false).0
-        } else if in_doctype {
-            // In an entity's value, itself in quotes: up to the tag's `>`.
-            let end = find(at, b">").unwrap_or(b.len());
-            depth.1 = depth.1.max(depth.0 + 1);
-            depth.0 += usize::from(b.get(end.wrapping_sub(2)) != Some(&b'/'));
-            end
+            elements.close();
+            past_tag(b, at).0
         } else {
-            let (end, empty) = tag_end(at, true);
-            depth.1 = depth.1.max(depth.0 + 1);
-            depth.0 += usize::from(!empty);
+            let (end, empty) = tag_end(at);
+            elements.open(empty);
             end
         };
-        if elements.1 + 10 * entities.1 > most {
+        if elements.deepest + 10 * entities.deepest > most {
             return Prescan { too_deep: true, markers: Cow::Borrowed(svg) };
         }
     }
@@ -330,6 +419,66 @@ mod tests {
         let file = |markup: &str| format!("<!DOCTYPE svg [ <!ENTITY a \"<!DOCTYPE x>\"> <!ENTITY b \"{markup}\"> ]><svg>&b;</svg>");
         assert!(xml_too_deep(&file(&nested)));
         assert!(!xml_too_deep(&file("<g></g>")));
+    }
+
+    /// How many `<g>` the XML reader finds in `svg`, its entities put in.
+    fn groups_read(svg: &str) -> usize {
+        let options = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
+        roxmltree::Document::parse_with_options(svg, options).unwrap().descendants().filter(|n| n.has_tag_name("g")).count()
+    }
+
+    /// What looks like a mark in a quoted value, a declaration or a comment of the document type
+    /// neither ends it nor hides the entity after it.
+    #[test]
+    fn an_entity_is_measured_whatever_is_declared_before_it() {
+        let tenth = MAX_ELEMENT_DEPTH / 10 + 1;
+        let nested = format!("{}{}", "<g>".repeat(tenth), "</g>".repeat(tenth));
+        let befores = [
+            "[ <!ENTITY a \"]>\">",
+            "[ <!ENTITY a '<!--'>",
+            "[ <!ENTITY a '<![CDATA['>",
+            "[ <!ENTITY a '<?'>",
+            "SYSTEM ']>' [",
+            "SYSTEM '<!--' [",
+            "[ <!ELEMENT svg ]>",
+            "[ <!-- it's ]> -->",
+            "[ <?pi it's ]> ?>",
+        ];
+        for before in befores {
+            let file = |markup: &str| format!("<!DOCTYPE svg {before} <!ENTITY b \"{markup}\"> ]  ><svg>&b;</svg>");
+            let (past, within) = (file(&nested), file("<g></g>"));
+            assert_eq!((groups_read(&past), groups_read(&within)), (tenth, 1), "{before}");
+            assert!(xml_too_deep(&past), "{before}");
+            assert!(!xml_too_deep(&within), "{before}");
+        }
+    }
+
+    #[test]
+    fn the_markup_of_an_entity_is_measured_as_xml_reads_it() {
+        let tenth = MAX_ELEMENT_DEPTH / 10 + 1;
+        let file = |markup: &str| format!("<!DOCTYPE svg [ <!ENTITY a \"{markup}\"> ]><svg>&a;</svg>");
+        // A `/>` in an attribute's value ends no tag.
+        let slashed = file(&format!("{}{}", "<g a='/>'>".repeat(tenth), "</g>".repeat(tenth)));
+        assert_eq!(groups_read(&slashed), tenth);
+        assert!(xml_too_deep(&slashed));
+        // An end tag in a comment, character data or an instruction ends no element.
+        let ends = file(&format!("{}{}", "<g><!--</g>--><![CDATA[</g>]]><?pi </g>?>".repeat(tenth), "</g>".repeat(tenth)));
+        assert_eq!(groups_read(&ends), tenth);
+        assert!(xml_too_deep(&ends));
+        // Nor does a start tag there begin one, and elements side by side don't nest.
+        let flat = file(&"<!--<g>--><![CDATA[<g>]]><?pi <g>?><g a='>'/><g></g>".repeat(tenth));
+        assert_eq!(groups_read(&flat), 2 * tenth);
+        assert!(!xml_too_deep(&flat));
+    }
+
+    /// The `>` right after a `<!--` is part of the comment.
+    #[test]
+    fn a_comment_ends_after_its_start() {
+        let file = |body: &str| format!("<svg><!--><![CDATA[-->{body}</svg>");
+        let (past, within) = (file(&groups(MAX_ELEMENT_DEPTH)), file(&groups(8)));
+        assert_eq!((groups_read(&past), groups_read(&within)), (MAX_ELEMENT_DEPTH, 8));
+        assert!(xml_too_deep(&past));
+        assert!(!xml_too_deep(&within));
     }
 
     #[test]
