@@ -58,12 +58,12 @@ top left of the first page. Both cases give a warning.
 row, in every version. The files that were checked all store five rows, 46 bytes.
 A file whose layers cannot be found opens with empty pages and a warning.
 Records that no layer reaches (unused swatches, a symbol master that is never instanced) are
-not drawn. Sizes that the description does not fix refuse the file instead of guessing.
+not drawn. A record whose size is not known refuses the file instead of guessing.
 
 ## Versions
 
-VectorCraft reads FreeHand 8, 9, 10 and 11 (MX). Those are the versions whose record sizes the
-format description fixes: `AGD3` is 8, `AGD4` is 9, `AGD5` is 10 and `AGD6` is 11. FreeHand 10
+VectorCraft reads FreeHand 8, 9, 10 and 11 (MX). Those are the versions whose record sizes
+are known: `AGD3` is 8, `AGD4` is 9, `AGD5` is 10 and `AGD6` is 11. FreeHand 10
 and 11 also put `FreeHand10` or `FreeHand11` in the first 24 bytes; when that text and an `AGD`
 digit disagree, the digit chooses the layout. Version 8 stores the record stream raw and uses
 the version-8 sizes (dictionary tail, transforms, block, list padding, colour tails). Versions

@@ -1542,6 +1542,42 @@ mod tests {
     }
 
     #[test]
+    fn a_tint_is_as_long_as_its_ink_amounts() {
+        for version in 8..=11u8 {
+            // The synthetic tint has four ink amounts, 16 bytes at its end.
+            let mut tint = crate::synth::tint6_at([0, 0xFFFF, 0], 5, version);
+            tint[1] = 2;
+            tint.truncate(tint.len() - 8);
+            let read = read_then_holder("TintColor6", tint, version.into());
+            assert!(matches!(read, Rec::Color(ColorRec::Rgb(0.0, 1.0, 0.0))), "v{version}: {read:?}");
+        }
+    }
+
+    #[test]
+    fn a_color_with_more_ink_amounts_than_the_file_is_refused() {
+        for name in ["Color6", "TintColor6"] {
+            let mut bytes = vec![0xFF, 0xFF];
+            bytes.extend([0; 64]);
+            let mut cursor = Cur::new(&bytes);
+            let mut ctx = Ctx { c: &mut cursor, version: 8, limits: &Limits::default(), nodes: 0, items: 0 };
+            let error = read_one(&mut ctx, name).unwrap_err().to_string();
+            assert_eq!(error, "the FreeHand file is cut off in a record", "{name}");
+        }
+    }
+
+    /// From version 9, `Paragraph` and `MDict` store only the rows they use.
+    #[test]
+    fn room_for_more_rows_adds_no_bytes_from_version_9() {
+        for version in 9..=11 {
+            let mut para = vec![0, 3, 0, 1, 0, 0, 0, 3, 0, 4, 0, 0, 0, 9];
+            para.extend([0; 20]);
+            let Rec::Paragraph(read) = read_then_holder("Paragraph", para, version) else { panic!("v{version}") };
+            assert_eq!((read.block, read.runs), (4, vec![(0, 9)]), "v{version}");
+            read_then_holder("MDict", vec![0, 3, 0, 1, 0, 0, 0, 5, 0, 6], version);
+        }
+    }
+
+    #[test]
     fn a_process_color_is_as_long_as_its_ink_amounts() {
         for (version, head) in [(8, 14), (9, 14), (10, 16), (11, 16)] {
             for inks in [0, 3, 5, 7] {
