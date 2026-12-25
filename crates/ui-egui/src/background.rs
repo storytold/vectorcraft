@@ -399,12 +399,30 @@ impl Background {
         self.runs_flow(uid) || self.queue.iter().any(|q| q.doc == uid && q.flow)
     }
 
-    /// Notes that the save just queued runs the write of its document's save flow.
+    /// Notes that the save just queued runs the write of its document's save flow, which goes before the work that waited
+    /// for that flow ([`Self::goes_first`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn queued_flow(&mut self) {
         if let Some(queued) = self.just_queued() {
             queued.flow = true;
         }
+        self.goes_first();
+    }
+
+    /// Moves the document's queued saves and packages that waited for its save flow ([`ready`]) behind the save or export
+    /// just queued, which goes on with that flow: they were asked for later, and each may start a flow of its own. A copy
+    /// keeps its turn, since it holds the document as it was when it was asked for.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn goes_first(&mut self) {
+        let next = self.from_queue.unwrap_or(self.queue.len()).min(self.queue.len());
+        let mut before = std::mem::take(&mut self.queue);
+        let behind = before.split_off(next);
+        let queued = before.pop();
+        let doc = queued.as_ref().map(|q| q.doc);
+        let (waiting, before): (Vec<Queued>, Vec<Queued>) =
+            before.into_iter().partition(|q| Some(q.doc) == doc && !q.key.is_empty() && q.key != "copy");
+        self.from_queue = self.from_queue.map(|at| at.saturating_sub(waiting.len()));
+        self.queue = before.into_iter().chain(queued).chain(waiting).chain(behind).collect();
     }
 
     /// Notes that the copy just queued also waits while a save before it compares its file or asks about it.

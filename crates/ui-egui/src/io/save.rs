@@ -642,7 +642,8 @@ pub(crate) fn may_follow(_: &VectorcraftApp, _: u64) -> Result<(), String> {
 
 /// Runs `step` of document `uid`'s save, and `follow` ([`follow`]) once the step has started the write or ended the
 /// save. While the flow still compares, asks or picks a file, the question whether to replace a picked file is open, or
-/// the save waits in the queue, `follow` stays for what goes on with the save.
+/// the save waits in the queue, `follow` stays for what goes on with the save. It keeps to the file access the step runs
+/// with, as the rest of the save does: a control request may have answered the save's question.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn run_followed(
     app: &mut VectorcraftApp,
@@ -651,6 +652,14 @@ pub(crate) fn run_followed(
     step: impl FnOnce(&mut VectorcraftApp) -> Option<Result<Value, String>>,
 ) -> Option<Result<Value, String>> {
     let r = step(app);
+    // Without a step, as in each frame while the save waits, `follow` goes back as it was. An earlier step's file access
+    // is narrowed by that of a later one.
+    let follow: Done = if r.is_some() {
+        let scope = ScopeHandle::capture();
+        Box::new(move |app: &mut VectorcraftApp, r| scope.within_current().run(|| follow(app, r)))
+    } else {
+        follow
+    };
     let queued = matches!(&r, Some(Ok(v)) if v["queued"] == true);
     match &r {
         Some(Ok(v)) if v["pending"] == file_asks::REPLACE_FILE => app.file_asks.follow_replace(uid, follow),
@@ -727,7 +736,7 @@ fn finish(
 ) {
     // An engine save not taken in yet is older than the version recorded here.
     engine_saves(app);
-    let stamp = wrote.map(|(stamp, _)| stamp);
+    let (stamp, own_write) = (wrote.map(|(stamp, _)| stamp), id.is_some());
     let written = out.as_ref().ok().filter(|v| v.get("cancelled").is_none() && v.get("pending").is_none());
     // A copy written over the document's own file is that file's new version too.
     let own = app.session.documents().iter().find(|d| d.uid == uid).and_then(|d| d.path.clone());
@@ -773,9 +782,11 @@ fn finish(
     }
     // A queued save that asks about files it would replace ends there: that question's OK is a save of its own.
     let follow = if retargets { take_follow(app, uid, true).filter(|_| !asks) } else { None };
-    // The changed-on-disk question of another save of the document. A save that wrote nothing leaves it open.
+    // The changed-on-disk question of another save of the document. A save that wrote nothing leaves it open, and that
+    // save's comparison or save panel too, unless the write was that flow's own.
     let question = app.saves.done.get(&uid).and_then(|d| d.question);
-    if !asks && (wrote_file || question.is_none()) {
+    let goes_on = question.is_some() || !own_write && flow_asks(app, uid);
+    if !asks && (wrote_file || !goes_on) {
         // A comparison still pending belongs to the save this one ends (a save with an explicit path
         // ran meanwhile): it is dropped and its flow freed, since its answer would ask about the file
         // with no save left to apply the answer. A question already open closes for the same reason. What
