@@ -710,6 +710,39 @@ fn window_panels_peek_rejects_what_it_cannot_show_and_changes_nothing() {
     h.app.ui.screen_mode = 0;
 }
 
+/// In full screen Shift+Tab shows the docked panels on both sides of the canvas and leaves the Tools panel hidden, with
+/// its place kept. The Tools panel shows while its window edge is revealed, and Tab shows everything.
+#[test]
+fn shift_tab_in_full_screen_shows_the_panels_without_the_tools_panel() {
+    const TOOLS: &str = crate::toolbar::TOOLS;
+    let mut h = Harness::new();
+    h.app.run("window.panel.dock", json!({"panel": "layers", "column": true, "side": "Start"})).unwrap();
+    h.app.run("view.screenMode", json!({"mode": 2})).unwrap();
+    h.frames(3);
+    let layout = h.layout();
+    let canvas = h.canvas();
+    let shown = |h: &Harness| ["layers", "properties", TOOLS].map(|panel| (column_rect(&h.app, panel).is_some(), panel_body_shown(&h.app, panel)));
+    let toggle = |h: &mut Harness, toggle: ChromeToggle| {
+        request_chrome_toggle(&h.ctx, ViewportId::ROOT, toggle);
+        h.frames(3);
+    };
+    assert_eq!(shown(&h), [(false, false); 3], "full screen shows the canvas alone");
+
+    toggle(&mut h, ChromeToggle::PanelsKeepTools);
+    assert_eq!(shown(&h), [(true, true), (true, true), (false, false)], "the panels show and the Tools panel does not");
+    assert_eq!(h.canvas(), canvas, "the panels lie over the canvas");
+    assert_eq!(h.layout(), layout, "the Tools panel keeps its place");
+    toggle(&mut h, ChromeToggle::Reveal(Some(craft::ui::runtime::env::RevealEdge::Start)));
+    assert_eq!(shown(&h), [(true, true); 3], "the revealed edge shows its Tools panel too");
+    toggle(&mut h, ChromeToggle::Reveal(None));
+    assert_eq!(shown(&h), [(true, true), (true, true), (false, false)], "the Tools panel hides again");
+    toggle(&mut h, ChromeToggle::PanelsKeepTools);
+    assert_eq!(shown(&h), [(false, false); 3], "the second Shift+Tab hides the panels");
+
+    toggle(&mut h, ChromeToggle::Panels);
+    assert_eq!(shown(&h), [(true, true); 3], "Tab shows the Tools panel with the others");
+}
+
 #[test]
 fn edge_panels_are_the_docked_panels_on_each_side_of_the_canvas() {
     let layout = default_workspace(&[]).layout().clone();
@@ -2055,6 +2088,38 @@ fn an_icon_flyout_opened_by_a_click_leaves_the_keys_to_the_canvas() {
         let focused = h.ctx.memory(|memory| memory.focused());
         assert_eq!(focused, None, "one frame {one_frame}: no control has the focus: {:?}", h.focused_node());
     }
+}
+
+/// Each Tab hides or shows the panels while a document is open, also after it closed the flyout of a clicked icon and
+/// after it brought a floating panel back: neither the icon nor the floating panel keeps the key.
+#[test]
+fn every_tab_hides_or_shows_the_panels_after_a_flyout_or_a_floating_panel() {
+    let toggles = |h: &mut Harness, case: &str| {
+        let mut shown = panels_shown(&h.app);
+        assert!(shown, "{case}: the panels show first");
+        for press in 1..=6 {
+            h.press(egui::Key::Tab, egui::Modifiers::NONE);
+            h.frames(3);
+            let now = panels_shown(&h.app);
+            assert_ne!(now, shown, "{case}: Tab {press} hides or shows the panels, with the focus on {:?}", h.focused_node());
+            shown = now;
+        }
+    };
+
+    let mut h = Harness::new();
+    h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
+    h.frames(1);
+    h.click(h.icon("transform").expect("the Transform icon").center());
+    h.frames(3);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("transform"), "the icon opens its flyout");
+    toggles(&mut h, "an open flyout");
+
+    let mut h = Harness::new();
+    h.app.run("window.panel.float", json!({"panel": "swatches"})).unwrap();
+    h.frames(3);
+    h.click(h.tab("swatches").expect("the floating Swatches tab").center());
+    h.frames(3);
+    toggles(&mut h, "a floating panel");
 }
 
 /// A panel the Window menu floats opens tall enough for its content: every control of Asset Export

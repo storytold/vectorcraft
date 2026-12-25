@@ -4285,9 +4285,17 @@ fn review6_baked_frame_preserves_lock() {
 #[test]
 fn a_pattern_of_too_many_tiles_is_written_as_one_color() {
     let tiled = Paint::Pattern { pattern: "Dots".into(), xf: Affine::scale(1e-3) };
-    for (fill, stroke) in [(tiled.clone(), Paint::None), (Paint::None, tiled)] {
+    // The brush isn't in the document, so its stroke is a plain red line.
+    let cases = [(tiled.clone(), Paint::None, None), (Paint::None, tiled.clone(), None), (tiled, Paint::None, Some("Missing"))];
+    for (fill, stroke, brush) in cases {
         let mut doc = Document::new(200.0, 100.0);
-        let dot = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), red(), Paint::None);
+        let (inside, line) = if brush.is_some() { (Paint::None, red()) } else { (red(), Paint::None) };
+        let mut dot = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), inside, line);
+        dot.appearance.items.iter_mut().for_each(|i| {
+            if let vectorcraft_doc::AppearanceItem::Stroke(s) = i {
+                s.brush = brush.map(Into::into);
+            }
+        });
         doc.patterns.push(vectorcraft_doc::PatternDef::new("Dots", vec![Arc::new(dot)]));
         let n = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), fill, stroke);
         doc.insert(doc.default_layer(), 0, n).unwrap();
