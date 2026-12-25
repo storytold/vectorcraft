@@ -153,6 +153,25 @@ fn an_external_reset_keeps_rows_edited_in_preferences() {
     assert_eq!(a.ui.view.smart_guides, smart);
 }
 
+/// A switch outside the window that sets a preference: the open window shows the value and does not write it back, and a
+/// row changed in the window keeps its change.
+#[test]
+fn an_open_window_shows_a_switch_set_outside_it() {
+    let mut a = app();
+    open(&mut a, Some("General"));
+    save_switch(&mut a, "interpolateControlPoints", true).unwrap();
+    assert!(a.take_prefs_changed(), "the host is asked to save it");
+    assert_eq!(a.ui.engine_prefs["interpolateControlPoints"], json!(true), "with the preferences it saves");
+    assert_eq!(field(&a, "interpolateControlPoints"), json!(true), "the row shows it");
+    assert!(!a.prefs.as_ref().unwrap().edited("interpolateControlPoints"), "OK has nothing to write");
+
+    set_field(&mut a, "interpolateControlPoints", json!(false)).unwrap();
+    save_switch(&mut a, "interpolateControlPoints", true).unwrap();
+    assert_eq!(field(&a, "interpolateControlPoints"), json!(false), "the row changed in the window stays");
+    confirm(&mut a).unwrap();
+    assert!(!a.session.prefs.interpolate_control_points);
+}
+
 #[test]
 fn an_external_editor_reset_requests_a_settings_save() {
     let mut a = app();

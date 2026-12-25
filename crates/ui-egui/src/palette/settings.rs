@@ -1237,13 +1237,19 @@ const KEYED: &[(&str, &[&str])] = &[
 /// The labels of the tools' options, as their dialogs write them or, for the Width tool, as its Control bar switch is
 /// named: (tool id, labels). Their results show the options as a double-click on the tool does ([`opening`]).
 const TOOL_OPTIONS: &[(&str, &[&str])] =
-    &[(vectorcraft_tools::addons::measure_inspect::ID, &["Curve Normal Divisions"]), ("width", &["Show a Start Arrow with the Width Tool"])];
+    &[(vectorcraft_tools::addons::measure_inspect::ID, &["Curve Normal Divisions"]), ("width", &["Start Arrow"])];
 
-/// The names, in English and in `lang`, of the settings [`TOOL_OPTIONS`] gives the tool whose result is `id`.
+/// The tools' options that are preferences with a longer name than their label in [`TOOL_OPTIONS`]: (tool id, key).
+const TOOL_PREFERENCES: &[(&str, &str)] = &[("width", "widthToolStartArrow")];
+
+/// The names, in English and in `lang`, of the settings [`TOOL_OPTIONS`] gives the tool whose result is `id`, and of
+/// its [`TOOL_PREFERENCES`].
 pub(super) fn tool_option_names(id: &str, lang: Lang) -> impl Iterator<Item = String> {
     let tool = id.strip_prefix("tool:");
-    let labels = TOOL_OPTIONS.iter().filter(move |(listed, _)| Some(*listed) == tool).flat_map(|(_, labels)| labels.iter());
-    labels.flat_map(move |label| <[String; 2]>::from(in_both(lang, label)))
+    let labels = TOOL_OPTIONS.iter().filter(move |(listed, _)| Some(*listed) == tool).flat_map(|(_, labels)| labels.iter().copied());
+    let preferences = TOOL_PREFERENCES.iter().filter(move |(listed, _)| Some(*listed) == tool);
+    let names = preferences.filter_map(|(_, key)| vectorcraft_engine::cmd::prefscmds::spec(key)).map(|spec| spec.label);
+    labels.chain(names).flat_map(move |label| <[String; 2]>::from(in_both(lang, label)))
 }
 
 /// The settings' results in `lang` for the windows `windows` open (the palette's other results): Preferences pages, then

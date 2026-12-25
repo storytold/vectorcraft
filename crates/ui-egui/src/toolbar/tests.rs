@@ -2359,7 +2359,7 @@ fn the_width_tools_options_show_the_bar_a_menus_tab_would_hide() {
 #[test]
 fn the_width_tools_options_show_the_bar_in_full_screen() {
     crate::i18n::set_current(crate::i18n::Lang::EN);
-    let switch = |nodes: &[Node]| nodes.iter().any(|node| node.label() == Some("Show a Start Arrow with the Width Tool"));
+    let switch = |nodes: &[Node]| nodes.iter().any(|node| node.label() == Some("Start Arrow"));
     for panels in [false, true] {
         let mut app = app_with(200, 200);
         let ctx = reader();
