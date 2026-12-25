@@ -177,6 +177,15 @@ fn keep_paint(effects: &[Effect]) -> bool {
     effects.iter().filter(|e| e.visible).all(|e| is_shadow(e) || (crate::is_geometry_only(&e.id) && e.id != "path.outlineStroke"))
 }
 
+/// Do the effects on the whole of `n` leave its paint as it is ([`keep_paint`])? The Pathfinder
+/// effects of a symbol instance do: they do nothing on it.
+fn keeps_own_paint(n: &Node) -> bool {
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        return keep_paint(&vectorcraft_doc::symbol_overrides::art_effects(n));
+    }
+    keep_paint(&n.appearance.effects)
+}
+
 /// Whether effects on the object or its rows read the stroke from its appearance.
 fn uses_object_stroke(n: &Node) -> bool {
     let outlines_stroke = |e: &Effect| e.visible && e.id == "path.outlineStroke";
@@ -327,7 +336,7 @@ fn is_plain(n: &Node) -> bool {
         && !n.knockout_shape
         && n.extras().mask.is_none()
         && n.extras().shaper.is_none()
-        && keep_paint(&n.appearance.effects)
+        && keeps_own_paint(n)
 }
 
 /// An area of the art and its bounds.
@@ -705,7 +714,7 @@ impl Walk<'_> {
             && n.knockout != Knockout::On
             && !n.knockout_shape
             && n.extras().mask.is_none()
-            && keep_paint(&n.appearance.effects);
+            && keeps_own_paint(n);
         match &n.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } if !crate::has_transform_art(n) && !crate::has_transform_copies(n) => {
                 self.cover_path_effects(n);

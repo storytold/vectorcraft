@@ -70,21 +70,37 @@ pub(crate) fn shading_gradient(sp: &ShadingPattern, colors: &mut Colors<'_>, ink
         shading_stop(colors, space, s.stop_components(at).as_deref(), offset, Color::rgb(r, g, b))
     };
     let p = |x: f32, y: f32| Point::new(x as f64, y as f64);
+    // A radial shading's start circle (`circle(0)`) and end circle (`circle(3)`).
+    let circle = |i: usize| (p(coords[i], coords[i + 1]), coords[i + 2].max(0.0) as f64);
     let (kind, geom, stops) = if *axial {
         // Its lines of one color are square to its axis in its own space, not after an uneven scale.
         let mut geom = GradientGeom { start: p(coords[0], coords[1]), end: p(coords[2], coords[3]), aspect: 1.0, focal: None };
         geom.transform(m, GradientKind::Linear);
         (GradientKind::Linear, geom, kept.iter().map(|s| stop_at(s, s.offset)).collect::<Vec<_>>())
+    } else if let Some(mut geom) = GradientGeom::along_cone(circle(0), circle(3), *extend) {
+        geom.transform(m, GradientKind::Linear);
+        (GradientKind::Linear, geom, kept.iter().map(|s| stop_at(s, s.offset)).collect::<Vec<_>>())
     } else {
-        let (r0, r1) = (coords[2].max(0.0), coords[5].max(1e-6));
-        // The end circle, mapped (as an ellipse) into the page; a start circle off its centre
-        // gives the focal point.
-        let centre = p(coords[3], coords[4]);
-        let mut geom = GradientGeom { start: centre, end: centre + Vec2::new(r1 as f64, 0.0), aspect: 1.0, focal: None };
-        geom.set_focal(Some(p(coords[0], coords[1])));
+        let (r0, r1) = (coords[2].max(0.0), coords[5].max(0.0));
+        let (c0, c1) = (p(coords[0], coords[1]), p(coords[3], coords[4]));
+        let decreasing = r0 > r1;
+        let (inner_c, inner_r, outer_c, outer_r) = if decreasing { (c1, r1, c0, r0) } else { (c0, r0, c1, r1) };
+        let outer_r_safe = outer_r.max(1e-6);
+        // The outer circle, mapped (as an ellipse) into the page, is the extent. When the inner
+        // circle is off its center, the focal point is the apex of the cone the circles lie on
+        // (where the radius reaches 0), so the level circle at `inner_r / outer_r` lands on the
+        // inner circle.
+        let apex = if outer_r - inner_r > 1e-6 { inner_c + (inner_c - outer_c) * (inner_r as f64 / (outer_r - inner_r) as f64) } else { inner_c };
+        let mut geom = GradientGeom { start: outer_c, end: outer_c + Vec2::new(outer_r_safe as f64, 0.0), aspect: 1.0, focal: None };
+        geom.set_focal(Some(apex));
         geom.transform(m, GradientKind::Radial);
-        // Offsets are relative to the outer radius; an inner radius shifts them outwards.
-        let stops = kept.iter().map(|s| stop_at(s, (r0 + (r1 - r0) * s.offset) / r1)).collect();
+        // Offsets are relative to the outer radius; an inner radius shifts them outwards. A
+        // decreasing shading (`r0 > r1`) has its end at the inner circle, so its stops are turned
+        // around to run outwards.
+        let mut stops: Vec<_> = kept.iter().map(|s| stop_at(s, (r0 + (r1 - r0) * s.offset) / outer_r_safe)).collect();
+        if decreasing {
+            stops.reverse();
+        }
         (GradientKind::Radial, geom, stops)
     };
     let mut g = GradientPaint::new(Gradient::new(kind, stops));
@@ -1036,8 +1052,9 @@ fn function_average(sp: &ShadingPattern, budget: &FunctionBudget) -> Option<Colo
     Some(Color::rgb(round3(sum[0] / n), round3(sum[1] / n), round3(sum[2] / n)))
 }
 
-/// Where an axial or radial shading that doesn't extend at both ends paints, as a clip path in
-/// document space (even-odd) for art filling `bounds`; `None` when it extends at both. A
+/// Where an axial or radial shading that doesn't paint everywhere paints, as a clip path in
+/// document space (even-odd) for art filling `bounds`; `None` when it extends at both ends (a
+/// radial one between circles neither of which holds the other keeps to their cone). A
 /// function-based shading paints only over its domain: that, unless it covers `bounds`.
 pub(crate) fn extend_clip(sp: &ShadingPattern, bounds: Rect) -> Option<BezPath> {
     if let ShadingType::FunctionBased { domain, matrix, .. } = sp.shading.shading_type.as_ref() {
@@ -1055,7 +1072,16 @@ pub(crate) fn extend_clip(sp: &ShadingPattern, bounds: Rect) -> Option<BezPath> 
     let ShadingType::RadialAxial { coords, axial, extend, .. } = sp.shading.shading_type.as_ref() else {
         return None;
     };
-    if extend[0] && extend[1] {
+    let f = |i: usize| coords.get(i).copied().unwrap_or(0.0) as f64;
+    let start = Circle::new((f(0), f(1)), f(2).max(0.0));
+    let end = Circle::new((f(3), f(4)), f(5).max(0.0));
+    // Neither circle holds the other: they lie on a cone, which bounds the paint even when the
+    // shading extends at both ends (a background colors the rest, so that one isn't bounded).
+    let apart = (end.center - start.center).hypot();
+    let past_larger = if start.radius > end.radius { extend[0] } else { extend[1] };
+    let limit = if past_larger { WIDE_CONE_MAX } else { CONE_MAX };
+    let cone = !axial && (end.radius - start.radius).abs() < apart * limit;
+    if extend[0] && extend[1] && (!cone || sp.shading.background.is_some()) {
         return None;
     }
     let m = sp.matrix;
@@ -1064,7 +1090,6 @@ pub(crate) fn extend_clip(sp: &ShadingPattern, bounds: Rect) -> Option<BezPath> 
     if !local.is_finite() || m.determinant().abs() < 1e-12 {
         return None;
     }
-    let f = |i: usize| coords.get(i).copied().unwrap_or(0.0) as f64;
     let mut out = BezPath::new();
     if *axial {
         let (p0, p1) = (Point::new(f(0), f(1)), Point::new(f(2), f(3)));
@@ -1092,15 +1117,94 @@ pub(crate) fn extend_clip(sp: &ShadingPattern, bounds: Rect) -> Option<BezPath> 
         }
         return Some(out);
     }
-    let start = Circle::new((f(0), f(1)), f(2).max(0.0));
-    let end = Circle::new((f(3), f(4)), f(5).max(0.0));
-    // Past the end: the end circle bounds the paint; before the start: the start circle is a hole.
-    let outer = if extend[1] { local.inflate(1.0, 1.0).to_path(0.1) } else { end.to_path(0.1) };
+    let ((inner, extend_inner), (outer_circle, extend_outer)) =
+        if start.radius > end.radius { ((end, extend[1]), (start, extend[0])) } else { ((start, extend[0]), (end, extend[1])) };
+    if cone {
+        let area = cone_area((inner, extend_inner), (outer_circle, extend_outer), local.inflate(1.0, 1.0));
+        // Extended at an end, it is convex: with every corner inside, it covers `bounds`.
+        let corners = [local.origin(), Point::new(local.x1, local.y0), Point::new(local.x1, local.y1), Point::new(local.x0, local.y1)];
+        let covers = (extend_inner || extend_outer) && corners.iter().all(|p| area.winding(*p) != 0);
+        return (!covers).then(|| m * area);
+    }
+    // Past the outer circle: it bounds the paint; inside the inner circle: it is a hole.
+    let outer = if extend_outer { local.inflate(1.0, 1.0).to_path(0.1) } else { outer_circle.to_path(0.1) };
     out.extend(m * outer);
-    if !extend[0] && start.radius > 1e-9 {
-        out.extend(m * start.to_path(0.1));
+    if !extend_inner && inner.radius > 1e-9 {
+        out.extend(m * inner.to_path(0.1));
     }
     Some(out)
+}
+
+/// The most the radii of two circles may differ, as a part of the distance between their centers,
+/// for a shading that doesn't extend past the larger one to keep to their cone. Past it the smaller
+/// circle is inside the larger one but for a tip of about a fiftieth of that one's radius at most,
+/// which the radial gradient would give the larger circle's color, and counts as inside.
+const CONE_MAX: f64 = 0.98;
+
+/// [`CONE_MAX`] for a shading that extends past the larger circle: the cone then bounds it far
+/// from the circles. Past this one its sides are almost one straight line, and the circles count
+/// as touching from inside.
+const WIDE_CONE_MAX: f64 = 0.9999;
+
+/// Where a radial shading between circles `inner` and `outer` (no larger one first), neither of
+/// which holds the other, paints within `area`, as an even-odd path: every circle between them lies
+/// between the two lines that touch both, so together they cover the hull of the two. An end that
+/// extends (the flags) carries on along those lines, to their crossing past `inner` and across
+/// `area` past `outer`. When neither does, no circle passes through the points inside both.
+fn cone_area(inner: (Circle, bool), outer: (Circle, bool), area: Rect) -> BezPath {
+    use std::f64::consts::{PI, TAU};
+    let ((small, extend_small), (big, extend_big)) = (inner, outer);
+    let apart = small.center - big.center;
+    let d = apart.hypot();
+    // Towards the smaller circle, and how fast the radius shrinks that way (less than 1).
+    let v = apart / d;
+    let slope = (big.radius - small.radius) / d;
+    let corners = [area.origin(), Point::new(area.x1, area.y0), Point::new(area.x1, area.y1), Point::new(area.x0, area.y1)];
+    // The circle beyond `c` towards `dir`, its radius growing by `grow` per unit, whose points on
+    // the touching lines are level with the last corner of `area`, or the crossing before it.
+    let beyond = |c: Circle, dir: Vec2, grow: f64| {
+        let last = corners.iter().map(|p| (*p - c.center).dot(dir)).fold(f64::NEG_INFINITY, f64::max);
+        let mut k = ((last + grow * c.radius) / (1.0 - grow * grow)).max(0.0);
+        if grow < 0.0 {
+            k = k.min(c.radius / -grow);
+        }
+        Circle::new(c.center + dir * k, (c.radius + grow * k).max(0.0))
+    };
+    let far_small = if extend_small { beyond(small, v, -slope) } else { small };
+    let far_big = if extend_big { beyond(big, -v, slope) } else { big };
+    // The arc of `c` from `from` over `sweep`, angles measured from `v`.
+    let at = |c: Circle, angle: f64| c.center + Vec2::from_angle(v.atan2() + angle) * c.radius;
+    let arc = |out: &mut BezPath, c: Circle, from: f64, sweep: f64| {
+        if c.radius > 1e-9 {
+            out.extend(kurbo::Arc::new(c.center, (c.radius, c.radius), v.atan2() + from, sweep, 0.0).append_iter(0.1));
+        }
+    };
+    // Where the touching lines meet the circles.
+    let touch = slope.clamp(-1.0, 1.0).acos();
+    let mut out = BezPath::new();
+    // An end that extends is cut straight across, past `area`.
+    out.move_to(at(far_big, touch));
+    if !extend_big {
+        arc(&mut out, big, touch, TAU - 2.0 * touch);
+    }
+    out.line_to(at(far_big, -touch));
+    out.line_to(at(far_small, -touch));
+    if !extend_small {
+        arc(&mut out, small, -touch, 2.0 * touch);
+    }
+    out.line_to(at(far_small, touch));
+    out.close_path();
+    if !extend_small && !extend_big && d < small.radius + big.radius {
+        // The part inside both circles, between their crossings.
+        let x = (d * d + big.radius * big.radius - small.radius * small.radius) / (2.0 * d);
+        let a = (x / big.radius).clamp(-1.0, 1.0).acos();
+        let b = ((d - x) / small.radius).clamp(-1.0, 1.0).acos();
+        out.move_to(at(big, -a));
+        arc(&mut out, big, -a, 2.0 * a);
+        arc(&mut out, small, PI - b, 2.0 * b);
+        out.close_path();
+    }
+    out
 }
 
 /// The colour of shading components `v` (the input of the shading's function, when it has one).

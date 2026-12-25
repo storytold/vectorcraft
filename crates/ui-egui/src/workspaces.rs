@@ -27,6 +27,7 @@ use craft::ui::pickers::SelectLook;
 use craft::ui::rails::LastUsed;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use vectorcraft_engine::script::workspaces::{ScriptWorkspaces, WorkspaceCall, WorkspaceChange};
 use vectorcraft_engine::units::{Measure, UnitOverrides};
 
 use crate::VectorcraftApp;
@@ -552,6 +553,8 @@ pub fn set_units(app: &mut VectorcraftApp, p: &Value) -> Result<UnitOverrides, S
     if let Some(saved) = app.ui.workspaces.records.get_mut(&id) {
         saved.units = units;
     }
+    // A built-in workspace too: a script's reset would drop its units.
+    app.ui.workspace_saves.mark_units(&id);
     sync_units(app);
     Ok(units)
 }
@@ -574,20 +577,24 @@ fn keep_toolbars_and_units(ui: &mut UiState) {
     }
 }
 
-/// Save the current layout as `name` (replacing a user workspace of that name) and make it current.
-pub fn save_as(ui: &mut UiState, name: &str) -> Result<(), String> {
-    let (name, existing) =
-        ui.workspaces.set.check_name(name).map(|(n, e)| (n.to_owned(), e.map(str::to_owned))).map_err(|e| refusal(e, name.trim()))?;
-    if resolve(&ui.workspaces.set, &name).is_some_and(|w| Some(w.id.as_str()) != existing.as_deref()) {
+/// The name a workspace saved as `name` in `set` gets, the id of the user workspace it would replace
+/// and the id it gets, or why `set` refuses the name.
+fn savable(set: &WorkspaceSet<String>, name: &str) -> Result<(String, Option<String>, String), String> {
+    let (name, existing) = set.check_name(name).map(|(n, e)| (n.to_owned(), e.map(str::to_owned))).map_err(|e| refusal(e, name.trim()))?;
+    if resolve(set, &name).is_some_and(|w| Some(w.id.as_str()) != existing.as_deref()) {
         return Err("This workspace name is not available".into());
     }
     // Preview the actual allocator rather than duplicating its slug and suffix rules.
-    let mut next = ui.workspaces.set.clone();
-    let id =
-        next.save(&name, DockWorkspace::clone(&ui.dock_workspace), chrome_of(&record(ui)), WorkspaceKeeps::NONE).map_err(|e| refusal(e, &name))?;
-    if resolve(&ui.workspaces.set, &id).is_some_and(|w| w.id != id) {
+    let id = set.clone().save(&name, DockWorkspace::default(), WorkspaceChrome::default(), WorkspaceKeeps::NONE).map_err(|e| refusal(e, &name))?;
+    if resolve(set, &id).is_some_and(|w| w.id != id) {
         return Err("This workspace name is not available".into());
     }
+    Ok((name, existing, id))
+}
+
+/// Save the current layout as `name` (replacing a user workspace of that name) and make it current.
+pub fn save_as(ui: &mut UiState, name: &str) -> Result<(), String> {
+    let (name, existing, _) = savable(&ui.workspaces.set, name)?;
     // The workspace left keeps its toolbars and units, which the one saved starts with a copy of.
     if existing.as_deref() != Some(ui.workspaces.set.current.as_str()) {
         keep_toolbars_and_units(ui);
@@ -601,6 +608,7 @@ pub fn save_as(ui: &mut UiState, name: &str) -> Result<(), String> {
         ui.workspace_transition = Arc::new(());
     }
     ui.workspaces.forget(&id);
+    ui.workspace_saves.mark(&id);
     ui.workspaces.records.insert(id, record);
     Ok(())
 }
@@ -688,6 +696,7 @@ fn import_workspace_bytes(ui: &mut UiState, bytes: &[u8]) -> Result<String, Stri
         }
         next.current = set.current.clone();
         *set = next;
+        ui.workspace_saves.mark(&id);
         ui.workspaces.records.insert(id, file.record);
         return Ok(name);
     }
@@ -727,6 +736,7 @@ pub fn delete(ui: &mut UiState, key: &str) -> Result<(), String> {
     ui.workspaces.set.delete(&id).map_err(|e| refusal(e, key))?;
     ui.workspaces.records.remove(&id);
     ui.workspaces.forget(&id);
+    ui.workspace_saves.forget(&id);
     Ok(())
 }
 
@@ -738,10 +748,131 @@ pub fn rename(ui: &mut UiState, from: &str, to: &str) -> Result<(), String> {
     if existing.is_some_and(|other| other != id) || resolve(&ui.workspaces.set, &to).is_some_and(|w| w.id != id) {
         return Err(unavailable());
     }
-    if let Some(w) = ui.workspaces.set.saved.iter_mut().find(|w| w.id == id) {
+    if let Some(w) = ui.workspaces.set.saved.iter_mut().find(|w| w.id == id && w.name != to) {
         w.name = to;
+        ui.workspace_saves.mark(&id);
     }
     Ok(())
+}
+
+// ---------- scripts ----------
+
+/// The saves, imports, renames and changes of units of the workspaces in this window, numbered from
+/// 1: the number of the last one of each workspace, by id.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Saves {
+    count: u64,
+    /// The last save, import or rename.
+    last: BTreeMap<String, u64>,
+    /// The last change of units.
+    units: BTreeMap<String, u64>,
+}
+
+impl Saves {
+    fn mark(&mut self, id: &str) {
+        self.count += 1;
+        self.last.insert(id.to_owned(), self.count);
+    }
+
+    fn mark_units(&mut self, id: &str) {
+        self.count += 1;
+        self.units.insert(id.to_owned(), self.count);
+    }
+
+    fn forget(&mut self, id: &str) {
+        self.last.remove(id);
+        self.units.remove(id);
+    }
+
+    /// The number of the last of them for `id` that `call` could undo; 0 when this window made none.
+    /// A switch keeps the units each workspace has, so a change of units does not count for it.
+    fn of(&self, id: &str, call: &WorkspaceCall) -> u64 {
+        let last = self.last.get(id).copied().unwrap_or(0);
+        match call {
+            WorkspaceCall::Switch(_) => last,
+            WorkspaceCall::Save(_) | WorkspaceCall::Delete(_) | WorkspaceCall::Reset => last.max(self.units.get(id).copied().unwrap_or(0)),
+        }
+    }
+}
+
+/// The copy of the workspaces a script run changes.
+struct ScriptCopy {
+    /// Their names, ids and which is current, with empty layouts.
+    set: WorkspaceSet<String>,
+    /// Their last saves when the run started.
+    saves: Saves,
+    /// The ids of the workspaces the run saved.
+    own: BTreeSet<String>,
+}
+
+impl ScriptWorkspaces for ScriptCopy {
+    fn change(&mut self, call: WorkspaceCall) -> Option<WorkspaceChange> {
+        let set = &mut self.set;
+        let (id, new_id) = acts_on(set, &call).ok()?;
+        let saved = id.as_ref().filter(|id| !self.own.contains(*id)).map(|id| self.saves.of(id, &call));
+        match (&call, &id) {
+            (WorkspaceCall::Save(name), _) => {
+                self.own.insert(set.save(name, DockWorkspace::default(), WorkspaceChrome::default(), WorkspaceKeeps::NONE).ok()?);
+            }
+            (WorkspaceCall::Switch(_), Some(id)) => set.select(id, &mut DockWorkspace::default()).map(drop).ok()?,
+            (WorkspaceCall::Delete(_), Some(id)) => set.delete(id).map(drop).ok()?,
+            (WorkspaceCall::Switch(_) | WorkspaceCall::Delete(_), None) => return None,
+            (WorkspaceCall::Reset, _) => {}
+        }
+        Some(WorkspaceChange { call, id, new_id, saved })
+    }
+}
+
+/// The id of the workspace `call` acts on in `set`, `None` when there is none (a save under a new
+/// name), and the id a new workspace of that save gets, or why `set` refuses the name to save.
+fn acts_on(set: &WorkspaceSet<String>, call: &WorkspaceCall) -> Result<(Option<String>, Option<String>), String> {
+    match call {
+        WorkspaceCall::Save(name) => savable(set, name).map(|(_, existing, id)| if existing.is_some() { (existing, None) } else { (None, Some(id)) }),
+        WorkspaceCall::Switch(key) | WorkspaceCall::Delete(key) => Ok((resolve(set, key).map(|w| w.id.clone()), None)),
+        WorkspaceCall::Reset => Ok((Some(set.current.clone()), None)),
+    }
+}
+
+/// The workspaces the next script run may change, for [`vectorcraft_engine::Session::script_workspaces`].
+pub(crate) fn for_script(ui: &UiState) -> Box<dyn ScriptWorkspaces> {
+    let set = &ui.workspaces.set;
+    let bare = |list: &[NamedWorkspace<String>]| {
+        list.iter().map(|w| NamedWorkspace::new(w.id.clone(), w.name.clone(), DockWorkspace::default()).titled(w.title())).collect()
+    };
+    let mut copy = WorkspaceSet::new(bare(&set.builtin));
+    copy.saved = bare(&set.saved);
+    copy.current.clone_from(&set.current);
+    Box::new(ScriptCopy { set: copy, saves: ui.workspace_saves.clone(), own: BTreeSet::new() })
+}
+
+/// Makes the changes the run that ended made to its copy, in order. The workspaces can have changed
+/// since the run started: the first change that can no longer be made, or that would act on another
+/// workspace or on one the person saved again, renamed or, unless the change is a switch, gave other
+/// units, or whose new workspace would get another id than in the copy, is left out with the ones
+/// after it, which may rest on it. The status bar and the run's report then show why. → that error.
+pub(crate) fn apply_script_changes(app: &mut VectorcraftApp) -> Option<String> {
+    let changes = app.session.take_script_workspace_changes();
+    let error = changes.iter().find_map(|change| apply_script_change(app, change).err())?;
+    app.session.report_script_workspace_error(&error);
+    app.status(error.clone());
+    Some(error)
+}
+
+fn apply_script_change(app: &mut VectorcraftApp, change: &WorkspaceChange) -> Result<(), String> {
+    let (id, new_id) = acts_on(&app.ui.workspaces.set, &change.call)?;
+    let saved_again = id.as_ref().zip(change.saved).is_some_and(|(id, saved)| app.ui.workspace_saves.of(id, &change.call) != saved);
+    if id != change.id || new_id != change.new_id || saved_again {
+        return Err("The workspaces changed while the script ran, so its other changes to them were left out".into());
+    }
+    match &change.call {
+        WorkspaceCall::Save(name) => save_as(&mut app.ui, name),
+        WorkspaceCall::Switch(key) => switch(app, key).map(drop),
+        WorkspaceCall::Delete(key) => delete(&mut app.ui, key),
+        WorkspaceCall::Reset => {
+            reset(app);
+            Ok(())
+        }
+    }
 }
 
 // ---------- the menu ----------

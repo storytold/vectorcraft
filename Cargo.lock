@@ -1208,6 +1208,7 @@ dependencies = [
  "craft-font-cmap",
  "craft-font-instructions",
  "craft-font-manager",
+ "craft-font-marks",
  "craft-font-store",
  "craft-host",
  "craft-i18n",
@@ -1744,6 +1745,18 @@ dependencies = [
  "log",
  "serde",
  "skrifa 0.47.0",
+]
+
+[[package]]
+name = "craft-font-marks"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=23db73ff1e58dbad99eb2c1f1b17b2a2b0ff3bfe#23db73ff1e58dbad99eb2c1f1b17b2a2b0ff3bfe"
+dependencies = [
+ "craft-font-catalog",
+ "craft-settings",
+ "serde",
+ "skrifa 0.47.0",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -2388,6 +2401,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-rtf"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=23db73ff1e58dbad99eb2c1f1b17b2a2b0ff3bfe#23db73ff1e58dbad99eb2c1f1b17b2a2b0ff3bfe"
+dependencies = [
+ "craft-codepage",
+ "encoding_rs",
+]
+
+[[package]]
 name = "craft-settings"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=23db73ff1e58dbad99eb2c1f1b17b2a2b0ff3bfe#23db73ff1e58dbad99eb2c1f1b17b2a2b0ff3bfe"
@@ -2872,6 +2894,7 @@ dependencies = [
  "craft-behavior",
  "craft-host",
  "craft-settings",
+ "craft-wayland",
  "craft-win32",
  "egui",
  "muda",
@@ -7341,7 +7364,7 @@ dependencies = [
  "log",
  "pico-args",
  "rgb",
- "svgtypes 0.16.1",
+ "svgtypes 0.16.2",
  "tiny-skia 0.12.0",
  "usvg 0.48.1",
  "zune-jpeg",
@@ -8163,9 +8186,9 @@ dependencies = [
 
 [[package]]
 name = "svgtypes"
-version = "0.16.1"
+version = "0.16.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "695b5790b3131dafa99b3bbfd25a216edb3d216dad9ca208d4657bfb8f2abc3d"
+checksum = "9f12b12995e3638c70618c1facb1ce65302f6a6f706b675f07c58a5d7391120e"
 dependencies = [
  "kurbo 0.13.1",
  "siphasher",
@@ -8794,7 +8817,7 @@ dependencies = [
  "siphasher",
  "skrifa 0.44.0",
  "strict-num",
- "svgtypes 0.16.1",
+ "svgtypes 0.16.2",
  "tiny-skia-path 0.12.0",
  "unicode-bidi",
  "unicode-script",
@@ -8881,6 +8904,7 @@ dependencies = [
  "vectorcraft-ui-egui",
  "wayland-client",
  "wayland-protocols",
+ "wayland-server",
  "webbrowser",
  "wgpu",
  "windows",
@@ -9044,7 +9068,7 @@ dependencies = [
  "kurbo 0.13.1",
  "proptest",
  "serde_json",
- "svgtypes 0.16.1",
+ "svgtypes 0.16.2",
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-plugins",
@@ -9087,6 +9111,7 @@ dependencies = [
  "craft-pbr",
  "craft-proof",
  "craft-psd",
+ "craft-rtf",
  "craft-stream-codecs",
  "craft-texture",
  "craft-xml",
@@ -9187,6 +9212,7 @@ dependencies = [
  "vectorcraft-render",
  "vectorcraft-testkit",
  "vectorcraft-text",
+ "vectorcraft-trace",
 ]
 
 [[package]]
@@ -9440,7 +9466,7 @@ dependencies = [
  "serde_json",
  "simplecss",
  "skrifa 0.47.0",
- "svgtypes 0.16.1",
+ "svgtypes 0.16.2",
  "thiserror 2.0.21",
  "unicode-bidi",
  "usvg 0.48.1",
@@ -9492,6 +9518,7 @@ dependencies = [
  "skrifa 0.47.0",
  "subsetter",
  "thiserror 2.0.21",
+ "ttf-parser",
  "unicode-bidi",
  "unicode-general-category",
  "unicode-normalization",
@@ -9564,6 +9591,7 @@ dependencies = [
  "chrono",
  "craft",
  "craft-dwg",
+ "craft-fonts-build",
  "craft-geom",
  "craft-image-codecs",
  "craft-pathops",

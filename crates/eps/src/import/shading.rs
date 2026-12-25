@@ -164,6 +164,7 @@ impl Interp<'_> {
 
     /// A function-based shading (type 1) sampled on a grid over its domain.
     fn function_mesh(&mut self, sh: &DictRef, space: &Space, m: Affine) -> Res<Option<Vec<GradientMesh>>> {
+        self.spend_numbers(sh, &["Domain"])?;
         let get = |k: &str| sh.borrow().get(&Key::name(k)).cloned();
         let domain: Vec<f64> = get("Domain").and_then(|o| o.items().map(|i| i.borrow().iter().filter_map(Obj::as_num).collect())).unwrap_or_default();
         let [x0, x1, y0, y1] = <[f64; 4]>::try_from(domain).unwrap_or([0.0, 1.0, 0.0, 1.0]);
@@ -192,10 +193,14 @@ impl Interp<'_> {
         let get = |k: &str| sh.borrow().get(&Key::name(k)).cloned();
         let bytes = match get("DataSource").ok_or(PsError::Ps("undefined", "DataSource".into()))? {
             Obj::Array { items, .. } => {
+                self.spend_items(items.len())?;
                 let v: Option<Vec<f64>> = items.borrow().iter().map(Obj::as_num).collect();
                 return Ok(Vertices::Nums(v.ok_or(PsError::Ps("typecheck", "DataSource".into()))?, 0));
             }
-            Obj::Str(s) => s.to_vec(),
+            Obj::Str(s) => {
+                self.spend_bytes(s.len())?;
+                s.to_vec()
+            }
             Obj::File { stream, .. } => self.peek_all(&stream)?,
             _ => return ps_err("typecheck", "DataSource"),
         };
@@ -204,6 +209,7 @@ impl Interp<'_> {
             return ps_err("rangecheck", "BitsPerCoordinate");
         };
         let flag = if flags { bits("BitsPerFlag").ok_or(PsError::Ps("rangecheck", "BitsPerFlag".into()))? } else { 0 };
+        self.spend_numbers(sh, &["Decode"])?;
         let decode: Vec<f64> = get("Decode").and_then(|o| o.items().map(|i| i.borrow().iter().filter_map(Obj::as_num).collect())).unwrap_or_default();
         Ok(Vertices::Packed(Packed { bytes, at: 0, flag, coord, comp, decode }))
     }
@@ -339,13 +345,15 @@ impl Interp<'_> {
         if size.iter().take(m).try_fold(1usize, |acc, s| acc.checked_mul(*s as usize)).is_none_or(|t| t > MAX_SAMPLES) {
             return ps_err("limitcheck", "Size");
         }
+        // Copying the samples is work too: a shading evaluates its function once for each stop.
         let bytes = match get("DataSource") {
-            Some(Obj::Str(s)) => s.to_vec(),
+            Some(Obj::Str(s)) => {
+                self.spend_bytes(s.len())?;
+                s.to_vec()
+            }
             Some(Obj::File { stream, .. }) => self.peek_all(&stream)?,
             _ => return ps_err("typecheck", "DataSource"),
         };
-        // Copying the samples is work too: a shading evaluates its function once for each stop.
-        self.spend((bytes.len() / 256) as u64)?;
         let (encode, decode) = (nums("Encode"), nums("Decode"));
         let max = ((1u64 << bps) - 1) as f64;
         let sample = |index: usize, j: usize| -> f64 {
