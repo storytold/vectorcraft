@@ -137,7 +137,8 @@ type OutlineSources = (Arc<Node>, Option<Arc<Node>>, u64);
 /// the document's symbols and images, its brushes ([`Document::unknown`]) and the files read
 /// ([`vectorcraft_doc::placed_document::reads_revision`]).
 type KeptBlend = (Arc<Node>, bool, u64, Option<NamedArtInputs>);
-type NamedArtInputs = (Arc<fx::DocInputs>, std::sync::Weak<serde_json::Map<String, serde_json::Value>>, u64);
+type NamedArtInputs = (Arc<fx::DocInputs>, std::sync::Weak<BrushMap>, u64);
+type BrushMap = vectorcraft_brush::serde_json::Map<String, vectorcraft_brush::serde_json::Value>;
 
 /// Sampling decisions for one cached content in [`Renderer::ink_pan_reuse`]: whether the CMY
 /// (index 0) and K (index 1) passes drew its kept raster resampled after a pan by part of a pixel

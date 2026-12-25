@@ -390,7 +390,8 @@ fn brushed_line(d: &mut Document) -> Node {
 #[test]
 fn a_group_around_a_brushed_stroke_blends_as_the_brush_art_does() {
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, PatternBrush, Scatter, store, stroke_pieces};
-    let kinds: [(&str, fn(Node) -> BrushKind); 3] = [
+    type Kind = fn(Node) -> BrushKind;
+    let kinds: [(&str, Kind); 3] = [
         ("Scatter", |art| BrushKind::Scatter(Scatter { art, spacing: (150.0, 150.0), ..Default::default() })),
         ("Art", |art| BrushKind::Art(ArtBrush { art, colorization: Colorization::None, ..Default::default() })),
         ("Pattern", |side| BrushKind::Pattern(PatternBrush { side, colorization: Colorization::None, ..Default::default() })),

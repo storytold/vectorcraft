@@ -143,8 +143,10 @@ impl SymbolBoxes<'_> {
         shown_brushes(n).any(|brush| self.art_blends(&brush))
     }
 
-    /// Whether blending in the art of the file placed as `p` reaches the art below it. The canvas and
-    /// the writers draw that art straight onto the page.
+    /// Whether blending in the art of the file placed as `p` reaches the art below it. Exact drawing,
+    /// raster export's too, and the PDF and SVG writers draw that art straight onto the page. The
+    /// bitmap that shows a placed document on screen is a picture of its own, in which that art blends
+    /// with nothing below it: a group around it draws the same picture whatever the answer is.
     fn placed_art_blends(&self, p: &PlacedDocument) -> bool {
         self.reads_files.set(true);
         let read = p.art_read(Some(self.doc)).0;
