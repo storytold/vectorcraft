@@ -358,7 +358,11 @@ impl Writer<'_> {
         let mut again = None;
         let lay = handed(t, lay, &mut again);
         let rtl_runs = t.runs.iter().any(|r| r.style.char_direction == Some(vectorcraft_doc::ParaDirection::RightToLeft));
-        if lay.glyphs.iter().any(|g| g.rtl) || lay.lines.iter().any(|l| l.rtl) || rtl_runs {
+        // A line without glyphs has no look to keep, unless it is on a path with no room for its
+        // text, which live type would write.
+        let unfit = matches!(t.kind, TextKind::OnPath { .. }) && t.runs.iter().any(|r| !r.text.is_empty());
+        let rtl_lines = lay.lines.iter().any(|l| l.rtl && (unfit || l.glyph_start < l.glyph_end));
+        if lay.glyphs.iter().any(|g| g.rtl) || rtl_lines || rtl_runs {
             self.warn("bidirectional text is outlined to preserve shaping and visual order");
             return self.text_outlines(n, t, lay);
         }
@@ -835,6 +839,9 @@ impl Writer<'_> {
         props.extend(css::transparency(n));
         let a = self.attrs(&props);
         let offset = fmt_num(at * 100.0, 3);
+        if self.tiny() {
+            self.warn("SVG Tiny 1.2 has no type on a path: viewers limited to it leave the type out");
+        }
         let mut s = format!("<text{id}{tr} xml:space=\"preserve\"{a}><textPath xlink:href=\"#{pid}\" startOffset=\"{offset}%\">");
         let plain = drawn.plain_text();
         // The space before the first character (`kerningBefore`) moves the text along the path.

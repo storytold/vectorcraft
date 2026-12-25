@@ -103,6 +103,23 @@ fn caret_and_selection_turn_with_the_columns() {
     assert_eq!(hit_byte(&l, c - Vec2::new(0.0, 6.0)), "§§".len());
 }
 
+/// Columns set tight enough to overlap: past the end of a short column, a click on a mark of the next
+/// column goes to that column, and one on the blank canvas beside the mark to the short column's end.
+#[test]
+fn a_click_where_columns_overlap_goes_to_the_mark_under_it() {
+    let mut t = vertical_styled("§\n§§§", CharStyle { size: 20.0, leading: Some(10.0), ..CharStyle::default() });
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 100.0, 105.0).to_path(0.1)) };
+    let l = layout(FontDb::global(), &t);
+    let mark = l.line_xf.inverse().transform_rect_bbox(ink(&l, l.glyphs.len() - 1));
+    let (short, next) = (&l.lines[0], &l.lines[1]);
+    let (on, beside) = (Point::new(mark.center().x, mark.y0 + 0.5), Point::new(mark.center().x, mark.y0 - 0.5));
+    assert!(mark.x0 > short.x1 && on.y < short.baseline + short.descent, "setup: past the short column's end, in its band");
+    assert!(beside.y > next.baseline - next.ascent, "setup: in the next column's band too");
+    let (last, byte) = (l.glyphs.last().unwrap(), hit_byte(&l, l.physical_point(on)));
+    assert!([last.byte, last.byte + last.len].contains(&byte), "on the mark: {byte}");
+    assert_eq!(hit_byte(&l, l.physical_point(beside)), "§".len(), "beside the mark");
+}
+
 #[test]
 fn area_type_starts_at_the_right_edge_and_wraps_to_the_left() {
     let mut t = vertical(&"§".repeat(12));
@@ -114,6 +131,7 @@ fn area_type_starts_at_the_right_edge_and_wraps_to_the_left() {
     let mut distinct = cols.clone();
     distinct.dedup();
     assert!(distinct.len() >= 2 && distinct.windows(2).all(|w| w[1] < w[0]), "columns right to left: {distinct:?}");
+    assert_eq!(l.glyphs.len(), 12);
     assert!(l.glyphs.iter().all(|g| g.outline.bounding_box().y1 <= 105.0 + 1e-6), "inside the frame");
 }
 
@@ -279,6 +297,7 @@ fn on_a_vertical_path_letters_keep_the_horizontal_path_pose() {
             let h = layout(FontDb::global(), &vertical);
             for i in 0..3 {
                 let (a, b) = (v.glyphs[i].xf.as_coeffs(), h.glyphs[i].xf.as_coeffs());
+                // test-lint: allow all-unguarded the first 4 of the 6 coefficients of an affine transform
                 assert!(a.iter().zip(b).take(4).all(|(a, b)| (a - b).abs() < 1e-9), "{effect:?} {to:?} glyph {i}: {a:?} against {b:?}");
             }
             let tangent = Vec2::new(to.0, to.1) / Vec2::new(to.0, to.1).hypot();
@@ -528,6 +547,7 @@ fn two_digits_stand_across_the_column_and_longer_numbers_lie_on_their_side() {
     let (before, after) = (ink(&l, 0), ink(&l, 3));
     assert!(after.center().y - before.center().y < 45.0, "the block takes one em (20 pt) of the column");
     let year: Vec<Rect> = (4..8).map(|i| ink(&l, i)).collect();
+    // test-lint: allow all-unguarded year holds the 4 digits 4..8
     assert!(year.windows(2).all(|w| w[1].center().y > w[0].center().y + 5.0), "2026 runs down the column on its side");
 }
 
@@ -620,6 +640,7 @@ fn numbers_keep_their_own_cells_down_the_column() {
         let after = first + digits;
         let g = &l.glyphs[first];
         assert!((g.advance - 20.0).abs() < 1e-9, "{block}: {g:?}");
+        // test-lint: allow all-unguarded each block above has 2 or 3 digits
         assert!(l.glyphs[first + 1..after].iter().all(|d| d.advance == 0.0), "{block}");
         assert!((l.glyphs[after].origin.y - (g.origin.y + 20.0)).abs() < 1e-9, "{block}: the next character follows the block's em");
         let inks = (first..after).map(|i| ink(&l, i)).reduce(|a, b| a.union(b)).unwrap();
@@ -895,6 +916,7 @@ fn baseline_shift_moves_an_upright_glyph_across_the_column() {
         let unrotated = at(3, 0.0, 10.0);
         let u = unrotated.glyphs.iter().find(|g| g.byte == 3).unwrap();
         let (a, b) = ((s.xf * s.unturned).as_coeffs(), u.xf.as_coeffs());
+        // test-lint: allow all-unguarded an affine transform has 6 coefficients
         assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6), "{rotation}°: {a:?} vs {b:?}");
     }
 }
@@ -2086,6 +2108,7 @@ fn proportional_metrics_set_upright_glyphs_on_their_proportional_heights() {
     }
     let text = "「あ」、ッ漢。";
     let off = lay(text, "Shippori Mincho", false, Mojikumi::None);
+    assert_eq!(off.glyphs.len(), 7);
     assert!(off.glyphs.iter().all(|g| (g.advance - 20.0).abs() < 0.01), "off: an em each, as before: {:?}", adv(&off));
     let on = lay(text, "Shippori Mincho", true, Mojikumi::None);
     assert!(on.glyphs[0].advance < 12.0 && on.glyphs[4].advance < 16.0, "「 and ッ shorter: {:?}", adv(&on));

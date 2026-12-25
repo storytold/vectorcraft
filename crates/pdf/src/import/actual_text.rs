@@ -2,7 +2,7 @@
 
 use super::builder::glyph_run;
 use super::state::{Builder, HeldStroke};
-use super::{Affine, Look, Paint, Placement, Shape, StrokeProps, TextLine, Upright};
+use super::{Affine, Look, Paint, Placement, StrokeProps, TextLine, Upright};
 use crate::import_text::TextContent;
 use vectorcraft_text::FileGlyph;
 
@@ -239,7 +239,7 @@ impl Builder<'_> {
             None => line.push_content(&look, at, opacity, advance, content),
         };
         let mut started = false;
-        if !self.text.as_mut().is_some_and(place) {
+        if !self.text.as_mut().is_some_and(|line| !line.over_fill && place(line)) {
             // The parked line still holds replacement characters its glyphs haven't drawn (#13142).
             if self.actual.undrawn()
                 && let Some(line) = &mut self.text
@@ -308,7 +308,7 @@ impl Builder<'_> {
             && !ink.elements().is_empty()
         {
             ink.apply_affine(m);
-            line.ink.push(ink.bounding_box());
+            line.add_ink(&ink);
             line.has_painted_ink |= painted;
         }
         true
@@ -330,7 +330,7 @@ impl Builder<'_> {
             Some(text) if !text.is_empty() => TextContent::Actual(text),
             _ => TextContent::Pen,
         };
-        let place = |line: &mut TextLine| line.push_content(&look, at, opacity, advance, content);
+        let place = |line: &mut TextLine| !line.over_fill && line.push_content(&look, at, opacity, advance, content);
         if !self.text.as_mut().is_some_and(place) {
             self.flush_text();
             let mut line = TextLine::new(at, opacity);

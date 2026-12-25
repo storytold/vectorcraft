@@ -273,6 +273,24 @@ the other sections of this file, and in the Image Trace entries of
 [target-app-parity.md](target-app-parity.md), were measured at the earlier values.
 Test: `presets_have_their_paths_corners_and_noise` in `crates/trace/src/tests.rs`.
 
+## Corners of a gentle turn in Black and White
+Below Paths 100, a Black and White trace smooths its edges over a length that grows with the image. A
+corner that turned less than Corners asks for (49° at Corners 75) was smoothed with them, so an angle of
+140° between two straight edges came out round. `logo::sharp` now finds a corner that turns by 60% of
+that angle or more, and by at least 30°, where the edge on each side follows a line or a gentle curve
+within 0.1 px and the turn happens at one place. It puts the corner where the two sides meet.
+
+Measured on 452 images of 256 to 2,048 px (drawn shapes, logos, icons, text and photos; clean, JPEG and
+without anti-aliasing), before and after: Black and White Logo misses 2,786 true corners (was 3,471), with
+25,647 false ones (was 25,635) and 158,124 anchors (was 159,073); the median root mean square
+difference from the drawn art is 3.97% (was 4.04%). Silhouettes misses 9,392 (was 10,717) and Sketched Art 4,800 (was 6,388). Default's median share of
+wrong pixels rises from 0.180% to 0.182%. Traces take about 2% longer. The color and gray modes do not change.
+Two gentle corners stay round when they are closer than the length of edge checked on each side: about
+10 px, or at Paths 50 about 8 px for each 1,000 px of the image's longer side where that is more, and
+twice that at Paths 0. A bend whose curve is about 3 px long or less (a radius of about 4 px for a turn of
+40°) can become a sharp corner, less than 1 px outside the bend. Rough scans and enlarged pictures change little.
+Tests: `fit::sharp_corner_tests` and `logo::sharp::tests`.
+
 ## High Fidelity Photo in Full Tone
 High Fidelity Photo traces with Palette › Full Tone at Color detail 85 and Method › Abutting. It traced
 with a Limited palette of 64 colors, Overlapping, before. Paths, Corners and Noise stay 50, 50 and 5.
