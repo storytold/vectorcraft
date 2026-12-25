@@ -339,13 +339,14 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
 }
 
 /// The plain art of `n`, a live object or placed document in an envelope ([`expanded_group_hooks`]),
-/// with `n`'s own effects, which run on the bent art as those of type and symbol instances do
-/// ([`carry_look`]). They follow the distortion effects that a Repeater's group keeps from its
-/// boundary. In a clipping path the art has only its shape, without `n`'s effects.
+/// with `n`'s own effects that go on its art ([`crate::Effect::goes_on_art`]), which run on the bent
+/// art as those of type and symbol instances do ([`carry_look`]). They follow the distortion effects
+/// that a Repeater's group keeps from its boundary. In a clipping path the art has only its shape,
+/// without `n`'s effects, except in art that a clip group there clips ([`Hooks::clipped_art`]).
 fn expanded_member(n: &Node, hooks: Hooks) -> Node {
     let mut group = expanded_group_hooks(n, hooks);
-    if !hooks.clipping && !n.appearance.effects.is_empty() {
-        group.appearance.effects.extend(n.appearance.effects.iter().cloned());
+    if (!hooks.clipping || hooks.clipped_art) && !n.appearance.effects.is_empty() {
+        group.appearance.effects.extend(n.appearance.effects_on_art());
     }
     group
 }
@@ -2064,7 +2065,8 @@ mod tests {
 
     /// The art an envelope draws for a live object or placed document in it has that object's
     /// effects, after the ones a distorted Repeater's group has from its boundary. In a clipping
-    /// path it has none of the object's own.
+    /// path it has none of the object's own, except where a clip group there clips it. A Pathfinder
+    /// effect, which does nothing on such an object, stays off the art.
     #[test]
     fn envelopes_keep_the_effects_of_the_live_objects_in_them() {
         let square =
@@ -2114,16 +2116,16 @@ mod tests {
         ];
         for (kind, boundary) in kinds {
             let mut inner = Node::new(NodeId(10), kind);
-            inner.appearance.effects.push(effect("stylize.dropShadow"));
+            inner.appearance.effects.extend([effect("pathfinder.add"), effect("stylize.dropShadow")]);
             let name = format!("{:?}", inner.kind).chars().take(20).collect::<String>();
             let envelope = warp(inner);
-            for clipping in [false, true] {
-                let art = expand_live_hooks(&envelope, Hooks { clipping, ..Default::default() });
+            for (clipping, clipped_art) in [(false, false), (true, false), (true, true)] {
+                let art = expand_live_hooks(&envelope, Hooks { clipping, clipped_art, ..Default::default() });
                 assert_eq!(art.len(), 1, "{name}");
                 assert_eq!(art[0].id, NodeId(10), "{name}");
                 let ids: Vec<&str> = art[0].appearance.effects.iter().map(|e| e.id.as_str()).collect();
-                let own: &[&str] = if clipping { &[] } else { &["stylize.dropShadow"] };
-                assert_eq!(ids, [boundary, own].concat(), "{name}, clipping: {clipping}");
+                let own: &[&str] = if clipping && !clipped_art { &[] } else { &["stylize.dropShadow"] };
+                assert_eq!(ids, [boundary, own].concat(), "{name}, clipping: {clipping}, clipped art: {clipped_art}");
             }
         }
     }

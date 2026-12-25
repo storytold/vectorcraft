@@ -820,13 +820,22 @@ fn an_outline_thumbnail_fits_an_envelopes_source_moved_by_its_effects_where_it_i
 }
 
 /// So is the thumbnail of an envelope that holds an instance of a symbol whose art is an Intertwine
-/// group with that effect.
+/// group with that effect. Outline view draws the envelope at the same place without the effect.
 #[test]
 fn an_outline_thumbnail_fits_an_envelopes_symbol_art_without_its_intertwine_effects() {
     let [_, _, _, (_, mut woven)] = live_squares();
+    let doc_of = |art: &Node| {
+        let mut d = envelope_doc(Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Woven".into(), xf: Affine::IDENTITY }), false);
+        d.symbols.push(Symbol { dynamic: false, name: "Woven".into(), art: Arc::new(art.clone()) });
+        d
+    };
+    let plain = doc_of(&woven);
     woven.appearance.effects.push(fx("distort.transform", json!({"moveH": 1000})));
-    let mut d = envelope_doc(Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Woven".into(), xf: Affine::IDENTITY }), false);
-    d.symbols.push(Symbol { dynamic: false, name: "Woven".into(), art: Arc::new(woven) });
+    let d = doc_of(&woven);
+    let view = |d: &Document| Renderer::new().render(d, 100, 100, Affine::IDENTITY, &RenderOptions { outline: true, ..Default::default() }).pixels;
+    let unmoved = view(&plain);
+    assert!(unmoved.chunks(4).any(|p| p[3] > 0), "Outline view draws the art");
+    assert!(view(&d) == unmoved, "the effect does not move the art in Outline view");
     let envelope = d.layers[0].children().unwrap()[0].clone();
     let opts = RenderOptions { outline: true, ..Default::default() };
     let img = Renderer::new().render_node_thumbnail_with(&d, &envelope, 40, None, &opts).unwrap();
