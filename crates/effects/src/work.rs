@@ -95,16 +95,18 @@ impl EffectWork {
                 if whole {
                     self.room_for_outlines(n)?;
                 }
+                let before = self.0;
                 // The effects for each step or instance need to fit before the steps are made and bent.
-                if content.iter().any(|c| repeats(c)) {
-                    let mut unbent = *self;
-                    if unbent.all(content.iter().map(|c| &**c), false).is_none() {
-                        *self = unbent;
-                        return None;
-                    }
+                let mut unbent = *self;
+                if content.iter().any(|c| repeats(c)) && unbent.all(content.iter().map(|c| &**c), false).is_none() {
+                    *self = unbent;
+                    return None;
                 }
-                let bent = self.bent(n)?;
-                self.all(&bent, whole)?
+                let made = self.bent(n).and_then(|bent| self.all(&bent, whole));
+                // They count where the bent art takes less, such as art with too many objects to make.
+                let least = before.minus(unbent.0);
+                self.0 = before.minus(before.minus(self.0).at_least(least));
+                made?
             }
             _ if n.clips() => {
                 let mut outlines = vec![];
@@ -459,7 +461,8 @@ mod tests {
         assert_eq!(work.anchors(), 4004 - 1, "only the square is spent");
     }
 
-    /// The steps of a blend whose effects don't fit are not made to be bent.
+    /// The steps of a blend whose effects don't fit are not made to be bent. Those that fit count when
+    /// there are too many steps to make.
     #[test]
     fn a_blend_in_an_envelope_that_does_not_fit_makes_no_steps() {
         use vectorcraft_doc::live::{generation_refusals, with_generation_budget};
@@ -468,12 +471,12 @@ mod tests {
         let worked_out = |anchors: usize| {
             with_generation_budget(1, || {
                 let before = generation_refusals();
-                let spent = EffectWork::new(anchors, 100_000).work_out(&envelope);
-                (spent.is_none(), generation_refusals() > before)
+                let spent = EffectWork::new(anchors, 100_000).work_out(&envelope).map(EffectWork::anchors);
+                (spent, generation_refusals() > before)
             })
         };
-        assert_eq!(worked_out(5 * (4 + 16) - 1), (true, false), "an anchor less than the five squares take");
-        assert!(worked_out(5 * (4 + 16)).1, "the steps are made when their effects fit");
+        assert_eq!(worked_out(5 * (4 + 16) - 1), (None, false), "an anchor less than the five squares take");
+        assert_eq!(worked_out(5 * (4 + 16)), (Some(5 * (4 + 16)), true), "the steps are left out, and their effects count");
     }
 
     /// A clipping path counts the effects of a fill that doesn't paint, and of the paths in a compound
