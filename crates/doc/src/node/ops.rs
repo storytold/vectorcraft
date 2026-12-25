@@ -6,6 +6,7 @@ use super::kind::NodeKind;
 use super::live_shape::{LiveShape, Scaling, moves_only};
 use super::opacity::Knockout;
 use super::{Affine, Appearance, Arc, BlendMode, EnvelopeKind, FillRule, Node, PathData, Point, Rect, RepeatSpec, SYMBOL_SQUARE, Shape, SymbolBoxes};
+use crate::brush_room::Reshaping;
 use craft_geom::Vec2;
 
 /// Do `effects` hold a visible 3D effect?
@@ -909,7 +910,8 @@ impl Node {
             }
             NodeKind::Blend { children, spec } => {
                 let b = children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.visual(symbols)));
-                let mut o = crate::live::max_outset_turned(children, symbols, spec.turns_steps());
+                let steps = crate::live::blend_step_room(children, symbols);
+                let mut o = crate::live::max_outset_turned(children, symbols, spec.turns_steps()) + steps;
                 // A key that is a single point takes the strokes of the object it pairs with, so the
                 // steps next to it, and those placed on the spine, draw those strokes past it.
                 let b = children.windows(2).fold(b, |acc, w| match w {
@@ -919,6 +921,7 @@ impl Node {
                     }
                     _ => acc,
                 });
+                let b = b.map(|b| b.inflate(steps, steps));
                 craft_geom::union_opt(b, spec.spine.as_ref().and_then(|s| s.bounds()).map(|r| r.inflate(o, o)))
             }
             NodeKind::Envelope { content, kind, frame, options, .. } => {
@@ -931,7 +934,7 @@ impl Node {
             }
             NodeKind::Repeat(r) if symbols.is_some_and(SymbolBoxes::measures_exact_geometry) => r.bounds_in_frame(symbols?, Affine::IDENTITY, true),
             NodeKind::Repeat(r) => {
-                let o = crate::live::max_outset_turned(r.repeated(), symbols, r.turns_copies());
+                let o = crate::live::max_outset_reshaped(r.repeated(), symbols, r.turns_copies(), Reshaping::of(self));
                 self.geometric(symbols).map(|b| b.inflate(o, o))
             }
             NodeKind::Path { .. } | NodeKind::Compound { .. } => self.stroked_by(&self.appearance, symbols),
@@ -957,7 +960,7 @@ impl Node {
                     }
                     None => xf.transform_rect_bbox(SYMBOL_SQUARE),
                 });
-                let o = self.appearance.outset() + symbols.map_or(0.0, |s| s.scaled_brush_pad(self, symbol));
+                let o = self.appearance.outset() + symbols.map_or(0.0, |s| s.scaled_brush_pad(self, symbol, *xf, Default::default));
                 let shown = symbols.and_then(|s| s.shown_by_paint(self, symbol, *xf, Affine::IDENTITY, true));
                 self.projected(craft_geom::union_opt(Some(b), shown)).map(|b| b.inflate(o, o))
             }

@@ -853,8 +853,8 @@ impl<'a> Walk<'a> {
         let brush = match &n.kind {
             NodeKind::Layer { .. } | NodeKind::Group { .. } => vectorcraft_brush::reach(n),
             // The room the renderer leaves for the brush art in a symbol.
-            NodeKind::SymbolInstance { symbol, .. } => {
-                self.symbols.instance_brush_width(n, symbol).map_or(0.0, |w| 16.0 * w.max(1.0) + 8.0).max(vectorcraft_brush::reach(n))
+            NodeKind::SymbolInstance { symbol, xf } => {
+                self.symbols.instance_brush_room(n, symbol, *xf, Default::default).max(vectorcraft_brush::reach(n))
             }
             _ => vectorcraft_brush::reach_within(n),
         };

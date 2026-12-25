@@ -1,0 +1,147 @@
+//! The box of the brush art an object draws, for callers that size a page or an image by it.
+
+use std::sync::Arc;
+
+use craft_geom::{BezPath, Rect, union_opt};
+use vectorcraft_doc::symbol_overrides::dynamic_art;
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer};
+
+use crate::bake::{apply_item, leaf_base_in};
+use crate::reshape::{as_art, geometry_effects};
+
+/// The box of the art a stroke's brush draws along a path. `None` when it draws none. The objects
+/// and anchors made come off the count given with the stroke.
+pub type BrushBox<'a> = &'a mut dyn FnMut(&BezPath, &StrokeLayer, &mut usize) -> Option<Rect>;
+
+/// The box of the brush art that the brushed strokes of `n`, and of the objects in it and in the
+/// symbols it shows, draw: along the paths they follow once geometry effects and live objects have
+/// reshaped them. Hidden art, guides and template layers draw none, and a clip group or clipping
+/// layer only its clipping path's. `n` itself counts as visible. Raster effects are not measured, and nor are gradient meshes and
+/// placed files. `Some(None)` when `n` draws no brush art, and `None` when it can't be told: past
+/// `left` objects and anchors, in art nested too deep, for 3D and halftone effects, and where the reshaped
+/// art can't be made.
+pub fn brush_art_box(doc: &Document, n: &Node, left: &mut usize, brush: BrushBox<'_>) -> Option<Option<Rect>> {
+    if n.is_guide() || n.is_template() {
+        return Some(None);
+    }
+    Measure { doc, left, brush, depth: 0 }.drawn(n)
+}
+
+struct Measure<'a> {
+    doc: &'a Document,
+    left: &'a mut usize,
+    brush: BrushBox<'a>,
+    depth: usize,
+}
+
+fn brushed(n: &Node) -> bool {
+    let brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && crate::paints(i));
+    n.appearance.items.iter().any(brushed)
+}
+
+impl Measure<'_> {
+    fn take(&mut self, count: usize) -> Option<()> {
+        *self.left = self.left.checked_sub(count)?;
+        Some(())
+    }
+
+    fn object(&mut self, n: &Node) -> Option<Option<Rect>> {
+        if !n.visible || n.is_guide() || n.is_template() {
+            return Some(None);
+        }
+        if self.depth >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+            return None;
+        }
+        self.take(1)?;
+        self.depth += 1;
+        let b = self.drawn(n);
+        self.depth -= 1;
+        b
+    }
+
+    fn drawn(&mut self, n: &Node) -> Option<Option<Rect>> {
+        if crate::has_revolve(n) || crate::has_solid(n) || crate::addons::halftone::has_halftone(n) {
+            return None;
+        }
+        if let Some(art) = crate::crop_marks_art(n) {
+            return self.object(&art);
+        }
+        let doc = Some(self.doc);
+        match &n.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+                if !brushed(n) {
+                    return Some(None);
+                }
+                if crate::has_transform_art(n) || crate::has_painted_effects(n) {
+                    return self.members(&crate::reshape(doc, n, None)?);
+                }
+                self.strokes(n)
+            }
+            NodeKind::Layer { .. } | NodeKind::Group { .. } => {
+                if crate::has_container_appearance(n) || crate::has_pathfinder(n) {
+                    return self.members(&crate::evaluate_container(doc, n)?);
+                }
+                self.members(n)
+            }
+            NodeKind::Text(t) => {
+                let frame = t.type_path_appearance().is_some_and(|a| {
+                    a.items.iter().any(crate::paints) && a.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()))
+                });
+                if !frame && !brushed(n) && !t.runs.iter().any(|r| r.inline.is_some()) {
+                    return Some(None);
+                }
+                self.members(&as_art(doc, n, None)?)
+            }
+            NodeKind::Image(_) if brushed(n) => self.members(&as_art(doc, n, None)?),
+            NodeKind::SymbolInstance { symbol, .. } => {
+                let Some(source) = self.doc.symbols.iter().find(|s| &s.name == symbol) else { return Some(None) };
+                self.take(source.art.count_with_masks())?;
+                self.members(&crate::instance_as_art(doc, n, Some(&dynamic_art(&source.art, n)))?)
+            }
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
+                if geometry_effects(n).is_empty() {
+                    let (art, _) = crate::expanded_live_group_charged(doc, n, self.left)?;
+                    return self.members(&art);
+                }
+                self.members(&as_art(doc, n, None)?)
+            }
+            _ => Some(None),
+        }
+    }
+
+    /// The members of `art`, or `art` itself when it holds none.
+    fn members(&mut self, art: &Node) -> Option<Option<Rect>> {
+        let Some(members) = art.children().filter(|_| !matches!(art.kind, NodeKind::Compound { .. })) else {
+            return match art.kind {
+                NodeKind::Path { .. } | NodeKind::Compound { .. } => self.strokes(art),
+                _ => self.object(art),
+            };
+        };
+        if art.clips() {
+            let Some(paint) = members.first().map(|clip| clip.clip_paint()) else { return Some(None) };
+            return [paint.background, paint.fill, paint.stroke]
+                .into_iter()
+                .flatten()
+                .try_fold(None, |b, part| Some(union_opt(b, self.object(&part)?)));
+        }
+        // The first member of a Shaper group is its source art, which paints nothing.
+        let mut shown = members.iter().skip(usize::from(art.extras().shaper.is_some()));
+        shown.try_fold(None, |b, c: &Arc<Node>| Some(union_opt(b, self.object(c)?)))
+    }
+
+    /// The brushed strokes of path or compound path `n`.
+    fn strokes(&mut self, n: &Node) -> Option<Option<Rect>> {
+        let Some((path, _, ctx, base)) = leaf_base_in(Some(self.doc), n) else { return Some(None) };
+        let mut all = None;
+        for (item, carried) in n.appearance.items.iter().zip(&base.appearance.items).filter(|(i, _)| crate::paints(i)) {
+            if let (path, AppearanceItem::Stroke(st)) = apply_item(item, carried, &path, &ctx)
+                && st.brush.is_some()
+            {
+                all = union_opt(all, (self.brush)(&path.to_bezpath(), &st, self.left));
+                // Pieces past the count are not made.
+                self.take(1)?;
+            }
+        }
+        Some(all)
+    }
+}

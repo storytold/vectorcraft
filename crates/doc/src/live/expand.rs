@@ -7,6 +7,7 @@ use super::warp::{map_nonlinear, mapped_anchors};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, Color, FillLayer, ImageObject, Node, NodeId, NodeKind, Paint, PathData, Point, Rect, SubPath, Vec2,
 };
+use crate::brush_room::Reshaping;
 use crate::pattern::MaskScope;
 use vectorcraft_color::BlendMode;
 
@@ -2083,25 +2084,32 @@ fn subtree_has_drawn_live(n: &Node) -> bool {
 /// by [`crate::SymbolBoxes::without_art_strokes`], the outsets in the art do not count, and the pad
 /// does. Unpainted Repeater boundary subtrees are excluded.
 pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
-    outset_of(nodes, symbols, Some(false))
+    outset_of(nodes, symbols, Some(false), Reshaping::Keeps)
 }
 
 /// [`max_outset`] where the nodes, when `turned`, can also be drawn at any angle and smaller: as a
 /// Repeat's copies, a symbol's instances, or steps that follow a spine, or measured in a turned frame.
 /// The strokes in inline graphics then count by [`crate::SymbolBoxes::inline_reach`].
 pub(crate) fn max_outset_turned(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: bool) -> f64 {
-    outset_of(nodes, symbols, Some(turned))
+    max_outset_reshaped(nodes, symbols, turned, Reshaping::Keeps)
 }
 
-/// [`max_outset`] of the content of an envelope, which draws its type without the inline graphics.
+/// [`max_outset_turned`] of the contents of an object that does `around` to the corners of brushed art.
+pub(crate) fn max_outset_reshaped(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: bool, around: Reshaping) -> f64 {
+    outset_of(nodes, symbols, Some(turned), around)
+}
+
+/// [`max_outset`] of the content of an envelope, which draws its type without the inline graphics and
+/// can bend brushed art into corners of any turn.
 pub(crate) fn max_outset_enveloped(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
-    outset_of(nodes, symbols, None)
+    outset_of(nodes, symbols, None, Reshaping::Makes)
 }
 
 /// [`max_outset`], without the strokes in the inline graphics of the type in `nodes` when `turned` is
 /// `None`, and otherwise [`max_outset_turned`]. The Repeats and blends in `nodes` that turn their art
-/// turn the type in it too.
-fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: Option<bool>) -> f64 {
+/// turn the type in it too. `around` is what the objects around the nodes do to the corners of the
+/// brushed art in them.
+fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: Option<bool>, around: Reshaping) -> f64 {
     let mut o = 0.0f64;
     for c in nodes {
         o = o.max(c.appearance.outset());
@@ -2129,11 +2137,31 @@ fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: 
             } else {
                 0.0
             };
-            o = o.max(reach + s.scaled_brush_pad(c, symbol));
+            o = o.max(reach + s.scaled_brush_pad(c, symbol, *xf, || around));
         }
-        o = o.max(outset_of(art, symbols, turned.map(|turned| turned || turns)));
+        if !art.is_empty() {
+            let around = if symbols.is_some_and(|s| s.leaves_brush_room()) { around.max(Reshaping::of(c)) } else { around };
+            o = o.max(outset_of(art, symbols, turned.map(|turned| turned || turns), around));
+        }
     }
     o
+}
+
+/// How much more room than its keys a blend's steps need for the brushed art of the symbol instances in
+/// them: that art can turn more sharply at a step than at either key.
+pub(crate) fn blend_step_room(keys: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
+    let mut steps: f64 = 0.0;
+    if let Some(s) = symbols.filter(|s| s.leaves_brush_room()) {
+        for key in keys {
+            key.walk_art(&mut |n| {
+                if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
+                    let pad = |around| s.scaled_brush_pad(n, symbol, *xf, || around);
+                    steps = steps.max(pad(Reshaping::Makes) - pad(Reshaping::Keeps));
+                }
+            });
+        }
+    }
+    steps
 }
 
 /// The farthest the character fills and strokes in symbol art `art` can paint past their glyphs in

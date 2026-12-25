@@ -383,7 +383,8 @@ impl Node {
             NodeKind::Repeat(repeat) if frame => repeat.bounds_in_frame(symbols, a, visual),
             NodeKind::SymbolInstance { symbol, xf } if frame && self.projection().is_none() => {
                 if let Some(bounds) = symbols.live_placement_in_frame(self, symbol, *xf, a, visual) {
-                    let outset = if visual { self.appearance.outset() + symbols.scaled_brush_pad(self, symbol) } else { 0.0 };
+                    let outset =
+                        if visual { self.appearance.outset() + symbols.scaled_brush_pad(self, symbol, a * *xf, Default::default) } else { 0.0 };
                     return Some(bounds.inflate(outset, outset));
                 }
                 self.transformed_bounds(symbols, a, visual, frame)

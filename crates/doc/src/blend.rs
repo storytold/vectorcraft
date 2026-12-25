@@ -4843,11 +4843,14 @@ pub(crate) fn visual_bounds(
     symbols: Option<&crate::SymbolBoxes>,
     measure: impl Fn(&Node) -> Option<Rect>,
 ) -> Option<Rect> {
+    let steps = crate::live::blend_step_room(keys, symbols);
+    outset += steps;
     let bounds = keys.windows(2).fold(bounds, |acc, pair| {
         let (reach, pad) = point_pair_reach_with(&pair[0], &pair[1], symbols, (0.0, false), &measure);
         outset = outset.max(pad);
         craft_geom::union_opt(acc, reach)
     });
+    let bounds = bounds.map(|b| b.inflate(steps, steps));
     craft_geom::union_opt(bounds, spine.map(|r| r.inflate(outset, outset)))
 }
 

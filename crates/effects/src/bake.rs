@@ -2145,8 +2145,13 @@ fn piece(d: &mut Document, n: &Node, path: PathData, rule: FillRule, item: Appea
 /// visible Pathfinder effects, so that it can become the group of its pieces
 /// ([`crate::raster::on_art`]).
 pub(crate) fn leaf_base(n: &Node) -> Option<(PathData, FillRule, GeomContext<'_>, Node)> {
+    leaf_base_in(None, n)
+}
+
+/// [`leaf_base`] with the document that live-effect plug-ins look swatches and patterns up in.
+pub(crate) fn leaf_base_in<'a>(doc: Option<&'a Document>, n: &'a Node) -> Option<(PathData, FillRule, GeomContext<'a>, Node)> {
     let (base, rule) = geometry(n)?;
-    let ctx = GeomContext::of(n);
+    let ctx = GeomContext { doc, ..GeomContext::of(n) };
     let mut m = n.clone();
     let (g, carry) = apply(&n.appearance.effects, &base, &ctx);
     if carry.moves(&m.appearance) {

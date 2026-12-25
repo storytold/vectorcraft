@@ -34,7 +34,7 @@ const PLACEMENTS: usize = 4096;
 /// fallback when evaluation fails or the budget runs out. An object with a 3D effect gives the bounds of the
 /// effect's art. `None` when no brush art is drawn.
 pub(crate) fn brush_art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    measured(symbols, |m| m.object(n))
+    crate::brush_fx::without_points(|| measured(symbols, |m| m.object(n)))
 }
 
 /// [`brush_art_bounds`] of `n` drawn even where it is hidden, without the reach of the raster

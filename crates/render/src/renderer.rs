@@ -1315,7 +1315,9 @@ impl Renderer {
                 images: self.host_outline_images.unwrap_or(doc.setup.outline_images),
             };
             let _mode = mode.enter();
-            brush_fx::cull_bounds(&doc.symbol_boxes(), n)?
+            let symbols = doc.symbol_boxes();
+            // Fitted to its brush art, and not to the room culling leaves for it. Outline view draws none.
+            if opts.outline { brush_fx::cull_bounds(&symbols, n)? } else { crate::painted_extent_with(&symbols, n)? }
         };
         let w = size.clamp(1, MAX_CONTEXT_SIDE) as u16;
         // A 1-pixel margin on each side, unless the thumbnail is too small to keep one.

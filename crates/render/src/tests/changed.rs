@@ -172,6 +172,57 @@ fn moving_an_object_changes_where_it_was_and_is() {
     assert!(a.x1 < 35.0, "not the objects beside it: {a:?}");
 }
 
+/// The point a tall Art brush runs to at a sharp corner is drawn whole, in a small view of it too,
+/// on the path itself, under an opacity mask and in a symbol, and moving any of them redraws it.
+#[test]
+fn moving_a_brushed_corner_changes_as_far_as_its_point_reaches() {
+    use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind, Colorization};
+
+    let mut base = Document::new(110.0, 80.0);
+    let bar =
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 20.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let kind = BrushKind::Art(ArtBrush { art: bar, scale: ArtScale::Stretch, colorization: Colorization::None, ..Default::default() });
+    vectorcraft_brush::store(&mut base, &[Brush { name: "Bar".into(), kind }]);
+    // A 1 pt stroke that turns by 155° at (50, 40): the bar's edges, 10 pt from the path, meet
+    // 46 pt from the corner, and `inside` is 40 pt along the way there.
+    let (sin, cos) = 155f64.to_radians().sin_cos();
+    let pts = [Point::new(10.0, 40.0), Point::new(50.0, 40.0), Point::new(50.0 + 40.0 * cos, 40.0 + 40.0 * sin)];
+    let inside = Point::new(50.0, 40.0) + Vec2::new(1.0 - cos, -sin).normalize() * 40.0;
+    let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    ap.stroke_mut().unwrap().brush = Some("Bar".into());
+    let path = Node::path(base.alloc_id(), PathData::single(SubPath::polyline(&pts, false)), ap);
+    let white = Node::path(
+        base.alloc_id(),
+        shapes::rectangle(Rect::new(-200.0, -200.0, 300.0, 300.0)),
+        Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
+    );
+    for name in ["plain", "masked", "symbol"] {
+        let mut old = base.clone();
+        let mut n = path.clone();
+        match name {
+            "masked" => n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(white.clone(), true))),
+            "symbol" => {
+                old.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Corner".into(), art: Arc::new(n) });
+                n = Node::new(old.alloc_id(), NodeKind::SymbolInstance { symbol: "Corner".into(), xf: Affine::IDENTITY });
+            }
+            _ => {}
+        }
+        let l = old.layers[0].id;
+        let id = old.insert(Some(l), 0, n).unwrap();
+        for (what, d, at) in [("whole", W, view()), ("a small view", 4, Affine::translate(Point::new(2.0, 2.0) - inside))] {
+            let img = Renderer::new().render(&old, d, d, at, &RenderOptions { background: Some([255; 4]), ..Default::default() });
+            let p = at * inside;
+            let p = img.pixel(p.x as u32, p.y as u32);
+            assert!(p[0] < 100, "{name}, {what}: the point is drawn: {p:?}");
+        }
+        let mut new = old.clone();
+        new.node_mut(id).unwrap().transform(Affine::translate((-6.0, 7.0)), false);
+        let a = area(redraw(&old, &new));
+        assert!(a.contains(inside) && a.contains(inside + Vec2::new(-6.0, 7.0)), "{name}: before and after: {a:?}");
+        redraw(&new, &old);
+    }
+}
+
 #[test]
 fn hiding_a_pathfinder_effect_changes_where_its_result_covered_the_art_a_clip_hides() {
     // A group whose Add effect unites a clip group: the clipping path covers x 10 to 40 and the art

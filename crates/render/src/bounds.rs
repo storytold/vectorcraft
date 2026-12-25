@@ -24,6 +24,25 @@ pub fn painted_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     brush_fx::cull_bounds(symbols, n)
 }
 
+/// The bounds an image or a picture of all that `n` paints is sized by: [`painted_bounds`], or for art
+/// with brushed strokes its [`effect_bounds`] and the brush art drawn, without the room for the points
+/// it can run to at corners. `n` itself counts as visible.
+pub fn painted_extent(doc: &Document, n: &Node) -> Option<Rect> {
+    as_drawn(doc, n, painted_extent_with)
+}
+
+/// [`painted_extent`] with symbol instances measured by their art in `symbols`.
+pub fn painted_extent_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    if !brush_fx::holds_brushed(symbols, n) {
+        return painted_bounds_with(symbols, n);
+    }
+    let mut shown = std::borrow::Cow::Borrowed(n);
+    if !n.visible {
+        shown.to_mut().visible = true;
+    }
+    brush_fx::without_points(|| craft_geom::union_opt(effect_bounds(symbols, &shown), fx::brush_art_bounds(symbols, &shown)))
+}
+
 /// [`painted_bounds`] of `n` without the room it leaves for brush art past the brushed strokes of
 /// `n` and of a symbol instance's art (the brush art of the objects in a blend, envelope or repeat
 /// still counts). A group or layer without effects of its own that does not clip is measured by
@@ -35,7 +54,7 @@ pub fn painted_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// conservative viewport bounds after the shared output placement limit.
 pub fn effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     let _brushes = BrushOwners::name();
-    effect_bounds_with(symbols, n, None, None)
+    brush_fx::without_points(|| effect_bounds_with(symbols, n, None, None))
 }
 
 /// [`effect_bounds`] of `n` for an export's crop: type in it, in the symbols and live objects it
@@ -43,6 +62,10 @@ pub fn effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// the layout box of type with room for the longest miters its strokes can have. `None` when `n`
 /// draws only blank type.
 pub fn export_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    brush_fx::without_points(|| letters_bounds(symbols, n))
+}
+
+fn letters_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     if !fx::export_measures_letters(symbols, n) {
         return effect_bounds(symbols, n);
     }
@@ -50,7 +73,7 @@ pub fn export_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false }
             if !fx::has_object_fx(n) && !crate::effects::has_pathfinder(n) && n.extras().shaper.is_none() =>
         {
-            children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, export_bounds(symbols, c)))
+            children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, letters_bounds(symbols, c)))
         }
         _ => fx::export_cull_bounds(symbols, n),
     }
@@ -69,7 +92,8 @@ pub fn effect_bounds_without_brush_art(symbols: &SymbolBoxes, n: &Node) -> Optio
 /// objects, symbol instances and placed documents in it: what an export crops to so that it holds
 /// all of `n`.
 pub fn output_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    craft_geom::union_opt(export_bounds(symbols, n), fx::brush_art_bounds(symbols, n))
+    let _brushes = BrushOwners::name();
+    brush_fx::without_points(|| craft_geom::union_opt(export_bounds(symbols, n), fx::brush_art_bounds(symbols, n)))
 }
 
 impl crate::Renderer {
@@ -138,12 +162,12 @@ pub(crate) fn effect_bounds_with(
             })
         }
         _ => match (renderer, held) {
-            // Viewport bounds include unpainted Pathfinder pieces and can leave room for brush
-            // art. External art can contain Pathfinder results even when the instance or placed
-            // document does not. Reuse viewport bounds only without those dependencies, or for
-            // an object's own 3D art.
+            // Viewport bounds include unpainted Pathfinder pieces and leave room for brush art, at
+            // the corners of its paths too. External art can contain Pathfinder results even when the
+            // instance or placed document does not. Reuse viewport bounds only without those
+            // dependencies, or for an object's own 3D art.
             (Some(r), Some(a))
-                if brush_fx::pad(symbols, a) == 0.0
+                if !brush_fx::holds_brushed(symbols, a)
                     && ((!crate::node_checks::holds_pathfinder(n)
                         && !crate::node_checks::holds_instance(n)
                         && !crate::node_checks::holds_placed_document(n))
@@ -399,7 +423,7 @@ fn with_placed_resources<R>(symbols: &SymbolBoxes, n: &Node, measure: impl FnOnc
     // Asked first, as `symbols` keep the answer: without a file read, `n` is not walked.
     let placed = symbols.placed_resources().filter(|_| crate::placed_document::shows_placed_document(symbols, n));
     let placed = placed.as_deref().map(Document::symbol_boxes);
-    measure(placed.as_ref().unwrap_or(symbols))
+    brush_fx::without_points(|| measure(placed.as_ref().unwrap_or(symbols)))
 }
 
 /// [`drawn_bounds_with`] without the reach of `n`'s own raster effects: what they run on.

@@ -16,6 +16,7 @@ pub use art_bounds::KeptArtBounds;
 pub use art_bounds::visual_boxes_measured;
 pub mod assets;
 pub mod blend;
+pub mod brush_room;
 pub mod cancel;
 pub mod canvas;
 pub mod clipnest;

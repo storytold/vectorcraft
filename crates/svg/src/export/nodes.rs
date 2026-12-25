@@ -1340,9 +1340,10 @@ impl Writer<'_> {
 
     /// How far what `n` paints reaches past its visual box `b`: the reach of its own raster effects
     /// and of those of its fills and strokes (measured as [`Self::open_filters`] measures them),
-    /// how far brush art can paint past its brushed strokes (`16 × w + 8` for the widest brushed
-    /// stroke `w`, as the canvas allows for it), and the most that one of its members or its
-    /// symbol's art reaches past its own box, spread by its own effects. `art_reach` keeps each
+    /// how far brush art can paint past its brushed strokes (the
+    /// [`vectorcraft_doc::brush_room::room`] of its widest stroke, as the canvas allows for it), and
+    /// the most that one of its members or its symbol's art, as placed, reaches past its own box,
+    /// spread by its own effects. `art_reach` keeps each
     /// symbol's art reach by name once measured, so art used many times is measured once. An
     /// instance that enlarges its art strokes grows that reach by its stroke scale. A live
     /// object is measured as the art it is written as: expanded on its own, as [`Self::node`]
@@ -1356,6 +1357,7 @@ impl Writer<'_> {
         b: Rect,
         depth: u32,
     ) -> Option<f64> {
+        use vectorcraft_doc::brush_room;
         use vectorcraft_effects::RasterFx;
         // Type draws past its measured box in a reader's own font.
         if matches!(n.kind, NodeKind::Text(_)) {
@@ -1372,7 +1374,7 @@ impl Writer<'_> {
         let items = n.appearance.items.iter().map(|i| reach(i.effects())).fold(0.0, f64::max);
         let brush = if vectorcraft_brush::has_brush(n) {
             let weights = n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.brush_weight()) } else { None });
-            16.0 * weights.fold(1.0, f64::max) + 8.0
+            brush_room::room(weights.fold(1.0, f64::max), brush_room::tip(n))
         } else {
             0.0
         };
@@ -1417,7 +1419,20 @@ impl Writer<'_> {
             let art = if vectorcraft_doc::symbol_overrides::scales_art_strokes(n) { art * n.art_stroke_scale().max(1.0) } else { art };
             // The art's reach, measured in symbol space, as far as the instance can stretch it.
             let [xx, xy, yx, yy, _, _] = xf.as_coeffs();
-            inner = inner.max(art * xx.hypot(xy).max(yx.hypot(yy)).max(1.0));
+            let art = art * xx.hypot(xy).max(yx.hypot(yy)).max(1.0);
+            // Where the art is written placed (through 9-slice guides, or with a contour gradient),
+            // placing it can make its corners sharper, so the points brush art runs to there reach
+            // farther than in the symbol: the room for them goes on top of the art's reach, which
+            // holds its effects too. That reach is each stroke's own, so a sharper corner of a thinner
+            // stroke doesn't stand in for a wider one's.
+            // Placing that sharpens no corner adds none.
+            const PROBE: f64 = 1.1;
+            let sharpens = symbols.placed_brush_tip(n, &s.name, PROBE, *xf) > PROBE;
+            let points = symbols.instance_brush_width(n, &s.name).filter(|_| sharpens).map_or(0.0, |w| {
+                let placed = symbols.placed_brush_tip(n, &s.name, symbols.instance_brush_tip(n, &s.name), *xf);
+                if brush_room::is_corner(placed) { brush_room::room(w, placed) } else { 0.0 }
+            });
+            inner = inner.max(art + points);
         }
         Some(own + inner)
     }

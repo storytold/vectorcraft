@@ -748,13 +748,13 @@ fn tiles_cells(ui: &mut Ui, f: &mut DialogFields, source: &ArtSource, names: [&'
         .output
 }
 
-/// `art`, with the room its brushes and effects can paint in, scaled to fit a picture of `size` pixels, centered and
+/// `art`, with what its brushes and effects paint, scaled to fit a picture of `size` pixels, centered and
 /// transparent where nothing paints, drawn with the resources of `doc`. White when `art` has no size to fit, or lies too
 /// far out to place a region of its size.
 fn art_image(doc: &Document, art: &Node, size: [usize; 2]) -> ColorImage {
     let draw = || {
         let symbols = doc.symbol_boxes();
-        let painted = vectorcraft_render::painted_bounds_with(&symbols, art).filter(|b| b.is_finite());
+        let painted = vectorcraft_render::painted_extent_with(&symbols, art).filter(|b| b.is_finite());
         let b = painted.or_else(|| art.visual_bounds_with(&symbols)).or_else(|| art.geometric_bounds_with(&symbols))?;
         let [w, h] = size.map(|side| side as f64);
         let k = ((w - 8.0) / b.width().max(1e-6)).min((h - 8.0) / b.height().max(1e-6));

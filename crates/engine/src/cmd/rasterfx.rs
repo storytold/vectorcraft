@@ -308,7 +308,7 @@ pub(crate) fn effects_scale(doc: &Document) -> f64 {
 fn effect_region(d: &Document, whole: &Node, scale: f64) -> Option<(Rect, f64)> {
     // What it paints (its members' effects included), and how far its fills' and strokes' raster
     // effects reach beyond that.
-    let b = effects::stroke::without_lobe_fallback(|| vectorcraft_render::painted_bounds(d, whole))?;
+    let b = effects::stroke::without_lobe_fallback(|| vectorcraft_render::painted_extent(d, whole))?;
     let rows = whole.appearance.items.iter().filter(|i| effects::draws_effects(whole, i));
     let reach = rows.map(|i| effects::outset(i.effects(), b, whole.id.0)).fold(0.0, f64::max) + 2.0 + d.raster_effects.add_around;
     let b = b.inflate(reach, reach);
@@ -1611,6 +1611,31 @@ mod tests {
     use vectorcraft_doc::NodeKind;
 
     use crate::Session;
+
+    /// The image of a shadow on a wide brushed stroke is as large as its art, so it keeps the
+    /// resolution asked for: the room for art at the star's points would take it past 64 Mpx.
+    #[test]
+    fn a_wide_brushed_strokes_shadow_keeps_its_resolution() {
+        use craft_geom::{PathData, Point, SubPath};
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, Document, Effect, Node};
+
+        let points: Vec<_> = (0..10)
+            .map(|i| {
+                let (sin, cos) = (f64::from(i) * 36.0).to_radians().sin_cos();
+                Point::new(300.0, 300.0) + craft_geom::Vec2::new(cos, sin) * if i % 2 == 0 { 250.0 } else { 95.5 }
+            })
+            .collect();
+        let mut doc = Document::new(600.0, 600.0);
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 60.0);
+        ap.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        ap.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
+        let star = Node::path(doc.alloc_id(), PathData::single(SubPath::polyline(&points, true)), ap);
+        let art = vectorcraft_brush::expand(&doc, &star).unwrap().visual_bounds().unwrap();
+        let (region, scale) = super::effect_region(&doc, &star, 300.0 / 72.0).unwrap();
+        assert_eq!(scale, 300.0 / 72.0);
+        assert!(region.union(art) == region, "{region:?} holds {art:?}");
+    }
 
     /// Named frames keep their source identity only on the wrapper after raster preparation.
     fn named_raster_type_ids(stage: bool) {

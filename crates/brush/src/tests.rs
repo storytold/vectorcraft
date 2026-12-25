@@ -338,6 +338,213 @@ fn art_brush_overlap_splits_at_corners() {
     assert_eq!(two.len(), 2, "one copy per run between corners");
 }
 
+/// How far `out` reaches from the corner at the origin of [`bent_line`], along the line that halves
+/// the outside of the turn.
+fn reach_outside(out: &[Node], turn: f64) -> f64 {
+    let (sin, cos) = turn.to_radians().sin_cos();
+    let outside = Vec2::new(1.0 - cos, -sin).normalize();
+    points_of(out).iter().map(|p| p.to_vec2().dot(outside)).fold(f64::MIN, f64::max)
+}
+
+/// A line `before` long along +x to the origin, then one `after` long turned by `turn` degrees.
+fn bent_line(turn: f64, before: f64, after: f64) -> BezPath {
+    let (sin, cos) = turn.to_radians().sin_cos();
+    let mut bp = BezPath::new();
+    bp.move_to((-before, 0.0));
+    bp.line_to((0.0, 0.0));
+    bp.line_to((after * cos, after * sin));
+    bp
+}
+
+/// At a corner of the path the outer edges of the art run on until they meet, to either side,
+/// also where the art has anchors of its own at the corner or lies far from the origin; past the sharpest turn that gets a
+/// point they are joined straight (#13733).
+#[test]
+fn art_brush_runs_to_a_point_at_a_corner() {
+    let bar = |xs: &[f64]| {
+        let along = xs.iter().map(|&x| Point::new(x, 0.0));
+        let back = xs.iter().rev().map(|&x| Point::new(x, 4.0));
+        let path = craft_geom::PathData::new(vec![craft_geom::SubPath::polyline(&along.chain(back).collect::<Vec<_>>(), true)]);
+        Node::path(NodeId(0), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+    };
+    let half = 2.0;
+    for art in [bar(&[0.0, 10.0]), bar(&[0.0, 5.0, 10.0]), bar(&[1e6, 1e6 + 10.0])] {
+        let brush = art_brush(art, ArtScale::Stretch);
+        let reach = |turn: f64, before: f64, after: f64| {
+            reach_outside(&stroke_pieces(&Document::new(1.0, 1.0), &brush, &bent_line(turn, before, after), &stroke(1.0)), turn)
+        };
+        for turn in [60.0f64, 90.0, -90.0, 119.0, -160.0] {
+            for (before, after) in [(100.0, 100.0), (70.0, 130.0)] {
+                let (got, want) = (reach(turn, before, after), half / (turn / 2.0).to_radians().cos());
+                assert!(near(got, want, 1e-2), "{turn}°, legs {before} and {after}: reaches {got}, the edges meet at {want}");
+            }
+        }
+        assert!(reach(177.0, 100.0, 100.0) < 1.01 * half, "a path that doubles back gets no spike");
+    }
+}
+
+/// Curved art across a corner runs on in the direction its edge has there: an ellipse as tall as a
+/// bar is level at the corner, so its edges meet where the bar's do.
+#[test]
+fn curved_art_runs_to_a_point_at_a_corner() {
+    let ellipse = craft_geom::shapes::ellipse(Rect::new(0.0, 0.0, 10.0, 4.0));
+    let art = Node::path(NodeId(0), ellipse, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let brush = art_brush(art, ArtScale::Stretch);
+    for turn in [60.0f64, -90.0, 150.0] {
+        let out = stroke_pieces(&Document::new(1.0, 1.0), &brush, &bent_line(turn, 100.0, 100.0), &stroke(1.0));
+        let (got, want) = (reach_outside(&out, turn), 2.0 / (turn / 2.0).to_radians().cos());
+        assert!(near(got, want, 2e-2 * want), "{turn}°: reaches {got}, the edges meet at {want}");
+    }
+}
+
+/// Art whose edges lie inside the room at a corner, and past the room of a path without one, gets no
+/// point outside that room.
+#[test]
+fn art_brush_points_of_tall_art_stay_within_the_room_at_the_corner() {
+    let bar = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0));
+    let art = Node::path(NodeId(0), bar, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let out = stroke_pieces(&Document::new(1.0, 1.0), &art_brush(art, ArtScale::Stretch), &bent_line(90.0, 100.0, 100.0), &stroke(1.0));
+    let room = vectorcraft_doc::brush_room::room(1.0, 2f64.sqrt());
+    assert!(!out.is_empty());
+    assert!(reach_outside(&out, 90.0) <= room + 1e-6, "{} for a room of {room}", reach_outside(&out, 90.0));
+}
+
+/// Art with an edge of its own across the path right at the corner, where it steps to another
+/// height or one of its objects ends: that edge does not run on, so nothing reaches past the outer
+/// edges' meeting point, and the corner is still filled out to the straight line between them.
+#[test]
+fn art_brush_edge_across_a_corner_does_not_run_on() {
+    let art = |outlines: &[&[(f64, f64)]]| {
+        let subs = outlines.iter().map(|o| craft_geom::SubPath::polyline(&o.iter().map(|&p| Point::from(p)).collect::<Vec<_>>(), true));
+        Node::path(NodeId(0), craft_geom::PathData::new(subs.collect()), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+    };
+    let step = art(&[&[(0.0, 0.0), (5.0, 0.0), (5.0, 2.0), (10.0, 2.0), (10.0, 8.0), (0.0, 8.0)]]);
+    let blocks = art(&[&[(0.0, 0.0), (5.0, 0.0), (5.0, 8.0), (0.0, 8.0)], &[(5.0, 0.0), (10.0, 0.0), (10.0, 8.0), (5.0, 8.0)]]);
+    for (name, art) in [("step", step), ("blocks", blocks)] {
+        for turn in [-70.0f64, 70.0] {
+            let out =
+                stroke_pieces(&Document::new(1.0, 1.0), &art_brush(art.clone(), ArtScale::Stretch), &bent_line(turn, 100.0, 100.0), &stroke(1.0));
+            let (got, half) = (reach_outside(&out, turn), (turn / 2.0).to_radians().cos());
+            assert!(got < 4.0 / half + 1e-2, "{name}, {turn}°: reaches {got}, the outer edges meet at {}", 4.0 / half);
+            let (sin, cos) = turn.to_radians().sin_cos();
+            let just_inside = (Vec2::new(1.0 - cos, -sin).normalize() * (4.0 * half - 0.05)).to_point();
+            assert!(out.iter().any(|n| covers(n, just_inside)), "{name}, {turn}°: a notch at the corner");
+        }
+    }
+}
+
+/// Art with a kink of its own at the corner, whose edges would only meet far away, stays within the
+/// room the renderer and the exports leave for brush art ([`reach`]).
+#[test]
+fn art_brush_points_stay_within_the_room_left_for_them() {
+    let diamond = [(0.0, 10.0), (50.0, 0.0), (100.0, 10.0), (50.0, 20.0)].map(Point::from);
+    let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&diamond, true));
+    let art = Node::path(NodeId(0), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let mut st = stroke(5.0);
+    st.brush = Some("a".into());
+    let bp = bent_line(60.0, 36.0, 36.0);
+    let out = stroke_pieces(&Document::new(1.0, 1.0), &art_brush(art, ArtScale::Stretch), &bp, &st);
+    let mut n = Node::path(NodeId(1), craft_geom::PathData::from_bezpath(&bp), Appearance::default());
+    n.appearance.items = vec![AppearanceItem::Stroke(st)];
+    let room = n.visual_bounds().unwrap().inflate(reach(&n), reach(&n));
+    assert!(room.union(bounds(&out)) == room, "the art is within {room:?}: {:?}", bounds(&out));
+}
+
+/// An opacity mask that bends with the art counts toward the limit past which corners are joined
+/// straight: a linked one, on the art itself or on an object in it, and the unlinked one of a
+/// design's copy in a graph. An unlinked mask elsewhere stays put, and an object in a mask's art that
+/// moves as one isn't cut at the corners, so neither counts.
+#[test]
+fn art_brush_counts_the_edges_of_masks_that_bend_at_the_corners() {
+    use std::sync::Arc;
+
+    // 600 right-angled steps of 4 pt under art 2 pt tall: a point is √2 from its corner.
+    let mut bp = BezPath::new();
+    bp.move_to((0.0, 0.0));
+    for i in 1..=600 {
+        bp.line_to((f64::from((i + 1) / 2) * 4.0, f64::from(i / 2) * 4.0));
+    }
+    let masked = |case: &str, edges: usize| {
+        let across = (0..edges).map(|i| Point::new(if i % 4 == 1 || i % 4 == 2 { 10.0 } else { 0.0 }, (i / 2) as f64 / edges as f64));
+        let path = craft_geom::PathData::new(vec![craft_geom::SubPath::polyline(&across.collect::<Vec<_>>(), true)]);
+        let mut mask = Node::path(NodeId(0), path, Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+        if case == "repeat in the mask" {
+            mask = Node::new(NodeId(0), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::mirror(vec![Arc::new(mask)], 90.0, 0.0)));
+        }
+        let mut art = rect_art(10.0, 2.0);
+        let mut mask = vectorcraft_doc::OpacityMask::new(mask, true);
+        mask.linked = !case.contains("unlinked");
+        art.extras_mut().mask = Some(Box::new(mask));
+        art.extras_mut().graph_design_art = case.contains("design");
+        if case == "linked" {
+            return art;
+        }
+        let mut group = Node::group(NodeId(0), vec![Arc::new(art)]);
+        group.extras_mut().graph = case.contains("graph").then(Default::default);
+        group
+    };
+    for (case, counts) in [
+        ("linked", true),
+        ("linked, inside", true),
+        ("unlinked, in a graph's copy of a design", true),
+        ("unlinked, in a design's copy on its own", false),
+        ("repeat in the mask", false),
+    ] {
+        let points = |edges: usize| {
+            let out = stroke_pieces(&Document::new(1.0, 1.0), &art_brush(masked(case, edges), ArtScale::Stretch), &bp, &stroke(1.0));
+            // The first corner is at (4, 0) and turns down the page, so its point is up and right.
+            reaches(&points_of(&out), (5.0, -1.0), 1e-3)
+        };
+        assert!(points(4), "{case}: a mask with few edges leaves the art its points");
+        assert_eq!(points(800), !counts, "{case}: too many edges join the corners straight when they count");
+    }
+}
+
+/// With a width profile that is wider on one side of the path, a point on either side is as far out as
+/// that side's own edge puts it.
+#[test]
+fn art_brush_points_follow_each_side_of_a_width_profile() {
+    let mut st = stroke(1.0);
+    st.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.5, 0.5), (1.0, 1.5, 0.5)] }));
+    let brush = art_brush(rect_art(10.0, 4.0), ArtScale::Stretch);
+    let reach = |turn: f64| reach_outside(&stroke_pieces(&Document::new(1.0, 1.0), &brush, &bent_line(turn, 100.0, 100.0), &st), turn);
+    let (one, other) = (reach(90.0), reach(-90.0));
+    let (narrow, wide) = (one.min(other), one.max(other));
+    assert!(near(narrow, 1.0 * 2f64.sqrt(), 1e-2) && near(wide, 3.0 * 2f64.sqrt(), 1e-2), "narrow side {narrow}, wide side {wide}");
+}
+
+/// Every corner of a closed path gets its point, the one before its closing line included, apart
+/// from the corner where the art starts and ends.
+#[test]
+fn art_brush_runs_to_a_point_at_a_closed_paths_corners() {
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)).to_bezpath();
+    let out = stroke_pieces(&Document::new(1.0, 1.0), &art_brush(rect_art(10.0, 4.0), ArtScale::Stretch), &square, &stroke(1.0));
+    let pts = points_of(&out);
+    let start = square.elements().first().and_then(kurbo::PathEl::end_point).unwrap();
+    for (corner, outside) in SQUARE_CORNERS {
+        if start.distance(Point::from(corner)) > 1.0 {
+            assert!(reaches(&pts, outside, 0.01), "the art reaches the outer corner at {corner:?}");
+        }
+    }
+}
+
+/// A smooth bend too tight for its chords to follow is not a corner of the path: the art stays
+/// within its own width of it.
+#[test]
+fn art_brush_draws_no_point_on_a_tight_smooth_bend() {
+    let r = 0.02;
+    let mut bp = BezPath::new();
+    bp.move_to((-100.0, 0.0));
+    bp.line_to((0.0, 0.0));
+    bp.curve_to((r * 4.0 / 3.0, 0.0), (r * 4.0 / 3.0, 2.0 * r), (0.0, 2.0 * r));
+    bp.line_to((-100.0, 2.0 * r + 20.0));
+    let track = &crate::track::tracks(&bp, 0.05)[0];
+    assert!(!track.corner_positions().is_empty(), "the chords turn as sharply as at a corner");
+    let out = stroke_pieces(&Document::new(1.0, 1.0), &art_brush(rect_art(10.0, 4.0), ArtScale::Stretch), &bp, &stroke(1.0));
+    let far = points_of(&out).iter().filter(|p| p.x > 0.0).map(|p| p.to_vec2().hypot()).fold(f64::MIN, f64::max);
+    assert!(far < 2.0 + 0.1, "the art reaches {far} from the bend, its half width is 2");
+}
+
 #[test]
 fn art_brush_follows_curves() {
     let bp = shapes::ellipse(Rect::new(0.0, 0.0, 200.0, 200.0)).to_bezpath();
@@ -2771,6 +2978,31 @@ fn a_kept_stroke_reads_the_width_where_its_path_runs() {
         let out = draw(art, &line(0.0, 0.0, 100.0, 0.0));
         let [(_, st)] = out.as_slice() else { panic!("{name}: one stroke") };
         assert!(st.profile.is_none() && near(st.width, 5.0, 1e-6), "{name}: {} wide with {:?}", st.width, st.profile);
+    }
+}
+
+/// A kept stroke that runs to a point at a corner is as long as it is drawn, so the width at a share of
+/// its length is the one the brush stroke has there.
+#[test]
+fn a_kept_stroke_counts_its_way_to_the_point_at_a_corner() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint};
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![]))));
+    let along = StrokeLayer { gradient_mode: vectorcraft_doc::StrokeGradientMode::Along, ..StrokeLayer::new(paint, 4.0) };
+    let look = Appearance { items: vec![AppearanceItem::Stroke(along)], ..Appearance::default() };
+    let edge = |y: f64| std::sync::Arc::new(Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&line(0.0, y, 10.0, y)), look.clone()));
+    let brush = art_brush(Node::group(NodeId(0), vec![edge(0.0), edge(20.0)]), ArtScale::Stretch);
+    let ramp = |t: f64| 0.5 + 1.5 * t;
+    let mut stroke = stroke(1.0);
+    stroke.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, ramp(0.0), ramp(0.0)), (1.0, ramp(1.0), ramp(1.0))] }));
+    let out = kept_strokes(&stroke_pieces(&Document::new(1.0, 1.0), &brush, &bent_line(150.0, 50.0, 50.0), &stroke));
+    // The edges lie over 12 pt from the path at the corner, so the outer one goes over 40 pt on to its
+    // point, and as far back.
+    let long = |path: &BezPath| kurbo::Shape::perimeter(path, 1e-3);
+    let (path, st) = out.iter().max_by(|a, b| long(&a.0).total_cmp(&long(&b.0))).expect("two strokes");
+    assert!(long(path) > 170.0, "the outer edge runs to a point: {} long", long(path));
+    for t in [0.1, 0.15, 0.2] {
+        let want = 4.0 * ramp(t * long(path) / 100.0);
+        assert!(near(painted_width(st, t), want, 0.15), "{} wide at {t}, not {want}", painted_width(st, t));
     }
 }
 

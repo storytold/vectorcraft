@@ -2179,12 +2179,16 @@ pub(super) fn painted(n: &Node) -> Option<Rect> {
     let fx = rows.map(|i| effects::outset(i.effects(), b, n.id.0)).fold(effects::outset(&n.appearance.effects, b, n.id.0), f64::max);
     let b = b.inflate(fx, fx);
     // Baking leaves the copies of a distorted Repeater past the export's allowance to be drawn
-    // with the boundary's geometry effects. Its symbol instances are placed as art already.
+    // with the boundary's geometry effects. Its symbol instances are placed as art already. No
+    // document is at hand to find brushes in, so the box leaves room for brush art.
     if !effects::has_geometry(&n.appearance.effects) {
         return Some(b);
     }
     let no_symbols = Document::new(0.0, 0.0);
-    craft_geom::union_opt(Some(b), vectorcraft_render::effect_bounds(&no_symbols.symbol_boxes(), n))
+    let symbols = no_symbols.symbol_boxes();
+    let brushed = vectorcraft_brush::reach_within(n) > 0.0;
+    let reshaped = if brushed { vectorcraft_render::painted_bounds_with(&symbols, n) } else { vectorcraft_render::effect_bounds(&symbols, n) };
+    craft_geom::union_opt(Some(b), reshaped)
 }
 
 /// Where the effects `fx` on art over `bounds` paint: each around what the ones before it painted.

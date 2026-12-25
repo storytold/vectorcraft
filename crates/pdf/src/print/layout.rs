@@ -7,11 +7,14 @@
 //! tiling, the whole printed area (the artboard grown by its bleed and marks) from its top-left
 //! corner, of which each page shows one tile.
 
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+
 use kurbo::{Affine, Rect, Vec2};
 use serde::Serialize;
 use vectorcraft_doc::marks::{PrinterMarks, outset};
 use vectorcraft_doc::range::parse_range;
-use vectorcraft_doc::{Document, Node, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{Document, Node, NodeKind, StrokeLayer, SymbolBoxes};
 
 use super::{Emulsion, Orientation, PrintArtboards, PrintScaling, PrintSettings};
 use crate::PdfError;
@@ -74,12 +77,57 @@ pub struct TileGrid {
     pub edges: [f64; 4],
 }
 
-/// Calls `f` with the bounds of each object of `n` that prints: visible, not on a template
-/// layer and not a guide (layers are already picked by the Print Layers option). Symbol
-/// instances are measured by their art from `symbols`. A box grows by the room brush art can
-/// paint past the brushed strokes of the object and of the objects in it
-/// ([`vectorcraft_brush::reach_within`]).
-fn printed(n: &Node, symbols: &SymbolBoxes, f: &mut impl FnMut(Rect)) {
+/// Most objects and anchors made to measure the brush art of one job. The objects past it are measured
+/// with the room for that art.
+const MAX_BRUSH_ART: usize = 20 * vectorcraft_effects::MAX_LOOKED_AT;
+
+/// What measures the art that prints.
+struct Measure<'a> {
+    doc: &'a Document,
+    symbols: SymbolBoxes<'a>,
+    /// Symbol boxes with room for brush art ([`SymbolBoxes::with_brush_art`]).
+    roomy: SymbolBoxes<'a>,
+    brushes: vectorcraft_brush::BrushLookup,
+    /// What is left of [`MAX_BRUSH_ART`].
+    left: Cell<usize>,
+    /// The brush art measured, by the object's address: each object is measured once for all the
+    /// artboards.
+    measured: RefCell<HashMap<*const Node, Option<Option<Rect>>>>,
+}
+
+impl<'a> Measure<'a> {
+    fn new(doc: &'a Document) -> Self {
+        Self {
+            doc,
+            symbols: doc.symbol_boxes(),
+            roomy: doc.symbol_boxes().with_brush_art(),
+            brushes: Default::default(),
+            left: Cell::new(MAX_BRUSH_ART),
+            measured: Default::default(),
+        }
+    }
+
+    /// The box of the brush art that the brushed strokes of `n` and of the objects in it draw. `Some(None)`
+    /// when they draw none, and `None` when it can't be measured. `n` is held in the document.
+    fn brush_art(&self, n: &Node) -> Option<Option<Rect>> {
+        if let Some(art) = self.measured.borrow().get(&std::ptr::from_ref(n)) {
+            return *art;
+        }
+        let most = self.left.get().min(vectorcraft_effects::MAX_LOOKED_AT);
+        let mut left = most;
+        let mut brush = |path: &kurbo::BezPath, st: &StrokeLayer, left: &mut usize| self.brushes.box_along(&self.symbols, path, st, left);
+        let art = vectorcraft_effects::brush_art_box(self.doc, n, &mut left, &mut brush);
+        self.left.set(self.left.get().saturating_sub(most - left));
+        self.measured.borrow_mut().insert(n, art);
+        art
+    }
+}
+
+/// Calls `f` with each object of `n` that prints, its box and that box with the room brush art can
+/// paint past its brushed strokes and those of the objects in it ([`vectorcraft_brush::reach_within`]):
+/// visible, not on a template layer and not a guide (layers are already picked by the Print
+/// Layers option). Symbol instances are measured by their art.
+fn printed(n: &Node, measure: &Measure, f: &mut impl FnMut(&Node, Rect, Rect)) {
     if !n.visible {
         return;
     }
@@ -87,36 +135,47 @@ fn printed(n: &Node, symbols: &SymbolBoxes, f: &mut impl FnMut(Rect)) {
         NodeKind::Layer { template: true, .. } | NodeKind::Path { guide: true, .. } => {}
         NodeKind::Layer { children, .. } | NodeKind::Group { children, clip: false } => {
             for c in children {
-                printed(c, symbols, f);
+                printed(c, measure, f);
             }
         }
         _ => {
-            if let Some(b) = n.visual_bounds_with(symbols) {
+            if let Some(b) = n.visual_bounds_with(&measure.symbols) {
                 let reach = vectorcraft_brush::reach_within(n);
-                f(if reach > 0.0 { b.inflate(reach, reach) } else { b });
+                let room = n.visual_bounds_with(&measure.roomy).unwrap_or(b);
+                f(n, b, if reach > 0.0 { room.inflate(reach, reach) } else { room });
             }
         }
     }
 }
 
-/// Is there art that prints in `r`? The box of a symbol instance whose art holds brushed strokes
-/// grows by as far as their brush art can paint ([`SymbolBoxes::with_brush_art`]).
+/// Is there art that prints in `r`, the art brushes draw included? The room for brush art tells which
+/// objects to measure it for, and stands in for it where it can't be measured.
 pub(crate) fn has_art(doc: &Document, r: Rect) -> bool {
-    let symbols = doc.symbol_boxes().with_brush_art();
+    holds_art(&Measure::new(doc), r)
+}
+
+fn holds_art(measure: &Measure, r: Rect) -> bool {
+    let hit = |b: Rect| b.intersect(r).area() > 0.0 || r.contains_rect(b);
     let mut any = false;
-    for l in &doc.layers {
-        printed(l, &symbols, &mut |b| any |= b.intersect(r).area() > 0.0 || r.contains_rect(b));
+    for l in &measure.doc.layers {
+        printed(l, measure, &mut |n, b, room| any = any || hit(b) || (hit(room) && measure.brush_art(n).is_none_or(|art| art.is_some_and(hit))));
     }
     any
 }
 
-/// The bounds of all the art that prints, with the brush art it paints. The box of a symbol
-/// instance whose art holds brushed strokes grows as in [`has_art`].
+/// The bounds of all the art that prints, with the brush art it paints.
 fn art_bounds(doc: &Document) -> Option<Rect> {
-    let symbols = doc.symbol_boxes().with_brush_art();
+    let measure = Measure::new(doc);
     let mut all: Option<Rect> = None;
     for l in &doc.layers {
-        printed(l, &symbols, &mut |b| all = Some(all.map_or(b, |a| a.union(b))));
+        printed(l, &measure, &mut |n, b, room| {
+            let b = match (room != b).then(|| measure.brush_art(n)) {
+                Some(Some(Some(art))) => b.union(art),
+                Some(None) => room,
+                _ => b,
+            };
+            all = Some(all.map_or(b, |a| a.union(b)));
+        });
     }
     all
 }
@@ -135,7 +194,8 @@ pub(crate) fn regions(doc: &Document, set: &PrintSettings) -> Result<Vec<(Option
     };
     let mut out: Vec<(Option<usize>, Rect)> = picked.into_iter().filter_map(|i| Some((Some(i), doc.artboards.get(i)?.rect))).collect();
     if set.skip_blank {
-        out.retain(|(_, r)| has_art(doc, *r));
+        let measure = Measure::new(doc);
+        out.retain(|(_, r)| holds_art(&measure, *r));
         if out.is_empty() {
             return Err(PdfError::BadSetting("nothing to print: every artboard picked is blank".into()));
         }

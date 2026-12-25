@@ -18,7 +18,7 @@ use std::sync::{Arc, Weak};
 
 use craft_geom::{BezPath, PathEl, Point, Rect};
 use vectorcraft_brush::{Brush, BrushKind};
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer, SymbolBoxes};
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer, SymbolBoxes, brush_room};
 use vello_cpu::RenderContext;
 
 use crate::lru::{self, FrameCache};
@@ -318,53 +318,95 @@ pub(crate) fn path_cull_bounds(symbols: &SymbolBoxes, n: &Node, visual: impl FnO
 }
 
 /// How far brush art can paint past `n`'s brushed strokes, or past the brushed strokes in the art
-/// of symbol instance `n`: `16 × w + 8`, where `w` is the widest stroke (at least 1) of `n` when it
+/// of symbol instance `n`: the [`brush_room::room`] of the widest stroke of `n` when it
 /// has a visible brushed stroke with a paint and of the objects in that art that have one
 /// ([`SymbolBoxes::instance_brush_width`]) or the pieces live-effect plug-ins paint for them
-/// ([`crate::fx::painted_brush_width`]), and 0 when neither has one. An instance that scales the
+/// ([`crate::fx::painted_brush_width`]), at the corners those strokes turn at, and 0 when neither
+/// has one. An instance that scales the
 /// strokes in its art ([`Node::art_stroke_scale`]) scales that width too. The room for `n`'s own strokes
 /// is [`vectorcraft_brush::reach`], which the exports leave too. 0 while [`without_brush_art`] measures.
 pub(crate) fn pad(symbols: &SymbolBoxes, n: &Node) -> f64 {
+    pad_inside(symbols, n, brush_room::Reshaping::Keeps)
+}
+
+/// [`pad`] without the room for the points brush art runs to at corners: how far the art's edges can
+/// paint. Bounds that measure what is drawn leave this much, and hold the points by the art itself
+/// ([`crate::output_bounds`]).
+pub(crate) fn edge_pad(symbols: &SymbolBoxes, n: &Node) -> f64 {
     if BRUSH_ART_LEFT_OUT.get() {
         return 0.0;
     }
-    let own = vectorcraft_brush::reach(n);
-    let art = match &n.kind {
-        NodeKind::SymbolInstance { symbol, .. } => {
-            let pieces = crate::fx::painted_brush_width(symbols, symbol).map(|w| w * n.art_stroke_scale());
-            symbols.instance_brush_width(n, symbol).into_iter().chain(pieces).reduce(f64::max).map(|w| w.max(1.0))
-        }
-        _ => None,
-    };
-    art.map_or(own, |w| own.max(16.0 * w + 8.0))
+    let art = widest_in_art(symbols, n).map(|w| brush_room::room(w, 1.0));
+    vectorcraft_brush::edge_reach(n).max(art.unwrap_or(0.0))
+}
+
+/// The widest brushed stroke in the art of symbol instance `n`. `None` for any other object and when
+/// that art has none.
+fn widest_in_art(symbols: &SymbolBoxes, n: &Node) -> Option<f64> {
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
+    let pieces = crate::fx::painted_brush_width(symbols, symbol).map(|w| w * n.art_stroke_scale());
+    symbols.instance_brush_width(n, symbol).into_iter().chain(pieces).reduce(f64::max)
+}
+
+/// [`pad`] of `n` in objects that do `around` to the corners of the art in them.
+pub(crate) fn pad_inside(symbols: &SymbolBoxes, n: &Node, around: brush_room::Reshaping) -> f64 {
+    if BRUSH_ART_LEFT_OUT.get() || POINTS_LEFT_OUT.get() {
+        return edge_pad(symbols, n);
+    }
+    let own = vectorcraft_brush::reach_inside(n, around);
+    let art = widest_in_art(symbols, n).map(|w| {
+        let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return brush_room::room(w, 1.0) };
+        let tip = symbols.instance_brush_tip(n, symbol).max(crate::fx::painted_brush_tip(symbols, symbol));
+        brush_room::room(w, around.tip(symbols.placed_brush_tip(n, symbol, tip, *xf)))
+    });
+    art.map_or(own, |room| own.max(room))
+}
+
+/// Does `n`, an object in it or the art of a symbol they show draw a brushed stroke?
+pub(crate) fn holds_brushed(symbols: &SymbolBoxes, n: &Node) -> bool {
+    n.try_walk(&mut |c| if pad(symbols, c) > 0.0 { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }).is_break()
 }
 
 thread_local! {
     /// Set while [`without_brush_art`] measures.
     static BRUSH_ART_LEFT_OUT: Cell<bool> = const { Cell::new(false) };
+    /// Set while [`without_points`] measures.
+    static POINTS_LEFT_OUT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// What `measure` returns when [`pad`] is [`edge_pad`], so that what it sizes gets no room for points
+/// that brush art may not draw. [`SymbolBoxes`] keep the reaches measured so apart from those culling
+/// uses ([`leaves_points_out`]).
+pub(crate) fn without_points<T>(measure: impl FnOnce() -> T) -> T {
+    leaving_out(&POINTS_LEFT_OUT, true, measure)
+}
+
+/// Is [`without_points`] measuring?
+pub(crate) fn leaves_points_out() -> bool {
+    POINTS_LEFT_OUT.get()
 }
 
 /// What `measure` returns when [`pad`], [`art_bounds`] and the art bounds of paths
 /// ([`measures_brush_art`]) leave out brush art, so each brushed stroke is measured by its width.
 /// [`SymbolBoxes`] keep what they measure: `measure` needs its own.
 pub(crate) fn without_brush_art<T>(measure: impl FnOnce() -> T) -> T {
-    leaving_brush_art_out(true, measure)
+    leaving_out(&BRUSH_ART_LEFT_OUT, true, measure)
 }
 
 /// What `make` returns with brush art in every measure, also when [`without_brush_art`] measures: for
 /// art that is kept for drawing.
 pub(crate) fn with_brush_art<T>(make: impl FnOnce() -> T) -> T {
-    leaving_brush_art_out(false, make)
+    leaving_out(&BRUSH_ART_LEFT_OUT, false, make)
 }
 
-fn leaving_brush_art_out<T>(out: bool, run: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
+fn leaving_out<T>(what: &'static std::thread::LocalKey<Cell<bool>>, out: bool, run: impl FnOnce() -> T) -> T {
+    struct Restore(&'static std::thread::LocalKey<Cell<bool>>, bool);
     impl Drop for Restore {
         fn drop(&mut self) {
-            BRUSH_ART_LEFT_OUT.set(self.0);
+            self.0.set(self.1);
         }
     }
-    let _restore = Restore(BRUSH_ART_LEFT_OUT.replace(out));
+    let _restore = Restore(what, what.replace(out));
     run()
 }
 
@@ -768,7 +810,8 @@ mod tests {
             vec![SymbolOverride { path: vec![1, 0], stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
         let symbols = d.symbol_boxes();
         assert_eq!(super::pad(&symbols, &plain), 0.0);
-        assert_eq!(super::pad(&symbols, &painted), 72.0, "16 × the 4 pt stroke + 8");
+        let room = super::pad(&symbols, &painted);
+        assert!((room - 72.0 * 2f64.sqrt()).abs() < 1e-6, "16 × the 4 pt stroke + 8, out to the points of its corners: {room}");
     }
 
     #[test]

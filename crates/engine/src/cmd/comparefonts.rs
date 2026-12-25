@@ -264,7 +264,7 @@ fn comparison_bounds(doc: &Document, node: &Node, text: &TextObject) -> Option<R
                 .any(|i| vectorcraft_render::effects::draws_effects(n, i) && i.opacity() > 0.0 && i.effects().iter().any(|e| e.visible))
     };
     if has_effects(node) || frame.as_ref().is_some_and(has_effects) {
-        return vectorcraft_render::painted_bounds(doc, node);
+        return vectorcraft_render::painted_extent(doc, node);
     }
     let frame_paints = frame.as_ref().is_some_and(|frame| appearance_paints(&frame.appearance));
     let text = doc.inline_resolved(text);
@@ -279,7 +279,7 @@ fn comparison_bounds(doc: &Document, node: &Node, text: &TextObject) -> Option<R
         return None;
     }
     if object_paints || frame_paints || node.projection().is_some() || text.runs.iter().any(|r| r.inline.is_some()) {
-        return vectorcraft_render::painted_bounds(doc, node);
+        return vectorcraft_render::painted_extent(doc, node);
     }
     let reach = text.char_paint_reach();
     union_opt(ink.map(|ink| ink.inflate(reach, reach)), color)
