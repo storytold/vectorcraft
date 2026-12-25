@@ -149,6 +149,9 @@ impl crate::Renderer {
         self.pass_result_art.clear();
         self.three_d_bounds.retain(|_, e| e.0.strong_count() > 0);
         self.three_d_kept = self.three_d_bounds.len();
+        self.rasterize_bounds.retain(|_, e| e.0.strong_count() > 0);
+        self.shown_bounds.retain(|_, e| e.0.strong_count() > 0);
+        self.shown_kept = self.shown_bounds.len();
     }
 
     /// The bytes of the art made to measure objects that this renderer holds to draw them

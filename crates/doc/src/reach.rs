@@ -1181,7 +1181,8 @@ impl StrokeLayer {
     /// Does segment `i` of the subpath `segs` (`closed`: a closed one), which is nearest to `p` at `t`,
     /// `d` away, stop more than `tol` before `p`: at a smooth joint, where the next segment says what is
     /// painted ([`past_smooth_joint`]), or at a butt cap? A brush paints its own art, which can reach past
-    /// the end of the path. `full` is how far the stroke reaches at its widest.
+    /// the end of the path, as far as the stroke is wide at that end. At a smooth joint the next segment
+    /// says what is painted with a brush too. `full` is how far the stroke reaches at its widest.
     fn stops_before(&self, segs: &[PathSeg], closed: bool, full: f64, (i, t): (usize, f64), p: Point, (d, tol): (f64, f64)) -> bool {
         self.past_butt_end(segs, closed, full, (i, t), p, tol) || past_smooth_joint(segs, closed, full, (i, t), p, (d, tol))
     }
@@ -3154,6 +3155,49 @@ mod tests {
                 check_click(&bp, &capped(LineCap::Round), (212.0, 3.0), true, &format!("a round cap, {what}"));
             }
         }
+    }
+
+    /// Past an open end a stroke with a brush reaches as far as it is wide at that end, with an anchor 2 pt
+    /// before the end and without one: a stroke as wide all along hits there, and one that narrows to
+    /// nothing over the last 2 pt misses. Both ends of the path are tested.
+    #[test]
+    fn a_brush_reaches_past_an_open_end_by_the_width_there() {
+        let narrow_end = vec![(0.0, 1.0, 1.0), (0.99, 1.0, 1.0), (1.0, 0.0, 0.0)];
+        let narrow_start = vec![(0.0, 0.0, 0.0), (0.01, 1.0, 1.0), (1.0, 1.0, 1.0)];
+        let even = vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)];
+        for (name, points) in [("an anchor", &[(0.0, 0.0), (198.0, 0.0), (200.0, 0.0)][..]), ("no anchor", &[(0.0, 0.0), (200.0, 0.0)])] {
+            let back: Vec<(f64, f64)> = points.iter().rev().copied().collect();
+            for (way, bp, narrow) in [("end", polyline(points), &narrow_end), ("start", polyline(&back), &narrow_start)] {
+                for (profile, hits) in [(&even, true), (narrow, false)] {
+                    let st = stroke(40.0, |s| {
+                        s.profile = Some(WidthProfile { points: profile.clone() });
+                        s.brush = Some("Art".into());
+                    });
+                    check_click(&bp, &st, (212.0, 3.0), hits, &format!("{name}, past the {way}, {profile:?}"));
+                }
+            }
+        }
+    }
+
+    /// Past a smooth anchor that is not close to an open end, a stroke with a brush is as wide as the next
+    /// segment says: beside a narrow part after a wide one, on an open and a closed path, and past a bevel.
+    #[test]
+    fn a_brush_does_not_reach_past_a_smooth_anchor_away_from_an_open_end() {
+        let brush = |st: StrokeLayer| StrokeLayer { brush: Some("Art".into()), ..st };
+        let widths = |narrow: f64| {
+            let points = vec![(0.0, 1.0, 1.0), (narrow, 1.0, 1.0), (narrow + 0.001, 0.1, 0.1), (1.0, 0.1, 0.1)];
+            brush(stroke(40.0, |s| s.profile = Some(WidthProfile { points })))
+        };
+        let points = [(0.0, 0.0), (100.0, 0.0), (200.0, 0.0)];
+        let closed = closed_polyline(&[(0.0, 0.0), (100.0, 0.0), (200.0, 0.0), (200.0, 200.0), (0.0, 200.0)]);
+        for (name, bp, st) in [("open", polyline(&points), widths(0.5)), ("closed", closed, widths(0.125))] {
+            check_click(&bp, &st, (112.0, 5.0), false, &format!("beside the narrow part, {name}"));
+            check_click(&bp, &st, (90.0, 15.0), true, &format!("beside the wide part, {name}"));
+        }
+        let corner = polyline(&[(0.0, 0.0), (198.0, 0.0), (200.0, 0.0), (200.0, 200.0)]);
+        let bevel = brush(stroke(40.0, |s| s.join = LineJoin::Bevel));
+        check_click(&corner, &bevel, (212.0, -12.0), false, "past a bevel");
+        check_click(&corner, &bevel, (207.0, -7.0), true, "on a bevel");
     }
 
     /// A stroke with a width profile stops at the butt end of a curve, for a click, a short line and a long
