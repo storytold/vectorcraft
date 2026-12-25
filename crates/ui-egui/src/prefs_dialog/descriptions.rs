@@ -115,10 +115,6 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Clicking with the Paintbrush tool without dragging draws a dot with the current stroke, when no named brush is applied. When off, a click draws nothing.",
     ),
     (
-        "cornerToolUsesLastRadius",
-        "While the Corner Tool is active, its next click cuts with the corner radius or kind you last set in a panel, the Control bar, the Contextual Task Bar or the Corners pop-up, or with the radius you last dragged. When off, the tool keeps the radius and kind set in the Anchor Inspector panel or loaded from a cut corner you press.",
-    ),
-    (
         "repeatOptionsOnMake",
         "Making a repeat other than a Repeater from Object › Repeat opens Repeat Options on the new repeat. Cancel in that dialog undoes the make while it is still the last edit. When off, the repeat is made with its default options.",
     ),
@@ -467,7 +463,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     // User Interface
     ("uiBrightness", "How light or dark the interface is."),
     ("uiColorScheme", "The set of colors the interface is drawn in."),
-    ("uiContrast", "Uses higher contrast for interface text, keyboard focus indicators, and outlines of selected controls."),
+    (
+        "uiContrast",
+        "High uses higher contrast for interface text, keyboard focus indicators, and outlines of selected controls. System uses High while the system's own settings ask for more contrast.",
+    ),
     ("uiAccent", "The color of controls that are on, chosen or focused; the menu is dimmed while the Color Scheme has an accent of its own."),
     (
         "canvasColor",

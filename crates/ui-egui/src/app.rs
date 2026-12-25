@@ -4,7 +4,7 @@ use craft::host::{AppInfo, Host, Wake};
 use craft::layers::ui::filter::ObjectsSearch;
 use craft::platform::clipboard::{Clipboard, ClipboardProbe, EventClipboard};
 use craft::platform::clock::monotonic_ms;
-use craft::theme::{ContrastChoice, MotionChoice, variant::Tone};
+use craft::theme::{MotionChoice, variant::Tone};
 use craft::ui::buttons::PushButtonLook;
 use craft::ui::canvas::RulerStrip;
 use craft::ui::choice::{ChoiceLook, SwatchCorners};
@@ -368,6 +368,8 @@ impl VectorcraftApp {
             confined_drop: None,
             #[cfg(not(target_arch = "wasm32"))]
             agents: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            apple_events: Default::default(),
             pending_plugin_install: None,
             pending_profile_open: None,
             queued_profile_opens: Default::default(),
@@ -647,6 +649,7 @@ impl VectorcraftApp {
         // The canvas steps through the zoom stops of the current window's display.
         // The runtime mirrors the interface, egui's own widgets included, when the root runs right to left.
         let mut root = root_env(&self.session.prefs, native_ppp, self.print_ppi()).direction(self.ui_direction());
+        root.values.set(theme::active_look(&self.session.prefs, self.ui_ctx.as_ref()));
         // The current window's document sets the zoom range: an infinite canvas zooms further.
         let canvas = self.canvas_of(None);
         if canvas.is_infinite() {
@@ -846,7 +849,11 @@ impl VectorcraftApp {
         crate::keymap::note_os(ctx);
         prefs_dialog::apply_runtime(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
-        crate::agents::sync(self, ctx);
+        {
+            crate::agents::sync(self, ctx);
+            // Before the control requests, which may start another script once one ended.
+            crate::apple_events::poll(self, ctx);
+        }
         self.run_control(ctx);
         crate::addons::select::link_status::refresh(self, now);
         // Plug-ins loading on other threads since launch install as their loads finish; until then
@@ -1212,12 +1219,16 @@ pub(crate) fn interface_direction(choice: &str, lang: i18n::Lang) -> craft::i18n
 /// over the display's `native_ppp`), Show Tool Tips, the zoom stops (100% at `print` screen points
 /// to an inch, [`crate::state::print_ppi`]) and which drags scrub a value (Scrub Numeric Fields: the
 /// side label only, or nothing) and the decimals of an ink percent (Show CMYK and Gray Percents as Whole Numbers).
-/// Motion follows the system's reduced motion setting.
+/// Motion follows the system's reduced motion setting. With Contrast: System the look of an icon button that is on is
+/// Standard's here: [`VectorcraftApp::frame_input`], which has the window's context, sets the one the system asks for.
 pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print: Option<f64>) -> RootEnv {
     let (theme, mode, accent) = theme::root_theme(prefs);
     let scaling = applied_ui_scaling(prefs.ui_scaling);
-    let contrast = if theme::high_contrast(prefs) { ContrastChoice::High } else { ContrastChoice::Standard };
-    let mut root = RootEnv::new().theme(theme).mode(mode).accent(accent).contrast(contrast).scale(Scale::new(scaling)).tooltips(prefs.show_tool_tips);
+    let contrast = theme::contrast_choice(prefs);
+    let mut root = RootEnv::new().theme(theme).mode(mode).accent(accent).contrast(contrast).tooltips(prefs.show_tool_tips);
+    // Over the window's own scale: in an X11 window under GNOME or Cinnamon that scale carries the desktop's text size,
+    // which stays in the interface.
+    root = root.scale_over_window(Scale::new(scaling));
     // egui's own style, which scroll bars and app-drawn bodies read, follows the interface theme and not the system's.
     root.values.set(EguiStyle::Theme);
     // Painted tool cursors grow with UI Scaling only when Scale Cursor Proportional to UI is on.
@@ -1248,7 +1259,7 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(PushButtonLook::Filled);
     // Every icon button that is on (the current tool, Snap, Guides, a panel toggle) shows production's highlight, the
     // pressed fill (`tool_active`) with no accent edge, or the accent's fill and edge with Contrast: High.
-    root.values.set(theme::active_look(prefs));
+    root.values.set(theme::active_look(prefs, None));
     // A glyph that stands for a word caption ("X", "W") takes a form's colon as production drew it ("X:"); "#" and
     // the colour channel letters stay bare.
     root.values.set(GlyphColon::Form);
