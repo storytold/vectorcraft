@@ -163,8 +163,9 @@ fn a_link_made_in_the_place_of_a_missing_confined_folder_gives_no_font() {
     assert_eq!(db.catalog().styles(FAMILY).len(), 1);
 }
 
-/// Font folders put back later ([`put_back_user_font_dirs`]) leave out a confined one whose place a
-/// link took meanwhile, and keep one that is where it was. Ordinary folders are not looked up.
+/// Font folders put back later ([`put_back_user_font_dirs`]) are handed to the catalog without a confined
+/// one whose place a link took meanwhile, and with one that is where it was. Ordinary folders are not
+/// looked up.
 #[test]
 fn a_confined_folder_put_back_is_left_out_once_it_is_elsewhere() {
     for (swapped, kept) in [(Swapped::Nothing, true), (Swapped::Folder, false)] {
@@ -182,6 +183,33 @@ fn a_confined_folder_put_back_is_left_out_once_it_is_elsewhere() {
         assert_eq!((back.real.len(), back.place.len()), (expected.len(), expected.len()), "{swapped:?}");
         assert_eq!(ordinary.still_there().dirs, [picked], "{swapped:?}");
     }
+}
+
+/// A link that takes the place of a confined folder after the folder was found, and before the
+/// catalog finds where it is, gives no font from where the link leads. The other confined folder is
+/// still read.
+#[test]
+fn a_link_put_in_the_place_of_a_confined_folder_while_it_is_set_gives_no_font() {
+    let root = TempDir::new("while-set");
+    let (picked, outside, other) = (root.0.join("picked"), root.0.join("outside"), root.0.join("other"));
+    for (dir, family) in [(&picked, "Confined Inside"), (&outside, FAMILY), (&other, "Confined Other")] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("Swap.ttf"), named(family)).unwrap();
+    }
+    let db = FontDb::with_font_dirs(vec![]);
+    let catalog = db.catalog();
+    let user = UserFontDirs::new(vec![picked.clone(), other], true);
+    let mut steps = 0;
+    user.apply_steps(catalog, |_| {
+        if steps == 0 {
+            swap(&root, Swapped::Folder);
+        }
+        steps += 1;
+    });
+    assert!(picked.join("Swap.ttf").is_file(), "the path leads to the font outside");
+    catalog.rescan();
+    let listed = [FAMILY, "Confined Inside", "Confined Other"].map(|family| catalog.styles(family).len());
+    assert_eq!(listed, [0, 0, 1]);
 }
 
 /// A scan that runs while the font folders change reads neither the folders set before nor the ones

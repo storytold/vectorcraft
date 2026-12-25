@@ -827,25 +827,38 @@ impl Session {
         fn stored<'a>(prefs: &'a Prefs, store: &str, key: &str) -> Option<&'a Value> {
             prefs.tool_settings.get(store)?.get(key)
         }
-        let changed = |t: &dyn Tool| -> Vec<(&'static str, Value)> {
-            let mut keys = settings::stores(t.id())
+        /// Give `t` the options `keys` of `kept`, then those of `kept` that setting them changed: a
+        /// Parametric Shape's kind also sets its count and values.
+        fn put_back(t: &mut dyn Tool, keys: &[&'static str], kept: &Value) {
+            let before = t.options();
+            for k in keys {
+                if let Some(v) = kept.get(k).filter(|v| before.get(k) != Some(*v)) {
+                    t.set_option(k, v);
+                }
+            }
+            for k in settings::stores(t.id()).flat_map(|(_, keys)| keys) {
+                let now = t.options();
+                if now.get(k) != before.get(k)
+                    && let Some(v) = kept.get(k).filter(|v| now.get(k) != Some(*v))
+                {
+                    t.set_option(k, v);
+                }
+            }
+        }
+        let changed = |t: &dyn Tool| -> Option<(Vec<&'static str>, Value)> {
+            let keys: Vec<_> = settings::stores(t.id())
                 .flat_map(|(store, keys)| keys.iter().map(move |k| (store, *k)))
                 .filter(|(store, k)| stored(&was.prefs, store, k) != stored(&self.prefs, store, k))
-                .peekable();
-            if keys.peek().is_none() {
-                return vec![];
-            }
-            let (now, kept) = (t.options(), self.make_tool(t.id()).options());
-            keys.filter_map(|(_, k)| kept.get(k).filter(|v| now.get(k) != Some(*v)).map(|v| (k, v.clone()))).collect()
+                .map(|(_, k)| k)
+                .collect();
+            (!keys.is_empty()).then(|| (keys, self.make_tool(t.id()).options()))
         };
-        let (active, lent) = (changed(self.tool.as_ref()), self.lender.as_deref().map(changed));
-        for (k, v) in active {
-            self.tool.set_option(k, &v);
+        let (active, lent) = (changed(self.tool.as_ref()), self.lender.as_deref().and_then(changed));
+        if let Some((keys, kept)) = active {
+            put_back(self.tool.as_mut(), &keys, &kept);
         }
-        if let Some(lender) = &mut self.lender {
-            for (k, v) in lent.into_iter().flatten() {
-                lender.set_option(k, &v);
-            }
+        if let (Some(lender), Some((keys, kept))) = (&mut self.lender, lent) {
+            put_back(lender.as_mut(), &keys, &kept);
         }
         for (id, opts) in &was.tool_options {
             if let Some(t) = std::iter::once(&mut self.tool).chain(self.lender.as_mut()).find(|t| t.id() == *id) {

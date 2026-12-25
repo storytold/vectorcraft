@@ -117,6 +117,34 @@ fn the_circle_from_center_set_during_a_dropped_press_is_kept() {
     assert_eq!(s.tool_options(), set);
 }
 
+/// A Parametric Shape's kind put back brings the count of the preferences back with it, also when the count was last set
+/// to the same number, or the one a key set in a drag.
+#[test]
+fn a_kind_put_back_keeps_its_count() {
+    use crate::cmd::prefscmds::SavedPrefs;
+    let v = ViewInfo::default();
+    for (key, want) in [(false, 8), (true, 9)] {
+        let mut s = session();
+        select(&mut s, "parametricShape");
+        s.set_tool_option_cmd(&json!({"key": "count", "value": 8})).unwrap();
+        if key {
+            s.pointer(&PointerEvent::new(PointerKind::Down, 100.0, 100.0), v).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 160.0, 100.0), v).unwrap();
+            s.tool_key(ToolKey::Up, Mods::default(), v).unwrap();
+        }
+        let before = s.tool_options();
+        assert_eq!((&before["kind"], &before["count"]), (&json!("polygon"), &json!(want)));
+        let saved = SavedPrefs::of(&s);
+        s.set_tool_option_cmd(&json!({"key": "kind", "value": "star"})).unwrap();
+        s.set_tool_option_cmd(&json!({"key": "count", "value": 8})).unwrap();
+        let was = saved.restore(&mut s).unwrap();
+        s.put_back_tool_settings(&was);
+        assert_eq!(s.tool_options(), before);
+        let stored = &s.prefs.tool_settings["parametricShape"];
+        assert_eq!((&stored["kind"], &stored["count"]), (&json!("polygon"), &json!(8)));
+    }
+}
+
 #[test]
 fn options_survive_a_tool_switch() {
     let mut s = session();

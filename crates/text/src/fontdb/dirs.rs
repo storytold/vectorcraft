@@ -226,8 +226,9 @@ impl UserFontDirs {
     }
 
     /// Hands the folders to `catalog`, which finds where the confined ones are now
-    /// ([`Catalog::set_confined_dirs`]). Its scans may run meanwhile, so the folders it had are taken
-    /// out before their confinement goes, and these are added once theirs is set.
+    /// ([`Catalog::set_confined_dirs`]). One that is then elsewhere than when it was set is not handed
+    /// over. The catalog's scans may run meanwhile, so the folders it had are taken out before their
+    /// confinement goes, and these are added once theirs is set.
     fn apply(&self, catalog: &Catalog) {
         self.apply_steps(catalog, |_| {});
     }
@@ -236,9 +237,20 @@ impl UserFontDirs {
     fn apply_steps(&self, catalog: &Catalog, mut between: impl FnMut(&Catalog)) {
         catalog.set_app_dirs(app_font_dir().map(Path::to_path_buf).into_iter().collect());
         between(catalog);
-        catalog.set_confined_dirs(self.confined_dirs());
+        let mut handed = self.clone();
+        // Looked up after the catalog has: a link that took the place of a folder before the catalog
+        // followed it is still there now. Each time round leaves out at least one folder.
+        loop {
+            catalog.set_confined_dirs(handed.confined_dirs());
+            let before = handed.dirs.len();
+            handed = handed.still_there();
+            if handed.dirs.len() == before {
+                break;
+            }
+            log::warn!("an Additional Fonts Folder is not read: it is now a link to another folder, or elsewhere");
+        }
         between(catalog);
-        catalog.set_app_dirs(self.app_dirs());
+        catalog.set_app_dirs(handed.app_dirs());
     }
 }
 
@@ -252,8 +264,9 @@ pub fn set_user_font_dirs(dirs: Vec<PathBuf>) {
 /// [`set_user_font_dirs`]; `confined` when a caller confined to some folders (automation) chose
 /// them: the scan then reads only what is inside them, not files or folders that links in them
 /// lead to elsewhere, since the caller could plant such a link. Where the folders are is found by
-/// this call: a link that takes the place of one of them later is not followed out of it, and a
-/// folder that doesn't exist yet is confined to where it is made.
+/// this call: a link that takes the place of one of them later is not followed out of it, one that
+/// does so during this call leaves the folder out, and a folder that doesn't exist yet is confined
+/// to where it is made.
 ///
 /// Returns the number of this write, which [`put_back_user_font_dirs`] takes (0 on wasm).
 pub fn set_user_font_dirs_confined(dirs: Vec<PathBuf>, confined: bool) -> u64 {
@@ -307,17 +320,16 @@ pub fn saved_user_font_dirs() -> SavedFontDirs {
 
 /// Puts the folders `saved` back with the confinement they had, as the write they were, only while the
 /// write numbered `write` ([`set_user_font_dirs_confined`]) is the one in force → whether it was;
-/// otherwise the folders stay. A confined folder that is elsewhere now is left out. `false` on wasm.
+/// otherwise the folders stay. A confined folder that is elsewhere now is not read
+/// ([`UserFontDirs::apply`]). `false` on wasm.
 pub fn put_back_user_font_dirs(saved: SavedFontDirs, write: u64) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let db = super::FontDb::global();
-        // Looked up on disk before the lock is taken.
-        let dirs = saved.user.still_there();
         let mut user = USER_FONT_DIRS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         let ours = user.write == write;
         if ours {
-            write_user_font_dirs(&mut user, dirs, &db.catalog);
+            write_user_font_dirs(&mut user, saved.user, &db.catalog);
         }
         ours
     }
@@ -518,10 +530,11 @@ pub fn set_app_font_dir(dir: PathBuf) {
     #[cfg(not(target_arch = "wasm32"))]
     if APP_FONT_DIR.set(dir).is_ok() {
         FONT_DIRS_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // The user's folders keep the confinement they were set with ([`set_user_font_dirs_confined`]).
+        // The user's folders keep the confinement they were set with ([`set_user_font_dirs_confined`]), and one that the
+        // catalog was not handed is looked up again ([`UserFontDirs::apply`]).
         let user = USER_FONT_DIRS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(db) = super::FontDb::global_if_made() {
-            db.catalog.set_app_dirs(user.app_dirs());
+            user.apply(&db.catalog);
         }
     }
     #[cfg(target_arch = "wasm32")]
