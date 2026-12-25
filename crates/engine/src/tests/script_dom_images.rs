@@ -431,7 +431,7 @@ fn create_from_file_refuses_a_container_that_takes_no_groups() {
     let (doc, steps) = (s.active().unwrap().doc.clone(), undo_steps(&s));
     for (collection, message) in [
         ("d.layers[0].groupItems", "the layer or group is hidden or locked"),
-        ("d.layers[1].groupItems[0].groupItems", "a Live Paint group, which takes paths only"),
+        ("d.layers[1].groupItems[0].groupItems", "a Live Paint group, which takes paths with Live Paint › Merge"),
     ] {
         let out = log(
             &mut s,
