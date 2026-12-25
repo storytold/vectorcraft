@@ -118,10 +118,26 @@ pub(super) fn is_font_keyword(v: &str) -> bool {
     ["initial", "inherit", "unset", "revert"].iter().any(|k| v.trim().eq_ignore_ascii_case(k))
 }
 
+/// Whether a family of the list `families` is a keyword that CSS keeps for itself, without quotes: CSS then
+/// ignores the declaration (<https://www.w3.org/TR/css-fonts-4/#family-name-syntax>).
+fn names_css_wide_family(families: &str) -> bool {
+    let mut quote = None;
+    let mut names = families.split(|c: char| {
+        match quote {
+            Some(q) if c == q => quote = None,
+            None if matches!(c, '\'' | '"') => quote = Some(c),
+            _ => {}
+        }
+        c == ',' && quote.is_none()
+    });
+    names.any(|name| crate::css::is_css_wide(name.trim()))
+}
+
 /// The longhands of a `font` shorthand: those it leaves out back to their initial values, among them
 /// the settings it can't give (<https://www.w3.org/TR/css-fonts-4/#font-prop>). A keyword
 /// ([`is_font_keyword`]) sets each of them, with `initial` the family to the one inherited, as its
-/// initial value depends on the viewer. None when it doesn't parse: it is then ignored, as in CSS.
+/// initial value depends on the viewer. None when it doesn't parse or names such a keyword as a family
+/// (`12px inherit`): it is then ignored, as in CSS.
 pub(super) fn font_longhands(v: &str) -> Vec<(&'static str, String)> {
     if is_font_keyword(v) {
         let initial = v.trim().eq_ignore_ascii_case("initial");
@@ -135,6 +151,9 @@ pub(super) fn font_longhands(v: &str) -> Vec<(&'static str, String)> {
         return FONT.map(|k| (k, value(k))).to_vec();
     }
     let Ok(f) = svgtypes::FontShorthand::from_str(v) else { return Vec::new() };
+    if names_css_wide_family(f.font_family) {
+        return Vec::new();
+    }
     let or = |o: Option<&str>| o.unwrap_or("normal").to_string();
     vec![
         ("font-style", or(f.font_style)),
@@ -618,6 +637,8 @@ pub(super) struct Styles {
     unsplit_fonts: bool,
     /// Declared properties of each element queried so far.
     cache: RefCell<HashMap<roxmltree::NodeId, Rc<HashMap<String, String>>>>,
+    /// Those of them an `!important` declaration sets, for [`variables`], of the elements that have any.
+    important: RefCell<HashMap<roxmltree::NodeId, HashSet<String>>>,
 }
 
 impl Styles {
@@ -633,7 +654,7 @@ impl Styles {
         }
         let index = Index::new(&rules);
         let sizes = per_block(rules.iter().map(|r| &r.decls), Size::of);
-        Self { rules, sizes, index, unsupported, unsplit_fonts: false, cache: RefCell::default() }
+        Self { rules, sizes, index, unsupported, unsplit_fonts: false, cache: RefCell::default(), important: RefCell::default() }
     }
 
     /// The cascade with [`UNSPLIT_FONT`] values, for [`variables`] to work out.
@@ -689,9 +710,22 @@ impl Styles {
                 put(&k, &v, (imp, true, (0, 0, 0), order));
             }
         }
+        if self.unsplit_fonts {
+            let important: HashSet<String> = best.iter().filter(|(_, (key, _))| key.0).map(|(k, _)| k.clone()).collect();
+            if !important.is_empty() {
+                self.important.borrow_mut().insert(n.id(), important);
+            }
+        }
         let m: Rc<HashMap<String, String>> = Rc::new(best.into_iter().map(|(k, (_, v))| (k, v)).collect());
         self.cache.borrow_mut().insert(n.id(), m.clone());
         m
+    }
+
+    /// The properties [`Self::declared`] gives for `n` whose declaration is `!important`. Only the cascade
+    /// of [`Self::with_unsplit_fonts`] keeps them.
+    pub(super) fn important(&self, n: XNode) -> HashSet<String> {
+        self.declared(n);
+        self.important.borrow().get(&n.id()).cloned().unwrap_or_default()
     }
 
     /// What `of` makes of the declarations of each rule, in the order [`Styles::matches_any`] numbers the

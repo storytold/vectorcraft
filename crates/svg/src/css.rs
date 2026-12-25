@@ -124,7 +124,7 @@ pub(crate) struct FaceNames {
 const OWN_FEATURES: [&str; 4] = ["liga", "clig", "calt", "case"];
 
 /// Whether font `face` has feature `tag`, as substitutions or as positions.
-fn has_feature(face: &vectorcraft_text::FontFace, tag: &str) -> bool {
+pub(crate) fn has_feature(face: &vectorcraft_text::FontFace, tag: &str) -> bool {
     <[u8; 4]>::try_from(tag.as_bytes()).is_ok_and(|tag| face.has_substitution_feature(tag) || face.has_positioning_feature(tag))
 }
 
@@ -228,14 +228,20 @@ fn generic_fallback(family: &str, own: Option<&str>) -> &'static str {
     }
 }
 
+/// Whether `word` is a keyword that CSS keeps for itself, so that a name written bare can't be it: one that
+/// every property takes, or `default` (<https://www.w3.org/TR/css-values-4/#custom-idents>).
+pub(crate) fn is_css_wide(word: &str) -> bool {
+    const CSS_WIDE: [&str; 7] = ["inherit", "initial", "unset", "revert", "revert-layer", "revert-rule", "default"];
+    CSS_WIDE.iter().any(|w| word.eq_ignore_ascii_case(w))
+}
+
 /// A family name in a `font-family` list. Only a plain identifier (no leading digit) can be written
 /// bare; anything else is quoted, with `\`, `'` and line breaks, which would otherwise end the
 /// string early, escaped. A name that CSS gives a meaning of its own (`initial`) is quoted too: bare,
 /// it would make the list invalid. So is a generic family's (`serif`) unless type asks for that
 /// generic family (`generic`), as a face's own name can read the same.
 fn family_css(family: &str, generic: bool) -> String {
-    const CSS_WIDE: [&str; 7] = ["inherit", "initial", "unset", "revert", "revert-layer", "revert-rule", "default"];
-    let reserved = CSS_WIDE.iter().any(|word| family.eq_ignore_ascii_case(word)) || (!generic && vectorcraft_text::is_generic_family(family));
+    let reserved = is_css_wide(family) || (!generic && vectorcraft_text::is_generic_family(family));
     let bare = !reserved
         && family.chars().next().is_some_and(|c| !c.is_ascii_digit() && c != '-')
         && family.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'));

@@ -1566,6 +1566,57 @@ fn the_font_shorthand_clears_inherited_font_settings() {
     }
 }
 
+/// A `font` shorthand that names a keyword of CSS as a family, without quotes, is ignored with all it
+/// sets, as in CSS (https://www.w3.org/TR/css-fonts-4/#family-name-syntax). In quotes or with another
+/// word it is a name.
+#[test]
+fn a_font_shorthand_with_a_keyword_for_a_family_is_ignored() {
+    let open_with = |font: &str| {
+        open(&format!(
+            r#"<text y="20" font-size="30" style="font-feature-settings: 'dlig'; font-variation-settings: 'wght' 650"><tspan style="font: {font}">a</tspan></text>"#
+        ))
+    };
+    for (font, ignored) in [
+        ("12px inherit", true),
+        ("bold 12px/1.5 Initial", true),
+        ("12px Inter, unset", true),
+        ("12px revert-layer, Inter", true),
+        ("12px default", true),
+        ("12px 'inherit'", false),
+        ("12px Inherit Sans", false),
+        ("12px 'One, unset, two'", false),
+    ] {
+        let d = open_with(font);
+        let st = &only_text(&d).runs[0].style;
+        let around = (st.size, st.features.join(" "), st.font_axes.len());
+        let expected = if ignored { (30.0, "dlig".to_string(), 1) } else { (12.0, String::new(), 0) };
+        assert_eq!(around, expected, "{font}");
+    }
+}
+
+/// A value from a variable keeps the `!important` of its declaration, over another important one of the
+/// element or of a rule.
+#[test]
+fn a_value_from_a_variable_keeps_its_importance() {
+    let d = open(
+        r#"<style>.off { font-feature-settings: 'dlig' !important; font-weight: 400 !important; fill: #00f !important }
+        #c { font-feature-settings: var(--f) !important; font-weight: var(--w) !important; fill: var(--p) !important }</style>
+        <text y="20" style="--f: 'smcp'; --w: 700; --p: #f00"><tspan style="font-feature-settings: 'dlig' !important; font-feature-settings: var(--f) !important; font-weight: 400 !important; font-weight: var(--w) !important; fill: #00f !important; fill: var(--p) !important">a</tspan><tspan class="off" style="font-feature-settings: var(--f) !important; font-weight: var(--w) !important; fill: var(--p) !important">b</tspan><tspan class="off" id="c">c</tspan><tspan class="off" style="font-feature-settings: var(--f); font-weight: var(--w); fill: var(--p)">d</tspan></text>"#,
+    );
+    let t = only_text(&d);
+    for (c, features, weight, fill) in [
+        ('a', "smcp", "Bold", (255, 0, 0)),
+        ('b', "smcp", "Bold", (255, 0, 0)),
+        ('c', "smcp", "Bold", (255, 0, 0)),
+        // Without it, the important one of the rule stays.
+        ('d', "dlig", "Regular", (0, 0, 255)),
+    ] {
+        let st = &t.runs.iter().find(|r| r.text.contains(c)).unwrap().style;
+        assert_eq!((st.features.join(" ").as_str(), st.font_style.as_str()), (features, weight), "{c}");
+        assert_eq!(st.fill, Paint::solid(vectorcraft_color::Color::rgb8(fill.0, fill.1, fill.2)), "{c}");
+    }
+}
+
 /// A `font` that is a keyword sets the size and the settings too: `initial` to the ones type starts
 /// with, and the others to the ones around the element, over those that the element sets before.
 #[test]
@@ -1621,7 +1672,10 @@ fn type_takes_its_optical_size_from_the_font_size() {
         <tspan style="font-optical-sizing: initial">o</tspan><tspan style="font-optical-sizing: var(--auto)">p</tspan>
         <tspan style="font-optical-sizing: var(--missing, initial)">q</tspan><tspan style="font: 40px {font}">r</tspan>
         <tspan style="font: var(--size) {font}">s</tspan><tspan style="font: initial; font-size: 50px">t</tspan>
-        </tspan><tspan style="font-optical-sizing: none; font-optical-sizing: small">u</tspan></text>"#
+        </tspan><tspan style="font-optical-sizing: none; font-optical-sizing: small">u</tspan>
+        <tspan style="font-optical-sizing: none !important; font-optical-sizing: var(--auto) !important">v</tspan>
+        <tspan style="font-variation-settings: 'opsz' 12">w</tspan>
+        <tspan style="font-variation-settings: 'opsz' 12; font-optical-sizing: none">x</tspan></text>"#
     ));
     let t = only_text(&d);
     for (c, size) in [
@@ -1648,6 +1702,11 @@ fn type_takes_its_optical_size_from_the_font_size() {
         ('s', Some(40.0)),
         ('t', Some(50.0)),
         ('u', None),
+        // The variable's value keeps the importance of its declaration.
+        ('v', Some(30.0)),
+        // The file sets the font's own size: with `none` the type draws at it without a setting.
+        ('w', Some(12.0)),
+        ('x', None),
     ] {
         assert_eq!(optical_size(t, c), size, "{c}");
     }

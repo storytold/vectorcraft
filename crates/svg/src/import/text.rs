@@ -348,17 +348,28 @@ fn all_capitals(n: XNode) -> bool {
     any
 }
 
-/// Give `st`, whose tracking is known, the settings of a file's font features (`settings`) that type
-/// has: its OpenType features, Proportional Metrics, an East Asian glyph form and, for the capital
+/// Whether the font of `st` is installed and has no standard ligatures (`liga`).
+fn lacks_standard_ligatures(st: &CharStyle) -> bool {
+    let face = FontDb::global().resolve(&st.font_family, &st.font_style).filter(|(_, found)| *found != FontMatch::Missing);
+    face.is_some_and(|(face, _)| !crate::css::has_feature(&face, "liga"))
+}
+
+/// Give `st`, whose font and tracking are known, the settings of a file's font features (`settings`)
+/// that type has: its OpenType features, Proportional Metrics, an East Asian glyph form and, for the capital
 /// forms (`case`) of characters that are all capitals (`capitals`), All Caps. A ligature or
 /// alternates setting that type has without asking is left out, and so is a feature type has no
-/// setting for.
+/// setting for. Type has one setting for the standard ligatures (`liga`) and the contextual ones
+/// (`clig`), so one for `clig` alone is read in a font that only has those.
 fn set_features(st: &mut CharStyle, settings: &std::collections::BTreeMap<String, u32>, capitals: impl Fn() -> bool) {
     for (tag, value) in settings {
         let on = *value != 0;
         match tag.as_str() {
             "liga" if on == ligatures_suppressed_by(st.tracking) => st.features.push(String::from(if on { "liga" } else { "-liga" })),
             "liga" => {}
+            "clig" if on == ligatures_suppressed_by(st.tracking) && !settings.contains_key("liga") && lacks_standard_ligatures(st) => {
+                st.features.push(String::from(if on { "liga" } else { "-liga" }));
+            }
+            "clig" => {}
             "calt" if !on => st.features.push("-calt".into()),
             "calt" => {}
             "case" => st.all_caps = on && capitals(),

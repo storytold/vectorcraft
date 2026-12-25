@@ -658,6 +658,46 @@ fn letter_spaced_type_writes_the_ligatures_it_is_drawn_with() {
     assert_eq!(svg.matches("liga").count(), 1, "{svg}");
 }
 
+/// Type in a font with contextual ligatures (`clig`) and no standard ones opens with the ligatures it
+/// was saved with. In a font that also has standard ones, a setting for `clig` alone leaves those.
+#[test]
+fn contextual_ligatures_open_as_they_were_saved() {
+    // The optical size test font under a name of its own, with its ligatures as contextual ones.
+    let mut font = vectorcraft_text::test_fonts::optical_size_font().unwrap();
+    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    for (from, to) in [(b"liga".to_vec(), b"clig".to_vec()), (utf16("Opsztest"), utf16("Cligtest"))] {
+        let found: Vec<usize> = (0..font.len()).filter(|&i| font[i..].starts_with(&from)).collect();
+        assert!(!found.is_empty(), "{from:?}");
+        for at in found {
+            font[at..at + to.len()].copy_from_slice(&to);
+        }
+    }
+    let db = vectorcraft_text::FontDb::global();
+    assert!(db.add_font(font) > 0);
+    let family = "Cligtest Sans";
+    let face = db.style_face(&tracked(family, 0.0)).unwrap();
+    assert!(face.has_substitution_feature(*b"clig") && !face.has_substitution_feature(*b"liga"));
+    let opened = |svg: &str| the_text(&vectorcraft_svg::import(svg).unwrap()).runs[0].style.clone();
+    // The kerning takes the tracking back, and the other way around: the letter spacing alone doesn't say
+    // whether the type has ligatures.
+    for (tracking, kerning, written, features) in [(100.0, -100.0, "clig&quot; 0", ["-liga"]), (0.0, 100.0, "clig&quot; 1", ["liga"])] {
+        let svg = line_svg("fi", CharStyle { kerning: Some(kerning), ..tracked(family, tracking) });
+        assert!(svg.contains(written) && !svg.contains("liga"), "{svg}");
+        assert_eq!(opened(&svg).features, features, "{svg}");
+    }
+    let with = |family: &str, style: &str| {
+        opened(&format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><text x="20" y="20" font-size="12" font-family="{family}" style="{style}">fi</text></svg>"#
+        ))
+    };
+    for (style, features) in [("font-feature-settings: 'clig' 0", "-liga"), ("letter-spacing: 3px; font-feature-settings: 'clig'", "liga")] {
+        assert_eq!(with(family, style).features, [features], "{style}");
+        assert!(with("Source Sans 3", style).features.is_empty(), "{style}");
+        // A setting for the standard ligatures decides for both.
+        assert!(with(family, &format!("{style}, 'liga' {}", u8::from(features == "-liga"))).features.is_empty(), "{style}");
+    }
+}
+
 /// Type in a font with an optical size axis is drawn at the font's default optical size, or at the
 /// one its named instance or the style sets, and the file asks for that one.
 #[test]
