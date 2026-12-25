@@ -502,6 +502,10 @@ pub enum SvgError {
     /// copies and SVG images included, takes more tests than the reader allows.
     #[error("the SVG's style sheets take too long to match")]
     StylesTooComplex,
+    /// The style sheets, or a `style` attribute, have more selectors, declarations and values than
+    /// the reader keeps, a declaration counted for each selector of its rule.
+    #[error("the SVG's styles have more than {0} parts (selectors, declarations and values)")]
+    TooManyStyles(usize),
 }
 
 /// Export a document as an SVG string (linked images are not returned: see [`export_full`]).
@@ -686,16 +690,16 @@ pub fn import_with_report(svg: &str) -> Result<(Document, Vec<String>), SvgError
 /// Effect › SVG Filters › Import SVG Filter: the `<filter>` elements of SVG text `svg` that an SVG
 /// filter effect takes, as (name, XML) in document order, up to `room` of them and leaving out the
 /// names `taken` says, and how many it doesn't take. Filters past `room` or named as `taken` says
-/// are not checked. The text is read with the limits on depth and entities that [`import`] reads
-/// documents with.
+/// are not checked. The text is read with the limits on depth, entities, elements and styles that
+/// [`import`] reads documents with, and one past them is refused with all its filters.
 pub fn svg_filters(svg: &str, room: usize, taken: impl Fn(&str) -> bool) -> Result<(Vec<(String, String)>, usize), SvgError> {
     import::svg_filters(svg, room, taken)
 }
 
 pub use glyph::glyph_art;
 pub use import::{
-    MAX_DATA_URL_BYTES, MAX_ELEMENT_DEPTH, MAX_FOREIGN, MAX_FOREIGN_VALUE, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, MAX_NESTED_SVG_TEXT,
-    MAX_NODES, max_elements,
+    DocumentType, MAX_DATA_URL_BYTES, MAX_ELEMENT_DEPTH, MAX_FOREIGN, MAX_FOREIGN_VALUE, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS,
+    MAX_NESTED_SVG_TEXT, MAX_NODES, document_type, max_elements, tag_len,
 };
 
 /// Import an SVG document reading the files it links to as `opts` says, also returning warnings.

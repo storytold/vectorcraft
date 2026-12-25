@@ -302,6 +302,7 @@ fn a_preview_that_leaves_part_out_says_so() {
             stroke: Some(([0; 3], 1.0)),
             square_caps: false,
         }],
+        working_rgb: false,
         warnings: vec![],
     };
     assert!(preview(&last, "s".into(), (100, 100)).cut, "an open path's last segment past the limit");
@@ -368,8 +369,26 @@ fn one_path(points: &[Point], fill: Option<[u8; 3]>, stroke: Option<([u8; 3], f6
     Variation {
         style: "s".into(),
         paths: vec![VectorPath { path: PathData::single(SubPath::polyline(points, true)), fill, stroke, square_caps: false }],
+        working_rgb: false,
         warnings: vec![],
     }
+}
+
+/// The preview of a variation in working RGB numbers shows them through the color settings it was
+/// made in: Display P3 numbers are drawn as the sRGB color they are.
+#[test]
+fn previews_show_working_rgb_numbers_in_their_own_space() {
+    use vectorcraft_color::cms;
+
+    let square = [Point::new(25.0, 25.0), Point::new(75.0, 25.0), Point::new(75.0, 75.0), Point::new(25.0, 75.0)];
+    let green = [100u8, 160, 100];
+    let v = Variation { working_rgb: true, ..one_path(&square, Some(green), None) };
+    let p3 = cms::for_document(Some(cms::DISPLAY_P3), None);
+    let want = p3.rgb_to_srgb(green.map(|v| f32::from(v) / 255.0)).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    assert_ne!(want, green);
+    let p = cms::with_active(p3, || preview(&v, "s".into(), (100, 100)));
+    let [w, h] = p.image.size;
+    assert_eq!(p.image.pixels[h / 2 * w + w / 2], Color32::from_rgb(want[0], want[1], want[2]));
 }
 
 /// A filled path paints its color inside its outline and leaves the rest white; a stroked one
@@ -415,7 +434,7 @@ fn preview_strokes_keep_their_caps() {
     let line = PathData::single(SubPath::polyline(&[Point::new(25.0, 50.0), Point::new(75.0, 50.0)], false));
     let corner = |square_caps: bool| {
         let paths = vec![VectorPath { path: line.clone(), fill: None, stroke: Some(([0, 0, 0], 20.0)), square_caps }];
-        let p = preview(&Variation { style: "s".into(), paths, warnings: vec![] }, "s".into(), (100, 100));
+        let p = preview(&Variation { style: "s".into(), paths, working_rgb: false, warnings: vec![] }, "s".into(), (100, 100));
         let [w, h] = p.image.size;
         // Past the line's right end, near the corner of a square cap: 8 and 8 pixels of the image.
         p.image.pixels[(h * 58 / 100) * w + w * 83 / 100]
@@ -434,7 +453,7 @@ fn previews_paint_paths_in_their_order() {
     let stroke = VectorPath { path: path(&square), fill: None, stroke: Some(([0, 0, 0], 4.0)), square_caps: false };
     let fill = VectorPath { path: path(&cover), fill: Some([200, 20, 20]), stroke: None, square_caps: false };
     let on_edge = |paths: Vec<VectorPath>| {
-        let p = preview(&Variation { style: "s".into(), paths, warnings: vec![] }, "s".into(), (100, 100));
+        let p = preview(&Variation { style: "s".into(), paths, working_rgb: false, warnings: vec![] }, "s".into(), (100, 100));
         let [w, h] = p.image.size;
         p.image.pixels[(h / 4) * w + w / 2]
     };

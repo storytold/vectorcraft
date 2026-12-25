@@ -271,22 +271,29 @@ fn settings_kept(g: &GraphSpec) -> bool {
 }
 
 /// Whether a graph draws labels and axis lines that keep `styles` as it draws those that keep none
-/// (9 pt black type, 0.5 pt black lines), overprint aside. The records have no place for that
-/// overprint: the written art shows it, and the graph read back draws them without it once it is
-/// drawn again.
+/// (9 pt black type, 0.5 pt black lines, in RGB black or, as in a CMYK document, in black ink),
+/// overprint aside. The records have no place for that overprint: the written art shows it, and the
+/// graph read back draws them without it once it is drawn again.
 fn default_labels(styles: &LabelStyles) -> bool {
     let mut l = styles.clone();
-    let black = || Paint::solid(Color::BLACK);
-    let text = CharStyle { size: 9.0, fill: black(), ..CharStyle::default() };
+    let blacks = [Color::BLACK, Color::cmyk(0.0, 0.0, 0.0, 1.0)].map(Paint::solid);
+    let text = |st: &CharStyle| {
+        let st = CharStyle { overprint_fill: false, overprint_stroke: false, ..st.clone() };
+        blacks.iter().any(|black| st == CharStyle { size: 9.0, fill: black.clone(), ..CharStyle::default() })
+    };
     for slot in [&mut l.values, &mut l.categories, &mut l.legend] {
-        if slot.as_ref().is_some_and(|st| CharStyle { overprint_fill: false, overprint_stroke: false, ..st.clone() } == text) {
+        if slot.as_ref().is_some_and(text) {
             *slot = None;
         }
     }
-    let line = SeriesPaint { fill: Some(Paint::None), stroke: Some(black()), stroke_width: Some(0.5), ..SeriesPaint::default() };
+    let line = |black: &Paint| {
+        let paint = SeriesPaint { fill: Some(Paint::None), stroke: Some(black.clone()), stroke_width: Some(0.5), ..SeriesPaint::default() };
+        LabelRows { paint, ..LabelRows::default() }
+    };
     if let Some(mut rows) = l.axis_rows.take() {
         (rows.paint.fill_overprint, rows.paint.stroke_overprint) = (false, false);
-        l.axis_rows = (rows != LabelRows { paint: line, ..LabelRows::default() }).then_some(rows);
+        let default = blacks.iter().any(|black| rows == line(black));
+        l.axis_rows = (!default).then_some(rows);
     }
     l == LabelStyles::default()
 }
@@ -833,7 +840,8 @@ mod tests {
     }
 
     /// A graph whose labels and axis lines keep no formatting but overprint is written with its records; one whose labels
-    /// are also set in another size, or whose lines are also heavier, is not.
+    /// are also set in another size, or whose lines are also heavier, is not. Black ink, the black of a CMYK document,
+    /// counts as RGB black does.
     #[test]
     fn overprint_kept_for_labels_and_axis_lines_does_not_stop_the_records() {
         let written = |change: &dyn Fn(&mut LabelStyles)| {
@@ -841,16 +849,18 @@ mod tests {
             change(&mut g.label_styles);
             records(&sample::graph(&mut vectorcraft_doc::Document::new(400.0, 300.0), g), Affine::IDENTITY).is_some()
         };
-        let text = |size: f64| Some(CharStyle { size, fill: Paint::solid(Color::BLACK), overprint_fill: true, ..CharStyle::default() });
-        let line = |width: f64| {
-            let stroke = Some(Paint::solid(Color::BLACK));
-            let paint = SeriesPaint { fill: Some(Paint::None), stroke, stroke_width: Some(width), stroke_overprint: true, ..SeriesPaint::default() };
-            Some(LabelRows { paint, ..LabelRows::default() })
-        };
-        assert!(written(&|l| (l.values, l.categories, l.legend) = (text(9.0), text(9.0), text(9.0))), "overprinting labels");
-        assert!(written(&|l| l.axis_rows = line(0.5)), "overprinting axis lines");
-        assert!(!written(&|l| l.values = text(12.0)), "larger labels");
-        assert!(!written(&|l| l.axis_rows = line(2.0)), "heavier axis lines");
+        for black in [Color::BLACK, Color::cmyk(0.0, 0.0, 0.0, 1.0)] {
+            let text = |size: f64| Some(CharStyle { size, fill: Paint::solid(black), overprint_fill: true, ..CharStyle::default() });
+            let line = |width: f64| {
+                let (fill, stroke) = (Some(Paint::None), Some(Paint::solid(black)));
+                let paint = SeriesPaint { fill, stroke, stroke_width: Some(width), stroke_overprint: true, ..SeriesPaint::default() };
+                Some(LabelRows { paint, ..LabelRows::default() })
+            };
+            assert!(written(&|l| (l.values, l.categories, l.legend) = (text(9.0), text(9.0), text(9.0))), "overprinting labels, {black:?}");
+            assert!(written(&|l| l.axis_rows = line(0.5)), "overprinting axis lines, {black:?}");
+            assert!(!written(&|l| l.values = text(12.0)), "larger labels, {black:?}");
+            assert!(!written(&|l| l.axis_rows = line(2.0)), "heavier axis lines, {black:?}");
+        }
     }
 
     /// A graph whose axis lines overprint is written with its records: only the marks of its series
