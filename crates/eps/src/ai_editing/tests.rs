@@ -12284,9 +12284,10 @@ fn type_with_an_effect_keeps_its_variable() {
 /// Type is still written as its outlines, with the warning, where its appearance is one the reader
 /// wouldn't read back (a gradient fill, a pattern fill, a Warp, a brush, dashes aligned to corners),
 /// its story leaves out what it paints (an underline, its type path's fill, a character's pattern that
-/// can't be written as a pattern: bricks, one repeat of them past the object limit) or it is somewhere
-/// a style isn't written on type (in perspective, a thread, an opacity mask's art, a symbol, a large
-/// canvas, a clipping object). Neither its story nor a style of its own is left behind.
+/// can't be written as a pattern: bricks, one repeat of them past the object limit), it is in a thread
+/// with a frame whose appearance is one of these, or it is somewhere a style isn't written on type (in
+/// perspective, an opacity mask's art, a symbol, a large canvas, a clipping object). Neither its story
+/// nor a style of its own is left behind.
 #[test]
 fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
     type Make = fn(&mut Document);
@@ -12361,15 +12362,15 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
             let n = with(doc, vec![AppearanceItem::Stroke(stroke)], vec![]);
             put(doc, n);
         }),
-        ("a thread", |doc| {
+        ("a thread with a Warp on one frame", |doc| {
             use vectorcraft_doc::{TextKind, TextObject};
             let mut frames = vec![];
-            for (y, text) in [(10.0, "One story in two frames"), (60.0, "")] {
+            for (y, text, effect) in [(10.0, "One story ", drop_shadow()), (60.0, "in two frames", fx("warp.arc", serde_json::json!({})))] {
                 let mut t = TextObject::point(craft_geom::Point::ZERO, text, style(12.0, Color::BLACK));
                 t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, y, 90.0, y + 20.0)) };
                 t.xf = Affine::IDENTITY;
                 let mut n = text_node(doc, t);
-                n.appearance.effects = vec![drop_shadow()];
+                n.appearance.effects = vec![effect];
                 frames.push(n.id);
                 put(doc, n);
             }
@@ -12402,6 +12403,353 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
         assert!(!text.contains("/AI11Text :") && !text.contains("%AI11_BeginTextDocument"), "{name}: {text}");
         assert!(!text.contains("1 (Anon 1) XW"), "{name}: {text}");
     }
+}
+
+/// Area type threaded through a frame for each of `slices`, side by side from the left, each frame
+/// holding its slice of the story and named after its place in the thread, in a document it fills.
+fn threaded_slices(slices: &[&str]) -> (Document, Vec<NodeId>) {
+    let mut doc = one_swatch_document(100.0 * slices.len() as f64, 100.0);
+    let mut ids = vec![];
+    for (i, slice) in slices.iter().enumerate() {
+        let x = 100.0 * i as f64;
+        let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, slice, style(12.0, Color::BLACK));
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(x + 10.0, 10.0, x + 90.0, 60.0)) };
+        t.xf = Affine::IDENTITY;
+        let n = named(text_node(&mut doc, t), &format!("Frame {i}"));
+        ids.push(n.id);
+        put(&mut doc, n);
+    }
+    doc.text_threads.push(ids.clone());
+    (doc, ids)
+}
+
+/// `doc`, whose one thread is `ids`, is written with `warnings` alone, as one story that each frame
+/// names once as its own frame, the same story as without the frames' appearances; it comes back as
+/// one thread of the same frames in the same order, with the whole story in the first, each at its
+/// place with its state, transparency, opacity mask and appearance. The program is returned.
+fn assert_thread_kept(doc: &Document, ids: &[NodeId], warnings: &[&str], what: &str) -> String {
+    let out = export_ai_editing(doc, &opts()).unwrap();
+    assert_eq!(out.warnings, warnings, "{what}");
+    let text = program(doc);
+    assert_eq!(text.matches("/AI11Text :").count(), ids.len(), "{what}: one text object each: {text}");
+    assert_eq!(text.matches("0 /StoryIndex ,").count(), ids.len(), "{what}: all name one story: {text}");
+    for i in 0..ids.len() {
+        assert_eq!(text.lines().filter(|l| l.trim_start_matches("%_") == format!("{i} /FrameIndex ,")).count(), 1, "{what}: frame {i}: {text}");
+    }
+    let mut plain = doc.clone();
+    for id in ids {
+        plain.node_mut(*id).unwrap().appearance = Appearance::default().into();
+    }
+    let plain = program(&plain);
+    assert!(!plain.contains("(Anon "), "{what}: type without an appearance has no style: {plain}");
+    assert_eq!(text_document_bytes(&text), text_document_bytes(&plain), "{what}: the story is written once, as without appearances");
+
+    let back = read_back(doc);
+    let [thread] = back.text_threads.as_slice() else { panic!("{what}: one thread: {:?}", back.text_threads) };
+    assert_eq!(thread.len(), ids.len(), "{what}");
+    let story: String = ids.iter().map(|id| story_of(doc, *id)).collect();
+    assert_eq!(story_of(&back, thread[0]), story, "{what}");
+    for (got, want) in thread.iter().zip(ids) {
+        let (got, want) = (back.node(*got).unwrap(), doc.node(*want).unwrap());
+        assert_eq!(got.name, want.name, "{what}");
+        let frame = |n: &Node| {
+            let NodeKind::Text(t) = &n.kind else { panic!("{what}: type: {n:?}") };
+            let vectorcraft_doc::TextKind::Area { frame } = &t.kind else { panic!("{what}: area type: {n:?}") };
+            let b = frame.transformed(t.xf).to_bezpath().bounding_box();
+            [b.x0, b.y0, b.x1, b.y1].map(r3)
+        };
+        assert_eq!(frame(got), frame(want), "{what}: {:?}", want.name);
+        let state = |n: &Node| (n.visible, n.locked, r3(f64::from(n.opacity)), n.blend);
+        assert_eq!(state(got), state(want), "{what}: {:?}", want.name);
+        let mask =
+            |n: &Node| n.extras().mask.as_ref().map(|m| (m.clip, m.invert, m.art.geometric_bounds().map(|b| [b.x0, b.y0, b.x1, b.y1].map(r3))));
+        assert_eq!(mask(got), mask(want), "{what}: {:?}", want.name);
+        assert!(writer::same_appearance(&got.appearance, &want.appearance), "{what}: {:?}\n{:?}\n{:?}", want.name, got.appearance, want.appearance);
+    }
+    text
+}
+
+/// The characters type `id` of `doc` holds.
+fn story_of(doc: &Document, id: NodeId) -> String {
+    match &doc.node(id).unwrap().kind {
+        NodeKind::Text(t) => t.plain_text(),
+        other => panic!("type: {other:?}"),
+    }
+}
+
+/// A fill in `SKY` under a stroke, both over the characters.
+fn sky_over_type() -> Appearance {
+    let stroke = AppearanceItem::Stroke(StrokeLayer::new(solid(Color::rgb(0.9, 0.2, 0.1)), 1.0));
+    Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(solid(SKY))), stroke], ..Appearance::default() }
+}
+
+/// Threaded type whose frames have fills, strokes or effects of their own stays one thread of type,
+/// each frame with its own appearance: every frame with one, only the middle one, a different one
+/// on each (two of them with geometry effects, which draw the frame as outlines), and a last frame
+/// that the story doesn't reach.
+#[test]
+fn threaded_type_keeps_the_appearance_of_each_frame() {
+    let shadow = || Appearance { effects: vec![drop_shadow()], ..Appearance::default() };
+    let grown = || {
+        let offset = fx("path.offsetPath", serde_json::json!({"offset": 3.0}));
+        let fill = FillLayer { effects: vec![offset], ..FillLayer::new(solid(SKY)) };
+        Appearance { items: vec![AppearanceItem::Fill(fill)], effects: vec![drop_shadow()], contents_index: Some(1) }
+    };
+    let moved = || Appearance { effects: vec![fx("distort.transform", serde_json::json!({"copies": 0, "moveH": 5.0}))], ..Appearance::default() };
+    let slices = ["One story ", "in three ", "frames"];
+    type Styled = [Option<Appearance>; 3];
+    let cases: [(&str, [&str; 3], Styled, usize); 5] = [
+        ("one style on every frame", slices, [Some(shadow()), Some(shadow()), Some(shadow())], 1),
+        ("a style on the middle frame", slices, [None, Some(sky_over_type()), None], 1),
+        ("a style on the last frame", slices, [None, None, Some(shadow())], 1),
+        ("a style for each frame", slices, [Some(sky_over_type()), Some(grown()), Some(moved())], 3),
+        ("an empty last frame", ["One story ", "in one", ""], [Some(shadow()), None, Some(sky_over_type())], 2),
+    ];
+    for (what, slices, styled, styles) in cases {
+        let (mut doc, ids) = threaded_slices(&slices);
+        let count = styled.iter().flatten().count();
+        for (id, ap) in ids.iter().zip(styled) {
+            if let Some(ap) = ap {
+                doc.node_mut(*id).unwrap().appearance = ap.into();
+            }
+        }
+        let text = assert_thread_kept(&doc, &ids, &[], what);
+        assert_eq!(text.lines().filter(|l| l.starts_with("1 (Anon ") && l.ends_with(") XW")).count(), count, "{what}: {text}");
+        assert_eq!(
+            text.matches("/ActiveStyle :").count(),
+            styles + program(&threaded_slices(&slices).0).matches("/ActiveStyle :").count(),
+            "{what}: {text}"
+        );
+    }
+}
+
+/// The frames of a thread keep their appearances whatever order they are stacked in: the last one at
+/// the bottom, the second one hidden and locked, the first one on another layer at half opacity in
+/// Multiply.
+#[test]
+fn threaded_type_with_appearances_is_written_in_any_order() {
+    let (mut doc, ids) = threaded_slices(&["One story ", "in three ", "frames"]);
+    for id in &ids {
+        doc.node_mut(*id).unwrap().appearance = sky_over_type().into();
+    }
+    let nodes: Vec<Node> = ids.iter().map(|id| doc.node(*id).unwrap().clone()).collect();
+    for id in &ids {
+        doc.remove(*id).unwrap();
+    }
+    let over = doc.add_layer(Some("Over"));
+    let [first, mut second, third] = nodes.try_into().unwrap_or_else(|_| panic!("three frames"));
+    (second.visible, second.locked) = (false, true);
+    put(&mut doc, third);
+    put(&mut doc, second);
+    doc.insert(Some(over), usize::MAX, see_through(first, 0.5, BlendMode::Multiply)).unwrap();
+    doc.text_threads = vec![ids.clone()];
+    assert_thread_kept(&doc, &ids, &[], "last frame at the bottom");
+}
+
+/// Frames with an appearance of their own and an opacity mask keep both.
+#[test]
+fn threaded_type_with_appearances_and_opacity_masks_keeps_both() {
+    let (mut doc, ids) = threaded_slices(&["One story ", "in three ", "frames"]);
+    for id in &ids {
+        doc.node_mut(*id).unwrap().appearance.effects = vec![drop_shadow()];
+    }
+    assert_eq!(mask_each_type(&mut doc), 3);
+    let text = assert_thread_kept(&doc, &ids, &[], "a mask on every frame");
+    assert_eq!(text.matches("(AI9_Mask)").count(), 3, "{text}");
+}
+
+/// A frame without an appearance of its own whose underline the text document leaves out only warns,
+/// as in a thread without appearances: the other frames keep theirs.
+#[test]
+fn a_plain_frame_that_loses_attributes_leaves_its_thread_type() {
+    let (mut doc, ids) = threaded_slices(&["One story ", "in three ", "frames"]);
+    doc.node_mut(ids[0]).unwrap().appearance = sky_over_type().into();
+    let NodeKind::Text(t) = &mut doc.node_mut(ids[2]).unwrap().kind else { panic!("type") };
+    t.runs[0].style.underline = true;
+    assert_thread_kept(&doc, &ids, &[writer::TYPE_ATTRIBUTES], "an underline in the last frame");
+}
+
+/// A frame whose own effect is hidden draws nothing but its characters: its thread stays type, with
+/// the warning, when a paragraph split between two frames has other attributes in the second, as it
+/// does without the effect.
+#[test]
+fn a_hidden_effect_leaves_a_thread_with_a_split_paragraph_type() {
+    let (mut doc, ids) = threaded_slices(&["One story ", "in two"]);
+    doc.node_mut(ids[0]).unwrap().appearance.effects = vec![vectorcraft_doc::Effect { visible: false, ..drop_shadow() }];
+    let NodeKind::Text(t) = &mut doc.node_mut(ids[1]).unwrap().kind else { panic!("type") };
+    t.set_paragraph_styles(vec![vectorcraft_doc::ParaStyle { left_indent: 9.0, ..Default::default() }]);
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
+    let back = read_back(&doc);
+    let [thread] = back.text_threads.as_slice() else { panic!("one thread: {:?}", back.text_threads) };
+    assert_eq!((thread.len(), story_of(&back, thread[0])), (2, "One story in two".to_owned()));
+}
+
+/// Frames linked to a graphic style name it and come back linked.
+#[test]
+fn threaded_type_keeps_its_links_to_a_graphic_style() {
+    let (mut doc, ids) = threaded_slices(&["One story ", "in two"]);
+    let mut lit = vectorcraft_doc::GraphicStyle::new("Lit", sky_over_type());
+    lit.id = 7;
+    doc.graphic_styles.push(lit);
+    for id in &ids {
+        let n = doc.node_mut(*id).unwrap();
+        n.appearance = sky_over_type().into();
+        n.extras_mut().graphic_style = Some(7);
+    }
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::STYLE_LINKS || w == writer::TYPE), "{:?}", out.warnings);
+    let text = program(&doc);
+    assert_eq!(text.matches("\n1 (Lit) XW\n").count(), 2, "{text}");
+    let back = read_back(&doc);
+    let [thread] = back.text_threads.as_slice() else { panic!("one thread: {:?}", back.text_threads) };
+    assert_eq!(thread.iter().filter(|id| back.node(**id).unwrap().extras().graphic_style.is_some()).count(), 2);
+}
+
+/// A thread with one frame that can't be written as type with its appearance is written as its
+/// outlines, every frame of it, and leaves neither a story nor a style behind: type after it has the
+/// first number an object's style can have.
+#[test]
+fn a_thread_with_a_frame_no_style_holds_is_written_as_its_outlines() {
+    type Change = fn(&mut Document, &[NodeId]);
+    fn text_of(doc: &mut Document, id: NodeId) -> &mut vectorcraft_doc::TextObject {
+        match &mut doc.node_mut(id).unwrap().kind {
+            NodeKind::Text(t) => t,
+            other => panic!("type: {other:?}"),
+        }
+    }
+    let cases: [(&str, Change); 5] = [
+        ("a gradient fill", |doc, ids| {
+            let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, SKY)];
+            let fill = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+            let items = vec![AppearanceItem::Fill(FillLayer::new(fill))];
+            doc.node_mut(ids[2]).unwrap().appearance = Appearance { items, ..Appearance::default() }.into();
+        }),
+        ("a Warp", |doc, ids| doc.node_mut(ids[2]).unwrap().appearance.effects = vec![fx("warp.arc", serde_json::json!({}))]),
+        ("an underline in a frame with a style", |doc, ids| text_of(doc, ids[0]).runs[0].style.underline = true),
+        ("a paragraph with other attributes in the next frame", |doc, ids| {
+            text_of(doc, ids[1]).set_paragraph_styles(vec![vectorcraft_doc::ParaStyle { left_indent: 9.0, ..Default::default() }]);
+        }),
+        ("a frame of type on a path", |doc, ids| {
+            let path = shapes::line((210.0, 60.0).into(), (290.0, 60.0).into());
+            text_of(doc, ids[2]).kind = vectorcraft_doc::TextKind::OnPath { path, start: 0.0, end: None };
+        }),
+    ];
+    for (what, change) in cases {
+        let (mut doc, ids) = threaded_slices(&["One story ", "in three ", "frames"]);
+        for id in &ids[..2] {
+            doc.node_mut(*id).unwrap().appearance.effects = vec![drop_shadow()];
+        }
+        change(&mut doc, &ids);
+        let mut after = label(&mut doc, 10.0, 90.0, "After");
+        after.appearance = sky_over_type().into();
+        put(&mut doc, after);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{what}: {:?}", out.warnings);
+        let text = program(&doc);
+        assert_eq!(text.matches("/AI11Text :").count(), 1, "{what}: only the type after the thread is type: {text}");
+        assert_eq!(text.matches("(Anon ").count(), 2, "{what}: one style, named once: {text}");
+        assert_eq!(text.matches("\n1 (Anon 1) XW\n").count(), 1, "{what}: {text}");
+        let mut alone = doc.clone();
+        for id in &ids {
+            alone.remove(*id).unwrap();
+        }
+        alone.text_threads.clear();
+        assert_eq!(text_document_bytes(&text), text_document_bytes(&program(&alone)), "{what}: no story is left behind");
+    }
+}
+
+/// A frame in a graph gets no art style, so a thread with one that has an effect of its own is
+/// written as its outlines.
+#[test]
+fn a_thread_with_a_shadowed_frame_in_a_graph_is_written_as_its_outlines() {
+    use crate::ai_graph::sample;
+    let mut doc = sample::document(sample::spec(vectorcraft_doc::GraphKind::Column));
+    let axes = doc.layers[0].children().unwrap()[0].children().unwrap()[0].id;
+    let mut ids = vec![];
+    for (x, text) in [(10.0, "One story "), (110.0, "in two")] {
+        let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, text, style(12.0, Color::BLACK));
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(x, 10.0, x + 80.0, 40.0)) };
+        t.xf = Affine::IDENTITY;
+        let mut n = text_node(&mut doc, t);
+        n.appearance.effects = vec![drop_shadow()];
+        ids.push(n.id);
+        if ids.len() == 1 {
+            doc.insert(Some(axes), usize::MAX, n).unwrap();
+        } else {
+            put(&mut doc, n);
+        }
+    }
+    doc.text_threads.push(ids);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+    let text = program(&doc);
+    assert!(!text.contains("(Anon "), "{text}");
+    assert_eq!(read_back(&doc).text_threads.len(), 0);
+}
+
+/// A thread with a frame in an opacity mask's art, where type is written as its outlines, isn't
+/// written as a story: the frames on the layers would hold the masked frame's text too.
+#[test]
+fn a_thread_with_a_shadowed_frame_in_a_mask_is_written_as_its_outlines() {
+    let (mut doc, ids) = threaded_slices(&["One story ", "in two"]);
+    for id in &ids {
+        doc.node_mut(*id).unwrap().appearance.effects = vec![drop_shadow()];
+    }
+    let masked = Arc::unwrap_or_clone(doc.remove(ids[1]).unwrap());
+    let under = square(&mut doc, Rect::new(100.0, 0.0, 200.0, 100.0), SKY);
+    put(&mut doc, with_mask(under, masked));
+    doc.text_threads = vec![ids];
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+    let text = program(&doc);
+    assert_eq!(text.matches("/AI11Text :").count(), 0, "{text}");
+    assert_eq!(text_document_bytes(&text), Vec::<u8>::new(), "no story is left behind");
+}
+
+/// With room for only some of a thread's objects, the frames that don't fit are left out with the
+/// warning, and the story is written, once, only when a frame names it.
+#[test]
+fn a_thread_with_appearances_past_the_object_limit_names_its_story() {
+    let (mut doc, ids) = threaded_slices(&["One story ", "in three ", "frames"]);
+    for id in &ids {
+        doc.node_mut(*id).unwrap().appearance = sky_over_type().into();
+    }
+    let read = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    for max in 1..read {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "room for {max}: {:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "room for {max}: {:?}", out.warnings);
+        let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
+        let frames = text.matches("/AI11Text :").count();
+        assert_eq!(text.contains("%AI11_BeginTextDocument"), frames > 0, "room for {max}: {text}");
+        assert_eq!(text.matches("0 /StoryIndex ,").count(), frames, "room for {max}: {text}");
+        crate::ai_alone(&out.program).unwrap();
+        seen.insert(frames);
+    }
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1, 2, 3], "the limits leave out each number of frames");
+}
+
+/// Each frame of a thread has its style looked for once, and a thread of twice the frames doesn't
+/// lay its story out again for each of them.
+#[test]
+fn a_long_thread_with_appearances_is_looked_at_once_for_each_frame() {
+    let save = |count: usize| {
+        let slices: Vec<String> = (0..count).map(|i| format!("Slice {i} ")).collect();
+        let (mut doc, ids) = threaded_slices(&slices.iter().map(String::as_str).collect::<Vec<_>>());
+        for id in &ids {
+            doc.node_mut(*id).unwrap().appearance = sky_over_type().into();
+        }
+        writer::TYPE_STYLES_TRIED.set(0);
+        let before = vectorcraft_text::test_fonts::layouts_on_this_thread();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let layouts = vectorcraft_text::test_fonts::layouts_on_this_thread() - before;
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        assert_eq!(writer::TYPE_STYLES_TRIED.get(), count);
+        layouts
+    };
+    let (some, twice) = (save(12), save(24));
+    assert!(some > 0 && twice < 3 * some, "{some} layouts for 12 frames, {twice} for 24");
 }
 
 /// A graph with a label that has an effect of its own is still written as a graph, its label as

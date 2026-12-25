@@ -92,7 +92,7 @@ pub(super) use variables::{ACTIVE, BINDINGS, LIMITS, VALUES};
 /// [`vectorcraft_doc::MAX_DEPTH`].
 pub(super) const MAX_NEST: u32 = 8;
 
-pub(super) const TYPE: &str = "threaded type in opacity masks and type there with attributes the editing data doesn't hold, type in the opacity masks of symbols' art, type in pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), type painted with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint, and type with fills, strokes or effects of the object's own that is in perspective, a thread, a graph, an envelope, an opacity mask, a symbol or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns, brushes, dashes aligned to corners and Warps among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
+pub(super) const TYPE: &str = "threaded type in opacity masks and type there with attributes the editing data doesn't hold, type in the opacity masks of symbols' art, type in pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), type painted with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint, and type with fills, strokes or effects of the object's own that is in perspective, a graph, an envelope, an opacity mask, a symbol or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns, brushes, dashes aligned to corners and Warps among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
 pub(super) const PATTERNS: &str = "pattern fills in another pattern's tile or in a large canvas's symbol, pattern fills nested more than 8 deep, and pattern fills whose tiles aren't a grid or whose art reaches past the tile when one repeat of them is empty, holds more than 20,000 objects or nests too deep, are written as their tiles cut to the shape in the editing data for other apps";
 pub(super) const PATTERN_FOLDED: &str = "patterns whose tiles aren't a grid or whose art reaches past the tile are written as one repeat of their tiles, cut at its edge, in the editing data for other apps";
 pub(super) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written filled gray in the editing data for other apps";
@@ -2495,8 +2495,9 @@ impl<'a> Writer<'a> {
     /// envelope's contents or in a live blend's key objects, outside pattern tiles, envelopes and
     /// opacity masks in symbols' art, opacity masks in envelopes' art and art cut to a clipping
     /// object; else its outlines ([`Self::outlined_text`]). A frame of threaded area type names the
-    /// story of its thread, which its first frame holds. In a drawn look, type is its outlines: the
-    /// type itself follows the look ([`Self::styled_object`]).
+    /// story of its thread, which its first frame holds ([`Self::placed_in_thread`]); one with an
+    /// art style is written by [`Self::with_style`]. In a drawn look, type is its outlines: the type
+    /// itself follows the look ([`Self::styled_object`]).
     fn text(&mut self, n: &Node, xy: Xy) {
         let NodeKind::Text(t) = &n.kind else { return };
         if self.in_look {
@@ -2554,36 +2555,16 @@ impl<'a> Writer<'a> {
             return self.outlined_text(n, xy);
         }
         // The art styles that hold the swatch links of its colors and its patterns, those of a whole
-        // thread with the first of its frames written. Type with a pattern that no style holds is
-        // written as its outlines.
-        let held = thread.and_then(|thread| self.texts.thread_held(thread)).unwrap_or_else(|| {
-            let members: Vec<&vectorcraft_doc::TextObject> = match thread {
-                Some(thread) => thread
-                    .iter()
-                    .filter_map(|id| match &doc.node(*id)?.kind {
-                        NodeKind::Text(t) => Some(t.as_ref()),
-                        _ => None,
-                    })
-                    .collect(),
-                None => vec![t],
-            };
-            self.link_type_paints(&members);
-            let held = self.texts.patterns_held(&members);
-            if let Some(thread) = thread {
-                self.texts.set_thread_held(thread, held);
-            }
-            held
-        });
-        // Type whose attributes the text document can't all hold (a painted frame, say) would change
-        // what its mask shows.
-        let placed = if !held {
+        // thread with the first of its frames written ([`Self::plan_thread`]). Type with a pattern
+        // that no style holds is written as its outlines.
+        let placed = if let Some(thread) = thread {
+            self.placed_in_thread(thread, n.id)
+        } else if !self.paints_held(&[t]) {
             None
         } else if in_mask {
+            // Type whose attributes the text document can't all hold (a painted frame, say) would
+            // change what its mask shows.
             self.texts.add_whole(t, self.canvas).map(|story| ((story, 0), false))
-        } else if let Some(thread) = thread {
-            // A thread is checked for what it loses, in every frame, when its story is written.
-            let placed = self.texts.thread(doc, thread, n.id, self.canvas, &|id| !cut_to_clipping_object(doc, id), &self.wraps_held);
-            placed.map(|p| (p, self.texts.take_lost()))
         } else {
             self.texts.add(t, self.canvas).map(|story| ((story, 0), self.texts.take_lost() || self.texts.loses(t)))
         };
