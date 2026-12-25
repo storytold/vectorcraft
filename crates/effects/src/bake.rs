@@ -1808,6 +1808,8 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
     if !reserve_placement_work(|| 0) {
         return Ok(None);
     }
+    let flat = (crate::has_revolve(n) || crate::has_solid(n)).then(|| crate::reshape::flat_art_drawn(doc, n)).flatten();
+    let n = flat.as_ref().unwrap_or(n);
     if let Some(m) = crate::revolve_art_drawn_in(doc, n).or_else(|| crate::solid_art_drawn_in(doc, n)) {
         return Ok(Some(solids_as_drawn(n, m)));
     }

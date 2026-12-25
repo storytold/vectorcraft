@@ -243,6 +243,10 @@ struct OutlineDepth<'a> {
     // Added levels on this branch so far, and the enclosing slice groups in this placement.
     slice_levels: usize,
     clip_groups: Option<&'a HashSet<*const Node>>,
+    // The art is what an envelope bends. The envelope draws the art of type and symbol instances in
+    // perspective on their planes itself, outside the live objects in it (`in_live`).
+    in_envelope: bool,
+    in_live: bool,
 }
 
 impl OutlineDepth<'_> {
@@ -253,6 +257,8 @@ impl OutlineDepth<'_> {
             remaining: self.remaining.saturating_sub(levels),
             slice_levels: (self.slice_levels + slice_levels).saturating_sub(beyond),
             clip_groups: None,
+            in_envelope: self.in_envelope,
+            in_live: self.in_live,
         }
     }
 }
@@ -421,7 +427,8 @@ impl<'a> CharacterOutlines<'a> {
         } else if matches!(node.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. })
             && self.reaches_characters(node, depth, 0, CharacterScan::Ink)?
         {
-            self.outline(node, OutlineDepth { remaining: depth, slice_levels: 0, clip_groups: None }, 0, &effects::InstanceRowEffects::default())?;
+            let depth = OutlineDepth { remaining: depth, slice_levels: 0, clip_groups: None, in_envelope: false, in_live: false };
+            self.outline(node, depth, 0, &effects::InstanceRowEffects::default())?;
             darken_overprints(node, &self.white, &placed.images);
             clear_overprints(node);
             *node = Arc::new(placed.reid(node));
@@ -510,6 +517,8 @@ impl<'a> CharacterOutlines<'a> {
             // The enclosing group and the cell group each take one of the source object's levels.
             depth.slice_levels += 2;
         }
+        // Live objects are made from art that is on its plane.
+        depth.in_live |= live::is_live(node);
         let art = match &node.kind {
             NodeKind::Text(_) => effects::outline_text_with_inlines(
                 self.symbols,
@@ -527,12 +536,13 @@ impl<'a> CharacterOutlines<'a> {
                 }
                 return Ok(());
             }
-            _ => {
-                return self.outline_children(node, depth, inline_depth, rows);
-            }
+            _ => return self.outline_children(node, depth, inline_depth, rows),
         };
         if let Some(mut art) = art {
-            if let Some(projection) = node.projection() {
+            let projection = node.projection();
+            let flat = depth.in_envelope && !depth.in_live;
+            if let Some(projection) = projection.filter(|_| !flat) {
+                let _fitted = effects::FittedGradients::enter(depth.in_envelope);
                 // Linked masks are evaluated and outlined for projection, so charge that art too.
                 let failure = Cell::new(None);
                 let reserve = |nodes| match self.charge(nodes) {
@@ -549,6 +559,10 @@ impl<'a> CharacterOutlines<'a> {
             let mut art = super::flatten::carry(node, art);
             art.knockout = Knockout::Off;
             art.visible = node.visible;
+            // An object with a 3D effect draws the solid of its flat art.
+            if let Some(projection) = projection.filter(|_| flat && !(effects::has_solid(node) || effects::has_revolve(node))) {
+                art.extras_mut().flat_of = Some(Box::new(projection));
+            }
             *node = Arc::new(art);
         }
         Ok(())
@@ -603,7 +617,7 @@ impl<'a> CharacterOutlines<'a> {
             if !(instance || matches!(node.kind, NodeKind::Text(_))) || (instance && clipping) || failure.borrow().is_some() {
                 return None;
             }
-            let depth = depth.descend(levels, slice_levels);
+            let depth = OutlineDepth { in_envelope: true, in_live: false, ..depth.descend(levels, slice_levels) };
             // Transfer the enclosing effects after warping. Outlining records which filled
             // pieces came from character strokes so they still take the instance's stroke effects.
             let result = if clipping {

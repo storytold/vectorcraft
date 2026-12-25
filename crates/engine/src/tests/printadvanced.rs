@@ -2111,6 +2111,52 @@ fn simulated_character_outlines_warp_placed_symbols_in_envelopes() {
     assert!(refused == before, "a refused placement leaves the input unchanged");
 }
 
+/// Print bends a symbol instance in perspective in an envelope where the canvas does: drawn on its
+/// plane once, then bent. A Repeat in its symbol, which print does not outline first, is on the plane
+/// too, also when the instance is in the symbol of another one.
+#[test]
+fn simulated_character_outlines_bend_a_projected_instance_where_the_canvas_does() {
+    for (repeated, nested) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut doc = Document::new(300.0, 100.0);
+        let side = if repeated { 12.0 } else { 40.0 };
+        let mut chip = patch(&mut doc, "Envelope chip", Color::BLACK, Rect::new(20.0, 20.0, 20.0 + side, 20.0 + side));
+        if repeated {
+            let grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(chip)], 2.0, 2.0);
+            chip = Node::new(doc.alloc_id(), NodeKind::Repeat(grid));
+        }
+        define(&mut doc, "Chip", chip);
+        let mut placed_chip = instance(&mut doc, "Chip instance", "Chip", Affine::IDENTITY);
+        attach_projection(&mut placed_chip, Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.005, 0.0, 1.0]]).to_array());
+        if nested {
+            let held = Node::group(doc.alloc_id(), vec![Arc::new(placed_chip)]);
+            define(&mut doc, "Outer", held);
+            placed_chip = instance(&mut doc, "Outer instance", "Outer", Affine::IDENTITY);
+        }
+        let anchor = patch(&mut doc, "Warp bounds", Color::BLACK, Rect::new(0.0, 0.0, 200.0, 80.0));
+        let envelope = print_envelope(&mut doc, vec![Arc::new(anchor), Arc::new(placed_chip)], 55.0);
+        let canvas = vectorcraft_render::effects::expanded_live_group(Some(&doc), &envelope);
+        let companion = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(envelope)]);
+        define(&mut doc, "Artwork", art);
+        // The effect on the placed artwork's fill moves it 3 pt to the right.
+        let placed = effected_print_instance(&mut doc, Affine::IDENTITY);
+        insert(&mut doc, placed);
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+
+        // The last chip of the Repeat is the one on its far side.
+        let chip = |art: &Node| named(art, "Envelope chip").expect("the symbol art").geometric_bounds().unwrap();
+        let (shown, printed) = (chip(&canvas), chip(&doc.layers[0]));
+        for (what, off) in [
+            ("left", printed.x0 - 3.0 - shown.x0),
+            ("right", printed.x1 - 3.0 - shown.x1),
+            ("top", printed.y0 - shown.y0),
+            ("bottom", printed.y1 - shown.y1),
+        ] {
+            assert!(off.abs() < 0.05, "{what}, repeated: {repeated}, nested: {nested}: {printed:?} in print, {shown:?} on the canvas");
+        }
+    }
+}
+
 #[test]
 fn simulated_character_outlines_distort_envelope_appearance() {
     let fixture = |distort| {

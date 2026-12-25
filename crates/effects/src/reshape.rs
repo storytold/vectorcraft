@@ -659,7 +659,20 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
         let print = transfer.print.map(|(cache, _, outline)| (cache, &charge as ReserveArtwork<'_>, outline));
         row_member_art(node, RowTransfer { print, level: transfer.level + level, ..transfer })
     };
-    let outline = |node: &Node, level, clipping| outline(node, transfer.level + level, transfer.slice_levels, clipping);
+    // The print outliner projects what it outlines, but not the live art it leaves in a symbol
+    // instance. Type and instances go to it flat, and the envelope draws all of their art on the plane.
+    // The attachment stays, since it hides type's own frame.
+    let outline = |node: &Node, level, clipping| {
+        let made = |node: &Node| outline(node, transfer.level + level, transfer.slice_levels, clipping);
+        if node.projection().is_none() {
+            return made(node);
+        }
+        let mut flat = node.clone();
+        if let Some(plane) = flat.extras_mut().perspective.as_mut() {
+            plane.editing = true;
+        }
+        made(&flat)
+    };
     // The envelope charges what the split returns, so the split charges only the outlines it checks.
     // It leaves out the contents of a glyph clip that reveals nothing. Other clipping type stays
     // type, so its effects reshape the bent region and the bent paint alike.
@@ -2447,6 +2460,15 @@ impl SymbolNodes {
         out
     }
 
+    /// Run `f`, which evaluates art outside the region and the envelope that this count is used in now
+    /// with an outline hook of its own, on the same count.
+    fn apart<T>(&self, f: impl FnOnce(&Self) -> T) -> T {
+        let inner = Self { count: Cell::new(self.count.get()), ..Self::default() };
+        let out = f(&inner);
+        self.count.set(inner.count.get());
+        out
+    }
+
     /// Does the outline hook give art for an envelope to map, at any depth of the symbols in its
     /// contents? The canvas maps symbol instances there without the geometry effects of their fills
     /// and strokes.
@@ -2523,12 +2545,12 @@ impl SymbolNodes {
 /// instance with geometry effects of its own stays too, unless `nodes` says that `outline` applies
 /// them ([`SymbolNodes::with_drawn_instances`]). When `n` is a live object, and inside an envelope,
 /// its art carries them, for the caller to apply as those of the other objects in it. Outside an
-/// envelope, the art of an instance in perspective is on its plane, its own effects applied first.
-/// Type in the clipping path of a clip group that an envelope maps is outlined without its frame and
-/// inline graphics, laid out with the room they take, so the group clips to its letters. What
-/// clipping type paints becomes art beside that region ([`separate_clipping_text_paint`]). The
-/// symbols of the art come from `doc`, and the swatches and patterns of painted pieces from
-/// `paint_doc`.
+/// envelope, the art of an instance in perspective is on its plane, its own effects applied first; an
+/// envelope draws it on its plane before it bends it. Type in the clipping path of a clip group that
+/// an envelope maps is outlined without its frame and inline graphics, laid out with the room they
+/// take, so the group clips to its letters. What clipping type paints becomes art beside that region
+/// ([`separate_clipping_text_paint`]). The symbols of the art come from `doc`, and the swatches and
+/// patterns of painted pieces from `paint_doc`.
 pub(crate) fn evaluated_with(doc: Option<&Document>, paint_doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &SymbolNodes) -> Node {
     resolved(doc, paint_doc, n, outline, nodes, &[], None)
 }
@@ -2716,6 +2738,10 @@ fn resolved_with(
         separate_type_paint(n)
     };
     let placed = |file: &FileArt<'_>| crate::placed::file_art(doc?, file, outline, nodes, shown);
+    // The hook of an inline graphic gives the art of an instance on its plane.
+    let drawn = |m: &Node, clipping: bool| {
+        (nodes.drawn_instances && matches!(m.kind, NodeKind::SymbolInstance { .. })) || (!clipping && crate::live::makes_solid(m))
+    };
     // The instances left in the art of the live objects inside `n`, which `outline` has nothing more
     // to give for.
     let finished = RefCell::new(FinishedInstances::new());
@@ -2740,6 +2766,7 @@ fn resolved_with(
                 live_member: Some(&live_member),
                 enter_member: Some(&enter_member),
                 reserve,
+                on_plane: Some(&drawn),
                 ..h
             };
             vectorcraft_doc::live::expand_deep_hooks(n, hooks.in_clipping_path(region))
@@ -2747,8 +2774,158 @@ fn resolved_with(
         if !region {
             instances_as_art(doc, paint_doc, &mut art, outline, (nodes, shown), effects, &finished.borrow());
         }
+        // A live object in the art that an envelope bends is evaluated on its own only for its own
+        // effects ([`live_member_art`]), which run on what the object draws on the page.
+        if nodes.in_envelope() && vectorcraft_doc::live::is_live(n) {
+            draw_flat_art(paint_doc, &mut art, nodes);
+        }
         art
     })
+}
+
+/// `n`, a group or layer in an envelope with a 3D effect, with the flat art in it, or all of its art
+/// when it is marked itself, drawn on the plane ([`draw_flat_art`]), as the solid is made of what the
+/// page shows. `None` when nothing in it is flat.
+pub(crate) fn flat_art_drawn(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    let mut any = false;
+    n.walk(&mut |c| any |= c.extras().flat_of.is_some());
+    any.then(|| {
+        let mut n = n.clone();
+        draw_flat_art(doc, &mut n, &SymbolNodes::default());
+        n
+    })
+}
+
+/// Draw the flat art of the instances in perspective under `n` ([`vectorcraft_doc::NodeExtras::flat_of`])
+/// on their planes ([`draw_instance_on_plane`]), and then `n` itself when it is marked. Fitted gradients
+/// stay fitted ([`FittedGradients`]). All of them share `nodes`, the objects that one evaluation may
+/// make ([`vectorcraft_doc::live::MAX_GENERATED`]) and the placement limit running here. Flat art that
+/// one of these has no room for is empty, and so is the flat art after it.
+fn draw_flat_art(doc: Option<&Document>, n: &mut Node, nodes: &SymbolNodes) {
+    fn draw_members(doc: Option<&Document>, n: &mut Node, nodes: &SymbolNodes, fits: &mut bool) {
+        for c in n.children_mut().into_iter().flatten() {
+            let c = Arc::make_mut(c);
+            draw_members(doc, c, nodes, fits);
+            if let Some(h) = c.extras_if_any().and_then(|e| e.flat_of.take()) {
+                *fits = *fits && draw_instance_on_plane(doc, c, *h, nodes);
+                if !*fits {
+                    *c = Node::group(c.id, vec![]);
+                }
+            }
+        }
+    }
+    let mut any = false;
+    n.walk(&mut |c| any |= c.extras().flat_of.is_some());
+    if any {
+        let _fitted = FittedGradients::enter(true);
+        vectorcraft_doc::live::with_generation_budget(vectorcraft_doc::live::MAX_GENERATED, || {
+            let mut fits = true;
+            draw_members(doc, n, nodes, &mut fits);
+            if let Some(h) = n.extras_if_any().and_then(|e| e.flat_of.take())
+                && !(fits && draw_on_plane(doc, n, *h, nodes))
+            {
+                *n = Node::group(n.id, vec![]);
+            }
+        });
+    }
+}
+
+/// [`draw_on_plane`] for group `n`, the flat art of a symbol instance with the instance's own effects.
+/// Its geometry effects run on the flat art, as on the page, and are gone from `n`. The objects they
+/// add count toward `nodes` and the placement limit too, and the copies that the Transform effects of
+/// `n` and of the groups in it ask for are counted before any is made.
+pub(crate) fn draw_instance_on_plane(doc: Option<&Document>, n: &mut Node, h: craft_geom::Homography, nodes: &SymbolNodes) -> bool {
+    use vectorcraft_doc::live;
+
+    if !live::reserve_placement_work(|| 0) {
+        return false;
+    }
+    if !geometry_effects(n).is_empty() {
+        let refusals = live::generation_refusals();
+        let before = n.count_with_masks();
+        let copied = copied_count(n).saturating_sub(before as u64);
+        if copied > nodes.left() || !live::has_work_room(usize::try_from(copied).unwrap_or(usize::MAX)) {
+            return false;
+        }
+        let growth = |art: &Option<Node>| art.as_ref().map_or(0, |art| art.count_with_masks().saturating_sub(before));
+        let Some(art) = live::charging_unreserved(|| crate::group::evaluate_container(doc, n), growth) else { return false };
+        if live::generation_refusals() != refusals || !nodes.charge_count(growth(&art) as u64) {
+            return false;
+        }
+        if let Some(art) = art {
+            *n = art;
+        }
+    }
+    draw_on_plane(doc, n, h, nodes)
+}
+
+/// Draw flat art `n` on the plane of `h`, the type in it outlined and the live objects in it
+/// evaluated, those with effects of their own as they draw. Type and a live object become a group. The
+/// symbol art made counts toward `nodes`, and every object made toward the placement limit running here
+/// ([`vectorcraft_doc::live::reserve_placement_work`]): copies, blend steps, symbol art and the
+/// characters of type before they are made. `false` when either, or the evaluation around it, has no
+/// room for the art, and `n` is then incomplete.
+fn draw_on_plane(doc: Option<&Document>, n: &mut Node, h: craft_geom::Homography, nodes: &SymbolNodes) -> bool {
+    use vectorcraft_doc::live;
+
+    let refusals = live::generation_refusals();
+    let fits = || live::reserve_placement_work(|| 0) && live::generation_refusals() == refusals;
+    let before = n.count_with_masks();
+    let draw = || {
+        let is_live = live::is_live(n);
+        if is_live || matches!(n.kind, NodeKind::Text(_)) {
+            *n = Node::group(n.id, vec![Arc::new(n.clone())]);
+        }
+        if is_live || live::subtree_has_live(n) {
+            *n = nodes.apart(|nodes| evaluated_with(doc, doc, n, &|m| crate::outline_object(doc, m), nodes));
+            if nodes.spent() {
+                return None;
+            }
+        }
+        if !fits() || !live::reserve_placement_work(|| characters(n)) {
+            return None;
+        }
+        outline_nested_text(doc, n, false);
+        transform_items(n, doc);
+        project_leaves(n, &h, doc);
+        project_instances(n, &h, &|_| {});
+        Some(n.count_with_masks())
+    };
+    let drawn = live::charging_unreserved(draw, |made| made.map_or(0, |made| made.saturating_sub(before)));
+    drawn.flatten().is_some() && fits()
+}
+
+/// How many characters the type under `n` holds.
+fn characters(n: &Node) -> usize {
+    let mut count = 0_usize;
+    n.walk(&mut |c| {
+        if let NodeKind::Text(t) = &c.kind {
+            count = t.runs.iter().fold(count, |count, r| count.saturating_add(r.text.chars().count()));
+        }
+    });
+    count
+}
+
+thread_local! {
+    /// Do the gradients of projected art stay fitted ([`FittedGradients`])?
+    static FITTED_GRADIENTS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Until it is dropped, the gradients that projected art ([`project_leaves`]) fits to its box fit the
+/// box of what the plane draws ([`vectorcraft_doc::Appearance::refit_gradients_of`]) instead of
+/// staying at a place, so they go with the art when an envelope bends it.
+pub struct FittedGradients(bool);
+
+impl FittedGradients {
+    pub fn enter(on: bool) -> Self {
+        Self(FITTED_GRADIENTS.replace(on))
+    }
+}
+
+impl Drop for FittedGradients {
+    fn drop(&mut self) {
+        FITTED_GRADIENTS.set(self.0);
+    }
 }
 
 /// Symbol instances in finished art, by address. Each is held, so no other node takes its address.
@@ -2849,9 +3026,10 @@ pub(crate) fn in_place_of(mut art: Node, n: &Node) -> Node {
 
 /// Replace every symbol instance under `n` for which [`art_of`] gives art by that art, with the
 /// instances' own geometry effects as `effects` says. Nothing draws those of an instance in a hidden
-/// object, so its art stands for it. Outside an envelope, which bends the flat art, the art of an
-/// instance in perspective is the one on its plane ([`crate::group::instance_on_plane`]), with its own
-/// geometry effects applied where that of others carries theirs. `shown` names the symbols whose art
+/// object, so its art stands for it. Outside an envelope, the art of an instance in perspective is the
+/// one on its plane ([`crate::group::instance_on_plane`]), with its own geometry effects applied where
+/// that of others carries theirs. An envelope gets the flat art with that plane, on which it draws the
+/// art before it bends it ([`vectorcraft_doc::NodeExtras::flat_of`]). `shown` names the symbols whose art
 /// `n` is in, outermost first, and an instance that stays keeps those names
 /// ([`vectorcraft_doc::NodeExtras::inside_symbols`]). The instances in `finished` stay as they are, and
 /// so does one in the clipping path of a clip group or clipping layer: it adds nothing to the region
@@ -2896,6 +3074,14 @@ fn instances_as_art(
                 }
                 if matches!(effects, InstanceEffects::Carry) && !on_plane && !geometry_effects(c).is_empty() {
                     art.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(c);
+                }
+                // The hook of an inline graphic gives the art on its plane.
+                let drawn = nodes.drawn_instances || matches!(effects, InstanceEffects::Draw(_));
+                if nodes.in_envelope()
+                    && !(drawn || crate::live::makes_solid(c))
+                    && let Some(h) = c.projection()
+                {
+                    art.extras_mut().flat_of = Some(Box::new(h));
                 }
                 *c = Arc::new(art);
             } else if !shown.is_empty() && !matches!(effects, InstanceEffects::InArt) {
@@ -4346,10 +4532,10 @@ fn applied_own_effects(doc: Option<&Document>, n: &Node) -> Option<Node> {
     Some(art)
 }
 
-/// Map every path under `art` (and its gradients), and every path in the art of the linked opacity
-/// masks of the objects under it and of the masks of a graph's copies of its designs
-/// ([`linking_design_masks`]), through the projective map `h`, curves split finely enough to follow
-/// it. The type and live objects in the art of those masks are outlined and evaluated
+/// Map every path (and its gradients), image and gradient mesh under `art`, and those in the art of
+/// the linked opacity masks of the objects under it and of the masks of a graph's copies of its
+/// designs ([`linking_design_masks`]), through the projective map `h`, curves split finely enough to
+/// follow it. The type and live objects in the art of those masks are outlined and evaluated
 /// first, using the symbols of `doc`.
 pub fn project_leaves(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>) {
     let outlined = |m: &Node| outlined_mask_art(doc, m, None);
@@ -4417,16 +4603,16 @@ fn project_art(art: &mut Node, h: &craft_geom::Homography, own: bool, reserve: O
     project_image_masks(art, h, reserve);
 }
 
-/// The art of the linked opacity masks of the images under `art` (`art` itself, and in groups and
-/// layers, as [`project_images`] reaches them) projected through `h` as [`project_leaves`]
-/// projects art, the linked mask of that art's own root included, so that each mask stays on the
+/// The art of the linked opacity masks of the images and gradient meshes under `art` (`art` itself,
+/// and in groups and layers, as [`project_images`] reaches them) projected through `h` as
+/// [`project_leaves`] projects art, the linked mask of that art's own root included, so that each mask stays on the
 /// object it masks. Unlinked masks stay where they are.
 fn project_image_masks(art: &mut Node, h: &craft_geom::Homography, reserve: Option<ReserveArtwork<'_>>) {
     if reserve.is_some_and(|charge| !charge(0)) {
         return;
     }
     match &mut art.kind {
-        NodeKind::Image(_) => project_placed_mask(art, h, reserve),
+        NodeKind::Image(_) | NodeKind::Mesh(_) => project_placed_mask(art, h, reserve),
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             for c in children.iter_mut() {
                 project_image_masks(Arc::make_mut(c), h, reserve);
@@ -4540,8 +4726,12 @@ fn project_path_leaves(art: &mut Node, h: &craft_geom::Homography, least: f64) {
     let piece = letters.or_else(|| art.geometric_bounds()).map_or(1.0, |b| (b.width().max(b.height()) / 64.0).max(0.25)).max(least);
     let project = |path: &mut PathData| *path = vectorcraft_doc::live::map_nonlinear(path, piece, f);
     let mut each_path = |leaf: &mut Node| {
+        let fitted = FITTED_GRADIENTS.get().then(|| leaf.appearance.clone());
         leaf.pin_gradients();
         leaf.appearance.warp_gradients(&|p| h.affine_at(p).unwrap_or(craft_geom::Affine::IDENTITY));
+        if let Some(fitted) = fitted {
+            leaf.appearance.refit_gradients_of(&fitted);
+        }
         match &mut leaf.kind {
             NodeKind::Path { path, live, .. } => {
                 project(path);
@@ -4569,10 +4759,17 @@ fn project_path_leaves(art: &mut Node, h: &craft_geom::Homography, least: f64) {
 
 /// Place the corners of every image under `art` (in groups and layers, as [`for_each_leaf`] reaches
 /// paths) where the projective map `h` takes them, so that its pixels are drawn in perspective
-/// between them ([`Node::set_image_corners`]). An image with a corner that `h` sends past its
-/// horizon keeps its place, as the points of a path there do.
+/// between them ([`Node::set_image_corners`]), and the points of every gradient mesh there. An image
+/// with a corner that `h` sends past its horizon keeps its place, as the points of a path or mesh
+/// there do.
 fn project_images(n: &mut Node, h: &craft_geom::Homography) {
     match &mut n.kind {
+        NodeKind::Mesh(m) => {
+            m.map(&|p| h.apply(p).unwrap_or(p));
+            if let Some(extras) = n.extras_if_any() {
+                extras.mesh_grid = None;
+            }
+        }
         NodeKind::Image(_) => {
             if let Some([Some(a), Some(b), Some(c), Some(d)]) = n.image_corners().map(|q| q.map(|p| h.apply(p))) {
                 let _ = n.set_image_corners([a, b, c, d]);
@@ -4813,8 +5010,8 @@ pub(crate) fn linking_design_masks<T>(
     for c in art.children().into_iter().flatten() {
         masks.find(c, scope);
     }
-    // A projection takes the linked mask of an image it is given ([`project_image_masks`]).
-    let own = h.is_some() && matches!(art.kind, NodeKind::Image(_)) && art.extras().mask.as_ref().is_some_and(|m| m.linked);
+    // A projection takes the linked mask of an image or mesh it is given ([`project_image_masks`]).
+    let own = h.is_some() && matches!(art.kind, NodeKind::Image(_) | NodeKind::Mesh(_)) && art.extras().mask.as_ref().is_some_and(|m| m.linked);
     if own && let Some(m) = &art.extras().mask {
         masks.find(&m.art, scope.mask_art());
     }
@@ -4854,9 +5051,9 @@ pub(crate) fn linking_design_masks<T>(
 /// `n` and of the masks inside that art, by what `outlined` gives for it. `outer` is the scope
 /// around `n`, which is `depth` masks deep, up to [`vectorcraft_doc::depth::MAX_DEPTH`]. These are
 /// the masks of paths, compound paths, groups and layers, as [`each_linked_mask_mut`] reaches them,
-/// and with `h` those of images, and of the symbol instances in the art of masks that move through
-/// `h`. A mask in an inline graphic that live evaluation leaves out counts as a dropped graphic
-/// ([`noting_refusals`]).
+/// and with `h` those of images and gradient meshes, and of the symbol instances in the art of masks
+/// that move through `h`. A mask in an inline graphic that live evaluation leaves out counts as a
+/// dropped graphic ([`noting_refusals`]).
 fn outline_moving_masks(
     n: &mut Node,
     outer: MaskScope,
@@ -4900,7 +5097,7 @@ fn has_moving_mask(n: &Node, outer: MaskScope, own: bool, depth: usize, h: Optio
 /// Is `n` an object whose own mask [`outline_moving_masks`] looks at?
 fn outlines_mask_of(n: &Node, own: bool, depth: usize, h: Option<&craft_geom::Homography>) -> bool {
     match n.kind {
-        NodeKind::Image(_) => h.is_some(),
+        NodeKind::Image(_) | NodeKind::Mesh(_) => h.is_some(),
         NodeKind::SymbolInstance { .. } => depth > 0 && h.is_some_and(|h| projection_through(n, h).is_some()),
         _ => own && reshapes_mask_of(n),
     }
@@ -6725,6 +6922,16 @@ fn transform_items(art: &mut Node, doc: Option<&Document>) {
     for_each_leaf(art, &mut |leaf| transform_item_leaf(leaf, max, &mut used, doc));
 }
 
+/// Path or compound path `n` as [`transform_items`] makes it into a group; `None` when it stays one object.
+pub(crate) fn item_pieces(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    if !n.appearance.items.iter().any(item_makes_piece) {
+        return None;
+    }
+    let mut art = n.clone();
+    transform_items(&mut art, doc);
+    matches!(art.kind, NodeKind::Group { .. }).then_some(art)
+}
+
 /// Is `e` an effect that makes a fill's or stroke's piece of a path an object of its own: a
 /// Transform effect that [`reaches_appearance`], or a live-effect plug-in that paints what it
 /// returns ([`painted_plugin`])?
@@ -6778,7 +6985,7 @@ fn item_makes_piece(item: &AppearanceItem) -> bool {
 /// fill or stroke paints that geometry as it is. The geometry effects after it then apply to all
 /// the pieces as one ([`transform_piece`]).
 fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Option<&Document>) {
-    if matches!(leaf.kind, NodeKind::Path { clipping: true, .. }) || !leaf.appearance.items.iter().any(item_makes_piece) {
+    if leaf.is_clipping_path() || !leaf.appearance.items.iter().any(item_makes_piece) {
         return;
     }
     let Some((path, rule)) = leaf_geometry(leaf) else { return };

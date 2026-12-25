@@ -1049,6 +1049,9 @@ fn perspective_type_visual_bounds_use_the_larger_character_stroke_margin_on_both
     let (mx, my) = (side(projected.x0 - reach.x0, reach.x1 - projected.x1), side(projected.y0 - reach.y0, reach.y1 - projected.y1));
     assert!(mx > margins.x, "the projection widens the left side of the stroke");
     assert_eq!(n.visual_bounds(), Some(projected.inflate(mx, my)));
+    // An envelope bends the type as its plane draws it, so its content reaches as far.
+    let outset = crate::live::max_outset_enveloped(&[Arc::new(n)], None);
+    assert!((outset - mx.max(my)).abs() < 1e-9, "{outset}, not {mx} or {my}");
 }
 
 /// Strokes outlined under uneven scaling grow with a projection that enlarges them, while their

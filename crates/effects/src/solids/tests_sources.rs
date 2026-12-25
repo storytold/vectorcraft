@@ -650,6 +650,171 @@ fn a_repeat_past_the_limits_is_refused_before_its_copies_are_made() {
     }
 }
 
+/// A group of `count` instances of the symbol, each on a perspective plane.
+fn instances_on_planes(symbol: &str, count: u64) -> Node {
+    let plane = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
+    let member = |i: u64| {
+        let mut n = instance(1000 + i, symbol, Affine::IDENTITY);
+        let perspective = vectorcraft_doc::PerspectiveAttachment { projection: Some(plane.to_array()), ..Default::default() };
+        n.extras_mut().perspective = Some(Box::new(perspective));
+        Arc::new(n)
+    };
+    Node::group(NodeId(999), (0..count).map(member).collect())
+}
+
+/// What a 3D effect on [`instances_on_planes`] gives, and the objects it visited or made for that.
+fn resolved_on_planes(d: &Document, symbol: &str, count: u64) -> (Result<(), String>, usize) {
+    let out = source::resolve(Some(d), &instances_on_planes(symbol, count), "Extrude & Bevel").map(|_| ());
+    (out, source::WORK.with(std::cell::Cell::get))
+}
+
+/// The symbol instances in perspective that a 3D effect builds from share its limit on objects: the one
+/// whose blend or Repeat would pass it is refused before the steps or copies are made for it.
+#[test]
+fn instances_in_perspective_past_the_object_limit_are_refused_before_their_live_art_is_made() {
+    let mut d = document();
+    let grid = |rows: u32, cols: u32| {
+        let mut spec = RepeatSpec::grid(vec![Arc::new(rect(21, 0.0, 0.0, 10.0, 10.0, 0.0))], 1.0, 1.0);
+        let RepeatKind::Grid { rows: r, cols: c, .. } = &mut spec.kind else { panic!("a grid") };
+        (*r, *c) = (rows, cols);
+        repeat(spec)
+    };
+    // 512 objects each: two keys and 510 steps, and 16 by 32 copies.
+    for (name, live) in [("Blend", blend(30, 510)), ("Repeat", grid(16, 32))] {
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(Node::group(NodeId(29), vec![Arc::new(live)])) });
+        let (fits, work) = resolved_on_planes(&d, name, 8);
+        assert_eq!(fits, Ok(()), "{name}: {MAX_MEMBERS} objects");
+        assert!(work >= MAX_MEMBERS, "{name}: what the planes draw is counted: {work}");
+        let (past, more) = resolved_on_planes(&d, name, 9);
+        assert!(past.is_err_and(|e| e.contains("takes at most 4096 objects")), "{name}");
+        assert_eq!(more, work + 2, "{name}: the ninth instance is only visited");
+    }
+}
+
+/// The objects made to draw symbol instances in perspective, hidden ones included, share the work limit
+/// of the 3D effect, up to the last instance that fits.
+#[test]
+fn instances_in_perspective_share_the_work_limit() {
+    let mut d = document();
+    let hidden = |i: u64| {
+        let mut c = rect(31 + i, 0.0, 0.0, 10.0, 10.0, 0.0);
+        c.visible = i == 0;
+        Arc::new(c)
+    };
+    let mut spec = RepeatSpec::grid(vec![Arc::new(Node::group(NodeId(30), (0..300).map(hidden).collect()))], 1.0, 1.0);
+    let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid") };
+    (*rows, *cols) = (4, 5);
+    d.symbols.push(Symbol { dynamic: false, name: "Hidden".into(), art: Arc::new(Node::group(NodeId(29), vec![Arc::new(repeat(spec))])) });
+    let work = |count: u64| {
+        let (out, work) = resolved_on_planes(&d, "Hidden", count);
+        assert_eq!(out, Ok(()), "{count} instances");
+        work
+    };
+    let one = work(1);
+    let each = work(2) - one;
+    assert!(each >= 20 * 300, "every copied object is counted: {each}");
+    let most = 1 + (source::MAX_WORK - one) / each;
+    assert_eq!(work(most as u64), one + (most - 1) * each);
+    let (past, made) = resolved_on_planes(&d, "Hidden", most as u64 + 1);
+    assert!(past.is_err_and(|e| e.contains("hold too many objects")));
+    assert!(made <= source::MAX_WORK + 1, "{made}");
+}
+
+/// The copies that the Transform effects of a symbol instance in perspective, or of a group in its symbol,
+/// ask for are counted before any is made.
+#[test]
+fn transform_copies_in_perspective_past_the_work_limit_are_refused_before_any_is_made() {
+    use crate::distort::COPIES_MADE;
+    let pair = || {
+        let squares = [rect(31, 0.0, 0.0, 10.0, 10.0, 0.0), rect(32, 20.0, 0.0, 30.0, 10.0, 0.0)];
+        Node::group(NodeId(30), squares.into_iter().map(Arc::new).collect())
+    };
+    // Two effects of `copies` copies each.
+    let copied = |n: Node, copies: u32| {
+        let params = json!({"moveH": 1, "copies": copies});
+        with(with(n, "distort.transform", params.clone()), "distort.transform", params)
+    };
+    // What a 3D effect on the instance gives, and how many copies were made for it.
+    let made = |art: Node, effects: &dyn Fn(Node) -> Node| {
+        let mut d = document();
+        d.symbols.push(Symbol { dynamic: false, name: "Pair".into(), art: Arc::new(art) });
+        let mut group = instances_on_planes("Pair", 1);
+        for c in group.children_mut().unwrap() {
+            *c = Arc::new(effects((**c).clone()));
+        }
+        COPIES_MADE.with(|n| n.set(0));
+        let out = source::resolve(Some(&d), &group, "Extrude & Bevel").map(|_| ());
+        (out, COPIES_MADE.with(std::cell::Cell::get))
+    };
+    let offset = |n: Node| with(n, "path.offsetPath", json!({"offset": 1}));
+    for copies in [3, 1000] {
+        let own = made(pair(), &|n| copied(n, copies));
+        let inside = made(Node::group(NodeId(29), vec![Arc::new(copied(pair(), copies))]), &offset);
+        for (what, (out, count)) in [("the instance's effects", own), ("effects in the symbol", inside)] {
+            if copies == 3 {
+                assert_eq!(out, Ok(()), "{what}");
+                assert!(count >= 6, "{what}: {count}");
+            } else {
+                assert!(out.is_err_and(|e| e.contains("hold too many objects")), "{what}");
+                assert_eq!(count, 0, "{what}: no copy is made");
+            }
+        }
+    }
+}
+
+/// Symbols that hold several instances of others multiply at each level: the art of one in perspective
+/// is refused at the work limit, not made in full.
+#[test]
+fn nested_symbols_in_perspective_are_refused_at_the_work_limit() {
+    let mut d = document();
+    let mut add = |level: u64, members: Vec<Node>| {
+        let art = Node::group(NodeId(29), members.into_iter().map(Arc::new).collect());
+        d.symbols.push(Symbol { dynamic: false, name: format!("Level {level}"), art: Arc::new(art) });
+    };
+    add(0, vec![blend(30, 3)]);
+    for level in 1..=8 {
+        let below = format!("Level {}", level - 1);
+        let instances = (0..8).map(|i| instance(40 + i, &below, Affine::IDENTITY));
+        add(level, std::iter::once(blend(30, 3)).chain(instances).collect());
+    }
+    assert_eq!(resolved_on_planes(&d, "Level 1", 1).0, Ok(()));
+    let (past, made) = resolved_on_planes(&d, "Level 8", 1);
+    assert!(past.is_err_and(|e| e.contains("hold too many objects")));
+    assert!(made <= source::MAX_WORK + 1, "{made}");
+}
+
+/// The flat art that an envelope draws on the planes shares one limit: the art that passes it is empty,
+/// as is the art after it, never half drawn.
+#[test]
+fn flat_art_on_planes_shares_one_limit() {
+    let marked = |i: u64| {
+        let mut n = Node::group(NodeId(50 + i), vec![Arc::new(blend(30, 20))]);
+        n.extras_mut().flat_of = Some(Box::new(craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]])));
+        Arc::new(n)
+    };
+    let group = Node::group(NodeId(49), (0..3).map(marked).collect());
+    let drawn = |mut left: usize| {
+        let (room, mut art) = (left, None);
+        let fits = vectorcraft_doc::live::with_inner_placement_work(&mut left, || {
+            art = crate::reshape::flat_art_drawn(None, &group);
+            ((), 0)
+        });
+        let sizes: Vec<usize> = art.unwrap().children().unwrap().iter().map(|c| c.count_with_masks()).collect();
+        (fits.is_some(), room - left, sizes)
+    };
+    let (fits, used, sizes) = drawn(10_000);
+    assert!(fits);
+    assert!(sizes.len() == 3 && sizes[0] > 22 && sizes.iter().all(|s| *s == sizes[0]), "{sizes:?}");
+    assert!(used >= 3 * 20, "every step is counted: {used}");
+    assert_eq!(drawn(used), (true, used, sizes.clone()));
+    let (fits, _, short) = drawn(used - 1);
+    assert!(!fits);
+    assert_eq!(short, [sizes[0], sizes[0], 1]);
+    let (fits, _, none) = drawn(5);
+    assert!(!fits);
+    assert_eq!(none, [1, 1, 1]);
+}
+
 /// An envelope around a Repeat of more copies, or a blend of more steps, than a 3D effect takes is
 /// refused before any is made, however deep in the envelope it is. A hidden one doesn't count, nor
 /// do the copies of a hidden source.

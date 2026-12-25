@@ -110,6 +110,7 @@ pub use raster::{
     outset, pin_transforms, raster_effects, raster_effects_draw, raster_effects_of, rasterize_stage, stage_maps, staged_effects,
     valid_stored_raster_effects, without_geometry,
 };
+pub use reshape::FittedGradients;
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, add_instance_row_effects, add_instance_row_effects_to_parts, clip_region_path,
     clipping_text_outline, clipping_text_runs, clipping_type_art, copies_carry_raster, drawn_outer_effects, expand_outlined, follows_image_pixels,

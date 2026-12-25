@@ -91,6 +91,11 @@ pub struct NodeExtras {
     /// While an effect runs on the art of a group: the effect left this object as it was, with all in
     /// it, for example past the limits on the art. The run takes the mark off. Documents do not save it.
     pub kept_shape: bool,
+    /// While a Pathfinder operation or an effect makes the art that an envelope bends: this group is
+    /// the flat art of a symbol instance in perspective, which is drawn through this map
+    /// ([`Node::projection`]). The envelope draws the art through the map before it bends it, and
+    /// clears the mark. Documents do not save it.
+    pub flat_of: Option<Box<craft_geom::Homography>>,
     /// The shared Global Edit grid token and this mesh's current linear frame.
     /// Undo snapshots keep them until the grid changes or loses its affine frame. Files omit them.
     pub mesh_grid: Option<(u64, Affine)>,
@@ -318,6 +323,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     drawn_instance: false,
     inside_symbols: None,
     kept_shape: false,
+    flat_of: None,
     mesh_grid: None,
     expanded_mesh_session: None,
     mask: None,

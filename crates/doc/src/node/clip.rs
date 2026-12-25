@@ -187,7 +187,15 @@ impl Node {
     /// [`crate::live::MAX_GENERATED`]; one past it adds nothing
     /// ([`crate::live::generation_refusals`]).
     fn push_live_clip_shapes(&self, text: Outliner, out: &mut Vec<(BezPath, FillRule)>) {
-        let hooks = Hooks { outline: text, clipping: true, visible_appearance_only: true, without_masks: true, ..Default::default() };
+        // `text` gives the shapes that type clips to, which are on the plane of type in perspective.
+        let hooks = Hooks {
+            outline: text,
+            on_plane: Some(&|_, _| true),
+            clipping: true,
+            visible_appearance_only: true,
+            without_masks: true,
+            ..Default::default()
+        };
         with_generation_budget(MAX_GENERATED, || {
             if let Some(art) = expanded_clip_group(self, hooks) {
                 art.push_clip_shapes(text, out);

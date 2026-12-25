@@ -69,6 +69,12 @@ pub(crate) fn separate_type_paint(n: &Node) -> Option<Node> {
     separate_clipping_text_paint(n, true)
 }
 
+/// Does `n` have a 3D effect of its own? Type and symbol instances with one draw the solid of their
+/// flat art, without their perspective.
+pub(crate) fn makes_solid(n: &Node) -> bool {
+    crate::has_solid(n) || crate::has_revolve(n)
+}
+
 /// Run `f` with the hooks live evaluation needs; symbols and patterns come from `doc` (without a
 /// document, symbol instances and pattern tiles stay as they are). While an export bakes a clipping
 /// path, the art gives the region the canvas clips to: type as its glyphs alone, with the width of
@@ -89,6 +95,8 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
     let appearance = |n: &Node| bake_appearance(doc, n);
     let type_appearance = |n: &Node| bake_type_appearance(doc, n);
     let placed_art = |file: &FileArt<'_>| crate::placed::live_art(doc, file);
+    let item_pieces = |n: &Node| crate::reshape::item_pieces(doc, n);
+    let piece_group_effects = |n: &Node| crate::group::evaluate_container(doc, n);
     let hooks = Hooks {
         outline: Some(&outline),
         outline_clip: Some(&crate::reshape::clipping_text_region),
@@ -97,6 +105,9 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
         clip_appearance: Some(&bake_clip_appearance),
         separate_clip: Some(&separate_type_paint),
         separate_clip_paint: Some(&crate::reshape::separate_clip),
+        item_pieces: Some(&item_pieces),
+        piece_group_effects: Some(&piece_group_effects),
+        on_plane: Some(&|n, clipping| !clipping && makes_solid(n)),
         pattern: Some(&tiles),
         symbols: doc,
         placed_art: Some(&placed_art),
@@ -105,7 +116,16 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
     if !crate::bake::baking_clipping_path() {
         return f(hooks);
     }
-    f(Hooks { outline_clip: Some(&crate::reshape::clipping_glyph_region), ..hooks.in_clipping_path(true) })
+    // The envelope draws the region of type in perspective on its plane, so it gets the flat one.
+    let region = |n: &Node| {
+        if n.projection().is_none() {
+            return crate::reshape::clipping_glyph_region(n);
+        }
+        let mut flat = n.clone();
+        flat.extras_mut().perspective = None;
+        crate::reshape::clipping_glyph_region(&flat)
+    };
+    f(Hooks { outline_clip: Some(&region), ..hooks.in_clipping_path(true) })
 }
 
 /// Run `f` with the hooks for what an envelope bends with its art, when effects are then applied to
@@ -141,6 +161,9 @@ pub(crate) fn with_distort_hooks<R>(doc: Option<&Document>, reserve: Option<&dyn
         type_appearance: Some(&type_appearance),
         clip_appearance: Some(&clip_appearance),
         separate_clip_paint: Some(&separate_clip_paint),
+        item_pieces: Some(&|n| crate::reshape::item_pieces(doc, n)),
+        piece_group_effects: Some(&|n| bake(&|| crate::group::evaluate_container(doc, n))),
+        on_plane: Some(&|n, clipping| !clipping && makes_solid(n)),
         pattern: if crate::reshape::marks_strokes() { None } else { Some(&tiles) },
         enter_hidden: Some(&|| Box::new(crate::HiddenArt::enter())),
         ..Default::default()
@@ -288,10 +311,10 @@ pub fn expand_knockout_blend_mounted(doc: &Document, n: &Node, origin: Vec2) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use craft_geom::{Point, shapes};
+    use craft_geom::{Homography, Point, shapes};
     use vectorcraft_doc::color::{Color, Paint};
     use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
-    use vectorcraft_doc::{Appearance, CharStyle, ImageObject, NodeId, PatternDef, Symbol, TextKind, TextObject};
+    use vectorcraft_doc::{Appearance, CharStyle, ImageObject, NodeId, OpacityMask, PatternDef, PerspectiveAttachment, Symbol, TextKind, TextObject};
 
     /// `n` bent by an arc envelope whose contents span the same box whatever `n` is.
     fn bent(doc: &Document, n: Node, options: EnvelopeOptions) -> Node {
@@ -450,6 +473,463 @@ mod tests {
         let art = |clipping| paths(&crate::bake::with_clipping_path(clipping, || crate::reshape::outlined_mask_art(Some(&doc), &mask, None)));
         assert!(art(false).len() > 3, "the envelope's frame, and a fill and a stroke outline for each square");
         assert_eq!(art(true), art(false));
+    }
+
+    /// The plane of [`on_plane`]: a point at x is drawn at x / (1 + x / 100), and its y shrinks alike.
+    const PLANE: Homography = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.01, 0.0, 1.0]]);
+
+    fn on_plane(mut n: Node) -> Node {
+        n.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection: Some(PLANE.to_array()), ..Default::default() }));
+        n
+    }
+
+    /// `art` with its paths, images and gradients drawn on [`PLANE`].
+    fn projected(mut art: Node) -> Node {
+        crate::reshape::project_leaves(&mut art, &PLANE, None);
+        art
+    }
+
+    fn instance(id: u64, symbol: &str) -> Node {
+        Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY })
+    }
+
+    /// [`doc_with_tiles`] with the symbol "Mark": a square with a pattern fill and a red stroke.
+    fn doc_with_mark() -> Document {
+        let mut doc = doc_with_tiles();
+        let look = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Tiles"), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 2.0);
+        let mark = Node::group(NodeId(30), vec![Arc::new(square(31, look))]);
+        doc.symbols.push(Symbol { name: "Mark".into(), dynamic: false, art: Arc::new(mark) });
+        doc
+    }
+
+    fn boxes(n: &Node) -> Vec<Rect> {
+        paths(n).iter().filter_map(craft_geom::PathData::bounds).collect()
+    }
+
+    fn close(a: Rect, b: Rect) -> bool {
+        (a.x0 - b.x0).abs() < 0.05 && (a.y0 - b.y0).abs() < 0.05 && (a.x1 - b.x1).abs() < 0.05 && (a.y1 - b.y1).abs() < 0.05
+    }
+
+    /// Asserts that `got` and `want` draw paths in the same places.
+    fn assert_drawn_alike(got: &Node, want: &Node, what: &str) {
+        let (got, want) = (boxes(got), boxes(want));
+        assert!(!want.is_empty(), "{what}: nothing drawn");
+        assert_eq!(got.len(), want.len(), "{what}");
+        for (a, b) in got.into_iter().zip(want) {
+            assert!(close(a, b), "{what}: {a:?}, not {b:?}");
+        }
+    }
+
+    /// The far side of what `n` draws, which [`PLANE`] moves most.
+    fn far_side(n: &Node) -> f64 {
+        boxes(n).iter().map(|b| b.x1).fold(f64::MIN, f64::max)
+    }
+
+    /// `n` bent by a mesh envelope over the box of [`bent`] whose corners all move.
+    fn bent_by_mesh(doc: &Document, n: Node, options: EnvelopeOptions) -> Node {
+        let mut envelope = enveloped(n, options);
+        if let NodeKind::Envelope { kind, .. } = &mut envelope.kind {
+            let points = vec![Point::new(-30.0, -10.0), Point::new(80.0, -40.0), Point::new(-10.0, 70.0), Point::new(65.0, 90.0)];
+            **kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+        }
+        (*expanded_live_group(Some(doc), &envelope).children().unwrap()[1]).clone()
+    }
+
+    /// A warp and a mesh envelope bend a symbol instance and type in perspective as they bend their
+    /// art drawn on the plane first, also with Distort Appearance and Distort Pattern Fills for an
+    /// instance. Without a perspective they bend the art as it is.
+    #[test]
+    fn envelopes_bend_a_symbol_instance_and_type_as_their_plane_draws_them() {
+        let doc = doc_with_mark();
+        let plain = EnvelopeOptions { distort_appearance: false, distort_pattern_fills: false, ..Default::default() };
+        let all = EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() };
+        let mark = || instance(10, "Mark");
+        type Bend = fn(&Document, Node, EnvelopeOptions) -> Node;
+        let envelopes: [(&str, Bend); 2] = [("warp", bent), ("mesh", bent_by_mesh)];
+        for (what, n, options) in [("instance", mark(), plain), ("instance, all options", mark(), all), ("type", painted_type(), plain)] {
+            let flat = outline_object(Some(&doc), &on_plane(n.clone())).unwrap();
+            for (envelope, bend) in envelopes {
+                let what = format!("{what}, {envelope}");
+                let want = bend(&doc, projected(flat.clone()), options);
+                assert_drawn_alike(&bend(&doc, on_plane(n.clone()), options), &want, &what);
+                assert!(far_side(&bend(&doc, flat.clone(), options)) - far_side(&want) > 0.2, "{what}: the plane moves the art");
+                let art = outline_object(Some(&doc), &n).unwrap();
+                assert_drawn_alike(&bend(&doc, n.clone(), options), &bend(&doc, art, options), &format!("{what}, no perspective"));
+            }
+        }
+    }
+
+    /// The planes of an instance in perspective in the symbol of another one apply one after the
+    /// other, and an envelope inside an envelope bends what the plane draws.
+    #[test]
+    fn envelopes_bend_nested_symbols_and_envelopes_as_their_planes_draw_them() {
+        let mut doc = doc_with_mark();
+        let options = EnvelopeOptions { distort_appearance: false, distort_pattern_fills: false, ..Default::default() };
+        let held = Node::group(NodeId(40), vec![Arc::new(on_plane(instance(41, "Mark")))]);
+        doc.symbols.push(Symbol { name: "Outer".into(), dynamic: false, art: Arc::new(held) });
+        let once = projected(outline_object(Some(&doc), &instance(41, "Mark")).unwrap());
+        for (what, member, art) in [
+            ("in a symbol", instance(10, "Outer"), once.clone()),
+            ("in a symbol on a plane", on_plane(instance(10, "Outer")), projected(once.clone())),
+            ("in an envelope", enveloped(on_plane(instance(10, "Mark")), options), enveloped(once, options)),
+        ] {
+            assert_drawn_alike(&bent(&doc, member, options), &bent(&doc, art, options), what);
+        }
+    }
+
+    /// Type in perspective clips to its glyphs drawn on the plane and then bent, as a clipping path in
+    /// an envelope and in an envelope that is a clipping path itself.
+    #[test]
+    fn type_in_perspective_in_an_envelope_clips_where_its_plane_draws_it() {
+        let doc = Document::new(100.0, 100.0);
+        let text = on_plane(unpainted(painted_type()));
+        for distort_appearance in [false, true] {
+            let options = EnvelopeOptions { distort_appearance, ..Default::default() };
+            let want = bent(&doc, projected(clipping_text_runs(&text).unwrap()), options).geometric_bounds().unwrap();
+            let art = bent(&doc, clipping(text.clone()), options);
+            assert!(art.clips(), "{art:?}");
+            let region = art.children().unwrap()[0].geometric_bounds().unwrap();
+            assert!(close(region, want), "{region:?}, not {want:?}");
+            // An export evaluates the clipping path apart from its clip group.
+            let baked = crate::bake::with_clipping_path(true, || bent(&doc, text.clone(), options)).geometric_bounds().unwrap();
+            assert!(close(baked, want), "exported: {baked:?}, not {want:?}");
+        }
+
+        // An envelope of the type alone, which bends it from the box the plane draws it in.
+        let mut alone = enveloped(text, EnvelopeOptions::default());
+        if let NodeKind::Envelope { content, .. } = &mut alone.kind {
+            content.remove(0);
+        }
+        let drawn = expanded_live_group(Some(&doc), &alone).geometric_bounds().unwrap();
+        let (region, _) = crate::clip_outline(&alone).unwrap();
+        let region = craft_geom::PathData::from_bezpath(&region).bounds().unwrap();
+        assert!(close(region, drawn), "{region:?}, not {drawn:?}");
+    }
+
+    /// The opacity mask of an instance in perspective is on the page, and the envelope bends it there.
+    /// A linked mask inside the instance's symbol is on the plane with the art it masks.
+    #[test]
+    fn envelopes_bend_the_masks_in_a_symbol_on_the_plane_and_the_instances_own_mask_on_the_page() {
+        let mut doc = Document::new(100.0, 100.0);
+        let black = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let masked = |mut n: Node| {
+            n.extras_mut().mask = Some(Box::new(OpacityMask::new(square(50, black()), true)));
+            n
+        };
+        let art = Node::group(NodeId(30), vec![Arc::new(masked(square(31, black())))]);
+        doc.symbols.push(Symbol { name: "Masked".into(), dynamic: false, art: Arc::new(art) });
+        for distort_appearance in [false, true] {
+            let options = EnvelopeOptions { distort_appearance, ..Default::default() };
+            let page = bent(&doc, square(10, black()), options).geometric_bounds().unwrap();
+            let plane = bent(&doc, projected(Node::group(NodeId(9), vec![Arc::new(square(10, black()))])), options).geometric_bounds().unwrap();
+            assert!(page.x1 - plane.x1 > 0.5, "{page:?} {plane:?}");
+            let mut masks = vec![];
+            bent(&doc, masked(on_plane(instance(10, "Masked"))), options).walk(&mut |n| {
+                masks.extend(n.extras().mask.as_ref().and_then(|m| m.art.geometric_bounds()));
+            });
+            let [own, inner] = masks[..] else { panic!("the instance's mask and the one in its symbol: {masks:?}") };
+            assert!(close(own, page), "{own:?}, not {page:?}");
+            assert!(close(inner, plane), "{inner:?}, not {plane:?}");
+        }
+    }
+
+    /// A document with one symbol for each name and art of `symbols`.
+    fn doc_with_symbols(symbols: Vec<(&str, Node)>) -> Document {
+        let mut doc = Document::new(100.0, 100.0);
+        for (name, art) in symbols {
+            doc.symbols.push(Symbol { name: name.into(), dynamic: false, art: Arc::new(art) });
+        }
+        doc
+    }
+
+    /// A grid repeat that shows `n` once.
+    fn one_cell(n: Node) -> Node {
+        let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(n)], 0.0, 0.0);
+        if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+            (*rows, *cols) = (1, 1);
+        }
+        Node::new(NodeId(60), NodeKind::Repeat(grid))
+    }
+
+    /// A gradient that the art of an instance in perspective fits to its box fits the box of what the
+    /// envelope makes of it, at the angle of the plane, also in an envelope in the envelope and after a
+    /// geometry effect that the envelope bends. One placed in the art stays where the plane draws it.
+    #[test]
+    fn envelopes_move_the_fitted_gradients_of_an_instance_in_perspective_with_its_art() {
+        use vectorcraft_doc::color::{Gradient, GradientGeom, GradientKind, GradientPaint};
+        fn gradient(n: &Node) -> (GradientPaint, Rect) {
+            let mut found = None;
+            n.walk(&mut |c| {
+                if let Paint::Gradient(g) = c.appearance.fill_paint() {
+                    found = Some((*g, c.geometric_bounds().unwrap()));
+                }
+            });
+            found.expect("a gradient fill")
+        }
+        /// Fits the placed gradients under `n` to the boxes of its paths, at their own angles.
+        fn fit(n: &mut Node) {
+            for item in &mut n.appearance.items {
+                if let vectorcraft_doc::AppearanceItem::Fill(f) = item
+                    && let Paint::Gradient(g) = &mut f.paint
+                {
+                    let angle = g.geom.take().expect("a placed gradient").angle_deg();
+                    assert!(angle.abs() > 1.0, "the plane turns the gradient: {angle}");
+                    g.angle = angle;
+                }
+            }
+            n.children_mut().into_iter().flatten().for_each(|c| fit(Arc::make_mut(c)));
+        }
+        let near = |a: GradientGeom, b: GradientGeom| (a.start - b.start).hypot() < 0.05 && (a.end - b.end).hypot() < 0.05;
+        let options = EnvelopeOptions { distort_appearance: true, ..Default::default() };
+        for kind in [GradientKind::Linear, GradientKind::Radial] {
+            for (placed, offset) in [(false, false), (false, true), (true, false), (true, true)] {
+                let fill = GradientPaint::new(Gradient { kind, ..Gradient::default() });
+                let mut marked = square(31, Appearance::basic(Paint::Gradient(Box::new(fill)), Paint::None, 0.0));
+                if placed {
+                    marked.pin_gradients();
+                }
+                if offset {
+                    let params = serde_json::json!({"offset": 5});
+                    marked.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
+                }
+                let doc = doc_with_symbols(vec![("Shaded", Node::group(NodeId(30), vec![Arc::new(marked)]))]);
+                let mut art = projected(outline_object(Some(&doc), &instance(10, "Shaded")).unwrap());
+                if !placed {
+                    fit(&mut art);
+                }
+                for nested in [false, true] {
+                    let what = format!("{kind:?}, placed: {placed}, with an effect: {offset}, nested: {nested}");
+                    let bend = |n: Node| gradient(&bent_by_mesh(&doc, if nested { enveloped(n, options) } else { n }, options));
+                    let ((got, on), (want, to)) = (bend(on_plane(instance(10, "Shaded"))), bend(art.clone()));
+                    assert!(close(on, to), "{what}: {on:?}, not {to:?}");
+                    assert_eq!(got.is_placed(), want.is_placed(), "{what}: {got:?}, not {want:?}");
+                    let place = |g: &GradientPaint| {
+                        let mut pinned = g.clone();
+                        pinned.pin(to);
+                        pinned.geom.expect("a pinned gradient")
+                    };
+                    let (got, want) = (place(&got), place(&want));
+                    assert!(near(got, want), "{what}: {got:?}, not {want:?}");
+                }
+            }
+        }
+    }
+
+    /// A gradient mesh in the symbol of an instance in perspective is on the plane with the rest of
+    /// its art, on its own, in an envelope, and in a repeat in an envelope.
+    #[test]
+    fn a_gradient_mesh_in_a_symbol_in_perspective_is_drawn_on_the_plane() {
+        use vectorcraft_doc::live::GradientMesh;
+        let surface = |u: f64, v: f64| Point::new(5.0 + 25.0 * u, 5.0 + 25.0 * v);
+        let mesh = || GradientMesh::from_surface(1, 1, &surface, &|_, _| Color::BLACK);
+        let mut meshed = Node::new(NodeId(31), NodeKind::Mesh(mesh()));
+        let shown = || square(50, Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+        meshed.extras_mut().mask = Some(Box::new(OpacityMask::new(shown(), true)));
+        // A linked mask goes with the mesh, in a group and when the mesh is all the art there is.
+        let masked = projected(shown()).geometric_bounds().unwrap();
+        let art = Node::group(NodeId(30), vec![Arc::new(meshed.clone())]);
+        let drawn = projected(art.clone());
+        for (what, drawn) in [("in a group", &*drawn.children().unwrap()[0]), ("alone", &projected(meshed))] {
+            let mask = drawn.extras().mask.as_ref().and_then(|m| m.art.geometric_bounds()).unwrap();
+            assert!(close(mask, masked), "{what}: {mask:?}, not {masked:?}");
+        }
+        let NodeKind::Mesh(got) = &drawn.children().unwrap()[0].kind else { panic!("a mesh: {drawn:?}") };
+        assert_eq!((got.points.len(), mesh().points.len()), (4, 4));
+        for (got, flat) in got.points.iter().zip(&mesh().points) {
+            let want = PLANE.apply(flat.p).unwrap();
+            assert!((got.p - want).hypot() < 1e-9, "{:?}, not {want:?}", got.p);
+        }
+
+        let repeated = |n: Node| Node::group(NodeId(40), vec![Arc::new(one_cell(n))]);
+        let doc = doc_with_symbols(vec![
+            ("Meshed", art.clone()),
+            ("On the plane", repeated(on_plane(instance(42, "Meshed")))),
+            ("Drawn", repeated(drawn.clone())),
+            ("Flat", repeated(art.clone())),
+        ]);
+        let options = EnvelopeOptions { distort_appearance: false, ..Default::default() };
+        let cases = [
+            ("in an envelope", on_plane(instance(10, "Meshed")), drawn, art),
+            ("in a repeat", instance(10, "On the plane"), instance(10, "Drawn"), instance(10, "Flat")),
+        ];
+        for (what, got, want, flat) in cases {
+            let [got, want, flat] = [got, want, flat].map(|n| bent(&doc, n, options).geometric_bounds().unwrap());
+            assert!(flat.x1 - want.x1 > 0.2, "{what}: the plane moves the art: {flat:?} {want:?}");
+            assert!(close(got, want), "{what}: {got:?}, not {want:?}");
+        }
+    }
+
+    /// A 3D effect on a group in the symbol of an instance in perspective makes its solid from what the
+    /// plane draws of the group, as it does on the page, and the envelope bends the solid.
+    #[test]
+    fn envelopes_bend_the_solid_that_a_symbol_in_perspective_makes_on_the_page() {
+        let symbol = |inner: Node| {
+            let mut group = Node::group(NodeId(40), vec![Arc::new(inner)]);
+            group.appearance.effects.push(crate::new_effect(crate::EXTRUDE, &serde_json::json!({})).unwrap());
+            Node::group(NodeId(41), vec![Arc::new(group)])
+        };
+        let art = || square(31, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let options = EnvelopeOptions { distort_appearance: true, ..Default::default() };
+        for (what, inner) in [("a path", art()), ("a repeat", one_cell(art()))] {
+            let doc = doc_with_symbols(vec![("Solid", symbol(inner.clone()))]);
+            // Any live object is made flat, and then the plane has what it draws.
+            let made = crate::reshape::evaluated(Some(&doc), &Node::group(NodeId(33), vec![Arc::new(inner)]));
+            let want = bent(&doc, projected(symbol(made.clone())), options);
+            assert_drawn_alike(&bent(&doc, on_plane(instance(10, "Solid")), options), &want, what);
+            assert!((far_side(&bent(&doc, symbol(made), options)) - far_side(&want)).abs() > 0.2, "{what}: the plane moves the art");
+        }
+    }
+
+    /// A 3D effect on a group or a symbol instance in a symbol makes its solid from what the plane of
+    /// an instance in it draws, and the envelope bends the solid.
+    #[test]
+    fn envelopes_bend_the_solid_of_a_group_with_an_instance_in_perspective() {
+        let solid = |mut n: Node| {
+            n.appearance.effects.push(crate::new_effect(crate::EXTRUDE, &serde_json::json!({})).unwrap());
+            Node::group(NodeId(41), vec![Arc::new(n)])
+        };
+        let group = |member: Node| Node::group(NodeId(40), vec![Arc::new(member)]);
+        let art = group(square(31, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+        let doc = doc_with_symbols(vec![
+            ("Mark", art.clone()),
+            ("Held on the plane", group(on_plane(instance(42, "Mark")))),
+            ("Held drawn", group(projected(art.clone()))),
+            ("Held flat", group(art.clone())),
+            ("Group on the plane", solid(group(on_plane(instance(42, "Mark"))))),
+            ("Group drawn", solid(group(projected(art.clone())))),
+            ("Group flat", solid(group(art))),
+            ("Instance on the plane", solid(instance(43, "Held on the plane"))),
+            ("Instance drawn", solid(instance(43, "Held drawn"))),
+            ("Instance flat", solid(instance(43, "Held flat"))),
+        ]);
+        for on in ["Group", "Instance"] {
+            // Outside an envelope the solid is made of what the plane draws too.
+            let [got, want, flat] = ["on the plane", "drawn", "flat"].map(|art| {
+                let symbol = doc.symbol(&format!("{on} {art}")).unwrap();
+                crate::solid_art_drawn_in(Some(&doc), &symbol.art.children().unwrap()[0]).unwrap()
+            });
+            assert_drawn_alike(&got, &want, &format!("{on}, on the page"));
+            assert!((far_side(&flat) - far_side(&want)).abs() > 0.2, "{on}, on the page: the plane moves the art");
+            for distort_appearance in [false, true] {
+                let options = EnvelopeOptions { distort_appearance, ..Default::default() };
+                let [got, want, flat] = ["on the plane", "drawn", "flat"].map(|art| bent(&doc, instance(10, &format!("{on} {art}")), options));
+                let what = format!("{on}, distort appearance: {distort_appearance}");
+                assert_drawn_alike(&got, &want, &what);
+                assert!((far_side(&flat) - far_side(&want)).abs() > 0.2, "{what}: the plane moves the art");
+            }
+        }
+    }
+
+    /// Type and a symbol instance in perspective with a 3D effect of their own draw the solid of their flat
+    /// art on the page, and an envelope bends that.
+    #[test]
+    fn envelopes_bend_the_flat_solid_of_type_and_of_an_instance_with_a_3d_effect() {
+        let art = square(31, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let doc = doc_with_symbols(vec![("Mark", Node::group(NodeId(30), vec![Arc::new(art)]))]);
+        let extruded = |mut n: Node| {
+            n.appearance.effects.push(crate::new_effect(crate::EXTRUDE, &serde_json::json!({})).unwrap());
+            n
+        };
+        for (what, n) in [("instance", extruded(instance(10, "Mark"))), ("type", extruded(painted_type()))] {
+            let page = |n: &Node| crate::solid_art_drawn_in(Some(&doc), n).unwrap();
+            assert_drawn_alike(&page(&on_plane(n.clone())), &page(&n), &format!("{what}, on the page"));
+            for distort_appearance in [false, true] {
+                let options = EnvelopeOptions { distort_appearance, ..Default::default() };
+                let what = format!("{what}, distort appearance: {distort_appearance}");
+                assert_drawn_alike(&bent(&doc, on_plane(n.clone()), options), &bent(&doc, n.clone(), options), &what);
+            }
+        }
+    }
+
+    /// The geometry effects of an instance in perspective run on its flat art before a 3D effect of the
+    /// group around it makes a solid, on the page and in an envelope.
+    #[test]
+    fn the_solid_of_a_group_has_the_effects_of_an_instance_in_perspective_on_its_plane() {
+        let group = |member: Node| Node::group(NodeId(40), vec![Arc::new(member)]);
+        let solid = |member: Node| {
+            let mut n = group(member);
+            n.appearance.effects.push(crate::new_effect(crate::EXTRUDE, &serde_json::json!({})).unwrap());
+            Node::group(NodeId(41), vec![Arc::new(n)])
+        };
+        let offset = |mut n: Node| {
+            let params = serde_json::json!({"offset": 10});
+            n.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
+            n
+        };
+        let art = group(square(31, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+        let grown = crate::group::evaluate_container(None, &offset(art.clone())).unwrap();
+        let doc = doc_with_symbols(vec![
+            ("Mark", art.clone()),
+            ("Instance", solid(on_plane(offset(instance(42, "Mark"))))),
+            ("Effect first", solid(projected(grown))),
+            ("Plane first", solid(offset(projected(art)))),
+        ]);
+        let page = |symbol: &str| {
+            let art = &doc.symbol(symbol).unwrap().art;
+            crate::solid_art_drawn_in(Some(&doc), &art.children().unwrap()[0]).unwrap()
+        };
+        let options = EnvelopeOptions { distort_appearance: true, ..Default::default() };
+        let enveloped = |symbol: &str| bent(&doc, instance(10, symbol), options);
+        let places: [(&str, &dyn Fn(&str) -> Node); 2] = [("on the page", &page), ("in an envelope", &enveloped)];
+        for (what, drawn) in places {
+            let want = drawn("Effect first");
+            assert_drawn_alike(&drawn("Instance"), &want, what);
+            assert!((far_side(&drawn("Plane first")) - far_side(&want)).abs() > 0.2, "{what}: the order shows");
+        }
+    }
+
+    /// The Transform effect of a fill that scales strokes and effects moves the fill on the plane of its
+    /// instance, before the envelope bends it, as it does without an envelope.
+    #[test]
+    fn envelopes_bend_the_fills_that_transform_effects_move_on_the_plane() {
+        let black = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut moving = black();
+        let params = serde_json::json!({"moveH": 20, "strokes": true});
+        moving.items[0].effects_mut().push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+        let moved = Node::path(NodeId(31), shapes::rectangle(Rect::new(25.0, 5.0, 50.0, 30.0)), black());
+        let group = |n: Node| Node::group(NodeId(30), vec![Arc::new(n)]);
+        let doc = doc_with_symbols(vec![
+            ("Effect", group(square(31, moving))),
+            ("Moved", group(moved)),
+            ("Outer effect", group(instance(32, "Effect"))),
+            ("Outer moved", group(instance(32, "Moved"))),
+        ]);
+        for distort_appearance in [false, true] {
+            let options = EnvelopeOptions { distort_appearance, ..Default::default() };
+            let drawn = |symbol: &str| bent(&doc, on_plane(instance(10, symbol)), options);
+            for (effect, moved) in [("Effect", "Moved"), ("Outer effect", "Outer moved")] {
+                assert_drawn_alike(&drawn(effect), &drawn(moved), &format!("{effect}, distort appearance: {distort_appearance}"));
+            }
+        }
+
+        // Distort Appearance bends what the object's own effect makes of the moved fill on the page too.
+        let offset = |mut n: Node| {
+            let params = serde_json::json!({"offset": 5});
+            n.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
+            group(n)
+        };
+        let art = |symbol: &str| (**doc.symbol(symbol).unwrap().art.children().unwrap().first().unwrap()).clone();
+        let offsets = doc_with_symbols(vec![("Effect", offset(art("Effect"))), ("Moved", offset(art("Moved")))]);
+        let options = EnvelopeOptions { distort_appearance: true, ..Default::default() };
+        let drawn = |symbol: &str| bent(&offsets, on_plane(instance(10, symbol)), options);
+        assert_drawn_alike(&drawn("Effect"), &drawn("Moved"), "with an effect of the object");
+    }
+
+    /// The geometry effect of a painted clipping path in the symbol of an instance in perspective
+    /// reshapes its region and its stroke alike, both after the plane draws the path.
+    #[test]
+    fn envelopes_clip_on_the_plane_where_the_stroke_of_the_clipping_path_is() {
+        let mut clip = square(31, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0));
+        let params = serde_json::json!({"offset": 5});
+        clip.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
+        let doc = doc_with_symbols(vec![("Clipped", clipping(clip))]);
+        let options = EnvelopeOptions { distort_appearance: true, ..Default::default() };
+        let drawn = projected(outline_object(Some(&doc), &instance(10, "Clipped")).unwrap());
+        let want = bent(&doc, drawn, options);
+        let mut regions = 0;
+        want.walk(&mut |n| regions += usize::from(n.clips()));
+        assert_eq!(regions, 1, "the stroke is apart from the clip group: {want:?}");
+        assert_drawn_alike(&bent(&doc, on_plane(instance(10, "Clipped")), options), &want, "the region, the art and the stroke");
     }
 
     #[test]

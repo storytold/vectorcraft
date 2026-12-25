@@ -522,6 +522,17 @@ impl Appearance {
             }
         }
     }
+    /// Fit the gradients to the object's box again that `source`, the appearance this one was pinned
+    /// and warped from, fits to it, each at the angle that the warp gave it. As in every fitted
+    /// gradient, a radial one is round, whatever the warp made of it.
+    pub fn refit_gradients_of(&mut self, source: &Appearance) {
+        for (g, fitted) in self.drawing_gradients_mut().zip(source.drawing_gradients()) {
+            if !fitted.is_positioned() {
+                let angle = g.geom.map_or(fitted.angle, |geom| geom.angle_deg());
+                *g = vectorcraft_color::GradientPaint { angle, ..fitted.clone() };
+            }
+        }
+    }
     /// [`Self::rebase_gradients`] keeping each gradient's angle
     /// ([`vectorcraft_color::GradientPaint::refit`]).
     pub(crate) fn refit_gradients(&mut self, from: craft_geom::Rect, to: craft_geom::Rect) {

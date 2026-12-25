@@ -3464,11 +3464,17 @@ fn an_instance_in_perspective_takes_part_projected_in_groups_with_effects_blends
     }
 }
 
-/// An envelope bends the flat art of an instance in perspective, as the canvas does, also of one in the
-/// symbol of an instance in it.
+/// An envelope bends the art of an instance in perspective as its plane draws it, as the canvas does,
+/// also of one in the symbol of an instance in it, and of one in a repeat there.
 #[test]
-fn an_envelope_bends_the_flat_art_of_an_instance_in_perspective() {
-    let flat = with_effect(instance_of(7, "s"), offset_10());
+fn an_envelope_bends_the_art_of_an_instance_in_perspective_as_its_plane_draws_it() {
+    let flat = || with_effect(instance_of(7, "s"), offset_10());
+    let drawn = || {
+        let mut art = Node::group(NodeId(20), vec![Arc::new(square_at_100())]);
+        let plane = on_plane(instance_of(7, "s")).projection().unwrap();
+        crate::reshape::project_leaves(&mut art, &plane, None);
+        with_effect(art, offset_10())
+    };
     let boxes = |nested: Node, member: Node| {
         let doc = doc_with_symbols(vec![
             ("s", Node::group(NodeId(20), vec![Arc::new(square_at_100())])),
@@ -3477,9 +3483,15 @@ fn an_envelope_bends_the_flat_art_of_an_instance_in_perspective() {
         leaf_boxes(&doc, &arc_envelope(41, member))
     };
     let outer = || instance_of(6, "outer");
-    for (what, member, flat_member) in [("direct", on_plane(flat.clone()), flat.clone()), ("nested", outer(), outer())] {
-        let (got, want) = (boxes(on_plane(flat.clone()), member), boxes(flat.clone(), flat_member));
-        assert_eq!((got.len(), want.len()), (2, 2), "{what}");
+    let cases = [
+        ("direct", (on_plane(flat()), on_plane(flat())), (drawn(), drawn()), (flat(), flat())),
+        ("nested", (on_plane(flat()), outer()), (drawn(), outer()), (flat(), outer())),
+        ("nested in a repeat", (one_cell(on_plane(flat())), outer()), (one_cell(drawn()), outer()), (one_cell(flat()), outer())),
+    ];
+    for (what, got, want, flat) in cases {
+        let [got, want, flat] = [got, want, flat].map(|(nested, member)| boxes(nested, member));
+        assert_eq!((got.len(), want.len(), flat.len()), (2, 2, 2), "{what}");
+        assert!(flat[1].x1 - want[1].x1 > 1.0, "{what}: the plane moves the art");
         for (a, b) in got.into_iter().zip(want) {
             assert!(near(a, b), "{what}: {a:?}, not {b:?}");
         }
