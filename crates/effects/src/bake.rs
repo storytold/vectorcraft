@@ -847,12 +847,11 @@ fn builds_faces(doc: &Document, n: &Node) -> bool {
     n.appearance.effects.iter().any(|e| e.visible && crate::is_three_d(&e.id)) && crate::three_d_bounds_art_in(Some(doc), n).is_some()
 }
 
-/// Does a 3D effect on a group or layer around object `id` of `doc` build faces from the art of its
-/// members?
+/// Does a 3D effect on an object around object `id` of `doc` (a group, a layer, a blend, an envelope
+/// or a repeat) build faces from its art?
 fn in_faces(doc: &Document, id: NodeId) -> bool {
     let Some(around) = doc.ancestry(id) else { return false };
-    let turned = |n: &Node| n.appearance.effects.iter().any(|e| e.visible && crate::is_three_d(&e.id));
-    around.iter().rev().skip(1).filter_map(|id| doc.node(*id)).any(|n| turned(n) && builds_faces(doc, &crate::expand_live_deep(Some(doc), n)))
+    around.iter().rev().skip(1).filter_map(|id| doc.node(*id)).any(|n| builds_faces(doc, n))
 }
 
 /// `n` with its geometry effects evaluated (`None` = unchanged); its opacity mask is left to

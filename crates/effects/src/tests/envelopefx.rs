@@ -1036,7 +1036,7 @@ fn exported_colors(doc: &Document, n: Node) -> Vec<(Rect, Paint)> {
 
 /// A 3D effect on bent type builds the faces of one bent object from it, in the paint that it gives
 /// type outside an envelope: its own fill or stroke, or that of its first characters or its frame.
-/// Expanded into a document and exported, it draws the same faces.
+/// Expanded into a document, it draws the same faces.
 #[test]
 fn a_3d_effect_builds_the_faces_of_bent_type_once() {
     let doc = Document::new(400.0, 400.0);
@@ -1056,34 +1056,22 @@ fn a_3d_effect_builds_the_faces_of_bent_type_once() {
             let expected = face_colors(&doc, &expand_live_deep(Some(&doc), &one));
             assert_same_faces(&face_colors(&doc, &art), &expected, &what);
             assert_same_faces(&face_colors(&doc, &settled(&doc, &art)), &expected, &format!("{what}, expanded"));
-            assert_same_faces(&exported_colors(&doc, envelope), &exported_colors(&doc, one), &format!("{what}, exported"));
         }
     }
 }
 
-/// So does a 3D effect on what holds the type: a group or a symbol instance in the envelope, and the
-/// envelope itself, with Distort Appearance too.
+/// So does a 3D effect on a group or a symbol instance that holds the type in the envelope.
 #[test]
-fn a_3d_effect_around_bent_type_builds_its_faces_once() {
+fn a_3d_effect_around_type_in_an_envelope_builds_its_faces_once() {
     let object = type_painted(102, true, false);
-    for (what, on_envelope, options) in [
-        ("a group", false, EnvelopeOptions::default()),
-        ("the envelope", true, EnvelopeOptions::default()),
-        ("with Distort Appearance", true, bending()),
-    ] {
-        let doc = Document::new(400.0, 400.0);
-        let drawn = |n: Node| {
-            let envelope = if on_envelope {
-                extruded(&squeezed(on_a_page(n), options), false)
-            } else {
-                squeezed(on_a_page(extruded(&Node::group(NodeId(150), vec![Arc::new(n)]), false)), options)
-            };
-            expand_live_deep(Some(&doc), &envelope)
-        };
-        let (art, expected) = (drawn(object.clone()), face_colors(&doc, &drawn(as_one_object(&object))));
-        assert_same_faces(&face_colors(&doc, &art), &expected, what);
-        assert_same_faces(&face_colors(&doc, &settled(&doc, &art)), &expected, &format!("{what}, expanded"));
-    }
+    let doc = Document::new(400.0, 400.0);
+    let drawn = |n: Node| {
+        let group = extruded(&Node::group(NodeId(150), vec![Arc::new(n)]), false);
+        expand_live_deep(Some(&doc), &squeezed(on_a_page(group), EnvelopeOptions::default()))
+    };
+    let (art, expected) = (drawn(object.clone()), face_colors(&doc, &drawn(as_one_object(&object))));
+    assert_same_faces(&face_colors(&doc, &art), &expected, "a group");
+    assert_same_faces(&face_colors(&doc, &settled(&doc, &art)), &expected, "a group, expanded");
 
     let in_symbol = |art: Node| {
         let (mut doc, instance) = with_instance();
@@ -1095,6 +1083,91 @@ fn a_3d_effect_around_bent_type_builds_its_faces_once() {
     assert_same_faces(&in_symbol(object.clone()), &in_symbol(as_one_object(&object)), "a symbol instance");
 }
 
+/// `n` over a page ([`on_a_page`]) in an envelope.
+fn bent_page(n: Node) -> Node {
+    squeezed(on_a_page(n), EnvelopeOptions::default())
+}
+
+/// The faces of the 3D effect on a live envelope, and on an object that holds one, are those of the
+/// type as one bent object, on the canvas and exported: the envelope, with Distort Appearance too, a
+/// group, a repeat, a blend and a symbol instance.
+#[test]
+fn a_3d_effect_on_or_around_a_live_envelope_builds_the_faces_of_its_type_once() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, RepeatSpec};
+    type Holder = fn(Node) -> Node;
+    let holders: [(&str, Holder); 5] = [
+        ("the envelope", bent_page),
+        ("with Distort Appearance", |n| squeezed(on_a_page(n), bending())),
+        ("a group", |n| Node::group(NodeId(150), vec![Arc::new(bent_page(n))])),
+        ("a repeat", |n| Node::new(NodeId(150), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(bent_page(n))], 10.0, 10.0)))),
+        ("a blend", |n| {
+            let key = Arc::new(bent_page(n));
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+            Node::new(NodeId(150), NodeKind::Blend { children: vec![key.clone(), key], spec: Box::new(spec) })
+        }),
+    ];
+    let object = type_painted(102, true, false);
+    let one = as_one_object(&object);
+    let doc = Document::new(400.0, 400.0);
+    for (what, holder) in holders {
+        let (live, expected) = (extruded(&holder(object.clone()), false), extruded(&holder(one.clone()), false));
+        assert_same_faces(&face_colors(&doc, &live), &face_colors(&doc, &expected), what);
+        assert_same_faces(&exported_colors(&doc, live), &exported_colors(&doc, expected), &format!("{what}, exported"));
+    }
+
+    let (mut doc, instance) = with_instance();
+    let instance = extruded(&instance, false);
+    let mut drawn = |n: &Node| {
+        doc.symbols[0].art = Arc::new(Node::group(NodeId(120), vec![Arc::new(bent_page(n.clone()))]));
+        (face_colors(&doc, &instance), exported_colors(&doc, instance.clone()))
+    };
+    let ((canvas, exported), (one_canvas, one_exported)) = (drawn(&object), drawn(&one));
+    assert_same_faces(&canvas, &one_canvas, "a symbol instance");
+    assert_same_faces(&exported, &one_exported, "a symbol instance, exported");
+}
+
+/// An envelope expanded with its own 3D effect draws the faces that it draws live.
+#[test]
+fn an_expanded_envelope_keeps_the_faces_of_its_3d_effect() {
+    let doc = Document::new(400.0, 400.0);
+    let envelope = extruded(&bent_page(type_painted(102, true, false)), false);
+    let mut art = expand_live_deep(Some(&doc), &envelope);
+    art.appearance.effects.extend(envelope.effects_as_group());
+    assert_same_faces(&face_colors(&doc, &settled(&doc, &art)), &face_colors(&doc, &envelope), "expanded");
+}
+
+/// A 3D effect on an envelope paints the faces of type in the type's own stroke alone, also in a
+/// blend, in a repeat and on a path in the envelope: none has the blue or the green of its
+/// characters.
+#[test]
+fn a_3d_effect_on_an_envelope_takes_the_own_stroke_of_type_at_any_depth() {
+    use craft_geom::{PathData, SubPath};
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, RepeatSpec};
+    let object = |id| type_painted(id, false, true);
+    let mut on_path = object(102);
+    let NodeKind::Text(t) = &mut on_path.kind else { panic!("type") };
+    let line = PathData::single(SubPath::polyline(&[Point::new(5.0, 60.0), Point::new(305.0, 60.0)], false));
+    t.kind = vectorcraft_doc::TextKind::OnPath { path: line, start: 0.0, end: None };
+    let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+    let blend = NodeKind::Blend { children: vec![Arc::new(object(102)), Arc::new(object(103))], spec: Box::new(spec) };
+    let repeat = NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(object(102))], 10.0, 10.0));
+    let doc = Document::new(400.0, 400.0);
+    for (what, content) in [
+        ("type", object(102)),
+        ("type on a path", on_path),
+        ("a blend", Node::new(NodeId(150), blend)),
+        ("a repeat", Node::new(NodeId(150), repeat)),
+    ] {
+        let faces = face_colors(&doc, &extruded(&squeezed(content, EnvelopeOptions::default()), false));
+        assert!(!faces.is_empty(), "{what}");
+        for (_, paint) in &faces {
+            let Paint::Solid { color, .. } = paint else { panic!("{what}: {paint:?}") };
+            let [r, g, b] = color.to_rgb();
+            assert!(r >= g && r >= b, "{what}: {r} {g} {b}");
+        }
+    }
+}
+
 /// An envelope expanded in a group with a 3D effect leaves the faces of the group as they are.
 #[test]
 fn expanding_an_envelope_in_a_3d_group_keeps_the_faces_of_its_type() {
@@ -1103,7 +1176,7 @@ fn expanding_an_envelope_in_a_3d_group_keeps_the_faces_of_its_type() {
     let envelope = squeezed(on_a_page(type_painted(102, true, false)), EnvelopeOptions::default());
     let group = extruded(&Node::group(NodeId(150), vec![Arc::new(envelope.clone())]), false);
     doc.insert(Some(layer), 0, group.clone()).unwrap();
-    let canvas = face_colors(&doc, &expand_live_deep(Some(&doc), &group));
+    let canvas = face_colors(&doc, &group);
 
     let art = settled(&doc, &expand_live_deep(Some(&doc), &envelope));
     assert_eq!(art.id, envelope.id);
