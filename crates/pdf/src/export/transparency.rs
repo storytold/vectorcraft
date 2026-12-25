@@ -103,6 +103,13 @@ impl Exporter<'_> {
         let whole = || self.overprint && n.colorize_overprints() && image_overprints_whole(n, &DiscardWhite::of(self.doc), &self.doc.images);
         if self.groups_overprints() && !whole() { Sought::Mixing } else { Sought::Blending }
     }
+
+    /// Whether blending in `art`, the art of an opacity mask, reaches what the mask draws below it. The
+    /// art counts as visible.
+    pub(super) fn mask_art_blends(&self, art: &Node) -> bool {
+        let room = self.symbol_limit.saturating_sub(self.symbol_nodes);
+        Search::new(self, Sought::Blending, room).root(art, None, At::default())
+    }
 }
 
 /// Whether the object is drawn as members of its own. The members of a compound path are one shape.
