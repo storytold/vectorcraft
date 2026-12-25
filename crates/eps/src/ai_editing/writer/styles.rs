@@ -2096,9 +2096,9 @@ impl Writer<'_> {
             if styling == Some(Styling::Cut) {
                 name = None;
             }
-            // Without the style, [`Self::text`] doesn't write it as type that lost them.
-            self.unheld_type = (name.is_none() && painted_type(orig)).then_some(orig.id);
         }
+        // Without the style, [`Self::text`] doesn't write it as type that lost them.
+        self.unheld_type = (on_layers && name.is_none() && painted_type(orig)).then_some(orig.id);
         if name.is_none() && !holds_type(n) {
             self.warn(super::TYPE);
         }

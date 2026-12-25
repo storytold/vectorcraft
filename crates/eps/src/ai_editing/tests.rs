@@ -13693,6 +13693,24 @@ fn a_hidden_pattern_past_the_object_limit_leaves_nothing_out() {
     assert!(!text.contains("%AI3_BeginPattern: ") && !text.contains("/AI11Text :"), "{text}");
 }
 
+/// Type whose hidden stroke no art style of type holds is written as its outlines, with a warning:
+/// as type it would have lost the stroke without one. Without the stroke it stays type.
+#[test]
+fn type_with_a_hidden_stroke_no_style_holds_is_written_as_its_outlines() {
+    let save = |stroke: Option<StrokeLayer>| {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let mut n = label(&mut doc, 20.0, 60.0, "Dashed");
+        n.appearance = Appearance { items: stroke.into_iter().map(AppearanceItem::Stroke).collect(), ..Appearance::default() }.into();
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        (out.warnings, shown(&out.program).contains("/AI11Text :"))
+    };
+    let dash = Some(Dash { pattern: vec![4.0, 2.0], offset: 0.0, align_corners: true });
+    let hidden = StrokeLayer { visible: false, dash, ..StrokeLayer::new(black_fill(), 1.0) };
+    assert_eq!(save(Some(hidden)), (vec![writer::TYPE.to_string()], false));
+    assert_eq!(save(None), (vec![], true));
+}
+
 /// With room for only some of its objects, type with a gradient is left out whole or written as type:
 /// the gradient is defined only when the type is.
 #[test]
