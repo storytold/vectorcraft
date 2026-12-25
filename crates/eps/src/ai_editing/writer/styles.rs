@@ -676,7 +676,7 @@ impl Writer<'_> {
         if st.brush.is_some() {
             return self.brush_filter(s, st, visible);
         }
-        if !matches!(st.paint, Paint::Solid { .. }) || st.overprint || !ai_ops::dash_fits(st) || (self.v14 && st.profile.is_some()) {
+        if !matches!(st.paint, Paint::Solid { .. }) || st.overprint || !ai_ops::dash_fits(st) || (!self.version.holds(15) && st.profile.is_some()) {
             return None;
         }
         let rotated: Option<Cow<'_, vectorcraft_doc::WidthProfile>> = match &st.profile {
@@ -1457,7 +1457,7 @@ impl Writer<'_> {
         };
         let copied = if let NodeKind::Image(im) = &orig.kind {
             let im = self.doc.shown_image(orig, im);
-            let placed = im.link.is_some() && !self.v14 && self.hidden == 0 && !self.in_symbol;
+            let placed = im.link.is_some() && self.version.number().is_none() && self.hidden == 0 && !self.in_symbol;
             self.image_written(self.doc.image_blob(&im).map(|b| &b.bytes), placed)
         } else {
             false
@@ -1604,7 +1604,7 @@ impl Writer<'_> {
             self.warn(super::DYNAMIC_TEXT);
         }
         self.set_object_xy(xy.object());
-        texts::stub(&mut self.body, typed.story, typed.frame, &typed.text, self.to_art, !self.v14);
+        texts::stub(&mut self.body, typed.story, typed.frame, &typed.text, self.to_art, self.version.holds(15));
     }
 
     /// A styled path's or compound path's points: painted with nothing, or with its gradient fill
