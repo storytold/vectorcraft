@@ -5692,26 +5692,39 @@ mod tests {
         }
     }
 
-    /// The raster of a 3D object in Rendered mode, on its own and in a symbol, has its shaded faces
-    /// under a layer whose effects leave images as they are, as it has without Rendered mode, and its
-    /// image, here with a white background, in a layer without effects. A symbol in a group with a
-    /// fill of its own has its image in both layers.
+    /// The raster of a 3D object in Rendered mode, on its own and in a symbol instance with a Transform,
+    /// has its shaded faces under a layer whose effects leave images as they are, as it has without
+    /// Rendered mode, and its image, here with a white background, in a layer without effects. That
+    /// instance in a group with a fill of its own, or in the art of an instance without effects, has
+    /// its image in both layers.
     #[test]
     fn flatten_rasters_a_rendered_3d_object_as_its_layer_draws_it() {
         use vectorcraft_doc::Effect;
 
-        let raster = |rendered: bool, offset: bool, (symbol, painted): (bool, bool)| {
+        let raster = |rendered: bool, offset: bool, shown: &str| {
             let mut d = Document::new(200.0, 200.0);
+            let instance = |d: &mut Document, name: &str, art: Node| {
+                d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Default::default() })
+            };
+            let transform = |params| Effect { id: "distort.transform".into(), params, visible: true };
             let mut root = extruded(&mut d, rendered.then_some("white"));
-            if symbol {
+            if shown != "object" {
                 let mut group = Node::group(d.alloc_id(), vec![Arc::new(root)]);
-                group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveV": 5}), visible: true });
-                d.symbols.push(Symbol { name: "Solid".into(), art: Arc::new(group), dynamic: false });
-                root = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Solid".into(), xf: Default::default() });
+                group.appearance.effects.push(transform(json!({"moveV": 5})));
+                root = instance(&mut d, "Solid", group);
+                root.appearance.effects.push(transform(json!({"moveH": 10})));
             }
-            if painted {
-                root = Node::group(d.alloc_id(), vec![Arc::new(root)]);
-                root.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+            match shown {
+                "painted group" => {
+                    root = Node::group(d.alloc_id(), vec![Arc::new(root)]);
+                    root.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+                }
+                "plain instance" => {
+                    let art = Node::group(d.alloc_id(), vec![Arc::new(root)]);
+                    root = instance(&mut d, "Outer", art);
+                }
+                _ => {}
             }
             root.opacity = 0.5;
             let (id, layer) = (root.id, d.layers[0].id);
@@ -5725,9 +5738,8 @@ mod tests {
             let raster = plan.flat[0].raster.as_ref().expect("a balance of 0 rasterizes the object");
             image::load_from_memory_with_format(&raster.blob.bytes, image::ImageFormat::Png).unwrap().to_rgba8()
         };
-        // The share of the pixels two rasters both have that clearly differ, over black. The strokes of
-        // the faces in a symbol are outlined in one raster and live in another, so pixels on the edges
-        // can differ a little.
+        // The share of the pixels two rasters both have that clearly differ, over black. Pixels on the
+        // edges can differ a little.
         let difference = |a: &image::RgbaImage, b: &image::RgbaImage| {
             let over_black = |p: &image::Rgba<u8>| {
                 let [r, g, b, alpha] = p.0.map(i32::from);
@@ -5739,22 +5751,24 @@ mod tests {
             differing as f64 / f64::from(width * height)
         };
         let same_size = |a: &image::RgbaImage, b: &image::RgbaImage| a.width().abs_diff(b.width()) <= 1 && a.height().abs_diff(b.height()) <= 1;
-        for symbol in [false, true] {
-            let faces = raster(false, false, (symbol, false));
+        for shown in ["object", "moved instance"] {
+            let faces = raster(false, false, shown);
 
-            let under_effect = raster(true, true, (symbol, false));
-            assert!(same_size(&under_effect, &faces), "in a symbol {symbol}: {:?}, not {:?}", under_effect.dimensions(), faces.dimensions());
+            let under_effect = raster(true, true, shown);
+            assert!(same_size(&under_effect, &faces), "{shown}: {:?}, not {:?}", under_effect.dimensions(), faces.dimensions());
             let share = difference(&under_effect, &faces);
-            assert!(share < 0.02, "in a symbol {symbol}: {share} of the pixels are not those of the shaded faces");
+            assert!(share < 0.02, "{shown}: {share} of the pixels are not those of the shaded faces");
 
             // The white corners of the image around the faces alone are about a quarter of it.
-            let share = difference(&raster(true, false, (symbol, false)), &faces);
-            assert!(share > 0.1, "in a symbol {symbol}: only {share} of the pixels are not those of the shaded faces");
+            let share = difference(&raster(true, false, shown), &faces);
+            assert!(share > 0.1, "{shown}: only {share} of the pixels are not those of the shaded faces");
         }
-        let (under_effect, image) = (raster(true, true, (true, true)), raster(true, false, (true, true)));
-        assert!(same_size(&under_effect, &image), "in a painted group: {:?}, not {:?}", under_effect.dimensions(), image.dimensions());
-        let share = difference(&under_effect, &image);
-        assert!(share < 0.02, "in a painted group: {share} of the pixels are not those of the image");
+        for shown in ["painted group", "plain instance"] {
+            let (under_effect, image) = (raster(true, true, shown), raster(true, false, shown));
+            assert!(same_size(&under_effect, &image), "{shown}: {:?}, not {:?}", under_effect.dimensions(), image.dimensions());
+            let share = difference(&under_effect, &image);
+            assert!(share < 0.02, "{shown}: {share} of the pixels are not those of the image");
+        }
     }
 
     /// Baked together, the objects under a layer's effects have their shaded faces, the others their

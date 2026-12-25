@@ -418,6 +418,7 @@ impl Scratch {
         // Keep unresolved instances live, as the renderer does. Readers remove cycles from
         // files, but callers can also supply an in-memory document. A path guard alone does
         // not bound the repeated expansion of shared symbols in an acyclic graph.
+        let faces = self.faces_around(n);
         let symbol = if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
             if !self.symbols.insert(symbol.clone()) {
                 return n.clone();
@@ -429,7 +430,9 @@ impl Scratch {
         self.depth += 1;
         // A clipping path takes from the budget of the group or layer it clips.
         let apart = self.set_apart(self.apart || (!self.clipping && self.cannot_show(n, output)));
+        let outer_faces = std::mem::replace(&mut self.faces, faces);
         let plain = self.plain_inner(n, output);
+        self.faces = outer_faces;
         self.set_apart(apart);
         self.depth -= 1;
         if let Some(symbol) = symbol {
@@ -442,11 +445,17 @@ impl Scratch {
     }
 
     /// Whether 3D effects in Rendered mode in `n` draw their shaded faces: `n` [`draws_faces`], or
-    /// the objects around it do and it is not one of [`Self::image_keepers`]. The art of symbols and
-    /// placed documents has ids of its own.
+    /// the objects around it do ([`Self::faces_around`]).
     fn faces_in(&self, n: &Node) -> bool {
+        self.faces_around(n) || draws_faces(n)
+    }
+
+    /// Whether the objects around `n` draw 3D effects in Rendered mode in it as their shaded faces,
+    /// and it is not one of [`Self::image_keepers`]. The art of symbols and placed documents has ids
+    /// of its own.
+    fn faces_around(&self, n: &Node) -> bool {
         let in_document = self.symbols.is_empty() && !self.in_placed;
-        (self.faces && !(in_document && self.image_keepers.contains(&n.id))) || draws_faces(n)
+        self.faces && !(in_document && self.image_keepers.contains(&n.id))
     }
 
     /// Replace the symbol instances and placed documents in each of `art` that `faces` marks by the
@@ -1334,8 +1343,8 @@ pub(super) fn around_draws_faces(d: &Document, id: NodeId) -> bool {
             && d.node(id).is_some_and(|n| effects::has_paths_only_effects_around(d, n)))
 }
 
-/// The objects in `roots` of `d` whose members keep their 3D effects, and so their images, past the
-/// effects around them ([`effects::keeps_members_three_d`]), but for those in an object that
+/// The objects in `roots` of `d` whose art keeps its 3D effects, and so its images, past the effects
+/// around them ([`effects::keeps_members_three_d`]), but for those in an object that
 /// [`combines_paths`].
 pub(super) fn image_keepers(d: &Document, roots: &[NodeId]) -> HashSet<NodeId> {
     fn visit(n: &Node, found: &mut HashSet<NodeId>) {
@@ -5090,6 +5099,40 @@ mod tests {
             assert_eq!(around_draws_faces(&d, id), faces, "painted {painted}, compound {compound}");
             let keeps = image_keepers(&d, &[holder_id]) == HashSet::from([group_id]);
             assert_eq!(keeps, painted && !compound, "painted {painted}, compound {compound}");
+        }
+    }
+
+    /// A symbol instance without effects of its own stays whole under a layer whose effects leave
+    /// images as they are, so its art, here an instance with a Transform, keeps the image of a 3D
+    /// object in Rendered mode. In a compound shape it gives the shaded faces.
+    #[test]
+    fn a_plain_symbol_instance_keeps_its_image_under_the_effects_of_its_layer() {
+        use serde_json::json;
+        use vectorcraft_doc::Symbol;
+
+        for (compound, image) in [(false, true), (true, false)] {
+            let mut d = Document::new(200.0, 200.0);
+            let solid = group_with_solid(&mut d, Rect::new(50.0, 50.0, 100.0, 100.0), true);
+            d.symbols.push(Symbol { name: "Solid".into(), art: Arc::new(solid), dynamic: false });
+            let mut moved = instance(&mut d, "Solid");
+            moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+            let outer = Node::group(d.alloc_id(), vec![Arc::new(moved)]);
+            d.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(outer), dynamic: false });
+            let shown = instance(&mut d, "Outer");
+            let id = shown.id;
+            let mut holder = Node::group(d.alloc_id(), vec![Arc::new(shown.clone())]);
+            holder.extras_mut().compound_shape = compound;
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, holder).unwrap();
+            let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 2}), visible: true };
+            d.node_mut(layer).unwrap().appearance.effects.push(offset);
+            let mut sc = Scratch::new(d.clone(), Default::default());
+            sc.image_keepers = image_keepers(&d, &[id]);
+
+            let plain = sc.plain_root(&shown, &d, (id, around_draws_faces(&d, id)), None);
+
+            let (images, paths) = images_and_paths(&plain);
+            assert_eq!((images, paths > 0), (usize::from(image), !image), "compound {compound}");
         }
     }
 

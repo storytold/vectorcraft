@@ -129,11 +129,13 @@ pub(crate) fn object_build() -> Build {
 
 /// Do the members of `n` keep their 3D effects past the effects of the groups and layers around it, and so
 /// draw their images ([`has_paths_only_effects_around`])? For a group or layer that does not take those
-/// effects to its members, a blend, a repeat, and an object with crop marks or a Vector Halftone, whose own
-/// 3D effects are kept too. Not for another object with a 3D effect of its own, nor for a distorted Repeater
-/// whose boundary has effects that leave images unchanged.
+/// effects to its members, a blend, a repeat, a symbol instance without geometry effects of its own, which
+/// stays whole ([`crate::reshape::has_own_effects_art`]), and an object with crop marks or a Vector
+/// Halftone, whose own 3D effects are kept too. Not for another object with a 3D effect of its own, nor for
+/// a distorted Repeater whose boundary has effects that leave images unchanged.
 pub fn keeps_members_three_d(n: &Node) -> bool {
     let keeps = match &n.kind {
+        NodeKind::SymbolInstance { .. } => !crate::reshape::has_own_effects_art(n),
         NodeKind::Blend { .. } => true,
         NodeKind::Repeat(r) => match &r.kind {
             vectorcraft_doc::RepeatKind::Repeater(grid) if r.distorted() => {
