@@ -776,6 +776,113 @@ fn rtl_letter_spaced_lines_stay_on_their_anchor() {
     assert!(close(e[1].0, 200.0 - a / 2.0, 1e-6), "the middle line is centered on 200 with its tracking: {e:?}");
 }
 
+/// The spaces at a line's end are part of the advance `text-anchor` aligns, tracked or not, on
+/// left-to-right and right-to-left lines and after a right-to-left character, and an exported
+/// line reads back where it was.
+#[test]
+fn anchored_lines_that_end_in_spaces_stay_where_a_reader_draws_them() {
+    // (attributes, text, share of the advance left of x = 200)
+    for (attributes, text, share) in [
+        (r#"text-anchor="middle" letter-spacing="8""#, "WAVE  ", 0.5),
+        (r#"text-anchor="end" letter-spacing="8""#, "WAVE  ", 1.0),
+        (r#"text-anchor="middle""#, "WAVE  ", 0.5),
+        (r#"text-anchor="middle""#, "WAVE אב  ", 0.5),
+        (r#"text-anchor="end""#, "WAVE אב  ", 1.0),
+        (r#"direction="rtl""#, "WAVE  ", 1.0),
+        (r#"direction="rtl" text-anchor="middle""#, "WAVE  ", 0.5),
+        (r#"direction="rtl" text-anchor="middle" letter-spacing="8""#, "WAVE  ", 0.5),
+        (r#"direction="rtl" text-anchor="end""#, "WAVE  ", 0.0),
+    ] {
+        let d = open(&format!(r#"<text x="200" y="100" xml:space="preserve" font-size="40" {attributes}>{text}</text>"#));
+        let t = only_text(&d);
+        assert_eq!(t.plain_text(), text, "{attributes}: the spaces are kept");
+        let (left, right) = line_edges(t)[0];
+        let want = 200.0 - share * (right - left);
+        assert!(close(left, want, 1e-6), "{attributes} {text:?}: the advance spans {left}..{right}, so it does not start at {want}");
+        // A right-to-left line with letter spacing is exported as outlines.
+        if attributes.contains("rtl") && attributes.contains("letter-spacing") {
+            continue;
+        }
+        let back = import(&vectorcraft_svg::export(&d, &vectorcraft_svg::ExportOptions::default())).unwrap();
+        let (again, _) = line_edges(only_text(&back))[0];
+        assert!(close(again, left, 1e-3), "{attributes}: read back, the line starts at {again}, not {left}");
+    }
+}
+
+/// A space before a line's end counts on that line alone: lines that need different moves each
+/// sit on their own anchor, left-to-right and right-to-left.
+#[test]
+fn lines_that_end_in_a_space_keep_their_anchor_beside_lines_that_do_not() {
+    // (attributes of the `<text>`, share of the advance of an `end` line left of x = 200)
+    for (attributes, end) in [(r#"letter-spacing="4""#, 1.0), (r#"direction="rtl""#, 0.0)] {
+        let d = open(&format!(
+            r#"<text y="60" font-size="20" {attributes}><tspan x="200" text-anchor="middle">Wave </tspan><tspan x="200" dy="30" text-anchor="end">Long </tspan><tspan x="200" dy="30" text-anchor="end">Line</tspan></text>"#
+        ));
+        let t = only_text(&d);
+        assert_eq!(t.plain_text(), "Wave \nLong \nLine");
+        for ((left, right), share) in line_edges(t).into_iter().zip([0.5, end, end]) {
+            let want = 200.0 - share * (right - left);
+            assert!(close(left, want, 1e-6), "{attributes}: the advance spans {left}..{right}, so it does not start at {want}");
+        }
+    }
+    // A line of absolutely placed characters: every line is placed by its glyphs' edges already.
+    let d = open(
+        r#"<text y="40" font-size="20" direction="rtl" text-anchor="end"><tspan x="200">Wave </tspan><tspan x="50 100" dy="30">ab</tspan></text>"#,
+    );
+    let e = line_edges(only_text(&d));
+    assert_eq!(e.len(), 2, "{e:?}");
+    assert!(close(e[0].0, 200.0, 0.05) && close(e[1].0, 50.0, 0.05), "{e:?}");
+    // A line separator's lines share one paragraph: the spaces of the second don't move the first.
+    let d = open(r#"<text x="200" y="100" xml:space="preserve" font-size="20" direction="rtl" text-anchor="end">AB&#x2028;CD   </text>"#);
+    let e = line_edges(only_text(&d));
+    assert!(close(e[0].0, 200.0, 1e-6), "{e:?}");
+    // The spaces before the separator are at the end of the first line, and count on it.
+    for (attributes, text, share) in [
+        (r#"direction="rtl" text-anchor="end""#, "AB   &#x2028;CD", 0.0),
+        (r#"direction="rtl" text-anchor="middle""#, "AB   &#x2028;CD", 0.5),
+        (r#"text-anchor="middle""#, "WAVE אב  &#x2028;CD", 0.5),
+        (r#"text-anchor="end""#, "WAVE אב  &#x2028;CD", 1.0),
+    ] {
+        let d = open(&format!(r#"<text x="200" y="100" xml:space="preserve" font-size="20" {attributes}>{text}</text>"#));
+        let e = line_edges(only_text(&d));
+        assert_eq!(e.len(), 2, "{attributes}: {e:?}");
+        let (left, right) = e[0];
+        let want = 200.0 - share * (right - left);
+        assert!(close(left, want, 1e-6), "{attributes}: the first line spans {left}..{right}, so it does not start at {want}");
+    }
+    // A line of only spaces draws nothing: it gets no indent beside lines that move alike or not at all.
+    for spacing in ["", r#"letter-spacing="4""#] {
+        let d = open(&format!(
+            r#"<text font-size="20" text-anchor="middle" {spacing}><tspan x="200" y="40">Hello</tspan><tspan x="200" y="65"> </tspan><tspan x="200" y="90">World</tspan></text>"#
+        ));
+        let t = only_text(&d);
+        assert_eq!(t.plain_text(), "Hello\n \nWorld");
+        assert!(t.paras.is_empty(), "{spacing}: every line keeps the same paragraph style");
+        let (left, right) = line_edges(t)[0];
+        assert!(close((left + right) / 2.0, 200.0, 1e-6), "{spacing}: the first line spans {left}..{right}");
+    }
+}
+
+/// Lines at different x keep their places on type whose transform scales it, up or down: the
+/// scale goes into the type's size, and into the indents that place its lines.
+#[test]
+fn lines_of_scaled_type_keep_their_own_x() {
+    // (scale, font size, first x, second x, dy): 20 pt lines at 200 and 260 in the document
+    for (scale, size, a, b, dy) in [(2.0, 10.0, 100.0, 130.0, 15.0), (0.1, 200.0, 2000.0, 2600.0, 300.0)] {
+        for (attributes, share) in [("", 0.0), (r#"text-anchor="middle""#, 0.5), (r#"direction="rtl" text-anchor="end""#, 0.0)] {
+            let d = open(&format!(
+                r#"<text transform="scale({scale})" y="{dy}" font-size="{size}" {attributes}><tspan x="{a}">Wave </tspan><tspan x="{b}" dy="{dy}">Line</tspan></text>"#
+            ));
+            let t = only_text(&d);
+            assert!(!t.runs.is_empty() && t.runs.iter().all(|r| close(r.style.size, 20.0, 1e-4)), "the scale goes into the size");
+            for ((left, right), x) in line_edges(t).into_iter().zip([200.0, 260.0]) {
+                let want = x - share * (right - left);
+                assert!(close(left, want, 1e-3), "scale({scale}) {attributes}: the advance spans {left}..{right}, so it does not start at {want}");
+            }
+        }
+    }
+}
+
 /// Each line is a chunk anchored by the `text-anchor` and `direction` of its first character.
 #[test]
 fn rtl_lines_use_each_chunk_first_character_direction_and_anchor() {
