@@ -123,10 +123,14 @@ pub(crate) fn try_import(d: &mut Document, lib: &Document, name: &str, reserved:
     } else {
         gathered.try_import_into(d, &SwatchChoices::add_all().reserving(reserved), false)?
     };
-    let from = |to: &str| {
-        let renamed = imported.renamed.iter().find(|r| r["kind"] == "swatch" && r["to"] == to).and_then(|r| r["from"].as_str());
-        renamed.unwrap_or(to).to_string()
-    };
+    // The library's name of each swatch that has another name in the document.
+    let mut renamed: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for r in imported.renamed.iter().filter(|r| r["kind"] == "swatch") {
+        if let (Some(from), Some(to)) = (r["from"].as_str(), r["to"].as_str()) {
+            renamed.entry(to).or_insert(from);
+        }
+    }
+    let from = |to: &str| renamed.get(to).copied().unwrap_or(to).to_string();
     let added = d
         .swatches_iter()
         .filter(|w| !had.contains(&w.name) && !matches!(w.paint, Paint::Pattern { .. }))
@@ -342,13 +346,6 @@ pub(crate) fn existing_pattern(d: &Document, lib: &Document, name: &str) -> Opti
     let mut found: Vec<&PatternDef> = d.patterns.iter().filter(|p| copy(&p.name) && bare(p) == bare(def) && same_but_ids(&p.art, &def.art)).collect();
     found.sort_by_key(|p| p.name != name);
     found.first().map(|p| p.name.clone())
-}
-
-/// The name of the first swatch of `d` that paints with pattern `pattern` as placed in its own
-/// space, as a pattern's own swatch does.
-pub(crate) fn pattern_swatch(d: &Document, pattern: &str) -> Option<String> {
-    let paint = pattern_paint(pattern);
-    d.swatches_iter().find(|w| w.paint == paint).map(|w| w.name.clone())
 }
 
 /// A pattern of `shapes` filled with black on the tile `w` × `h` from the origin (`tile_type`:

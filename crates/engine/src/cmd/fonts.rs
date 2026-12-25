@@ -8,7 +8,9 @@ use std::sync::Arc;
 use craft_geom::{Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{AppearanceItem, CharStyle, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{
+    AppearanceItem, CharStyle, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextKind, TextObject, TextRun, VariantLookup,
+};
 
 use super::fileio::HiddenArtwork;
 use super::panelcmds::listed_artboards;
@@ -284,7 +286,8 @@ impl Resources {
             symbols.extend(more.symbols.into_iter().filter(|name| self.symbols.insert(name.clone())));
             patterns.extend(more.patterns.into_iter().filter(|name| self.patterns.insert(name.clone())));
         }
-        self.symbols = self.symbols.iter().map(|name| d.base_symbol(name).to_string()).collect();
+        let variants = VariantLookup::default();
+        self.symbols = self.symbols.iter().map(|name| variants.base_symbol(d, name).to_string()).collect();
     }
 
     /// The symbols and patterns of `self` that are not in `other`.
@@ -430,7 +433,7 @@ fn edit_resource_texts(d: &mut Document, only: Option<&Resources>, wants: &impl 
     let symbol = d.symbol_edit.as_ref().map(|e| e.symbol.clone());
     let pattern = d.pattern_edit.as_ref().map(|e| e.pattern.clone());
     // A variant takes its symbol's type again after the edit.
-    let variants: BTreeSet<String> = d.symbols.iter().filter(|s| d.variant_base(&s.name).is_some()).map(|s| s.name.clone()).collect();
+    let variants: BTreeSet<String> = d.variant_bases().into_keys().collect();
     for s in &mut d.symbols {
         if symbol.as_ref() != Some(&s.name)
             && !variants.contains(&s.name)

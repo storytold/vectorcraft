@@ -11,11 +11,12 @@
 
 use craft_geom::Affine;
 use serde::{Deserialize, Serialize};
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::symbol_overrides::{part, part_mut, short_path};
-use crate::{Document, Node, NodeId, NodeKind, Symbol};
+use crate::{Document, Node, NodeId, NodeKind, StoredRoot, Symbol};
 
 /// Document unknown key: `{ variantName: {of, swaps: [{path, symbol, scale}]} }`.
 pub const SYMBOL_VARIANTS: &str = "symbolVariants";
@@ -99,76 +100,122 @@ fn placed_symbols(n: &Node) -> Vec<&str> {
     out
 }
 
-impl Document {
-    /// The variant stored for symbol `name`, when it reads.
-    fn stored_variant(&self, name: &str) -> Option<SymbolVariant> {
-        SymbolVariant::deserialize(self.unknown.get(SYMBOL_VARIANTS)?.get(name)?).ok()
+/// The symbols and stored variants of a document by name, for work that goes through many of them:
+/// each kind is read once, by the first lookup that needs it. It answers for that document only. After
+/// it has answered, a variant is changed with [`Self::set`], a symbol added at the end is noted with
+/// [`Self::added`], and no symbol may be renamed, moved or removed.
+#[derive(Debug, Default)]
+pub struct VariantLookup {
+    /// The place in [`Document::symbols`] of the first symbol of each name.
+    places: OnceCell<HashMap<String, usize>>,
+    /// The stored variants that read, by the variant's name.
+    stored: OnceCell<HashMap<String, SymbolVariant>>,
+}
+
+impl VariantLookup {
+    fn stored(&self, doc: &Document) -> &HashMap<String, SymbolVariant> {
+        self.stored.get_or_init(|| {
+            let stored = doc.unknown.get(SYMBOL_VARIANTS).and_then(|m| m.as_object());
+            stored.into_iter().flatten().filter_map(|(name, v)| Some((name.clone(), SymbolVariant::deserialize(v).ok()?))).collect()
+        })
     }
 
-    /// The symbol that `name` is a variant of; `None` for an ordinary symbol. A stored variant that
-    /// does not read, or whose base symbol is missing or is a variant itself, counts as an ordinary
-    /// symbol.
-    pub fn variant_base(&self, name: &str) -> Option<&str> {
-        let of = self.stored_variant(name)?.of;
-        let base = self.symbols.iter().find(|s| s.name == of)?;
-        (of != name && self.stored_variant(&of).is_none()).then_some(base.name.as_str())
+    /// The place in [`Document::symbols`] of the first symbol named `name`.
+    pub fn place(&self, doc: &Document, name: &str) -> Option<usize> {
+        self.places.get_or_init(|| doc.symbol_names()).get(name).copied()
     }
 
-    /// The symbol the Symbols panel shows for symbol `name`: its base when `name` is a variant, else
-    /// `name` itself.
-    pub fn base_symbol<'a>(&'a self, name: &'a str) -> &'a str {
-        self.variant_base(name).unwrap_or(name)
+    /// The first symbol of `doc` named `name`.
+    pub fn symbol<'d>(&self, doc: &'d Document, name: &str) -> Option<&'d Symbol> {
+        doc.symbols.get(self.place(doc, name)?)
     }
 
-    /// The symbols the Symbols panel lists: every symbol but the variants, in the document's order.
-    pub fn listed_symbols(&self) -> impl Iterator<Item = &Symbol> {
-        self.symbols.iter().filter(|s| self.variant_base(&s.name).is_none())
-    }
-
-    /// What makes symbol `name` a variant; `None` for an ordinary symbol.
-    pub fn symbol_variant(&self, name: &str) -> Option<SymbolVariant> {
-        self.variant_base(name)?;
-        self.stored_variant(name)
-    }
-
-    /// Does `n` hold an instance of symbol `name` (opacity masks included), directly or through the
-    /// art of the symbols it holds instances of? An instance of a variant of `name` counts as one of
-    /// `name`.
-    pub fn art_holds_symbol(&self, n: &Node, name: &str) -> bool {
-        self.symbols_hold(placed_symbols(n), name)
-    }
-
-    /// Is one of the symbols `names` symbol `of` (or a variant of it), or does its art hold an instance
-    /// of `of`, directly or through the symbols it nests?
-    pub fn symbols_hold<'a>(&'a self, names: impl IntoIterator<Item = &'a str>, of: &str) -> bool {
-        let mut todo: Vec<&str> = names.into_iter().collect();
-        if todo.is_empty() {
-            return false;
+    /// [`Document::variant_base`].
+    pub fn base<'d>(&self, doc: &'d Document, name: &str) -> Option<&'d str> {
+        let stored = self.stored(doc);
+        let of = stored.get(name)?.of.as_str();
+        if of == name || stored.contains_key(of) {
+            return None;
         }
-        let arts: HashMap<&str, &Node> = self.symbols.iter().rev().map(|s| (s.name.as_str(), &*s.art)).collect();
+        self.symbol(doc, of).map(|s| s.name.as_str())
+    }
+
+    /// [`Document::base_symbol`].
+    pub fn base_symbol<'d>(&self, doc: &'d Document, name: &'d str) -> &'d str {
+        self.base(doc, name).unwrap_or(name)
+    }
+
+    /// [`Document::is_variant_art`].
+    pub fn is_variant_art(&self, doc: &Document, root: StoredRoot) -> bool {
+        matches!(root, StoredRoot::Symbol(i) if doc.symbols.get(i).is_some_and(|s| self.base(doc, &s.name).is_some()))
+    }
+
+    /// What makes symbol `name` a variant, as [`Document::symbol_variant`] gives it.
+    pub fn variant(&self, doc: &Document, name: &str) -> Option<&SymbolVariant> {
+        self.base(doc, name)?;
+        self.stored(doc).get(name)
+    }
+
+    /// [`Document::set_symbol_variant`], which the lookups that follow take in.
+    pub fn set(&mut self, doc: &mut Document, name: &str, v: Option<&SymbolVariant>) {
+        doc.set_symbol_variant(name, v);
+        let Some(stored) = self.stored.get_mut() else { return };
+        match doc.stored_variant(name) {
+            Some(v) => stored.insert(name.to_string(), v),
+            None => stored.remove(name),
+        };
+    }
+
+    /// Note the symbol just added at the end of [`Document::symbols`].
+    pub fn added(&mut self, doc: &Document) {
+        if let (Some(places), Some(last)) = (self.places.get_mut(), doc.symbols.last()) {
+            places.entry(last.name.clone()).or_insert(doc.symbols.len() - 1);
+        }
+    }
+
+    /// [`Document::symbols_hold`].
+    pub fn symbols_hold<'a>(&self, doc: &'a Document, names: impl IntoIterator<Item = &'a str>, of: &str) -> bool {
+        let mut todo: Vec<&str> = names.into_iter().collect();
         let mut seen = HashSet::new();
         while let Some(name) = todo.pop() {
             if !seen.insert(name) {
                 continue;
             }
-            if name == of || self.base_symbol(name) == of {
+            if name == of || self.base(doc, name) == Some(of) {
                 return true;
             }
-            todo.extend(arts.get(name).into_iter().flat_map(|art| placed_symbols(art)));
+            todo.extend(self.symbol(doc, name).into_iter().flat_map(|s| placed_symbols(&s.art)));
         }
         false
     }
 
-    /// Can a symbol with art `art` be the variant `v`? Its base symbol must be a dynamic symbol that no
-    /// replacement is or holds, and the document must have every replacement's symbol. The paths of `v`
-    /// must still name the objects of the base symbol's art that they name in `art`. The objects beside
-    /// each one on the path must be of the same kinds. Those that are not replaced must show the same
-    /// symbols, and each replaced one must stand where its replacement does. Two replacements of one
-    /// object never hold.
-    pub fn variant_holds(&self, art: &Node, v: &SymbolVariant) -> bool {
-        let Some(base) = self.symbols.iter().find(|s| s.name == v.of).filter(|s| s.dynamic) else { return false };
-        let named: HashSet<&str> = self.symbols.iter().map(|s| s.name.as_str()).collect();
-        if !v.swaps.iter().all(|swap| named.contains(swap.symbol.as_str())) {
+    /// [`Document::art_with_swaps`].
+    pub fn art_with_swaps(&self, doc: &Document, art: &Arc<Node>, swaps: &[SymbolSwap]) -> Arc<Node> {
+        let mut out = art.clone();
+        for swap in swaps {
+            let nested = part(&out, &swap.path).map(|n| &n.kind);
+            let Some(NodeKind::SymbolInstance { symbol: old, xf }) = nested else { continue };
+            if *old == swap.symbol || self.place(doc, &swap.symbol).is_none() {
+                continue;
+            }
+            let placed = *xf * Affine::scale_non_uniform(swap.scale[0], swap.scale[1]);
+            let Some(n) = part_mut(Arc::make_mut(&mut out), &swap.path) else { continue };
+            if let NodeKind::SymbolInstance { symbol, xf } = &mut n.kind {
+                symbol.clone_from(&swap.symbol);
+                *xf = placed;
+            }
+            // The nested instance's own changes name objects of the old symbol's art.
+            if !n.extras().symbol_overrides.is_empty() {
+                n.extras_mut().symbol_overrides.clear();
+            }
+        }
+        out
+    }
+
+    /// [`Document::variant_holds`].
+    pub fn holds(&self, doc: &Document, art: &Node, v: &SymbolVariant) -> bool {
+        let Some(base) = self.symbol(doc, &v.of).filter(|s| s.dynamic) else { return false };
+        if !v.swaps.iter().all(|swap| self.place(doc, &swap.symbol).is_some()) {
             return false;
         }
         // The replaced objects by the path of the group they are in, as their places in it.
@@ -216,7 +263,68 @@ impl Document {
                     own.len() == copy.len()
                         && own.iter().zip(copy).enumerate().all(|(i, (own, copy))| here.is_some_and(|at| at.contains(&i)) || alike(own, copy))
                 })
-        }) && !self.symbols_hold(v.swaps.iter().map(|swap| swap.symbol.as_str()), &v.of)
+        }) && !self.symbols_hold(doc, v.swaps.iter().map(|swap| swap.symbol.as_str()), &v.of)
+    }
+}
+
+impl Document {
+    /// The variant stored for symbol `name`, when it reads.
+    fn stored_variant(&self, name: &str) -> Option<SymbolVariant> {
+        SymbolVariant::deserialize(self.unknown.get(SYMBOL_VARIANTS)?.get(name)?).ok()
+    }
+
+    /// The symbol that `name` is a variant of; `None` for an ordinary symbol. A stored variant that
+    /// does not read, or whose base symbol is missing or is a variant itself, counts as an ordinary
+    /// symbol. It searches the symbols for the base symbol: look many names up with a [`VariantLookup`].
+    pub fn variant_base(&self, name: &str) -> Option<&str> {
+        let of = self.stored_variant(name)?.of;
+        let base = self.symbols.iter().find(|s| {
+            #[cfg(any(test, feature = "symbol-read-count"))]
+            crate::symbols::SYMBOLS_READ.with(|c| c.set(c.get() + 1));
+            s.name == of
+        })?;
+        (of != name && self.stored_variant(&of).is_none()).then_some(base.name.as_str())
+    }
+
+    /// The symbol the Symbols panel shows for symbol `name`: its base when `name` is a variant, else
+    /// `name` itself.
+    pub fn base_symbol<'a>(&'a self, name: &'a str) -> &'a str {
+        self.variant_base(name).unwrap_or(name)
+    }
+
+    /// The symbols the Symbols panel lists: every symbol but the variants, in the document's order.
+    pub fn listed_symbols(&self) -> impl Iterator<Item = &Symbol> {
+        let variants = VariantLookup::default();
+        self.symbols.iter().filter(move |s| variants.base(self, &s.name).is_none())
+    }
+
+    /// What makes symbol `name` a variant; `None` for an ordinary symbol.
+    pub fn symbol_variant(&self, name: &str) -> Option<SymbolVariant> {
+        self.variant_base(name)?;
+        self.stored_variant(name)
+    }
+
+    /// Does `n` hold an instance of symbol `name` (opacity masks included), directly or through the
+    /// art of the symbols it holds instances of? An instance of a variant of `name` counts as one of
+    /// `name`.
+    pub fn art_holds_symbol(&self, n: &Node, name: &str) -> bool {
+        VariantLookup::default().symbols_hold(self, placed_symbols(n), name)
+    }
+
+    /// Is one of the symbols `names` symbol `of` (or a variant of it), or does its art hold an instance
+    /// of `of`, directly or through the symbols it nests?
+    pub fn symbols_hold<'a>(&'a self, names: impl IntoIterator<Item = &'a str>, of: &str) -> bool {
+        VariantLookup::default().symbols_hold(self, names, of)
+    }
+
+    /// Can a symbol with art `art` be the variant `v`? Its base symbol must be a dynamic symbol that no
+    /// replacement is or holds, and the document must have every replacement's symbol. The paths of `v`
+    /// must still name the objects of the base symbol's art that they name in `art`. The objects beside
+    /// each one on the path must be of the same kinds. Those that are not replaced must show the same
+    /// symbols, and each replaced one must stand where its replacement does. Two replacements of one
+    /// object never hold.
+    pub fn variant_holds(&self, art: &Node, v: &SymbolVariant) -> bool {
+        VariantLookup::default().holds(self, art, v)
     }
 
     /// Make each stored variant that does not hold with all the others stored an ordinary symbol
@@ -224,9 +332,10 @@ impl Document {
     /// one stops holding.
     pub fn drop_broken_variants(&mut self) {
         let Some(stored) = self.unknown.get(SYMBOL_VARIANTS).and_then(|m| m.as_object()) else { return };
+        let variants = VariantLookup::default();
         let holds = |name: &str| {
-            let (Some(v), Some(sym)) = (self.symbol_variant(name), self.symbols.iter().find(|s| s.name == name)) else { return false };
-            self.variant_holds(&sym.art, &v)
+            let (Some(v), Some(sym)) = (variants.variant(self, name), variants.symbol(self, name)) else { return false };
+            variants.holds(self, &sym.art, v)
         };
         let broken: Vec<String> = stored.keys().filter(|name| !holds(name)).cloned().collect();
         for name in broken {
@@ -237,7 +346,8 @@ impl Document {
     /// The document's variants with their names, in name order (empty for most documents).
     pub fn symbol_variants(&self) -> Vec<(String, SymbolVariant)> {
         let Some(m) = self.unknown.get(SYMBOL_VARIANTS).and_then(|m| m.as_object()) else { return vec![] };
-        m.keys().filter(|n| self.symbols.iter().any(|s| s.name == **n)).filter_map(|n| Some((n.clone(), self.symbol_variant(n)?))).collect()
+        let variants = VariantLookup::default();
+        m.keys().filter(|n| variants.place(self, n).is_some()).filter_map(|n| Some((n.clone(), variants.variant(self, n)?.clone()))).collect()
     }
 
     /// The base symbols of the document's variants.
@@ -264,7 +374,8 @@ impl Document {
             }
             copy.children()?.iter().zip(own.children()?).find_map(|(copy, own)| find(copy, own, id))
         }
-        let art = |name: &str| self.symbols.iter().find(|s| s.name == name).map(|s| &s.art);
+        let symbols = VariantLookup::default();
+        let art = |name: &str| symbols.symbol(self, name).map(|s| &s.art);
         self.symbol_variants().iter().find_map(|(name, v)| find(art(name)?, art(&v.of)?, id))
     }
 
@@ -316,26 +427,7 @@ impl Document {
     /// the same place. A replacement whose path names no instance, or whose symbol the document does
     /// not have, is left out.
     pub fn art_with_swaps(&self, art: &Arc<Node>, swaps: &[SymbolSwap]) -> Arc<Node> {
-        let has = |name: &str| self.symbols.iter().any(|s| s.name == name);
-        let mut out = art.clone();
-        for swap in swaps {
-            let nested = part(&out, &swap.path).map(|n| &n.kind);
-            let Some(NodeKind::SymbolInstance { symbol: old, xf }) = nested else { continue };
-            if *old == swap.symbol || !has(&swap.symbol) {
-                continue;
-            }
-            let placed = *xf * Affine::scale_non_uniform(swap.scale[0], swap.scale[1]);
-            let Some(n) = part_mut(Arc::make_mut(&mut out), &swap.path) else { continue };
-            if let NodeKind::SymbolInstance { symbol, xf } = &mut n.kind {
-                symbol.clone_from(&swap.symbol);
-                *xf = placed;
-            }
-            // The nested instance's own changes name objects of the old symbol's art.
-            if !n.extras().symbol_overrides.is_empty() {
-                n.extras_mut().symbol_overrides.clear();
-            }
-        }
-        out
+        VariantLookup::default().art_with_swaps(self, art, swaps)
     }
 }
 
@@ -511,6 +603,71 @@ mod tests {
         assert!(d.variant_holds(&art, &v));
         v.swaps.push(v.swaps[0].clone());
         assert!(!d.variant_holds(&art, &v));
+    }
+
+    /// Work that goes through every symbol or variant reads the document's symbols once or twice, not
+    /// once for each of them.
+    #[test]
+    fn many_variants_are_looked_up_with_one_read_of_the_symbols() {
+        const COUNT: usize = 100;
+        let holding = |name: &str| Arc::new(Node::group(NodeId(1), vec![instance(2, name)]));
+        let mut d = Document::new(100.0, 100.0);
+        // The base symbol is the last one, so that a search for it passes all the others.
+        for i in 0..COUNT {
+            let name = format!("Card {i}");
+            d.symbols.push(Symbol { name: name.clone(), art: holding("Star"), dynamic: true });
+            let swaps = vec![SymbolSwap { path: vec![0], symbol: "Star".into(), scale: [1.0, 1.0] }];
+            d.set_symbol_variant(&name, Some(&SymbolVariant { of: "Card".into(), swaps }));
+        }
+        for (name, art) in [("Star", Arc::new(Node::group(NodeId(1), vec![]))), ("Card", holding("Dot"))] {
+            d.symbols.push(Symbol { name: name.into(), art, dynamic: true });
+        }
+        let few = |what: &str, work: &mut dyn FnMut()| {
+            let before = crate::symbols::symbols_read();
+            work();
+            let read = crate::symbols::symbols_read() - before;
+            assert!(read <= 2 * (COUNT + 2), "{what}: {read} symbols read");
+        };
+        few("listed", &mut || assert_eq!(d.listed_symbols().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Star", "Card"]));
+        few("variants", &mut || assert_eq!(d.symbol_variants().len(), COUNT));
+        few("holds a missing symbol", &mut || assert!(!d.symbols_hold(d.symbols.iter().map(|s| s.name.as_str()), "Gone")));
+        few("source of a missing object", &mut || assert_eq!(d.variant_source(NodeId(99)), None));
+        few("stored object", &mut || assert!(d.stored_node(NodeId(99)).is_none()));
+        let mut kept = d.clone();
+        few("drop broken", &mut || kept.drop_broken_variants());
+        assert_eq!(kept.symbol_variants(), d.symbol_variants());
+    }
+
+    /// A lookup that has answered takes in the variants it sets and the symbols it is told of, as the
+    /// document's own lookups find them.
+    #[test]
+    fn a_lookup_takes_in_the_variants_it_sets_and_the_symbols_it_is_told_of() {
+        let mut d = doc();
+        let mut variants = VariantLookup::default();
+        assert_eq!((variants.base(&d, "Card variant"), variants.base_symbol(&d, "Star")), (Some("Card"), "Star"));
+        let empty = Arc::new(Node::group(NodeId(1), vec![]));
+        for (name, place) in [("Moon", 4), ("Star", 2)] {
+            d.symbols.push(Symbol { name: name.into(), art: empty.clone(), dynamic: false });
+            variants.added(&d);
+            assert_eq!(variants.place(&d, name), Some(place), "the first symbol of the name");
+        }
+        let swap = |scale: f64| SymbolSwap { path: vec![0], symbol: "Star".into(), scale: [scale, 1.0] };
+        let of = |of: &str, swaps: Vec<SymbolSwap>| Some(SymbolVariant { of: of.into(), swaps });
+        // A variant of a missing symbol, one of a variant, and one whose scale does not read back are
+        // ordinary symbols.
+        let steps = [
+            ("Moon", of("Card", vec![swap(1.0)]), Some("Card")),
+            ("Moon", of("Gone", vec![]), None),
+            ("Moon", of("Card variant", vec![]), None),
+            ("Card variant", None, Some("Card variant")),
+            ("Moon", of("Card", vec![swap(f64::NAN)]), None),
+        ];
+        for (name, v, base) in steps {
+            variants.set(&mut d, name, v.as_ref());
+            assert_eq!(variants.base(&d, "Moon"), base, "{v:?}");
+            assert_eq!(d.variant_base("Moon"), base, "{v:?}");
+            assert_eq!(variants.variant(&d, "Moon").cloned(), d.symbol_variant("Moon"), "{v:?}");
+        }
     }
 
     /// A symbol whose art is one instance has it replaced at an empty path, which holds while that

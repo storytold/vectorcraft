@@ -16,7 +16,10 @@ use super::{
     Affine, Arc, BTreeSet, Document, Imported, Node, NodeId, NodeKind, PathData, Rect, Scaling, Story, Structure, Texts, Unit, VariableKind, Vec2, ai,
 };
 use crate::import::file_fonts::{PageFontBindings, PageFonts, keep_copied_page_fonts};
-use vectorcraft_doc::{Appearance, ImageBlob, PlacedDocument, Symbol};
+use std::collections::HashMap;
+use vectorcraft_color::Swatch;
+use vectorcraft_color::swatch::{REGISTRATION, registration};
+use vectorcraft_doc::{Appearance, ImageBlob, PatternDef, PlacedDocument, Symbol};
 
 /// Which box of the editing copy is the page.
 #[derive(Clone, Copy)]
@@ -1763,8 +1766,55 @@ fn same_pattern_art(existing: &vectorcraft_doc::PatternDef, source: &vectorcraft
     a == b
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many swatches and patterns [`PageResources`] has read for their names on this thread.
+    static RESOURCES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The first resource of each name, on the page and in the document. `P` is a place in the document.
+struct ByName<'a, T, P> {
+    drawn: HashMap<&'a str, &'a T>,
+    held: HashMap<String, P>,
+}
+
+impl<'a, T, P> ByName<'a, T, P> {
+    fn new(drawn: impl Iterator<Item = (&'a str, &'a T)>, held: impl Iterator<Item = (String, P)>) -> Self {
+        let mut names = Self { drawn: HashMap::new(), held: HashMap::new() };
+        for (name, resource) in drawn {
+            #[cfg(test)]
+            RESOURCES_READ.with(|c| c.set(c.get() + 1));
+            names.drawn.entry(name).or_insert(resource);
+        }
+        for (name, place) in held {
+            #[cfg(test)]
+            RESOURCES_READ.with(|c| c.set(c.get() + 1));
+            names.held.entry(name).or_insert(place);
+        }
+        names
+    }
+}
+
+/// What [`copy_page_resources`] keeps from one piece of page art to the next for one document. The
+/// names are read when the first one is looked up. A name is looked up once, so what is copied after
+/// that is not looked for, and the places in the document stay as they were read.
+struct PageResources<'a> {
+    page: &'a Document,
+    patterns: Option<ByName<'a, PatternDef, usize>>,
+    /// The place in the document: the color group, none for an ungrouped swatch, and the index.
+    swatches: Option<ByName<'a, Swatch, (Option<usize>, usize)>>,
+    /// The images, patterns and swatches that are in the document as the page has them.
+    copied: [BTreeSet<String>; 3],
+}
+
+impl<'a> PageResources<'a> {
+    fn new(page: &'a Document) -> Self {
+        Self { page, patterns: None, swatches: None, copied: Default::default() }
+    }
+}
+
 /// Bring document resources used by page art across before reassigning its node IDs.
-fn copy_page_resources(doc: &mut Document, page: &Document, nodes: &[&Node]) -> Result<(), String> {
+fn copy_page_resources(doc: &mut Document, resources: &mut PageResources<'_>, nodes: &[&Node]) -> Result<(), String> {
     fn collect(node: &Node, images: &mut BTreeSet<String>, patterns: &mut BTreeSet<String>, swatches: &mut BTreeSet<String>) {
         if let NodeKind::Image(im) = &node.kind {
             images.insert(im.key.clone());
@@ -1804,13 +1854,18 @@ fn copy_page_resources(doc: &mut Document, page: &Document, nodes: &[&Node]) -> 
     for node in nodes {
         collect(node, &mut images, &mut patterns, &mut swatches);
     }
-    let mut copied = BTreeSet::new();
+    let page = resources.page;
+    let [copied_images, copied_patterns, copied_swatches] = &mut resources.copied;
     while let Some(name) = patterns.pop_first() {
-        if !copied.insert(name.clone()) {
+        if !copied_patterns.insert(name.clone()) {
             continue;
         }
-        let Some(source) = page.pattern(&name) else { return Err(format!("page art is missing pattern {name}")) };
-        if let Some(existing) = doc.pattern(&name) {
+        let names = resources.patterns.get_or_insert_with(|| {
+            let held = doc.patterns.iter().enumerate().map(|(i, pattern)| (pattern.name.clone(), i));
+            ByName::new(page.patterns.iter().map(|pattern| (pattern.name.as_str(), pattern)), held)
+        });
+        let Some(source) = names.drawn.get(name.as_str()).copied() else { return Err(format!("page art is missing pattern {name}")) };
+        if let Some(existing) = names.held.get(&name).and_then(|&i| doc.patterns.get(i)) {
             if !same_pattern_art(existing, source) {
                 return Err(format!("page art conflicts with pattern {name}"));
             }
@@ -1824,21 +1879,40 @@ fn copy_page_resources(doc: &mut Document, page: &Document, nodes: &[&Node]) -> 
         }
     }
     for key in images {
+        if !copied_images.insert(key.clone()) {
+            continue;
+        }
         let Some(blob) = page.images.get(&key) else { return Err(format!("page art is missing image data for {key}")) };
         if doc.images.get(&key).is_some_and(|existing| existing.bytes != blob.bytes) {
             return Err(format!("page art conflicts with image data for {key}"));
         }
         doc.images.entry(key).or_insert_with(|| blob.clone());
     }
+    let mut added = vec![];
     for name in swatches {
-        let Some(source) = page.swatch(&name) else { return Err(format!("page art is missing swatch {name}")) };
-        if let Some(existing) = doc.swatch(&name) {
-            if existing != source {
-                return Err(format!("page art conflicts with swatch {name}"));
-            }
-        } else {
-            doc.swatches.push(source.clone());
+        if !copied_swatches.insert(name.clone()) {
+            continue;
         }
+        let names = resources.swatches.get_or_insert_with(|| {
+            let ungrouped = doc.swatches.iter().enumerate().map(|(i, w)| (w.name.clone(), (None, i)));
+            let grouped = doc.swatch_groups.iter().enumerate();
+            let grouped = grouped.flat_map(|(g, group)| group.swatches.iter().enumerate().map(move |(i, w)| (w.name.clone(), (Some(g), i))));
+            ByName::new(page.swatches_iter().map(|w| (w.name.as_str(), w)), ungrouped.chain(grouped))
+        });
+        let built_in = (name == REGISTRATION).then(registration);
+        let Some(source) = names.drawn.get(name.as_str()).copied().or(built_in) else { return Err(format!("page art is missing swatch {name}")) };
+        let existing = names.held.get(&name).and_then(|&(group, i)| match group {
+            Some(group) => doc.swatch_groups.get(group)?.swatches.get(i),
+            None => doc.swatches.get(i),
+        });
+        match existing.or(built_in) {
+            Some(existing) if existing != source => return Err(format!("page art conflicts with swatch {name}")),
+            Some(_) => {}
+            None => added.push(source.clone()),
+        }
+    }
+    if !added.is_empty() {
+        doc.swatches.extend(added);
     }
     Ok(())
 }
@@ -1974,6 +2048,7 @@ fn replace_unread(
     by_x.sort_by(|a, b| art[*a].bounds.x0.total_cmp(&art[*b].bounds.x0));
     let mut claimed = std::collections::BTreeMap::<usize, usize>::new();
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    let mut resources = PageResources::new(frame.page);
     for (id, kinds) in unread {
         let Some((bounds, name, visible, locked, editing)) =
             doc.node(*id).and_then(|n| n.visual_bounds().map(|b| (b, n.name.clone(), n.visible, n.locked, n.clone())))
@@ -2047,7 +2122,7 @@ fn replace_unread(
         if holds_threaded_frame(&editing, threaded_frames) {
             return Err("an unread object holds a frame of threaded type".into());
         }
-        copy_page_resources(doc, frame.page, &selected.iter().map(|&i| art[i].node.as_ref()).collect::<Vec<_>>())?;
+        copy_page_resources(doc, &mut resources, &selected.iter().map(|&i| art[i].node.as_ref()).collect::<Vec<_>>())?;
         let [mut found, over] = undrawn_in(doc, &editing, frame.non_printing);
         for &i in &selected {
             let mut copy = Node::clone(&art[i].node);
@@ -3999,7 +4074,123 @@ pub(super) fn prune_unseen(frame: &Frame<'_>, view: &mut PageView, doc: &mut Doc
 mod candidate_tests {
     use super::*;
 
+    use vectorcraft_color::{Color, Paint, SwatchGroup};
     use vectorcraft_doc::ImageObject;
+    use vectorcraft_doc::pattern::pattern_paint;
+    use vectorcraft_doc::swatches::swatch_scans;
+
+    /// Spot swatch `name` of gray `k`.
+    fn ink(name: &str, k: f32) -> Swatch {
+        Swatch { name: name.into(), paint: Paint::solid(Color::gray(k)), global: true, spot: true }
+    }
+
+    /// A square with id `id` painted with `paint`.
+    fn painted(id: u64, paint: Paint) -> Node {
+        let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        Node::path(NodeId(id), square, Appearance::basic(paint, Paint::None, 0.0))
+    }
+
+    /// The paint that links to swatch `w`.
+    fn linked(w: &Swatch) -> Paint {
+        Paint::Solid { color: w.paint.color().unwrap(), swatch: Some(w.name.clone()), tint: 1.0 }
+    }
+
+    /// The swatches and patterns that page art links to come with it once, those of a pattern's
+    /// tile included, and those the document has alike are its own.
+    #[test]
+    fn page_art_brings_the_swatches_and_patterns_the_document_lacks() {
+        let (red, blue, own) = (ink("Red", 0.1), ink("Blue", 0.2), ink("Own", 0.3));
+        let mut page = Document::new(100.0, 100.0);
+        page.swatches = vec![red.clone(), blue.clone(), own.clone()].into();
+        let dots = vectorcraft_doc::PatternDef::new("Dots", vec![Arc::new(painted(5, linked(&blue)))]);
+        page.patterns = vec![dots, vectorcraft_doc::PatternDef::new("Rows", vec![Arc::new(painted(6, pattern_paint("Dots")))])];
+        let mut doc = Document::new(100.0, 100.0);
+        doc.swatches = vec![own.clone()].into();
+        let art = [painted(1, linked(&red)), painted(2, linked(&own)), painted(3, pattern_paint("Rows"))];
+        let nodes: Vec<&Node> = art.iter().collect();
+        let mut resources = PageResources::new(&page);
+        copy_page_resources(&mut doc, &mut resources, &nodes).unwrap();
+        // The same art again finds everything there, also when the names are read again.
+        copy_page_resources(&mut doc, &mut resources, &nodes).unwrap();
+        copy_page_resources(&mut doc, &mut PageResources::new(&page), &nodes).unwrap();
+        assert_eq!(doc.swatches.to_vec(), [own, blue, red]);
+        assert_eq!(doc.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Rows", "Dots"]);
+
+        // Another color of the name, and a link to no swatch of the page.
+        doc.swatches = vec![ink("Red", 0.9)].into();
+        let mut copy = |nodes: &[&Node]| copy_page_resources(&mut doc, &mut PageResources::new(&page), nodes);
+        assert_eq!(copy(&nodes[..1]), Err("page art conflicts with swatch Red".into()));
+        assert_eq!(copy(&[&painted(4, linked(&ink("Lost", 0.5)))]), Err("page art is missing swatch Lost".into()));
+        assert_eq!(doc.swatches.to_vec(), [ink("Red", 0.9)]);
+    }
+
+    /// A swatch in a color group and the built-in Registration swatch are the document's own.
+    #[test]
+    fn page_art_finds_a_grouped_swatch_and_registration_in_the_document() {
+        let grouped = |k: f32| SwatchGroup { name: "Inks".into(), swatches: vec![ink("Other", 0.1), ink("Own", k)] };
+        let mut page = Document::new(100.0, 100.0);
+        page.swatches = vec![ink("Own", 0.3)].into();
+        let art = [painted(1, linked(&ink("Own", 0.3))), painted(2, linked(registration()))];
+        let nodes: Vec<&Node> = art.iter().collect();
+        for (k, copied) in [(0.3, Ok(())), (0.9, Err("page art conflicts with swatch Own".to_string()))] {
+            let mut doc = Document::new(100.0, 100.0);
+            doc.swatches = vec![].into();
+            doc.swatch_groups = vec![grouped(k)].into();
+            assert_eq!(copy_page_resources(&mut doc, &mut PageResources::new(&page), &nodes), copied);
+            assert!(doc.swatches.is_empty());
+        }
+    }
+
+    /// Unread objects that each take page art with its own swatch and pattern have the names on the
+    /// page and in the document read once between them.
+    #[test]
+    fn the_resources_for_many_unread_objects_are_read_once() {
+        const OBJECTS: usize = 30;
+        let square = |i: usize, from: f64, to: f64| {
+            let x = i as f64 * 20.0;
+            craft_geom::shapes::rectangle(Rect::new(x + from, from, x + to, to))
+        };
+        let width = OBJECTS as f64 * 20.0;
+        let (mut doc, mut page) = (Document::new(width, 20.0), Document::new(width, 20.0));
+        page.swatches = (0..OBJECTS).map(|i| ink(&format!("Ink {i}"), 0.5)).collect::<Vec<_>>().into();
+        let tile = painted(1, Paint::solid(Color::BLACK));
+        page.patterns = (0..OBJECTS).map(|i| PatternDef::new(&format!("Dots {i}"), vec![Arc::new(tile.clone())])).collect();
+        let mut unread = vec![];
+        for i in 0..OBJECTS {
+            let object = Node::path(doc.alloc_id(), square(i, 2.0, 18.0), Appearance::default());
+            unread.push((object.id, vec!["placed files".to_string()]));
+            doc.insert(Some(doc.layers[0].id), i, object).unwrap();
+            let paints = [linked(&page.swatches[i]), pattern_paint(&format!("Dots {i}"))];
+            for (at, paint) in paints.into_iter().enumerate() {
+                let from = 4.0 + at as f64 * 6.0;
+                let art = Node::path(page.alloc_id(), square(i, from, from + 4.0), Appearance::basic(paint, Paint::None, 0.0));
+                page.insert(Some(page.layers[0].id), i * 2 + at, art).unwrap();
+            }
+        }
+        let had = (doc.swatches.len(), doc.patterns.len());
+        let names = |d: &Document| d.swatches_iter().count() + d.patterns.len();
+        let once = names(&doc) + names(&page);
+
+        let frame = Frame::alone(&page, Rect::new(0.0, 0.0, width, 20.0));
+        let before = RESOURCES_READ.with(std::cell::Cell::get);
+        replace_unread(&mut doc, &frame, &unread, &[], &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
+        assert_eq!(RESOURCES_READ.with(std::cell::Cell::get) - before, once);
+        assert_eq!((doc.swatches.len(), doc.patterns.len()), (had.0 + OBJECTS, had.1 + OBJECTS));
+    }
+
+    #[test]
+    fn the_swatches_of_page_art_are_found_without_a_search_for_each() {
+        const INKS: usize = 200;
+        let mut page = Document::new(100.0, 100.0);
+        page.swatches = (0..INKS).map(|i| ink(&format!("Ink {i}"), 0.5)).collect::<Vec<_>>().into();
+        let art: Vec<Node> = page.swatches.iter().map(|w| painted(1, linked(w))).collect();
+        let mut doc = Document::new(100.0, 100.0);
+        let had = doc.swatches.len();
+        let before = swatch_scans();
+        copy_page_resources(&mut doc, &mut PageResources::new(&page), &art.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(swatch_scans() - before, 0);
+        assert_eq!(doc.swatches.len(), had + INKS);
+    }
 
     /// Type is compared with its drawn look only where its slot became one text object and nothing
     /// else: not two, not one beside other art, and not one in a group.

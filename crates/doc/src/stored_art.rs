@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::limits::MAX_NEXT_ID;
-use super::{Document, Node, NodeId, OpacityMask};
+use super::{Document, Node, NodeId, OpacityMask, VariantLookup};
 
 /// The art a stored object belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -465,7 +465,8 @@ impl Document {
             return Some((StoredPlace { root: StoredRoot::Layer(*first), mask_of: None }, rest.iter().map(|i| Step::Child(*i)).collect()));
         }
         // Not in the layer tree: in mask art (in the layers too) or in a definition's art.
-        for (root, r) in self.stored_roots().filter(|(_, r)| !self.is_variant_art(*r)) {
+        let variants = VariantLookup::default();
+        for (root, r) in self.stored_roots().filter(|(_, r)| !variants.is_variant_art(self, *r)) {
             let (mut steps, mut mask_of) = (vec![], None);
             if find(root, id, &mut steps, &mut mask_of) {
                 return Some((StoredPlace { root: r, mask_of }, steps));
