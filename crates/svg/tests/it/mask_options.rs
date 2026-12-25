@@ -10,7 +10,7 @@ use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Document, Effect, Guide, ImageBlob, ImageObject, Knockout, LayerColor, Node, NodeId, NodeKind,
-    OpacityMask, StrokeAlign, Symbol, TextKind, TextObject,
+    OpacityMask, PatternDef, StrokeAlign, Symbol, TextKind, TextObject,
 };
 use vectorcraft_svg::{ExportOptions, ObjectIds, Profile, Styling, editing, export, export_full, export_with_report, import_with_report};
 use vectorcraft_testkit::raster::{Image, render_artboard};
@@ -106,6 +106,36 @@ fn masks_nested_through_painted_clipping_paths_are_written_once_each() {
             assert_eq!(s.matches("<mask ").count(), levels, "{what}, {levels} levels: {s}");
             assert_eq!(s.matches("mask=\"url(").count(), parts * levels, "{what}, {levels} levels: {s}");
         }
+    }
+}
+
+/// The tiles of a pattern that paints a clipping path have a `<mask>` of their own for the mask of
+/// that path: the region of the shared one covers the path's parts, not the art of the tiles.
+#[test]
+fn a_tile_does_not_use_the_mask_shared_by_the_clipping_path_it_paints() {
+    let mut d = Document::new(200.0, 200.0);
+    let white = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+    let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), white.clone());
+    let mask = OpacityMask::new(art, true);
+    let tile = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 190.0, 190.0)), red);
+    // The tile lies at the origin, so its art is written in the same space as the clipping path.
+    d.patterns.push(PatternDef::new("Masked", vec![tile.with_mask(Some(Box::new(mask.clone()))).into()]));
+    let paint = Paint::Pattern { pattern: "Masked".into(), xf: Affine::IDENTITY };
+    let painted = Appearance::basic(paint, Paint::solid(Color::BLACK), 10.0);
+    let clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), painted).with_mask(Some(Box::new(mask)));
+    let content = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), white);
+    let mut group = Node::group(d.alloc_id(), vec![clip.into(), content.into()]);
+    group.set_clips(true);
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, group).unwrap();
+    let s = export(&d, &ExportOptions::default());
+    let xml = roxmltree::Document::parse_with_options(&s, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
+    let (in_tiles, around): (Vec<_>, Vec<_>) =
+        xml.descendants().filter(|n| n.has_attribute("mask")).partition(|n| n.ancestors().any(|a| a.has_tag_name("pattern")));
+    assert!(!in_tiles.is_empty() && around.len() == 2, "{s}");
+    for tile in in_tiles {
+        assert!(around.iter().all(|n| n.attribute("mask") != tile.attribute("mask")), "{s}");
     }
 }
 

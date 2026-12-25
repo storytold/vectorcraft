@@ -2735,11 +2735,23 @@ const BLEND_MODES: [(&str, BlendMode); 16] = [
     ("SOFTLIGHT", BlendMode::SoftLight),
 ];
 
+/// `mode` as the `BlendModes` value a script reads.
+fn blend_mode_value(mode: BlendMode) -> Data {
+    let name = BLEND_MODES.iter().find(|(_, m)| *m == mode).map_or("NORMAL", |(name, _)| name);
+    text(format!("BlendModes.{name}"))
+}
+
+/// The blend mode a `BlendModes` value names, given to a `blendingMode` property.
+fn blend_mode_of(d: &Data) -> std::result::Result<BlendMode, HostError> {
+    let mode = match d {
+        Data::String(s) => s.strip_prefix("BlendModes.").and_then(|m| BLEND_MODES.iter().find(|(name, _)| *name == m)).map(|(_, mode)| *mode),
+        _ => None,
+    };
+    mode.ok_or_else(|| HostError::Type("blendingMode needs a BlendModes value".into()))
+}
+
 fn item_blending_mode(h: &Host, a: &[Data]) -> Answer {
-    read_item(h, a, |_, n| {
-        let name = BLEND_MODES.iter().find(|(_, m)| *m == n.blend).map_or("NORMAL", |(name, _)| name);
-        Ok(text(format!("BlendModes.{name}")))
-    })
+    read_item(h, a, |_, n| Ok(blend_mode_value(n.blend)))
 }
 
 /// `blendingMode = BlendModes.<MODE>`: the object's own blend mode, as `object.setProps` sets it.
@@ -2747,11 +2759,7 @@ fn item_blending_mode(h: &Host, a: &[Data]) -> Answer {
 /// would still replace the blend mode a graph keeps for the item's series or kind.
 fn item_set_blending_mode(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
-    let mode = match arg(a, 1) {
-        Data::String(s) => s.strip_prefix("BlendModes.").and_then(|m| BLEND_MODES.iter().find(|(name, _)| *name == m)).map(|(_, mode)| *mode),
-        _ => None,
-    };
-    let mode = mode.ok_or_else(|| HostError::Type("blendingMode needs a BlendModes value".into()))?;
+    let mode = blend_mode_of(arg(a, 1))?;
     let (same, keeps_other) = with_doc(h, item.doc, |_, st| {
         let d = &st.doc;
         let same = d.node(item.id).is_some_and(|n| n.blend == mode);
