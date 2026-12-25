@@ -422,6 +422,12 @@ impl WarpNet {
         Point::new(coord(p.x, u * self.w), coord(p.y, v * self.h))
     }
 
+    /// The 4×4 control points of the patch, row by row from the top. They are not all finite when
+    /// the patch does not fit in finite numbers.
+    pub(super) fn control_points(&self) -> [[Point; 4]; 4] {
+        self.net.map(|row| row.map(|q| Point::new(q.x * self.scale, q.y * self.scale)))
+    }
+
     /// [`Self::at`] divided by the net's scale.
     fn at_scaled(&self, u: f64, v: f64) -> Point {
         let bern = |t: f64| {
