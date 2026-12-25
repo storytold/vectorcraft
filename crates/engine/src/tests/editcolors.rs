@@ -1188,7 +1188,7 @@ where
 
 /// Recolor Artwork gives the pixels of a 32-bit CMYK image that embeds a profile the color asked
 /// for, as the image shows: through its own profile, or through the document's when its own is off.
-/// The other pixels keep the color they showed.
+/// The profiles use different inks for the requested color. The other pixel keeps its color.
 #[test]
 fn recoloring_a_deep_cmyk_image_shows_the_color_asked_for() {
     use tiff::encoder::colortype::CMYK32;
@@ -1199,7 +1199,8 @@ fn recoloring_a_deep_cmyk_image_shows_the_color_asked_for() {
     let ink = 0xCCCC_CCCCu32;
     let file = tagged::<CMYK32>(&[ink, 0, 0, 0, 0, 0, ink, 0], &icc);
     let asked = [150u8, 120, 100];
-    for embedded in [true, false] {
+    let mut first_inks = [[0u8; 4]; 2];
+    for (embedded, inks) in [true, false].into_iter().zip(&mut first_inks) {
         let mut s = session();
         let id = place_blob(&mut s, file.clone());
         s.edit("Use Embedded Profile", |d, _| {
@@ -1208,24 +1209,26 @@ fn recoloring_a_deep_cmyk_image_shows_the_color_asked_for() {
         })
         .unwrap();
         // The two pixels of the image as it shows with its own profile, or without.
-        let shown = |s: &Session, own: bool| -> [[u8; 3]; 2] {
+        let shown = |s: &Session| -> [[u8; 3]; 2] {
             let d = &s.doc().unwrap().doc;
             let blob = &d.images[&image_key(s, id)];
-            let (_, _, px) = cms::with_active(crate::cmd::colormgmt::doc_cms(d), || vectorcraft_render::cmyk_rgba(blob, own)).expect("a CMYK image");
+            let (_, _, px) =
+                cms::with_active(crate::cmd::colormgmt::doc_cms(d), || vectorcraft_render::cmyk_rgba(blob, embedded)).expect("a CMYK image");
             [[px[0], px[1], px[2]], [px[4], px[5], px[6]]]
         };
-        let before = shown(&s, embedded);
+        let before = shown(&s);
         s.execute("recolor.apply", &json!({"map": {"cmyk 80 0 0 0": "#967864"}, "method": "exact", "model": "keep"})).unwrap();
-        let after = shown(&s, embedded);
+        let after = shown(&s);
         let off = |px: [u8; 3]| px.iter().zip(asked).map(|(a, b)| a.abs_diff(b)).max().unwrap();
         assert!(off(after[0]) <= 10, "own profile {embedded}: {:?}, not {asked:?}", after[0]);
-        let other = shown(&s, !embedded)[0];
-        assert!(off(other) > off(after[0]), "own profile {embedded}: the other profile shows the inks as {other:?}");
         assert_eq!(after[1], before[1], "own profile {embedded}: the yellow stays");
         let d = &s.doc().unwrap().doc;
         assert_eq!(d.node(id).unwrap().extras().embedded_profile, embedded);
-        assert!(d.images[&image_key(&s, id)].cmyk_icc_profile().as_deref() == Some(&*icc), "own profile {embedded}: the profile it embeds");
+        let blob = &d.images[&image_key(&s, id)];
+        assert!(blob.cmyk_icc_profile().as_deref() == Some(&*icc), "own profile {embedded}: the profile it embeds");
+        inks.copy_from_slice(&blob.cmyk().unwrap().data[..4]);
     }
+    assert_ne!(first_inks[0], first_inks[1], "the profiles use different inks for the same color");
 }
 
 /// Convert to CMY takes the black out of a CMYK image of 16-bit or 32-bit samples, also black too

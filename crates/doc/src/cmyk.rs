@@ -1407,7 +1407,8 @@ impl ImageBlob {
             Ok(tiff::ColorType::CMYKA(8 | 16)) => {}
             Err(_) if d.find_tag_unsigned::<u16>(tiff::tags::Tag::PhotometricInterpretation).ok().flatten() == Some(5) => {
                 let extras = extra_samples(&mut d);
-                if named_extra_alpha(&extras).is_none() || !has_legacy_cmyk_samples(&mut d, &extras) {
+                let depths = d.find_tag_unsigned_vec::<u8>(tiff::tags::Tag::BitsPerSample).ok().flatten()?;
+                if !matches!(depths.first(), Some(8 | 16)) || named_extra_alpha(&extras).is_none() || !has_legacy_cmyk_samples(&mut d, &extras) {
                     return None;
                 }
             }
@@ -3462,7 +3463,9 @@ mod tests {
             assert_eq!(b.cmyk().map(|i| i.data), Some(vec![255, 0, 0, 0]), "{what}");
             let grid = b.grid_cmyk_samples(1, 1).unwrap().unwrap();
             assert_eq!(grid[0].0, [1.0, 0.0, 32.0 / 65_535.0, 0.0], "{what}: the faint ink");
+            CMYK_TIFF_PIXELS_STARTED.with(|count| count.set(0));
             assert_eq!(with_image_room(7, || b.try_cmyk()), Err(TooLarge), "{what}: eight bytes of samples");
+            assert_eq!(CMYK_TIFF_PIXELS_STARTED.with(std::cell::Cell::get), 0, "{what}: refused before decoding pixels");
         }
     }
 
@@ -3522,6 +3525,7 @@ mod tests {
         let files = [
             ("float", tagged_extras_tiff::<CMYK32Float>(&[], &[1.0, 0.0, 0.0, 0.0], Some(&icc))),
             ("alpha", tagged_extras_tiff::<Cmyk6x32>(&[0, 2], &[u32::MAX, 0, 0, 0, 9, u32::MAX], Some(&icc))),
+            ("alpha with an unknown color type", tagged_extras_tiff::<Cmyk7x32>(&[2], &[u32::MAX, 0, 0, 0, u32::MAX, 9, 9], Some(&icc))),
             ("fifth sample", tagged_extras_tiff::<Cmyk5x32>(&[], &[u32::MAX, 0, 0, 0, u32::MAX], Some(&icc))),
             ("planes", tiff_file(false, &planes, &[255; 24])),
             ("byte photometric tag", tiff_file(false, &byte_photometric, &[255; 20])),
