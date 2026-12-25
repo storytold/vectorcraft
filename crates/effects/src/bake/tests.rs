@@ -3863,7 +3863,7 @@ fn a_groups_own_paint_counts_towards_the_anchors_written() {
     let mut group = Node::group(NodeId(70), vec![square(71), square(72)]);
     let written = |n: &Node| crate::written_anchors(&doc_with(n.clone()), n, &HashSet::new(), usize::MAX);
     assert_eq!(written(&group), 8);
-    group.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0);
+    group.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0).into();
     assert_eq!(written(&group), 24);
     for item in &mut group.appearance.items {
         if let AppearanceItem::Stroke(s) = item {
