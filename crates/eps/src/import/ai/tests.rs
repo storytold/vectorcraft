@@ -12554,6 +12554,9 @@ fn a_group_with_its_own_fill_keeps_its_look_over_a_member_without_its_own_outlin
     };
     // An image with samples that nothing ends.
     let open_image = "%AI5_File:\n%AI5_BeginRaster\n[ 1 0 0 1 2 2 ] 0 0 1 1 1 1 8 3 0 0 0 0 XI\n%FF0000\n";
+    // A compound path whose hidden member is filled with a pattern the file doesn't have.
+    let hidden_pattern =
+        format!("*u\n1 Xw\n(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}f\n0 Xw\n{}*U\n", rect_path(40.0, 0.0, 50.0, 10.0), square(20.0));
     // The file's data stays in comment lines, which start with one `%`.
     let hide =
         |own: &str| own.lines().map(|l| if l.starts_with('%') && own == placed { format!("{l}\n") } else { hidden_once(l) }).collect::<String>();
@@ -12581,6 +12584,8 @@ fn a_group_with_its_own_fill_keeps_its_look_over_a_member_without_its_own_outlin
         ("one whose mask has an instance that isn't read", ends_hidden() + &mask(0, &instance("Absent", at)), false),
         ("one whose mask has an image that isn't read", ends_hidden() + &mask(0, &image), false),
         ("one whose mask has an image that nothing ends", ends_hidden() + &mask(0, open_image), false),
+        // A compound path shows all its members.
+        ("one whose mask has a compound path with a hidden member's pattern", group(square(20.0)) + &mask(0, &hidden_pattern), false),
         ("one whose mask is disabled", group(square(20.0)) + &mask(1, &instance("Absent", at)), true),
         ("one whose mask has an object that kept its drawn look", group(square(20.0)) + &mask(0, &styled), true),
         ("one whose mask has a hidden group with such an image", group(square(20.0)) + &mask(0, &format!("1 Xw\nu\n0 Xw\n{image}U\n0 Xw\n")), true),

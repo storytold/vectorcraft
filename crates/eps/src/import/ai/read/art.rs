@@ -617,6 +617,7 @@ impl<'a> Reader<'a> {
             self.unsupported.insert("pattern fills".into());
         } else if unread && ((hidden && !self.in_mask()) || gs.hidden || !self.shown()) {
             self.hidden_unread.insert("pattern fills".into());
+            self.leave_out_if(!gs.hidden);
         } else if unread && self.in_mask() {
             self.unreadable("pattern fills", false);
         } else if unread {
