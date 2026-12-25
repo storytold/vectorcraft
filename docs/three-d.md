@@ -78,8 +78,8 @@ pages describe it.
   off, no light casts a shadow. Low takes one sample a pixel, Medium 2 × 2 and High 3 × 3 (VectorCraft's own
   values), at the effect's `resolution` or, without one, at Document Raster Effects Settings › Resolution. While a
   3D and Materials panel control is dragged and its preview differs from the document the drag began from, the canvas
-  draws the Rendered 3D effects of that document at Low quality (one sample a pixel and draft shadow maps). A pattern nested too deeply to draw again during the
-  drag, with no Low-quality tile kept, shows its tile kept at the effect's own quality when one is kept. A placed
+  draws the Rendered 3D effects of that document at Low quality (one sample a pixel and draft shadow maps). A pattern
+  nested more than four deep shows one color instead of its tiles, so no 3D effect in it is drawn. A placed
   file kept only as its saved preview that cannot be read, or that is nested too deeply to draw, shows that preview,
   which keeps the 3D at the quality it was saved with. Before the
   value changes, and after it returns to its starting value, the canvas draws each effect's own quality. From the frame after the drag ends, by release, Escape or the control
@@ -225,7 +225,7 @@ a pattern: its texture is that paint as it lies on the art before the 3D effect,
 point of the art it is made from ([3D assets in mcp.md](mcp.md#3d-assets)). The side of an Extrude & Bevel or a Revolve
 that shows graphics has one color under them instead of the gradient or pattern. Some paints are exported in one color
 wherever they lie, such as a contour gradient or a gradient along or across a stroke; mcp.md lists them all. On the canvas, a gradient that was not placed
-by hand is fitted to each face instead. The files do not write the parts. A
+by hand, nor turned, mirrored or unevenly scaled by a Transform effect before the 3D effect, is fitted to each face instead. The files do not write the parts. A
 mesh whose lists do not match, or that holds a value that is not a number, stops the export with an error before any
 file is written.
 

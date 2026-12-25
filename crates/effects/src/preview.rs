@@ -68,11 +68,12 @@ use crate::raster::drawn_rasterize;
 use crate::reshape::{geometry_effects, leaf_geometry};
 use crate::stroke;
 use crate::{
-    GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_carrying, apply_geometry_with, copies_carry_raster,
-    crop_marks_art, evaluate_container, expanded_live_group, expanded_live_group_charged, has_adjustment, has_container_appearance,
-    has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster, has_item_geometry, has_pathfinder, has_revolve, has_solid,
-    has_transform_art, is_pathfinder, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints, placed_image_group,
-    raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in, stage_maps, staged_effects, without_clipped_raster,
+    GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_carrying, apply_geometry_with, art_stage_maps,
+    copies_carry_raster, crop_marks_art, evaluate_container, expanded_live_group, expanded_live_group_charged, finish_solids, has_adjustment,
+    has_container_appearance, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster, has_item_geometry, has_pathfinder,
+    has_revolve, has_solid, has_transform_art, is_pathfinder, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints,
+    placed_image_group, raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in, solids_may_carry_raster,
+    stage_maps, staged_effects, without_clipped_raster,
 };
 
 /// Most symbol instances in one object whose art [`Drawn`] measures with geometry or 3D effects
@@ -559,10 +560,19 @@ fn has_proportional_effect(n: &Node) -> bool {
 /// Most copies of one container whose solids [`Drawn`] keeps while it measures an object.
 const MAX_KEPT_SOLIDS: usize = 1024;
 
-/// Container `of` with its [`Drawn::projected_art`]: `None` when its 3D effect builds nothing.
+/// Object `of` with its [`Drawn::projected_art`]: `None` when its 3D effect builds nothing.
 struct KeptSolids {
     of: Node,
-    art: Option<Node>,
+    art: Option<Projected>,
+}
+
+/// What [`Drawn::projected_art`] gives.
+#[derive(Clone)]
+struct Projected {
+    art: Node,
+    /// The effects drawn around `art` when its copies carry the object's raster effects
+    /// ([`crate::finish_solids`]); `None` when the object's own are.
+    around: Option<Vec<Effect>>,
 }
 
 /// Whether `n` is a group, layer or Intertwine group, whose own 3D effect draws its members as solids.
@@ -1084,9 +1094,9 @@ impl InstanceCount {
     const FULL: Self = Self { left: MAX_INSTANCES, paid: 0, counted: 0 };
 }
 
-/// A path whose Rasterize image Transform effects place ([`Drawn::raster_stage`]).
+/// An object whose Rasterize image Transform effects place ([`Drawn::raster_stage`]).
 struct RasterStage {
-    /// The path without those Transform effects: what the image is made of.
+    /// The object without those Transform effects: what the image is made of.
     node: Arc<Node>,
     /// The places of the image.
     maps: Vec<Affine>,
@@ -1210,17 +1220,18 @@ impl<'s, 'd> Drawn<'s, 'd> {
     }
 
     /// The art that a 3D effect of `n` builds ([`Self::projects`]), after the geometry effects listed
-    /// after it. While an object is measured, the art of each container ([`holds_members`]) in it is
+    /// after it. While an object is measured, the art of each container ([`holds_members`]) in it and
+    /// of each object whose solids may carry its raster effects ([`solids_may_carry_raster`]) is
     /// built once, and that of each of its copies, up to [`MAX_KEPT_SOLIDS`] of them.
-    fn projected_art(&self, n: &Node) -> Option<Node> {
+    fn projected_art(&self, n: &Node) -> Option<Projected> {
         if !self.projects(n) {
             return None;
         }
-        if !holds_members(n) {
+        if !holds_members(n) && !solids_may_carry_raster(n) {
             return self.build_projected_art(n);
         }
-        if let Some(kept) = self.solids.borrow().get(&n.id).and_then(|kept| kept.iter().find(|kept| kept.of == *n)) {
-            return kept.art.clone();
+        if let Some(art) = self.kept_projected_art(n) {
+            return art;
         }
         let art = self.build_projected_art(n);
         let mut solids = self.solids.borrow_mut();
@@ -1231,25 +1242,48 @@ impl<'s, 'd> Drawn<'s, 'd> {
         art
     }
 
+    /// The [`Self::projected_art`] kept for `n`, `Some(None)` when its 3D effect builds nothing.
+    fn kept_projected_art(&self, n: &Node) -> Option<Option<Projected>> {
+        self.solids.borrow().get(&n.id)?.iter().find(|kept| kept.of == *n).map(|kept| kept.art.clone())
+    }
+
     /// See [`Self::projected_art`].
-    fn build_projected_art(&self, n: &Node) -> Option<Node> {
+    fn build_projected_art(&self, n: &Node) -> Option<Projected> {
         #[cfg(test)]
         SOLIDS_BUILT.set(SOLIDS_BUILT.get() + 1);
         let doc = Some(self.symbols.document());
         let art = revolve_art_in(doc, n).or_else(|| solid_art_in(doc, n))?;
+        if copies_carry_raster(&art) {
+            let (art, around) = finish_solids(doc, art);
+            return Some(Projected { art, around });
+        }
         // The builders retain later geometry on the projected group. Measure it after that
         // geometry too; item-level effects are handled by the ordinary member traversal.
-        Some(self.own_art(&art).map_or(art, |(art, _)| art))
+        Some(Projected { art: self.own_art(&art).map_or(art, |(art, _)| art), around: None })
     }
 
-    /// The [`Self::projected_art`] of a group, layer or Intertwine group as it is drawn before the
-    /// object's own raster stack. `None` for any other object and when the effect builds nothing.
-    fn solids_of(&self, n: &Node) -> Option<Node> {
-        let mut art = holds_members(n).then(|| self.projected_art(n)).flatten()?;
+    /// The [`Self::projected_art`] of a group, layer or Intertwine group, and of any object whose
+    /// copies carry its raster effects, as it is drawn before the raster effects around it, and those
+    /// raster effects: the object's own, on whichever side of the 3D effect they are listed, or those
+    /// that the copies leave. `None` for any other object and when the effect builds nothing.
+    fn solids_of(&self, n: &Node) -> Option<(Node, Vec<RasterFx>)> {
+        if !holds_members(n) {
+            if !self.projects(n) || !solids_may_carry_raster(n) {
+                return None;
+            }
+            // An instance counts toward [`MAX_INSTANCES`] when its art is built.
+            if matches!(n.kind, NodeKind::SymbolInstance { .. }) && self.kept_projected_art(n).is_none() {
+                self.charge_instance()?;
+            }
+        }
+        let Projected { mut art, around } = self.projected_art(n)?;
+        if around.is_none() && !holds_members(n) {
+            return None;
+        }
         art.appearance.effects.clear();
         art.visible = true;
         art.opacity = 1.0;
-        Some(art)
+        Some((art, raster_effects_of(around.as_ref().unwrap_or(&n.appearance.effects), n.id.0)))
     }
 
     /// Sets the counts of instances, objects and work left back to [`MAX_INSTANCES`],
@@ -1508,14 +1542,22 @@ impl<'s, 'd> Drawn<'s, 'd> {
             return self.paint(&art, a, &mut || measure(&art), &measure, whole);
         }
         if (whole || self.has_raster_reach(n))
-            && let Some(solids) = self.solids_of(n)
+            && let Some((solids, around)) = self.solids_of(n)
         {
-            return self.paint_solids(n, &solids, a, whole);
+            return self.paint_solids(n, &solids, &around, a, whole);
         }
         // Raster effects after the Transform effects that place a Rasterize image paint around it.
-        if leaf && let Some(group) = self.placed_group(n) {
+        let art = matches!(n.kind, NodeKind::Text(_) | NodeKind::Image(_));
+        if (leaf || art)
+            && let Some(group) = self.placed_group(n)
+        {
             let measure = |c: &Node| self.bounds_in(c, a);
             return self.placing(&group, || self.paint(&group, a, &mut || measure(&group), &measure, true));
+        }
+        // The image is of the art before those Transform effects, which make no copies of the fills and
+        // strokes of an image.
+        if art && let Some(placed) = self.staged_paint(n, a) {
+            return Painted { bounds: placed, raster: true };
         }
         // A path without paint of its own has only what an effect such as a Rasterize on white paints.
         if leaf && !n.appearance.items.iter().any(paints) && !needs_extent(&raster_effects_of(&n.appearance.effects, n.id.0)) {
@@ -1569,17 +1611,16 @@ impl<'s, 'd> Drawn<'s, 'd> {
         Painted { bounds: spread_stack(fx, base, clip, a, self.symbols.document().raster_ppi()).reach(), raster: true }
     }
 
-    /// [`Self::paint`] of `n`, which a 3D effect draws as `solids` ([`Self::solids_of`]). `n`'s own
-    /// raster effects paint around the solids, whichever side of the 3D effect they are listed on. The
-    /// raster effects of its members and those of its own fills and strokes are not drawn.
-    fn paint_solids(&self, n: &Node, solids: &Node, a: Affine, whole: bool) -> Painted {
-        let own = raster_effects_of(&n.appearance.effects, n.id.0);
+    /// [`Self::paint`] of `n`, which a 3D effect draws as `solids`, with the raster effects `around`
+    /// painting around them ([`Self::solids_of`]). The raster effects of its members and those of its
+    /// own fills and strokes are not drawn.
+    fn paint_solids(&self, n: &Node, solids: &Node, around: &[RasterFx], a: Affine, whole: bool) -> Painted {
         let paint = |a: Affine, whole: bool| {
             let measure = |c: &Node| self.bounds_in(c, a);
             self.paint(solids, a, &mut || measure(solids), &measure, whole)
         };
-        let content = paint(a, whole || !own.is_empty());
-        self.paint_around(n, a, &own, content, || paint(Affine::IDENTITY, true).bounds)
+        let content = paint(a, whole || !around.is_empty());
+        self.paint_around(n, a, around, content, || paint(Affine::IDENTITY, true).bounds)
     }
 
     /// [`Self::paint`] before the object's own raster stack: its members, and its fills and strokes
@@ -2148,7 +2189,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if let Some(art) = self.measure_symbol_art(n, Affine::IDENTITY, SymbolPass::Extent) {
             return art.bounds;
         }
-        if let Some(solids) = self.solids_of(n) {
+        if let Some((solids, _)) = self.solids_of(n) {
             return self.raster_extent(&solids);
         }
         let evaluated = (reshapes(n) || has_own_paint(n)).then(|| evaluate_container(Some(self.symbols.document()), n)).flatten();
@@ -2248,6 +2289,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
         {
             return Some(b);
         }
+        if let Some((solids, around)) = self.solids_of(n) {
+            return Some(self.grown_extent(self.raster_extent(&solids)?, &around));
+        }
         // The copies of a group or layer that carry its raster effects are measured with them.
         let ran = self.ran(n);
         let own = if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
@@ -2342,7 +2386,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         crate::clip_outline(art.as_deref().unwrap_or(n)).map(|(g, _)| g)
     }
 
-    /// The contours, for measuring, of what raster effects on `n`, a path or compound path, clip to
+    /// The contours, for measuring, of what raster effects on `n`, a path, type or an image, clip to
     /// when a Rasterize effect drew it as an image ([`Self::image_places`]). Places that overlap can
     /// cancel each other out in it, which leaves its bounds as they are.
     fn image_outline(&self, n: &Node) -> Option<BezPath> {
@@ -2350,8 +2394,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
         Some(crate::outline_in_places(&outline, &maps))
     }
 
-    /// The outline, with its fill rule, of the image that a Rasterize effect made of `n`, a path or
-    /// compound path, and the places it is drawn in: the box of an image on white, else the outline
+    /// The outline, with its fill rule, of the image that a Rasterize effect made of `n`, a path,
+    /// type or an image, and the places it is drawn in: the box of an image on white, else the outline
     /// of the art in the image, in every place the Transform effects after it put the image. `None`
     /// when no Rasterize effect on white is listed and no Transform effect moves the image.
     fn image_places(&self, n: &Node) -> Option<((BezPath, FillRule), Vec<Affine>)> {
@@ -2359,14 +2403,21 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let white = |n: &Node| {
             // The raster effects in the image follow only the Transform effects that ran.
             let ran = self.ran(n);
-            let effects = &ran.as_deref().unwrap_or(n).appearance.effects;
+            let own = &ran.as_deref().unwrap_or(n).appearance.effects;
+            // The copies of a 3D effect's solids that carry raster effects are in the image with them.
+            let around = if solids_may_carry_raster(n) { self.projected_art(n).and_then(|p| p.around) } else { None };
+            let effects = around.as_ref().unwrap_or(own);
             crate::white_image_outline(effects, self.raster_extent(n), ppi, n.id.0).map(|outline| (outline, vec![Affine::IDENTITY]))
         };
         if let Some(group) = self.placed_group(n) {
             return white(&group).or_else(|| self.image_places(group.children()?.first()?));
         }
         if let Some(RasterStage { node, maps }) = self.raster_stage(n).as_deref() {
-            let (outline, inner) = self.image_places(node).or_else(|| Some((crate::clip_outline(node)?, vec![Affine::IDENTITY])))?;
+            let outline = || match leaf_geometry(node) {
+                Some(_) => crate::clip_outline(node),
+                None => crate::clip_outline(self.art_of(node).as_deref().unwrap_or(node)),
+            };
+            let (outline, inner) = self.image_places(node).or_else(|| Some((outline()?, vec![Affine::IDENTITY])))?;
             return Some((outline, crate::nested_places(maps, &inner)));
         }
         white(n)
@@ -2388,11 +2439,11 @@ impl<'s, 'd> Drawn<'s, 'd> {
         Some(self.placing(node, || maps.iter().filter_map(place).reduce(|x, y| x.union(y))))
     }
 
-    /// A path whose own Rasterize effect is followed by Transform effects that move or copy its
-    /// image ([`rasterize_stage`]), with those Transform effects hidden, and the maps that place the
-    /// image. `None` for any other object, and for one the renderer draws through other art (with a
-    /// 3D effect, Crop Marks, Vector Halftone or a color adjustment), which makes one image of that
-    /// art after its Transform effects.
+    /// A path, type or an image whose own Rasterize effect is followed by Transform effects that move
+    /// or copy its image ([`rasterize_stage`]), with those Transform effects hidden, and the maps that
+    /// place the image. `None` for any other object, and for one the renderer draws through other art
+    /// (with a 3D effect, Crop Marks, Vector Halftone or a color adjustment), which makes one image of
+    /// that art after its Transform effects.
     fn raster_stage(&self, n: &Node) -> Option<Rc<RasterStage>> {
         self.once(n, |p| &p.stage, || self.make_raster_stage(n).map(Rc::new))
     }
@@ -2414,10 +2465,15 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if has_transform_art(&stage) && self.placed_group(&stage).is_none() {
             return None;
         }
-        let (path, _) = leaf_geometry(&stage)?;
-        let ctx = GeomContext { doc: Some(self.symbols.document()), ..GeomContext::of(&stage) };
-        let geometry = |fx: &[vectorcraft_doc::Effect]| apply_geometry_carrying(fx, &path, path.bounds().unwrap_or_default(), &ctx);
-        let mut maps = stage_maps(&n.appearance.effects, &at, &geometry, n.id.0)?;
+        let doc = Some(self.symbols.document());
+        let mut maps = match leaf_geometry(&stage) {
+            Some((path, _)) => {
+                let ctx = GeomContext { doc, ..GeomContext::of(&stage) };
+                let geometry = |fx: &[vectorcraft_doc::Effect]| apply_geometry_carrying(fx, &path, path.bounds().unwrap_or_default(), &ctx);
+                stage_maps(&n.appearance.effects, &at, &geometry, n.id.0)?
+            }
+            None => art_stage_maps(doc, &stage, &n.appearance.effects, &at)?,
+        };
         maps.retain(|m| m.determinant().is_finite() && m.determinant().abs() > 1e-12);
         Some(RasterStage { node: stage, maps })
     }
@@ -2666,7 +2722,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if counted {
             self.charge_instance()?;
         }
-        if let Some(art) = self.projected_art(n) {
+        if let Some(Projected { art, .. }) = self.projected_art(n) {
             return Some((art, false));
         }
         let inner = |trim| n.children().is_some_and(|ch| ch.iter().any(|c| self.needs_drawn_art(c, false, trim)));
@@ -3083,6 +3139,23 @@ mod tests {
         let want = solids.union(solids + Vec2::new(60.0, 60.0));
         assert!(same_box(shadowed, want), "{shadowed:?}, not {want:?}");
         assert_eq!((alone, built), (3, 3));
+    }
+
+    /// The copy that a Transform effect makes of the solids has the shadow listed before that effect,
+    /// and nothing around both copies draws it again. The solids are built once.
+    #[test]
+    fn each_copy_of_the_solids_of_a_container_has_one_shadow() {
+        let copied = || fx("distort.transform", serde_json::json!({"moveV": 200, "copies": 1}));
+        for (what, n) in containers() {
+            let (solids, _) = measured_solids(&n, &[deep()]);
+            let shaded = solids.union(solids + Vec2::new(60.0, 60.0));
+            let want = shaded.union(shaded + Vec2::new(0.0, 200.0));
+            for effects in [[deep(), drop_shadow(60.0, 60.0, 0.0), copied()], [drop_shadow(60.0, 60.0, 0.0), deep(), copied()]] {
+                let (measured, built) = measured_solids(&n, &effects);
+                assert!(same_box(measured, want), "{what}: {measured:?}, not {want:?}");
+                assert_eq!(built, 1, "{what}");
+            }
+        }
     }
 
     /// An image on white around a container with a 3D effect covers its solids.
