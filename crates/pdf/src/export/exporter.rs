@@ -102,6 +102,8 @@ impl<'a> Exporter<'a> {
             tags: vec![],
             inline_depth: 0,
             pattern_depth: 0,
+            tile_work: Default::default(),
+            mask_tile_work: Default::default(),
             left_out: HashSet::new(),
         }
     }

@@ -13,6 +13,7 @@ mod painted;
 mod rasterfollow;
 mod scale;
 mod solidcontext;
+mod tilework;
 mod transformfx;
 mod typereach;
 mod typestroke;

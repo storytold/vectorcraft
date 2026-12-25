@@ -755,6 +755,24 @@ fn a_turned_or_flat_diamond_expands_as_the_canvas_draws_it() {
     }
 }
 
+/// A pattern fill whose tiles would hold more than 10,000,000 objects and points stays a pattern fill,
+/// however few objects the tiles are, and Expand reports that it has nothing to expand.
+#[test]
+fn a_pattern_fill_with_too_many_points_in_its_tiles_stays() {
+    let mut s = session();
+    let id = pattern_rect(&mut s, Rect::new(0.0, 0.0, 220.0, 200.0), false);
+    let points: Vec<_> = (0..99_999).map(|i| craft_geom::Point::new(f64::from(i) / 1e4, 5.0)).collect();
+    let line = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, false));
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let art = Node::path(NodeId(1), line, vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    d.patterns.iter_mut().find(|p| p.name == "Dots").unwrap().art = vec![std::sync::Arc::new(art)];
+    let undo = s.doc().unwrap().history.undo.len();
+    let error = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
+    assert_eq!(error.to_string(), crate::cmd::expand::NOTHING_TO_EXPAND);
+    assert!(matches!(node(&s, id).appearance.fill_paint(), Paint::Pattern { .. }));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
 /// A gradient that repeats or reflects expands, into objects or a mesh, as the canvas paints it:
 /// its stops repeated across the box, for each kind.
 #[test]

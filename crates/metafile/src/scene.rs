@@ -13,8 +13,8 @@ use kurbo::PathEl;
 use vectorcraft_color::freeform::{painted_box, spread_scale};
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
-use vectorcraft_doc::{AppearanceItem, Dash, Document, ImageObject, LineCap, LineJoin, Node, NodeKind, StrokeLayer, SymbolBoxes};
-use vectorcraft_effects::stroke;
+use vectorcraft_doc::{AppearanceItem, Dash, Document, ImageObject, LineCap, LineJoin, Node, NodeKind, PatternDef, StrokeLayer, SymbolBoxes};
+use vectorcraft_effects::{TILES_TOO_DETAILED, TileWork, TileWriter, stroke};
 
 use craft_metafile::write::Image;
 
@@ -179,6 +179,8 @@ pub(crate) struct Scene<'a> {
     nest: u32,
     /// Pattern tiles left to write ([`MAX_TILES`]).
     tiles_left: usize,
+    /// What the pattern tiles in the file may still hold.
+    tile_work: TileWork,
     /// Pixels of gradient images left to write ([`MAX_GRADIENT_PIXELS`]).
     gradient_px_left: usize,
     /// Pattern tiles being written that may be merged: their parts aren't left out off the page,
@@ -215,6 +217,7 @@ impl<'a> Scene<'a> {
             opacity: 1.0,
             nest: 0,
             tiles_left: MAX_TILES,
+            tile_work: TileWork::default(),
             gradient_px_left: MAX_GRADIENT_PIXELS,
             whole_tiles: false,
             crop: None,
@@ -243,6 +246,13 @@ impl<'a> Scene<'a> {
     #[cfg(test)]
     pub fn with_tiles(mut self, tiles: usize) -> Self {
         self.tiles_left = tiles;
+        self
+    }
+
+    /// The scene with pattern tiles of at most `limit` objects and points.
+    #[cfg(test)]
+    pub fn with_tile_work(mut self, limit: usize) -> Self {
+        self.tile_work = TileWork::with_limit(limit);
         self
     }
 
@@ -539,6 +549,11 @@ impl<'a> Scene<'a> {
                 if offsets.is_empty() && doc.pattern(pattern).is_some_and(|def| def.exceeds_tile_limit(*xf, area)) {
                     return self.stand_in_fill(bp, rule, pattern, opacity, DENSE_PATTERNS);
                 }
+                if let Some(def) = def
+                    && !self.tiles_fit(def, *xf, offsets.len())
+                {
+                    return self.stand_in_fill(bp, rule, pattern, opacity, TILES_TOO_DETAILED);
+                }
                 self.tiles_left -= count;
                 let mut tiles: Vec<Tile<'_>> = Vec::with_capacity(count);
                 if let Some(def) = def {
@@ -598,11 +613,26 @@ impl<'a> Scene<'a> {
         self.flat_fill(bp, rule, &found.paint, opacity * found.opacity);
     }
 
+    /// Whether the file has room for `count` tiles of `def`, placed by `paint_xf`
+    /// ([`TileWork::reserve`]). No round pen draws the strokes in tiles that are stretched or slanted.
+    fn tiles_fit(&mut self, def: &PatternDef, paint_xf: Affine, count: usize) -> bool {
+        let stroke_outlines = stroke::placed_width_scale(self.placed * paint_xf).is_none();
+        let writer = TileWriter { type_outlines: true, stroke_outlines, ..TileWriter::default() };
+        let doc = self.doc;
+        let brushes = self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc));
+        let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
+            let (name, path) = (st.brush.as_deref()?, path?);
+            let brush = brushes.iter().find(|b| b.name == name)?;
+            Some(vectorcraft_brush::stroke_pieces_within(doc, brush, path, st, left))
+        };
+        self.tile_work.reserve(doc, def, count, writer, &mut art)
+    }
+
     /// Try whole tiles first. If they cannot merge, replay the visible parts with the
     /// original budgets and diagnostics.
     fn try_merge_tiles(&mut self, tiles: &[Tile<'_>], per_tile: usize) -> bool {
-        let (first, whole, left, gradient_px, warned, painted) =
-            (self.ops.len(), self.whole_tiles, self.tiles_left, self.gradient_px_left, self.warnings.len(), self.painted);
+        let (first, whole, left, work, gradient_px, warned, painted) =
+            (self.ops.len(), self.whole_tiles, self.tiles_left, self.tile_work.left(), self.gradient_px_left, self.warnings.len(), self.painted);
         self.whole_tiles = true;
         let mut chunks = Vec::new();
         let (_, fallback) = stroke::without_lobe_fallback(|| {
@@ -624,6 +654,7 @@ impl<'a> Scene<'a> {
         }
         self.ops.truncate(first);
         self.tiles_left = left;
+        self.tile_work.give_back(work);
         self.gradient_px_left = gradient_px;
         self.warnings.truncate(warned);
         self.painted = painted;

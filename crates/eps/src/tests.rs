@@ -784,6 +784,55 @@ fn a_pattern_of_too_many_tiles_is_written_as_one_color() {
     }
 }
 
+/// A pattern fill whose tiles hold more objects and points than the page has left is written in its
+/// art's color, with a warning, and one that just fits keeps its tiles. The fills in the tiles take
+/// from the same room as their tiles are written.
+#[test]
+fn a_pattern_with_too_much_in_its_tiles_is_written_as_one_color() {
+    let run = |nested: bool, limit: usize| {
+        let d = doc_with(|d| {
+            let named = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+            let dot = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+            d.patterns.push(vectorcraft_doc::PatternDef::new("dot", vec![Arc::new(dot)]));
+            let inside = if nested { named("dot") } else { Paint::solid(Color::rgb(0.0, 0.0, 1.0)) };
+            let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), inside, Paint::None, 0.0);
+            d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(square)]));
+            vec![path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), named("tile"), Paint::None, 0.0)]
+        });
+        let out = crate::scene::Scene::new(&d, &opts(&d)).with_tile_work(limit).run();
+        // Art filled with a pattern has no color of its own to take, so gray stands in for it.
+        let color = if nested && limit < 240 { "0.5 g" } else { "0 0 1 rg" };
+        assert!(out.body.contains(color), "{nested}, {limit}: {}", out.body);
+        (out.body.matches("rectfill").count(), out.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED))
+    };
+    // Forty tiles of a square: the tile, the object and its four points.
+    assert_eq!(run(false, 240), (0, false));
+    assert_eq!(run(false, 239), (1, true));
+    // Each of the forty tiles holds four more tiles of a square.
+    assert_eq!(run(true, 240 + 40 * 24), (0, false));
+    assert_eq!(run(true, 240 + 10 * 24), (30, true), "the first ten squares keep their tiles");
+    assert_eq!(run(true, 239), (1, true));
+}
+
+/// When the tiles of a fill that runs off the page don't all fit, those that reach the page are
+/// written if they do.
+#[test]
+fn only_the_tiles_on_the_page_are_written_when_the_others_do_not_fit() {
+    let mut page = Rect::ZERO;
+    let d = doc_with(|d| {
+        page = d.artboards[0].rect;
+        let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+        d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(square)]));
+        let wide = Rect::new(page.x0, page.y0, page.x0 + 20.0 * page.width(), page.y0 + 10.0);
+        vec![path(d, shapes::rectangle(wide), Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY }, Paint::None, 0.0)]
+    });
+    // Room for twice the tiles across the page, a tenth of all of them.
+    let limit = 6 * 2 * (page.width() / 10.0).ceil() as usize;
+    let out = crate::scene::Scene::new(&d, &opts(&d)).with_tile_work(limit).run();
+    assert!(out.body.contains("0 0 1 rg") && !out.body.contains("rectfill"), "{}", out.body);
+    assert!(!out.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED), "{:?}", out.warnings);
+}
+
 /// Where a pattern that needs too many tiles has no color to stand in for it, the page is filled
 /// gray and a plate, whose gray is ink, is left blank. Overprinting white puts nothing on a plate,
 /// and art that paints nothing leaves both blank.

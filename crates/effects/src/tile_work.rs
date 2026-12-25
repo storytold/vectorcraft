@@ -1,0 +1,310 @@
+//! How much the tiles of pattern fills take to write, for the exporters that write them one by one.
+
+use std::collections::HashMap;
+
+use craft_geom::FillRule;
+use vectorcraft_doc::color::{GradientKind, Paint};
+use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
+use vectorcraft_doc::pattern::MAX_TILE_WORK;
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, PatternDef, StrokeAlign, StrokeLayer, live};
+
+use crate::drawn::{BrushArt, MAX_NEST, item_path};
+use crate::stroke::{self, without_lobe_fallback};
+
+/// The warning for pattern fills written as one color because [`TileWork::reserve`] had no room.
+pub const TILES_TOO_DETAILED: &str = "pattern fills whose tiles would take the page past 10,000,000 objects and points are written as one color";
+/// The warning for those on a separation's plate, where gray is the plate's own ink.
+pub const TILES_TOO_DETAILED_OFF_PLATE: &str = "pattern fills whose tiles would take the page past 10,000,000 objects and points are left out of plates when their art is an image, a symbol, type, a brush or another pattern";
+
+/// What a writer writes of a tile's art besides its shown objects.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TileWriter {
+    /// Hidden objects.
+    pub hidden: bool,
+    /// The art of opacity masks.
+    pub masks: bool,
+    /// Type as its glyph outlines.
+    pub type_outlines: bool,
+    /// Objects, fills and strokes at 0% opacity.
+    pub clear: bool,
+    /// Paths that are guides.
+    pub guides: bool,
+    /// Every stroke as its outline, which has a shape for each dash.
+    pub stroke_outlines: bool,
+    /// Strokes aligned to a side of their path, and those with a gradient within them, as strokes
+    /// inside a clip, and a gradient along or across a stroke as its slices.
+    pub clipped_strokes: bool,
+    /// An opaque gradient mesh as one shading.
+    pub shaded_meshes: bool,
+    /// Symbols in symbols as deep as a document draws them, in place of the 8 levels the other
+    /// writers follow.
+    pub deep_symbols: bool,
+    /// How many wedges a turn of a conic gradient is written as; 0 for a writer that draws it whole.
+    pub conic_wedges: usize,
+}
+
+/// What the tiles of the pattern fills on one page may still hold: objects, path points and characters
+/// of type, [`MAX_TILE_WORK`] in all. A path counts its points once for each fill and stroke, and live
+/// art, symbols and brushed strokes count as the art they make.
+///
+/// The fills in a pattern's own tile are not counted with it. Its writer reserves the tiles of each one
+/// it comes to, in every tile.
+#[derive(Debug)]
+pub struct TileWork {
+    left: usize,
+    /// The size of one tile, by the pattern's name and what is written of it.
+    sizes: HashMap<(String, TileWriter), Size>,
+}
+
+/// The size of a tile, as far as it was measured.
+#[derive(Clone, Copy, Debug)]
+enum Size {
+    Whole(usize),
+    /// More than this.
+    Over(usize),
+}
+
+impl Default for TileWork {
+    fn default() -> Self {
+        Self::with_limit(MAX_TILE_WORK)
+    }
+}
+
+impl TileWork {
+    /// Room for `limit` in place of [`MAX_TILE_WORK`].
+    pub fn with_limit(limit: usize) -> Self {
+        Self { left: limit, sizes: HashMap::new() }
+    }
+
+    /// What is left, for [`Self::give_back`].
+    pub fn left(&self) -> usize {
+        self.left
+    }
+
+    /// Leave `left`: what there was before some tiles that are written again ([`Self::left`]), or the
+    /// share of one of the copies of a page.
+    pub fn give_back(&mut self, left: usize) {
+        self.left = left;
+    }
+
+    /// Reserve `tiles` tiles of `def`, a pattern of `doc`, for `writer`, before any is written. `false`,
+    /// with nothing reserved, when they hold more than is left. `brush_art` gives the pieces of any
+    /// brush the writer draws strokes with, one without art of its own included. A tile is measured only
+    /// about as far as the size that fits, and its size is kept for the pattern's other fills.
+    pub fn reserve(&mut self, doc: &Document, def: &PatternDef, tiles: usize, writer: TileWriter, brush_art: BrushArt<'_>) -> bool {
+        if tiles == 0 {
+            return true;
+        }
+        let most = self.left / tiles;
+        let key = (def.name.clone(), writer);
+        let seen = self.sizes.get(&key).copied();
+        let size = match seen {
+            Some(Size::Whole(size)) => Some(size),
+            Some(Size::Over(size)) if size >= most => None,
+            _ => {
+                // Going at least twice as far each time keeps the measurements of one pattern few.
+                let up_to = match seen {
+                    Some(Size::Over(size)) => most.max(size.saturating_mul(2)).min(self.left),
+                    _ => most,
+                };
+                let size = tile_size(doc, def, writer, up_to, brush_art);
+                self.sizes.insert(key, size.map_or(Size::Over(up_to), Size::Whole));
+                size
+            }
+        };
+        let Some(size) = size.filter(|size| *size <= most) else { return false };
+        self.left -= size * tiles;
+        true
+    }
+}
+
+/// The size of one tile of `def`; `None` for more than `most`.
+fn tile_size(doc: &Document, def: &PatternDef, writer: TileWriter, most: usize, brush_art: BrushArt<'_>) -> Option<usize> {
+    let mut measure = Measure { doc, writer, brush_art, left: most, copies: live::MAX_GENERATED, nest: 0 };
+    // Live art that is being drawn around the tile keeps its own budget.
+    let (budget, refusals) = (live::generation_left(), live::generation_refusals());
+    live::restore_generation(None);
+    // The tile counts as an object, so tiles that hold nothing are limited too.
+    let fits = measure.take(1) && without_lobe_fallback(|| def.art.iter().all(|n| measure.node(n, false)));
+    live::restore_generation(budget);
+    live::forget_generation_refusals(refusals);
+    fits.then(|| most - measure.left)
+}
+
+struct Measure<'a> {
+    doc: &'a Document,
+    writer: TileWriter,
+    brush_art: BrushArt<'a>,
+    /// How much more the tile may hold.
+    left: usize,
+    /// How many more objects of symbols and live art, hidden ones included, may be made to measure it.
+    copies: usize,
+    /// Symbols measured inside one another.
+    nest: u32,
+}
+
+impl Measure<'_> {
+    /// Take `count` off what the tile may hold; `false` when there is less.
+    fn take(&mut self, count: usize) -> bool {
+        let left = self.left.checked_sub(count);
+        self.left = left.unwrap_or(0);
+        left.is_some()
+    }
+
+    /// Take what is written of `n`, shown whatever it says when `force` is set.
+    fn node(&mut self, n: &Node, force: bool) -> bool {
+        let guide = matches!(n.kind, NodeKind::Path { guide: true, .. }) && !self.writer.guides;
+        let shown = (force || self.writer.hidden || n.visible) && (self.writer.clear || n.opacity > 0.0);
+        if n.is_ruler_guide() || n.is_template() || guide || !shown {
+            return true;
+        }
+        if !self.take(1) {
+            return false;
+        }
+        if self.writer.masks
+            && let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled)
+            && !self.node(&mask.art, true)
+        {
+            return false;
+        }
+        let points = |n: &Node| n.path_data().map_or(0, |p| p.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>());
+        match &n.kind {
+            NodeKind::Path { .. } => self.shape(n, points(n)),
+            NodeKind::Compound { children, .. } => self.shape(n, children.iter().map(|c| points(c)).sum()),
+            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
+                let before = self.left;
+                if !children.iter().all(|c| self.node(c, false)) {
+                    return false;
+                }
+                // The fills and strokes of a group paint the shapes of its members.
+                let rows = n.appearance.items.iter().filter(|i| self.writes(i)).count();
+                self.take((before - self.left).saturating_mul(rows))
+            }
+            NodeKind::Text(t) => {
+                if !self.take(t.runs.iter().map(|r| r.text.len()).sum()) {
+                    return false;
+                }
+                if self.writer.type_outlines {
+                    return crate::outline_text(n).is_none_or(|o| self.node(&o, true));
+                }
+                let doc = self.doc;
+                let mut inline = t.runs.iter().filter_map(|r| r.inline.as_ref());
+                inline.all(|i| doc.symbols.iter().find(|s| s.name == i.symbol).is_none_or(|sym| self.nested(|m| m.node(&sym.art, true))))
+            }
+            NodeKind::SymbolInstance { symbol, xf } => {
+                let doc = self.doc;
+                let Some(sym) = doc.symbols.iter().find(|s| &s.name == symbol) else { return true };
+                self.nested(|m| {
+                    let Some(copies) = m.copies.checked_sub(sym.art.count_with_masks()) else { return false };
+                    m.copies = copies;
+                    let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
+                    doc.place_symbol_art(symbol, &art, *xf).is_none_or(|placed| m.node(&placed, true))
+                })
+            }
+            NodeKind::RulerGuide { .. } => true,
+            NodeKind::Image(_) if !n.is_distorted_image() => true,
+            // Twelve points a patch. One with see-through points is written as its pieces.
+            NodeKind::Mesh(m) if self.writer.shaded_meshes && m.points.iter().all(|p| p.opacity >= 1.0) => {
+                self.take((m.rows as usize).saturating_mul(m.cols as usize).saturating_mul(12))
+            }
+            NodeKind::Image(_)
+            | NodeKind::Blend { .. }
+            | NodeKind::Envelope { .. }
+            | NodeKind::Mesh(_)
+            | NodeKind::Repeat(_)
+            | NodeKind::PlacedDocument(_)
+            | NodeKind::Intertwine { .. } => {
+                let art = crate::expanded_live_group_charged(Some(self.doc), n, &mut self.copies);
+                art.is_some_and(|(group, _)| self.node(&group, true))
+            }
+        }
+    }
+
+    /// Whether `item` is written. One that overprints without a paint takes the points of its path, as
+    /// it does on the separation plates it puts ink on.
+    fn writes(&self, item: &AppearanceItem) -> bool {
+        item.visible()
+            && (self.writer.clear || item.opacity() > 0.0)
+            && (!item.paint().is_none() || item.overprint())
+            && !matches!(item, AppearanceItem::Stroke(st) if st.width <= 0.0)
+    }
+
+    /// How many points stroke `st` along `n` takes beyond those of its path: about four for each dash
+    /// that is written as a shape, and those of the slices of a gradient along or across it.
+    fn stroke_points(&self, n: &Node, st: &StrokeLayer) -> usize {
+        let clipped = self.writer.clipped_strokes;
+        let sliced = clipped && st.path_gradient().is_some();
+        if st.dash.is_none() && !sliced {
+            return 0;
+        }
+        let Some(path) = item_path(n) else { return 0 };
+        let area_paint = match &st.paint {
+            Paint::Gradient(g) => !clipped || matches!(g.gradient.kind, GradientKind::Freeform | GradientKind::Contour),
+            paint => matches!(paint, Paint::Pattern { .. }),
+        };
+        let mut pen = st.clone();
+        if clipped {
+            pen.align = StrokeAlign::Center;
+        }
+        let outlined = self.writer.stroke_outlines || area_paint || !stroke::is_plain(&pen);
+        let dash = st.dash.as_ref().filter(|_| outlined);
+        let mut points = dash.map_or(0, |dash| stroke::dash_count(&path, dash).saturating_mul(4));
+        if sliced && let Some(written) = stroke::written_slices(&path, FillRule::NonZero, st, &[]) {
+            // A slice is an object too.
+            points = written.slices.iter().fold(points, |sum, (shape, _)| sum.saturating_add(1 + shape.elements().len()));
+        }
+        points
+    }
+
+    /// Take the `points` points of path or compound path `n` for each fill and stroke it is painted
+    /// with, or once when it has none, as a clipping path.
+    fn shape(&mut self, n: &Node, points: usize) -> bool {
+        let mut unpainted = true;
+        for item in &n.appearance.items {
+            if !self.writes(item) {
+                continue;
+            }
+            unpainted = false;
+            if let AppearanceItem::Stroke(st) = item
+                && st.brush.is_some()
+                && let Some(path) = item_path(n)
+            {
+                // No more pieces are made once nothing is left, so one more than fits is asked for.
+                let mut left = self.left.saturating_add(1);
+                if let Some(pieces) = (self.brush_art)(Some(&path), st, &mut left) {
+                    if left == 0 || !pieces.iter().all(|piece| self.node(piece, true)) {
+                        return false;
+                    }
+                    continue;
+                }
+            }
+            let wedges = match item.paint() {
+                Paint::Gradient(g) if self.writer.conic_wedges > 0 && g.gradient.kind == GradientKind::Conic => {
+                    g.gradient.conic_wedge_count(self.writer.conic_wedges)
+                }
+                _ => 0,
+            };
+            let more = match item {
+                AppearanceItem::Stroke(st) => self.stroke_points(n, st),
+                AppearanceItem::Fill(_) => 0,
+            };
+            // A wedge is an object of at least three points.
+            if !self.take(points.saturating_add(more).saturating_add(wedges.saturating_mul(4))) {
+                return false;
+            }
+        }
+        !unpainted || self.take(points)
+    }
+
+    /// `measure` the art of a symbol, one level deeper; `true` where the writer stops following them.
+    fn nested(&mut self, measure: impl FnOnce(&mut Self) -> bool) -> bool {
+        let deepest = if self.writer.deep_symbols { MAX_DRAWN_DEPTH as u32 } else { MAX_NEST };
+        if self.nest >= deepest {
+            return true;
+        }
+        self.nest += 1;
+        let fits = measure(self);
+        self.nest -= 1;
+        fits
+    }
+}

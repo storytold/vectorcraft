@@ -183,6 +183,11 @@ pub(crate) struct Exporter<'a> {
     inline_depth: u32,
     /// Tiling patterns being drawn inside tiling patterns ([`Self::tiling`]).
     pattern_depth: u32,
+    /// What the pattern tiles written one by one may still hold.
+    pub(crate) tile_work: vectorcraft_effects::TileWork,
+    /// What those in knockout masks may still hold, counted apart from the others; what the others may
+    /// while a knockout mask is being drawn.
+    mask_tile_work: vectorcraft_effects::TileWork,
     /// Keys of the images left out because the writer couldn't decode them
     /// ([`leaving_out_undecodable`]).
     pub left_out: HashSet<String>,

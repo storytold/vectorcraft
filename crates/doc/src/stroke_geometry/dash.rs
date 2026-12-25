@@ -58,6 +58,18 @@ thread_local! {
     pub(super) static DASH_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// About how many dashes [`dash`] cuts `bp` into with the pattern `d`, without making them; 0 for a
+/// line it leaves solid.
+pub fn dash_count(bp: &BezPath, d: &Dash) -> usize {
+    let period: f64 = d.pattern.iter().sum();
+    if !d.is_drawn() || !period.is_finite() {
+        return 0;
+    }
+    let length: f64 = subpaths(bp).into_iter().flat_map(|(r, _)| segments(&bp.elements()[r])).map(|s| s.arclen(ARCLEN_ACCURACY)).sum();
+    let entries = length / period * d.pattern.len() as f64;
+    if entries <= MAX_DASHES { (entries / 2.0).ceil() as usize } else { 0 }
+}
+
 /// Apply dash pattern `d` to `bp`. `None` when the pattern is invalid (a negative or non-finite
 /// entry, as in SVG and PDF) or has no positive length (the line is solid), or is too fine to draw
 /// (then the line is drawn solid too).

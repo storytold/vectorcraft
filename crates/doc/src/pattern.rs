@@ -457,21 +457,28 @@ impl PatternDef {
         first.or_else(|| (!search.other).then(|| StandIn::plain(Paint::None)))
     }
 
+    /// Whether `tiles` copies of the tile's art hold at most [`MAX_TILE_WORK`] ([`art_size`]).
+    pub fn copies_fit(&self, tiles: usize) -> bool {
+        let size = self.art.iter().map(|a| art_size(a)).fold(0, usize::saturating_add);
+        tiles.saturating_mul(size) <= MAX_TILE_WORK
+    }
+
     /// Place tiles for an envelope, reserving their artwork before cloning them in a bounded
     /// expansion. `None` when the expansion has no room for them, and for a fill that needs too many
-    /// tiles ([`Self::exceeds_tile_limit`]).
+    /// tiles ([`Self::exceeds_tile_limit`]) or whose tiles are too detailed ([`Self::copies_fit`]).
     pub fn instances_in_for_warp(&self, paint_xf: Affine, region: Rect) -> Option<Vec<Node>> {
         self.place_tiles(paint_xf, region, false.into(), true).filter(|tiles| !tiles.is_empty() || !self.exceeds_tile_limit(paint_xf, region))
     }
 
     fn place_tiles(&self, paint_xf: Affine, region: Rect, scaling: Scaling, bounded: bool) -> Option<Vec<Node>> {
         let offsets = self.offsets_covering(paint_xf.inverse().transform_rect_bbox(region));
-        if bounded
-            && !crate::live::reserve_placement_work(|| {
+        let reserve = || {
+            crate::live::reserve_placement_work(|| {
                 let tile_size = self.art.iter().map(|a| a.count_with_masks()).fold(0usize, usize::saturating_add);
                 offsets.len().saturating_mul(tile_size)
             })
-        {
+        };
+        if bounded && !(self.copies_fit(offsets.len()) && reserve()) {
             return None;
         }
         let mut out = vec![];
@@ -808,6 +815,24 @@ fn has_area(path: &BezPath) -> bool {
         }
     }
     bends(&points)
+}
+
+/// The most objects, path points and characters the tiles of a pattern may hold where they are
+/// copied or written one by one. VectorCraft's own limit.
+pub const MAX_TILE_WORK: usize = 10_000_000;
+
+/// The objects, anchor points, mesh points and bytes of text `n` holds, with the art of its opacity
+/// masks.
+pub fn art_size(n: &Node) -> usize {
+    let own = match &n.kind {
+        NodeKind::Path { path, .. } => path.subpaths.iter().map(|s| s.anchors.len()).fold(0, usize::saturating_add),
+        NodeKind::Mesh(m) => m.points.len(),
+        NodeKind::Text(t) => t.runs.iter().map(|r| r.text.len()).fold(0, usize::saturating_add),
+        _ => 0,
+    };
+    let mask = n.extras().mask.as_deref().map_or(0, |m| art_size(&m.art));
+    let own = own.saturating_add(mask).saturating_add(1);
+    n.children().into_iter().flatten().map(|c| art_size(c)).fold(own, usize::saturating_add)
 }
 
 /// Transform pattern art `n` by `m` with `scaling`, as a pattern places its art: the opacity masks
@@ -5661,6 +5686,25 @@ mod tests {
         assert_eq!(def.instances_in_for_warp(Affine::scale(1e-3), region), None);
         assert!(def.instances_in_for_warp(Affine::IDENTITY, region).is_some_and(|tiles| tiles.len() >= 100));
         assert_eq!(def.instances_in_for_warp(Affine::scale(0.0), region), Some(vec![]));
+    }
+
+    /// The tiles of a detailed pattern are counted with their path points: 100 tiles that hold
+    /// exactly the limit are placed, and one more is not.
+    #[test]
+    fn a_warp_gets_no_tiles_for_a_fill_of_too_much_detail() {
+        // One object with 99,999 points on a line across the 10 pt tile.
+        let points: Vec<Point> = (0..99_999).map(|i| Point::new(f64::from(i) / 1e4, 5.0)).collect();
+        let line = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, false));
+        let art = Node::path(NodeId(1), line, Appearance::basic(Paint::None, Paint::None, 1.0));
+        let mut def = PatternDef::new("p", vec![Arc::new(art)]);
+        def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        assert_eq!(art_size(&def.art[0]), 100_000);
+        assert!(def.copies_fit(100) && !def.copies_fit(101));
+        assert!(!def.copies_fit(usize::MAX));
+        // 101 tiles in a row.
+        assert_eq!(def.offsets_covering(Rect::new(0.0, 0.0, 1010.0, 10.0)).len(), 101);
+        assert_eq!(def.instances_in_for_warp(Affine::IDENTITY, Rect::new(0.0, 0.0, 1010.0, 10.0)), None);
+        assert!(def.instances_in_for_warp(Affine::IDENTITY, Rect::new(0.0, 0.0, 20.0, 10.0)).is_some_and(|tiles| tiles.len() == 2));
     }
 
     /// The paint that stands in for a pattern is the first one its art shows; art that paints

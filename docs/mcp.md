@@ -12677,7 +12677,8 @@ a brush that varies at random (a calligraphic or scatter brush with Random varia
 filled art first, so every tile shows the one result the canvas draws. A pattern fill stays a pattern fill when
 placing its tiles needs the outline of a stroke that is too complex to outline, or when a geometry effect of its
 path or of a tile's path can't be applied in full. It also stays as it is when it lays no
-tiles there (as when the box would take more than 250,000 tile positions), when a group or type in its art has a
+tiles there (as when the box would take more than 250,000 tile positions), when its tiles would hold more than
+10,000,000 objects, path points and characters, when a group or type in its art has a
 Transform effect set to Random, when the pattern is scaled, rotated, reflected, stretched or sheared and its art holds
 a symbol instance (the canvas scales the instance's strokes with the tile), and when the pattern is rotated,
 reflected, stretched or sheared, or scaled while its art has geometry effects, and its art has raster or 3D effects,

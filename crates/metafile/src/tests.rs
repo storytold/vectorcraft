@@ -1334,6 +1334,35 @@ fn the_color_of_a_pattern_without_tiles_is_the_one_its_art_shows() {
     }
 }
 
+/// A pattern fill whose tiles hold more objects and points than the picture has left is written in
+/// its art's color, with a warning, and one that just fits keeps its tiles. The fills in the tiles
+/// take from the same room, and tiles written a second time don't take it twice.
+#[test]
+fn a_pattern_with_too_much_in_its_tiles_is_written_as_one_color() {
+    let run = |inside: Vec<Node>, limit: usize| {
+        let page = Rect::new(0.0, 0.0, 80.0, 80.0);
+        let mut d = doc_with(80.0, 80.0, vec![path(shapes::rectangle(page), pattern("tile"), Paint::None, 0.0)]);
+        d.patterns.push(PatternDef::new("dot", vec![Arc::new(path(shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), red(), Paint::None, 0.0))]));
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("tile", inside.into_iter().map(Arc::new).collect()) });
+        let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).with_tile_work(limit).run();
+        let figures = |bp: &craft_geom::BezPath| bp.elements().iter().filter(|e| matches!(e, kurbo::PathEl::MoveTo(_))).count();
+        let drawn: usize = fills(&ops).iter().map(|(bp, _)| figures(bp)).sum();
+        (drawn, warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED))
+    };
+    let square = |fill: Paint| path(shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), fill, Paint::None, 0.0);
+    // Sixty-four tiles of a square: the tile, the object and its four points.
+    assert_eq!(run(vec![square(red())], 64 * 6), (64, false));
+    assert_eq!(run(vec![square(red())], 64 * 6 - 1), (1, true));
+    // Each tile also holds a gradient, whose image keeps the tiles from being merged after they are
+    // written once, and four more tiles of a square.
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let nested = || vec![square(gradient.clone()), square(pattern("dot"))];
+    let all = 64 * (11 + 4 * 6);
+    assert_eq!(run(nested(), all), (64 * 4, false));
+    assert_eq!(run(nested(), all - 1), (63 * 4 + 1, true), "the last square is one color");
+}
+
 /// A 24 pt tile clipped to itself, red on its left half and white on its right: the striped
 /// pattern of #3911.
 fn stripes(name: &str, extra: Option<Node>) -> PatternDef {

@@ -13,6 +13,7 @@ use super::{CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMA
 use crate::gradient_key::gradient_key;
 use crate::scene::PATTERN_TILES;
 use vectorcraft_doc::PatternDef;
+use vectorcraft_effects::{TILES_TOO_DETAILED, TileWork, TileWriter};
 
 #[cfg(test)]
 thread_local! {
@@ -161,6 +162,8 @@ pub(super) struct Writer<'a> {
     /// The places in [`Self::gradients`] of the definitions, in order, by their gradient's key
     /// ([`gradient_key`]).
     gradient_index: std::collections::HashMap<u64, Vec<usize>>,
+    /// What the tiles of the file's pattern fills may still hold.
+    pub(super) tile_work: TileWork,
 }
 
 impl<'a> Writer<'a> {
@@ -195,6 +198,7 @@ impl<'a> Writer<'a> {
             spot_set: std::collections::HashSet::new(),
             font_set: std::collections::HashSet::new(),
             gradient_index: std::collections::HashMap::new(),
+            tile_work: TileWork::default(),
         }
     }
 
@@ -643,8 +647,8 @@ impl<'a> Writer<'a> {
     }
 
     /// A fill as an object of its own: patterns as their tiles clipped to the path. One that isn't
-    /// found fills the path gray, and one that needs more tiles than a fill places fills it with one
-    /// paint of its art.
+    /// found fills the path gray, and one that needs more tiles than a fill places, or whose tiles the
+    /// file has no room for ([`Self::tiles_fit`]), fills it with one paint of its art.
     fn fill_object(&mut self, path: &PathData, rule: FillRule, f: &FillLayer) {
         if direct_fill(&f.paint) {
             return self.path_object(path, rule, Some(f), None);
@@ -681,13 +685,18 @@ impl<'a> Writer<'a> {
         };
         let area = path.to_bezpath().bounding_box();
         let offsets = def.offsets_placed(*xf, area);
-        if offsets.is_empty() && def.exceeds_tile_limit(*xf, area) {
+        let flat = if offsets.is_empty() && def.exceeds_tile_limit(*xf, area) {
+            Some(PATTERN_TILES)
+        } else {
+            (!self.tiles_fit(def, *xf, offsets.len())).then_some(TILES_TOO_DETAILED)
+        };
+        if let Some(warning) = flat {
             let brushes = vectorcraft_brush::BrushLookup::default();
             let found = def.stand_in_paint(false, &|st| brushes.stroke(doc, st).is_some());
             let vectorcraft_doc::StandIn { paint, overprint, blend, opacity } =
                 found.unwrap_or_else(|| vectorcraft_doc::StandIn::plain(Paint::solid(Color::gray(0.5))));
             if !paint.is_none() {
-                self.warn(PATTERN_TILES);
+                self.warn(warning);
                 if opacity < 1.0 || blend != BlendMode::Normal {
                     self.warn(TRANSPARENCY);
                 }
@@ -711,6 +720,21 @@ impl<'a> Writer<'a> {
         self.tiles(def, *xf, &offsets, locked);
         self.lock(locked);
         self.line("Q");
+    }
+
+    /// Whether the file has room for `count` tiles of `def`, placed by `paint_xf`
+    /// ([`TileWork::reserve`]). A brushed stroke is written as its outline, so it has no pieces to
+    /// count, and so is every stroke in a tile that is stretched or slanted ([`Self::direct_stroke`]).
+    fn tiles_fit(&mut self, def: &PatternDef, paint_xf: Affine, count: usize) -> bool {
+        let writer = TileWriter {
+            guides: true,
+            stroke_outlines: stroke::placed_width_scale(self.to_art * paint_xf).is_none(),
+            hidden: self.in_hidden || !matches!(self.hidden, HiddenObjects::Omit),
+            type_outlines: self.outline_text,
+            conic_wedges: CONIC_WEDGES,
+            ..TileWriter::default()
+        };
+        self.tile_work.reserve(self.doc, def, count, writer, &mut |_, _, _| None)
     }
 
     /// Write the tiles of `def`, placed by `paint_xf`, at `offsets` ([`PatternDef::offsets_covering`]).

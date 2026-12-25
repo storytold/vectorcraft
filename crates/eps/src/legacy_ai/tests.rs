@@ -3822,6 +3822,34 @@ fn a_pattern_of_too_many_tiles_is_written_as_one_color() {
     }
 }
 
+/// A pattern fill whose tiles hold more objects and points than the file has left is written as the
+/// shape filled with its art's color, with a warning, and one that just fits keeps its tiles. The
+/// fills in the tiles take from the same room as their tiles are written.
+#[test]
+fn a_pattern_with_too_much_in_its_tiles_is_written_as_one_color() {
+    let run = |nested: bool, limit: usize| {
+        let mut doc = Document::new(200.0, 100.0);
+        let named = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+        let dot = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), red(), Paint::None);
+        doc.patterns.push(vectorcraft_doc::PatternDef::new("Dots", vec![Arc::new(dot)]));
+        let square = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), if nested { named("Dots") } else { red() }, Paint::None);
+        doc.patterns.push(vectorcraft_doc::PatternDef::new("Squares", vec![Arc::new(square)]));
+        let n = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), named("Squares"), Paint::None);
+        doc.insert(doc.default_layer(), 0, n).unwrap();
+        let mut w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
+        w.tile_work = vectorcraft_effects::TileWork::with_limit(limit);
+        assert!(doc.layers.iter().any(|l| w.layer(l)));
+        (w.body.lines().filter(|l| *l == "f").count(), w.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED))
+    };
+    // Thirty-six tiles of a square: the tile, the object and its four points.
+    assert_eq!(run(false, 216), (36, false));
+    assert_eq!(run(false, 215), (1, true));
+    // Each of the thirty-six tiles holds four more tiles of a square.
+    assert_eq!(run(true, 216 + 36 * 24), (36 * 4, false));
+    assert_eq!(run(true, 216 + 10 * 24), (10 * 4 + 26, true), "the first ten squares keep their tiles");
+    assert_eq!(run(true, 215), (1, true));
+}
+
 /// The symbols and pattern tiles that a placed document's art uses are in that document, and the file
 /// holds them as their art.
 #[test]

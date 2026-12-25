@@ -498,6 +498,51 @@ fn every_copy_on_a_sheet_draws_the_same_symbol_instances() {
     assert_eq!((left, p[0].1.len() - left), (3, 3), "one instance in each copy: {:?}", p[0].1);
 }
 
+/// Each copy on a sheet has an equal share of what the tiles of pattern fills may hold, so that every
+/// copy writes the same fills as tiles.
+#[test]
+fn every_copy_on_a_sheet_writes_the_same_pattern_tiles() {
+    // Two fills with a tile too large for a tiling pattern: the tile, a square and its four points.
+    let large = Paint::Pattern { pattern: "Large".into(), xf: craft_geom::Affine::IDENTITY };
+    let mut d = doc(100.0, 100.0, &[(Rect::new(0.0, 0.0, 40.0, 40.0), large.clone()), (Rect::new(50.0, 0.0, 90.0, 40.0), large)]);
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 20.0));
+    let art = Node::path(d.alloc_id(), square, Appearance::basic(rgb(1.0, 0.0, 0.0), Paint::None, 0.0));
+    let tile = Rect::new(0.0, 0.0, 2e9, 2e9);
+    d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Large", vec![Arc::new(art)]) });
+    let set = PdfSettings::default();
+    let mut w = crate::export::Writer::new(&d, &set, "Copies", None, false).unwrap();
+    let mut ex = crate::export::Exporter::new(&d, &set);
+    // Room for three of the four fills: one in each copy.
+    ex.tile_work = vectorcraft_effects::TileWork::with_limit(20);
+    let copies = [craft_geom::Vec2::ZERO, craft_geom::Vec2::new(200.0, 0.0)];
+    let page = Rect::new(0.0, 0.0, 300.0, 100.0);
+    let sheet = crate::export::Sheet {
+        size: (300.0, 100.0),
+        unit: 1.0,
+        trim: page,
+        bleed: page,
+        view: craft_geom::Affine::IDENTITY,
+        window: None,
+        place: craft_geom::Affine::IDENTITY,
+        copies: &copies,
+        area: Rect::new(0.0, 0.0, 100.0, 100.0),
+        clip: false,
+        marks: None,
+        negative: false,
+        links: false,
+    };
+    w.page(&mut ex, &sheet).unwrap();
+    assert_eq!(ex.tile_work.left(), 20, "the next page has as much");
+    w.absorb(ex);
+    let (bytes, ..) = w.finish(&mut std::collections::HashSet::new(), false).unwrap();
+    let p = pages(&bytes);
+    // The second fill of each copy is one color.
+    let flat = |x: f64| p[0].1.iter().filter(|(r, _)| near(*r, Rect::new(x + 50.0, 0.0, x + 90.0, 40.0))).count();
+    let tile = |x: f64| p[0].1.iter().filter(|(r, _)| near(*r, Rect::new(x, 0.0, x + 90.0, 20.0))).count();
+    assert_eq!([flat(0.0), flat(200.0)], [1, 1], "{:?}", p[0].1);
+    assert_eq!([tile(0.0), tile(200.0)], [1, 1], "{:?}", p[0].1);
+}
+
 #[test]
 fn tiles_cover_the_artboard_with_overlap() {
     // 1000 × 700 on Letter tiles (612 × 792), 36 pt overlap: 2 × 1.

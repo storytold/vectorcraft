@@ -34,7 +34,7 @@ use kurbo::{BezPath, ParamCurve, ParamCurveArclen, ParamCurveDeriv, ParamCurveNe
 pub(crate) use arrow::push_seg;
 pub use arrow::{Arrow, StrokePieces, cap_extent, stroke_pieces};
 pub use dash::MIN_ENTRY as MIN_DASH_ENTRY;
-pub use dash::{Dashed, Dot, dash, dash_kept, dot_outline};
+pub use dash::{Dashed, Dot, dash, dash_count, dash_kept, dot_outline};
 pub use expand::expand;
 pub use gradient::gradient_meshes_reserving;
 pub use gradient::{Slice, WrittenSlices, gradient_meshes, gradient_slices, written_slices, written_slices_placed};

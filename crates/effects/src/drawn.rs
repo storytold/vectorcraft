@@ -10,7 +10,7 @@ use vectorcraft_doc::{AppearanceItem, BlendOrientation, BlendSpec, Document, Nod
 use crate::stroke::without_lobe_fallback;
 
 /// How deep symbols and pattern tiles are followed into one another, as deep as exporters write them.
-const MAX_NEST: u32 = 8;
+pub(crate) const MAX_NEST: u32 = 8;
 /// The objects that [`art_draws`] and [`crate::raster_effects_draw`] may look at in one export, with
 /// the objects and anchors of the brush pieces made for them and of the art those are made of. Art
 /// past them counts as drawing.
@@ -38,7 +38,7 @@ pub(crate) fn item_draws(doc: &Document, n: &Node, item: &AppearanceItem, left: 
 }
 
 /// The path a brush of path or compound path `n` draws along.
-fn item_path(n: &Node) -> Option<BezPath> {
+pub(crate) fn item_path(n: &Node) -> Option<BezPath> {
     match &n.kind {
         NodeKind::Path { path, .. } => Some(path.to_bezpath()),
         NodeKind::Compound { children, .. } => {

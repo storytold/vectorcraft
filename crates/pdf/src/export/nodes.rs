@@ -4,6 +4,7 @@ use std::sync::Arc;
 use craft_geom::Vec2;
 use krilla::geom::Transform;
 use vectorcraft_doc::{MaskId, OpacityMask};
+use vectorcraft_effects::{TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWriter};
 
 use crate::tags::Tagging;
 
@@ -380,6 +381,7 @@ impl Exporter<'_> {
         // knockout group instead.
         let outer = std::mem::take(&mut self.mask_art_left_out);
         let before = *self.mask_counter();
+        let tiles_before = self.mask_tiles().left();
         let undrawn: Vec<MaskId> = self.shared_masks.iter().filter(|(_, drawn)| drawn.is_none()).map(|(id, _)| *id).collect();
         let mut masks = Vec::with_capacity(above.len());
         for above in above {
@@ -389,10 +391,13 @@ impl Exporter<'_> {
                 break;
             }
         }
-        let left_out = std::mem::replace(&mut self.mask_art_left_out, outer);
+        // The elements the masks stand for need as much room for their own tiles.
+        let tiled = tiles_before.saturating_sub(self.mask_tiles().left());
+        let left_out = std::mem::replace(&mut self.mask_art_left_out, outer) || tiled > self.tile_work.left();
         if left_out {
             self.mask_art_left_out |= self.in_knockout_mask && self.mask_objects > MAX_KNOCKOUT_MASK_OBJECTS;
             *self.mask_counter() = before;
+            self.mask_tiles().give_back(tiles_before);
             // A shared opacity mask first drawn for these masks may lack part of its art.
             for (_, drawn) in self.shared_masks.iter_mut().filter(|(id, _)| undrawn.contains(id)) {
                 *drawn = None;
@@ -499,7 +504,9 @@ impl Exporter<'_> {
         self.in_knockout_mask = true;
         let visible = std::mem::replace(&mut self.symbol_nodes, self.mask_symbol_nodes);
         let limit = std::mem::replace(&mut self.symbol_limit, vectorcraft_doc::MAX_SYMBOL_NODES);
+        std::mem::swap(&mut self.tile_work, &mut self.mask_tile_work);
         let mask = self.knockout_mask_art(s, shapes, page);
+        std::mem::swap(&mut self.tile_work, &mut self.mask_tile_work);
         self.mask_symbol_nodes = std::mem::replace(&mut self.symbol_nodes, visible);
         self.symbol_limit = limit;
         self.in_knockout_mask = false;
@@ -510,6 +517,11 @@ impl Exporter<'_> {
     /// while a knockout mask is being drawn, [`Exporter::mask_symbol_nodes`] otherwise.
     fn mask_counter(&mut self) -> &mut u64 {
         if self.in_knockout_mask { &mut self.symbol_nodes } else { &mut self.mask_symbol_nodes }
+    }
+
+    /// What the pattern tiles in knockout masks may still hold, as [`Self::mask_counter`].
+    fn mask_tiles(&mut self) -> &mut vectorcraft_effects::TileWork {
+        if self.in_knockout_mask { &mut self.tile_work } else { &mut self.mask_tile_work }
     }
 
     /// [`Self::knockout_mask`], drawn within the symbol objects counted at the time.
@@ -1274,7 +1286,12 @@ impl Exporter<'_> {
             return;
         }
         if def.exceeds_tile_limit(at, area) {
-            return self.dense_pattern(s, clip, def, (opacity, mode), area, page);
+            return self.dense_pattern(s, clip, def, (opacity, mode), (area, page), (PATTERN_TILES, PATTERN_OFF_PLATE));
+        }
+        if !self.tiles_fit(def, at, area) {
+            // A mask with one color in place of the tiles no longer matches what it stands for.
+            self.mask_art_left_out |= self.in_knockout_mask;
+            return self.dense_pattern(s, clip, def, (opacity, mode), (area, page), (TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE));
         }
         let pushes = self.clip_area(s, clip, (opacity, mode), page);
         self.warn("pattern fills nested more than 4 patterns deep, or with tiles too large for PDF, are written as their tiles");
@@ -1287,8 +1304,32 @@ impl Exporter<'_> {
         }
     }
 
+    /// Whether the file has room for the tiles of `def`, placed by `at`, that reach `area`, written one
+    /// by one ([`TileWork::reserve`](vectorcraft_effects::TileWork::reserve)).
+    #[inline(never)]
+    fn tiles_fit(&mut self, def: &vectorcraft_doc::PatternDef, at: Affine, area: Rect) -> bool {
+        let doc = self.doc;
+        let writer = TileWriter {
+            masks: true,
+            type_outlines: self.outline_text,
+            clear: true,
+            clipped_strokes: true,
+            shaded_meshes: true,
+            deep_symbols: true,
+            ..TileWriter::default()
+        };
+        let brushes = &self.brushes;
+        let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
+            let (brush, path) = (brushes.stroke(doc, st)?, path?);
+            Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left))
+        };
+        let count = def.offsets_covering(at.inverse().transform_rect_bbox(area)).len();
+        self.tile_work.reserve(doc, def, count, writer, &mut art)
+    }
+
     /// Fill `clip` with one paint for pattern `def`, which can't be written as a tiling pattern and
-    /// needs more tiles than a fill places.
+    /// whose tiles aren't written one by one, and warn with `flat`, or with `left_out` where a plate
+    /// has nothing to fill it with.
     #[inline(never)]
     fn dense_pattern(
         &mut self,
@@ -1296,8 +1337,8 @@ impl Exporter<'_> {
         (clip, rule): ((&BezPath, &Path), krilla::paint::FillRule),
         def: &vectorcraft_doc::PatternDef,
         (opacity, mode): (f32, BlendMode),
-        area: Rect,
-        page: Rect,
+        (area, page): (Rect, Rect),
+        (flat, left_out): (&str, &str),
     ) {
         let doc = self.doc;
         // Opacity mask art on a plate keeps its own colors.
@@ -1306,10 +1347,10 @@ impl Exporter<'_> {
             Some(found) if found.paint.is_none() => return,
             Some(found) => found,
             // Gray on a plate is the plate's own ink, which the art may not use.
-            None if plate => return self.warn(PATTERN_OFF_PLATE),
+            None if plate => return self.warn(left_out),
             None => vectorcraft_doc::StandIn::plain(Paint::solid(vectorcraft_color::Color::gray(0.5))),
         };
-        self.warn(PATTERN_TILES);
+        self.warn(flat);
         // The tiles of an opaque Normal fill blend with what is below as their art does
         // ([`Self::clip_area`]).
         let mode = if mode == BlendMode::Normal && opacity >= 1.0 { found.blend } else { mode };
@@ -2196,6 +2237,71 @@ mod tests {
         assert!(pixels.over_white(50, 15)[0] < 32, "the ordinary instance uses one symbol node");
         assert!((0..100).any(|x| pixels.over_white(x, 40)[0] < 32), "the first stroke uses the remaining symbol node");
         assert!((0..100).all(|x| pixels.over_white(x, 80)[0] > 240), "the second stroke has no symbol nodes left");
+    }
+
+    /// A pattern whose tile is too large for a tiling pattern is written as its tiles while the file
+    /// has room for what they hold, and as its art's color, with a warning, once it has not.
+    #[test]
+    fn a_pattern_with_too_much_in_its_tiles_is_written_as_one_color() {
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        let square = |r: Rect, fill: Paint| Node::path(NodeId(0), shapes::rectangle(r), Appearance::basic(fill, Paint::None, 0.0));
+        let mut doc = Document::new(100.0, 100.0);
+        let tile = Rect::new(0.0, 0.0, 2e9, 2e9);
+        let art = Arc::new(square(Rect::new(30.0, 30.0, 50.0, 50.0), red));
+        doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Large", vec![art]) });
+        let filled = square(Rect::new(20.0, 20.0, 60.0, 60.0), Paint::Pattern { pattern: "Large".into(), xf: Affine::IDENTITY });
+        let settings = crate::PdfSettings::default();
+        // One tile of a square: the tile, the object and its four points.
+        for (limit, warning) in [(6, "are written as their tiles"), (5, TILES_TOO_DETAILED)] {
+            let mut exporter = Exporter::new(&doc, &settings);
+            exporter.tile_work = vectorcraft_effects::TileWork::with_limit(limit);
+            let mut pdf = krilla::Document::new();
+            let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+            let mut surface = Surface::page(written.surface(), 100.0);
+            exporter.node(&mut surface, &filled, page, false);
+            surface.finish();
+            written.finish();
+            assert!(exporter.warnings.len() == 1 && exporter.warnings[0].contains(warning), "{limit}: {:?}", exporter.warnings);
+            let pixels = vectorcraft_testkit::raster::render_artboard(&crate::import(&pdf.finish().unwrap()).unwrap());
+            vectorcraft_testkit::raster::assert_rgb(&pixels, 40, 40, [255, 0, 0], 4);
+            // The art leaves this part of the shape empty; the color that stands in for it fills it.
+            let outside = if limit == 6 { [255, 255, 255] } else { [255, 0, 0] };
+            vectorcraft_testkit::raster::assert_rgb(&pixels, 24, 24, outside, 4);
+        }
+    }
+
+    /// The tiles in a knockout mask are counted apart from the visible ones. When the masks have no room
+    /// for them, the group is written as a PDF knockout group, and the visible tiles stay.
+    #[test]
+    fn knockout_masks_take_no_room_from_the_visible_tiles_of_a_pattern() {
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        let square = |r: Rect, fill: Paint| Node::path(NodeId(0), shapes::rectangle(r), Appearance::basic(fill, Paint::None, 0.0));
+        let mut doc = Document::new(100.0, 100.0);
+        let tile = Rect::new(0.0, 0.0, 2e9, 2e9);
+        let art = Arc::new(square(Rect::new(30.0, 30.0, 50.0, 50.0), red.clone()));
+        doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Large", vec![art]) });
+        let mut above = square(Rect::new(20.0, 20.0, 60.0, 60.0), Paint::Pattern { pattern: "Large".into(), xf: Affine::IDENTITY });
+        above.opacity = 0.5;
+        let mut group = Node::group(NodeId(0), vec![Arc::new(square(Rect::new(10.0, 10.0, 70.0, 70.0), red)), Arc::new(above)]);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        let settings = crate::PdfSettings::default();
+        // One tile takes 6: one for the page and one for the mask of the square below.
+        for (visible, masks, knocks_out) in [(6, 6, false), (6, 5, true), (5, 6, true)] {
+            let mut exporter = Exporter::new(&doc, &settings);
+            exporter.tile_work = vectorcraft_effects::TileWork::with_limit(visible);
+            exporter.mask_tile_work = vectorcraft_effects::TileWork::with_limit(masks);
+            let mut pdf = krilla::Document::new();
+            let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+            let mut surface = Surface::page(written.surface(), 100.0);
+            exporter.node(&mut surface, &group, page, true);
+            surface.finish();
+            written.finish();
+            assert_eq!(exporter.warnings.iter().any(|w| w == KNOCKOUT_SHAPES), knocks_out, "{visible}, {masks}: {:?}", exporter.warnings);
+            assert_eq!(exporter.tile_work.left(), visible % 6, "{visible}, {masks}: the visible tile is written where it fits");
+            assert_eq!(exporter.mask_tile_work.left(), if knocks_out { masks } else { 0 }, "{visible}, {masks}");
+        }
     }
 
     /// The pieces of a clipping path that knock each other out share one opacity mask. When the

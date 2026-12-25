@@ -16,6 +16,7 @@ use vectorcraft_doc::{
     AppearanceItem, ColorMode, Document, ImageBlob, LineCap, LineJoin, Node, NodeKind, PatternDef, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject,
 };
 use vectorcraft_effects::stroke::{self, WrittenShape};
+use vectorcraft_effects::{TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWork, TileWriter};
 
 use crate::print::fonts::{FontJob, UsedGlyphs, font_name};
 use crate::ps::{self, clip_op, fill_op, push_nums, push_unpainted};
@@ -471,6 +472,8 @@ pub(crate) struct Scene<'a> {
     placements: Vec<(usize, usize)>,
     /// What the placements in `placements` add to `body`'s length when the page is finished.
     pending: usize,
+    /// What the tiles of the page's pattern fills may still hold.
+    tile_work: TileWork,
     /// The most the page body may grow to ([`MAX_BODY`]).
     max_body: usize,
     /// Symbols and brush art being written inside one another.
@@ -526,6 +529,7 @@ impl<'a> Scene<'a> {
             codes: vec![],
             placements: vec![],
             pending: 0,
+            tile_work: TileWork::default(),
             max_body: MAX_BODY,
             nest: 0,
             painted: 0,
@@ -550,6 +554,13 @@ impl<'a> Scene<'a> {
     /// none down is drawn as nothing on it.
     pub fn on_plate(mut self, plate: bool) -> Self {
         self.plate = plate;
+        self
+    }
+
+    /// This scene with pattern tiles of at most `limit` objects and points.
+    #[cfg(test)]
+    pub fn with_tile_work(mut self, limit: usize) -> Self {
+        self.tile_work = TileWork::with_limit(limit);
         self
     }
 
@@ -1167,9 +1178,18 @@ impl<'a> Scene<'a> {
                 Some(def) => {
                     let offsets = def.offsets_placed(*xf, area);
                     if offsets.is_empty() && def.exceeds_tile_limit(*xf, area) {
-                        self.dense_pattern(def, bounds, area);
+                        self.dense_pattern(def, bounds, area, (PATTERN_TILES, PATTERN_OFF_PLATE));
+                    } else if self.tiles_fit(def, offsets.len()) {
+                        self.tiles(def, *xf, &offsets);
+                    } else {
+                        // The tiles that reach the page can fit where all of them don't.
+                        let on_page = def.offsets_placed(*xf, area.intersect(self.region));
+                        if on_page.len() < offsets.len() && self.tiles_fit(def, on_page.len()) {
+                            self.tiles(def, *xf, &on_page);
+                        } else {
+                            self.dense_pattern(def, bounds, area, (TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE));
+                        }
                     }
-                    self.tiles(def, *xf, &offsets);
                 }
                 None if self.plate => self.warn(MISSING_PATTERN_OFF_PLATE),
                 None => {
@@ -1185,6 +1205,20 @@ impl<'a> Scene<'a> {
             }
             Paint::None => {}
         }
+    }
+
+    /// Whether the page has room for `count` tiles of `def` ([`TileWork::reserve`]). Type is counted by
+    /// its characters when a print job's fonts show it.
+    fn tiles_fit(&mut self, def: &PatternDef, count: usize) -> bool {
+        let doc = self.doc;
+        let writer =
+            TileWriter { type_outlines: self.fonts.is_none(), clipped_strokes: true, conic_wedges: CONIC_WEDGE_COUNT, ..TileWriter::default() };
+        let brushes = &self.brushes;
+        let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
+            let (brush, path) = (brushes.stroke(doc, st)?, path?);
+            Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left))
+        };
+        self.tile_work.reserve(doc, def, count, writer, &mut art)
     }
 
     /// Draw the tiles of `def`, placed by `paint_xf`, at `offsets`
@@ -1220,15 +1254,16 @@ impl<'a> Scene<'a> {
         (self.region, self.placed) = (region, placed);
     }
 
-    /// Fill `area` with one paint for pattern `def`, which needs more tiles than a fill places.
-    fn dense_pattern(&mut self, def: &PatternDef, bounds: Rect, area: Rect) {
+    /// Fill `area` with one paint for pattern `def`, whose tiles aren't written, and warn with `flat`,
+    /// or with `left_out` where a plate has nothing to fill it with.
+    fn dense_pattern(&mut self, def: &PatternDef, bounds: Rect, area: Rect, (flat, left_out): (&str, &str)) {
         let doc = self.doc;
         match def.stand_in_paint(self.plate, &|st| self.brushes.stroke(doc, st).is_some()) {
             Some(found) if found.paint.is_none() => {}
             // Gray on a plate is the plate's own ink, which the art may not use.
-            None if self.plate => self.warn(PATTERN_OFF_PLATE),
+            None if self.plate => self.warn(left_out),
             found => {
-                self.warn(PATTERN_TILES);
+                self.warn(flat);
                 let vectorcraft_doc::StandIn { paint: p, overprint, blend, opacity } =
                     found.unwrap_or_else(|| vectorcraft_doc::StandIn::plain(Paint::solid(Color::gray(0.5))));
                 // Overprinting paper white puts no ink on the plate.

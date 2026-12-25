@@ -58,6 +58,7 @@ mod solids;
 pub mod stroke;
 mod stylize;
 pub mod svg_filter;
+mod tile_work;
 pub mod trap;
 mod type_reach;
 mod util;
@@ -142,6 +143,7 @@ pub use solids::{
 };
 pub use stylize::{ScribbleSetting, scribble_setting_id, scribble_settings};
 pub use svg_filter::SVG_FILTER;
+pub use tile_work::{TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWork, TileWriter};
 pub use trap::TRAP;
 pub use type_reach::{ProjectedBounds, glyphs_box, placed_type_reach, type_reach_past, type_reach_within};
 pub use util::flag;
