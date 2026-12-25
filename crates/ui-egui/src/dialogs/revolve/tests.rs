@@ -112,6 +112,18 @@ fn rows() -> Vec<(&'static str, &'static str, &'static str, Value)> {
     ]
 }
 
+/// In a dialog too narrow for all the pages, the More tabs menu opens the page that does not fit.
+#[test]
+fn the_more_tabs_menu_opens_the_lighting_page() {
+    let fields = std::rc::Rc::new(std::cell::RefCell::new(super::DialogFields::new()));
+    let drawn = std::rc::Rc::clone(&fields);
+    let pages = super::pages(REVOLVE, super::Place::Dialog);
+    let app = VectorcraftApp::new(Session::new(), Default::default());
+    let mut panel = crate::tests::panel_harness::Panel::showing(app, move |_, ui| super::page_tabs(ui, &mut drawn.borrow_mut(), &pages));
+    panel.pick_hidden_tab("Lighting");
+    assert_eq!(fields.borrow().text("__page"), Some("lighting"));
+}
+
 #[test]
 fn a_3d_row_sets_its_param_previews_and_applies_in_one_step() {
     // One window serves every row: Cancel, and OK followed by Undo, leave the drawing as the dialog found it, and each

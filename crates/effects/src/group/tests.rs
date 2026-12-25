@@ -6611,6 +6611,26 @@ fn the_shape_art_of_a_group_with_an_effect_holds_a_compound_shape_as_one_path() 
     assert_eq!(made.appearance.items, shape.appearance.items);
 }
 
+/// The linked opacity mask of a member of that group is painted art: a compound shape in it, under an
+/// effect in the mask, is masked by its fill and its stroke, each a path, as on the canvas.
+#[test]
+fn a_compound_shape_in_the_mask_of_an_operand_draws_its_fill_and_stroke() {
+    let mask_art = moved_group(vec![Arc::new(stroked_compound_shape(ShapeMode::Add))], 3.0, 0.0);
+    let member = masked_by((*sq(3, 0.0, Color::BLACK)).clone(), mask_art, true);
+    let group = with_effect(Node::group(NodeId(41), vec![Arc::new(member)]), offset_10());
+    let mask_of = |art: Node| {
+        let mut masks = vec![];
+        art.walk(&mut |c| masks.extend(c.extras().mask.clone()));
+        assert_eq!(masks.len(), 1);
+        masks.remove(0)
+    };
+    let mask = mask_of(shape_art(None, &group, None).unwrap());
+    let mut painted = 0;
+    mask.art.walk(&mut |c| painted += usize::from(c.appearance.items.iter().any(paints)));
+    assert_eq!(painted, 2, "the fill and the stroke");
+    assert_eq!(mask, mask_of(evaluate_container(None, &group).unwrap()));
+}
+
 /// A compound shape inside another, in a group with an effect, takes part in the area of the outer one,
 /// which is the one shape, in its own paint.
 #[test]
