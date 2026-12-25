@@ -64,7 +64,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Pattern",
             ["Object", "Pattern"],
             Some("Cmd+Shift+F8"),
-            "{name?} edit a pattern (default: the selected object's fill pattern) in pattern editing mode; refused while an opacity mask is edited",
+            "{name?} edit a pattern (default: the selected object's fill pattern) in pattern editing mode; refused while an opacity mask is edited. In the mode, an edit that makes the tile's art paint the pattern itself, directly or through what it uses, is refused, new art that takes the pattern included",
             can_edit_pattern,
             pattern_edit
         ),
@@ -637,10 +637,12 @@ enum Uses<'a> {
 }
 
 /// Does `art` paint pattern `name`, itself or through the symbols (of its instances and of the
-/// inline graphics in its type), patterns, graph designs and brushes it uses? A graph's stored
-/// series and label paints count, since its marks and labels take them each time it is drawn again.
+/// inline graphics in its type, and those mapped onto its 3D effects), patterns, graph designs and
+/// brushes it uses? The appearance of a type path counts with its type. A graph's stored series and
+/// label paints count, since its marks and labels take them each time it is drawn again.
 fn paints_pattern(d: &Document, art: &[Arc<Node>], name: &str) -> bool {
-    let brushes = vectorcraft_brush::library(d);
+    // Read only when a stroke has a brush: every edit of a tile's art asks this.
+    let brushes = std::cell::LazyCell::new(|| vectorcraft_brush::library(d));
     // What was already looked into, and the art left to look at.
     let mut seen: HashSet<Uses> = HashSet::new();
     let mut left: Vec<&Node> = art.iter().map(|a| &**a).collect();
@@ -653,11 +655,17 @@ fn paints_pattern(d: &Document, art: &[Arc<Node>], name: &str) -> bool {
                 NodeKind::Text(t) => used.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|a| Uses::Symbol(a.symbol.as_str()))),
                 _ => {}
             }
-            for it in &c.appearance.items {
-                if let vectorcraft_doc::AppearanceItem::Stroke(sk) = it
-                    && let Some(b) = &sk.brush
-                {
-                    used.push(Uses::Brush(b.as_str()));
+            let type_path = if let NodeKind::Text(t) = &c.kind { t.type_path_appearance() } else { None };
+            for look in std::iter::once(&*c.appearance).chain(type_path) {
+                for it in &look.items {
+                    if let vectorcraft_doc::AppearanceItem::Stroke(sk) = it
+                        && let Some(b) = &sk.brush
+                    {
+                        used.push(Uses::Brush(b.as_str()));
+                    }
+                }
+                for graphic in vectorcraft_render::effects::appearance_graphic_symbols(look) {
+                    used.extend(d.symbols.iter().find(|x| x.name == graphic).map(|x| Uses::Symbol(x.name.as_str())));
                 }
             }
             for p in node_paints(c).chain(override_paints(c)).chain(graph_paints(c)) {
@@ -686,6 +694,32 @@ fn paints_pattern(d: &Document, art: &[Arc<Node>], name: &str) -> bool {
         }
     }
     false
+}
+
+/// The tile art on the editing layer `layer`, as Done stores it: the layer's objects without the
+/// ruler guides on the layer and on its sublayers. `None` when `d` has no such layer.
+fn edited_tile_art(d: &Document, layer: NodeId) -> Option<Vec<Arc<Node>>> {
+    let mut layer = d.node(layer)?.clone();
+    layer.strip_ruler_guides();
+    layer.children().cloned()
+}
+
+/// Does the tile art being edited in `d` paint the pattern it is the tile of ([`paints_pattern`])?
+/// Only what Done stores counts ([`edited_tile_art`]), not the editing layer's own appearance.
+fn tile_paints_itself(d: &Document) -> bool {
+    let Some(pe) = &d.pattern_edit else { return false };
+    edited_tile_art(d, pe.layer).is_some_and(|art| paints_pattern(d, &art, &pe.pattern))
+}
+
+/// Refuse the edit from `before` to `d` when it makes the tile art being edited paint its own
+/// pattern, which would draw without end. Opening a pattern whose stored tile already does so, and
+/// editing that tile, are not refused, so the paint can be taken out.
+pub(crate) fn check_edited_tile(before: &Document, d: &Document) -> Result<()> {
+    let same_edit = before.pattern_edit.as_ref().zip(d.pattern_edit.as_ref()).is_some_and(|(was, now)| was.layer == now.layer);
+    if same_edit && tile_paints_itself(d) && !tile_paints_itself(before) {
+        return Err(EngineError::Other("a pattern can't paint its own tile".into()));
+    }
+    Ok(())
 }
 
 /// Leave pattern editing mode, discarding the changes (`object.pattern.cancel`). An existing
@@ -783,8 +817,7 @@ fn pattern_save_copy(s: &mut Session, p: &Value) -> Result<Value> {
     let name = s.edit("Save a Copy", |d, _| {
         let pe = d.pattern_edit.clone().ok_or_else(|| EngineError::Other("not in pattern editing mode".into()))?;
         let mut def = d.pattern(&pe.pattern).cloned().ok_or_else(|| EngineError::Other("pattern missing".into()))?;
-        let art: Vec<Arc<Node>> =
-            d.node(pe.layer).into_iter().flat_map(|l| l.children().into_iter().flatten()).filter(|c| !c.is_ruler_guide()).cloned().collect();
+        let art = edited_tile_art(d, pe.layer).unwrap_or_default();
         let name = unique_pattern_name(d, wanted.as_deref().unwrap_or(&format!("{} copy", pe.pattern.trim())));
         def.name = name.clone();
         def.art = copies(d, &art).into_iter().map(Arc::new).collect();
@@ -854,9 +887,7 @@ fn pattern_options(s: &mut Session, p: &Value) -> Result<Value> {
     let edit_layer = editing(s).filter(|e| e.pattern == name).map(|e| e.layer);
     let out_name = new_name.clone().unwrap_or(name.clone());
     // While editing, the tile art is the edit layer's.
-    let live_art = |d: &Document| -> Option<Vec<Arc<Node>>> {
-        edit_layer.and_then(|l| d.node(l)).and_then(|l| l.children()).map(|ch| ch.iter().filter(|c| !c.is_ruler_guide()).cloned().collect())
-    };
+    let live_art = |d: &Document| edit_layer.and_then(|l| edited_tile_art(d, l));
     let apply = |def: &mut PatternDef, live_art: Option<Vec<Arc<Node>>>| {
         def.tile_type = tt;
         def.overlap = overlap;
@@ -923,8 +954,7 @@ fn moving_tile_art(d: &Document) -> Option<(String, Vec<Arc<Node>>)> {
     if !d.pattern(&pe.pattern).is_some_and(|p| p.move_tile_with_art) {
         return None;
     }
-    let art = d.node(pe.layer)?.children()?.iter().filter(|c| !c.is_ruler_guide()).cloned().collect();
-    Some((pe.pattern.clone(), art))
+    Some((pe.pattern.clone(), edited_tile_art(d, pe.layer)?))
 }
 
 /// Before a move: the bounds of the tile art for [`move_tile_with_art`], `None` unless `d` edits a

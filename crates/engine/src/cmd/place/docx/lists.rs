@@ -356,7 +356,7 @@ fn level_text(lvl: &El) -> String {
     out
 }
 
-impl Reader {
+impl Reader<'_> {
     /// The list definitions and instances of the numbering part.
     pub(super) fn numbering(&mut self, doc: &El) {
         let id = |n: &El, name: &str| attr(n, name).and_then(|v| v.trim().parse::<u32>().ok());
@@ -457,7 +457,7 @@ mod tests {
     use super::*;
 
     /// A reader with the lists of a numbering part holding `inside`.
-    fn reader(inside: &str) -> Reader {
+    fn reader(inside: &str) -> Reader<'static> {
         let xml = format!(r#"<w:numbering xmlns:w="{}">{inside}</w:numbering>"#, super::super::W[0]);
         let mut r = Reader::default();
         r.numbering(&super::super::parse(&xml, "word/numbering.xml", "file.place").unwrap());

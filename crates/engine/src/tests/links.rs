@@ -1036,6 +1036,7 @@ fn update_links_reads_files_again_inside_symbols_patterns_and_masks() {
     });
     assert!(clipped, "{:?}", s.doc().unwrap().doc.symbols[0].art);
     s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(images(&s).len(), 4, "{:?}", images(&s));
     assert!(images(&s).iter().all(|(_, _, _, size)| *size == (20, 10)), "{:?}", images(&s));
 }
 
@@ -2239,6 +2240,7 @@ fn without_a_file_system_the_saved_preview_shows() {
     let saved = vectorcraft_format::save(&s.doc().unwrap().doc, false);
     std::fs::remove_file(&pic).unwrap();
     let doc = vectorcraft_format::load(&saved).unwrap();
+    assert_eq!(doc.images.len(), 1);
     assert!(doc.images.values().all(|b| b.is_proxy()));
     assert!(near(centre_colour(&doc), RED), "the preview renders");
     let r = s.execute("document.open", &json!({"name": "poster.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&saved)})).unwrap();
@@ -2889,7 +2891,7 @@ fn confined_clipboard_flavours_leave_out_a_withheld_svg() {
     let roots = AutomationRoots::new(&[home.0.as_path()], &[home.0.as_path()]).unwrap();
     let (text, svg, pdf, png) = ("text/plain", "image/svg+xml", "application/pdf", "image/png");
     let listed = |s: &mut Session| confine(roots.as_ref(), || s.execute("clipboard.flavours", &json!({}))).unwrap()["flavours"].clone();
-    assert_eq!(listed(&mut s), json!([text, svg, pdf, png]));
+    assert_eq!(listed(&mut s), json!([svg, pdf, png, text]));
 
     without_pixels(&mut s, a);
     s.execute("edit.copy", &json!({})).unwrap();
@@ -2897,7 +2899,7 @@ fn confined_clipboard_flavours_leave_out_a_withheld_svg() {
     let made = confine(roots.as_ref(), || s.clipboard_flavours());
     assert!(made.iter().all(|f| f.mime != svg && f.mime != text), "{:?}", made.iter().map(|f| f.mime).collect::<Vec<_>>());
     assert_eq!(confine(roots.as_ref(), || s.clipboard_flavour_types()), [pdf, png]);
-    assert_eq!(s.execute("clipboard.flavours", &json!({})).unwrap()["flavours"], json!([text, svg, pdf, png]));
+    assert_eq!(s.execute("clipboard.flavours", &json!({})).unwrap()["flavours"], json!([svg, pdf, png, text]));
 }
 
 /// A confined caller's SVG with Preserve Editing Capabilities is refused while the stored brush

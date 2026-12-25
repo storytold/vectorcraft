@@ -433,6 +433,9 @@ fn a_stroke_too_complex_to_outline_is_reported_in_the_masks_of_a_hidden_mask_roo
         assert_eq!(baked.is_ok(), completes, "{what}, in an envelope");
         let evaluated = crate::try_live_outlines(|| evaluate_container(None, &group));
         assert_eq!(evaluated.is_ok(), completes, "{what}, outside one");
+        let h = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
+        let projected = crate::try_live_outlines(|| project_leaves(&mut group.clone(), &h, None));
+        assert_eq!(projected.is_ok(), completes, "{what}, in perspective");
     }
 }
 
