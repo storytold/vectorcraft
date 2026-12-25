@@ -13,6 +13,7 @@
 //!   per-format options (`file.formatOptions`); [`save_with`] is the one save path of every frontend.
 //! - `pdf`: PDF settings and presets for every PDF export, `document.exportPdf`.
 //! - `pdfimport`: the PDF pages, box and password `document.open` and Place read, `document.pdfInfo`.
+//! - `outlines`: type as outlines in all the art of a document read from an editor's own copy.
 //! - `dxf`: DXF and DWG export options, `document.exportDxf`, and the formats that can't be written (PageMaker).
 //! - `eps`: EPS export options (flattened transparency, previews, the embedded document), `document.exportEps`.
 //! - `dxfimport`: the DXF options `document.open` and Place read, `document.dxfInfo`.
@@ -65,6 +66,7 @@ mod jp2read;
 mod metafile;
 mod naming;
 mod native;
+mod outlines;
 mod pcraftread;
 pub(crate) use pcraftread::is_pcraft;
 mod pcxread;
@@ -109,6 +111,7 @@ use load::err;
 pub(crate) use load::import_svg;
 pub(crate) use load::is_placeholder;
 pub(crate) use load::is_raster_image;
+pub(crate) use load::open_stored;
 pub(crate) use load::page_or_editing_data;
 pub(crate) use load::samples_png;
 pub(crate) use load::source;
@@ -141,7 +144,7 @@ pub(crate) use save::save as save_document;
 pub use save::{
     SAVE_FORMATS, SaveJob, SaveMode, SavePlan, SavedFile, StreamWrite, TEMPLATE_FORMATS, dialog_folder, documents_dialog_folder, export_folder,
     file_reads, leave_out_unreadable_save_paths, reads_option as save_reads_option, remembered_save_options, save_filters, save_format, save_job,
-    save_plan, save_with, stamp_save_dates, template_filters, templates_dialog_folder, templates_folder,
+    save_plan, save_with, saves_library_graphic, stamp_save_dates, template_filters, templates_dialog_folder, templates_folder,
 };
 pub(crate) use screens::{
     PARAM_KEYS as SCREEN_PARAM_KEYS, REMEMBER_ONLY as SCREEN_EXPORT_REMEMBER_ONLY, ROW_KEYS as SCREEN_ROW_KEYS,
@@ -189,7 +192,7 @@ pub(crate) use access::{READ_TOO_LARGE, check_document_data, check_images_in, ch
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use access::{SCRIPT_OPEN_MAX_BYTES, SCRIPT_OPEN_TOO_LARGE};
 pub use access::{
-    check_document_prefix, check_linked_images, check_linked_scripts, document_prefix_limit, importer_probe, past_importer_limit,
+    check_document_prefix, check_linked_images, check_linked_scripts, document_prefix_limit, importer_probe, importer_reach, past_importer_limit,
     read_document_stream, read_document_stream_for, write_file_with, write_save_file, write_save_file_with,
 };
 
@@ -201,7 +204,7 @@ pub(crate) use access::naming_refused;
 pub(crate) use access::{Placed, copy_new, file_metadata, hash_file_from_metadata, hash_read_allowed};
 pub(crate) use access::{
     absolute_path, create_dir, document_path, file_created, file_stamp, hash_file, naming_in_error, read_document_file, read_file, read_file_head,
-    shown_link, shown_path, write_file, write_new_file,
+    shown_link, shown_path, write_file, write_new_file, write_placed_file,
 };
 #[cfg(all(test, windows))]
 pub(crate) use access::{document_path_on, document_path_with};
@@ -347,6 +350,9 @@ mod tests_epsimport;
 
 #[cfg(test)]
 mod tests_aiimport;
+
+#[cfg(test)]
+mod tests_outlines;
 
 #[cfg(test)]
 mod tests_pdflayers;

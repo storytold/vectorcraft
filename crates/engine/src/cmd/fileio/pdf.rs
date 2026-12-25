@@ -637,7 +637,7 @@ const PASTEBOARD_TOLERANCE: f64 = vectorcraft_pdf::PAGE_EDGE_TOLERANCE + 0.001;
 ///
 /// Measure a layer's own appearance when it paints or transforms its children. Check the
 /// children of plain layers individually so artwork on separate artboards counts separately.
-fn has_pasteboard_art(doc: &Document) -> bool {
+pub(super) fn has_pasteboard_art(doc: &Document) -> bool {
     let artboards: Vec<_> = doc.artboards.iter().map(|a| a.rect.inflate(PASTEBOARD_TOLERANCE, PASTEBOARD_TOLERANCE)).collect();
     let symbols = doc.symbol_boxes();
     let mut objects: Vec<(&Node, bool, bool)> = doc.layers.iter().map(|layer| (layer.as_ref(), true, false)).collect();
@@ -741,6 +741,7 @@ fn encode_carrying_at(
     // A page the file can't hold fails the export before the thumbnails and the flattening.
     vectorcraft_pdf::check_page_sizes(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let effects_left_out = vectorcraft_render::effects::group_effects_left_out();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     if opts.settings.thumbnails {
         opts.thumbnails = thumbnails(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
@@ -853,6 +854,8 @@ fn encode_carrying_at(
     // Fallbacks counted outside that preparation come from the thumbnails and the editing data.
     let drawn = super::super::rasterfx::rasterize_band_warning(band_fallbacks);
     notes.extend(drawn.or(band).map(Note::loss));
+    let lost = super::super::rasterfx::group_effects_warning(effects_left_out, notes.iter().map(|n| n.text.as_str()));
+    notes.extend(lost.map(Note::loss));
     let uncut = if uncut_in_copy {
         super::super::rasterfx::uncut_strokes_warning(uncut_before)
     } else {

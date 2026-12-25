@@ -263,6 +263,9 @@ pub struct DocState {
     /// copy of its art nor a VectorCraft document, without linking its pages:
     /// opened again, it follows the PDF Text preference. Not saved.
     pub opened_from_pdf_content: bool,
+    /// The document opened as the embedded preview of an Affinity file whose native data couldn't be
+    /// read, which Place Object in Same Document refuses. Not saved.
+    pub preview_only: bool,
     /// Transform Again after a perspective move or scale (Perspective Selection tool): the
     /// `perspective.transform` params it repeats. `None` once an ordinary transform follows.
     pub last_perspective: Option<Value>,
@@ -744,6 +747,7 @@ impl DocState {
             links_from: None,
             opened_text_as: Default::default(),
             opened_from_pdf_content: false,
+            preview_only: false,
             last_perspective: None,
             opened_by: file_access::current(),
             by_script: None,
@@ -909,10 +913,19 @@ impl DocState {
         let art = self.doc.without_template_sublayers();
         indices.iter().filter_map(|i| art.artboards.get(*i)).any(|a| !a.locked && r.art_bounds_on(&art, a.rect).is_some())
     }
+    /// Whether the document has a size marked for resizes to snap to (`select.markSizeReference`).
+    pub fn has_size_reference(&self) -> bool {
+        self.snap_size_reference.is_some()
+    }
     /// Unsaved changes: the document differs from the saved one (selection changes and changes that
     /// are not edits to save don't count, [`DocState::same_content`]).
     pub fn is_dirty(&self) -> bool {
         !self.same_content(&self.saved_doc)
+    }
+    /// Whether `doc`, the document now or the one a preview on show started from, has the content of
+    /// the saved one.
+    pub(crate) fn is_saved(&self, doc: &Arc<Document>) -> bool {
+        self.unsaved_changes.same(&self.saved_doc, doc)
     }
     /// Record the current document as saved.
     pub fn mark_saved(&mut self) {

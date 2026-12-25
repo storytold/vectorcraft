@@ -104,6 +104,23 @@ mod tests {
         assert!(!cancel::is_cancelled(), "the scope ended");
     }
 
+    /// Every artboard's size is checked before the first one is drawn.
+    #[test]
+    fn an_artboard_too_large_to_export_is_refused_before_any_is_drawn() {
+        let mut doc = vectorcraft_doc::Document::new(10.0, 10.0);
+        let mut wide = doc.artboards[0].clone();
+        wide.rect.x1 = wide.rect.x0 + 1000.0;
+        doc.artboards.push(wide);
+        let export =
+            |p: &Arc<Progress>, ppi: u32| scope(p, || super::super::encode_all(&doc, "png", &serde_json::json!({"useArtboards": true, "ppi": ppi})));
+        // 40,000 pixels wide.
+        let p = Progress::new();
+        assert!(export(&p, 2880).is_err());
+        assert_eq!(p.fraction(), None, "no artboard was started");
+        assert!(export(&p, 72).is_ok());
+        assert_eq!(p.counts(), (1, 2), "drawing reports the artboards");
+    }
+
     /// A plug-in's reports count as a share of the work, not as artboards or files.
     #[test]
     fn a_plugin_s_reports_count_as_a_share_of_the_work() {

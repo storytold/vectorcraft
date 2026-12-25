@@ -4,9 +4,10 @@
 //! live for the session only. A graphic is kept as a native document with a PNG thumbnail: adding
 //! one copies the selection as Copy does, and placing it pastes a copy as Paste does (its images,
 //! symbols, patterns and swatches come along; a swatch name the document gives another colour is
-//! merged into the document's). Items can be put in user-named groups, and a library can be
-//! exported to a `.vclibrary` file and imported from one (#926). Items and groups are kept in the
-//! order the Libraries panel shows them, which dragging them there changes.
+//! merged into the document's). `library.editGraphic` opens a graphic as a document of its own, and
+//! `document.save` there puts the art back into the library. Items can be put in user-named groups,
+//! and a library can be exported to a `.vclibrary` file and imported from one (#926). Items and
+//! groups are kept in the order the Libraries panel shows them, which dragging them there changes.
 //!
 //! A gradient is kept without the placement it had on its art, and fits each object it paints. A
 //! pattern is kept as a native document holding one swatch's worth of the pattern (its
@@ -28,15 +29,17 @@ use serde_json::{Map, Value, json};
 use vectorcraft_color::harmony::THEME_SIZE;
 use vectorcraft_color::swatch::{REGISTRATION, registration};
 use vectorcraft_color::{Color, GradientPaint, Paint, Swatch, SwatchGroup};
-use vectorcraft_doc::{Appearance, CanvasKind, Node, NodeId, TextStyleDef};
+use vectorcraft_doc::{Appearance, CanvasKind, ColorMode, Document, Node, NodeId, NodeKind, TextStyleDef};
 
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, color_value, has_doc, ids_param, index_opt, ok, point_param, str_param};
-use crate::Clipboard;
+use crate::{Clipboard, DocState};
 
 /// The extension of a library file.
 pub const LIBRARY_EXT: &str = "vclibrary";
 /// The extensions of library files (open dialogs).
 pub const LIBRARY_EXTS: &[&str] = &[LIBRARY_EXT];
+/// The name of a library made without one.
+const DEFAULT_NAME: &str = "My Library";
 /// Bytes a library file may have when read or written (graphics with large images included).
 const MAX_FILE: u64 = 512 << 20;
 /// Items of one kind a library may hold.
@@ -159,7 +162,8 @@ fn is_full_tint(t: &f32) -> bool {
     *t >= 1.0
 }
 
-/// A library colour as `library.add` reads it from the selection or params.
+/// A library color as `library.add` reads it from the selection or params, and `swatch.new` from
+/// its swatch.
 struct NewColor {
     name: String,
     color: Color,
@@ -181,6 +185,13 @@ pub struct LibraryGraphic {
     /// A PNG of the art, at most 256 pixels a side, base64 (empty when it draws nothing).
     #[serde(default)]
     pub thumbnail: String,
+}
+
+/// A graphic of a library, by the ids of both.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct GraphicRef {
+    library: String,
+    graphic: String,
 }
 
 /// A gradient: its stops, kind and angle, without a placement or swatch links.
@@ -228,6 +239,15 @@ pub struct Libraries {
     current: Option<String>,
     /// See [`Self::changes`].
     changes: u64,
+    /// The graphics `library.editGraphic` opened, by their documents' [`DocState::uid`]; `None` once
+    /// the graphic is deleted. Kept here because a `command.batch` that fails puts its documents
+    /// back, but not the libraries: a graphic deleted in it, whose id a new one may take, stays
+    /// deleted here. A closed document keeps its entry, since that batch may open it again.
+    edits: HashMap<u64, Option<GraphicRef>>,
+    /// How many times `document.save` has changed a graphic.
+    saves: u64,
+    /// The value of `saves` after the last save of each graphic.
+    saved_at: HashMap<GraphicRef, u64>,
 }
 
 impl Libraries {
@@ -281,6 +301,33 @@ impl Libraries {
         self.libs.iter().find(|(i, _)| i == id).map(|(_, l)| l)
     }
 
+    fn graphic(&self, at: &GraphicRef) -> Option<&LibraryGraphic> {
+        self.get(&at.library)?.graphics.iter().find(|g| g.id == at.graphic)
+    }
+
+    /// The graphic `library.editGraphic` opened `st` from, which a save of `st` changes. `None` for
+    /// any other document, once `st` has a file of its own, and once the graphic is deleted.
+    pub(crate) fn edited_in(&self, st: &DocState) -> Option<&GraphicRef> {
+        self.edits.get(&st.uid)?.as_ref().filter(|at| st.path.is_none() && self.graphic(at).is_some())
+    }
+
+    /// Whether `library.editGraphic` opened `st`, which has no file of its own, whether or not the
+    /// graphic is still there.
+    pub(crate) fn opened(&self, st: &DocState) -> bool {
+        st.path.is_none() && self.edits.contains_key(&st.uid)
+    }
+
+    /// How many times `document.save` has changed a graphic, for [`Self::holds_art_of`].
+    pub(crate) fn saves(&self) -> u64 {
+        self.saves
+    }
+
+    /// Whether the graphic `st` was opened from is still there with the art it had after `saves`
+    /// saves ([`Self::saves`]): no document of that graphic, `st` or another one, has saved to it since.
+    pub(crate) fn holds_art_of(&self, st: &DocState, saves: u64) -> bool {
+        self.edited_in(st).is_some_and(|at| self.saved_at.get(at).is_none_or(|n| *n <= saves))
+    }
+
     /// Library `key` by id, else by name (ignoring case).
     fn find(&self, key: &str) -> Option<String> {
         self.libs.iter().find(|(i, _)| i == key).or_else(|| self.libs.iter().find(|(_, l)| l.name.eq_ignore_ascii_case(key))).map(|(i, _)| i.clone())
@@ -289,6 +336,14 @@ impl Libraries {
     /// A new empty library called `name` → its id.
     fn create(&mut self, name: &str) -> Result<String> {
         self.insert(Library { name: name.to_string(), ..Default::default() })
+    }
+
+    /// A new library called `name` holding what `put` puts in it → its id and what `put` gives.
+    /// When `put` fails or the library can't be saved, there is no new library.
+    fn insert_with<T>(&mut self, name: &str, put: impl FnOnce(&mut Library) -> Result<T>) -> Result<(String, T)> {
+        let mut lib = Library { name: name.to_string(), ..Default::default() };
+        let r = put(&mut lib)?;
+        Ok((self.insert(lib)?, r))
     }
 
     /// `lib` as a new library, its file named after it, made the current one → its id.
@@ -323,7 +378,8 @@ impl Libraries {
 
     /// Write library `id` to its file. Without a folder nothing is written, but a library too large
     /// for a file ([`file_text`]) is an error too: it could not be exported. The folder is the app's
-    /// own and ids are safe file names: automation roots don't apply ([`crate::file_access`]).
+    /// own and ids are safe file names: automation roots don't apply ([`crate::file_access`]). An
+    /// error means that no file holds the library as it is now.
     fn save(&self, id: &str) -> Result<()> {
         let Some(lib) = self.get(id) else { return Ok(()) };
         let Some(path) = self.path(id) else {
@@ -334,7 +390,7 @@ impl Libraries {
             if let Some(dir) = self.dir.as_deref() {
                 super::fileio::create_dir(dir)?;
             }
-            super::fileio::write_file(&path, text.as_bytes())
+            super::fileio::write_placed_file(&path, text.as_bytes())
         })
     }
 
@@ -902,6 +958,15 @@ pub fn specs() -> Vec<CommandSpec> {
             use_item
         ),
         cmd!(
+            "library.editGraphic",
+            "Edit Library Graphic",
+            [],
+            None,
+            "{library?: id or name (default: the current library), item: the graphic's id or name} open the graphic's art as a document named after it, without a file, or bring the document it is open in already to the front. document.save without a path, format or options puts the document's art back into the library, in place of the graphic's art, size and thumbnail, with warnings for what the graphic does not keep (template layers, layers that do not print, Page Isolated Blending and Page Knockout Group); hidden art, guides made from paths, template layers in a symbol's art and instances of symbols that draw nothing are kept without adding to the size (a blend, envelope or repeat counts its symbols whole); copies placed before stay as they are. The document stops saving to the library once it is saved to a file of its own (file.saveAs, document.save with a path) or the graphic or its library is deleted, which leaves the document not saved; a copy Data Recovery brings back is an ordinary document → {library, item: the graphic's id, index, title, warnings, missingLinks?, modifiedLinks?: as document.open gives them, unless the document was open already}",
+            always,
+            edit_graphic
+        ),
+        cmd!(
             "library.removeItem",
             "Delete Library Item",
             [],
@@ -1069,7 +1134,7 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
-    let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or("My Library").to_string();
+    let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or(DEFAULT_NAME).to_string();
     let id = s.libraries.create(&name)?;
     Ok(json!({ "id": id, "name": name }))
 }
@@ -1089,6 +1154,7 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let id = library_id(s, p, "library.delete")?;
     s.libraries.delete(&id)?;
+    end_edits(s, &id, None);
     ok()
 }
 
@@ -1112,10 +1178,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         Kind::FillColor | Kind::StrokeColor => Item::Color(color_of(s, p, swatch, kind.stroke(), C)?),
         Kind::ColorTheme => Item::Theme(theme_of(s, p, C)?),
         Kind::FillGradient | Kind::StrokeGradient => Item::Gradient(gradient_of(s, p, swatch, kind.stroke(), C)?),
-        Kind::FillPattern | Kind::StrokePattern => {
-            let (pattern, doc) = pattern_of(s, p, swatch, kind.stroke(), C)?;
-            Item::Pattern(pattern, Box::new(doc))
-        }
+        Kind::FillPattern | Kind::StrokePattern => pattern_of(s, p, swatch, kind.stroke(), C)?,
         Kind::CharStyle | Kind::ParaStyle => {
             let para = kind == Kind::ParaStyle;
             let attrs = super::textstyles::selected_style_attrs(s, para)?.ok_or_else(|| bad(C, "select some type first"))?;
@@ -1129,91 +1192,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let place = Placement::of(p, C)?;
     let kind_name = str_param(p, "kind").unwrap_or_default().to_string();
-    let item_kind = kind.item_kind();
-    let put = |lib: &mut Library| {
-        let full = |n: usize| if n >= MAX_ITEMS { Err(bad(C, format!("the library holds {MAX_ITEMS} items of this kind already"))) } else { Ok(()) };
-        Ok(match item {
-            Item::Graphic(mut g) => {
-                if let Some(old) = lib.graphics.iter().find(|o| o.data == g.data) {
-                    return Ok(json!({ "name": old.name, "id": old.id, "existing": true }));
-                }
-                full(lib.graphics.len())?;
-                let base = given.clone().unwrap_or_else(|| g.name.clone());
-                g.name = unique(&base, |n| lib.graphics.iter().any(|o| o.name == n));
-                // Ids are `graphic`, `graphic-2`…: taken ones are looked for as they are kept.
-                g.id = unique("graphic", |n| lib.graphics.iter().any(|o| o.id == n.replace(' ', "-"))).replace(' ', "-");
-                let v = json!({ "name": g.name, "id": g.id, "existing": false });
-                let key = g.id.clone();
-                lib.graphics.push(g);
-                placed(lib, &place, ItemRef { kind: item_kind, item: key }, v)?
-            }
-            Item::Color(NewColor { name, color, spot, tint }) => {
-                // A spot colour is its ink: one of another ink (or a process colour) is another item.
-                if let Some(old) = lib.colors.iter().find(|o| o.color == color && o.spot == spot && o.tint == tint) {
-                    return Ok(json!({ "name": old.name, "existing": true }));
-                }
-                full(lib.colors.len())?;
-                let name = unique(&given.clone().unwrap_or(name), |n| lib.colors.iter().any(|o| o.name == n));
-                lib.colors.push(LibraryColor { name: name.clone(), color, spot, tint });
-                placed(lib, &place, ItemRef { kind: item_kind, item: name.clone() }, json!({ "name": name, "existing": false }))?
-            }
-            Item::Theme(mut t) => {
-                if let Some(old) = lib.color_themes.iter().find(|o| same_colors(o, &t)) {
-                    return Ok(json!({ "name": old.name, "existing": true }));
-                }
-                full(lib.color_themes.len())?;
-                t.name = unique(&given.clone().unwrap_or(t.name), |n| lib.color_themes.iter().any(|o| o.name == n));
-                let v = json!({ "name": t.name, "existing": false });
-                let key = t.name.clone();
-                lib.color_themes.push(t);
-                placed(lib, &place, ItemRef { kind: item_kind, item: key }, v)?
-            }
-            Item::Gradient(mut g) => {
-                if let Some(old) = lib.gradients.iter().find(|o| o.gradient == g.gradient) {
-                    return Ok(json!({ "name": old.name, "existing": true }));
-                }
-                full(lib.gradients.len())?;
-                g.name = unique(&given.clone().unwrap_or(g.name), |n| lib.gradients.iter().any(|o| o.name == n));
-                let v = json!({ "name": g.name, "existing": false });
-                let key = g.name.clone();
-                lib.gradients.push(g);
-                placed(lib, &place, ItemRef { kind: item_kind, item: key }, v)?
-            }
-            Item::Pattern(mut pat, doc) => {
-                if let Some(old) = lib.patterns.iter().find(|o| same_pattern(o, &pat, &doc)) {
-                    return Ok(json!({ "name": old.name, "existing": true }));
-                }
-                full(lib.patterns.len())?;
-                pat.name = unique(&given.clone().unwrap_or(pat.name), |n| lib.patterns.iter().any(|o| o.name == n));
-                let v = json!({ "name": pat.name, "existing": false });
-                let key = pat.name.clone();
-                lib.patterns.push(pat);
-                placed(lib, &place, ItemRef { kind: item_kind, item: key }, v)?
-            }
-            Item::Text(mut t) => {
-                if let Some(old) = lib.texts.iter().find(|o| o.data == t.data) {
-                    return Ok(json!({ "name": old.name, "existing": true }));
-                }
-                full(lib.texts.len())?;
-                t.name = unique(&given.clone().unwrap_or(t.name), |n| lib.texts.iter().any(|o| o.name == n));
-                let v = json!({ "name": t.name, "existing": false });
-                let key = t.name.clone();
-                lib.texts.push(t);
-                placed(lib, &place, ItemRef { kind: item_kind, item: key }, v)?
-            }
-            Item::Style(para, attrs) => {
-                let list = if para { &mut lib.para_styles } else { &mut lib.char_styles };
-                if let Some(old) = list.iter().find(|o| o.attrs == attrs) {
-                    return Ok(json!({ "name": old.name, "existing": true }));
-                }
-                full(list.len())?;
-                let base = given.clone().unwrap_or_else(|| style_name(&attrs, para));
-                let name = unique(&base, |n| list.iter().any(|o| o.name == n));
-                list.push(TextStyleDef { name: name.clone(), attrs });
-                placed(lib, &place, ItemRef { kind: item_kind, item: name.clone() }, json!({ "name": name, "existing": false }))?
-            }
-        })
-    };
+    let put = |lib: &mut Library| put_item(lib, item, given.as_deref(), &place, C);
     // Into the library `p` names, else the current one, else a new "My Library", which is kept
     // only once the item is in it (a `group` or item to place it by that it lacks makes none).
     let (id, mut r) = if p.get("library").is_some_and(|v| !v.is_null()) || s.libraries.current().is_some() {
@@ -1221,9 +1200,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         let r = s.libraries.change(&id, put)?;
         (id, r)
     } else {
-        let mut lib = Library { name: "My Library".to_string(), ..Default::default() };
-        let r = put(&mut lib)?;
-        (s.libraries.insert(lib)?, r)
+        s.libraries.insert_with(DEFAULT_NAME, put)?
     };
     r["library"] = json!(id);
     r["kind"] = json!(kind_name);
@@ -1233,11 +1210,174 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(r)
 }
 
-/// New item `r` of `lib` put where `place` says, its group added to `v` (what `library.add`
-/// reports).
-fn placed(lib: &mut Library, place: &Placement, r: ItemRef, mut v: Value) -> Result<Value> {
-    v["group"] = json!(place.apply(lib, r, "library.add")?);
+/// `item` added to `lib` where `place` says, called `given` (else its own name), made unique →
+/// `{name, id?, existing, group?}`. An item with the same contents is kept as it is and reported
+/// as `existing`, also in a library that holds [`MAX_ITEMS`] of its kind; a new one is refused there.
+fn put_item(lib: &mut Library, item: Item, given: Option<&str>, place: &Placement, cmd: &str) -> Result<Value> {
+    let kind = item.kind();
+    let full = |n: usize| if n >= MAX_ITEMS { Err(bad(cmd, format!("the library holds {MAX_ITEMS} items of this kind already"))) } else { Ok(()) };
+    let named = |own: String| given.map_or(own, str::to_string);
+    let (key, mut v) = match item {
+        Item::Graphic(mut g) => {
+            if let Some(old) = lib.graphics.iter().find(|o| o.data == g.data) {
+                return Ok(json!({ "name": old.name, "id": old.id, "existing": true }));
+            }
+            full(lib.graphics.len())?;
+            g.name = unique(&named(g.name), |n| lib.graphics.iter().any(|o| o.name == n));
+            // Ids are `graphic`, `graphic-2`…: taken ones are looked for as they are kept.
+            g.id = unique("graphic", |n| lib.graphics.iter().any(|o| o.id == n.replace(' ', "-"))).replace(' ', "-");
+            let (key, v) = (g.id.clone(), json!({ "name": g.name, "id": g.id, "existing": false }));
+            lib.graphics.push(g);
+            (key, v)
+        }
+        Item::Color(NewColor { name, color, spot, tint }) => {
+            // A spot colour is its ink: one of another ink (or a process colour) is another item.
+            if let Some(old) = lib.colors.iter().find(|o| o.color == color && o.spot == spot && o.tint == tint) {
+                return Ok(json!({ "name": old.name, "existing": true }));
+            }
+            full(lib.colors.len())?;
+            let name = unique(&named(name), |n| lib.colors.iter().any(|o| o.name == n));
+            lib.colors.push(LibraryColor { name: name.clone(), color, spot, tint });
+            let v = json!({ "name": name, "existing": false });
+            (name, v)
+        }
+        Item::Theme(mut t) => {
+            if let Some(old) = lib.color_themes.iter().find(|o| same_colors(o, &t)) {
+                return Ok(json!({ "name": old.name, "existing": true }));
+            }
+            full(lib.color_themes.len())?;
+            t.name = unique(&named(t.name), |n| lib.color_themes.iter().any(|o| o.name == n));
+            let (key, v) = (t.name.clone(), json!({ "name": t.name, "existing": false }));
+            lib.color_themes.push(t);
+            (key, v)
+        }
+        Item::Gradient(mut g) => {
+            if let Some(old) = lib.gradients.iter().find(|o| o.gradient == g.gradient) {
+                return Ok(json!({ "name": old.name, "existing": true }));
+            }
+            full(lib.gradients.len())?;
+            g.name = unique(&named(g.name), |n| lib.gradients.iter().any(|o| o.name == n));
+            let (key, v) = (g.name.clone(), json!({ "name": g.name, "existing": false }));
+            lib.gradients.push(g);
+            (key, v)
+        }
+        Item::Pattern(mut pat, doc) => {
+            if let Some(old) = lib.patterns.iter().find(|o| same_pattern(o, &pat, &doc)) {
+                return Ok(json!({ "name": old.name, "existing": true }));
+            }
+            full(lib.patterns.len())?;
+            pat.name = unique(&named(pat.name), |n| lib.patterns.iter().any(|o| o.name == n));
+            let (key, v) = (pat.name.clone(), json!({ "name": pat.name, "existing": false }));
+            lib.patterns.push(pat);
+            (key, v)
+        }
+        Item::Text(mut t) => {
+            if let Some(old) = lib.texts.iter().find(|o| o.data == t.data) {
+                return Ok(json!({ "name": old.name, "existing": true }));
+            }
+            full(lib.texts.len())?;
+            t.name = unique(&named(t.name), |n| lib.texts.iter().any(|o| o.name == n));
+            let (key, v) = (t.name.clone(), json!({ "name": t.name, "existing": false }));
+            lib.texts.push(t);
+            (key, v)
+        }
+        Item::Style(para, attrs) => {
+            let list = if para { &mut lib.para_styles } else { &mut lib.char_styles };
+            if let Some(old) = list.iter().find(|o| o.attrs == attrs) {
+                return Ok(json!({ "name": old.name, "existing": true }));
+            }
+            full(list.len())?;
+            let name = unique(&named(style_name(&attrs, para)), |n| list.iter().any(|o| o.name == n));
+            list.push(TextStyleDef { name: name.clone(), attrs });
+            let v = json!({ "name": name, "existing": false });
+            (name, v)
+        }
+    };
+    v["group"] = json!(place.apply(lib, ItemRef { kind, item: key }, cmd)?);
     Ok(v)
+}
+
+/// The library `swatch.new` also adds its swatches to.
+pub(super) enum SwatchTarget {
+    /// The current library, else a new one called [`DEFAULT_NAME`].
+    Current,
+    /// The library with this id or name.
+    Named(String),
+    /// A new library with this name, made the current one.
+    New(String),
+}
+
+impl SwatchTarget {
+    /// What `addToLibrary` and `newLibrary` of `p` ask for; `None` without either.
+    pub(super) fn of(p: &Value, cmd: &str) -> Result<Option<Self>> {
+        let new = match p.get("newLibrary") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(n)) => Some(Self::New(Some(n.trim()).filter(|n| !n.is_empty()).unwrap_or(DEFAULT_NAME).to_string())),
+            Some(_) => return Err(bad(cmd, "`newLibrary` must be a string")),
+        };
+        let add = match p.get("addToLibrary") {
+            None | Some(Value::Null | Value::Bool(false)) => None,
+            Some(Value::Bool(true)) => Some(Self::Current),
+            Some(Value::String(key)) => Some(Self::Named(key.clone())),
+            Some(_) => return Err(bad(cmd, "`addToLibrary` must be true, false or a library's id or name")),
+        };
+        match (new, add) {
+            (Some(_), Some(_)) => Err(bad(cmd, "give `addToLibrary` or `newLibrary`, not both")),
+            (new, add) => Ok(new.or(add)),
+        }
+    }
+}
+
+/// Does `args` ask `swatch.new` to change a library ([`SwatchTarget`])?
+pub(super) fn writes_library(id: &str, args: &Value) -> bool {
+    id == "swatch.new" && !matches!(SwatchTarget::of(args, id), Ok(None))
+}
+
+/// `swatches`, which the document may not hold yet, added to the library `to` in one write, each
+/// under its own name → `{id, items: [{kind, name, existing}]}`. When one can't be added, or the
+/// library can't be saved, none is.
+pub(super) fn add_swatches(s: &mut Session, to: &SwatchTarget, swatches: &[Swatch], cmd: &str) -> Result<Value> {
+    let items = swatches.iter().map(|w| Ok((w.name.as_str(), swatch_item(s, w, cmd)?))).collect::<Result<Vec<_>>>()?;
+    let put = |lib: &mut Library| {
+        let nowhere = Placement { group: None, next_to: None };
+        items
+            .into_iter()
+            .map(|(name, item)| {
+                let kind = item.kind();
+                let v = put_item(lib, item, Some(name), &nowhere, cmd)?;
+                Ok(json!({ "kind": kind, "name": v["name"], "existing": v["existing"] }))
+            })
+            .collect::<Result<Vec<Value>>>()
+    };
+    let id = match to {
+        SwatchTarget::New(_) => None,
+        SwatchTarget::Named(key) => Some(s.libraries.find(key).ok_or_else(|| bad(cmd, format!("no library `{key}`")))?),
+        SwatchTarget::Current => s.libraries.current().map(str::to_string),
+    };
+    let (id, items) = match (id, to) {
+        (Some(id), _) => {
+            let items = s.libraries.change(&id, put)?;
+            (id, items)
+        }
+        (None, SwatchTarget::New(name)) => s.libraries.insert_with(name, put)?,
+        (None, _) => s.libraries.insert_with(DEFAULT_NAME, put)?,
+    };
+    Ok(json!({ "id": id, "items": items }))
+}
+
+/// Swatch `w` as a library item: a spot color with its ink, a tint of a spot swatch of the
+/// document with that ink and the tint, any other color as it shows, a gradient without its
+/// placement, freeform points or links, and a pattern with the resources its art uses.
+fn swatch_item(s: &Session, w: &Swatch, cmd: &str) -> Result<Item> {
+    Ok(match &w.paint {
+        Paint::Solid { color, swatch, tint } => {
+            let own = NewColor { name: w.name.clone(), color: *color, spot: w.spot.then(|| w.name.clone()), tint: 1.0 };
+            Item::Color(spot_color(s, own, swatch.clone(), *tint))
+        }
+        Paint::Gradient(g) => Item::Gradient(gradient_item(w.name.clone(), g.clone(), cmd)?),
+        Paint::Pattern { pattern, .. } => pattern_item(&s.doc()?.doc, pattern, cmd)?,
+        Paint::None => return Err(bad(cmd, "a library holds no None swatch")),
+    })
 }
 
 enum Item {
@@ -1249,6 +1389,21 @@ enum Item {
     Pattern(LibraryPattern, Box<vectorcraft_doc::Document>),
     Style(bool, Map<String, Value>),
     Text(LibraryText),
+}
+
+impl Item {
+    fn kind(&self) -> ItemKind {
+        match self {
+            Self::Graphic(_) => ItemKind::Graphic,
+            Self::Color(_) => ItemKind::Color,
+            Self::Theme(_) => ItemKind::ColorTheme,
+            Self::Gradient(_) => ItemKind::Gradient,
+            Self::Pattern(..) => ItemKind::Pattern,
+            Self::Style(true, _) => ItemKind::ParaStyle,
+            Self::Style(false, _) => ItemKind::CharStyle,
+            Self::Text(_) => ItemKind::Text,
+        }
+    }
 }
 
 /// The selected objects (or `ids`) as a library graphic (its id and name set by the caller).
@@ -1267,7 +1422,13 @@ fn graphic_of(s: &Session, p: &Value, cmd: &str) -> Result<LibraryGraphic> {
         _ => String::new(),
     };
     let name = if name.trim().is_empty() || name.starts_with('<') { "Graphic".to_string() } else { name };
-    let StoredArt { bounds, data, thumbnail } = stored_art(&Clipboard::copy(st, &roots, false), "the selection draws nothing", cmd)?;
+    stored_graphic(&Clipboard::copy(st, &roots, false), st.doc.color_mode, name, "the selection draws nothing", cmd)
+}
+
+/// The art of `clip`, from a document in `mode`, as a library graphic called `name` (its id set by
+/// the caller), with its document, size and thumbnail ([`stored_art`]).
+fn stored_graphic(clip: &Clipboard, mode: ColorMode, name: String, nothing: &str, cmd: &str) -> Result<LibraryGraphic> {
+    let StoredArt { bounds, data, thumbnail } = stored_art(clip, mode, nothing, cmd)?;
     Ok(LibraryGraphic { id: String::new(), name, width: bounds.width(), height: bounds.height(), data, thumbnail })
 }
 
@@ -1280,10 +1441,12 @@ struct StoredArt {
     thumbnail: String,
 }
 
-/// The art of `clip` as a library keeps it; art that draws nothing is the error `nothing`.
-fn stored_art(clip: &Clipboard, nothing: &str, cmd: &str) -> Result<StoredArt> {
-    let bounds = clip.bounds().ok_or_else(|| bad(cmd, nothing))?;
-    let mut doc = clip.to_document();
+/// The art of `clip`, from a document in `mode`, as a library keeps it. Hidden art, guides, template
+/// layers in a symbol's art and instances of symbols that draw nothing are kept without adding to
+/// the size. Art that draws nothing is the error `nothing`.
+fn stored_art(clip: &Clipboard, mode: ColorMode, nothing: &str, cmd: &str) -> Result<StoredArt> {
+    let bounds = clip.shown_bounds().ok_or_else(|| bad(cmd, nothing))?;
+    let mut doc = clip.document_in(mode);
     // The artboard stops at the edge of the canvas the art needs: a stroke, an effect or the margin
     // may reach past it.
     let limit = doc.canvas.coord_limit();
@@ -1300,6 +1463,111 @@ fn stored_art(clip: &Clipboard, nothing: &str, cmd: &str) -> Result<StoredArt> {
     let thumbnail = super::fileio::small_preview_png(&doc)?.map(|b| vectorcraft_format::base64_encode(&b)).unwrap_or_default();
     let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&doc, false));
     Ok(StoredArt { bounds, data, thumbnail })
+}
+
+/// Open a graphic as a document of its own ([`Libraries::edited_in`]), or bring the document it is
+/// open in already to the front.
+fn edit_graphic(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "library.editGraphic";
+    let id = library_id(s, p, C)?;
+    let item = str_param(p, "item").ok_or_else(|| bad(C, "missing `item`"))?;
+    let lib = s.libraries.get(&id).ok_or_else(|| bad(C, format!("no library `{id}`")))?;
+    let g = lib
+        .graphics
+        .iter()
+        .find(|g| g.id == item)
+        .or_else(|| lib.graphics.iter().find(|g| g.name == item))
+        .ok_or_else(|| bad(C, format!("the library has no graphic `{item}`")))?;
+    let link = GraphicRef { library: id, graphic: g.id.clone() };
+    let mut r = match s.docs.iter().position(|st| s.libraries.edited_in(st) == Some(&link)) {
+        Some(index) => {
+            let title = s.docs[index].title();
+            s.set_active(index);
+            json!({ "index": index, "title": title, "warnings": [] })
+        }
+        None => {
+            let name = g.name.clone();
+            let bytes = vectorcraft_format::base64_decode(&g.data).ok_or_else(|| bad(C, "the graphic's data is damaged"))?;
+            let mut opened = super::fileio::open_stored(s, &name, &bytes)
+                .map_err(|e| if matches!(e, EngineError::Cancelled) { e } else { bad(C, format!("the graphic can't be read: {e}")) })?;
+            let uid = s.doc()?.uid;
+            s.libraries.edits.insert(uid, Some(link.clone()));
+            let reply = ["index", "title", "warnings", "missingLinks", "modifiedLinks"].map(|k| (k.to_string(), opened[k].take()));
+            Value::Object(reply.into_iter().collect())
+        }
+    };
+    r["library"] = json!(link.library);
+    r["item"] = json!(link.graphic);
+    Ok(r)
+}
+
+/// Put the art of `doc` back into graphic `at`: its document, size and thumbnail. The graphic keeps
+/// its id, name, group and place. With `changed` false the library is left as it is → what
+/// `document.save` replies.
+pub(crate) fn save_graphic(s: &mut Session, at: &GraphicRef, doc: &Document, changed: bool) -> Result<Value> {
+    const C: &str = "document.save";
+    let gone = || bad(C, "the library no longer has the graphic");
+    let name = s.libraries.graphic(at).ok_or_else(gone)?.name.clone();
+    let mut warnings = vec![];
+    if changed {
+        let mut doc = doc.without_edit_modes().into_owned();
+        if doc.pattern_edit.is_some() {
+            super::patterncmds::finish_edit(&mut doc, &mut vectorcraft_doc::Selection::default())?;
+        }
+        for layer in &doc.layers {
+            layer_notes(layer, &mut warnings);
+        }
+        if doc.page_isolate || doc.page_knockout {
+            warnings.push("the graphic does not keep Page Isolated Blending and Page Knockout Group".into());
+        }
+        let new = Document::new_with_mode(1.0, 1.0, doc.color_mode);
+        if doc.raster_effects_ppi != new.raster_effects_ppi || doc.raster_effects != new.raster_effects {
+            warnings.push("the graphic does not keep the Document Raster Effects Settings".into());
+        }
+        if !doc.variables.variables.is_empty() || !doc.variables.datasets.is_empty() {
+            warnings.push("the graphic does not keep the variables and data sets".into());
+        }
+        let nothing = "the graphic has no art: draw or show something before saving it";
+        let new = stored_graphic(&Clipboard::from_layers(&doc), doc.color_mode, name.clone(), nothing, C)?;
+        s.libraries.change(&at.library, |lib| {
+            let g = lib.graphics.iter_mut().find(|g| g.id == at.graphic).ok_or_else(gone)?;
+            *g = LibraryGraphic { id: g.id.clone(), ..new };
+            Ok(())
+        })?;
+        s.libraries.saves += 1;
+        s.libraries.saved_at.insert(at.clone(), s.libraries.saves);
+    }
+    Ok(json!({ "library": at.library, "kind": "graphic", "item": at.graphic, "name": name, "warnings": warnings }))
+}
+
+/// What the graphic of a document does not keep of `layer` and its sublayers: a template layer's
+/// art, and that a layer does not print.
+fn layer_notes(layer: &Node, notes: &mut Vec<String>) {
+    let NodeKind::Layer { children, template, printable, .. } = &layer.kind else { return };
+    if children.is_empty() {
+        return;
+    }
+    if *template {
+        notes.push(format!("the template layer “{}” is not in the graphic", layer.display_name()));
+        return;
+    }
+    if !printable {
+        notes.push(format!("the art of the layer “{}”, which does not print, prints in the graphic", layer.display_name()));
+    }
+    children.iter().for_each(|c| layer_notes(c, notes));
+}
+
+/// Documents open to edit graphic `graphic` of library `library` (`None`: any of its graphics),
+/// which was deleted, are documents without a file from now on. They hold the only copy of the
+/// art, so they count as not saved.
+fn end_edits(s: &mut Session, library: &str, graphic: Option<&str>) {
+    for (uid, link) in &mut s.libraries.edits {
+        if link.take_if(|at| at.library == library && graphic.is_none_or(|id| at.graphic == id)).is_some()
+            && let Some(st) = s.docs.iter_mut().find(|st| st.uid == *uid && st.path.is_none())
+        {
+            st.mark_unsaved();
+        }
+    }
 }
 
 /// The first selected object's solid fill (`stroke`: stroke) color, else the default one, with a
@@ -1382,21 +1650,24 @@ fn gradient_of(s: &Session, p: &Value, swatch: Option<&str>, stroke: bool, cmd: 
         }
         None => (None, selected_paint(s, p, stroke, cmd)?),
     };
-    let Paint::Gradient(mut g) = paint else {
+    let Paint::Gradient(g) = paint else {
         return Err(bad(cmd, if stroke { "the selection has no gradient stroke" } else { "the selection has no gradient fill" }));
     };
     let name = name.or_else(|| g.swatch.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "Gradient".to_string());
+    gradient_item(name, g, cmd)
+}
+
+/// `g` as a library gradient called `name` ([`clean_gradient`]).
+fn gradient_item(name: String, mut g: Box<GradientPaint>, cmd: &str) -> Result<LibraryGradient> {
     if !clean_gradient(&mut g) {
-        return Err(bad(cmd, "the library item is damaged"));
+        return Err(bad(cmd, format!("a gradient in a library needs 2 to {MAX_STOPS} color stops")));
     }
     Ok(LibraryGradient { name, gradient: *g })
 }
 
 /// Pattern swatch `swatch` of the document, else the first selected object's fill (`stroke`:
-/// stroke) pattern, else the default one, as a library pattern named after it: a document of one
-/// rectangle painted with it, one period of its tiling, with the resources its art uses → the
-/// library pattern and that document.
-fn pattern_of(s: &Session, p: &Value, swatch: Option<&str>, stroke: bool, cmd: &str) -> Result<(LibraryPattern, vectorcraft_doc::Document)> {
+/// stroke) pattern, else the default one, as a library pattern ([`pattern_item`]).
+fn pattern_of(s: &Session, p: &Value, swatch: Option<&str>, stroke: bool, cmd: &str) -> Result<Item> {
     let d = &s.doc()?.doc;
     let name = match swatch {
         Some(name) => match d.swatch(name).map(|w| &w.paint) {
@@ -1409,10 +1680,17 @@ fn pattern_of(s: &Session, p: &Value, swatch: Option<&str>, stroke: bool, cmd: &
             _ => return Err(bad(cmd, if stroke { "the selection has no pattern stroke" } else { "the selection has no pattern fill" })),
         },
     };
-    let def = d.pattern(&name).ok_or_else(|| bad(cmd, format!("no pattern swatch `{name}`")))?;
+    pattern_item(d, &name, cmd)
+}
+
+/// Pattern `name` of `d` as a library pattern named after it: a document of one rectangle painted
+/// with it, one period of its tiling, with the resources its art uses → an [`Item::Pattern`] of
+/// the library pattern and that document.
+fn pattern_item(d: &Document, name: &str, cmd: &str) -> Result<Item> {
+    let def = d.pattern(name).ok_or_else(|| bad(cmd, format!("no pattern swatch `{name}`")))?;
     let (w, h) = def.period();
     let r = craft_geom::Rect::from_origin_size((0.0, 0.0), (w, h));
-    let paint = vectorcraft_doc::pattern::pattern_paint(&name);
+    let paint = vectorcraft_doc::pattern::pattern_paint(name);
     let node = Node::path(NodeId(1), craft_geom::shapes::rectangle(r), Appearance::basic(paint, Paint::None, 0.0));
     let mut doc = Clipboard::gather(d, vec![node]).to_document();
     doc.artboards.truncate(1);
@@ -1425,7 +1703,7 @@ fn pattern_of(s: &Session, p: &Value, swatch: Option<&str>, stroke: bool, cmd: &
     }
     let thumbnail = super::fileio::small_preview_png(&doc)?.map(|b| vectorcraft_format::base64_encode(&b)).unwrap_or_default();
     let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&doc, false));
-    Ok((LibraryPattern { name: name.clone(), pattern: name, data, thumbnail }, doc))
+    Ok(Item::Pattern(LibraryPattern { name: name.to_string(), pattern: name.to_string(), data, thumbnail }, Box::new(doc)))
 }
 
 /// A character style's name from its font, style and size ("Source Sans 3 Bold 24 pt"); a
@@ -1566,7 +1844,7 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
             // Compared in the form the document stores them in.
             let attrs = super::textstyles::stored_style_attrs(doc, para, &attrs).unwrap_or(attrs);
             // The document's style of that name when it is the same; else a new one.
-            let same = super::textstyles::style_attrs(doc, para, &name).is_some_and(|a| a == attrs);
+            let same = super::textstyles::style_attrs(doc, para, &name).is_some_and(|a| super::textstyles::same_style(para, &a, &attrs));
             let style = if same { name } else { free_style_name(doc, para, &name) };
             let prefix = if para { "paraStyle" } else { "charStyle" };
             in_one_step(s, |s| {
@@ -1743,7 +2021,7 @@ fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Resul
 
 /// Run `f`'s commands as one undo step, or as part of the step of an undo group open in the active
 /// document, and undo them together when it fails ([`Session::begin_undo_scope`]).
-fn in_one_step<T>(s: &mut Session, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+pub(crate) fn in_one_step<T>(s: &mut Session, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
     let scope = s.begin_undo_scope();
     let r = f(s);
     if let Some(scope) = scope {
@@ -1756,7 +2034,7 @@ fn remove_item(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.removeItem";
     let (id, kind, item) = item_param(s, p, C)?;
     let item = item.to_string();
-    s.libraries.change(&id, |lib| {
+    let removed = s.libraries.change(&id, |lib| {
         let r = lib.item_ref(kind.item_kind(), &item).ok_or_else(|| bad(C, format!("the library has no item `{item}`")))?;
         match kind {
             Kind::Graphic => lib.graphics.retain(|g| g.id != r.item),
@@ -1769,8 +2047,11 @@ fn remove_item(s: &mut Session, p: &Value) -> Result<Value> {
             Kind::Text => lib.texts.retain(|t| t.name != r.item),
         }
         lib.ungroup(&r);
-        Ok(())
+        Ok(r)
     })?;
+    if removed.kind == ItemKind::Graphic {
+        end_edits(s, &id, Some(&removed.item));
+    }
     ok()
 }
 
@@ -1838,7 +2119,7 @@ fn add_to_char_styles(s: &mut Session, p: &Value) -> Result<Value> {
     // Compared in the form the document stores them in.
     let attrs = super::textstyles::stored_style_attrs(doc, false, &attrs).unwrap_or(attrs);
     // The document's style of that name when it is the same; else a new one, which isn't applied.
-    if super::textstyles::style_attrs(doc, false, &name).is_some_and(|a| a == attrs) {
+    if super::textstyles::style_attrs(doc, false, &name).is_some_and(|a| super::textstyles::same_style(false, &a, &attrs)) {
         return Ok(json!({ "style": name, "existing": true }));
     }
     let style = free_style_name(doc, false, &name);

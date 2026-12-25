@@ -43,6 +43,17 @@ impl ClipPaintBounds {
     }
 }
 
+/// What a shape in evaluated art is from ([`NodeExtras::shape_source`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShapeSource {
+    /// The object it is an outline of: a number of its own for each type object, and for each path
+    /// without a fill whose strokes become shapes.
+    pub object: Option<u32>,
+    /// It draws only strokes: a stroke outlined as a filled path, or a shape apart from the object's
+    /// fills that its strokes paint.
+    pub stroke: bool,
+}
+
 /// The parts of a [`Node`] that few objects have: kept out of line, so that the nodes without
 /// them stay small ([`Node::extras`]).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -64,11 +75,22 @@ pub struct NodeExtras {
     /// copies of the art of the object's opacity mask copy it whole, read before the first effect.
     /// Copies keep it. Documents do not save it.
     pub mask_copied_whole: Option<bool>,
-    /// While an effect runs on the art of a group: this group is what one path draws with its own
-    /// geometry effects. A Transform effect treats it as that path: it copies one with a linked
-    /// opacity mask whole, mask included, and without copies it scales its raster effects and moves
-    /// its SVG filters. Copies keep it. Documents do not save it.
+    /// While an effect runs on the art of a group: this group is what one path, image or symbol
+    /// instance draws with its own geometry effects. A Transform effect treats it as that object: it
+    /// copies an image, a symbol instance ([`Self::drawn_instance`]), and a path with a linked
+    /// opacity mask, whole, mask included, and without copies it scales its raster
+    /// effects and moves its SVG filters. Copies keep it. Documents do not save it.
     pub drawn_object: bool,
+    /// With [`Self::drawn_object`]: the object is a symbol instance, whose pieces have the ids of its
+    /// symbol's art. Copies keep it. Documents do not save it.
+    pub drawn_instance: bool,
+    /// While a Pathfinder operation makes the art of symbols: the names of the symbols, outermost
+    /// first, whose art this symbol instance is in, for an instance drawn after the effects around it.
+    /// Copies keep them. Documents do not save them.
+    pub inside_symbols: Option<std::sync::Arc<[String]>>,
+    /// While an effect runs on the art of a group: the effect left this object as it was, with all in
+    /// it, for example past the limits on the art. The run takes the mark off. Documents do not save it.
+    pub kept_shape: bool,
     /// The shared Global Edit grid token and this mesh's current linear frame.
     /// Undo snapshots keep them until the grid changes or loses its affine frame. Files omit them.
     pub mesh_grid: Option<(u64, Affine)>,
@@ -117,6 +139,9 @@ pub struct NodeExtras {
     /// effects still use the stroke row after an Envelope maps this path. Documents do not save
     /// this flag.
     pub outlined_text_stroke: bool,
+    /// What this shape is from, while an Effect › Pathfinder effect that removes strokes evaluates
+    /// its members. Copies keep it. Documents do not save it.
+    pub shape_source: Option<ShapeSource>,
     /// The fills of clipping type that an envelope takes apart: the strokes of its characters only
     /// give an Outline Stroke effect their settings, and its glyph outlines get them as hidden
     /// strokes. Documents do not save this flag.
@@ -261,6 +286,9 @@ pub struct NodeExtras {
     /// art expanded with [`crate::live::Hooks::mark_repeater_copies`] has the mark; documents do not
     /// save it.
     pub repeater_copies: bool,
+    /// The clip group holds the tiles of a pattern fill that an envelope bent. Only art expanded
+    /// with [`crate::live::Hooks::mark_pattern_tiles`] has the mark; documents do not save it.
+    pub pattern_tiles: bool,
     /// The group holds the art given in place of a symbol instance. Pathfinder operations draw
     /// its paths with the group's opacity and blend mode, as they do an instance's. Expand Envelope
     /// keeps such groups in the document, so files save it.
@@ -290,6 +318,9 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     design_mask_link: None,
     mask_copied_whole: None,
     drawn_object: false,
+    drawn_instance: false,
+    inside_symbols: None,
+    kept_shape: false,
     mesh_grid: None,
     expanded_mesh_session: None,
     mask: None,
@@ -305,6 +336,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     inline_art: false,
     converted_type: false,
     outlined_text_stroke: false,
+    shape_source: None,
     hidden_text_strokes: false,
     pixelated: false,
     shaper: None,
@@ -349,6 +381,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     generated: None,
     clipping: false,
     repeater_copies: false,
+    pattern_tiles: false,
     instance_art: false,
     placed_around: None,
     slicing_box: None,

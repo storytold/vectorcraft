@@ -91,7 +91,7 @@ fn has_dimmed_non_printing(nodes: &[Arc<Node>]) -> bool {
 #[inline(never)]
 fn on_one_layer(ps: &[u8], visible: &Imported, page: Page, trust: bool, names: ai::NameEncoding) -> Option<Box<Imported>> {
     let program = one_layer(ps)?;
-    let read = build(&program, Some(&visible.document), page, false, trust, 1.0, names).ok()?;
+    let read = build(&program, Some(visible), page, false, trust, 1.0, names).ok()?;
     let (document, warnings) = generated_page_layer(read);
     Some(Box::new(with_page_notes(document, warnings, visible)))
 }
@@ -99,7 +99,8 @@ fn on_one_layer(ps: &[u8], visible: &Imported, page: Page, trust: bool, names: a
 /// The document of `structure`, the editing copy `data` read, compared with its page `visible`
 /// ([`build_from`]), with the notes of both.
 #[inline(never)]
-fn from_layers(structure: Box<ai::Structure>, data: &[u8], visible: &Imported, page: Page, trust: bool) -> Result<Box<Imported>, String> {
+fn from_layers(mut structure: Box<ai::Structure>, data: &[u8], visible: &Imported, page: Page, trust: bool) -> Result<Box<Imported>, String> {
+    structure.line_strokes = visible.line_strokes.clone();
     let (document, warnings) = build_from(structure, data, Some(&visible.document), page, false, trust, 1.0)?;
     Ok(Box::new(with_page_notes(document, warnings, visible)))
 }
@@ -161,7 +162,7 @@ fn with_page_notes(document: Document, mut warnings: Vec<String>, visible: &Impo
             warnings.push(w.clone());
         }
     }
-    Imported { document, warnings, preview: false }
+    Imported { document, warnings, preview: false, line_strokes: HashMap::new() }
 }
 
 /// The layers in `nodes` with only their sublayers in them: names, order and options without the art.
@@ -1161,7 +1162,7 @@ pub(in super::super) fn program_alone(ps: &[u8], illustrator: bool, ai_file: boo
         let program = illustrator.then(|| one_layer(ps)).flatten()?;
         build(&program, None, page, false, false, 1.0, names).map(generated_page_layer)
     };
-    Some(read.map(|(document, warnings)| Box::new(Imported { document, warnings, preview: false })))
+    Some(read.map(|(document, warnings)| Box::new(Imported { document, warnings, preview: false, line_strokes: HashMap::new() })))
 }
 
 /// Mark only the outer layer inserted by `one_layer`, leaving authored children alone.

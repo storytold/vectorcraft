@@ -459,6 +459,34 @@ fn a_picture_file_shows_no_fill_and_keeps_its_size() {
     assert!(png(&mut s).1 != plain.1, "the fill shows with the setting off");
 }
 
+/// Object › Rasterize makes its image over what is drawn: a shadow 60 pt below the fill of an open path
+/// makes it taller only while the fill is drawn.
+#[test]
+fn a_rasterized_open_path_has_no_room_for_the_shadow_of_its_undrawn_fill() {
+    let height = |on: bool| {
+        let mut s = session();
+        let id = filled(&mut s, BENT);
+        s.edit("Fixture", |d, _| {
+            let shadow = json!({"x": 0, "y": 60, "blur": 0});
+            let fill = d.node_mut(id).unwrap().appearance.fill_mut().unwrap();
+            fill.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: shadow, visible: true });
+            Ok(())
+        })
+        .unwrap();
+        set(&mut s, on);
+        run(&mut s, "object.rasterize", json!({"ids": [id.0], "ppi": 72}));
+        let mut found = vec![];
+        doc(&s).walk(|n| {
+            if let NodeKind::Image(image) = &n.kind {
+                found.push(image.height);
+            }
+        });
+        let [height] = found[..] else { panic!("{} images", found.len()) };
+        height
+    };
+    assert_eq!((height(true), height(false)), (50, 110));
+}
+
 /// A path in a transparent group stays in a PDF version that flattens transparency.
 #[test]
 fn flattened_transparency_keeps_the_unpainted_path() {
