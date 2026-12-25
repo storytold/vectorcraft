@@ -14,7 +14,7 @@ use kurbo::BezPath;
 use super::curve;
 use super::entity::{Converter, Geom, InsertItem, Item, Lines, Lw, Props, Shade, TextItem, line, multiline, multiline_as, polygon};
 use super::reader::point;
-use super::refs::{Attribute, NO_ARROW, Refs, stored_width};
+use super::refs::{Attribute, AttributeDisplay, NO_ARROW, Refs, stored_width};
 
 const SHORT_LEADERS: &str = "leaders without two different points are left out";
 const NO_TEXT_WIDTH: &str = "leaders whose text gives no width come in without the line along it";
@@ -268,13 +268,15 @@ impl Converter {
         let cell = Affine::translate(at.to_vec2()) * Affine::rotate(turn) * Affine::scale_non_uniform(sx, sy);
         let mut attribs = vec![];
         let mut seen = HashSet::new();
-        for (handle, value) in &m.attribs {
+        // Where the drawing shows no attributes, there is nothing to place or report.
+        let values: &[(u64, String)] = if self.attributes == AttributeDisplay::Off { &[] } else { m.attribs.as_slice() };
+        for (handle, value) in values {
             let def = match refs.attributes.get(handle) {
                 Some(Attribute::Value(def)) if *def.block == **block => def,
                 Some(Attribute::Hidden) => continue,
                 Some(Attribute::Constant(owner, constant)) if **owner == **block => {
                     let own = [super::text::plain(value), super::text::mtext(value).0];
-                    if !value.trim().is_empty() && !own.contains(&constant.text) && self.shows_in_block(&constant.layer) {
+                    if !value.trim().is_empty() && !own.contains(&constant.text) && self.shows_constant(constant) {
                         self.warn(CONSTANT_ATTRIBS);
                     }
                     continue;
@@ -284,8 +286,8 @@ impl Converter {
                     continue;
                 }
             };
-            // As the block's own art on a hidden layer is.
-            if !self.shows_in_block(&def.props.layer) {
+            // As an insert's attributes.
+            if !self.attributes.shows(def.flags) || !self.shows_with(&def.props.layer, &own.layer) {
                 continue;
             }
             let set = match &def.multiline {

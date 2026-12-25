@@ -1,6 +1,6 @@
 //! What entities look up in the drawing they belong to: blocks, text styles and linetypes by handle,
 //! dimension and multiline styles, attribute definitions, region data, the widths of leaders' texts,
-//! and how points are drawn.
+//! how points are drawn, and which attributes show.
 
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
@@ -32,6 +32,7 @@ pub(crate) struct Refs {
     /// the ACDSDATA section).
     pub regions: HashMap<u64, Vec<u8>>,
     pub points: PointStyle,
+    pub attribute_display: AttributeDisplay,
     /// The upper-case names of the blocks the drawing defines, by the handle of their record.
     pub blocks: HashMap<u64, String>,
     /// The upper-case names of the text styles, by handle.
@@ -40,10 +41,10 @@ pub(crate) struct Refs {
     pub linetypes: HashMap<u64, String>,
     /// The attribute definitions of the blocks, by handle.
     pub attributes: HashMap<u64, Attribute>,
-    /// The layers of the constant attributes of each block, by the block's name, then the
-    /// attribute's tag and text (the names in upper case). A tag that another attribute, not
-    /// constant, has too is left out: an insert's value for it can be that one's.
-    pub constants: HashMap<String, HashMap<(String, String), String>>,
+    /// The constant attributes of each block with their tags, by the block's name (the names in
+    /// upper case). A tag that another attribute, not constant, has too is left out: an insert's
+    /// value for it can be that one's.
+    pub constants: HashMap<String, HashSet<(String, Constant)>>,
     /// The dimension styles by upper-case name.
     dims: HashMap<String, Dim>,
     mlines: Vec<MLineStyle>,
@@ -140,6 +141,38 @@ impl PointStyle {
     }
 }
 
+/// Which attributes the drawing shows (`$ATTMODE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AttributeDisplay {
+    /// 0: none.
+    Off,
+    /// 1, a value that is not listed or not a number, or no value: the ones that are not invisible.
+    #[default]
+    Normal,
+    /// 2: the invisible ones too.
+    All,
+}
+
+impl AttributeDisplay {
+    fn read(doc: &model::Document<'_>) -> Self {
+        // `Header::i` reads a damaged number as 0, which would hide every attribute.
+        match doc.header.var("ATTMODE").and_then(|g| g.0.iter().find(|t| t.code == 70)?.checked_i64()) {
+            Some(0) => Self::Off,
+            Some(2) => Self::All,
+            _ => Self::Normal,
+        }
+    }
+
+    /// Whether an attribute with `flags` (group 70, bit 1: invisible) shows.
+    pub fn shows(self, flags: i64) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Normal => flags & 1 == 0,
+            Self::All => true,
+        }
+    }
+}
+
 /// What an attribute definition gives the inserts of its block.
 #[derive(Clone, Debug)]
 pub(crate) enum Attribute {
@@ -151,10 +184,12 @@ pub(crate) enum Attribute {
     Value(Box<AttributeDef>),
 }
 
-/// The text a block shows for a constant attribute, and the layer it is on.
-#[derive(Clone, Debug)]
+/// The text of a constant attribute, and its layer and flags (group 70), which say whether its block
+/// shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Constant {
     pub layer: String,
+    pub flags: i64,
     pub text: String,
 }
 
@@ -164,6 +199,8 @@ pub(crate) struct AttributeDef {
     /// The block (upper case) and its base point.
     pub block: Rc<str>,
     pub base: Point,
+    /// Group 70.
+    pub flags: i64,
     pub props: Props,
     /// Where and how its text goes, in the block's coordinates; the text itself is empty.
     pub text: TextItem,
@@ -236,8 +273,13 @@ fn upper(name: &str) -> Option<String> {
 impl Refs {
     /// The lookups of `doc`, whose text styles have the font families `styles` (by upper-case name).
     pub fn read(doc: &model::Document<'_>, styles: &HashMap<String, String>) -> Self {
-        let mut refs =
-            Refs { regions: craft_dxf::acis::binary_data(doc), points: points(doc), text_widths: text_widths(doc, styles), ..Refs::default() };
+        let mut refs = Refs {
+            regions: craft_dxf::acis::binary_data(doc),
+            points: points(doc),
+            attribute_display: AttributeDisplay::read(doc),
+            text_widths: text_widths(doc, styles),
+            ..Refs::default()
+        };
         let defined: HashSet<String> = doc.blocks.iter().filter(|b| !b.name.is_empty()).filter_map(|b| upper(b.name)).collect();
         for (handle, name) in doc.block_names() {
             // The block of the arrowhead "none" is empty: a file may name it without defining it.
@@ -273,17 +315,18 @@ impl Refs {
         }
         for b in &doc.blocks {
             let name = upper(b.name).map(Rc::<str>::from);
-            let mut constants = HashMap::new();
+            let mut constants = HashSet::new();
             let mut valued = HashSet::new();
             for e in b.entities.iter().filter(|e| e.kind == "ATTDEF") {
-                let tag = model::Attrib::read("ATTDEF", e.tags).tag.to_uppercase();
+                let model::Attrib { tag, flags, .. } = model::Attrib::read("ATTDEF", e.tags);
+                let tag = tag.to_uppercase();
                 let place = e.record().handle().zip(name.clone());
                 if let Some(t) = constant_attribute(e).filter(text_in_range) {
-                    let constant = Constant { layer: model::Common::read(e.tags).layer, text: t.text };
+                    let constant = Constant { layer: model::Common::read(e.tags).layer, flags, text: t.text };
                     if let Some((handle, block)) = place {
                         refs.attributes.insert(handle, Attribute::Constant(block, constant.clone()));
                     }
-                    constants.insert((tag, constant.text), constant.layer);
+                    constants.insert((tag, constant));
                     continue;
                 }
                 valued.insert(tag);
@@ -292,11 +335,11 @@ impl Refs {
                 let def = attribute_definition(e)
                     .filter(|(props, text)| [&props.layer, &props.linetype, &text.style].iter().all(|s| s.len() <= MAX_NAME))
                     .map_or(Attribute::Hidden, |(props, text)| {
-                        Attribute::Value(Box::new(AttributeDef { block, base: point(b.base()), props, text, multiline }))
+                        Attribute::Value(Box::new(AttributeDef { block, base: point(b.base()), flags, props, text, multiline }))
                     });
                 refs.attributes.insert(handle, def);
             }
-            constants.retain(|(tag, _), _| !valued.contains(tag));
+            constants.retain(|(tag, _)| !valued.contains(tag));
             // Of two blocks with one name the import keeps the last.
             refs.constants.insert(b.name.to_uppercase(), constants);
         }

@@ -689,8 +689,14 @@ fn tag_block(n: usize) -> (OwnedTags, OwnedTags) {
 
 /// A drawing of `tables`, `blocks` and `entities`.
 fn owned_drawing(tables: &[(i32, String)], blocks: &[(i32, String)], entities: &[(i32, String)]) -> Imported {
+    drawing_in_mode(None, tables, blocks, entities)
+}
+
+/// [`owned_drawing`] with `$ATTMODE` `mode`.
+fn drawing_in_mode(mode: Option<&str>, tables: &[(i32, String)], blocks: &[(i32, String)], entities: &[(i32, String)]) -> Imported {
+    let header: OwnedTags = mode.map(|m| vec![(9, "$ATTMODE".to_string()), (70, m.to_string())]).unwrap_or_default();
     let mut s = String::new();
-    for (name, tags) in [("TABLES", tables), ("BLOCKS", blocks), ("ENTITIES", entities)] {
+    for (name, tags) in [("HEADER", &header[..]), ("TABLES", tables), ("BLOCKS", blocks), ("ENTITIES", entities)] {
         s.push_str(&format!("  0\nSECTION\n  2\n{name}\n"));
         for (code, value) in tags {
             s.push_str(&format!("{code:>3}\n{value}\n"));
@@ -836,6 +842,119 @@ fn attributes_the_block_does_not_show_stay_the_inserts() {
     // A second attribute has the constant one's tag: the insert's value can be either's.
     let r = owned_drawing(&tables, &with_flags(&tag_block(2).1, "2"), &tag_insert("default"));
     assert_eq!((symbol_words(&r).len(), texts(&r.document).len()), (1, 1));
+}
+
+/// [`tag_insert`] with a second attribute, which is invisible.
+fn insert_with_an_invisible_attribute() -> OwnedTags {
+    let mut e = tag_insert("shown");
+    let own = [(0, "ATTRIB"), (8, "0"), (10, "62"), (20, "40"), (40, "2"), (1, "hidden"), (2, "note"), (70, "1")];
+    let end = e.len() - 1;
+    e.splice(end..end, own.map(|(c, v)| (c, v.to_string())));
+    e
+}
+
+#[test]
+fn the_drawings_attribute_mode_says_which_attributes_show() {
+    let (tables, blocks) = tag_block(1);
+    // Without a mode, and with one that is not listed or damaged, each attribute shows as it is set.
+    let cases: [(Option<&str>, &[&str]); 6] = [
+        (None, &["shown"]),
+        (Some("0"), &[]),
+        (Some("1"), &["shown"]),
+        (Some("2"), &["shown", "hidden"]),
+        (Some("7"), &["shown"]),
+        (Some("bad"), &["shown"]),
+    ];
+    for (mode, want) in cases {
+        let r = drawing_in_mode(mode, &tables, &blocks, &insert_with_an_invisible_attribute());
+        assert_eq!(words(&texts(&r.document)), want, "{mode:?}");
+        assert_eq!(r.document.symbols.len(), 1, "the block itself shows in mode {mode:?}");
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    }
+}
+
+#[test]
+fn the_attribute_mode_holds_for_constant_attributes() {
+    let (tables, blocks) = tag_block(1);
+    let (constant, invisible) = (with_flags(&blocks, "2"), with_flags(&blocks, "3"));
+    // The block's own text, and what comes in of an insert's attribute that repeats it.
+    for (blocks, mode, own, repeated) in
+        [(&constant, "0", 0, 0), (&constant, "2", 1, 0), (&invisible, "0", 0, 0), (&invisible, "1", 0, 1), (&invisible, "2", 1, 0)]
+    {
+        let r = drawing_in_mode(Some(mode), &tables, blocks, &tag_insert("default"));
+        assert_eq!((symbol_words(&r).len(), texts(&r.document).len()), (own, repeated), "mode {mode} with {blocks:?}");
+    }
+    // One visible and one invisible attribute of a tag, with one text: the visible one shows it.
+    let mut two = tag_block(2).1;
+    for (t, flags) in two.iter_mut().filter(|t| t.0 == 70 && t.1 == "0").zip(["2", "3"]) {
+        t.1 = flags.to_string();
+    }
+    let r = drawing_in_mode(Some("1"), &tables, &two, &tag_insert("default"));
+    assert_eq!((symbol_words(&r).len(), texts(&r.document).len()), (1, 0));
+    // The same of two invisible ones, the second left out for its layer, which is off.
+    // (The first flags are the block's own.)
+    for t in two.iter_mut().filter(|t| t.0 == 70).skip(1) {
+        t.1 = "3".to_string();
+    }
+    let off = [(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Off"), (70, "0"), (62, "-1"), (6, "CONTINUOUS"), (0, "ENDTAB")];
+    let tables: OwnedTags = tables.into_iter().chain(off.map(|(c, v)| (c, v.to_string()))).collect();
+    let second = two.iter().rposition(|t| t.1 == "ATTDEF").unwrap();
+    two[second + 1].1 = "Off".to_string();
+    let r = drawing_in_mode(Some("2"), &tables, &two, &tag_insert("default"));
+    assert_eq!((symbol_words(&r).len(), texts(&r.document).len()), (1, 0));
+}
+
+#[test]
+fn the_attribute_mode_holds_for_multileaders() {
+    let (tables, blocks) = tag_block(1);
+    let invisible = with_flags(&blocks, "1");
+    let cases: [(&OwnedTags, &str, &[&str]); 4] =
+        [(&blocks, "0", &[]), (&blocks, "2", &["No 0"]), (&invisible, "1", &[]), (&invisible, "2", &["No 0"])];
+    for (blocks, mode, want) in cases {
+        let r = drawing_in_mode(Some(mode), &tables, blocks, &block_note(1));
+        assert_eq!(words(&texts(&r.document)), want, "mode {mode} with {blocks:?}");
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    }
+    // A constant attribute that does not show is not reported as differing from the value.
+    for (flags, mode, over) in [("2", "0", false), ("3", "1", false), ("3", "2", true)] {
+        let r = drawing_in_mode(Some(mode), &tables, &with_flags(&blocks, flags), &block_note(1));
+        assert_eq!(warned(&r, "the constant attributes of their block"), over, "flags {flags}, mode {mode}: {:?}", r.warnings);
+    }
+}
+
+/// `entities` with the first `kind` on `layer`.
+fn on_layer(entities: &[(i32, String)], kind: &str, layer: &str) -> OwnedTags {
+    let mut out = entities.to_vec();
+    let at = out.iter().position(|t| t.0 == 0 && t.1 == kind).unwrap();
+    out[at + 1] = (8, layer.to_string());
+    out
+}
+
+#[test]
+fn attributes_on_hidden_layers_stay_out() {
+    let (tables, blocks) = tag_block(1);
+    let mut layers = vec![(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Off"), (70, "0"), (62, "-1"), (6, "CONTINUOUS")];
+    layers.extend([(0, "LAYER"), (2, "Frozen"), (70, "1"), (62, "7"), (6, "CONTINUOUS")]);
+    layers.extend([(0, "LAYER"), (2, "Notes"), (70, "0"), (62, "7"), (6, "CONTINUOUS"), (0, "ENDTAB")]);
+    let tables: OwnedTags = tables.into_iter().chain(layers.into_iter().map(|(c, v)| (c, v.to_string()))).collect();
+    let insert = tag_insert("A-1");
+    for (layer, shown) in [("off", 0), ("Frozen", 0), ("Notes", 1)] {
+        // Mode 2 shows invisible attributes, not the ones on hidden layers.
+        for mode in ["1", "2"] {
+            let r = drawing_in_mode(Some(mode), &tables, &blocks, &on_layer(&insert, "ATTRIB", layer));
+            assert_eq!(texts(&r.document).len(), shown, "{layer} in mode {mode}");
+            assert_eq!(r.document.symbols.len(), 1);
+        }
+    }
+    // An insert or multileader on the hidden layer comes in whole, on a layer that is hidden.
+    let whole = on_layer(&on_layer(&insert, "INSERT", "Off"), "ATTRIB", "OFF");
+    let note = on_layer(&block_note(1), "MULTILEADER", "Off");
+    for (blocks, entities) in [(blocks.clone(), whole), (on_layer(&blocks, "ATTDEF", "OFF"), note)] {
+        let r = owned_drawing(&tables, &blocks, &entities);
+        assert_eq!(texts(&r.document).len(), 1);
+        let [layer] = &r.document.layers[..] else { panic!("{} layers", r.document.layers.len()) };
+        assert!(!layer.visible);
+    }
 }
 
 #[test]

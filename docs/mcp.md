@@ -20258,7 +20258,10 @@ their lines and arrowheads, multileaders with their text or block; multilines th
 their style's fill, joints and caps; a helix the path of its spline. An entity that comes in as several objects is a
 group; once the drawing has 2,000,000 objects, they stay separate, with a warning. Points, leaders and multilines past
 4,000,000 path points in all are left out, with a warning. Both limits are VectorCraft's own. A block shows the text of
-its constant attributes, and an insert's attribute that repeats one adds nothing. Indexed colours
+its constant attributes, and an insert's attribute that repeats one shown there adds nothing. The drawing's `$ATTMODE` says which
+attributes show, in the drawings it references too: 0 none, 1 the ones that are not invisible, 2 all. An attribute of
+an insert or multileader is left out when its layer is off or frozen, unless the insert or multileader is on that layer
+too. Indexed colours
 (7 is black on paper), true colour, lineweights (`scaleLineweights` scales them with the art), linetypes and
 transparency resolve through layers and blocks. What is left out (viewports, images, meshes and mesh faces whose
 vertices are missing, pattern hatches drawn as their boundaries, unknown entities) is listed in `warnings`. ASCII and binary DXF files are read.

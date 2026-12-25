@@ -241,6 +241,41 @@ fn referenced_leaders_use_their_drawings_blocks_and_points_the_hosts_style() {
     assert!((b.width() - 8.0).abs() < 1e-9 && (b.height() - 8.0).abs() < 1e-9, "{b:?}");
 }
 
+/// The texts in `n`.
+fn words(n: &Node) -> Vec<String> {
+    match &n.kind {
+        NodeKind::Text(t) => vec![t.plain_text()],
+        _ => n.children().into_iter().flatten().flat_map(|c| words(c)).collect(),
+    }
+}
+
+#[test]
+fn a_references_attributes_show_as_the_host_says() {
+    let mode = |mode: &'static str| vec![(9, "$ATTMODE"), (70, mode)];
+    // A block of a line and two constant attributes, the second one invisible. Its insert has an
+    // attribute on layer 0 and one on the reference's own layer `Notes`, which is off.
+    let mut block = vec![(0, "BLOCK"), (8, "0"), (2, "Tag"), (70, "2"), (10, "0"), (20, "0")];
+    block.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "9"), (21, "0")]);
+    for (text, tag, flags) in [("fixed", "A", "2"), ("fixed too", "B", "3")] {
+        block.extend([(0, "ATTDEF"), (8, "0"), (10, "3"), (20, "1"), (40, "2"), (1, text), (2, tag), (70, flags)]);
+    }
+    block.push((0, "ENDBLK"));
+    let mut art = vec![(0, "INSERT"), (8, "0"), (66, "1"), (2, "Tag"), (10, "0"), (20, "0")];
+    for (text, tag, layer) in [("own", "C", "0"), ("off", "D", "Notes")] {
+        art.extend([(0, "ATTRIB"), (8, layer), (10, "3"), (20, "5"), (40, "2"), (1, text), (2, tag), (70, "1")]);
+    }
+    art.push((0, "SEQEND"));
+    let cases: [(&'static str, &'static str, &[&str]); 3] = [("2", "0", &["fixed", "fixed too", "own"]), ("1", "2", &["fixed"]), ("0", "2", &[])];
+    for (host, reference, want) in cases {
+        let child = drawing(&mode(reference), &layer("Notes", "-1"), &block, &art);
+        let host = drawing(&mode(host), &[], &xref_block("Plan", "plan.dxf", "4"), &insert("Plan", "0", "0"));
+        let r = Disk::new(&[("plan.dxf", child)]).import(&host, &points());
+        let mut texts: Vec<String> = ["Plan", "Plan|Tag"].iter().flat_map(|name| words(symbol(&r.document, name))).collect();
+        texts.sort_unstable();
+        assert_eq!(texts, want, "{:?}", r.warnings);
+    }
+}
+
 #[test]
 fn the_names_a_references_multilines_copy_count_its_own_name() {
     // 40 multilines of two lines in a reference with a name of 500 bytes, which goes before the

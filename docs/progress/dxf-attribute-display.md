@@ -1,0 +1,1 @@
+DXF and DWG import show the attributes that the drawing's `$ATTMODE` shows (none, the ones that are not invisible, or all), and leave out an insert's attribute on a layer that is off or frozen when the insert is on another layer. Headline numbers unchanged.
