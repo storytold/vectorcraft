@@ -385,7 +385,9 @@ fn nurbs_splines_stay_within_a_hundredth() {
     let doc = open(&entities(&e), &points()).document;
     let [circle] = &leaves(&doc)[..] else { panic!() };
     let h = height(&doc);
-    let worst = path_points(circle).iter().map(|p| (p.distance(Point::new(200.0, h - 200.0)) - 100.0).abs()).fold(0.0, f64::max);
+    let outline = path_points(circle);
+    assert!(!outline.is_empty(), "the circle has no points");
+    let worst = outline.iter().map(|p| (p.distance(Point::new(200.0, h - 200.0)) - 100.0).abs()).fold(0.0, f64::max);
     assert!(worst < 0.01, "NURBS error {worst}");
     // A spline given by fit points alone passes through them.
     let e = [(0, "SPLINE"), (71, "3"), (74, "3"), (11, "0"), (21, "0"), (11, "50"), (21, "40"), (11, "100"), (21, "0")];
@@ -1583,6 +1585,37 @@ fn scaled_inserts_scale_their_blocks_dashes_and_polyline_widths() {
     let symbol_of = |n: &Node| if let NodeKind::SymbolInstance { symbol, .. } = &n.kind { symbol.clone() } else { panic!() };
     assert_eq!(symbol_of(ten), symbol_of(ten_again));
     assert_ne!(symbol_of(one), symbol_of(ten));
+}
+
+/// A polyline's width and a linetype's dashes, scaled by `$LTSCALE`, come in within the range a
+/// document takes.
+#[test]
+fn polyline_widths_and_dashes_are_kept_in_range() {
+    let max = vectorcraft_doc::MAX_COORD;
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    for (ltscale, width, dash, want) in [("2", "3", [20.0, 10.0], 3.0), ("1000000", "9000000", [max, max], max)] {
+        let e = [
+            (0, "LINE"),
+            (6, "DASHED"),
+            (10, "0"),
+            (20, "0"),
+            (11, "100"),
+            (21, "0"),
+            (0, "LWPOLYLINE"),
+            (90, "2"),
+            (70, "0"),
+            (43, width),
+            (10, "0"),
+            (20, "10"),
+            (10, "100"),
+            (20, "10"),
+        ];
+        let doc = open(&drawing(&[(9, "$LTSCALE"), (40, ltscale)], &tables, &[], &e), &points()).document;
+        let art = leaves(&doc);
+        let [line, wide] = &art[..] else { panic!("{art:?}") };
+        assert_eq!(dash_and_weight(line).0, dash);
+        assert_eq!(dash_and_weight(wide), (vec![], want));
+    }
 }
 
 #[test]

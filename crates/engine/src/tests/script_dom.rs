@@ -1896,7 +1896,7 @@ fn page_item_members_not_built_yet_throw_on_read_and_assignment() {
     ] {
         assert!(failure(&mut s, source).contains("is not available yet"), "{source}");
     }
-    assert!(failure(&mut s, "app.activeDocument.gradients = 1;").contains("Document.gradients is not available yet"));
+    assert!(failure(&mut s, "app.activeDocument.patterns = 1;").contains("Document.patterns is not available yet"));
     // A deleted item or an earlier run's document is stale first.
     let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.isIsolated;");
     assert!(e.contains("Stale page item"), "{e}");
@@ -3285,7 +3285,7 @@ fn select_tool_makes_the_named_tool_current_when_the_run_ends() {
 #[test]
 fn unsupported_members_say_so() {
     let (mut s, _, _) = doc();
-    assert!(failure(&mut s, "app.activeDocument.gradients;").contains("Document.gradients is not available yet"));
+    assert!(failure(&mut s, "app.activeDocument.patterns;").contains("Document.patterns is not available yet"));
 }
 
 fn layer_names(s: &Session) -> Vec<String> {
@@ -5178,7 +5178,7 @@ fn z_order_position_of_each_layer_lists_them_once() {
 }
 
 /// `groupItems.createFromFile` on a collection whose group is gone reports the stale object before
-/// the member that is not available yet.
+/// it looks at the file.
 #[test]
 fn create_from_file_on_a_stale_group_collection_reports_it_stale() {
     let (mut s, a, b) = doc();
@@ -5187,8 +5187,8 @@ fn create_from_file_on_a_stale_group_collection_reports_it_stale() {
     s.execute("select.none", &json!({})).unwrap();
     let e = failure(&mut s, "var g = app.activeDocument.groupItems[0], c = g.groupItems; g.remove(); c.createFromFile(new File('x.svg'));");
     assert!(e.contains("Stale page item"), "{e}");
-    let e = failure(&mut s, "app.activeDocument.groupItems[0].groupItems.createFromFile(new File('x.svg'));");
-    assert!(e.contains("GroupItems.createFromFile is not available yet"), "{e}");
+    let e = failure(&mut s, "app.activeDocument.groupItems[0].groupItems.createFromFile('x.svg');");
+    assert!(e.contains("imageFile must be a File"), "{e}");
 }
 
 /// Each `getByName` on a layer's `pageItems` is charged to the host budget like one on the
@@ -5962,7 +5962,7 @@ fn page_items_report_their_available_members_as_their_own() {
          vc.log([p.hasOwnProperty('opacity'), p.hasOwnProperty('typename'), p.hasOwnProperty('duplicate'),\
            Object.prototype.hasOwnProperty.call(p, 'name'), p.propertyIsEnumerable('opacity'), d.hasOwnProperty('selection'),\
            app.hasOwnProperty('activeDocument')]);\
-         vc.log([p.hasOwnProperty('isIsolated'), p.hasOwnProperty('bringInPerspective'), d.hasOwnProperty('gradients'),\
+         vc.log([p.hasOwnProperty('isIsolated'), p.hasOwnProperty('bringInPerspective'), d.hasOwnProperty('patterns'),\
            p.hasOwnProperty('nosuch'), p.hasOwnProperty('hasOwnProperty'), p.hasOwnProperty('constructor')]);\
          vc.log([keys.indexOf('opacity') >= 0, keys.indexOf('typename') >= 0, keys.indexOf('duplicate'), keys.indexOf('isIsolated')]);",
     );

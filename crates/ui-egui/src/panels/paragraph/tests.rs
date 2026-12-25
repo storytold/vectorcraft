@@ -478,20 +478,33 @@ fn mojikumi_menu_shows_no_entry_for_another_set_of_the_same_name() {
     assert_eq!(current_mojikumi_entry(&app, &other), None);
 }
 
-/// The Mojikumi Set menu lists None, the four other predefined sets and Line-end Punctuation Half
+/// The Mojikumi Set menu lists None, the seven other predefined sets and Line-end Punctuation Half
 /// Width, each under its own label in English and in Japanese. Each entry sets the selected
 /// paragraphs' set in one undo step and is shown as the current set; paragraphs with different
 /// sets show a blank menu, and Reset Panel gives them Line-end Punctuation Half Width.
 #[test]
 fn mojikumi_menu_offers_and_sets_every_predefined_set() {
     let keys: Vec<&str> = mojikumi_sets().iter().map(|s| s.2).collect();
-    assert_eq!(keys, ["none", "yakumonoHankaku", "gyomatsuYakumonoHankaku", "gyomatsuYakumonoZenkaku", "yakumonoZenkaku", "lineEndHalf"]);
+    assert_eq!(
+        keys,
+        [
+            "none",
+            "yakumonoHankaku",
+            "gyomatsuYakumonoHankaku",
+            "gyomatsuYakumonoZenkaku",
+            "yakumonoZenkaku",
+            "gyomatsuYakumonoZenkakuOrHankaku",
+            "tsumeGumi",
+            "betaGumi",
+            "lineEndHalf"
+        ]
+    );
     use crate::i18n::LangExt as _;
     for lang in [crate::i18n::Lang::EN, crate::i18n::Lang::from_code("ja").expect("ja registered")] {
         crate::i18n::set_current(lang);
         let labels: std::collections::BTreeSet<&str> = mojikumi_sets().iter().map(|s| s.0).collect();
         crate::i18n::set_current(crate::i18n::Lang::EN);
-        assert_eq!(labels.len(), 6, "{}: {labels:?}", lang.code());
+        assert_eq!(labels.len(), keys.len(), "{}: {labels:?}", lang.code());
     }
     let (mut app, id) = editing_text("「あ」。\nい、");
     app.session.prefs.show_east_asian_options = true;
@@ -519,6 +532,72 @@ fn mojikumi_menu_offers_and_sets_every_predefined_set() {
     reset_panel(&mut app).unwrap();
     assert_eq!(shared_para(&app, |p| p.mojikumi), Some(Mojikumi::LineEndHalf), "Reset Panel");
     assert_eq!(shared_para(&app, ParaStyle::mojikumi_roman_spacing), Some((250, 250)), "Reset Panel restores preset spacing");
+}
+
+/// The three presets that space the characters inside a line follow YakumonoZenkaku in the Paragraph
+/// panel's Mojikumi Set menu, and picking one sets it.
+#[test]
+fn mojikumi_menu_picks_the_presets_that_space_a_line() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    for (steps, set) in [(5, Mojikumi::GyomatsuYakumonoZenkakuOrHankaku), (6, Mojikumi::TsumeGumi), (7, Mojikumi::BetaGumi)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+        let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "「あ」。"})).unwrap()["id"].clone();
+        app.run("text.setFormat", json!({"id": id, "mojikumi": "none"})).unwrap();
+        app.session.prefs.show_east_asian_options = true;
+        app.ui.paragraph_hide_options = false;
+        let mut panel = Panel::new(app, show);
+        panel.room(egui::vec2(400.0, 1000.0));
+        panel.click_role("Mojikumi Set", Role::COMBO_BOX);
+        for _ in 0..steps {
+            panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        }
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(shared_para(&panel.app(), |p| p.mojikumi), Some(set));
+    }
+}
+
+/// The Mojikumi Set menu marks a document's own set that is named as a built-in set's label reads, in
+/// any case, and shows every other set by its name.
+#[test]
+fn mojikumi_menu_marks_a_custom_set_with_a_presets_label() {
+    for (name, _, _) in mojikumi_sets() {
+        assert_eq!(custom_mojikumi_label(name), format!("{name} (custom)"));
+        assert_eq!(custom_mojikumi_label(&name.to_uppercase()), format!("{} (custom)", name.to_uppercase()));
+    }
+    assert_eq!(custom_mojikumi_label("Editorial"), "Editorial");
+}
+
+/// In a document with a custom set named as a built-in set's value is, the Mojikumi Set menu's entry
+/// for each has its own label and sets that one.
+#[test]
+fn mojikumi_menu_tells_a_custom_set_from_the_preset_of_its_name() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let own = vectorcraft_doc::MojikumiSet::new("betaGumi".into(), Mojikumi::YakumonoHankaku);
+    for (steps, want) in [(7, (Mojikumi::BetaGumi, None)), (mojikumi_sets().len(), (Mojikumi::YakumonoHankaku, Some(own.clone())))] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+        std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc).mojikumi_sets.push(own.clone());
+        let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "「あ」。"})).unwrap()["id"].clone();
+        app.run("text.setFormat", json!({"id": id, "mojikumi": "none"})).unwrap();
+        app.session.prefs.show_east_asian_options = true;
+        app.ui.paragraph_hide_options = false;
+        let mut panel = Panel::new(app, show);
+        panel.room(egui::vec2(400.0, 1000.0));
+        panel.click_role("Mojikumi Set", Role::COMBO_BOX);
+        for label in ["BetaGumi", "betaGumi (custom)"] {
+            assert!(panel.shows_role(label, Role::LIST_BOX_OPTION), "{label}");
+        }
+        for _ in 0..steps {
+            panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        }
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(shared_para(&panel.app(), |p| (p.mojikumi, p.mojikumi_set.as_deref().cloned())), Some(want), "{steps} steps");
+    }
 }
 
 /// Kinsoku Shori Type: the menu's item sets the type of the paragraphs the Type tool's selection
@@ -736,10 +815,10 @@ fn paragraph_mixed_alignment_explicit_rtl_and_empty_controls() {
     // Auto with an explicit direction still needs the real, possibly split, paragraph text.
     app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 2, "size": 24})).unwrap();
     for (start, end, expected) in [
-        (0, 5, Justify::Right),  // nonempty Latin with explicit RTL
-        (6, 10, Justify::Right), // nonempty Hebrew with explicit RTL
-        (11, 11, Justify::Left), // existing resolver's empty paragraph behavior
-        (12, 12, Justify::Left), // empty trailing paragraph
+        (0, 5, Justify::Right),   // nonempty Latin with explicit RTL
+        (6, 10, Justify::Right),  // nonempty Hebrew with explicit RTL
+        (11, 11, Justify::Right), // an empty paragraph runs in its set direction
+        (12, 12, Justify::Right), // empty trailing paragraph
     ] {
         select_range(&mut app, start, end);
         assert_eq!(selected(&app), [expected], "explicit RTL range {start}..{end}");
@@ -750,7 +829,7 @@ fn paragraph_mixed_alignment_explicit_rtl_and_empty_controls() {
     let (mut empty, id) = editing_text("");
     empty.run("text.setStyle", json!({"id": id, "justify": "auto"})).unwrap();
     empty.run("text.setFormat", json!({"id": id, "direction": "rightToLeft"})).unwrap();
-    assert_eq!(selected(&empty), [Justify::Left]);
+    assert_eq!(selected(&empty), [Justify::Right]);
 }
 
 fn type_of(app: &VectorcraftApp, id: &Value) -> vectorcraft_doc::TextObject {

@@ -7,15 +7,24 @@ use super::ops::{Dictionaries, show_members};
 use super::raster::{end_hex, push_hex};
 use super::types::{
     FLIP, GState, Kind, MAX_DEPTH, MAX_LISTED, MAX_NODES, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS, MAX_SYMBOLS,
-    PatternHead, Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
+    PatternHead, Place, Raster, SKIPPED, SymbolHead, TypeLeftPlain, VERSIONED_UNENDED,
 };
-use super::{Affine, Arc, BrushArtColors, FillRule, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj};
+use super::{Affine, Arc, BrushArtColors, FillRule, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj, paint};
 use vectorcraft_doc::{NodeId, Symbol, SymbolRegistration};
 use vectorcraft_effects::preview::{Measure, bounds_in_with};
 
 /// Maximum tolerance in points for pattern art extending past its tile, further limited to 1e-4
 /// of the tile's shorter side.
 const TILE_TOLERANCE: f64 = 1e-3;
+
+/// The comment that declares a file's large canvas scale.
+const CANVAS_SCALE: &[u8] = b"%AI24_LargeCanvasScale:";
+
+/// The large canvas scale in `v`, the value of its comment: `None` for one outside the range
+/// Illustrator writes, which is left alone.
+fn canvas_scale_in(v: &str) -> Option<f64> {
+    v.trim().parse::<f64>().ok().filter(|n| (1.0..=100.0).contains(n))
+}
 
 impl<'a> Reader<'a> {
     pub(super) fn push(&mut self, v: V) -> Result<(), String> {
@@ -146,7 +155,7 @@ impl<'a> Reader<'a> {
             // GUARDS: a definition's art takes the file's art styles and hands them back, so a
             // section inside it would replace the file's own.
             if self.subreader_depth == 0 {
-                self.styles = crate::import::ai::style::art_styles_in(section, &mut self.names);
+                self.styles = crate::import::ai::style::art_styles_in(section, &mut self.names, self.styles_ppi);
                 self.read_arrowheads();
             }
             return Ok(());
@@ -278,8 +287,8 @@ impl<'a> Reader<'a> {
             self.template = four(v).or(self.template);
         } else if let Some(v) = line.strip_prefix("AI24_LargeCanvasScale:") {
             self.large_canvas_scale(v);
-        } else if let Some(v) = line.strip_prefix("AI9_ColorModel:") {
-            self.color_model = Some(v.trim() == "2");
+        } else if let Some(cmyk) = super::cmyk_model(line) {
+            self.color_model = Some(cmyk);
         }
         Ok(())
     }
@@ -288,16 +297,44 @@ impl<'a> Reader<'a> {
     fn large_canvas_scale(&mut self, v: &str) {
         // Illustrator's Large Canvas writes the editing data (art and boxes) at 1/N scale, N
         // being this; the printed page applies the same factor, so the art reaches the page's
-        // size once it is applied to the art space ([`Self::ensure_space`]). A value outside
-        // the range Illustrator writes is left alone.
-        if let Ok(n) = v.trim().parse::<f64>()
-            && (1.0..=100.0).contains(&n)
-        {
+        // size once it is applied to the art space ([`Self::ensure_space`]).
+        if let Some(n) = canvas_scale_in(v) {
             self.canvas_scale = n;
             if let Some(scale) = &mut self.large_canvas {
                 *scale = n;
+            } else {
+                // The layers are read at the file's size, and the caller draws them this many times
+                // as large when that fits the page.
+                self.outlines.scale = n;
             }
         }
+    }
+
+    /// The large canvas scale the file declares before its layers, for a definition read now: the
+    /// declaration can come after the definitions, which the document draws at that scale all the
+    /// same. What is left to read is searched once, up to the first layer, without the documents it
+    /// includes (a placed file declares a scale of its own).
+    fn scale_for_definitions(&mut self) -> f64 {
+        if let Some(scale) = self.definitions_scale {
+            return scale;
+        }
+        let (mut scale, mut included) = (self.canvas_scale, 0_usize);
+        for line in self.lex.rest().split(|b| matches!(b, b'\r' | b'\n')) {
+            let line = line.strip_prefix(b"%_").unwrap_or(line);
+            if line.starts_with(b"%%BeginDocument") {
+                included += 1;
+            } else if line.starts_with(b"%%EndDocument") {
+                included = included.saturating_sub(1);
+            } else if included > 0 {
+                continue;
+            } else if line.starts_with(b"%AI5_BeginLayer") {
+                break;
+            } else if let Some(v) = line.strip_prefix(CANVAS_SCALE) {
+                scale = std::str::from_utf8(v).ok().and_then(canvas_scale_in).unwrap_or(scale);
+            }
+        }
+        self.definitions_scale = Some(scale);
+        scale
     }
 
     /// The scale [`Self::finish`] draws symbols' art at: a Large Canvas copy's, except in data
@@ -422,7 +459,7 @@ impl<'a> Reader<'a> {
             Legacy::Yes(def) => return self.define_legacy_pattern(&def),
         }
         let mut sub = Reader::new(section);
-        sub.names = super::obj::Names::new(self.names.encoding);
+        sub.names = self.names.part();
         sub.subreader_depth = self.subreader_depth + 1;
         sub.pattern = Some(PatternHead::default());
         sub.tile_images_about_canvas = self.illustrator_creator || (self.symbols_own_size && self.pattern_raster_canvas);
@@ -458,7 +495,7 @@ impl<'a> Reader<'a> {
     /// tile's box (`_ &`). Each layer starts from the state the definition starts with.
     fn define_legacy_pattern(&mut self, def: &LegacyPattern) {
         let mut sub = Reader::new(b"");
-        sub.names = super::obj::Names::new(self.names.encoding);
+        sub.names = self.names.part();
         sub.subreader_depth = self.subreader_depth + 1;
         sub.pattern = Some(PatternHead { taken: true, name: self.names.bytes(&def.name), tile: Some(def.tile) });
         sub.gradients = std::mem::take(&mut self.gradients);
@@ -682,7 +719,7 @@ impl<'a> Reader<'a> {
             _ => return,
         };
         let mut sub = Reader::new(section);
-        sub.names = super::obj::Names::new(self.names.encoding);
+        sub.names = self.names.part();
         sub.subreader_depth = self.subreader_depth + 1;
         sub.symbol = Some(SymbolHead::default());
         sub.template = self.template;
@@ -720,7 +757,9 @@ impl<'a> Reader<'a> {
         let Some(frame) = sub.frames.pop().filter(|_| measured) else { return };
         // Of type written twice, the copy on `%_` lines goes, as it does on the layers.
         let mut kids: Vec<Arc<Node>> = frame.children.into_iter().map(Arc::new).collect();
-        drop_commented_copies(&mut kids, &sub.hidden_ids);
+        // No blend in a symbol waits for its type.
+        drop_commented_copies(&mut kids, &sub.hidden_ids, &Default::default());
+        sub.keep_symbol_frames(&kids, head.pattern_space);
         let mut kids: Vec<Node> = kids.into_iter().map(Arc::unwrap_or_clone).collect();
         // Unmarked foreign symbols do not declare the coordinate convention of their patterns.
         // Our writer explicitly declares symbol-art space, so those definitions can retain paint.
@@ -728,8 +767,10 @@ impl<'a> Reader<'a> {
         // definitions alone (a file read as its PDF part, a symbol library) leaves such a symbol out.
         // Scaling symbols for a large canvas leaves their text slots unscaled, so those symbols
         // are left out too. The import also leaves out symbols whose type clips its group or is
-        // in an opacity mask, where it doesn't fill the slots.
+        // in an opacity mask, where it doesn't fill the slots, and symbols with type that a look draws
+        // for no text object of its own (a group's look, say), whose story isn't known.
         let whole = !head.left_out
+            && !kids.iter().any(|n| holds_look_slot(n, 0))
             && !((self.defs_only || self.symbol_scale().is_some()) && kids.iter().any(|n| holds_text_slot(n, 0)))
             && sub.type_clips.is_empty()
             && !kids.iter().any(|n| masks_with_text_slot(n, 0))
@@ -806,16 +847,26 @@ impl<'a> Reader<'a> {
         self.symbol_scale().is_some() && self.doc.symbols.iter().any(|s| holds_text_slot(&s.art, 0))
     }
 
-    /// Keeps a symbol's text slot names and frames and its graphic style links under their ids in the
-    /// document.
+    /// Keeps a symbol's text slot names and frames, the frames' paint, its type that lost its look and
+    /// its graphic style links under their ids in the document.
     fn remap_symbol_slots_and_styles(&mut self, read_art: &Node, art: &Node, sub: &mut Reader<'_>) {
-        if sub.style_links.is_empty() && sub.slot_names.is_empty() && sub.slot_frames.is_empty() {
+        if sub.style_links.is_empty()
+            && sub.slot_names.is_empty()
+            && sub.slot_frames.is_empty()
+            && sub.type_left_plain.is_empty()
+            && sub.symbol_frames.is_empty()
+        {
             return;
         }
         let mut ids = HashMap::new();
         pair_ids(read_art, art, &mut ids, 0);
+        // Type that isn't in the art any more doesn't come in, nor does a slot beside it that isn't.
+        self.type_left_plain.extend(sub.type_left_plain.drain(..).filter_map(|t| {
+            Some(TypeLeftPlain { slot: *ids.get(&t.slot)?, beside: t.beside.iter().filter_map(|id| ids.get(id).copied()).collect() })
+        }));
         self.slot_names.extend(sub.slot_names.drain().filter_map(|(id, name)| Some((*ids.get(&id)?, name))));
         self.slot_frames.extend(sub.slot_frames.drain().filter_map(|(id, path)| Some((*ids.get(&id)?, path))));
+        self.symbol_frames.extend(sub.symbol_frames.drain().filter_map(|(id, text)| Some((*ids.get(&id)?, text))));
         let room = MAX_NODES.saturating_sub(self.style_links.len());
         self.style_links.extend(sub.style_links.drain(..).filter_map(|(id, style)| Some((*ids.get(&id)?, style))).take(room));
     }
@@ -920,7 +971,7 @@ impl<'a> Reader<'a> {
         let Some(Tok::Str(name) | Tok::Hex(name)) = lex.next_token().map(|t| t.tok) else { return };
         let name = self.names.bytes(&name);
         let mut sub = Reader::new(lex.slice(lex.offset(), section.len()));
-        sub.names = obj::Names::new(self.names.encoding);
+        sub.names = self.names.part();
         // In a space of its own (y down), with no head to take.
         sub.pattern = Some(PatternHead { taken: true, ..PatternHead::default() });
         sub.in_brush_art = true;
@@ -980,10 +1031,12 @@ impl<'a> Reader<'a> {
         self.brush_art_colors.insert(name, colors);
     }
 
-    /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends
-    /// and checking envelopes, aligned dashes and outlines ([`Reader::take_back_budgets`] takes back
-    /// what is left), with the scale to compare the outlines at.
+    /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends,
+    /// checking envelopes, aligned dashes and outlines, and listing the type beside type that lost
+    /// its look ([`Reader::take_back_budgets`] takes back what is left), with the scale to compare
+    /// the outlines at.
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
+        sub.type_beside = self.type_beside;
         sub.blend_budget = self.blend_budget;
         sub.envelope_checks = self.envelope_checks;
         sub.envelope_spent = std::mem::take(&mut self.envelope_spent);
@@ -993,19 +1046,20 @@ impl<'a> Reader<'a> {
             self.outlines.scale
         } else if sub.symbol.is_some() && self.symbols_own_size {
             1.0
-        } else if sub.symbol.is_some() && self.defs_only {
-            // The caller draws symbols read alone at the scale the data declares, where it fits the
-            // page (`Symbols::canvas_scale`).
-            self.canvas_scale
+        } else if sub.symbol.is_none() && self.defs_only && self.large_canvas.is_none() {
+            // Patterns read alone keep the size they have in the file.
+            1.0
         } else {
             // A pattern's tile is placed at this scale, and a brush's art is drawn by the weight of
-            // its stroke, which has it too.
-            self.large_canvas.unwrap_or(1.0)
+            // its stroke, which has it too. When the reader doesn't apply the scale, the caller draws
+            // the art at it where that fits the page.
+            self.scale_for_definitions()
         };
     }
 
     /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent.
     fn take_back_budgets(&mut self, sub: &mut Reader<'_>) {
+        self.type_beside = sub.type_beside;
         self.blend_budget = sub.blend_budget;
         self.envelope_checks = sub.envelope_checks;
         self.envelope_spent = std::mem::take(&mut sub.envelope_spent);
@@ -1018,12 +1072,10 @@ impl<'a> Reader<'a> {
     pub(super) fn take_head(&mut self, mut vals: Vec<V>) -> Vec<V> {
         let Some(head) = self.pattern.as_mut().filter(|h| !h.taken) else { return vals };
         head.taken = true;
-        let Some(at) = vals.iter().position(|v| matches!(v, V::Str(_))) else { return vals };
-        let tile = Self::nums(vals.get(at + 1..at + 5).unwrap_or_default());
-        let [x0, y0, x1, y1] = tile.as_slice() else { return vals };
+        let Some((at, [x0, y0, x1, y1])) = paint::pattern_head(&vals) else { return vals };
         let Some(name) = vals.get(at).and_then(|v| self.names.text(v)) else { return vals };
         head.name = name;
-        head.tile = Some(Rect::new(*x0, *y0, *x1, *y1));
+        head.tile = Some(Rect::new(x0, y0, x1, y1));
         vals.split_off(at + 5)
     }
 }
@@ -1235,11 +1287,16 @@ fn paints_pattern(n: &Node, depth: usize) -> bool {
 }
 
 /// Whether `n` or an object in it is a text object's slot ([`super::document::slot_of`]).
-fn holds_text_slot(n: &Node, depth: usize) -> bool {
+pub(super) fn holds_text_slot(n: &Node, depth: usize) -> bool {
     if depth > MAX_DEPTH {
         return true;
     }
     super::document::slot_of(n.name.as_deref()).is_some() || n.children().into_iter().flatten().any(|c| holds_text_slot(c, depth + 1))
+}
+
+/// Whether `n` or an object in it is the slot of type that a look draws ([`super::is_look_slot`]).
+fn holds_look_slot(n: &Node, depth: usize) -> bool {
+    depth > MAX_DEPTH || super::is_look_slot(n.name.as_deref()) || n.children().into_iter().flatten().any(|c| holds_look_slot(c, depth + 1))
 }
 
 /// Whether the opacity mask of `n` or of an object in it holds a text object's slot: the import
@@ -1323,6 +1380,46 @@ mod tests {
         }
         assert_eq!(reader.doc.symbols.len(), MAX_SYMBOLS);
         assert_eq!(reader.doc.symbols.last().map(|s| s.name.as_str()), Some(format!("Same {MAX_SYMBOLS}").as_str()));
+    }
+
+    /// The page's art within the box of a symbol left out stands for its instances. Type can be out of
+    /// its frame, so a painted frame doesn't count in that box, as type doesn't.
+    #[test]
+    fn the_box_of_a_symbol_left_out_is_that_of_its_art_without_text_frames() {
+        let square = "0 g\n0 0 m\n0 4 L\n4 4 L\n4 0 L\n0 0 L\nf\n";
+        // Its reader has no template box to place the type in, so the symbol is left out.
+        let framed = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n/Art :\nX=\n0 1 1 0 1 0 0 Xa\n30 30 m\n80 30 L\n80 50 L\n30 50 L\nf\nX+\n;\n\
+                      /ConfiningPath ,\n2 /TextAntialiasing ,\n;\n";
+        let mut reader = Reader::new(b"");
+        reader.define_symbol(symbol_section("Tag", &format!("{square}{framed}")).as_bytes());
+        assert!(reader.doc.symbols.is_empty());
+        // GUARDS: the box went round the square and the painted frame both.
+        let size = reader.symbol_bounds.get("Tag").map(|b| (b.width().round(), b.height().round()));
+        assert_eq!(size, Some((4.0, 4.0)));
+        // The type alone gives no box: the instances are not read, as before their frames were.
+        reader.define_symbol(symbol_section("Alone", framed).as_bytes());
+        assert_eq!(reader.symbol_bounds.get("Alone"), None);
+    }
+
+    /// A pattern on a text object's frame in a symbol that doesn't say its patterns are in its own space
+    /// is left out with a note, and the frame's other paint stays, as the symbol does.
+    #[test]
+    fn a_pattern_on_a_text_frame_in_a_symbol_needs_the_symbols_own_space() {
+        use super::super::{Appearance, AppearanceItem, FillLayer, Paint};
+        let fill = |paint| AppearanceItem::Fill(FillLayer::new(paint));
+        let dots = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+        let paint = Appearance { items: vec![fill(Paint::solid(vectorcraft_color::Color::BLACK)), fill(dots)], ..Default::default() };
+        let frame = Node::path(NodeId(2), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 10.0)), paint);
+        let slot = Arc::new(Node::group(NodeId(1), vec![]));
+        for (own_space, items) in [(true, 2), (false, 1)] {
+            let mut reader = Reader::new(b"");
+            reader.painted_frames.insert(slot.id, (frame.clone(), false));
+            reader.keep_symbol_frames(std::slice::from_ref(&slot), own_space);
+            let kept = reader.symbol_frames.get(&slot.id).and_then(|t| t.type_path_paint.as_ref()).map(|a| a.items.len());
+            // GUARDS: the pattern would paint from the wrong place, or take the whole symbol out.
+            assert_eq!(kept, Some(items), "own space: {own_space}");
+            assert_eq!(reader.warnings.len(), usize::from(!own_space), "{:?}", reader.warnings);
+        }
     }
 
     /// The registration points 1 to 9 run from the top left, row by row; other numbers give none.
@@ -1578,5 +1675,39 @@ mod tests {
         // The definitions alone, whose symbols the caller scales and whose patterns stay as read.
         let alone = |r: &mut Reader<'_>| (r.canvas_scale, r.defs_only) = (10.0, true);
         assert_eq!(live(0.1, &alone), (false, true), "definitions read alone");
+        // The scale declared after the definitions, whether the reader applies it, reads the
+        // definitions alone or leaves the scale to the caller.
+        let after = |data: &'static str, apply: bool, alone: bool| {
+            move |r: &mut Reader<'_>| {
+                r.lex = Lexer::new(data.as_bytes());
+                (r.large_canvas, r.defs_only) = (apply.then_some(1.0), alone);
+            }
+        };
+        let late = "%%EndSetup\n%AI24_LargeCanvasScale: 10\n%AI5_BeginLayer\n";
+        assert_eq!(live(0.1, &after(late, true, false)), (false, false), "declared after the definitions");
+        assert_eq!(live(0.0, &after(late, true, false)), (true, true), "the exact look, declared after the definitions");
+        assert_eq!(live(0.1, &after(late, false, true)), (false, true), "definitions read alone, declared after them");
+        assert_eq!(live(0.1, &after(late, false, false)), (false, false), "a scale left to the caller");
+        assert_eq!(live(0.0, &after(late, false, false)), (true, true), "the exact look, the scale left to the caller");
+        let past = "%%BeginDocument: a\n%AI24_LargeCanvasScale: 1\n%AI5_BeginLayer\n%%EndDocument\n%AI24_LargeCanvasScale: 10\n%AI5_BeginLayer\n";
+        assert_eq!(live(0.1, &after(past, true, false)), (false, false), "declared after an included document");
+        // Not the scale of an included document, or one in the middle of a line or out of range.
+        for other in [
+            "%%BeginDocument: a\n%AI24_LargeCanvasScale: 10\n%%EndDocument\n",
+            "%AI5_BeginLayer\n%AI24_LargeCanvasScale: 10\n",
+            "% %AI24_LargeCanvasScale: 10\n",
+            "%AI24_LargeCanvasScale: 1000\n",
+        ] {
+            assert_eq!(live(0.1, &after(other, true, false)), (true, true), "{other:?}");
+        }
+    }
+
+    /// The scale declared in the header is the one definitions are compared at when a file placed in
+    /// the data declares its own.
+    #[test]
+    fn a_placed_files_canvas_scale_is_not_the_definitions() {
+        let mut reader = Reader::new(b"%%BeginDocument: a\n%AI24_LargeCanvasScale: 1\n%%EndDocument\n");
+        reader.canvas_scale = 10.0;
+        assert_eq!(reader.scale_for_definitions(), 10.0);
     }
 }

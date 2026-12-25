@@ -1036,6 +1036,7 @@ fn update_links_reads_files_again_inside_symbols_patterns_and_masks() {
     });
     assert!(clipped, "{:?}", s.doc().unwrap().doc.symbols[0].art);
     s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(images(&s).len(), 4, "{:?}", images(&s));
     assert!(images(&s).iter().all(|(_, _, _, size)| *size == (20, 10)), "{:?}", images(&s));
 }
 
@@ -2239,6 +2240,7 @@ fn without_a_file_system_the_saved_preview_shows() {
     let saved = vectorcraft_format::save(&s.doc().unwrap().doc, false);
     std::fs::remove_file(&pic).unwrap();
     let doc = vectorcraft_format::load(&saved).unwrap();
+    assert_eq!(doc.images.len(), 1);
     assert!(doc.images.values().all(|b| b.is_proxy()));
     assert!(near(centre_colour(&doc), RED), "the preview renders");
     let r = s.execute("document.open", &json!({"name": "poster.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&saved)})).unwrap();
@@ -2343,9 +2345,14 @@ fn links_of_an_imported_file_are_read_where_they_are_found() {
     let alone = dir.file("alone.ai");
     write(&alone, &ai::ai(data.as_bytes(), "BT /F1 12 Tf 10 50 Td (Saved without its PDF part) Tj ET"));
     let mut s = session();
-    s.execute("file.place", &json!({"path": alone, "link": false})).unwrap();
+    let shows_preview = |r: &Value| r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("low-resolution preview"));
+    let r = s.execute("file.place", &json!({"path": alone, "link": false})).unwrap();
+    assert!(!shows_preview(&r), "{r}");
     let (_, im) = placed(&s);
     assert!((im.width, im.height) == (600, 300) && !s.doc().unwrap().doc.images[&im.key].is_proxy(), "{im:?}");
+    std::fs::remove_file(&pic).unwrap();
+    let r = s.execute("file.place", &json!({"path": alone, "link": false})).unwrap();
+    assert!(shows_preview(&r), "the file is gone: {r}");
 }
 
 /// An imported pattern containing a linked raster with no saved preview, plus any additional art.
@@ -2428,6 +2435,50 @@ fn imported_link_placeholder_notice_follows_the_art_that_remains() {
     let reply = s.execute("file.newFromTemplate", &json!({"path": opposite})).unwrap();
     assert_eq!(reply["missingLinks"].as_array().unwrap().len(), 1, "{reply}");
     assert!(has_notice(&reply) && !has_preview_notice(&reply), "{reply}");
+    // Placed as an editable copy of its art, or linked.
+    for link in [false, true] {
+        let reply = s.execute("file.place", &json!({"path": found, "link": link})).unwrap();
+        assert!(!has_notice(&reply), "link {link}: {reply}");
+        let reply = s.execute("file.place", &json!({"path": opposite, "link": link})).unwrap();
+        assert!(has_notice(&reply) && !has_preview_notice(&reply), "link {link}: {reply}");
+    }
+}
+
+/// An SVG that links to files SVG import doesn't read but the engine does: the warning that a
+/// placeholder is shown goes once the file is read, and stays for each file that is missing or can't
+/// be read, also when a file of the same name in another folder was.
+#[test]
+fn an_svg_warns_only_of_the_links_that_still_show_a_placeholder() {
+    let dir = Folder::new("svg-read-links");
+    let image = |href: &str, x: u32| format!(r#"<image href="{href}" x="{x}" width="10" height="10"/>"#);
+    let svg = |images: String| format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="10">{images}</svg>"#);
+    let hrefs = ["found.psd", "gone.psd", "broken.psd", "a/inner.svg", "b/inner.svg"];
+    let path = dir.file("art.svg");
+    write(&path, svg(hrefs.iter().zip([0, 10, 20, 30, 40]).map(|(href, x)| image(href, x)).collect()).as_bytes());
+    for inner in ["a/inner.svg", "b/inner.svg"] {
+        write(&dir.file(inner), svg(image("photo.psd", 0)).as_bytes());
+    }
+    for read in ["found.psd", "a/photo.psd"] {
+        write(&dir.file(read), &psd(8, 8, RED));
+    }
+    for broken in ["broken.psd", "b/photo.psd"] {
+        write(&dir.file(broken), b"not an image");
+    }
+    for command in ["document.open", "file.newFromTemplate", "file.place"] {
+        let mut s = session();
+        let reply = s.execute(command, &json!({"path": path})).unwrap();
+        let warnings = reply["warnings"].as_array().unwrap().iter().filter_map(Value::as_str);
+        let named: Vec<&str> = warnings.filter(|w| w.contains("a placeholder keeps its place")).filter_map(|w| w.split('\'').nth(1)).collect();
+        assert_eq!(named, ["gone.psd", "broken.psd", "photo.psd"], "{command}: {reply}");
+        let doc = &s.doc().unwrap().doc;
+        let mut unread = vec![];
+        doc.visit_images(|_, im| {
+            if doc.images[&im.key].is_proxy() {
+                unread.push(im.link.as_ref().unwrap().name().to_string());
+            }
+        });
+        assert_eq!(unread, named, "{command}: the images that show a placeholder");
+    }
 }
 
 /// `poster.ai` in `dir`, a `.ai` file another app wrote, placing `src/photo.png` (relative to it)
@@ -2889,7 +2940,7 @@ fn confined_clipboard_flavours_leave_out_a_withheld_svg() {
     let roots = AutomationRoots::new(&[home.0.as_path()], &[home.0.as_path()]).unwrap();
     let (text, svg, pdf, png) = ("text/plain", "image/svg+xml", "application/pdf", "image/png");
     let listed = |s: &mut Session| confine(roots.as_ref(), || s.execute("clipboard.flavours", &json!({}))).unwrap()["flavours"].clone();
-    assert_eq!(listed(&mut s), json!([text, svg, pdf, png]));
+    assert_eq!(listed(&mut s), json!([svg, pdf, png, text]));
 
     without_pixels(&mut s, a);
     s.execute("edit.copy", &json!({})).unwrap();
@@ -2897,7 +2948,7 @@ fn confined_clipboard_flavours_leave_out_a_withheld_svg() {
     let made = confine(roots.as_ref(), || s.clipboard_flavours());
     assert!(made.iter().all(|f| f.mime != svg && f.mime != text), "{:?}", made.iter().map(|f| f.mime).collect::<Vec<_>>());
     assert_eq!(confine(roots.as_ref(), || s.clipboard_flavour_types()), [pdf, png]);
-    assert_eq!(s.execute("clipboard.flavours", &json!({})).unwrap()["flavours"], json!([text, svg, pdf, png]));
+    assert_eq!(s.execute("clipboard.flavours", &json!({})).unwrap()["flavours"], json!([svg, pdf, png, text]));
 }
 
 /// A confined caller's SVG with Preserve Editing Capabilities is refused while the stored brush

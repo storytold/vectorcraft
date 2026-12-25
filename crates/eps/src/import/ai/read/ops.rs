@@ -1,9 +1,9 @@
-use super::containers::close;
+use super::containers::{close, drop_waiting_blends_in_last};
 use super::document::slot_of;
-use super::legacy_object::{LEGACY_TEXT, is_legacy_text, legacy_data_end};
+use super::legacy_object::{LEGACY_TEXT, is_legacy_text, last_kept, legacy_data_end};
 use super::types::{
-    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, Place, SetFor, TypeLeftPlain, URL_TAG,
-    line_width,
+    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, ObjectState, Place, SetFor, TypeLeftPlain,
+    URL_TAG, line_width,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, BrushesKept, CustomArrowhead, Dash, FillLayer, FillRule, Global, Gradient, GradientDef,
@@ -29,6 +29,11 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn array_slots() -> u64 {
     ARRAY_SLOTS.get()
+}
+
+/// Operator `w` sets the stroke style or the fill rule, which a state block can have before its `Xd`.
+fn sets_stroke_style(w: &str) -> bool {
+    matches!(w, "J" | "j" | "w" | "M" | "d" | "XR")
 }
 
 /// Count `slots` that `[` or `]` looked at in [`ARRAY_SLOTS`]; nothing outside tests.
@@ -248,7 +253,12 @@ impl<'a> Reader<'a> {
             _ => {}
         }
         self.state_block_continues(w);
+        let look_ended = std::mem::take(&mut self.look_ended);
+        // A state block's operators before its `XW` don't end what follows an object.
+        self.look_ended = look_ended.filter(|_| self.after_object && w != "XW");
         let group_ended = std::mem::take(&mut self.group_ended);
+        // A group's state block can have the stroke style before its `Xd`.
+        self.group_ended = group_ended && sets_stroke_style(w);
         let mesh_ended = std::mem::take(&mut self.mesh_ended);
         let vals = self.operands();
         let vals = self.take_head(vals);
@@ -404,18 +414,12 @@ impl<'a> Reader<'a> {
             }
             // Transparency and state.
             "Xy" => self.transparency(&vals, mesh_ended),
-            // A group's own state (`Xd`, `6 () XW`) without an `Xy` keeps the current transparency, as
-            // the file's PDF part draws it. A look's group (`9 () XW`) has no state of its own.
-            "Xd" if group_ended => {
-                let gs = self.gs.clone();
-                if let Some(n) = self.last_object().filter(|n| matches!(n.kind, NodeKind::Group { .. })) {
-                    (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) =
-                        (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
-                }
-            }
+            "Xd" if group_ended => self.group_state_without_transparency(),
+            // `0 Ae` can stand between a look's end and the `XP` of the plug-in group it is.
+            "Ae" => self.look_ended = look_ended,
             "Xw" => self.gs.hidden = Self::nums(&vals).last() == Some(&1.0),
             "A" => self.gs.locked = Self::nums(&vals).last().is_some_and(|&v| v != 0.0),
-            "XW" => self.state_marker(&vals, hidden),
+            "XW" => self.state_marker(&vals, hidden, look_ended),
             // Gradients.
             "Bd" => self.gradient_def = GradientDef::begin(&vals, &mut self.names),
             "Bs" | "BD" => {}
@@ -517,8 +521,8 @@ impl<'a> Reader<'a> {
                 let len = Self::nums(&vals).last().copied().unwrap_or(0.0);
                 if name == crate::import::ai::blend::PLUGIN && len.is_finite() && len > 0.0 && len <= crate::import::ai::blend::MAX_RECORD as f64 {
                     self.blend_record = Some((len as usize, vec![]));
-                } else if name == crate::import::ai::envelope::PLUGIN {
-                    self.end_envelope();
+                } else {
+                    self.end_plugin_group(&name, look_ended);
                 }
             }
             "XD" => self.pen_samples_op(),
@@ -528,6 +532,23 @@ impl<'a> Reader<'a> {
             _ => self.note_unknown(w, hidden),
         }
         Ok(())
+    }
+
+    /// The `XP` of a group of the plug-in `name`, after the end of the look `look_ended`.
+    fn end_plugin_group(&mut self, name: &str, look_ended: Option<NodeId>) {
+        // The drawn art just ended (`U`, or its `9 () XW` after that): what follows is its.
+        let drawn = self.frames.last().and_then(|f| f.children.get(last_kept(&f.children, &self.legacy_left_out)?));
+        let ended = drawn.is_some_and(|n| look_ended == Some(n.id));
+        if name == crate::import::ai::envelope::PLUGIN {
+            self.end_envelope();
+        } else if name == super::trace::PLUGIN {
+            self.end_trace();
+        } else if name == super::perspective::PLUGIN {
+            self.end_perspective_group();
+        }
+        if ended {
+            self.plugin_group_ended();
+        }
     }
 
     /// `… Lb`: a layer's options, `visible preview unlocked printing dimmed`, then the colour index
@@ -600,13 +621,13 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// `w` (`p` or `P`) names a pattern that isn't read: until another paint is set, what is filled
+    /// or stroked has that pattern, not the paint before it, on layers that don't show too.
     fn unread_pattern(&mut self, w: &str) {
-        if self.shown() {
-            if w == "p" {
-                self.pending_unread_fill = true;
-            } else {
-                self.pending_unread_stroke = true;
-            }
+        if w == "p" {
+            self.pending_unread_fill = true;
+        } else {
+            self.pending_unread_stroke = true;
         }
         // In a pattern's definition, only art painted with it makes the tile unreadable (see `paint`).
         if self.pattern.is_none() && (!self.shown() || self.gs.hidden) {
@@ -662,10 +683,12 @@ impl<'a> Reader<'a> {
     /// of a state block.
     /// The state block of a layer whose art ended (`Xy`, `Xd`, `XW`, then `LB`) is read at the
     /// `LB`, and can have the stroke style between its `Xy` and `Xd`: that keeps the layer's state,
-    /// and what a mesh or blend before it had (`mesh_undo`).
+    /// and what a mesh, blend or plug-in group before it had (`mesh_undo`).
     /// After an image, the operators that end its raster (`XH`, `Xr` and the `N` after
     /// `%AI5_EndRaster`, or the `F` after an image mask's) keep it the object its name and opacity
     /// mask go to.
+    /// A plug-in group's `XP` ends what follows the group's drawn art and starts what follows the
+    /// plug-in group ([`Self::plugin_group_ended`]).
     fn state_block_continues(&mut self, w: &str) {
         if self.image_tail && (matches!(w, "XH" | "XT" | "Xr" | "N") || (w == "F" && self.mask_tail)) {
             return;
@@ -679,7 +702,9 @@ impl<'a> Reader<'a> {
         }
         self.after_object = false;
         self.legacy_apart = None;
-        if !matches!(w, "J" | "j" | "w" | "M" | "d" | "XR") {
+        // A multi-layer mask's end (`MB`, `Mi` before it) draws nothing: the layer's state, or one that
+        // is the last object's or the layer's, is still so.
+        if !sets_stroke_style(w) && !matches!(w, "MB" | "Mi") {
             self.layer_state = None;
             self.mesh_undo = None;
             self.container_undo = None;
@@ -687,7 +712,7 @@ impl<'a> Reader<'a> {
     }
 
     /// `n (style) XW`: the end of a state block, or a style marker ([`Self::style_marker`]).
-    fn state_marker(&mut self, vals: &[V], hidden: bool) {
+    fn state_marker(&mut self, vals: &[V], hidden: bool, look_ended: Option<NodeId>) {
         let code = Self::nums(vals).last().copied();
         // An object's own state block ends `6 () XW`: an `Xy` after a mesh's end was the mesh's.
         if code == Some(6.0) && self.mesh_undo.take().is_some() {
@@ -695,34 +720,49 @@ impl<'a> Reader<'a> {
         }
         match code {
             Some(6.0) => self.container_undo = None,
-            Some(7.0) => self.layer_state_block(),
+            Some(7.0) => {
+                self.last_object_before_layer_state();
+                self.layer_state_block();
+            }
+            Some(9.0) => self.end_look(look_ended),
             _ => {}
         }
         self.style_marker(vals, hidden)
     }
 
-    /// `7 () XW` ends a layer's own state block (after its art, before `LB`): an `Xy` that went to
-    /// the layer's last group or compound path, right after its end, was the layer's.
+    /// `7 () XW` ends a layer's own state block (after its art, before `LB`): an `Xy` or `Xd` that
+    /// went to the layer's last group, compound path, symbol instance, envelope or blend, right after
+    /// its end, was the layer's.
     fn layer_state_block(&mut self) {
-        let Some(before) = self.container_undo.take() else { return };
+        let Some((id, before)) = self.container_undo.take() else { return };
         let gs = &self.gs;
         let state = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
-        let Some(Frame { kind: Kind::Layer(_), children, .. }) = self.frames.last_mut() else { return };
-        let clip = self.legacy_clip;
-        let Some(n) = children
-            .last_mut()
-            .filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::SymbolInstance { .. }) || clip == Some(n.id))
-        else {
-            return;
-        };
+        let Some(n) = self.layers_object(id) else { return };
         (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = before;
         self.layer_state = Some(state);
     }
 
+    /// A group's own state (`Xd`, `6 () XW`) without an `Xy` keeps the current transparency, as
+    /// the file's PDF part draws it. A look's group (`9 () XW`) has no state of its own.
+    fn group_state_without_transparency(&mut self) {
+        let gs = &self.gs;
+        let state = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
+        let in_layer = matches!(self.frames.last(), Some(Frame { kind: Kind::Layer(_), .. }));
+        // Not `last_object`: a stroke style before the `Xd` ends what follows the group.
+        let last = self.frames.last_mut().and_then(|f| f.children.last_mut());
+        if let Some(n) = last.filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Envelope { .. } | NodeKind::Blend { .. })) {
+            let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
+            (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = state;
+            // The layer's instead when the layer's `7 () XW` follows (`layer_state_block`).
+            self.container_undo = in_layer.then_some((n.id, before));
+        }
+    }
+
     /// `mode opacity isolate knockout shape Xy`; after a group's end, a symbol instance or text that
     /// was never updated whose art is one clipping path ([`Reader::legacy_clip`]), theirs too, and
-    /// right after a gradient mesh's `/End X!` or a blend's record (before their `Xd` and `6 () XW`),
-    /// theirs, unless the layer's `LB` follows: then it is the layer's (see `end_layer`).
+    /// right after a gradient mesh's `/End X!`, a blend's record or a plug-in group's `XP` (before
+    /// their `Xd` and `6 () XW`), theirs, unless the layer's `LB` follows: then it is the layer's
+    /// ([`Self::last_object_before_layer_state`]).
     fn transparency(&mut self, vals: &[V], mesh_ended: bool) {
         let n = Self::nums(vals);
         let [mode, opacity, rest @ ..] = n.as_slice() else { return };
@@ -738,31 +778,39 @@ impl<'a> Reader<'a> {
         gs.knockout_shape = rest.get(2).is_some_and(|v| *v != 0.0);
         let gs = self.gs.clone();
         let in_layer = matches!(self.frames.last(), Some(Frame { kind: Kind::Layer(_), .. }));
-        let clip = self.legacy_clip;
+        let (plugin_group, clip) = (self.plugin_group, self.legacy_clip);
+        // The drawn steps of a blend that waits for its type take the blend's state.
+        let waits = self.last_object().map(|n| n.id).is_some_and(|id| self.waits_as_blend(id));
         // A mesh whose patches don't make one grid is a group of them.
         let mesh = |n: &Node| mesh_ended && matches!(n.kind, NodeKind::Mesh(_) | NodeKind::Group { .. });
-        if let Some(n) = self.last_object().filter(|n| mesh(n) || matches!(n.kind, NodeKind::Blend { .. })) {
-            // The mesh's or blend's, or the layer's when it is the layer's last object: kept for either.
+        let own = |n: &Node| mesh(n) || matches!(n.kind, NodeKind::Blend { .. }) || waits || plugin_group == Some(n.id);
+        if let Some(n) = self.last_object().filter(|n| own(n)) {
+            // The mesh's, blend's or plug-in group's, or the layer's when it is the layer's last object:
+            // kept for either.
             let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
             (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
-            self.mesh_undo = Some(before);
+            self.mesh_undo = Some((n.id, before));
             self.layer_state = in_layer.then_some((gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape));
         } else if let Some(n) = self.last_object().filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Compound { .. })) {
             let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
             (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
             // The layer's instead when the layer's `7 () XW` follows (`layer_state_block`).
-            self.container_undo = in_layer.then_some(before);
+            self.container_undo = in_layer.then_some((n.id, before));
             self.layer_state = None;
         } else if let Some(n) = self.last_object().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. }) || clip == Some(n.id)) {
             // A symbol instance's or such text's, as a group's.
             let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
             (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
-            self.container_undo = in_layer.then_some(before);
+            self.container_undo = in_layer.then_some((n.id, before));
             self.layer_state = None;
         } else {
             // After a layer's art and before its `LB`: the layer's own state (#2003). Kept until
             // an operator that isn't part of the state block (or the `LB` that takes it) says the
-            // art moves on, so a path's state before its paint isn't read as its layer's.
+            // art moves on, so a path's state before its paint isn't read as its layer's. One read
+            // before it was the last object's then.
+            if in_layer {
+                (self.mesh_undo, self.container_undo) = (None, None);
+            }
             self.layer_state = in_layer.then_some((gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape));
         }
         self.note_state();
@@ -783,7 +831,7 @@ impl<'a> Reader<'a> {
 
     /// A dictionary's art set transparency `state` (see [`Self::note_state`]): it is the current
     /// one now, and the enclosing dictionary's.
-    pub(super) fn keep_state(&mut self, state: (f32, BlendMode, bool, Knockout, bool)) {
+    pub(super) fn keep_state(&mut self, state: ObjectState) {
         let gs = &mut self.gs;
         (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape) = state;
         self.note_state();
@@ -826,6 +874,16 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// `9 () XW`: the group before it is an object's drawn look. The `XP` that can follow makes the
+    /// one that just ended, `look_ended`, a plug-in group's drawn art.
+    fn end_look(&mut self, look_ended: Option<NodeId>) {
+        self.look_ended = look_ended.filter(|id| !self.compound_groups.contains(id));
+        let last = self.frames.last().and_then(|f| f.children.last());
+        if let Some(look) = last.filter(|n| matches!(n.kind, NodeKind::Group { .. }) && !self.compound_groups.contains(&n.id)) {
+            self.looks.insert(look.id);
+        }
+    }
+
     /// `n (style) XW` after an object: `1 (style)` after the object written on `%_` lines, its
     /// drawn look before it (all on `%_` lines inside another such object). Other markers end what
     /// follows an object.
@@ -838,15 +896,6 @@ impl<'a> Reader<'a> {
         // An object's own state block ends `6 () XW` (a layer's `7 () XW`): an `Xy` before it isn't the layer's.
         if code == 6.0 {
             self.layer_state = None;
-        }
-        if code == 9.0
-            && let Some(look) = self
-                .frames
-                .last()
-                .and_then(|f| f.children.last())
-                .filter(|n| matches!(n.kind, NodeKind::Group { .. }) && !self.compound_groups.contains(&n.id))
-        {
-            self.looks.insert(look.id);
         }
         // The type that a text object's look draws is the object's own, whatever comes of its style.
         let mut type_copies = 0;
@@ -864,6 +913,9 @@ impl<'a> Reader<'a> {
         if code != 1.0 || style.is_empty() || !after {
             return;
         }
+        // A styled blend of type doesn't wait for it: its own art would lie between its look and
+        // its steps.
+        self.drop_styled_waiting_blend();
         let space = self.space();
         self.note_brushes_kept();
         let pages = self.pages_in_doc();
@@ -915,6 +967,7 @@ impl<'a> Reader<'a> {
         // or a compound path, in a brush's art, and once no check is left.
         let centered = self.styles.get(&style).is_some_and(|st| centered_with_look(object, look, st));
         let unchecked = centered && !can_check_widths(object, self.in_brush_art, self.dash_checks);
+        let turn = self.turned.filter(|(id, _)| *id == object.id).map_or(0.0, |(_, turn)| turn);
         let appearance = self.styles.get(&style).filter(|st| !unchecked && !(sampled && follows_pen(st))).and_then(|st| {
             styled(
                 object,
@@ -930,6 +983,7 @@ impl<'a> Reader<'a> {
                     bending: &self.brushes_kept.bending,
                     arrowheads: &self.arrowheads,
                     space,
+                    turn,
                 },
                 &mut self.outlines,
             )
@@ -940,6 +994,7 @@ impl<'a> Reader<'a> {
                     appearance.scale_strokes(k);
                     appearance.scale_effects(k, vectorcraft_effects::scale_effect);
                 }
+                appearance.keep_strokes_in_range();
                 appearance
             })
         });
@@ -987,6 +1042,8 @@ impl<'a> Reader<'a> {
         };
         if let Some(appearance) = appearance {
             let Some(mut object) = f.children.pop() else { return };
+            // The look goes, and the blends in it that wait for their type with it.
+            drop_waiting_blends_in_last(&mut f.children, &mut self.typed_blends, &mut self.blend_art);
             let Some(look) = f.children.pop() else { return };
             let left_out = look.visual_bounds().filter(|_| !hidden && object.visible && look.visible);
             if let Some(b) = left_out {
@@ -1027,10 +1084,14 @@ impl<'a> Reader<'a> {
         }
         let is_text = slot_of(object.name.as_deref()).is_some();
         let Some(mut object) = f.children.pop() else { return };
+        self.drop_styled_blends((!is_text).then_some(&mut object), hidden);
+        let Some(f) = self.frames.last_mut() else { return };
         let Some(look) = f.children.last_mut() else { return };
         // Inside a copy on `%_` lines everything is, so nothing tells the look's own copies apart.
         if !hidden {
             strip(look, &self.hidden_ids, &self.kept_type);
+            self.blend_art.forget(look);
+            self.unread.forget(look);
             // The type stays too when the look of an object around it is stripped.
             if is_text {
                 self.kept_type.insert(object.id);
@@ -1051,7 +1112,7 @@ impl<'a> Reader<'a> {
             // other type, carried the style's fills, strokes or effects, now left out. Which type
             // comes in is known once the slots are filled: an object around this one may still go
             // or stay, and a slot's story may be missing.
-            let lost = type_copies > 1 || (type_copies == 1 && !draws(look, &HashSet::new()));
+            let lost = type_copies > 1 || (type_copies == 1 && !draws_shown(look));
             if lost {
                 let mut beside = vec![];
                 if type_copies == 1 {
@@ -1098,10 +1159,11 @@ impl<'a> Reader<'a> {
             }
             return;
         }
-        look.name = object.name.clone().or(look.name.take());
+        look.name = super::trace::look_name(&object, &mut self.trace_name).or(look.name.take());
         look.visible = object.visible;
         look.locked = object.locked;
         take_attributes(look, &object);
+        super::perspective::take_plane(look, &object);
         if hidden {
             self.inner_looks.insert(look.id);
         } else {
@@ -1157,9 +1219,11 @@ fn holds_type(n: &Node) -> bool {
     slot_of(n.name.as_deref()).is_some() || n.children().into_iter().flatten().any(|c| holds_type(c))
 }
 
-/// Add to `out` the ids of the text slots in `n` that show when `n` does.
+/// Add to `out` the ids of the text slots in `n` that show when `n` does: not hidden, nor fully
+/// transparent. The importer checks the paints of their type, which has its characters' own once
+/// the slots are filled.
 fn shown_type(n: &Node, out: &mut Vec<NodeId>) {
-    for c in n.children().into_iter().flatten().filter(|c| c.visible) {
+    for c in n.children().into_iter().flatten().filter(|c| c.visible && c.opacity > 0.0) {
         if slot_of(c.name.as_deref()).is_some() {
             out.push(c.id);
         } else {
@@ -1250,6 +1314,20 @@ pub(super) fn style_pattern(
     Some(Paint::Pattern { pattern: names.get(Global::Pattern, name).to_string(), xf })
 }
 
+/// Take the pattern fills and strokes of the characters `runs`, placed in the document as they were
+/// read, to the type's own space, where characters keep them, by `to_type` (the document → that
+/// space). A pattern whose placement there isn't finite stays as it was read.
+pub(super) fn place_character_patterns(runs: &mut [vectorcraft_doc::TextRun], to_type: Affine) {
+    for paint in runs.iter_mut().flat_map(|r| [&mut r.style.fill, &mut r.style.stroke]) {
+        if let Paint::Pattern { xf, .. } = paint {
+            let placed = to_type * *xf;
+            if placed.is_finite() {
+                *xf = placed;
+            }
+        }
+    }
+}
+
 /// A pattern fill's `x y scaleX scaleY angle reflect axis shear shearAxis` as one transform of the
 /// pattern's space, applied before its initial matrix: the shear (by `shear` degrees along the line
 /// at `shearAxis` degrees), the reflection about the line at `axis` degrees when `reflect` isn't
@@ -1287,6 +1365,8 @@ struct StylePaints<'a> {
     /// The heads of the arrowhead symbols strokes name ([`Reader::arrowheads`]).
     arrowheads: &'a HashMap<String, Option<Arc<CustomArrowhead>>>,
     space: Affine,
+    /// How far the object is turned ([`Reader::turned`]), which places a freeform gradient.
+    turn: f64,
 }
 
 /// A placed file's `` ` `` operands → its matrix, its box and its path: an array of six numbers, four
@@ -1337,9 +1417,10 @@ fn placed_paints(look: &Node, out: &mut HashMap<String, Paint>, moved: &mut Hash
 }
 
 /// Is `n` a path, a compound path or a group without a clip, with no opacity mask, the objects
-/// whose outline the effects that move it (Transform, Twist, Free Distort) are read on? Images,
-/// type (and a text object's slot, filled with type placed where the page has it) and live objects
-/// draw more than their outline, and a mask stays where it is.
+/// whose outline the effects that move it (Transform, Twist, Free Distort, and Pucker & Bloat at
+/// another amount than 0) are read on? Images, type (and a text object's slot, filled with type
+/// placed where the page has it) and live objects draw more than their outline, and a mask stays
+/// where it is.
 fn outlines_only(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { clip: false, .. })
         && n.extras().mask.is_none()
@@ -1448,7 +1529,7 @@ fn moves_with(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
     use crate::import::ai::style::StyleItem;
     let stroked = st.items.iter().any(|i| matches!(i, StyleItem::Stroke { paint, .. } if !paint.is_none()))
         || object.children().into_iter().flatten().any(|c| strokes(c, 1));
-    !st.items.iter().any(|i| matches!(i, StyleItem::Gradient { .. }))
+    !st.items.iter().any(|i| matches!(i, StyleItem::Gradient { .. } | StyleItem::Freeform(_)))
         && outlines_only(object)
         && object.children().into_iter().flatten().all(|c| moves_alike(c, 1))
         && st.effects.iter().all(|e| match e.id.as_str() {
@@ -1563,12 +1644,37 @@ pub(super) fn show_members(n: &mut Node) {
     }
 }
 
+/// The effects a freeform gradient is read beside: they draw around or over the object's own outline.
+const KEEPS_OUTLINE: [&str; 4] = ["stylize.dropShadow", "stylize.innerGlow", "stylize.outerGlow", "stylize.feather"];
+
+/// The outline of path or compound path `object`, all its subpaths together, and its fill rule.
+/// `None` for another object.
+fn whole_path(object: &Node) -> Option<(PathData, FillRule)> {
+    match &object.kind {
+        NodeKind::Path { path, rule, .. } => Some((path.clone(), *rule)),
+        NodeKind::Compound { children, rule } => {
+            Some((PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.iter().cloned()).collect()), *rule))
+        }
+        _ => None,
+    }
+}
+
 /// What [`placed_paints`] keys a pattern's name with, apart from the gradients' names.
 const PATTERN_KEY: &str = "\u{1}pattern ";
 
+/// Is drawn look `look` an image, or a group (at depth `depth`) of nothing but images?
+fn only_images(look: &Node, depth: usize) -> bool {
+    match &look.kind {
+        NodeKind::Image(_) => true,
+        NodeKind::Group { children, .. } if depth < MAX_DEPTH => !children.is_empty() && children.iter().all(|c| only_images(c, depth + 1)),
+        _ => false,
+    }
+}
+
 /// `object`'s appearance with style `st`, its drawn look `look`: `None` when the style isn't one
 /// this reads, asks a group for fills or strokes, has Pathfinder effects on anything but a group
-/// with no fills or strokes, or moves the outline of an object it isn't read on ([`moves_with`]).
+/// with no fills or strokes, moves the outline of an object it isn't read on ([`moves_with`]), or
+/// paints an object other than type with a gradient of its own that an image look can't place.
 /// `outlines` is what the import may still spend on comparing the object's outline with its look's.
 fn styled(
     object: &Node,
@@ -1599,6 +1705,7 @@ fn styled(
     // A style with one gradient fill: the object's own gradient, placed as the object's fill is.
     let gradients = st.items.iter().filter(|i| matches!(i, StyleItem::Gradient { .. })).count();
     let own_gradient = object.appearance.fill().filter(|f| matches!(f.paint, Paint::Gradient(_)));
+    let rasterized = st.effects.iter().any(|e| e.visible && e.id == "blur.gaussian") || only_images(look, 0);
     // A style's gradients are written in a space of the object's bounds that isn't documented; its
     // drawn look has each where the app placed it.
     let (mut placed, mut moved) = (HashMap::new(), HashSet::new());
@@ -1634,14 +1741,39 @@ fn styled(
     for (n, item) in st.items.iter().enumerate() {
         let mut layer = match item {
             StyleItem::Fill(paint) => AppearanceItem::Fill(FillLayer::new(paint.clone())),
+            // Placed by the object's own outline: beside an effect that draws another one, where
+            // the file has the gradient isn't known. Nor is which way an object is turned in art
+            // written y down, as a symbol's is.
+            StyleItem::Freeform(fill) => {
+                let turned_y_down = paints.turn != 0.0 && paints.space.determinant() > 0.0;
+                if turned_y_down || !st.effects.iter().all(|e| KEEPS_OUTLINE.contains(&e.id.as_str())) {
+                    return None;
+                }
+                let (path, _) = whole_path(object)?;
+                AppearanceItem::Fill(FillLayer::new(fill.placed(&path, paints.turn)?))
+            }
             StyleItem::Gradient { name, angle } => {
                 // The drawn look's gradients are keyed by the names they got in the document.
-                let paint = match (name.as_ref().and_then(|n| placed.get(paints.names.get(Global::Gradient, n))), gradients, own_gradient) {
+                let shown = name.as_ref().map(|n| paints.names.get(Global::Gradient, n));
+                let by_look = shown.and_then(|n| placed.get(n));
+                // The object's own gradient places the style's when both are of one swatch. One of
+                // another swatch is used only where the drawn look is no image and doesn't place the
+                // style's.
+                let own_gradient = own_gradient.filter(|own| {
+                    let same = matches!(&own.paint, Paint::Gradient(g) if g.swatch.is_some() && g.swatch.as_deref() == shown);
+                    same || (!rasterized && by_look.is_none())
+                });
+                let paint = match (by_look, gradients, own_gradient) {
                     // Other objects than type: the object's own, as they always were (a stack's
                     // where its drawn look places it).
                     (_, 1, Some(own)) if !slot && !stacked => own.paint.clone(),
                     (Some(p), ..) => p.clone(),
                     (None, 1, Some(own)) => own.paint.clone(),
+                    // The drawn look of an object a blur (or another effect, such as Feather) turned
+                    // into an image places no gradient: fitted to the object instead, the style's
+                    // gradient would paint elsewhere than the file has it (its own placement isn't
+                    // documented), so other objects than type keep that look.
+                    _ if !slot && rasterized => return None,
                     _ => {
                         let gradient = name.as_ref().and_then(|n| paints.gradients.get(n))?;
                         let mut g = vectorcraft_color::gradient::GradientPaint::new(gradient.clone());
@@ -1691,9 +1823,10 @@ fn styled(
     };
     let appearance = Appearance { items, effects: st.effects.clone(), contents_index };
     // On objects other than type, Zig Zag, whose ridges are placed by VectorCraft's own rule, and
-    // Pucker & Bloat are kept only where they draw the outlines the drawn look has.
-    let has = |id: &str| st.effects.iter().any(|e| e.id == id);
-    let puckers = st.effects.iter().any(|e| e.id == "distort.puckerBloat" && e.params["amount"].as_f64() != Some(0.0));
+    // Pucker & Bloat are kept only where they draw the outlines the drawn look has. A hidden one
+    // draws nothing, so there is nothing to compare.
+    let has = |id: &str| st.effects.iter().any(|e| e.visible && e.id == id);
+    let puckers = st.effects.iter().any(|e| e.visible && e.id == "distort.puckerBloat" && e.params["amount"].as_f64() != Some(0.0));
     if !slot && (puckers || has("distort.zigZag")) {
         let whole = puckers || matches!(object.kind, NodeKind::Group { .. });
         if whole && !reshapes_whole(object, &appearance) {
@@ -1746,13 +1879,7 @@ fn reshapes(e: &Effect) -> bool {
 /// areas, heads included, measured exactly (a node's visual bounds allow a head its whole reach on
 /// every side). `None` for another object or an appearance that paints nothing.
 fn painted_bounds(object: &Node, appearance: &Appearance) -> Option<Rect> {
-    let (path, rule) = match &object.kind {
-        NodeKind::Path { path, rule, .. } => (path.clone(), *rule),
-        NodeKind::Compound { children, rule } => {
-            (PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.iter().cloned()).collect()), *rule)
-        }
-        _ => return None,
-    };
+    let (path, rule) = whole_path(object)?;
     let mut out = None;
     for item in &appearance.items {
         let painted = match item {
@@ -1870,9 +1997,10 @@ pub(super) struct OutlineWork {
 /// accepted draw.
 pub(super) struct OutlineChecks {
     pub(super) left: OutlineWork,
-    /// How many times as large as it is read the document draws the art: a Large Canvas file's
-    /// scale in a definition, which is read at the file's size, and 1 on the layers, which are read
-    /// at the document's. Outlines are compared at that size.
+    /// How many times as large as it is read the document can draw the art: a Large Canvas file's
+    /// scale in a definition, which is read at the file's size, and on the layers when the reader
+    /// doesn't apply it ([`Reader::large_canvas`]); 1 on layers read at the document's size.
+    /// Outlines are compared at that size.
     pub(super) scale: f64,
     /// The art that accepted objects draw, their effects applied, by id: a group around such an
     /// object is checked with it, and doesn't work it out again ([`Self::object_done`]).
@@ -2101,20 +2229,20 @@ fn live_outlines(object: &Node, appearance: &Appearance, drawn: &mut HashMap<Nod
 
 /// Does path, compound path or group `object` with `appearance`'s effects draw every outline of its
 /// drawn look `look`, as `look` draws its own (each within [`OUTLINE_TOLERANCE`] of the other), and
-/// does `look` show and paint every outline that `object` paints (a hidden `object`'s look is hidden
-/// with it, and need only paint them)? `false` for anything else: a look holding other than paths or
-/// a path with a reshaping effect of its own, outlines too detailed to compare, and paths that one
-/// has in a compound path and the other as separate ones (a compound path's fill has holes where
-/// its paths overlap, by its fill rule, and separate paths cover each other). The outlines are
-/// compared at the size the document draws them ([`OutlineChecks::scale`]). The work is taken from
-/// what `checks` has left before it is done, and `false` once that runs out. `checks` keeps what an
-/// accepted object draws, for a group around it.
+/// does `look` show and paint every outline that `object` paints, and no others (a hidden `object`'s
+/// look is hidden with it, and need only paint them)? `false` for anything else: a look holding
+/// other than paths or a path with a reshaping effect of its own, outlines too detailed to compare,
+/// and paths that one has in a compound path and the other as separate ones (a compound path's fill
+/// has holes where its paths overlap, by its fill rule, and separate paths cover each other). The
+/// outlines are compared at the size the document draws them ([`OutlineChecks::scale`]). The work is
+/// taken from what `checks` has left before it is done, and `false` once that runs out. `checks`
+/// keeps what an accepted object draws, for a group around it.
 fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node, checks: &mut OutlineChecks) -> bool {
     /// An outline of the object, flattened.
     struct Live {
         lines: Vec<kurbo::Line>,
         bounds: kurbo::Rect,
-        /// Must the look show it, and does it?
+        /// Must the look show it, as the object paints it, and does it?
         needed: bool,
         shown: bool,
     }
@@ -2218,9 +2346,9 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node, check
         let first = lines.first()?.p0;
         Some(lines.iter().fold(kurbo::Rect::from_points(first, first), |r, l| r.union_pt(l.p0).union_pt(l.p1)))
     }
-    /// Does the look with outlines `theirs` draw each of them as one of the object's, `ours`, and
-    /// show every one of `ours` that it must, both drawn `scale` times as large, with the segments
-    /// and distances taken from `left`?
+    /// Does the look with outlines `theirs` draw each of them as one of the object's, `ours`, that
+    /// the object paints too where the look paints it, and show every one of `ours` that it must,
+    /// both drawn `scale` times as large, with the segments and distances taken from `left`?
     fn same_outlines(ours: &[(PathData, bool)], theirs: &[(PathData, bool)], scale: f64, left: &mut OutlineWork) -> bool {
         let mut live = vec![];
         // Lone anchors draw no outline.
@@ -2236,7 +2364,8 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node, check
         // compared first, then the points, all from one budget for the object.
         let boxed =
             |a: kurbo::Rect, b: kurbo::Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() <= OUTLINE_TOLERANCE);
-        // Each of the look's outlines (a fill and a stroke draw the same one) is one of the object's.
+        // Each of the look's outlines (a fill and a stroke draw the same one) is one of the object's:
+        // one the object paints where the look draws it, so that no art of the look is lost.
         for (t, draws) in theirs {
             let Some(t) = segments(t, scale, &mut left.lines) else { return false };
             let Some(r) = bounds(&t) else { return false };
@@ -2246,7 +2375,7 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node, check
                 left.pairs = rest;
                 if boxed(r, o.bounds) && near(&t, &o.lines, &mut left.pairs) && near(&o.lines, &t, &mut left.pairs) {
                     o.shown |= *draws;
-                    drawn = true;
+                    drawn |= o.needed || !*draws;
                 }
             }
             if !drawn {
@@ -2381,6 +2510,8 @@ pub(super) fn appearance_from_art_style(
                 }
                 layer
             }
+            // Its points are fractions of an object's box, and a graphic style has no object.
+            StyleItem::Freeform(_) => return None,
             StyleItem::Gradient { name, angle } => AppearanceItem::Fill(FillLayer::new(named_gradient(name.as_deref()?, *angle, gradients)?)),
             StyleItem::Pattern { name, matrix, controls } => AppearanceItem::Fill(FillLayer::new(pattern(name, *matrix, controls)?)),
         };
@@ -2610,6 +2741,18 @@ fn draws_with(n: &Node, hidden: &HashSet<NodeId>, all: bool) -> bool {
     }
 }
 
+/// Whether `n` draws when shown, skipping hidden or fully transparent children of its groups and
+/// fully transparent fills and strokes, regardless of `n`'s own opacity.
+fn draws_shown(n: &Node) -> bool {
+    match (&n.kind, n.children()) {
+        (NodeKind::Group { .. }, Some(children)) => children.iter().any(|c| c.visible && c.opacity > 0.0 && draws_shown(c)),
+        (NodeKind::Path { .. } | NodeKind::Compound { .. }, _) => {
+            draws(n, &HashSet::new()) && n.appearance.items.iter().any(|i| i.visible() && i.opacity() > 0.0 && !i.paint().is_none())
+        }
+        _ => draws(n, &HashSet::new()),
+    }
+}
+
 /// Whether ASCII85 data in comment lines, up to its `~>`, follows the entry keyed `key` of a
 /// dictionary of type `ty`: the `/ASCII85Decode` of a `/Binary` dictionary or a text document, or a
 /// non-native art object's (`/ForeignObject`'s) or never updated text's ([`LEGACY_TEXT`]) `/Data`.
@@ -2727,6 +2870,20 @@ mod tests {
 
     fn square(id: u64, fill: Paint) -> Arc<Node> {
         Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, Paint::None, 0.0)))
+    }
+
+    /// A character's pattern that the type's space can't place with finite numbers stays as it was
+    /// read, and the others are still placed there.
+    #[test]
+    fn a_pattern_without_a_finite_place_in_the_type_stays_as_read() {
+        let pattern = |xf: Affine| Paint::Pattern { pattern: "Dots".into(), xf };
+        let (far, near) = (Affine::scale(1e10), Affine::translate((3.0, 4.0)));
+        let style = vectorcraft_doc::CharStyle { fill: pattern(far), stroke: pattern(near), ..Default::default() };
+        let mut runs = [vectorcraft_doc::TextRun::new("A", style)];
+        let to_type = Affine::scale(1e300);
+        place_character_patterns(&mut runs, to_type);
+        assert_eq!(runs[0].style.fill, pattern(far));
+        assert_eq!(runs[0].style.stroke, pattern(to_type * near));
     }
 
     /// A lone anchor, which a fill does not paint, does not move what the fill paints when the
@@ -3122,6 +3279,7 @@ mod tests {
             bending: &bending,
             arrowheads: &HashMap::new(),
             space: Affine::IDENTITY,
+            turn: 0.0,
         };
         let look = Node::group(NodeId(1), vec![square(2, Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)))]);
         let checks = &mut OutlineChecks::new();
@@ -3170,6 +3328,7 @@ mod tests {
             bending: &bending,
             arrowheads: &HashMap::new(),
             space: Affine::IDENTITY,
+            turn: 0.0,
         };
         let look = Node::group(NodeId(1), vec![square(2, Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)))]);
         let image =

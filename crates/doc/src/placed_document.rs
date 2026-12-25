@@ -107,6 +107,11 @@ impl PlacedDocument {
         Rect::new(0.0, 0.0, self.width, self.height)
     }
 
+    /// The outline of the box in the document, which a clipping path clips by.
+    pub fn frame(&self) -> PathData {
+        craft_geom::shapes::rectangle(self.natural()).transformed(self.xf)
+    }
+
     /// The four corners of the box in the document.
     pub fn corners(&self) -> [craft_geom::Point; 4] {
         let r = self.natural();
@@ -160,7 +165,8 @@ impl PlacedDocument {
         if reserve.is_some_and(|charge| !charge(read.art.count_with_masks())) {
             return None;
         }
-        if let Some(mut g) = place.and_then(|place| place(&FileArt { placed: self, read: &read, xf, scoped_brushes })) {
+        let around = n.extras().placed_around.as_deref().copied();
+        if let Some(mut g) = place.and_then(|place| place(&FileArt { placed: self, read: &read, xf, around, scoped_brushes })) {
             g.id = n.id;
             return Some(g);
         }
@@ -210,12 +216,12 @@ impl PlacedDocument {
     }
 
     /// Read `e`'s art placed as this object `n` shows it (`n`'s id), its resources renamed with
-    /// `prefix`. Its unlinked opacity masks move with it: the canvas draws the file's art and masks
-    /// together, under the placement.
+    /// `prefix`. Its unlinked opacity masks move with it, and the strokes in the art of its symbols
+    /// scale with it: the canvas draws the file's art, symbols and masks together, under the placement.
     fn art_node(&self, n: &Node, e: &ReadDocument, m: Affine, prefix: &str, brush_owner: Option<&str>) -> Node {
         let mut g = e.expanded_art().clone();
         rename_resources(&mut g, prefix, brush_owner);
-        crate::pattern::place_art(&mut g, m, true);
+        crate::pattern::place_art(&mut g, m, crate::Scaling { strokes: true, symbol_art_strokes: true, ..Default::default() });
         each_mut(&mut g, &mut |c| crate::pattern::transform_pattern_paints(c, m));
         g.id = n.id;
         g
@@ -236,6 +242,9 @@ pub struct FileArt<'a> {
     pub read: &'a Arc<ReadDocument>,
     /// The transform from the file's coordinates to those of the placed document.
     pub xf: Affine,
+    /// What the Transform effects around the placed document do to its art, when another placed
+    /// document shows it ([`crate::NodeExtras::placed_around`]).
+    pub around: Option<[Affine; 2]>,
     scoped_brushes: bool,
 }
 
@@ -399,19 +408,77 @@ impl Document {
     }
 
     /// Every placed document (those in the art they show too) replaced by a plain group of that
-    /// art, for apps that don't know them: call it on [`Self::with_editable_placed_art`]'s copy. Only
-    /// the subtrees holding one are copied.
+    /// art, for apps that don't know them: call it on [`Self::with_editable_placed_art`]'s copy. One in
+    /// a clipping path, which clips by its frame, is replaced by that frame
+    /// ([`Node::placed_frame`]). A blend of placed documents there gets its steps as keys, because
+    /// the steps between two frames are not the frames of the steps. Once the steps of such blends in
+    /// the document pass [`crate::live::MAX_GENERATED`] objects together, a blend is stored between the
+    /// frames of its keys, and turned keys then clip to another region in those apps. Only the subtrees
+    /// holding one are copied.
     pub fn placed_as_groups(&mut self) {
         fn holds(n: &Node) -> bool {
             let mut hit = false;
             walk_all(n, &mut |c| hit |= matches!(c.kind, NodeKind::PlacedDocument(_)));
             hit
         }
-        fn update(n: &mut Arc<Node>, doc: &Document) {
+        /// The next free id, and how many more objects the steps of blends may add.
+        struct Steps {
+            next_id: u64,
+            objects: usize,
+        }
+        /// Gives the generated objects in `n` ids of their own.
+        fn number(n: &mut Node, next_id: &mut u64) {
+            if n.id.0 == 0 {
+                n.id.0 = *next_id;
+                *next_id = next_id.saturating_add(1);
+            }
+            n.remap_blend_child_ids(|n| {
+                for c in n.children_mut().into_iter().flatten() {
+                    number(Arc::make_mut(c), next_id);
+                }
+            });
+        }
+        /// Blend `n` of placed documents, in a clipping path, with its steps as keys and no steps
+        /// between them. It stays a blend, so its effects and theirs act on the region as before.
+        /// `None` for any other object, and for a blend of more objects than `steps` has left.
+        fn steps_as_keys(n: &Node, steps: &mut Steps) -> Option<Node> {
+            let mut placed = false;
+            if matches!(n.kind, NodeKind::Blend { .. }) {
+                n.walk(&mut |c| placed |= matches!(c.kind, NodeKind::PlacedDocument(_)));
+            }
+            if !placed {
+                return None;
+            }
+            let (left, refused) = (Cell::new(steps.objects), Cell::new(false));
+            let reserve = |objects: usize| {
+                refused.set(refused.get() || objects > left.get());
+                left.set(left.get().saturating_sub(objects));
+                !refused.get()
+            };
+            let hooks = crate::live::Hooks { clipping: true, reserve: Some(&reserve), ..Default::default() };
+            let children = crate::live::expand_live_hooks(n, hooks).into_iter().map(Arc::new).collect();
+            if refused.get() {
+                return None;
+            }
+            steps.objects = left.get();
+            let mut blend = n.clone();
+            // Steps this far apart, in points, leave none between two keys. Specified Steps makes at
+            // least one.
+            let spec = crate::BlendSpec { spacing: crate::BlendSpacing::Distance(1e9), no_spine: true, ..Default::default() };
+            blend.kind = NodeKind::Blend { children, spec: Box::new(spec) };
+            number(&mut blend, &mut steps.next_id);
+            Some(blend)
+        }
+        fn update(n: &mut Arc<Node>, doc: &Document, clipping: bool, steps: &mut Steps) {
             if !holds(n) {
                 return;
             }
-            if matches!(n.kind, NodeKind::PlacedDocument(_)) {
+            if clipping && let Some(blend) = steps_as_keys(n, steps) {
+                *n = Arc::new(blend);
+            }
+            if clipping && let Some(frame) = n.placed_frame() {
+                *n = Arc::new(frame);
+            } else if matches!(n.kind, NodeKind::PlacedDocument(_)) {
                 let mut g = crate::live::expanded_group_hooks(n, crate::live::Hooks { symbols: Some(doc), ..Default::default() });
                 g.appearance = n.appearance.clone();
                 *n = Arc::new(g);
@@ -419,17 +486,24 @@ impl Document {
             // The art shown may hold placed documents too.
             let n = Arc::make_mut(n);
             if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-                update(&mut m.art, doc);
+                update(&mut m.art, doc, false, steps);
             }
-            for c in n.children_mut().into_iter().flatten() {
-                update(c, doc);
+            let clips = n.clips();
+            for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
+                // A clip group gives its clipping path to the region around it, and keeps the art it clips.
+                update(c, doc, if clips { i == 0 } else { clipping }, steps);
             }
         }
         if self.has_placed() {
             let doc = self.clone();
+            let mut steps = Steps { next_id: doc.peek_next_id(), objects: crate::live::MAX_GENERATED };
             for root in roots_mut(self) {
-                update(root, &doc);
+                update(root, &doc, false, &mut steps);
             }
+            // The groups use the resources and swatches that were mounted, so they are the document's own.
+            self.placed_reads.mounted = Default::default();
+            self.placed_reads.private_swatches = Default::default();
+            self.raise_next_id(steps.next_id);
         }
     }
 
@@ -747,6 +821,24 @@ impl Document {
         self.editable_read = Some((Arc::new(doc), art));
     }
 
+    /// This document of a placed file's read and the art it shows, `art`, as the file's own Don't
+    /// Fill Open Paths draws them ([`Self::with_open_fills_hidden`]). When that takes fills away, the
+    /// document keeps the art with them for editable copies ([`Self::keep_editable_read`]).
+    pub fn read_with_open_fills_hidden(self, art: Node) -> (Document, Node) {
+        let shown = match self.with_open_fills_hidden() {
+            std::borrow::Cow::Borrowed(_) => None,
+            std::borrow::Cow::Owned(drawn) => {
+                let shown = drawn.with_open_fills_hidden_in(&art).into_owned();
+                Some((drawn, shown))
+            }
+        };
+        let Some((mut drawn, shown)) = shown else { return (self, art) };
+        if drawn.editable_read.is_none() {
+            drawn.keep_editable_read(self, Arc::new(art));
+        }
+        (drawn, shown)
+    }
+
     /// Make this output document's verified reads available while measuring and drawing it.
     pub fn use_prepared_placed_reads(&self) -> PlacedReadScope {
         let prepared = PreparedScopeReads { verified: self.prepared_placed.clone(), collected: None };
@@ -762,6 +854,53 @@ impl Document {
             None => PreparedScopeReads { verified: self.prepared_placed.clone(), collected: None },
         });
         PlacedReadScope(PREPARED.with(|reads| reads.replace(Some(prepared))), std::marker::PhantomData)
+    }
+
+    /// The art of placed document `p` of this document read from its file: the read this output
+    /// document keeps, else the file's bytes read now. `None` when only the preview can be had.
+    pub fn read_placed_file(&self, p: &PlacedDocument) -> Option<Arc<ReadDocument>> {
+        if let Some((read, _)) = self.placed_reads.get(&p.key) {
+            return read.clone().filter(|e| !e.preview);
+        }
+        if let Some(read) = prepared_read(&p.key, None).or_else(|| self.prepared_placed.get(&p.key).cloned()) {
+            return (!read.preview).then_some(read);
+        }
+        read(p, &full_bytes(p, self.images.get(&p.key)?)?)
+    }
+
+    /// Keep the reads that the file of `read` has for the placed documents in its art, which joined
+    /// this document, here and in the scope in use ([`Self::use_prepared_placed_reads`]), and which
+    /// of the file's images are saved previews. `renamed`: the keys that changed when the art
+    /// joined, each with its new one. Reads of the same key that are there already stay.
+    pub fn keep_placed_reads_of(&mut self, read: &ReadDocument, renamed: &BTreeMap<String, String>) {
+        let images = &self.images;
+        // A file's image that no art uses did not join, and its key can be another image's here.
+        let joined = |keys: &BTreeSet<String>| {
+            let joined = keys.iter().filter_map(|key| {
+                let here = renamed.get(key).unwrap_or(key);
+                (images.get(here)? == read.doc.images.get(key)?).then(|| here.clone())
+            });
+            joined.collect::<Vec<_>>()
+        };
+        self.placed_preview_keys.extend(joined(&read.doc.placed_preview_keys));
+        self.placed_preview_read_limit.extend(joined(&read.doc.placed_preview_read_limit));
+        self.image_preview_read_limit.extend(joined(&read.doc.image_preview_read_limit));
+        let inner = &read.doc.prepared_placed;
+        if inner.is_empty() {
+            return;
+        }
+        let add = |reads: &mut PreparedReads| {
+            let reads = Arc::make_mut(reads);
+            for (key, e) in inner.iter() {
+                reads.entry(renamed.get(key).unwrap_or(key).clone()).or_insert_with(|| e.clone());
+            }
+        };
+        add(&mut self.prepared_placed);
+        PREPARED.with_borrow_mut(|scope| {
+            if let Some(scope) = scope {
+                add(&mut scope.verified);
+            }
+        });
     }
 }
 
@@ -796,6 +935,7 @@ pub(crate) struct PlacedReads {
     brush_dependencies: Option<PlacementDependencies>,
     /// The reads whose resources [`Document::with_read_resources`] added, by placement key.
     named: Arc<BTreeMap<String, Arc<ReadDocument>>>,
+    mounted: Arc<MountedNames>,
     /// The document's own swatches by name before mounting, when mounted art links to the
     /// definitions of its file ([`Document::separate_placed_swatches`]).
     own_swatches: Option<Arc<BTreeMap<String, Swatch>>>,
@@ -804,6 +944,16 @@ pub(crate) struct PlacedReads {
     /// How the art of each mounted file links to swatches, by placement, when
     /// [`Document::separate_placed_swatches`] tells them apart.
     swatch_links: Arc<MountedSwatchLinks>,
+}
+
+/// The names of the resources that mounting placed documents added to a prepared document. A
+/// document can hold resources of its own whose names start with [`RESOURCE_PREFIX`] too: a save
+/// for a version before placed documents writes the art they show with such names.
+#[derive(Clone, Default)]
+struct MountedNames {
+    symbols: BTreeSet<String>,
+    patterns: BTreeSet<String>,
+    images: BTreeSet<String>,
 }
 
 /// How the colors of a placed file's art link to swatches in the document that shows it: a link
@@ -1519,6 +1669,12 @@ impl Document {
         self.placed_reads.files.get(&p.key)?.as_ref()
     }
 
+    /// The art of the file this prepared document read under `key`, and what the names that art
+    /// uses start with in this document.
+    pub(crate) fn mounted_art(&self, key: &str) -> Option<(&Arc<Node>, String)> {
+        Some((&self.placed_reads.files.get(key)?.as_ref()?.art, prefix(key)))
+    }
+
     /// Whether placement preparation visited this key, even if the file could not be read.
     pub fn prepared_placement(&self, key: &str) -> bool {
         self.placed_reads.files.contains_key(key)
@@ -1573,12 +1729,13 @@ impl Document {
     }
 
     /// Drop the resources [`Self::with_placed_art`] added under its names (what a save leaves out).
+    /// The document's own resources stay, those under such names included.
     pub fn drop_placed_resources(&mut self) {
         self.swatches.retain(|s| !self.placed_reads.private_swatches.contains_key(&s.name));
-        self.placed_reads = PlacedReads::default();
-        self.symbols.retain(|s| !s.name.starts_with(RESOURCE_PREFIX));
-        self.patterns.retain(|p| !p.name.starts_with(RESOURCE_PREFIX));
-        self.images.retain(|k, _| !k.starts_with(RESOURCE_PREFIX));
+        let mounted = std::mem::take(&mut self.placed_reads).mounted;
+        self.symbols.retain(|s| !mounted.symbols.contains(&s.name));
+        self.patterns.retain(|p| !mounted.patterns.contains(&p.name));
+        self.images.retain(|k, _| !mounted.images.contains(k));
         self.placed_preview_keys.retain(|k| !k.starts_with(RESOURCE_PREFIX));
         self.placed_preview_read_limit.retain(|k| !k.starts_with(RESOURCE_PREFIX));
         self.image_preview_read_limit.retain(|k| !k.starts_with(RESOURCE_PREFIX));
@@ -1648,6 +1805,7 @@ fn add_resources(d: &mut Document, src: &Document, key: &str, prefix: &str) {
             let mut s = s.clone();
             rename(&mut s.art);
             d.copy_symbol_natural_size(src, &s.name, &name);
+            Arc::make_mut(&mut d.placed_reads.mounted).symbols.insert(name.clone());
             d.symbols.push(Symbol { name, ..s });
         }
     }
@@ -1657,11 +1815,15 @@ fn add_resources(d: &mut Document, src: &Document, key: &str, prefix: &str) {
         if patterns.insert(name.clone()) {
             let mut p = p.clone();
             p.art.iter_mut().for_each(rename);
+            Arc::make_mut(&mut d.placed_reads.mounted).patterns.insert(name.clone());
             d.patterns.push(PatternDef { name, ..p });
         }
     }
     for (k, b) in &src.images {
-        d.images.entry(format!("{prefix}{k}")).or_insert_with(|| b.clone());
+        if let std::collections::btree_map::Entry::Vacant(e) = d.images.entry(format!("{prefix}{k}")) {
+            Arc::make_mut(&mut d.placed_reads.mounted).images.insert(e.key().clone());
+            e.insert(b.clone());
+        }
     }
     d.placed_preview_keys.extend(src.placed_preview_keys.iter().map(|k| format!("{prefix}{k}")));
     d.placed_preview_read_limit.extend(src.placed_preview_read_limit.iter().map(|k| format!("{prefix}{k}")));
@@ -1688,6 +1850,32 @@ mod tests {
             height: 40.0,
             xf: Affine::translate((10.0, 10.0)),
             placement: Default::default(),
+        }
+    }
+
+    /// An overprint in the art of a placed document, or in a symbol that art uses, counts once the
+    /// file is read; one in a symbol of the file that its art doesn't use never does.
+    #[test]
+    fn overprints_of_a_placed_document_count_once_it_is_read() {
+        let square = |overprint: bool| {
+            let mut look = crate::Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+            look.items.iter_mut().for_each(|i| *i.overprint_mut() = overprint);
+            Arc::new(Node::path(NodeId(9), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look))
+        };
+        for (key, own, symbol) in [("overprint-none", false, false), ("overprint-art", true, false), ("overprint-symbol", false, true)] {
+            let mut file = Document::new(40.0, 20.0);
+            file.symbols.push(Symbol { name: "Badge".into(), art: square(symbol), dynamic: false });
+            file.symbols.push(Symbol { name: "Unused".into(), art: square(true), dynamic: false });
+            let frame = file.artboards[0].rect;
+            let badge = Node::new(NodeId(51), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
+            let art = Node::group(NodeId(0), vec![square(own), Arc::new(badge)]);
+            let p = placed(key);
+            let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+            prime(&p, blob.bytes.clone(), (file, art, frame));
+            let mut host = Document::new(200.0, 200.0);
+            host.images.insert(p.key.clone(), blob);
+            host.insert(Some(host.layers[0].id), 0, Node::new(NodeId(7), NodeKind::PlacedDocument(Box::new(p)))).unwrap();
+            assert_eq!(host.with_placed_art().has_overprint(), own || symbol, "{key}");
         }
     }
 
@@ -2276,6 +2464,39 @@ mod tests {
         assert_eq!(serde_json::from_value::<PlacedDocument>(v).unwrap(), trim);
     }
 
+    /// A document can hold resources of its own under names that placed documents' take, as a save for
+    /// a version before placed documents writes them. Only the mounted ones are dropped.
+    #[test]
+    fn dropping_mounted_resources_leaves_the_documents_own() {
+        fn give(d: &mut Document, name: &str) {
+            let art = Arc::new(Node::group(NodeId(60), vec![]));
+            d.symbols.push(Symbol { dynamic: false, name: name.into(), art: art.clone() });
+            d.patterns.push(PatternDef::new(name, vec![art]));
+            d.images.insert(name.into(), ImageBlob::new("image/png", vec![1, 2, 3]));
+        }
+        fn names(d: &Document) -> [Vec<String>; 3] {
+            [
+                d.symbols.iter().map(|s| s.name.clone()).collect(),
+                d.patterns.iter().map(|p| p.name.clone()).collect(),
+                d.images.keys().cloned().collect(),
+            ]
+        }
+        let mut file = Document::new(40.0, 20.0);
+        give(&mut file, "Own");
+        give(&mut file, "Added");
+        let mut d = Document::new(200.0, 200.0);
+        give(&mut d, "placed:doc1-1/Own");
+        let own = names(&d);
+        // Nothing is mounted.
+        d.drop_placed_resources();
+        assert_eq!(names(&d), own);
+        // The file's `Own` has a name that the document uses, and `Added` is mounted.
+        add_resources(&mut d, &file, "doc1-1", &prefix("doc1-1"));
+        assert_eq!(names(&d).map(|names| names.len()), own.each_ref().map(|names| names.len() + 1));
+        d.drop_placed_resources();
+        assert_eq!(names(&d), own);
+    }
+
     #[test]
     fn the_art_and_its_resources_join_only_a_prepared_copy_under_their_own_names() {
         set_loader(stub_loader);
@@ -2315,9 +2536,51 @@ mod tests {
         let mut older = prepared.clone().into_owned();
         older.placed_as_groups();
         assert!(!older.has_placed());
+        // The groups use the resources, so they are not dropped with those only mounted.
+        older.drop_placed_resources();
+        let names: Vec<&str> = older.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["Star", "placed:doc1-1/Star", "placed:placed:doc1-1/inner/Star"]);
+        assert!(older.images.contains_key("placed:doc1-1/pic"));
         let mut saved = prepared.into_owned();
         saved.drop_placed_resources();
         assert_eq!((saved.symbols.len(), saved.images.len()), (1, 1));
+    }
+
+    /// Images that joined a document from a placed file stay marked as the previews they are, under
+    /// the keys they got. The key of one that did not join marks no other image.
+    #[test]
+    fn previews_in_an_opened_file_stay_marked_under_their_new_keys() {
+        let blob = |bytes: &[u8]| ImageBlob::new("image/png", bytes.to_vec());
+        let mut file = Document::new(40.0, 20.0);
+        for key in ["kept", "clash", "unused", "photo"] {
+            file.images.insert(key.into(), blob(key.as_bytes()));
+        }
+        let previews: BTreeSet<String> = ["kept", "clash", "unused"].map(String::from).into();
+        file.placed_preview_keys = previews.clone();
+        file.placed_preview_read_limit = previews.clone();
+        file.image_preview_read_limit = previews;
+        let read = ReadDocument {
+            key: "file".into(),
+            preview: false,
+            bytes: Default::default(),
+            frame: Rect::new(0.0, 0.0, 40.0, 20.0),
+            art: Arc::new(Node::group(NodeId(0), vec![])),
+            doc: Arc::new(file),
+            linked: None,
+            named: Default::default(),
+        };
+        let mut d = Document::new(200.0, 200.0);
+        for (key, bytes) in [("kept", "kept"), ("clash", "other"), ("clash 2", "clash"), ("unused", "other"), ("photo", "photo")] {
+            d.images.insert(key.into(), blob(bytes.as_bytes()));
+        }
+        d.keep_placed_reads_of(&read, &BTreeMap::from([("clash".into(), "clash 2".into())]));
+        for (what, keys) in [
+            ("preview", &d.placed_preview_keys),
+            ("placed read limit", &d.placed_preview_read_limit),
+            ("image read limit", &d.image_preview_read_limit),
+        ] {
+            assert_eq!(keys.iter().collect::<Vec<_>>(), ["clash 2", "kept"], "{what}");
+        }
     }
 
     #[test]
@@ -2410,6 +2673,251 @@ mod tests {
         assert_eq!(empty, 0, "every file of the document is kept read");
     }
 
+    /// Placed document `id`, `right` pt to the right of [`placed`]'s box (10, 10)–(90, 50), whose
+    /// file has been read: its 40×20 artboard shows only a 5 pt square, 10 pt wide as placed. The
+    /// read file is cached under `key`, which each test chooses for itself.
+    fn small_art(key: &str, id: u64, right: f64) -> Node {
+        let mut p = placed(key);
+        p.xf = Affine::translate((right, 0.0)) * p.xf;
+        let square = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(5.0, 5.0, 10.0, 10.0)), Appearance::default_art());
+        let read = (Document::new(40.0, 20.0), Node::group(NodeId(0), vec![Arc::new(square)]), Rect::new(0.0, 0.0, 40.0, 20.0));
+        prime(&p, Arc::default(), read);
+        Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(p)))
+    }
+
+    /// Clip group 900 of a square, clipped by `clip`.
+    fn clipped_by(clip: Node) -> Node {
+        let square = Node::path(NodeId(901), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)), Appearance::default_art());
+        let mut group = Node::group(NodeId(900), vec![Arc::new(clip), Arc::new(square)]);
+        group.set_clips(true);
+        group
+    }
+
+    /// Asserts that `got` is `want` within 1e-6.
+    fn assert_near(got: Option<Rect>, want: Rect, what: &str) {
+        let near = |r: Rect| [r.x0 - want.x0, r.y0 - want.y0, r.x1 - want.x1, r.y1 - want.y1].iter().all(|d| d.abs() < 1e-6);
+        assert!(got.is_some_and(near), "{what}: got {got:?}, want {want:?}");
+    }
+
+    /// The box around the shapes `n` clips to.
+    fn region_box(n: &Node) -> Option<Rect> {
+        n.clip_shapes(None).iter().map(|(path, _)| craft_geom::Shape::bounding_box(path)).reduce(|a, b| a.union(b))
+    }
+
+    /// A placed document in a clipping path clips by its frame, not by its smaller art: directly,
+    /// in a group and as a key of a blend, on the canvas ([`Node::clip_shapes`]), once live art is
+    /// evaluated for an export, and once placed documents become groups for older apps.
+    #[test]
+    fn a_placed_document_in_a_clipping_path_clips_by_its_frame() {
+        let member = |id: u64, right: f64| small_art("clip-frame-region", id, right);
+        let blend = NodeKind::Blend { children: vec![Arc::new(member(2, 0.0)), Arc::new(member(3, 100.0))], spec: Default::default() };
+        for (what, clip, right) in [
+            ("alone", member(2, 0.0), 90.0),
+            ("in a group", Node::group(NodeId(4), vec![Arc::new(member(2, 0.0))]), 90.0),
+            ("in a blend", Node::new(NodeId(5), blend), 190.0),
+        ] {
+            let group = clipped_by(clip);
+            let want = Rect::new(10.0, 10.0, right, 50.0);
+            assert_near(region_box(&group), want, &format!("{what}, on the canvas"));
+            let expanded = crate::live::expand_deep(&group, None);
+            expanded.walk(&mut |n| assert!(!crate::live::is_live(n), "{what}: live art is evaluated"));
+            assert_near(region_box(&expanded), want, &format!("{what}, evaluated"));
+
+            let mut d = Document::new(200.0, 200.0);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, group).unwrap();
+            d.placed_as_groups();
+            assert!(!d.has_placed(), "{what}");
+            assert_near(region_box(d.node(NodeId(900)).unwrap()), want, &format!("{what}, for older apps"));
+        }
+    }
+
+    /// A clip group in a clipping path clips by its own clipping path, so for older apps that becomes
+    /// the frame, and a placed document it clips becomes its art.
+    #[test]
+    fn a_clip_group_in_a_clipping_path_keeps_the_art_it_clips_for_older_apps() {
+        let member = |id: u64| Arc::new(small_art("clip-frame-nested-group", id, 0.0));
+        let mut inner = Node::group(NodeId(4), vec![member(2), member(3)]);
+        inner.set_clips(true);
+        let group = clipped_by(inner);
+        let want = region_box(&group).unwrap();
+        let mut d = Document::new(200.0, 200.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, group).unwrap();
+        d.placed_as_groups();
+        let saved = d.node(NodeId(900)).unwrap();
+        assert_near(region_box(saved), want, "for older apps");
+        let inner = saved.children().unwrap()[0].children().unwrap();
+        assert!(matches!(inner[0].kind, NodeKind::Path { .. }), "the frame clips");
+        let mut painted = false;
+        inner[1].walk(&mut |n| painted |= matches!(n.kind, NodeKind::Path { .. }) && !n.appearance.items.is_empty());
+        assert!(painted, "the clipped placed document keeps its art");
+    }
+
+    /// The steps of a blend turn a placed document from one key to the next, so in a clipping path
+    /// they reach outside a blend of the keys' frames. For older apps the blend keeps the region
+    /// those steps give, and its effects and other settings.
+    #[test]
+    fn a_blend_of_turned_placed_documents_keeps_its_region_for_older_apps() {
+        // Both keys are centered at y 60 pt. The first is 40 pt high and the turned one 80 pt.
+        let key = |id: u64, xf: Affine| {
+            let mut n = small_art("clip-frame-turned-blend", id, 0.0);
+            if let NodeKind::PlacedDocument(p) = &mut n.kind {
+                p.xf = xf;
+            }
+            n.appearance.effects.push(crate::Effect { id: "distort.roughen".into(), params: serde_json::json!({}), visible: true });
+            n
+        };
+        let first = key(2, Affine::translate((20.0, 40.0)));
+        let turned = key(3, Affine::translate((180.0, 20.0)) * Affine::rotate(std::f64::consts::FRAC_PI_2));
+        let blend = |keys: [Node; 2]| {
+            let spec = Box::new(crate::BlendSpec { spacing: crate::BlendSpacing::Steps(1), ..Default::default() });
+            Node::new(NodeId(5), NodeKind::Blend { children: keys.into_iter().map(Arc::new).collect(), spec })
+        };
+        let frames = blend([first.placed_frame().unwrap(), turned.placed_frame().unwrap()]);
+        let mut clip = blend([first, turned]);
+        clip.extras_mut().shape_mode = crate::ShapeMode::Subtract;
+        clip.extras_mut().intertwine = Some(Box::new(craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0))));
+        for id in ["distort.transform", "pathfinder.intersect"] {
+            clip.appearance.effects.push(crate::Effect { id: id.into(), params: serde_json::json!({}), visible: true });
+        }
+        let (appearance, extras) = (clip.appearance.clone(), clip.extras().clone());
+        let framed = clip.with_placed_frames(None).unwrap();
+        let group = clipped_by(clip);
+        let want = region_box(&group).unwrap();
+        // The step starts at y 30 pt, turned halfway, so it is (80 + 40) / √2 pt high.
+        assert!((want.y1 - 30.0 - 120.0 / std::f64::consts::SQRT_2).abs() < 1e-6, "{want:?}");
+        assert!(region_box(&clipped_by(frames)).unwrap().y1 < want.y1 - 1.0, "a blend of the frames is smaller");
+
+        let mut d = Document::new(200.0, 200.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, group).unwrap();
+        d.fix_next_id();
+        d.placed_as_groups();
+        assert!(!d.has_placed());
+        let saved = d.node(NodeId(900)).unwrap();
+        assert_near(region_box(saved), want, "for older apps");
+        let member = &saved.children().unwrap()[0];
+        assert!(matches!(member.kind, NodeKind::Blend { .. }) && member.appearance == appearance && member.extras() == &extras);
+        assert_eq!(crate::live::expand_live(member).len(), 3, "the step is a key, with no steps beside it");
+        assert!(member.children().unwrap().iter().all(|c| c.appearance.effects.len() == 1), "the keys and the step keep their effects");
+        // A Pathfinder effect leaves a blend as it is and would cut the members of a group.
+        let effects: Vec<&str> = framed.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!((effects, framed.extras().shape_mode), (vec!["distort.transform"], crate::ShapeMode::Subtract));
+        let ids: Vec<u64> = member.children().unwrap().iter().map(|c| c.id.0).collect();
+        assert_eq!((ids.len(), ids[0], ids[2]), (3, 2, 3), "the keys keep their ids");
+        assert!(ids[1] > 901 && ids[1] < d.peek_next_id(), "the step has an id of its own: {ids:?}");
+    }
+
+    /// An envelope bends the frame of a placed document in a clipping path as it bends a path of
+    /// that shape.
+    #[test]
+    fn an_envelope_bends_the_frame_of_a_clipping_placed_document() {
+        let region = |clip: Node| {
+            let kind = crate::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+            let envelope = NodeKind::Envelope {
+                content: vec![Arc::new(clipped_by(Node::group(NodeId(4), vec![Arc::new(clip)])))],
+                kind: Box::new(kind),
+                fidelity: 50.0,
+                editing: false,
+                options: Default::default(),
+                frame: Box::new(Affine::IDENTITY),
+            };
+            region_box(&crate::live::expand_deep(&Node::new(NodeId(5), envelope), None))
+        };
+        let frame = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 50.0));
+        let want = region(Node::path(NodeId(2), frame, Appearance::default())).unwrap();
+        assert!(want.width() > 60.0, "the bent frame is wider than the art: {want:?}");
+        let got = region(small_art("clip-frame-envelope", 2, 0.0));
+        assert_near(got, want, "the placed document's region, against a path of its frame");
+    }
+
+    /// The frame that stands for a placed document in a clipping path keeps the object's id,
+    /// effects and clipping mark, and has none of its fills and strokes, which do not paint there.
+    #[test]
+    fn a_placed_frame_keeps_the_object_and_drops_its_paint() {
+        let member = |id: u64, right: f64| small_art("clip-frame-paint", id, right);
+        let mut n = member(2, 0.0);
+        n.appearance.set_fill(Paint::solid(Color::BLACK));
+        n.appearance.effects.push(crate::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 10}), visible: true });
+        n.set_clipping_path(true);
+        let frame = n.placed_frame().unwrap();
+        assert_eq!((frame.id, frame.is_clipping_path()), (n.id, true));
+        assert!(frame.appearance.items.is_empty());
+        assert_eq!(frame.appearance.effects, n.appearance.effects);
+        assert_eq!(region_box(&frame), region_box(&n));
+        // Art evaluated around it keeps the effects at every level.
+        let effects = |n: &Node| {
+            let mut count = 0;
+            n.walk(&mut |n| count += n.appearance.effects.len());
+            count
+        };
+        let mut blend = Node::new(NodeId(5), NodeKind::Blend { children: vec![Arc::new(n), Arc::new(member(3, 100.0))], spec: Default::default() });
+        blend.appearance.effects.push(frame.appearance.effects[0].clone());
+        let grid = NodeKind::Repeat(crate::RepeatSpec::grid(vec![Arc::new(blend.clone())], 0.0, 0.0));
+        let repeat = Node::new(NodeId(6), grid);
+        let one = effects(&blend.with_placed_frames(None).unwrap());
+        assert!(one >= 2, "the effects of the blend and of its first key");
+        let copies = crate::live::expand_live(&repeat).len();
+        let framed = repeat.with_placed_frames(None).unwrap();
+        assert!(copies > 0 && effects(&framed) >= copies * one, "{copies} copies");
+        framed.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::PlacedDocument(_))));
+
+        let group = Node::group(NodeId(4), vec![Arc::new(frame)]);
+        assert!(group.placed_frame().is_none() && group.with_placed_frames(None).is_none(), "nothing to replace");
+    }
+
+    /// Taking the frames of a clipping blend of placed documents pays the placement budget once for
+    /// each object the blend makes.
+    #[test]
+    fn the_frames_of_a_clipping_blend_spend_its_expanded_object_count() {
+        let children = vec![Arc::new(small_art("clip-frame-budget", 2, 0.0)), Arc::new(small_art("clip-frame-budget", 3, 100.0))];
+        let blend = Node::new(NodeId(5), NodeKind::Blend { children, spec: Default::default() });
+        let mut left = crate::live::expanded_group(&blend, None).count_with_masks();
+        let framed = crate::live::with_placement_work(&mut left, || (blend.with_placed_frames(None), 0));
+        let (framed, _) = framed.expect("one charge for each object");
+        assert_eq!(region_box(&framed.unwrap()), region_box(&blend));
+    }
+
+    /// A hidden member of a group and the source art of a Shaper group add nothing to the region, so
+    /// their live art does not use up the objects that the shown members need, also in the art of
+    /// another live object. With room for them they become their frames too. The first child of a
+    /// clip group clips when it is hidden.
+    #[test]
+    fn placed_documents_outside_the_clipping_region_become_frames_last() {
+        let blend = |id: u64, right: f64| {
+            let key = |id: u64, right: f64| Arc::new(small_art("clip-frame-hidden", id, right));
+            let children = vec![key(id + 1, right), key(id + 2, right + 100.0)];
+            Node::new(NodeId(id), NodeKind::Blend { children, spec: Default::default() })
+        };
+        let count = |n: &Node| crate::live::expanded_group(n, None).count();
+        let shown = Arc::new(blend(20, 50.0));
+        let mut hidden = blend(10, 0.0);
+        hidden.visible = false;
+        let square = Node::path(NodeId(6), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default());
+        let tile = Node::group(NodeId(7), vec![Arc::new(hidden.clone()), Arc::new(square)]);
+        let repeat = Node::new(NodeId(8), NodeKind::Repeat(crate::RepeatSpec::grid(vec![Arc::new(tile)], 0.0, 0.0)));
+        let in_repeat = count(&repeat);
+        let mut shaper = Node::group(NodeId(5), vec![Arc::new(blend(10, 0.0)), shown.clone()]);
+        shaper.extras_mut().shaper = Some(Box::default());
+        for (what, group, room) in [
+            ("a hidden member", Node::group(NodeId(4), vec![Arc::new(hidden), shown.clone()]), 0),
+            ("Shaper source art", shaper, 0),
+            ("a hidden member in a repeat", Node::group(NodeId(4), vec![Arc::new(repeat), shown.clone()]), in_repeat),
+        ] {
+            let want = region_box(&group).unwrap();
+            let framed = crate::live::with_generation_budget(room + count(&shown), || group.with_placed_frames(None)).unwrap();
+            assert_near(region_box(&framed), want, what);
+            let framed = group.with_placed_frames(None).unwrap();
+            framed.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::PlacedDocument(_)), "{what}: frames"));
+        }
+
+        let mut first = small_art("clip-frame-hidden", 2, 0.0);
+        first.visible = false;
+        let framed = clipped_by(first).with_placed_frames(None).unwrap();
+        assert!(matches!(framed.children().unwrap()[0].kind, NodeKind::Path { .. }), "a hidden clipping path becomes its frame");
+    }
+
     #[test]
     fn mounted_aliases_share_reads_and_draw_after_cache_eviction() {
         let mut doc = Document::new(100.0, 100.0);
@@ -2456,6 +2964,30 @@ mod tests {
         let NodeKind::PlacedDocument(p) = &n.kind else { panic!("not a placed document") };
         let art = p.art(n);
         assert_eq!(art.first().and_then(Node::geometric_bounds), Some(Rect::new(10.0, 10.0, 90.0, 50.0)));
+    }
+
+    /// A placed document that clips does so by its frame, also in a blend that clips and where it is
+    /// the hidden clipping path of a nested clip group there.
+    #[test]
+    fn a_placed_document_in_a_live_clipping_path_clips_by_its_frame() {
+        let square = craft_geom::shapes::rectangle(Rect::new(10.0, 5.0, 20.0, 10.0));
+        let art = Node::group(NodeId(50), vec![Arc::new(Node::path(NodeId(51), square, crate::Appearance::default_art()))]);
+        let p = placed("live-clip-art");
+        prime(&p, Arc::new(b"live-clip-art".to_vec()), (Document::new(40.0, 20.0), art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+        let node = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(p)));
+        let hidden = Node { visible: false, ..node.clone() };
+        let nested = Node::new(NodeId(3), NodeKind::Group { children: vec![Arc::new(hidden)], clip: true });
+        let bounds = |n: &Node| {
+            let shapes = n.clip_shapes(None);
+            assert_eq!(shapes.len(), 1);
+            craft_geom::Shape::bounding_box(&shapes[0].0)
+        };
+
+        assert_eq!(bounds(&node), Rect::new(10.0, 10.0, 90.0, 50.0), "the frame");
+        for key in [node, nested] {
+            let clip = Node::new(NodeId(1), NodeKind::Blend { children: vec![Arc::new(key)], spec: Default::default() });
+            assert_eq!(bounds(&clip), Rect::new(10.0, 10.0, 90.0, 50.0), "the frame, not the square in the file");
+        }
     }
 
     /// Letting go of a cached read changes [`reads_revision`] as keeping one does: the art the
