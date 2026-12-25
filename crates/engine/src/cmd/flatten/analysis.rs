@@ -2733,6 +2733,44 @@ mod tests {
         assert_eq!(sc.prepared_placements.len(), 1);
     }
 
+    /// A pattern fill of a placed document whose tile holds a 3D object in Rendered mode gives its
+    /// tiles, for the see-through pixels of their images, where the file has no transparency. With
+    /// shaded faces in the tile, or without that option, the pattern fill stays.
+    #[test]
+    fn a_placed_pattern_tile_counts_the_see_through_pixels_of_a_rendered_3d_object() {
+        use crate::tests_links::{Folder, place, session, write};
+        use vectorcraft_color::Paint;
+        use vectorcraft_doc::{Appearance, PatternDef, pattern::pattern_paint};
+
+        fn holds_pattern(n: &Node) -> bool {
+            n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Pattern { .. }))
+                || n.children().into_iter().flatten().any(|c| holds_pattern(c))
+        }
+        let dir = Folder::new("flatten-placed-rendered-tile");
+        for (rendered, option, counts) in [(true, true, true), (false, true, false), (true, false, false)] {
+            let what = format!("rendered {rendered}, option {option}");
+            let mut source = Document::new(100.0, 50.0);
+            let tile = group_with_solid(&mut source, Rect::new(0.0, 0.0, 50.0, 50.0), rendered);
+            source.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+            let shape = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0));
+            let shape = Node::path(source.alloc_id(), shape, Appearance::basic(pattern_paint("Tile"), Paint::None, 0.0));
+            source.insert(Some(source.layers[0].id), 0, shape).unwrap();
+            let path = dir.file(&format!("source-{rendered}-{option}.vectorcraft"));
+            write(&path, &vectorcraft_format::save_file(&source));
+            let mut s = session();
+            let id = place(&mut s, &path);
+            let d = s.doc().unwrap().doc.with_placed_art().into_owned();
+            let n = d.node(id).unwrap().clone();
+            let mut sc = Scratch::new(d, FlattenOptions { no_transparency: option.then(BTreeSet::new), ..Default::default() });
+
+            let plain = sc.plain(&n);
+
+            assert_eq!(holds_pattern(&plain), !counts, "{what}");
+            let keys = sc.o.no_transparency.unwrap_or_default();
+            assert_eq!(draws_image(&plain, &keys), counts, "{what}");
+        }
+    }
+
     /// The opacity mask on a placed document keeps its links to the swatches of the document that
     /// holds it, while the placed file's art and its masks follow the file's definitions.
     #[test]

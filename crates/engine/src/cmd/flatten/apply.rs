@@ -5635,6 +5635,36 @@ mod tests {
         }
     }
 
+    /// A layer whose clipping path paints a 3D object in Rendered mode is flattened for the see-through
+    /// pixels of its image where the file has no transparency, whether or not the path is marked as a
+    /// clipping path. With a white background, or without that option, it is not.
+    #[test]
+    fn a_clipping_layer_counts_the_see_through_pixels_of_a_rendered_clipping_path() {
+        for (background, option, counts) in [("transparent", true, true), ("white", true, false), ("transparent", false, false)] {
+            for marked in [false, true] {
+                let mut d = Document::new(200.0, 200.0);
+                let filled = |d: &mut Document, r: Rect| {
+                    Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+                };
+                let mut clip = filled(&mut d, Rect::new(50.0, 50.0, 100.0, 100.0));
+                clip.set_clipping_path(marked);
+                let render = json!({"mode": "rendered", "quality": "low", "background": background});
+                let params = json!({"depth": 60, "position": "isometricTop", "render": render});
+                clip.appearance.effects.push(vectorcraft_doc::Effect { id: "threeD.extrude".into(), params, visible: true });
+                let art = filled(&mut d, Rect::new(60.0, 60.0, 80.0, 80.0));
+                let layer = Arc::make_mut(&mut d.layers[0]);
+                *layer.children_mut().unwrap() = vec![Arc::new(clip), Arc::new(art)];
+                layer.set_clips(true);
+                let layer = layer.id;
+                let o = FlattenOptions { no_transparency: option.then(BTreeSet::new), ..Default::default() };
+
+                let layers = see_through_clip_layers(&d, &[layer], &o).unwrap();
+
+                assert_eq!(layers, if counts { vec![layer] } else { vec![] }, "{background} background, option {option}, marked {marked}");
+            }
+        }
+    }
+
     /// An object with a rendered 3D effect, a group with a Transform around one and an instance of a symbol
     /// that holds that group are flattened as an image. On a layer with an effect that reshapes paths
     /// only, they are flattened as the shaded faces, as without Rendered mode, also in a clip group. The
