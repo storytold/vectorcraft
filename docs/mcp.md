@@ -1920,8 +1920,8 @@ A click with Direct Selection or Group Selection on the frame of area type that 
 Selection on an anchor of type on a path that is not selected, selects the type path: `select.typePath {ids, mode?:
 "set"|"add"|"toggle"}` (Shift adds it or removes an already selected type path on a click). `add` and `toggle` keep
 the selected ruler guides, the key guide while a type path stays selected, and the key object while it stays selected
-itself; `set` starts a new selection. When `toggle` takes the last type path away, the guides stay selected and none is
-the key.
+together with another object or a ruler guide; `set` starts a new selection. When `toggle` takes the last type path away,
+the guides stay selected and none is the key.
 With Direct Selection, a drag reshapes it. Point type has no type path, and `select.typePath` refuses it, type in
 perspective, other objects and targets that are hidden, locked or outside the isolated object. A rejected request
 leaves the previous selection unchanged. Attaching selected type to perspective ends type path mode and keeps the
