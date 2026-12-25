@@ -360,6 +360,9 @@ pub struct Renderer {
     /// Address of the knockout-group element being drawn as its knockout shape: at full object
     /// opacity and without its opacity mask (see [`Self::draw_knockout`]); 0 = none.
     shape_of: usize,
+    /// Address of the knockout-group element being drawn over transparency, where its own blend
+    /// mode has nothing to blend with (see [`Self::knockout_apart`]); 0 = none.
+    apart_of: usize,
     /// The art drawn for objects with effects that apply through it (see `fx::has_object_fx`).
     fx_arts: FrameCache<usize, FxArtEntry>,
     /// Whether the art in `fx_arts` and `measured` was made with [`RenderOptions::three_d_draft`]:

@@ -1559,7 +1559,7 @@ pub fn drawing_pieces_with_budget(
     budget: &mut BrushSymbolBudget<'_>,
 ) -> (Vec<Node>, BlendMode) {
     let source = plate.and(stroke.plate_source.as_deref()).map(|paint| StrokeLayer { paint: paint.clone(), ..stroke.clone() });
-    stroke_pieces_at(doc, brush, path, source.as_ref().unwrap_or(stroke), plate, geometry, (budget, &mut { usize::MAX }))
+    stroke_pieces_at(doc, brush, path, source.as_ref().unwrap_or(stroke), plate, geometry, (budget, &mut warp::Room::All))
 }
 
 /// Filled art for one brushed stroke along `bp`, in `doc`. Pieces are in document space with id
@@ -1585,7 +1585,51 @@ pub fn type_size(t: &vectorcraft_doc::TextObject) -> usize {
 pub fn stroke_pieces_within(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, left: &mut usize) -> Vec<Node> {
     let mut used = 0;
     let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
-    stroke_pieces_at(doc, brush, bp, stroke, None, (craft_geom::Vec2::ZERO, None), (&mut budget, left)).0
+    let mut room = warp::Room::Size(left);
+    stroke_pieces_at(doc, brush, bp, stroke, None, (craft_geom::Vec2::ZERO, None), (&mut budget, &mut room)).0
+}
+
+/// What [`stroke_pieces_within_objects`] may still make. No piece is made once any of it is 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PieceRoom {
+    /// Objects the pieces draw, those of their opacity masks' art included and those left out for
+    /// drawing a brushed stroke ([`draws_brushed`]) excluded.
+    pub objects: usize,
+    /// Objects of the brush's art copied to make the pieces, whether or not a piece keeps them.
+    pub copied: usize,
+    /// Anchors of the pieces' paths, and the points of the meshes and envelopes, the bytes of type
+    /// ([`type_size`]) and the anchors of type paths and blend spines in the art copied. The masks of
+    /// instances that a piece leaves out for drawing a brushed stroke count, as they are copied and
+    /// moved with the piece before that.
+    pub points: usize,
+}
+
+impl PieceRoom {
+    /// Whether there is no room for another piece.
+    pub fn spent(&self) -> bool {
+        self.objects == 0 || self.copied == 0 || self.points == 0
+    }
+}
+
+/// [`stroke_pieces_within`] for a caller that limits the objects drawn apart from the work of making
+/// them. The brush's art comes off `left` before each piece is made of it, and what the piece draws
+/// after. The last piece can hold more than was left. None is made of a brush whose art is left out
+/// whole. `known` holds what [`draws_brushed`] found of `doc` for earlier strokes.
+pub fn stroke_pieces_within_objects(
+    doc: &Document,
+    brush: &Brush,
+    bp: &BezPath,
+    stroke: &StrokeLayer,
+    left: &mut PieceRoom,
+    known: &mut Known,
+) -> Vec<Node> {
+    if brush.has_art() && brush.art().into_iter().all(|art| instance_draws_brushed(doc, art, known)) {
+        return vec![];
+    }
+    let mut used = 0;
+    let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
+    let mut room = warp::Room::Objects { left, doc, known };
+    stroke_pieces_at(doc, brush, bp, stroke, None, (craft_geom::Vec2::ZERO, None), (&mut budget, &mut room)).0
 }
 
 /// Whether any track can draw a pattern brush's start or end tile.
@@ -1624,7 +1668,7 @@ fn stroke_pieces_at(
     stroke: &StrokeLayer,
     plate: Option<&vectorcraft_doc::BrushPlate>,
     (origin, source_path): (craft_geom::Vec2, Option<&BezPath>),
-    (budget, room): (&mut BrushSymbolBudget<'_>, &mut usize),
+    (budget, room): (&mut BrushSymbolBudget<'_>, &mut warp::Room<'_>),
 ) -> (Vec<Node>, BlendMode) {
     let brush = with_stroke_settings(brush, stroke);
     let brush = brush.as_ref();
@@ -1694,7 +1738,10 @@ fn stroke_pieces_at(
             colorize::jitter_brightnesses(&mut out, s.brightness_jitter, scatter_seed());
         }
     }
-    leave_out_brushed(doc, &mut out, &mut Known::new());
+    match room {
+        warp::Room::Objects { known, .. } => leave_out_brushed(doc, &mut out, known),
+        warp::Room::All | warp::Room::Size(_) => leave_out_brushed(doc, &mut out, &mut Known::new()),
+    }
     let overprints = stroke.overprint && stroke.blend == BlendMode::Normal;
     if let Some(plate) = plate.filter(|plate| overprints && plate.has_source_symbols()) {
         vectorcraft_doc::live::with_generation_budget(vectorcraft_doc::live::MAX_GENERATED, || {
@@ -1951,6 +1998,22 @@ pub fn draws_brushed(doc: &Document, def: (bool, &str), known: &mut Known) -> bo
     }
     known.insert(key, answer);
     answer
+}
+
+/// Whether `n` is an instance that [`leave_out_brushed`] leaves out.
+fn instance_draws_brushed(doc: &Document, n: &Node, known: &mut Known) -> bool {
+    matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if draws_brushed(doc, (false, symbol.as_str()), known))
+}
+
+/// How many objects [`leave_out_brushed`] keeps of the piece `n`, counted as
+/// [`Node::count_with_masks`] counts them.
+fn kept_objects(doc: &Document, n: &Node, known: &mut Known) -> usize {
+    if instance_draws_brushed(doc, n, known) {
+        return 0;
+    }
+    let own = usize::from(!n.is_ruler_guide());
+    let mask = n.extras().mask.as_ref().map(|m| &m.art);
+    n.children().into_iter().flatten().chain(mask).fold(own, |count, c| count.saturating_add(kept_objects(doc, c, known)))
 }
 
 /// Leave out of brush pieces `nodes` what they draw by name that draws a brushed stroke

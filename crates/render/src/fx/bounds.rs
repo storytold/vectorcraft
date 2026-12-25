@@ -3244,7 +3244,22 @@ fn placed_art_reach(symbols: &SymbolBoxes, n: &Node, kind: &'static str, grows: 
         measuring_kept_art(|| symbols.measure_art(symbol, shown)).unwrap_or(0.0)
     };
     let change = ArtChange { overrides, by_value: reach_by_value(symbols, symbol, overrides), strokes: n.art_stroke_scale() };
-    symbols.part_reach(kind, symbol, change, linear, &measure)
+    symbols.part_reach(sized_apart(kind), symbol, change, linear, &measure)
+}
+
+/// The name that a reach of art with the room culling leaves is kept by ([`art_type_reach`]): one of its
+/// own while [`crate::brush_fx::without_points`] measures, so that culling never uses the smaller room.
+fn sized_apart(kind: &'static str) -> &'static str {
+    match kind {
+        _ if !crate::brush_fx::leaves_points_out() => kind,
+        "outlined type art room" => "sized outlined type art room",
+        "outlined type art room in Outline view" => "sized outlined type art room in Outline view",
+        "baked outlined type art room" => "sized baked outlined type art room",
+        "bent type art room" => "sized bent type art room",
+        "bent type art room in Outline view" => "sized bent type art room in Outline view",
+        "baked bent type art room" => "sized baked bent type art room",
+        _ => kind,
+    }
 }
 
 /// [`art_effects_reach`] of symbol instance `n`, and when its own effects draw the type in its art as
