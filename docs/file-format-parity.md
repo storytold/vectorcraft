@@ -511,9 +511,24 @@ private editing data. VectorCraft:
   without a CMap in their name, and these fonts without such a `TZ`, are read byte by byte.
   Its area type with several linked areas opens as threaded frames, one for each area with its own matrix,
   and the story flows through them.
-  Its writing direction (`TV`) opens as vertical type. VectorCraft keeps one direction for each text object, the
-  one in force at its first character, with a warning when a later character has another. Vertical point type
-  starts at the origin of `Tp`'s matrix on the column's center line, which is VectorCraft's own placement. Its Kumi
+  Its writing direction (`TV`) opens as vertical type. VectorCraft keeps one direction for each text object:
+  type that mixes both opens vertical, with each horizontal block (a vertical character or space, a tab, a forced line
+  break and a paragraph's end end one; a horizontal space inside it and another control character do not, and count as
+  one) of up to eight half-width characters (a full-width character counts as two) as a Tate-chu-yoko run. A longer block, a paragraph of horizontal type alone, and the
+  blocks of a text object that would take the file past 65,536 or past its total of type styles (below) are not
+  marked: the text object then opens in the direction of its first visible character, with a warning. Horizontal
+  type, in a Kumi block or not, whose only vertical characters are in Kumi blocks opens horizontal, with the same
+  warning. A tab in a Kumi block that a horizontal block touches opens without the Tate-chu-yoko setting, so it ends that block too, and it counts toward the 65,536.
+  A character with no width, such as a soft hyphen or a variation selector, sets no direction and, away from Kumi
+  blocks, ends no horizontal block. Font names are read up to 256 bytes, a composite font's without its CMap, and the
+  names of color swatches up to 1,024, the end of a longer swatch name replaced by a code of its own, with a warning. The font names, language, paints and dashes
+  in the styles of a file's runs of type share a total of 256 MiB, symbols and patterns included, also those left out. Past it a run keeps
+  its characters and size, and its paints become plain colors with no swatch link or dashes: a gradient becomes its
+  first color and a pattern black. Where that is still too much, the run also takes the default font and language,
+  and the default font's short name is the one thing kept past the total. Kerning after a character is left out when
+  it needs a run of its own, and kerning at the start of a line is kept. One warning says that parts were left out.
+  These limits are VectorCraft's own. Vertical
+  point type starts at the origin of `Tp`'s matrix on the column's center line, which is VectorCraft's own placement. Its Kumi
   blocks (`Ty`, and `TY` in horizontal type) open as Tate-chu-yoko runs, which is VectorCraft's own mapping. A `TY`
   block in vertical type opens unmarked, and two blocks with nothing between them open as one block. Its upright
   Roman characters (`Tv`) open with Standard Vertical Roman Alignment. VectorCraft's own layout rule also sets a
