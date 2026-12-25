@@ -228,6 +228,34 @@ fn the_last_find_in_folder_answer_keeps_the_open_notes() {
     assert_eq!((&app.ui.status, &app.ui.status_notes), (&opened, &Some((opened.clone(), notes.clone()))), "Relink");
 }
 
+/// Relink in the Find Linked Files dialog that Linked File Not Found's Find in Folder… opened: what
+/// the relinked files warn of joins the open's notes, once for a file chosen for two rows, and for
+/// each of two files of one name.
+#[test]
+fn relink_warnings_join_the_open_notes() {
+    drive::with_default_colors(|| {
+        let root = folder("warned");
+        let mut app = app_for(&root);
+        opened_without(&mut app, &root, &["a.png", "b.png", "c.png"]);
+        let files = ["found/inks.tif", "found/more/inks.tif"].map(|rel| at(&root, rel));
+        for file in &files {
+            write(file, &drive::unusable_cmyk_tiff());
+        }
+        let missing = drive::fields::<MissingLinksDialog>(&app)["missing"].as_array().cloned().unwrap();
+        drive::answer::<MissingLinksDialog>(&mut app, &[], false);
+        from_missing_links(&mut app, missing, vec![], vec!["a note".to_string()], &root.join("found").to_string_lossy()).unwrap();
+        drive::answer::<FindLinksDialog>(&mut app, &[("picks", json!([files[0], files[0], files[1]]))], true);
+        assert_eq!(app.run("links.check", json!({})).unwrap()["missing"], 0);
+        let opened = crate::io::opened_with_notes(3, "a note");
+        let (shown, notes) = app.ui.status_notes.clone().unwrap();
+        assert_eq!((&app.ui.status, &shown), (&opened, &opened));
+        assert_eq!((notes.len(), notes[0].as_str()), (3, "a note"), "{notes:?}");
+        for (note, file) in notes[1..].iter().zip(&files) {
+            assert!(note.starts_with(&format!("{}: ", file.display())), "{notes:?}");
+        }
+    });
+}
+
 /// A file is chosen when the choice is clear: the only same file, else the only file. A row the
 /// user chose for keeps its choice as the search goes on.
 #[test]

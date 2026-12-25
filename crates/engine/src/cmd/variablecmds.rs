@@ -863,8 +863,8 @@ fn apply_dataset(s: &mut Session, name: &str) -> Result<Value> {
         let mut skipped = 0usize;
         // Collects the type objects whose text the row rewrote, for the reply's `overflow`.
         let mut typed = Vec::new();
-        // What the row's image files warn of, each once, for the reply's `warnings`.
-        let mut notes: Vec<String> = Vec::new();
+        // What the row's image files warn of, each file once, for the reply's `warnings`.
+        let mut notes = links::ProfileNotes::default();
         let images = d.variables.variables.iter().any(|v| v.kind == VariableKind::Image).then(|| links::shown_files(d));
         for (id, var) in pairs {
             // A binding whose variable is gone, whose value this row doesn't carry, or whose
@@ -901,13 +901,9 @@ fn apply_dataset(s: &mut Session, name: &str) -> Result<Value> {
                     true
                 }),
                 // Swap the linked file; keep the object's bounds. A missing path skips.
-                (VariableKind::Image, DataValue::Image(path)) => match links::set_image_from_path(d, id, path, doc_path.as_deref()) {
-                    Ok(note) => {
-                        notes.extend(note.filter(|note| !notes.contains(note)));
-                        true
-                    }
+                (VariableKind::Image, DataValue::Image(path)) => match links::set_image_from_path(d, id, path, doc_path.as_deref(), &mut notes) {
                     Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
-                    Err(_) => false,
+                    set => set.is_ok(),
                 },
                 (VariableKind::Graph, DataValue::Graph(csv)) => super::graph::apply_csv(d, id, csv).is_ok(),
                 _ => false,
@@ -924,7 +920,7 @@ fn apply_dataset(s: &mut Session, name: &str) -> Result<Value> {
         d.variables.active_dataset = Some(name.to_string());
         // Every selected object left hidden or locked, such as one the row hid, is deselected.
         sel.deselect_uneditable(d);
-        Ok((applied, skipped, typed, bound, notes))
+        Ok((applied, skipped, typed, bound, notes.warnings()))
     })?;
     // Two text variables on one object rewrite it twice; it is named once.
     typed.sort_unstable();

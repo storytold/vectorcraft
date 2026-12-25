@@ -708,6 +708,36 @@ fn cmyk_image_pixels_go_through_the_profile_the_image_shows_through() {
     assert_eq!(pixels(&broken, true, ColorMode::Rgb), working, "with a profile that can't convert");
 }
 
+/// Images that take turns between profiles share one table for each; other color settings get their
+/// own, and the table used longest ago goes when there are too many.
+#[test]
+fn images_that_embed_different_profiles_reuse_their_tables() {
+    use vectorcraft_color::cms::{self, ColorSettings};
+    let settings = || Arc::new(Cms::new(&ColorSettings::default()).unwrap());
+    let active = settings();
+    let profile = |name| Some(cms::icc_bytes(name).unwrap().to_vec());
+    let (a, b) = (profile(cms::FOGRA51_CMYK), profile(cms::FOGRA52_CMYK));
+    let mut kept = vec![];
+    let first = [None, a.clone(), b.clone()].map(|icc| display_table(&mut kept, &active, icc));
+    assert!(!Arc::ptr_eq(&first[0], &first[1]) && !Arc::ptr_eq(&first[1], &first[2]), "a table for each profile");
+    for _ in 0..2 {
+        for (icc, table) in [None, a.clone(), b.clone()].into_iter().zip(&first) {
+            assert!(Arc::ptr_eq(&display_table(&mut kept, &active, icc), table), "built again");
+        }
+    }
+    assert_eq!(kept.len(), 3);
+
+    let other = display_table(&mut kept, &settings(), a.clone());
+    assert!(!Arc::ptr_eq(&other, &first[1]), "other settings, another table");
+    // Profiles that can't convert, each with bytes of its own, fill the rest of the tables.
+    for bytes in 1..KEPT_TABLES {
+        display_table(&mut kept, &active, Some(vec![0; bytes]));
+        assert!(Arc::ptr_eq(&display_table(&mut kept, &active, b.clone()), &first[2]), "in use, so kept");
+    }
+    assert_eq!(kept.len(), KEPT_TABLES);
+    assert!(!Arc::ptr_eq(&display_table(&mut kept, &active, a), &first[1]), "used longest ago, so gone");
+}
+
 /// The image object for `key` in `d`'s layer, `size` pixels.
 fn placed(d: &mut Document, layer: NodeId, key: &str, size: (u32, u32)) -> NodeId {
     let n = image_node(d, key, size, None);

@@ -2430,9 +2430,9 @@ fn new_clip_group(d: &mut Document, id: NodeId, (path, rule): FileClip) -> Resul
 
 /// Replace image `id` with the raster at `path`, keeping the object's bounds (what an image
 /// variable does on `dataset.select`). The file is linked; a missing or unreadable path is an
-/// error so the dataset application can skip that binding → the file's name and the note for an
-/// embedded CMYK profile that can't be used ([`fileio::ImagePolicies::choose_shown_profile`]).
-pub(crate) fn set_image_from_path(d: &mut Document, id: NodeId, path: &str, doc_path: Option<&str>) -> Result<Option<String>> {
+/// error so the dataset application can skip that binding. `notes` gets the file whose embedded
+/// CMYK profile can't be used ([`fileio::ImagePolicies::choose_shown_profile`]).
+pub(crate) fn set_image_from_path(d: &mut Document, id: NodeId, path: &str, doc_path: Option<&str>, notes: &mut ProfileNotes) -> Result<()> {
     // A path stored in the document (a data set's value) is followed as its other stored paths
     // are: on this computer or the document's own share only, so choosing a data set can't make
     // the app connect to another computer.
@@ -2441,7 +2441,41 @@ pub(crate) fn set_image_from_path(d: &mut Document, id: NodeId, path: &str, doc_
     let mut img = linked_image(&bytes, Some(&path))?;
     let note = fileio::ImagePolicies::of(d).choose_shown_profile(&mut img);
     install(d, &[id], (link_info(&path, &bytes), img), Some(Preserve::Bounds), None)?;
-    Ok(note.map(|note| format!("{}: {note}", fileio::file_name(&path))))
+    if let Some(note) = note {
+        notes.add(&path, note);
+    }
+    Ok(())
+}
+
+/// The image files a command read whose embedded CMYK profile can't be used, each once, with the
+/// note that says so ([`fileio::ImagePolicies::choose_shown_profile`]).
+#[derive(Default)]
+pub(crate) struct ProfileNotes(Vec<(String, String)>);
+
+impl ProfileNotes {
+    /// Add the file at `path` with its `note`, unless it is there already, also through another
+    /// spelling of its path.
+    fn add(&mut self, path: &str, note: String) {
+        let name = fileio::file_name(path);
+        let same = |known: &str| known == path || (fileio::file_name(known).eq_ignore_ascii_case(&name) && fileio::same_file(known, path));
+        if !self.0.iter().any(|(known, _)| same(known)) {
+            self.0.push((path.to_owned(), note));
+        }
+    }
+
+    /// The warnings for a reply: each file's name and its note. Files of one name in different
+    /// folders are named by their paths, as far as a reply may show them ([`fileio::shown_path`]).
+    pub(crate) fn warnings(&self) -> Vec<String> {
+        let mut named: BTreeMap<String, usize> = BTreeMap::new();
+        for (path, _) in &self.0 {
+            *named.entry(fileio::file_name(path)).or_default() += 1;
+        }
+        let shown = |path: &str| {
+            let name = fileio::file_name(path);
+            if named.get(&name).is_some_and(|files| *files > 1) { fileio::shown_path(path).into_owned() } else { name }
+        };
+        self.0.iter().map(|(path, note)| format!("{}: {note}", shown(path))).collect()
+    }
 }
 
 /// The browser's Replace Image uses embedded bytes and the same Fit installer as a path-based replacement.
@@ -3848,7 +3882,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     // Every file is read and checked before any is copied. A linked image keeps its file's pixels;
     // the CMYK policy says which profile its inks show through.
     let policies = fileio::ImagePolicies::of(&st.doc);
-    let mut profile_notes = vec![];
+    let mut profile_notes = ProfileNotes::default();
     let mut checked = vec![];
     for (ids, path) in files {
         let bytes = read_file(&path)?;
@@ -3885,7 +3919,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
                 bad(C, format!("{path}: {e}"))
             })?;
             if let Some(note) = policies.choose_shown_profile(&mut img) {
-                profile_notes.push(format!("{}: {note}", fileio::file_name(&path)));
+                profile_notes.add(&path, note);
             }
             Some(img)
         };
@@ -3933,7 +3967,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     drop(doc);
     let mut warnings = spot_swatch_notes(&s.doc()?.doc, reads.iter().map(|(_, read)| read));
     warnings.extend(file_notes(reads.iter().map(|(_, read)| read)));
-    warnings.extend(profile_notes);
+    warnings.extend(profile_notes.warnings());
     warnings.extend(unpreserved);
     if !reads.is_empty() {
         s.edit("Relink", |d, _| {

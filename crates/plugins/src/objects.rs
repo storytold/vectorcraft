@@ -579,35 +579,45 @@ fn rgba_pixels(b: &ImageBlob, (w, h): (u32, u32), own: bool, max: usize, charged
 /// the embedded profile it converts from (`None`: the working one).
 type DisplayTable = (Arc<Cms>, Option<Vec<u8>>, Arc<CmykLut>);
 
-/// The last table of [`cmyk_rgba`] for the working CMYK profile, and the last for an embedded one.
-static CMYK_DISPLAY: Mutex<[Option<DisplayTable>; 2]> = Mutex::new([None, None]);
+/// How many tables [`CMYK_DISPLAY`] keeps: images that embed different profiles don't build them
+/// again and again.
+const KEPT_TABLES: usize = 8;
+
+/// The last tables [`cmyk_rgba`] used, the newest last ([`display_table`]).
+static CMYK_DISPLAY: Mutex<Vec<DisplayTable>> = Mutex::new(Vec::new());
+
+/// The table in `kept` for the color settings `active` and the embedded profile `icc`, built when
+/// none is kept for them. The one used longest ago goes when there are more than [`KEPT_TABLES`].
+fn display_table(kept: &mut Vec<DisplayTable>, active: &Arc<Cms>, icc: Option<Vec<u8>>) -> Arc<CmykLut> {
+    let table = match kept.iter().position(|(owner, of, _)| Arc::ptr_eq(owner, active) && *of == icc) {
+        Some(at) => kept.remove(at),
+        None => {
+            // A profile that can't convert leaves the working one in use, as on the canvas.
+            let through = icc.as_deref().and_then(|icc| active.with_cmyk_icc(icc).ok());
+            let cms = through.as_ref().unwrap_or(active);
+            let lut = CmykLut::build(|c| {
+                let [x, y, z] = lab::lab_to_xyz(cms.cmyk_display_lab(c));
+                [x, y, z, 0.0]
+            });
+            if kept.len() >= KEPT_TABLES {
+                kept.remove(0);
+            }
+            (active.clone(), icc, Arc::new(lut))
+        }
+    };
+    let lut = table.2.clone();
+    kept.push(table);
+    lut
+}
 
 /// The pixels of CMYK image `b` as straight RGBA, when it is `w` × `h` pixels: its inks shown
 /// through the working CMYK profile, or with `own` through the one the image embeds when that can
 /// convert, by a table built as `vectorcraft-render`'s `InkLut` builds its own and kept for the
-/// active color settings.
+/// active color settings ([`display_table`]).
 fn cmyk_rgba(b: &ImageBlob, w: u32, h: u32, own: bool) -> Option<Vec<u8>> {
     let inks = b.cmyk().filter(|i| (i.width, i.height) == (w, h))?;
-    let lut = {
-        let active = cms::active();
-        let icc = if own { b.cmyk_icc_profile() } else { None };
-        let mut slots = CMYK_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = &mut slots[usize::from(icc.is_some())];
-        match &*slot {
-            Some((owner, of, lut)) if Arc::ptr_eq(owner, &active) && *of == icc => lut.clone(),
-            _ => {
-                // A profile that can't convert leaves the working one in use, as on the canvas.
-                let through = icc.as_deref().and_then(|icc| active.with_cmyk_icc(icc).ok());
-                let cms = through.as_ref().unwrap_or(&active);
-                let lut = Arc::new(CmykLut::build(|c| {
-                    let [x, y, z] = lab::lab_to_xyz(cms.cmyk_display_lab(c));
-                    [x, y, z, 0.0]
-                }));
-                *slot = Some((active.clone(), icc, lut.clone()));
-                lut
-            }
-        }
-    };
+    let icc = if own { b.cmyk_icc_profile() } else { None };
+    let lut = display_table(&mut CMYK_DISPLAY.lock().unwrap_or_else(|e| e.into_inner()), &cms::active(), icc);
     let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     let mut out = Vec::with_capacity(inks.data.len());
     // Runs of one color convert once.

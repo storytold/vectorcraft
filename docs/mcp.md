@@ -4033,15 +4033,18 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   of that model into the working space with the intent and black point compensation and take it off (`convert`; a
   profile that is not available stays). The reply's `warnings` name each profile, and a document a policy changed
   opens with unsaved changes. A profile that is the working space stays whatever the policy. `document.open`'s
-  `colorMode` converts the colors after the policies, through the profiles the document keeps. A CMYK image,
-  whatever its file format, that an RGB document takes in with `cmykPolicy` `preserveEmbedded` shows its inks on screen
+  `colorMode` converts the colors after the policies, through the profiles the document keeps. A CMYK image that keeps
+  its inks when it is read, such as a CMYK TIFF or JPEG, or a merged CMYK PSD or PSB image, without transparency, and
+  that an RGB document takes in with `cmykPolicy` `preserveEmbedded` shows its inks on screen
   and in RGB raster exports through the CMYK ICC profile its file embeds: the inks, the profile and the CMYK output stay
   as the file has them, the document is not assigned the profile, and the choice is saved with the image.
   `document.open`, `file.newFromTemplate`, `file.place`, `clipboard.importImage`, `links.replaceEmbedded`,
   `links.relink`, `links.embed` and a data set's image make the choice, linked images included; `links.update` keeps
-  the one the image has. An embedded profile that can't convert leaves the document's CMYK profile in use, with a
-  warning, and so do the other policies, without one. A CMYK document shows every image's inks through its own
-  profile. A raster image file that `document.open` or `file.newFromTemplate` reads follows the
+  the one the image has. An embedded CMYK profile that can't convert leaves the document's CMYK profile in use, with a
+  warning. So do the other policies, and a profile whose header doesn't say that it is one of CMYK colors, such as an
+  RGB profile in a CMYK TIFF, without one. A CMYK image with transparency becomes RGB when it is read (below): it keeps
+  neither its inks nor its profile, and has no warning when that profile can't be used. A CMYK document shows every
+  image's inks through its own profile. A raster image file that `document.open` or `file.newFromTemplate` reads follows the
   policies as an embedded image does (below), and so do the opaque layers of a CMYK PSD or PSB file and the images of
   an RGB one that carry the file's profile. The document is
   not tagged with the image's profile. With `profileChoice` `assign`, which gives the document of an image file an RGB
@@ -10734,7 +10737,9 @@ new variables without binding them, `dataset.select`, `dataset.next` and `datase
 `warning`, which the app's status bar shows: "nothing in data set A was applied: no object is bound to a variable it
 has a value for". A data set with a value for a bound variable doesn't give that `warning` even when every object bound
 to it is locked; `skipped` counts those objects. In an RGB document with `cmykPolicy` `preserveEmbedded`, `warnings`
-names each CMYK image file whose embedded profile can't be used.
+names each CMYK image file whose embedded CMYK profile can't convert, once however many objects show it. Files of one
+name in different folders are named by their paths; a path outside the automation read roots is given as the file name
+alone.
 
 A `dataset.import` error about a value says why it was refused: a visibility value other than true, false, 1, 0, yes
 or no, or a graph value longer than 262,144 bytes.

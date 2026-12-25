@@ -566,11 +566,11 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
 /// `copy`). The status line names the first file that fails to relink, or gives what the relinked
 /// files warn of when none fails, and the other files still relink. From Linked File Not Found, the
 /// rows left without a file and the rows that failed to relink go back to it, then the modified
-/// files are offered for update.
+/// files are offered for update; what the relinked files warn of joins the open's notes.
 fn relink(app: &mut VectorcraftApp, d: &Fields) -> Result<Value, String> {
     activate(app, d)?;
     let picks = rows(d, "picks");
-    let (mut relinked, mut warnings, mut failed, mut rest) = (vec![], vec![], vec![], vec![]);
+    let (mut relinked, mut warnings, mut failed, mut rest): (Vec<Value>, Vec<String>, _, _) = (vec![], vec![], vec![], vec![]);
     for (i, row) in rows(d, "missing").into_iter().enumerate() {
         let Some(path) = picks.get(i).and_then(Value::as_str) else {
             rest.push(row);
@@ -584,7 +584,9 @@ fn relink(app: &mut VectorcraftApp, d: &Fields) -> Result<Value, String> {
         match app.run("links.relink", params) {
             Ok(r) => {
                 relinked.extend(r["relinked"].as_array().cloned().unwrap_or_default());
-                warnings.extend(r["warnings"].as_array().cloned().unwrap_or_default());
+                // A file chosen for two rows warns once.
+                let (folder, name) = super::missing_links::folder_and_name(path);
+                super::missing_links::add_warnings(&mut warnings, &r, &folder, &[&name]);
             }
             Err(e) => {
                 failed.push(json!({ "name": row["name"], "error": e }));
@@ -610,9 +612,15 @@ fn relink(app: &mut VectorcraftApp, d: &Fields) -> Result<Value, String> {
         None => {}
     }
     if flag(d, "back") {
-        super::missing_links::ask_next(app, rest, rows(d, "modified"), notes(d));
+        let mut notes = notes(d);
+        for warning in &warnings {
+            if !notes.contains(warning) {
+                notes.push(warning.clone());
+            }
+        }
+        super::missing_links::ask_next(app, rest, rows(d, "modified"), notes);
     }
-    Ok(json!({ "relinked": relinked, "failed": failed }))
+    Ok(json!({ "relinked": relinked, "failed": failed, "warnings": warnings }))
 }
 
 #[cfg(test)]

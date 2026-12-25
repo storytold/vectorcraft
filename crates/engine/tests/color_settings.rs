@@ -2531,6 +2531,47 @@ fn a_cmyk_profile_that_cant_show_the_inks_is_reported_once() {
     }
 }
 
+/// Two files of one name in different folders, each with a profile that can't convert: a data set and
+/// Relink warn of both, named by their paths, and of a file that two objects show once.
+#[test]
+fn unusable_cmyk_profiles_of_files_of_one_name_are_reported_for_each_file() {
+    let _g = settings();
+    let dir = fresh_dir("unusable-cmyk-names");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let bytes = magenta_cmyk_tiff(Some(&unusable_cmyk_profile()));
+    let paths = ["a", "b"].map(|folder| {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+        let path = dir.join(folder).join("photo.tif");
+        std::fs::write(&path, &bytes).unwrap();
+        path.to_str().unwrap().to_owned()
+    });
+    // The second file, spelled otherwise.
+    let again = dir.join("a").join("..").join("b").join("photo.tif").to_str().unwrap().to_owned();
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": "preserveEmbedded"}));
+    for _ in 0..3 {
+        exec(&mut s, "file.place", json!({"name": "photo.tif", "dataBase64": b64(&bytes)}));
+    }
+    let ids: Vec<u64> = image_nodes(&s).iter().map(|n| n.id.0).collect();
+    let files = [&paths[0], &paths[1], &again];
+    let mut values = serde_json::Map::new();
+    for ((id, path), name) in ids.iter().zip(files).zip(["One", "Two", "Three"]) {
+        exec(&mut s, "variable.define", json!({"name": name, "kind": "image"}));
+        exec(&mut s, "variable.bind", json!({"variable": name, "ids": [id]}));
+        values.insert(name.into(), json!(path));
+    }
+    exec(&mut s, "dataset.new", json!({"name": "Row", "values": values}));
+    let picks: Vec<_> = ids.iter().zip(files).map(|(id, path)| json!({"ids": [id], "path": path})).collect();
+    for (command, p) in [("dataset.select", json!({"name": "Row"})), ("links.relink", json!({"scope": "each", "paths": picks}))] {
+        let r = exec(&mut s, command, p);
+        let warnings = r["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 2, "{command}: {r}");
+        for (warning, path) in warnings.iter().zip(&paths) {
+            assert!(warning.as_str().unwrap().starts_with(&format!("{path}: ")), "{command}: {r}");
+        }
+    }
+}
+
 /// An image object that is given other pixels shows them as the policy says then: Replace Image,
 /// Relink, a data set's image and Embed Image. Update Links reads the same file again and keeps the
 /// choice the object has.
