@@ -48,6 +48,24 @@ impl Frame {
     }
 }
 
+/// A clip group whose art is partly on layers that are hidden or don't print
+/// ([`Builder::note_mixed`]).
+pub(super) struct MixedClip {
+    /// The group each object in it was drawn in.
+    pub(super) drawn: Vec<Option<usize>>,
+    /// How many such clip groups are nested in it.
+    pub(super) depth: usize,
+}
+
+/// The part of a [`MixedClip`]'s art on layers that are hidden or don't print, as a clip group.
+pub(super) struct WithheldArt {
+    pub(super) art: Arc<Node>,
+    /// The first group of that art.
+    pub(super) group: Option<usize>,
+    /// Whether the clip's first art is in it.
+    pub(super) first: bool,
+}
+
 /// A dissolving frame's `children`, each with the group it was drawn in (`groups`, else the
 /// `group` of [`Builder::shown_group`]).
 pub(super) fn grouped(
@@ -259,6 +277,9 @@ pub(super) struct Builder<'p> {
     /// The marked-content sequences open: the group each marks, and the innermost group marked
     /// at or around it (kept per level, so art drawn deep in sequences finds its group at once).
     pub(super) marked: Vec<(Option<usize>, Option<usize>)>,
+    /// The clip groups with art on layers that are hidden or don't print and other art, until they
+    /// reach the page ([`Builder::split_mixed`]).
+    pub(super) mixed: HashMap<NodeId, MixedClip>,
     pub(super) nested: u32,
     /// The active resource scope for diagnostics while importing nested artwork.
     pub(super) image_scope: Option<ImageScope>,

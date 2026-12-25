@@ -55,6 +55,11 @@ pub(super) const TOO_MANY_OBJECTS: &str = "the file draws more objects than can 
 pub(super) const CLIPS_LEFT_OUT: &str =
     "the file draws more objects than can be imported: art cut by a clipping path larger than its artboard opened unclipped";
 
+/// Warning: a group that can't be split by layer holds art on a layer that doesn't print and other
+/// art.
+pub(super) const WITHHELD_ART_PRINTS: &str =
+    "some art on a layer that doesn't print is in one group with other art, so the whole group went to that art's layer, which prints";
+
 /// [`MAX_OBJECTS`], lowered by tests that need an import past it.
 #[cfg(not(test))]
 pub(super) fn max_objects() -> usize {

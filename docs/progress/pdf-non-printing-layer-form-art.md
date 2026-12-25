@@ -1,0 +1,3 @@
+# PDF import: art beside a layer that doesn't print
+
+PDF import keeps art on no layer printing when a form or clip also holds the art of a visible layer that doesn't print. That art opened on the layer, so prints left it out. It now opens on the page's own layer, as it does beside a hidden layer. A clip that cuts both becomes a clip group on each layer. A transparency group that holds both stays one object on the layer that prints, with a warning, and any art of a hidden layer in it stays hidden. Two clips to one open path no longer put art on no layer onto a hidden layer. Headline numbers unchanged.
