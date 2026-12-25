@@ -510,18 +510,18 @@ fn a_picture_cropped_away_is_left_out_without_a_warning() {
 #[test]
 fn pictures_that_cant_be_read_are_left_out() {
     let mut s = session();
-    let ids = ["rIdNone", "rIdGone", "rIdUp", "rIdBad", "rIdZip"];
+    let ids = ["rIdNone", "rIdGone", "rIdUp", "rIdBad", "rIdPdf"];
     let runs: String = ids.iter().map(|id| run(&inline(id, (40, 40)))).collect();
     let rels = [
         ("rIdGone", "media/gone.png"),
         ("rIdUp", "../../../logo.png"),
         ("rIdBad", "media/bad.png"),
-        ("rIdZip", "media/image1.emz"),
+        ("rIdPdf", "media/image1.pdf"),
         ("rId1", "ok.png"),
     ];
     let red = png(20, 10, RED);
     let media: [(&str, &[u8]); 3] =
-        [("word/media/bad.png", b"\x89PNG\r\n\x1a\nnot a header"), ("word/media/image1.emz", b"\x1f\x8b\x08packed"), ("word/ok.png", &red)];
+        [("word/media/bad.png", b"\x89PNG\r\n\x1a\nnot a header"), ("word/media/image1.pdf", b"%PDF-1.4"), ("word/ok.png", &red)];
     let body = paragraph(&[words("Text"), runs, run(&inline("rId1", (40, 20)))].concat());
     let (t, warnings) = place(&mut s, &package(&main_part(&body), &rels, &media));
     assert_eq!(t.plain_text(), format!("Text{ART}"), "the picture that can be read is placed");
@@ -866,6 +866,26 @@ fn a_picture_has_room_in_the_frame() {
     }
 }
 
+/// A picture as wide as a line that starts a numbered paragraph keeps the size the document gives
+/// it, on the line after the marker's.
+#[test]
+fn a_picture_with_no_room_after_a_list_marker_goes_to_the_next_line() {
+    let numbering = format!(
+        r#"<w:numbering xmlns:w="{}"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1)"/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#,
+        TRANSITIONAL[0]
+    );
+    let list = r#"<w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>"#;
+    let main = main_part(&paragraph(&[list.to_string(), run(&inline("rId1", (290, 60)))].concat()));
+    let parts = [("word/media/image1.png", &png(20, 10, RED)[..]), ("word/numbering.xml", numbering.as_bytes())];
+    let t = place_in(&mut session(), &package(&main, &[("rId1", "media/image1.png")], &parts), 300);
+    assert_eq!(t.plain_text(), format!("1)\t{ART}"));
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let [art] = &layout.inlines[..] else { panic!("the picture isn't in the frame") };
+    assert_size(art.bounds, (290.0, 60.0));
+    let marker = layout.glyphs[0].origin.y;
+    assert!(art.bounds.y0 >= marker, "the picture starts at {} and the marker is at {marker}", art.bounds.y0);
+}
+
 /// A picture taller than the largest leading is scaled down to it, so that it stays below the line
 /// above it in a frame that has room for more.
 #[test]
@@ -988,6 +1008,225 @@ fn a_metafile_is_vector_art() {
     art.walk(&mut |n| paths += usize::from(matches!(&n.kind, NodeKind::Path { clipping: false, .. })));
     assert!(paths > 0, "the rectangle is a path");
     assert_eq!(images(&art).len(), 0);
+}
+
+/// `bytes` as gzip data.
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut out = flate2::write::GzEncoder::new(vec![], flate2::Compression::default());
+    out.write_all(bytes).unwrap();
+    out.finish().unwrap()
+}
+
+/// A metafile of `kind`: a rectangle, 60 by 40 points.
+fn metafile(kind: vectorcraft_metafile::Kind) -> Vec<u8> {
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 60, "height": 40})).unwrap();
+    vectorcraft_metafile::export(&s.doc().unwrap().doc, Rect::new(0.0, 0.0, 60.0, 40.0), kind).unwrap().bytes
+}
+
+/// The paths in the art of the symbol `name`.
+fn paths(s: &Session, name: &str) -> usize {
+    let mut paths = 0;
+    symbol(s, name).walk(&mut |n| paths += usize::from(matches!(&n.kind, NodeKind::Path { clipping: false, .. })));
+    paths
+}
+
+/// A compressed EMF or WMF picture is the same vector art as the file in it, whatever its part is
+/// named.
+#[test]
+fn a_compressed_metafile_is_vector_art() {
+    use vectorcraft_metafile::Kind;
+    let (emf, wmf) = (metafile(Kind::Emf), metafile(Kind::Wmf));
+    let (emz, wmz) = (gzip(&emf), gzip(&wmf));
+    let mut s = session();
+    let rels = [("rId1", "media/image1.emf"), ("rId2", "media/image2.emz"), ("rId3", "media/image3.wmf"), ("rId4", "media/image4.png")];
+    let media: [(&str, &[u8]); 4] =
+        [("word/media/image1.emf", &emf), ("word/media/image2.emz", &emz), ("word/media/image3.wmf", &wmf), ("word/media/image4.png", &wmz)];
+    let body = paragraph(&rels.map(|(id, _)| run(&inline(id, (120, 80)))).concat());
+    let (t, warnings) = place(&mut s, &package(&main_part(&body), &rels, &media));
+    assert_eq!(warnings, Vec::<String>::new());
+    assert_eq!(shown(&t), ["Picture", "Picture 2", "Picture 3", "Picture 4"]);
+    let art = drawn(&t);
+    assert_eq!(art.len(), 4);
+    for (bounds, _) in art {
+        assert_size(bounds, (120.0, 80.0));
+    }
+    let [emf, emz, wmf, wmz] = ["Picture", "Picture 2", "Picture 3", "Picture 4"].map(|name| paths(&s, name));
+    assert!(emf > 0 && wmf > 0, "the rectangle is a path");
+    assert_eq!((emz, wmz), (emf, wmf));
+}
+
+/// Gzip data that holds anything but an EMF or WMF file is left out with a warning: SVG, which can
+/// show files outside the document, an image, and a metafile compressed twice.
+#[test]
+fn only_a_metafile_is_read_from_gzip_data() {
+    let mut s = session();
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="red"/></svg>"#;
+    let twice = gzip(&metafile(vectorcraft_metafile::Kind::Emf));
+    let red = png(20, 10, RED);
+    let [svg, twice, image] = [&svg[..], &twice, &red].map(gzip);
+    let rels = [("rId1", "media/image1.emz"), ("rId2", "media/image2.emz"), ("rId3", "media/image3.wmz"), ("rId4", "media/image4.wmz")];
+    let media: [(&str, &[u8]); 4] = [
+        ("word/media/image1.emz", &svg),
+        ("word/media/image2.emz", &twice),
+        ("word/media/image3.wmz", &image),
+        ("word/media/image4.wmz", b"\x1f\x8b\x08cut"),
+    ];
+    let runs = rels.map(|(id, _)| run(&inline(id, (40, 20)))).concat();
+    let (t, warnings) = place(&mut s, &package(&main_part(&paragraph(&[words("Text"), runs].concat())), &rels, &media));
+    assert_eq!(t.plain_text(), "Text");
+    assert_eq!(
+        warnings,
+        [
+            "3 pictures in the Word document were left out: in a format that isn't placed from a Word document",
+            "1 picture in the Word document was left out: missing from the document or damaged",
+        ]
+    );
+    assert_eq!(picture_symbols(&s), 0);
+}
+
+/// An embedded or linked object (`w:object`) is its preview picture, a VML shape or a drawing, at
+/// the size the document gives it. Placing the document is one undo step.
+#[test]
+fn an_embedded_object_is_its_preview_picture() {
+    let mut s = session();
+    let shape = r#"<v:shapetype id="t"><v:path/></v:shapetype><v:shape style="width:90pt;height:60pt"><v:imagedata r:id="rId1"/></v:shape>"#;
+    let object = |inside: &str, link: &str| {
+        run(&format!(
+            r#"<w:object w:dxaOrig="1800" w:dyaOrig="1200">{inside}<o:OLEObject xmlns:o="urn:schemas-microsoft-com:office:office" {link}/></w:object>"#
+        ))
+    };
+    let body = paragraph(
+        &[
+            words("Sum "),
+            object(shape, r#"Type="Embed" r:id="rId2""#),
+            object(shape, r#"Type="Link" r:id="rId3""#),
+            object(&inline("rId1", (30, 20)), r#"Type="Embed" r:id="rId2""#),
+            words(" end"),
+        ]
+        .concat(),
+    );
+    let wmz = gzip(&metafile(vectorcraft_metafile::Kind::Wmf));
+    let rels = [("rId1", "media/image1.wmz"), ("rId2", "embeddings/oleObject1.bin"), ("rId3", "file:///C:/books/sums.xlsx")];
+    // The embedded object is itself an image, which would be placed if it were opened.
+    let media: [(&str, &[u8]); 2] = [("word/media/image1.wmz", &wmz), ("word/embeddings/oleObject1.bin", &png(20, 10, RED))];
+    let (t, warnings) = place(&mut s, &package(&main_part(&body), &rels, &media));
+    assert_eq!(t.plain_text(), format!("Sum {ART}{ART}{ART} end"));
+    assert_eq!(warnings, Vec::<String>::new());
+    assert_eq!(shown(&t), ["Picture", "Picture", "Picture 2"]);
+    let art = drawn(&t);
+    assert_eq!(art.len(), 3);
+    for ((bounds, _), size) in art.iter().zip([(90.0, 60.0), (90.0, 60.0), (30.0, 20.0)]) {
+        assert_size(*bounds, size);
+    }
+    assert!(paths(&s, "Picture") > 0, "the preview is vector art");
+    assert_eq!(s.doc().unwrap().doc.images.len(), 0, "the object itself isn't read");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(picture_symbols(&s), 0);
+}
+
+/// An object with its preview picture in several forms shows the first that can be read, once.
+/// Those in alternate content come last.
+#[test]
+fn an_object_shows_the_first_form_that_can_be_read() {
+    let mut s = session();
+    let shape = |id: &str| format!(r#"<v:shape style="width:30pt;height:15pt"><v:imagedata r:id="{id}"/></v:shape>"#);
+    let drawing = inline("rId1", (60, 30));
+    let object = |inside: &str| run(&format!("<w:object>{inside}</w:object>"));
+    let unread = shape("rIdNone");
+    let body = [
+        object(&format!("{}{drawing}", shape("rId1"))),
+        object(&format!("{unread}{drawing}")),
+        object(&alternate(&inline("rIdNone", (60, 30)), &shape("rId1"))),
+        object(&format!("{}{drawing}", alternate(&shape("rId1"), ""))),
+        run(&alternate(&format!("<w:object>{unread}</w:object>"), &format!("<w:object>{drawing}</w:object>"))),
+    ]
+    .concat();
+    let (t, warnings) = place(&mut s, &with_picture(&paragraph(&body)));
+    assert_eq!(warnings, Vec::<String>::new());
+    assert_eq!(shown(&t), ["Picture", "Picture 2", "Picture", "Picture 2", "Picture 2"]);
+    let art = drawn(&t);
+    assert_eq!(art.len(), 5);
+    for ((bounds, _), size) in art.iter().zip([(30.0, 15.0), (60.0, 30.0), (30.0, 15.0), (60.0, 30.0), (60.0, 30.0)]) {
+        assert_size(*bounds, size);
+    }
+}
+
+/// The preview of an object can be a group, whose pictures are placed at the size it gives them,
+/// and can have a text box, which is placed after the text. Each is one form of the preview.
+#[test]
+fn an_object_shows_the_groups_and_text_boxes_of_its_preview() {
+    let mut s = session();
+    let group = r#"<v:group style="width:120pt;height:60pt" coordsize="60,30"><v:shape style="width:20;height:10"><v:imagedata r:id="rId1"/></v:shape><v:shape style="width:30;height:15"><v:imagedata r:id="rId1"/></v:shape></v:group>"#;
+    let labeled = format!("<v:shape><v:textbox><w:txbxContent>{}</w:txbxContent></v:textbox></v:shape>", paragraph(&words("Label")));
+    let object = |form: &str| run(&format!("<w:object>{form}{}</w:object>", inline("rId1", (90, 45))));
+    let (t, warnings) = place(&mut s, &with_picture(&paragraph(&[words("Sum "), object(group), object(&labeled)].concat())));
+    assert_eq!(t.plain_text(), format!("Sum {ART}{ART}\nLabel"));
+    assert_eq!(warnings, [BOXES]);
+    let art = drawn(&t);
+    assert_eq!(art.len(), 2);
+    for ((bounds, _), size) in art.iter().zip([(40.0, 20.0), (60.0, 30.0)]) {
+        assert_size(*bounds, size);
+    }
+}
+
+/// The shapes side by side in an object are the parts of one preview: all of them are placed but
+/// the hidden ones, and one that can't be read is left out with a warning.
+#[test]
+fn an_object_shows_all_the_shapes_of_its_preview() {
+    let mut s = session();
+    let shape = |id: &str, style: &str| format!(r#"<v:shape style="{style}"><v:imagedata r:id="{id}"/></v:shape>"#);
+    let label = format!("<v:shape><v:textbox><w:txbxContent>{}</w:txbxContent></v:textbox></v:shape>", paragraph(&words("Label")));
+    let shapes = [
+        shape("rId1", "width:10pt;height:5pt;visibility:hidden"),
+        shape("rId1", "width:30pt;height:15pt"),
+        label,
+        shape("rIdNone", "width:20pt;height:10pt"),
+        shape("rId1", "width:60pt;height:30pt"),
+    ]
+    .concat();
+    // The drawing is another form of the same preview.
+    let object = run(&format!("<w:object>{shapes}{}</w:object>", inline("rId1", (90, 45))));
+    let (t, warnings) = place(&mut s, &with_picture(&paragraph(&[words("Sum "), object].concat())));
+    assert_eq!(t.plain_text(), format!("Sum {ART}{ART}\nLabel"));
+    assert_eq!(warnings, [BOXES, "1 picture in the Word document was left out: missing from the document or damaged"]);
+    let art = drawn(&t);
+    assert_eq!(art.len(), 2);
+    for ((bounds, _), size) in art.iter().zip([(30.0, 15.0), (60.0, 30.0)]) {
+        assert_size(*bounds, size);
+    }
+}
+
+/// An object whose preview picture can't be read is left out with a warning, a hidden one, also
+/// with a second form, one cropped away and one without a preview picture without one.
+#[test]
+fn an_object_without_a_picture_to_place_is_left_out() {
+    let mut s = session();
+    let object = |inside: &str| format!("<w:object>{inside}</w:object>");
+    let shape = |data: &str| object(&format!(r#"<v:shape style="width:30pt;height:15pt">{data}</v:shape>"#));
+    let hidden = format!("<w:rPr><w:vanish/></w:rPr>{}", shape(r#"<v:imagedata r:id="rId1"/>"#));
+    let unseen = object(&format!(r#"<v:shape style="visibility:hidden"><v:imagedata r:id="rId1"/></v:shape>{}"#, inline("rId1", (30, 15))));
+    let missing = shape(r#"<v:imagedata r:id="rIdNone"/>"#);
+    let linked = shape(r#"<v:imagedata r:id="rId2"/>"#);
+    let cropped = |name: &str| {
+        let linked = format!(r#"<v:shape style="width:30pt;height:15pt"><v:imagedata {name}="rId2" croptop="0.5" cropbottom="0.5"/></v:shape>"#);
+        object(&format!("{linked}{}", inline("rId1", (30, 15))))
+    };
+    let cropped = ["r:id", "r:href"].map(|name| run(&cropped(name))).concat();
+    let runs = [&hidden, &unseen, &shape(""), &object(""), &missing, &linked].map(|r| run(r)).concat() + &cropped;
+    let rels = [("rId1", "media/image1.png"), ("rId2", "https://example.com/preview.wmz")];
+    let red = png(20, 10, RED);
+    let docx = package(&main_part(&paragraph(&[words("Text"), runs].concat())), &rels, &[("word/media/image1.png", &red)]);
+    let (t, warnings) = place(&mut s, &docx);
+    assert_eq!(t.plain_text(), "Text");
+    assert_eq!(
+        warnings,
+        [
+            "1 picture in the Word document was left out: linked to a file outside the document",
+            "1 picture in the Word document was left out: missing from the document or damaged",
+        ]
+    );
 }
 
 /// File › Open of a document that is only a picture opens it as File › Place sets it.
