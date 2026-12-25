@@ -423,6 +423,59 @@ fn other_library_opens_browser_pick_contents_for_each_panel_kind() {
     assert_eq!(loaded.map(|name| name.unwrap_or_default()), ["Browser Palette", "Browser Studio", "Browser Studio", "Browser Studio"]);
 }
 
+/// An SVG whose HTML content the import leaves out, with a note.
+const NOTED_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="10" height="10"/><foreignObject width="50" height="50"><p xmlns="http://www.w3.org/1999/xhtml">Hi</p></foreignObject></svg>"##;
+
+/// The status bar's line for [`NOTED_SVG`].
+fn noted_status() -> String {
+    crate::io::opened_with_notes(1, "1 object with HTML content (foreignObject) was left out")
+}
+
+/// Loads the noted SVG with Other Library… of `K` → the app and the panel it opened.
+fn noted_library<K: LibraryKind>(path: &std::path::Path) -> (VectorcraftApp, String) {
+    std::fs::write(path, NOTED_SVG).unwrap();
+    let mut app = app();
+    let panel = panel_of(app.run(&format!("{}.other", K::OPEN), json!({ "path": path })).unwrap());
+    (app, panel)
+}
+
+/// The notes show when the file is loaded, and not again when the app starts with the persistent panel.
+fn shows_load_notes_once<K: LibraryKind>(path: &std::path::Path) {
+    let (mut app, panel) = noted_library::<K>(path);
+    assert_eq!(app.ui.status, noted_status(), "{}", K::KIND);
+    app.run("ui.libraryPanel", json!({"panel": panel, "persistent": true})).unwrap();
+    let next = restarted(&app);
+    let (_, id) = parse(&panel).unwrap();
+    assert!(K::get(&next, id).is_some(), "{}: the file is read again", K::KIND);
+    assert_eq!(next.ui.status, "", "{}", K::KIND);
+}
+
+#[test]
+fn other_library_shows_a_documents_import_notes_once() {
+    use crate::panels::{brushes::BrushLibraries, graphic_styles::GraphicStyleLibraries, symbols::SymbolLibraries};
+
+    let path = std::env::temp_dir().join(format!("vc-library-notes-{}.svg", std::process::id()));
+    shows_load_notes_once::<SwatchLibraries>(&path);
+    shows_load_notes_once::<BrushLibraries>(&path);
+    shows_load_notes_once::<SymbolLibraries>(&path);
+    shows_load_notes_once::<GraphicStyleLibraries>(&path);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn locate_library_shows_the_import_notes_of_the_document_it_loads() {
+    let path = std::env::temp_dir().join(format!("vc-located-notes-{}.svg", std::process::id()));
+    let (mut app, panel) = noted_library::<SwatchLibraries>(&path);
+    app.run("ui.libraryPanel", json!({"panel": panel, "persistent": true})).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let mut next = restarted(&app);
+    assert!(next.ui.status.contains("not found"), "{}", next.ui.status);
+    std::fs::write(&path, NOTED_SVG).unwrap();
+    next.run("ui.libraryPanel.locate", json!({"panel": panel, "path": path})).unwrap();
+    assert_eq!(next.ui.status, noted_status());
+    let _ = std::fs::remove_file(path);
+}
+
 #[test]
 fn the_save_dialog_writes_swatch_exchange_files() {
     let written = std::rc::Rc::new(std::cell::RefCell::new(vec![]));

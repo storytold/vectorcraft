@@ -78,7 +78,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Other Library…",
             ["Window", "Swatch Libraries"],
             None,
-            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load a .vcswatches, .gpl, .ase (swatch exchange) or .acb (color book, read only) library, or the swatches of any document VectorCraft opens (see document.formats), such as a .ai or .eps swatch library, for the library panel (Window → Swatch Libraries lists it until the app quits; a file of the user library folder, or a file with the same extension and bytes as one there, opens as that User Defined library). A document's colors, tints, gradients and pattern swatches come in, in its order and color groups; swatch.library.add brings a pattern swatch's pattern with it. A document's graph designs are offered by Object › Graph › Column… and Marker… (graph.column, graph.marker and graph.design take the library's id) until the app quits. A document with no swatches is an error, and so is a .ai, .eps or PostScript file whose swatches are only the default ones (it has no palette of its own), unless it has graph designs, which then load with no swatches. A file larger than 256 MB is refused before it is read → {library: id, name, count, graphDesigns: the document's graph designs (0 for a library file)}",
+            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load a .vcswatches, .gpl, .ase (swatch exchange) or .acb (color book, read only) library, or the swatches of any document VectorCraft opens (see document.formats), such as a .ai or .eps swatch library, for the library panel (Window → Swatch Libraries lists it until the app quits; a file of the user library folder, or a file with the same extension and bytes as one there, opens as that User Defined library). A document's colors, tints, gradients and pattern swatches come in, in its order and color groups; swatch.library.add brings a pattern swatch's pattern with it. A document's graph designs are offered by Object › Graph › Column… and Marker… (graph.column, graph.marker and graph.design take the library's id) until the app quits. A document with no swatches is an error, and so is a .ai, .eps or PostScript file whose swatches are only the default ones (it has no palette of its own), unless it has graph designs, which then load with no swatches. A file larger than 256 MB is refused before it is read → {library: id, name, count, graphDesigns: the document's graph designs (0 for a library file), warnings: [the document's import notes, those of what was left out first (none for a library file); path finds the files an SVG, DXF or DWG links to]}",
             always,
             load
         ),
@@ -886,6 +886,7 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
     let mut designs = None;
     // The document a library with pattern swatches was read from, which holds their patterns.
     let mut patterns = None;
+    let mut warnings = vec![];
     // The file is read no further than the limit, so a file that grew since it was checked is
     // refused too.
     let (info, lib) = s.swatch_libraries.load_within(p, C, Some(max), |bytes, file| {
@@ -894,7 +895,7 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
         if palette_io::sniff_bytes(bytes) {
             return palette_io::read_bytes(bytes, stem(file)).map_err(|e| bad(C, e));
         }
-        let loaded = super::fileio::load(file, bytes).map_err(|e| bad(C, e.to_string()))?;
+        let mut loaded = super::fileio::load_library_document(file, bytes, p).map_err(|e| bad(C, e.to_string()))?;
         if loaded.preview_only {
             return Err(bad(C, "only this Affinity file's embedded preview could be read; use File › Open to see it with its warning"));
         }
@@ -911,6 +912,7 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
             lib.groups.clear();
         }
         designs = doc_designs;
+        warnings = loaded.take_library_notes();
         if lib.iter().any(|w| matches!(w.paint, Paint::Pattern { .. })) {
             patterns = Some(Arc::new(loaded.doc));
         }
@@ -921,7 +923,7 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let count = designs.as_ref().map_or(0, |d| d.graph_designs.len());
     s.graph_design_libraries.set(&info.id, &info.name, designs);
-    Ok(json!({"library": shown_library_id(s, &info.id), "name": info.name, "count": lib.len(), "graphDesigns": count}))
+    Ok(json!({"library": shown_library_id(s, &info.id), "name": info.name, "count": lib.len(), "graphDesigns": count, "warnings": warnings}))
 }
 
 /// `d`'s swatches and color groups are exactly the default ones of a color mode, as a new
