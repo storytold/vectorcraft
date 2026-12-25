@@ -408,7 +408,7 @@ impl Scratch {
     fn cannot_show(&self, n: &Node, output: Option<OutlineOutput<'_>>) -> bool {
         let expands = || {
             let mut any = false;
-            n.walk(&mut |c| any |= matches!(c.kind, NodeKind::SymbolInstance { .. }) || vectorcraft_doc::live::is_live(c));
+            n.walk(&mut |c| any |= matches!(c.kind, NodeKind::SymbolInstance { .. }) || holds_graphics(c) || vectorcraft_doc::live::is_live(c));
             any
         };
         self.transparent(n)
@@ -665,6 +665,21 @@ impl Scratch {
         bounds
     }
 
+    /// Type `n` as [`outlined_text_as_drawn`] gives it. The art of its inline graphics counts toward
+    /// the limit on symbol art. Past it, they are instances of their symbols.
+    fn outlined_type(&mut self, n: &Node) -> Option<Node> {
+        if !holds_graphics(n) || n.projection().is_some() {
+            return outlined_text_as_drawn(&self.doc, n);
+        }
+        let left = self.symbol_nodes_left;
+        let art = (left > 0).then(|| outlined_text_with_graphics(&self.doc, n)).flatten();
+        let Some((count, art)) = art.map(|art| (art.count_with_masks() as u64, art)).filter(|(count, _)| *count <= left) else {
+            return outlined_text_with_instances(&self.doc, n);
+        };
+        self.symbol_nodes_left -= count;
+        Some(art)
+    }
+
     fn plain_inner(&mut self, n: &Node, output: Option<OutlineOutput<'_>>) -> Node {
         // Keep the glyph clip separate from the frame and run artwork before outlining them. A clip
         // group in a clipping path gives only its region.
@@ -698,7 +713,7 @@ impl Scratch {
         let mut failed_bakes = None;
         let made = match &n.kind {
             NodeKind::Text(_) if self.clipping => outlined_clipping_text(n),
-            NodeKind::Text(_) => outlined_text_as_drawn(&self.doc, n),
+            NodeKind::Text(_) => self.outlined_type(n),
             NodeKind::SymbolInstance { .. } => {
                 if self.symbol_nodes_left == 0 {
                     return n.clone();
@@ -1163,18 +1178,40 @@ fn drawn_in_perspective(d: &Document, n: &Node, symbol_art: Option<&Node>) -> Op
     })
 }
 
-/// Type as outlines painted like it ([`effects::outline_text`]), keeping its transparency.
+/// Type as outlines painted like it ([`effects::outline_text`]), keeping its transparency. Its
+/// inline graphics are left out: they add nothing to a region to clip by.
 pub(crate) fn outlined_text(n: &Node) -> Option<Node> {
     effects::outline_text(n).map(|g| Node { knockout: Knockout::Off, ..carry(n, g) })
 }
 
-/// [`outlined_text`], except that type on a perspective plane becomes the art drawn for it, with
-/// the swatches and symbols of `doc` ([`drawn_in_perspective`]).
+/// Whether `n` is type with inline graphics.
+pub(super) fn holds_graphics(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
+}
+
+/// [`outlined_text`] with the art of the type's inline graphics
+/// ([`effects::outline_text_with_complete_graphics`]). When a limit leaves some of that art out, the
+/// graphics are instances of the symbols of `doc` instead ([`outlined_text_with_instances`]).
+pub(crate) fn outlined_text_with_graphics(doc: &Document, n: &Node) -> Option<Node> {
+    match effects::outline_text_with_complete_graphics(doc, n) {
+        Some(g) => Some(Node { knockout: Knockout::Off, ..carry(n, g) }),
+        None => outlined_text_with_instances(doc, n),
+    }
+}
+
+/// [`outlined_text`] with the type's inline graphics as instances of the symbols of `doc`
+/// ([`effects::outline_text_with_instances`]).
+fn outlined_text_with_instances(doc: &Document, n: &Node) -> Option<Node> {
+    effects::outline_text_with_instances(doc, n).map(|g| Node { knockout: Knockout::Off, ..carry(n, g) })
+}
+
+/// [`outlined_text_with_graphics`], except that type on a perspective plane becomes the art drawn
+/// for it, with the swatches and symbols of `doc` ([`drawn_in_perspective`]).
 pub(crate) fn outlined_text_as_drawn(doc: &Document, n: &Node) -> Option<Node> {
     if n.projection().is_some() {
         return drawn_in_perspective(doc, n, None);
     }
-    outlined_text(n)
+    outlined_text_with_graphics(doc, n)
 }
 
 /// Type `n` in a clipping path as a path of the region the canvas clips by

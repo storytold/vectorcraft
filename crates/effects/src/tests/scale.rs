@@ -5,6 +5,7 @@ use vectorcraft_doc::Effect;
 
 use crate::*;
 
+// test-lint: allow census a length key that names no parameter of its effect never scales, so every key is looked up
 #[test]
 fn every_distance_parameter_is_a_parameter() {
     for e in effect_catalog() {
