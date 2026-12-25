@@ -59,30 +59,35 @@ fn read_profile(icc: Option<&[u8]>, color: bool) -> Option<(&[u8], IccProfile)> 
 pub fn cmyk_source(icc: Option<&[u8]>) -> Arc<Cms> {
     let active = vectorcraft_color::cms::active();
     let own = icc.filter(|icc| crate::cmyk::valid_icc(icc, *b"CMYK")).and_then(|icc| active.with_cmyk_icc(icc).ok());
-    let source = InkSource { own: own.is_some(), cms: own.map_or(active, Arc::new) };
-    let cms = Arc::clone(&source.cms);
     WATCHED.with(|watched| {
-        // A read that used the CMYK space of the settings once depends on it, whatever else it used.
-        if let Some(noted) = watched.borrow_mut().as_mut().filter(|noted| matches!(noted, None | Some(InkSource { own: true, .. }))) {
-            *noted = Some(source);
+        // One read can turn the inks of several files into RGB, each through a space of its own.
+        if let Some(noted) = watched.borrow_mut().as_mut() {
+            let noted = noted.get_or_insert_default();
+            if own.is_some() {
+                noted.own_bpc.get_or_insert(active.settings().bpc);
+            } else {
+                noted.settings.get_or_insert_with(|| Arc::clone(&active));
+            }
         }
     });
-    cms
+    own.map_or(active, Arc::new)
 }
 
 /// The color settings a read turned ink amounts into RGB with ([`watch_inks`]).
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct InkSource {
-    cms: Arc<Cms>,
-    /// The CMYK space is the profile the file embeds.
-    own: bool,
+    /// The settings whose CMYK space inks went through. `None` when none did.
+    settings: Option<Arc<Cms>>,
+    /// The black-point compensation inks went through a profile their own file embeds with. `None`
+    /// when none did.
+    own_bpc: Option<bool>,
 }
 
 impl InkSource {
-    /// Would the inks become other colors in the color settings `now`? With the file's own profile,
-    /// only black-point compensation counts.
+    /// Would some of the inks become other colors in the color settings `now`? For those that went
+    /// through their file's own profile, only black-point compensation counts.
     pub fn changed(&self, now: &Cms) -> bool {
-        if self.own { self.cms.settings().bpc != now.settings().bpc } else { !self.cms.shows_inks_as(now) }
+        self.settings.as_ref().is_some_and(|through| !through.shows_inks_as(now)) || self.own_bpc.is_some_and(|bpc| bpc != now.settings().bpc)
     }
 }
 
@@ -93,7 +98,7 @@ std::thread_local! {
 
 /// Runs `read` → its result, and the color settings [`cmyk_source`] gave it on this thread: `None`
 /// when it turned no inks into RGB. When it used both the CMYK space of the settings and a profile
-/// of the file, the settings with that space.
+/// of a file, both are noted.
 pub fn watch_inks<R>(read: impl FnOnce() -> R) -> (R, Option<InkSource>) {
     /// Puts back what was noted around this call, when it returns or unwinds.
     struct Restore(Option<Option<InkSource>>);
@@ -308,6 +313,28 @@ mod tests {
         assert!(source_profile(Some(&srgb), true).is_none(), "sRGB");
         let wide = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
         assert!(source_profile(Some(&wide), true).is_some(), "wide-gamut RGB");
+    }
+
+    /// A read of several files depends on the CMYK space of the settings when one of them has no
+    /// profile, and on black-point compensation when one has its own, in either order. The device
+    /// space doesn't use black-point compensation.
+    #[test]
+    fn a_read_of_several_files_notes_each_way_their_inks_became_rgb() {
+        let settings = |cmyk: &str, bpc| Arc::new(Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), bpc, ..Default::default() }).unwrap());
+        let own = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+        let (untagged, tagged) = (None, Some(&own[..]));
+        // Whether the inks change with the compensation, and with the CMYK space.
+        let cases: [(&[Option<&[u8]>], [bool; 2]); 4] =
+            [(&[untagged], [false, true]), (&[tagged], [true, false]), (&[untagged, tagged], [true, true]), (&[tagged, untagged], [true, true])];
+        for (files, changes) in cases {
+            let read = || files.iter().for_each(|icc| drop(cmyk_source(*icc)));
+            let ((), noted) = cms::with_active(settings(cms::DEVICE_CMYK, true), || watch_inks(read));
+            let noted = noted.unwrap();
+            let tags: Vec<_> = files.iter().map(|icc| icc.is_some()).collect();
+            assert!(!noted.changed(&settings(cms::DEVICE_CMYK, true)), "{tags:?}: the same settings");
+            let changed = [(cms::DEVICE_CMYK, false), (cms::FOGRA51_CMYK, true)].map(|(cmyk, bpc)| noted.changed(&settings(cmyk, bpc)));
+            assert_eq!(changed, changes, "{tags:?}");
+        }
     }
 
     /// Only a well-formed RGB profile is stored beside RGB samples.

@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use craft_geom::Affine;
 use serde_json::{Value, json};
-use vectorcraft_color::cms::{Cms, ColorSettings};
+use vectorcraft_color::cms::Cms;
 use vectorcraft_doc::source_icc::{InkSource, watch_inks};
 use vectorcraft_doc::text::MAX_FILE_FONTS;
 use vectorcraft_doc::{CharStyle, Document, FileFont, FileFonts, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextObject};
@@ -1670,7 +1670,7 @@ pub(crate) struct InkColors {
     /// The color settings the inks went through.
     source: InkSource,
     /// The color settings the image couldn't be decoded again for, while it is taken in with those.
-    kept_for: Option<ColorSettings>,
+    kept_for: Option<std::sync::Arc<Cms>>,
 }
 
 impl InkColors {
@@ -1680,14 +1680,17 @@ impl InkColors {
     }
 
     /// Whether the image is as a document with the color settings `now` takes it: its inks have their
-    /// colors in them, or it couldn't be decoded again for them.
+    /// colors in them, or it couldn't be decoded again for them. The CMYK profile counts, not only its
+    /// name: a profile file loaded again can hold another profile under the same name.
     pub(crate) fn follows(&self, now: &Cms) -> bool {
-        self.kept_for.as_ref().map_or_else(|| !self.changed(now), |kept_for| kept_for == now.settings())
+        use vectorcraft_color::cms::ProfileKind;
+        let same = |kept_for: &Cms| kept_for.same_source_profile(now, ProfileKind::Cmyk) && kept_for.settings().bpc == now.settings().bpc;
+        self.kept_for.as_ref().map_or_else(|| !self.changed(now), |kept_for| same(kept_for))
     }
 
     /// The same colors, for an image that comes with them into a document with the color settings `now`.
-    pub(crate) fn kept(self, now: &Cms) -> Self {
-        let kept_for = self.changed(now).then(|| now.settings().clone());
+    pub(crate) fn kept(self, now: &std::sync::Arc<Cms>) -> Self {
+        let kept_for = self.changed(now).then(|| std::sync::Arc::clone(now));
         Self { source: self.source, kept_for }
     }
 

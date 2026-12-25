@@ -496,9 +496,8 @@ fn only_a_placed_or_pasted_image_whose_inks_became_rgb_is_decoded_again() {
 fn a_placed_or_pasted_image_that_cannot_be_decoded_again_keeps_its_colors_with_a_note() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use vectorcraft_color::cms;
-    if !crate::tests::in_own_process(
-        "cmd::fileio::tests_tiffbmp::a_placed_or_pasted_image_that_cannot_be_decoded_again_keeps_its_colors_with_a_note",
-    ) {
+    if !crate::tests::in_own_process("cmd::fileio::tests_tiffbmp::a_placed_or_pasted_image_that_cannot_be_decoded_again_keeps_its_colors_with_a_note")
+    {
         return;
     }
     /// A file whose bytes can be read once.
@@ -544,6 +543,54 @@ fn a_placed_or_pasted_image_that_cannot_be_decoded_again_keeps_its_colors_with_a
             assert!(pixels(&s) == [first.clone()], "{cmyk}: pasted in the colors of the first read");
         }
     }
+}
+
+/// An image that couldn't be decoded again for a CMYK profile is decoded again once another profile is
+/// loaded under the name of that one, and has no note then.
+#[test]
+fn a_placed_image_is_decoded_again_for_another_profile_of_the_same_name() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use vectorcraft_color::cms;
+    const NAME: &str = "Test Press Loaded Twice";
+    if !crate::tests::in_own_process("cmd::fileio::tests_tiffbmp::a_placed_image_is_decoded_again_for_another_profile_of_the_same_name") {
+        return;
+    }
+    /// A file whose bytes can't be read while the flag is set.
+    struct Away(Vec<u8>, Arc<AtomicBool>);
+    impl AsRef<[u8]> for Away {
+        fn as_ref(&self) -> &[u8] {
+            if self.1.load(Ordering::Relaxed) { &[] } else { &self.0 }
+        }
+    }
+    let load_as_name = |space: &str| {
+        cms::register_icc(&cms::icc_bytes(space).unwrap(), Some(NAME.into())).unwrap();
+        use_cmyk(NAME, true);
+    };
+    let file = inks_tiff(true, None);
+    let mut s = session();
+    use_cmyk(cms::GENERIC_CMYK, true);
+    let away = Arc::new(AtomicBool::new(false));
+    let job = s.prepare_place(&json!({"path": "see-through.tif", "link": false})).unwrap();
+    let read = job.with_bytes(Arc::new(Away(file.clone(), Arc::clone(&away)))).read().unwrap();
+
+    load_as_name(cms::FOGRA51_CMYK);
+    let first_profile = raster_image(&file).unwrap().blob.bytes.to_vec();
+    away.store(true, Ordering::Relaxed);
+    let now = ImagePolicies::of(&s.doc().unwrap().doc);
+    let read = read.with_policies(now).unwrap();
+    away.store(false, Ordering::Relaxed);
+    assert!(read.follows(&ImagePolicies::of(&s.doc().unwrap().doc)), "it isn't tried again for the same profile");
+
+    load_as_name(cms::FOGRA52_CMYK);
+    let new = raster_image(&file).unwrap().blob.bytes.to_vec();
+    assert!(new != first_profile, "the profiles give the inks other colors");
+    let now = ImagePolicies::of(&s.doc().unwrap().doc);
+    assert!(!read.follows(&now), "to decode again");
+    let r = s.place_read(read.with_policies(now).unwrap()).unwrap();
+    assert!(!r.to_string().contains(load::OLD_INK_COLORS), "{r}");
+    let images: Vec<_> = s.doc().unwrap().doc.images.values().map(|blob| blob.bytes.to_vec()).collect();
+    assert!(images == [new], "placed in the colors of the second profile");
 }
 
 /// Canceling the second decode of a placed or pasted image is an error, not a decode that failed: the

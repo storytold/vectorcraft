@@ -4644,11 +4644,11 @@ impl ReadAhead {
 }
 
 /// The images [`read_ahead`] read in one operation, and the colors of the inks that became RGB in
-/// them, by the path of their file.
+/// them, by the path of their file and its content hash.
 #[derive(Default)]
 struct AheadReads {
     images: ImageReads,
-    inks: BTreeMap<String, fileio::InkColors>,
+    inks: BTreeMap<(String, Option<String>), fileio::InkColors>,
 }
 
 /// The file of group `g`, looked for from `base`, read ahead of an embed whose images `policies` take
@@ -4658,11 +4658,13 @@ fn read_ahead(g: &Group, base: LinkBase, policies: &fileio::ImagePolicies, reads
     let (Status::Ok | Status::Modified, Some(mut f)) = probe(g, base) else { return None };
     let (read, inks) = fileio::with_ink_colors(policies.color_settings(), || read_image(&mut f, &g.link, &mut reads.images));
     let read = read.ok()?;
-    // A file that several groups show is decoded for the first of them only.
+    // A file that several groups show is decoded for the first of them only, unless it changes between
+    // two of them.
+    let content = (f.path, read.0.hash.clone());
     if let Some(inks) = inks {
-        reads.inks.insert(f.path.clone(), inks);
+        reads.inks.insert(content.clone(), inks);
     }
-    let inks = reads.inks.get(&f.path).cloned();
+    let inks = reads.inks.get(&content).cloned();
     Some(ReadAhead { read, inks })
 }
 
@@ -5977,6 +5979,33 @@ mod tests {
         write(&path, &png(40, 20, [1, 2, 3]));
         let c = read();
         assert!(!Arc::ptr_eq(&a.blob.bytes, &c.blob.bytes));
+    }
+
+    /// The colors of inks that became RGB are those of the content they were read from: groups that show
+    /// the same content share them, and a file that changes between two groups to one without inks has
+    /// none.
+    #[test]
+    fn ink_colors_belong_to_the_content_a_group_reads() {
+        use vectorcraft_color::cms::{Cms, ColorSettings, GENERIC_CMYK};
+        use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write as tiff};
+        let dir = Folder::new("ink-colors-content");
+        let path = dir.file("pic.tif");
+        let data = [0u8, 128, 0, 200, 128].repeat(16);
+        let image = Image { width: 4, height: 4, data: &data, photometric: Photometric::Separated, samples: 5, bits: 8, alpha: true };
+        let inks = tiff(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None, xmp: None }).unwrap();
+        let cms = Cms::new(&ColorSettings { cmyk: GENERIC_CMYK.into(), ..Default::default() }).unwrap();
+        let policies = fileio::ImagePolicies::with(Arc::new(cms));
+        let d = linked_under_old_key(&dir, &[("pic.tif", &inks)]);
+        let group = &groups(&d, None)[0];
+        let mut reads = AheadReads::default();
+        let mut has_inks = |bytes: &[u8]| {
+            write(&path, bytes);
+            read_ahead(group, LinkBase::file(None), &policies, &mut reads).unwrap().inks.is_some()
+        };
+        assert!(has_inks(&inks), "decoded");
+        assert!(has_inks(&inks), "the image of the first read");
+        assert!(!has_inks(&png(4, 4, RED)), "a file without inks");
+        assert!(has_inks(&inks), "decoded again");
     }
 
     #[test]
