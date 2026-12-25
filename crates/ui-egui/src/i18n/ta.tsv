@@ -2321,6 +2321,8 @@ arrowhead	Feather	இறகு
 @id	fontsPanel.display	தலைப்பு எழுத்து
 @id	fontPicker.scriptFilter	எழுத்துமுறை
 @id	fontPicker.classScript	தொடரெழுத்து
+@id	fontsBrowse.variable	மாறி எழுத்துரு
+@id	fontPicker.formatVariable	மாறி எழுத்துரு
 	Search fonts	எழுத்துருக்களைத் தேடு
 	Search installed fonts	நிறுவப்பட்ட எழுத்துருக்களைத் தேடு
 	Selected text	தேர்ந்தெடுத்த உரை
