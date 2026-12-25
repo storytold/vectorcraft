@@ -257,8 +257,9 @@ pub fn united_type<'n>(doc: &Document, n: &'n Node, bent: bool) -> Cow<'n, Node>
         return Cow::Borrowed(n);
     }
     let hook = |c: &Node| crate::outline_object(Some(doc), c);
-    let leaves: Vec<Node> = members.iter().flat_map(|c| crate::member_leaves(Some(doc), c, Some(&hook))).collect();
-    if !crate::group::within_budget_anywhere(&leaves, if bent { live::MAX_WARP_PIECES } else { 1 }) {
+    // Each member is outlined only while those before it are within the budget.
+    let leaves = members.iter().flat_map(|c| crate::member_leaves(Some(doc), c, Some(&hook)));
+    if !crate::group::within_budget_anywhere(leaves, if bent { live::MAX_WARP_PIECES } else { 1 }) {
         return Cow::Borrowed(n);
     }
     let mut n = n.clone();

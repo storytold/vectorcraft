@@ -1224,12 +1224,17 @@ pub fn within_budget<'a>(leaves: impl IntoIterator<Item = &'a Node>) -> bool {
 
 /// Are `leaves` within that budget wherever they are moved, turned or scaled, and with each segment cut
 /// into `pieces`? Every pair of shapes counts as overlapping, as turning them can make their bounds
-/// overlap.
-pub(crate) fn within_budget_anywhere(leaves: &[Node], pieces: usize) -> bool {
-    let shapes = leaves.iter().filter_map(geometry);
-    let segments = shapes.map(|(path, _)| path.subpaths.iter().map(|sp| sp.segment_count()).sum::<usize>()).sum::<usize>();
-    let pairs = leaves.len().saturating_mul(leaves.len().saturating_sub(1)) / 2;
-    segments.saturating_mul(pieces) <= PATHFINDER_MAX_SEGMENTS && pairs <= PATHFINDER_MAX_OVERLAPS
+/// overlap. No more of `leaves` are made once they pass the budget.
+pub(crate) fn within_budget_anywhere(leaves: impl IntoIterator<Item = Node>, pieces: usize) -> bool {
+    let (mut segments, mut pairs) = (0usize, 0usize);
+    for (before, leaf) in leaves.into_iter().enumerate() {
+        segments += geometry(&leaf).map_or(0, |(path, _)| path.subpaths.iter().map(|sp| sp.segment_count()).sum::<usize>());
+        pairs += before;
+        if segments.saturating_mul(pieces) > PATHFINDER_MAX_SEGMENTS || pairs > PATHFINDER_MAX_OVERLAPS {
+            return false;
+        }
+    }
+    true
 }
 
 /// Evaluate the visible Pathfinder effects of `group` in order: the resulting child objects.
