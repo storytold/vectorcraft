@@ -609,17 +609,18 @@ impl FilterRun {
     }
 
     /// Runs the plug-in in `s`, making the command calls it asks for on the active document
-    /// ([`super::plugin_call::call`]) → its output.
-    fn run_calling(&self, s: &mut Session) -> Result<Vec<u8>> {
+    /// ([`GivenSymbols::call`]) → its output.
+    fn run_calling(&mut self, s: &mut Session) -> Result<Vec<u8>> {
         let may = self.plugin.manifest().permissions();
         let calls = super::plugin_call::Calls::of(s, may.contains(&Permission::DocRead), may.contains(&Permission::DocWrite));
-        let mut bridge = |id: &str, args: &Value| super::plugin_call::call(s, &calls, id, args);
+        let given = &mut self.given_symbols;
+        let mut bridge = |id: &str, args: &Value| given.call(s, &calls, id, args);
         self.plugin.run_picked(&self.input, &self.params, &self.limits, self.files.as_ref(), Some(&mut bridge)).0.map_err(err)
     }
 
     /// Runs a plug-in that calls commands and applies its output: the calls and the output are one
     /// undo step, and a run that fails changes nothing ([`super::plugin_call::transaction`]).
-    fn run_with_calls(self, s: &mut Session) -> Result<Value> {
+    fn run_with_calls(mut self, s: &mut Session) -> Result<Value> {
         let label = self.label();
         super::plugin_call::transaction(s, &label, |s| {
             let output = self.run_calling(s)?;
@@ -686,7 +687,7 @@ impl FilterRun {
             self.given_symbols.follow_renames(now, &mut objects);
             let mut d = now.clone();
             let before = (!may_write).then(|| d.layers.clone());
-            let art = self.given_symbols.mapped_art(now, inputs.iter().filter_map(|id| now.node(*id)));
+            let art = self.given_symbols.mapped_art();
             let admit = |d: &Document, fx: &[Effect], n: &Node| admit_effects("plugin.run", &art, d, fx, n);
             let ids = objects::apply_output(&mut d, &inputs, objects, parent, &admit).map_err(err)?;
             if before.is_some_and(|b| b != d.layers) {
@@ -1687,7 +1688,7 @@ impl Session {
     /// for, as a call of that run on the page makes it → its result, or why it didn't run. With no
     /// such run, nothing runs.
     pub fn plugin_call(&mut self, id: &str, args: &Value) -> std::result::Result<Value, vectorcraft_plugins::host::CallFailure> {
-        let Some(c) = self.plugin_calling.take() else {
+        let Some(mut c) = self.plugin_calling.take() else {
             return Err(vectorcraft_plugins::host::CallFailure {
                 code: vectorcraft_plugins::host::CALL_NO_CONTEXT,
                 why: EngineError::Cancelled.to_string(),
@@ -1696,7 +1697,7 @@ impl Session {
         // As a step of `plugin.run`: not journaled on its own, and a panic fails the call.
         let depth = self.depth;
         self.depth += 1;
-        let r = crate::guard::catch_panic(|| super::plugin_call::call(self, &c.calls, id, args));
+        let r = crate::guard::catch_panic(|| c.run.given_symbols.call(self, &c.calls, id, args));
         self.depth = depth;
         self.plugin_calling = Some(c);
         r.unwrap_or_else(|msg| {
