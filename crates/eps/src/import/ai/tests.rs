@@ -9779,6 +9779,74 @@ fn the_transparency_after_a_compound_path_replaces_that_of_type_painted_as_its_p
     let doc = legacy_read(&format!("*u\n{half}{text}*U\n{quarter}0 0 Xd\n6 () XW\n")).doc;
     let group = &art(&doc)[0];
     assert_eq!((group.opacity, texts_in(group).iter().map(|n| n.opacity).collect::<Vec<_>>()), (0.25, vec![1.0]));
+    // Type in groups that have no transparency of their own is as type right in the compound path, and so is type in a
+    // clipping group with no path, in a compound path of its own and in an older version's text.
+    let old = never_updated("(type)");
+    let (old_open, old_close) = old.split_once("(type)").expect("the art of the text");
+    for (open, close) in [
+        ("u\n", "U\n"),
+        ("u\nu\nu\n", "U\nU\nU\n"),
+        ("q\n", "Q\n"),
+        ("u\nq\n", "Q\nU\n"),
+        ("*u\n", "*U\n"),
+        ("u\n*u\nu\n", "U\n*U\nU\n"),
+        (old_open, old_close),
+    ] {
+        let grouped = format!("{open}{half}{text}{close}");
+        // Beside paths that don't clip: the opacity of the group for the compound path, the type and the path.
+        for (state, opacities, layer_opacity) in [
+            (format!("{quarter}0 0 Xd\n6 () XW\n"), [0.25, 1.0, 1.0], 1.0),
+            (format!("{quarter}0 0 Xd\n7 () XW\n"), [1.0, 0.5, 0.5], 0.25),
+            (format!("{quarter}0 0 Xd\n6 () XW\n{half}0 0 Xd\n7 () XW\n"), [0.25, 1.0, 1.0], 0.5),
+        ] {
+            let doc = legacy_read(&format!("*u\n{half}{grouped}{bar}*U\n{state}")).doc;
+            let group = &art(&doc)[0];
+            let [text, path] = group.children().unwrap().as_slice() else { panic!("{open}{state}: {:?}", group.kind) };
+            let read = [group.opacity, type_opacity(text), path.opacity];
+            assert_eq!((read, doc.layers[0].opacity), (opacities, layer_opacity), "{open}{state}");
+        }
+        // Alone.
+        let doc = legacy_read(&format!("*u\n{half}{grouped}*U\n{quarter}0 0 Xd\n6 () XW\n")).doc;
+        let group = &art(&doc)[0];
+        let [text] = group.children().unwrap().as_slice() else { panic!("{open}: {:?}", group.kind) };
+        assert_eq!((group.opacity, type_opacity(text)), (0.25, 1.0), "{open}");
+        // Where the paths clip: the type, the path's fill and the square.
+        let doc = legacy_read(&format!("q\n*u\n{half}{grouped}{filled}*U\n{quarter}6 () XW\n{opaque}{square}Q\n")).doc;
+        let a = art(&doc);
+        let [text, fill, square] = clip_and_art(&a[0]).1 else { panic!("{open}: {:?}", a[0].kind) };
+        assert_eq!([type_opacity(text), fill.opacity, square.opacity], [0.25, 0.25, 1.0], "{open}");
+    }
+    // Each text object of a group on its own: the one painted as the path, and the other one.
+    let doc = legacy_read(&format!("*u\n{half}{bar}u\n{text}{quarter}{text}U\n*U\n{quarter}0 0 Xd\n6 () XW\n")).doc;
+    let group = &art(&doc)[0];
+    assert_eq!((group.opacity, texts_in(group).iter().map(|n| n.opacity).collect::<Vec<_>>()), (0.25, vec![1.0, 0.25]));
+    // The fill of a clipping path in a compound path of its own is the outer one's too.
+    let doc = legacy_read(&format!("q\n*u\n*u\n{half}{text}{filled}*U\n*U\n{quarter}6 () XW\n{opaque}{square}Q\n")).doc;
+    let a = art(&doc);
+    assert_eq!(clip_and_art(&a[0]).1.iter().map(|n| n.opacity).collect::<Vec<_>>(), [0.25, 0.25, 1.0]);
+    // Type in a group with a transparency of its own was painted differently from type that shows alike: both keep theirs.
+    let inner = format!("*u\n{half}{}u\n{opaque}{text}U\n{half}*U\n{quarter}6 () XW\n", point_type("4 Tr", "Hi"));
+    let doc = legacy_read(&format!("*u\n{inner}*U\n")).doc;
+    let parts: Vec<f32> = art(&doc)[0].children().unwrap().iter().map(|n| type_opacity(n)).collect();
+    assert_eq!(parts, [0.125, 0.125]);
+    // Type with an opacity mask, in a group with one that is inverted: the group made for that has the type's transparency.
+    let mask = on_hidden_lines(&mask_dictionary(&format!("1 g\n{}f\n", rect_path(0.0, 0.0, 5.0, 5.0))));
+    let inverted = mask.replace("%_; (AI9_Mask) ,\n", "%_1 /Bool (Inverted) ,\n%_; (AI9_Mask) ,\n");
+    let clipping = point_type("4 Tr", "Hi");
+    let masked = format!("u\n1 0.5 0 0 0 Xy\n{clipping}{mask}{clipping}U\n{inverted}");
+    let doc = legacy_read(&format!("*u\n{masked}*U\n{quarter}0 0 Xd\n6 () XW\n")).doc;
+    let group = &art(&doc)[0];
+    let [first, second] = group.children().unwrap().as_slice() else { panic!("{:?}", group.kind) };
+    assert!(matches!((&first.kind, &second.kind), (NodeKind::Group { .. }, NodeKind::Text(_))), "{:?}", group.kind);
+    assert_eq!((group.opacity, group.blend), (0.25, BlendMode::Normal));
+    for n in [first, second] {
+        assert_eq!((type_opacity(n), n.blend, n.extras().mask.is_some()), (1.0, BlendMode::Normal, true), "{n:?}");
+    }
+}
+
+/// The opacity that the type in `n` shows with: its own, under that of each group around it from `n` on.
+fn type_opacity(n: &Node) -> f32 {
+    n.opacity * n.children().and_then(|c| c.first()).map_or(1.0, |c| type_opacity(c))
 }
 
 /// Type in a group with a path in a compound path keeps the opacity mask of that group, and of each group around it, where
@@ -10181,6 +10249,11 @@ fn see_through_legacy_type_used_as_a_mask_clips() {
         let a = art(&legacy_read(&format!("q\n*u\n{inner}*U\n{square}Q\n")).doc);
         assert_eq!(opacities(clip_and_art(&a[0]).1), [0.25, 0.25, 1.0], "{path}");
     }
+    // What a compound path in the compound path paints apart, type to be shown and its path's fill, takes the outer one's
+    // too. In the art are they, the type that clips and the square.
+    let inner = format!("*u\n{half}{}{painted_bar}*U\n", point_type("", "Hi"));
+    let a = art(&legacy_read(&format!("q\n*u\n{inner}{text}*U\n{quarter}6 () XW\n{opaque}{square}Q\n")).doc);
+    assert_eq!(opacities(clip_and_art(&a[0]).1), [0.25, 0.25, 0.25, 1.0]);
     // Type of an older version's text alone in a clipping group in a compound path: what is written after that text is the
     // type's where it had none of its own, and what is written after the compound path takes the place of either.
     for (before, block, after, opacity) in

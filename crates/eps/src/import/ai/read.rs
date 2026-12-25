@@ -1110,7 +1110,8 @@ struct Reader<'a> {
     /// are one clipping path ([`Self::group_linked_type`]).
     linked_clips: HashMap<NodeId, NodeId>,
     /// The transparency that each legacy text object in a compound path was painted with, or was given after the text that
-    /// was never updated whose whole art it is, while it has none from a container.
+    /// was never updated whose whole art it is, while it has none from a container. Under a second opacity mask that needs a
+    /// group, the group's ([`Self::group_masked`]).
     type_looks: HashMap<NodeId, types::PartState>,
     /// The legacy text objects that are a whole compound clipping path each ([`Self::type_compound`]).
     type_compounds: HashSet<NodeId>,
