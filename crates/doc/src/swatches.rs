@@ -671,6 +671,11 @@ pub fn map_node_paints(n: &mut Node, f: &mut PaintFn) -> usize {
     }
 }
 
+/// [`map_node_paints`] for a shared node, which stays shared when no paint changes.
+pub fn map_shared_paints(n: &mut Arc<Node>, f: &mut PaintFn) -> usize {
+    map_tree(n, f)
+}
+
 fn map_tree(n: &mut Arc<Node>, f: &mut PaintFn) -> usize {
     match map_node(n, f) {
         Some((new, count)) => {
