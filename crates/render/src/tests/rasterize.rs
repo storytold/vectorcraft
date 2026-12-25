@@ -558,12 +558,34 @@ fn rasterize_then_rotate_and_reflect_moves_the_pixel_grid() {
     assert!(flat);
 }
 
+/// With Random on, a Transform effect after Rasterize moves the image by the shares that the art
+/// takes: it draws as a Transform effect with those values and Random off does.
+#[test]
+fn rasterize_then_random_transform_moves_the_image_as_the_art_moves() {
+    let random = ("distort.transform", json!({"scaleH": 200, "scaleV": 300, "moveH": 8, "moveV": 4, "random": true}));
+    let art = doc(triangle(), std::slice::from_ref(&random), 72.0);
+    let b = crate::drawn_bounds(&art, &art.layers[0].children().unwrap()[0]).unwrap();
+    let taken = json!({
+        "scaleH": b.width() * 5.0,
+        "scaleV": b.height() * 5.0,
+        "moveH": b.center().x - 20.0,
+        "moveV": b.center().y - 20.0,
+    });
+    assert!(b.width() > 20.1 && b.height() > 20.1, "the shares scale the art: {b:?}");
+    let raster = ("rasterize", hard(json!({"background": "white", "addAround": 1})));
+    let moved = draw(&doc(triangle(), &[raster.clone(), random], 72.0), 5.0, 400);
+    let want = draw(&doc(triangle(), &[raster, ("distort.transform", taken.clone())], 72.0), 5.0, 400);
+    let off = moved.pixels.iter().zip(&want.pixels).filter(|(a, b)| a.abs_diff(**b) > 2).count();
+    assert_eq!(off, 0, "{taken}");
+}
+
 /// A Transform effect that scales the image to nothing leaves nothing to draw or measure.
 #[test]
 fn rasterize_then_nonuniform_scale_and_zero_scale_are_bounded() {
     let fx = [("rasterize", hard(json!({"background": "white"}))), ("distort.transform", json!({"scaleH": 0, "scaleV": 100}))];
     let d = doc(triangle(), &fx, 72.0);
     let r = draw(&d, 10.0, 400);
+    assert_eq!(r.pixels.len(), 400 * 400 * 4);
     assert!(r.pixels.chunks(4).all(|p| p[3] == 0));
     let n = d.layers[0].children().unwrap()[0].clone();
     assert_eq!(crate::drawn_bounds(&d, &n), None);

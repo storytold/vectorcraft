@@ -2,22 +2,25 @@ use super::actual_text::ActualGlyph;
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
     AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, MAX_NESTED, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE,
-    TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, max_objects,
+    TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, max_objects,
 };
 use super::reshaped;
 use super::state::{
-    Builder, Frame, FrameKind, GlyphRun, HeldStroke, Saved, bounds, gray_png, grouped, mean_scale, paints, round3, same_stroke, stroke_layer,
-    touches, type_stroke,
+    Builder, Frame, FrameKind, GlyphRun, HeldStroke, PatternReading, Saved, bounds, gray_png, grouped, mean_scale, opacity_in_range, paints, round3,
+    same_stroke, stroke_layer, touches, type_stroke,
 };
+use super::stretched::same_ctm;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, CacheKey, Color, Colors, Families, FillLayer, FillRule, FunctionBudget,
     FunctionPaint, HashMap, HashSet, ImageBlob, ImageObject, Knockout, Look, MaskSpec, MaskType, Native, Node, NodeId, NodeKind, OpacityMask, Paint,
     PathData, PathDrawMode, Pattern, PatternDef, Placement, Rect, Scan, Shape, SoftMask, StrokeProps, TextAs, TextLine, TextOverprint, TilingPattern,
-    Upright, Walked, clipped, contains, extend_clip, fold_stop_opacity, function_paint, gradient_shape, is_rectangle, luminance, mask_spec,
-    mesh_shading, shading_gradient,
+    Upright, Walked, clipped, contains, extend_clip, fold_stop_opacity, function_paint, gradient_shape, gray_backdrop, hides_backdrop, is_rectangle,
+    luminance, mask_spec, mesh_shading, shading_gradient,
 };
 use crate::import_fonts::program_facts;
-use crate::import_text::in_reading_order;
+use crate::import_text::{in_reading_order, outlines_glyph};
+use crate::import_transfer::{TRANSFER_NOTE, Transfer, blends};
+use vectorcraft_doc::stroke_geometry::stretched::{LINE_OUTLINE, shown_scale};
 use vectorcraft_text::FileFontInfo;
 
 /// The most lines of type kept for a text-showing operator's stroke pass ([`Builder::park_text`]):
@@ -73,7 +76,9 @@ impl<'p> Builder<'p> {
             page: Rect::ZERO,
             page_boxes: vec![],
             view: Rect::ZERO,
+            seen: Rect::ZERO,
             clips: vec![],
+            clip_pair: Default::default(),
             shared_pages: false,
             fits_art: false,
             glyphs: None,
@@ -83,8 +88,10 @@ impl<'p> Builder<'p> {
             parked: vec![],
             held: vec![],
             lost: None,
+            fill_pass: Default::default(),
             text_as,
             embedded_fonts: true,
+            strokes_in_range: true,
             actual: Default::default(),
             images: HashMap::new(),
             image_keys: HashMap::new(),
@@ -100,6 +107,7 @@ impl<'p> Builder<'p> {
             fonts: HashMap::new(),
             font_names: HashMap::new(),
             families: None,
+            installed_families: None,
             missing_fonts: vec![],
             file_glyphs: crate::import_fonts::FileFontGlyphs::default(),
             file_fonts: HashMap::new(),
@@ -111,6 +119,8 @@ impl<'p> Builder<'p> {
             mask: None,
             masked: vec![],
             masks: HashMap::new(),
+            mapped_images: Default::default(),
+            transfers_left: crate::import_transfer::MAX_READS,
             patterns: vec![],
             pattern_keys: HashMap::new(),
             function_paints: HashMap::new(),
@@ -128,6 +138,12 @@ impl<'p> Builder<'p> {
             white_images: false,
             last_fill: None,
             lines: HashMap::new(),
+            pages: Default::default(),
+            line_outlines: true,
+            outlined: 0,
+            enlarged: 1.0,
+            sized: false,
+            outlined_lines: HashMap::new(),
         }
     }
 
@@ -166,14 +182,15 @@ impl<'p> Builder<'p> {
         }
     }
 
-    /// The next page draws on `artboard`; `ai_boxes`: its boxes there when it is a page of a `.ai`.
-    /// Gives the area the interpreter is to draw. The art of a `.ai` past the artboard opens
-    /// (#646), so its area is wider: the interpreter leaves out a clip that covers all it draws,
-    /// and one just larger than the artboard still cuts that art (#14127).
-    pub(super) fn place_page(&mut self, artboard: Rect, ai_boxes: Option<[Rect; 4]>) -> Rect {
+    /// The next page draws on `artboard` and shows in its crop box `shown`; `ai_boxes`: its boxes
+    /// there when it is a page of a `.ai`. Gives the area the interpreter is to draw. The art of a
+    /// `.ai` past the artboard opens (#646), so its area is wider: the interpreter leaves out a clip
+    /// that covers all it draws, and one just larger than the artboard still cuts that art (#14127).
+    pub(super) fn place_page(&mut self, artboard: Rect, shown: Rect, ai_boxes: Option<[Rect; 4]>) -> Rect {
         self.page = artboard;
         self.clips.clear();
         self.view = if ai_boxes.is_some() { artboard.inflate(AI_VIEW, AI_VIEW) } else { artboard };
+        self.seen = self.view.union(shown);
         self.page_boxes = ai_boxes.map(Vec::from).unwrap_or_default();
         self.view
     }
@@ -190,6 +207,7 @@ impl<'p> Builder<'p> {
         self.parked.clear();
         self.held.clear();
         self.lost = None;
+        self.fill_pass.clear();
         self.mask = None;
         self.masked.clear();
         self.marked.clear();
@@ -438,6 +456,11 @@ impl<'p> Builder<'p> {
         clip
     }
 
+    /// How many objects the open frame holds.
+    pub(super) fn frame_len(&self) -> usize {
+        self.stack.last().map_or(0, |f| f.children.len())
+    }
+
     pub(super) fn pop_frame(&mut self) {
         if self.stack.len() <= 1 {
             return;
@@ -450,6 +473,14 @@ impl<'p> Builder<'p> {
             FrameKind::Root => None,
             FrameKind::Skip => {
                 grouped(f.children, f.child_groups, rest).for_each(|(c, g)| self.emit_in(c, g));
+                None
+            }
+            FrameKind::Repeated(clip) => {
+                if f.children.is_empty() {
+                    let around = self.frame_len();
+                    self.clip_pair.ends_empty(&clip.0, clip.1, around);
+                }
+                grouped(f.children, f.child_groups, group).for_each(|(c, g)| self.emit(c, g));
                 None
             }
             FrameKind::Covering(clip) => {
@@ -550,7 +581,7 @@ impl<'p> Builder<'p> {
     /// several layers, and each keeps its art.
     fn pop_covering(&mut self, path: &BezPath, rule: FillRule, mut children: Vec<Arc<Node>>, groups: Vec<Option<usize>>) {
         // The elements of a knockout group knock each other out, so each stays one element.
-        let frame = self.stack.iter().rev().find(|f| !matches!(f.kind, FrameKind::Covering(_) | FrameKind::Skip));
+        let frame = self.stack.iter().rev().find(|f| !matches!(f.kind, FrameKind::Covering(_) | FrameKind::Repeated(_) | FrameKind::Skip));
         let apart = frame.is_some_and(|f| matches!(f.kind, FrameKind::Group { knockout: true, .. }));
         let on_page = self.nested == 0 && frame.is_some_and(|f| matches!(f.kind, FrameKind::Root));
         if self.nested > 0 {
@@ -562,7 +593,8 @@ impl<'p> Builder<'p> {
         // their stroke, so they stay together.
         let of_type = |n: &Arc<Node>| {
             let items = &n.appearance.items;
-            matches!(n.kind, NodeKind::Text(_)) || (!items.is_empty() && items.iter().all(|i| matches!(i, AppearanceItem::Stroke(_))))
+            let stroked = !items.is_empty() && items.iter().all(|i| matches!(i, AppearanceItem::Stroke(_)));
+            matches!(n.kind, NodeKind::Text(_)) || stroked || self.outlined_lines.contains_key(&n.id)
         };
         let joins = |a: usize, b: usize| groups.get(a) == groups.get(b) && [a, b].iter().all(|i| children.get(*i).is_some_and(of_type));
         for i in 1..cut.len() {
@@ -587,7 +619,7 @@ impl<'p> Builder<'p> {
                 // Another artboard's art ([`Self::shared_pages`]): in the clip group it would stay.
                 // A group the file draws stays whole.
                 run.retain(|n| self.reach(n).is_none_or(|b| touches(b, self.page)));
-                if run.is_empty() {
+                if self.only_unpainted_lines(&run) {
                     continue;
                 }
             }
@@ -647,22 +679,20 @@ impl<'p> Builder<'p> {
         if run.path.elements().is_empty() {
             return;
         }
-        let mut ap = Appearance::default();
-        match &run.stroke {
+        let mut n = match &run.stroke {
             None => {
                 let mut f = FillLayer::new(run.paint);
                 (f.opacity, f.overprint) = (run.opacity, run.overprint);
-                ap.items.push(AppearanceItem::Fill(f));
+                let ap = Appearance { items: vec![AppearanceItem::Fill(f)], ..Default::default() };
+                Node::path(self.id(), PathData::from_bezpath(&run.path), ap)
             }
             Some(p) => {
-                let mut st = stroke_layer(run.paint, run.opacity, p, run.scale);
-                st.overprint = run.overprint;
-                ap.items.push(AppearanceItem::Stroke(st));
+                let Some(n) = self.line_node(&run.path, run.ctm, p, (run.paint, run.opacity, run.overprint)) else { return };
+                n
             }
-        }
-        let id = self.id();
-        let mut n = Node::path(id, PathData::from_bezpath(&run.path), ap);
-        n.name = Some(TEXT_OUTLINES.into());
+        };
+        let of_line = n.name.as_deref() == Some(LINE_OUTLINE);
+        n.name = Some(if of_line { TEXT_LINE_OUTLINES } else { TEXT_OUTLINES }.into());
         self.push_node(n);
     }
 
@@ -674,6 +704,7 @@ impl<'p> Builder<'p> {
     pub(super) fn flush_text(&mut self) {
         self.finish_text();
         self.lost = None;
+        self.fill_pass.clear();
     }
 
     /// Finish the open line of type ([`Self::end_text`]) and the outlines it was kept as. Unlike
@@ -694,6 +725,9 @@ impl<'p> Builder<'p> {
     pub(super) fn end_text(&mut self) -> bool {
         self.settle_strokes();
         self.release_parked(usize::MAX);
+        // A path in a span, or its next glyph on another line, ends a line whose characters its
+        // glyphs may not have drawn yet: the file doesn't draw them here.
+        self.note_undrawn();
         let glyphs = std::mem::take(&mut self.text_glyphs);
         let Some(line) = self.text.take() else { return false };
         self.end_line(line, glyphs)
@@ -853,8 +887,10 @@ impl<'p> Builder<'p> {
     /// order they were filled: each stroke goes over the last glyph it may go over that is filled
     /// before the one the stroke after it goes over. So a `TJ` that draws a glyph twice at the
     /// same place strokes each where it filled it, and a glyph filled and stroked where one
-    /// filled before it stands strokes the one filled last (#8015, #8543).
+    /// filled before it stands strokes the one filled last (#8015, #8543). Glyphs of a span that
+    /// wait for its end are placed first ([`Self::place_span`]): something else is drawn after them.
     pub(super) fn settle_strokes(&mut self) {
+        self.place_span();
         self.settle(true);
     }
 
@@ -968,11 +1004,8 @@ impl<'p> Builder<'p> {
     /// it was kept as them ([`Self::end_text`]).
     fn end_line(&mut self, mut line: TextLine, glyphs: Vec<GlyphRun>) -> bool {
         let held = std::mem::take(&mut line.held);
-        // A line ending inside a span whose replacement names characters its glyphs haven't drawn
-        // (a path in the span, or its next glyph on another line, ends it) shows them though the
-        // file doesn't draw them here (#13142).
         let line_file_font = line.file_font;
-        let line_conflict = line.file_conflict || (line_file_font && self.actual.undrawn());
+        let line_conflict = line.file_conflict;
         let line_type3 = line.has_type3;
         let can_outline = !glyphs.is_empty() && !line_type3;
         // Type the file names itself (ActualText) is in reading order as it stands.
@@ -1043,7 +1076,7 @@ impl<'p> Builder<'p> {
                         && r.opacity == g.opacity
                         && r.overprint == g.overprint
                         && same_stroke(r.stroke.as_ref(), g.stroke.as_ref())
-                        && (r.scale - g.scale).abs() < 1e-9
+                        && same_ctm(r.ctm, g.ctm, g.stroke.is_some())
                 });
             match &mut self.glyphs {
                 Some(r) if same => r.path.extend(g.path.iter()),
@@ -1080,21 +1113,24 @@ impl<'p> Builder<'p> {
         }
         let (p, opacity) = self.paint(paint, true, walked);
         let Some(line) = &self.text else { return false };
-        let Some(ink) = line.ink.last() else { return false };
+        let (Some(ink), Some(area)) = (line.ink.last(), line.ink_areas.last()) else { return false };
         if line.held.len() + 1 != line.ink.len() || opacity < 0.999 || !line.last_fill().is_some_and(|f| *f == p) {
             return false;
         }
         let mut bp = path.clone();
         bp.apply_affine(transform);
-        let b = bp.bounding_box();
-        let tol = 0.01 * (ink.width() + ink.height()) + 0.01;
-        if ![(b.x0, ink.x0), (b.y0, ink.y0), (b.x1, ink.x1), (b.y1, ink.y1)].iter().all(|(a, c)| (a - c).abs() <= tol) {
+        if !outlines_glyph(&bp, *ink, area) {
             return false;
         }
-        let mut st = stroke_layer(p, opacity, props, mean_scale(transform));
         // Every painted path takes its turn in the scan's overprint list, a held one too.
-        st.overprint = self.path_overprint();
-        let n = Node::path(self.id(), PathData::from_bezpath(&bp), Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() });
+        let overprint = self.path_overprint();
+        // Its line may paint nothing (a gap of its dashes), but the type is stroked all the same.
+        let n = self.line_node(&bp, transform, props, (p.clone(), opacity, overprint)).unwrap_or_else(|| {
+            let mean = mean_scale(transform);
+            let mut st = stroke_layer(p, opacity, props, (mean, mean), self.strokes_in_range);
+            st.overprint = overprint;
+            self.unpainted_line(bp, st)
+        });
         if let Some(line) = &mut self.text {
             line.held.push(n);
         }
@@ -1116,13 +1152,14 @@ impl<'p> Builder<'p> {
                 Pattern::Shading(sp) => {
                     // The ink names outlive the walk's borrow of `self`.
                     let inks = inks.map(<[String]>::to_vec);
+                    let opacity = opacity_in_range(sp.opacity);
                     match self.function_shading(sp, inks.as_deref()) {
-                        Some(paint) => (paint, sp.opacity),
+                        Some(paint) => (paint, opacity),
                         None => match shading_gradient(sp, &mut self.colors, inks.as_deref()) {
-                            Some((g, _)) => (Paint::Gradient(Box::new(g)), sp.opacity),
+                            Some((g, _)) => (Paint::Gradient(Box::new(g)), opacity),
                             None => {
                                 self.warn("shadings that can't be read as a gradient or gradient mesh (such as very large meshes) are imported as a flat grey");
-                                (Paint::solid(Color::rgb(0.5, 0.5, 0.5)), sp.opacity)
+                                (Paint::solid(Color::rgb(0.5, 0.5, 0.5)), opacity)
                             }
                         },
                     }
@@ -1132,7 +1169,7 @@ impl<'p> Builder<'p> {
                         self.warn("tiling patterns nested too deeply are imported as a flat grey");
                         Paint::solid(Color::rgb(0.5, 0.5, 0.5))
                     });
-                    (paint, t.opacity)
+                    (paint, opacity_in_range(t.opacity))
                 }
             },
         }
@@ -1159,6 +1196,7 @@ impl<'p> Builder<'p> {
             mask: self.mask.take(),
             page: std::mem::replace(&mut self.page, page),
             type3_run: outer_type3,
+            clip_pair: std::mem::take(&mut self.clip_pair),
         };
         let outer_scope = std::mem::replace(&mut self.image_scope, scope);
         self.nested += 1;
@@ -1166,30 +1204,52 @@ impl<'p> Builder<'p> {
         let art = self.close_frames();
         self.nested -= 1;
         self.image_scope = outer_scope;
-        (self.stack, self.root_groups, self.blend, self.mask, self.page, self.type3_run) =
-            (saved.stack, saved.root_groups, saved.blend, saved.mask, saved.page, saved.type3_run);
+        (self.stack, self.root_groups, self.blend, self.mask, self.page, self.type3_run, self.clip_pair) =
+            (saved.stack, saved.root_groups, saved.blend, saved.mask, saved.page, saved.type3_run, saved.clip_pair);
         Some(art)
     }
 
     /// What soft mask `m` does (read once per mask and placement).
     pub(super) fn soft_mask(&mut self, m: &SoftMask<'_>) -> Arc<MaskSpec> {
         let key = m.cache_key();
-        if let Some(s) = self.masks.get(&key) {
+        if let Some((s, size)) = self.masks.get(&key)
+            && size.is_none_or(|size| size == self.enlarged)
+        {
+            self.sized |= size.is_some();
             return s.clone();
         }
         let page = self.page;
+        let mut sized_around = false;
         let saved = std::mem::replace(&mut self.white_images, m.mask_type() == MaskType::Alpha);
         let scope = (m.mask_type() == MaskType::Luminosity).then(|| crate::import_scan::ImageScope::Mask(m.id()));
-        let art = self.nested(page, BlendMode::Normal, scope, |b| m.interpret(b));
+        let art = self.nested(page, BlendMode::Normal, scope, |b| {
+            // The lines drawn before the mask, finished by now, are none of its art.
+            sized_around = std::mem::take(&mut b.sized);
+            m.interpret(b);
+        });
         self.white_images = saved;
+        let mut transfer = None;
         let spec = match art {
-            Some(art) => {
-                let [r, g, b, _] = m.background_color().to_rgba().components();
-                let backdrop = luminance(&Color::rgb(r, g, b));
+            Some(mut art) => {
+                let backdrop = luminance(&crate::import_color::backdrop_color(&m.background_color()));
+                let gray = gray_backdrop(m);
+                // Its ink counts as painted, as in the check that adopts the profile alone.
+                self.colors.icc_cmyk |= gray.is_some() && crate::import_color::paints_icc_cmyk(&m.background_color());
+                if let Some(color) = gray.filter(|_| !hides_backdrop(&art, self.seen)) {
+                    // Blending in the mask's art doesn't reach its backdrop.
+                    if Node::children_blend(&art, &mut |n| n.blends_through()) {
+                        let mut g = Node::group(self.id(), art);
+                        g.isolate = true;
+                        art = vec![Arc::new(g)];
+                    }
+                    let fill = Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(color)))], ..Default::default() };
+                    art.insert(0, Arc::new(Node::path(self.id(), PathData::from_bezpath(&self.seen.to_path(0.1)), fill)));
+                }
                 let inverted = m.transfer_function().is_some_and(|tf| {
-                    let mut ends = [0, 255];
-                    tf.apply_to(&mut ends);
-                    ends[0] > ends[1]
+                    let read = Transfer::read(&mut self.transfers_left, |values| tf.apply_to(values));
+                    let inverts = read.inverts();
+                    transfer = Some(read);
+                    inverts
                 });
                 let id = self.id();
                 mask_spec(art, m.mask_type() == MaskType::Alpha, backdrop, inverted, page, |all| Node::group(id, all))
@@ -1199,9 +1259,54 @@ impl<'p> Builder<'p> {
                 MaskSpec::Opacity(1.0)
             }
         };
-        let spec = Arc::new(spec);
-        self.masks.insert(key, spec.clone());
+        let spec = Arc::new(match transfer {
+            Some(t) => self.transferred(t, spec),
+            None => spec,
+        });
+        let size = self.sized.then_some(self.enlarged);
+        self.sized |= sized_around;
+        self.masks.insert(key, (spec.clone(), size));
         spec
+    }
+
+    /// What a soft mask that acts as `spec` does with its transfer function `t`: changes the colors
+    /// of the mask's art and what is outside the art. `spec` inverts the mask for one that inverts.
+    fn transferred(&mut self, mut t: Transfer, spec: MaskSpec) -> MaskSpec {
+        if t.is_rough() {
+            self.warn(TRANSFER_NOTE);
+        }
+        if let Some(opacity) = t.constant() {
+            return MaskSpec::Opacity(opacity);
+        }
+        let mut m = match spec {
+            MaskSpec::Opacity(a) => return MaskSpec::Opacity(t.at(a)),
+            MaskSpec::Mask(m) => m,
+        };
+        if t.inverts() || t.is_identity() {
+            return MaskSpec::Mask(m);
+        }
+        if blends(&m.art) {
+            self.warn(TRANSFER_NOTE);
+            m.invert ^= t.at(0.0) > t.at(1.0);
+            return MaskSpec::Mask(m);
+        }
+        if std::mem::take(&mut m.invert) {
+            t = t.of_inverted();
+        }
+        if !t.apply(&mut m, &mut self.images, &mut self.mapped_images) {
+            self.warn(TRANSFER_NOTE);
+        }
+        let outside = t.at(if m.clip { 0.0 } else { 1.0 });
+        m.clip = outside < 0.5;
+        // Clip is black or white, within an 8-bit level: a gray outside the art is a rectangle.
+        if (0.005..=0.995).contains(&outside) {
+            let fill =
+                Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::gray(1.0 - outside))))], ..Default::default() };
+            let area = PathData::from_bezpath(&self.view.union(self.page).to_path(0.1));
+            let children = vec![Arc::new(Node::path(self.id(), area, fill)), m.art];
+            m.art = Arc::new(Node::group(self.id(), children));
+        }
+        MaskSpec::Mask(m)
     }
 
     /// Function-based shading `sp` (painting with `inks`) as a paint, read the first time it is
@@ -1233,37 +1338,49 @@ impl<'p> Builder<'p> {
         let key = (t.cache_key(), stroke);
         let tile = Rect::from_origin_size(t.bbox.origin(), (t.x_step.abs().max(1e-3) as f64, t.y_step.abs().max(1e-3) as f64));
         let xf = t.matrix * Affine::translate(tile.origin().to_vec2());
+        let enlarged = self.enlarged;
+        let shown = shown_scale(enlarged, t.matrix);
         // An uncoloured pattern draws in the current colour: read it again unless it always
-        // drew the same.
-        if let Some((n, seen)) = self.pattern_keys.get(&key)
-            && *n >= PATTERN_REUSE
-            && let [(_, name)] = seen.as_slice()
+        // drew the same at this size.
+        let mut seen = self.pattern_keys.get(&key).into_iter().flatten().filter(|r| r.fits(shown));
+        if let (Some(made), None) = (seen.next(), seen.next())
+            && made.times >= PATTERN_REUSE
         {
-            return Some(Paint::Pattern { pattern: name.clone(), xf });
+            self.sized |= made.size.is_some();
+            return Some(Paint::Pattern { pattern: made.name.clone(), xf });
         }
         // A swatch is shared with uses outside an alpha mask, and pattern paints keep their
         // colours there: its images are read as they are.
         let white = std::mem::take(&mut self.white_images);
+        let mut sized_around = false;
         let scope = crate::import_scan::ImageScope::Pattern(t.cache_key());
+        let seen = std::mem::replace(&mut self.seen, t.bbox);
         let art = self.nested(Rect::ZERO, BlendMode::Normal, Some(scope), |b| {
+            // What was drawn before the pattern is finished by now, for its own size.
+            b.enlarged = shown;
+            sized_around = std::mem::take(&mut b.sized);
             // A cell whose content can't be decoded is empty.
             let _ = t.interpret(b, Affine::IDENTITY, stroke);
         });
+        self.seen = seen;
         self.white_images = white;
+        self.enlarged = enlarged;
+        let size = self.sized.then_some(shown);
+        self.sized |= sized_around;
         let art = art?;
         let sig = paints(&art);
-        let entry = self.pattern_keys.entry(key).or_default();
-        entry.0 += 1;
-        let name = match entry.1.iter().find(|(s, _)| *s == sig) {
-            Some((_, name)) => name.clone(),
+        let readings = self.pattern_keys.entry(key).or_default();
+        let name = match readings.iter_mut().find(|r| r.paints == sig && r.fits(shown)) {
+            Some(made) => {
+                made.times = made.times.saturating_add(1);
+                made.name.clone()
+            }
             None => {
                 let name = self.colors.take_pattern_name(self.patterns.len() + 1);
                 let mut def = PatternDef::new(&name, art);
                 def.tile = tile;
                 self.patterns.push(def);
-                if let Some(e) = self.pattern_keys.get_mut(&key) {
-                    e.1.push((sig, name.clone()));
-                }
+                readings.push(PatternReading { paints: sig, name: name.clone(), size, times: 1 });
                 name
             }
         };
@@ -1603,11 +1720,17 @@ impl<'p> Builder<'p> {
         let name = self.fonts.get(&key).map(|f| f.name.clone()).or_else(|| data.as_ref().and_then(|d| d.postscript_name.clone()));
         let (weight, italic) = data.as_ref().map_or((None, false), |d| (d.weight, d.is_italic));
         let ps = name.as_deref().map(|n| crate::import_scan::without_subset_tag(n).to_string());
-        let installed = ps.as_deref().and_then(|ps| vectorcraft_text::FontDb::global().find_postscript(ps));
+        let embedded = self.fonts.get(&key).map_or_else(|| data.as_ref().is_none_or(|d| d.embedded), |f| f.embedded);
+        let db = vectorcraft_text::FontDb::global();
+        let installed = ps.as_deref().and_then(|ps| db.find_postscript(ps)).filter(|face| !embedded || !db.is_document_face(face.id()));
         let n = match (installed, name) {
             (Some(face), _) => FontInfo { family: face.family.clone(), style: face.style.clone(), face: Some(face) },
             (None, Some(name)) => {
-                let families = self.families.get_or_insert_with(Families::available);
+                let families = if embedded {
+                    self.installed_families.get_or_insert_with(Families::installed)
+                } else {
+                    self.families.get_or_insert_with(Families::available)
+                };
                 let (family, style, found) = families.resolve(&name, weight, italic);
                 if !found && !family.is_empty() && !self.missing_fonts.contains(&family) {
                     self.missing_fonts.push(family.clone());
@@ -1624,18 +1747,18 @@ impl<'p> Builder<'p> {
     }
 
     /// Glyph `o` of the open line of type, placed by `m` and drawn with `drawn` (its paint, and its
-    /// stroke when it is stroked), as the outline it is kept as if the line is
-    /// ([`Self::end_text`]). Nothing for a glyph that shows nothing.
+    /// stroke, drawn under the matrix `ctm`, when it is stroked), as the outline it is kept as if
+    /// the line is ([`Self::end_text`]). Nothing for a glyph that shows nothing.
     pub(super) fn keep_glyph(
         &mut self,
         o: &craft::pdf::interpret::font::OutlineGlyph,
         m: Affine,
         drawn: Option<(Paint, Option<StrokeProps>)>,
         opacity: f32,
-        scale: f64,
+        ctm: Affine,
         overprint: bool,
     ) {
-        if let Some(g) = glyph_run(o, m, drawn, opacity, scale, overprint) {
+        if let Some(g) = glyph_run(o, m, drawn, opacity, ctm, overprint) {
             self.text_glyphs.push(g);
         }
     }
@@ -1649,16 +1772,17 @@ impl<'p> Builder<'p> {
             Some((tag, rest)) if tag.len() == 6 && tag.chars().all(|c| c.is_ascii_uppercase()) => rest.to_string(),
             _ => n.to_string(),
         });
-        let installed = ps.as_deref().and_then(|ps| vectorcraft_text::FontDb::global().find_postscript(ps));
+        let db = vectorcraft_text::FontDb::global();
+        let installed = ps.as_deref().and_then(|ps| db.find_postscript(ps)).filter(|face| !db.is_document_face(face.id()));
         let n = match (installed, name) {
             (Some(face), _) => FontInfo { family: face.family.clone(), style: face.style.clone(), face: Some(face) },
             (None, Some(name)) => {
-                let families = self.families.get_or_insert_with(Families::available);
+                let families = self.installed_families.get_or_insert_with(Families::installed);
                 let (family, style, found) = families.resolve(&name, None, false);
                 if !found && !family.is_empty() && !self.missing_fonts.contains(&family) {
                     self.missing_fonts.push(family.clone());
                 }
-                let face = vectorcraft_text::FontDb::global().face(&family, &style);
+                let face = db.face(&family, &style).filter(|face| !db.is_document_face(face.id()));
                 FontInfo { family, style, face }
             }
             (None, None) => {
@@ -1676,7 +1800,7 @@ impl<'p> Builder<'p> {
         &mut self,
         t3: &craft::pdf::interpret::font::Type3Glyph<'_>,
         m: Affine,
-        scale: f64,
+        ctm: Affine,
         paint: Option<&craft::pdf::interpret::Paint<'_>>,
         stroke: Option<&StrokeProps>,
         overprint: bool,
@@ -1722,7 +1846,7 @@ impl<'p> Builder<'p> {
             }
             None => (None, 1.0),
         };
-        let stroke = stroke.zip(paint.clone()).map(|(p, paint)| type_stroke(paint, p, scale));
+        let stroke = stroke.zip(paint.clone()).map(|(p, paint)| type_stroke(paint, p, ctm));
         let look = Look {
             font: font_key,
             family: info.family,
@@ -1736,10 +1860,11 @@ impl<'p> Builder<'p> {
             stroke,
         };
         if authored {
-            return self.actual_type3_glyph(font_key, at, look, opacity, advance);
+            self.actual_type3_glyph(font_key, at, look, opacity, advance, text);
+            return true;
         }
         let text = visual_glyph_text(text);
-        let place = |line: &mut TextLine| line.push(&look, at, opacity, advance, &text);
+        let place = |line: &mut TextLine| !line.over_fill && line.push(&look, at, opacity, advance, &text);
         self.flush_glyphs();
         self.flush_type3();
         if let (Some(s), Some(line)) = (&look.stroke, &mut self.text)
@@ -1763,12 +1888,12 @@ impl<'p> Builder<'p> {
     /// Glyph `o` as type: added to the line being gathered (or starting one). `false`: it keeps
     /// its outline (no Unicode text, mirrored, not type mode, or in a span whose ActualText is
     /// empty). No `paint`: invisible text,
-    /// type with neither fill nor stroke.
+    /// type with neither fill nor stroke. It is placed by `m`, its `stroke` by `ctm` alone.
     pub(super) fn type_glyph(
         &mut self,
         o: &craft::pdf::interpret::font::OutlineGlyph,
         m: Affine,
-        scale: f64,
+        ctm: Affine,
         paint: Option<&craft::pdf::interpret::Paint<'_>>,
         stroke: Option<&StrokeProps>,
         overprint: bool,
@@ -1826,7 +1951,7 @@ impl<'p> Builder<'p> {
         let mut info = self.font_name(key, o);
         // A font the file doesn't carry is drawn with a stand-in: its glyphs can't tell which
         // style of the installed family it is, so the name decides.
-        let embedded = self.fonts.get(&key).is_none_or(|f| f.embedded);
+        let embedded = self.fonts.get(&key).map_or_else(|| o.font_data().is_none_or(|d| d.embedded), |f| f.embedded);
         if let Some(face) = &info.face
             && embedded
         {
@@ -1853,7 +1978,8 @@ impl<'p> Builder<'p> {
         // Kept per font once its face is decided (until then each glyph asks).
         let named = |f: &Option<Arc<vectorcraft_text::FontFace>>| {
             let f = f.as_ref()?;
-            let default = vectorcraft_text::FontDb::global().face(&f.family, &f.style)?;
+            let db = vectorcraft_text::FontDb::global();
+            let default = db.face(&f.family, &f.style).filter(|face| !embedded || !db.is_document_face(face.id()))?;
             (default.version != f.version).then(|| f.version.clone())
         };
         let version = match self.versions.get(&key) {
@@ -1870,7 +1996,7 @@ impl<'p> Builder<'p> {
         };
         // What the glyph is drawn with as an outline, should its line be kept so.
         let drawn = paint.clone().map(|p| (p, stroke.cloned()));
-        let stroke = stroke.zip(paint.clone()).map(|(p, paint)| type_stroke(paint, p, scale));
+        let stroke = stroke.zip(paint.clone()).map(|(p, paint)| type_stroke(paint, p, ctm));
         let look = Look {
             font: key,
             family: info.family,
@@ -1884,7 +2010,9 @@ impl<'p> Builder<'p> {
             stroke,
         };
         if authored {
-            return self.actual_glyph(o, m, at, look, opacity, ActualGlyph { own: &text, drawn, scale, overprint, upright });
+            let stroke = drawn.and_then(|(_, stroke)| stroke);
+            self.actual_glyph(o, m, at, look, opacity, ActualGlyph { own: text, stroke, ctm, overprint, upright });
+            return true;
         }
         let advance = width.map_or(at.size * 0.5, |w| w as f64 / 1000.0 * at.size * at.h_scale / 100.0);
         // A glyph set vertically is drawn from its origin, which the file puts the position
@@ -1903,12 +2031,18 @@ impl<'p> Builder<'p> {
             None => line.push(&look, at, opacity, advance, &text),
         };
         let stroking = look.fill.is_none() && look.stroke.is_some();
+        // A see-through stroke, or one over a see-through fill, goes on a line of such strokes
+        // alone: [`import_lines`] makes one object of it and the line filled below it.
+        let over_fill = stroking && self.fill_pass.stroke(key, at, opacity, &text);
+        if look.fill.is_some() {
+            self.fill_pass.fill(key, at, opacity, &text);
+        }
         // A stroke over a glyph filled before it, on the open line or one the same operator's
         // kerning finished: matched once its stroke pass ends.
         if let Some(s) = &look.stroke
             && stroking
         {
-            let glyph = glyph_run(o, m, drawn.clone(), opacity, scale, overprint);
+            let glyph = glyph_run(o, m, drawn.clone(), opacity, ctm, overprint);
             let h = HeldStroke { font: key, at, opacity, text: text.clone(), stroke: s.clone(), overprint, glyph, actual: false, first: (0, 0) };
             if self.hold_stroke(h) {
                 return true;
@@ -1922,16 +2056,17 @@ impl<'p> Builder<'p> {
         {
             // Kept as outlines like the glyphs filled only (below), upright ones too: a vertical
             // line with a glyph its kept font can't hold comes in as all its outlines.
-            self.keep_glyph(o, m, drawn, opacity, scale, overprint);
+            self.keep_glyph(o, m, drawn, opacity, ctm, overprint);
             return true;
         }
         // Stroked type of its own ends the stroke pass of the glyphs filled before it.
         if stroking {
             self.end_fills();
         }
-        if !self.text.as_mut().is_some_and(place) {
+        if !self.text.as_mut().is_some_and(|line| line.over_fill == over_fill && place(line)) {
             self.park_text(!stroking);
             let mut line = TextLine::new(at, opacity);
+            line.over_fill = over_fill;
             place(&mut line);
             self.text = Some(line);
         }
@@ -1956,12 +2091,12 @@ impl<'p> Builder<'p> {
         // Its ink: a stroke the file draws as outlines of the glyphs is told by it.
         let mut ink = outline;
         let painted = drawn.is_some();
-        self.keep_glyph(o, m, drawn, opacity, scale, overprint);
+        self.keep_glyph(o, m, drawn, opacity, ctm, overprint);
         if let Some(line) = &mut self.text
             && !ink.elements().is_empty()
         {
             ink.apply_affine(m);
-            line.ink.push(ink.bounding_box());
+            line.add_ink(&ink);
             line.has_painted_ink |= painted;
         }
         true
@@ -1977,10 +2112,12 @@ impl<'p> Builder<'p> {
         }
         // Not the interpreter's stand-in for a font the file doesn't carry.
         let carried = self.embedded_fonts && self.fonts.get(&key).is_some_and(|f| f.embedded) && o.font_data().is_none_or(|d| d.embedded);
-        let installed = self.font_names.get(&key).is_some_and(|i| i.face.is_some());
-        let available =
-            || vectorcraft_text::FontDb::global().resolve(&look.family, &look.style).is_some_and(|(_, m)| m == vectorcraft_text::FontMatch::Exact);
-        let font = (carried && !installed && !look.family.trim().is_empty() && !available()).then(|| {
+        let font = (carried && !look.family.trim().is_empty() && {
+            let db = vectorcraft_text::FontDb::global();
+            let installed = self.font_names.get(&key).is_some_and(|info| info.face.is_some());
+            !installed && !db.overrides_file_font(&look.family, &look.style)
+        })
+        .then(|| {
             let data = o.font_data();
             let (fs_type, metrics) = data.as_ref().map_or((None, None), |d| program_facts(d.data.as_ref().as_ref(), d.index));
             let name = self.fonts.get(&key).map(|f| f.name.clone()).or_else(|| data.and_then(|d| d.postscript_name)).unwrap_or_default();
@@ -2005,7 +2142,7 @@ pub(super) fn glyph_run(
     m: Affine,
     drawn: Option<(Paint, Option<StrokeProps>)>,
     opacity: f32,
-    scale: f64,
+    ctm: Affine,
     overprint: bool,
 ) -> Option<GlyphRun> {
     let (paint, stroke) = drawn?;
@@ -2014,7 +2151,7 @@ pub(super) fn glyph_run(
         return None;
     }
     path.apply_affine(m);
-    Some(GlyphRun { path, paint, opacity, stroke, scale, overprint })
+    Some(GlyphRun { path, paint, opacity, stroke, ctm, overprint })
 }
 
 /// The characters of one glyph in the order they are drawn: a PDF names a ligature's characters

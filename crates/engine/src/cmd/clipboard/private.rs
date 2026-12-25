@@ -178,7 +178,7 @@ impl Clipboard {
         {
             let own = d.composite_fonts.clone();
             let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&own);
-            crate::Session::refresh_text_bounds_keeping_wrap(&mut d);
+            crate::Session::refresh_text_bounds_keeping_wrap(&mut d, false);
         }
         d.type_measured.set(fonts);
         let symbol_options = side.symbol_options.into_iter().map(|name| (SymbolOptions::of(&d, &name), name)).map(|(o, n)| (n, o)).collect();
@@ -194,6 +194,7 @@ impl Clipboard {
             source_profiles: side.source_profiles,
             colors_converted: side.colors_converted,
             units: side.units,
+            dont_fill_open_paths: d.setup.dont_fill_open_paths,
             type_range: side.type_range.map(Arc::new),
             type_measured: d.type_measured.clone(),
             source_canvas: side.source_canvas,

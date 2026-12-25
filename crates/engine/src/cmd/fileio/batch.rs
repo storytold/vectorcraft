@@ -192,7 +192,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     // (paint defaults, drawing mode, clipboard, the copied Repeater geometry, the Repeater geometry
     // presets, the Untitled-N count, a begun undo group, the Concept to Vector jobs, the selected
     // gradient stop, midpoint and freeform point, its saved press selection, the Appearance panel's
-    // active row, the Caps Lock state and whether `view.capsLock` set it).
+    // active row, the Caps Lock state and whether `view.capsLock` set it, the snap to a marked size,
+    // whose mark is in the documents).
     // A drag or typing still in progress is a step of its own, as before Undo: the batch's steps
     // would otherwise run inside it and take its baseline as theirs (#1697).
     if s.active().is_some() && !s.previewing {
@@ -212,6 +213,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     );
     let (clipboard_copied, copies, repeater_geometry) = (s.clipboard_copied, s.copies, s.repeater_geometry_clipboard.clone());
     let repeater_presets = s.prefs.repeater_presets.clone();
+    let snap_to_size_reference = s.prefs.snap_to_size_reference;
     let repeater_last = s.repeater_last.clone();
     let gradient_marks = s.gradient_marks();
     let press_point = s.press_point;
@@ -224,13 +226,12 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     let active = s.active;
     // A font scan may reflow the Type selection into another frame. On error the old drawing
     // comes back, but the available fonts do not. Keep the original tool range for that rollback.
-    let font_selection = if cmds.iter().any(|step| matches!(step["command"].as_str(), Some("text.rescanFonts" | "text.addFontFiles")))
-        && super::super::font_reflow_selection(s).is_some()
-    {
-        Some((s.tool_id(), s.tool_options(), super::super::fonts::generation()))
-    } else {
-        None
-    };
+    let font_selection =
+        if cmds.iter().any(|step| step["command"].as_str().is_some_and(crate::refreshes_fonts)) && super::super::font_reflow_selection(s).is_some() {
+            Some((s.tool_id(), s.tool_options(), super::super::fonts::generation()))
+        } else {
+            None
+        };
     let style_trail = s.script_in_run.then(|| s.script_style_trail.clone());
     // A rollback puts back the swatch renames recorded before the batch, including any its steps pushed out of the record.
     let swatch_renames = s.swatch_renames.clone();
@@ -284,6 +285,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.draw_mode_picks, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
             (s.clipboard_copied, s.copies, s.repeater_geometry_clipboard) = (clipboard_copied, copies, repeater_geometry);
             s.prefs.repeater_presets = repeater_presets;
+            s.prefs.snap_to_size_reference = snap_to_size_reference;
             s.repeater_last = repeater_last;
             s.put_gradient_marks(gradient_marks);
             s.press_point = press_point;
@@ -476,18 +478,15 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
         s.explicit_undo_group.clone(),
     );
     let (clipboard_copied, copies, appearance_item) = (s.clipboard_copied, s.copies, s.active_appearance_item.clone());
+    let snap_to_size_reference = s.prefs.snap_to_size_reference;
     let repeater_last = s.repeater_last.clone();
     let (gradient_marks, press_point, caps_lock) = (s.gradient_marks(), s.press_point, (s.caps_lock, s.caps_lock_set));
     let (concept_jobs, swatch_renames, opens) = (s.concept_jobs_snapshot(), s.swatch_renames.clone(), s.plugin_events_mark());
-    let refreshes_fonts = parsed.iter().any(|(id, _)| matches!(*id, "text.rescanFonts" | "text.addFontFiles"))
+    let refreshes_fonts = parsed.iter().any(|(id, _)| crate::refreshes_fonts(id))
         || preview.as_ref().is_some_and(|(id, params)| {
-            matches!(*id, "text.rescanFonts" | "text.addFontFiles")
+            crate::refreshes_fonts(id)
                 || (*id == "command.batch"
-                    && params["commands"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|step| matches!(step["command"].as_str(), Some("text.rescanFonts" | "text.addFontFiles"))))
+                    && params["commands"].as_array().into_iter().flatten().any(|step| step["command"].as_str().is_some_and(crate::refreshes_fonts)))
         });
     let font_selection =
         refreshes_fonts.then(|| super::super::font_reflow_selection(s)).flatten().map(|range| (range, super::super::fonts::generation()));
@@ -510,10 +509,14 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
     });
     let (results, entry) = match r {
         Ok((results, preview, commands)) => {
+            if let (Some(before), Some(st)) = (active.and_then(|i| start.get(i)), s.active_mut()) {
+                st.document_fonts.clone_from(&before.document_fonts);
+                st.looked_for_document_fonts.clone_from(&before.looked_for_document_fonts);
+            }
             if let Some((range, generation)) = font_selection
                 && generation != super::super::fonts::generation()
             {
-                // The document was restored, but the available fonts survived the discard.
+                // The available fonts may have changed while the steps ran.
                 // Remap the restored range before the outer command's quiet font poll.
                 s.notify_text_tool("batch.rollBack");
                 if s.measure_type_in_fonts_now(true).0 {
@@ -549,6 +552,7 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
             s.sync_front_profiles();
             (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.draw_mode_picks, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
             (s.clipboard_copied, s.copies, s.active_appearance_item) = (clipboard_copied, copies, appearance_item);
+            s.prefs.snap_to_size_reference = snap_to_size_reference;
             s.repeater_last = repeater_last;
             s.put_gradient_marks(gradient_marks);
             s.press_point = press_point;

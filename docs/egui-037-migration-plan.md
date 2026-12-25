@@ -37,8 +37,9 @@ This subsection records the current code after PR #4135; §§2–5 below remain 
 - **Dock-width persistence:** `UiState::dock_width` is the app-owned preference. `panel_docking::main_width` clamps it into the default layout, `default_flags`/`Transaction::commit` writes a resized width back, `workspaces::Workspace` captures and applies it (test `saved_workspaces_restore_dock_width`), and `layout_migration` carries it across older preference files. No `PanelState` seeding is used for dock width.
 - **Tests:** `panel_docking/tests.rs` covers pointer/keyboard docking; `panel_docking/native_tests.rs` covers desktop OS windows (keyboard, drops, modal focus and `ui.docking` hit-rect filtering); `layout_migration/tests.rs` covers conversion of layouts saved before the canvas joined the shared dock; `dock.rs` retains two scroll-bar accessibility tests; `workspaces.rs` covers saved-width restore. These test surfaces are included in the combined-tree CI qualification recorded above; native GUI workflows remain a separate open gate.
 
-This plan is deliberately app-specific. The suite-wide dependency order and shared acceptance contract are in the
-local planning draft `craft-libs/docs/egui-037-suite-rollout.md` (not yet published at the time of writing); this
+This plan is deliberately app-specific. The suite-wide dependency order and shared acceptance contract are in
+[`craft-libs/docs/egui-037-suite-rollout.md`](https://github.com/storytold/craft-libs/blob/a0916808f7d78bed8c7b90cdf937176015454a7f/docs/egui-037-suite-rollout.md),
+which craft-libs published in PR 268 and removed from its `main` in PR 3536; the link opens the PR 268 copy. This
 document only records what VectorCraft must do, what it must prove and what remains unresolved. The shared
 lifecycle, capture-slot, performance and font-fixture contracts in that rollout and in
 `egui/docs/egui-037-migration-plan.md` apply here; this document does not weaken them.
@@ -107,10 +108,12 @@ publishing a mixed or reduced graph.
 | storytold egui 0.36.2 | `767b1cad294120689a514bb4bd68c077e46679b9` (`craft/0.36.2`) | Existing published fork for comparison |
 | aiongg winit candidate | `8b35388bd719e8cc86a95971ba0bc026c9a8f058` (`aiongg/winit craft/0.30.13-lang`) | **Research input only**, not a production pin; missing W15P and W27 lifecycle revisions |
 | Published storytold winit | `ffae5198770d7730e718043f035a772b7dbc3b1b` (`craft/0.30.13`) | Old coherent comparator |
-| craft-libs planning base (historical) | `3832c47ef68a0e6214f2c1e85f3526b6adcb686e` | Local shared-library tree used to prepare the port; it carries PR 199's egui 0.37 update. It is not the current pin. The current workspace uses published craft-libs `a0916808f7d78bed8c7b90cdf937176015454a7f`, which includes the CL-2F capture helper |
-| craft-libs PR 199 head | `b68de8c5f4f1c060904d211a7b1320aa0f7bce78` | **Stale tree; do not merge.** Reuse selected port hunks only (§3.7) |
+| craft-libs planning base (historical) | `3832c47ef68a0e6214f2c1e85f3526b6adcb686e` | Local shared-library tree used to prepare the port; it carries PR 199's egui 0.37 update. It is the squash merge of PR 199, not the current pin |
+| craft-libs revision of the migration (PR #4113, 2026-10-25) | `25da1314d443171b4adeaad2cd9454b273f35c6f` | The UI-crate pin that the migration merged with; it includes the CL-2F capture helper |
+| craft-libs revision of the shared docking (PR #4135, 2026-10-25) | `a0916808f7d78bed8c7b90cdf937176015454a7f` | Merge of craft-libs PR 268, a descendant of `25da131…`. The workspace has since moved to later craft-libs revisions; the root `Cargo.toml` has the current one |
+| craft-libs PR 199 head at planning time | `b68de8c5f4f1c060904d211a7b1320aa0f7bce78` | **Stale tree, superseded.** PR 199 merged on 2026-10-24 from the later head `d4b9d61db8b986aa7ed595a60267d49b6f39c6eb` (§3.7) |
 | craft-libs PR 199 API commit | `8614e4a04fae516fba16c22b31ff1008cb6be10b` | Historical source of the egui API-port hunks already contained in the `3832c47…` base |
-| craft-libs PR 199 README commit | `1764bca` | README/`scope_id` example hunk to review and apply separately |
+| craft-libs PR 199 README commit | `1764bca` | egui version line of `crates/ui/README.md`, also contained in the `3832c47…` base |
 | craft-libs audit merge | `audit/main-plus-199` (`ec8840af…` locally) | **Evidence of conflict resolution risk, not a source.** It drops security checks and lacks `craft-platform`; see §3.7 |
 | Adversarial plan review, revision 1 | `plan-reviews/vectorcraft-v1.md` | Reviewed document `70938f132709da9073910631e90364738e8df3dfc0d7b354920ba7910fc01fbe`; findings resolved in §8.1 |
 | Adversarial plan review, revision 2 | `plan-reviews/vectorcraft-v2.md` | Reviewed document `d8c6a7594015919751d2b83bbe0e44ee9fdb4696b4e5c90fb1f8ecbdf7335f83`; findings resolved in §8.2 |
@@ -145,11 +148,12 @@ Historical pre-migration VectorCraft lock identities (from `Cargo.lock` at the p
 `rust-version = "1.95"` and `edition = "2024"` are already the egui 0.37 MSRV/edition, so no toolchain change is
 implied. Do not treat a compile time as UI performance evidence.
 
-No final `storytold/egui`, `storytold/winit` or final craft-libs SHA is asserted here. Those revisions are created
-by the fork and library stages after their own reviews, with exact full SHAs, tree hashes and clean-fetch evidence
-recorded at execution time. The candidate aiongg SHAs above are comparison inputs; they lack W15P and E21b/W27
-lifecycle work and must not become interim production pins. The two-commit main drift from `8906073…` to `4a7cba0…`
-is unrelated DXF work; it is a rebase gate, not a reason to change the pinned review checkout now.
+At planning time no final `storytold/egui`, `storytold/winit` or craft-libs revision existed. PR #4113 landed the
+migration on `storytold/egui` `6d518fc7…`, `storytold/winit` `a517b384…` and craft-libs `25da131…`; the root
+`Cargo.toml` and `Cargo.lock` have the current revisions. The candidate aiongg SHAs above are comparison inputs; they
+lack W15P and E21b/W27 lifecycle work and must not become interim production pins. The two-commit main drift from
+`8906073…` to `4a7cba0…` is unrelated DXF work; it is a rebase gate, not a reason to change the pinned review checkout
+now.
 
 ### 2.2 Workspace, manifests, patches and vendors
 
@@ -160,13 +164,15 @@ Root workspace (`Cargo.toml`):
 - Current workspace UI dependencies: `egui = "0.37"`, `egui_extras = { version = "0.37",
   default-features = false, features = ["svg"] }`, `eframe = { version = "0.37", default-features = false }`,
   `egui_kittest = "0.37"`.
-- Current `craft-ui`, `craft-window` and `craft-keymap` pins are published craft-libs rev `a0916808…`
-  (`craft-ui` with `serde` and target-gated `native-windows`; `craft-window` with `egui`); `craft-print`,
-  `craft-pdf` and `craft-docpath` use the same revision.
-- Root `[patch.crates-io]` maps the egui family (including `eframe` and `egui_kittest`) to `storytold/egui` rev
-  `6d518fc7…`, `winit` to `storytold/winit` rev `a517b384…`, and `hayro-*`/`krilla` to craft-libs rev
-  `a0916808…`. The hayro/krilla patches are unrelated to egui and must remain unless a separate comparison proves
-  replacement.
+- After PR #4135 (2026-10-25) the `craft-ui`, `craft-window` and `craft-keymap` pins were craft-libs rev `a0916808…`
+  (`craft-ui` with `serde` and target-gated `native-windows`; `craft-window` with `egui`), and `craft-print`,
+  `craft-pdf` and `craft-docpath` used the same revision. Since PR #8800 (2026-11-24) the workspace depends on
+  craft-libs' `craft` crate instead of `craft-ui`, `craft-window`, `craft-keymap` and `craft-print`. The `craft` entry in the root
+  `Cargo.toml` has the current revision.
+- Root `[patch.crates-io]` maps the egui family (including `eframe` and `egui_kittest`) to `storytold/egui`, `winit`
+  to `storytold/winit`, and `hayro-*`/`krilla` to craft-libs. After PR #4135 those revisions were `6d518fc7…`,
+  `a517b384…` and `a0916808…`; the section itself has the current ones. The hayro/krilla patches are
+  unrelated to egui and must remain unless a separate comparison proves replacement.
 - Nested workspaces: `crates/affinity/fuzz` (libfuzzer only; no egui) and `crates/plugins/example` (wasm plug-in
   example; no egui). `crates/plugins/example/Cargo.lock` is separate and must not acquire egui.
 - `crates/affinity/fuzz` has no lockfile in the checkout. Do not create one merely for this migration.
@@ -183,9 +189,10 @@ Manifests that participate in the egui graph (the table records the plan-time de
 
 There is no `[patch]` in `crates/ui-egui`, apps, `xtask`, the fuzz workspace or the plug-in example. A dependency's
 `[patch]` section does not propagate into the root; the root `[patch.crates-io]` must carry every fork-source
-family crate and winit. The fork's own `Cargo.toml` patch of winit is **not** inherited by VectorCraft. The final
-app lock is created only after D1a (complete winit), D1b (complete egui P8) and L2 (final craft-libs/CL-2F),
-never against a candidate, an intermediate fork stage or a provisional craft-libs tree.
+family crate and winit. The fork's own `Cargo.toml` patch of winit is **not** inherited by VectorCraft. The plan
+required the final app lock to follow D1a (complete winit), D1b (complete egui P8) and L2 (final craft-libs/CL-2F),
+and never to resolve against a candidate, an intermediate fork stage or a provisional craft-libs tree. §3.7 names the
+craft-libs revisions that VectorCraft pinned.
 
 ### 2.3 Targets, binaries and entry points
 
@@ -452,14 +459,16 @@ Required design:
 
 ### 3.7 craft-libs PR 199 and #198
 
-PR 199 is a source of selected port hunks, not a mergeable branch or tree. Its head `b68de8c` is stale relative
-to the `3832c47…` base: it lacks current `craft-platform` and reverts security, settings, docking and printer fixes. The
-historical audit tree `ec8840a` is likewise unsafe. Never merge either tree:
+PR 199 was squash-merged into craft-libs `main` on 2026-10-24 as `3832c47…`, from its final head `d4b9d61…`. The
+earlier head `b68de8c`, reviewed for this plan, is stale relative to that merge: it lacks `craft-platform` and reverts
+security, settings, docking and printer fixes. The historical audit tree `ec8840a` is likewise unsafe. Never merge
+either of those two trees. The points below are the plan-time review:
 
 - Its API commit `8614e4a` changes workspace `egui` to 0.37, updates `craft-ui` dev dependencies to
   `egui_extras`/`egui_kittest` 0.37, maps `WidgetType` to `Role`, replaces `UiBuilder::id`/`Ui::id` with
   `scope_id`, and replaces `Id::new` with `Id::unique` in tests. That is the reusable shape.
-- The README/`scope_id` documentation change is `1764bca`; apply it separately after review.
+- The README change is `1764bca`: it updates the egui version that `crates/ui/README.md` states, and `3832c47…`
+  contains it.
 - The local `audit/main-plus-199` merge is based on an older tree and, as resolved there, **drops current security
   checks**:
   - `crates/ui/src/docking/model.rs`: `Action::MoveFloating` no longer checks that every member of the floating
@@ -468,14 +477,15 @@ historical audit tree `ec8840a` is likewise unsafe. Never merge either tree:
   - These checks are present in current craft-libs security work (for example #236, docking group move permission). Do not merge that tree.
 - Keep the egui-related `8614e4a`/`1764bca` shape already in the `3832c47…` base and the CL-2F capture helper
   (later published in `25da131…`), preserving the permission checks, `craft-platform`, settings, docking, printing
-  and tests. Record the new commit, its parent and the diff. Publish a new immutable final craft-libs revision only
-  after the shared tests and an adversarial review pass.
-  That final revision comes **after** the final reviewed storytold egui/winit revisions (which include E21b and
-  W15P), so no provisional craft-libs commit pretends to be final.
-- The final craft-libs revision also carries the CL-2F frozen capture-slot helper; VectorCraft's final app lock
-  depends on that revision, not on a provisional prototype.
+  and tests. The plan required the final craft-libs revision to follow the shared tests, an adversarial review and the
+  final reviewed storytold egui/winit revisions (which include E21b and W15P).
+- PR #4113 pinned the UI crates to `25da131…`, which carries the CL-2F frozen capture-slot helper. The craft-libs
+  workspace at that revision still took egui from `storytold/egui` `173cc737…`; VectorCraft's own patch section
+  selected `6d518fc7…`. craft-libs PR 268 merged `25da131…` into craft-libs `main` as `a0916808…` on 2026-10-25, whose
+  workspace uses `6d518fc7…` too, and PR #4135 moved VectorCraft's pins there.
 - `craft-window` has no source change for 0.37, but it must be consumed from a craft-libs revision whose workspace
-  `egui` is 0.37; otherwise its `egui = "0.36"` requirement cannot be satisfied by a 0.37 patch.
+  `egui` is 0.37, as in `25da131…` and its descendants; otherwise its `egui = "0.36"` requirement cannot
+  be satisfied by a 0.37 patch.
 - `craft-print`, `craft-pdf` and `craft-docpath` do not depend on egui; keep their current revisions unless a
   separate comparison justifies a bump. Do not churn unrelated pins.
 - #198 is a language-support proposal, not a merged dependency. VectorCraft has its own i18n catalog and no RTL UI
@@ -688,8 +698,8 @@ craft-window (final craft-libs rev) ── egui 0.37
   `accesskit_unix 0.24.0`, `accesskit_macos 0.27.1`, `accesskit_windows 0.35.1` and `accesskit_ios 0.2.1`; the
   workspace manifest's requirement strings are lower (`accesskit 0.25.0`, `accesskit_consumer 0.39.0`,
   `accesskit_winit 0.34.0`). At the pre-migration baseline VectorCraft locked `kittest 0.4.0`, `accesskit 0.24.1`,
-  `accesskit_winit 0.32.2`; the current pins are in the status block above. The gate checks resolved registry source,
-  compatible version and a single identity; it
+  `accesskit_winit 0.32.2`; the pins of 2026-10-25 are in the status block above, and
+  `Cargo.lock` has the current ones. The gate checks resolved registry source, compatible version and a single identity; it
   must **not** reject them for not being egui-git packages.
 - Keep version requirements at `0.37` in `[workspace.dependencies]`, and add root `[patch.crates-io]` entries for
   every fork-source crate used **and** `winit` to the final immutable revisions. This makes transitive
@@ -1300,9 +1310,10 @@ These are not “future work”; they block calling the migration done:
    `cargo fetch --locked`. No intermediate fork stage is a production pin; candidate aiongg revisions remain
    research inputs; no final SHA is invented in this plan.
 2. **Final craft-libs revision (resolved by the published pin).** The CL-1/CL-2F delta is published in
-   craft-libs `25da131…`; the current workspace pins `craft-ui`, `craft-window`, `craft-keymap` and
-   `craft-print` to descendant `a0916808…`, retaining that delta and upstream shared docking. The plan-time requirement was to finish that delta on the `3832c47…` base (which already
-   carries the selected `8614e4a`/`1764bca` changes), preserving `craft-platform`,
+   craft-libs `25da131…`, which PR #4113 pinned. PR #4135 moved `craft-ui`, `craft-window`, `craft-keymap` and
+   `craft-print` to its descendant `a0916808…`, which retains that delta and upstream shared docking. The root
+   `Cargo.toml` has the current pin. The plan-time requirement was to finish that delta on the `3832c47…` base (which
+   already carries the selected `8614e4a`/`1764bca` changes), preserving `craft-platform`,
    security/settings/docking/printing fixes, pin D1b and pass `craft-ui` visual regression. Do not merge PR199
    head `b68de8c` or audit tree `ec8840a` as trees. L1 (CL-1) and L2 (CL-2F) preceded V2; publication waited for
    the shared gates and the capture-helper adapter review.
@@ -1403,7 +1414,7 @@ Primary sources inspected (read-only):
 - `/home/codex/work/CraftApps/egui037-migration-20261022/craft-libs-implementation` at `3832c47…` (the historical
   local planning base; the CL-2F helper later landed in published craft-libs `25da131…`) and the historical PR
   199/audit branches
-- `craft-libs/docs/egui-037-suite-rollout.md` and `craft-libs/docs/egui-037-migration-plan.md`
+- `craft-libs/docs/egui-037-suite-rollout.md` and `craft-libs/docs/egui-037-migration-plan.md` (published at `a0916808…`)
 - `egui/docs/egui-037-migration-plan.md` (E21b, W15P, family pins, §10.6 font fixtures)
 - `/home/codex/work/ssd2/task-evidence/egui037-migration-20261022/` (upstream discussions, text-input research,
   lifecycle audit, IME-surrounding gap, remote bases)
@@ -1430,8 +1441,9 @@ Public upstream references (immutable where possible):
 - kittest strict names/glyphs: `https://github.com/emilk/egui/blob/841a328ba2dd8f6996beb7189ebb7fc00e668a2a/crates/egui_kittest/src/builder.rs`
 - upstream discussions collected in `/home/codex/work/ssd2/task-evidence/egui037-migration-20261022/upstream-discussions.json`
   (#8731, #8736, #8763/#8764, #8748, #8512, #8657, #8577)
-- suite rollout: local `craft-libs/docs/egui-037-suite-rollout.md` planning draft (link only after it lands)
-- craft-libs PR 199: `https://github.com/storytold/craft-libs/pull/199`; issue 198:
+- suite rollout: `https://github.com/storytold/craft-libs/blob/a0916808f7d78bed8c7b90cdf937176015454a7f/docs/egui-037-suite-rollout.md`
+  (removed from craft-libs `main` by PR 3536)
+- craft-libs PR 199 (merged 2026-10-24 as `3832c47…`): `https://github.com/storytold/craft-libs/pull/199`; issue 198:
   `https://github.com/storytold/craft-libs/issues/198`
 
 Fork provenance:
