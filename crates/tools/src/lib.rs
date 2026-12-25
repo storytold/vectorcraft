@@ -990,7 +990,6 @@ pub(crate) mod testutil {
             slices_locked: false,
             auto_add_delete: true,
             select_new_art: true,
-            scissors_cut_width_profile: false,
             select_width_edited_paths: false,
             width_start_arrow: false,
             selection_tolerance: 3.0,
