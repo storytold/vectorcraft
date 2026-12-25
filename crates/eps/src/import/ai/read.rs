@@ -1021,7 +1021,8 @@ struct Reader<'a> {
     /// are one clipping path ([`Self::group_linked_type`]).
     linked_clips: HashMap<NodeId, NodeId>,
     /// What the type and paths of the clipping paths made of a compound path with type paint, by the
-    /// id of the group that clips ([`Self::type_compound`]).
+    /// id of the group that clips ([`Self::type_compound`]). For a compound clipping path with type that
+    /// doesn't clip, the type and the path's fill.
     type_paints: HashMap<NodeId, containers::TypePaint>,
     /// The last part of each container in a compound path with type whose parts share an opacity mask
     /// ([`Self::takes_mask`]).

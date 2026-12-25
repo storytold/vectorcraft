@@ -9257,6 +9257,23 @@ fn legacy_type_used_as_a_mask_in_a_compound_path_past_the_limits_is_left_unclipp
     let (clip, rest) = clip_and_art(&a[0]);
     let [text, _] = rest else { panic!("the type and the square: {} objects", rest.len()) };
     assert_eq!((texts_in(clip).len(), run_paint(text).0.is_some()), (0, true));
+    // It paints in the file's order with the path's fill, and the transparency after the compound path is theirs too. In a
+    // group the compound path clips the clipping group around it.
+    let filled = rect(false).replace("W\nn\n", "W\nf\n");
+    let after = "0 0.5 0 0 0 Xy\n6 () XW\n0 1 0 0 0 Xy\n";
+    for (open, state, close, opacity) in [("*u\n", "", "*U\n", 1.0), ("*u\n", after, "*U\n", 0.5), ("u\n*u\n", "", "*U\nU\n", 1.0)] {
+        // Whether each object that the compound path clips is type, with its opacity. The fill under all the type is the
+        // compound path's own.
+        let (text, path, square_of) = ((true, opacity), (false, opacity), (false, 1.0));
+        for (parts, clipped) in [(format!("{painted}{filled}"), vec![text, path, square_of]), (format!("{filled}{painted}"), vec![text, square_of])] {
+            let doc = legacy_read(&format!("q\n{open}{parts}{close}{state}{square}Q\n")).doc;
+            let a = art(&doc);
+            let (clip, rest) = clip_and_art(&a[0]);
+            assert!(matches!(clip.kind, NodeKind::Compound { .. }), "{open}{state}: {:?}", clip.kind);
+            let kinds: Vec<_> = rest.iter().map(|n| (matches!(n.kind, NodeKind::Text(_)), n.opacity)).collect();
+            assert_eq!((kinds, clip.appearance.fill().is_some()), (clipped.clone(), clipped.len() == 2), "{open}{state}");
+        }
+    }
     let bar = rect(false).replace("W\nn\n", "f\n");
     for (parts, at) in [(format!("{painted}{bar}"), 0), (format!("{bar}{painted}"), 1)] {
         let doc = legacy_read(&format!("q\n*u\n{parts}*U\n{square}Q\n")).doc;
