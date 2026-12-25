@@ -258,10 +258,10 @@ fn a_marked_copy_adds_no_offset_and_no_paint() {
         let (base, group) = square_and_woven(s, true);
         let woven = node(s, group).children().unwrap()[0].id;
         run(s, "select.set", json!({"ids": [base.0, group.0]}));
-        run(s, "object.compoundShape.make", json!({}));
+        let shape = NodeId(run(s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap());
         run(s, "select.set", json!({"ids": [woven.0]}));
         run(s, "object.expand", json!({"fill": false, "stroke": false}));
-        let (_, clips, marked) = area_and_copies(&node(s, group));
+        let (_, clips, marked) = area_and_copies(&node(s, shape));
         assert_eq!((clips, marked), (1, 1));
         (base, group, woven)
     };

@@ -289,43 +289,52 @@ fn a_raised_member_under_trap_expands_to_a_plain_clip_group() {
     assert_eq!(diff, 0, "{diff} pixels differ");
 }
 
-/// Expand of an Intertwine in a group with a Trap effect, which stays, keeps the traps the canvas drew:
-/// the copy of the raised member adds none of its own.
-#[test]
-fn an_intertwine_expands_under_trap_with_the_same_traps() {
-    let mut s = session();
+/// A group with a Trap effect around an Intertwine of a yellow and a blue square, the yellow one raised:
+/// the ids of the Intertwine and the group.
+fn woven_under_trap(s: &mut Session) -> (u64, u64) {
     let squares = [(50, "#ffff00"), (70, "#0000ff")].map(|(at, color)| {
-        let id = run(&mut s, "shape.rectangle", json!({"x": at, "y": 50, "width": 40, "height": 40}))["id"].as_u64().unwrap();
-        run(&mut s, "paint.setFill", json!({ "color": color }));
-        run(&mut s, "paint.setStroke", json!({"none": true}));
+        let id = run(s, "shape.rectangle", json!({"x": at, "y": 50, "width": 40, "height": 40}))["id"].as_u64().unwrap();
+        run(s, "paint.setFill", json!({ "color": color }));
+        run(s, "paint.setStroke", json!({"none": true}));
         id
     });
-    run(&mut s, "select.set", json!({"ids": squares}));
-    let woven = run(&mut s, "object.intertwine.make", json!({}))["id"].as_u64().unwrap();
-    run(&mut s, "select.set", json!({"ids": [woven]}));
-    let group = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+    run(s, "select.set", json!({"ids": squares}));
+    let woven = run(s, "object.intertwine.make", json!({}))["id"].as_u64().unwrap();
+    run(s, "select.set", json!({"ids": [woven]}));
+    let group = run(s, "object.group", json!({}))["id"].as_u64().unwrap();
     {
         let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         let area = craft_geom::shapes::rectangle(Rect::new(70.0, 30.0, 90.0, 70.0));
         d.node_mut(NodeId(squares[0])).unwrap().extras_mut().intertwine = Some(Box::new(area));
     }
-    run(&mut s, "effect.apply", json!({"effect": "pathfinder.trap", "params": {}, "ids": [group]}));
+    run(s, "effect.apply", json!({"effect": "pathfinder.trap", "params": {}, "ids": [group]}));
+    (woven, group)
+}
+
+/// The live objects, clip groups and marked copies in the document.
+fn live_clips_and_marked(s: &Session) -> (usize, usize, usize) {
+    let (mut live, mut clips, mut marked) = (0, 0, 0);
+    for layer in &s.doc().unwrap().doc.layers {
+        layer.walk(&mut |c| {
+            live += usize::from(vectorcraft_doc::live::is_live(c));
+            clips += usize::from(c.clips());
+            marked += usize::from(c.extras().raised_copy);
+        });
+    }
+    (live, clips, marked)
+}
+
+/// Expand of an Intertwine in a group with a Trap effect, which stays, keeps the traps the canvas drew:
+/// the copy of the raised member adds none of its own.
+#[test]
+fn an_intertwine_expands_under_trap_with_the_same_traps() {
+    let mut s = session();
+    let (woven, group) = woven_under_trap(&mut s);
     let before = render(&s);
     run(&mut s, "select.set", json!({"ids": [woven]}));
     run(&mut s, "object.expand", json!({"fill": false, "stroke": false}));
     assert_eq!(node(&s, NodeId(group)).appearance.effects.len(), 1);
-    // The live objects, clip groups and marked copies in the document.
-    let counts = |s: &Session| {
-        let (mut live, mut clips, mut marked) = (0, 0, 0);
-        for layer in &s.doc().unwrap().doc.layers {
-            layer.walk(&mut |c| {
-                live += usize::from(vectorcraft_doc::live::is_live(c));
-                clips += usize::from(c.clips());
-                marked += usize::from(c.extras().raised_copy);
-            });
-        }
-        (live, clips, marked)
-    };
+    let counts = live_clips_and_marked;
     assert_eq!(counts(&s), (0, 1, 1));
     let diff = differing(&before, &render(&s), 64);
     assert_eq!(diff, 0, "{diff} pixels differ");
@@ -338,6 +347,26 @@ fn an_intertwine_expands_under_trap_with_the_same_traps() {
     assert_eq!(counts(&s), (0, 1, 0), "ungrouped");
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(counts(&s), (0, 1, 1), "undone");
+}
+
+/// Removing the Trap effect of a group while Global Edit is on removes it from the matching group, and
+/// the copies of raised members in both are then clip groups like any other.
+#[test]
+fn removing_trap_in_global_edit_clears_the_marks_in_every_member() {
+    let mut s = session();
+    let (woven, group) = woven_under_trap(&mut s);
+    run(&mut s, "select.set", json!({"ids": [woven]}));
+    run(&mut s, "object.expand", json!({"fill": false, "stroke": false}));
+    run(&mut s, "select.set", json!({"ids": [group]}));
+    let peer = run(&mut s, "edit.duplicate", json!({"dy": 80}))["ids"][0].as_u64().unwrap();
+    assert_eq!(live_clips_and_marked(&s), (0, 2, 2));
+    run(&mut s, "select.set", json!({"ids": [group]}));
+    assert_eq!(run(&mut s, "select.globalEdit", json!({}))["ids"], json!([group, peer]));
+    run(&mut s, "effect.remove", json!({"index": 0}));
+    assert!([group, peer].iter().all(|id| node(&s, NodeId(*id)).appearance.effects.is_empty()));
+    assert_eq!(live_clips_and_marked(&s), (0, 2, 0));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(live_clips_and_marked(&s), (0, 2, 2), "undone");
 }
 
 /// Each copy of a Transform effect draws the drop shadow listed before the effect under itself,
