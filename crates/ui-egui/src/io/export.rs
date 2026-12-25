@@ -918,19 +918,19 @@ fn write_mesh_export(
     }
     vectorcraft_engine::file_access::check_write(&folder)?;
     write_in_turn(app, export_label(&folder), move |app| {
-        std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
-        batch.write(
-            app,
-            asking,
-            Box::new(move |app| {
-                if let Some(settings) = settings {
-                    settings.remember(&mut app.session);
-                }
-                let reply = report_exported(app, reply, &folder, None, open_location)?;
-                step.journal(app);
-                Ok(reply)
-            }),
-        )
+        let failed = folder.clone();
+        let then = move |app: &mut VectorcraftApp| {
+            if let Some(settings) = settings {
+                settings.remember(&mut app.session);
+            }
+            let reply = report_exported(app, reply, &folder, None, open_location)?;
+            step.journal(app);
+            Ok(reply)
+        };
+        std::fs::create_dir_all(&failed)
+            .map_err(|error| error.to_string())
+            .and_then(|()| batch.write(app, asking, Box::new(then)))
+            .inspect_err(|e| report_write_error(app, true, &failed, e))
     })
 }
 

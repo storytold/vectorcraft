@@ -341,6 +341,36 @@ fn a_queued_mesh_export_keeps_the_picture_settings_changed_meanwhile() {
     assert_eq!(saved["formats"][0]["format"], "jpg", "{saved}");
 }
 
+/// An export of 3D assets alone that cannot be written after the save before it says so in a dialog, since its own has
+/// closed by then, and the document does not remember the folder.
+#[test]
+fn a_queued_mesh_export_that_fails_says_so_in_a_dialog() {
+    use crate::tests::background::{Gate, threaded};
+    let (mut app, _, [solid, _]) = solid_and_flat(false, "usda");
+    let dir = vectorcraft_testkit::TempDir::new("meshes-not-written");
+    // A file is where the folder's parent would be.
+    std::fs::write(dir.join("taken"), b"a file").unwrap();
+    let folder = dir.join("taken").join("out").to_string_lossy().replace('\\', "/");
+    let gate = Gate::default();
+    let writer = gate.clone();
+    app.services.write_shared = Some(std::sync::Arc::new(move |_, _| {
+        writer.wait();
+        Ok(())
+    }));
+    threaded(&mut app);
+    assert_eq!(app.run("file.save", json!({"path": "/docs/meshes.vectorcraft"})).unwrap()["background"], true);
+    let params = json!({"assets": [solid], "folder": folder, "openLocation": false});
+    let reply = crate::io::export::export_screen_meshes(&mut app, params).unwrap();
+    assert_eq!(reply, json!({"background": true, "queued": true}));
+    assert_eq!(crate::dialogs::confirm::open_message(&app), None);
+    gate.open();
+    crate::background::wait_all(&mut app);
+    let (message, _) = crate::dialogs::confirm::open_message(&app).expect("a dialog says the export failed");
+    assert_eq!(message, "Can't export “out”.");
+    let saved = app.run("document.exportSettings", json!({})).unwrap()["settings"].clone();
+    assert_ne!(saved["folder"], json!(folder), "{saved}");
+}
+
 /// Without assets the tab says where to collect them.
 #[test]
 fn the_assets_tab_says_when_it_has_nothing_to_list() {

@@ -344,15 +344,17 @@ impl WrittenStep {
     }
 
     /// Prepares a group of file writes, checking the recording's combined step and byte limits unless
-    /// the journal changed for one of them, which leaves out every step ([`Self::journal_together`]).
+    /// the journal changed for one of them or one was given a PDF password, which leaves out every
+    /// step ([`Self::journal_together`]).
     pub(crate) fn together<const N: usize>(
         app: &mut VectorcraftApp,
         commands: [(&str, Value); N],
         made_at: WriteSnapshot,
     ) -> Result<Vec<Self>, String> {
         let changed = commands.iter().any(|(id, params)| made_at.changed(app, id, params));
-        let steps =
-            commands.into_iter().map(|(id, params)| Self::prepare(app, id, params, Some(made_at), changed, false)).collect::<Result<Vec<_>, _>>()?;
+        let has_password = commands.iter().any(|(_, params)| remove_pdf_passwords(&mut params.clone()));
+        let step = |(id, params)| Ok(Self { has_password, ..Self::prepare(app, id, params, Some(made_at), changed || has_password, false)? });
+        let steps = commands.into_iter().map(step).collect::<Result<Vec<_>, String>>()?;
         let proposed: Vec<_> = steps.iter().filter(|step| step.will_record(app)).map(|step| (step.id.as_str(), &step.params)).collect();
         if !changed && !proposed.is_empty() {
             super::model::recording_room_for(app, &proposed)?;
@@ -370,7 +372,7 @@ impl WrittenStep {
     }
 
     /// Journals the steps of a validated group in order, or none when one of them is left out because
-    /// the journal changed.
+    /// the journal changed or for its PDF password.
     pub(crate) fn journal_together(app: &mut VectorcraftApp, steps: Vec<Self>) {
         let changed = steps.iter().any(|step| step.changed(app));
         for step in steps {
