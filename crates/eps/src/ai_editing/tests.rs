@@ -18397,6 +18397,33 @@ fn a_shadowed_image_written_again_with_its_mask_leaves_the_others_their_shadows(
     }
 }
 
+/// An image with a shadow keeps it when one with a Transform, above it, is written moved for the image
+/// in its opacity mask: the moved image has room for its mask, and no image is missing.
+#[test]
+fn a_transformed_image_written_again_with_its_mask_leaves_the_others_their_shadows() {
+    let copy = SPECKLED_WHOLE - 2;
+    let mut doc = Document::new(200.0, 200.0);
+    let mut below = speckled_photo(&mut doc);
+    below.appearance.effects = vec![drop_shadow()];
+    put(&mut doc, below);
+    let mut above = speckled_photo(&mut doc);
+    above.appearance.effects = vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))];
+    let art = speckled_photo(&mut doc);
+    put(&mut doc, with_mask(above, art));
+    for (limit, fits) in [(5 * copy, true), (5 * copy - 1, false)] {
+        let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(limit));
+        let (out, back) = (export_ai_editing(&doc, &opts()), read_back(&doc));
+        writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+        let warnings = out.unwrap().warnings;
+        assert!(!warnings.iter().any(|w| w == writer::EFFECTS || w == writer::IMAGE_DATA), "{limit}: {warnings:?}");
+        let [below, above] = back.layers[0].children().unwrap().as_slice() else { panic!("{limit}: {:#?}", lines(&back)) };
+        let effects = (below.appearance.effects.len(), above.appearance.effects.len());
+        assert_eq!(effects, (1, usize::from(fits)), "{limit}: {below:?} {above:?}");
+        assert_eq!(mask_art_in(above).map(|art| images_under(&art).len()), Some(1), "{limit}: {above:?}");
+        assert_eq!(images_under(above).len(), 1, "{limit}: {above:?}");
+    }
+}
+
 /// A shadowed image whose second copy would leave no room for an image above it, another copy of it
 /// or a different image, is written without its shadow, and the image above it isn't left out.
 #[test]
@@ -18743,6 +18770,57 @@ fn a_file_with_a_blur_drawn_in_another_order_opens_as_its_look() {
     assert!(shown(&out.program).contains("1 (Anon 1) XW"));
 }
 
+/// An image whose Transform's last copy adds nothing that shows, one in the same place or one made with
+/// Transform Objects off, is written as its drawn look, and a file that holds such an image opens as the
+/// look.
+#[test]
+fn an_image_whose_last_copy_does_not_show_is_its_drawn_look() {
+    use serde_json::json;
+    let make = |params: serde_json::Value| photo_doc(|d| warped_photo(d, vec![fx("distort.transform", params)]));
+    for (what, params, images) in [("in place", json!({"copies": 1}), 2), ("objects off", json!({"moveH": 20.0, "copies": 1, "objects": false}), 1)] {
+        let doc = make(params);
+        assert!(!program_shown(&doc).contains("1 (Anon"), "{what}");
+        let back = read_back(&doc);
+        let found = images_under(&back.layers[0]);
+        assert_eq!(found.len(), images, "{what}: {:#?}", lines(&back));
+        assert_eq!(found.iter().filter(|n| !n.appearance.effects.is_empty()).count(), 0, "{what}");
+    }
+    // The same Transform without a copy stays live, and the file with one copy in it doesn't.
+    let written = export_ai_editing(&make(json!({"moveH": 20.0, "objects": false})), &opts()).unwrap().program;
+    let from = "0 /Int (numCopies)";
+    let places: Vec<usize> = (0..written.len()).filter(|&at| written[at..].starts_with(from.as_bytes())).collect();
+    assert!(!places.is_empty(), "{}", shown(&written));
+    let mut copied = written.clone();
+    for at in places {
+        copied[at] = b'1';
+    }
+    for (file, live) in [(written, 1), (copied, 0)] {
+        let (back, _) = crate::ai_alone(&file).unwrap();
+        let found = images_under(&back.layers[0]);
+        assert_eq!(found.len(), 1, "{live}: {:#?}", lines(&back));
+        assert_eq!(found.iter().filter(|n| !n.appearance.effects.is_empty()).count(), live, "{live}: {:#?}", lines(&back));
+    }
+}
+
+/// An image whose Transform makes copies takes one of the reader's checks that it shares with
+/// envelopes, and none of those of other objects with copies: as many of those above it as one
+/// reading checks keep their links and open live, and so does the image.
+#[test]
+fn an_image_with_copies_leaves_other_objects_their_checks() {
+    let most = crate::import::MAX_COPY_CHECKS;
+    let mut doc = repeated_squares(most);
+    let layer = doc.layers[0].id;
+    let photo = warped_photo(&mut doc, vec![fx("distort.transform", serde_json::json!({"moveH": 90.0, "copies": 1}))]);
+    doc.insert(Some(layer), 0, photo).unwrap();
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::STYLE_LINKS), "{:?}", out.warnings);
+    assert_eq!(shown(&out.program).matches("(Repeated) XW").count(), most);
+    let (back, notes) = crate::ai_alone(&out.program).unwrap();
+    let art = back.layers[0].children().unwrap();
+    let live = |image: bool| art.iter().filter(|n| matches!(n.kind, NodeKind::Image(_)) == image && n.appearance.effects.len() == 1).count();
+    assert_eq!((live(true), live(false)), (1, most), "{notes:?}");
+}
+
 /// Transforms and Warps that the data has no form for on an image are applied to the art written: a
 /// random Transform, a Warp with a Transform, a Gaussian Blur before a Warp or before a Transform
 /// that scales more one way than the other, and a Warp with a shadow under an opacity mask. So is a
@@ -18849,6 +18927,28 @@ fn a_shadowed_image_leaves_room_for_the_paths_above_it() {
     }
 }
 
+/// Paths above an image with a Transform are not left out for the two more objects the live Transform
+/// takes: at an object limit that has no room for all of them, the image is written moved.
+#[test]
+fn a_transformed_image_leaves_room_for_the_paths_above_it() {
+    let mut doc = photo_doc(|d| warped_photo(d, vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))]));
+    for x in [10.0, 40.0] {
+        let n = square(&mut doc, Rect::new(x, 10.0, x + 20.0, 30.0), SKY);
+        put(&mut doc, n);
+    }
+    let all = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    for (fewer, styled) in [(0, true), (1, false), (2, false)] {
+        let out = export_within(&doc, &opts(), all - fewer).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{fewer} fewer: {:?}", out.warnings);
+        assert_eq!(shown(&out.program).contains("1 (Anon 1) XW"), styled, "{fewer} fewer");
+        let (back, _) = crate::ai_alone(&out.program).unwrap();
+        let [photo, a, b] = back.layers[0].children().unwrap().as_slice() else { panic!("{fewer} fewer: {:#?}", lines(&back)) };
+        assert_eq!(images_under(photo).len(), 1, "{fewer} fewer: {photo:?}");
+        assert_eq!(photo.appearance.effects.len(), usize::from(styled), "{fewer} fewer: {photo:?}");
+        assert!(matches!((&a.kind, &b.kind), (NodeKind::Path { .. }, NodeKind::Path { .. })), "{fewer} fewer: {a:?} {b:?}");
+    }
+}
+
 /// Nor are a symbol no instance uses, a pattern only the Swatches panel holds and a brush, which are
 /// written after the layers.
 #[test]
@@ -18920,6 +19020,85 @@ fn a_transformed_image_leaves_a_shadowed_image_its_shadow() {
             assert_eq!((kept("stylize.dropShadow"), kept("distort.transform")), (1, usize::from(fits)), "{what}");
         }
     }
+}
+
+/// Where the image in the opacity mask of a shadowed image goes past the limit on image data, a copy
+/// of an image written before or another one, an image with a Transform below it is written moved, and
+/// the shadow stays live.
+#[test]
+fn a_transformed_image_leaves_a_masked_shadowed_image_its_shadow() {
+    let copy = SPECKLED_WHOLE - 2;
+    for other in [false, true] {
+        let mut doc = Document::new(200.0, 200.0);
+        let mut below = speckled_photo(&mut doc);
+        below.appearance.effects = vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))];
+        put(&mut doc, below);
+        let mut above = speckled_photo(&mut doc);
+        above.appearance.effects = vec![drop_shadow()];
+        let art = if other {
+            image_node(&mut doc, ImageBlob::png(seeded_png(3, (64, 64))), (64, 64), Affine::new([2.0, 0.0, 0.0, 2.0, 20.0, 10.0]), None)
+        } else {
+            speckled_photo(&mut doc)
+        };
+        put(&mut doc, with_mask(above, art));
+        for (limit, fits) in [(5 * copy, true), (5 * copy - 1, false)] {
+            let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(limit));
+            let (out, back) = (export_ai_editing(&doc, &opts()), read_back(&doc));
+            writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+            let warnings = out.unwrap().warnings;
+            assert!(!warnings.iter().any(|w| w == writer::EFFECTS || w == writer::IMAGE_DATA), "{other} {limit}: {warnings:?}");
+            let [below, above] = back.layers[0].children().unwrap().as_slice() else { panic!("{other} {limit}: {:#?}", lines(&back)) };
+            let effects = (below.appearance.effects.len(), above.appearance.effects.len());
+            assert_eq!(effects, (usize::from(fits), 1), "{other} {limit}: {below:?} {above:?}");
+            assert_eq!(mask_art_in(above).map(|art| images_under(&art).len()), Some(1), "{other} {limit}: {above:?}");
+        }
+    }
+}
+
+/// Where the object limit has no room for a Transform and the shadow of another image, over or under
+/// the first one, the Transform is applied and the shadow stays live.
+#[test]
+fn a_transformed_image_at_the_object_limit_leaves_another_image_its_shadow() {
+    for shadow_first in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let moved = vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))];
+        let order = if shadow_first { [vec![drop_shadow()], moved] } else { [moved, vec![drop_shadow()]] };
+        for effects in order {
+            let photo = warped_photo(&mut doc, effects);
+            put(&mut doc, photo);
+        }
+        let all = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+        for (fewer, both) in [(0, true), (1, false), (2, false)] {
+            let what = format!("{shadow_first}, {fewer} fewer");
+            let out = export_within(&doc, &opts(), all - fewer).unwrap();
+            assert!(!out.warnings.iter().any(|w| w == writer::EFFECTS || w == writer::OBJECT_LIMIT), "{what}: {:?}", out.warnings);
+            let (back, _) = crate::ai_alone(&out.program).unwrap();
+            let art = back.layers[0].children().unwrap();
+            assert_eq!(art.len(), 2, "{what}: {:#?}", lines(&back));
+            let kept = |id: &str| art.iter().filter(|n| n.appearance.effects.iter().any(|e| e.id == id)).count();
+            assert_eq!((kept("stylize.dropShadow"), kept("distort.transform")), (1, usize::from(both)), "{what}");
+        }
+    }
+}
+
+/// An image whose Gaussian Blur comes with a shadow, which no style holds, takes no room from the
+/// Transform of an image below it: without room for both twice, the Transform stays live.
+#[test]
+fn a_transformed_image_stays_live_under_an_image_whose_effects_have_no_style() {
+    let mut doc = Document::new(200.0, 200.0);
+    let mut below = speckled_photo(&mut doc);
+    below.appearance.effects = vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))];
+    put(&mut doc, below);
+    let mut above = speckled_photo(&mut doc);
+    above.appearance.effects = vec![fx("blur.gaussian", serde_json::json!({"radius": 2.0})), drop_shadow()];
+    put(&mut doc, above);
+    let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(4 * (SPECKLED_WHOLE - 2) - 1));
+    let (out, back) = (export_ai_editing(&doc, &opts()), read_back(&doc));
+    writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+    let warnings = out.unwrap().warnings;
+    assert!(warnings.iter().any(|w| w == writer::EFFECTS), "{warnings:?}");
+    let kept: Vec<usize> = back.layers[0].children().unwrap().iter().map(|n| n.appearance.effects.len()).collect();
+    assert_eq!(kept, [1, 0], "{:#?}", lines(&back));
 }
 
 /// An image too large to be written twice loses its shadow, and a small image under it keeps its

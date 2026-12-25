@@ -21,7 +21,7 @@ use vectorcraft_doc::{
 };
 
 use super::copies::{MAX_TRIES, long_text};
-use super::{ImageEffects, Writer, Xy, blend_code, compound_path, hide, texts};
+use super::{ImageEffects, ImageRoom, Writer, Xy, blend_code, compound_path, hide, texts};
 use crate::ai_ops;
 use crate::ps;
 
@@ -1406,13 +1406,16 @@ impl Writer<'_> {
             if shaped_image(orig) {
                 return self.shape_check_left(n, orig, &shown);
             }
-            if self.image_effects == ImageEffects::None || !self.has_room(3) {
+            if self.image_effects == ImageEffects::None {
                 return false;
             }
             let Some(bytes) = self.style_image_bytes(orig, &shown) else { return false };
-            let (twice, limit) = (self.payload_bytes.saturating_add(bytes.saturating_mul(2)), super::images::max_image_data());
-            self.image_effects_short |= twice > limit && twice.saturating_sub(self.image_shape_bytes) <= limit;
-            return twice <= limit;
+            let twice = ImageRoom { objects: 3, bytes: bytes.saturating_mul(2) };
+            if self.has_room(twice.objects) && self.payload_bytes.saturating_add(twice.bytes) <= super::images::max_image_data() {
+                return true;
+            }
+            self.image_effects_short = self.image_effects_short || (self.room_without_shapes(twice) && self.style_holds(n, orig));
+            return false;
         }
         let map_changes = orig.appearance.effects.iter().any(warp_map_changes);
         if !warped_image(orig) || (self.checks_left > 0 && !map_changes) {
@@ -1427,6 +1430,19 @@ impl Writer<'_> {
         self.drawn_warps += usize::from(!map_changes);
         self.warn(if map_changes { EARLIER_WARPS } else { WARPED_IMAGES });
         false
+    }
+
+    /// Whether `orig`, a [`raster_effects_image`] (`n` as baking left it), has an art style that holds
+    /// its effects where it is written ([`Self::with_style`]). The style isn't kept.
+    fn style_holds(&mut self, n: &Node, orig: &Node) -> bool {
+        if self.in_graph && self.hidden == 0 {
+            return false;
+        }
+        let (known, next_anon, warned) = (self.styles.known.len(), self.styles.next_anon, self.warnings.len());
+        let held = self.object_style(n, orig).is_some();
+        self.styles.forget(known, next_anon);
+        self.warnings.truncate(warned);
+        held
     }
 
     /// [`Self::check_left`] for `orig`, a [`shaped_image`] of image object `shown`: one of the
@@ -1859,9 +1875,14 @@ impl Writer<'_> {
         self.block_end = usize::MAX;
         let _ = writeln!(self.body, "1 {} XW", ps::bytes(name.as_bytes()));
         if !cut && !(copied && past) {
-            self.image_shape_bytes += own_bytes * usize::from(shaped);
+            if shaped {
+                // Written as its drawn look, one that isn't a group has no group either.
+                let group = usize::from(!matches!(n.kind, NodeKind::Group { clip: false, .. }));
+                self.image_shapes = self.image_shapes.plus(ImageRoom { objects: own + group, bytes: own_bytes });
+            }
             return Styling::Written;
         }
+        let crowded = cut && raster_effects_image(orig) && self.room_without_shapes(self.missing_since(charges));
         let lines = self.body.split_off(start);
         // The warnings stay: definitions its mask's art wrote first are kept.
         self.give_back(charges, &lines);
@@ -1881,6 +1902,7 @@ impl Writer<'_> {
         if cut {
             // What has no room when it is written without its style is counted then.
             self.replaced_since(charges);
+            self.image_effects_short |= crowded;
             self.image_effects_back(orig, charges, image_left_out, shortfalls);
             return Styling::Cut;
         }
@@ -2419,22 +2441,23 @@ mod tests {
         assert_eq!(w.checks_left, 1);
     }
 
-    /// Art taken out gives back the image data counted for the images with Transforms in it, except
-    /// those in definitions.
+    /// Art taken out gives back the room counted for the images with Transforms in it, except those in
+    /// definitions.
     #[test]
-    fn art_taken_out_gives_back_the_data_of_its_images() {
+    fn art_taken_out_gives_back_the_room_of_its_images() {
         let doc = Document::new(200.0, 100.0);
-        for (defined, bytes) in [(false, 5), (true, 15)] {
+        let room = |objects: usize, bytes: usize| ImageRoom { objects, bytes };
+        for (defined, left) in [(false, room(2, 5)), (true, room(5, 15))] {
             let mut w = Writer::new(&doc, kurbo::Affine::IDENTITY, (0.0, 0.0));
-            w.image_shape_bytes = 5;
+            w.image_shapes = room(2, 5);
             let c = w.charges();
-            w.image_shape_bytes += 10;
+            w.image_shapes = room(5, 15);
             if defined {
                 w.keep_since(c);
             }
-            w.image_shape_bytes += 100;
+            w.image_shapes = room(9, 115);
             w.give_back(c, "");
-            assert_eq!(w.image_shape_bytes, bytes, "defined: {defined}");
+            assert_eq!(w.image_shapes, left, "defined: {defined}");
         }
     }
 }
