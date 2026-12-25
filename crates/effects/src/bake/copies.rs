@@ -13,9 +13,12 @@ use vectorcraft_doc::live::{is_drawn_live, own_anchors, replaces_instance, with_
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
-use super::{GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, NESTED_DROPPED, NESTED_NODES, REPEATER_LEFT, item_effects, needs_bake, needs_own_bake};
+use super::{
+    DROPPED_NODES, GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, NESTED_DROPPED, NESTED_NODES, PLACED_NODES, REPEATER_LEFT, item_effects, needs_bake,
+    needs_own_bake,
+};
 use crate::group::{has_plain_group_paint, paints};
-use crate::reshape::geometry_makes_copies;
+use crate::reshape::{geometry_makes_copies, is_drawn_image};
 
 /// Once the copies left out were made with this many times the anchors that may be kept, no more are
 /// tried until the document is baked again ([`bake_copies_again`]).
@@ -179,6 +182,8 @@ struct Spent {
     hidden_repeaters: usize,
     effects_lost: u64,
     nested: u64,
+    nested_dropped: u64,
+    placed: u64,
     dropped: u64,
 }
 
@@ -189,7 +194,9 @@ impl Spent {
             hidden_repeaters: HIDDEN_REPEATERS.get(),
             effects_lost: GROUP_EFFECTS_LOST.get(),
             nested: NESTED_NODES.get(),
-            dropped: NESTED_DROPPED.get(),
+            nested_dropped: NESTED_DROPPED.get(),
+            placed: PLACED_NODES.get(),
+            dropped: DROPPED_NODES.get(),
         }
     }
 
@@ -198,40 +205,53 @@ impl Spent {
         HIDDEN_REPEATERS.set(self.hidden_repeaters);
         GROUP_EFFECTS_LOST.set(self.effects_lost);
         NESTED_NODES.set(self.nested);
-        NESTED_DROPPED.set(self.dropped);
+        NESTED_DROPPED.set(self.nested_dropped);
+        PLACED_NODES.set(self.placed);
+        DROPPED_NODES.set(self.dropped);
     }
 }
 
 /// The anchors that `n`, art of `doc`, holds once a writer has evaluated the live objects left in it,
 /// such as those in its opacity masks: type in an envelope and a placed document hold none before. A
 /// gradient mesh stays one. Each fill and stroke that a group such as a blend's step has of its own
-/// ([`has_plain_group_paint`]) counts as many again as the group's members hold: a writer makes art in
-/// the shape of the members of it. The copies that those live objects make are left out, as the writer
+/// ([`has_plain_group_paint`]) counts as many again as the shapes it paints hold: a writer makes art in
+/// the shape of the group's members of it ([`crate::group::member_shapes`]). Opacity masks, the paint
+/// that groups among the members have of their own and what a clip group shows inside its clipping path
+/// are not part of those shapes. The copies that those live objects make are left out, as the writer
 /// counts them when it evaluates the objects, and so is the art in place of the symbol instances with
 /// the ids `instances`. Art that holds more than `most` isn't counted further.
 pub fn written_anchors(doc: &Document, n: &Node, instances: &HashSet<NodeId>, most: usize) -> usize {
-    fn add(doc: &Document, n: &Node, instances: &HashSet<NodeId>, most: usize, total: &mut usize) {
+    /// Adds the anchors of `n` to `total`. The anchors of the shape that a group around `n` paints of
+    /// it are given back.
+    fn add(doc: &Document, n: &Node, instances: &HashSet<NodeId>, most: usize, total: &mut usize) -> usize {
         if *total > most {
-            return;
+            return 0;
         }
         if let Some(m) = n.extras().mask.as_deref() {
             add(doc, &m.art, instances, most, total);
         }
         if replaces_instance(n, instances) {
-            return;
+            return 0;
         }
         let live = is_drawn_live(n) && !matches!(n.kind, NodeKind::Mesh(_));
         let evaluated = live.then(|| without_copies(|| crate::live::expand_live_deep(Some(doc), n)));
         let art = evaluated.as_ref().unwrap_or(n);
-        *total = total.saturating_add(own_anchors(art));
-        let before = *total;
-        for c in art.children().into_iter().flatten() {
-            add(doc, c, instances, most, total);
+        let own = own_anchors(art);
+        *total = total.saturating_add(own);
+        let (mut shape, clips) = (own, art.clips());
+        for (i, c) in art.children().into_iter().flatten().enumerate() {
+            let member = add(doc, c, instances, most, total);
+            // A clip group's shape is that of its clipping path, its first member.
+            if !clips || i == 0 {
+                shape = shape.saturating_add(member);
+            }
         }
         if has_plain_group_paint(art) {
             let rows = art.appearance.items.iter().filter(|i| paints(i)).count();
-            *total = total.saturating_add(rows.saturating_mul(*total - before));
+            *total = total.saturating_add(rows.saturating_mul(shape));
         }
+        let unpainted = !n.visible || n.is_guide() || n.extras().drawn_instance || is_drawn_image(n);
+        if unpainted { 0 } else { shape }
     }
     let mut total = 0;
     add(doc, n, instances, most, &mut total);

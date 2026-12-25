@@ -3873,6 +3873,65 @@ fn a_groups_own_paint_counts_towards_the_anchors_written() {
     assert_eq!(written(&group), 16);
 }
 
+/// A group's own fill paints the shapes of its members alone. A mask on a member, the fill of a group
+/// among the members, the art that a clip group cuts and a hidden member count once.
+#[test]
+fn a_groups_own_paint_counts_only_the_shapes_it_paints() {
+    let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default_art());
+    let filled = |id, members: Vec<Node>| {
+        let mut group = Node::group(NodeId(id), members.into_iter().map(Arc::new).collect());
+        group.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+        group
+    };
+    let clip = Node::new(NodeId(80), NodeKind::Group { children: vec![Arc::new(square(81)), Arc::new(square(82))], clip: true });
+    let hidden = Node { visible: false, ..square(83) };
+    // GUARDS: each fill counted everything among the members again.
+    for (what, member, want) in [
+        ("a mask", masked_square(71, square(72), false), 4 + 4 + 4),
+        ("a filled group", filled(73, vec![square(74)]), 4 + 4 + 4),
+        ("a clip group", clip, 4 + 4 + 4),
+        ("a hidden square", hidden, 4),
+    ] {
+        let group = filled(70, vec![member]);
+        assert_eq!(crate::written_anchors(&doc_with(group.clone()), &group, &HashSet::new(), usize::MAX), want, "{what}");
+    }
+}
+
+/// An object baked both with and without its copies takes the room for the symbols placed in its mask
+/// once, for the form that is kept.
+#[test]
+fn symbols_placed_in_a_discarded_form_take_no_room() {
+    let copied = |id: u64| {
+        let mut n = masked_square(id, instance(id + 1, "Mark", craft_geom::Affine::IDENTITY), false);
+        n.appearance.effects.push(fx("distort.transform", json!({"moveH": 20.0, "copies": 3})));
+        n
+    };
+    let mut d = doc_with(copied(900));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, copied(910)).unwrap();
+    let mut art = Node::path(NodeId(920), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    art.appearance.effects.push(fx("distort.transform", json!({"moveV": 5.0})));
+    add_symbol(&mut d, "Mark", art);
+    // Whether every instance is placed when the placed art may hold `most` objects.
+    let all_placed = |most: u64| {
+        let out = bake(&d, Some((true, most, ALL))).unwrap();
+        let mut left = 0;
+        for l in &out.layers {
+            vectorcraft_doc::swatches::walk_with_masks(l, &mut |n| left += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+        }
+        left == 0
+    };
+    let least = |placed: &dyn Fn(u64) -> bool| (0..200).find(|most| placed(*most)).unwrap_or_else(|| panic!("all instances fit in 200 objects"));
+    let whole = least(&all_placed);
+    assert!(whole > 0);
+    // GUARDS: the form that was baked only to count the copies took room as well.
+    assert!(with_copied_anchor_limit(usize::MAX, || all_placed(whole)).0, "with copies");
+    let plain = least(&|most| vectorcraft_doc::live::without_copies(|| all_placed(most)));
+    let (placed, copies) = with_copied_anchor_limit(0, || all_placed(plain));
+    assert!(copies.left_out);
+    assert!(placed, "without copies");
+}
+
 /// The copies that an effect of the frame of type makes stay within the limit.
 #[test]
 fn copies_of_the_frame_of_type_stay_within_the_anchor_limit() {

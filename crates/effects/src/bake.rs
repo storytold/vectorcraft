@@ -162,7 +162,8 @@ thread_local! {
     static PLACED_NODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The objects in the baked art of the instances that [`bake_node`] baked for one export and
     /// then left as they are ([`placed_fits`] refused the art), counted with [`PLACED_NODES`]
-    /// against [`Placing::most_nodes`] before more art is baked. Never given back.
+    /// against [`Placing::most_nodes`] before more art is baked. Given back only with an attempt that
+    /// is discarded ([`copies::counted`]).
     static DROPPED_NODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How deep the object [`bake_node`] is baking sits in the tree it returns: a top-level layer
     /// is 1 deep.
