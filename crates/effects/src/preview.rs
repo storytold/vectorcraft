@@ -948,7 +948,12 @@ impl<'s, 'd> Drawn<'s, 'd> {
             return Painted::default();
         }
         let doc = self.symbols.document();
-        let as_they_are = |c: &Node| c.transform_bounds_in(self.symbols, a, true);
+        // A path in the art can still have a fill or stroke with geometry effects, such as the
+        // Convert to Shape effect of an image's fill, which its raster effects spread from.
+        let as_they_are = |c: &Node| match c.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } if reshapes(c) => self.bounds_in(c, a),
+            _ => c.transform_bounds_in(self.symbols, a, true),
+        };
         let leaf = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
         if whole && let Some(art) = crop_marks_art(n) {
             let measure = |c: &Node| self.bounds_in(c, a);

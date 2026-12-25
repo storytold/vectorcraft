@@ -618,6 +618,33 @@ fn an_instances_fill_effects_spread_from_the_shapes_they_are_on() {
     assert!(near(measured, Rect::new(100.0, 100.0, 120.0, 170.0), 1e-6), "{measured:?}");
 }
 
+/// A fill's Convert to Shape makes a 20 pt square 60 pt wide on each copy, so the shadow 40 pt to
+/// the right of each shape ends 60 pt past the square.
+#[test]
+fn a_copys_fill_shadow_spreads_from_the_shape_its_fill_takes() {
+    let shape = || effect("convertToShape.rectangle", json!({"relative": true, "extraW": 40, "extraH": 0}));
+    let copies = || effect("distort.transform", json!({"moveV": 100, "copies": 1}));
+    let expected = Rect::new(80.0, 100.0, 180.0, 220.0);
+    // An image.
+    let mut d = doc();
+    let (layout, sample) = (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8);
+    let pixel = craft_image_codecs::Image::from_raw(1, 1, layout, sample, vec![255, 0, 0, 255]).unwrap();
+    let png = craft_image_codecs::encode(&pixel, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    d.images.insert("red".into(), vectorcraft_doc::ImageBlob::new("image/png", png));
+    let xf = Affine::translate((100.0, 100.0)) * Affine::scale(20.0);
+    let im = vectorcraft_doc::ImageObject { key: "red".into(), width: 1, height: 1, xf, link: None, placement: Default::default(), pixels: None };
+    let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    n.appearance = Appearance::basic(black(), Paint::None, 0.0).into();
+    let n = with(with_fill(n, &[shape(), shadow(40.0, 0.0)]), &[copies()]);
+    let measured = assert_measured_as_painted(d, n, 1e-6, "an image");
+    assert!(near(measured, expected, 1e-6), "an image: {measured:?}");
+    // A path.
+    let mut d = doc();
+    let n = with(with_fill(square(&mut d, 100.0, 100.0, 20.0), &[shape(), shadow(40.0, 0.0)]), &[copies()]);
+    let measured = assert_measured_as_painted(d, n, 1e-6, "a path");
+    assert!(near(measured, expected, 1e-6), "a path: {measured:?}");
+}
+
 #[test]
 fn many_instances_measure_the_effects_in_their_art() {
     // The last of 5,000 instances of a 10 pt square with a shadow 50 pt to its right is 100 pt right of
