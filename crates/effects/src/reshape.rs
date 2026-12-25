@@ -2621,8 +2621,6 @@ pub(crate) struct SymbolNodes {
     drawn_instances: bool,
     /// Is the art that the hook gives now for an envelope to map ([`Self::in_envelope`])?
     in_envelope: Cell<bool>,
-    /// How many shapes a live-effect plug-in left without a piece ([`Self::note_emptied`]).
-    emptied: Cell<u64>,
 }
 
 /// What [`resolved`] does with the geometry effects of the visible symbol instances
@@ -2645,16 +2643,6 @@ impl SymbolNodes {
     /// A count for art whose outline hook applies the geometry effects of the instances it gives.
     fn with_drawn_instances() -> Self {
         Self { drawn_instances: true, ..Default::default() }
-    }
-
-    /// Count a path or compound shape whose live-effect plug-in returned no pieces to paint.
-    pub(crate) fn note_emptied(&self) {
-        self.emptied.set(self.emptied.get().saturating_add(1));
-    }
-
-    /// How many shapes [`Self::note_emptied`] has counted.
-    pub(crate) fn emptied(&self) -> u64 {
-        self.emptied.get()
     }
 
     /// Run `f`, which gives an envelope the art of an object in its contents.

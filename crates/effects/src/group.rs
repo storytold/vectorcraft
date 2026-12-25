@@ -235,23 +235,23 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
         }
         let first = out.len();
         in_symbol_of(n, || leaves(doc, &art, hook, nodes, out));
-        // Visible geometry that a Pathfinder or geometry effect removes still takes part.
+        // Is `art` the pieces that the live-effect plug-in of a path or compound shape paints? A compound
+        // shape past the budget is still one, with its members.
+        let one_path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || n.is_compound_shape();
+        let pieces = one_path && matches!(art.kind, NodeKind::Group { .. }) && !art.is_compound_shape();
+        // Visible geometry that a Pathfinder or geometry effect removes still takes part, also when a
+        // plug-in returns no pieces for it.
         let drawn = out.get(first..).unwrap_or_default();
         if !nodes.spent()
             && drawn.iter().all(has_no_points)
-            && ((!drawn.is_empty() && has_visible_geometry(doc, n, hook, nodes, false)) || holds_operation(doc, n, hook, nodes))
+            && (((pieces || !drawn.is_empty()) && has_visible_geometry(doc, n, hook, nodes, false)) || holds_operation(doc, n, hook, nodes))
         {
             out.truncate(first);
             out.push(empty_operand(n));
         }
         // Every path of a live object's, type's or symbol instance's art, and every piece of a path
         // or compound shape whose live-effect plug-in paints its pieces, is drawn inside the object's
-        // opacity and blend mode. A compound shape past the budget is still one, with its members.
-        let one_path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || n.is_compound_shape();
-        let pieces = one_path && matches!(art.kind, NodeKind::Group { .. }) && !art.is_compound_shape();
-        if pieces && out.len() == first {
-            nodes.note_emptied();
-        }
+        // opacity and blend mode.
         if crate::needs_outline(n) || pieces || is_instance_art {
             for l in out.iter_mut().skip(first) {
                 within(l, n);
@@ -982,15 +982,8 @@ fn compound_shape_area_in(doc: Option<&Document>, n: &Node, hook: Option<Outline
     // Each member that has a shape: its operation and how many of the leaves are its.
     let mut members: Vec<(po::BoolOp, usize)> = vec![];
     for c in n.children()? {
-        let (before, emptied) = (all.len(), nodes.emptied());
+        let before = all.len();
         leaves(doc, c, hook, nodes, &mut all);
-        // A member left without a shape because the live-effect plug-in of a path or compound shape
-        // returned no pieces to paint has no area, and its shape mode counts. Inside a group or symbol
-        // instance with geometry effects of its own, such a shape is not counted: the art of that
-        // object no longer holds it ([`members_as_drawn`]).
-        if all.len() == before && nodes.emptied() > emptied {
-            all.push(Node::path(c.id, PathData::default(), Appearance::default()));
-        }
         if all.len() > before {
             members.push((shape_op(c.extras().shape_mode), all.len() - before));
         }
@@ -1085,7 +1078,8 @@ fn compound_shape_operand(doc: Option<&Document>, n: &Node) -> Option<Node> {
         return None;
     }
     let effects = own_effects_of_area(n)?;
-    let hook = |c: &Node| crate::outline_object(doc, c);
+    let hook = |c: &Node| member_art(doc, c);
+    let (placed, nested) = (PlacedTotal::placed(), crate::bake::nested_counts());
     let area = compound_shape_area(doc, n, Some(&hook));
     let mut m = n.clone();
     m.extras_mut().compound_shape = false;
@@ -1094,6 +1088,9 @@ fn compound_shape_operand(doc: Option<&Document>, n: &Node) -> Option<Node> {
     m.appearance.contents_index = None;
     let Some(path) = area else {
         crate::note_incomplete_effect();
+        // The members are drawn again, so what the refused area made of them does not count.
+        PlacedTotal::restore(placed);
+        crate::bake::restore_nested(nested);
         m.appearance.items.clear();
         return Some(evaluate_container(doc, &m).unwrap_or_else(|| {
             members_as_drawn(doc, &mut m);

@@ -272,7 +272,7 @@ fn a_compound_shape_without_an_area_adds_nothing_with_effects_of_its_own() {
 /// A path or compound shape whose painting plug-in returns no pieces is still a member of the compound
 /// shape around it, without an area: Intersect with it leaves nothing, and Subtract takes nothing. So
 /// it is in a group and in a symbol, without effects of their own. In front in a group it does not give
-/// Add its paint.
+/// Add its paint. Intersect with it leaves nothing, and so does Subtract from it.
 #[test]
 fn a_painted_effect_without_pieces_keeps_its_place_in_a_compound_shape() {
     let id = "test.effects.compoundnopieces";
@@ -299,10 +299,14 @@ fn a_painted_effect_without_pieces_keeps_its_place_in_a_compound_shape() {
             assert_eq!(crate::compound_shape_area(Some(&doc), &outer, Some(&hook)).unwrap().is_empty(), empty, "{what} in a symbol, {mode:?}");
         }
         let black = Node::path(NodeId(4), square_at(0.0), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
-        let inner = Node::group(NodeId(6), vec![black.into(), n.into()]);
-        let made = crate::pathfinder_children(None, &grouped(vec![inner], visible("pathfinder.add", json!({}))), None).unwrap();
-        let colors: Vec<_> = made.iter().map(|m| m.appearance.fill_paint().color()).collect();
-        assert_eq!(colors, [Some(Color::BLACK)], "{what}");
+        let made = |members: Vec<Node>, op: &str| {
+            let made = crate::pathfinder_children(None, &grouped(members, visible(op, json!({}))), None).unwrap();
+            made.iter().map(|m| m.appearance.fill_paint().color()).collect::<Vec<_>>()
+        };
+        let inner = Node::group(NodeId(6), vec![black.clone().into(), n.clone().into()]);
+        assert_eq!(made(vec![inner], "pathfinder.add"), [Some(Color::BLACK)], "{what}");
+        assert_eq!(made(vec![black.clone(), n.clone()], "pathfinder.intersect").len(), 0, "{what}, Intersect");
+        assert_eq!(made(vec![n, black], "pathfinder.subtract").len(), 0, "{what}, Subtract");
     }
     vectorcraft_plugins::registry::remove(id);
 }

@@ -6692,6 +6692,42 @@ fn unpainted_paths_still_cut_beside_a_compound_shape_under_the_effect_of_a_group
     }
 }
 
+/// While an export bakes a clipping path, a symbol instance in a compound shape adds nothing to the
+/// shape's area, also when the group around the shape has an effect. Anywhere else it adds its art.
+#[test]
+fn an_instance_in_a_compound_shape_adds_nothing_to_an_exported_clipping_path_under_the_effect_of_a_group() {
+    let doc = doc_with_symbols(vec![("s", square_at_100())]);
+    let mut shape = Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), Arc::new(instance_of(7, "s"))]);
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = black().into();
+    let moved = moved_group(vec![Arc::new(shape)], 3.0, 0.0);
+    let hook = |c: &Node| member_art(Some(&doc), c);
+    for (clipping, want) in [(true, Rect::new(3.0, 0.0, 13.0, 10.0)), (false, Rect::new(3.0, 0.0, 203.0, 200.0))] {
+        let leaves = crate::bake::with_clipping_path(clipping, || member_leaves(Some(&doc), &moved, Some(&hook)));
+        assert_eq!(leaves.len(), 1, "clipping path: {clipping}");
+        let b = leaves[0].geometric_bounds().unwrap();
+        assert!(near(b, want), "clipping path: {clipping}, {b:?}");
+    }
+}
+
+/// A compound shape past the budget in a group with an effect is drawn as its members, and the image
+/// that the refused area drew gives its room back: with room for the art of one image, the image takes
+/// its effect.
+#[test]
+fn the_image_of_a_refused_compound_area_gives_its_room_back_under_the_effect_of_a_group() {
+    let doc = doc_with_symbols(vec![]);
+    let inner = with_effect(Node::group(NodeId(5), vec![Arc::new(with_effect(image_node(6), offset_10()))]), scaled(50.0));
+    // 200 squares in one place overlap in 19,900 pairs.
+    let squares = (100..300).map(|id| sq(id, 0.0, Color::BLACK));
+    let mut shape = Node::group(NodeId(10), std::iter::once(Arc::new(inner)).chain(squares).collect());
+    shape.extras_mut().compound_shape = true;
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    assert!(compound_shape_area(Some(&doc), &shape, Some(&hook)).is_none());
+    let moved = moved_group(vec![Arc::new(shape)], 3.0, 0.0);
+    let art = starting_with_placed_room(room_for_one_image(), || shape_art(Some(&doc), &moved, Some(&hook))).unwrap();
+    assert_eq!(images_and_effects(&art), (1, 0));
+}
+
 /// A compound shape whose members leave no area adds no shape, also when the group's effect gives each
 /// shape a box. One past the budget takes part as its members, each with its own effect applied before
 /// the one of the group, and its own fill adds nothing.
