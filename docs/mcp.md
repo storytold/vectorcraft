@@ -12104,6 +12104,14 @@ supplied geometry, and the shared window keeps the other panels, its place and i
 {path}`, `window.symbolLibrary.other {path}` and `window.brushLibrary.other {path}` load a file and open it the same
 way.
 
+`swatch.library.load`, `graphicStyle.loadLibrary`, `symbol.loadLibrary` and `brush.loadLibrary` list in `warnings` the
+import notes of the document they read as a library, those of what the import left out first. The list is empty when
+there are none, and for a swatch library or `.vcstyles` file. With `path`, the images an SVG links to and
+the external references of a DXF or DWG drawing are looked for from the file's folder, as `document.open` does. An
+image larger than 256 MB (VectorCraft's own limit) that an SVG links to is not read: a placeholder and a note take its
+place. The status bar shows the notes as it does for an opened document when Other Library…, Locate Library… or Recolor
+Artwork's Other Library… loads the document. They are not shown again when a persistent panel reopens at startup.
+
 `ui.libraryPanel {panel, library?, view?, showFind?, persistent?}` sets one panel: `library` shows another library
 of its kind in that panel (what Previous Library and Next Library do; a library open in a panel of its own is
 brought forward instead), `view` is `smallThumb`, `mediumThumb`, `largeThumb`, `smallList` or `largeList`,
@@ -13269,11 +13277,16 @@ paper color, or white, with the artboards hidden; and white in Outline view. A t
 document counts as no art, unless it or a container of it has a fill, stroke or live effect. A click between the shapes
 of a symbol instance's art copies from the instance, and a Shift-click there samples what shows through, the paper
 included, unless the instance has a stroke or live effect or is in perspective, or a container of it has a fill, stroke
-or live effect. What a live effect such as a drop shadow draws outside its object, and brush art away from its stroke,
-are not sampled: the click takes the art or paper under them. A click where no art shows samples no paper, and does
-nothing, on the transparency grid, outside every artboard, with Alt, while a pick is armed (`stop`, `freeformPoint` or
-`brushKeyColor`), while a pattern is edited, while View Opacity Mask shows a mask, or for a fill while gradient mesh
-points are picked. An Alt-click or an armed pick on art works as usual.
+or live effect. A click in a gap of a path's pattern copies from the path, and a Shift-click there samples what shows
+through. It takes no paper there when the path has a live effect, a brush draws a stroke of it, or a container of it has
+a fill, stroke or live effect. Tiles, symbols and placed documents whose art has a Transform effect with `random` give no
+paper in their gaps, except when the effect is only in template layers that View > Hide Template hides. Those layers are
+not sampled, also in a pattern's tiles: a click that samples a color takes the art or paper under them, and a plain click
+on the path with the pattern still copies from the path. What a live effect such as a drop shadow draws outside its object, and brush art away from its stroke, are not sampled,
+also when the object is in a pattern's tile or a symbol's art: the click takes the art or paper under them. A click where
+no art shows samples no paper, and does nothing, on the transparency grid, outside every artboard, with Alt, while a pick
+is armed (`stop`, `freeformPoint` or `brushKeyColor`), while a pattern is edited, while View Opacity Mask shows a mask,
+or for a fill while gradient mesh points are picked. An Alt-click or an armed pick on art works as usual.
 The Eyedropper converts gray and RGB pixels with a usable embedded ICC profile to sRGB before averaging them.
 Color sampling of solid path fills and strokes combines paint opacity with the artwork beneath,
 for both native and placed art. CMYK samples combine ink amounts. In preview, translucent fills use their generated
@@ -19835,7 +19848,11 @@ reads one, a hidden layer's objects hidden, without paths of one point that pain
 `clipboard.importText {text, table?}` (point text in the default type style; cells copied from a spreadsheet,
 tab-separated rows with the same number of cells, become a group `Table` of point type per cell over 0.5 pt
 `Gridlines`, unless `table: false`), each centred on `center`
-(default: the first artboard); then any `edit.paste*` command pastes it. In the desktop app it stays what Paste takes
+(default: the first artboard); then any `edit.paste*` command pastes it. What reading an SVG, PDF, EPS, metafile or CAD
+drawing left out or changed is listed in the import's `warnings` and again in those of each `edit.paste*` that pastes it,
+which the desktop app shows in the status bar (the first of several and how many there are, with all of them in the
+message's hover; a batch that also asks to select characters again after the fonts changed shows them all with that
+request). A later paste without warnings, also in a batch, clears that message. In the desktop app it stays what Paste takes
 until something is copied, in VectorCraft or in another app; on Windows and Linux a copy in another app is noticed when
 it changes the clipboard's text or, with no text on it, which files were copied or else the first format Paste reads,
 and an import made while another app keeps the clipboard from being read counts what the next Paste finds there as

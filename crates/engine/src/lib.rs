@@ -23,6 +23,7 @@ mod font_import;
 pub use font_import::{FontOutlineBrowse, FontOutlineCoverage};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod font_install;
+pub mod font_letters;
 mod font_metadata;
 mod font_opentype;
 pub mod font_sample;

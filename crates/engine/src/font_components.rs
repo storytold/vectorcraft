@@ -400,6 +400,31 @@ pub(crate) fn sources_by_target(components: &str) -> Result<BTreeMap<char, Vec<c
     Ok(rules(components)?.into_iter().filter_map(|(target, recipe)| Some((glyph_character(target)?, sources(recipe)))).collect())
 }
 
+/// The `mapped` characters that component recipes can build from the `drawn` ones, and those.
+pub(crate) fn built(
+    components: &str,
+    mapped: &[(char, usize)],
+    mut drawn: std::collections::BTreeSet<char>,
+) -> Result<std::collections::BTreeSet<char>, String> {
+    let recipes = rules(components)?;
+    // A font with deeper recipes is refused.
+    for _ in 0..8 {
+        let before = drawn.len();
+        for &(target, recipe) in &recipes {
+            let source = |spec: &str| glyph_character(spec.split_once('@').map_or(spec, |(source, _)| source));
+            if let Ok(target) = mapped_character(target, mapped)
+                && recipe.split('+').all(|spec| source(spec).is_some_and(|source| drawn.contains(&source)))
+            {
+                drawn.insert(target);
+            }
+        }
+        if drawn.len() == before {
+            break;
+        }
+    }
+    Ok(drawn)
+}
+
 fn mapped_character(text: &str, mapped: &[(char, usize)]) -> Result<char, String> {
     glyph_character(text)
         .filter(|ch| mapped.binary_search_by_key(ch, |(character, _)| *character).is_ok())
