@@ -498,6 +498,7 @@ impl Importer {
                     off = off.max(uneven_stroke::off_by(obj.xf, st.width, 0.0));
                 }
                 ap.scale_strokes(if non_scaling { self.screen } else { obj.xf.determinant().abs().sqrt() });
+                ap.keep_strokes_in_range();
                 ap.set_contents_at(1);
                 ap
             });
@@ -944,14 +945,15 @@ impl Importer {
         let xf = m * aff(pt.transform()) * Affine::translate((r.x() as f64, r.y() as f64));
         let key = Arc::as_ptr(pt) as usize;
         self.uneven.place_pattern(key, xf);
-        if let Some(name) = self.patterns.get(&key) {
-            return Paint::Pattern { pattern: name.clone(), xf };
+        if let Some(made) = self.patterns.get(&key) {
+            return made.clone().map_or(Paint::None, |pattern| Paint::Pattern { pattern, xf });
         }
         let tile = Rect::new(0.0, 0.0, r.width() as f64, r.height() as f64);
         let outer = self.uneven.enter_pattern(key);
         let content = self.shared_children(pt.root(), aff(pt.root().transform()));
         self.uneven.leave(outer);
         if content.is_empty() {
+            self.patterns.insert(key, None);
             return Paint::None;
         }
         let clip =
@@ -967,7 +969,7 @@ impl Importer {
         let mut def = PatternDef::new(&name, vec![Arc::new(art)]);
         def.tile = tile;
         self.doc.patterns.push(def);
-        self.patterns.insert(key, name.clone());
+        self.patterns.insert(key, Some(name.clone()));
         Paint::Pattern { pattern: name, xf }
     }
 
@@ -1025,6 +1027,7 @@ impl Importer {
                     align_corners: false,
                 });
             }
+            sl.keep_in_range();
             stroke = Some(AppearanceItem::Stroke(sl));
         }
         let items = match p.paint_order() {
@@ -1429,6 +1432,73 @@ mod tests {
         assert!(blob.cmyk().is_some(), "stored with its inks");
         assert_eq!(objects[0].key, format!("img-{:016x}", fnv1a(&blob.bytes)));
         assert!(objects.iter().all(|o| o.key == objects[0].key));
+    }
+
+    /// A CMYK TIFF without the memory for its inks is left out, not shown as RGB without them.
+    #[test]
+    fn a_cmyk_image_without_the_memory_for_its_inks_is_left_out() {
+        let href = data_url("image/tiff", &cmyk_tiff([255, 0, 0, 0]));
+        let svg = svg_of(&format!(r#"<image href="{href}" width="10" height="10"/><rect width="5" height="5"/>"#));
+        let read = |room| {
+            let (doc, warnings) =
+                vectorcraft_doc::cmyk::with_image_room(room, || crate::import::import(&svg, &crate::ImportOptions::default(), crate::MAX_NODES))
+                    .unwrap();
+            let kept = image_objects(&doc).iter().map(|o| doc.images[&o.key].is_cmyk()).collect::<Vec<_>>();
+            let noted = warnings.iter().any(|w| w == "images were left out: they are too large for the available memory");
+            (kept, noted, doc.node_count())
+        };
+        let (left_out, noted, nodes) = read(3);
+        assert!(left_out.is_empty(), "{left_out:?}");
+        assert!(noted, "with a warning");
+        assert!(nodes >= 2, "the rectangle after it is read");
+        let (kept, noted, _) = read(usize::MAX);
+        assert_eq!(kept, [true], "with the memory, it keeps its inks");
+        assert!(!noted, "and nothing is left out");
+    }
+
+    /// Without the memory for its pixels, a CMYK or a fax TIFF an SVG holds is left out, and one
+    /// it links to is a placeholder whose warning says it is too large, not that VectorCraft
+    /// doesn't read it. A damaged fax TIFF isn't called too large.
+    #[test]
+    fn a_tiff_without_the_memory_for_its_pixels_is_called_too_large_linked_or_not() {
+        const LEFT_OUT: &str = "images were left out: they are too large for the available memory";
+        const TOO_LARGE: &str = "linked image 'a.tif' is too large for the available memory: a placeholder keeps its place until it is relinked";
+        const NOT_READ: &str = "linked image 'a.tif' is not an image VectorCraft reads: a placeholder keeps its place until it is relinked";
+        // For each image imported, is it a placeholder?; and the warnings about images not shown.
+        let import = |file: &[u8], linked: bool, room: usize| {
+            let href = if linked { "a.tif".to_string() } else { data_url("image/tiff", file) };
+            let svg = svg_of(&format!(r#"<image href="{href}" width="10" height="10"/><rect width="5" height="5"/>"#));
+            let read = |path: &str| path.ends_with("a.tif").then(|| (file.to_vec(), vectorcraft_doc::LinkInfo::new(path)));
+            let opts = crate::ImportOptions { folder: Some("/f"), read: Some(&read) };
+            let (doc, mut warnings) = vectorcraft_doc::cmyk::with_image_room(room, || crate::import::import(&svg, &opts, crate::MAX_NODES)).unwrap();
+            warnings.retain(|w| w.contains("left out") || w.contains("placeholder"));
+            (image_objects(&doc).iter().map(|o| doc.images[&o.key].is_proxy()).collect::<Vec<_>>(), warnings)
+        };
+        let rows = [vec![true, false], vec![false, true]];
+        let fax = vectorcraft_testkit::tiff::group3(&vectorcraft_testkit::tiff::Group3 {
+            rows: &rows,
+            compression: 2,
+            t4_options: 0,
+            photometric: 0,
+            fill_order: 1,
+            rows_per_strip: 2,
+            tile: None,
+            rtc: false,
+        });
+        // The bytes of the largest buffer: 4 inks of one pixel, and the RGBA of 2 × 2 pixels.
+        for (what, file, need) in [("CMYK", cmyk_tiff([255, 0, 0, 0]), 4), ("fax", fax.clone(), 16)] {
+            assert_eq!(import(&file, false, need - 1), (vec![], vec![LEFT_OUT.to_string()]), "{what}: held");
+            assert_eq!(import(&file, true, need - 1), (vec![true], vec![TOO_LARGE.to_string()]), "{what}: linked");
+            for linked in [false, true] {
+                assert_eq!(import(&file, linked, usize::MAX), (vec![false], vec![]), "{what}: read with the memory, linked: {linked}");
+            }
+        }
+        // StripByteCounts is the ninth entry, its value at offset 114: the strip has no data.
+        let mut damaged = fax;
+        assert_eq!(damaged[106..108], 279u16.to_le_bytes(), "StripByteCounts");
+        damaged[114..118].fill(0);
+        assert_eq!(import(&damaged, false, usize::MAX), (vec![], vec![]), "damaged: held");
+        assert_eq!(import(&damaged, true, usize::MAX), (vec![true], vec![NOT_READ.to_string()]), "damaged: linked");
     }
 
     /// This thread's CPU time in seconds where the system reports it, else the time since a first

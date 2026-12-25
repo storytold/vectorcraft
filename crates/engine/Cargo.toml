@@ -101,6 +101,8 @@ chrono = { workspace = true }
 craft-xml = { workspace = true }
 # The compound file that holds a Word 97-2003 document placed as type (place/doc.rs).
 craft-cfb = { workspace = true }
+# The code pages of an RTF file's 8-bit text (place/rtf.rs).
+craft-rtf = { workspace = true }
 # The Text Import Options character sets other than Unicode and ANSI (place/text.rs). Already in
 # Cargo.lock (vectorcraft-eps), so this adds no new crate.
 encoding_rs = { workspace = true }
@@ -193,9 +195,9 @@ vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 # The work `.ai` blends take to be checked and made live, and how many included EPS open checks
 # an open performs.
 vectorcraft-eps = { workspace = true, features = ["work-count"] }
-# How many times the symbol list is read to find symbols by name, and how many objects are
-# measured against locked artboards.
-vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "locked-artboard-count"] }
+# How many times the symbol list is read to find symbols by name, how many objects are measured
+# against locked artboards, and images read with little memory.
+vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "locked-artboard-count", "image-room"] }
 wat = { workspace = true }
 # Zstandard streams for the Illustrator editing data fuzz tests.
 ruzstd = { workspace = true }

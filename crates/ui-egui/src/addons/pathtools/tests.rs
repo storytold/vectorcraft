@@ -273,8 +273,124 @@ fn double_clicking_the_brush_opens_its_options_and_ok_sets_them() {
         (o["radius"].clone(), o["addPoints"].clone(), o["askRadius"].clone(), o["autoUpdateDefault"].clone()),
         (json!(12.5), json!(true), json!(true), json!(false))
     );
-    assert!(app.run("tool.options", json!({"tool": "measureInspect"})).is_err());
     assert_eq!(KIND, "pathToolOptions");
+}
+
+/// The straight lines the active tool draws over the canvas: Measure & Inspect's normals, and its last measurement's.
+fn lines(app: &mut VectorcraftApp) -> usize {
+    let view = app.view_info();
+    let overlays = app.session.overlays(view);
+    overlays.iter().filter(|overlay| matches!(overlay, vectorcraft_tools::Overlay::Line { .. })).count()
+}
+
+/// Presses OK of the open options dialog with `divisions`, as its field keeps it unchecked.
+fn ok_divisions(app: &mut VectorcraftApp, divisions: i64) {
+    let ctx = host::ctx(app);
+    held(app, |d| d.expect("the held dialog").set_field(super::CURVE_NORMAL_DIVISIONS, FieldValue::Int(divisions)));
+    app.dialogs().expect("the window's dialogs").with(|h| h.confirm::<HostedParamDialog>(&ctx));
+    crate::dialogs::host::pump(app, &ctx);
+    crate::tests_synthetic::key_frame(app, &ctx, vec![]);
+}
+
+/// A double-click on Measure & Inspect opens a dialog with the number of divisions alone, a measurement made with the
+/// tool left out. OK stores the number, which Shift over a curve then uses, without an undo step.
+#[test]
+fn measure_and_inspect_options_set_the_curve_normal_divisions() {
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+    let mut app = app_with_window();
+    app.run("shape.ellipse", json!({"x": 50, "y": 50, "width": 200, "height": 200})).unwrap();
+    app.select_tool("measureInspect");
+    let view = app.view_info();
+    for (kind, x) in [(PointerKind::Down, 100.0), (PointerKind::Drag, 140.0), (PointerKind::Up, 140.0)] {
+        app.session.pointer(&PointerEvent::new(kind, x, 150.0), view).unwrap();
+    }
+    assert!(app.session.tool_options_of("measureInspect")["distance"].is_number(), "the tool holds a measurement");
+    let steps = undo_len(&app);
+
+    crate::toolbar::double_click_options(&mut app, "measureInspect");
+    let shown = held(&app, |d| {
+        let fields = d.expect("the held dialog").fields();
+        fields.iter().map(|(key, value)| (key.to_owned(), value.clone())).collect::<Vec<_>>()
+    });
+    assert_eq!(shown, [(super::CURVE_NORMAL_DIVISIONS.to_owned(), FieldValue::Int(20))], "the number alone");
+    let rows = super::options_params("measureInspect", crate::canvas::rulers::general_lengths(&app));
+    assert_eq!(rows.iter().map(|row| row.label.as_str()).collect::<Vec<_>>(), ["Curve Normal Divisions"]);
+    ok_divisions(&mut app, 7);
+    assert!(held(&app, |d| d.is_none()), "OK closes the dialog");
+    assert_eq!((app.session.prefs.measure_curve_normal_divisions, undo_len(&app)), (7, steps));
+
+    // The middle of the ellipse's upper right quarter.
+    let on_curve = 100.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let hover = |app: &mut VectorcraftApp, shift| {
+        let event = PointerEvent::new(PointerKind::Move, 150.0 + on_curve, 150.0 - on_curve).with_mods(Mods { shift, ..Mods::default() });
+        app.session.pointer(&event, view).unwrap();
+        lines(app)
+    };
+    let measurement = hover(&mut app, false);
+    assert_eq!(hover(&mut app, true) - measurement, 8, "a normal at both ends and between the seven divisions");
+}
+
+/// A number past the range is never stored: the field refuses it, and an OK that carries one keeps the dialog open.
+/// Cancel leaves the stored number. The dialog opens without a document too, and a stored number past the range shows as
+/// the one the tool draws with.
+#[test]
+fn measure_and_inspect_options_keep_the_stored_number_when_refused_or_canceled() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    let ctx = host::ctx(&app);
+    app.run("tool.options", json!({"tool": "measureInspect"})).unwrap();
+    let id = host::dialog_id(&app);
+    let typed = app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, id, super::CURVE_NORMAL_DIVISIONS, json!(1)));
+    assert!(typed.is_err(), "the field refuses 1");
+    ok_divisions(&mut app, 1);
+    assert!(held(&app, |d| d.is_some()), "a refusal keeps the dialog open");
+    assert_eq!(app.session.prefs.measure_curve_normal_divisions, 20);
+    host::cancel(&app, id);
+    host::frame(&mut app);
+    assert!(held(&app, |d| d.is_none()), "Cancel closes the dialog");
+    assert_eq!(app.session.prefs.measure_curve_normal_divisions, 20);
+
+    app.session.prefs.measure_curve_normal_divisions = 5000;
+    app.run("tool.options", json!({"tool": "measureInspect"})).unwrap();
+    assert_eq!(held(&app, |d| d.expect("the held dialog").fields().int(super::CURVE_NORMAL_DIVISIONS)), Some(1000));
+}
+
+/// Shift and Alt show and hide the normals of the curve under a resting pointer as they are pressed and let go, with the
+/// older setting for them off, and a lone Alt leaves the menu bar without the keys on Windows.
+#[test]
+fn shift_and_alt_show_the_normals_under_a_resting_pointer() {
+    use egui::Event::ModifiersChanged;
+    let mut app = app();
+    app.run("shape.ellipse", json!({"x": 50, "y": 50, "width": 200, "height": 200})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.session.prefs.alt_selects_menu_bar = true;
+    app.session.prefs.measure_curve_normals = false;
+    app.session.prefs.measure_curve_normal_divisions = 4;
+    app.select_tool("measureInspect");
+    let ctx = crate::testing::ui_context();
+    craft::ui::testing::windows::set_os(&ctx, craft::host::target::Os::Windows);
+    let mut time = 0.0;
+    // A second apart, so the view has come to rest before each frame reads what is under the pointer.
+    let mut frame = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        time += 1.0;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+        let raw = egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() };
+        crate::testing::app_frame(app, &ctx, raw);
+    };
+    frame(&mut app, vec![]);
+    frame(&mut app, vec![]);
+    let on_curve = 100.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let at = app.canvas_view().unwrap().affine() * craft_geom::Point::new(150.0 + on_curve, 150.0 - on_curve);
+    frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(at.x as f32, at.y as f32))]);
+    frame(&mut app, vec![]);
+    assert_eq!(lines(&mut app), 0, "no key held");
+    for (held, normals) in [(Modifiers::SHIFT, 5), (Modifiers::ALT, 1), (Modifiers::SHIFT | Modifiers::ALT, 6)] {
+        frame(&mut app, vec![ModifiersChanged(held)]);
+        assert_eq!(lines(&mut app), normals, "{held:?} pressed");
+        frame(&mut app, vec![ModifiersChanged(Modifiers::NONE)]);
+        assert_eq!(lines(&mut app), 0, "{held:?} let go");
+    }
+    frame(&mut app, vec![]);
+    assert!(!craft::ui::menu::bar::is_focused(&ctx), "the canvas keeps the keys after a lone Alt");
 }
 
 /// The Tangent Circle tool's options dialog shows the preview and snapping options, OK sets them,

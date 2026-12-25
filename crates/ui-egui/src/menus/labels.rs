@@ -308,9 +308,9 @@ pub(super) fn spelling_item_label(id: &str, p: &Value) -> Option<String> {
 }
 
 /// The shortcut a menu item shows: its command's (items without params), a panel's for the
-/// Window menu's `window.panel {panel}` items, an effect's for the Effect menu's items, or a filter
-/// plug-in's for Object › Plug-ins' `plugin.dialog {id}` items. Settings' first page shows
-/// Preferences' shortcut.
+/// Window menu's `window.panel {panel}` items, an effect's for the Effect menu's items, a filter
+/// plug-in's for Object › Plug-ins' `plugin.dialog {id}` items, or its own for each Type › Change
+/// Case item. Settings' first page shows Preferences' shortcut.
 pub fn item_shortcut(app: &VectorcraftApp, id: &str, p: &Value) -> Option<Chord> {
     item_shortcut_in(&command_shortcuts(app), id, p)
 }
@@ -328,6 +328,8 @@ pub(crate) fn item_shortcut_in(chord: &dyn Fn(&CommandRef) -> Option<Chord>, id:
         // That menu's Cut and Copy: with the tool chosen, the keys run `edit.cut` and `edit.copy`, which do the same.
         ("artboard.cut", _) => "edit.cut".to_string(),
         ("artboard.copy", _) => "edit.copy".to_string(),
+        // Each item of Type › Change Case has its own entry, with its params (#14628).
+        ("type.changeCase", _) => CommandRef::with_params(id, p.clone()).key(),
         _ if p.is_null() => id.to_string(),
         _ => return None,
     };
