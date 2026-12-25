@@ -1178,13 +1178,16 @@ fn check_export_options(id: &str, params: &Value) -> Result<()> {
 /// [`check_object`], [`check_keys`], [`check_exclusive_keys`] and [`check_member_keys`] for an engine command, the steps of a `command.batch` or an
 /// `action.batch` included, [`check_effect_params`] for the effect `effect.apply` adds and
 /// [`check_export_options`] for an export. A command the engine doesn't have passes: running it reports that.
+/// A batch step with a plug-in command's id gets [`check_object`] even so: an earlier step may install its plug-in.
 pub fn check_params(id: &str, params: &Value) -> Result<()> {
     check_params_in(id, params, false)
 }
 
 /// Check each step of a top-level batch and each basic shape in a bounded drawing trail.
 fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
-    let Some(spec) = find_command(id) else { return Ok(()) };
+    let Some(spec) = find_command(id) else {
+        return if in_batch && super::plugin::is_command_id(id) { check_object(&shown_key(id), params) } else { Ok(()) };
+    };
     // Before the checks below read a key, and for the commands in [`UNCHECKED`] too.
     check_object(id, params)?;
     if let ("effect.apply" | "appearance.addEffect", Some(effect), Some(given)) =
