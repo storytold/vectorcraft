@@ -632,6 +632,10 @@ impl<'a> Recolor<'a> {
             return;
         }
         let Some(source) = d.images.get(own) else { return };
+        // The pass reads the colors as numbers of the image's own pixels.
+        if let Some(colors) = super::mask_colors_in_numbers_of(d, source, mask) {
+            mask.colors = colors;
+        }
         let recolor = |colors: &[[u8; 3]], icc: Option<&[u8]>, gray: bool| self.mask_colors(colors, icc, gray);
         let made = if mask.key == own {
             None
@@ -650,8 +654,10 @@ impl<'a> Recolor<'a> {
                 mask.colors = self.mask_colors(&mask.colors, icc.as_deref(), gray);
             }
             if mask.key == own && !source.is_cmyk() {
-                (mask.key, mask.from) = (new.to_owned(), new.to_owned());
+                mask.from = new.to_owned();
             }
+            // The colors are numbers of the new image already: the mask made for it takes them as they are.
+            mask.key = new.to_owned();
         }
         self.masks.insert(at, mask.clone());
     }
@@ -659,8 +665,9 @@ impl<'a> Recolor<'a> {
     /// Key colors `colors` of a color mask, recoloured as pixels in those colors are of an image
     /// with ICC profile `icc`, `gray` or not.
     fn mask_colors(&self, colors: &[[u8; 3]], icc: Option<&[u8]>, gray: bool) -> Vec<[u8; 3]> {
-        // Only the color map reads the image's pixels through its profile ([`ImageBlob::map_colors`]).
-        let profile = if self.remake.is_some() || self.gray_images { None } else { source_icc::source_profile(icc, !gray) };
+        // Every pass reads the image's pixels through its profile ([`ImageBlob::map_colors`],
+        // [`ImageBlob::map_gray`], [`ImageBlob::rgba`]).
+        let profile = source_icc::source_profile(icc, !gray);
         let mut colors = colors.to_vec();
         for c in &mut colors {
             if let Some(p) = &profile {

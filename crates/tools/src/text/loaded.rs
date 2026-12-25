@@ -14,12 +14,15 @@ pub(crate) struct LoadedText {
     before: bool,
     /// Where the press that places the text went down and where the pointer is now.
     press: Option<(Point, Point)>,
+    /// What a click with this press threads into, found when the press was made on art shown before
+    /// an edit it entered ([`crate::Tool::press_shown`]).
+    shown_to: Option<Option<NodeId>>,
 }
 
 impl LoadedText {
     /// The text a press at `p` on a port of selected type ([`port_at`]) loads.
     pub(crate) fn at_port(cx: &ToolContext, p: Point) -> Option<Self> {
-        port_at(cx, p).map(|(from, port)| Self { from, before: port == Port::In, press: None })
+        port_at(cx, p).map(|(from, port)| Self { from, before: port == Port::In, press: None, shown_to: None })
     }
 
     /// The type it came from.
@@ -39,7 +42,18 @@ impl LoadedText {
 
     /// The text as it was before the press that places it.
     pub(crate) fn unpressed(self) -> Self {
-        Self { press: None, ..self }
+        Self { press: None, shown_to: None, ..self }
+    }
+
+    /// The text with the press that places it made on the art in `shown`: a click threads it into
+    /// the object there, whatever lies under the pointer now.
+    pub(crate) fn pressed_on(self, shown: &ToolContext) -> Self {
+        Self { shown_to: self.press.map(|(start, _)| thread_target(shown, self.from, start)), ..self }
+    }
+
+    /// The object a click at `p` threads the text into ([`thread_target`]).
+    fn target(self, cx: &ToolContext, p: Point) -> Option<NodeId> {
+        self.shown_to.unwrap_or_else(|| thread_target(cx, self.from, p))
     }
 
     /// `ev` with this text loaded: a press starts placing it, and its release threads it
@@ -55,10 +69,10 @@ impl LoadedText {
                 return (None, Some(vec![]));
             }
             (PointerKind::Down, _) if !cx.doc.node(self.from).is_some_and(is_threadable) => return (None, None),
-            (PointerKind::Down, _) => self.press = Some((p, p)),
+            (PointerKind::Down, _) => (self.press, self.shown_to) = (Some((p, p)), None),
             (PointerKind::Drag, Some((start, _))) => self.press = Some((start, p)),
             (PointerKind::Up, Some((start, _))) => {
-                let mut params = thread_params(cx, self.from, start, p);
+                let mut params = self.thread_params(cx, start, p);
                 if self.before {
                     params["before"] = json!(true);
                 }
@@ -76,12 +90,25 @@ impl LoadedText {
             Some((start, cur)) => new_frame_rect(cx, start, cur).is_none().then_some(start),
             None => Some(p),
         };
-        if at.and_then(|q| thread_target(cx, self.from, q)).is_some() { Cursor::LoadedTextLink } else { Cursor::LoadedText }
+        if at.and_then(|q| self.target(cx, q)).is_some() { Cursor::LoadedTextLink } else { Cursor::LoadedText }
     }
 
     /// The outline of the frame a press is drawing.
     pub(crate) fn outline(self) -> Option<Overlay> {
         self.press.map(|(start, cur)| Overlay::Marquee(Rect::from_points(start, cur)))
+    }
+
+    /// Where the text goes for a press at `start` released at `end`: a dragged rectangle, else the
+    /// object pressed on that can take it ([`Self::target`]), else a new frame with its top-left at
+    /// `start`.
+    fn thread_params(self, cx: &ToolContext, start: Point, end: Point) -> Value {
+        if let Some(r) = new_frame_rect(cx, start, end) {
+            return json!({ "from": self.from.0, "rect": [r.x0, r.y0, r.width(), r.height()] });
+        }
+        match self.target(cx, start) {
+            Some(to) => json!({ "from": self.from.0, "to": to.0 }),
+            None => json!({ "from": self.from.0, "at": [start.x, start.y] }),
+        }
     }
 }
 
@@ -117,17 +144,4 @@ fn thread_target(cx: &ToolContext, from: NodeId, p: Point) -> Option<NodeId> {
         && !d.parent_of(id).and_then(|i| d.node(i)).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }))
         && !d.text_threads.iter().any(|t| t.contains(&id));
     ok.then_some(id)
-}
-
-/// Where the text of `from` goes for a press at `start` released at `end`: a dragged rectangle,
-/// else the object pressed on that can take it ([`thread_target`]), else a new frame with its
-/// top-left at `start`.
-fn thread_params(cx: &ToolContext, from: NodeId, start: Point, end: Point) -> Value {
-    if let Some(r) = new_frame_rect(cx, start, end) {
-        return json!({ "from": from.0, "rect": [r.x0, r.y0, r.width(), r.height()] });
-    }
-    match thread_target(cx, from, start) {
-        Some(to) => json!({ "from": from.0, "to": to.0 }),
-        None => json!({ "from": from.0, "at": [start.x, start.y] }),
-    }
 }

@@ -493,9 +493,9 @@ struct Pass<'s> {
     changed: bool,
     /// The document's [`selectors`].
     selectors: Option<Vec<simplecss::Selector<'s>>>,
-    /// The document's cascade, and the properties the rules it doesn't support set to a color that can
-    /// be read, made when they are asked for.
-    styles: OnceCell<(Styles, HashSet<String>)>,
+    /// The document's cascade, and which of [`COLORS`] each of its rules, and any of those it doesn't
+    /// support, sets to a color that can be read, made when they are asked for.
+    styles: OnceCell<(Styles, Vec<[bool; COLORS.len()]>, [bool; COLORS.len()])>,
     /// The document's [`servers`].
     servers: HashSet<&'s str>,
     /// The document's [`important`] properties.
@@ -539,13 +539,24 @@ impl Pass<'_> {
     /// May a rule give element `n` a color for `prop` that can be read? One whose selector [`Styles`]
     /// doesn't support may match any element.
     fn in_sheets(&self, n: XNode, prop: &str) -> bool {
-        let fits = |prop: &str, v: &str| read_in(&self.servers, prop, v) != Reading::Unread;
-        let (styles, others) = self.styles.get_or_init(|| {
+        let Some(at) = COLORS.iter().position(|c| *c == prop) else { return false };
+        let sets = |block: &[(String, String, bool)]| {
+            let mut set = [false; COLORS.len()];
+            for (k, v, _) in css::counted(block.iter()) {
+                if let Some((_, set)) = COLORS.iter().zip(&mut set).find(|(c, set)| **c == k && !**set) {
+                    *set = read_in(&self.servers, k, v) != Reading::Unread;
+                }
+            }
+            set
+        };
+        let (styles, by_rule, others) = self.styles.get_or_init(|| {
             let styles = Styles::new(n.document());
-            let others = styles.unsupported().filter(|(k, v, _)| is_color(k) && fits(k, v)).map(|(k, ..)| k.clone()).collect();
-            (styles, others)
+            let (by_rule, unsupported) = styles.of_rules(sets);
+            let others = std::array::from_fn(|at| unsupported.iter().any(|set| set.get(at) == Some(&true)));
+            (styles, by_rule, others)
         });
-        others.contains(prop) || styles.sets(n, prop, |v| fits(prop, v))
+        let has = |set: &[bool; COLORS.len()]| set.get(at) == Some(&true);
+        has(others) || styles.matches_any(n, |i| by_rule.get(i).is_some_and(has))
     }
 
     /// Edit the style sheet `<style>` element `n` holds.
@@ -570,10 +581,11 @@ impl Pass<'_> {
     /// `svg`, the document with the edits made, with `inherit` written in the `style` of each element
     /// that has its parent's color by a declaration left as it is written ([`Pass::kept`]), in place of
     /// those it overrides. The important ones are taken out of the style sheets. `None` when there is
-    /// nothing to write, or it can't be.
-    fn inherit(&self, svg: &str) -> Option<String> {
+    /// nothing to write, or it can't be. With it, the bytes written that it doesn't hold: those for an
+    /// element an entity repeats, past the first time, and all of them when it can't be written.
+    fn inherit(&self, svg: &str) -> (Option<String>, usize) {
         let kept = self.kept.borrow();
-        let xml = super::parse(svg).ok()?;
+        let Ok(xml) = super::parse(svg) else { return (None, 0) };
         let styles = Styles::new(&xml);
         let mut edits = Edits::default();
         let mut changed = false;
@@ -607,8 +619,16 @@ impl Pass<'_> {
                 changed = true;
             }
         }
+        if !changed {
+            return (None, 0);
+        }
         // An element that an entity repeats can't be given a `style`.
-        (changed && !edits.conflict()).then(|| edits.apply(svg).into_owned()).filter(|svg| super::parse(svg).is_ok())
+        let all = edits.bytes();
+        let made = (!edits.conflict()).then(|| edits.apply_counting(svg));
+        match made.filter(|(svg, _)| super::parse(svg).is_ok()) {
+            Some((svg, again)) => (Some(svg.into_owned()), again),
+            None => (None, all),
+        }
     }
 
     /// Edit the `style` attribute `a` of element `n`.
@@ -680,6 +700,13 @@ impl Pass<'_> {
 /// `svg`, whose XML is `xml`, with only colors usvg reads (see the module), `None` when it has
 /// nothing to change; and whether it has a color that can't be read ([`Unread::find`]).
 pub(super) fn readable(svg: &str, xml: &roxmltree::Document) -> (Option<String>, bool) {
+    let (text, unread, _) = readable_counting(svg, xml);
+    (text, unread)
+}
+
+/// [`readable`], with the bytes written that the text doesn't hold: those for an element an entity
+/// repeats, past the first time, and those of a step that is given up.
+pub(super) fn readable_counting(svg: &str, xml: &roxmltree::Document) -> (Option<String>, bool, usize) {
     let selectors = selectors(xml);
     let mut pass = Pass {
         svg,
@@ -705,7 +732,10 @@ pub(super) fn readable(svg: &str, xml: &roxmltree::Document) -> (Option<String>,
         }
     }
     pass.inherits_color |= pass.kept.borrow().contains("color");
-    let text = pass.changed.then(|| std::mem::take(&mut pass.edits).apply(svg).into_owned());
+    let (text, dropped) = match std::mem::take(&mut pass.edits).apply_counting(svg) {
+        (text, again) if pass.changed => (Some(text.into_owned()), again),
+        _ => (None, 0),
+    };
     // usvg passes over `color:inherit` where no element above has a `color`: the root has the
     // initial one when nothing sets it, or a style sheet takes it back.
     let with_initial = |svg: &str| {
@@ -720,8 +750,8 @@ pub(super) fn readable(svg: &str, xml: &roxmltree::Document) -> (Option<String>,
         })
     };
     let text = if pass.inherits_color { with_initial(text.as_deref().unwrap_or(svg)).or(text) } else { text };
-    let inherited = if pass.kept.borrow().is_empty() { None } else { pass.inherit(text.as_deref().unwrap_or(svg)) };
-    (inherited.or(text), pass.unread.get())
+    let (inherited, again) = if pass.kept.borrow().is_empty() { (None, 0) } else { pass.inherit(text.as_deref().unwrap_or(svg)) };
+    (inherited.or(text), pass.unread.get(), dropped + again)
 }
 
 /// Reads the colors `var()`s give, which can't be read before: one that can't be then counts as not
@@ -1003,6 +1033,26 @@ mod tests {
         assert_eq!(read(&many.join(",").replace("fill", "data-k")), all, "other attributes don't count");
     }
 
+    /// What is written for an element an entity repeats counts each time, and a step that is given up
+    /// counts whole.
+    #[test]
+    fn what_the_text_does_not_hold_is_counted() {
+        let dropped = |repeated: &str, sheet: &str, body: &str| {
+            let svg = format!(
+                r#"<!DOCTYPE svg [<!ENTITY r "<path {repeated}/>">]><svg xmlns="http://www.w3.org/2000/svg"><style>{sheet}</style>{body}</svg>"#
+            );
+            let (text, _, dropped) = readable_counting(&svg, &super::super::parse(&svg).unwrap());
+            (text.is_some(), dropped)
+        };
+        assert_eq!(dropped("style='fill:unset'", "", "&r;"), (true, 0));
+        assert_eq!(dropped("style='fill:unset'", "", "&r;&r;&r;"), (true, 2 * "fill:inherit".len()));
+        assert_eq!(dropped("style='fill:unset!important'", "", "&r;&r;&r;"), (true, 2 * "fill:inherit;".len()));
+        // The second needs another `style` than the first, and both are in one place.
+        let given_up = ["fill:inherit;", "fill:inherit;stroke:inherit;", ".b path{}"].concat();
+        let sheet = ".b path{stroke:unset!important}";
+        assert_eq!(dropped("style='fill:unset!important'", sheet, r#"<g>&r;</g><g class="b">&r;</g>"#), (false, given_up.len()));
+    }
+
     #[test]
     fn a_color_with_no_other_in_a_filter_stays_in_its_text() {
         let flood = |attributes: &str| {
@@ -1053,6 +1103,31 @@ mod tests {
         for id in ["empty", "p", "round", "self", "mixed", "flat", "sizeless", "titled", "round-flat", "flat-2"] {
             assert_eq!(named(&format!("#{id}")), [format!("url(#{id}) lab(1 2 3)")]);
         }
+    }
+
+    /// Whether a rule gives an element a color is found with each block of the style sheets read once,
+    /// however many selectors share it and elements ask, and is still found for a selector that matches
+    /// and for one the cascade doesn't support.
+    #[test]
+    fn the_rules_for_a_color_are_read_once() {
+        let list = |n: usize, selector: &str| (0..n).map(|i| format!("{selector}{i}")).collect::<Vec<_>>().join(",");
+        // Selectors `[a0]`, `[a1]`… that match no stop unless `stops` has the attribute, and others.
+        let changed = |n: usize, stops: &str, other: &str| {
+            let (block, others) = ("stop-color:red;".repeat(50), format!("{other}:red;").repeat(50));
+            let sheet = format!("{}{{{block}}}{}{{{others}}}", list(n, "stop[a").replace(',', "],") + "]", list(n, "stop:x"));
+            let stops = format!(r#"<stop {stops} style="stop-color:lab(1 2 3)"/>"#).repeat(n);
+            let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><style>{sheet}</style><linearGradient>{stops}</linearGradient></svg>"#);
+            let xml = super::super::parse(&svg).unwrap();
+            let before = css::declarations_read();
+            let (text, unread) = readable(&svg, &xml);
+            assert!(unread);
+            (text.is_some(), css::declarations_read() - before)
+        };
+        let (kept, read) = changed(20, "", "flood-color");
+        assert!(!kept, "no rule gives the stops a color");
+        assert_eq!(changed(40, "", "flood-color"), (false, read));
+        assert!(changed(2, r#"a1="""#, "flood-color").0, "a rule that matches does");
+        assert!(changed(2, "", "stop-color").0, "a rule that may match does");
     }
 
     /// The SVG as it is written is within the limit on styles, and with an `inherit` in each `style` past

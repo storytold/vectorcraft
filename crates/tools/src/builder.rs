@@ -4,12 +4,12 @@
 //! `livePaint.strokeEdge`, `select.*`); the planar arrangement comes from `craft_pathops::shape_builder` (Shape
 //! Builder) and `craft_pathops::live_paint` (Live Paint).
 //!
-//! **Live Paint groups** are ordinary groups (no special node kind): the group's name starts with
-//! [`LIVE_PAINT_PREFIX`]; its first child is a hidden group named [`SOURCES_NAME`] holding the
-//! original paths (the planar map's inputs, kept for Release / Merge / re-computation), followed
-//! by the face paths (named [`FACE_NAME`], fill only) and the edge paths (named [`EDGE_NAME`],
-//! stroke only, open). Everything else in the document sees a plain group of paths, so rendering,
-//! export, transforms and undo need no special cases.
+//! **Live Paint groups** are ordinary groups (no special node kind): the group stores Gap Options or
+//! its name starts with [`LIVE_PAINT_PREFIX`]; its first child is a hidden group named
+//! [`SOURCES_NAME`] holding the original paths (the planar map's inputs, kept for Release / Merge /
+//! re-computation), followed by the face paths (named [`FACE_NAME`], fill only) and the edge paths
+//! (named [`EDGE_NAME`], stroke only, open). Everything else in the document sees a plain group of
+//! paths, so rendering, export, transforms and undo need no special cases.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -149,8 +149,9 @@ fn step_swatch(n: usize, current: Option<usize>, forward: bool) -> Option<usize>
     }
 }
 
-/// Is no Shift, Alt, Cmd or Ctrl held? The arrows step swatches only then.
-fn plain(mods: Mods) -> bool {
+/// Is no Shift, Alt, Cmd or Ctrl held? The arrows step swatches, and the number keys set a Bristle
+/// brush's paint opacity, only then.
+pub(crate) fn plain(mods: Mods) -> bool {
     !(mods.shift || mods.alt || mods.cmd || mods.ctrl)
 }
 

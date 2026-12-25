@@ -17,7 +17,7 @@ use craft_geom::{Point, Rect, Vec2};
 use serde_json::json;
 use vectorcraft_doc::{Guide, NodeId};
 
-use crate::guides::{PointSnap, ShownTargets, Targets};
+use crate::guides::{PIXEL_ALIGNED, PointSnap, ShownTargets, Targets};
 use crate::{Action, Cursor, Overlay, PixelOp, PointerEvent, PointerKind, ToolContext};
 
 /// The ruler guide under `p`, by its index in `guide.list`: the nearest within the selection
@@ -130,27 +130,34 @@ struct GuideSnap {
     /// (in screen pixels) they pull; none while pixels or the grid snap instead, or nothing is on,
     /// until that changes during the drag.
     targets: Option<(ShownTargets, f64)>,
-    /// The target the guide snapped to.
+    /// The Smart Guides targets that label a guide put on a whole pixel, gathered at the first such
+    /// step of the drag. They do not pull.
+    pixels: Option<ShownTargets>,
+    /// The target the guide snapped to, or lies on once it is on a whole pixel.
     snapped: Vec<Overlay>,
 }
 
 impl GuideSnap {
     fn new(cx: &ToolContext) -> Self {
-        Self { targets: Self::gather(cx), snapped: vec![] }
+        Self { targets: Self::gather(cx), pixels: None, snapped: vec![] }
     }
 
     /// The targets a guide goes to as `cx` snaps, if it goes to any.
     fn gather(cx: &ToolContext) -> Option<(ShownTargets, f64)> {
-        let targets = || Targets::collect(cx.snap_art(), &[], None);
         if cx.snaps_to_pixel(PixelOp::Moving) || cx.grid_overrides_snap_targets() {
             None
         } else if cx.smart_guides {
-            Some((ShownTargets::new(targets().styled(cx).with_slices(cx, &[])), cx.snapping_tolerance))
+            Some((Self::smart(cx), cx.snapping_tolerance))
         } else if cx.snap_to_point {
-            Some((ShownTargets::new(targets().anchors_only()), cx.snap_tolerance))
+            Some((ShownTargets::new(Targets::collect(cx.snap_art(), &[], None).anchors_only()), cx.snap_tolerance))
         } else {
             None
         }
+    }
+
+    /// The Smart Guides targets.
+    fn smart(cx: &ToolContext) -> ShownTargets {
+        ShownTargets::new(Targets::collect(cx.snap_art(), &[], None).styled(cx).with_slices(cx, &[]))
     }
 
     /// Where a guide dragged to `v` (the x of a vertical one, the y of a horizontal one) goes:
@@ -164,7 +171,12 @@ impl GuideSnap {
             return origin + cx.unit.snap_to_ruler_tick(v - origin, cx.zoom);
         }
         if cx.snaps_to_pixel(PixelOp::Moving) {
-            return v.round();
+            let at = v.round();
+            if cx.smart_guides {
+                let targets = self.pixels.get_or_insert_with(|| Self::smart(cx));
+                self.snapped = targets.of(cx).snap_guide_hit(vertical, at, PIXEL_ALIGNED).map(|(_, label)| label).unwrap_or_default();
+            }
+            return at;
         }
         // None were gathered while the grid or pixels went before them.
         if self.targets.is_none() {
@@ -356,6 +368,16 @@ impl GuideEdit {
             (false, true) => vec![Action::Exec("guide.select".into(), json!({ "indexes": [index], "toggle": true }))],
             (false, false) => vec![Action::Exec("guide.select".into(), json!({ "indexes": [index] }))],
         })
+    }
+
+    /// Takes the pressed guide's position in the document as it is `now`, for a press that also moved it
+    /// ([`crate::Tool::press_shown`]).
+    pub fn on_moved(&mut self, now: &ToolContext) {
+        if let Some(d) = self.drag.as_mut()
+            && let Some(g) = now.doc.ruler_guides().into_iter().find(|g| g.id == Some(d.id))
+        {
+            (d.from, d.at) = (g.pos, g.pos);
+        }
     }
 
     /// The drag and release of a guide [`Self::press`] picked; None when no guide is pressed.

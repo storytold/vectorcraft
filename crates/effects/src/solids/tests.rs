@@ -2410,14 +2410,22 @@ fn a_3d_effect_on_a_group_turns_every_member_about_one_shared_axis() {
     // Hidden members and guides are left out; a group holding what can't become a solid is
     // refused with what to do.
     let mut g = group(EXTRUDE, json!({}));
-    let mut woven = Node::group(NodeId(5), vec![Arc::new(square_at(6, 0.0, RED))]);
-    woven.kind = NodeKind::Intertwine { children: woven.children().unwrap().clone() };
+    let placed = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/solid-member.vectorcraft"),
+        key: "solid-member".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 10.0,
+        height: 10.0,
+        xf: craft_geom::Affine::IDENTITY,
+        placement: Default::default(),
+    };
     if let NodeKind::Group { children, .. } = &mut g.kind {
-        children.push(Arc::new(woven));
+        children.push(Arc::new(Node::new(NodeId(5), NodeKind::PlacedDocument(Box::new(placed)))));
     }
     let err = validate_solid(&g, EXTRUDE, &json!({})).unwrap_err();
-    assert!(err.contains("release or expand its other objects"), "{err}");
-    assert!(err.contains("type, groups, clipping groups, blends, envelopes, repeats and symbol instances"), "{err}");
+    assert!(err.contains("release or expand its placed documents"), "{err}");
+    assert!(err.contains("blends, envelopes, repeats, gradient meshes, Intertwine groups and symbol instances"), "{err}");
     assert!(solid_art(&g).is_none(), "drawn as the group it is");
 }
 

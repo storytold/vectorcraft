@@ -4,6 +4,8 @@
 //! and a bevel ends at the corners of the two segments it joins. Only clicks at the corners and the caps
 //! of a path, on a stroke with a width profile, are tested against the stroke's outline.
 
+use std::ops::Range;
+
 use craft_geom::bez::{CORNER_COS, has_length, kink, segments, subpaths, tangent, unit};
 use craft_geom::hit::fill_contains;
 use craft_geom::kurbo::{CubicBez, Line, ParamCurveExtrema, ParamCurveNearest};
@@ -14,6 +16,15 @@ use crate::{Appearance, ArrowAlign, Dash, LineCap, LineJoin, StrokeAlign, Stroke
 
 /// Arc-length accuracy for placing a point along a profile (document points).
 const ARCLEN_ACCURACY: f64 = 1e-3;
+
+/// Each of the subpaths `parts` ([`subpaths`]) with every place to test it at: `closed` for a closed one
+/// and those of `open` for an open one.
+fn each_at<T: Copy>(parts: Vec<(Range<usize>, bool)>, closed: T, open: Vec<T>) -> impl Iterator<Item = (Range<usize>, bool, T)> {
+    parts.into_iter().flat_map(move |(r, is_closed)| {
+        let places = if is_closed { vec![closed] } else { open.clone() };
+        places.into_iter().map(move |at| (r.clone(), is_closed, at))
+    })
+}
 
 /// The segments of a subpath that have length (zero-length ones, all of whose points coincide,
 /// have no direction).
@@ -422,12 +433,13 @@ impl StrokeLayer {
         // The box of the segments leaves out a closed subpath of one anchor, which has none: away
         // from the segments only the dot a cap draws for such a subpath can paint.
         if !bp.bounding_box().inflate(reach, reach).contains(p) {
-            return self.draws_dots() && subpaths(bp).into_iter().any(|(r, closed)| self.dot_contains(bp, rule, (&els[r], closed), p, tol));
+            return self.draws_dots()
+                && self.clicks(bp, rule, p, tol).any(|(r, closed, (p, tol))| self.dot_contains(bp, rule, (&els[r], closed), p, tol));
         }
         if head_ends(self, bp).into_iter().any(|(at, out, end)| self.head_contains(at, out, end, p, tol)) {
             return true;
         }
-        // Aligned strokes paint on one side of the path only.
+        // Aligned strokes paint on one side of the path only. For the open subpaths `clicks` sees to that.
         let on_side = |region: Option<bool>, d: f64| region.is_none_or(|inside| d <= tol || fill_contains(bp, rule, p) == inside);
         // Every dash gets the caps, as wide as the stroke where the dash ends: round ones reach as
         // far as the widest point, projecting ones a corner's diagonal.
@@ -438,7 +450,7 @@ impl StrokeLayer {
             LineCap::Square => Some(std::f64::consts::SQRT_2),
         };
         let pieces = std::cell::Cell::new(MOST_PIECES);
-        for (r, closed) in subpaths(bp) {
+        for (r, closed, (p, tol)) in self.clicks(bp, rule, p, tol) {
             let segs = drawn(&els[r.clone()]);
             if segs.is_empty() {
                 if self.dot_contains(bp, rule, (&els[r], closed), p, tol) {
@@ -536,7 +548,7 @@ impl StrokeLayer {
             {
                 return true;
             }
-            if !closed && self.caps_hit(&segs, half, |at| at.distance(p) - tol, |cap| crate::stroke_geometry::paints_near(cap, p, tol)) {
+            if !closed && self.caps_hit(bp, &segs, |at| at.distance(p) - tol, |cap| crate::stroke_geometry::paints_near(cap, p, tol)) {
                 return true;
             }
             if self.cap == LineCap::Square
@@ -550,7 +562,83 @@ impl StrokeLayer {
                 return true;
             }
         }
-        false
+        self.hits_across_the_edge(bp, rule, p, tol)
+    }
+
+    /// Does this stroke paint an open subpath kept on one side of `bp` ([`Self::open_side`]) within `tol`
+    /// of `p`, which is on the other side of an edge of the fill? What it paints there can end at a corner
+    /// that is nearer to `p` than its distance past the edge and past the stroke together, so the sides of
+    /// a polygon around `p`, cut to the stroke's side, are tested. Its corners are `tol` from `p` and the
+    /// middles of its sides 0.98 times that.
+    fn hits_across_the_edge(&self, bp: &BezPath, rule: FillRule, p: Point, tol: f64) -> bool {
+        const SIDES: u32 = 16;
+        let Some(inside) = self.open_side(bp).filter(|_| tol > 0.0) else { return false };
+        let (els, reach) = (bp.elements(), self.reach() + tol);
+        let near = |r: &Range<usize>| {
+            let bounds = segments(&els[r.clone()]).iter().map(ParamCurveExtrema::bounding_box).reduce(|a, b| a.union(b));
+            bounds.is_none_or(|b| b.inflate(reach, reach).contains(p))
+        };
+        let open: Vec<_> = subpaths(bp).into_iter().filter(|(r, closed)| !closed && near(r)).collect();
+        let at_edge = |edge: PathSeg| Shape::bounding_box(&edge).inflate(tol, tol).contains(p) && nearest_point(&edge, p).distance_sq.sqrt() <= tol;
+        if open.is_empty() || !crate::stroke_geometry::fill_edges(bp).any(at_edge) || fill_contains(bp, rule, p) == inside {
+            return false;
+        }
+        let corner = |k: u32| p + Vec2::from_angle(std::f64::consts::TAU * f64::from(k) / f64::from(SIDES)) * tol;
+        let parts = (0..SIDES).flat_map(|k| crate::stroke_geometry::probe_on_side(Line::new(corner(k), corner(k + 1)), bp, rule, inside));
+        let probes = parts.flat_map(|part| open.iter().map(move |(r, closed)| (r.clone(), *closed, part)));
+        self.probes_hit(bp, rule, probes, None)
+    }
+
+    /// The side of the whole path `bp` that this stroke paints its open subpaths on, `None` for both. The
+    /// renderer aligns every subpath by whether `bp` ends closed: beside a closed subpath at the end of
+    /// `bp`, an open one is clipped to the inside or outside of the fill as well. A brush's art is not.
+    fn open_side(&self, bp: &BezPath) -> Option<bool> {
+        self.body(crate::stroke_geometry::is_closed(bp)).1.filter(|_| self.brush.is_none())
+    }
+
+    /// The subpaths of `bp` (filled with `rule`) with the points, and the tolerance at each, where a click
+    /// within `tol` of `p` tests them. An open subpath kept on one side of `bp` ([`Self::open_side`]) is
+    /// tested at `p` on that side. From the other side it is tested at the nearest points of the fill's
+    /// edges where that side starts, with what is left of `tol` there. An edge with the same side of the
+    /// fill all around it, as that of a line across the fill, is not one.
+    fn clicks(&self, bp: &BezPath, rule: FillRule, p: Point, tol: f64) -> impl Iterator<Item = (Range<usize>, bool, (Point, f64))> {
+        let parts = subpaths(bp);
+        let side = self.open_side(bp).filter(|_| parts.iter().any(|(_, closed)| !closed));
+        let on_side = |at: Point| side.is_none_or(|inside| fill_contains(bp, rule, at) == inside);
+        let open = if on_side(p) {
+            vec![(p, tol)]
+        } else {
+            let edge_point = |edge: PathSeg| {
+                let nearest = nearest_point(&edge, p);
+                let (at, d) = (edge.eval(nearest.t), nearest.distance_sq.sqrt());
+                let starts = |dir: Vec2| on_side(at + dir * 1e-6);
+                let bordered = || {
+                    if d > 1e-9 {
+                        starts((at - p) / d)
+                    } else {
+                        (0..8_i32).any(|k| starts(Vec2::from_angle(f64::from(k) * std::f64::consts::FRAC_PI_4)))
+                    }
+                };
+                (d <= tol && bordered()).then_some((at, tol - d))
+            };
+            crate::stroke_geometry::fill_edges(bp)
+                .filter(|edge| Shape::bounding_box(edge).inflate(tol, tol).contains(p))
+                .filter_map(edge_point)
+                .collect()
+        };
+        each_at(parts, (p, tol), open)
+    }
+
+    /// The subpaths of `bp` (filled with `rule`) with the parts of `probe` that can cross what this stroke
+    /// paints along them: all of it, or for an open subpath kept on one side of `bp`
+    /// ([`Self::open_side`]) the parts on that side.
+    fn probes(&self, bp: &BezPath, rule: FillRule, probe: Line) -> impl Iterator<Item = (Range<usize>, bool, Line)> {
+        let parts = subpaths(bp);
+        let open = match self.open_side(bp) {
+            Some(inside) if parts.iter().any(|(_, closed)| !closed) => crate::stroke_geometry::probe_on_side(probe, bp, rule, inside),
+            _ => vec![probe],
+        };
+        each_at(parts, probe, open)
     }
 
     /// Does this stroke along `bp` (filled with `rule`) paint anywhere along the segment `a..b`?
@@ -565,27 +653,37 @@ impl StrokeLayer {
         }
         let reach = self.reach();
         let els = bp.elements();
-        let line = Line::new(a, b);
-        let proj = |p: Point| line.eval(line.nearest(p, 1e-9).t);
+        let probe = Line::new(a, b);
         let in_box = reach.is_finite() && segment_meets_rect(a, b, bp.bounding_box().inflate(reach, reach));
         if !in_box && reach.is_finite() {
-            return self.draws_dots() && subpaths(bp).into_iter().any(|(r, closed)| self.dot_hits_segment(bp, rule, (&els[r], closed), a, b, &line));
+            return self.draws_dots()
+                && self.probes(bp, rule, probe).any(|(r, closed, line)| self.dot_hits_segment(bp, rule, (&els[r], closed), line.p0, line.p1, &line));
         }
         if self.hits(bp, rule, a, 0.0) || self.hits(bp, rule, b, 0.0) {
             return true;
         }
-        if head_ends(self, bp).into_iter().any(|(at, out, end)| self.head_hits_segment(at, out, end, a, b, &line)) {
+        if head_ends(self, bp).into_iter().any(|(at, out, end)| self.head_hits_segment(at, out, end, a, b, &probe)) {
             return true;
         }
-        let normal = Vec2::new(-(b.y - a.y), b.x - a.x);
+        self.probes_hit(bp, rule, self.probes(bp, rule, probe), Some(probe))
+    }
+
+    /// Does this stroke along `bp` (filled with `rule`) paint any of the subpaths in `probes` anywhere along
+    /// the line given with it ([`Self::probes`])? The ends of `tested` were tested before.
+    fn probes_hit(&self, bp: &BezPath, rule: FillRule, probes: impl Iterator<Item = (Range<usize>, bool, Line)>, tested: Option<Line>) -> bool {
+        let els = bp.elements();
         let dash_caps = match self.cap {
             LineCap::Butt => None,
             _ if !self.dash.as_ref().is_some_and(Dash::is_dashed) => None,
             LineCap::Round => Some(1.0),
             LineCap::Square => Some(std::f64::consts::SQRT_2),
         };
-        let pieces = std::cell::Cell::new(MOST_PIECES_ALONG);
-        for (r, closed) in subpaths(bp) {
+        // Without `tested` the lines are those around one click, which look at as many pieces as a click.
+        let pieces = std::cell::Cell::new(if tested.is_some() { MOST_PIECES_ALONG } else { MOST_PIECES });
+        for (r, closed, line) in probes {
+            let (a, b) = (line.p0, line.p1);
+            let normal = Vec2::new(-(b.y - a.y), b.x - a.x);
+            let proj = |p: Point| line.eval(line.nearest(p, 1e-9).t);
             let segs = drawn(&els[r.clone()]);
             if segs.is_empty() {
                 if self.dot_hits_segment(bp, rule, (&els[r], closed), a, b, &line) {
@@ -612,6 +710,10 @@ impl StrokeLayer {
                     continue;
                 }
                 reachable.push(i);
+                // The ends of a whole probe can have been tested first. Those where the fill cuts it were not.
+                if tested != Some(line) && (sub.hits_seg(self, i, a, &mut arclen) || sub.hits_seg(self, i, b, &mut arclen)) {
+                    return true;
+                }
                 for x in seg.intersect_line(line) {
                     if (-1e-9..=1.0 + 1e-9).contains(&x.line_t)
                         && (-1e-9..=1.0 + 1e-9).contains(&x.segment_t)
@@ -637,6 +739,10 @@ impl StrokeLayer {
                         {
                             return true;
                         }
+                    }
+                    // Where the stroke folds past an end, the line can cross it away from all of those points.
+                    if !stops_square(&seg, full) && points_across(&seg, line, full).into_iter().any(|pt| sub.hits_seg(self, i, pt, &mut arclen)) {
+                        return true;
                     }
                 }
             }
@@ -679,7 +785,7 @@ impl StrokeLayer {
                 return true;
             }
             let away = |at: Point| line.nearest(at, 1e-9).distance_sq.sqrt();
-            if !closed && self.caps_hit(&segs, half, away, |cap| crate::stroke_geometry::segment_meets_outline(cap, line)) {
+            if !closed && self.caps_hit(bp, &segs, away, |cap| crate::stroke_geometry::segment_meets_outline(cap, line)) {
                 return true;
             }
             if self.cap == LineCap::Square
@@ -1191,7 +1297,8 @@ impl StrokeLayer {
     /// the segment that `t` is at, by more than `tol`, and past it when a round cap or a round join
     /// paints there, when the path does not turn at that end, or when `p` is within `tol` of the
     /// bevel's triangle. Projecting caps and miter spikes are checked apart. `p` is painted too where the
-    /// stroke folds back to it past the end of a curve that bends tightly ([`folds_to`]).
+    /// stroke folds back to it past the end of a curve that bends tightly ([`folds_to`]). A brush's art
+    /// can fold back in other places, so with a brush `p` counts anywhere past the open end of such a curve.
     fn paints_at_end(&self, segs: &[PathSeg], closed: bool, (i, t): (usize, f64), p: Point, side: f64, tol: f64) -> bool {
         let (n, at_start) = (segs.len(), t <= 1e-9);
         let Some(seg) = segs.get(i) else { return true };
@@ -1201,7 +1308,9 @@ impl StrokeLayer {
         let at = if at_start { seg.start() } else { seg.end() };
         // The segment on the other side of this end, `None` at the end of an open subpath.
         let other = if at_start { (i > 0 || closed).then(|| (i + n - 1) % n) } else { (i + 1 < n || closed).then(|| (i + 1) % n) };
-        let Some(other) = other.and_then(|o| segs.get(o)) else { return self.cap == LineCap::Round };
+        let Some(other) = other.and_then(|o| segs.get(o)) else {
+            return self.cap == LineCap::Round || (self.brush.is_some() && !stops_square(seg, side));
+        };
         if self.join == LineJoin::Round {
             return true;
         }
@@ -1213,7 +1322,8 @@ impl StrokeLayer {
     /// Does segment `i` of the subpath `segs` (`closed`: a closed one), which is nearest to `p` at `t`,
     /// `d` away, stop more than `tol` before `p`: at a smooth joint, where the next segment says what is
     /// painted ([`past_smooth_joint`]), or at a butt cap? A brush paints its own art, which can reach past
-    /// the end of the path. `full` is how far the stroke reaches at its widest.
+    /// the end of the path, as far as the stroke is wide at that end. At a smooth joint the next segment
+    /// says what is painted with a brush too. `full` is how far the stroke reaches at its widest.
     fn stops_before(&self, segs: &[PathSeg], closed: bool, full: f64, (i, t): (usize, f64), p: Point, (d, tol): (f64, f64)) -> bool {
         self.past_butt_end(segs, closed, full, (i, t), p, tol) || past_smooth_joint(segs, closed, full, (i, t), p, (d, tol))
     }
@@ -1240,18 +1350,22 @@ impl StrokeLayer {
 
     /// The width factors (left, right) at the start (`at_start`) or the end of an open subpath whose caps
     /// clicks are tested against ([`Self::caps_by_width`]). Where the profile steps at that end, they are
-    /// those on the path's side of the step. A step just before the end does not count.
+    /// those on the path's side of the step, as the stroke's outline draws them. A step just before the end
+    /// does not count.
     fn cap_widths(&self, at_start: bool) -> Option<(f64, f64)> {
         let profile = self.profile.as_ref().filter(|_| self.caps_by_width())?;
-        let (l, r) = if at_start { profile.exactly_around(0.0).1 } else { profile.exactly_around(1.0).0 };
+        let (l, r) = if at_start { profile.drawn_around(0.0).1 } else { profile.drawn_around(1.0).0 };
         Some((l.max(0.0), r.max(0.0)))
     }
 
-    /// Does `hit` hold for the outline of a cap at an end of the open subpath `segs` of this stroke, which
-    /// reaches `half` where its width factor is 1? Only the caps of [`Self::caps_by_width`] are tested.
+    /// Does `hit` hold for the outline of a cap at an end of the open subpath `segs` of `bp`? The renderer
+    /// aligns the caps by whether the whole path ends closed: beside a closed subpath at the end of `bp`,
+    /// those of an inside or outside stroke are twice as wide as on an open path. The caller tests them on
+    /// the side they are kept on ([`Self::open_side`]). Only the caps of [`Self::caps_by_width`] are tested.
     /// [`Self::side_factor`] measures a round one with even sides from the end too, but only for a click
     /// that no other part of the end's curve is nearer to. `away` is how far the click is from a point.
-    fn caps_hit(&self, segs: &[PathSeg], half: f64, away: impl Fn(Point) -> f64, hit: impl Fn(&BezPath) -> bool) -> bool {
+    fn caps_hit(&self, bp: &BezPath, segs: &[PathSeg], away: impl Fn(Point) -> f64, hit: impl Fn(&BezPath) -> bool) -> bool {
+        let half = self.body(crate::stroke_geometry::is_closed(bp)).0;
         ends(segs).into_iter().flatten().zip([true, false]).any(|((at, out), at_start)| {
             let Some((l, r)) = self.cap_widths(at_start) else { return false };
             // The path leaves its start against its own direction, so its right is on the left there.
@@ -1569,7 +1683,7 @@ struct SubpathCtx<'a> {
 }
 
 /// The most pieces of curves that one click looks at for the points it is straight across from
-/// ([`points_across`]). Past them only the nearest point of each segment counts.
+/// ([`positions_across`]). Past them only the nearest point of each segment counts.
 const MOST_PIECES: usize = 1 << 14;
 
 /// [`MOST_PIECES`] for a line between its ends, where it asks at many points. Each end is tested as a click.
@@ -1676,7 +1790,7 @@ fn nearest_point(seg: &PathSeg, p: Point) -> craft_geom::kurbo::Nearest {
 
 #[cfg(test)]
 thread_local! {
-    /// The number of pieces of curves [`points_across`] looked at on this thread.
+    /// The number of pieces of curves [`positions_across`] looked at on this thread.
     static PIECE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1688,7 +1802,7 @@ thread_local! {
 /// sign, at the center of the curve's bend. Then it does so where a piece is halved, or turns inside one of
 /// the shortest pieces, and positions around it can be listed too. Each piece looked at takes one from
 /// `pieces`, and none are looked at once it is used up or after [`MOST_PIECES_OF_A_CURVE`].
-fn points_across(seg: &PathSeg, p: Point, pieces: &std::cell::Cell<usize>) -> Vec<f64> {
+fn positions_across(seg: &PathSeg, p: Point, pieces: &std::cell::Cell<usize>) -> Vec<f64> {
     let c = seg.to_cubic();
     let q = [c.p0 - p, c.p1 - p, c.p2 - p, c.p3 - p];
     let e = [c.p1 - c.p0, c.p2 - c.p1, c.p3 - c.p2];
@@ -1779,7 +1893,7 @@ fn turn(mut c: [f64; 6], mut from: f64, mut to: f64) -> f64 {
 
 /// How far `p` is outside what a stroke with a width profile paints straight across from segment `i` of
 /// the subpath `segs`, or less than 0 inside it: the least over the points of the segment that `p` is
-/// straight across from ([`points_across`]), or infinity when none is within `full` and `tol`. The nearest
+/// straight across from ([`positions_across`]), or infinity when none is within `full` and `tol`. The nearest
 /// point alone does not tell: where a curve bends back, a wide part of it can paint past a narrow one that
 /// is nearer. The stroke paints everything straight across from each point of the path out to its width
 /// there, `half` times the factor of `p`'s side from `widths`. At an open end, `p` within `tol` past the
@@ -1800,7 +1914,7 @@ fn gap_across(
         let most = if across(segs, closed, i, at_start).is_none() { tol.max(ACROSS) } else { ACROSS };
         (past_end(seg, at_start, p).abs() <= most).then_some(t)
     });
-    let between = points_across(seg, p, pieces);
+    let between = positions_across(seg, p, pieces);
     let gap_at = |t: f64| {
         let (v, tn) = (p - seg.eval(t), tangent(seg, t));
         let d = v.hypot();
@@ -1856,7 +1970,7 @@ fn is_straight(seg: &PathSeg) -> bool {
 }
 
 /// How many times [`folds_to`] halves a curve.
-const FOLD_DEPTH: u32 = 8;
+const FOLD_DEPTH: u32 = 12;
 
 /// Can a stroke reaching up to `side` from `seg` paint within `tol` of `p`, a point past the start
 /// (`at_start`) or the end of `seg` and nearest to it there? The stroke paints the points straight across
@@ -1867,27 +1981,99 @@ fn folds_to(seg: &PathSeg, at_start: bool, p: Point, side: f64, tol: f64) -> boo
 }
 
 /// [`folds_to`] for the piece `c` of the curve, halved up to `depth` times, with `reach` the farthest
-/// from `c` that counts. A point of `c` and the direction there are mixes of the control points and of
-/// their differences, so when every control point is more than `tol` ahead of `p` along every difference,
-/// so is every point of `c`, and none of them is straight across from `p`. A piece too short to halve that
-/// does not tell counts as folding.
+/// from `c` that counts. How far a point of `c` is ahead of `p`, along the curve there, says whether it is
+/// straight across from `p`: within `tol`. That distance times the speed of the curve is a polynomial, and
+/// its Bernstein coefficients bound it. A piece all of which is ahead of `p` or behind it does not paint
+/// `p`. One that is wholly within `reach` and passes from ahead to behind does. The shortest pieces count
+/// when they pass from ahead to behind within `reach`.
 fn piece_folds_to(c: &CubicBez, at_start: bool, p: Point, (reach, tol): (f64, f64), depth: u32) -> bool {
-    let points = [c.p0, c.p1, c.p2, c.p3];
     let hull = Rect::from_points(c.p0, c.p1).union(Rect::from_points(c.p2, c.p3));
-    if !hull.inflate(reach, reach).contains(p) {
+    let apart = Vec2::new((hull.x0 - p.x).max(p.x - hull.x1).max(0.0), (hull.y0 - p.y).max(p.y - hull.y1).max(0.0));
+    if apart.hypot() > reach {
         return false;
     }
     // At the end of the curve `p` is ahead and the curve behind it.
     let sign = if at_start { 1.0 } else { -1.0 };
-    let ahead = |d: Vec2| points.iter().all(|at| sign * (*at - p).dot(d) > tol * d.hypot());
-    if points.windows(2).map(|w| w[1] - w[0]).filter(|d| d.hypot() > 0.0).all(ahead) {
+    let from = [c.p0, c.p1, c.p2, c.p3].map(|at| (at - p) * sign);
+    let moves = [c.p1 - c.p0, c.p2 - c.p1, c.p3 - c.p2];
+    let moving = |d: &&Vec2| d.hypot() > 0.0;
+    let (Some(first), Some(last)) = (moves.iter().find(moving), moves.iter().rfind(moving)) else { return false };
+    let ahead = |i: usize, j: usize| from[i].dot(moves[j]);
+    // The curve's cubic from `p` times the quadratic of its direction, a third of its derivative.
+    let coefficients = [
+        ahead(0, 0),
+        (3.0 * ahead(1, 0) + 2.0 * ahead(0, 1)) / 5.0,
+        (3.0 * ahead(2, 0) + 6.0 * ahead(1, 1) + ahead(0, 2)) / 10.0,
+        (ahead(3, 0) + 6.0 * ahead(2, 1) + 3.0 * ahead(1, 2)) / 10.0,
+        (2.0 * ahead(3, 1) + 3.0 * ahead(2, 2)) / 5.0,
+        ahead(3, 2),
+    ];
+    let least = coefficients.into_iter().fold(f64::INFINITY, f64::min);
+    let most = coefficients.into_iter().fold(f64::NEG_INFINITY, f64::max);
+    let fastest = moves.iter().map(|d| d.hypot()).fold(0.0, f64::max);
+    // An end of the piece can be exactly straight across from `p`, so 0 is neither ahead nor behind.
+    if least > tol.max(0.0) * fastest || most < -tol.abs() * fastest {
         return false;
     }
-    if depth == 0 {
+    let (a, b) = (from[0].dot(unit(*first)), from[3].dot(unit(*last)));
+    let passes = a.min(b) <= tol && a.max(b) >= -tol.abs();
+    let farthest = from.iter().map(|v| v.hypot()).fold(0.0, f64::max);
+    if passes && farthest <= reach {
         return true;
+    }
+    if depth == 0 {
+        // A piece of a long curve can still run out of `reach`: only the point straight across counts.
+        let t = if a == b { 0.5 } else { (a / (a - b)).clamp(0.0, 1.0) };
+        return passes && c.eval(t).distance(p) <= reach;
     }
     let (a, b) = c.subdivide();
     piece_folds_to(&a, at_start, p, (reach, tol), depth - 1) || piece_folds_to(&b, at_start, p, (reach, tol), depth - 1)
+}
+
+/// The points of `line` straight across from `seg` within `side` of it, one for each stretch of `seg` that
+/// comes that near.
+fn points_across(seg: &PathSeg, line: Line, side: f64) -> Vec<Point> {
+    const PIECES: u32 = 32;
+    let (along, len) = (unit(line.p1 - line.p0), line.p0.distance(line.p1));
+    // How far the line is straight across from the point of `seg` at `t`, and where it is there.
+    let across = |t: f64| {
+        let (at, tn) = (seg.eval(t), tangent(seg, t));
+        let n = Vec2::new(-tn.y, tn.x);
+        let out = (line.p0 - at).cross(along) / n.cross(along);
+        let p = at + n * out;
+        let on_line = out.is_finite() && (0.0..=len).contains(&(p - line.p0).dot(along));
+        (if on_line { out.abs() } else { f64::INFINITY }, p)
+    };
+    let at = |k: u32| f64::from(k) / f64::from(PIECES);
+    let steps: Vec<(f64, Point)> = (0..=PIECES).map(|k| across(at(k))).collect();
+    let mut points = vec![];
+    for (k, &(d, p)) in (0..=PIECES).zip(&steps) {
+        let (before, after) = (k.saturating_sub(1), (k + 1).min(PIECES));
+        let nearer = |k: u32| steps.get(k as usize).is_some_and(|step| step.0 < d);
+        if d.is_infinite() || nearer(before) || nearer(after) {
+            continue;
+        }
+        // The nearest point between the two steps beside this one.
+        let (mut best, mut from, mut to) = ((d, p), at(before), at(after));
+        for _ in 0..32 {
+            let third = (to - from) / 3.0;
+            let (a, b) = (across(from + third), across(to - third));
+            if a.0 < b.0 {
+                to -= third;
+            } else {
+                from += third;
+            }
+            for found in [a, b] {
+                if found.0 < best.0 {
+                    best = found;
+                }
+            }
+        }
+        if best.0 <= side {
+            points.push(best.1);
+        }
+    }
+    points
 }
 
 /// How far `p` is past the start (`at_start`) or the end of `seg`, along the path.
@@ -3292,6 +3478,49 @@ mod tests {
         }
     }
 
+    /// Past an open end a stroke with a brush reaches as far as it is wide at that end, with an anchor 2 pt
+    /// before the end and without one: a stroke as wide all along hits there, and one that narrows to
+    /// nothing over the last 2 pt misses. Both ends of the path are tested.
+    #[test]
+    fn a_brush_reaches_past_an_open_end_by_the_width_there() {
+        let narrow_end = vec![(0.0, 1.0, 1.0), (0.99, 1.0, 1.0), (1.0, 0.0, 0.0)];
+        let narrow_start = vec![(0.0, 0.0, 0.0), (0.01, 1.0, 1.0), (1.0, 1.0, 1.0)];
+        let even = vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)];
+        for (name, points) in [("an anchor", &[(0.0, 0.0), (198.0, 0.0), (200.0, 0.0)][..]), ("no anchor", &[(0.0, 0.0), (200.0, 0.0)])] {
+            let back: Vec<(f64, f64)> = points.iter().rev().copied().collect();
+            for (way, bp, narrow) in [("end", polyline(points), &narrow_end), ("start", polyline(&back), &narrow_start)] {
+                for (profile, hits) in [(&even, true), (narrow, false)] {
+                    let st = stroke(40.0, |s| {
+                        s.profile = Some(WidthProfile { points: profile.clone() });
+                        s.brush = Some("Art".into());
+                    });
+                    check_click(&bp, &st, (212.0, 3.0), hits, &format!("{name}, past the {way}, {profile:?}"));
+                }
+            }
+        }
+    }
+
+    /// Past a smooth anchor that is not close to an open end, a stroke with a brush is as wide as the next
+    /// segment says: beside a narrow part after a wide one, on an open and a closed path, and past a bevel.
+    #[test]
+    fn a_brush_does_not_reach_past_a_smooth_anchor_away_from_an_open_end() {
+        let brush = |st: StrokeLayer| StrokeLayer { brush: Some("Art".into()), ..st };
+        let widths = |narrow: f64| {
+            let points = vec![(0.0, 1.0, 1.0), (narrow, 1.0, 1.0), (narrow + 0.001, 0.1, 0.1), (1.0, 0.1, 0.1)];
+            brush(stroke(40.0, |s| s.profile = Some(WidthProfile { points })))
+        };
+        let points = [(0.0, 0.0), (100.0, 0.0), (200.0, 0.0)];
+        let closed = closed_polyline(&[(0.0, 0.0), (100.0, 0.0), (200.0, 0.0), (200.0, 200.0), (0.0, 200.0)]);
+        for (name, bp, st) in [("open", polyline(&points), widths(0.5)), ("closed", closed, widths(0.125))] {
+            check_click(&bp, &st, (112.0, 5.0), false, &format!("beside the narrow part, {name}"));
+            check_click(&bp, &st, (90.0, 15.0), true, &format!("beside the wide part, {name}"));
+        }
+        let corner = polyline(&[(0.0, 0.0), (198.0, 0.0), (200.0, 0.0), (200.0, 200.0)]);
+        let bevel = brush(stroke(40.0, |s| s.join = LineJoin::Bevel));
+        check_click(&corner, &bevel, (212.0, -12.0), false, "past a bevel");
+        check_click(&corner, &bevel, (207.0, -7.0), true, "on a bevel");
+    }
+
     /// A stroke with a width profile stops at the butt end of a curve, for a click, a short line and a long
     /// line across the path past that end. A round cap is painted there, and so is a brush's art.
     #[test]
@@ -3308,6 +3537,25 @@ mod tests {
             assert_eq!(across(106.0), past, "{name}: a long line past the end");
             assert!(across(98.0), "{name}: a long line across the end of the curve");
         }
+    }
+
+    /// Past the open end of a curve that bends tightly, a stroke with a brush reaches as far as half its
+    /// width, with and without a width profile. Where a bevel follows the same curve, clicks past it miss.
+    #[test]
+    fn a_brush_reaches_past_the_open_end_of_a_tight_curve() {
+        let bent = curve([(90.0, -60.0), (90.0, 0.0), (100.0, 0.0), (100.0, 0.0)]);
+        let brush = |st: StrokeLayer| StrokeLayer { brush: Some("Art".into()), ..st };
+        for profile in [None, sided(1.0, 1.0, 1.0).profile] {
+            let what = format!("profile {}", profile.is_some());
+            let st = brush(StrokeLayer { profile, ..stroke(40.0, |_| {}) });
+            check_click(&bent, &st, (110.0, 10.0), true, &what);
+            check_click(&bent, &st, (120.5, 0.0), false, &format!("out of reach, {what}"));
+        }
+        let mut corner = bent;
+        corner.line_to((100.0, -200.0));
+        let bevel = brush(stroke(40.0, |s| s.join = LineJoin::Bevel));
+        check_click(&corner, &bevel, (112.0, 12.0), false, "past a bevel");
+        check_click(&corner, &bevel, (107.0, 7.0), true, "on the bevel");
     }
 
     fn curve(points: [(f64, f64); 4]) -> BezPath {
@@ -3401,6 +3649,57 @@ mod tests {
         }
     }
 
+    /// Past a butt end of a curve that bends tightly, clicks miss where no part of the curve is straight
+    /// across: behind the parts that run past the click, and just outside the stroke's edge, 0.44 pt from it
+    /// at (24, 14).
+    #[test]
+    fn clicks_past_the_butt_end_of_a_tight_curve_miss_where_it_does_not_fold_to_them() {
+        let hairpin = curve([(80.0, 40.0), (0.0, 80.0), (20.0, 0.0), (80.0, 20.0)]);
+        let hook = curve([(20.0, 20.0), (30.0, 50.0), (90.0, 100.0), (0.0, 20.0)]);
+        for profile in [None, sided(1.0, 1.0, 1.0).profile] {
+            let what = format!("profile {}", profile.is_some());
+            let st = StrokeLayer { profile, ..stroke(40.0, |_| {}) };
+            check_click(&hairpin, &st, (98.0, 33.0), false, &format!("past the start, {what}"));
+            check_click(&hairpin, &st, (98.0, 26.0), false, &format!("past the end, {what}"));
+            check_click(&hook, &st, (24.0, 14.0), false, &format!("beside the edge, {what}"));
+        }
+    }
+
+    /// Clicks past a butt end hit where the middle of a symmetric curve is straight across from them, 35 pt
+    /// away on a stroke that reaches 36, and where a long curve passes 9.2 pt from its own end on a stroke
+    /// that reaches 10.
+    #[test]
+    fn clicks_past_a_butt_end_hit_where_the_curve_passes_them() {
+        let arch = curve([(0.0, 0.0), (0.0, 40.0), (20.0, 40.0), (20.0, 0.0)]);
+        let long = curve([(0.0, 0.0), (8000.0, 8000.0), (-8000.0, 8000.0), (10.0, 0.0)]);
+        for profile in [None, sided(1.0, 1.0, 1.0).profile] {
+            let what = format!("profile {}", profile.is_some());
+            let st = |width: f64| StrokeLayer { profile: profile.clone(), ..stroke(width, |_| {}) };
+            check_click(&arch, &st(72.0), (10.0, -5.0), true, &format!("under the middle, {what}"));
+            check_click(&arch, &st(68.0), (10.0, -5.0), false, &format!("out of reach of the middle, {what}"));
+            check_click(&long, &st(20.0), (12.0, -1.0), true, &format!("a long curve, {what}"));
+        }
+    }
+
+    /// Long lines hit a stroke that folds past the butt end of a tight curve, though the points where they
+    /// come nearest to the curve are past that end: 30 pt of the first line are painted, and 3 pt of the
+    /// second. A line that stays past both ends misses.
+    #[test]
+    fn long_lines_hit_a_stroke_that_folds_past_a_butt_end() {
+        let hook = curve([(70.0, 30.0), (90.0, 100.0), (70.0, 20.0), (80.0, 20.0)]);
+        let cup = curve([(50.0, 90.0), (50.0, 80.0), (80.0, 50.0), (80.0, 80.0)]);
+        for profile in [None, sided(1.0, 1.0, 1.0).profile] {
+            let hits = |bp: &BezPath, width: f64, a: (f64, f64), b: (f64, f64)| {
+                let st = StrokeLayer { profile: profile.clone(), ..stroke(width, |_| {}) };
+                st.hits_segment(bp, FillRule::NonZero, a.into(), b.into())
+            };
+            let what = format!("profile {}", profile.is_some());
+            assert!(hits(&hook, 60.0, (64.319, -140.224), (130.678, 152.344)), "{what}: across the hook");
+            assert!(hits(&cup, 40.0, (-71.0, 93.0), (229.0, 93.0)), "{what}: across the cup");
+            assert!(!hits(&cup, 40.0, (-71.0, 97.0), (229.0, 97.0)), "{what}: past the cup");
+        }
+    }
+
     /// The radius of a round cap runs from the width of one side to that of the other: with 20 pt above and
     /// none below it is 15 pt at 45° up, 10 pt straight out and 5 pt at 45° down.
     #[test]
@@ -3488,6 +3787,211 @@ mod tests {
             check_click(&bp, &at_end, (210.0, 0.0), true, &format!("{cap:?}, a step at the end"));
             let at_start = capped(cap, &[(0.0, 0.0), (0.0, 1.0), (1.0, 1.0)]);
             check_click(&bp, &at_start, (-10.0, 0.0), true, &format!("{cap:?}, a step at the start"));
+        }
+    }
+
+    /// Where the width steps at an end and steps again just beside it, the cap is as wide as the stroke is
+    /// drawn between the two steps: half as wide, and 10 pt deep.
+    #[test]
+    fn clicks_past_a_projecting_cap_follow_the_step_at_its_end() {
+        let bp = polyline(&[(0.0, 0.0), (200.0, 0.0)]);
+        let near = 5e-10;
+        let at_start = vec![(0.0, 1.0, 1.0), (0.0, 0.5, 0.5), (near, 0.5, 0.5), (near, 0.0, 0.0), (1.0, 0.0, 0.0)];
+        let at_end = vec![(0.0, 0.0, 0.0), (1.0 - near, 0.0, 0.0), (1.0 - near, 0.5, 0.5), (1.0, 0.5, 0.5), (1.0, 1.0, 1.0)];
+        for (points, x, out) in [(at_start, 0.0, -1.0), (at_end, 200.0, 1.0)] {
+            let st = stroke(40.0, |s| (s.cap, s.profile) = (LineCap::Square, Some(WidthProfile { points })));
+            check_click(&bp, &st, (x + out * 5.0, 0.0), true, "on the cap");
+            check_click(&bp, &st, (x + out * 12.0, 0.0), false, "past the cap");
+            check_click(&bp, &st, (x + out * 5.0, 12.0), false, "beside the cap");
+        }
+    }
+
+    /// A line from (0, 0) to x = `end` in a closed rectangle whose right edge is at x = 300. A width on the
+    /// left of the path is outside the rectangle, or inside it with `inward`. The rectangle is the `last`
+    /// subpath or the first.
+    fn line_in_a_rectangle(end: f64, inward: bool, last: bool) -> BezPath {
+        let mut corners = [(-100.0, -100.0), (300.0, -100.0), (300.0, 100.0), (-100.0, 100.0)];
+        if inward {
+            corners.reverse();
+        }
+        let (line, rectangle) = (polyline(&[(0.0, 0.0), (end, 0.0)]), closed_polyline(&corners));
+        let parts = if last { [line, rectangle] } else { [rectangle, line] };
+        BezPath::from_vec(parts.iter().flat_map(|part| part.elements().iter().copied()).collect())
+    }
+
+    /// The cap of a line before a closed rectangle is as wide as the renderer draws it, twice as wide for an
+    /// inside or outside stroke as on an open path, and stays on that side of the whole path. With 40 pt above
+    /// the line and none below, a projecting cap is 20 pt deep. After the rectangle the path ends open, and
+    /// the cap is half as wide and on both sides.
+    #[test]
+    fn caps_of_a_line_beside_a_closed_subpath_follow_the_whole_path() {
+        let st = |cap, align, right| StrokeLayer { cap, align, ..sided(40.0, 1.0, right) };
+        let (inside, outside) = (st(LineCap::Square, StrokeAlign::Inside, 0.0), st(LineCap::Square, StrokeAlign::Outside, 0.0));
+        let far = line_in_a_rectangle(200.0, false, true);
+        check_click(&far, &inside, (215.0, -15.0), true, "inside");
+        check_click(&far, &inside, (215.0, 5.0), false, "inside, the side without a width");
+        check_click(&far, &inside, (222.0, -15.0), false, "inside, past the cap");
+        check_click(&far, &outside, (215.0, -15.0), false, "outside, a cap in the rectangle");
+        for (st, inward, inner) in [(&inside, false, true), (&outside, true, false)] {
+            let near = line_in_a_rectangle(290.0, inward, true);
+            check_click(&near, st, (295.0, -30.0), inner, &format!("{:?}, before the edge", st.align));
+            check_click(&near, st, (305.0, -30.0), !inner, &format!("{:?}, past the edge", st.align));
+        }
+        // Even sides give a half disc.
+        let round = st(LineCap::Round, StrokeAlign::Inside, 1.0);
+        check_click(&far, &round, (215.0, -30.0), true, "a round cap");
+        check_click(&far, &round, (215.0, 38.0), false, "past a round cap");
+        let open = line_in_a_rectangle(290.0, false, false);
+        check_click(&open, &inside, (295.0, -15.0), true, "the line last");
+        check_click(&open, &inside, (295.0, -30.0), false, "the line last, past the cap");
+    }
+
+    /// A long line hits a cap only on the side of the whole path an aligned stroke paints, and the fill
+    /// closes an open subpath with a line of its own: from (0, 100) to (0, 0) here. The cap past (0, 0) is
+    /// outside, and the line leaves the fill 1 pt below it, at (0, 21), after its middle.
+    #[test]
+    fn long_lines_miss_a_cap_past_the_line_that_closes_the_fill() {
+        let mut bp = polyline(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)]);
+        bp.extend(closed_polyline(&[(500.0, 0.0), (600.0, 0.0), (600.0, 100.0)]).elements().iter().copied());
+        let hits = |align| {
+            let st = StrokeLayer { cap: LineCap::Square, align, ..sided(20.0, 0.0, 1.0) };
+            st.hits_segment(&bp, FillRule::NonZero, Point::new(45.0, 75.0), Point::new(-35.0, -21.0))
+        };
+        assert!(!hits(StrokeAlign::Inside), "the cap is outside the fill");
+        assert!(hits(StrokeAlign::Outside), "the cap of an outside stroke");
+    }
+
+    /// A line from (0, 0) to x = `end` beside an open triangle that covers x < 210 around the line's end, up to
+    /// the line that closes its fill, which nothing is stroked along. A square far away ends the path closed.
+    fn line_across_a_closing_edge(end: f64) -> BezPath {
+        let parts = [
+            polyline(&[(0.0, 0.0), (end, 0.0)]),
+            polyline(&[(210.0, -1000.0), (-1000.0, 0.0), (210.0, 1000.0)]),
+            closed_polyline(&[(2000.0, 2000.0), (2100.0, 2000.0), (2100.0, 2100.0), (2000.0, 2100.0)]),
+        ];
+        BezPath::from_vec(parts.iter().flat_map(|part| part.elements().iter().copied()).collect())
+    }
+
+    /// Where the edge of the fill cuts the cap of an aligned stroke off, a click just past that edge hits
+    /// within the tolerance. The cap covers y from -40 to 0.
+    #[test]
+    fn clicks_within_the_tolerance_of_a_cap_the_fill_cuts_off_hit() {
+        let bp = line_across_a_closing_edge(200.0);
+        let st = |align| StrokeLayer { cap: LineCap::Square, align, ..sided(40.0, 1.0, 0.0) };
+        for (align, outward) in [(StrokeAlign::Inside, 1.0), (StrokeAlign::Outside, -1.0)] {
+            let hits = |past: f64, y: f64| st(align).hits(&bp, FillRule::NonZero, Point::new(210.0 + outward * past, y), 0.1);
+            assert!(hits(-0.05, -15.0), "{align:?}: on the cap");
+            assert!(hits(0.05, -15.0), "{align:?}: within the tolerance");
+            assert!(!hits(0.2, -15.0), "{align:?}: past the tolerance");
+            assert!(!hits(0.05, 5.0), "{align:?}: beside the cap");
+        }
+    }
+
+    /// Where the edge of the fill cuts a stroke off, a click past a corner of what is left hits by its
+    /// distance to that corner: (0.06, 0.06) is 0.085 pt away, within a tolerance of 0.1 pt, and (0.08, 0.08)
+    /// is 0.113 pt away. The body covers y from -20 to 20 up to x = 210, or up to 209.99 where its butt end
+    /// stops just before the edge.
+    #[test]
+    fn clicks_past_a_corner_the_fill_cuts_follow_their_distance_to_it() {
+        let flat = WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] };
+        for profile in [None, Some(flat)] {
+            let what = if profile.is_some() { "with a width profile" } else { "without a width profile" };
+            let st = |align| stroke(40.0, |s| (s.cap, s.align, s.profile) = (LineCap::Butt, align, profile.clone()));
+            for (align, outward) in [(StrokeAlign::Inside, 1.0), (StrokeAlign::Outside, -1.0)] {
+                let bp = line_across_a_closing_edge(400.0);
+                let hits = |past: f64, beside: f64| {
+                    let y = 20.0 + beside;
+                    [y, -y].map(|y| st(align).hits(&bp, FillRule::NonZero, Point::new(210.0 + outward * past, y), 0.1))
+                };
+                assert_eq!(hits(0.06, 0.06), [true; 2], "{align:?} {what}: within the tolerance of the corner");
+                assert_eq!(hits(0.08, 0.08), [false; 2], "{align:?} {what}: past the tolerance of the corner");
+                assert_eq!(hits(0.06, -5.0), [true; 2], "{align:?} {what}: beside the body");
+                assert_eq!(hits(0.12, -5.0), [false; 2], "{align:?} {what}: past the edge");
+            }
+            let short = line_across_a_closing_edge(209.99);
+            let hits = |x: f64, y: f64| st(StrokeAlign::Inside).hits(&short, FillRule::NonZero, Point::new(x, y), 0.1);
+            assert!(hits(210.05, 20.06), "{what}: past the edge and a butt end before it");
+            assert!(!hits(210.08, 20.08), "{what}: past the tolerance of a butt end before the edge");
+        }
+    }
+
+    /// The whole of an open subpath is kept on the side of the path an aligned stroke paints: its body and
+    /// its caps, with and without a width profile, and the dot of a subpath without length.
+    #[test]
+    fn clicks_on_an_open_subpath_miss_on_the_side_of_the_path_an_aligned_stroke_leaves_out() {
+        for profile in [None, Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] })] {
+            let st = |cap, align| stroke(40.0, |s| (s.cap, s.align, s.profile) = (cap, align, profile.clone()));
+            let what = if profile.is_some() { "with a width profile" } else { "without a width profile" };
+            for cap in [LineCap::Round, LineCap::Square] {
+                let (at_edge, across) = (line_in_a_rectangle(300.0, false, true), line_in_a_rectangle(400.0, false, true));
+                let (inside, outside) = (st(cap, StrokeAlign::Inside), st(cap, StrokeAlign::Outside));
+                check_click(&at_edge, &inside, (302.0, -5.0), false, &format!("{cap:?} {what}: past the edge"));
+                check_click(&at_edge, &inside, (298.0, -5.0), true, &format!("{cap:?} {what}: before the edge"));
+                check_click(&across, &inside, (350.0, -5.0), false, &format!("{cap:?} {what}: inside, outside the rectangle"));
+                check_click(&across, &inside, (200.0, -5.0), true, &format!("{cap:?} {what}: inside, in the rectangle"));
+                check_click(&across, &outside, (350.0, -5.0), true, &format!("{cap:?} {what}: outside, outside the rectangle"));
+                check_click(&across, &outside, (200.0, -5.0), false, &format!("{cap:?} {what}: outside, in the rectangle"));
+                // Also on the subpath itself and within the tolerance of it.
+                for y in [0.0, -0.05] {
+                    check_click(&across, &inside, (350.0, y), false, &format!("{cap:?} {what}: inside, on the line outside the rectangle"));
+                    check_click(&across, &outside, (200.0, y), false, &format!("{cap:?} {what}: outside, on the line in the rectangle"));
+                }
+            }
+        }
+        let mut dot = polyline(&[(200.0, 0.0), (200.0, 0.0)]);
+        dot.extend(closed_polyline(&[(-100.0, -100.0), (300.0, -100.0), (300.0, 100.0), (-100.0, 100.0)]).elements().iter().copied());
+        for (align, painted) in [(StrokeAlign::Inside, true), (StrokeAlign::Outside, false)] {
+            let st = stroke(40.0, |s| (s.cap, s.align) = (LineCap::Round, align));
+            check_click(&dot, &st, (205.0, 5.0), painted, "a dot in the rectangle");
+        }
+    }
+
+    /// A long line hits the part of an open subpath on the painted side of the path, also where it crosses
+    /// the subpath and passes nearest to its end on the other side.
+    #[test]
+    fn long_lines_hit_an_open_subpath_on_the_painted_side_of_the_path() {
+        let bp = line_across_a_closing_edge(230.0);
+        let hits = |align, a: (f64, f64), b: (f64, f64)| {
+            stroke(40.0, |s| (s.cap, s.align) = (LineCap::Round, align)).hits_segment(&bp, FillRule::NonZero, a.into(), b.into())
+        };
+        // It enters the stroke at (200, -20), leaves the fill at (210, -10) and crosses the subpath at (220, 0).
+        let (a, b) = ((190.0, -30.0), (260.0, 40.0));
+        assert!(hits(StrokeAlign::Inside, a, b), "inside, across the edge");
+        assert!(hits(StrokeAlign::Outside, a, b), "outside, across the edge");
+        let (left, right) = (((205.0, -30.0), (205.0, 30.0)), ((215.0, -30.0), (215.0, 30.0)));
+        assert!(hits(StrokeAlign::Inside, left.0, left.1) && !hits(StrokeAlign::Inside, right.0, right.1), "inside");
+        assert!(!hits(StrokeAlign::Outside, left.0, left.1) && hits(StrokeAlign::Outside, right.0, right.1), "outside");
+    }
+
+    /// A long line is split where it crosses the path once, however many caps are near it.
+    #[test]
+    fn a_long_line_is_split_by_the_path_once_for_all_caps() {
+        let mut bp = BezPath::new();
+        for i in 0..20 {
+            let y = f64::from(i) / 40.0;
+            let part = polyline(&[(220.0, y), (1000.0, 1000.0 + y), (200.0, 1000.0 + y), (200.0, 100.0 + y)]);
+            bp.extend(part.elements().iter().copied());
+        }
+        let around = closed_polyline(&[(-2000.0, -2000.0), (2000.0, -2000.0), (2000.0, 3000.0), (-2000.0, 3000.0)]);
+        bp.extend(around.elements().iter().copied());
+        let st = StrokeLayer { cap: LineCap::Square, align: StrokeAlign::Outside, ..sided(40.0, 1.0, 0.0) };
+        let splits = || crate::stroke_geometry::PROBE_SPLITS.with(std::cell::Cell::get);
+        let before = splits();
+        assert!(!st.hits_segment(&bp, FillRule::NonZero, Point::new(210.0, -100.0), Point::new(210.0, 200.0)));
+        assert_eq!(splits() - before, 1);
+    }
+
+    /// Clicks reach the edge of a very large round cap between the points it is drawn through, which are
+    /// about 240 pt apart here.
+    #[test]
+    fn clicks_hit_a_very_large_round_cap_up_to_its_edge() {
+        let bp = polyline(&[(0.0, 0.0), (200.0, 0.0)]);
+        let st = StrokeLayer { cap: LineCap::Round, ..sided(40_000.0, 1.0, 0.9) };
+        let angle = std::f64::consts::PI * 64.5 / 256.0;
+        for (past, painted) in [(-0.05, true), (0.2, false)] {
+            let radius = 20_000.0 * (1.0 - 0.1 * 64.5 / 256.0) + past;
+            let p = Point::new(200.0 + radius * angle.sin(), -radius * angle.cos());
+            assert_eq!(st.hits(&bp, FillRule::NonZero, p, 0.1), painted, "{past} pt past the edge");
         }
     }
 
@@ -3653,7 +4157,7 @@ mod tests {
         let across = |points: [(f64, f64); 4], p: (f64, f64)| {
             let left = std::cell::Cell::new(MOST_PIECES);
             let c = CubicBez::new(points[0], points[1], points[2], points[3]);
-            let found = points_across(&PathSeg::Cubic(c), p.into(), &left);
+            let found = positions_across(&PathSeg::Cubic(c), p.into(), &left);
             (found, MOST_PIECES - left.get())
         };
         let bent = [(0.0, 0.0), (0.0, 133.0), (60.0, 133.0), (60.0, 0.0)];
@@ -3689,7 +4193,7 @@ mod tests {
         // The parabola y = x² / 3, at x = 3t.
         let bp = curve([(0.0, 0.0), (1.0, 0.0), (2.0, 1.0), (3.0, 3.0)]);
         let seg = PathSeg::Cubic(CubicBez::new((0.0, 0.0), (1.0, 0.0), (2.0, 1.0), (3.0, 3.0)));
-        let across = |p: (f64, f64)| points_across(&seg, p.into(), &std::cell::Cell::new(MOST_PIECES));
+        let across = |p: (f64, f64)| positions_across(&seg, p.into(), &std::cell::Cell::new(MOST_PIECES));
         for (t, p) in [(0.25, (-0.1875, 2.0625)), (0.3, (-0.324, 2.31)), (0.7, (-4.116, 5.91))] {
             let found = across(p);
             assert!(found.iter().any(|at| (at - t).abs() < 1e-6), "{t}: {found:?}");

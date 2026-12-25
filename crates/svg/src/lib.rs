@@ -30,6 +30,13 @@
 //!   opacity); **brushed strokes** as their brush art. Both re-import as filled paths.
 //! * **Multiple fills/strokes** (or per-fill/stroke blend modes) are written as a `<g>` holding one
 //!   `<path>` per appearance item, in paint order.
+//! * **The own fill and stroke of type** over characters without paint are the fill and stroke of
+//!   the `<text>` where that draws the same picture: one solid fill, one plain solid stroke or one
+//!   of each. A see-through one alone is the element's `opacity`. One plain solid opaque stroke
+//!   under characters with solid fills is the text's stroke too, with `paint-order="stroke"`. They
+//!   open as the characters' paint, but for a stroke under the fill, which opens as the object's
+//!   own. Other fills and strokes, those of type that a reader would set differently and all of
+//!   them in SVG Tiny 1.2 are written on the glyph outlines, beside the text without them.
 //! * Live geometry effects are written as their result and raster effects (shadows, glows, blurs)
 //!   as SVG filters.
 //! * **Freeform gradients**, which SVG can't express, fill or stroke objects as an `<image>` of
@@ -67,7 +74,9 @@
 //! * `<mask>` imports as a luminance opacity mask; a mask we exported keeps its options and art
 //!   (its `data-vectorcraft-mask="noclip invert"` lists the options that differ from clipping and
 //!   not inverted). A mask's filter that only makes its art white (how cairo writes a group's opacity)
-//!   becomes white art. Nested clip paths (`<clipPath clip-path>`) are clip groups in clip groups.
+//!   becomes white art. A group our export marked as a knockout group is one again, without the
+//!   groups that draw its elements through masks (`knockout` in the same attribute), unless another
+//!   app changed the file. Nested clip paths (`<clipPath clip-path>`) are clip groups in clip groups.
 //! * Filters that are a Gaussian blur, a drop shadow (`feDropShadow` or the usual chains of offset,
 //!   blur, flood or colour matrix, composite and merge), a glow or a feather (as we export them)
 //!   become those live effects; other filters are ignored (reported as warnings).
@@ -120,7 +129,7 @@ pub mod source;
 
 const EXPLICIT_ID: &str = "data-vc-explicit-id";
 
-pub use css::{CssOptions, CssRule, CssSheet, CssUnits, css_rules};
+pub use css::{CssOptions, CssRule, CssSheet, CssUnits, css_rules, css_rules_with};
 pub use path_data::parse_svg_path;
 
 use serde::{Deserialize, Serialize};
@@ -290,6 +299,12 @@ pub struct ExportOptions {
     /// it (the engine's `artboard`/`range`/`useArtboards` params), so it is not deserialized.
     #[serde(skip)]
     pub artboard: Option<usize>,
+    /// The bounds of all art for a file without an artboard, as the caller measures what the art
+    /// draws. `None` measures the art by its paths and plain strokes ([`Document::art_bounds`]),
+    /// without brush art or effects written as filters. Callers set it with `artboard`, so it is not
+    /// deserialized either.
+    #[serde(skip)]
+    pub art_bounds: Option<craft_geom::Rect>,
     /// The file is the one artboard `artboard` names, exported on its own (Export As with Use
     /// Artboards, Export for Screens, Asset Export, an `artboard`/`range` param): its `<title>` is
     /// the artboard's name, else (unnamed) the document's title (#3544). Off, the file stands for
@@ -362,6 +377,7 @@ impl Default for ExportOptions {
         Self {
             editor_markers: false,
             artboard: Some(0),
+            art_bounds: None,
             artboard_title: false,
             styling: Styling::PresentationAttributes,
             decimals: 3,
@@ -486,6 +502,10 @@ pub enum SvgError {
     /// copies and SVG images included, takes more tests than the reader allows.
     #[error("the SVG's style sheets take too long to match")]
     StylesTooComplex,
+    /// The style sheets, or a `style` attribute, have more selectors, declarations and values than
+    /// the reader keeps, a declaration counted for each selector of its rule.
+    #[error("the SVG's styles have more than {0} parts (selectors, declarations and values)")]
+    TooManyStyles(usize),
 }
 
 /// Export a document as an SVG string (linked images are not returned: see [`export_full`]).
@@ -670,16 +690,16 @@ pub fn import_with_report(svg: &str) -> Result<(Document, Vec<String>), SvgError
 /// Effect › SVG Filters › Import SVG Filter: the `<filter>` elements of SVG text `svg` that an SVG
 /// filter effect takes, as (name, XML) in document order, up to `room` of them and leaving out the
 /// names `taken` says, and how many it doesn't take. Filters past `room` or named as `taken` says
-/// are not checked. The text is read with the limits on depth and entities that [`import`] reads
-/// documents with.
+/// are not checked. The text is read with the limits on depth, entities, elements and styles that
+/// [`import`] reads documents with, and one past them is refused with all its filters.
 pub fn svg_filters(svg: &str, room: usize, taken: impl Fn(&str) -> bool) -> Result<(Vec<(String, String)>, usize), SvgError> {
     import::svg_filters(svg, room, taken)
 }
 
 pub use glyph::glyph_art;
 pub use import::{
-    MAX_DATA_URL_BYTES, MAX_ELEMENT_DEPTH, MAX_FOREIGN, MAX_FOREIGN_VALUE, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, MAX_NESTED_SVG_TEXT,
-    MAX_NODES, max_elements,
+    DocumentType, MAX_DATA_URL_BYTES, MAX_ELEMENT_DEPTH, MAX_FOREIGN, MAX_FOREIGN_VALUE, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS,
+    MAX_NESTED_SVG_TEXT, MAX_NODES, document_type, max_elements, tag_len,
 };
 
 /// Import an SVG document reading the files it links to as `opts` says, also returning warnings.
