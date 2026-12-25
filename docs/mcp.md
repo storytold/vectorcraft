@@ -18862,7 +18862,7 @@ anchors (text boxes in a group have none of their own and come last), then its f
 from a new paragraph in the order of their references. The reference of an automatically numbered note, and the place of
 the number in the note's text, are placed as numbers counted through the document: 1, 2, 3 for footnotes and i, ii, iii
 for endnotes (in digits past 3,999, as in numbered lists), whatever number format, starting number or restarts the
-document sets. The headers and footers come last, each from a new paragraph and each one once, not once for each page: for each section its headers and then its footers,
+document sets. A note whose own text is blank or hidden still counts when its reference is placed. The headers and footers come last, each from a new paragraph and each one once, not once for each page: for each section its headers and then its footers,
 those of the first page, of odd pages (every page, when even pages have none of their own) and of even pages. One that a
 section takes from the section before it is not placed again, a header that several sections each hold a copy of places
 once for each copy, and one for first or even pages that no section uses is left out, with a warning when it has text.
@@ -18872,7 +18872,7 @@ footer and with none of its own, and one in a group, which has no anchor of its 
 footers of a section whose text is hidden or deleted are placed like those of any other section. Table cells are separated by tabs and each row is a paragraph, and a field, a page number included,
 places as its result. Hidden and deleted text, field instructions, floating pictures and shapes, shapes drawn in the
 text, symbols that name their own font and comments are left out, and so are a text box anchored in text that is left out, a note referred to in
-such text, and text boxes, notes, headers and footers that can't be read; the text boxes of headers and footers that
+such text, and text boxes, notes, headers and footers that can't be read (one damaged text box leaves out every text box of the main text, or every one of the headers and footers, one damaged note every note of its kind, and one damaged header or footer all headers and footers); the text boxes of headers and footers that
 can't be read are left out with them, and so are the headers and footers of a document with more than 100,000 sections.
 A text box whose anchor can't be read is placed after the text boxes with an anchor, among the ones in a group in the
 order the document lists them all, even when it is anchored in hidden or deleted text or in a header that is not placed,
