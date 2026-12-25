@@ -531,7 +531,8 @@ pub(crate) fn chain(
             break;
         }
         let index = effects.iter().position(|x| std::ptr::eq(x, e));
-        let p = crate::raster::geometry_params(&ran, index.and_then(|i| ran.get(i)).unwrap_or(e), owner, ctx.seed);
+        let mut p = crate::raster::geometry_params(&ran, index.and_then(|i| ran.get(i)).unwrap_or(e), owner, ctx.seed);
+        distort::pin_reference(&e.id, &mut p, ctx.seed, |back| cur.transformed(back).bounds());
         let limit = *limit.get_or_insert_with(|| budget.at_least(Budget::of(path)));
         let next = match (showing.as_mut(), vectorcraft_plugins::effect::plugin_id(&e.id)) {
             (Some((out, _)), Some(plugin)) => {
