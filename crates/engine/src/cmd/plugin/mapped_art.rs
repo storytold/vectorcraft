@@ -162,7 +162,9 @@ impl GivenSymbols {
             if has.contains(&(name, art)) {
                 continue;
             }
-            let redefined = || now.symbols.get(place).filter(new).filter(|_| !names.contains(name));
+            // A call that drops a variant can add another in its place.
+            let variant = |s: &&Symbol| before.variant_base(name).is_some() || now.variant_base(&s.name).is_some();
+            let redefined = || now.symbols.get(place).filter(new).filter(|s| !names.contains(name) && !variant(s));
             let renamed = by_art.get(&art).copied().or_else(redefined);
             if renamed.is_some() || !names.contains(name) {
                 symbol.now = renamed.map(|s| s.name.clone());
@@ -279,7 +281,7 @@ mod tests {
 
     use craft_geom::{PathData, Point, SubPath};
     use serde_json::json;
-    use vectorcraft_doc::Effect;
+    use vectorcraft_doc::{Effect, SymbolVariant};
 
     use super::*;
 
@@ -431,6 +433,11 @@ mod tests {
         assert_eq!(now(&[&d, &redefined(&moved, 1)]).as_deref(), Some("Mark"), "moved and redefined");
         assert_eq!(now(&[&d, &moved, &renamed(&moved, 1, "Logo")]).as_deref(), Some("Logo"), "renamed after that");
         assert_eq!(now(&[&d, &moved, &deleted(&moved, 1)]), None, "deleted after that");
+        // Deleted, and a variant of another symbol takes its place.
+        let mut swapped = redefined(&renamed(&d, 2, "Card [0: Moon]"), 2);
+        assert_eq!(now(&[&d, &swapped]).as_deref(), Some("Card [0: Moon]"), "an ordinary symbol");
+        swapped.set_symbol_variant("Card [0: Moon]", Some(&SymbolVariant { of: "Card".into(), swaps: vec![] }));
+        assert_eq!(now(&[&d, &swapped]), None, "a variant took its place");
     }
 
     /// A symbol that a call deleted may be named again, whatever the calls did to other symbols. One
