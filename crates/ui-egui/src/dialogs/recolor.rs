@@ -1071,7 +1071,7 @@ const THEME_DONE: &str = "__themePicked";
 /// When the picks of the Color Theme Picker changed, give the rows that aren't excluded and hold
 /// current colors or were added on the Edit tab the palette of the art picked (`recolor.pickTheme`, as many colors as those
 /// rows), in row order; with fewer colors than rows, the colors repeat. Picks that touch no art
-/// leave the rows as they are.
+/// leave the rows as they are. Template layers that View > Hide Template hides are not read.
 fn sync_theme(app: &mut VectorcraftApp, d: &mut Fields) {
     let picks = d.fields.get(THEME_PICKS).cloned().unwrap_or(Value::Null);
     if !picks.as_array().is_some_and(|a| !a.is_empty()) || d.fields.get(THEME_DONE) == Some(&picks) {
@@ -1085,7 +1085,8 @@ fn sync_theme(app: &mut VectorcraftApp, d: &mut Fields) {
     }
     // The art as it is, not as the preview shows it; the preview runs again afterwards.
     cancel_preview(app);
-    let colors = match app.session.execute("recolor.pickTheme", &json!({"picks": picks, "colors": active.len().min(64)})) {
+    let params = json!({"picks": picks, "colors": active.len().min(64), "hideTemplates": !app.ui.view.templates});
+    let colors = match app.session.execute("recolor.pickTheme", &params) {
         Ok(r) => {
             if r["clipWorkLimited"].as_bool() == Some(true) {
                 app.status(crate::i18n::msg(tl!("Color theme is incomplete because the clipping work limit was reached")));
@@ -2238,6 +2239,8 @@ impl StackDialog for RecolorDialog {
         Some(Value::Object(self.fields.fields.iter().filter(|(k, _)| !k.starts_with("__")).map(|(k, v)| (k.clone(), v.clone())).collect()))
     }
 
+    super::batch::sets_all_or_none!(fields);
+
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         self.set_field(field, value)
     }
@@ -2320,25 +2323,26 @@ fn toggle_field(ui: &mut Ui, d: &mut Fields, key: &str, label: &'static str, ico
     }
 }
 
+/// The Assign and Edit tabs; a pick writes `tab`.
+fn tab_row(ui: &mut Ui, d: &mut Fields) {
+    let titles = [tl!("Assign").to_owned(), tl!("Edit").to_owned()];
+    let tabs = [0usize, 1];
+    let source = keyed(&tabs, |k| *k).with_text(|k| Cow::Owned(titles.get(*k).cloned().unwrap_or_default()));
+    let shown = usize::from(d.str("tab") == "edit");
+    let strip = TabStrip::new(tl!(TITLE))
+        .kind(TabKind::Text)
+        .shown(shown)
+        .show_items(ui, &source, &mut |key, _| Tab::new(titles.get(*key).cloned().unwrap_or_default()));
+    if let Some(k) = crate::tab_picks::picked_tab(strip, Some(&shown)) {
+        d.fields.insert("tab".into(), json!(if k == 1 { "edit" } else { "assign" }));
+    }
+}
+
 /// The toolbar: the Assign and Edit tabs, the Color Theme Picker, Undo Changes and Redo Changes
 /// (`can` says whether each has a step), Show Color Groups and the preset menu.
 fn toolbar(ui: &mut Ui, d: &mut Fields, feed: &Feed, filed: &mut Filed, (can_undo, can_redo): (bool, bool)) {
     Row::new().show(ui, |ui, _| {
-        let titles = [tl!("Assign").to_owned(), tl!("Edit").to_owned()];
-        let tabs = [0usize, 1];
-        let source = keyed(&tabs, |k| *k).with_text(|k| Cow::Owned(titles.get(*k).cloned().unwrap_or_default()));
-        let shown = usize::from(d.str("tab") == "edit");
-        let strip = TabStrip::new(tl!(TITLE))
-            .kind(TabKind::Text)
-            .shown(shown)
-            .show_items(ui, &source, &mut |key, _| Tab::new(titles.get(*key).cloned().unwrap_or_default()));
-        for event in strip.response.events {
-            if let CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } = event
-                && let Some(&k) = keys.last()
-            {
-                d.fields.insert("tab".into(), json!(if k == 1 { "edit" } else { "assign" }));
-            }
-        }
+        tab_row(ui, d);
         toggle_field(ui, d, THEME_PICKER, tl!("Color Theme Picker"), "pipette", true);
         if IconButton::new(IconId::new("undo-2")).label(tl!("Undo Changes")).enabled(can_undo).show(ui).clicked() {
             filed.step = Some(true);
@@ -3716,6 +3720,17 @@ mod tests {
     use super::*;
     use vectorcraft_engine::Session;
 
+    /// In a row too narrow for both tabs, the More tabs menu opens the tab that does not fit.
+    #[test]
+    fn the_more_tabs_menu_opens_the_edit_tab() {
+        let fields = std::rc::Rc::new(RefCell::new(Fields::new(json!({"tab": "assign"}))));
+        let drawn = std::rc::Rc::clone(&fields);
+        let app = VectorcraftApp::new(Session::new(), Default::default());
+        let mut panel = crate::tests::panel_harness::Panel::showing(app, move |_, ui| tab_row(ui, &mut drawn.borrow_mut()));
+        panel.pick_hidden_tab("Edit");
+        assert_eq!(fields.borrow().str("tab"), "edit");
+    }
+
     fn real_key(rc: &mut Recolor, key: egui::Key) {
         for pressed in [true, false] {
             rc.frame_with(
@@ -4108,6 +4123,20 @@ mod tests {
         let rc = Recolor::new(app);
         rc.app().run("ui.recolorDialog", params).unwrap();
         rc
+    }
+
+    /// A refused batch leaves out a choice that the dialog did not have yet.
+    #[test]
+    fn a_refused_batch_adds_no_slider_mode() {
+        let mut app = app(120);
+        square(&mut app, 10.0, "#ff0000");
+        app.run("select.all", json!({})).unwrap();
+        let rc = opened(app, json!({}));
+        let before = rc.fields().fields;
+        assert!(!before.contains_key("sliderMode"));
+        let batch = [("sliderMode", json!("cmyk")), ("noSuchField", json!(1))];
+        rc.with_dialog(|_, dialog| crate::dialogs::batch::refused(dialog, &batch)).unwrap();
+        assert_eq!(rc.fields().fields, before);
     }
 
     fn two_red_drawings() -> (Recolor, u64, u64) {
@@ -5734,6 +5763,40 @@ mod tests {
         rc.confirm().unwrap();
         assert_eq!(fills(&rc), ("#ff0000".into(), "#0000ff".into()), "the excluded row kept red");
         assert_eq!(undo_len(&rc.app()), undo, "the art is unchanged: no undo step");
+    }
+
+    /// The Color Theme Picker reads the art of a template layer while the view shows template
+    /// layers, and the art under it while View > Hide Template hides them.
+    #[test]
+    fn theme_picks_follow_hide_template() {
+        for (shown, color) in [(true, "rgb 255 0 255"), (false, "rgb 0 255 0")] {
+            let mut app = app(300);
+            let art = [square(&mut app, 10.0, "#ff0000"), square(&mut app, 40.0, "#0000ff")];
+            square(&mut app, 100.0, "#00ff00");
+            app.session
+                .edit("test", |d, _| {
+                    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(100.0, 10.0, 115.0, 25.0));
+                    let fill = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 1.0));
+                    let look = vectorcraft_doc::Appearance::basic(fill, vectorcraft_color::Paint::None, 0.0);
+                    let magenta = vectorcraft_doc::Node::path(d.alloc_id(), square, look);
+                    let mut layer = vectorcraft_doc::Node::layer(d.alloc_id(), "Template", vectorcraft_doc::LayerColor::Preset(1));
+                    if let vectorcraft_doc::NodeKind::Layer { template, children, .. } = &mut layer.kind {
+                        *template = true;
+                        children.push(Arc::new(magenta));
+                    }
+                    d.insert(None, usize::MAX, layer)?;
+                    Ok(())
+                })
+                .unwrap();
+            app.ui.view.templates = shown;
+            app.run("select.set", json!({"ids": art})).unwrap();
+            let mut rc = opened(app, json!({}));
+            rc.set("method", json!(Method::Exact.id())).unwrap();
+            rc.frame();
+            rc.set(THEME_PICKS, json!([{"at": [107, 17]}])).unwrap();
+            rc.frame();
+            assert_eq!(new_colors(&rc), [json!(color), json!(color)], "template layers shown: {shown}");
+        }
     }
 
     /// The Color Theme Picker gives its colors only to the rows that hold current colors: a row
