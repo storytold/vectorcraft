@@ -12865,29 +12865,59 @@ fn a_group_that_only_moves_keeps_its_members_stroke_live() {
     assert_eq!(d.layers[0].children().unwrap()[0].appearance.effects.len(), 1, "{notes:?}");
 }
 
+/// A hidden group whose Transform makes a copy, with all its members hidden, comes in with the effect
+/// over a member's drawn look where its own look holds the group and the copy in groups written as
+/// shown, whatever the look has on `%_` lines beside them. A look without the copy stays.
+#[test]
+fn a_hidden_group_with_a_copy_opens_live_over_the_look_of_a_stroked_member() {
+    // GUARDS: the shown groups in the look kept their members hidden, so the look drew nothing.
+    let keys =
+        "0.5 /Real (scaleH_Factor) ,\n0.5 /Real (scaleV_Factor) ,\n1 /Int (numCopies) ,\n1 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n";
+    let outline = tapered_outline();
+    let part = |path: &kurbo::BezPath| {
+        let art = drawn_as_operators(path).replace("0 1 1 0 1 0 0 Xa", "0 0 0 1 0 0 0 Xa");
+        format!("0 Xw\nu\n1 Xw\n{art}U\n1 Xw\n")
+    };
+    let (copy, original) = (part(&about_center(&outline, &outline, 0.5, 0.0)), part(&outline));
+    let both = copy + &original;
+    let beside: String = format!("0 Xw\n{}1 Xw\n", drawn_as_operators(&outline)).lines().map(|l| format!("%_{l}\n")).collect();
+    for (look, live) in [(both.clone() + &beside, true), (both, true), (original, false)] {
+        let group = bent_group(&kurbo::BezPath::new()).replacen("U\n9 () XW\n", &format!("{look}U\n9 () XW\n"), 1);
+        let file = native(&(tapered_and_bent_styles("Adobe Transform", keys) + &layer("Art", true, &format!("1 Xw\n{group}0 Xw\n"))));
+        let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
+        let [group] = d.layers[0].children().unwrap().as_slice() else { panic!("{:#?}", d.layers) };
+        assert_eq!((group.appearance.effects.len(), group.visible), (usize::from(live), false), "{notes:?} {group:#?}");
+    }
+}
+
 /// Under a Transform that makes copies, a stroke with one centered width array is checked against
 /// the look as without it: it takes one of the same checks, and widths unlike the look's keep the
-/// look, however wide the other stroke of the path and its copy is.
+/// look, however much the fill of the path and its copy paints.
 #[test]
 fn centered_widths_of_a_path_with_copies_are_checked_against_its_look() {
     // GUARDS: compared as copies alone, the widths took none of the strokes' checks.
     let chain = "(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n";
     let transform = "/BasicFilter :\n(Adobe Transform) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
          10 /Real (moveH_Pts) ,\n1 /Int (numCopies) ,\n0 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n; /Dict ;\n /Part ,\n";
-    let style = tapered_style(3.0, &TAPER, Some(40.0)).replace(chain, &format!("{chain}{transform}"));
-    let drawn = |stroke: &vectorcraft_doc::StrokeLayer, x: f64| {
-        let outline = vectorcraft_effects::stroke::line_outline(&aligned_dash_path(), stroke, stroke.width, 0.01);
-        drawn_as_operators(&(kurbo::Affine::translate((x, 0.0)) * outline))
-    };
-    for (look, live) in [(TAPER, 1), ([(0.0, 0.2), (1.0, 1.0)], 0)] {
+    // A red fill under the stroke. A style of several strokes isn't read with a Transform.
+    let conduit = "/BasicFilter :\n(Conduit Filter)";
+    let fill = "/BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
+         /FillStyle : 0 O\n0 1 1 0 1 0 0 Xa\n0 1 Xd\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n";
+    let style = tapered_style(2.0, &TAPER, None).replace(chain, &format!("{chain}{transform}")).replace(conduit, &format!("{fill}{conduit}"));
+    let moved = |path: kurbo::BezPath, x: f64| drawn_as_operators(&(kurbo::Affine::translate((x, 0.0)) * path));
+    for (widths, live) in [(TAPER, 1), ([(0.0, 0.2), (1.0, 1.0)], 0)] {
+        let stroke = vectorcraft_effects::stroke::line_outline(&aligned_dash_path(), &tapered_stroke(2.0, &widths), 2.0, 0.01);
         // The copy, under the path.
         let look: String = [10.0, 0.0]
-            .map(|x| drawn(&tapered_stroke(40.0, &[]), x) + &drawn(&tapered_stroke(3.0, &look), x).replace("0 1 1 0 1 0 0 Xa", "0 0 0 1 0 0 0 Xa"))
+            .map(|x| {
+                let stroke = moved(stroke.clone(), x).replace("0 1 1 0 1 0 0 Xa", "0 0 0 1 0 0 0 Xa");
+                format!("{}f\n{stroke}", moved(aligned_dash_path(), x))
+            })
             .concat();
         crate::import::ai::DASH_CHECKS_MADE.set(0);
         let file = native(&(style.clone() + &layer("Art", true, &tapered_object(&look))));
         let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
-        assert_eq!((tapered_paths(&d).len(), crate::import::ai::DASH_CHECKS_MADE.get()), (live, 1), "{notes:?}");
+        assert_eq!((tapered_paths(&d).len(), crate::import::ai::DASH_CHECKS_MADE.get()), (live, 1), "{widths:?}: {notes:?}");
     }
 }
 
