@@ -3068,6 +3068,36 @@ fn a_freeform_gradient_past_its_box_has_the_colors_of_the_canvas() {
     assert!((0..3).all(|i| got[i].abs_diff(want[i]) <= 24), "{got:?}, not {want:?}");
 }
 
+/// In a CMYK document the canvas draws a gradient of Lab points in larger cells, so its colors past
+/// the box come from farther in, and so do the image's.
+#[test]
+fn lab_points_past_the_box_take_the_larger_cells_of_a_cmyk_document() {
+    let mut d = doc_with(|d| {
+        // The gradient's box is 512 points wide from x 40: the center of its first cell is halfway
+        // between the points in cells of 8 points, and beside the black one in cells of 2.
+        let paint = freeform(&[(40.0, 296.0, Color::lab(0.0, 0.0, 0.0)), (48.0, 296.0, Color::lab(100.0, 0.0, 0.0))]);
+        let mut n = path(d, shapes::rectangle(Rect::new(60.0, 60.0, 532.0, 532.0)), Paint::None, paint, 40.0);
+        n.appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Outside;
+        vec![n]
+    });
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    d.artboards[0].rect = Rect::new(0.0, 0.0, 600.0, 600.0);
+    let page = text(&export(&d, &opts(&d), None, None).unwrap());
+    let size = |key: &str| {
+        let at = page.find(key).unwrap() + key.len();
+        page[at..].split(' ').next().unwrap().parse::<usize>().unwrap()
+    };
+    let (w, h) = (size("/Width "), size("/Height "));
+    let pixels = ps::inflate(&image_data(&page), 1 << 28).unwrap();
+    // The image covers the stroke, 20 to 572 pt each way.
+    let along = |v: f64, n: usize| ((v - 20.0) / 552.0 * n as f64) as usize;
+    let at = (along(296.0, h) * w + along(30.0, w)) * 4;
+    let [c, m, y, k] = [0, 1, 2, 3].map(|i| f32::from(pixels[at + i]) / 255.0);
+    let shown = Color::cmyk(c, m, y, k).to_rgb();
+    let want = Color::lab(50.0, 0.0, 0.0).to_rgb();
+    assert!((0..3).all(|i| (shown[i] - want[i]).abs() < 0.1), "{shown:?}, not {want:?}");
+}
+
 /// Fields sampled differently are each written where they are drawn: different gradients, and one
 /// gradient on shapes of different sizes.
 #[test]

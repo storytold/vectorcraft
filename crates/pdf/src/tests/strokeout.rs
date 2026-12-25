@@ -4,7 +4,7 @@
 use craft_geom::{PathData, Point, Rect, SubPath};
 use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, LineJoin, Node, NodeId, StrokeAlign, StrokeLayer, WidthProfile};
-use vectorcraft_testkit::raster::render_artboard;
+use vectorcraft_testkit::raster::{render_artboard, render_region};
 
 use crate::tests_stroke::{line_doc, painted_boxes};
 use crate::*;
@@ -111,6 +111,41 @@ fn a_freeform_gradients_edge_is_sized_as_it_is_drawn() {
         });
         assert!(want[0] > 80 && want[1] > 60, "{name}: the canvas mixes both points there: {want:?}");
         assert!((0..3).all(|i| got[i].abs_diff(want[i]) <= 35), "{name}: {got:?}, not {want:?}");
+    }
+}
+
+/// In a CMYK document the canvas draws a gradient of Lab points in larger cells, so its colors past
+/// the box come from farther in; an opacity mask's art keeps the smaller cells. The export has the
+/// canvas's colors for both.
+#[test]
+fn lab_points_past_the_box_have_the_colors_of_the_canvas_in_a_cmyk_document() {
+    // The gradient's box is 512 points wide from x 40: the center of its first cell is halfway
+    // between the black and the white point in cells of 8 points, and beside the black one in cells
+    // of 2.
+    let stroked = || {
+        let points = [(40.0, 0.0), (48.0, 100.0)].map(|(x, l)| FreeformPoint::new(Point::new(x, 296.0), Color::lab(l, 0.0, 0.0)));
+        let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Default::default() });
+        g.freeform = Some(Freeform { points: points.to_vec(), ..Default::default() });
+        let mut st = StrokeLayer::new(Paint::Gradient(Box::new(g)), 40.0);
+        st.align = StrokeAlign::Outside;
+        let square = craft_geom::shapes::rectangle(Rect::new(60.0, 60.0, 532.0, 532.0));
+        Node::path(NodeId(0), square, Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() })
+    };
+    let page = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 600.0, 600.0));
+    let black = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let mut masked = Node::path(NodeId(0), page, Appearance::basic(black, Paint::None, 0.0));
+    masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(stroked(), true)));
+    for (mut n, shows, name) in [(stroked(), 80..=170, "art"), (masked, 200..=255, "mask art")] {
+        let mut d = Document::new(600.0, 600.0);
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        n.id = d.alloc_id();
+        let layer = d.default_layer().unwrap();
+        d.insert(Some(layer), 0, n).unwrap();
+        let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
+        // The outer band of the stroke at x 30, two pixels a point.
+        let [want, got] = [&d, &back].map(|d| render_region(d, d.artboards[0].rect, 2.0).over_white(60, 592));
+        assert!((0..3).all(|i| shows.contains(&want[i])), "{name}: the canvas shows {want:?}");
+        assert!((0..3).all(|i| got[i].abs_diff(want[i]) <= 24), "{name}: {got:?}, not {want:?}");
     }
 }
 

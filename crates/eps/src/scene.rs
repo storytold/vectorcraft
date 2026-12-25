@@ -2579,7 +2579,9 @@ impl<'a> Scene<'a> {
         let k = (self.doc.raster_effects_ppi / 72.0).min(MAX_FIELD_PX / width.max(height));
         let along = |len: f64| (len * k).ceil().clamp(1.0, MAX_FIELD_PX) as u16;
         let (cols, rows) = (along(width), along(height));
-        let field = g.freeform_on(b).model_field(spread_scale(b)).padded(b, self.placed.determinant().abs().sqrt());
+        let points = g.freeform_on(b);
+        let cells = points.page_grid(b, self.placed.determinant().abs().sqrt(), self.doc.color_mode == ColorMode::Cmyk);
+        let field = points.model_field(spread_scale(b)).padded(b, cells);
         let q = |v: f32| (unit(v) * 255.0).round() as u8;
         let (w, h) = (u32::from(cols), u32::from(rows));
         let in_inks = field.model() == Some(Model::Cmyk) || (self.cmyk && field.model() == Some(Model::Gray));

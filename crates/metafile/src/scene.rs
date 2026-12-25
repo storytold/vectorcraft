@@ -800,7 +800,9 @@ impl<'a> Scene<'a> {
                 placed.to_mut().transform(Affine::scale(up));
             }
             // Its colors at the box's edge run on past the box, as on the canvas.
-            let field = placed.model_field(spread_scale(b)).padded(b, self.placed.determinant().abs().sqrt() / up);
+            let in_inks = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
+            let cells = placed.page_grid(b, self.placed.determinant().abs().sqrt() / up, in_inks);
+            let field = placed.model_field(spread_scale(b)).padded(b, cells);
             field.display_grid(large(area), cols, rows).flat_map(|(c, a)| [q(c[0]), q(c[1]), q(c[2]), q(a)]).collect()
         } else {
             let geom = g.resolve(bounds);

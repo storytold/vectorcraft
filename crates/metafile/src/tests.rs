@@ -1852,6 +1852,32 @@ fn a_freeform_gradient_past_its_box_has_the_colors_at_the_edge() {
     }
 }
 
+/// In a CMYK document the canvas draws a gradient of Lab points in larger cells, so its colors past
+/// the box come from farther in, and so do the image's. An RGB document keeps the smaller cells.
+#[test]
+fn lab_points_past_the_box_take_the_larger_cells_of_a_cmyk_document() {
+    use vectorcraft_color::{Freeform, FreeformPoint, GradientKind};
+    let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Gradient::default() });
+    // The gradient's box is 512 points wide from x 40: the center of its first cell is halfway
+    // between the points in cells of 8 points, and beside the black one in cells of 2.
+    let points = [(40.0, 0.0), (48.0, 100.0)].map(|(x, l)| FreeformPoint::new(Point::new(x, 296.0), Color::lab(l, 0.0, 0.0)));
+    g.set_freeform(Freeform { points: points.to_vec(), ..Default::default() });
+    let square = shapes::rectangle(Rect::new(60.0, 60.0, 532.0, 532.0));
+    let mut n = path(square, Paint::None, Paint::Gradient(Box::new(g)), 40.0);
+    n.appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Outside;
+    let mut d = doc_with(600.0, 600.0, vec![n]);
+    for (mode, lightness) in [(vectorcraft_doc::ColorMode::Cmyk, 50.0), (vectorcraft_doc::ColorMode::Rgb, 2.0)] {
+        d.color_mode = mode;
+        let ops = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run().0;
+        let image = ops.iter().find_map(|o| if let crate::scene::Op::Image { image, .. } = o { Some(image) } else { None }).expect("an image");
+        // The image covers the stroke, 20 to 572 pt each way.
+        let along = |v: f64, n: u32| ((v - 20.0) / 552.0 * f64::from(n)) as usize;
+        let at = (along(296.0, image.height) * image.width as usize + along(30.0, image.width)) * 4;
+        let (got, want) = (image.rgba[at], Color::lab(lightness, 0.0, 0.0).to_rgba8(1.0)[0]);
+        assert!(got.abs_diff(want) <= 12, "{mode:?}: {got}, not {want}");
+    }
+}
+
 /// Gradient tiles can't merge, so the tiles are written a second time: the gradient pixels of the
 /// discarded pass go back to the budget, and every tile keeps its image.
 #[test]

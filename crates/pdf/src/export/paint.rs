@@ -1110,18 +1110,19 @@ impl Exporter<'_> {
         let shown = self.ink_gradient(&shown);
         // A plain RGB file holds no spot inks: two of them side by side mix as the canvas shows them.
         let own = if self.plain_rgb { Cow::Borrowed(&*shown) } else { self.ink_gradient(g) };
+        let cmyk_doc = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
         // Points placed on each drawing mix the stops as they are, before they are separated.
         let field = freeform.then(|| {
             let mut points = g.freeform_on(b).into_owned();
+            // The canvas draws a pattern's tiles at their size on the page, whose units may be
+            // larger than a point, and draws an opacity mask's art in screen colors.
+            let scale = on_page.determinant().abs().sqrt() * self.cell_scale * self.page_unit;
+            let cells = points.page_grid(b, scale, cmyk_doc && self.image_left_out.is_none());
             for p in &mut points.points {
                 p.color = self.ink_color(&p.color);
             }
-            // The canvas draws a pattern's tiles at their size on the page, whose units may be
-            // larger than a point.
-            let scale = on_page.determinant().abs().sqrt() * self.cell_scale * self.page_unit;
-            points.model_field(spread_scale(b)).padded(b, scale)
+            points.model_field(spread_scale(b)).padded(b, cells)
         });
-        let cmyk_doc = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
         if g.gradient.kind == GradientKind::Conic {
             self.warn("conic gradients drawn as pixels (dithered fills, ones mixed around the hue wheel, and Perceptual ones other than spot ink shadings), in a PDF/A file or with more than 97 stops are exported as images");
         } else if g.gradient.kind == GradientKind::Diamond {

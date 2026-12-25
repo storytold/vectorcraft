@@ -106,8 +106,11 @@ impl Writer<'_> {
                 p.color = cms.convert(&p.color, model, intent);
             }
         }
-        // Past the box the gradient is placed on, the colors at its edge run on, as on the canvas.
-        let field = freeform.model_field(spread_scale(on)).padded(on, 1.0);
+        // Past the box the gradient is placed on, the colors at its edge run on, as on the canvas,
+        // which draws an opacity mask's art in screen colors. A symbol's or pattern's definition,
+        // which masks and other art share, has the colors of the other art.
+        let in_inks = self.doc.color_mode == ColorMode::Cmyk && self.mask_level.is_none();
+        let field = freeform.model_field(spread_scale(on)).padded(on, freeform.page_grid(on, 1.0, in_inks));
         let place = |u: f64, v: f64| Point::new(area.x0 + u * area.width(), area.y0 + v * area.height());
         Some(GradientMesh::from_grid(&steps(area.width()), &steps(area.height()), &place, &|_, _, p| {
             let (color, opacity) = field.sample(p);

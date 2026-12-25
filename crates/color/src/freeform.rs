@@ -113,11 +113,13 @@ pub fn grid_size(b: Rect, device: f64) -> (u16, u16) {
     (along(b.width()), along(b.height()))
 }
 
-/// The box through the centers of the outer cells of the grid ([`grid_size`]) the canvas samples
-/// on box `b` (see [`painted_box`]) at two pixels a point, where a unit of `b` is `scale` points
-/// long on the page. Past it the canvas runs the outer cells' colors on.
-fn edge_cells(b: Rect, scale: f64) -> Rect {
-    let (cols, rows) = grid_size(b, 2.0 * scale * b.width().max(b.height()));
+/// Most cells along a side of a grid of Lab points drawn in inks, where each cell separates its
+/// color through the profile; the paint smooths the grid.
+const MAX_LAB_INK_CELLS: u16 = 64;
+
+/// The box through the centers of the outer cells of a `cols` × `rows` grid over box `b`. Past it
+/// the canvas runs the outer cells' colors on.
+fn edge_cells(b: Rect, (cols, rows): (u16, u16)) -> Rect {
     b.inflate(-b.width() / f64::from(cols) / 2.0, -b.height() / f64::from(rows) / 2.0)
 }
 
@@ -302,6 +304,23 @@ impl Freeform {
     pub fn shared_model(&self) -> Option<Model> {
         let m = self.points.first()?.color.model();
         self.points.iter().all(|p| p.color.model() == m).then_some(m)
+    }
+
+    /// The grid ([`grid_size`]) the canvas samples the gradient on, on box `b` whose longer side
+    /// spans `device` pixels. `in_inks`: it is drawn in inks, as the art of a CMYK document is
+    /// outside opacity masks; points that are all Lab then take at most 64 cells a side.
+    pub fn grid_size(&self, b: Rect, device: f64, in_inks: bool) -> (u16, u16) {
+        let (cols, rows) = grid_size(b, device);
+        if in_inks && self.shared_model() == Some(Model::Lab) {
+            return (cols.min(MAX_LAB_INK_CELLS), rows.min(MAX_LAB_INK_CELLS));
+        }
+        (cols, rows)
+    }
+
+    /// [`Self::grid_size`] at two pixels a point, where a unit of `b` is `scale` points long on the
+    /// page.
+    pub fn page_grid(&self, b: Rect, scale: f64, in_inks: bool) -> (u16, u16) {
+        self.grid_size(b, 2.0 * scale * b.width().max(b.height()), in_inks)
     }
 
     /// Add a point; returns its index.
@@ -506,10 +525,10 @@ impl ModelField {
     }
 
     /// The field with the colors at the edge of `b`, the box the gradient is painted on (see
-    /// [`painted_box`]), running on past it, as the canvas pads its grid of cells. `scale` is how
-    /// many points long on the page a unit of `b` is.
-    pub fn padded(self, b: Rect, scale: f64) -> Self {
-        Self { edge: Some(edge_cells(b, scale)), ..self }
+    /// [`painted_box`]), running on past it, as the canvas pads its grid of `cells` (columns, rows;
+    /// see [`Freeform::page_grid`]).
+    pub fn padded(self, b: Rect, cells: (u16, u16)) -> Self {
+        Self { edge: Some(edge_cells(b, cells)), ..self }
     }
 
     /// Where the field is sampled for `p`: `p` itself, or the nearest spot of [`Self::edge`].
@@ -608,8 +627,8 @@ mod tests {
             let mut f = two(0.0);
             (f.points[0].color, f.points[1].color) = (left, right);
             let own = f.model_field(spread_scale(b));
-            let padded = own.clone().padded(b, 1.0);
             let (cols, rows) = grid_size(b, 80.0);
+            let padded = own.clone().padded(b, f.page_grid(b, 1.0, false));
             let cells: Vec<_> = own.grid(b, cols, rows).collect();
             let shown: Vec<_> = own.display_grid(b, cols, rows).collect();
             let (last, below) = (usize::from(cols) - 1, usize::from(cols) * (usize::from(rows) - 1));
@@ -630,9 +649,32 @@ mod tests {
     #[test]
     fn the_edge_cells_are_those_of_the_size_the_gradient_is_drawn_at() {
         let b = Rect::new(0.0, 0.0, 40.0, 20.0);
-        let (plain, large) = (edge_cells(b, 1.0), edge_cells(b, 4.0));
+        let f = two(0.0);
+        let [plain, large] = [1.0, 4.0].map(|scale| edge_cells(b, f.page_grid(b, scale, false)));
         assert!(b.contains_rect(large) && large.contains_rect(plain), "{plain:?} in {large:?}");
         assert!(large.x0 < plain.x0 && plain.x1 < large.x1, "{plain:?} in {large:?}");
+    }
+
+    /// Lab points drawn in inks take a coarser grid, so their edge colors come from farther in:
+    /// here halfway between a black and a white point. Drawn on screen, or in another model, they
+    /// take the finer grid.
+    #[test]
+    fn lab_points_in_inks_take_their_edge_colors_from_a_coarser_grid() {
+        let b = Rect::new(0.0, 0.0, 512.0, 512.0);
+        let at = |x: f64, c| FreeformPoint::new(Point::new(x, 256.0), c);
+        let lab = Freeform { points: vec![at(0.0, Color::lab(0.0, 0.0, 0.0)), at(8.0, Color::lab(100.0, 0.0, 0.0))], ..Default::default() };
+        assert_eq!(lab.page_grid(b, 1.0, true), (64, 64));
+        assert_eq!(lab.page_grid(b, 1.0, false), (256, 256));
+        let ink = |k: f32| Color::cmyk(0.0, 0.0, 0.0, k);
+        let inks = Freeform { points: vec![at(0.0, ink(1.0)), at(8.0, ink(0.0))], ..Default::default() };
+        assert_eq!(inks.page_grid(b, 1.0, true), (256, 256));
+        let lightness = |in_inks| {
+            let field = lab.model_field(spread_scale(b)).padded(b, lab.page_grid(b, 1.0, in_inks));
+            let (Color::Lab { l, .. }, _) = field.sample(Point::new(-20.0, 256.0)) else { panic!("a Lab color") };
+            l
+        };
+        assert!((lightness(true) - 50.0).abs() < 0.1, "{}", lightness(true));
+        assert!(lightness(false) < 10.0, "{}", lightness(false));
     }
 
     #[test]
