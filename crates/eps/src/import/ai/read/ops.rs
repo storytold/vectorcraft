@@ -3955,7 +3955,7 @@ mod tests {
         let mut checks = OutlineChecks::new();
         checks.drawn.insert(NodeId(3), square(3, 10.0, filled(blue())));
         let kept = with_drawn(&half, &mut checks.drawn, 0);
-        assert!(kept.children().unwrap().iter().all(|c| c.opacity == 0.5));
+        assert_eq!(kept.children().unwrap().iter().map(|c| c.opacity).collect::<Vec<_>>(), [0.5; 2]);
         assert!(live(&half, vec![(first, both(2.0), 0.5), (second, filled(blue()), 0.5)]), "half the opacity in both");
     }
 
