@@ -86,10 +86,36 @@ const MAX_TINT_DEPTH: usize = 16;
 struct TintWalk {
     /// How many more objects it may look at.
     left: usize,
+    /// How many ink operands each probe starts with.
+    inks: usize,
     /// It holds a procedure.
     nested: bool,
     /// It collects its tints in an array of its own.
     fresh_array: bool,
+}
+
+impl TintWalk {
+    /// Keep copies small and run each branch at most once, where it is written.
+    fn allows_op(&mut self, op: Op, index: usize, previous_int: Option<usize>, branches: usize) -> bool {
+        use Op::*;
+        match op {
+            If => branches == 1,
+            IfElse => branches == 2,
+            _ if branches != 0 => false,
+            Copy => previous_int.is_some_and(|n| n <= MAX_SOURCES),
+            NewArray => {
+                // The writer starts with `n array astore` to collect the tints.
+                self.fresh_array = !self.nested && index == 1 && previous_int.is_some_and(|n| n <= self.inks);
+                self.fresh_array
+            }
+            Astore => index == 2 && self.fresh_array,
+            Get => self.fresh_array,
+            Pop | Exch | Dup | Index | Roll | Clear | Count | Mark | ClearToMark | CountToMark | Add | Sub | Mul | Div | Idiv | Mod | Neg | Abs
+            | Sqrt | Sin | Cos | Atan | Exp | Ln | Log | Round | Floor | Ceiling | Truncate | Cvi | Cvr | Eq | Ne | Gt | Ge | Lt | Le | And | Or
+            | Xor | Not | Bitshift | Stop => true,
+            _ => false,
+        }
+    }
 }
 
 /// The longest chain of filters over one pending file (real programs stack two or three).
@@ -1426,31 +1452,31 @@ impl Interp<'_> {
     }
 
     /// Plates for the ink amounts of a `w` × `h` image in `space`, still empty but counted (a byte
-    /// per ink a pixel): of two or more inks over CMYK, each of its own name and standing for the
-    /// CMYK the tint transform gives it alone at 100 %. `None` for another space, and when there is
-    /// no room for them, the transform fails for an ink alone or shows a process ink as anything but
-    /// itself, or the program gave a spot ink another CMYK color. The transform is run here for colors
-    /// no pixel may have, so one that acts on more than its operands gives `None` too
-    /// ([`Self::plate_tint_is_local`]).
+    /// per ink a pixel). Two or more inks over CMYK each get the color of their full-tint probe.
+    /// Returns `None` for other spaces, plates that do not fit, or transforms that cannot be
+    /// probed or give colors that disagree with the inks.
     fn plates_of(&mut self, space: &Space, w: u32, h: u32) -> Res<Option<Plates>> {
         let Space::Inks { names, alt, tint } = space else { return Ok(None) };
         let plate = |name: &str| !name.is_empty() && name.len() <= MAX_NAME && !["All", "None", REGISTRATION].contains(&name);
         if !matches!(**alt, Space::Cmyk)
             || names.len() < 2
-            || !names.iter().enumerate().all(|(i, name)| plate(name) && !names[..i].contains(name))
+            || !names.iter().enumerate().all(|(i, name)| plate(name) && !names.iter().take(i).any(|prior| prior == name))
             || !Separated::fits(w, h, names.len())
         {
             return Ok(None);
         }
-        let mut walk = TintWalk { left: MAX_TINT_TOKENS, nested: false, fresh_array: false };
-        if !matches!(tint, Obj::Array { exec: true, .. }) || !self.plate_tint_is_local(tint, 0, &mut walk, 0, false)? {
+        let mut walk = TintWalk { left: MAX_TINT_TOKENS, inks: names.len(), nested: false, fresh_array: false };
+        if !matches!(tint, Obj::Array { exec: true, .. }) || !self.plate_tint_is_local(tint, 0, &mut walk, 0, None, 0)? {
             return Ok(None);
         }
         let before = std::mem::take(&mut self.stack);
         let fault = self.fault.take();
+        let allocated = self.used().0;
         let equivalents = self.equivalents_of(names, alt, tint);
         self.stack = before;
         self.fault = fault;
+        // Return the charges for local probe arrays and copies after dropping the probe stack.
+        self.unalloc(self.used().0.saturating_sub(allocated));
         let Some(equivalents) = equivalents? else { return Ok(None) };
         let pixels = w as usize * h as usize;
         let bytes = pixels * names.len();
@@ -1464,53 +1490,52 @@ impl Interp<'_> {
         Ok(Some(Plates { names: names.clone(), equivalents, amounts, pixels }))
     }
 
-    /// Check that a probe can only use its own operands. Keep array access separate from nested
-    /// procedures so a probe cannot access or change shared procedure bodies.
-    fn plate_tint_is_local(&mut self, obj: &Obj, depth: usize, walk: &mut TintWalk, index: usize, after_int: bool) -> Res<bool> {
-        use Op::*;
+    /// Check that a probe uses only its own operands and runs each object at most once.
+    /// Array access is confined to transforms with no nested procedures.
+    fn plate_tint_is_local(
+        &mut self,
+        obj: &Obj,
+        depth: usize,
+        walk: &mut TintWalk,
+        index: usize,
+        previous_int: Option<usize>,
+        branches: usize,
+    ) -> Res<bool> {
         if depth > MAX_TINT_DEPTH || walk.left == 0 {
             return Ok(false);
         }
         walk.left -= 1;
         self.spend(1)?;
         let op = match obj {
-            Obj::Int(_) | Obj::Real(_) | Obj::Bool(_) => return Ok(true),
+            Obj::Int(_) | Obj::Real(_) | Obj::Bool(_) => return Ok(branches == 0),
             Obj::Array { items, exec: true } => {
                 walk.nested |= depth != 0;
                 if (walk.nested && walk.fresh_array) || items.len() > walk.left {
                     return Ok(false);
                 }
-                let mut after_int = false;
+                let mut previous_int = None;
+                let mut branches = 0;
                 for (index, item) in items.borrow().iter().enumerate() {
-                    if !self.plate_tint_is_local(item, depth + 1, walk, index, after_int)? {
+                    if !self.plate_tint_is_local(item, depth + 1, walk, index, previous_int, branches)? {
                         return Ok(false);
                     }
-                    after_int = matches!(item, Obj::Int(_));
+                    previous_int = match item {
+                        Obj::Int(n) => usize::try_from(*n).ok(),
+                        _ => None,
+                    };
+                    branches = if matches!(item, Obj::Array { exec: true, .. }) { branches + 1 } else { 0 };
                 }
-                return Ok(true);
+                return Ok(branches == 0);
             }
             Obj::Op(op) => *op,
             Obj::Exec(name) => match self.plate_tint_builtin(name)? {
                 Some(Obj::Op(op)) if op.name() == name.as_ref() => op,
-                Some(Obj::Bool(v)) => return Ok(name.as_ref() == if v { "true" } else { "false" }),
+                Some(Obj::Bool(v)) => return Ok(branches == 0 && name.as_ref() == if v { "true" } else { "false" }),
                 _ => return Ok(false),
             },
             _ => return Ok(false),
         };
-        Ok(match op {
-            Copy => after_int,
-            NewArray => {
-                // The writer starts with `n array astore` to collect the tints.
-                walk.fresh_array = !walk.nested && index == 1 && after_int;
-                walk.fresh_array
-            }
-            Astore => index == 2 && walk.fresh_array,
-            Get => walk.fresh_array,
-            Pop | Exch | Dup | Index | Roll | Clear | Count | Mark | ClearToMark | CountToMark | Add | Sub | Mul | Div | Idiv | Mod | Neg | Abs
-            | Sqrt | Sin | Cos | Atan | Exp | Ln | Log | Round | Floor | Ceiling | Truncate | Cvi | Cvr | Eq | Ne | Gt | Ge | Lt | Le | And | Or
-            | Xor | Not | Bitshift | If | IfElse | Repeat | For | Stop => true,
-            _ => false,
-        })
+        Ok(walk.allows_op(op, index, previous_int, branches))
     }
 
     /// Resolve a name only if it comes from systemdict, charging for the dictionary search.
@@ -1527,19 +1552,25 @@ impl Interp<'_> {
             .and_then(|(i, v)| (i == 0).then_some(v)))
     }
 
-    /// The CMYK the tint transform gives each of `names` alone at 100 %, `None` as in
-    /// [`Self::plates_of`]. A transform that fails leaves its operands on the stack.
+    /// The CMYK the tint transform gives each of `names` alone at 100%, or `None` when a probe
+    /// fails or disagrees with an ink's color. The caller restores the stack, even on error.
     fn equivalents_of(&mut self, names: &[Rc<str>], alt: &Space, tint: &Obj) -> Res<Option<Vec<[f32; 4]>>> {
         let mut equivalents = Vec::with_capacity(names.len());
         let mut alone = vec![0.0; names.len()];
         for (i, name) in names.iter().enumerate() {
-            alone[i] = 1.0;
+            let Some(slot) = alone.get_mut(i) else { return Ok(None) };
+            *slot = 1.0;
             let color = match self.tint_color(alt, tint, &alone) {
                 Ok(color) => color,
-                Err(e @ (PsError::Limit(_) | PsError::Quit)) => return Err(e),
+                Err(PsError::Quit) => return Err(PsError::Quit),
+                Err(PsError::Limit(_)) => {
+                    // An allocation refusal leaves room for other work. Overspent operations stay counted.
+                    self.spend(0)?;
+                    return Ok(None);
+                }
                 Err(_) => return Ok(None),
             };
-            alone[i] = 0.0;
+            alone.fill(0.0);
             let Color::Cmyk { c, m, y, k } = color else { return Ok(None) };
             let shown = [c, m, y, k];
             let same = |own: [f32; 4]| shown.iter().zip(own).all(|(a, b)| (a - b).abs() <= 0.5 / 255.0);

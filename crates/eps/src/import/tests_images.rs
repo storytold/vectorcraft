@@ -2022,17 +2022,23 @@ fn a_devicen_image_of_process_inks_is_a_cmyk_image() {
 }
 
 /// An image whose tint transform doesn't show its inks mixed, gives a spot ink another color than
-/// the program gave it before, or fails for an ink alone opens in the colors the transform gives its
-/// pixels, with a warning and without a swatch for the ink, and the program goes on.
+/// the program gave it before, or cannot be probed opens in its pixel colors with a warning.
+/// The program keeps its operand stack and reads the art after the image.
 #[test]
 fn a_devicen_image_whose_plates_would_show_other_colors_stays_rgb() {
     let cyan_s = "[/Separation (S) /DeviceCMYK { 0 0 0 }] setcolorspace 1 setcolor 90 90 5 5 rectfill ";
     let fails = "[/DeviceN [/Black (S) cvn] /DeviceCMYK { 2 copy add 1 eq { pop pop pop stop } if 0 exch 0 4 -1 roll }]";
-    for (case, before, space, listed) in
-        [("squared", "", SQUARED_S, false), ("another color", cyan_s, BLACK_AND_S, true), ("an ink alone fails", "", fails, false)]
-    {
+    let full_tint_loop = "[/DeviceN [/Black (S) cvn] /DeviceCMYK { 2 copy add 1 eq { 10000000 { 0 pop } repeat } if 0 exch 0 4 -1 roll }]";
+    for (case, before, space, listed) in [
+        ("squared", "", SQUARED_S, false),
+        ("another color", cyan_s, BLACK_AND_S, true),
+        ("an ink alone fails", "", fails, false),
+        ("a loop at a full tint absent from the pixels", "", full_tint_loop, false),
+    ] {
         let image = devicen_image(space, 2, (2, 1), "", "0080 8000");
-        let r = read(&format!("{before} 7 {image} count 1 eq {{ 7 eq {{ 0 setgray 95 0 5 5 rectfill }} if }} if"));
+        let r = super::interp::with_ops_limit(100_000, || {
+            read(&format!("{before} 7 {image} count 1 eq {{ 7 eq {{ 0 setgray 95 0 5 5 rectfill }} if }} if"))
+        });
         assert!(matches!(&r.warnings[..], [w] if w.contains("mix spot inks")), "{case}: {:?}", r.warnings);
         let image = all(&r.document).into_iter().find(|n| matches!(n.kind, NodeKind::Image(_))).expect("an image");
         let kept = blob(&r, &image);
@@ -2042,6 +2048,16 @@ fn a_devicen_image_whose_plates_would_show_other_colors_stays_rgb() {
         assert!(magenta[1] < magenta[0] && magenta[1] < magenta[2], "{case}: {magenta:?}");
         assert_eq!(objects(&r.document).len(), if listed { 3 } else { 2 }, "{case}: the operand stack is as it was");
     }
+}
+
+/// What a transform allocates while its inks are probed stops counting once they are known.
+#[test]
+fn a_devicen_image_releases_the_arrays_allocated_by_its_probes() {
+    let space = "[/DeviceN [/Black /S] /DeviceCMYK { 1 array pop pop pop 0 0 0 0 }]";
+    let image = devicen_image(space, 2, (1, 1), "", "8080");
+    let count = |image: &str| super::tests::run_looking(&format!("/make /array load def {image}"), |it| it.used().0);
+    // Both transforms run the same operators for pixels. The alias prevents full-tint probes.
+    assert_eq!(count(&image), count(&image.replace("1 array", "1 make")));
 }
 
 /// A tint transform that changes the program's dictionaries, itself or through an operator the
