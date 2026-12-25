@@ -257,6 +257,13 @@ impl Held {
     }
 }
 
+/// The anchors and mesh points that a copy of `n` holds ([`Held`]).
+pub(super) fn anchors_held(n: &Node) -> usize {
+    let mut held = Held::new(usize::MAX, usize::MAX);
+    held.node(n);
+    held.made()
+}
+
 impl Writer<'_> {
     /// How many more objects fit ([`Writer::max_objects`]).
     pub(super) fn object_room(&self) -> usize {
@@ -390,6 +397,17 @@ impl Writer<'_> {
         let Some(anchors) = self.copy_in_room(art) else { return true };
         self.made_anchors = self.made_anchors.saturating_add(anchors);
         false
+    }
+
+    /// Count `anchors` as made for copies. False, leaving the copies out, when fewer may still be made
+    /// ([`Self::made_room`]).
+    pub(super) fn take_made(&mut self, anchors: usize) -> bool {
+        if anchors > self.made_room() {
+            self.leave_out(true);
+            return false;
+        }
+        self.made_anchors += anchors;
+        true
     }
 
     /// Art is left out at a limit, with a warning: that on the anchors of copies (`anchors`), or that

@@ -52,7 +52,9 @@ switch between `release` and `nightly-signer`, so the switch happens before the 
 **Registry admission.** The signer requires the protected policy's `platforms` map to equal the
 run app's admitted targets in craft-common-actions' `nightly-apps.json`, and it refuses rather
 than sign a subset. VectorCraft's row admits `linux-x86_64`, `windows-x86_64` and `macos-aarch64`, with
-each target's entrypoint and asset pattern, since craft-common-actions #370 (in the pin).
+each target's entrypoint and asset pattern, since craft-common-actions #370 (in the pin). `macos-x86_64`
+has no row of its own: when the producer lists it, the shared `macos_registry` step copies the
+reviewed `macos-aarch64` target with the architecture set to `x86_64`.
 
 **Manual actors.** `bflatastic`, `dylanmtaylor`, `echelon`, `FredApps` and `skylartaylor`, in the
 producer's `manual-actors` and the policy's `manual_actors`. The list mirrors the release-managers
@@ -60,7 +62,7 @@ team (id 19837241), leaving out `echelon-robot`; update it by PR in both places 
 changes.
 
 **Platform rows.** The producer caller lists
-`platforms: '["windows-x86_64","linux-x86_64","macos-aarch64"]'` on its single job: one producer
+`platforms: '["windows-x86_64","linux-x86_64","macos-aarch64","macos-x86_64"]'` on its single job: one producer
 run builds every listed platform for one all-or-nothing release (one failed or
 skipped platform stops that night's release, Windows included), and the signer admits
 platforms only from the protected policy, so there is no separate Linux or macOS caller job and
@@ -77,7 +79,7 @@ Read on 2026-11-24; re-read anything that may have moved before `nightly-signer`
 | `producer_tooling_revision`, `signer_tooling_revision`, `producer_workflow_ref` | `be00e5cc…` (craft-common-actions #371 after #370, #369 and #364) | The callers' pin |
 | `manual_actors` / `automatic_signer_actors` | the five release managers / `[]` | release-managers team (id 19837241) members who can push; equals the producer caller's `manual-actors` |
 | `max_age_seconds`, `max_artifact_bytes` | `86400`, `2147483648` | Go-live checklist |
-| `platforms` | three rows | Learning Machines stable identities (Windows Authenticode publisher subject, Linux OpenPGP fingerprint, Apple Developer ID team `DJ6XS33FX8`) |
+| `platforms` | four rows | Learning Machines stable identities (Windows Authenticode publisher subject, Linux OpenPGP fingerprint, Apple Developer ID team `DJ6XS33FX8`) |
 | `candidate_policy.required_workflows` | CI (`ci.yml`, workflow `380135806`), aggregate gate checks (see `.github/nightly-signing-policy.json`) | Workflow list API; aggregate gate checks that succeeded on recent main push runs |
 | `candidate_policy.sonar` | `storytold` / `storytold_vectorcraft`, app `12526` | `sonar-project.properties`; the SonarCloud check on the nightly's commit |
 
@@ -99,7 +101,7 @@ The signer reads the policy from `nightly-signer`, so a candidate is admitted on
   SonarCloud check on the producer's commit has completed.
 - `.github/workflows/sonarcloud.yml`: analyzes main only at the commit a nightly builds. It starts
   when the producer starts and fails when main has moved past the producer's commit. Pull requests
-  are analyzed on every push as before.
+  are not analyzed; a person can start an analysis of a branch by hand.
 - Shared reusable entrypoints are `nightly-unsigned.yml` and `nightly-release.yml` in
   `storytold/craft-common-actions`. Both must resolve to a **real reviewed public immutable
   commit**; the defining workflow SHA and tooling input must match.
@@ -129,6 +131,7 @@ The producer and signer call into this repository:
 |---|---|---|---|
 | Windows x86_64 | `pwsh packaging/windows/package.ps1 -Arch x64 -Nightly -BuildOnly` | `packaging/windows/sign.ps1 -Required` | `nightly.ps1`'s PE, ProductName and version checks |
 | macOS aarch64 | `bash packaging/macos/nightly.sh --arch aarch64` | `packaging/macos/nightly-sign.sh` (with `import-cert.sh`, `entitlements.plist`, `nightly.sh`) | `packaging/macos/nightly-verify.sh --expect signed --team` |
+| macOS x86_64 | `bash packaging/macos/nightly.sh --arch x86_64` | `packaging/macos/nightly-sign.sh` (with `import-cert.sh`, `entitlements.plist`, `nightly.sh`) | `packaging/macos/nightly-verify.sh --expect signed --team` |
 | Linux x86_64 | `bash packaging/linux/nightly.sh --arch x86_64` | the shared Linux signer | the shared `nightly_unix.py` isolation checks |
 
 The three platform-specific scripts share `packaging/nightly-common.sh` (input checks, the owned

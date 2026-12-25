@@ -1051,6 +1051,7 @@ fn a_coarser_glow_kept_whole_draws_after_a_pan_as_made_again() {
         r.render(&d, size.0, size.1, base, &opts);
         let image = |r: &Renderer| r.shadows.values().map(|e| std::sync::Arc::as_ptr(&e.image)).collect::<Vec<_>>();
         let kept = image(&r);
+        assert_eq!(r.shadows.len(), 1, "blur {blur}: one glow");
         assert!(r.shadows.values().all(|e| e.scale == scale && e.view.is_none()), "blur {blur}: coarser, over the whole reach");
         for pan in [(37.0, -21.0), (1.0, 0.0), (-3.0, 5.0), (0.5, 0.0), (37.3, -21.6)] {
             let xf = Affine::translate(pan) * base;
@@ -1161,8 +1162,8 @@ fn drop_shadow_darkens_outside_the_shape() {
 }
 
 /// A Transform effect listed after a Drop Shadow transforms the shadow with the art: halving a
-/// 40 pt square about its center halves the shadow's 10 pt offset, with Scale Strokes & Effects
-/// off or on, and for a group as for a path.
+/// 40 pt square about the center of the box the square and its shadow fill halves the shadow's
+/// 10 pt offset, with Scale Strokes & Effects off or on, and for a group as for a path.
 #[test]
 fn a_transform_after_a_drop_shadow_scales_the_shadow_with_the_art() {
     let r = Rect::new(20.0, 20.0, 60.0, 60.0);
@@ -1179,14 +1180,68 @@ fn a_transform_after_a_drop_shadow_scales_the_shadow_with_the_art() {
         group.insert(Some(l), 0, g).unwrap();
         for (what, d) in [("path", path), ("group", group)] {
             let img = render(&d);
-            // The square now covers 30..50 and its shadow 35..55.
+            // Halved about (45, 45), the square covers 32.5..52.5 and its shadow 37.5..57.5.
             assert_eq!(img.pixel(40, 40), [255, 0, 0, 255], "{what}, Scale Strokes & Effects {strokes}");
-            assert!(lum(img.pixel(53, 37)) < 100, "{what}, {strokes}: the shadow reaches up to 35: {:?}", img.pixel(53, 37));
-            assert_eq!(lum(img.pixel(57, 57)), WHITE, "{what}, {strokes}: the shadow ends at 55");
-            // The area redrawn for it takes in the 5 pt shadow around the 30..50 square.
+            assert!(lum(img.pixel(56, 39)) < 100, "{what}, {strokes}: the shadow reaches up to 37.5: {:?}", img.pixel(56, 39));
+            assert_eq!(lum(img.pixel(59, 59)), WHITE, "{what}, {strokes}: the shadow ends at 57.5");
+            // The area redrawn for it takes in the 5 pt shadow around the 32.5..52.5 square.
             let b = super::cull_bounds(&d.symbol_boxes(), &d.layers[0].children().unwrap()[0]).unwrap();
-            assert!((b.x0 - 25.0).abs() < 1e-9 && (b.x1 - 55.0).abs() < 1e-9, "{what}, {strokes}: {b:?}");
+            assert!((b.x0 - 27.5).abs() < 1e-9 && (b.x1 - 57.5).abs() < 1e-9, "{what}, {strokes}: {b:?}");
         }
+    }
+}
+
+/// With Random on, a Transform effect listed after a Drop Shadow scales the shadow by the shares
+/// that the art takes: a path's own shadow, its fill's and a group's draw as a shadow after the
+/// Transform effect with its offset scaled as the art is, about the same reference point: the
+/// center of the box that the art and the shadow before the effect fill.
+#[test]
+fn a_random_transform_scales_the_shadow_before_it_with_the_art() {
+    let r = Rect::new(20.0, 20.0, 40.0, 40.0);
+    let shadow = |x: f64, y: f64| ("stylize.dropShadow", json!({"x": x, "y": y, "blur": 0, "opacity": 100, "mode": "normal"}));
+    let random = || ("distort.transform", json!({"scaleH": 300, "scaleV": 200, "random": true}));
+    // The same effect keeping the reference point it has with the 5 pt shadow before it.
+    let pinned = || {
+        let (id, mut p) = random();
+        p["_rasterEffects"] = json!([{"id": "stylize.dropShadow", "params": shadow(5.0, 5.0).1, "visible": true}]);
+        (id, p)
+    };
+    // The object that carries `effects`, under the same ids each time, in a document of its own.
+    let made = |what: &str, effects: Vec<(&str, serde_json::Value)>| {
+        if what == "path" {
+            return doc_with(r, Color::rgb(1.0, 0.0, 0.0), effects);
+        }
+        let mut d = doc_with(r, Color::rgb(1.0, 0.0, 0.0), vec![]);
+        let fx: Vec<Effect> = effects.into_iter().map(|(id, p)| Effect { id: id.into(), params: p, visible: true }).collect();
+        let l = d.layers[0].id;
+        let mut square = (*d.layers[0].children().unwrap()[0]).clone();
+        d.remove(square.id).unwrap();
+        let n = if what == "fill" {
+            *square.appearance.items[0].effects_mut() = fx;
+            square
+        } else {
+            let mut g = Node::group(d.alloc_id(), vec![Arc::new(square)]);
+            g.appearance.effects = fx;
+            g
+        };
+        d.insert(Some(l), 0, n).unwrap();
+        d
+    };
+    let bounds = |d: &Document| super::cull_bounds(&d.symbol_boxes(), &d.layers[0].children().unwrap()[0]).unwrap();
+    for what in ["path", "fill", "group"] {
+        let art = bounds(&made(what, vec![random()]));
+        let (h, v) = (art.width() / 20.0, art.height() / 20.0);
+        assert!(h > 1.01 && v > 1.01, "{what}: the shares scale the art: {art:?}");
+        let follows = made(what, vec![shadow(5.0, 5.0), random()]);
+        let after = made(what, vec![pinned(), shadow(5.0 * h, 5.0 * v)]);
+        let (a, b) = (bounds(&follows), bounds(&after));
+        // The 20..40 square and its shadow fill 20..45, centered 2.5 pt past the square's center.
+        let moved = a.center() - art.center();
+        assert!((moved.x - 2.5 * (1.0 - h)).abs() < 1e-6 && (moved.y - 2.5 * (1.0 - v)).abs() < 1e-6, "{what}: {moved:?}");
+        assert!([a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 1e-6), "{what}: {a:?}, not {b:?}");
+        let (a, b) = (render(&follows), render(&after));
+        let off = a.pixels.iter().zip(&b.pixels).filter(|(a, b)| a.abs_diff(**b) > 2).count();
+        assert_eq!(off, 0, "{what}: the shadow follows the shares {h} and {v}");
     }
 }
 
@@ -1226,10 +1281,12 @@ fn a_transform_after_bas_relief_turns_its_light_with_the_art() {
 fn a_transform_after_angled_strokes_turns_the_painted_grain() {
     let path = Rect::new(20.0, 20.0, 80.0, 80.0);
     let fill = Color::rgb(0.58, 0.58, 0.58);
-    let grain = ("brushStrokes.angledStrokes", json!({"directionBalance": 0}));
+    // The strokes are drawn from the art's detail, so the flat square gets grain first.
+    let grain = ("texture.grain", json!({"intensity": 100}));
+    let strokes = ("brushStrokes.angledStrokes", json!({"directionBalance": 0}));
     let turn = ("distort.transform", json!({"rotate": 45}));
-    let turned = render(&doc_with(path, fill, vec![grain.clone(), turn.clone()]));
-    let after = render(&doc_with(path, fill, vec![turn, grain]));
+    let turned = render(&doc_with(path, fill, vec![grain.clone(), strokes.clone(), turn.clone()]));
+    let after = render(&doc_with(path, fill, vec![turn, grain, strokes]));
 
     // Sample only the center, where the rotated path covers both sample axes.
     let variation = |image: &Rendered, dx, dy| {
@@ -1632,6 +1689,151 @@ fn a_glow_too_large_for_a_full_size_raster_keeps_its_solid_silhouette() {
     let (faint, opaque) = (glow(0.2), glow(1.0));
     assert!(faint[1].abs_diff(opaque[1]) <= 2, "faint {faint:?}, opaque {opaque:?}");
     assert!(faint[1] < 210, "the glow reaches past the edge: {faint:?}");
+}
+
+/// A group with effect `outer` round a black 40 pt square with effect `inner`, in the middle of a
+/// 100 pt page, and the group's id.
+fn effect_round_a_member_effect(outer: (&str, serde_json::Value), inner: (&str, serde_json::Value)) -> (Document, vectorcraft_doc::NodeId) {
+    let effect = |(id, params): (&str, serde_json::Value)| Effect { id: id.into(), params, visible: true };
+    let mut d = Document::new(100.0, 100.0);
+    let square = shapes::rectangle(Rect::new(30.0, 30.0, 70.0, 70.0));
+    let mut member = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    member.appearance.effects = vec![effect(inner)];
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+    group.appearance.effects = vec![effect(outer)];
+    let (id, layer) = (group.id, d.layers[0].id);
+    d.insert(Some(layer), 0, group).unwrap();
+    (d, id)
+}
+
+/// The glow or shadow of a group whose raster is made coarser to stay within the budget reaches as
+/// far round a member's shadow, glow or blur as the one made at full size (#14336).
+#[test]
+fn a_coarser_glow_or_shadow_reaches_as_far_round_a_members_effect() {
+    use super::renderer::SHADOW_PIXEL_BUDGET;
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let glow = || ("stylize.outerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 5}));
+    let shadow = || ("stylize.dropShadow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "x": 6, "y": 0, "blur": 5}));
+    for outer in [glow(), shadow()] {
+        for inner in [
+            ("stylize.dropShadow", json!({"x": 0, "y": 0, "blur": 5})),
+            ("stylize.outerGlow", json!({"color": "#00ff00", "mode": "normal", "blur": 5})),
+            ("blur.gaussian", json!({"radius": 5})),
+        ] {
+            let label = format!("{} round {}", outer.0, inner.0);
+            let (d, id) = effect_round_a_member_effect(outer.clone(), inner);
+            // The raster's scale, and the last pixel painted in the row through the middle.
+            let drawn = |budget: Option<f64>| {
+                let kept = SHADOW_PIXEL_BUDGET.get();
+                SHADOW_PIXEL_BUDGET.set(budget.unwrap_or(kept));
+                let mut r = Renderer::new();
+                let image = r.render(&d, 400, 400, Affine::scale(4.0), &opts);
+                SHADOW_PIXEL_BUDGET.set(kept);
+                let scale = r.shadows.values().find(|e| e.node.id() == id).unwrap().scale;
+                (scale, (0..400).rev().find(|x| lum(image.pixel(*x, 200)) + 12 < WHITE).unwrap())
+            };
+            let ((full, reach), (coarse, coarse_reach)) = (drawn(None), drawn(Some(40_000.0)));
+            assert!(full == 1.0 && coarse > 1.0, "{label}: scales {full} and {coarse}");
+            assert!(reach > 280, "{label}: it shows past the square: {reach}");
+            assert!(reach.abs_diff(coarse_reach) <= 4, "{label}: within a point: {reach} at full size, {coarse_reach} coarser");
+        }
+    }
+}
+
+/// A page with a group round a horizontal hairline from (30, 40) to (70, 40), thinner than half a
+/// pixel and with the effects `own`: the group casts a shadow 20 pt below it.
+fn group_shadow_of_a_hairline(own: Vec<Effect>) -> (Document, vectorcraft_doc::NodeId) {
+    let mut d = Document::new(100.0, 100.0);
+    let stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.02);
+    let mut line = Node::path(d.alloc_id(), shapes::line(Point::new(30.0, 40.0), Point::new(70.0, 40.0)), stroke);
+    line.appearance.effects = own;
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(line)]);
+    let shadow = json!({"mode": "normal", "opacity": 100, "x": 0, "y": 20, "blur": 3});
+    group.appearance.effects = vec![Effect { id: "stylize.dropShadow".into(), params: shadow, visible: true }];
+    let (id, layer) = (group.id, d.layers[0].id);
+    d.insert(Some(layer), 0, group).unwrap();
+    (d, id)
+}
+
+/// A shadow of a hairline's own, tight around it.
+fn tight_shadow() -> Effect {
+    Effect { id: "stylize.dropShadow".into(), params: json!({"mode": "normal", "opacity": 100, "x": 0, "y": 0, "blur": 1}), visible: true }
+}
+
+/// A blur of a hairline's own.
+fn slight_blur() -> Effect {
+    Effect { id: "blur.gaussian".into(), params: json!({"radius": 1}), visible: true }
+}
+
+/// A hairline thinner than half a pixel, plain or with an effect of its own, casts as dense a
+/// shadow from a coarser raster as from one at full size: the least width it is drawn at doesn't
+/// grow with the raster's pixels.
+#[test]
+fn a_hairlines_coarser_shadow_is_as_dense_as_at_full_size() {
+    use super::renderer::SHADOW_PIXEL_BUDGET;
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    for (label, own) in [("plain", vec![]), ("with a shadow", vec![tight_shadow()]), ("blurred", vec![slight_blur()])] {
+        let (d, id) = group_shadow_of_a_hairline(own);
+        // The raster's scale, and how much darker than the page the middle of the shadow is.
+        let drawn = |budget: f64| {
+            let kept = SHADOW_PIXEL_BUDGET.replace(budget);
+            let mut r = Renderer::new();
+            let image = r.render(&d, 400, 400, Affine::scale(4.0), &opts);
+            SHADOW_PIXEL_BUDGET.set(kept);
+            let scale = r.shadows.values().find(|e| e.node.id() == id).unwrap().scale;
+            (scale, WHITE - (220..260).map(|y| lum(image.pixel(200, y))).min().unwrap())
+        };
+        let ((full, dense), (coarse, coarse_dense)) = (drawn(SHADOW_PIXEL_BUDGET.get()), drawn(4_000.0));
+        assert!(full == 1.0 && coarse > 1.0, "{label}: scales {full} and {coarse}");
+        assert!(dense > 9, "{label}: the shadow shows: {dense}");
+        assert!(coarse_dense * 2 < dense * 3, "{label}: {dense} at full size, {coarse_dense} coarser");
+        assert!(coarse_dense * 3 > dense * 2, "{label}: {dense} at full size, {coarse_dense} coarser");
+    }
+}
+
+/// The raster of a hairline's own shadow or blur made for its group's coarser silhouette at 800%,
+/// where the hairline itself is out of view, is not drawn at 400%, where the pixels are as large
+/// but the hairline's least width is another.
+#[test]
+fn a_members_raster_made_for_a_coarser_silhouette_is_made_again_at_another_zoom() {
+    use super::renderer::SHADOW_PIXEL_BUDGET;
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let at_400 = Affine::scale(4.0);
+    for (label, own) in [("shadow", tight_shadow()), ("blur", slight_blur())] {
+        let (d, id) = group_shadow_of_a_hairline(vec![own]);
+        let mut r = Renderer::new();
+        let budget = SHADOW_PIXEL_BUDGET.replace(12_000.0);
+        r.render(&d, 400, 400, Affine::translate((-200.0, -400.0)) * Affine::scale(8.0), &opts);
+        SHADOW_PIXEL_BUDGET.set(budget);
+        let group = r.shadows.values().find(|e| e.node.id() == id).unwrap();
+        assert!(group.scale == 2.0, "{label}: the silhouette is drawn at 400%: {}", group.scale);
+        assert_eq!(r.shadows.len() + r.pixel_fx.len(), 2, "{label}: the member's raster is kept");
+        let zoomed = r.render(&d, 400, 400, at_400, &opts);
+        assert!(zoomed.pixels == Renderer::new().render(&d, 400, 400, at_400, &opts).pixels, "{label}: 400% draws as a fresh render");
+    }
+}
+
+/// While interacting, a moved group draws the coarser glow round its member's shadow from the
+/// raster of an earlier frame: the silhouette drawn to compare with the kept one
+/// (`move_shadow`) measures the member's shadow as the kept one did (`shadow_raster`).
+#[test]
+fn a_moved_group_draws_its_coarser_glow_round_a_members_shadow_from_the_kept_raster() {
+    use super::renderer::SHADOW_PIXEL_BUDGET;
+    let glow = ("stylize.outerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 5}));
+    let (d, id) = effect_round_a_member_effect(glow, ("stylize.dropShadow", json!({"x": 0, "y": 0, "blur": 5})));
+    let mut after = d.clone();
+    after.node_mut(id).unwrap().transform(Affine::translate((3.0, 1.0)), false);
+    let (view, still) = (Affine::scale(4.0), RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() });
+    let live = RenderOptions { interacting: true, ..still.clone() };
+    let budget = SHADOW_PIXEL_BUDGET.replace(40_000.0);
+    let mut r = Renderer::new();
+    r.render(&d, 400, 400, view, &still);
+    let moved = r.render(&after, 400, 400, view, &live);
+    let fresh = Renderer::new().render(&after, 400, 400, view, &still);
+    SHADOW_PIXEL_BUDGET.set(budget);
+    let kept: Vec<_> = r.shadows.values().filter(|e| e.node.id() == id).map(|e| (e.scale > 1.0, e.moved)).collect();
+    assert_eq!(kept, [(true, true)], "the group's coarser glow moved with it");
+    assert!(moved.pixels == fresh.pixels, "the moved glow is the one drawn again");
 }
 
 #[test]
@@ -3535,6 +3737,7 @@ fn with_small_banded_rasterize(test: impl FnOnce(&crate::Frame<'_>, vectorcraft_
         view: Affine::IDENTITY,
         visible: rect,
         px: 1.0,
+        coarser: 1.0,
         opts: &opts,
         hidden_inputs: Frame::hidden_inputs(&opts),
         ink: Ink::Display,
@@ -3660,13 +3863,14 @@ fn extra_rasterize_band_work_skips_later_attempts_in_the_same_frame() {
 /// tiles they charge are free in both passes of a later Bitmap with the same kind of passes.
 #[test]
 fn bitmap_passes_reuse_only_the_tiles_charged_in_both() {
-    use super::raster::{BandPixels, BitmapPasses, FRAME_BANDED_PIXEL_BUDGET};
+    use super::raster::{BandPixels, BitmapPasses, FRAME_BANDED_PIXEL_BUDGET, TileId};
 
     let budget = FRAME_BANDED_PIXEL_BUDGET.replace(90);
     let mut tile = BandPixels::default();
     tile.reserve(20);
+    let id = TileId { art: 1, coverage: false };
     let mut r = Renderer::new();
-    let kept = r.charge_shared_draw(tile.clone(), false);
+    let kept = r.charge_tile_draw(tile.clone(), id, false, None, &Default::default());
 
     let start = r.band_pixels.clone();
     let (reused_left, reused) = r.bitmap_band_pass(&start, BitmapPasses::Inks, |r| {
@@ -3674,10 +3878,10 @@ fn bitmap_passes_reuse_only_the_tiles_charged_in_both() {
         r.band_pixels.left()
     });
     let (drawn_left, drawn) = r.bitmap_band_pass(&start, BitmapPasses::Inks, |r| {
-        r.charge_shared_draw(tile, false);
+        r.charge_tile_draw(tile, id, false, None, &Default::default());
         r.band_pixels.left()
     });
-    r.charge_bitmap_passes(start, BitmapPasses::Inks, [reused, drawn]);
+    r.charge_bitmap_passes(&start, BitmapPasses::Inks, [reused, drawn]);
     let left = r.band_pixels.left();
 
     // Leave less than the tile's 20 pixels.
@@ -3693,26 +3897,560 @@ fn bitmap_passes_reuse_only_the_tiles_charged_in_both() {
     assert!(!coverage, "live and coverage passes have not both charged the tile");
 }
 
+/// Both passes of a transparent Bitmap have the same pixels left after a Bitmap inside it, whose own
+/// live pass draws again in the outer coverage pass. The frame is charged for all three draws.
+#[test]
+fn a_nested_bitmap_leaves_both_outer_passes_the_same_pixels() {
+    use super::raster::{BandPixels, BitmapPasses, FRAME_BANDED_PIXEL_BUDGET, TileId};
+
+    let budget = FRAME_BANDED_PIXEL_BUDGET.replace(100);
+    let mut tile = BandPixels::default();
+    tile.reserve(20);
+    let mut r = Renderer::new();
+
+    // Each draw of the nested Bitmap paints the tile, painted below it too, and plans 10 pixels more.
+    let start = r.band_pixels.clone();
+    let ((live_tile, live_left), live) = r.bitmap_band_pass(&start, BitmapPasses::Coverage, |r| {
+        let kept = r.charge_tile_draw(tile.clone(), TileId { art: 1, coverage: false }, false, None, &Default::default());
+        r.band_pixels.reserve(10);
+        (kept, r.band_pixels.left())
+    });
+    let (coverage_left, coverage) = r.bitmap_coverage_pass(&start, |r| {
+        let kept = r.charge_tile_draw(tile, TileId { art: 1, coverage: true }, false, Some(&live_tile), &Default::default());
+        let start = r.band_pixels.clone();
+        let ((), nested_live) = r.bitmap_band_pass(&start, BitmapPasses::Coverage, |r| {
+            r.replay_band_pixels(&live_tile);
+            r.band_pixels.reserve(10);
+        });
+        let ((), nested_coverage) = r.bitmap_coverage_pass(&start, |r| {
+            r.replay_band_pixels(&kept);
+            r.band_pixels.reserve(10);
+        });
+        r.charge_bitmap_passes(&start, BitmapPasses::Coverage, [nested_live, nested_coverage]);
+        r.band_pixels.left()
+    });
+    r.charge_bitmap_passes(&start, BitmapPasses::Coverage, [live, coverage]);
+    let left = r.band_pixels.left();
+    FRAME_BANDED_PIXEL_BUDGET.set(budget);
+
+    assert_eq!([live_left, coverage_left], [70, 70], "both passes count the tile and the nested image once");
+    assert_eq!(left, 30, "the frame counts the live and coverage tiles and three nested images");
+}
+
+/// In a coverage pass, a tile drawn again in the other opacity mode is free only when it stands for
+/// the kept tile that the pass drew first.
+#[test]
+fn coverage_tile_redraw_counts_unless_it_stands_for_the_live_tile() {
+    use super::raster::{BandPixels, FRAME_BANDED_PIXEL_BUDGET, TileId};
+
+    let budget = FRAME_BANDED_PIXEL_BUDGET.replace(100);
+    let mut tile = BandPixels::default();
+    tile.reserve(20);
+    let mut r = Renderer::new();
+    let start = r.band_pixels.clone();
+    let [redrawn_left, standing_left] = [false, true].map(|kept| {
+        let (left, _) = r.bitmap_coverage_pass(&start, |r| {
+            let live = r.charge_tile_draw(tile.clone(), TileId { art: 1, coverage: false }, false, None, &Default::default());
+            r.charge_tile_draw(tile.clone(), TileId { art: 1, coverage: true }, false, kept.then_some(&live), &Default::default());
+            r.band_pixels.left()
+        });
+        left
+    });
+    FRAME_BANDED_PIXEL_BUDGET.set(budget);
+
+    assert_eq!(redrawn_left, 60, "a redraw without a reusable tile counts again");
+    assert_eq!(standing_left, 80, "a redraw that stands for the kept live tile is free");
+}
+
+/// In a coverage pass, only the first draw of a tile in the other opacity mode is free. Drawing it
+/// again in either mode, as when the tile cache dropped it, counts in full.
+#[test]
+fn coverage_tile_drawn_again_in_the_same_mode_counts() {
+    use super::raster::{BandPixels, FRAME_BANDED_PIXEL_BUDGET, TileId};
+
+    let budget = FRAME_BANDED_PIXEL_BUDGET.replace(100);
+    let mut tile = BandPixels::default();
+    tile.reserve(20);
+    let mut r = Renderer::new();
+    let start = r.band_pixels.clone();
+    let lefts = [[false, true, true, false], [true, false, false, true], [false, false, true, true]].map(|modes| {
+        let (left, _) = r.bitmap_coverage_pass(&start, |r| {
+            // The last tile drawn in each mode, as the tile cache keeps it.
+            let mut kept: [Option<BandPixels>; 2] = [None, None];
+            modes.map(|coverage| {
+                let id = TileId { art: 1, coverage };
+                let other = kept[usize::from(!coverage)].as_ref();
+                let start = other.filter(|other| r.band_pixels.repeats_tile(id, other)).map(|other| r.band_pixels.tile_start(id, other));
+                let room = start.as_ref().unwrap_or(&r.band_pixels).left();
+                let drawn = r.charge_tile_draw(tile.clone(), id, false, other, &Default::default());
+                kept[usize::from(coverage)] = Some(drawn);
+                (room, r.band_pixels.left())
+            })
+        });
+        left
+    });
+    // A kept tile that this pass drew in both modes needs room for its pixels when they are a new draw.
+    let (admitted, _) = r.bitmap_coverage_pass(&start, |r| {
+        let draw = |coverage, other: Option<&BandPixels>| {
+            Renderer::new().charge_tile_draw(tile.clone(), TileId { art: 1, coverage }, false, other, &Default::default())
+        };
+        let live = draw(false, None);
+        let kept = [live.clone(), draw(true, Some(&live)), draw(true, None)];
+        r.band_pixels.reserve(70);
+        let first = r.band_pixels.admits(&kept[0]);
+        r.replay_band_pixels(&kept[0]);
+        let other_mode = r.band_pixels.admits(&kept[1]);
+        r.replay_band_pixels(&kept[1]);
+        [first, other_mode, r.band_pixels.admits(&kept[1]), r.band_pixels.admits(&kept[2])]
+    });
+    FRAME_BANDED_PIXEL_BUDGET.set(budget);
+
+    let expected = [(100, 80), (100, 80), (80, 60), (60, 40)];
+    assert_eq!(
+        lefts,
+        [expected, expected, [(100, 80), (80, 60), (80, 60), (60, 40)]],
+        "pixels left before and after each draw, live first, coverage first, and two live draws first"
+    );
+    assert_eq!(admitted, [true, true, true, false], "only the new draw in the same mode needs more room");
+}
+
+/// Inside a coverage pass, the live pass of a nested Bitmap counts a tile that it draws again while
+/// the nested coverage pass reuses its own. A redraw in both passes counts once.
+#[test]
+fn a_nested_live_pass_counts_the_tiles_it_alone_draws_again() {
+    use super::raster::{BandPixels, BitmapPasses, FRAME_BANDED_PIXEL_BUDGET, TileId};
+
+    let budget = FRAME_BANDED_PIXEL_BUDGET.replace(100);
+    let mut tile = BandPixels::default();
+    tile.reserve(20);
+    // `other` is the kept tile in the other opacity mode.
+    let draw = |r: &mut Renderer, coverage, other: Option<&BandPixels>| {
+        r.charge_tile_draw(tile.clone(), TileId { art: 1, coverage }, false, other, &Default::default())
+    };
+    let mut r = Renderer::new();
+    let start = r.band_pixels.clone();
+    // A nested Bitmap whose live pass draws the tile again, and whose coverage pass draws it again
+    // or reuses `kept`.
+    let nested = |r: &mut Renderer, kept: Option<&BandPixels>| {
+        let start = r.band_pixels.clone();
+        let (live_tile, live) = r.bitmap_band_pass(&start, BitmapPasses::Coverage, |r| draw(r, false, kept));
+        let ((), coverage) = r.bitmap_coverage_pass(&start, |r| match kept {
+            Some(kept) => r.replay_band_pixels(kept),
+            None => drop(draw(r, true, Some(&live_tile))),
+        });
+        r.charge_bitmap_passes(&start, BitmapPasses::Coverage, [live, coverage]);
+        r.band_pixels.left()
+    };
+    let (coverage_first, _) = r.bitmap_coverage_pass(&start, |r| {
+        let kept = draw(r, true, None);
+        [nested(r, Some(&kept)), nested(r, Some(&kept)), nested(r, None)]
+    });
+    let (live_first, _) = r.bitmap_coverage_pass(&start, |r| {
+        draw(r, false, None);
+        [nested(r, None), nested(r, None)]
+    });
+    let redraws = [1, 2].map(|coverage_draws| {
+        let (left, _) = r.bitmap_coverage_pass(&start, |r| {
+            let start = r.band_pixels.clone();
+            let (live_tile, live) = r.bitmap_band_pass(&start, BitmapPasses::Coverage, |r| {
+                draw(r, false, None);
+                draw(r, false, None)
+            });
+            let ((), coverage) = r.bitmap_coverage_pass(&start, |r| {
+                for _ in 0..coverage_draws {
+                    draw(r, true, Some(&live_tile));
+                }
+            });
+            r.charge_bitmap_passes(&start, BitmapPasses::Coverage, [live, coverage]);
+            r.band_pixels.left()
+        });
+        left
+    });
+    let replayed = [0, 1].map(|index| {
+        let (left, _) = r.bitmap_coverage_pass(&start, |r| {
+            let start = r.band_pixels.clone();
+            let (draws, live) = r.bitmap_band_pass(&start, BitmapPasses::Coverage, |r| [draw(r, false, None), draw(r, false, None)]);
+            let ((), coverage) = r.bitmap_coverage_pass(&start, |r| r.replay_band_pixels(&draws[index]));
+            r.charge_bitmap_passes(&start, BitmapPasses::Coverage, [live, coverage]);
+            r.band_pixels.left()
+        });
+        left
+    });
+    FRAME_BANDED_PIXEL_BUDGET.set(budget);
+
+    assert_eq!(coverage_first, [80, 60, 40], "the first live tile is free, and each redraw counts once");
+    assert_eq!(live_first, [60, 40], "the first coverage tile is free and does not make the live redraw free");
+    assert_eq!(redraws, [60, 60], "each coverage draw matches one live draw, including the first");
+    assert_eq!(replayed, [60, 60], "both live draws count when coverage reuses either one");
+}
+
+/// Both passes of a transparent Bitmap count a tile that they draw again and the older tile that a
+/// kept effect raster holds, whichever opacity mode the raster drew it in.
+#[test]
+fn a_kept_raster_of_an_older_tile_counts_in_both_bitmap_passes() {
+    use super::raster::{BandPixels, BitmapPasses, FRAME_BANDED_PIXEL_BUDGET, TileId};
+
+    let budget = FRAME_BANDED_PIXEL_BUDGET.replace(100);
+    let mut tile = BandPixels::default();
+    tile.reserve(20);
+    let draw = |r: &mut Renderer, coverage, other: Option<&BandPixels>| {
+        r.charge_tile_draw(tile.clone(), TileId { art: 1, coverage }, false, other, &Default::default())
+    };
+    // The live and coverage tiles of an earlier frame, which the tile cache no longer holds.
+    let old_live = draw(&mut Renderer::new(), false, None);
+    let old_coverage = draw(&mut Renderer::new(), true, Some(&old_live));
+
+    let mut r = Renderer::new();
+    let start = r.band_pixels.clone();
+    let ((live_tile, live_left), _) = r.bitmap_band_pass(&start, BitmapPasses::Coverage, |r| {
+        let live_tile = draw(r, false, None);
+        r.replay_band_pixels(&old_live);
+        (live_tile, r.band_pixels.left())
+    });
+    let (after_live_raster, _) = r.bitmap_coverage_pass(&start, |r| {
+        draw(r, true, Some(&live_tile));
+        r.replay_band_pixels(&old_live);
+        r.band_pixels.left()
+    });
+    // A nested Bitmap draws the live tile, and the raster holds the coverage tile.
+    let (after_coverage_raster, _) = r.bitmap_coverage_pass(&start, |r| {
+        r.replay_band_pixels(&live_tile);
+        r.replay_band_pixels(&old_coverage);
+        r.band_pixels.left()
+    });
+    // The new coverage tile is drawn after the raster and before the nested Bitmap's live tile.
+    let (raster_first, _) = r.bitmap_coverage_pass(&start, |r| {
+        r.replay_band_pixels(&old_coverage);
+        draw(r, true, Some(&live_tile));
+        r.replay_band_pixels(&live_tile);
+        r.band_pixels.left()
+    });
+    FRAME_BANDED_PIXEL_BUDGET.set(budget);
+
+    assert_eq!(live_left, 60, "the live pass counts the new tile and the raster's older one");
+    assert_eq!(after_live_raster, live_left, "the raster's older live tile is not the live draw of the new coverage tile");
+    assert_eq!(after_coverage_raster, live_left, "the raster's older coverage tile does not stand for the new live tile");
+    assert_eq!(raster_first, live_left, "the new coverage tile stands for the new live tile after the raster's older one");
+}
+
+/// A Rasterize image that two pattern tiles show is charged once in each pass of a transparent
+/// Bitmap, and the live and coverage images of the tiles count once in the coverage pass.
+#[test]
+fn a_rasterize_image_shared_by_two_pattern_tiles_is_charged_once() {
+    use super::raster::{BandPixels, BitmapPasses, FRAME_BANDED_PIXEL_BUDGET, TileId};
+
+    let budget = FRAME_BANDED_PIXEL_BUDGET.replace(100);
+    let mut pixels = BandPixels::default();
+    pixels.reserve(20);
+    let [live_image, coverage_image] =
+        [false, true].map(|coverage| Renderer::new().share_recorded_draw(pixels.clone(), TileId { art: 9, coverage }, None).0);
+
+    let mut r = Renderer::new();
+    let start = r.band_pixels.clone();
+    let ((live_tiles, live_left), _) = r.bitmap_band_pass(&start, BitmapPasses::Coverage, |r| {
+        let tiles = [1, 2].map(|art| r.charge_tile_draw(live_image.clone(), TileId { art, coverage: false }, false, None, &Default::default()));
+        (tiles, r.band_pixels.left())
+    });
+    let ([coverage_left, both_left], _) = r.bitmap_coverage_pass(&start, |r| {
+        for (art, live) in [1, 2].into_iter().zip(&live_tiles) {
+            r.charge_tile_draw(coverage_image.clone(), TileId { art, coverage: true }, false, Some(live), &Default::default());
+        }
+        let coverage_left = r.band_pixels.left();
+        live_tiles.iter().for_each(|tile| r.replay_band_pixels(tile));
+        [coverage_left, r.band_pixels.left()]
+    });
+    // A nested Bitmap draws the first live tile, and the second tile is drawn for its coverage.
+    let (mixed, _) = r.bitmap_coverage_pass(&start, |r| {
+        r.replay_band_pixels(&live_tiles[0]);
+        let id = TileId { art: 2, coverage: true };
+        let room = r.band_pixels.tile_start(id, &live_tiles[1]).left();
+        r.charge_tile_draw(coverage_image, id, false, Some(&live_tiles[1]), &Default::default());
+        [room, r.band_pixels.left()]
+    });
+    FRAME_BANDED_PIXEL_BUDGET.set(budget);
+
+    assert_eq!(live_left, 80, "the second tile shows the image that the first one charged");
+    assert_eq!(coverage_left, 80, "the coverage pass charges its image once too");
+    assert_eq!(both_left, 80, "the live tiles show the image that the coverage tiles stand for");
+    assert_eq!(mixed, [100, 80], "the coverage image has the room that the live one had, and is free after it");
+}
+
+/// The images that one object has in two colors, as under a shadow with Darkness, are two draws in
+/// the live pass. A nested transparent Bitmap that reuses both in the coverage pass charges neither again.
+#[test]
+fn a_nested_bitmap_reuses_the_images_of_one_object_in_two_colors_free() {
+    use super::raster::{BandPixels, BitmapPasses, FRAME_BANDED_PIXEL_BUDGET, TileId};
+    use crate::ink::Ink;
+
+    let budget = FRAME_BANDED_PIXEL_BUDGET.replace(100);
+    let mut pixels = BandPixels::default();
+    pixels.reserve(20);
+    let [live, coverage] = [false, true].map(|coverage| {
+        [Ink::Display, Ink::Display.darkened(0.5)]
+            .map(|ink| Renderer::new().share_recorded_draw(pixels.clone(), TileId::image(9, (ink, false, false), coverage), None).0)
+    });
+    let draw = |r: &mut Renderer, images: &[BandPixels; 2]| {
+        images.iter().for_each(|image| r.replay_band_pixels(image));
+        r.band_pixels.left()
+    };
+
+    let mut r = Renderer::new();
+    let start = r.band_pixels.clone();
+    let (live_left, charged) = r.bitmap_band_pass(&start, BitmapPasses::Coverage, |r| draw(r, &live));
+    let (lefts, _) = r.bitmap_coverage_pass(&start, |r| {
+        r.band_pixels.set_live_draws(&charged);
+        let before = draw(r, &coverage);
+        let start = r.band_pixels.clone();
+        let (_, first) = r.bitmap_band_pass(&start, BitmapPasses::Coverage, |r| draw(r, &live));
+        let (_, second) = r.bitmap_coverage_pass(&start, |r| draw(r, &coverage));
+        r.charge_bitmap_passes(&start, BitmapPasses::Coverage, [first, second]);
+        [before, r.band_pixels.left()]
+    });
+    FRAME_BANDED_PIXEL_BUDGET.set(budget);
+
+    assert_eq!(live_left, 60, "the live pass charges the image in each color");
+    assert_eq!(lefts, [60, 60], "the coverage pass charges both images once, before and after the nested Bitmap");
+}
+
+/// A kept coverage tile counts in a coverage pass for each draw of the live pass that it stands for.
+/// A record that names a live tile that the live pass did not draw does not count again.
+#[test]
+fn a_kept_coverage_tile_counts_once_for_each_live_tile_that_was_drawn() {
+    use super::raster::{BandPixels, FRAME_BANDED_PIXEL_BUDGET, TileId};
+
+    let budget = FRAME_BANDED_PIXEL_BUDGET.replace(100);
+    let mut tile = BandPixels::default();
+    tile.reserve(20);
+    let draw = |coverage, other: Option<&BandPixels>| {
+        Renderer::new().charge_tile_draw(tile.clone(), TileId { art: 1, coverage }, false, other, &Default::default())
+    };
+    let (old_live, live) = (draw(false, None), draw(false, None));
+    let in_raster = draw(true, Some(&old_live));
+    let direct = in_raster.standing_for(&live);
+    let lefts = [&[&live][..], &[&old_live, &live]].map(|live_pass| {
+        let mut r = Renderer::new();
+        let start = r.band_pixels.clone();
+        let ((), charged) = r.record_band_pixels(|r| live_pass.iter().for_each(|tile| r.replay_band_pixels(tile)));
+        let live_left = r.band_pixels.left();
+        let (left, _) = r.bitmap_coverage_pass(&start, |r| {
+            r.band_pixels.set_live_draws(&charged);
+            r.replay_band_pixels(&in_raster);
+            r.replay_band_pixels(&direct);
+            r.band_pixels.left()
+        });
+        [live_left, left]
+    });
+    FRAME_BANDED_PIXEL_BUDGET.set(budget);
+
+    assert_eq!(lefts, [[80, 80], [60, 60]], "pixels left in the live and coverage passes, after one live tile and after two");
+}
+
+/// Drawing a tile in the other opacity mode frees the pixels of the tile, not those of a tile inside
+/// it that the pass charged before.
+#[test]
+fn drawing_a_tile_in_the_other_mode_keeps_the_tiles_inside_it_charged() {
+    use super::raster::{BandPixels, FRAME_BANDED_PIXEL_BUDGET, TileId};
+
+    let budget = FRAME_BANDED_PIXEL_BUDGET.replace(100);
+    let pixels = |n| {
+        let mut pixels = BandPixels::default();
+        pixels.reserve(n);
+        pixels
+    };
+    let [inner, outer] = [1, 2].map(|art| TileId { art, coverage: false });
+    let mut live = Renderer::new();
+    let inner_live = live.charge_tile_draw(pixels(20), inner, false, None, &Default::default());
+    let mut drawn = inner_live.clone();
+    drawn.reserve(10);
+    let outer_live = live.charge_tile_draw(drawn, outer, false, None, &Default::default());
+
+    let mut r = Renderer::new();
+    let start = r.band_pixels.clone();
+    let (lefts, _) = r.bitmap_coverage_pass(&start, |r| {
+        r.charge_tile_draw(pixels(20), TileId { coverage: true, ..inner }, false, Some(&inner_live), &Default::default());
+        r.replay_band_pixels(&outer_live);
+        let id = TileId { coverage: true, ..outer };
+        [r.band_pixels.left(), r.band_pixels.tile_start(id, &outer_live).left()]
+    });
+    FRAME_BANDED_PIXEL_BUDGET.set(budget);
+
+    assert_eq!(lefts, [70, 80], "pixels left after both tiles, and before the outer tile is drawn again");
+}
+
+/// The coverage image of a pattern tile stands for the tile's live image when a transparent Bitmap
+/// inside the coverage tile draws a live image of its own first.
+#[test]
+fn a_coverage_tile_matches_its_image_around_a_nested_live_draw() {
+    use super::raster::{BandPixels, BitmapPasses, FRAME_BANDED_PIXEL_BUDGET, TileId};
+
+    let budget = FRAME_BANDED_PIXEL_BUDGET.replace(100);
+    let mut pixels = BandPixels::default();
+    pixels.reserve(20);
+    let [live_image, nested_live_image, coverage_image] =
+        [false, false, true].map(|coverage| Renderer::new().share_recorded_draw(pixels.clone(), TileId { art: 9, coverage }, None).0);
+    let live_tile = Renderer::new().charge_tile_draw(live_image, TileId { art: 1, coverage: false }, false, None, &Default::default());
+
+    let mut r = Renderer::new();
+    let start = r.band_pixels.clone();
+    let mut tile_renderer = Renderer::new();
+    let ((), drawn) = tile_renderer.bitmap_coverage_pass(&start, |r| {
+        let start = r.band_pixels.clone();
+        let ((), live) = r.bitmap_band_pass(&start, BitmapPasses::Coverage, |r| r.replay_band_pixels(&nested_live_image));
+        let ((), coverage) = r.bitmap_coverage_pass(&start, |r| r.replay_band_pixels(&coverage_image));
+        r.charge_bitmap_passes(&start, BitmapPasses::Coverage, [live, coverage]);
+    });
+    let repeats = tile_renderer.band_pixels.repeated_draws(&drawn);
+    let (lefts, _) = r.bitmap_coverage_pass(&start, |r| {
+        r.replay_band_pixels(&live_tile);
+        let live_left = r.band_pixels.left();
+        r.charge_tile_draw(drawn, TileId { art: 1, coverage: true }, false, Some(&live_tile), &repeats);
+        [live_left, r.band_pixels.left()]
+    });
+    FRAME_BANDED_PIXEL_BUDGET.set(budget);
+
+    assert_eq!(lefts, [80, 80], "the coverage tile shows the image that the live tile charged");
+}
+
+/// A pattern tile that holds a Bitmap on its own grid draws that Bitmap's image live in its coverage
+/// tile too. Both tiles count the image once.
+#[test]
+fn a_live_image_inside_a_coverage_tile_stands_for_the_live_tiles_image() {
+    use super::raster::{BandPixels, FRAME_BANDED_PIXEL_BUDGET, TileId};
+
+    let budget = FRAME_BANDED_PIXEL_BUDGET.replace(100);
+    let mut pixels = BandPixels::default();
+    pixels.reserve(20);
+    let [first, second, third] = [(); 3].map(|()| Renderer::new().share_recorded_draw(pixels.clone(), TileId { art: 9, coverage: false }, None).0);
+    let live_tile = Renderer::new().charge_tile_draw(first, TileId { art: 1, coverage: false }, false, None, &Default::default());
+
+    let mut r = Renderer::new();
+    let start = r.band_pixels.clone();
+    let (lefts, _) = r.bitmap_coverage_pass(&start, |r| {
+        r.replay_band_pixels(&live_tile);
+        [second, third].map(|image| {
+            r.charge_tile_draw(image, TileId { art: 1, coverage: true }, false, Some(&live_tile), &Default::default());
+            r.band_pixels.left()
+        })
+    });
+    FRAME_BANDED_PIXEL_BUDGET.set(budget);
+
+    assert_eq!(lefts, [80, 60], "the first coverage tile repeats the live image, and a second one draws it again");
+}
+
+/// A kept live tile holds the tiles inside it as draws of their own, also when it was drawn in a
+/// coverage pass where one of them repeated a coverage tile.
+#[test]
+fn a_kept_live_tile_does_not_keep_what_its_tiles_repeated() {
+    use super::raster::{BandPixels, BitmapPasses, FRAME_BANDED_PIXEL_BUDGET, TileId};
+
+    let budget = FRAME_BANDED_PIXEL_BUDGET.replace(100);
+    let mut tile = BandPixels::default();
+    tile.reserve(20);
+    let draw = |r: &mut Renderer, coverage, other: Option<&BandPixels>| {
+        r.charge_tile_draw(tile.clone(), TileId { art: 1, coverage }, false, other, &Default::default())
+    };
+    let live = draw(&mut Renderer::new(), false, None);
+    let coverage = draw(&mut Renderer::new(), true, Some(&live));
+
+    let mut r = Renderer::new();
+    let start = r.band_pixels.clone();
+    let ((raster, outer), _) = r.bitmap_coverage_pass(&start, |r| {
+        r.replay_band_pixels(&coverage);
+        let (_, inner) = r.record_band_pixels(|r| draw(r, false, Some(&coverage)));
+        (inner.clone(), r.charge_tile_draw(inner, TileId { art: 2, coverage: false }, false, None, &Default::default()))
+    });
+    let (left, _) = r.bitmap_coverage_pass(&start, |r| {
+        r.replay_band_pixels(&outer);
+        r.replay_band_pixels(&live);
+        r.band_pixels.left()
+    });
+    // A later live pass reuses an effect raster that recorded the same tile, and the older live tile.
+    let ((), live_pass) = r.bitmap_band_pass(&start, BitmapPasses::Coverage, |r| {
+        r.replay_band_pixels(&raster);
+        r.replay_band_pixels(&live);
+    });
+    let (raster_left, _) = r.bitmap_coverage_pass(&start, |r| {
+        r.band_pixels.set_live_draws(&live_pass);
+        r.replay_band_pixels(&raster);
+        r.replay_band_pixels(&live);
+        r.band_pixels.left()
+    });
+    FRAME_BANDED_PIXEL_BUDGET.set(budget);
+
+    assert_eq!(left, 60, "the tile inside the kept tile and the older live tile are two draws");
+    assert_eq!(raster_left, 60, "the raster's tile is a draw of its own when the live pass charged it");
+}
+
+/// A coverage tile stands for the live pass's draw of the tile when the live tile is no longer kept.
+#[test]
+fn a_coverage_tile_stands_for_a_live_draw_that_is_no_longer_kept() {
+    use super::raster::{BandPixels, FRAME_BANDED_PIXEL_BUDGET, TileId};
+
+    let budget = FRAME_BANDED_PIXEL_BUDGET.replace(100);
+    let mut tile = BandPixels::default();
+    tile.reserve(20);
+    let live = Renderer::new().charge_tile_draw(tile.clone(), TileId { art: 1, coverage: false }, false, None, &Default::default());
+
+    let mut r = Renderer::new();
+    let start = r.band_pixels.clone();
+    let (left, _) = r.bitmap_coverage_pass(&start, |r| {
+        r.band_pixels.set_live_draws(&live);
+        let live_pass = r.band_pixels.live_pass();
+        r.charge_tile_draw(tile, TileId { art: 1, coverage: true }, false, Some(&live_pass), &Default::default());
+        // An effect raster that holds the live tile.
+        r.replay_band_pixels(&live);
+        r.band_pixels.left()
+    });
+    FRAME_BANDED_PIXEL_BUDGET.set(budget);
+
+    assert_eq!(left, 80, "the raster's live tile is the one that the coverage tile stands for");
+}
+
+/// A kept draw that depends on the pixels left is reused only when the pass holds all its tiles or
+/// drew each of them in the other opacity mode only, not counting the kept draw's own tiles twice.
+#[test]
+fn a_coverage_pass_holds_one_tile_in_the_other_mode() {
+    use super::raster::{BandPixels, TileId};
+
+    let mut tile = BandPixels::default();
+    tile.reserve(20);
+    let mut r = Renderer::new();
+    let start = r.band_pixels.clone();
+    let (held, _) = r.bitmap_coverage_pass(&start, |r| {
+        let live = r.charge_tile_draw(tile.clone(), TileId { art: 1, coverage: false }, false, None, &Default::default());
+        [1, 2].map(|draws| {
+            let ((), kept) = Renderer::new().record_band_pixels(|other| {
+                for _ in 0..draws {
+                    other.charge_tile_draw(tile.clone(), TileId { art: 1, coverage: true }, false, Some(&live), &Default::default());
+                }
+            });
+            r.band_pixels.holds(&kept)
+        })
+    });
+
+    assert_eq!(held, [true, false], "a second draw in the same mode is not free");
+}
+
 /// Restoring the saved work takes back the band pixels charged since, own and shared, from the pass
 /// and from the record of the draw around it.
 #[test]
 fn restored_draw_work_takes_back_the_band_pixels_charged_since() {
-    use super::raster::{BandPixels, FRAME_BANDED_PIXEL_BUDGET};
+    use super::raster::{BandPixels, FRAME_BANDED_PIXEL_BUDGET, TileId};
 
     let budget = FRAME_BANDED_PIXEL_BUDGET.replace(90);
-    let tile = |pixels| {
+    let draw_tile = |r: &mut Renderer, art, pixels| {
         let mut tile = BandPixels::default();
         tile.reserve(pixels);
-        tile
+        r.charge_tile_draw(tile, TileId { art, coverage: false }, false, None, &Default::default());
     };
     let mut r = Renderer::new();
     let ((), record) = r.record_band_pixels(|r| {
         r.band_pixels.reserve(10);
         let before = r.draw_work();
-        r.charge_shared_draw(tile(20), false);
+        draw_tile(r, 1, 20);
         r.band_pixels.reserve(30);
         r.set_draw_work(&before);
-        r.charge_shared_draw(tile(5), false);
+        draw_tile(r, 2, 5);
     });
     let left = r.band_pixels.left();
     let mut reused = Renderer::new();
@@ -7039,6 +7777,168 @@ fn photoshop_filters_on_content_larger_than_the_budget() {
         // (Smart Blur's wide samples read a blurred copy: a faint fringe under its threshold.)
         assert!(lum(img.pixel(190, 100)) >= WHITE - 3 * 25, "{id}: outside {:?}", img.pixel(190, 100));
     }
+}
+
+/// Zoomed out to an eighth, Crosshatch's hatching reaches as many pixels as at full size, so a view
+/// of part of an object too large to draw whole is drawn from more of it than the strokes are long.
+/// The step in tone lies 6 pixels right of the last one in view.
+#[test]
+fn a_zoomed_out_view_of_crosshatch_matches_the_whole_object() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+    let mut d = Document::new(1600.0, 480.0);
+    let halves = [(0.0, 208.0, 128.0), (208.0, 1600.0, 255.0)].map(|(x0, x1, tone)| {
+        let half = shapes::rectangle(Rect::new(x0, 0.0, x1, 480.0));
+        let gray = Paint::solid(Color::rgb(tone / 255.0, tone / 255.0, tone / 255.0));
+        Arc::new(Node::path(d.alloc_id(), half, Appearance::basic(gray, Paint::None, 0.0)))
+    });
+    let mut group = Node::group(d.alloc_id(), halves.to_vec());
+    let params = json!({"strokeLength": 3, "sharpness": 20, "strength": 3});
+    group.appearance.effects.push(Effect { id: "brushStrokes.crosshatch".into(), params, visible: true });
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, group).unwrap();
+    let opts = RenderOptions::default();
+    let whole = Renderer::new().render(&d, 200, 60, Affine::scale(0.125), &opts);
+    assert_ne!(whole.pixel(20, 30), whole.pixel(11, 30), "the step shows 6 pixels away");
+    let mut r = Renderer::new();
+    let budget = PIXEL_CONTENT_BUDGET.replace(5_000.0);
+    let part = r.render(&d, 10, 10, Affine::translate((-11.0, -25.0)) * Affine::scale(0.125), &opts);
+    PIXEL_CONTENT_BUDGET.set(budget);
+    assert!(r.stats.view_sized > 0, "the view draws part of the object");
+    for (x, y) in (0..10).flat_map(|x| (0..10).map(move |y| (x, y))) {
+        assert_eq!(part.pixel(x, y), whole.pixel(x + 11, y + 25), "at {x}, {y}");
+    }
+}
+
+/// The content drawn for the Brush Strokes filters after it holds the colors they carry into view,
+/// some pixels more than the strokes are long.
+#[test]
+fn the_window_before_a_brush_stroke_filter_grows_by_its_pixels() {
+    use super::raster::carried_window;
+    let view = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let crosshatch = Effect { id: "brushStrokes.crosshatch".into(), params: json!({"strength": 3}), visible: true };
+    let after = vectorcraft_effects::raster_effects(&[crosshatch]);
+    let past = |px: f64| carried_window(view, view, &after, 1.0, px).x1 - view.x1;
+    let (small, wide) = (past(1.0), past(8.0));
+    assert!(wide - small >= 7.0 * 8.0, "{small} with pixels a point wide, {wide} with 8 points");
+}
+
+/// A raster cropped to a view holds the pixels its effects look across, as wide as they are in the
+/// raster that goes that far around the view: after many effects, and past a wide blur zoomed far
+/// in, where they are over 64 device pixels wide. When no raster can hold them, the content is not
+/// cropped.
+#[test]
+fn a_raster_cropped_to_the_view_holds_the_pixels_its_effects_look_across() {
+    use super::pixels::crop_budget;
+    use super::raster::{looks_around, view_margin};
+    let crosshatch = Effect { id: "brushStrokes.crosshatch".into(), params: json!({"strength": 3}), visible: true };
+    let blur = Effect { id: "blur.gaussian".into(), params: json!({"radius": 1000}), visible: true };
+    let after_blur = vec![blur, crosshatch.clone()];
+    let side = f64::from(crate::MAX_RASTER_SIDE);
+    let (w, h) = (2000.0, 1000.0);
+    for (name, effects, px, dragging, at_least) in [
+        ("one", vec![crosshatch.clone()], 8.0, false, 1.0),
+        ("a hundred", vec![crosshatch.clone(); 100], 8.0, false, 2.0),
+        ("a blur zoomed in", after_blur.clone(), 1.0 / 640.0, false, 65.0),
+        ("ten in a drag", vec![crosshatch.clone(); 10], 8.0, true, 2.0),
+        ("a blur in a drag", after_blur, 1.0 / 640.0, true, 65.0),
+    ] {
+        let chain = vectorcraft_effects::raster_effects(&effects);
+        assert_eq!(chain.len(), effects.len(), "{name}");
+        let (margin, widest) = view_margin(&chain, 1.0, px, (w, h), crop_budget(dragging)).expect(name);
+        // The raster around the view, its edges on whole pixels, and a pixel of it at the scale that fits.
+        let (rw, rh) = (w + 2.0 * margin + 1.0, h + 2.0 * margin + 1.0);
+        let wide = (rw * rh / crop_budget(dragging)).sqrt().max(rw / side).max(rh / side).max(1.0);
+        let looks: f64 = chain.iter().map(|fx| looks_around(fx, 1.0).unwrap() / px).sum();
+        let pixels: f64 = chain.iter().map(|fx| fx.pixels_around()).sum();
+        assert!(margin >= looks + pixels * wide, "{name}: {margin} px around the view for {looks} px and {pixels} pixels {wide} px wide");
+        assert!(widest >= wide && widest >= at_least, "{name}: pixels {wide} px wide, {widest} at most");
+    }
+    let many = vectorcraft_effects::raster_effects(&vec![crosshatch; 110]);
+    assert_eq!(view_margin(&many, 1.0, 8.0, (w, h), crop_budget(false)), None, "their pixels alone take up the budget");
+}
+
+/// The content drawn for a Brush Strokes filter after it reaches as far as the pixels of the
+/// filter's own raster are wide, which goes past the view: over its budget when the view alone is
+/// within it.
+#[test]
+fn the_window_before_a_brush_stroke_filter_counts_the_raster_past_the_view() {
+    use super::raster::{split_window, view_margin};
+    let crosshatch = Effect { id: "brushStrokes.crosshatch".into(), params: json!({"strength": 3}), visible: true };
+    let after = vectorcraft_effects::raster_effects(&[crosshatch]);
+    let (px, size, budget) = (8.0, (200.0, 200.0), 40_001.0);
+    let visible = Rect::new(0.0, 0.0, 1600.0, 1600.0);
+    let whole = visible.inflate(9000.0, 9000.0);
+    let (margin, widest) = view_margin(&after, 1.0, px, size, budget).unwrap();
+    assert!(widest > 1.1, "{widest}");
+    // Two device pixels of the margin are the raster's own.
+    let past = split_window(visible, whole, &after, 1.0, px, size, budget).x1 - visible.x1;
+    assert!(past >= (margin - 2.0) * px - 1e-6, "{past} pt around the view, where the filter's raster looks at {margin} px of {px} pt");
+    let many = vec![after[0].clone(); 10];
+    assert_eq!(split_window(visible, whole, &many, 1.0, px, size, budget), whole, "no raster within the budget holds their pixels");
+}
+
+/// The content drawn for the effects after it holds what they look at past the view, and all of the
+/// content when one of them looks anywhere in the object, whichever effects surround it.
+#[test]
+fn the_window_before_an_effect_that_looks_at_the_whole_object_is_the_whole_content() {
+    let (view, whole) = (Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(-500.0, -300.0, 900.0, 700.0));
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let window = |effects: &[Effect]| super::raster::carried_window(view, whole, &vectorcraft_effects::raster_effects(effects), 1.0, 1.0);
+    // Unsharp Mask keeps the object's shape and looks at three radii around a pixel.
+    assert_eq!(window(&[effect("sharpen.unsharpMask", json!({"radius": 10}))]), view.inflate(30.0, 30.0));
+    let shadow = effect("stylize.dropShadow", json!({}));
+    for id in [
+        "brushStrokes.darkStrokes",
+        "brushStrokes.inkOutlines",
+        "brushStrokes.sumiE",
+        "blur.radial",
+        "artistic.cutout",
+        "stylize.glowingEdges",
+        "sketch.tornEdges",
+        "sketch.halftonePattern",
+        "sketch.reticulation",
+    ] {
+        assert_eq!(window(&[effect(id, json!({}))]), whole, "{id}");
+        assert_eq!(window(&[shadow.clone(), effect(id, json!({})), shadow.clone()]), whole, "{id} between shadows");
+    }
+}
+
+/// Dark Strokes turns a share of the whole object black, so a view of its darker part alone shows
+/// that part black, also when the filter lies between a Rasterize image over the limits and a
+/// shadow, which draw the image only as far as the effects after it need it.
+#[test]
+fn dark_strokes_after_a_large_rasterize_image_takes_its_shares_from_the_whole_object() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+    use super::raster::RASTERIZE_BUDGET;
+    let mut d = Document::new(1600.0, 480.0);
+    let tones = [(0.0, 1200.0, 50.0), (1200.0, 1600.0, 100.0)].map(|(x0, x1, tone)| {
+        let part = shapes::rectangle(Rect::new(x0, 0.0, x1, 480.0));
+        let gray = Paint::solid(Color::rgb(tone / 255.0, tone / 255.0, tone / 255.0));
+        Arc::new(Node::path(d.alloc_id(), part, Appearance::basic(gray, Paint::None, 0.0)))
+    });
+    let mut group = Node::group(d.alloc_id(), tones.to_vec());
+    group.appearance.effects = [
+        ("rasterize", json!({"background": "transparent", "useDocumentResolution": false, "resolution": 72})),
+        ("brushStrokes.darkStrokes", json!({"blackIntensity": 4, "whiteIntensity": 0})),
+        ("stylize.dropShadow", json!({})),
+    ]
+    .map(|(id, params)| Effect { id: id.into(), params, visible: true })
+    .to_vec();
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, group).unwrap();
+    let budgets = (RASTERIZE_BUDGET.replace(5_000.0), PIXEL_CONTENT_BUDGET.replace(5_000.0));
+    let scale = Affine::scale(0.125);
+    let whole = Renderer::new().render(&d, 200, 60, scale, &RenderOptions::default());
+    // The view lies 115 pixels from the lighter tone.
+    let part = Renderer::new().render(&d, 10, 10, Affine::translate((-25.0, -25.0)) * scale, &RenderOptions::default());
+    RASTERIZE_BUDGET.set(budgets.0);
+    PIXEL_CONTENT_BUDGET.set(budgets.1);
+    // Both show the darker rectangle, which is opaque.
+    assert_eq!(whole.pixel(30, 30)[3], 255, "in the whole object: {:?}", whole.pixel(30, 30));
+    assert_eq!(part.pixel(5, 5)[3], 255, "in a view of part of it: {:?}", part.pixel(5, 5));
+    // The darker tone, 50 of 255 a channel, turns black.
+    assert!(lum(whole.pixel(30, 30)) < 30, "in the whole object: {:?}", whole.pixel(30, 30));
+    assert!(lum(part.pixel(5, 5)) < 30, "in a view of part of it: {:?}", part.pixel(5, 5));
 }
 
 /// Glowing Edges scales every edge by the strongest one in the object, so a zoomed-in frame draws

@@ -313,7 +313,6 @@ fn only_strokes_of_brushes_with_art_are_copies() {
 fn tiles_of_detailed_art_stay_within_the_anchor_limit() {
     let mut doc = Document::new(400.0, 400.0);
     let dot = polygon(&mut doc, 50);
-    // Rows of bricks aren't a grid, so the fill is written as its tiles.
     doc.patterns.push(vectorcraft_doc::PatternDef {
         tile: Rect::new(0.0, 0.0, 40.0, 40.0),
         tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
@@ -322,12 +321,40 @@ fn tiles_of_detailed_art_stay_within_the_anchor_limit() {
     let fill = Paint::Pattern { pattern: "Bricks".into(), xf: Affine::IDENTITY };
     let filled = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 320.0, 320.0)), Appearance::basic(fill, Paint::None, 0.0));
     put(&mut doc, filled);
-    let (whole, warned) = anchors_written(&export_ai_editing(&doc, &opts()).unwrap());
+    let written = |limit: usize| anchors_written(&with_copied_anchors(limit, || as_tiles(|| export_ai_editing(&doc, &opts()).unwrap())));
+    let (whole, warned) = written(writer::MAX_COPIED_ANCHORS);
     let whole: usize = whole.iter().sum();
     assert!(whole > 1000 && !warned, "{whole} anchors, left out: {warned}");
-    let (cut, warned) = anchors_written(&with_copied_anchors(200, || export_ai_editing(&doc, &opts()).unwrap()));
+    let (cut, warned) = written(200);
     let cut: usize = cut.iter().sum();
     assert!((50..=200).contains(&cut) && warned, "{cut} anchors, left out: {warned}");
+}
+
+/// One repeat of a pattern that holds several copies of its art counts their anchors, and the tile of a
+/// grid counts none: with room for 100 anchors, rows of bricks of a path of 50 aren't defined.
+#[test]
+fn one_repeat_of_a_pattern_counts_the_copies_in_it() {
+    // GUARDS: the copies in one repeat had no limit on their anchors.
+    for (tile_type, left_out) in [(vectorcraft_doc::TileType::Grid, false), (vectorcraft_doc::TileType::BrickByRow { offset: 0.5 }, true)] {
+        let mut doc = Document::new(400.0, 400.0);
+        let dot = polygon(&mut doc, 50);
+        doc.patterns.push(vectorcraft_doc::PatternDef {
+            tile: Rect::new(0.0, 0.0, 40.0, 40.0),
+            tile_type,
+            ..vectorcraft_doc::PatternDef::new("Rows", vec![Arc::new(dot)])
+        });
+        let fill = Paint::Pattern { pattern: "Rows".into(), xf: Affine::IDENTITY };
+        let filled =
+            Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 320.0, 320.0)), Appearance::basic(fill, Paint::None, 0.0));
+        put(&mut doc, filled);
+        let written = |limit: usize| {
+            let out = with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
+            let defined = String::from_utf8_lossy(&out.program).contains("%AI3_BeginPattern: (Rows)");
+            (defined, out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
+        };
+        assert_eq!(written(writer::MAX_COPIED_ANCHORS), (true, false), "{tile_type:?}");
+        assert_eq!(written(100), (!left_out, left_out), "{tile_type:?}");
+    }
 }
 
 /// The small members of a pattern's tiles go on being written, for as long as there is room for them,
@@ -349,7 +376,7 @@ fn small_members_of_tiles_are_written_when_a_large_one_can_not_be() {
     let filled = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 320.0, 320.0)), Appearance::basic(fill, Paint::None, 0.0));
     put(&mut doc, filled);
     let objects = 12;
-    let (written, left_out) = anchors_written(&export_within(&doc, &opts(), objects).unwrap());
+    let (written, left_out) = anchors_written(&as_tiles(|| export_within(&doc, &opts(), objects).unwrap()));
     assert!(written.len() > objects / 2 && left_out, "{written:?}, left out: {left_out}");
 }
 
@@ -370,9 +397,10 @@ fn tiles_a_shape_cuts_away_leave_no_others_out() {
     let band = PathData::single(SubPath::polyline(&points, true));
     let band = Node::path(doc.alloc_id(), band, Appearance::basic(fill, Paint::None, 0.0));
     put(&mut doc, band);
-    let (whole, _) = anchors_written(&export_ai_editing(&doc, &opts()).unwrap());
+    let written = |limit: usize| anchors_written(&with_copied_anchors(limit, || as_tiles(|| export_ai_editing(&doc, &opts()).unwrap())));
+    let (whole, _) = written(writer::MAX_COPIED_ANCHORS);
     let limit = whole.iter().sum::<usize>() + 2000;
-    assert_eq!(anchors_written(&with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap())), (whole, false));
+    assert_eq!(written(limit), (whole, false));
 }
 
 /// Symbol instances that a clipping object cuts away whole aren't placed once as many anchors are
@@ -484,7 +512,6 @@ fn tiles_of_an_image_stop_at_the_object_limit() {
     // GUARDS: every tile left was made and left out once the objects ran out partway through a fill.
     let mut doc = Document::new(400.0, 400.0);
     let photo = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(10.0), None);
-    // Rows of bricks aren't a grid, so the fill is written as its tiles.
     doc.patterns.push(vectorcraft_doc::PatternDef {
         tile: Rect::new(0.0, 0.0, 40.0, 40.0),
         tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
@@ -495,7 +522,7 @@ fn tiles_of_an_image_stop_at_the_object_limit() {
     put(&mut doc, filled);
     let made = |objects: usize| {
         writer::TILES_MADE.with(|c| c.set(0));
-        let out = export_within(&doc, &opts(), objects).unwrap();
+        let out = as_tiles(|| export_within(&doc, &opts(), objects).unwrap());
         (writer::TILES_MADE.with(std::cell::Cell::get), out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
     };
     let (whole, left_out) = made(crate::import::MAX_EDITING_OBJECTS);

@@ -14,7 +14,7 @@ name = "vectorcraft-web"
 path = "src/main.rs"
 
 [dependencies]
-vectorcraft-engine = { workspace = true, features = ["bundled-fonts", "heif", "material-archives"] }
+vectorcraft-engine = { workspace = true, features = ["bundled-fonts", "heif", "avif", "material-archives"] }
 vectorcraft-ui-egui = { workspace = true }
 vectorcraft-format = { workspace = true }
 vectorcraft-text = { workspace = true }
@@ -29,10 +29,10 @@ egui_extras = { workspace = true }
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit"] }
 vectorcraft-overlay-gpu = { workspace = true }
 # The page command API (storytold/craft-libs#413): the request plumbing behind window.vectorcraft.
-craft-web-api = { git = "https://github.com/storytold/craft-libs", rev = "0b7026e9672bbad2d3af5b10591b78fe47958862", version = "0.1.0" }
+craft-web-api = { git = "https://github.com/storytold/craft-libs", rev = "23db73ff1e58dbad99eb2c1f1b17b2a2b0ff3bfe", version = "0.1.0" }
 # The host messages a page that runs the app exchanges with it (storytold/craft-libs#358): files
 # in, saves out, unsaved changes; `host`.
-craft-web-host = { git = "https://github.com/storytold/craft-libs", rev = "0b7026e9672bbad2d3af5b10591b78fe47958862", version = "0.1.0" }
+craft-web-host = { git = "https://github.com/storytold/craft-libs", rev = "23db73ff1e58dbad99eb2c1f1b17b2a2b0ff3bfe", version = "0.1.0" }
 
 # The browser supplies randomness for PDF encryption and scripts.
 getrandom = { version = "0.4", features = ["wasm_js"] }

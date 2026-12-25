@@ -75,6 +75,41 @@ fn variables_collection_adds_finds_renames_and_removes() {
     assert!(failure(&mut s, "app.activeDocument.variables.index(true);").contains("name or an index"));
 }
 
+/// `variables` and `dataSets` read with a name give what `getByName` gives, and a name nothing in
+/// them has throws as it does, read or assigned, and is not `in` them. A name too long for a script
+/// object is not `in` a collection either.
+#[test]
+fn variables_and_data_sets_read_with_a_name_give_the_named_one() {
+    let (mut s, _, _) = doc();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, v = d.variables, t = d.dataSets, m = [];\
+         v.add().name = 'title'; v.add().name = '-1'; d.pageItems[0].contentVariable = v[0]; t.add().name = 'Row A'; t.add().name = 'Row B';\
+         vc.log([v['title'].name, v['title'].typename, v['-1'].name, v[-1].name, t['Row B'].name, t['Row B'].typename]);\
+         vc.log(['title' in v, 'Row A' in v, '' in v, 'Row A' in t, 'title' in t, v['1.5'] === undefined, t['-1'] === undefined, t['0'].name]);\
+         try { v['Row A']; } catch (e) { m.push(e.message); }\
+         try { t['title']; } catch (e) { m.push(e.message); }\
+         try { v['Row A'] = 1; } catch (e) { m.push(e.message); }\
+         try { t['title'] = 1; } catch (e) { m.push(e.message); }\
+         vc.log(m);",
+    );
+    assert_eq!(
+        out,
+        [
+            json!(["title", "Variable", "-1", "-1", "Row B", "Dataset"]),
+            json!([true, false, false, true, false, true, true, "Row A"]),
+            json!(["Not found", "Not found", "Not found", "Not found"])
+        ]
+    );
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, long = new Array(5001).join('x'), m = '';\
+         vc.log([long in d.variables, long in d.dataSets, long in app.textFonts, long in d.characterStyles, long in d.paragraphStyles]);\
+         try { d.variables[long]; } catch (e) { m = e.message; } vc.log(m);",
+    );
+    assert_eq!(out, [json!([false, false, false, false, false]), json!("the name is too long")]);
+}
+
 #[test]
 fn variable_names_and_kinds_are_checked_before_anything_changes() {
     let (mut s, _, _) = doc();

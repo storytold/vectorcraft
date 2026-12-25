@@ -90,6 +90,7 @@ fn recorded_actions_leave_out_the_artboard_the_app_passes() {
     for (id, p) in &steps {
         s.execute(id, p).unwrap();
     }
+    assert_eq!(s.journal.since(start).len(), 8, "{:?}", s.journal.since(start));
     assert!(s.journal.since(start).iter().all(|(_, p)| p["artboard"] == json!(1)), "the journal keeps it: {:?}", s.journal.since(start));
     let action = s.journal_for_action(start);
     assert_eq!(action.len(), steps.len());
@@ -2634,6 +2635,32 @@ fn a_move_drag_is_named_for_whether_it_copied() {
         s.commit_interaction().unwrap();
         assert_eq!(last(&s).as_deref(), Some(label), "begun as {begin}, copy: {copy}");
     }
+}
+
+/// The same for a drag of a ruler guide, and of an object with the Perspective Selection tool.
+#[test]
+fn a_guide_or_perspective_drag_is_named_for_whether_it_copied() {
+    fn check(s: &mut Session, cmd: &str, params: &Value, names: [&str; 2]) {
+        let [moved, copied] = names;
+        for (begin, copy, label) in [(moved, true, copied), (copied, false, moved), (moved, false, moved), (copied, true, copied)] {
+            let steps = s.doc().unwrap().history.undo.len();
+            let mut params = params.clone();
+            params["copy"] = json!(copy);
+            s.begin_interaction(begin).unwrap();
+            s.preview(cmd, &params).unwrap();
+            s.commit_interaction().unwrap();
+            let undo = &s.doc().unwrap().history.undo;
+            assert_eq!((undo.len(), undo.last().unwrap().label.as_str()), (steps + 1, label), "{cmd} begun as {begin}, copy: {copy}");
+        }
+    }
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    check(&mut s, "guide.move", &json!({"dx": 5, "dy": 0}), ["Move Guide", "Copy Guide"]);
+
+    let (mut s, _) = super::persp_select::persp_session();
+    check(&mut s, "perspective.move", &json!({"from": [480, 410], "to": [500, 415]}), ["Move in Perspective", "Copy in Perspective"]);
 }
 
 /// An interaction begun as "Width Point" or "Copy Width Point" names its undo step for the

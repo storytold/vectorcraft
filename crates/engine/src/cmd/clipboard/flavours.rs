@@ -24,7 +24,7 @@ pub const TEXT: &str = "text/plain";
 pub const SVG: &str = "image/svg+xml";
 /// A PDF of the copied objects (On Copy: PDF).
 pub const PDF: &str = "application/pdf";
-/// A PNG of the copied objects (always offered).
+/// A PNG of the copied objects (offered whatever the preferences, unless the art is too large).
 pub const PNG: &str = "image/png";
 /// Any bitmap (PNG, BMP…), in what Paste asks the system clipboard for.
 pub const BITMAP: &str = "image/*";
@@ -164,6 +164,31 @@ pub struct Flavour {
     pub data: Vec<u8>,
 }
 
+/// One of [`Clipboard::flavour_types`] as [`Clipboard::flavour_data`] makes it.
+#[derive(Clone, Debug, Default)]
+pub struct MadeFlavour {
+    /// Its bytes; `None` when it can't be made (art too large to render).
+    pub data: Option<Vec<u8>>,
+    /// Its encoder's warnings.
+    pub notes: Vec<String>,
+    /// An EMF that shows the art differently, such as transparent fills written opaque
+    /// ([`vectorcraft_metafile::Output::changes_look`]); `false` for the other types.
+    pub changes_look: bool,
+}
+
+/// Moves the EMF of a Copy's `flavours`, each of type `mime`, to right after the PNG, for an EMF
+/// that changes how the art looks: an app that pastes the first format it knows then gets the
+/// picture that shows the art as it is. Nothing moves unless both are there with the EMF first.
+pub fn put_metafile_after_picture<T>(flavours: &mut [T], mime: impl Fn(&T) -> &str) {
+    let at = |wanted: &str| flavours.iter().position(|f| mime(f) == wanted);
+    if let (Some(emf), Some(png)) = (at(EMF), at(PNG))
+        && let Some(between) = flavours.get_mut(emf..=png)
+        && !between.is_empty()
+    {
+        between.rotate_left(1);
+    }
+}
+
 /// Longest side (px) of the PNG Copy offers: larger art is scaled down to fit.
 const COPY_PNG_SIDE: f64 = 4096.0;
 /// The smallest scale (pixels a point) the PNG encoder renders at.
@@ -214,7 +239,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clipboard Formats",
             [],
             None,
-            "{} → {flavours: [mime…]} what Copy offers other apps for the current clipboard, best first, by the Clipboard Handling preferences: text/plain (a type-only copy's text, else the SVG markup with copyAsSvg when the images it embeds total at most 1 MiB), image/svg+xml (copyAsSvg), application/pdf (copyAsPdf), image/emf (where the system clipboard carries enhanced metafiles: the Windows app), image/png (always; PDF, EMF and PNG only for objects with an area); under read roots, SVG and its markup as text are left out when clipboard.exportSvg would refuse; the app publishes them on Copy and Cut",
+            "{} → {flavours: [mime…]} what Copy offers other apps for the current clipboard, best first, by the Clipboard Handling preferences: image/svg+xml (copyAsSvg), application/pdf (copyAsPdf), image/emf (where the system clipboard carries enhanced metafiles: the Windows app; after image/png when the metafile can't show the art as it looks, such as transparent fills, blending modes and opacity masks), image/png (whatever the preferences, for art of at most 409,600 pt a side; PDF, EMF and PNG only for objects with an area), text/plain (a type-only copy's text, else the SVG markup with copyAsSvg when the images it embeds total at most 1 MiB); under read roots, SVG and its markup as text are left out when clipboard.exportSvg would refuse; the app publishes them on Copy and Cut",
             always,
             flavours
         ),
@@ -223,7 +248,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load Image into Clipboard",
             [],
             None,
-            "{dataBase64 (PNG, JPEG, GIF, WebP, TIFF, BMP, Targa, PCX, PSD, PSB or JPEG XL bytes), mime?: the type the system clipboard gave (an image/… type; the format is read from the bytes), center?: [x, y]} replace the clipboard with the image, embedded at 100% of its physical size (its resolution, else 72 ppi), centered on `center` (default: the first artboard) → {count, width, height (pt), pixelWidth, pixelHeight}; then run edit.paste. A PNG, JPEG, GIF or WebP image whose pixels can't be read (a file cut short) is an error",
+            "{dataBase64 (PNG, JPEG, GIF, WebP, TIFF, BMP, Targa, PSD, PSB, PCX, Pixar, JPEG 2000, HEIC/HEIF, AVIF (in native builds), JPEG XL or .pcraft bytes), mime?: the type the system clipboard gave (an image/… type; the format is read from the bytes), center?: [x, y]} replace the clipboard with the image, embedded at 100% of its physical size (its resolution, else 72 ppi), centered on `center` (default: the first artboard) → {count, width, height (pt), pixelWidth, pixelHeight}; then run edit.paste. A PNG, JPEG, GIF or WebP image whose pixels can't be read (a file cut short) is an error",
             has_doc,
             import_image
         ),
@@ -335,11 +360,13 @@ impl Clipboard {
         fileio::encode_with_warnings(&doc, "pdf", &json!({ "preserveEditing": false })).map(Some)
     }
 
-    /// An enhanced metafile (EMF) of the objects, its frame their visual bounds → (bytes, the
-    /// encoder's warnings); `None` when there are none.
-    pub fn emf(&self) -> Result<Option<(Vec<u8>, Vec<String>)>> {
+    /// An enhanced metafile (EMF) of the objects, its frame their visual bounds, with the encoder's
+    /// warnings; `None` when there are none.
+    pub fn emf(&self) -> Result<Option<vectorcraft_metafile::Output>> {
         let Some((doc, _)) = self.cropped() else { return Ok(None) };
-        fileio::encode_with_warnings(&doc, "emf", &json!({})).map(Some)
+        let made = fileio::encode_all(&doc, "emf", &json!({}))?;
+        let (warnings, changes_look) = (made.notes(), made.metafile_changes_look);
+        Ok(made.files.into_iter().next().map(|(_, bytes)| vectorcraft_metafile::Output { bytes, warnings, changes_look }))
     }
 
     /// Bytes of the encoded images the objects show (what their SVG embeds as base64).
@@ -347,7 +374,9 @@ impl Clipboard {
         self.images.values().fold(0usize, |sum, b| sum.saturating_add(b.bytes.len()))
     }
 
-    /// The MIME types of [`Self::flavours`], without making them.
+    /// The MIME types of [`Self::flavours`], without making them, the text last. The EMF is before
+    /// the PNG; once it is made, [`put_metafile_after_picture`] moves it when it changes how the art
+    /// looks.
     pub fn flavour_types(&self, svg: bool, pdf: bool, emf: bool) -> Vec<&'static str> {
         if !self.has_art() {
             return vec![];
@@ -355,7 +384,7 @@ impl Clipboard {
         let text = (svg && self.image_bytes() <= COPY_TEXT_IMAGE_BYTES) || self.nodes.iter().all(type_only);
         // Art without an area (a lone guide-like line) has no page or picture.
         let area = self.bounds().is_some_and(|b| b.width() > 0.0 && b.height() > 0.0);
-        [(TEXT, text), (SVG, svg), (PDF, pdf && area), (EMF, emf && area), (PNG, area && self.png_scale().is_some())]
+        [(SVG, svg), (PDF, pdf && area), (EMF, emf && area), (PNG, area && self.png_scale().is_some()), (TEXT, text)]
             .into_iter()
             .filter_map(|(m, on)| on.then_some(m))
             .collect()
@@ -385,14 +414,19 @@ impl Clipboard {
         let svg = types.contains(&SVG).then(|| self.svg()).flatten();
         let mut out = vec![];
         let mut warnings: Vec<String> = self.copy_note().into_iter().collect();
+        let mut changes_look = false;
         for mime in types {
-            let (data, notes) = self.flavour_data(mime, || svg.clone());
-            for w in notes {
+            let made = self.flavour_data(mime, || svg.clone());
+            changes_look |= made.changes_look;
+            for w in made.notes {
                 if !warnings.contains(&w) {
                     warnings.push(w);
                 }
             }
-            out.extend(data.map(|data| Flavour { mime, data }));
+            out.extend(made.data.map(|data| Flavour { mime, data }));
+        }
+        if changes_look {
+            put_metafile_after_picture(&mut out, |f| f.mime);
         }
         (out, warnings)
     }
@@ -403,16 +437,22 @@ impl Clipboard {
         (!self.is_empty() && self.png_scale().is_none()).then(|| TOO_LARGE_FOR_PNG.to_string())
     }
 
-    /// The bytes of one of [`Self::flavour_types`], with its encoder's warnings; `None` when it
-    /// can't be made (art too large to render). `svg` makes the SVG markup, which the SVG and,
-    /// for art other than type, the text are.
-    pub fn flavour_data(&self, mime: &str, svg: impl FnOnce() -> Option<String>) -> (Option<Vec<u8>>, Vec<String>) {
-        let split = |made: Option<(Vec<u8>, Vec<String>)>| made.map_or((None, vec![]), |(bytes, notes)| (Some(bytes), notes));
+    /// One of [`Self::flavour_types`], made. `svg` makes the SVG markup, which the SVG and, for art
+    /// other than type, the text are.
+    pub fn flavour_data(&self, mime: &str, svg: impl FnOnce() -> Option<String>) -> MadeFlavour {
+        let text = |text: Option<String>| MadeFlavour { data: text.map(String::into_bytes), ..MadeFlavour::default() };
+        let split = |made: Option<(Vec<u8>, Vec<String>)>| {
+            made.map_or_else(MadeFlavour::default, |(bytes, notes)| MadeFlavour { data: Some(bytes), notes, changes_look: false })
+        };
         match mime {
-            TEXT => (self.text().or_else(svg).map(String::into_bytes), vec![]),
-            SVG => (svg().map(String::into_bytes), vec![]),
+            TEXT => text(self.text().or_else(svg)),
+            SVG => text(svg()),
             PDF => split(self.pdf().inspect_err(|e| log::warn!("clipboard PDF: {e}")).ok().flatten()),
-            EMF => split(self.emf().inspect_err(|e| log::warn!("clipboard EMF: {e}")).ok().flatten()),
+            EMF => self.emf().inspect_err(|e| log::warn!("clipboard EMF: {e}")).ok().flatten().map_or_else(MadeFlavour::default, |emf| MadeFlavour {
+                data: Some(emf.bytes),
+                notes: emf.warnings,
+                changes_look: emf.changes_look,
+            }),
             _ => split(
                 self.png_scale()
                     .and_then(|scale| self.png(scale).inspect_err(|e| log::warn!("clipboard PNG: {e}")).ok().flatten())
@@ -441,9 +481,14 @@ impl Session {
         self.clipboard.pdf()
     }
 
-    /// The MIME types of [`Self::clipboard_flavours`], without making them.
+    /// The MIME types of [`Self::clipboard_flavours`], in its order. Only the EMF is made, when one
+    /// is offered beside a PNG: its place depends on whether it shows the art as it looks.
     pub fn clipboard_flavour_types(&self) -> Vec<&'static str> {
-        self.clipboard.flavour_types(self.clipboard_svg_offered(), self.prefs.copy_as_pdf, self.clipboard_metafile)
+        let mut types = self.clipboard.flavour_types(self.clipboard_svg_offered(), self.prefs.copy_as_pdf, self.clipboard_metafile);
+        if types.contains(&EMF) && types.contains(&PNG) && self.clipboard.flavour_data(EMF, || None).changes_look {
+            put_metafile_after_picture(&mut types, |mime| mime);
+        }
+        types
     }
 
     /// What Copy offers other apps, best first (see `clipboard.flavours`): [`Clipboard::flavours`]
@@ -608,6 +653,7 @@ fn import_text(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let style = super::super::create::new_type_style(s, &Value::Null, C)?;
     let system_layout = s.doc()?.doc.setup.system_layout;
+    let fonts = super::super::fonts::generation();
     let layout = |t: &mut TextObject| {
         t.system_layout = system_layout;
         crate::cmd::typecmd::refresh_bounds(t);
@@ -619,14 +665,25 @@ fn import_text(s: &mut Session, p: &Value) -> Result<Value> {
     // Cells copied from a spreadsheet paste as a table of type over gridlines.
     if let Some(rows) = table.then(|| super::table::parse(text)).flatten() {
         let n = super::table::table(&rows, &style, layout);
-        let count = s.load_clipboard(Clipboard { nodes: vec![n], ..Default::default() }, p)?;
+        let clip = new_type_clip(s, n, fonts)?;
+        let count = s.load_clipboard(clip, p)?;
         return Ok(json!({ "count": count, "rows": rows.len(), "columns": rows.first().map_or(0, Vec::len) }));
     }
     let mut t = TextObject::point(Point::ZERO, text, style);
     layout(&mut t);
     let n = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
-    let count = s.load_clipboard(Clipboard { nodes: vec![n], ..Default::default() }, p)?;
+    let clip = new_type_clip(s, n, fonts)?;
+    let count = s.load_clipboard(clip, p)?;
     Ok(json!({ "count": count }))
+}
+
+/// `node`, new type measured in the fonts of count `fonts`, with the composite fonts of the
+/// document in front that it is set in: it is measured in them again when the fonts change.
+fn new_type_clip(s: &Session, node: Node, fonts: u64) -> Result<Clipboard> {
+    let Clipboard { nodes, composite_fonts, .. } = Clipboard::gather(&s.doc()?.doc, vec![node]);
+    let clip = Clipboard { nodes, composite_fonts, ..Default::default() };
+    clip.type_measured.set(fonts);
+    Ok(clip)
 }
 
 fn import_emf(s: &mut Session, p: &Value) -> Result<Value> {
@@ -667,14 +724,21 @@ fn import_cad(s: &mut Session, p: &Value) -> Result<Value> {
 /// Replace the clipboard with the objects of the picture `bytes`, read as the file `name` is
 /// opened (command `cmd`).
 fn import_picture(s: &mut Session, p: &Value, cmd: &str, name: &str, bytes: &[u8]) -> Result<Value> {
+    let fonts = super::super::fonts::generation();
     let loaded = fileio::load(name, bytes).map_err(|e| bad(cmd, e.to_string()))?;
-    import_loaded(s, p, cmd, loaded)
+    import_loaded(s, p, cmd, loaded, fonts)
 }
 
 /// Replace the clipboard with every object of `loaded`, a file read as `document.open` reads it
-/// (command `cmd`). The layers are left out, and the objects of a hidden layer come in hidden.
-fn import_loaded(s: &mut Session, p: &Value, cmd: &str, mut loaded: fileio::Loaded) -> Result<Value> {
+/// (command `cmd`) when the fonts had count `fonts`. The layers are left out, and the objects of a
+/// hidden layer come in hidden.
+fn import_loaded(s: &mut Session, p: &Value, cmd: &str, mut loaded: fileio::Loaded, fonts: u64) -> Result<Value> {
     loaded.doc.drop_edit_modes();
+    for note in Clipboard::measure_read(&mut loaded.doc, fonts) {
+        if !loaded.warnings.contains(&note) {
+            loaded.warnings.push(note);
+        }
+    }
     for layer in loaded.doc.layers.iter_mut().filter(|l| !l.visible) {
         for object in std::sync::Arc::make_mut(layer).children_mut().into_iter().flatten() {
             std::sync::Arc::make_mut(object).visible = false;
@@ -700,11 +764,12 @@ fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => v.as_bool().ok_or_else(|| bad(C, "editingData must be true or false"))?,
     };
     let opts = fileio::LoadOptions { password: str_param(p, "password").map(str::to_string), ..Default::default() };
+    let fonts = super::super::fonts::generation();
     // A copied .ai file pastes every object of its editing data, as document.open reads the file.
     // When document.open would not use that copy, the file pastes its page, as a PDF does.
     if editing {
         match vectorcraft_doc::cancel::quiet(|| fileio::load_with("Clipboard.ai", &bytes, &opts)) {
-            Ok(loaded) if loaded.editing_data || loaded.restored => return import_loaded(s, p, C, loaded),
+            Ok(loaded) if loaded.editing_data || loaded.restored => return import_loaded(s, p, C, loaded, fonts),
             Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
             _ => {}
         }
@@ -718,10 +783,11 @@ fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
         // editing data, as document.open reads it.
         Err(e) if fileio::is_placeholder(&e) => {
             let loaded = fileio::load_with("Clipboard.ai", &bytes, &opts).map_err(import_error)?;
-            return import_loaded(s, p, C, loaded);
+            return import_loaded(s, p, C, loaded, fonts);
         }
         read => read.map_err(import_error)?,
     };
+    doc.type_measured.set(fonts);
     doc.drop_edit_modes();
     let clip = Clipboard::from_document(&doc);
     if clip.is_empty() {
