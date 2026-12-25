@@ -3,7 +3,8 @@
 #   startup    = fetched before the app starts (fallbacks the first frame needs)
 #   background = fetched after the app starts (fonts users pick by name)
 #   demand     = fetched only when the interface language or the interface's own text needs one of
-#                the face's scripts (Korean, Hindi, Gujarati, Lao, Hebrew, Tamil)
+#                the face's scripts (Korean, Hindi, Gujarati, Lao, Hebrew, Tamil, and Chinese in
+#                either script; the Chinese face is 16.4 MB)
 # Read by build.rs (the WEB_FONTS table) and `cargo xtask web-fonts` (copies the files, a Trunk hook).
 startup | Noto Sans Arabic | Regular
 startup | Noto Sans Thai | Regular
@@ -14,3 +15,4 @@ demand | Noto Sans Gujarati | Regular
 demand | Noto Sans Lao | Regular
 demand | Noto Sans Hebrew | Regular
 demand | Noto Sans Tamil | Regular
+demand | Noto Sans CJK SC | Regular

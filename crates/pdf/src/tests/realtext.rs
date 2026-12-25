@@ -49,11 +49,12 @@ fn texts(d: &Document) -> Vec<String> {
     out
 }
 
-/// The bounds of the paths of `d` (the outlines type imports as), all together.
+/// The bounds of the paths of `d` that draw (the outlines type imports as), all together.
 fn ink(d: &Document) -> Rect {
     let mut b: Option<Rect> = None;
     d.walk(|n| {
         if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+            && (n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke())
             && let Some(r) = n.geometric_bounds()
         {
             b = Some(b.map_or(r, |b| b.union(r)));
@@ -730,6 +731,16 @@ fn subset_thresholds_below_100_percent_are_accepted_with_a_warning() {
     assert_eq!(texts(&import_as(&r.bytes, TextAs::Text)), ["Subset"]);
 }
 
+/// The outlines in `d` draw, and all of its paths, also those without paint, are below y = 100.
+fn assert_only_the_visible_line(d: &Document, what: &str) {
+    let drawn = ink(d);
+    assert!(drawn.y0 > 100.0, "{what}: {drawn:?}");
+    d.walk(|n| {
+        let path = n.path_data().and_then(|p| p.bounds());
+        assert!(path.is_none_or(|b| b.y0 > 100.0), "{what}: an outline of the invisible text: {path:?}");
+    });
+}
+
 /// Characters with neither fill nor stroke (a scanned page's recognized text, as a PDF opens) are
 /// written as invisible text, in rendering mode 3: searchable, drawing nothing, and type without
 /// paint again when the file opens. Compressed or not, in PDF/X-1a and PDF/A too (#2675).
@@ -765,13 +776,12 @@ fn type_without_paint_is_written_as_invisible_text() {
         });
         assert_eq!(paints, [true, false], "{what}: only the recognized text has no paint");
         // It draws nothing: as outlines, only the visible text is there (its baseline on 160).
-        let drawn = ink(&import_as(&bytes, TextAs::Outlines));
-        assert!(drawn.y0 > 100.0, "{what}: {drawn:?}");
+        assert_only_the_visible_line(&import_as(&bytes, TextAs::Outlines), what);
     }
     // Text exported as outlines has no invisible text: there is nothing to draw.
     let outlined = import_as(&pdf(&d, true).bytes, TextAs::Text);
     assert!(texts(&outlined).is_empty());
-    assert!(ink(&outlined).y0 > 100.0);
+    assert_only_the_visible_line(&outlined, "outlined");
 }
 
 #[test]

@@ -69,7 +69,7 @@ impl FontDb {
     /// face's file as the face's own when loaded, without loading it. `None` when it isn't
     /// installed, and on wasm.
     // PLAN: decision q358 C reads these from the catalog's scan records. `FaceInfo::family_class` and `panose` give the class's OS/2 inputs, but not the names, Unicode ranges and Thai characters `FontTraits::of` (traits.rs) also reads, nor the x-height, cap height, average width and italic angle of `FontLikeness`; once the records carry those, this reads `FaceInfo` and the file read goes.
-    fn installed_traits(&self, family: &str) -> Option<FontTraits> {
+    pub(crate) fn installed_traits(&self, family: &str) -> Option<FontTraits> {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = family;

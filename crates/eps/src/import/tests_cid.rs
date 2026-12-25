@@ -7,6 +7,7 @@
 
 use vectorcraft_doc::NodeKind;
 
+use super::obj::Op;
 use super::tests::{all, bounds, check};
 use super::tests_composite::{glyph, sfnts};
 use crate::import::import;
@@ -296,6 +297,20 @@ fn type2_cidfonts_draw_their_truetype_glyphs_through_cidmap() {
         assert!(bh.x0 > 10.0 && bh.x0 < 18.0 && bh.height() > 25.0 && bh.height() < 40.0, "{bh:?}");
         assert!(bi.x0 > 10.0 + 50.0 * wh - 1.0 && bi.x1 < 10.0 + 50.0 * (wh + wi), "{bi:?}");
     }
+}
+
+/// A glyph counts the elements of a `CIDMap` array it goes through, one operation for each 16, up to
+/// the string its CID is in: those after that string add nothing.
+#[test]
+fn a_glyph_counts_the_cidmap_elements_before_its_own() {
+    let cost = |cid_map: &str| {
+        let set = "/T2 /Identity-H [/TestCID2] composefont 50 scalefont setfont <0001>";
+        super::tests_strings::cost(&format!("{}{set}", cid2_font(cid_map)), Op::StringWidth)
+    };
+    let map = format!("<0000{:04x}>", glyph('H').0);
+    let alone = cost(&map);
+    assert_eq!(cost(&format!("[ {map} 65536 {{ 0 }} repeat ]")), alone);
+    assert_eq!(cost(&format!("[ 65536 {{ 0 }} repeat {map} ]")), alone + 65536 / 16);
 }
 
 /// A `cshow` procedure over a Type 2 CIDFont without a `FontMatrix` sees the CIDFont current at
