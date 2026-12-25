@@ -4385,23 +4385,29 @@ impl MeasuredPaths<'_, '_> {
     /// The art that instance `n` shows, where it places it, without the hidden objects in it. The effects
     /// of the objects in it do not count, as in the box of `n` ([`Node::geometric_bounds_with`]). `None`
     /// for an instance in perspective, when `n` is measured without its art
-    /// ([`SymbolBoxes::art_bounds`]), and past [`Self::room`] or [`Self::anchors`].
+    /// ([`SymbolBoxes::art_bounds`]), and for one that does not fit in [`Self::room`] and
+    /// [`Self::anchors`] and all those after it.
     fn nested_art(&mut self, n: &Node) -> Option<Node> {
         let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
         let symbols = self.symbols.filter(|_| n.projection().is_none())?;
         symbols.art_bounds(symbol)?;
         let source = &symbols.symbol(symbol)?.art;
+        // The room stays taken when the art does not fit.
+        let room = std::mem::take(&mut self.room);
+        if room == 0 {
+            return None;
+        }
         let objects = source.count();
-        let room = self.room.checked_sub(objects)?;
+        let left = room.checked_sub(objects)?;
         if anchors_in(source) > self.anchors {
             return None;
         }
         let art = vectorcraft_doc::symbol_overrides::dynamic_art(source, n);
         let shown = vectorcraft_doc::without_hidden_members(&art, false).filter(|shown| shown.geometric_bounds().is_some());
-        let fits = |pieces: u64| usize::try_from(pieces).is_ok_and(|pieces| pieces <= self.room);
+        let fits = |pieces: u64| usize::try_from(pieces).is_ok_and(|pieces| pieces <= room);
         let placed = symbols.document().place_symbol_art_reserving(symbol, shown.as_ref().unwrap_or(&art), *xf, fits)?;
         self.anchors = self.anchors.checked_sub(anchors_in(&placed))?;
-        self.room = room.saturating_sub(placed.count().saturating_sub(objects));
+        self.room = left.saturating_sub(placed.count().saturating_sub(objects));
         Some(placed)
     }
 }
@@ -9178,7 +9184,8 @@ mod review11_marks {
     }
 
     /// The paths of nested symbol instances are taken while they have room for their anchors. An
-    /// instance past that room counts by its box, and the box of all of them stays the same.
+    /// instance past that room and those after it count by their boxes, and the box of all of them stays
+    /// the same.
     #[test]
     fn nested_symbol_instances_past_the_anchor_limit_count_by_their_boxes() {
         let each = MEASURED_SYMBOL_ANCHORS / 2 + 1;
@@ -9190,9 +9197,9 @@ mod review11_marks {
             let xf = Affine::translate((0.0, y));
             Arc::new(Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Dense".into(), xf }))
         };
-        let art = Node::group(NodeId(3), vec![instance(0.0), instance(20.0)]);
+        let art = Node::group(NodeId(3), vec![instance(0.0), instance(20.0), instance(40.0)]);
         let paths = MeasuredPaths::of(Some(&doc), &art);
-        assert_eq!(paths.anchor_count(), each + 4);
+        assert_eq!(paths.anchor_count(), each + 8);
         assert_eq!(paths.bounds(), art.geometric_bounds_in(Some(&doc)));
     }
 
