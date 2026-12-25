@@ -1499,7 +1499,15 @@ pub(crate) fn intercept_text_command(app: &mut VectorcraftApp, id: &str) -> Opti
             }
         }
         "edit.paste" | "edit.pasteWithoutFormatting" => {
-            if let Err(e) = text_paste(app, None, id == "edit.pasteWithoutFormatting") {
+            // After a `clipboard.import*` command with nothing copied since: its text, or nothing when it is not all type.
+            let imported = match app.import_is_newest() {
+                Ok(newest) => newest.then(|| app.session.clipboard.text().unwrap_or_default()),
+                Err(e) => {
+                    app.text_or_paste_error(Err(e));
+                    return Some(Err(app.ui.status.clone()));
+                }
+            };
+            if let Err(e) = text_paste(app, imported, id == "edit.pasteWithoutFormatting") {
                 return Some(Err(e));
             }
         }

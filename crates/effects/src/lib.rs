@@ -93,6 +93,7 @@ pub use group::{
     is_pathfinder, member_leaves, member_shapes, paints, paints_when_shown, pathfinder_children, pinned_container_appearance, shape_art, takes_part,
     takes_pathfinder_options, within_budget as pathfinder_within_budget,
 };
+pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
 pub use live::{
     expand_knockout_blend_mounted, expand_live, expand_live_deep, expand_live_deep_for_drawing, expand_live_deep_mounted, expand_live_for_drawing,
@@ -139,8 +140,8 @@ pub use solids::{
     graphic_frame_at, graphic_side_size, graphics_reshaped_after, rename_appearance_graphic_symbol, shown_graphic_symbols,
 };
 pub use solids::{
-    MAP_ART, MAP_ART_NOT_TAKEN, MAP_INVISIBLE, MAP_SHADE, MAX_MAP_SURFACE, MAX_MAPS, MapSurface, SurfaceKind, SurfaceMap, map_surfaces_at,
-    map_surfaces_with, surface_maps, takes_map_art, with_surface_map,
+    MAP_ART, MAP_ART_NOT_TAKEN, MAP_INVISIBLE, MAP_SHADE, MAX_MAP_SURFACE, MAX_MAPS, MAX_REACH_STEPS, MapSurface, MeshMap, SurfaceKind, SurfaceMap,
+    divide_mapped, map_surfaces_at, map_surfaces_with, paths_reach, surface_maps, takes_map_art, with_surface_map,
 };
 pub use stylize::{ScribbleSetting, scribble_setting_id, scribble_settings};
 pub use svg_filter::SVG_FILTER;

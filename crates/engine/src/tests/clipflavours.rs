@@ -54,6 +54,22 @@ fn text_of(n: &vectorcraft_doc::Node) -> &TextObject {
     }
 }
 
+/// Each import has a number of its own, larger than the last one's; a failed import leaves it, and
+/// a Copy has none.
+#[test]
+fn an_import_is_numbered_until_a_copy_replaces_it() {
+    let mut s = session();
+    let number = |s: &Session| s.clipboard.import.number();
+    run(&mut s, "clipboard.importText", json!({"text": "Words"}));
+    let first = number(&s).expect("an import");
+    s.execute("clipboard.importText", &json!({"text": "  "})).unwrap_err();
+    assert_eq!(number(&s), Some(first));
+    run(&mut s, "clipboard.importSvg", json!({"svg": "<svg xmlns='http://www.w3.org/2000/svg'><rect width='5' height='5'/></svg>"}));
+    assert!(number(&s).is_some_and(|second| second > first));
+    copy_red_square(&mut s);
+    assert_eq!(number(&s), None);
+}
+
 #[test]
 fn exported_png_of_a_red_square_is_red() {
     let mut s = session();
