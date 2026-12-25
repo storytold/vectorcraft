@@ -32,6 +32,11 @@
 //! tests count, the others toward [`MAX_SELECTOR_TESTS`]. Matching stops once the tests pass what
 //! is left of either limit.
 //!
+//! The rules of all style sheets are kept in order of specificity. Where a style sheet has a rule
+//! that goes before rules of the style sheets above it, those rules are put in order again: each one
+//! counts as [`MOVED_RULE_TESTS`] tests toward [`MAX_RULE_TESTS`], counted before the style sheets
+//! are read as one ([`rules_moved`]).
+//!
 //! The import's own style cascade (`css::Styles`) keeps the declarations of the rules that match
 //! each element, once per element, and reads selectors usvg drops (`:not()`). What it keeps and the
 //! tests it makes count toward the same limits, measured before it runs.
@@ -44,7 +49,8 @@
 //! The bytes a rule's declarations copy are added up once, not for each element it matches.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Bound;
 
 use usvg::roxmltree;
 
@@ -107,6 +113,10 @@ pub(crate) const MAX_SELECTOR_TESTS: u64 = 50_000_000;
 /// VectorCraft's own limit. They grow with the rules times the elements: 100,000 paths tested
 /// against 3,000 one-class rules take about 900,000,000.
 pub(crate) const MAX_RULE_TESTS: u64 = 1_000_000_000;
+
+/// The tests toward [`MAX_RULE_TESTS`] that a rule counts as each time it is put in order again
+/// ([`rules_moved`]): VectorCraft's own value, with which 100,000,000 come to the limit.
+const MOVED_RULE_TESTS: u64 = 10;
 
 /// What usvg keeps for each value it copies besides its bytes (the count and length of a shared
 /// string).
@@ -329,7 +339,8 @@ pub(crate) struct Cost {
     pub(crate) bytes: u64,
     /// The tests in the step part ([`MAX_SELECTOR_TESTS`]), the import's own cascade's included.
     pub(crate) tests: u64,
-    /// The tests of each rule against the element it is tested on.
+    /// The tests of each rule against the element it is tested on, with those counted for the rules
+    /// put in order again ([`MOVED_RULE_TESTS`]).
     pub(crate) rule_tests: u64,
     /// The elements made converting patterns, masks, clip paths, filters and markers
     /// ([`circles`](super::circles)).
@@ -450,6 +461,11 @@ pub(super) struct Measure<'a, 'i> {
 
 impl<'a, 'i> Measure<'a, 'i> {
     pub(super) fn new(xml: &'a roxmltree::Document<'i>) -> Self {
+        Measure::with_sheets(xml, sheet_texts(xml))
+    }
+
+    /// [`Measure::new`], with the style sheets `texts` in place of those usvg reads in `xml`.
+    fn with_sheets(xml: &'a roxmltree::Document<'i>, texts: impl Iterator<Item = &'a str>) -> Self {
         #[cfg(test)]
         USVG_TESTS.set((0, 0));
         let mut ids = HashMap::new();
@@ -458,15 +474,9 @@ impl<'a, 'i> Measure<'a, 'i> {
                 ids.entry(id).or_insert(n);
             }
         }
-        // The style sheets usvg reads: `<style>` elements of no type or of `text/css`, the first
-        // text of each.
         let mut sheet = simplecss::StyleSheet::new();
-        for n in xml.descendants().filter(|n| n.has_tag_name("style")) {
-            if n.attribute("type").is_none_or(|t| t == "text/css")
-                && let Some(text) = n.text()
-            {
-                sheet.parse_more(text);
-            }
+        for text in texts {
+            sheet.parse_more(text);
         }
         let bytes = |rule: &simplecss::Rule| css::counted(rule.declarations.iter()).map(copied).fold(0, u64::saturating_add);
         let mut m = Measure {
@@ -842,20 +852,60 @@ pub(super) fn check_whole(sheet: &simplecss::StyleSheet) -> Result<(), SvgError>
     if sheet.truncated() { Err(SvgError::TooManyStyles(MAX_STYLE_PARTS)) } else { Ok(()) }
 }
 
-/// Would `simplecss` cut the style sheets of `xml` short read as the import's edits read them, all the
-/// texts of each `<style>` as one ([`prepass`](super::prepass))? False, without reading them, when none
-/// has a text that [`Measure`] doesn't read: it reads the first thing in each, when that is a text.
-fn is_joined_cut_short(xml: &roxmltree::Document) -> bool {
-    let styles: Vec<_> = xml.descendants().filter(|n| n.has_tag_name("style") && n.attribute("type").is_none_or(|t| t == "text/css")).collect();
-    if styles.iter().all(|n| n.children().filter(XNode::is_text).count() == usize::from(n.text().is_some())) {
-        return false;
+/// The `<style>` elements usvg reads: those of no type or of `text/css`.
+fn sheets<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> impl Iterator<Item = XNode<'a, 'i>> {
+    xml.descendants().filter(|n| n.has_tag_name("style") && n.attribute("type").is_none_or(|t| t == "text/css"))
+}
+
+/// The style sheets as usvg reads them: the first thing in each `<style>`, when that is a text.
+fn sheet_texts<'a>(xml: &'a roxmltree::Document) -> impl Iterator<Item = &'a str> {
+    sheets(xml).filter_map(|n| n.text())
+}
+
+/// The style sheets of `xml` as the import's edits read them, all the texts of each `<style>` as one
+/// ([`prepass`](super::prepass)). `None` when none has a text that [`sheet_texts`] leaves out.
+fn joined_texts(xml: &roxmltree::Document) -> Option<Vec<String>> {
+    if sheets(xml).all(|n| n.children().filter(XNode::is_text).count() == usize::from(n.text().is_some())) {
+        return None;
     }
-    let joined: Vec<String> = styles.iter().map(|n| n.children().filter(XNode::is_text).filter_map(|t| t.text()).collect()).collect();
+    Some(sheets(xml).map(|n| n.children().filter(XNode::is_text).filter_map(|t| t.text()).collect()).collect())
+}
+
+/// Would `simplecss` cut the style sheets `texts` short, read as one?
+fn is_cut_short(texts: &[String]) -> bool {
     let mut sheet = simplecss::StyleSheet::new();
-    for text in &joined {
+    for text in texts {
         sheet.parse_more(text);
     }
     sheet.truncated()
+}
+
+/// How many times `simplecss` puts a rule of an earlier style sheet in order again when it reads
+/// `texts` as one: for each text, the rules before it of a higher specificity than its lowest. Each
+/// text is read alone here, which moves none. It stops at the first count past `most`.
+fn rules_moved<'t>(texts: impl Iterator<Item = &'t str>, most: u64) -> u64 {
+    let mut texts = texts.peekable();
+    // How many rules there are so far of each specificity.
+    let mut rules = BTreeMap::<[u8; 3], u64>::new();
+    let mut moved = 0u64;
+    while let Some(text) = texts.next() {
+        if rules.is_empty() && texts.peek().is_none() {
+            break;
+        }
+        let sheet = simplecss::StyleSheet::parse(text);
+        if let Some(lowest) = sheet.rules.first().map(|rule| rule.selector.specificity()) {
+            for (_, count) in rules.range((Bound::Excluded(lowest), Bound::Unbounded)) {
+                moved = moved.saturating_add(*count);
+                if moved > most {
+                    return moved;
+                }
+            }
+        }
+        for rule in &sheet.rules {
+            *rules.entry(rule.selector.specificity()).or_default() += 1;
+        }
+    }
+    moved
 }
 
 /// A rule whose declarations, each counted for every selector, are one fewer than [`MAX_STYLE_PARTS`],
@@ -896,19 +946,37 @@ fn measure(xml: &roxmltree::Document, left: Cost, depth: usize) -> Result<Cost, 
     measure_spending(xml, left, depth).0
 }
 
-/// [`measure`], with the selector tests it made, as far as it got ([`check_spending`]).
+/// [`measure`], with the selector tests it made and those the rules put in order again count as, as
+/// far as it got ([`check_spending`]).
 fn measure_spending(xml: &roxmltree::Document, left: Cost, depth: usize) -> (Result<Cost, Past>, Cost) {
-    if has_too_many_parts(xml, MAX_STYLE_PARTS) || is_joined_cut_short(xml) {
+    if has_too_many_parts(xml, MAX_STYLE_PARTS) {
         return (Err(Past::Parts), Cost::default());
+    }
+    // Before the style sheets are read as one, here or anywhere else.
+    let joined = joined_texts(xml);
+    let most = left.rule_tests / MOVED_RULE_TESTS;
+    let of_joined = joined.as_ref().map_or(0, |texts| rules_moved(texts.iter().map(String::as_str), most));
+    let moved = rules_moved(sheet_texts(xml), most).max(of_joined);
+    let moves = Cost { rule_tests: moved.saturating_mul(MOVED_RULE_TESTS), ..Cost::default() };
+    let left = left.less(moves);
+    if moved > most {
+        // Refused without its style sheets, once the walk has found none of the other limits passed (a
+        // nested SVG image too deep is left out, not refused).
+        let mut m = Measure::with_sheets(xml, std::iter::empty());
+        let past = walk(&mut m, xml, left, depth).err().unwrap_or(Past::Tests);
+        return (Err(past), Cost { tests: m.cascade_tests.get(), ..moves });
+    }
+    if joined.is_some_and(|texts| is_cut_short(&texts)) {
+        return (Err(Past::Parts), moves);
     }
     let mut m = Measure::new(xml);
     // Its rules count as well as its declarations, so a sheet within the limit above can be cut short.
     if m.sheet.truncated() {
-        return (Err(Past::Parts), Cost::default());
+        return (Err(Past::Parts), moves);
     }
-    let result = walk(&mut m, xml, left, depth);
+    let result = walk(&mut m, xml, left, depth).map(|cost| cost.add(moves));
     let tests = m.cascade_tests.get().saturating_add(m.tests.steps.get());
-    (result, Cost { tests, rule_tests: m.tests.rules.get(), ..Cost::default() })
+    (result, Cost { tests, rule_tests: m.tests.rules.get(), ..Cost::default() }.add(moves))
 }
 
 /// A lower bound on the elements [`walk`] measures from `root`. Counts the elements usvg reads,
@@ -1208,6 +1276,66 @@ mod tests {
         for text in [sheet, image, marked, selected, after_a_comment] {
             let err = super::super::import(&text, &crate::ImportOptions::default(), MAX_NODES).err();
             assert!(matches!(err, Some(SvgError::TooManyStyles(MAX_STYLE_PARTS))), "{err:?}");
+        }
+    }
+
+    /// A rule counts as put in order again for each later style sheet with a rule of a lower
+    /// specificity, and not for rules of its own sheet or of the same or a higher specificity.
+    #[test]
+    fn rules_of_earlier_sheets_put_in_order_again_are_counted() {
+        for (texts, moved) in [
+            (&["#a{b:c}#b{b:c}.c{b:c}", "a{b:c}", ".d{b:c}", "#e{b:c}"][..], 3 + 2),
+            (&["#a{b:c}a{b:c}"], 0),
+            (&["a{b:c}", ".a{b:c}", ".b{b:c}", "#a{b:c}"], 0),
+            // The lowest rule counts, wherever it is in its sheet, and a list has a rule for each selector.
+            (&["#a,#b{b:c}", "#c{b:c}a{b:c}"], 2),
+            // A sheet that keeps no rule moves none.
+            (&["#a{b:c}", "", "a{}", "@import url(a);"], 0),
+            (&["", "#a{b:c}", "a{b:c}"], 1),
+        ] {
+            assert_eq!(rules_moved(texts.iter().copied(), u64::MAX), moved, "{texts:?}");
+        }
+        // Each later sheet goes before the same three rules, and the count stops once it is past the most.
+        let texts = ["#a{b:c}#b{b:c}#c{b:c}", "a{b:c}", "a{b:c}", "a{b:c}"];
+        assert_eq!([2, 3, 6, 9].map(|most| rules_moved(texts.into_iter(), most)), [3, 6, 9, 9]);
+    }
+
+    /// The rules put in order again count toward the limit on rule tests, in what usvg reads and in
+    /// what the import's edits read of the style sheets, and past what is left of it the style sheets
+    /// aren't read as one.
+    #[test]
+    fn rules_put_in_order_again_count_toward_the_rule_limit() {
+        for (apart, as_one, moved) in [
+            ("<style>#a{b:c}.b{b:c}</style><style>a{b:c}</style><rect/>", "<style>#a{b:c}.b{b:c}a{b:c}</style><rect/>", 2),
+            // usvg reads the first sheet's first text alone, the edits all the texts.
+            ("<style>#a{b:c}<!-- -->#b{b:c}</style><style><!-- -->a{b:c}</style><rect/>", "<style>#a{b:c}</style><rect/>", 2),
+        ] {
+            let (apart, as_one) = (svg(apart), svg(as_one));
+            let xml = roxmltree::Document::parse(&apart).unwrap();
+            let in_order = measure(&roxmltree::Document::parse(&as_one).unwrap(), NO_LIMITS, usize::MAX).unwrap_or_else(|p| panic!("{p:?}"));
+            let c = measure(&xml, NO_LIMITS, usize::MAX).unwrap_or_else(|p| panic!("{p:?}"));
+            assert_eq!(c.rule_tests, in_order.rule_tests + moved * MOVED_RULE_TESTS, "{apart}");
+            let within = |rule_tests: u64| measure_spending(&xml, Cost { rule_tests, ..NO_LIMITS }, usize::MAX);
+            let (result, spent) = within(c.rule_tests);
+            assert_eq!((result, spent.rule_tests), (Ok(c), c.rule_tests), "{apart}");
+            assert_eq!(within(c.rule_tests - 1).0, Err(Past::Tests), "{apart}");
+            // The rules counted before it is refused are spent all the same, and none is tested.
+            let (result, spent) = within(moved * MOVED_RULE_TESTS - 1);
+            assert_eq!((result, spent.rule_tests), (Err(Past::Tests), moved * MOVED_RULE_TESTS), "{apart}");
+        }
+    }
+
+    /// An SVG whose many style sheets put rules in order again past the limit is refused, and so is
+    /// one that shows it as an image.
+    #[test]
+    fn many_sheets_that_go_before_many_rules_are_refused() {
+        let rules = 20_000;
+        let sheets = usize::try_from(MAX_RULE_TESTS / MOVED_RULE_TESTS).unwrap() / rules + 1;
+        let sheet = svg(&format!("<style>{}</style>{}<rect width='1' height='1'/>", "#a{b:c}".repeat(rules), "<style>a{b:c}</style>".repeat(sheets)));
+        let image = svg(&format!(r#"<image href="data:image/svg+xml;base64,{}" width="10" height="10"/>"#, crate::base64_encode(sheet.as_bytes())));
+        for text in [sheet, image] {
+            let err = super::super::import(&text, &crate::ImportOptions::default(), MAX_NODES).err();
+            assert!(matches!(err, Some(SvgError::StylesTooComplex)), "{err:?}");
         }
     }
 
@@ -1527,12 +1655,16 @@ mod tests {
     /// the depth, as an SVG image it is then left out instead of refusing the SVG showing it.
     #[test]
     fn copies_too_deep_are_found_before_the_rule_limit_refuses() {
-        let text = class_rules(10, 100).replace("</svg>", "<use id='u' href='#p'/><use href='#u'/><path id='p' d='M0 0h1'/></svg>");
-        let xml = roxmltree::Document::parse(&text).unwrap();
-        let few = Cost { rule_tests: 50, ..NO_LIMITS };
-        assert_eq!(measure(&xml, few, 2).err(), Some(Past::Depth));
-        assert_eq!(measure(&xml, few, usize::MAX).err(), Some(Past::Tests));
-        assert_eq!(measure(&xml, NO_LIMITS, 2).err(), Some(Past::Depth));
+        // The second style sheet puts the first one's ten rules in order again, past the limit by itself.
+        for sheet in ["", "<style>a{b:c}</style>"] {
+            let text =
+                class_rules(10, 100).replace("</svg>", &format!("{sheet}<use id='u' href='#p'/><use href='#u'/><path id='p' d='M0 0h1'/></svg>"));
+            let xml = roxmltree::Document::parse(&text).unwrap();
+            let few = Cost { rule_tests: 50, ..NO_LIMITS };
+            assert_eq!(measure(&xml, few, 2).err(), Some(Past::Depth), "{sheet}");
+            assert_eq!(measure(&xml, few, usize::MAX).err(), Some(Past::Tests), "{sheet}");
+            assert_eq!(measure(&xml, NO_LIMITS, 2).err(), Some(Past::Depth), "{sheet}");
+        }
     }
 
     /// Each class of a compound is looked for in the element's class list, so the tests grow with
