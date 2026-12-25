@@ -313,13 +313,13 @@ fn an_isolating_object_keeps_its_blending_wherever_it_is_drawn() {
 }
 
 /// Isolate Blending on an object in which nothing blends opens no isolated group: a path, one that
-/// overprints, one whose fill has a blend mode and no paint, and a symbol instance, also with a fill in
-/// a blend mode, which only stains the symbol's art.
+/// overprints, one whose fill has a blend mode and no paint, one whose stroke has a blend mode and no
+/// width, and a symbol instance, also with a fill in a blend mode, which only stains the symbol's art.
 #[test]
 fn an_isolating_object_without_blending_inside_opens_no_group() {
     use std::sync::Arc;
 
-    for case in ["path", "overprint", "clear paint", "symbol", "stained symbol"] {
+    for case in ["path", "overprint", "clear paint", "stroke without a width", "symbol", "stained symbol"] {
         let mut d = orange();
         let mut n = multiplied(&mut d, true);
         let fill = n.appearance.fill_mut().unwrap();
@@ -327,6 +327,11 @@ fn an_isolating_object_without_blending_inside_opens_no_group() {
         match case {
             "overprint" => fill.overprint = true,
             "clear paint" => (fill.blend, fill.paint) = (BlendMode::Multiply, Paint::None),
+            "stroke without a width" => {
+                let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 0.0);
+                stroke.blend = BlendMode::Multiply;
+                n.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+            }
             "symbol" | "stained symbol" => {
                 let mut stain = n.appearance.clone();
                 stain.fill_mut().unwrap().blend = BlendMode::Multiply;

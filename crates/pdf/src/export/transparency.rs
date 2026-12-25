@@ -72,8 +72,8 @@ impl Exporter<'_> {
             return false;
         }
         let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
-        if !instance && (n.blends_through() || !draws_art(n)) {
-            return n.blends_through();
+        if !instance && (paints_blend(n) || !draws_art(n)) {
+            return paints_blend(n);
         }
         let mut open = n.clone();
         (open.isolate, open.blend, open.visible) = (false, BlendMode::Normal, true);
@@ -101,6 +101,13 @@ pub(super) fn draws_members(n: &Node) -> bool {
 /// in a group when something inside blends ([`Exporter::isolates_paints`]).
 pub(super) fn isolates(n: &Node) -> bool {
     n.isolate || (n.opacity < 1.0 && !n.blends_through())
+}
+
+/// Whether a fill or stroke of the object, or of its type path, blends. A stroke without a width is
+/// not drawn.
+fn paints_blend(n: &Node) -> bool {
+    let drawn = |i: &AppearanceItem| i.visible() && !i.paint().is_none() && !matches!(i, AppearanceItem::Stroke(st) if st.width <= 0.0);
+    n.appearance.items.iter().any(|i| drawn(i) && i.blend() != BlendMode::Normal) || n.type_path_shape().is_some_and(|shape| paints_blend(&shape))
 }
 
 /// Whether the object draws more than its own shape and plain paints: members it places or clips,
@@ -426,7 +433,7 @@ impl<'s, 'a> Search<'s, 'a> {
                 layer.shows_own_transparency()
             }
             Sought::Transparency => n.shows_own_transparency(),
-            Sought::Blending => n.blend != BlendMode::Normal || (!draws_members(n) && !isolates(n) && n.blends_through()),
+            Sought::Blending => n.blend != BlendMode::Normal || (!draws_members(n) && !isolates(n) && paints_blend(n)),
         }
     }
 
