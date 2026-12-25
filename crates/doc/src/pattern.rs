@@ -2326,9 +2326,10 @@ fn may_hold_repeat(node: &Node) -> bool {
 }
 
 /// The factor by which the linear part `linear` of a placement scales art that it neither turns nor
-/// flips, up to rounding. None for any other linear part.
+/// flips, up to the rounding of a few products. None for any other linear part: a turn far smaller than
+/// art still moves art that lies far from the origin.
 fn even_scale([a, b, c, d]: [f64; 4]) -> Option<f64> {
-    let least = 1e-12 * a;
+    let least = 8.0 * f64::EPSILON * a;
     (a > 0.0 && (a - d).abs() <= least && b.abs() <= least && c.abs() <= least).then_some(a)
 }
 
@@ -5425,6 +5426,22 @@ mod tests {
                 assert_box(fitted_source(&doc, &node, angle, true), drawn, &format!("{case} at {angle} degrees"));
             }
         }
+    }
+
+    #[test]
+    fn a_hex_grid_measures_a_slightly_turned_copy_of_distant_art_where_it_draws() {
+        let doc = Document::new(200.0, 200.0);
+        let mut radial = RepeatSpec::radial(vec![sq(-0.0005, 1e8, 0.001)], 1, Some(0.0));
+        let RepeatKind::Radial { center, start_angle, end_angle, .. } = &mut radial.kind else { panic!("expected a Radial Repeat") };
+        // The turn moves the source by 1.7e-5 points, and the copy is centered on the pivot.
+        (*center, *start_angle, *end_angle) = (Point::ZERO, 1e-11, 360.0);
+        let drawn = Rect::from_center_size(Point::ZERO, (0.001, 0.001));
+        assert_box(fitted_source(&doc, &repeat_node(radial), 0.0, true), drawn, "a copy turned by 1e-11 degrees");
+
+        // Copies whose linear parts differ from a scale by rounding alone share one measurement.
+        assert_eq!(even_scale([2.0, 4e-16, -4e-16, 2.0 + 2.0 * f64::EPSILON]), Some(2.0));
+        assert_eq!(even_scale([1.0, 1e-13, -1e-13, 1.0]), None);
+        assert_eq!(even_scale([1.0, 0.0, 0.0, 1.0 + 1e-13]), None);
     }
 
     /// A square of 10 points at `x`, 0 that is a guide, which clips nothing.
