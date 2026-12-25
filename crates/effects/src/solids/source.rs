@@ -3,9 +3,9 @@
 //! key objects and steps, an envelope its bent art, a repeat its copies, a gradient mesh the
 //! flat-colored pieces Expand cuts it into, an Intertwine its members with the parts raised over
 //! others, a placed document the art of its file inside its crop, a clipping group (or a layer with a
-//! clipping mask) its art inside the clipping path. Each becomes a plain group of that art, keeping
-//! its transparency, so the solids build from what the object shows. Images build no solid: they are
-//! traced first.
+//! clipping mask) its art inside the clipping path, a compound shape the area its members make, in
+//! its own paint. Each becomes a plain group of that art, keeping its transparency, so the solids
+//! build from what the object shows. Images build no solid: they are traced first.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -149,9 +149,16 @@ pub fn three_d_document<'d, 'n>(doc: &'d Document, nodes: impl IntoIterator<Item
     Cow::Owned(own.with_placed_art().into_owned())
 }
 
-/// Is `n` a symbol instance, a live object [`resolves_live`] takes or a clipping group or layer?
+/// Is `n` a symbol instance, a live object [`resolves_live`] takes, a clipping group or layer or a
+/// compound shape?
 pub(crate) fn resolves(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::SymbolInstance { .. }) || resolves_live(n) || n.clips()
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) || resolves_live(n) || n.clips() || n.is_compound_shape()
+}
+
+/// Is `n` a compound shape with paint of its own, which builds from the area of its members? One
+/// without paint builds from the members in their own paint.
+fn builds_area(n: &Node) -> bool {
+    n.is_compound_shape() && n.appearance.items.iter().any(crate::paints)
 }
 
 /// Is `n`, or a visible member of `n` at any depth of its groups and layers, one [`resolves`] takes?
@@ -171,9 +178,9 @@ fn needs(n: &Node) -> bool {
 /// The fewest objects that [`Resolver::list`] counts of `members`, `depth` levels into the contents
 /// of an envelope, once the envelope is evaluated, and whether each member leaves at least one.
 /// Counting stops past [`MAX_MEMBERS`]. Members that may leave none are not counted: hidden ones,
-/// guides, those with effects of their own or that paint nothing, type, symbol instances and
-/// clipping paths, and those deeper than [`MAX_DEPTH`]. The limit on the work bounds what these
-/// make ([`MAX_WORK`]). `placed` is whether `members` are the source of a repeat or the keys of a
+/// guides, those with effects of their own or that paint nothing, type, symbol instances, clipping
+/// paths and compound shapes with paint of their own, and those deeper than [`MAX_DEPTH`]. The limit
+/// on the work bounds what these make ([`MAX_WORK`]). `placed` is whether `members` are the source of a repeat or the keys of a
 /// blend, whose copies can be turned or scaled: only Specified Steps blends keep their steps then,
 /// and a Repeater, laid out again, isn't counted.
 pub(super) fn fewest_objects(doc: Option<&Document>, members: &[Arc<Node>], depth: usize, placed: bool) -> (usize, bool) {
@@ -212,6 +219,8 @@ fn fewest_of(doc: Option<&Document>, n: &Node, depth: usize, placed: bool) -> us
         NodeKind::Mesh(m) if m.is_valid() => (m.rows as usize).saturating_mul(m.cols as usize),
         NodeKind::Envelope { content: members, .. } | NodeKind::Intertwine { children: members } => inside(members, placed).0,
         _ if n.clips() => inside(kids(n).get(1..).unwrap_or_default(), placed).0,
+        // Its members can leave no area.
+        _ if builds_area(n) => 0,
         // A Shaper group's original shapes are not drawn.
         NodeKind::Group { .. } | NodeKind::Layer { .. } => inside(n.editing_children(), placed).0,
         _ => 0,
@@ -312,6 +321,7 @@ fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Optio
     WORK.with(|w| w.set(r.work));
     let mut out = n.clone();
     out.extras_mut().shaper = None;
+    out.extras_mut().compound_shape = false;
     out.kind = NodeKind::Group { children: children?, clip: false };
     if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
         for e in out.appearance.effects.iter_mut().filter(|e| is_pathfinder(&e.id)) {
@@ -496,7 +506,7 @@ impl Resolver<'_> {
         self.spend(1)?;
         match &n.kind {
             NodeKind::SymbolInstance { symbol, xf } => {
-                let missing = || format!("{label} can't build a solid from the instance of symbol \"{symbol}\": the symbol's art isn't available");
+                let missing = || missing_symbol(label, symbol);
                 let doc = self.doc().ok_or_else(missing)?;
                 let sym = doc.symbols.iter().find(|s| s.name == *symbol).ok_or_else(missing)?;
                 // Counted before the art is placed, so a symbol past the limit is never copied:
@@ -589,6 +599,27 @@ impl Resolver<'_> {
                 }
                 Ok(out)
             }
+            // One path of the shape's area in its own paint, inside the shape's transparency, which
+            // the group around it takes.
+            _ if builds_area(n) => {
+                // Its own objects count before they are combined. The art of the symbols among them
+                // takes at most what the limit has left.
+                self.spend(n.count_with_masks())?;
+                self.mount();
+                // Combining the members leaves out an instance without art, which would build an area
+                // the shape does not have.
+                if let Some(symbol) = symbol_without_art(self.doc(), n) {
+                    return Err(missing_symbol(label, symbol));
+                }
+                let room = MAX_WORK.saturating_sub(self.work);
+                let (area, made) = crate::group::compound_shape_area_within(self.doc(), n, room).ok_or_else(|| self.uncombined())?;
+                self.spend(made)?;
+                if area.is_empty() {
+                    return Ok(vec![]);
+                }
+                let area = shape(n, area, FillRule::NonZero, n.appearance.items.clone());
+                Ok(self.list(&[Arc::new(area)], depth + 1)?.0)
+            }
             _ => Ok(self.list(n.editing_children(), depth + 1)?.0),
         }
     }
@@ -664,6 +695,10 @@ impl Resolver<'_> {
 
     fn too_complex(&self) -> String {
         format!("{}: the clipping path is too complex to cut the art with", self.label)
+    }
+
+    fn uncombined(&self) -> String {
+        format!("{} can't build solids from this art: the members of a compound shape are too complex to combine", self.label)
     }
 
     fn too_many(&self) -> String {
@@ -868,6 +903,24 @@ fn clip_nested_past(n: &Node, levels: usize) -> bool {
         }
     }
     false
+}
+
+fn missing_symbol(label: &str, symbol: &str) -> String {
+    format!("{label} can't build a solid from the instance of symbol \"{symbol}\": the symbol's art isn't available")
+}
+
+/// The symbol of a visible instance among the members of `n`, at any depth, that `doc` does not hold.
+fn symbol_without_art<'a>(doc: Option<&Document>, n: &'a Node) -> Option<&'a str> {
+    let mut stack = vec![n];
+    while let Some(n) = stack.pop() {
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+            && !doc.is_some_and(|d| d.symbols.iter().any(|s| s.name == *symbol))
+        {
+            return Some(symbol);
+        }
+        stack.extend(kids(n).iter().filter(|c| c.visible).map(|c| &**c));
+    }
+    None
 }
 
 /// The members of `n`, none for an object without members. The original shapes a Shaper group keeps

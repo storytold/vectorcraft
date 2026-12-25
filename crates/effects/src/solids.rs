@@ -3122,6 +3122,8 @@ pub(crate) fn built_group(n: &Node, index: usize, children: Vec<Arc<Node>>) -> N
     if let Some(extras) = art.extras_if_any() {
         extras.object_pieces = false;
         extras.bent_type = None;
+        // Combined as the members of a compound shape, the faces would become one area without paint.
+        extras.compound_shape = false;
     }
     art
 }

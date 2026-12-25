@@ -6451,12 +6451,13 @@ through `$`:
   `Stale text font`. Each read of a member that gives a range gives a new object, so setting one range's `length`
   leaves the others as they are. `add` without a relative object inserts after the collection's last item, and
   `addBefore` before its first; with one, a text range or the text frame of the same frame, `PLACEBEFORE` and
-  `PLACEATBEGINNING` insert at its start and `PLACEAFTER`, `PLACEATEND` or no location at its end. An added word is
+  `PLACEATBEGINNING` insert at its start and `PLACEAFTER`, `PLACEATEND` or no location at its end. The relative object
+  can also be an insertion point of that frame, and every location is then the point itself. An added word is
   kept apart from the characters next to it by a space, and an added paragraph by a paragraph break; adding an empty
   string runs no command. `changeCaseTo` runs `type.changeCase` on the range's characters; the words and sentences
   around them decide the capitals of title and sentence case, and a range it leaves as it is makes no undo step.
   `duplicate` and `move` put the range's text, with its character and paragraph attributes and its ruby, before or after
-  a text range or a text frame of the same document, the locations meaning what they mean for `add`, with no space or
+  a text range, a text frame or an insertion point of the same document, the locations meaning what they mean for `add`, with no space or
   paragraph break added. Ruby goes with the text only when the range holds all the characters it is over; the text of a
   range that holds some of them is put there without it. `duplicate` without a relative object puts the copy directly
   after the range. Both return the
@@ -6625,8 +6626,8 @@ through `$`:
   when a paragraph break ends that frame there, or the first frame at the start of the story. When the break ends the
   story's text, the text goes past a hidden or locked frame into the empty one after it as text added there does
   (below). `add` and `addBefore` on
-  its `characters`, `words` and `paragraphs` insert text as on a frame's; `relativeObject` is then a text range of the story, or a frame of it or
-  text of that frame. Text added where one frame's text ends and the next one's starts goes into the first of the two,
+  its `characters`, `words` and `paragraphs` insert text as on a frame's; `relativeObject` is then a text range or an insertion point of the story, or a frame of it or
+  text or an insertion point of that frame. Text added where one frame's text ends and the next one's starts goes into the first of the two,
   or into the second after a paragraph break, and takes the character attributes of the character before it. When
   the break ends the story's text and its frame is hidden or locked, text goes into the empty frame that follows if
   that frame can be edited (it is not hidden or locked, in a hidden or locked layer or group, or on a locked artboard)
@@ -28803,7 +28804,7 @@ dots from light to dark; the strips are not settings and change no parameter.
 | `color` | `#rrggbb` (`#000000`) | The mono dot colour |
 | `fromArt` | bool (false) | Mono: each dot takes the art's colour under it (one path per colour) |
 | `invert` | bool (false) | Dots for light tones |
-| `clip` | bool (true) | The dots clipped to the art's outline. The paper around the art then does not lighten the dots on its edge, so solid art is as dark at its outline as inside it; art that is itself see-through keeps its lighter tone. In a CMYK document `mono` dots read 100% K as the dark gray it displays as, which leaves about 12% of each cell light |
+| `clip` | bool (true) | The dots clipped to the art's outline: the areas of its paths, with what the strokes paint of a path without a visible fill and of a straight line or subpath with or without one. A brushed stroke counts as the art its brush paints. The outline takes at most 4096 strokes with 65536 path elements together; strokes past that are left out, and when nothing else in the art has an area the dots are not clipped. The paper around the art then does not lighten the dots on its edge, so solid art is as dark at its outline as inside it; art that is itself see-through keeps its lighter tone. In a CMYK document `mono` dots read 100% K as the dark gray it displays as, which leaves about 12% of each cell light |
 | `screening` | `am`, `hybrid`, `scattered` (`am`) | `am` sizes every cell's dot by its tone. `hybrid` does the same between `minDot` and 100 − `minDot` percent. In lighter tones each dot keeps the `minDot` size and fewer cells get one; in darker tones each light hole on a cell corner keeps that size and fewer corners get one. A fixed threshold per grid point picks the cells and corners, so the same art gives the same dots and the coverage over an area follows the tone. It applies to `circle`, `ellipse`, `diamond`, `euclidean`, `elliptical` and `merging`; `square` and `line` screen as `am`. Each CMYK screen picks its own cells. `scattered` places round dots of varied size at irregular positions, about one per cell area and none nearer than 0.76 of a cell to another, with no grid or angle. Dots that come close run together with rounded necks as the tone rises, into blobs with small light holes and then solid ink, and the coverage over an area follows the tone. Where two dots would meet in a point, a small dot joins them with a round neck, and a hole among three dots narrower than the smallest dot's radius is filled. It does not use `shape`, `style` or `angle`, and the dialog hides them. Each CMYK screen has its own positions, and with `fromArt` joined dots of different colors are cut halfway between them. Names match in any letter case, and `effect.apply` and `effect.setParams` refuse an unknown screening |
 | `minDot` | percent of the cell 1…20 (10) | The smallest dot or hole `hybrid` screening draws; `effect.apply` and `effect.setParams` refuse a value outside the range |
 | `spread` | percent 0…100 (50) | How readily `scattered` dots run together: at 0 neighbors join only where they touch, at 50 they join in the middle tones, and at 100 they make heavy blobs of several dots; `effect.apply` and `effect.setParams` refuse a value outside the range |
