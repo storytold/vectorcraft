@@ -1088,8 +1088,14 @@ System clipboard formats: through the desktop app, `edit.copy`, `edit.cut`, `art
 lists to the system clipboard (once they are written, the status bar shows the first of the PNG's and PDF's
 `warnings`, such as an image that couldn't be decoded, and how many there are, and hovering the message lists them, unless
 another message has replaced the Copy or Cut's meanwhile), and every Paste command first loads what another app copied (`clipboard.importSvg`,
-`importPdf`, `importEps`, `importText` or `importImage`, centred in the view; the desktop app reads PDF and EPS from
-the Windows clipboard and, with SVG, from the macOS pasteboard, and an `.eps` file, or a `.ai` or `.ait` file that holds a PDF or PostScript, copied in a file manager anywhere; a copied `.ai` or `.ait` file that holds a PDF loads with `importPdf {editingData: true}`, which reads its editing data); an import error answers the Paste with that error
+`importPdf`, `importEps`, `importEmf`, `importFreeHand`, `importText` or `importImage`, centred in the view; the desktop app reads PDF and EPS
+from the Windows clipboard and, with SVG, from the macOS pasteboard, legacy `.ai` paths and FreeHand clipboard data from the Windows clipboard, and an `.eps` file, or a `.ai` or `.ait` file that holds a PDF or PostScript, copied in a file manager anywhere; a copied `.ai` or `.ait` file that holds a PDF loads with `importPdf {editingData: true}`, which reads its editing data). FreeHand clipboard data, legacy
+`.ai` paths or an EPS that can't be read gives way to another format on the clipboard, as `docs/mcp.md` describes: with unreadable FreeHand
+clipboard data beside a PNG, the PNG pastes and the status bar shows "Pasted as a picture: the copied vector art couldn't be read". What reading the
+art left out or changed is otherwise in the Paste's `warnings` and the status bar. When another
+app copies something else while Paste looks for that other format, the Paste answers with an error that the system clipboard
+changed and pastes nothing. When none
+of them can be read, or the import of the format chosen fails, the Paste answers with that error
 and pastes nothing. After a Copy or Cut whose formats could not be written to the system clipboard, every Paste
 command takes the internal clipboard instead until another app copies something (only while the clipboard held text
 that could be read when the write failed). After a `clipboard.import*` command, also one in a batch or a script, every
@@ -1105,7 +1111,9 @@ File menu details: `file.openRecent1`…`file.openRecent30` open the recent file
 lists (0 hides them all; `file.recentFiles` returns the listed paths; under a read root, `ui.menu.list` and
 `file.recentFiles` leave out the files outside it and `file.openRecentN` answers `no such recent file` for one), `file.reveal` shows the document's file in the
 system file manager (desktop only; answers `{path}`), and `file.newFromTemplate` without params opens a file picker
-in the Templates folder (preference `templatesFolder`). Older native files open as "<name> [Converted]" (preference
+in the Templates folder (preference `templatesFolder`). In the desktop app the picked file is decoded off the UI
+thread as File › Open does it: `file.cancelOpen` drops it and `file.openInBackground` closes its progress window. With
+`path` the document opens before the reply. Older native files open as "<name> [Converted]" (preference
 `appendConverted`), so their Save asks for a new `.vectorcraft` name. Native files reopen at the view they were saved
 with.
 
@@ -1222,7 +1230,7 @@ Native save options: File → Save As to a native or `.ai` file opens the `saveO
 (heading "VectorCraft Options" or "PDF-compatible .ai Options"). Fields: `separateArtboards`, `all` (true: every
 artboard; false: `range`, such as "1-3, 5"), `includeLinked`, `embedProfiles`, `pdfCompatible`, `compress`, and for
 native files `version` and `preview`. A bad range keeps the dialog open; `ui.dialog.confirm` writes the file and the
-artboards' files. A `.ai` file's `aiVersion` comes first: `"pdf"` (the default), `"14"` (the same options; its editing copy is in the older form of version 14) or `"7"` (legacy, heading "Legacy .ai
+artboards' files. A `.ai` file's `aiVersion` comes first: `"pdf"` (the default), `"16"`, `"15"`, `"14"` (the same options, except that `editingData` can't be false; the editing copy is in the older form of that version) or `"7"` (legacy, heading "Legacy .ai
 Options"), which takes only `transparentImages` (`"flatten"` or `"omit"`), `hiddenObjects` (`"layer"`, `"omit"` or
 `"visible"`, the Hidden Objects menu), `outlineText` (the Text menu: false Editable, true Outlines) and, with several artboards, the artboard
 picker: `boards`, one bool per artboard (default: those last saved, else all), saved as `range`, one file per checked

@@ -161,20 +161,21 @@ pub fn apply(art: &mut Node, overrides: &[SymbolOverride]) {
 /// drawn, so the reach is also measured without them, and the farthest counts: a hidden object's
 /// effects still give room, and a hidden object does not take in the reach of a visible one. The two
 /// copies that are compared lose the same members, so a clip group that only one of them draws stays
-/// in both.
+/// in both. Overrides that change only opacities and blend modes change no box, so the art with them
+/// is then measured past its own box alone.
 pub fn reach_past_art(art: &Node, overrides: &[SymbolOverride], xf: Affine, reach: impl Fn(&Node, &[&Node]) -> f64) -> f64 {
     let place = |mut art: Node| {
         art.transform(xf, false);
         art
     };
+    let mut changed = art.clone();
+    apply(&mut changed, overrides);
+    let changed = place(changed);
+    let drawn = crate::symbols::pruned_drawn_art(&changed).map_or(0.0, |drawn| reach(&drawn, &[&drawn]));
+    if !overrides.iter().any(|o| o.fill.is_some() || o.stroke.is_some()) {
+        return drawn.max(reach(&changed, &[&changed]));
+    }
     let plain = place(art.clone());
-    let changed = overrides.iter().any(|o| !o.is_empty()).then(|| {
-        let mut changed = art.clone();
-        apply(&mut changed, overrides);
-        place(changed)
-    });
-    let drawn = crate::symbols::pruned_drawn_art(changed.as_ref().unwrap_or(&plain)).map_or(0.0, |drawn| reach(&drawn, &[&drawn]));
-    let Some(changed) = changed else { return drawn.max(reach(&plain, &[&plain])) };
     let alike = crate::symbols::pruned_alike([&changed, &plain]).map_or(0.0, |[changed, plain]| reach(&changed, &[&plain, &changed]));
     drawn.max(alike).max(reach(&changed, &[&plain, &changed]))
 }

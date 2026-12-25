@@ -30,6 +30,13 @@
 //!   opacity); **brushed strokes** as their brush art. Both re-import as filled paths.
 //! * **Multiple fills/strokes** (or per-fill/stroke blend modes) are written as a `<g>` holding one
 //!   `<path>` per appearance item, in paint order.
+//! * **The own fill and stroke of type** over characters without paint are the fill and stroke of
+//!   the `<text>` where that draws the same picture: one solid fill, one plain solid stroke or one
+//!   of each. A see-through one alone is the element's `opacity`. One plain solid opaque stroke
+//!   under characters with solid fills is the text's stroke too, with `paint-order="stroke"`. They
+//!   open as the characters' paint, but for a stroke under the fill, which opens as the object's
+//!   own. Other fills and strokes, those of type that a reader would set differently and all of
+//!   them in SVG Tiny 1.2 are written on the glyph outlines, beside the text without them.
 //! * Live geometry effects are written as their result and raster effects (shadows, glows, blurs)
 //!   as SVG filters.
 //! * **Freeform gradients**, which SVG can't express, fill or stroke objects as an `<image>` of
@@ -495,6 +502,10 @@ pub enum SvgError {
     /// copies and SVG images included, takes more tests than the reader allows.
     #[error("the SVG's style sheets take too long to match")]
     StylesTooComplex,
+    /// The style sheets, or a `style` attribute, have more selectors, declarations and values than
+    /// the reader keeps, a declaration counted for each selector of its rule.
+    #[error("the SVG's styles have more than {0} parts (selectors, declarations and values)")]
+    TooManyStyles(usize),
 }
 
 /// Export a document as an SVG string (linked images are not returned: see [`export_full`]).
@@ -679,16 +690,16 @@ pub fn import_with_report(svg: &str) -> Result<(Document, Vec<String>), SvgError
 /// Effect › SVG Filters › Import SVG Filter: the `<filter>` elements of SVG text `svg` that an SVG
 /// filter effect takes, as (name, XML) in document order, up to `room` of them and leaving out the
 /// names `taken` says, and how many it doesn't take. Filters past `room` or named as `taken` says
-/// are not checked. The text is read with the limits on depth and entities that [`import`] reads
-/// documents with.
+/// are not checked. The text is read with the limits on depth, entities, elements and styles that
+/// [`import`] reads documents with, and one past them is refused with all its filters.
 pub fn svg_filters(svg: &str, room: usize, taken: impl Fn(&str) -> bool) -> Result<(Vec<(String, String)>, usize), SvgError> {
     import::svg_filters(svg, room, taken)
 }
 
 pub use glyph::glyph_art;
 pub use import::{
-    MAX_DATA_URL_BYTES, MAX_ELEMENT_DEPTH, MAX_FOREIGN, MAX_FOREIGN_VALUE, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, MAX_NESTED_SVG_TEXT,
-    MAX_NODES, max_elements,
+    DocumentType, MAX_DATA_URL_BYTES, MAX_ELEMENT_DEPTH, MAX_FOREIGN, MAX_FOREIGN_VALUE, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS,
+    MAX_NESTED_SVG_TEXT, MAX_NODES, document_type, max_elements, tag_len,
 };
 
 /// Import an SVG document reading the files it links to as `opts` says, also returning warnings.
@@ -766,7 +777,8 @@ pub struct LinkPlaceholder {
 pub type Found = std::collections::HashMap<String, vectorcraft_doc::NodeId>;
 
 /// Reads a linked file: its bytes and the link to it (absolute path, size, time and hash), or
-/// `None` when there is no readable file at the (absolute) path.
+/// `None` when there is no readable file at the (absolute) path. A file larger than the caller reads
+/// comes with no bytes and a link that has its size: it imports as a placeholder.
 pub type ReadFile<'a> = &'a (dyn Fn(&str) -> Option<(Vec<u8>, vectorcraft_doc::LinkInfo)> + Sync);
 
 /// How [`import_with`] reads the files an SVG's `<image>` elements link to.

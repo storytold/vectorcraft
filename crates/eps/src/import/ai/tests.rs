@@ -1101,6 +1101,122 @@ fn pattern_names_are_shown_up_to_their_newline() {
     assert!(matches!(fill(&art(&doc)[0]), Paint::Pattern { pattern, .. } if pattern == "Outer Ink 2"));
 }
 
+/// Gradient and pattern names past 1,024 bytes are shortened in the definitions, the palette and the
+/// art alike: each path stays linked to its own swatch, also where two names start alike, and one
+/// warning says so. Names of 1,024 bytes are kept as they are.
+#[test]
+fn long_names_of_gradients_and_patterns_stay_linked() {
+    let gradient = |name: &str| GRADIENT_G.replace("(G)", &format!("({name})"));
+    let dots = |name: &str| DOTS.replace("(Dots)", &format!("({name})"));
+    let shaded = |name: &str| format!("Bb\n1 ({name}) 0 0 0 10 1 0 0 1 0 0 Bg\n{}f\n0 BB\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let tiled = |name: &str| format!("({name}) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}f\n", rect_path(10.0, 20.0, 70.0, 80.0));
+    for (len, warnings) in [(1024, 0), (1025, 1)] {
+        let names = |c: &str| ["1", "2"].map(|end| c.repeat(len - 1) + end);
+        let ([g1, g2], [p1, p2]) = (names("g"), names("p"));
+        // The first gradient and pattern name their swatches again, the others leave it to the paint.
+        let palette = format!(
+            "%AI5_BeginPalette\n0 0 Pb\nBb\n2 ({g1}) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n({g1})\nPc\nBb\n2 ({g2}) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\nPc\n\
+             ({p1}) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n({p1})\nPc\n({p2}) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\nPc\nPB\n%AI5_EndPalette\n"
+        );
+        let defs = [gradient(&g1), gradient(&g2), dots(&p1), dots(&p2)].concat();
+        let paths = [shaded(&g1), shaded(&g2), tiled(&p1), tiled(&p2)].concat();
+        let r = read_ok(&format!("{defs}{palette}{}", layer(&paths)));
+        let kept = [g1, g2, p1, p2].map(|name| short_swatch_name(&name).unwrap_or(name));
+        let swatches: Vec<&str> = r.doc.swatches.iter().map(|s| s.name.as_str()).filter(|n| *n != "[None]").collect();
+        assert_eq!(swatches, kept, "{len}");
+        assert_eq!(r.doc.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), kept[2..], "{len}");
+        let links: Vec<Option<String>> = art(&r.doc)
+            .iter()
+            .map(|n| match fill(n) {
+                Paint::Gradient(g) => g.swatch.clone(),
+                Paint::Pattern { pattern, .. } => Some(pattern),
+                p => panic!("{len}: {p:?}"),
+            })
+            .collect();
+        assert_eq!(links, kept.map(Some), "{len}");
+        assert_eq!(r.warnings.iter().filter(|w| *w == SWATCH_NAMES_SHORTENED).count(), warnings, "{len}: {:?}", r.warnings);
+    }
+}
+
+/// The part of a long pattern name before its newline is shortened by itself, so two patterns that
+/// only what follows it tells apart are still shown as "Name" and "Name 2". The number is within
+/// the limit too, so the names stay the same when they are read again.
+#[test]
+fn a_long_pattern_name_is_shortened_up_to_its_newline() {
+    let long = "p".repeat(1025);
+    let short = short_swatch_name(&long).unwrap();
+    let def = |n: u32| DOTS.replace("(Dots)", &format!("({long}\\n{n})"));
+    let filled = |n: u32| format!("({long}\\n{n}) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}f\n", rect_path(10.0, 20.0, 70.0, 80.0));
+    let doc = read_ok(&format!("{}{}{}", def(1), def(2), layer(&(filled(2) + &filled(1))))).doc;
+    let second = format!("{} 2", &short[..1003]);
+    assert_eq!(doc.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), [short.as_str(), second.as_str()]);
+    let fills: Vec<_> = art(&doc).iter().map(|n| if let Paint::Pattern { pattern, .. } = fill(n) { pattern } else { String::new() }).collect();
+    assert_eq!(fills, [second, short]);
+}
+
+/// Long gradient and pattern names are shortened in graphic styles and in type too: the styles find
+/// their gradient and pattern, and each text object holds the short name.
+#[test]
+fn long_names_of_gradients_and_patterns_stay_linked_in_styles_and_type() {
+    let (gradient, pattern) = ("g".repeat(1025), "p".repeat(1025));
+    let short = short_swatch_name(&pattern).unwrap();
+    let painted = format!("({pattern}) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n");
+    let shaded = format!("Bb\n2 ({gradient}) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n");
+    let defs = DOTS.replace("(Dots)", &format!("({pattern})")) + &GRADIENT_G.replace("(G)", &format!("({gradient})"));
+    let styles = styles_and_list(&[fill_style("Tiles", &painted), fill_style("Shade", &shaded)], &["Tiles", "Shade"]);
+    let doc = read_ok(&format!("{defs}{styles}{}", layer(""))).doc;
+    let paint = |name: &str| doc.graphic_styles.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("{name}")).appearance.fill_paint();
+    assert!(matches!(paint("Tiles"), Paint::Pattern { pattern, .. } if pattern == short));
+    assert!(matches!(paint("Shade"), Paint::Gradient(_)));
+
+    // Type in the older form, painted with a pattern in the version 7 form.
+    let text = |s: &str| format!("0 To\n1 0 0 1 10 50 0 Tp\nTP\n0 Tr\n{painted}/_Helvetica 12 Tf\n({s}) Tx\nTO\n");
+    let setup = format!("%%BeginSetup\n{}%%EndSetup", pattern7(&pattern, "(0 g) @ _ &\n"));
+    let source = type_stream7(&["One", "Two", "Three"].map(text).concat()).replace("%%BeginSetup\n%%EndSetup", &setup);
+    let doc = read(source.as_bytes()).unwrap().doc;
+    assert!(doc.pattern(&short).is_some());
+    let texts = art_texts(&doc);
+    let names: Vec<&str> = texts
+        .iter()
+        .flat_map(|t| &t.runs)
+        .map(|run| match &run.style.fill {
+            Paint::Pattern { pattern, .. } => pattern.as_str(),
+            p => panic!("{p:?}"),
+        })
+        .collect();
+    assert_eq!(names, [short.as_str(); 3]);
+}
+
+/// The art of symbols and brushes read without the layers holds the short name of its gradient, and
+/// the warning says that it was shortened, also where no swatch and no object has the name. A long
+/// name that nothing kept uses leaves none.
+#[test]
+fn a_long_gradient_name_in_a_librarys_art_leaves_the_warning() {
+    let long = "g".repeat(1025);
+    let short = short_swatch_name(&long).unwrap();
+    let defs = [long.as_str(), "Sky"].map(|name| GRADIENT_G.replace("(G)", &format!("({name})"))).concat();
+    for (name, kept, notes) in [(long.as_str(), short.as_str(), &[SWATCH_NAMES_SHORTENED][..]), ("Sky", "Sky", &[][..])] {
+        let shaded = format!("Bb\n1 ({name}) 0 0 0 10 1 0 0 1 0 0 Bg\n{}f\n0 BB\n", rect_path(0.0, 0.0, 10.0, 10.0));
+        let links = |art: &Node| {
+            let mut links = vec![];
+            art.walk(&mut |n| links.extend(if let Paint::Gradient(g) = fill(n) { g.swatch } else { None }));
+            links
+        };
+        let mut names = obj::Names::default();
+        let data = stream(&format!("{defs}{}", symbols(&symbol("Shade", &shaded, 5))));
+        let read = super::symbols(data.as_bytes(), &Document::new(1.0, 1.0), &mut names).expect("the symbol");
+        assert_eq!(links(&read.symbols[0].0.art), [kept], "symbol");
+        assert_eq!(names.notes(), notes, "symbol");
+
+        let mut names = obj::Names::default();
+        let section = format!("%AI8_BeginBrushPattern\n(Dot art)\n0 A\n{shaded}%AI8_EndBrushPattern\n");
+        let data = stream(&format!("{defs}{section}{}", plugin_object(SCATTER, "Spray", SPRAY)));
+        let read = super::brushes(data.as_bytes(), &[], &mut names).expect("the brush");
+        assert_eq!(read.brushes.iter().flat_map(|b| b.art()).flat_map(links).collect::<Vec<_>>(), [kept], "brush");
+        assert_eq!(names.notes(), notes, "brush");
+    }
+}
+
 /// A pattern shown as the name of one of the document's other swatches is numbered: a swatch or a
 /// color group of the palette the reader keeps (under any version's prefix, a swatch it names by
 /// its values too), Registration, and a custom color of the editing data's own header. A pattern
@@ -2915,6 +3031,151 @@ fn a_text_s_slot_holds_the_paint_of_its_frame() {
     assert!((x(second) - x(first) - 20.0).abs() < 1e-6, "each where its own text is");
 }
 
+/// The slots of text objects in an opacity mask, whose art is on `%_` lines, hold the paint of their
+/// frames as those on the layers do, and the art after them goes on from it. So do those in the mask
+/// of an object in the mask.
+#[test]
+fn a_text_s_slot_in_an_opacity_mask_holds_the_paint_of_its_frame() {
+    let mask = |art: &str| {
+        let start = "/ArtDictionary :\n/Mask :\nX=\n";
+        format!("{start}{art}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n")
+    };
+    let mask_art = |n: &Node| -> Vec<Arc<Node>> { n.extras().mask.as_ref().unwrap().art.children().unwrap().clone() };
+    let inner = mask(&format!("{}{}f\n", framed_text(1, 0.0, RED, "f"), rect_path(40.0, 0.0, 50.0, 10.0)));
+    let outer = mask(&format!("{}{}f\n{inner}", framed_text(0, 0.0, RED, "f"), rect_path(20.0, 0.0, 30.0, 10.0)));
+    let body = format!("0 0 1 0 0 0 1 Xa\n{}f\n{}", rect_path(0.0, 0.0, 80.0, 80.0), on_hidden_lines(&outer));
+    let a = art(&read_ok(&layer(&body)).doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    let outer = mask_art(&a[0]);
+    assert_eq!(outer.len(), 2, "{outer:#?}");
+    let inner = mask_art(&outer[1]);
+    assert_eq!(inner.len(), 2, "{inner:#?}");
+    for in_mask in [outer, inner] {
+        let frames = frame_paints(&in_mask);
+        let [Some(frame)] = frames.as_slice() else { panic!("{frames:#?}") };
+        assert_eq!(fill(frame).color(), Some(Color::rgb(1.0, 0.0, 0.0)));
+        assert_eq!(in_mask[1].appearance.items, frame.appearance.items, "the next object");
+    }
+}
+
+/// In an opacity mask the drawn look of a text object is on `%_` lines as the object is, and
+/// `1 (…) XW` after the object says that it has one. Where the look stays, it draws the frame, so the
+/// object's slot doesn't hold the frame's paint as well, whether or not the look holds a copy of the
+/// type. A look that draws nothing leaves the frame its paint.
+#[test]
+fn a_text_s_slot_after_its_look_in_an_opacity_mask_does_not_paint_its_frame_again() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let typed = format!("u\n{RED}{square}f\n/AI11Text :\n1 /FreeUndo ,\n;\nU\n");
+    let paths = format!("u\n{RED}{square}f\nU\n");
+    // An effect that rasterizes leaves the look as one image.
+    let image = raster7("() 1 XG\n/DeviceRGB XN\n", "[ 10 0 0 10 0 10 ]", (1, 1), "XI", "%FF0000\n") + "N\n";
+    let unpainted = format!("u\n{square}n\nU\n");
+    let object = framed_text(0, 0.0, RED, "f");
+    let cases = [
+        (&typed, "", true),
+        (&typed, "6 () XW\n", true),
+        (&typed, "1 () XW\n", false),
+        (&typed, "1 (Unlisted) XW\n", false),
+        (&paths, "", true),
+        (&paths, "6 () XW\n", true),
+        (&paths, "1 () XW\n", false),
+        (&paths, "1 (Unlisted) XW\n", false),
+        (&image, "", true),
+        (&image, "1 () XW\n", false),
+        (&unpainted, "1 () XW\n", true),
+        // GUARDS: a style that isn't read took the frame's paint with it.
+        (&unpainted, "1 (Unlisted) XW\n", true),
+    ];
+    for (look, style, painted) in cases {
+        let mask = format!("/ArtDictionary :\n/Mask :\nX=\n{look}{object}{style}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n");
+        let a = art(&read_ok(&layer(&format!("{RED}{}f\n{}", rect_path(0.0, 0.0, 80.0, 80.0), on_hidden_lines(&mask)))).doc);
+        let in_mask = a[0].extras().mask.as_ref().unwrap().art.children().unwrap().clone();
+        assert_eq!(in_mask.len(), 2, "{look}{style:?}: {in_mask:#?}");
+        let frames = frame_paints(&in_mask);
+        assert_eq!(frames.iter().map(Option::is_some).collect::<Vec<_>>(), [painted], "{look}{style:?}: {frames:#?}");
+    }
+    // A hidden object's look is hidden with it, and draws once the object is shown.
+    for (look, style, painted) in [(&unpainted, "1 (Unlisted) XW\n", true), (&paths, "1 (Unlisted) XW\n", false), (&paths, "1 () XW\n", false)] {
+        let shown = format!("0 Xw\n{RED}{}f\n", rect_path(20.0, 0.0, 30.0, 10.0));
+        let in_mask = format!("1 Xw\n{look}{object}{style}{shown}");
+        let mask = format!("/ArtDictionary :\n/Mask :\nX=\n{in_mask}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n");
+        let a = art(&read_ok(&layer(&format!("{RED}{}f\n{}", rect_path(0.0, 0.0, 80.0, 80.0), on_hidden_lines(&mask)))).doc);
+        let in_mask = a[0].extras().mask.as_ref().unwrap().art.children().unwrap().clone();
+        let frames = frame_paints(&in_mask);
+        assert_eq!(frames.iter().map(Option::is_some).collect::<Vec<_>>(), [painted], "hidden, {look}{style:?}: {in_mask:#?}");
+    }
+}
+
+/// In an opacity mask, where all the art is on `%_` lines, a group before a text object is that
+/// object's look only where the text object ends with `1 (…) XW`. Any other group keeps its slots of
+/// type, also when the text object has a transparency of its own.
+#[test]
+fn a_group_before_a_text_object_in_an_opacity_mask_is_its_look_only_with_the_marker() {
+    let group = format!("u\n{RED}{}f\n/AI11Text :\n1 /FreeUndo ,\n;\nU\n9 () XW\n", rect_path(20.0, 0.0, 30.0, 10.0));
+    let object = framed_text(0, 0.0, RED, "f");
+    for (end, looks_type) in [("", false), ("6 () XW\n", false), ("0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n", false), ("1 (Unlisted) XW\n", true)] {
+        let mask = format!("/ArtDictionary :\n/Mask :\nX=\n{group}{object}{end}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n");
+        let a = art(&read_ok(&layer(&format!("{RED}{}f\n{}", rect_path(0.0, 0.0, 80.0, 80.0), on_hidden_lines(&mask)))).doc);
+        let in_mask = a[0].extras().mask.as_ref().unwrap().art.children().unwrap().clone();
+        let [group, text] = in_mask.as_slice() else { panic!("{end:?}: {in_mask:#?}") };
+        let kept = group.children().unwrap().iter().filter(|c| super::is_look_slot(c.name.as_deref())).count();
+        assert_eq!((kept == 0, text.type_path_shape().is_none()), (looks_type, looks_type), "{end:?}: {in_mask:#?}");
+    }
+}
+
+/// The opacity mask of an object among an envelope's contents holds the paint of its text frames too,
+/// and so does the copy of a clipping path's mask on the path that keeps its fill.
+#[test]
+fn copied_and_enveloped_opacity_masks_hold_the_paint_of_their_text_frames() {
+    let mask_art = format!("{}{}f\n", framed_text(0, 0.0, RED, "f"), rect_path(20.0, 0.0, 30.0, 10.0));
+    let mask = format!("/ArtDictionary :\n/Mask :\nX=\n{mask_art}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n");
+    // A disabled mask, which leaves the envelope as its drawn art shows it.
+    let content = format!("{}{}", envelope_content(), mask.replace("1 /Bool (Clipping) ,\n", "1 /Bool (Clipping) ,\n1 /Bool (Disabled) ,\n"));
+    let mesh = straight_mesh(1, 1, (120.0, 60.0));
+    let envelope = envelope_of(&mesh, ENVELOPE_KEYS, &content, 2, &envelope_content());
+    // With the mask in effect the envelope can't be compared before the type is made.
+    let shaped = envelope_of(&mesh, ENVELOPE_KEYS, &format!("{}{mask}", envelope_content()), 2, &envelope_content());
+    let shaped = read_ok(&layer(&shaped)).doc;
+    assert!(!art(&shaped).iter().any(|n| matches!(n.kind, NodeKind::Envelope { .. })), "{:#?}", art(&shaped));
+    let (a, b) = (rect_path(20.0, 20.0, 60.0, 60.0), rect_path(25.0, 25.0, 70.0, 55.0));
+    let clips = format!("0 Ae\nq\n*u\n{RED}{a}h\nW\nf\n{}0 0 1 0 0 0 1 Xa\n{b}h\nW\nf\n*U\n{RED}{a}f\nQ\n", on_hidden_lines(&mask));
+    // The clipping path's mask is on it and on its fill.
+    for (body, masks) in [(envelope, 1), (clips, 2)] {
+        let doc = read_ok(&layer(&body)).doc;
+        let mut found = vec![];
+        doc.walk(|n| found.extend(n.extras().mask.as_deref().map(|m| frame_paints(m.art.children().unwrap()))));
+        assert_eq!(found.len(), masks, "{found:#?}");
+        for frames in found {
+            let [Some(frame)] = frames.as_slice() else { panic!("{frames:#?}") };
+            assert_eq!(fill(frame).color(), Some(Color::rgb(1.0, 0.0, 0.0)));
+        }
+    }
+}
+
+/// Type in an opacity mask that comes in without its art style is noted in each copy the reader makes
+/// of the mask: the one on the path that keeps a clipping path's fill, and those of a multi-layer mask.
+#[test]
+fn copied_opacity_masks_note_the_type_that_lost_its_style() {
+    let look = "u\n/AI11Text :\n1 /FreeUndo ,\n;\nU\n";
+    let mask_art = format!("{look}{}1 (Unlisted) XW\n{RED}{}f\n", slot_object(0), rect_path(20.0, 0.0, 30.0, 10.0));
+    let mask = on_hidden_lines(&format!("/ArtDictionary :\n/Mask :\nX=\n{mask_art}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n"));
+    let (a, b) = (rect_path(20.0, 20.0, 60.0, 60.0), rect_path(25.0, 25.0, 70.0, 55.0));
+    let filled = layer(&format!("0 Ae\nq\n*u\n{RED}{a}h\nW\nf\n{mask}0 0 1 0 0 0 1 Xa\n{b}h\nW\nf\n*U\n{RED}{a}f\nQ\n"));
+    let layers = layer(&format!("0 Ae\nMb\n{a}h\nW\nn\n{mask}Md\n{RED}{b}f\n")) + &layer(&format!("{RED}{b}f\nMB"));
+    for (what, body) in [("a clipping path's fill", filled), ("a multi-layer mask", layers)] {
+        let r = read_ok(&body);
+        let mut slots = vec![];
+        for l in &r.doc.layers {
+            vectorcraft_doc::swatches::walk_with_masks(l, &mut |n| slots.extend(slot_of(n.name.as_deref()).map(|_| n.id)));
+        }
+        assert_eq!(slots.len(), 2, "{what}: {:#?}", r.doc.layers);
+        assert_ne!(slots[0], slots[1], "{what}");
+        for slot in slots {
+            assert!(r.type_left_plain.iter().any(|t| t.slot == slot && t.beside.is_empty()), "{what}: {slot:?}");
+        }
+    }
+}
+
 #[test]
 fn a_text_s_frame_takes_the_transparency_of_its_text_object() {
     // GUARDS: half-opaque each on its own, the frame would show through the text in front of it; and
@@ -3792,7 +4053,119 @@ fn ai_variable_library_bad_sibling() {
     assert_eq!(vars.active_dataset.as_deref(), Some("ds_two"));
 }
 
-/// A graph variable comes in, but its values aren't read: each is left out with a note.
+/// The value of `v_graph` in the sample library's second data set whose element there holds
+/// `children`, and the notes; the data set's other values come in whatever that element is.
+fn read_graph_value(children: &[String]) -> (Option<vectorcraft_doc::DataValue>, Vec<String>) {
+    use vectorcraft_testkit::ai::{sample_variable_sets, xml_element};
+    let (vars, notes) = read_library(&sample_variable_sets("none", &[xml_element("v_graph", &[], children)]));
+    let mut values = vars.datasets[1].values.clone();
+    let graph = values.remove("v_graph");
+    assert_eq!(values.into_keys().collect::<Vec<_>>(), ["v_file", "v_text", "v_visible"]);
+    assert_eq!(vars.datasets.len(), 3);
+    (graph, notes)
+}
+
+/// A graph's value is the CSV of its `data` element: the series names after the corner cell, and the
+/// category and numbers of each row, with white space round a number left out and a blank for a cell
+/// that is empty or isn't a finite number. Names can have prefixes, and the element white space round
+/// its parts. A `data` element without rows and series is no value.
+#[test]
+fn ai_variable_library_graph_values() {
+    use vectorcraft_doc::DataValue;
+    use vectorcraft_testkit::ai::{XmlValue, graph_data, xml_element, xml_text};
+    let csv = |s: &str| Some(DataValue::Graph(s.into()));
+    let space = || xml_text(XmlValue::Unicode("\n  "));
+    let table = graph_data(&["", "Sales", "Costs, all"], &[&["North", "1", " 2.5 "], &["South", "", "inf"]]);
+    let want = csv(",Sales,\"Costs, all\"\nNorth,1,2.5\nSouth,,\n");
+    assert_eq!(read_graph_value(std::slice::from_ref(&table)), (want.clone(), vec![]));
+    let prefixed = table.replace("(row) /String (xmlnode-nodename)", "(g:row) /String (xmlnode-nodename)");
+    assert_ne!(prefixed, table);
+    assert_eq!(read_graph_value(&[space(), prefixed, space()]), (want, vec![]));
+    // Without series names, and without categories.
+    assert_eq!(read_graph_value(&[graph_data(&[], &[&["", "1", "2"], &["", "3", "4"]])]), (csv(",,\n1,2\n3,4\n"), vec![]));
+    assert_eq!(read_graph_value(&[graph_data(&["", "Sales"], &[])]), (csv(",Sales\n"), vec![]));
+    // A blank name marked as text is a category; a number marked as text is a blank.
+    let value = |attributes: &[(&str, &str)], t: &str| {
+        let text = if t.is_empty() { vec![] } else { vec![xml_text(XmlValue::Unicode(t))] };
+        xml_element("value", attributes, &text)
+    };
+    let row = xml_element("row", &[], &[value(&[("key", "name"), ("type", "string")], ""), value(&[("type", "string")], "7"), value(&[], "8")]);
+    let marked = xml_element("data", &[], &[xml_element("values", &[], &[row])]);
+    assert_eq!(read_graph_value(&[marked]), (csv(",,\n\"\",,8\n"), vec![]));
+    // Rows without a name and a number, and blank series names at the end, aren't kept.
+    let blanks = graph_data(&["", "Sales", ""], &[&["North", "1"], &["", "", ""], &["South", "2"]]);
+    assert_eq!(read_graph_value(&[blanks]), (csv(",Sales\nNorth,1\nSouth,2\n"), vec![]));
+    // Elements other than the ones a graph value has, and a second row of series names, are passed over.
+    let part = |name: &str, children: &[String]| xml_element(name, &[], children);
+    let names = |name: &str| part("propertyRow", &[value(&[], ""), value(&[], name)]);
+    let other = || part("other", &[value(&[], "9")]);
+    let rows = part("values", &[other(), part("row", &[other(), value(&[("key", "name")], "North"), value(&[], "1")])]);
+    let data = part("data", &[other(), names("Sales"), names("Costs"), rows]);
+    assert_eq!(read_graph_value(&[data]), (csv(",Sales\nNorth,1\n"), vec![]));
+    for none in [vec![], vec![space()], vec![graph_data(&[], &[])], vec![graph_data(&["", ""], &[&["", ""]])]] {
+        assert_eq!(read_graph_value(&none), (None, vec![]));
+    }
+}
+
+/// A graph value in another form, or with more rows, series or text than a graph value holds, is left
+/// out and counted, and the other values are read.
+#[test]
+fn ai_variable_library_graph_values_in_another_form_are_left_out() {
+    use vectorcraft_testkit::ai::{XmlValue, graph_data, xml_element, xml_text};
+    let table = || graph_data(&["", "Sales"], &[&["North", "1"]]);
+    let row = |cells: &[String]| xml_element("data", &[], &[xml_element("values", &[], &[xml_element("row", &[], cells)])]);
+    let wide: &[&str] = &["1"; 258];
+    let cell: &[&str] = &["", "1"];
+    let long = "x".repeat(262_145);
+    let cases = [
+        ("two data elements", vec![table(), table()]),
+        ("text beside it", vec![xml_text(XmlValue::Unicode("a,b")), xml_element("rows", &[], &[])]),
+        ("another element", vec![xml_element("p", &[], &[])]),
+        ("an element in a cell", vec![row(&[xml_element("value", &[], &[xml_element("p", &[], &[])])])]),
+        ("a cell of another type", vec![row(&[xml_element("value", &[], &[xml_text(XmlValue::Bool(true))])])]),
+        ("257 series", vec![graph_data(&[], &[wide])]),
+        ("10,001 rows", vec![graph_data(&[], &vec![cell; 10_001])]),
+        ("a long name", vec![graph_data(&[], &[&[long.as_str(), "1"]])]),
+        // Numbers of five characters whose digits are longer than a value in all.
+        ("long numbers", vec![graph_data(&[], &vec![["", "1e308"].as_slice(); 900])]),
+    ];
+    for (what, children) in cases {
+        assert_eq!(read_graph_value(&children), (None, vec![partly_read(1)]), "{what}");
+    }
+    // As many series and rows as a graph holds: a category `1` and 256 numbers, and 10,000 numbers.
+    let series = format!("{}\n\"1\"{}\n", ",".repeat(256), ",1".repeat(256));
+    let categories = format!(",\n{}", "1\n".repeat(10_000));
+    for (rows, csv) in [(vec![&wide[..257]], series), (vec![cell; 10_000], categories)] {
+        assert_eq!(read_graph_value(&[graph_data(&[], &rows)]), (Some(vectorcraft_doc::DataValue::Graph(csv)), vec![]));
+    }
+}
+
+/// Graph values have a byte cap of their own: the one past it is left out and counted, and every data
+/// set and text value comes in.
+#[test]
+fn ai_variable_library_graph_values_take_no_room_from_the_others() {
+    use vectorcraft_testkit::ai::{XmlValue, graph_data, xml_element, xml_text};
+    let declare = |name: &str, kind: &str| xml_element("variable", &[("varName", name), ("trait", kind)], &[]);
+    // With `,`, a line end, `,1` and a line end, 262,144 bytes: 32 of them are 8,388,608.
+    let long = "x".repeat(262_139);
+    let chart = xml_element("Chart", &[], &[graph_data(&[], &[&[long.as_str(), "1"]])]);
+    let sets: Vec<String> = (0..33)
+        .map(|i| {
+            let name = format!("Row {i}");
+            let text = xml_element("Name", &[], &[xml_element("p", &[], &[xml_text(XmlValue::Unicode(&name))])]);
+            xml_element("v:sampleDataSet", &[("dataSetName", &name)], &[chart.clone(), text])
+        })
+        .collect();
+    let variables = xml_element("variables", &[], &[declare("Name", "textcontent"), declare("Chart", "graphdata")]);
+    let set = xml_element("variableSet", &[], &[variables, xml_element("v:sampleDataSets", &[], &sets)]);
+    let (vars, notes) = read_library(&xml_element("variableSets", &[], &[set]));
+    assert_eq!(notes, [partly_read(1)]);
+    assert_eq!(vars.datasets.len(), 33);
+    let with = |name: &str| vars.datasets.iter().filter(|d| d.values.contains_key(name)).count();
+    assert_eq!((with("Name"), with("Chart")), (33, 32));
+}
+
+/// A graph variable comes in, and a value of it that is text is left out with a note.
 #[test]
 fn ai_variable_library_graph_partial() {
     use vectorcraft_doc::VariableKind;
@@ -12155,7 +12528,7 @@ fn a_symbol_library_without_layers_gives_its_symbols() {
     let read = super::symbols(data.as_bytes(), &doc, &mut Names::default()).expect("the library's symbols");
     let names: Vec<&str> = read.symbols.iter().map(|(s, _)| s.name.as_str()).collect();
     assert_eq!(names, ["Tile", "Pair", "Dot", "Pic"]);
-    let registrations: Vec<u8> = read.symbols.iter().map(|(_, r)| r.0).collect();
+    let registrations: Vec<u8> = read.symbols.iter().map(|(_, options)| options.registration.0).collect();
     let center = vectorcraft_doc::SymbolRegistration::CENTER.0;
     assert_eq!(registrations, [center, center, 0, center]);
     let Some(((tile, _), (pair, _))) = read.symbols.first().zip(read.symbols.get(1)) else { panic!("two symbols") };
@@ -14414,6 +14787,31 @@ fn warped_type_past_the_budget_comes_in_as_its_look() {
     assert!(matches!(kept.kind, NodeKind::Group { .. } | NodeKind::Path { .. }), "{kept:#?}");
     assert_eq!((kept.name.as_deref(), kept.visible, kept.locked), (Some("Type 1"), true, false));
     assert_eq!(kept.extras().wrap, Some(wrap));
+}
+
+/// Warped type in an opacity mask takes its checks from the budget of the type on the layers, in the
+/// order the two were read. The look of a masked text object takes that object's mask, as settled.
+#[test]
+fn warped_type_in_a_mask_shares_the_budget_of_checks() {
+    let settled = |checks: usize, mask_first: bool| {
+        let (mut doc, mut looks) = warped_type_doc(2);
+        let (on_layer, in_mask) = (looks[0].slot, looks[1].slot);
+        let text = Arc::unwrap_or_clone(doc.remove(in_mask).unwrap());
+        doc.node_mut(on_layer).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(text, true)));
+        if mask_first {
+            looks.reverse();
+        }
+        let warped = super::envelope::WarpedType { looks, checks, ..Default::default() };
+        let replaced = warped.settle(&mut doc, Some, &Default::default(), &mut vec![]);
+        let object = doc.node(on_layer).unwrap();
+        let mask = &object.extras().mask.as_ref().unwrap().art;
+        assert_eq!((mask.id, mask.name.as_deref()), (in_mask, Some("Type 1")));
+        (replaced, matches!(object.kind, NodeKind::Text(_)), matches!(mask.kind, NodeKind::Text(_)))
+    };
+    assert_eq!(settled(2, false), (0, true, true));
+    assert_eq!(settled(1, false), (1, true, false));
+    assert_eq!(settled(1, true), (1, false, true));
+    assert_eq!(settled(0, false), (2, false, false));
 }
 
 /// White warped type is checked as other type is: seen on white it looks like nothing, so the check
@@ -19880,6 +20278,26 @@ fn variable_and_data_set_names_are_read_in_the_encoding_picked() {
     assert_eq!(vars.datasets.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["그라"], "{:?}", s.warnings);
     assert_eq!(vars.dataset("그라").and_then(|d| d.values.get("빨강")), Some(&vectorcraft_doc::DataValue::Text("그라 빨강".into())));
     assert_eq!(name_notes(&s).len(), 2, "{:?}", s.warnings);
+}
+
+/// The series and category names of a graph value are read in the encoding picked, without a note,
+/// a name written across two strings that end inside a character included.
+#[test]
+fn graph_labels_in_a_data_set_are_read_in_the_encoding_picked() {
+    use vectorcraft_testkit::ai::{graph_data, variable_library_data, xml_element};
+    let split_gra = "\\261)\n%_(\\327\\266\\363";
+    let declared = xml_element("variable", &[("varName", "Chart"), ("trait", "graphdata")], &[]);
+    let chart = xml_element("Chart", &[], &[graph_data(&["", "QSERQ"], &[&["QCATQ", "1"]])]);
+    let row = xml_element("v:sampleDataSet", &[("dataSetName", "Row 1")], &[chart]);
+    let set = xml_element("variableSet", &[], &[xml_element("variables", &[], &[declared]), xml_element("v:sampleDataSets", &[], &[row])]);
+    let library = variable_library_data(&xml_element("variableSets", &[], &[set])).replace("QSERQ", KO_RED).replace("QCATQ", split_gra);
+    let body = format!("{library}{}", layer(&format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0))));
+    for (encoding, csv) in [("windows-949", ",빨강\n그라,1\n"), ("windows-1252", ",»¡°\u{ad}\n±×¶ó,1\n")] {
+        let s = read_names(&body, encoding);
+        let value = s.doc.variables.dataset("Row 1").and_then(|d| d.values.get("Chart"));
+        assert_eq!(value, Some(&vectorcraft_doc::DataValue::Graph(csv.into())), "{encoding}: {:?}", s.warnings);
+        assert!(name_notes(&s).is_empty(), "{encoding}: {:?}", s.warnings);
+    }
 }
 
 /// A binding names its variable by the name read in the encoding picked.
