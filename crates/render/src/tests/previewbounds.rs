@@ -449,11 +449,11 @@ fn an_image_holds_what_geometry_effects_move_in_a_live_object() {
     }
 }
 
-/// An envelope draws the shadow of an Intertwine group in it, directly, through a symbol instance and
-/// in a shadowed group. The group on its own and in a grid draws no shadow, and an image on white
-/// around it has no room for one.
+/// The shadow of an Intertwine group draws and is measured on its own, in a grid and in an envelope,
+/// directly, through a symbol instance and in a shadowed group, and an image on white around it has
+/// room for the shadow.
 #[test]
-fn the_shadow_of_an_intertwine_group_is_measured_only_in_an_envelope() {
+fn the_shadow_of_an_intertwine_group_is_measured_where_it_is_painted() {
     for holder in ["none", "grid", "envelope"] {
         for (place, in_symbol, grouped) in [("directly", false, false), ("in a symbol", true, false), ("in a shadowed group", false, true)] {
             for image in [false, true] {
@@ -470,19 +470,16 @@ fn the_shadow_of_an_intertwine_group_is_measured_only_in_an_envelope() {
                     assert_measured_as_painted(d, n, 1.5, &what)
                 };
                 let (plain, shadowed) = (made(&[]), made(&[shadow(0.0, 60.0)]));
-                if holder == "envelope" {
-                    assert!(shadowed.y1 > plain.y1 + 50.0, "{what}: {shadowed:?}, without the shadow {plain:?}");
-                } else {
-                    assert!(near(shadowed, plain, 1e-6), "{what}: {shadowed:?}, without the shadow {plain:?}");
-                }
+                assert!(shadowed.y1 > plain.y1 + 50.0, "{what}: {shadowed:?}, without the shadow {plain:?}");
             }
         }
     }
 }
 
-/// Crop Marks draw an Intertwine group without its shadow, and it measures without one.
+/// Crop Marks draw an Intertwine group with its shadow, and it is measured with its shadow. The marks
+/// count only in an image, as for any other object: outside one they are around the measured art.
 #[test]
-fn an_intertwine_group_with_crop_marks_is_measured_without_its_shadow() {
+fn an_intertwine_group_with_crop_marks_is_measured_with_its_shadow() {
     for image in [false, true] {
         let made = |fx: &[Effect]| {
             let mut d = doc();
@@ -493,8 +490,14 @@ fn an_intertwine_group_with_crop_marks_is_measured_without_its_shadow() {
         };
         let marks = effect("cropMarks", json!({}));
         let (plain, shadowed) = (made(std::slice::from_ref(&marks)), made(&[shadow(0.0, 60.0), marks.clone()]));
-        assert!(near(shadowed.1, plain.1, 1e-6), "image {image}: painted {:?}, without the shadow {:?}", shadowed.1, plain.1);
-        assert!(near(shadowed.0, plain.0, 1e-6), "image {image}: measured {:?}, without the shadow {:?}", shadowed.0, plain.0);
+        // The shadow ends at y 230, 60 pt under the squares and below the marks.
+        assert!(plain.1.y1 < 220.0 && shadowed.1.y1 > 229.0, "image {image}: painted {:?}, without the shadow {:?}", shadowed.1, plain.1);
+        if image {
+            assert!(shadowed.0.y1 > 229.0 && shadowed.0.contains_rect(shadowed.1.inflate(-1.0, -1.0)), "the image: measured {:?}", shadowed.0);
+        } else {
+            let unmarked = made(&[shadow(0.0, 60.0)]).1;
+            assert!(near(shadowed.0, unmarked, 1.5), "measured {:?}, painted without the marks {unmarked:?}", shadowed.0);
+        }
     }
 }
 
