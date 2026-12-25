@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2};
-use kurbo::{PathEl, Shape};
+use kurbo::{Circle, Line, ParamCurve, ParamCurveNearest, PathEl, Shape};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::clipnest::{Clip, Drawn, MAX_NEST, deep_clips};

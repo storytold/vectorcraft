@@ -1,4 +1,4 @@
-use super::paint::{Ends, Part, ends_key, part_of, polygon, shading_extent};
+use super::paint::{Ends, Part, ends_key, shading_area};
 use super::state::{GState, ccw_turn, turn};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, Clip, Dash, FillLayer, FillRule, HAIRLINE, Interp, Key, LineJoin, MAX_GSAVE, MAX_NEST,
@@ -294,21 +294,21 @@ impl Interp<'_> {
                 let page = self.out.frame;
                 let past = page.width().max(page.height()).max(2.0) / 2.0;
                 let within = area.union(page).inflate(past, past);
-                let paints = shading_extent(&sh, m, within);
+                let paints = shading_area(&sh, m, within);
                 // Each side of it was cut from all the sides before.
-                self.spend(paints.as_ref().map_or(0, |pts| POINT_OPS * pts.len() as u64))?;
+                self.spend(paints.as_ref().map_or(0, |p| POINT_OPS * p.work()))?;
                 Ends { key, m, within, paints, clip: None }
             }
         };
         // Each of its points is looked at for each object.
-        self.spend(ends.paints.as_ref().map_or(0, |pts| pts.len() as u64))?;
-        let part = ends.paints.as_ref().map_or(Part::Whole, |pts| part_of(area, pts));
-        if let (Part::Some, Some(pts)) = (part, &ends.paints) {
+        self.spend(ends.paints.as_ref().map_or(0, |p| p.work()))?;
+        let part = ends.paints.as_ref().map_or(Part::Whole, |p| p.part_of(area));
+        if let (Part::Some, Some(painted)) = (part, &ends.paints) {
             // A clip made or a group begun since the shared clip was made goes around the art before it.
             let around = [clips.last(), self.out.groups.last()].map(|c| c.map_or(0, |c| c.id));
             if ends.clip.as_ref().is_none_or(|(_, made)| *made != around) {
-                self.spend(POINT_OPS * pts.len() as u64)?;
-                ends.clip = Some((self.out.new_clip(polygon(pts), FillRule::NonZero), around));
+                self.spend(POINT_OPS * painted.work())?;
+                ends.clip = Some((self.out.new_clip(painted.path.clone(), painted.rule), around));
             }
             if clips.len() >= MAX_NEST {
                 self.out.warn(&deep_clips());
