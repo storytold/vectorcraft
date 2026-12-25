@@ -1355,6 +1355,40 @@ mod tests {
         }
     }
 
+    /// A pick of Snapping Preset opens a dialog on the preset in use, and OK applies the one chosen. For switches that match
+    /// no preset it opens on Custom, and OK waits for a preset. The command run directly reports the preset in use and opens
+    /// nothing.
+    #[test]
+    fn a_pick_of_snapping_preset_asks_for_the_preset() {
+        let command = menus::snapping_presets::COMMAND;
+        let mut app = app_on(Session::new());
+        let in_use = |app: &mut VectorcraftApp| app.run(command, json!({})).unwrap()["preset"].clone();
+        app.run(command, json!({"preset": "grid"})).unwrap();
+        assert_eq!(in_use(&mut app), "grid");
+        assert!(!app.any_dialog_open());
+
+        pick(&mut app, command);
+        assert!(app.any_dialog_open(), "{}", app.ui.status);
+        close_dialogs(&mut app, true);
+        assert_eq!(in_use(&mut app), "grid", "OK with nothing changed keeps the preset in use");
+
+        pick(&mut app, command);
+        let dialog = crate::tests::picks::open_dialogs(&app).pop().expect("the dialog").id;
+        crate::tests::picks::answer_dialog(&mut app, dialog, &[("preset", json!("glyph"))], true);
+        assert!(!app.any_dialog_open());
+        assert_eq!(in_use(&mut app), "glyph");
+
+        app.run("view.snapToPixel", json!({})).unwrap();
+        assert_eq!(in_use(&mut app), "custom");
+        pick(&mut app, command);
+        close_dialogs(&mut app, true);
+        assert_eq!(in_use(&mut app), "custom", "OK with no preset chosen changes no switch");
+        let dialog = crate::tests::picks::open_dialogs(&app).pop().expect("the dialog waits for a preset").id;
+        crate::tests::picks::answer_dialog(&mut app, dialog, &[("preset", json!("default"))], true);
+        assert!(!app.any_dialog_open());
+        assert_eq!(in_use(&mut app), "default");
+    }
+
     /// Every palette command whose menu bar items all give it the same params does what a click on
     /// such an item does: with no document open, in an empty document and with one or several
     /// objects selected, the pick and the click leave the same dialog, undo steps and status. While
