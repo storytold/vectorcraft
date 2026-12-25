@@ -665,6 +665,15 @@ impl Scratch {
         bounds
     }
 
+    /// The knockout setting of `m`, the evaluated group of object `n`. The steps of a blend object
+    /// knock each other out as its setting and the group around it say; the pieces of any other
+    /// object never do. The object stays one element of the group around it, as on the canvas, so
+    /// `m` is never neutral.
+    fn pieces_knockout(&self, n: &Node, m: &Node) -> Knockout {
+        let blend = matches!(n.kind, NodeKind::Blend { .. });
+        if blend && m.knockout.resolve(self.parent_knockout) && vectorcraft_doc::blend::knockout_shows(m) { Knockout::On } else { Knockout::Off }
+    }
+
     /// Type `n` as [`outlined_text_as_drawn`] gives it. The art of its inline graphics counts toward
     /// the limit on symbol art. Past it, they are instances of their symbols.
     fn outlined_type(&mut self, n: &Node) -> Option<Node> {
@@ -810,9 +819,9 @@ impl Scratch {
         };
         let placed_preparation = self.preparing && matches!(n.kind, NodeKind::PlacedDocument(_));
         let mut m = match made {
-            // The pieces of one object never knock each other out. Coverage retains a
+            // The pieces of any object but a blend never knock each other out. Coverage retains a
             // placement's existing compositing boundary instead of creating a new one.
-            Some(m) if m.is_container() && !placed_preparation => Node { knockout: Knockout::Off, ..m },
+            Some(m) if m.is_container() && !placed_preparation => Node { knockout: self.pieces_knockout(n, &m), ..m },
             Some(m) => m,
             None => n.clone(),
         };
@@ -1159,7 +1168,7 @@ pub(crate) fn instance_group(d: &Document, n: &Node) -> Option<Node> {
 
 /// [`instance_group`], except that an instance on a perspective plane gives the art drawn for it
 /// ([`drawn_in_perspective`]).
-pub(super) fn instance_group_as_drawn(d: &Document, n: &Node) -> Option<Node> {
+pub(crate) fn instance_group_as_drawn(d: &Document, n: &Node) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     if n.projection().is_none() {
         return instance_group(d, n);

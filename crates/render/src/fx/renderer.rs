@@ -4,7 +4,9 @@ use crate::addons::halftone::{add_uncut_strokes, uncut_strokes};
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::frame::FxArtWarnings;
 
-use super::bounds::{cull_bounds, dotted, drawn_bounds, drawn_box, effected_path_carrying, image_outline, node_bezpath, rasterize_stage};
+use super::bounds::{
+    cull_bounds, dotted, drawn_bounds, drawn_box, effected_path_carrying, image_outline, node_bezpath, rasterize_stage, with_brush_art,
+};
 use super::entries::{
     Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Made, PlacedImages, PlacedReach, Reads, Shadow, ShadowEntry, StagePlaces,
 };
@@ -45,6 +47,14 @@ struct GroupImages {
 /// Placements inside one another count through ([`Renderer::draw_staged`]), and each one has slots
 /// of its own where a `usize` has 32 bits.
 const _: () = assert!(effects::MAX_IMAGE_DRAWS <= 1 << (u32::BITS - PLACEMENT_SLOT_SHIFT));
+
+/// Blend object `a` as the group of its steps, the live objects in them kept as the canvas draws
+/// them, when it can knock them out and that shows. `None` for any other object, and under a
+/// Pathfinder effect, which joins the steps.
+fn knockout_steps(doc: &vectorcraft_doc::Document, a: &Node) -> Option<Node> {
+    let may = matches!(a.kind, NodeKind::Blend { .. }) && a.knockout != vectorcraft_doc::Knockout::Off && !effects::has_pathfinder(a);
+    may.then(|| effects::expanded_live_group_for_drawing(Some(doc), a)).filter(vectorcraft_doc::blend::knockout_shows)
+}
 
 impl FxArtWarnings {
     fn capture<T>(make: impl FnOnce() -> T) -> (T, Self) {
@@ -1131,7 +1141,12 @@ impl Renderer {
                     (None, Some(b)) => b,
                     (None, None) => rasterize_bounds(f.symbols, a, &rfx),
                 };
-                let reach = bounds.map_or(reach, |b| reach.union(b));
+                // Rasterize's bounds and the measured reach of placed images hold the brush art already.
+                let reach = match bounds {
+                    Some(b) => reach.union(b),
+                    None if measured.is_some() => reach,
+                    None => with_brush_art(f.symbols, art, reach),
+                };
                 let content = Content {
                     node: a,
                     owner: Some(a),
@@ -1363,6 +1378,8 @@ impl Renderer {
             _ => None,
         };
         let container = is_container(a);
+        // Whether the art is the steps of a blend object that knocks out.
+        let mut steps = false;
         let art = match effects::crop_marks_art(a)
             .or_else(|| crate::addons::halftone::drafted_art(doc, a, self.three_d_draft))
             .or_else(|| {
@@ -1380,7 +1397,13 @@ impl Renderer {
             Some(r) => r,
             None if container => effects::evaluate_container(Some(doc), a).unwrap_or_else(|| (**a).clone()),
             None if matches!(a.kind, NodeKind::Text(_) | NodeKind::Image(_) | NodeKind::Path { .. } | NodeKind::Compound { .. }) => (**a).clone(),
-            None => effects::outline_art(Some(doc), a, symbol.as_ref()).unwrap_or_else(|| Node::group(a.id, vec![])),
+            None => match knockout_steps(doc, a) {
+                Some(group) => {
+                    steps = true;
+                    group
+                }
+                None => effects::outline_art(Some(doc), a, symbol.as_ref()).unwrap_or_else(|| Node::group(a.id, vec![])),
+            },
         };
         let has_three_d = effects::has_revolve(a) || effects::has_solid(a);
         let mut art = if has_three_d { effects::evaluate_container(Some(doc), &art).unwrap_or(art) } else { art };
@@ -1412,8 +1435,8 @@ impl Renderer {
         art.blend = Default::default();
         art.isolate = false;
         // One element: its pieces never knock each other out (a group's members still do as its
-        // knockout setting says).
-        art.knockout = if container { a.knockout } else { vectorcraft_doc::Knockout::Off };
+        // knockout setting says, and so do a blend object's steps).
+        art.knockout = if container || steps { a.knockout } else { vectorcraft_doc::Knockout::Off };
         let art = Arc::new(art);
         if let Some(drawn) = drawn {
             self.drawn_effects.retain(|_, e| e.0.strong_count() > 0);

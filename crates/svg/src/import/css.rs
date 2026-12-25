@@ -362,7 +362,7 @@ impl Selector {
 
 struct Rule {
     selector: Selector,
-    decls: Rc<Vec<(String, String, bool)>>,
+    decls: Decls,
 }
 
 /// The rules filed under the id of their selector's rightmost compound, else under its first
@@ -458,8 +458,12 @@ pub(super) fn strip_comments(css: &str) -> String {
     text
 }
 
-/// Rules from every `<style>` element, in source order.
-fn parse_sheet(css: &str, out: &mut Vec<Rule>) {
+/// `name: value` declarations, as [`parse_decls`] gives them.
+type Decls = Rc<Vec<(String, String, bool)>>;
+
+/// Rules from every `<style>` element, in source order; the declarations of those with a selector
+/// this cascade doesn't support go in `unsupported`.
+fn parse_sheet(css: &str, out: &mut Vec<Rule>, unsupported: &mut Vec<Decls>) {
     let text = strip_comments(css);
     let mut s = text.as_str();
     loop {
@@ -497,8 +501,9 @@ fn parse_sheet(css: &str, out: &mut Vec<Rule>) {
         let close = s[open..].find('}').map_or(s.len(), |i| open + i);
         let decls = Rc::new(parse_decls(&s[open + 1..close]));
         for sel in top_level_commas(head) {
-            if let Some(selector) = Selector::parse(sel) {
-                out.push(Rule { selector, decls: decls.clone() });
+            match Selector::parse(sel) {
+                Some(selector) => out.push(Rule { selector, decls: decls.clone() }),
+                None => unsupported.push(decls.clone()),
             }
         }
         s = s.get(close + 1..).unwrap_or("");
@@ -509,6 +514,8 @@ fn parse_sheet(css: &str, out: &mut Vec<Rule>) {
 pub(super) struct Styles {
     rules: Vec<Rule>,
     index: Index,
+    /// The declarations of the rules whose selectors aren't supported.
+    unsupported: Vec<Decls>,
     /// Does [`Self::declared`] give the longhands of a `font` with a `var()` ([`UNSPLIT_FONT`])? When not,
     /// it leaves that declaration out, as one that can't be read.
     unsplit_fonts: bool,
@@ -518,17 +525,17 @@ pub(super) struct Styles {
 
 impl Styles {
     pub(super) fn new(doc: &roxmltree::Document) -> Self {
-        let mut rules = vec![];
+        let (mut rules, mut unsupported) = (vec![], vec![]);
         for st in doc.descendants().filter(|n| n.is_element() && n.tag_name().name() == "style") {
             if st.attribute("type").is_some_and(|t| !t.trim().is_empty() && t.trim() != "text/css") {
                 continue;
             }
             // Not that of XML comments.
             let css: String = st.children().filter(XNode::is_text).filter_map(|c| c.text()).collect();
-            parse_sheet(&css, &mut rules);
+            parse_sheet(&css, &mut rules, &mut unsupported);
         }
         let index = Index::new(&rules);
-        Self { rules, index, unsplit_fonts: false, cache: RefCell::default() }
+        Self { rules, index, unsupported, unsplit_fonts: false, cache: RefCell::default() }
     }
 
     /// The cascade with [`UNSPLIT_FONT`] values, for [`variables`] to work out.
@@ -573,6 +580,17 @@ impl Styles {
         let m: Rc<HashMap<String, String>> = Rc::new(best.into_iter().map(|(k, (_, v))| (k, v)).collect());
         self.cache.borrow_mut().insert(n.id(), m.clone());
         m
+    }
+
+    /// Does a rule that matches `n` give `name` a value that `fits`, whether or not another wins?
+    pub(super) fn sets(&self, n: XNode, name: &str, fits: impl Fn(&str) -> bool) -> bool {
+        let sets = |r: &Rule| r.decls.iter().any(|(k, v, _)| k == name && fits(v));
+        self.index.candidates(n).into_iter().filter_map(|i| self.rules.get(i)).any(|r| sets(r) && r.selector.matches(n))
+    }
+
+    /// The declarations of the rules whose selectors aren't supported, which may match any element.
+    pub(super) fn unsupported(&self) -> impl Iterator<Item = &(String, String, bool)> {
+        self.unsupported.iter().flat_map(|decls| decls.iter())
     }
 
     /// The bytes the declarations of the rules that match `n` take, names and values, each with

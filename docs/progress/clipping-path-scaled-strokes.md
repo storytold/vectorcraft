@@ -1,0 +1,1 @@
+A clipping path that paints a stroke draws it at the same weight on the canvas and in exports when a Transform effect has Scale Strokes & Effects on. Transform Patterns moves its pattern fill alike in both.
