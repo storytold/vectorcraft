@@ -50,6 +50,12 @@ pub(in crate::ai_editing) const MISSING_SYMBOL: &str =
 const MAX_SCALE: f64 = 100.0;
 pub(in crate::ai_editing) const SYMBOL_COUNT: &str = "symbols past 4,096 are left out of the editing data for other apps";
 
+/// Does instance matrix `xf` only move its symbol?
+pub(super) fn only_moves(xf: Affine) -> bool {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    (a - 1.0).abs() < 1e-9 && b.abs() < 1e-9 && c.abs() < 1e-9 && (d - 1.0).abs() < 1e-9
+}
+
 /// Whether the canvas works `n` itself (not its children) out again after placing an instance:
 /// type, live objects and shapes with rounded live corners, whose strokes, steps and corners depend
 /// on where the instance puts them.
@@ -244,12 +250,41 @@ impl Writer<'_> {
         let [a, b, c, d, ..] = xf.as_coeffs();
         let fixed = self.fixed_symbols.contains(symbol);
         let scale = a.hypot(b).max(c.hypot(d)) * self.symbol_scales.get(symbol).copied().unwrap_or(1.0);
-        let keeps = if fixed { (a - 1.0).abs() < 1e-9 && b.abs() < 1e-9 && c.abs() < 1e-9 && (d - 1.0).abs() < 1e-9 } else { scale <= MAX_SCALE };
+        let keeps = if fixed { only_moves(xf) } else { scale <= MAX_SCALE };
         if keeps && self.in_symbol {
             self.wrote_fixed |= fixed;
             self.inner_scale = self.inner_scale.max(scale);
         }
         keeps
+    }
+
+    /// Is instance `n` of symbol `symbol`, placed by `xf` on the layers or in a symbol's definition
+    /// (`in_symbol`), written as an instance ([`Self::live_instance`]) when the symbol has a definition
+    /// that keeps its scale? One of a symbol that shows itself is not: some of its art is written as art.
+    pub(super) fn keeps_definition(&mut self, n: &Node, symbol: &str, xf: Affine, in_symbol: bool) -> bool {
+        let sym = self.symbol_doc.symbols.iter().find(|s| s.name == symbol);
+        let overrides = &n.extras().symbol_overrides;
+        (self.symbols_live || in_symbol)
+            && self.instance_holds(n, symbol, xf)
+            && !self.symbol_paints_pattern(symbol)
+            && !self.shows_itself(symbol)
+            && (overrides.is_empty() || sym.is_some_and(|s| changes_kept(&s.art, overrides, &mut self.symbol_omissions, self.v14).is_some()))
+    }
+
+    /// Does the art of symbol `name` show the symbol again, at any depth?
+    fn shows_itself(&mut self, name: &str) -> bool {
+        let (mut seen, mut todo) = (HashSet::new(), vec![name.to_string()]);
+        while let Some(next) = todo.pop() {
+            for used in self.symbol_own_patterns(&next).1 {
+                if used == name {
+                    return true;
+                }
+                if seen.insert(used.clone()) {
+                    todo.push(used);
+                }
+            }
+        }
+        false
     }
 
     /// Whether the art of symbol `name`, an opacity mask in it or the art of a symbol it holds an

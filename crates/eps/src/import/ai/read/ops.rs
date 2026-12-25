@@ -11,7 +11,7 @@ use super::{
     obj, paint,
 };
 use crate::import::ai::envelope::WeighedStroke;
-use craft_geom::PathData;
+use craft_geom::{PathData, Vec2};
 use vectorcraft_doc::{ArrowAlign, Arrowhead};
 
 #[cfg(test)]
@@ -1395,20 +1395,32 @@ fn placed_paints(look: &Node, out: &mut HashMap<String, Paint>, moved: &mut Hash
 }
 
 /// Do placed gradients `a` and `b` lie at the same place, within what the file's numbers round to (a
-/// hundredth of a point and a ten-thousandth of the gradient's length)?
+/// hundredth of a point and a ten-thousandth of the longer gradient's length)? Radial ones may give the
+/// same ellipse by different points of it.
 fn same_place(a: &vectorcraft_color::gradient::GradientPaint, b: &vectorcraft_color::gradient::GradientPaint) -> bool {
     let radial = a.gradient.kind != vectorcraft_color::gradient::GradientKind::Linear;
     let (Some(a), Some(b)) = (a.geom, b.geom) else { return a.geom.is_none() && b.geom.is_none() };
-    let within = 1e-2 + 1e-4 * a.length();
+    let within = 1e-2 + 1e-4 * a.length().max(b.length());
     let near = |p: craft_geom::Point, q: craft_geom::Point| (p - q).hypot() <= within;
     let focal = match (a.focal, b.focal) {
         (Some(p), Some(q)) => near(p, q),
         (p, q) => p.is_none() && q.is_none(),
     };
-    // A radial gradient's end is on either side of its center, and on a circle anywhere around it.
-    let end = near(a.end, b.end)
-        || radial && (near(a.end, b.start + (b.start - b.end)) || (a.aspect - 1.0).abs() <= 1e-3 && (a.length() - b.length()).abs() <= within);
-    focal && near(a.start, b.start) && end && (a.aspect - b.aspect).abs() <= 1e-3
+    // How far a radial gradient's ellipse reaches from its center towards `d`. Both reach as far along
+    // the axes of each and halfway between them only when they are the same ellipse.
+    let reach = |g: &vectorcraft_color::gradient::GradientGeom, d: Vec2| {
+        let u = g.end - g.start;
+        u.dot(d).hypot(g.aspect * u.cross(d))
+    };
+    let shape = if radial {
+        [&a, &b].into_iter().all(|g| {
+            let axis = (g.end - g.start).atan2();
+            (0..4).map(|q| Vec2::from_angle(axis + f64::from(q) * std::f64::consts::FRAC_PI_4)).all(|d| (reach(&a, d) - reach(&b, d)).abs() <= within)
+        })
+    } else {
+        near(a.end, b.end)
+    };
+    focal && near(a.start, b.start) && shape
 }
 
 /// Is `n` a path, a compound path or a group without a clip, with no opacity mask, the objects
@@ -2573,6 +2585,34 @@ mod tests {
     use super::*;
     use craft_geom::shapes;
     use vectorcraft_doc::ImageObject;
+
+    /// Radial gradients lie at the same place when their ellipses do, whichever of its points or axes
+    /// each gives, and not when the ellipses are further apart than the numbers round to; the same
+    /// whichever comes first.
+    #[test]
+    fn radial_gradients_lie_at_the_same_place_when_their_ellipses_do() {
+        use vectorcraft_color::gradient::{GradientGeom, GradientKind, GradientPaint};
+        let start = craft_geom::Point::new(50.0, 20.0);
+        let placed = |kind: GradientKind, x: f64, y: f64, aspect: f64| {
+            let geom = GradientGeom { start, end: start + Vec2::new(x, y), aspect, focal: None };
+            GradientPaint { geom: Some(geom), ..GradientPaint::new(Gradient { kind, ..Gradient::default() }) }
+        };
+        let radial = |x: f64, y: f64, aspect: f64| placed(GradientKind::Radial, x, y, aspect);
+        let turned = 100.0 * Vec2::from_angle(0.7);
+        for (a, b, same, what) in [
+            (radial(100.0, 0.0, 1.0), radial(turned.x, turned.y, 1.0), true, "a circle"),
+            (radial(100.0, 0.0, 0.5), radial(-100.0, 0.0, 0.5), true, "the other side"),
+            (radial(100.0, 0.0, 0.5), radial(0.0, 50.0, 2.0), true, "the other axis"),
+            (radial(100.0, 0.0, 0.5), radial(0.0, 100.0, 0.5), false, "turned"),
+            (radial(100.0, 0.0, 0.5), radial(100.0, 0.0, 0.51), false, "wider"),
+            (radial(10000.0, 0.0, 0.9995), radial(0.0, 10000.0, 0.9988), false, "nearly circles, points apart"),
+            (radial(100.0, 0.0, 1.0), radial(100.5, 0.0, 1.0), false, "longer"),
+            (placed(GradientKind::Linear, 100.0, 0.0, 1.0), placed(GradientKind::Linear, -100.0, 0.0, 1.0), false, "a line back"),
+            (placed(GradientKind::Linear, 100.0, 0.0, 1.0), placed(GradientKind::Linear, 100.0, 0.005, 1.0), true, "a line rounded"),
+        ] {
+            assert_eq!((same_place(&a, &b), same_place(&b, &a)), (same, same), "{what}: {a:?} {b:?}");
+        }
+    }
 
     fn square(id: u64, fill: Paint) -> Arc<Node> {
         Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, Paint::None, 0.0)))

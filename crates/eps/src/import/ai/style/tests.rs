@@ -1536,10 +1536,27 @@ fn a_stroke_filter_paints_with_its_gradient() {
         assert_eq!(st.items.len(), 1 + under.len(), "{paint}");
         assert!(st.plain && !st.simple && !st.stacked, "{paint}: {st:?}");
     }
-    let solid = read(&format!("{ramp}\n{color}"), &[]);
-    assert!(!matches!(solid.items.as_slice(), [StyleItem::Stroke { paint: Paint::Gradient(_), .. }]), "{solid:?}");
-    let patterned = read(&format!("{ramp}\n{dots}"), &[]);
-    assert!(!matches!(patterned.items.as_slice(), [StyleItem::Stroke { paint: Paint::Gradient(_), .. }]), "{patterned:?}");
+    // A color or a pattern after the gradient, one without a name that is read included, is the paint.
+    let unnamed = "1 Bb\n2 0 0 30 1 1 0 0 1 0 0 1 Bg\n0 BB";
+    for gradient in [ramp, unnamed] {
+        let solid = read(&format!("{gradient}\n{color}"), &[]);
+        let [StyleItem::Stroke { paint: Paint::Solid { color: got, .. }, pattern: None, width, .. }] = solid.items.as_slice() else {
+            panic!("{gradient}: {solid:?}")
+        };
+        assert_eq!((*got, *width, solid.plain), (vectorcraft_color::Color::rgb(1.0, 0.0, 0.0), 2.0, true), "{gradient}");
+        let patterned = read(&format!("{gradient}\n{dots}"), &[]);
+        let [StyleItem::Stroke { paint: Paint::Pattern { pattern, .. }, pattern: Some(_), width, .. }] = patterned.items.as_slice() else {
+            panic!("{gradient}: {patterned:?}")
+        };
+        assert_eq!((pattern.as_str(), *width, patterned.plain), ("Dots", 2.0, true), "{gradient}");
+    }
+    // Without a paint after it, a gradient without a name isn't read. Neither is a stroke filter that
+    // has a gradient on its fill, or one whose last color isn't read, whatever paints come before it.
+    let on_fill = format!("Bb\n{}\n{color}", ramp.trim_start_matches("1 Bb\n"));
+    for paint in [unnamed.to_string(), on_fill, format!("{ramp}\nXA"), format!("{ramp}\n{color}\nXA"), format!("{dots}\nXA")] {
+        let st = read(&paint, &[]);
+        assert!(!st.plain, "{paint}: {st:?}");
+    }
 }
 
 /// A style as a writer checks it: the reader's appearance, with its gradients as the object's own,

@@ -37,6 +37,33 @@ pub(in crate::ai_editing) const WARPED_IMAGES: &str = "images with a Warp after 
 pub(in crate::ai_editing) const WARPED_PATHS: &str = "paths and compound paths with a Warp on the object or on a fill or stroke are written as their drawn look, without their Warp, in the editing data for other apps when the Warp is one an earlier version of VectorCraft made or moves a gradient, when they have patterns, a gradient on a stroke or more than one, a gradient that repeats, reflects, is a freeform or contour gradient or has no stops or more than 256, brushes, arrowheads, dashes aligned to corners, an effect other than a Warp on a fill or stroke, or shadows, glows, feathers, blurs or Distort & Transform effects on the object, when they define a knockout shape or are clipping paths, when they are in a graph, blend, envelope, repeat, intertwine object or compound shape, in the art of a symbol or pattern, in an opacity mask of a symbol's art or a pattern's tile that is written as a copy of its art, in art cut to a clipping object that isn't a path, or in a group or layer whose own fills, strokes or effects change its objects, when they have more than 32 Warps or draw unlike their drawn look, and past the first 256 envelopes, images with a Warp, paths with a Warp and objects of type with a Warp or 1,024 comparisons with artboards";
 pub(in crate::ai_editing) const STYLE_LINKS: &str = "links to graphic styles are left out of the editing data for other apps on type written as its outlines, images, symbol instances, knockout shapes and other objects that aren't written with their graphic style";
 
+/// Where a symbol's art is written ([`Writer::live_envelopes`]).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Place {
+    /// Whether the instances it is written for only move it.
+    moved: bool,
+    /// Whether it is in a symbol's definition.
+    in_symbol: bool,
+    /// How deep, as [`Writer::nest`].
+    nest: u32,
+}
+
+/// The envelopes counted for the art of each symbol in each place it is written.
+type PlacedEnvelopes = HashMap<(String, Place), usize>;
+
+/// `f` with the envelopes in `n` that may be written live, and with the symbol instances and the type
+/// in it, which may show more.
+fn envelopes(n: &Node, doc: &Document, f: &mut dyn FnMut(&Node)) {
+    match &n.kind {
+        NodeKind::Envelope { .. } if super::envelopes::recorded(n, doc) => f(n),
+        NodeKind::SymbolInstance { .. } | NodeKind::Text(_) => f(n),
+        NodeKind::Envelope { .. } => {}
+        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
+            if children.first().is_none_or(|c| super::clip_path(c).is_none()) => {}
+        _ => n.children().into_iter().flatten().for_each(|c| envelopes(c, doc, f)),
+    }
+}
+
 /// How many objects of `doc`'s layers, opacity masks, symbols and pattern tiles are linked to a
 /// graphic style.
 pub(in crate::ai_editing) fn style_links(doc: &Document) -> usize {
@@ -525,14 +552,35 @@ pub(in crate::ai_editing) struct Styles {
     next_anon: u64,
     /// How many objects were written with the graphic style they are linked to.
     pub(super) links_written: usize,
-    /// The styles that only hold type's paints, its colors' swatch links and its patterns
-    /// ([`Writer::type_paint_style`]): written only when the text document names them.
-    type_paints: HashSet<String>,
+    /// The object styles. Those that no object in [`Self::uses`] is written with hold only type's
+    /// paints, its colors' swatch links and its patterns ([`Writer::type_paint_style`]), or are those
+    /// of objects left out: they are written only when the text document names them.
+    own: HashSet<String>,
+    /// The objects written with a style, in the order written.
+    uses: Vec<StyleUse>,
     /// The style each frame of a thread written as type has, until the frame is written
     /// ([`Writer::plan_thread`]).
-    frames: HashMap<NodeId, String>,
+    frames: HashMap<NodeId, FrameStyle>,
     /// The style texts checked so far, as the reader parses them.
     pub(super) parsed: Parsed,
+}
+
+/// An object written with a style.
+struct StyleUse {
+    name: String,
+    /// It has a brush on its stroke and isn't linked to the style.
+    brushed: bool,
+    /// It is in a definition written, which stays when the art that first used it doesn't.
+    kept: bool,
+}
+
+/// The style of a frame of a thread, found before the frame is written.
+struct FrameStyle {
+    name: String,
+    /// The gradient definitions it uses first ([`Writer::hold_gradients`]).
+    gradients: Vec<usize>,
+    /// The warnings about what it holds.
+    warnings: Vec<String>,
 }
 
 /// The most style texts [`Parsed`] keeps parsed in one save.
@@ -587,8 +635,9 @@ impl Parsed {
 }
 
 impl Styles {
-    /// The name of an object style of `text`: a style with the same text already written, else a
-    /// new one named `Anon` and a number no other style has.
+    /// The name of an object style of `text`: a style with the same text already there, else a
+    /// new one named `Anon` and a number no other style has, unwritten until an object is written
+    /// with it.
     fn object_style(&mut self, text: String) -> String {
         if let Some(name) = self.by_text.get(&text) {
             return name.clone();
@@ -601,6 +650,7 @@ impl Styles {
             }
         };
         self.names.insert(name.clone());
+        self.own.insert(name.clone());
         self.by_text.insert(text.clone(), name.clone());
         self.known.push((name.clone(), text));
         name
@@ -616,9 +666,37 @@ impl Styles {
     pub(super) fn forget(&mut self, (known, next_anon): (usize, u64)) {
         for (name, text) in self.known.drain(known.min(self.known.len())..) {
             self.names.remove(&name);
+            self.own.remove(&name);
             self.by_text.remove(&text);
         }
         self.next_anon = next_anon;
+    }
+
+    /// How many objects are written with a style.
+    pub(super) fn used(&self) -> usize {
+        self.uses.len()
+    }
+
+    /// The objects written since there were `used` ([`Self::used`]) are in a definition written.
+    pub(super) fn keep_uses(&mut self, used: usize) {
+        self.uses.iter_mut().skip(used).for_each(|u| u.kept = true);
+    }
+
+    /// The objects written since there were `used` aren't written, except those in the definitions
+    /// written since.
+    pub(super) fn take_back_uses(&mut self, used: usize) {
+        let kept: Vec<StyleUse> = self.uses.drain(used.min(self.uses.len())..).filter(|u| u.kept).collect();
+        self.uses.extend(kept);
+    }
+
+    /// The objects written since there were `used` aren't written, nor are the definitions since.
+    pub(super) fn forget_uses(&mut self, used: usize) {
+        self.uses.truncate(used);
+    }
+
+    /// Is an object written with a brush on its stroke?
+    pub(super) fn brush_used(&self) -> bool {
+        self.uses.iter().any(|u| u.brushed)
     }
 }
 
@@ -790,9 +868,7 @@ impl Writer<'_> {
             }
             _ => false,
         };
-        let name = same.then(|| self.styles.object_style(text))?;
-        self.styles.type_paints.insert(name.clone());
-        Some(name)
+        same.then(|| self.styles.object_style(text))
     }
 
     /// A fill style holding a color, as an effect's entry `key` or a fill's own.
@@ -1512,20 +1588,11 @@ impl Writer<'_> {
     /// The comparisons of paths and type under a Warp for this file: with its artboards and the box of
     /// its art, or an EPS's page, beside its envelopes and images with a Warp, which the reader compares
     /// with them too. Envelopes in opacity masks, pattern tiles, art cut to a clipping object and other
-    /// envelopes' contents are not among them, nor are those the reader opens in another shape: they
-    /// are written as their art ([`super::ENVELOPES`]).
-    fn warped_type_save(&self) -> crate::import::WarpedTypeSave {
-        // The envelopes in `n` that may be written live, and the symbol instances in it.
-        fn envelopes(n: &Node, f: &mut dyn FnMut(&Node)) {
-            match &n.kind {
-                NodeKind::Envelope { .. } if super::envelopes::recorded(n) => f(n),
-                NodeKind::SymbolInstance { .. } => f(n),
-                NodeKind::Envelope { .. } => {}
-                NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
-                    if children.first().is_none_or(|c| super::clip_path(c).is_none()) => {}
-                _ => n.children().into_iter().flatten().for_each(|c| envelopes(c, f)),
-            }
-        }
+    /// envelopes' contents are not among them, nor are those the reader opens in another shape, those
+    /// of threaded type or type with text wrap options, or those of any type in a symbol's definition:
+    /// they are written as their art ([`super::ENVELOPES`]).
+    fn warped_type_save(&mut self) -> crate::import::WarpedTypeSave {
+        let limit = crate::import::ENVELOPE_CHECKS;
         let doc = self.doc;
         let symbols = doc.symbol_boxes();
         let drawn = || doc.layers.iter().filter(|l| l.visible).filter_map(|l| l.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b));
@@ -1533,24 +1600,18 @@ impl Writer<'_> {
         let reach = |n: &Node| craft_geom::union_opt(n.visual_bounds_with(&symbols), vectorcraft_render::effect_bounds(&symbols, n));
         let mut others: Vec<Option<Rect>> = self.styled.values().filter(|n| warped_image(n)).map(|n| reach(n)).collect();
         // Those of the symbols' art, and of its and the patterns' opacity masks, wherever they show.
-        let mut held: HashMap<&str, usize> = HashMap::new();
+        let mut held = HashMap::new();
         for s in &doc.symbols {
-            let mut count = 0;
-            envelopes(&s.art, &mut |n| count += usize::from(matches!(n.kind, NodeKind::Envelope { .. })));
-            held.insert(&s.name, count);
-            others.extend(std::iter::repeat_n(None, count));
+            let defined = self.symbol_envelopes(&s.name, Place { moved: true, in_symbol: true, nest: 1 }, &mut held);
+            others.extend(std::iter::repeat_n(None, defined.min(limit.saturating_sub(others.len()))));
         }
         for l in &doc.layers {
-            envelopes(l, &mut |n| match &n.kind {
-                // An instance written as its art writes the envelopes in it again.
-                NodeKind::SymbolInstance { symbol, xf } => {
-                    let count = held.get(symbol.as_str()).copied().unwrap_or(0);
-                    let room = crate::import::ENVELOPE_CHECKS.saturating_sub(others.len());
-                    if count > 0 && room > 0 && !(self.symbols_live && self.instance_holds(n, symbol, *xf)) {
-                        others.extend(std::iter::repeat_n(reach(n), count.min(room)));
-                    }
+            envelopes(l, doc, &mut |n| {
+                let count = self.live_envelopes(n, Place { moved: true, in_symbol: false, nest: 0 }, &mut held);
+                let room = limit.saturating_sub(others.len());
+                if count > 0 && room > 0 {
+                    others.extend(std::iter::repeat_n(reach(n), count.min(room)));
                 }
-                _ => others.push(reach(n)),
             });
         }
         // The art of a pattern written as its tiles or as one period of its tiling is copied without
@@ -1585,6 +1646,55 @@ impl Writer<'_> {
         crate::import::WarpedTypeSave::new(doc.artboards.iter().map(|a| a.rect).chain(art), &others, &warped)
     }
 
+    /// The envelopes that the art of symbol `name` may be written with live at `place`, up to the
+    /// reader's checks ([`crate::import::ENVELOPE_CHECKS`]); `held` keeps those worked out.
+    fn symbol_envelopes(&mut self, name: &str, place: Place, held: &mut PlacedEnvelopes) -> usize {
+        if place.nest >= super::MAX_NEST {
+            return 0;
+        }
+        let key = (name.to_string(), place);
+        if let Some(known) = held.get(&key) {
+            return *known;
+        }
+        let doc = self.doc;
+        let mut count = 0;
+        if let Some(sym) = doc.symbols.iter().find(|s| s.name == name) {
+            envelopes(&sym.art, doc, &mut |n| {
+                if count < crate::import::ENVELOPE_CHECKS {
+                    count += self.live_envelopes(n, place, held);
+                }
+            });
+        }
+        count = count.min(crate::import::ENVELOPE_CHECKS);
+        held.insert(key, count);
+        count
+    }
+
+    /// The envelopes that `n`, one of [`envelopes`], may be written with live at `place`: itself, but
+    /// for one of type in a symbol's definition, or those of the art of the symbols that an instance
+    /// written as its art ([`Self::keeps_definition`]) and type's inline graphics show.
+    fn live_envelopes(&mut self, n: &Node, place: Place, held: &mut PlacedEnvelopes) -> usize {
+        match &n.kind {
+            NodeKind::Envelope { .. } => usize::from(!(place.in_symbol && super::envelopes::of_type(n))),
+            NodeKind::SymbolInstance { symbol, xf } => {
+                let moved = place.moved && super::symbols::only_moves(*xf);
+                let count = self.symbol_envelopes(symbol, Place { moved, nest: place.nest + 1, ..place }, held);
+                // A definition with an envelope takes only instances that move it.
+                if count > 0 && moved && self.keeps_definition(n, symbol, *xf, place.in_symbol) { 0 } else { count }
+            }
+            NodeKind::Text(t) => {
+                let mut count = 0;
+                for i in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
+                    if count < crate::import::ENVELOPE_CHECKS {
+                        count += self.symbol_envelopes(&i.symbol, Place { moved: false, nest: place.nest + 1, ..place }, held);
+                    }
+                }
+                count
+            }
+            _ => 0,
+        }
+    }
+
     /// Writes object `n` (as baking left it; `orig` before baking) with an art style, when there is
     /// one that the reader reads as its appearance ([`Self::object_style`]). False, writing nothing,
     /// when there isn't. Type is written so on the layers only, outside symbols' art, opacity masks
@@ -1599,7 +1709,9 @@ impl Writer<'_> {
         let NodeKind::Text(t) = &orig.kind else {
             let warped = loses_warp(orig);
             let placed = !self.in_graph || self.hidden > 0;
-            let name = if placed && (!warped || self.path_reads(n, orig)) { self.object_style(n, orig) } else { None };
+            let reads = placed && (!warped || self.path_reads(n, orig));
+            let (mark, warned) = (self.gradient_mark(), self.warnings.len());
+            let name = if reads { self.object_style(n, orig) } else { None };
             let Some(name) = name else {
                 if warped {
                     self.warn(WARPED_PATHS);
@@ -1612,8 +1724,15 @@ impl Writer<'_> {
             if let Some(save) = self.warped_type.as_mut().filter(|_| check > 0) {
                 save.path_written();
             }
+            let told = self.warnings.len();
             if !self.styled_object(n, orig, &name, None) {
                 self.checks_left += check;
+                // Left out: its style's gradient definitions and warnings go too. The gradients of an
+                // image stay, as the definitions its mask's art wrote may use them.
+                if !matches!(orig.kind, NodeKind::Image(_)) {
+                    self.gradient_rollback(mark);
+                }
+                self.warnings.drain(warned.min(told)..told);
             }
             return true;
         };
@@ -1688,8 +1807,12 @@ impl Writer<'_> {
         if lost {
             self.warn(texts::TYPE_ATTRIBUTES);
         }
-        let Some(name) = self.styles.frames.remove(&orig.id) else { return false };
-        self.styled_object(n, orig, &name, Some(&StyledType { text: Cow::Borrowed(t), fitted: t.dynamic_text, story, frame }))
+        let Some(style) = self.styles.frames.remove(&orig.id) else { return false };
+        self.use_gradients(&style.gradients);
+        for warning in &style.warnings {
+            self.warn(warning);
+        }
+        self.styled_object(n, orig, &style.name, Some(&StyledType { text: Cow::Borrowed(t), fitted: t.dynamic_text, story, frame }))
     }
 
     /// The story and frame that `id`, a frame of `thread`, is written as, and whether the thread has
@@ -1708,7 +1831,8 @@ impl Writer<'_> {
 
     /// Write the story of `thread` for all its frames ([`texts::TextDoc::thread`]), when every
     /// frame with fills, strokes or effects of its own has an art style that the reader reads as its
-    /// appearance ([`Self::object_style`], kept in [`Styles::frames`]). As for type outside a thread
+    /// appearance ([`Self::object_style`], kept in [`Styles::frames`] with its gradient definitions
+    /// and warnings, which count only when the frame is written). As for type outside a thread
     /// ([`Self::styled_type`]), such a frame's text has no attributes that the text document leaves
     /// out. A frame in a graph gets no style: the graph may be written as a graph. False, with no
     /// story, style or definition of a gradient or pattern of a frame's own left behind, when the
@@ -1730,10 +1854,12 @@ impl Writer<'_> {
         for orig in thread.iter().filter_map(|id| own.get(id)) {
             #[cfg(test)]
             TYPE_STYLES_TRIED.set(TYPE_STYLES_TRIED.get() + 1);
+            let before = self.definitions_mark();
             if type_of(orig).is_some_and(|t| !self.texts.loses(t))
                 && let Some(name) = self.object_style(doc.node(orig.id).unwrap_or(orig), orig)
             {
-                styled.insert(orig.id, name);
+                let (gradients, warnings) = self.hold_gradients(&before);
+                styled.insert(orig.id, FrameStyle { name, gradients, warnings });
             }
         }
         // A frame without a style is written as baking left it.
@@ -1822,7 +1948,6 @@ impl Writer<'_> {
         let blend_role = copied.then(|| self.blend_role.clone());
         let clip = copied.then(|| self.clip.clone());
         let windowed = if copied { self.windowed.take() } else { None };
-        let live_brushes = self.brush_set.live_written;
         // Type's dictionary finds its own variables, text variables among them ([`Self::bound_type`]).
         let lent = typed.is_none().then(|| self.bound_variables(n, false, false));
         let linked = orig
@@ -1833,9 +1958,8 @@ impl Writer<'_> {
             .is_some_and(|(p, _)| p == name);
         if linked {
             self.styles.links_written += 1;
-        } else if brushed(orig) {
-            self.brush_set.live_written += 1;
         }
+        self.styles.uses.push(StyleUse { name: name.to_string(), brushed: !linked && brushed(orig), kept: false });
         // Its images are checked together after writing: none is left out alone.
         let images_fit = self.images_fit;
         self.images_fit |= matches!(orig.kind, NodeKind::Image(_));
@@ -1919,7 +2043,6 @@ impl Writer<'_> {
             self.give_back(charges, &lines);
             self.bound.truncate(bound_before);
             self.assets_back(assets);
-            self.brush_set.live_written = live_brushes;
             (self.state, self.gs, self.block_start, self.block_end) = (state, gs, block_start, block_end);
             (self.checks_left, self.windowed, self.clip) = (checks, windowed, clip.flatten());
             (self.placed, self.typed, self.wrap_moved, self.deform) = (placed, was_typed, wrap_moved, deform);
@@ -1966,12 +2089,14 @@ impl Writer<'_> {
 
     /// The art styles written, in a non-printing block: `%AI9_BeginArtStyles`, each style,
     /// `%AI9_EndArtStyles`.
-    /// A style that only holds a paint of type is written when the text document names it: type
-    /// whose story isn't written (written as its outlines instead) leaves none behind.
+    /// A style that no object is written with is written when the text document names it for a paint
+    /// of type: type whose story isn't written (written as its outlines instead) leaves none behind,
+    /// and neither does an object left out.
     pub(in crate::ai_editing) fn art_styles(&self, s: &mut String) {
         let named = self.texts.named_styles();
-        let written: Vec<&(String, String)> =
-            self.styles.known.iter().filter(|(name, _)| !self.styles.type_paints.contains(name) || named.contains(name.as_str())).collect();
+        let used: HashSet<&str> = self.styles.uses.iter().map(|u| u.name.as_str()).collect();
+        let is_written = |name: &str| !self.styles.own.contains(name) || used.contains(name) || named.contains(name);
+        let written: Vec<&(String, String)> = self.styles.known.iter().filter(|(name, _)| is_written(name)).collect();
         if written.is_empty() {
             return;
         }

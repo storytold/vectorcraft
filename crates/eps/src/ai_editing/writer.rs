@@ -184,6 +184,8 @@ struct Charges {
     /// definitions written.
     links: usize,
     kept_links: usize,
+    /// The objects written with a style ([`styles::Styles::used`]).
+    styled: usize,
     /// [`Writer::painted`], and the Repeaters written without their distortion with those of them in
     /// the definitions written.
     painted: usize,
@@ -639,6 +641,7 @@ impl<'a> Writer<'a> {
             left_out: self.left_out,
             links: self.styles.links_written,
             kept_links: self.definition_links,
+            styled: self.styles.used(),
             painted: self.painted,
             undistorted: self.undistorted,
             kept_undistorted: self.definition_undistorted,
@@ -656,12 +659,13 @@ impl<'a> Writer<'a> {
         self.definition_objects = c.kept_objects + (self.objects - c.objects);
         self.definition_symbol_nodes = c.kept_symbol_nodes + (self.symbol_nodes - c.symbol_nodes);
         self.definition_links = c.kept_links + (self.styles.links_written - c.links);
+        self.styles.keep_uses(c.styled);
         self.definition_undistorted = c.kept_undistorted + (self.undistorted - c.undistorted);
         self.painted = c.painted;
     }
 
     /// Art written since `c` as `lines` is not used: the objects and symbol art charged since, and
-    /// the objects counted as written with their graphic style, are given back, except those of the
+    /// the objects counted as written with a style, are given back, except those of the
     /// definitions written since, and the images `lines` marks
     /// are emptied (the others keep their indices) and no longer count in [`Self::payload_bytes`].
     /// An image whose whole copies are all among them is no longer written whole
@@ -672,6 +676,7 @@ impl<'a> Writer<'a> {
         self.objects = c.objects + (self.definition_objects - c.kept_objects);
         self.symbol_nodes = c.symbol_nodes + (self.definition_symbol_nodes - c.kept_symbol_nodes);
         self.styles.links_written = c.links + (self.definition_links - c.kept_links);
+        self.styles.take_back_uses(c.styled);
         self.undistorted = c.undistorted + (self.definition_undistorted - c.kept_undistorted);
         self.painted = c.painted;
         if self.undistorted == 0 {

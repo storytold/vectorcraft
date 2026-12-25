@@ -1999,11 +1999,11 @@ impl TextDoc {
     /// reader replaces with the type, a paragraph split between two frames must have the same
     /// attributes in both, and the story must have room for all its attributes, which it keeps
     /// ([`Self::keep_options`]).
-    pub(in crate::ai_editing) fn thread(
+    pub(in crate::ai_editing) fn thread<S>(
         &mut self,
         thread: &[NodeId],
         members: Option<Vec<&Node>>,
-        styled: &HashMap<NodeId, String>,
+        styled: &HashMap<NodeId, S>,
         canvas: Affine,
         writable: &dyn Fn(NodeId) -> bool,
         wraps_held: &HashSet<NodeId>,
