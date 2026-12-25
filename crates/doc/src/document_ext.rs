@@ -82,6 +82,14 @@ impl Document {
         self.saved_selections = kept.into();
     }
 
+    /// Make saved selections, assets and variable bindings forget the objects that reading a file
+    /// removed, by [`Document::limit_depth`] or [`Document::drop_beyond_canvas`].
+    pub fn forget_removed_objects(&mut self) {
+        self.tidy_saved_selections();
+        self.prune_assets();
+        self.prune_variable_bindings();
+    }
+
     /// Saved views as a file gives them, made safe to list and go to: at most [`SavedView::MAX`],
     /// each with a clean, unique name, a finite centre and a finite, positive zoom (a rotation
     /// that isn't finite becomes 0°).

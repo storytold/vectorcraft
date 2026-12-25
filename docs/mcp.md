@@ -2744,8 +2744,9 @@ with a warning. A font used from a document's own Fonts folder that can only be 
 warning when its file is outside the automation read roots. Type drawn in a font only the document carries (kept from an opened file and not installed) is
 written as outlines with a warning, since viewers can't find that font by name. With `embedFonts: true` it is
 written as type in an installed font is, with its font embedded, unless the font's license forbids embedding, the
-type uses color glyphs, or ligatures or combined characters of a font embedded as a subset, or `profile` is
-`tiny12`; the warning then names the reason. Type that is written as outlines anyway (vertical type, small caps,
+font can only be embedded whole and its file is outside the automation read roots, the type uses color glyphs, or ligatures or combined characters of a font embedded as a subset, or `profile` is
+`tiny12`; the warning then names the reason. Some right-to-left and mixed-direction type is written as outlines with
+`embedFonts: true` only (Character Direction, below, lists it). Type that is written as outlines anyway (vertical type, small caps,
 `outlineText`) gives no warning about the font. Type names its faces by numeric `font-weight` (600 for Semibold and for a Japanese face's W6, 300 for
 Light, `bold` for 700), embedded or not. When another face of the family fits the weight, slant and width as well or
 better (Skinny beside Bulky), `font-family` lists the face's legacy family name and its PostScript name before the
@@ -3533,7 +3534,7 @@ paints under its layers, which isn't art). `layers: false` gives one layer per p
 Preserve Editing (`preserveEditing`, on in the `VectorCraft Default` preset) embeds the native document in the PDF as
 an embedded file (`vectorcraft-editing.vectorcraft`; files named `drawcraft-editing.drawcraft` are read too) with a
 hash of the pages it was written with. `open_file` / `document.open` of such a PDF, `.ai` or `.ait` (no `pages` picked) restores the
-document exactly (`restored: true`); when another app changed the pages, or the data can't be read, the artwork is
+document exactly (`restored: true`), its type as type also with `textAs: "outlines"`; when another app changed the pages, or the data can't be read, the artwork is
 imported instead and the first warning says why. The native document, in an embedded file stream compressed with Flate, LZW or
 run-length and no decode parameters (as the PDF export writes it), may decode to more than the 256 MB that streams other than images are held to: up to the size the embedded file declares (or 256 MB, if more), at most 2 GB (1 GB on the web), and up
 to that most when it declares none (stored without compression, it is read whole); past that the artwork is
@@ -10472,10 +10473,10 @@ overprint such an image.
 ## Revolve (initial 3D effect)
 
 `effect.apply {effect: "threeD.revolve", params: {...}, ids?, item?}` applies a live Revolve to a path,
-compound path, type, clipping group, blend, symbol instance, or a group or layer of them. `effect.dialog` opens compact options with artboard rotation and light gizmos, `effect.setParams` edits it, and
+compound path, type, clipping group, blend, envelope, repeat, symbol instance, or a group or layer of them. `effect.dialog` opens compact options with artboard rotation and light gizmos, `effect.setParams` edits it, and
 `effect.expandAppearance` bakes it into shaded vector faces. Native saves keep the editable source;
 SVG/PDF exports bake the same faces the canvas draws. Only one Revolve is supported per profile.
-Type sweeps as its glyph outlines and stays type. On a group or layer, every visible member sweeps about one axis on the chosen edge of the members' bounds together, in its own paint, and the members stay editable. A clipping group sweeps its art inside the clipping path, a blend its keys and steps, and a symbol instance its symbol's art where the instance places it, alone or in a group ([three-d.md](three-d.md#clipping-groups-blends-and-symbol-instances)). An image, alone or in a group, is refused with "trace it first with Object › Image Trace › Make"; a group holding another object that can't be swept is refused, and so is type with no outlines or a group with no shape in it.
+Type sweeps as its glyph outlines and stays type. On a group or layer, every visible member sweeps about one axis on the chosen edge of the members' bounds together, in its own paint, and the members stay editable. A clipping group sweeps its art inside the clipping path, a blend its keys and steps, an envelope its bent art, a repeat its copies, and a symbol instance its symbol's art where the instance places it, alone or in a group ([three-d.md](three-d.md#clipping-groups-blends-and-symbol-instances)). An image, alone or in a group, is refused with "trace it first with Object › Image Trace › Make"; a group holding another object that can't be swept is refused, and so is type with no outlines or a group with no shape in it.
 A surface takes at most 16,384 profile points and 163,840 faces, the members of a group together, counted after any geometry effects before the Revolve. A straight segment takes one point, a curve takes at least four, and each contour takes one. Each curved segment takes 16 samples; on a surface over those limits every curve takes as many as fit, down to 4, and the call is refused below that with "reduce Segments or simplify the profile". The call is also refused with "reduce Segments or simplify the gradient" when the faces' copies of the paint would take more than 256 MiB, counted together for the members of a group and for the fills and strokes of one object that carry a Revolve. To find the holes, mesh export cuts each sampled piece of a closed contour where it crosses another closed contour, adding a profile point at each cut, and tests the middle of each part against the closed contours whose bounds share its cell of a grid over the profile. It refuses the profile as too complex when its contours overlap so much that the search would take more than 16,000,000 steps, where each path element tested, each contour looked at and each contour placed in a grid cell counts one.
 
 Parameters: `angle` (degrees, 0..360, default 360), `offset` (points, 0..100000, default 0),
@@ -10800,7 +10801,7 @@ played-back entry without it acts as `false`. Any value but true or false is an 
 the other 3D types to a path or compound path, live like Revolve (the source stays editable; SVG/PDF exports and
 `effect.expandAppearance` use the same shaded faces). An object takes one 3D effect, Revolve included. On a group or
 layer the 3D effect goes on the group itself: `effect.apply` and `effect.setParams` refuse one on its fill or stroke.
-Every 3D type, `threeD.classicExtrude` and `threeD.revolve` included, also applies to a clipping group, a blend or a
+Every 3D type, `threeD.classicExtrude` and `threeD.revolve` included, also applies to a clipping group, a blend, an envelope, a repeat or a
 symbol instance, alone or in a group, and builds from the art it shows, the same way for the canvas, exports and
 `assets.add3D` ([three-d.md](three-d.md#clipping-groups-blends-and-symbol-instances)); like a group, it takes the
 effect on the object itself, not on a fill or stroke. An image, alone or in a group, is refused with "trace it first
@@ -12677,6 +12678,17 @@ group they are in. These are VectorCraft's own rules.
 ```json
 {"name":"run_command","arguments":{"command":"object.pathfinder.options","params":{"precision":0.1,"removeUnpainted":true}}}
 ```
+
+`pathfinder.trim`, `pathfinder.merge` and `pathfinder.crop` draw the shapes of a group's or layer's members without
+their strokes, as the panel's operations leave them, and Merge joins the shapes that then have the same fills, opacity
+and blend mode. `pathfinder.crop` crops to the topmost shape of the front member. When that shape is from type, it crops
+to the whole type object, every run of its characters included, or to its stroked frame when it has no characters. When
+the front member is a group or a symbol instance, the shapes behind its topmost one are cropped with the rest of the
+art. The members keep their strokes for when the effect is hidden or removed. Strokes of the group, layer or compound
+shape itself still draw: over the result when they are above its Contents row in the Appearance panel, and below the
+result when they are under that row. After `pathfinder.outline` on the same object these three draw nothing,
+because only strokes paint the edges that Outline leaves. After `pathfinder.divide` the areas that it gave to a shape
+for strokes (the outlined strokes of stretched type, or a type object's own stroke) stay empty.
 
 Each Effect › Pathfinder effect (`pathfinder.add` … `pathfinder.softMix`, not Trap) keeps Pathfinder Options of its own
 in its params: `precision` (a number, 0.001–10 pt), `removeRedundantPoints` and `removeUnpainted` (true or false), which
@@ -16016,7 +16028,7 @@ Pathfinder effects, or with a fill or stroke of its own that has geometry effect
 effects, is measured by its evaluated art. A blend, envelope or repeat whose objects have geometry effects is
 measured by its evaluated art, with those objects measured after their effects, which run before the geometry effects of
 the blend, envelope or repeat itself. The own effects of a blend, envelope, repeat, intertwine or placed document
-in the contents of an envelope are not drawn or measured, except a blend's 3D effect when the envelope has Distort
+in the contents of an envelope are not drawn or measured, except the 3D effect of a blend, envelope or repeat when the envelope has Distort
 Appearance on. A 100 pt square without a stroke,
 with Offset Path 10, measures 120 pt, and type with Outline Object is measured by its glyph outlines.
 Extrude & Bevel, Revolve, Inflate and Rotate are measured by their projected vector art, including effects on
@@ -23399,10 +23411,25 @@ or RLE stood before it and a PDF after it: `leftToRight` keeps a date written wi
 order inside a right-to-left paragraph, and `rightToLeft` sets a Hebrew or Arabic word and the punctuation after it right
 to left inside a left-to-right paragraph. Characters keep their own strong direction inside an embedding: Latin letters
 set Right to Left still read left to right. `default` leaves the characters to the bidi algorithm. The paragraph's own
-direction is unchanged. SVG export writes type with a character drawn right to left, or with a run set Right to Left,
-as outlines; live SVG text writes `direction="ltr"` and `unicode-bidi="embed"` on each run set Left to Right. Character
-Direction is Default until set and is saved only when set, and character styles captured from type carry it. Each
-command is one undo step.
+direction is unchanged. Live SVG text writes `direction` (`ltr` or `rtl`) and `unicode-bidi="embed"` on each run with a
+direction, and `direction="rtl"` on the `<text>` of right-to-left type. SVG export writes bidirectional type as outlines,
+with a warning, when it is on a path, justified, holds a tab, an inline graphic, a list marker, a repeat mark drawn as the
+character it repeats, or Japanese letters or punctuation, has letter spacing or manual kerning on right-to-left characters,
+has Character Rotation, Tsume, Insert Aki or a run with `kerningBefore`, has different Horizontal and
+Vertical Scales, has a Desired word spacing, letter spacing or glyph scaling that is not the default, is kerned optically,
+advances by whole points (Fractional Widths off, System Layout), uses a Standard composer, has a line that wraps, or a run that ends, between two
+letters of a word in Arabic or another right-to-left script other than Hebrew, has a line that ends with a hyphen the
+layout adds, or has lines that no single base direction puts in order. With `embedFonts`, this type is outlined too when
+it uses a font that is left out of the SVG (its license forbids embedding, or it is a font of the document's own, from its
+Fonts folder or its file, that can only be embedded whole and whose file is outside the automation read roots), and when one of its lines with right-to-left characters or several style runs has characters that the font draws joined,
+combined, mirrored, as ligatures, with its own kerning or as marks placed on their letters, or has no glyph for, and the
+font is embedded without its layout features (a subset, or an instance of a variable font). A left-to-right line of one
+style run stays live, as left-to-right type does: a viewer draws it without the font's own kerning, so characters inside
+that line can move by the kerning. A static font embedded whole
+keeps the type live, and so does `tiny12`, which embeds no fonts. The export checks the type and the fonts it is laid out
+with, not the viewer: without `embedFonts`, a viewer that lacks a font draws the live text in another one. Area type opens
+again from the SVG as point type, a line for each of its lines. Character Direction is Default until set and is saved only
+when set, and character styles captured from type carry it. Each command is one undo step.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.setRangeStyle","params":{"id":12,"start":9,"end":19,"charDirection":"leftToRight"}}}

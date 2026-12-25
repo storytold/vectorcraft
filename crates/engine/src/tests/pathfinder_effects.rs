@@ -279,6 +279,25 @@ fn a_result_takes_the_name_of_the_member_the_effect_leaves() {
     }
 }
 
+/// Each piece that Merge leaves has the name of a member that shows in it, not that of another member
+/// with the same fill, which lies elsewhere or is hidden behind the art in front.
+#[test]
+fn a_piece_that_merge_leaves_has_the_name_of_a_member_that_shows_in_it() {
+    // The red bars are at 0 to 20 and 60 to 80; the blue bar covers the first one or lies between.
+    for (left, right, want) in [(30.0, 50.0, vec!["back", "between", "front"]), (0.0, 50.0, vec!["between", "front"])] {
+        let mut s = session();
+        let members = [bar(&mut s, 0.0, 20.0, red()), bar(&mut s, left, right, blue()), bar(&mut s, 60.0, 80.0, red())];
+        for (id, name) in members.iter().zip(["back", "between", "front"]) {
+            edit(&mut s, *id, |n| n.name = Some(name.into()));
+        }
+        let g = group(&mut s, &members, "pathfinder.merge");
+        let pieces = operated_leaves(&s.doc().unwrap().doc, &node(&s, g)).unwrap();
+        let mut names: Vec<&str> = pieces.iter().filter_map(|p| p.name.as_deref()).collect();
+        names.sort_unstable();
+        assert_eq!(names, want, "the blue bar from {left} to {right}: {pieces:?}");
+    }
+}
+
 /// A Shaper group with `original` as the original shape it keeps, drawing `face`.
 fn shaper_group(s: &mut Session, original: NodeId, face: NodeId) -> NodeId {
     select(s, &[original, face]);

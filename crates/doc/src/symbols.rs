@@ -29,9 +29,10 @@ const MAX_DEPTH: usize = 32;
 /// holding instances: past it, an estimate stands in ([`SymbolBoxes::effects_reach`]).
 const MAX_REACHES: usize = 4096;
 
-/// Whether an effect reach is Outline view's ([`SymbolBoxes::outline_reach`]), the name of the
-/// symbol it is measured for, and what the instance overrides in the art.
-type ReachKey = (bool, String, crate::symbol_overrides::ReachPaints);
+/// What an effect reach measures ([`SymbolBoxes::effects_reach`], [`SymbolBoxes::outline_reach`],
+/// [`SymbolBoxes::part_reach`]), the name of the symbol it is measured for, and what the instance
+/// overrides in the art.
+type ReachKey = (&'static str, String, crate::symbol_overrides::ReachPaints);
 
 /// Most transformed symbol measurements retained within one query.
 const MAX_MEASURED_PLACEMENTS: usize = 4096;
@@ -202,17 +203,17 @@ pub struct SymbolBoxes<'a> {
     /// The boxes [`Self::place_shown`] has measured, by the placement and what the paint overrides
     /// of the instances change.
     shown_placements: RefCell<HashMap<(PlacementMeasure, crate::symbol_overrides::PaintKey), Rect>>,
-    /// The effect reaches measured so far, by whether they are Outline view's
-    /// ([`Self::outline_reach`]) or not ([`Self::effects_reach`]), symbol name, the paints that the
-    /// instance overrides, and the bits of the linear part of the transform that places the art.
+    /// The effect reaches measured so far, by what they measure, symbol name and the paints that the
+    /// instance overrides ([`ReachKey`]), and the bits of the linear part of the transform that
+    /// places the art.
     reaches: RefCell<HashMap<(ReachKey, [u64; 4]), f64>>,
     /// How many of them are of symbols whose art holds instances.
     holders: Cell<usize>,
-    /// The farthest effect reach measured so far for each symbol and set of overridden paints, in
-    /// each mode.
+    /// The farthest effect reach measured so far for each symbol and set of overridden paints, of
+    /// each kind.
     farthest: RefCell<HashMap<ReachKey, f64>>,
     /// The effect reach of each symbol's art with no transform, for each set of overridden paints
-    /// and in each mode, measured past [`MAX_REACHES`] ([`Self::unplaced_reach`]).
+    /// and of each kind, measured past [`MAX_REACHES`] ([`Self::unplaced_reach`]).
     unplaced: RefCell<HashMap<ReachKey, f64>>,
     /// How many times [`Self::measure_art`] has run a measure on symbol art ([`Self::art_measured`]).
     runs: Cell<usize>,
@@ -1602,7 +1603,7 @@ impl<'a> SymbolBoxes<'a> {
         linear: [f64; 4],
         measure: &dyn Fn([f64; 4]) -> f64,
     ) -> f64 {
-        self.reach_in((false, name.to_string(), crate::symbol_overrides::ReachPaints::of(overrides, by_value)), linear, measure)
+        self.part_reach("effects", name, overrides, by_value, linear, measure)
     }
 
     /// [`Self::effects_reach`] for Outline view: how far the art of the symbol named `name` draws
@@ -1617,11 +1618,22 @@ impl<'a> SymbolBoxes<'a> {
         linear: [f64; 4],
         measure: &dyn Fn([f64; 4]) -> f64,
     ) -> f64 {
-        self.reach_in((true, name.to_string(), crate::symbol_overrides::ReachPaints::of(overrides, by_value)), linear, measure)
+        self.part_reach("outline", name, overrides, by_value, linear, measure)
     }
 
-    /// [`Self::effects_reach`] or [`Self::outline_reach`], as `key` says.
-    fn reach_in(&self, key: ReachKey, linear: [f64; 4], measure: &dyn Fn([f64; 4]) -> f64) -> f64 {
+    /// [`Self::effects_reach`] of the part of the effects in the symbol's art that `kind` names.
+    /// The reaches of each kind are kept apart and count toward the same [`MAX_REACHES`] limit,
+    /// past which the same estimate stands in.
+    pub fn part_reach(
+        &self,
+        kind: &'static str,
+        name: &str,
+        overrides: &[crate::SymbolOverride],
+        by_value: bool,
+        linear: [f64; 4],
+        measure: &dyn Fn([f64; 4]) -> f64,
+    ) -> f64 {
+        let key: ReachKey = (kind, name.to_string(), crate::symbol_overrides::ReachPaints::of(overrides, by_value));
         let placed = (key.clone(), linear.map(f64::to_bits));
         if let Some(r) = self.reaches.borrow().get(&placed) {
             return *r;
@@ -1643,8 +1655,8 @@ impl<'a> SymbolBoxes<'a> {
         r
     }
 
-    /// [`Self::effects_reach`] or [`Self::outline_reach`], as `key` says, with no transform,
-    /// measured once for each key, also past [`MAX_REACHES`].
+    /// [`Self::part_reach`] of `key` with no transform, measured once for each key, also past
+    /// [`MAX_REACHES`].
     fn unplaced_reach(&self, key: &ReachKey, measure: &dyn Fn([f64; 4]) -> f64) -> f64 {
         const IDENTITY: [f64; 4] = [1.0, 0.0, 0.0, 1.0];
         if let Some(r) = self.reaches.borrow().get(&(key.clone(), IDENTITY.map(f64::to_bits))) {
