@@ -224,7 +224,7 @@ of its texture instead, laid out as the graphics are ([Graphics](#graphics)). So
 a pattern: its texture is that paint as it lies on the art before the 3D effect, and each corner's coordinates are the
 point of the art it is made from ([3D assets in mcp.md](mcp.md#3d-assets)). The side of an Extrude & Bevel or a Revolve
 that shows graphics has one color under them instead of the gradient or pattern. On the canvas, a gradient that was not placed
-by hand is fitted to each face instead. The files do not write the parts. A
+by hand, nor turned, mirrored or unevenly scaled by a Transform effect before the 3D effect, is fitted to each face instead. The files do not write the parts. A
 mesh whose lists do not match, or that holds a value that is not a number, stops the export with an error before any
 file is written.
 

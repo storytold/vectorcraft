@@ -619,10 +619,12 @@ pub(crate) fn textures<'a>(
             let art = vectorcraft_render::effects::mesh_graphics_art(reads.reader(doc, on), NodeId(0), on)?;
             if art.is_some_and(|art| reaches(&art, &on.art, &part.mesh.triangles, &mut 0)) {
                 paint = None;
+                budget.averaged = true;
             } else {
                 g = None;
             }
         }
+        budget.averaged |= part.averaged;
         let frame = match (g, paint) {
             (Some(g), _) => texture_frame(g),
             (None, Some(p)) => paint_frame(p),
@@ -709,6 +711,9 @@ pub(crate) struct TextureBudget {
     pub painted: (u64, usize),
     /// A gradient or pattern went without a picture past the limits.
     pub plain: bool,
+    /// A gradient or pattern has no place on its solid, or lies under a side's graphics, and is one
+    /// color ([`SolidMesh::averaged`]).
+    pub averaged: bool,
     /// Graphics went without a picture on a part with a library surface, which shows its own maps.
     pub covered: bool,
     /// No gradient or pattern without graphics gets a picture.

@@ -788,7 +788,7 @@ pub fn transform_character_patterns(n: &mut Node, m: Affine) {
 
 /// Apply `m` to the pattern placement of each pattern paint of `items`, a stroke's plate source
 /// included.
-fn move_pattern_tiles<'a>(items: impl Iterator<Item = &'a mut AppearanceItem>, m: Affine) {
+pub fn move_pattern_tiles<'a>(items: impl Iterator<Item = &'a mut AppearanceItem>, m: Affine) {
     let transform = |p: &mut Paint| {
         if let Paint::Pattern { xf, .. } = p {
             *xf = m * *xf;
