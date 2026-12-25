@@ -15205,6 +15205,35 @@ fn undrawn_paint_in_the_art_of_a_brush_in_tints_and_shades_is_not_looked_for() {
     assert!(!styled(1, 1.0));
 }
 
+/// Objects compared with a drawn look leave out the paths that are one point and draw nothing, in
+/// their groups too, but not one with a cap that marks it or an effect that may draw a shape there,
+/// nor a clipping path, which hides what it clips.
+#[test]
+fn points_that_draw_nothing_are_left_out_of_what_is_compared() {
+    use vectorcraft_doc::{Appearance, Effect, NodeId};
+    let path = |to: f64, cap: LineCap| {
+        let line = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::ZERO, Point::new(to, 0.0)], true));
+        let mut n = Node::path(NodeId(1), line, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 5000.0));
+        n.appearance.stroke_mut().unwrap().cap = cap;
+        Arc::new(n)
+    };
+    let members = |clip: bool| {
+        let mut shaped = path(0.0, LineCap::Butt);
+        let shape = Effect { id: "convertToShape.rectangle".into(), params: Default::default(), visible: true };
+        Arc::make_mut(&mut shaped).appearance.effects.push(shape);
+        let mut inner = Node::group(NodeId(1), vec![path(0.0, LineCap::Butt), path(10.0, LineCap::Butt), path(0.0, LineCap::Round), shaped]);
+        if let NodeKind::Group { clip: clips, .. } = &mut inner.kind {
+            *clips = clip;
+        }
+        let mut n = Node::group(NodeId(1), vec![path(0.0, LineCap::Butt), Arc::new(inner)]);
+        brush::without_points(&mut n);
+        let children = n.children().unwrap();
+        (children.len(), children.last().and_then(|c| c.children()).map(|c| c.len()))
+    };
+    assert_eq!(members(false), (1, Some(3)));
+    assert_eq!(members(true), (1, Some(4)));
+}
+
 /// The colors a point draws with are those of the strokes that may mark it: not of a fill or a plain
 /// stroke with butt caps, but of one with other caps, an arrowhead or a brush. On a path with a
 /// length every fill and stroke draws.
@@ -15214,7 +15243,7 @@ fn a_point_draws_with_the_strokes_that_may_mark_it() {
     let shown = |item: AppearanceItem, to: (f64, f64)| {
         let line = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::ZERO, to.into()], false));
         let n = Node::path(NodeId(1), line, Appearance { items: vec![item], ..Appearance::default() });
-        brush::shown_paints(&n, brush::points_alone(&n)).count()
+        brush::shown_paints(&n, vectorcraft_brush::points_alone(&n)).count()
     };
     let paint = Paint::solid(Color::BLACK);
     let plain = StrokeLayer::new(paint.clone(), 1.0);
@@ -15474,6 +15503,36 @@ fn a_path_with_its_own_calligraphic_settings_opens_with_them_where_they_draw_its
     assert_eq!(checks, 0);
 }
 
+/// A brushed stroke with an opacity or a blend mode of its own keeps the drawn look, without a check,
+/// whether its brush settings are the brush's or its own. An opacity of 100 % in the Normal mode is
+/// none of its own.
+#[test]
+fn a_brushed_stroke_with_its_own_transparency_keeps_the_look_without_a_check() {
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let own = [(12.0, 2.0), (40.0, 10.0), (30.0, 180.0)];
+    let blended = |settings: [(f64, f64); 3], blend: &str| {
+        let style = brushed_style("Six D", 1.0, settings, [2, 5, 6], 0);
+        let brush = format!("/BasicFilter :\n({CALLIGRAPHIC})");
+        let chained = style.replacen(&brush, &format!("/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{brush}"), 1);
+        let end = "(Brush) ,\n; /Dict ;\n /Part ,\n";
+        let blend = format!(
+            "{end}/BasicFilter :\n(Blend Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
+             /BlendStyle : {blend} 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d0 XR\n/Def ;\n (BlendStyle) ,\n; /Dict ;\n /Part ,\n;\n /Part ,\n"
+        );
+        let blended = chained.replacen(end, &blend, 1);
+        assert!(chained != style && blended != chained);
+        blended
+    };
+    for (settings, options, own_checks) in [(own, serde_json::json!({"size": 12.0}), 1), (SIX_D_SETTINGS, serde_json::json!({}), 0)] {
+        let look = drawn_with(&def, "Six D", &options, None);
+        for (blend, live) in [("0 1", true), ("0 0.5", false), ("1 1", false)] {
+            let (n, checks) = brushed_as(&def, &blended(settings, blend), &look);
+            assert_eq!(matches!(n.kind, NodeKind::Path { .. }), live, "{options} {blend}: {n:#?}");
+            assert_eq!(checks, if live { own_checks } else { 0 }, "{options} {blend}");
+        }
+    }
+}
+
 /// A path that gives its Calligraphic brush settings no stroke has keeps the drawn look, without a
 /// check: an angle measured from the path, or a value outside the brush's range.
 #[test]
@@ -15521,6 +15580,32 @@ fn a_path_with_its_own_art_brush_settings_opens_with_them_where_they_draw_its_lo
         assert_eq!(checks, 1, "{why}");
         let (n, _) = brushed_as(&def, &style, &drawn_with(&def, "Ribbon", &serde_json::json!({}), None));
         assert!(matches!(n.kind, NodeKind::Group { .. }), "{why}: {n:#?}");
+    }
+    // A stroke with butt caps on a point of the art draws nothing, so the art still draws the look, at
+    // settings of the path's own and along a width of its own. One with round caps draws a dot.
+    let own = serde_json::json!({"width": 200.0});
+    let (_, wide) = ribbon_with(&[(1, "2"), (7, "2"), (8, "2")]);
+    let at = real_array("BSVariableWidthTValuesArray", &[0.0, 1.0]) + &real_array("BSCenteredWidthsArray", &[2.0, 0.5]);
+    let varied = art_style("Ribbon", 1.0, &STRETCHED, &varying(FROM_WIDTHS, WIDTHS_VERSION, &at));
+    let cases = [
+        ("its own width", wide, drawn_with(&def, "Ribbon", &own, None)),
+        ("a varying width", varied, drawn_with(&def, "Ribbon", &serde_json::json!({}), Some(&[(0.0, 2.0, 2.0), (1.0, 0.5, 0.5)]))),
+    ];
+    for (why, style, look) in &cases {
+        // Closed and in a very wide stroke too, which leaves the scale of the comparison as it is: it
+        // still tells the look the brush draws at its own settings apart.
+        for (state, paint, live) in [("0 J 1 w", "S", true), ("0 J 5000 w", "s", true), ("1 J 1 w", "S", false)] {
+            let end = "%AI8_EndBrushPattern\n";
+            let dotted = def.replacen(end, &format!("0 G\n{state}\n5 2 m\n5 2 L\n{paint}\n{end}"), 1);
+            let (n, checks) = brushed_as(&dotted, style, look);
+            assert_eq!(matches!(n.kind, NodeKind::Path { .. }), live, "{why}, {state}: {n:#?}");
+            assert_eq!(checks, usize::from(live), "{why}, {state}");
+            // With the point in the look as well.
+            let (n, _) = brushed_as(&dotted, style, &format!("{look}0 G\n{state}\n40 40 m\n40 40 L\n{paint}\n"));
+            assert_eq!(matches!(n.kind, NodeKind::Path { .. }), live, "{why}, {state}, in the look: {n:#?}");
+            let (n, _) = brushed_as(&dotted, style, &drawn_with(&def, "Ribbon", &serde_json::json!({}), None));
+            assert!(matches!(n.kind, NodeKind::Group { .. }), "{why}, {state}: {n:#?}");
+        }
     }
     // Guides elsewhere than the brush's are no setting of a stroke.
     let (_, style) = ribbon_with(&[(10, "1"), (11, "5"), (12, "10")]);

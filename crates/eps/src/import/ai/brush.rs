@@ -77,8 +77,9 @@ use std::sync::Arc;
 use kurbo::Affine;
 use serde_json::{Map, Value, json};
 use vectorcraft_brush::{ArtBrush, ArtScale, Bristle, Brush, BrushKind, Calligraphic, Colorization, PatternBrush, Scatter, Variation};
+use vectorcraft_brush::{marks_a_point, points_alone, strokes_draw};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, LineCap, Node, NodeId, NodeKind, Scaling, StrokeLayer};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Scaling, StrokeLayer};
 
 use super::lex::{Lexer, Tok};
 use super::obj::Names;
@@ -307,10 +308,10 @@ pub(super) enum PathBrush {
 pub(super) fn art_bends(art: &Node) -> bool {
     let mut bends = art.geometric_bounds().is_some_and(|b| b.width() > 1e-9);
     art.walk(&mut |n| {
-        let stroked = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if !s.paint.is_none() && (marks_a_point(s) || !points_alone(n)));
         bends &= paints_alone(n)
             && n.appearance.effects.is_empty()
-            && n.appearance.items.iter().all(|i| i.effects().is_empty() && !stroked(i))
+            && n.appearance.items.iter().all(|i| i.effects().is_empty())
+            && !strokes_draw(n)
             && vectorcraft_doc::swatches::node_paints(n).all(|p| matches!(p, Paint::Solid { .. } | Paint::None));
     });
     bends
@@ -415,22 +416,12 @@ pub(super) fn shown_paints(n: &Node, point: bool) -> impl Iterator<Item = &Paint
     n.appearance.items.iter().filter(|i| i.visible() && i.opacity() > 0.0).filter(draws).map(AppearanceItem::paint).filter(|p| !p.is_none())
 }
 
-/// May stroke `s` draw something on a path that is one point: a cap, an arrowhead or a brush's art?
-fn marks_a_point(s: &StrokeLayer) -> bool {
-    s.cap != LineCap::Butt || s.start_arrow.is_some() || s.end_arrow.is_some() || s.brush.is_some()
-}
-
 /// Does `n` have a stroke that draws with a brush, whose art may have colors other than the stroke's?
 pub(super) fn draws_brushed(n: &Node) -> bool {
     n.appearance
         .items
         .iter()
         .any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()) && i.visible() && i.opacity() > 0.0 && !i.paint().is_none())
-}
-
-/// Is `n` a path or a compound path with no length and no height, which fills nothing?
-pub(super) fn points_alone(n: &Node) -> bool {
-    !matches!(n.kind, NodeKind::Group { .. }) && n.geometric_bounds().is_none_or(|b| b.width().max(b.height()) <= 1e-9)
 }
 
 impl BrushArt {
@@ -706,7 +697,8 @@ pub(super) const MAX_PATH_WORK: usize = 1 << 17;
 
 /// Path or compound path `object` as it draws with `appearance`: a group of the pieces the brush of
 /// each brushed stroke draws, and a copy of the object for each other fill and stroke, in their
-/// order, without the object's opacity mask. `brush` gives a brush by its name, `sections` has the
+/// order, without the object's opacity mask. A brushed stroke draws opaque and in the Normal mode, as
+/// `read::ops`' `styled` reads none with an opacity, blend mode or effects of its own. `brush` gives a brush by its name, `sections` has the
 /// brushes' art and `art` is what [`note_art`] worked out about it. Each node in the group has an id
 /// of its own, from `first` on.
 ///
@@ -758,7 +750,10 @@ pub(super) fn as_drawn<'a>(
                 DraftKind::Calligraphic(..) => pieces.iter().fold(0usize, |sum, p| sum.saturating_add(art_weight(p))).clamp(work / 8, work),
                 _ => work,
             };
-            children.extend(pieces.into_iter().map(Arc::new));
+            children.extend(pieces.into_iter().map(|mut p| {
+                without_points(&mut p);
+                Arc::new(p)
+            }));
         } else {
             let mut copy = plain(object.clone());
             copy.appearance = Appearance { items: vec![item.clone()], ..Appearance::default() }.into();
@@ -771,6 +766,21 @@ pub(super) fn as_drawn<'a>(
     let mut group = Node::group(first, children);
     number(&mut group, &mut { first.0 });
     Some(group)
+}
+
+/// Remove from the groups in `n` the paths and compound paths that are one point and draw nothing
+/// there: not one under an effect, which may draw a shape. The visual bounds of a closed one count the
+/// width of its stroke, and a comparison is drawn over the bounds. A clipping group keeps its own
+/// members, the clipping path among them.
+pub(super) fn without_points(n: &mut Node) {
+    if let NodeKind::Group { children, clip } = &mut n.kind {
+        if !*clip {
+            children.retain(|c| !paints_alone(c) || !points_alone(c) || strokes_draw(c));
+        }
+        for c in children.iter_mut().filter(|c| matches!(c.kind, NodeKind::Group { .. })) {
+            without_points(Arc::make_mut(c));
+        }
+    }
 }
 
 /// Give `n` and the objects in it ids of their own, from `next` on.

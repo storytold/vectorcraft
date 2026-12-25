@@ -989,7 +989,13 @@ impl<'a> Reader<'a> {
                 let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images };
                 let mut spent = crate::import::ai::envelope::Spent::default();
                 let (hidden_ids, plain) = ((&self.hidden_ids, &self.kept_type), Appearance::default());
-                live.filter(|live| look_alike(live, &plain, look, None, hidden_ids, hidden, layer, &shared, &[], &mut spent)).map(|_| ap)
+                live.filter(|live| {
+                    // The brush's pieces are without them too.
+                    let mut look = look.clone();
+                    super::super::brush::without_points(&mut look);
+                    look_alike(live, &plain, &look, None, hidden_ids, hidden, layer, &shared, &[], &mut spent)
+                })
+                .map(|_| ap)
             }
             other => other,
         };
@@ -1340,11 +1346,10 @@ fn shaded_as_look(
     copies: Option<&HashSet<NodeId>>,
     left: &mut usize,
 ) -> bool {
-    use crate::import::ai::brush::{
-        PathBrush, drawn_paints, draws_brushed, paint_work, paints_alone, points_alone, shades, shown_paints, spend, walk_painted,
-    };
+    use crate::import::ai::brush::{PathBrush, drawn_paints, draws_brushed, paint_work, paints_alone, shades, shown_paints, spend, walk_painted};
     use crate::import::ai::style::StyleItem;
     use std::ops::ControlFlow;
+    use vectorcraft_brush::points_alone;
     fn solid(p: &Paint) -> Option<([f32; 3], Option<&str>)> {
         match p {
             Paint::Solid { color, swatch, .. } => Some((color.to_rgb(), swatch.as_deref())),

@@ -1342,14 +1342,14 @@ pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer,
 /// At least as many objects and points as [`art`] works out for `bp`, counted before any is made: each
 /// art segment takes steps by the length of its run, up to [`MAX_SUB`] for a chord, whatever anchors
 /// the pieces end up with. `None` when it is more than `most`, which ends the counting, and for art
-/// with a stroke, an opacity mask or an object other than a path, compound path or group, which can
-/// take more.
+/// with a stroke that may draw ([`crate::strokes_draw`]), an opacity mask or an object other than a
+/// path, compound path or group, which can take more.
 pub(crate) fn art_count(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, most: usize) -> Option<usize> {
     let mut counted = true;
     a.art.walk(&mut |n| {
         counted &= matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. })
             && n.extras().mask.is_none()
-            && !n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if !s.paint.is_none()));
+            && !crate::strokes_draw(n);
     });
     if !counted {
         return None;
@@ -1360,13 +1360,35 @@ pub(crate) fn art_count(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &Stroke
         let Some((along, cross)) = run_map(a, run, b.width(), cross, width) else { return ControlFlow::Continue(()) };
         count = count.saturating_add(objects);
         let steps = Steps::new(b, along, cross, profile_height(art, b, width.profile) / 2.0 * cross, width);
-        art.walk(&mut |n| {
-            let NodeKind::Path { path, .. } = &n.kind else { return };
+        let add = |path: &PathData, times: usize, count: &mut usize| {
             for sp in &path.subpaths {
-                if count > most {
+                if *count > most {
                     return;
                 }
-                count = count.saturating_add(dense_count(sp, steps.flat_tol, steps.max_du, &steps.breaks, most - count));
+                let dense = dense_count(sp, steps.flat_tol, steps.max_du, &steps.breaks, most - *count);
+                *count = count.saturating_add(dense.saturating_mul(times));
+            }
+        };
+        art.walk(&mut |n| {
+            if let NodeKind::Path { path, .. } = &n.kind {
+                add(path, 1, &mut count);
+            }
+            // At an uneven width, a stroke that draws nothing is still worked out: the object is split
+            // into a path for each fill and stroke ([`outline_profile_art`]), and each path is bent and
+            // read again for the width there ([`taper_rows`]), with the points of the stroke's profile.
+            if width.outlines.is_none() || n.appearance.painted_strokes().next().is_none() {
+                return;
+            }
+            let split = n.appearance.items.len();
+            let profiles = n.appearance.painted_strokes().fold(0usize, |sum, s| {
+                let own = s.profile.as_ref().map_or(0, |p| p.points.len());
+                sum.saturating_add(own.saturating_add(TAPER_STEPS))
+            });
+            count = count.saturating_add(split).saturating_add(profiles);
+            match &n.kind {
+                NodeKind::Path { path, .. } => add(path, 2 * split, &mut count),
+                NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).for_each(|p| add(p, 2 * split, &mut count)),
+                _ => {}
             }
         });
         if count > most { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }

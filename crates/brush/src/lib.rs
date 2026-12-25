@@ -25,7 +25,7 @@ use std::sync::Arc;
 use craft_geom::{BezPath, Rect};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, StrokeLayer};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer};
 
 pub use colorize::{art_colors, colorize, instance_art, stain, tint_node};
 pub use defaults::defaults;
@@ -1520,8 +1520,8 @@ pub fn stroke_pieces_within(doc: &Document, brush: &Brush, bp: &BezPath, stroke:
 /// At least as many objects and points as drawing `brush` along `bp` for `stroke` works out, counted
 /// before any of it is drawn, and at least as many anchors as it then has. `None` when it is more than
 /// `most`, past which nothing is counted, and for a brush this doesn't count: one other than a
-/// Calligraphic or an Art brush, or an Art brush whose art has strokes, opacity masks or objects other
-/// than paths, compound paths and groups.
+/// Calligraphic or an Art brush, or an Art brush whose art has strokes that may draw
+/// ([`strokes_draw`]), opacity masks or objects other than paths, compound paths and groups.
 pub fn draw_count(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, most: usize) -> Option<usize> {
     use kurbo::PathEl;
     let brush = with_stroke_settings(brush, stroke);
@@ -2035,6 +2035,23 @@ pub fn node_bezpath(n: &Node) -> Option<BezPath> {
         }
         _ => None,
     }
+}
+
+/// May stroke `s` draw something on a path that is one point: a cap, an arrowhead or a brush's art?
+pub fn marks_a_point(s: &StrokeLayer) -> bool {
+    s.cap != LineCap::Butt || s.start_arrow.is_some() || s.end_arrow.is_some() || s.brush.is_some()
+}
+
+/// Is `n` an object other than a group, such as a path or a compound path, with no length and no
+/// height, which fills nothing?
+pub fn points_alone(n: &Node) -> bool {
+    !matches!(n.kind, NodeKind::Group { .. }) && n.geometric_bounds().is_none_or(|b| b.width().max(b.height()) <= 1e-9)
+}
+
+/// May a stroke of `n` draw something: one with a paint, unless it is plain on a path that is one
+/// point ([`marks_a_point`], [`points_alone`])? A stroke that is hidden in `n` counts too.
+pub fn strokes_draw(n: &Node) -> bool {
+    n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if !s.paint.is_none() && (marks_a_point(s) || !points_alone(n))))
 }
 
 /// Does `n` have a stroke with a brush?

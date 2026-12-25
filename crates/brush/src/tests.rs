@@ -4585,7 +4585,28 @@ fn an_art_brush_stroke_is_counted_by_the_steps_it_takes() {
     let mut overlapping = art_brush(oval.clone(), ArtScale::Stretch);
     let BrushKind::Art(a) = &mut overlapping.kind else { panic!("art") };
     a.overlap = true;
-    let brushes = [art_brush(rect_art(10.0, 4.0), ArtScale::Stretch), art_brush(oval, ArtScale::BetweenGuides { start: 0.2, end: 0.7 }), overlapping];
+    // Beside a block, 40 subpaths that are the same point, filled and stroked with butt caps, as a path
+    // or as one of a compound path's: they draw nothing.
+    let point = |own: Option<vectorcraft_doc::WidthProfile>, subpaths: usize| {
+        let sub = craft_geom::SubPath::polyline(&[Point::new(3.0, 1.0), Point::new(3.0, 1.0)], false);
+        let path = craft_geom::PathData::new(vec![sub; subpaths]);
+        let black = || Paint::solid(Color::BLACK);
+        let mut n = Node::path(NodeId(0), path, Appearance::basic(black(), black(), 1.0));
+        n.appearance.stroke_mut().unwrap().profile = own;
+        n
+    };
+    let own = vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.3, 3.0, 1.0), (1.0, 0.5, 0.5)] };
+    let beside = |n: Node| art_brush(Node::group(NodeId(0), vec![Arc::new(rect_art(10.0, 4.0)), Arc::new(n)]), ArtScale::Stretch);
+    let mut compound = point(Some(own.clone()), 40);
+    compound.kind = NodeKind::Compound { children: vec![Arc::new(point(None, 40)), Arc::new(point(None, 1))], rule: Default::default() };
+    let brushes = [
+        art_brush(rect_art(10.0, 4.0), ArtScale::Stretch),
+        art_brush(oval, ArtScale::BetweenGuides { start: 0.2, end: 0.7 }),
+        overlapping,
+        beside(point(None, 40)),
+        beside(point(Some(own), 1)),
+        beside(compound),
+    ];
     for brush in &brushes {
         for bp in [&long, &curve, &corners] {
             for st in [&stroke(1.0), &uneven] {
@@ -4602,10 +4623,13 @@ fn an_art_brush_stroke_is_counted_by_the_steps_it_takes() {
     }
     // Each of the two long edges of the block takes all the steps a chord may.
     assert!(draw_count(&brushes[0], &long, &stroke(1.0), usize::MAX).is_some_and(|n| n > 8_000));
-    // A stroke in the art is outlined along the path, which isn't counted.
+    // A stroke in the art that draws is outlined along the path, which isn't counted.
     let mut lined = rect_art(10.0, 4.0);
     lined.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
     assert_eq!(draw_count(&art_brush(lined, ArtScale::Stretch), &long, &stroke(1.0), usize::MAX), None);
+    let mut dot = point(None, 1);
+    dot.appearance.stroke_mut().unwrap().cap = LineCap::Round;
+    assert_eq!(draw_count(&beside(dot), &long, &stroke(1.0), usize::MAX), None);
 }
 
 #[test]
