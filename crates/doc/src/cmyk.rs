@@ -201,7 +201,30 @@ fn jpeg_frames(parts: [&[u8]; 2], steps: &mut u64, fits: impl Fn(u16, u16) -> bo
     }
 }
 
-/// Most strips or tiles the first image of a TIFF may have: VectorCraft's own limit, 1/1024 of
+/// The image of a TIFF that the file is shown as ([`shown_page`]).
+pub(crate) struct ShownPage {
+    /// Its index among the pages [`craft_image_codecs::tiff_info`] lists: 0 for the first directory.
+    page: usize,
+    /// The offset of its directory.
+    pub(crate) ifd: usize,
+}
+
+/// The image TIFF or BigTIFF `bytes` are shown as, the one `craft_image_codecs` decodes: the first
+/// that is not a reduced copy or a mask of another, or the first directory's when there is none.
+/// Reads only the directories; `None` for other bytes and a first directory that can't be read.
+pub(crate) fn shown_page(bytes: &[u8]) -> Option<ShownPage> {
+    let info = craft_image_codecs::tiff_info(bytes).ok()?;
+    let page = info.default_page()?;
+    let ifd = usize::try_from(info.pages.get(page)?.ifd_offset).ok()?;
+    Some(ShownPage { page, ifd })
+}
+
+/// [`shown_page`] when it is not the first directory, the one a decoder opens.
+pub(crate) fn later_shown_page(bytes: &[u8]) -> Option<ShownPage> {
+    shown_page(bytes).filter(|p| p.page > 0)
+}
+
+/// Most strips or tiles an image of a TIFF may have: VectorCraft's own limit, 1/1024 of
 /// [`crate::MAX_RASTER_ALLOC`] (524,288 in the web app, 2,097,152 on the desktop). The decoder
 /// reads an offset and a byte count of 8 bytes each for every one into memory before anything else.
 pub const MAX_TIFF_CHUNKS: u64 = crate::MAX_RASTER_ALLOC / 1024;
@@ -214,7 +237,9 @@ pub const MAX_JPEG_TILE_PIXELS: u64 = 1 << 22;
 /// segment passed over or a strip offset read): VectorCraft's own limit.
 const MAX_JPEG_HEADER_STEPS: u64 = 1 << 24;
 
-/// The width and height of the first image of TIFF or BigTIFF `bytes` when it has more strips or
+/// The width and height of an image of TIFF or BigTIFF `bytes` that is too large for the decoder:
+/// their first image, which a decoder of the file opens, or the one they are shown as (the
+/// first that is not a reduced copy or a mask). An image is too large when it has more strips or
 /// tiles than the `tiff` decoder can count: strips per plane times planes past `u32::MAX`, or tiles
 /// per plane times planes past `usize::MAX`. A file that stores one plane per channel
 /// (PlanarConfiguration 2) has a plane for each channel; other files have one. The decoder
@@ -238,6 +263,11 @@ const MAX_JPEG_HEADER_STEPS: u64 = 1 << 24;
 /// the last entry of a field type the decoder knows, as the decoder does. `None` for other images
 /// and for bytes that aren't a TIFF.
 pub fn oversized_tiff(bytes: &[u8]) -> Option<(u32, u32)> {
+    oversized_directory(bytes, None).or_else(|| oversized_directory(bytes, Some(later_shown_page(bytes)?.ifd)))
+}
+
+/// [`oversized_tiff`] of the image whose directory is at `ifd`, or of the first image without one.
+fn oversized_directory(bytes: &[u8], ifd: Option<usize>) -> Option<(u32, u32)> {
     let le = bytes.starts_with(b"II");
     let head = bytes.get(..4)?;
     // A BigTIFF counts and points with 8 bytes where a TIFF uses 4, so its entries are 20 bytes.
@@ -272,7 +302,10 @@ pub fn oversized_tiff(bytes: &[u8]) -> Option<(u32, u32)> {
             _ => 0,
         }
     };
-    let ifd = usize::try_from(word(if big { 8 } else { 4 })?).ok()?;
+    let ifd = match ifd {
+        Some(ifd) => ifd,
+        None => usize::try_from(word(if big { 8 } else { 4 })?).ok()?,
+    };
     let entries = if big { u64_at(ifd)? } else { u64::from(u16_at(ifd)?) };
     let first = ifd.checked_add(if big { 8 } else { 2 })?;
     // (tag, field type, number of values, where the values are: in the entry when they fit in its
@@ -416,65 +449,108 @@ pub fn oversized_tiff(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-/// The decoder of TIFF `bytes`' first image; `None` for other bytes and [`oversized_tiff`] images.
-fn tiff_decoder(bytes: &[u8]) -> Option<tiff::decoder::Decoder<Cursor<&[u8]>>> {
+/// A decoder of the image a TIFF is shown as ([`shown_first`]).
+pub(crate) type ShownDecoder<'a> = tiff::decoder::Decoder<Patched<'a>>;
+
+/// The decoder of the image TIFF `bytes` are shown as ([`shown_page`]), so that everything read
+/// with it is about the image whose pixels show; `None` for other bytes and [`oversized_tiff`]
+/// images.
+fn tiff_decoder(bytes: &[u8]) -> Option<ShownDecoder<'_>> {
     if !is_tiff(bytes) || oversized_tiff(bytes).is_some() {
         return None;
     }
-    tiff::decoder::Decoder::new(Cursor::new(bytes)).ok()
+    tiff::decoder::Decoder::new(shown_first(bytes)?).ok()
 }
 
 /// The color type of TIFF `bytes` and its decoder; `None` for [`oversized_tiff`] images too.
-pub(crate) fn tiff(bytes: &[u8]) -> Option<(tiff::ColorType, tiff::decoder::Decoder<Cursor<&[u8]>>)> {
+pub(crate) fn tiff(bytes: &[u8]) -> Option<(tiff::ColorType, ShownDecoder<'_>)> {
     let mut d = tiff_decoder(bytes)?;
     Some((d.colortype().ok()?, d))
 }
 
-/// The Orientation tag of TIFF `bytes`' first image, of any unsigned type; `None` for other images
-/// and TIFFs without one. Reads only its header, for any color type.
+/// The Orientation tag of the image TIFF `bytes` are shown as, of any unsigned type; `None` for
+/// other images and TIFFs without one. Reads only its header, for any color type.
 pub fn tiff_orientation(bytes: &[u8]) -> Option<u16> {
     tiff_decoder(bytes)?.find_tag_unsigned::<u16>(tiff::tags::Tag::Orientation).ok().flatten()
 }
 
 /// The EXIF orientation of encoded image `bytes` when it turns or flips the pixels; `None` when
 /// it leaves them as stored, or the image has none. A TIFF the image decoder can't open (one with
-/// extra samples) has its Orientation tag read from its first image ([`tiff_orientation`]). Reads
-/// only the image's header and metadata; `None` for an [`oversized_tiff`], which no decoder opens.
+/// extra samples) has its Orientation tag read by [`tiff_orientation`]. Reads only the image's
+/// header and metadata; `None` for an [`oversized_tiff`], which no decoder opens.
 pub fn exif_orientation(bytes: &[u8]) -> Option<image::metadata::Orientation> {
     use image::ImageDecoder as _;
     use image::metadata::Orientation;
-    if oversized_tiff(bytes).is_some() {
-        return None;
-    }
-    let decoded = || image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?.orientation().ok();
+    let reader = image::ImageReader::new(shown_image(bytes)?);
+    let decoded = || reader.with_guessed_format().ok()?.into_decoder().ok()?.orientation().ok();
     let tagged = || tiff_orientation(bytes).and_then(|v| Orientation::from_exif(u8::try_from(v).ok()?));
     decoded().or_else(tagged).filter(|o| *o != Orientation::NoTransforms)
 }
 
 /// TIFF bytes as a reader sees them with some of them replaced: each patch is an offset and the
-/// bytes read there instead, at most four, in order of offset without overlaps. The file is not
-/// copied.
-struct Patched<'a> {
+/// bytes read there instead, one to four, in order of offset without overlaps. The file is not
+/// copied. Without patches, any file as it is.
+pub struct Patched<'a> {
     bytes: Cursor<&'a [u8]>,
-    patches: Vec<(usize, &'static [u8])>,
+    patches: Vec<(usize, Vec<u8>)>,
 }
 
-impl std::io::Read for Patched<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let start = usize::try_from(self.bytes.position()).unwrap_or(usize::MAX);
-        let read = std::io::Read::read(&mut self.bytes, buf)?;
-        let got = buf.get_mut(..read).unwrap_or_default();
-        let end = start.saturating_add(read);
+impl Patched<'_> {
+    /// The offset the next byte is read at.
+    fn at(&self) -> usize {
+        usize::try_from(self.bytes.position()).unwrap_or(usize::MAX)
+    }
+
+    /// Puts the patches in `got`, the bytes the file has from offset `start`.
+    fn patch(&self, start: usize, got: &mut [u8]) {
+        let end = start.saturating_add(got.len());
         // The patches are in order and apart, and each is at most four bytes long.
-        let first = self.patches.partition_point(|&(at, _)| at.saturating_add(4) <= start);
-        for &(at, with) in self.patches.get(first..).unwrap_or_default().iter().take_while(|&&(at, _)| at < end) {
+        let first = self.patches.partition_point(|(at, _)| at.saturating_add(4) <= start);
+        for (at, with) in self.patches.get(first..).unwrap_or_default().iter().take_while(|(at, _)| *at < end) {
             for (k, &b) in with.iter().enumerate() {
                 if let Some(slot) = at.checked_add(k).and_then(|i| i.checked_sub(start)).and_then(|i| got.get_mut(i)) {
                     *slot = b;
                 }
             }
         }
+    }
+}
+
+impl std::io::Read for Patched<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let start = self.at();
+        let read = std::io::Read::read(&mut self.bytes, buf)?;
+        self.patch(start, buf.get_mut(..read).unwrap_or_default());
         Ok(read)
+    }
+
+    /// Reserves the bytes that are left and no more, as a cursor does.
+    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> std::io::Result<usize> {
+        let (start, held) = (self.at(), buf.len());
+        let read = std::io::Read::read_to_end(&mut self.bytes, buf)?;
+        self.patch(start, buf.get_mut(held..).unwrap_or_default());
+        Ok(read)
+    }
+}
+
+impl std::io::BufRead for Patched<'_> {
+    /// The bytes up to the next patch, or those of the patch the next byte is in.
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        let start = self.at();
+        let rest = std::io::BufRead::fill_buf(&mut self.bytes)?;
+        let next = self.patches.iter().find(|(at, with)| at.saturating_add(with.len()) > start);
+        Ok(match next {
+            Some((at, with)) if *at <= start => {
+                let left = with.get(start - at..).unwrap_or_default();
+                left.get(..rest.len()).unwrap_or(left)
+            }
+            Some((at, _)) => rest.get(..at - start).unwrap_or(rest),
+            None => rest,
+        })
+    }
+
+    fn consume(&mut self, amount: usize) {
+        std::io::BufRead::consume(&mut self.bytes, amount);
     }
 }
 
@@ -484,12 +560,35 @@ impl std::io::Seek for Patched<'_> {
     }
 }
 
-/// TIFF `bytes` read with the PhotometricInterpretation (tag 262) of their first image set to 1
-/// (black is zero) in each of its entries that holds one SHORT or LONG value. The decoder gives
-/// every sample of a grayscale image's pixels, in the order the file stores them, where it gives a
-/// CMYK image's inks and at most the first extra sample, and doesn't read a white-is-zero image
-/// with extra samples. `None` for bytes that aren't a TIFF and when the first image has no such
-/// entry.
+/// TIFF `bytes` read with the image they are shown as ([`shown_page`]) as their first: the header's
+/// offset of the first directory replaced with that of the image's. A decoder opens that image
+/// without reading the ones before it, whose pixels it may not know how to read. `None` for a
+/// BigTIFF and bytes that aren't a TIFF.
+fn shown_first(bytes: &[u8]) -> Option<Patched<'_>> {
+    if !is_tiff(bytes) {
+        return None;
+    }
+    let ifd = u32::try_from(shown_page(bytes)?.ifd).ok()?;
+    let offset = if bytes.starts_with(b"II") { ifd.to_le_bytes() } else { ifd.to_be_bytes() };
+    Some(Patched { bytes: Cursor::new(bytes), patches: vec![(4, offset.to_vec())] })
+}
+
+/// Encoded image `bytes` for the image decoder, which opens only the first image of a TIFF: one
+/// shown as a later image than its first, after a reduced copy or a mask, is read with that image
+/// as its first. Other files are read as they are. Returns `None` for an [`oversized_tiff`].
+pub fn shown_image(bytes: &[u8]) -> Option<Patched<'_>> {
+    if oversized_tiff(bytes).is_some() {
+        return None;
+    }
+    Some(shown_first(bytes).unwrap_or(Patched { bytes: Cursor::new(bytes), patches: Vec::new() }))
+}
+
+/// TIFF `bytes` read as [`shown_first`] reads them, with the PhotometricInterpretation (tag 262)
+/// of the image they are shown as set to 1 (black is zero) in each of its entries that holds one SHORT or LONG
+/// value. The decoder gives every sample of a grayscale image's pixels, in the order the file
+/// stores them, where it gives a CMYK image's inks and at most the first extra sample, and doesn't
+/// read a white-is-zero image with extra samples. `None` for bytes that aren't a TIFF and when that
+/// image has no such entry.
 fn as_black_is_zero(bytes: &[u8]) -> Option<Patched<'_>> {
     let le = bytes.starts_with(b"II*\0");
     if !le && !bytes.starts_with(b"MM\0*") {
@@ -503,8 +602,9 @@ fn as_black_is_zero(bytes: &[u8]) -> Option<Patched<'_>> {
         let b: [u8; 4] = bytes.get(at..at.checked_add(4)?)?.try_into().ok()?;
         Some(if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
     };
-    let ifd = usize::try_from(u32_at(4)?).ok()?;
-    let mut patches = Vec::new();
+    let ifd = shown_page(bytes)?.ifd;
+    let mut patched = shown_first(bytes)?;
+    let header = patched.patches.len();
     for i in 0..usize::from(u16_at(ifd)?) {
         let e = ifd.checked_add(i.checked_mul(12)?.checked_add(2)?)?;
         let (Some(tag), Some(ty), Some(count)) = (u16_at(e), u16_at(e.checked_add(2)?), u32_at(e.checked_add(4)?)) else { break };
@@ -512,7 +612,7 @@ fn as_black_is_zero(bytes: &[u8]) -> Option<Patched<'_>> {
             continue;
         }
         // The value sits in the entry, in the file's byte order.
-        let one: &'static [u8] = match (ty, le) {
+        let one: &[u8] = match (ty, le) {
             (3, true) => &[1, 0],
             (3, false) => &[0, 1],
             (4, true) => &[1, 0, 0, 0],
@@ -521,14 +621,14 @@ fn as_black_is_zero(bytes: &[u8]) -> Option<Patched<'_>> {
         };
         let at = e.checked_add(8)?;
         bytes.get(at..at.checked_add(one.len())?)?;
-        patches.push((at, one));
+        patched.patches.push((at, one.to_vec()));
     }
-    (!patches.is_empty()).then(|| Patched { bytes: Cursor::new(bytes), patches })
+    (patched.patches.len() > header).then_some(patched)
 }
 
 /// The ExtraSamples values of the image `d` reads, one for each sample after its color, in order:
 /// 0 not alpha, 1 associated alpha, 2 unassociated alpha. Empty without the tag.
-fn extra_samples(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Vec<u16> {
+fn extra_samples(d: &mut ShownDecoder<'_>) -> Vec<u16> {
     d.find_tag_unsigned_vec::<u16>(tiff::tags::Tag::ExtraSamples).ok().flatten().unwrap_or_default()
 }
 
@@ -538,7 +638,7 @@ fn named_extra_alpha(extras: &[u16]) -> Option<(usize, bool)> {
 }
 
 /// Legacy files can have more samples than the decoder will recognize as a CMYK color type.
-fn has_legacy_cmyk_samples(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>, extras: &[u16]) -> bool {
+fn has_legacy_cmyk_samples(d: &mut ShownDecoder<'_>, extras: &[u16]) -> bool {
     d.find_tag_unsigned::<u16>(tiff::tags::Tag::SamplesPerPixel)
         .ok()
         .flatten()
@@ -632,7 +732,7 @@ fn planar<R: std::io::Read + std::io::Seek>(d: &mut tiff::decoder::Decoder<R>) -
 /// MiB of samples), and, before any decoding, files whose samples aren't unsigned integers (a
 /// SampleFormat other than 1) and ones whose samples with the row the decoder reads each strip or
 /// tile into ([`row_buffer`]) take more than [`crate::MAX_RASTER_ALLOC`].
-pub(crate) fn gray_samples(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>, n: usize) -> Option<Vec<u8>> {
+pub(crate) fn gray_samples(d: &mut ShownDecoder<'_>, n: usize) -> Option<Vec<u8>> {
     let row = row_buffer(d)?;
     if u64::try_from(n).ok()?.checked_add(row)? > crate::MAX_RASTER_ALLOC {
         return None;
@@ -791,7 +891,7 @@ const MAX_TIFF_ICC: u64 = 16 << 20;
 
 /// The ICC profile of TIFF tag 34675 (ICCProfile, of type UNDEFINED or BYTE) of the image `d`
 /// reads, as its bytes; `None` without one and for one over [`MAX_TIFF_ICC`] bytes.
-fn tiff_icc(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Option<Vec<u8>> {
+fn tiff_icc(d: &mut ShownDecoder<'_>) -> Option<Vec<u8>> {
     use tiff::tags::{Tag, Type, ValueBuffer};
     tiff_icc_len(d)?;
     let mut ifd = d.image_ifd();
@@ -800,7 +900,7 @@ fn tiff_icc(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Option<Vec<u8>> {
     Some(buf.as_bytes().to_vec())
 }
 
-/// JPEG strip or tile storage read from the first TIFF directory: the largest decoded chunk's
+/// JPEG strip or tile storage of the image TIFF `bytes` are shown as: the largest decoded chunk's
 /// bytes outside the decoder's limits, and its compressed bytes plus tables within the limits.
 /// The declared chunk length is clamped to the file's length. When any chunk's JPEG (its
 /// JPEGTables followed by the chunk) is progressive, or its first scan carries fewer components
@@ -909,17 +1009,17 @@ fn jpeg_coefficient_components(parts: [&[u8]; 2], steps: &mut u64) -> Option<Opt
     }
 }
 
-/// The largest declared strip or tile length of an uncompressed TIFF's first image, clamped to
-/// the file's length; zero for other compressions. Compression 1 and an absent tag are uncompressed.
-/// `tiff` checks this length against its intermediate limit even though it streams these bytes
-/// into its output without allocating a chunk buffer.
+/// The largest declared strip or tile length of the image TIFF `bytes` are shown as when it is
+/// uncompressed, clamped to the file's length; zero for other compressions. Compression 1 and an
+/// absent tag are uncompressed. `tiff` checks this length against its intermediate limit even
+/// though it streams these bytes into its output without allocating a chunk buffer.
 pub fn tiff_uncompressed_chunk_bytes(bytes: &[u8]) -> Option<u64> {
     let (compression, largest) = tiff_chunk_bytes(&mut tiff_decoder(bytes)?, bytes.len() as u64)?;
     Some(if compression == 1 { largest } else { 0 })
 }
 
-/// The first directory's compression and largest declared chunk length, at most `file_len`.
-fn tiff_chunk_bytes(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>, file_len: u64) -> Option<(u16, u64)> {
+/// The compression and largest declared chunk length, at most `file_len`, of the image `d` reads.
+fn tiff_chunk_bytes(d: &mut ShownDecoder<'_>, file_len: u64) -> Option<(u16, u64)> {
     use tiff::decoder::ChunkType;
     use tiff::tags::Tag;
     let compression = d.find_tag_unsigned::<u16>(Tag::Compression).ok()?.unwrap_or(1);
@@ -930,22 +1030,24 @@ fn tiff_chunk_bytes(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>, file_len: u64
     Some((compression, d.get_tag_u64_vec(tag).ok()?.into_iter().max()?.min(file_len)))
 }
 
-/// The ICC profile of TIFF `bytes`' first image (tag 34675), up to [`MAX_TIFF_ICC`] bytes whatever
-/// the size of the image; `None` for other images, TIFFs without one and a longer one.
+/// The ICC profile (tag 34675) of the image TIFF `bytes` are shown as, the first that is not a
+/// reduced copy or a mask, up to [`MAX_TIFF_ICC`] bytes whatever the size of the image; `None` for
+/// other images, TIFFs without one and a longer one.
 pub fn tiff_icc_profile(bytes: &[u8]) -> Option<Vec<u8>> {
     let (_, mut d) = tiff(bytes)?;
     tiff_icc(&mut d)
 }
 
-/// Whether the first TIFF image declares an ICC profile tag, even if its value cannot be read.
+/// Whether the image TIFF `bytes` are shown as declares an ICC profile tag, even if its value cannot
+/// be read.
 pub fn tiff_has_icc_tag(bytes: &[u8]) -> bool {
     let tag = if bytes.starts_with(b"II") { 34675u16.to_le_bytes() } else { 34675u16.to_be_bytes() };
     // The decoder drops entries with an unknown field type. Read the tag IDs directly.
-    first_tiff_entries(bytes).is_some_and(|(_, entries)| entries.iter().any(|entry| entry[..2] == tag))
+    shown_tiff_entries(bytes).is_some_and(|(_, entries)| entries.iter().any(|entry| entry[..2] == tag))
 }
 
 /// The byte length of a supported ICC tag, without reading its payload.
-fn tiff_icc_len(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Option<u64> {
+fn tiff_icc_len(d: &mut ShownDecoder<'_>) -> Option<u64> {
     use tiff::tags::{Tag, Type};
     let ifd = d.image_ifd();
     let entry = ifd.find_entry(Tag::IccProfile)?;
@@ -961,7 +1063,7 @@ pub fn tiff_icc_profile_len(bytes: &[u8]) -> Option<u64> {
 
 /// [`tiff_icc_profile_len`] when the profile's bytes lie within the file: held in the entry
 /// itself (four bytes or fewer), or at an offset where all of them can be read. The decoder uses
-/// the last ICCProfile entry of the first directory, so its offset is read from that entry.
+/// the last ICCProfile entry of the image's directory, so its offset is read from that entry.
 /// `None` for a profile that [`tiff_icc_profile_len`] does not give and for one that runs past
 /// the end of the file.
 pub fn tiff_icc_profile_stored_len(bytes: &[u8]) -> Option<u64> {
@@ -970,17 +1072,14 @@ pub fn tiff_icc_profile_stored_len(bytes: &[u8]) -> Option<u64> {
     (u64::try_from(at).ok()?.checked_add(len)? <= bytes.len() as u64).then_some(len)
 }
 
-/// The offset and raw entries of the first directory in a classic TIFF.
-fn first_tiff_entries(bytes: &[u8]) -> Option<(usize, &[[u8; 12]])> {
+/// The offset and raw entries of the directory of the image a classic TIFF is shown as
+/// ([`shown_page`]).
+fn shown_tiff_entries(bytes: &[u8]) -> Option<(usize, &[[u8; 12]])> {
     if !is_tiff(bytes) {
         return None;
     }
     let le = bytes.starts_with(b"II");
-    let offset = bytes.get(4..8)?.try_into().ok()?;
-    let ifd = usize::try_from(if le { u32::from_le_bytes(offset) } else { u32::from_be_bytes(offset) }).ok()?;
-    if ifd < 8 {
-        return None;
-    }
+    let ifd = shown_page(bytes)?.ifd;
     let first = ifd.checked_add(2)?;
     let count = bytes.get(ifd..first)?.try_into().ok()?;
     let count = usize::from(if le { u16::from_le_bytes(count) } else { u16::from_be_bytes(count) });
@@ -988,12 +1087,12 @@ fn first_tiff_entries(bytes: &[u8]) -> Option<(usize, &[[u8; 12]])> {
     Some((first, bytes.get(first..end)?.as_chunks::<12>().0))
 }
 
-/// The last entry of `tag` in the first directory of TIFF `bytes` whose field type the decoder
-/// knows, which is the entry the decoder keeps: its field type, its number of values, and where
-/// its values are (in the entry when they fit in its last four bytes, otherwise where those bytes
-/// point). `None` without one, and for bytes that aren't a TIFF (a BigTIFF included).
+/// The last entry of `tag` whose field type the decoder knows, in the directory of the image TIFF
+/// `bytes` are shown as, which is the entry the decoder keeps: its field type, its number of values,
+/// and where its values are (in the entry when they fit in its last four bytes, otherwise where
+/// those bytes point). `None` without one, and for bytes that aren't a TIFF (a BigTIFF included).
 fn last_entry(bytes: &[u8], tag: u16) -> Option<(u16, u64, usize)> {
-    let (first, entries) = first_tiff_entries(bytes)?;
+    let (first, entries) = shown_tiff_entries(bytes)?;
     let le = bytes.starts_with(b"II");
     let read_u16 = |b| if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) };
     let read_u32 = |b| if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) };
@@ -1156,7 +1255,7 @@ fn tiff_source(bytes: &[u8]) -> Option<Result<CmykSource, TooLarge>> {
     if !is_tiff(bytes) || oversized_tiff(bytes).is_some() || oversized_tiff_metadata(bytes) {
         return None;
     }
-    let mut header = tiff::decoder::Decoder::new(Cursor::new(bytes)).ok();
+    let mut header = tiff::decoder::Decoder::new(shown_first(bytes)?).ok();
     let photometric = header.as_mut().and_then(|header| header.find_tag_unsigned::<u16>(tiff::tags::Tag::PhotometricInterpretation).ok().flatten());
     // Keep the codec fallback for unfamiliar headers, but don't decompress known non-CMYK images.
     if photometric.is_some_and(|value| value != tiff::tags::PhotometricInterpretation::CMYK as u16) {
@@ -1171,10 +1270,11 @@ fn tiff_source(bytes: &[u8]) -> Option<Result<CmykSource, TooLarge>> {
     let limits =
         craft_image_codecs::Limits { max_pixels: MAX_CMYK_PIXELS, max_alloc: crate::MAX_RASTER_ALLOC, ..craft_image_codecs::Limits::default() };
     let opts = craft_image_codecs::DecodeOptions { limits, keep_orientation: true };
-    // Header and metadata readers use IFD0; keep samples on the same page.
+    // Header and metadata readers use the shown page; keep samples on the same page.
+    let page = shown_page(bytes)?.page;
     #[cfg(test)]
     CMYK_TIFF_PIXELS_STARTED.with(|count| count.set(count.get() + 1));
-    let mut img = match craft_image_codecs::decode_tiff_page(bytes, 0, &opts) {
+    let mut img = match craft_image_codecs::decode_tiff_page(bytes, page, &opts) {
         Ok(img) => img,
         Err(e) if refused_memory(&e) => return Some(Err(TooLarge)),
         Err(_) => return None,
@@ -1555,15 +1655,16 @@ fn legacy_tiff_samples(bytes: &[u8]) -> Option<Result<CmykSource, TooLarge>> {
 }
 
 /// CMYK TIFF `bytes` that no orientation turns ([`turned_cmyk`] stores the others) as Open and
-/// Place store them: as they are, or, when they store one plane per ink, which the image decoder
-/// doesn't read, their inks together in a CMYK TIFF with the resolution `ppi`, at the 8 or 16 bits
-/// the file has, carrying the file's CMYK ICC profile. `None` for other images, for CMYK TIFFs
+/// Place store them: as they are, or, when the image decoder doesn't read their inks, together in a
+/// CMYK TIFF with the resolution `ppi`, at the 8 or 16 bits the file has, carrying the file's CMYK
+/// ICC profile. The decoder doesn't read one plane per ink, or an image after a reduced copy or a
+/// mask: it opens the first image. `None` for other images, for CMYK TIFFs
 /// with an extra sample named as alpha and for ones whose inks [`ImageBlob::cmyk`] doesn't read.
 /// An error when there isn't enough memory for the inks or the stored bytes.
 pub fn stored_cmyk_tiff(bytes: &[u8], ppi: Option<(f64, f64)>) -> Result<Option<Vec<u8>>, TooLarge> {
     let Some(source) = tiff_source(bytes).transpose()? else { return Ok(None) };
     let Some((_, mut d)) = tiff(bytes) else { return Ok(None) };
-    if !planar(&mut d) {
+    if !planar(&mut d) && later_shown_page(bytes).is_none() {
         // Decoded only to check that they read: their memory is free for the copy.
         drop(source);
         return copied(bytes).map(Some);
@@ -2649,9 +2750,9 @@ mod tests {
     /// Patched bytes read the same whole, a byte at a time and after a seek into a patch.
     #[test]
     fn patched_bytes_read_with_their_patches() {
-        use std::io::{Read, Seek, SeekFrom};
+        use std::io::{BufRead, Read, Seek, SeekFrom};
         let bytes: Vec<u8> = (10..30).collect();
-        let patched = || Patched { bytes: Cursor::new(&bytes[..]), patches: vec![(4, &[1, 0]), (19, &[7, 7])] };
+        let patched = || Patched { bytes: Cursor::new(&bytes[..]), patches: vec![(4, vec![1, 0]), (19, vec![7, 7])] };
         let want = [10, 11, 12, 13, 1, 0, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 7];
         let mut whole = Vec::new();
         patched().read_to_end(&mut whole).unwrap();
@@ -2665,6 +2766,13 @@ mod tests {
             })
             .collect();
         assert_eq!(bytewise, want);
+        let (mut lent, mut slices) = (patched(), Vec::new());
+        while let Some(slice) = Some(lent.fill_buf().unwrap().to_vec()).filter(|slice| !slice.is_empty()) {
+            lent.consume(slice.len());
+            slices.push(slice);
+        }
+        assert_eq!(slices.concat(), want);
+        assert_eq!(slices.len(), 4, "the file and the patches in turn");
         let mut from = patched();
         from.seek(SeekFrom::Start(5)).unwrap();
         let mut b = [9; 3];
@@ -2851,13 +2959,162 @@ mod tests {
     #[test]
     fn tiff_icc_presence_only_reads_the_first_directory() {
         let mut header = b"MM\0*\0\0\0\x08\0\0\0\0\0\x0e".to_vec();
-        // An empty IFD0 points to IFD1, which has an ICC tag with an unknown field type.
+        // An empty IFD0 points to IFD1, which has no size either, so it is not the image shown. IFD1
+        // has an ICC tag with an unknown field type.
         let second = b"\0\x01\x87\x73\xff\xff\0\0\0\x01\0\0\0\0\0\0\0\0";
         header.extend_from_slice(second);
         assert!(!tiff_has_icc_tag(&header));
         header[7] = 14; // Make the ICC declaration part of IFD0.
         assert!(tiff_has_icc_tag(&header));
         assert!(!tiff_has_icc_tag(&header[..header.len() - 5]), "truncated entry");
+    }
+
+    /// The tags of a page [`add_page`] writes beside those of its pixels.
+    #[derive(Default)]
+    struct PageTags<'a> {
+        /// NewSubfileType: 0 a page, 1 a reduced copy, 4 a mask.
+        subfile: u32,
+        extra: &'a [u16],
+        orientation: Option<u16>,
+        ppi: Option<u32>,
+        icc: Option<&'a [u8]>,
+    }
+
+    /// Writes a one-row page of `C`'s pixels `data`.
+    fn add_page<C: tiff::encoder::colortype::ColorType>(
+        enc: &mut tiff::encoder::TiffEncoder<&mut Cursor<Vec<u8>>>,
+        tags: &PageTags,
+        data: &[C::Inner],
+    ) where
+        [C::Inner]: tiff::encoder::TiffValue,
+    {
+        use tiff::encoder::Rational;
+        use tiff::tags::{ResolutionUnit, Tag};
+        let mut img = enc.new_image::<C>(u32::try_from(data.len() / C::BITS_PER_SAMPLE.len()).unwrap(), 1).unwrap();
+        img.encoder().write_tag(Tag::NewSubfileType, tags.subfile).unwrap();
+        if !tags.extra.is_empty() {
+            img.encoder().write_tag(Tag::ExtraSamples, tags.extra).unwrap();
+        }
+        if let Some(orientation) = tags.orientation {
+            img.encoder().write_tag(Tag::Orientation, orientation).unwrap();
+        }
+        if let Some(n) = tags.ppi {
+            img.resolution(ResolutionUnit::Inch, Rational { n, d: 1 });
+        }
+        if let Some(icc) = tags.icc {
+            img.encoder().write_tag(Tag::IccProfile, icc).unwrap();
+        }
+        img.write_data(data).unwrap();
+    }
+
+    /// A TIFF of the pages `add` writes.
+    fn pages(add: impl FnOnce(&mut tiff::encoder::TiffEncoder<&mut Cursor<Vec<u8>>>)) -> Vec<u8> {
+        let mut file = Cursor::new(Vec::new());
+        add(&mut tiff::encoder::TiffEncoder::new(&mut file).unwrap());
+        file.into_inner()
+    }
+
+    /// A TIFF whose first directory is a reduced copy or a mask with extra samples reads as the full
+    /// image after it, with its extra samples; one whose first directory is a page reads as that
+    /// page.
+    #[test]
+    fn extra_samples_are_read_from_the_image_after_a_reduced_copy() {
+        let naive = |[c, m, y, k]: [f32; 4]| [(1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), (1.0 - y) * (1.0 - k)];
+        let full = [20, 20, 20, 255, 30, 30, 30, 64].to_vec();
+        for (subfile, want) in [(1, full.clone()), (4, full), (0, vec![10, 10, 10, 128])] {
+            let gray = pages(|enc| {
+                add_page::<GrayExtra8>(enc, &PageTags { subfile, extra: &[2], ..PageTags::default() }, &[10, 128]);
+                add_page::<GrayExtra8>(enc, &PageTags { extra: &[2], ..PageTags::default() }, &[20, 255, 30, 64]);
+            });
+            assert_eq!(extra_samples_tiff_rgba(&gray, naive).expect("reads").into_raw(), want, "NewSubfileType {subfile}");
+        }
+        // The alpha after another extra sample, read as gray with the directory's
+        // PhotometricInterpretation replaced.
+        let cmyk = pages(|enc| {
+            add_page::<Cmyk6x8>(enc, &PageTags { subfile: 1, extra: &[0, 2], ..PageTags::default() }, &[0, 200, 0, 0, 9, 7]);
+            add_page::<Cmyk6x8>(enc, &PageTags { extra: &[0, 2], ..PageTags::default() }, &[255, 0, 0, 0, 9, 128, 0, 0, 0, 255, 9, 64]);
+        });
+        assert_eq!(extra_samples_tiff_rgba(&cmyk, naive).expect("reads").into_raw(), [0, 255, 255, 128, 0, 0, 0, 64]);
+        let (inks, alpha) = extra_samples_tiff_inks(&cmyk).unwrap().expect("inks with alpha");
+        assert_eq!((inks.width, inks.data, alpha), (2, vec![255, 0, 0, 0, 0, 0, 0, 255], vec![128, 64]));
+    }
+
+    /// The inks, profile, orientation and resolution of a TIFF are those of the image its pixels
+    /// show, not those of a reduced copy with alpha before it.
+    #[test]
+    fn a_tiffs_inks_and_tags_are_read_from_the_image_after_a_reduced_copy() {
+        use tiff::encoder::colortype::{CMYK8, CMYKA8, RGB8};
+        let copy = PageTags { subfile: 1, extra: &[2], orientation: Some(3), ppi: Some(72), icc: Some(&[1; 5]) };
+        let full = PageTags { orientation: Some(6), ppi: Some(300), icc: Some(&[2; 9]), ..PageTags::default() };
+        let data = [255, 0, 7, 0, 0, 34, 0, 78];
+        let cmyk = pages(|enc| {
+            add_page::<CMYKA8>(enc, &copy, &[0, 200, 0, 0, 128]);
+            add_page::<CMYK8>(enc, &full, &data);
+        });
+        assert_eq!(crate::header_size(&cmyk), Some((2, 1)));
+        assert_eq!(tiff_icc_profile(&cmyk), Some(vec![2; 9]));
+        assert_eq!(tiff_icc_profile_stored_len(&cmyk), Some(9));
+        assert_eq!(tiff_orientation(&cmyk), Some(6));
+        assert_eq!(exif_orientation(&cmyk), Some(image::metadata::Orientation::Rotate90));
+        assert_eq!(crate::ppi::resolution(&cmyk), Some((300.0, 300.0)));
+        assert!(extra_samples_tiff_rgba(&cmyk, |_| [0.0; 3]).is_none(), "the image has no alpha");
+        let stored = stored_cmyk_tiff(&cmyk, Some((300.0, 300.0))).expect("its inks are kept");
+        assert_eq!(craft_image_codecs::tiff_info(&stored).unwrap().pages.len(), 1, "stored without the copy");
+        assert_eq!(ImageBlob::new("image/tiff", stored).cmyk(), Inks::new(2, 1, data.to_vec()));
+        let blob = ImageBlob::new("image/tiff", cmyk);
+        assert!(blob.is_cmyk());
+        assert_eq!(blob.pixel_size(), Some((2, 1)));
+        assert_eq!(blob.cmyk(), Inks::new(2, 1, data.to_vec()));
+        // An RGB image without tags of its own takes none of the copy's.
+        let rgb = pages(|enc| {
+            add_page::<CMYKA8>(enc, &copy, &[0, 200, 0, 0, 128]);
+            add_page::<RGB8>(enc, &PageTags::default(), &[1, 2, 3, 4, 5, 6]);
+        });
+        assert!(extra_samples_tiff_rgba(&rgb, |_| [0.0; 3]).is_none());
+        assert!(!tiff_has_icc_tag(&rgb));
+        assert_eq!((tiff_icc_profile(&rgb), exif_orientation(&rgb), crate::ppi::resolution(&rgb)), (None, None, None));
+        let blob = ImageBlob::new("image/tiff", rgb);
+        assert!(!blob.is_cmyk());
+        assert_eq!(blob.cmyk(), None);
+    }
+
+    /// A reduced copy whose colors the decoder doesn't know leaves the image after it readable, with
+    /// its profile.
+    #[test]
+    fn an_image_after_a_reduced_copy_of_unknown_colors_is_read() {
+        let mut file = pages(|enc| {
+            add_page::<GrayExtra8>(enc, &PageTags { subfile: 1, extra: &[2], ..PageTags::default() }, &[10, 128]);
+            add_page::<GrayExtra8>(enc, &PageTags { extra: &[2], icc: Some(&[2; 9]), ..PageTags::default() }, &[20, 255, 30, 64]);
+        });
+        // The copy's PhotometricInterpretation becomes one that no specification names.
+        let ifd = u32::from_le_bytes(file[4..8].try_into().unwrap()) as usize;
+        let entries = usize::from(u16::from_le_bytes([file[ifd], file[ifd + 1]]));
+        let entry = (0..entries).map(|i| ifd + 2 + 12 * i).find(|&e| file[e..e + 2] == 262u16.to_le_bytes()).unwrap();
+        file[entry + 8..entry + 10].copy_from_slice(&999u16.to_le_bytes());
+        assert!(tiff::decoder::Decoder::new(Cursor::new(&file[..])).is_err(), "the decoder can't open the copy");
+        let px = extra_samples_tiff_rgba(&file, |_| [0.0; 3]).expect("reads");
+        assert_eq!(px.into_raw(), [20, 20, 20, 255, 30, 30, 30, 64]);
+        assert_eq!(tiff_icc_profile(&file), Some(vec![2; 9]));
+    }
+
+    /// The image after a reduced copy is held to the decoder's limits before the decoder opens it.
+    #[test]
+    fn an_oversized_image_after_a_reduced_copy_is_refused() {
+        let mut file = pages(|enc| {
+            add_page::<GrayExtra8>(enc, &PageTags { subfile: 1, extra: &[2], ..PageTags::default() }, &[10, 128]);
+            add_page::<GrayExtra8>(enc, &PageTags { extra: &[2], ..PageTags::default() }, &[20, 255, 30, 64]);
+        });
+        assert_eq!(oversized_tiff(&file), None);
+        // ImageLength at its most, in strips of one row each.
+        let (first, entries) = shown_tiff_entries(&file).unwrap();
+        let at = |tag: u16| first + 12 * entries.iter().position(|e| e[..2] == tag.to_le_bytes()).unwrap() + 8;
+        let (height, rows) = (at(257), at(278));
+        file[height..height + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        file[rows..rows + 4].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(oversized_tiff(&file), Some((2, u32::MAX)));
+        assert!(tiff_decoder(&file).is_none());
+        assert!(shown_image(&file).is_none());
+        assert_eq!(ImageBlob::new("image/tiff", file).pixel_size(), None);
     }
 
     /// A JPEG of four components whose progressive frame header declares `w` × `h` pixels, with a

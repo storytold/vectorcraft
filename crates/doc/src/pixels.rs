@@ -528,7 +528,7 @@ impl ImageBlob {
     /// The width and height in pixels the image's file says it has; `None` for data that isn't an
     /// image the decoder reads. Reads only its header.
     pub fn pixel_size(&self) -> Option<(u32, u32)> {
-        image::ImageReader::new(Cursor::new(self.bytes.as_slice())).with_guessed_format().ok()?.into_dimensions().ok()
+        image::ImageReader::new(crate::cmyk::shown_image(&self.bytes)?).with_guessed_format().ok()?.into_dimensions().ok()
     }
 
     /// Whether the image's file is a PNG that stores palette indices (an indexed-color image).

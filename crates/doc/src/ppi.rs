@@ -16,14 +16,18 @@ pub fn reads(bytes: &[u8]) -> bool {
 }
 
 /// The resolution a PNG, JPEG, TIFF, WebP or BMP file declares as (horizontal, vertical) ppi, each
-/// from 1 to 100,000; `None` when it declares none (or only an aspect ratio), and for other files.
+/// from 1 to 100,000; `None` when it declares none (or only an aspect ratio), and for other files. A
+/// TIFF's is that of the image it is shown as, the first that is not a reduced copy or a mask.
 pub fn resolution(bytes: &[u8]) -> Option<(f64, f64)> {
     let r = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         png(bytes)
     } else if bytes.starts_with(&[0xff, 0xd8]) {
         jpeg(bytes)
     } else if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
-        tiff(bytes)
+        match crate::cmyk::later_shown_page(bytes) {
+            Some(shown) => directory(bytes, shown.ifd),
+            None => tiff(bytes),
+        }
     } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         webp(bytes)
     } else if bytes.starts_with(b"BM") {
@@ -123,10 +127,15 @@ fn jpeg(b: &[u8]) -> Option<(f64, f64)> {
 /// TIFF (or EXIF) IFD0 XResolution / YResolution / ResolutionUnit, as (horizontal, vertical) ppi
 /// in the stored pixels' axes, unchecked; `None` without an absolute unit.
 pub fn tiff(b: &[u8]) -> Option<(f64, f64)> {
+    let ifd = if b.starts_with(b"II") { le32(b, 4) } else { be32(b, 4) }?;
+    directory(b, ifd as usize)
+}
+
+/// [`tiff`] of the directory at `ifd`.
+fn directory(b: &[u8], ifd: usize) -> Option<(f64, f64)> {
     let le = b.starts_with(b"II");
     let u16_at = |at: usize| bytes(b, at).map(if le { u16::from_le_bytes } else { u16::from_be_bytes });
     let u32_at = |at: usize| bytes(b, at).map(if le { u32::from_le_bytes } else { u32::from_be_bytes });
-    let ifd = u32_at(4)? as usize;
     let (mut x, mut y, mut unit) = (None, None, 2);
     for i in 0..u16_at(ifd)? as usize {
         let e = ifd.checked_add(2 + i * 12)?;

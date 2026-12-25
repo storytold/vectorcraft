@@ -275,6 +275,29 @@ fn a_tiff_with_alpha_after_another_extra_sample_places_with_its_alpha() {
     }
 }
 
+/// A TIFF whose first directory is a reduced copy with alpha opens and places as the full image
+/// after it, at that image's resolution and the way its orientation turns it.
+#[test]
+fn a_tiff_after_a_reduced_copy_with_alpha_places_as_the_full_image() {
+    use tiff::encoder::{Rational, TiffEncoder, colortype};
+    use tiff::tags::{ResolutionUnit, Tag};
+    let mut out = std::io::Cursor::new(Vec::new());
+    let mut enc = TiffEncoder::new(&mut out).unwrap();
+    let mut copy = enc.new_image::<colortype::CMYKA8>(1, 1).unwrap();
+    copy.encoder().write_tag(Tag::NewSubfileType, 1u32).unwrap();
+    copy.encoder().write_tag(Tag::ExtraSamples, &[2u16][..]).unwrap();
+    copy.resolution(ResolutionUnit::Inch, Rational { n: 72, d: 1 });
+    copy.write_data(&[0, 200, 0, 0, 128]).unwrap();
+    let mut full = enc.new_image::<colortype::RGB8>(3, 1).unwrap();
+    full.encoder().write_tag(Tag::Orientation, 3u16).unwrap();
+    full.resolution(ResolutionUnit::Inch, Rational { n: 300, d: 1 });
+    full.write_data(&[255, 0, 0, 0, 255, 0, 0, 0, 255]).unwrap();
+    let img = raster_image(&out.into_inner()).unwrap();
+    assert_eq!((img.width, img.height, img.ppi), (3, 1, Some((300.0, 300.0))));
+    let rgba = image::load_from_memory(&img.blob.bytes).unwrap().to_rgba8().into_raw();
+    assert_eq!(rgba, [0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255], "opaque, turned by half");
+}
+
 /// A planar TIFF whose header claims more strips than the decoder can count (here 2^31 + 1 rows
 /// a strip each, times 5 planes) is refused as too large to draw, without a panic.
 #[test]
