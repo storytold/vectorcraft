@@ -959,6 +959,104 @@ fn a_copy_saved_meanwhile_keeps_the_waiting_package() {
     }
 }
 
+/// A Save As to a given path that finishes while the save before packaging compares the changed file or asks about it
+/// saves the document in its place: the package is made with the new file, the changed file stays as it is, and the
+/// question closes, so the next save starts.
+#[test]
+fn a_save_as_to_a_path_saves_for_the_waiting_package() {
+    for asking in [false, true] {
+        let dir = Folder::new(if asking { "saved-as-asking" } else { "saved-as-comparing" });
+        let mut app = saved(&dir);
+        let (doc, second, out) = (dir.path("card.vectorcraft"), dir.path("second.vectorcraft"), dir.path("out"));
+        let question = if asking {
+            package_over_a_changed_file(&mut app, &dir, &out);
+            question_id(&app)
+        } else {
+            std::fs::write(&doc, OTHER).unwrap();
+            app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+            package_dialog(&mut app, &out);
+            app.saves.hold_answers = true;
+            assert!(press_ok(&mut app), "OK closes the dialog");
+            None
+        };
+        app.run("file.saveAs", json!({"path": second})).unwrap();
+        background::wait_all(&mut app);
+        assert_eq!(std::fs::read(&doc).unwrap(), OTHER, "asking {asking}: the changed file stays as it is");
+        let packaged = std::path::Path::new(&out).join("card Folder/second.vectorcraft");
+        assert!(packaged.is_file(), "asking {asking}: {}", app.ui.status);
+        if let Some(id) = question {
+            assert!(app.dialogs().unwrap().with(|host| host.open_serial(id)).is_none(), "the question closes");
+        }
+        close_all(&app);
+        app.run("shape.rectangle", json!({"x": 20, "y": 0, "width": 10, "height": 10})).unwrap();
+        app.run("file.save", json!({})).unwrap();
+        crate::io::save::wait_for_checks(&mut app);
+        background::wait_all(&mut app);
+        assert!(!app.session.active().unwrap().is_dirty(), "asking {asking}: the next save is written: {}", app.ui.status);
+    }
+}
+
+/// Cancel on the question about the changed file ends the package also when a Save As to a given path is written before
+/// the app takes that answer.
+#[test]
+fn a_canceled_question_makes_no_package_after_a_save_as() {
+    let dir = Folder::new("canceled-save-as");
+    let mut app = saved(&dir);
+    let (second, out) = (dir.path("second.vectorcraft"), dir.path("out"));
+    package_over_a_changed_file(&mut app, &dir, &out);
+    let id = question_id(&app).expect("the changed-on-disk question is open");
+    crate::tests::picks::cancel_dialog(&mut app, id);
+    app.run("file.saveAs", json!({"path": second})).unwrap();
+    background::wait_all(&mut app);
+    assert!(std::path::Path::new(&second).is_file(), "the Save As is written: {}", app.ui.status);
+    assert!(!crate::io::save::followed(&app), "no package waits");
+    assert!(!std::path::Path::new(&out).join("card Folder").exists(), "no package: {}", app.ui.status);
+}
+
+/// A Save As to a given path that fails leaves the question about the changed file open: its Replace still writes the
+/// document and the package.
+#[test]
+fn a_failed_save_as_leaves_the_changed_file_question_open() {
+    let dir = Folder::new("failed-save-as");
+    let mut app = saved(&dir);
+    let (doc, second, out) = (dir.path("card.vectorcraft"), dir.path("missing/second.vectorcraft"), dir.path("out"));
+    package_over_a_changed_file(&mut app, &dir, &out);
+    let id = question_id(&app).expect("the changed-on-disk question is open");
+    let refused = app.run("file.saveAs", json!({"path": second}));
+    background::wait_all(&mut app);
+    assert!(!std::path::Path::new(&second).exists(), "the folder is missing: {refused:?}");
+    assert!(app.dialogs().unwrap().with(|host| host.open_serial(id)).is_some(), "the question stays: {}", app.ui.status);
+    crate::tests::picks::answer_dialog(&mut app, id, &[("choice", json!("proceed"))], true);
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::tests::picks::poll(&mut app, &ctx);
+    background::wait_all(&mut app);
+    assert_ne!(std::fs::read(&doc).unwrap(), OTHER, "Replace writes the document");
+    assert!(std::path::Path::new(&out).join("card Folder/card.vectorcraft").is_file(), "{}", app.ui.status);
+}
+
+/// The question about a changed file goes with its window's graphics context: the save ends without writing, no package
+/// waits for it, and the next save asks again.
+#[test]
+fn a_changed_file_question_lost_with_its_window_ends_the_save() {
+    let dir = Folder::new("lost-question");
+    let mut app = saved(&dir);
+    let (doc, out) = (dir.path("card.vectorcraft"), dir.path("out"));
+    package_over_a_changed_file(&mut app, &dir, &out);
+    // A window with a new graphics context has a new dialog host.
+    let ctx = crate::testing::ui_context();
+    app.ui_ctx = Some(ctx.clone());
+    crate::tests::picks::poll(&mut app, &ctx);
+    assert!(!crate::io::save::followed(&app), "no package waits");
+    assert_eq!(std::fs::read(&doc).unwrap(), OTHER, "nothing is written");
+    app.run("file.save", json!({})).unwrap();
+    crate::io::save::wait_for_checks(&mut app);
+    assert!(question_id(&app).is_some(), "the next save asks: {}", app.ui.status);
+    answer_changed_file(&mut app, Some("proceed"));
+    background::wait_all(&mut app);
+    assert_ne!(std::fs::read(&doc).unwrap(), OTHER, "Replace writes the document");
+    assert!(!std::path::Path::new(&out).join("card Folder").exists(), "no package");
+}
+
 /// OK with a name that can't name a folder is refused before the document changes: it is not saved and its SVG Source
 /// draft stays unapplied, also when an export of the document is still written.
 #[test]
@@ -1037,6 +1135,61 @@ fn a_package_leaves_an_open_save_panel_alone() {
     assert!(std::path::Path::new(&second).is_file(), "Save As goes on: {}", app.ui.status);
     assert_eq!(std::fs::read(&doc).unwrap(), before, "the package saved nothing");
     assert!(!std::path::Path::new(&out).join("card Folder").exists());
+}
+
+/// While an export of the document is written, an open save panel refuses the package at once, before the SVG Source
+/// draft is applied: nothing is queued.
+#[test]
+fn an_open_save_panel_refuses_a_package_before_the_draft_is_applied() {
+    let dir = Folder::new("open-panel-queued");
+    let gate = Gate::default();
+    let (mut app, files) = saved_with_worker(&dir, &gate);
+    let picker = crate::tests::picks::scripted(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    let svg = dir.path("first.svg");
+    app.run("path.create", json!({"d": "M10 10 L50 10"})).unwrap();
+    package_dialog(&mut app, &dir.path("out"));
+    app.run("file.saveAs", json!({})).unwrap();
+    crate::io::export(&mut app, Some("svg"), Some(svg.clone()), &json!({})).unwrap();
+    crate::panels::svg_source::stage_draft_for_test(&mut app, |source| source.replace("L50 10", "L70 10"));
+    let state = |app: &VectorcraftApp| app.session.active().map(|st| (st.uid, st.revision)).unwrap();
+    let asked = state(&app);
+    assert_eq!(reply(&mut app).unwrap_err(), crate::file_asks::busy());
+    assert_eq!(state(&app), asked, "the document is as it was");
+    assert!(app.ui.svg_source_editor.pending_for(asked.0), "the draft is not applied");
+    assert!(!app.background.queued_for(asked.0), "nothing is queued");
+    close_all(&app);
+    picker.cancel();
+    crate::tests::picks::poll(&mut app, &ctx);
+    gate.open();
+    background::wait_all(&mut app);
+    assert_eq!(written(&files), [svg], "only the export");
+}
+
+/// While a package waits for the document's save, a second one is refused before the SVG Source draft is applied. The
+/// first one is written.
+#[test]
+fn a_second_package_is_refused_before_the_draft_is_applied() {
+    let dir = Folder::new("second-draft");
+    let mut app = saved(&dir);
+    let out = dir.path("out");
+    let later = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(4_000_000_000);
+    std::fs::File::options().write(true).open(dir.path("card.vectorcraft")).unwrap().set_modified(later).unwrap();
+    app.run("path.create", json!({"d": "M10 10 L50 10"})).unwrap();
+    package_dialog(&mut app, &out);
+    app.saves.hold_answers = true;
+    assert!(press_ok(&mut app), "OK closes the dialog");
+    crate::panels::svg_source::stage_draft_for_test(&mut app, |source| source.replace("L50 10", "L70 10"));
+    let state = |app: &VectorcraftApp| app.session.active().map(|st| (st.uid, st.revision)).unwrap();
+    let asked = state(&app);
+    package_dialog(&mut app, &out);
+    assert_eq!(reply(&mut app).unwrap_err(), craft::dialogs::save::SAVE_IN_PROGRESS.english);
+    assert_eq!(state(&app), asked, "the document is as it was");
+    assert!(app.ui.svg_source_editor.pending_for(asked.0), "the draft is not applied");
+    close_all(&app);
+    crate::io::save::wait_for_checks(&mut app);
+    background::wait_all(&mut app);
+    assert!(std::path::Path::new(&out).join("card Folder/card.vectorcraft").is_file(), "{}", app.ui.status);
 }
 
 /// While the picked file is written from the queue, a Save a Copy panel that opens and is canceled does not end the

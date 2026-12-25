@@ -614,19 +614,29 @@ pub(crate) fn follow(
 ) -> Result<(), String> {
     let (scope, automated) = (ScopeHandle::capture(), app.automation_asked());
     let after_reply = automated && !app.file_asks.automated() && app.dialog_work.after_reply();
-    let stage = question(app, uid, reply).map(Stage::Asked).or_else(|| flow_asks(app, uid).then_some(Stage::Flow));
-    let Some(stage) = stage.filter(|_| !app.saves.follows.contains_key(&uid)) else {
-        #[cfg(not(target_arch = "wasm32"))]
-        let busy = SAVE_IN_PROGRESS.english;
-        #[cfg(target_arch = "wasm32")]
-        let busy = file_asks::busy();
-        return Err(busy.into());
-    };
+    let stage = stage_to_follow(app, uid, reply)?;
     let f = Box::new(move |app: &mut VectorcraftApp, r| {
         app.after_reply(after_reply, |app| file_asks::as_answered(app, scope, automated && !after_reply, |app| f(app, r)));
     });
     app.saves.follows.insert(uid, Follow { then: f, stage });
     Ok(())
+}
+
+/// Where document `uid`'s save, which replied `reply`, waits for an answer. An error when it waits for none, or
+/// something follows it already.
+fn stage_to_follow(app: &VectorcraftApp, uid: u64, reply: &Value) -> Result<Stage, String> {
+    let stage = question(app, uid, reply).map(Stage::Asked).or_else(|| flow_asks(app, uid).then_some(Stage::Flow));
+    #[cfg(not(target_arch = "wasm32"))]
+    let busy = SAVE_IN_PROGRESS.english;
+    #[cfg(target_arch = "wasm32")]
+    let busy = file_asks::busy();
+    stage.filter(|_| !app.saves.follows.contains_key(&uid)).ok_or_else(|| busy.into())
+}
+
+/// The error [`follow`] gives for the save of document `uid` that replied `reply`, for a caller that changes the
+/// document before it follows the save.
+pub(crate) fn may_follow(app: &VectorcraftApp, uid: u64, reply: &Value) -> Result<(), String> {
+    stage_to_follow(app, uid, reply).map(|_| ())
 }
 
 /// The question that the save of document `uid` which replied `reply` just left behind.
@@ -833,6 +843,7 @@ fn finish(
         }
     }
     let asks = matches!(out, Ok(v) if v.get("pending").is_some());
+    let wrote_file = written.is_some();
     if !retargets && flow_asks(app, uid) {
         // A copy leaves the document unsaved. A flow that still compares, asks or picks once the copy is written belongs
         // to another save, which goes on after it.
@@ -842,16 +853,33 @@ fn finish(
         return;
     }
     let follow = if retargets { take_follow(app, uid, Stage::Queue) } else { None };
-    if !asks {
+    // The changed-on-disk question of another save of the document. A save that wrote nothing leaves it open.
+    let question = app.saves.done.get(&uid).and_then(|d| d.question);
+    if !asks && (wrote_file || question.is_none()) {
         // A comparison still pending belongs to the save this one ends (a save with an explicit path
         // ran meanwhile): it is dropped and its flow freed, since its answer would ask about the file
-        // with no save left to apply the answer.
-        if app.saves.drop_check(uid)
+        // with no save left to apply the answer. A question already open closes for the same reason. What
+        // follows that save goes on, since the document is saved, unless the question got its Cancel before.
+        let mut ended = out.clone();
+        if let Some(id) = question
+            && let (Some(dialogs), Some(ctx)) = (app.dialogs(), app.ui_ctx.clone())
+        {
+            dialogs.with(|host| match host.take_by_id::<StandardPrompt>(id) {
+                Some(DialogResult::Ok(_)) => {}
+                Some(_) => ended = Err("cancelled".into()),
+                None => {
+                    host.cancel_by_id(&ctx, id);
+                    let _ = host.take_by_id::<StandardPrompt>(id);
+                }
+            });
+        }
+        let compared = app.saves.drop_check(uid);
+        if (compared || question.is_some())
             && let Some(flow) = app.saves.flows.get_mut(&uid)
         {
             let _ = flow.cancel(app.host.files());
         }
-        terminate(app, uid, out.clone());
+        terminate(app, uid, ended);
     }
     // A save that asks about files it would replace ends here: what follows it waits for that question's OK.
     if let Some(follow) = follow {
@@ -1093,16 +1121,21 @@ fn next_step(app: &mut VectorcraftApp, uid: u64) -> Option<SaveStep<SaveKey>> {
         return Some(over_own_copy(app, uid, check, step));
     }
     if let Some(id) = app.saves.done.get(&uid).and_then(|d| d.question) {
-        let answer = app.dialogs()?.with(|host| host.take_by_id::<StandardPrompt>(id))?;
+        let (answer, open) = app.dialogs()?.with(|host| (host.take_by_id::<StandardPrompt>(id), host.open_serial(id).is_some()));
+        if answer.is_none() && open {
+            return None;
+        }
         let asked_about = app.saves.done.get_mut(&uid).and_then(|done| {
             done.question = None;
             done.asked_about.take()
         });
         let flow = app.saves.flows.get_mut(&uid)?;
         return match answer {
-            DialogResult::Ok(a) if a.choice == PromptChoice::Proceed => Some(flow.replace()),
-            DialogResult::Ok(a) if a.choice == PromptChoice::Alternate => Some(flow.save_elsewhere(app.host.files())),
-            _ => {
+            Some(DialogResult::Ok(a)) if a.choice == PromptChoice::Proceed => Some(flow.replace()),
+            Some(DialogResult::Ok(a)) if a.choice == PromptChoice::Alternate => Some(flow.save_elsewhere(app.host.files())),
+            // The question went with a window's replaced graphics context: its save ends unanswered.
+            None => flow.cancel(app.host.files()),
+            Some(_) => {
                 let step = flow.cancel(app.host.files());
                 // The automatic saves leave this version of the file alone ([`crate::autosave::declined`]).
                 if let Some((path, stamp)) = asked_about {

@@ -145,8 +145,14 @@ pub(super) fn confirm(app: &mut VectorcraftApp, fields: &DialogFields) -> Result
     // A refused name leaves the document unsaved and its SVG Source draft unapplied.
     check_name(&params).map_err(|e| e.to_string()).inspect_err(|e| app.ui.status = e.clone())?;
     let job = PackageJob { document, params, label: format!("Packaging {}", text("name")), later: Rc::new(Cell::new(false)) };
+    let dirty = app.session.active().is_some_and(|st| st.is_dirty());
+    // An open save panel refuses the package before the SVG Source draft is applied. A queued package would start before
+    // the write of a file picked meanwhile, and its own save would find that one in progress.
+    if dirty && io::save::picks(app, document.0) {
+        return Err(file_asks::busy().into());
+    }
     // A modified document's save follows the jobs that read it. The package holds the document as it is now.
-    if app.session.active().is_some_and(|st| st.is_dirty()) && background::queues(app, Waits::Document) {
+    if dirty && background::queues(app, Waits::Document) {
         let task = prepare_ahead(app, &job)?;
         job.later.set(true);
         #[cfg(not(target_arch = "wasm32"))]
@@ -185,8 +191,8 @@ fn save_and_package(app: &mut VectorcraftApp, job: PackageJob, task: Option<Arc<
     // save compares the file, or asks a question first, the package follows the save that goes on.
     let mut saving = None;
     if app.session.active().is_some_and(|st| st.is_dirty()) {
-        // The save would give up an open save panel of the document, and the file picked there, or ask
-        // again what an earlier package's save still asks.
+        // The save would give up an open save panel of the document, and the file picked there, or ask again what an
+        // earlier package's save still asks. The panel may have opened while the package waited in the queue.
         if io::save::picks(app, document.0) || io::save::asked(app, document.0) {
             return Err(file_asks::busy().into());
         }
@@ -230,6 +236,8 @@ type Start = Box<dyn FnOnce(&mut VectorcraftApp, bool) -> Result<Value, String>>
 /// has written it. The package holds the artwork of `task`, or of the document as it is now: it can be edited
 /// meanwhile. A save that fails or is canceled leaves no package.
 fn package_after_save(app: &mut VectorcraftApp, job: PackageJob, task: Option<Arc<Mutex<PackageWork>>>, reply: &Value) -> Result<(), String> {
+    // While another package follows that save, this one is refused before the SVG Source draft is applied.
+    io::save::may_follow(app, job.document.0, reply)?;
     let task = match task {
         Some(task) => task,
         None => prepare_ahead(app, &job)?,
