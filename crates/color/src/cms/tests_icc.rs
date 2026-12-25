@@ -433,6 +433,54 @@ fn a_forward_only_rgb_profile_is_a_source_of_tagged_colors() {
     assert!(dest.tagged_to_rgb(&source, &[0.6, 0.3, 0.2]).is_some());
 }
 
+/// Black-point compensation takes the black of an RGB profile to the black of the document's, for one
+/// color and for a run of pixels. Without it, and with the absolute intent, that black stays a gray.
+#[test]
+fn a_raised_rgb_black_is_compensated_when_asked() {
+    let source = raised_black_rgb();
+    // Black and white, as a run converts them, and black as one color does.
+    let converted = |intent, bpc| {
+        let dest = Cms::new(&ColorSettings { rgb: DISPLAY_P3.into(), intent, bpc, ..ColorSettings::default() }).unwrap();
+        let mut run = [0.0; 6];
+        dest.tagged_to_rgb_pixels(&source, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0], &mut run).unwrap();
+        let [r, g, b, white @ ..] = run;
+        ([r, g, b], white, dest.tagged_to_rgb(&source, &[0.0; 3]).unwrap())
+    };
+    for intent in [Intent::Perceptual, Intent::RelativeColorimetric, Intent::Saturation] {
+        for bpc in [true, false] {
+            let (black, white, one) = converted(intent, bpc);
+            let as_asked = |v| if bpc { v < 0.02 } else { v > 0.3 };
+            for [r, g, b] in [black, one] {
+                assert!(as_asked(r) && as_asked(g) && as_asked(b), "{intent:?}, {bpc}: {r} {g} {b}");
+            }
+            let [r, g, b] = white;
+            assert!(r > 0.98 && g > 0.98 && b > 0.98, "{intent:?}, {bpc}: {white:?}");
+        }
+    }
+    let absolute = Intent::AbsoluteColorimetric;
+    assert_eq!(converted(absolute, true), converted(absolute, false));
+}
+
+#[test]
+fn a_run_of_tagged_pixels_converts_as_each_color_does() {
+    let source = IccProfile::from_bytes(None, &icc_bytes(WIDE_GAMUT_RGB).unwrap()).unwrap();
+    let colors = [[0.6, 0.3, 0.2], [0.0, 1.0, 0.0], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0], [0.12, 0.4, 0.9]];
+    for name in [SRGB, DISPLAY_P3] {
+        let dest = Cms::new(&ColorSettings { rgb: name.into(), ..ColorSettings::default() }).unwrap();
+        let mut out = [0.0; 15];
+        dest.tagged_to_rgb_pixels(&source, colors.as_flattened(), &mut out).unwrap();
+        for (color, got) in colors.iter().zip(out.as_chunks::<3>().0) {
+            let want = dest.tagged_to_rgb(&source, color).unwrap();
+            for (a, b) in want.iter().zip(got) {
+                assert!((a - b).abs() < 0.002, "{name} {color:?}: {got:?}, not {want:?}");
+            }
+        }
+        assert!(dest.tagged_to_rgb_pixels(&source, &[0.5; 4], &mut [0.0; 3]).is_none(), "part of a pixel");
+        assert!(dest.tagged_to_rgb_pixels(&source, &[0.5; 6], &mut [0.0; 3]).is_none(), "no room for the second pixel");
+        assert_eq!(dest.rgb_icc_bytes().unwrap(), icc_bytes(name).unwrap());
+    }
+}
+
 #[test]
 fn untagged_srgb_converts_with_the_destination_intent_as_tagged_srgb_does() {
     // Tables that differ by intent, read as Lab to RGB.

@@ -30,7 +30,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Swatch",
             ["Window", "Swatches"],
             None,
-            "{name? | names?: [swatch or colour group names] (a group goes with its swatches), unlink?: true (art using a deleted global swatch keeps its colour, unlinked; false keeps the stale link)} delete in one undo step → {deleted, unlinked: paints unlinked}",
+            "{name? | names?: [swatch or colour group names] (a group goes with its swatches), unlink?: true (art using a deleted global or gradient swatch keeps its colour or gradient, unlinked; false keeps the stale link)} delete in one undo step → {deleted, unlinked: paints unlinked}",
             has_doc,
             swatch_delete
         ),
@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Swatch Options",
             ["Window", "Swatches"],
             None,
-            "{name, newName?, color? (e.g. {l, a, b} for a Lab colour; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill; the swatch's own color and a color given with mode keep their model; `paint` may hold its own, which goes before this one), mode?: \"gray\"|\"rgb\"|\"hsb\"|\"lab\"|\"cmyk\"|\"web\" (convert the colour), global?, spot? (spot colours are always global), paint?: paint.setFill params ({color}, {gradient} or {swatch}) or {pattern: name} replacing the swatch's colour (instead of `color`: `paint` next to color, colors, swatch, tint, gradient, pattern or none is an error, as in swatch.new); gradient or pattern with one of the same kind (stored as swatch.new stores it: a gradient keeps its aspect with or without start/end and holds no swatch link; a stop may give sourceStop, a zero-based index into the original ramp, to preserve the display color of an exact copied mixed-ink stop; a pattern is untransformed)} edit a swatch in any colour group, as one undo step (none when nothing changes). Fills, strokes, text, gradient stops and tint swatches linked to a global swatch take its new colour (at their own tint) and name; turning Global off unlinks them (they keep their colour). A new name must be unused by other image plates and active links. Renaming an embedded image plate also requires a non-process name and pixels owned by the embedded image. Placing the source TIFF again uses its original plate names. A fold line role the swatch carries (addon.packaging.roles) stays with it under its new name, and moves to a new swatch name when Global is turned off. Colour, mode and spot apply to solid colours only; a tint swatch only takes a new name (edit its base) → {name, relinked: paints changed}",
+            "{name, newName?, color? (e.g. {l, a, b} for a Lab colour; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill; the swatch's own color and a color given with mode keep their model; `paint` may hold its own, which goes before this one), mode?: \"gray\"|\"rgb\"|\"hsb\"|\"lab\"|\"cmyk\"|\"web\" (convert the colour), global?, spot? (spot colours are always global), paint?: paint.setFill params ({color}, {gradient} or {swatch}) or {pattern: name} replacing the swatch's colour (instead of `color`: `paint` next to color, colors, swatch, tint, gradient, pattern or none is an error, as in swatch.new); gradient or pattern with one of the same kind (stored as swatch.new stores it: a gradient keeps its aspect with or without start/end and holds no swatch link; a stop may give sourceStop, a zero-based index into the original ramp, to preserve the display color of an exact copied mixed-ink stop; a pattern is untransformed), anyKind?: bool (with `paint`, and without mode, global and spot: the paint may be of another kind than the swatch's. A gradient or pattern, which a swatch in a color group refuses, and `{swatch, tint?}` of another global or spot color, which makes a tint swatch linked to it also at 100%, replace the swatch's paint, and so does any paint given to a tint swatch; the swatch is then neither global nor spot, and art linked to it keeps its color or gradient, unlinked)} edit a swatch in any colour group, as one undo step (none when nothing changes). Fills, strokes, text, gradient stops and tint swatches linked to a global swatch take its new colour (at their own tint) and name; turning Global off unlinks them (they keep their colour). Paints given a gradient swatch's gradient follow its new name and keep their gradient. A new name must be unused by other image plates and active links. Renaming an embedded image plate also requires a non-process name and pixels owned by the embedded image. Placing the source TIFF again uses its original plate names. A fold line role the swatch carries (addon.packaging.roles) stays with it under its new name, and moves to a new swatch name when Global is turned off. Colour, mode and spot apply to solid colours only; without `anyKind`, a tint swatch only takes a new name (edit its base) → {name, relinked: paints changed}",
             has_doc,
             swatch_edit
         ),
@@ -383,6 +383,8 @@ fn swatch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let by_name = swatches_by_name(d);
     // Global swatches going away (named ones and those in named groups): their links are dropped.
     let mut global: HashSet<String> = HashSet::new();
+    // Gradient swatches going away: the paints given their gradient drop the name.
+    let mut ramps: HashSet<String> = HashSet::new();
     for n in &names {
         let swatches: Vec<&Swatch> = match d.swatch_groups.iter().find(|g| g.name == *n) {
             Some(g) => g.swatches.iter().collect(),
@@ -392,20 +394,29 @@ fn swatch_delete(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(C, format!("`{n}` can't be deleted")));
         }
         global.extend(swatches.iter().filter(|w| w.global).map(|w| w.name.clone()));
+        ramps.extend(swatches.iter().filter(|w| matches!(w.paint, Paint::Gradient(_))).map(|w| w.name.clone()));
     }
     if !bool_or(p, "unlink", true) {
         global.clear();
+        ramps.clear();
     }
+    let ramp = |n: &str| ramps.contains(n);
     let colorized_ok = super::paint::check_colorized(d).is_ok();
     let unlinked = s.edit("Delete Swatch", |d, _| {
         let named: HashSet<&str> = names.iter().map(String::as_str).collect();
         d.swatch_groups.retain(|g| !named.contains(g.name.as_str()));
         take_swatches(d, &names, |_| true);
-        let unlinked = map_swatch_links(d, &mut |_, link, _| unlink(&global, link));
+        let mut unlinked = map_swatch_links(d, &mut |_, link, _| unlink(&global, link));
+        if !ramps.is_empty() {
+            unlinked += relink_ramps(d, &ramp, None);
+        }
         super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(C, e))?;
         Ok(unlinked)
     })?;
     unlink_default_paints(s, &global)?;
+    if !ramps.is_empty() {
+        map_default_paints_by(s, &mut |p| relink_ramp(p, &ramp, None))?;
+    }
     Ok(json!({"deleted": names, "unlinked": unlinked}))
 }
 
@@ -793,7 +804,7 @@ pub(super) fn map_default_paints(s: &mut Session, f: &mut LinkFn) -> Result<()> 
 }
 
 /// [`map_default_paints`] with `f` applied to each whole paint; `f` returns true when it changed it.
-fn map_default_paints_by(s: &mut Session, f: &mut dyn FnMut(&mut Paint) -> bool) -> Result<()> {
+pub(super) fn map_default_paints_by(s: &mut Session, f: &mut dyn FnMut(&mut Paint) -> bool) -> Result<()> {
     if s.in_interaction() && s.batch_stash.is_none() {
         return Ok(());
     }
@@ -858,6 +869,26 @@ pub(super) fn map_swatch_links(d: &mut Document, f: &mut LinkFn) -> usize {
             *c = Colorization::HueShift { key };
         }
         in_brush
+    })
+}
+
+/// Give the gradient paint `p` the gradient swatch link `to` when it is linked to one that `from`
+/// takes; true when it did.
+pub(super) fn relink_ramp(p: &mut Paint, from: &dyn Fn(&str) -> bool, to: Option<&str>) -> bool {
+    let Paint::Gradient(g) = p else { return false };
+    let named = g.swatch.as_deref().is_some_and(from);
+    if named {
+        g.swatch = to.map(str::to_string);
+    }
+    named
+}
+
+/// [`relink_ramp`] on every paint of the document and of the brushes in its library. Returns the
+/// number of changed paints.
+pub(super) fn relink_ramps(d: &mut Document, from: &dyn Fn(&str) -> bool, to: Option<&str>) -> usize {
+    map_all_paints(d, &mut |p| {
+        let mut p = matches!(p, Paint::Gradient(g) if g.swatch.as_deref().is_some_and(from)).then(|| p.clone())?;
+        relink_ramp(&mut p, from, to).then_some(p)
     })
 }
 
@@ -1132,6 +1163,28 @@ fn preserve_mixed_stop_colors(doc: &Document, new: &mut Gradient, old: &Gradient
     }
 }
 
+/// The paint `swatch.edit {paint, anyKind: true}` puts in the swatch `sw` in place of its own: a
+/// gradient or pattern for a swatch of another kind, a color linked to another global or spot
+/// swatch, or any paint for a tint swatch. `None` when `paint` is of the swatch's own kind.
+fn other_kind(s: &Session, p: &Value, sw: &Swatch, cmd: &str) -> Result<Option<Paint>> {
+    let Some(source) = p.get("paint").filter(|v| !v.is_null()) else { return Ok(None) };
+    let paint = swatch_paint(s, p, source, cmd)?
+        .filter(|paint| !paint.is_none())
+        .ok_or_else(|| bad(cmd, "`paint` must give a color, swatch, gradient or pattern"))?;
+    match (&paint, &sw.paint) {
+        (Paint::Solid { swatch: Some(base), .. }, _) if *base == sw.name => Err(bad(cmd, format!("`{}` can't be a tint of itself", sw.name))),
+        (Paint::Solid { swatch: Some(_), .. }, _) => Ok(Some(paint)),
+        (Paint::Solid { .. }, Paint::Solid { swatch: None, .. })
+        | (Paint::Gradient(_), Paint::Gradient(_))
+        | (Paint::Pattern { .. }, Paint::Pattern { .. }) => Ok(None),
+        (Paint::Solid { .. }, _) => Ok(Some(paint)),
+        _ if s.doc()?.doc.swatch_group_of(&sw.name).is_some() => {
+            Err(bad(cmd, format!("`{}` is in a color group, which holds solid colors only", sw.name)))
+        }
+        _ => Ok(Some(stored_paint(paint, source))),
+    }
+}
+
 fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "swatch.edit";
     let name = optional_swatch_text(p, "name", C)?.ok_or_else(|| bad(C, "missing `name`"))?.to_string();
@@ -1142,11 +1195,16 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     check_switches(p, &["spot", "global"], C)?;
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
+    let any_kind = switch_or(p, "anyKind", false, C)?;
+    if any_kind && (!given("paint") || ["mode", "global", "spot"].iter().any(|k| given(k))) {
+        return Err(bad(C, "`anyKind` goes with `paint`, and without mode, global and spot"));
+    }
     let solid = sw.paint.color();
     if solid.is_none() && (given("color") || given("mode") || bool_or(p, "spot", false)) {
         return Err(bad(C, "colour, mode and spot apply to solid-colour swatches only"));
     }
     if let Some((base, _)) = sw.tint_of()
+        && !any_kind
         && ["color", "mode", "paint", "global", "spot"].iter().any(|k| given(k))
     {
         return Err(bad(C, format!("`{name}` is a tint of `{base}`: edit `{base}` (a tint swatch only takes a new name)")));
@@ -1159,8 +1217,9 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(C, "`tint` needs a global or spot colour"));
         }
     }
+    let replaced = if any_kind { other_kind(s, p, &sw, C)? } else { None };
     // A replacement paint of the swatch's kind (a dropped colour or edited gradient).
-    let paint = match p.get("paint").filter(|v| !v.is_null()) {
+    let paint = match p.get("paint").filter(|v| !v.is_null() && replaced.is_none()) {
         Some(v) => match (swatch_paint(s, p, v, C)?, &sw.paint) {
             (Some(Paint::Solid { color, .. }), Paint::Solid { .. }) => {
                 // The swatch's own color keeps its model, as it does in `color` below.
@@ -1188,17 +1247,23 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
     if let (Some(c), Some(m)) = (color, optional_swatch_text(p, "mode", C)?) {
         color = Some(convert_to_mode(s, c, m, C)?);
     }
-    let spot = bool_or(p, "spot", sw.spot);
-    let global = spot || bool_or(p, "global", sw.global);
+    let own_kind = replaced.is_none();
+    let color = color.filter(|_| own_kind);
+    let spot = own_kind && bool_or(p, "spot", sw.spot);
+    let global = spot || (own_kind && bool_or(p, "global", sw.global));
     let to = name_param(p, "newName", C)?.filter(|n| *n != name).map_or_else(|| name.clone(), |n| d.free_swatch_name(&n));
     let relink = Relink { from: name.clone(), to: to.clone(), color: color.filter(|_| global).map(|c| d.linked_color(c, spot)), keep: global };
     // Swatch Options with nothing changed records no undo step. Linked art that shows another color than the swatch gives
     // it, as after a change of the color settings, still takes that color.
-    let same_paint = if solid.is_some() { color == solid } else { paint.as_ref().is_none_or(|new| *new == sw.paint) };
+    let same_paint = own_kind && if solid.is_some() { color == solid } else { paint.as_ref().is_none_or(|new| *new == sw.paint) };
     if to == name && spot == sw.spot && global == sw.global && same_paint && !relink.changes(s)? {
         return Ok(json!({"name": to, "relinked": 0}));
     }
     let RasterPlateRename { keys: renamed_keys, blobs: renamed_blobs } = plan_raster_plate_rename(d, &name, &to, C)?;
+    // Paints given the gradient of a gradient swatch follow its name, and are unlinked when it
+    // takes a paint of another kind.
+    let ramp_moved = (!own_kind || to != name) && matches!(sw.paint, Paint::Gradient(_));
+    let ramp_link = own_kind.then_some(to.as_str());
     let colorized_ok = super::paint::check_colorized(d).is_ok();
     let relinked = s.edit_swatch_rename("Swatch Options", &name, &to, |d, _| {
         let w = d.swatch_mut(&name).ok_or_else(|| bad(C, format!("no swatch `{name}`")))?;
@@ -1208,12 +1273,15 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
         match (color, &mut w.paint) {
             (Some(c), Paint::Solid { color: wc, .. }) => *wc = c,
             (_, wp) => {
-                if let Some(new) = paint {
+                if let Some(new) = replaced.or(paint) {
                     *wp = new;
                 }
             }
         }
-        let relinked = map_swatch_links(d, &mut |c, l, t| relink.apply(c, l, t));
+        let mut relinked = map_swatch_links(d, &mut |c, l, t| relink.apply(c, l, t));
+        if ramp_moved {
+            relinked += relink_ramps(d, &|n| n == name, ramp_link);
+        }
         if !renamed_keys.is_empty() {
             d.images.extend(renamed_blobs);
             super::links::editing_brush_art(d, |d| {
@@ -1240,6 +1308,9 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(relinked)
     })?;
     relink.defaults(s)?;
+    if ramp_moved {
+        map_default_paints_by(s, &mut |p| relink_ramp(p, &|n| n == name, ramp_link))?;
+    }
     Ok(json!({"name": to, "relinked": relinked}))
 }
 
@@ -1586,6 +1657,7 @@ fn swatch_merge(s: &mut Session, p: &Value) -> Result<Value> {
         let unplated = drop_stop_plates(p, &merged_names);
         p.map_links(&mut relink) | unplated
     })?;
+    s.script_style_trail.relinked = true;
     Ok(json!({"name": keep, "merged": merged, "relinked": relinked}))
 }
 

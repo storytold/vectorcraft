@@ -118,6 +118,8 @@ struct Direct {
     to_dest: Option<Arc<Transform>>,
     /// The source black's luminance in the linear destination (0: no compensation).
     black: f32,
+    /// Whether compensation was asked for but the source black can't be measured.
+    bpc_skipped: bool,
 }
 
 impl std::fmt::Debug for IccProfile {
@@ -555,19 +557,45 @@ impl IccProfile {
     /// black (black-point compensation, the inks of [`Self::black_device`] and darker ones becoming
     /// RGB 0 rather than a dark grey). `None` when `dest` isn't RGB or no transform can be built.
     pub fn to_rgb_of(&self, dest: &IccProfile, v: &[f32], intent: Intent, bpc: bool) -> Option<[f32; 3]> {
+        self.to_rgb_of_with_status(dest, v, intent, bpc).map(|(rgb, _)| rgb)
+    }
+
+    /// [`Self::to_rgb_of`], and whether the conversion went without the black-point compensation
+    /// asked for because this profile's black can't be measured, or because `dest` converts through
+    /// tables and this is a CMYK profile.
+    pub(super) fn to_rgb_of_with_status(&self, dest: &IccProfile, v: &[f32], intent: Intent, bpc: bool) -> Option<([f32; 3], bool)> {
         let t = self.direct_xf(dest, intent, bpc && intent != Intent::AbsoluteColorimetric)?;
         let mut src = v.to_vec();
         src.resize(self.channels(), 0.0);
         let mut lin = [0.0f32; 3];
         eval(&t.to_linear, &src, &mut lin)?;
-        let Some(to_dest) = &t.to_dest else { return Some(lin.map(unit)) };
+        let Some(to_dest) = &t.to_dest else { return Some((lin.map(unit), t.bpc_skipped)) };
         if t.black > 0.0 {
             lin = lin.map(|x| (x - t.black) / (1.0 - t.black));
         }
         let lin = lin.map(unit);
         let mut out = [0.0f32; 3];
         eval(to_dest, &lin, &mut out)?;
-        Some(out.map(unit))
+        Some((out.map(unit), t.bpc_skipped))
+    }
+
+    /// [`Self::to_rgb_of`] for a run of pixels: `v` holds this profile's channels a pixel, `out`
+    /// three values a pixel. `None` when they don't hold the same number of whole pixels, `dest`
+    /// isn't RGB or no transform can be built.
+    pub fn to_rgb_pixels_of(&self, dest: &IccProfile, v: &[f32], out: &mut [f32], intent: Intent, bpc: bool) -> Option<()> {
+        let n = self.channels();
+        if !v.len().is_multiple_of(n) || out.len() != v.len() / n * 3 {
+            return None;
+        }
+        let t = self.direct_xf(dest, intent, bpc && intent != Intent::AbsoluteColorimetric)?;
+        let v: Vec<f32> = v.iter().map(|v| unit(*v)).collect();
+        t.to_linear.convert_f32(&v, n, out, 3, false).ok()?;
+        if let Some(to_dest) = &t.to_dest {
+            let linear: Vec<f32> = out.iter().map(|x| unit(if t.black > 0.0 { (x - t.black) / (1.0 - t.black) } else { *x })).collect();
+            to_dest.convert_f32(&linear, 3, out, 3, false).ok()?;
+        }
+        out.iter_mut().for_each(|x| *x = unit(*x));
+        Some(())
     }
 
     /// Convert a device pixel to D50 Lab through the linear transform into ProPhoto RGB.
@@ -628,19 +656,16 @@ impl IccProfile {
     fn build_direct(&self, dest: &IccProfile, intent: Intent, bpc: bool) -> Option<Direct> {
         let d = &dest.profile;
         let Some(linear) = linear_rgb(d) else {
-            return Some(Direct { to_linear: transform(&self.profile, d, intent)?, to_dest: None, black: 0.0 });
+            let to_linear = transform(&self.profile, d, intent)?;
+            return Some(Direct { to_linear, to_dest: None, black: 0.0, bpc_skipped: bpc && self.kind == ProfileKind::Cmyk });
         };
         let to_linear = transform(&self.profile, &linear, intent)?;
         let to_dest = transform(&linear, d, Intent::RelativeColorimetric)?;
         // The source black: black sent into the profile and read back, as lcms finds it for an
-        // output profile with Relative Colorimetric ([`Self::black_device`]), made neutral. Without a measurement, colors
-        // convert with `intent` all the same, uncompensated.
-        let black = if bpc && self.kind == ProfileKind::Cmyk {
-            self.black_device().and_then(|inks| black_luminance(&inks, &linear, &to_linear)).unwrap_or(0.0)
-        } else {
-            0.0
-        };
-        Some(Direct { to_linear, to_dest: Some(to_dest), black })
+        // output profile with Relative Colorimetric ([`Self::black_device`]), made neutral. Without a
+        // measurement, colors convert with `intent` all the same, uncompensated.
+        let black = if bpc { self.source_black_luminance(&linear, &to_linear) } else { Some(0.0) };
+        Some(Direct { to_linear, to_dest: Some(to_dest), black: black.unwrap_or(0.0), bpc_skipped: black.is_none() })
     }
 
     /// Device values of this profile → device values of `dest`, a profile of the same model,

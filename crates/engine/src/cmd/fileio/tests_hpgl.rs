@@ -1609,6 +1609,23 @@ fn a_plot_of_the_arts_bounds_places_9_slice_symbol_art_by_all_of_it() {
     }
 }
 
+/// An instance with a Pathfinder effect of its own is measured as the canvas draws it, without the
+/// effect: Outline would add strokes that reach past the filled square.
+#[test]
+fn a_plot_of_the_arts_bounds_leaves_out_an_instances_pathfinder_effect() {
+    use craft_geom::{Affine, Rect};
+    let mut d = vectorcraft_doc::Document::new(400.0, 400.0);
+    let square = plot_rect(&mut d, Rect::new(40.0, 40.0, 60.0, 60.0), true);
+    plot_symbol(&mut d, "Panel", vec![square], false);
+    d.set_symbol_nine_slice("Panel", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let mut instance = plot_instance(&mut d, "Panel", Affine::IDENTITY);
+    instance.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.outline".into(), params: json!({}), visible: true });
+    plot_on_layer(&mut d, instance);
+    let b = super::export_art_bounds(&d, "hpgl").unwrap();
+    let exact = [(b.x0, 40.0), (b.y0, 40.0), (b.x1, 60.0), (b.y1, 60.0)].iter().all(|(a, e)| (a - e).abs() < 1e-6);
+    assert!(exact, "{b:?}");
+}
+
 /// In art placed through 9-slice guides, a group with a fill of its own keeps the path it paints,
 /// which paints nothing by itself.
 #[test]

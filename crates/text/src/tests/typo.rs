@@ -2261,6 +2261,7 @@ fn caret_moves_over_whole_clusters() {
     let s = "กน\u{0E49}\u{0E33}e\u{0301}x";
     let stops: Vec<usize> = std::iter::successors(Some(0), |&i| (i < s.len()).then(|| edit::next_cluster(s, i))).collect();
     assert_eq!(stops, [0, 3, 12, 15, 16]);
+    assert_eq!(edit::cluster_starts(s).collect::<Vec<_>>(), [0, 3, 12, 15]);
     let back: Vec<usize> = std::iter::successors(Some(s.len()), |&i| (i > 0).then(|| edit::prev_cluster(s, i))).collect();
     assert_eq!(back, [16, 15, 12, 3, 0]);
     // Inside a cluster (a caret left there by a click), the arrows go to its edges.

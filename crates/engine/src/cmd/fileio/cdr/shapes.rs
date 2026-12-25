@@ -310,6 +310,7 @@ impl Builder {
             let pattern: Vec<f64> = o.dashes.iter().map(|d| d * width).collect();
             l.dash = Some(Dash { pattern, offset: 0.0, align_corners: false });
         }
+        l.keep_in_range();
         l
     }
 
