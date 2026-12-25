@@ -5,8 +5,9 @@
 use serde_json::{Value, json};
 use vectorcraft_js::{Data, HostError};
 
+use crate::script::files::PickAnswer;
 use crate::script::scriptui::{self, MAX_CONTROLS, MAX_DEPTH, MAX_DRAW_OPS, MAX_EXTENT, MAX_PATH_POINTS, MAX_TEXT_BYTES, UiShape};
-use crate::script::{ScriptUiDialog, UiEvent, UiKind, UiValue};
+use crate::script::{DialogAnswer, ScriptUiDialog, UiEvent, UiKind, UiValue};
 use crate::*;
 
 /// One open document with one rectangle.
@@ -287,21 +288,53 @@ fn a_show_in_a_callback_throws_in_the_app() {
     assert!(r["log"][0].as_str().unwrap().contains("cannot open inside a callback"), "{r}");
 }
 
-/// A handler that `notify` runs while no dialog is showing may show one in a run with nobody to
-/// ask, which takes a window answer for it; in the app the same `show()` throws.
+/// A handler that `notify` runs while no dialog is showing may show one: with nobody to ask it takes
+/// a window answer, and in the app the run waits for the person.
 #[test]
-fn a_show_in_a_handler_notify_runs_takes_a_window_answer_with_nobody_to_ask() {
+fn a_show_in_a_handler_notify_runs_waits_in_the_app_and_takes_an_answer_with_nobody_to_ask() {
     let source = "var b = new Window('dialog').add('button', undefined, 'Go'); var r = ''; \
         b.onClick = function () { var d = new Window('dialog'); d.add('button', undefined, 'OK'); r = d.show(); }; \
-        try { b.notify(); } catch (x) { r = x.message; } vc.log(r);";
+        b.notify(); vc.log(r);";
     let mut s = one_doc();
     let r = headless(&mut s, source, window(json!([{"control": "OK", "event": "click"}]))).unwrap();
     assert_eq!(r["log"], json!([1]), "{r}");
     let mut s = one_doc();
     s.script_frames = true;
     assert_eq!(s.execute("script.run", &json!({"source": source, "name": "w.js"})).unwrap()["running"], true);
-    let r = pump(&mut s).expect("show does not wait in a handler notify runs").unwrap();
-    assert!(r["log"][0].as_str().unwrap().contains("cannot open inside a callback"), "{r}");
+    assert!(pump(&mut s).is_none(), "the handler's show() waits");
+    s.script_window_answer(UiEvent::Click(1)).unwrap();
+    assert_eq!(pump(&mut s).expect("the run ended").unwrap()["log"], json!([1]));
+}
+
+/// A click whose handler asks and picks a file, with the dialog open under both.
+#[test]
+fn a_dialog_s_handler_waits_at_its_own_questions_in_the_app() {
+    let mut s = one_doc();
+    s.script_frames = true;
+    let source = "var w = new Window('dialog'); var b = w.add('button', undefined, 'Pick'); w.add('button', undefined, 'OK'); \
+        b.onClick = function () { b.text = [confirm('Sure?'), File.openDialog('p')].join('/'); }; vc.log([w.show(), b.text]);";
+    assert_eq!(s.execute("script.run", &json!({"source": source, "name": "w.js"})).unwrap()["running"], true);
+    assert!(pump(&mut s).is_none());
+    s.script_window_answer(UiEvent::Click(1)).unwrap();
+    for _ in 0..10_000 {
+        if s.script_dialog().is_some() {
+            break;
+        }
+        assert!(s.script_pump().is_none());
+    }
+    assert!(s.script_window().is_none(), "the dialog takes no event while its handler waits");
+    assert!(s.script_window_answer(UiEvent::Click(2)).is_err());
+    assert!(s.script_answer(DialogAnswer::Confirm(true)));
+    for _ in 0..10_000 {
+        if s.script_picker().is_some() {
+            break;
+        }
+        assert!(s.script_pump().is_none());
+    }
+    assert!(s.script_pick(PickAnswer::Deny));
+    assert!(pump(&mut s).is_none(), "the dialog waits again");
+    s.script_window_answer(UiEvent::Click(2)).unwrap();
+    assert_eq!(pump(&mut s).expect("the run ended").unwrap()["log"], json!([[1, "true/"]]));
 }
 
 fn node(kind: &str, parent: f64) -> Data {

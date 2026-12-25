@@ -137,8 +137,9 @@ pub(super) struct Shortfall {
     tries: u32,
 }
 
-/// How many times the art of a definition is written, in all, for others written since it fell short.
-const MAX_TRIES: u32 = 8;
+/// How many times the art of a definition is written, in all, for others written since it fell short,
+/// and the story of a thread for frames that fell short ([`Writer::styled_frame`]).
+pub(super) const MAX_TRIES: u32 = 8;
 
 /// The anchors of `subpaths`.
 pub(super) fn anchor_count<'a>(subpaths: impl IntoIterator<Item = &'a SubPath>) -> usize {
@@ -431,8 +432,8 @@ pub(super) struct CopyStart {
     lists: (usize, usize),
     texts: TextMark,
     typed_definitions: usize,
-    /// The envelopes and images with a Warp, and the objects of blends, left to write live.
-    checks: (usize, usize),
+    /// The objects of blends left to write live.
+    blend_budget: usize,
     /// How the object before it was written.
     object: (bool, bool, bool, bool),
 }
@@ -752,8 +753,10 @@ impl Writer<'_> {
     }
 
     /// The art written since `c` was taken out, and something else is written in its place: what was
-    /// left out of it isn't missing from the copy it is in ([`Writer::missing_anchors`]).
+    /// left out of it isn't missing from the art it is in ([`Writer::replaced`]) or from the copy
+    /// ([`Writer::missing_anchors`]).
     pub(super) fn replaced_since(&mut self, c: Charges) {
+        self.replaced = c.replaced + (self.left_out - c.left_out);
         self.missing_anchors = c.missing_anchors;
     }
 
@@ -773,7 +776,7 @@ impl Writer<'_> {
             lists: (self.bound.len(), self.asset_order.len()),
             texts: self.texts.written(),
             typed_definitions: self.typed_definitions,
-            checks: (self.checks_left, self.blend_budget),
+            blend_budget: self.blend_budget,
             object: (self.placed, self.typed, self.wrap_moved, self.deform),
         }
     }
@@ -795,7 +798,7 @@ impl Writer<'_> {
         let lines = self.body.split_off(c.start);
         let made = self.symbol_nodes;
         if self.definition_objects == c.charged.kept_objects {
-            (self.checks_left, self.blend_budget) = c.checks;
+            self.blend_budget = c.blend_budget;
         }
         self.give_back(c.charged, &lines);
         self.symbol_nodes = made;

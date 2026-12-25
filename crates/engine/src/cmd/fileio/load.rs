@@ -30,6 +30,9 @@ pub struct Loaded {
     /// Only a stand-in picture of the file (an Affinity document whose native data couldn't be
     /// read): Open shows it with its warning; Place, templates and libraries refuse it.
     pub preview_only: bool,
+    /// An EPS or PostScript `.ai` whose program couldn't be read: the document shows the preview
+    /// the file carries. It opens and places all the same, with its warning.
+    pub eps_preview: bool,
     /// A PDF, or a `.ai` or `.ait` that holds a PDF, read through the editor's own copy of its art
     /// that it carries (its layers), not from its PDF part alone.
     pub editing_data: bool,
@@ -287,6 +290,15 @@ pub fn load(name: &str, bytes: &[u8]) -> Result<Loaded> {
     load_with(name, bytes, &LoadOptions::default())
 }
 
+/// [`load`] for the document a library load command reads with its params `p`: their `path` finds
+/// the files it links to (an SVG's images, a DXF or DWG drawing's external references). An image an
+/// SVG links to is read up to [`crate::cmd::place::document::MAX_FILE`] bytes; a larger one is a
+/// placeholder with a note.
+pub(crate) fn load_library_document(name: &str, bytes: &[u8], p: &Value) -> Result<Loaded> {
+    let opts = LoadOptions { path: p["path"].as_str().map(str::to_string), ..Default::default() };
+    super::with_read_limit(crate::cmd::place::document::MAX_FILE, || load_with(name, bytes, &opts))
+}
+
 /// What reading a file's PDF part told of the CMYK profile its colours carry, which holds for the
 /// document read from the editing data too.
 struct PdfCmyk {
@@ -465,13 +477,18 @@ fn is_page_note(w: &str) -> bool {
 /// effects. The type of opacity masks and of the definitions of symbols, graph designs, patterns and
 /// brushes becomes outlines too. Type in a live clipping object that makes too many objects stays
 /// type, with a warning, and so does type of a definition that would look different as outlines.
-pub(super) fn outlined_if_asked(mut doc: Document, mut warnings: Vec<String>, opts: &LoadOptions) -> (Document, Vec<String>) {
+pub(super) fn outlined_if_asked(mut doc: Document, warnings: Vec<String>, opts: &LoadOptions) -> (Document, Vec<String>) {
     if opts.text_as != vectorcraft_pdf::TextAs::Outlines {
         return (doc, warnings);
     }
     if !doc.text_threads.is_empty() {
         crate::cmd::threads::reflow(&Document::new(1.0, 1.0), &mut doc);
     }
+    type_outlined(doc, warnings)
+}
+
+/// `doc` with its type as outlines, each frame of threaded type with the text it holds.
+fn type_outlined(mut doc: Document, mut warnings: Vec<String>) -> (Document, Vec<String>) {
     let threaded = crate::cmd::threads::frames(&doc);
     let mut outliner = super::outlines::TypeOutliner::default();
     outliner.document(&mut doc);
@@ -571,7 +588,7 @@ fn measuring_fonts(doc: &Document, id: NodeId) -> usize {
 
 /// A font a file carries for type of a thread: the frames' reference to it, its face, whether the
 /// family and style are installed, and the face ID if this subset is chosen for measurement.
-struct ThreadFont {
+pub(super) struct ThreadFont {
     reference: FileFont,
     face: std::sync::Arc<FontFace>,
     available: bool,
@@ -787,13 +804,148 @@ fn file_fonts_for_frame(t: &TextObject, fonts: &[ThreadFont]) -> Vec<FileFont> {
         .collect()
 }
 
+/// The VectorCraft document `doc` that a file carries, read with `notes`, as the source of the art to
+/// place: its type measured, and as outlines of the text each frame shows when `opts` asks for them.
+fn restored_for_place(mut doc: Document, mut notes: Vec<String>, opts: &LoadOptions) -> (Document, Vec<String>) {
+    let fonts = doc.composite_fonts.clone();
+    let _fonts = FontDb::global().lend_document_composite_fonts(&fonts);
+    for note in Session::refresh_text_bounds(&mut doc) {
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+    }
+    if opts.text_as != vectorcraft_pdf::TextAs::Outlines {
+        return (doc, notes);
+    }
+    let flowed = reflow_threads_out_of_room(&mut doc);
+    let (mut doc, notes) = type_outlined(doc, notes);
+    bind_type_left_in_flow(&mut doc, &flowed);
+    (doc, notes)
+}
+
+/// Reflow the threads of `doc` in which a frame before the last has no room for all of its text, in
+/// the fonts the document keeps for them, so that the frames after it show the rest. The other
+/// threads keep the text and the fonts of each frame. Returns the threads that flowed. Their runs name
+/// their faces ([`name_thread_faces`]) until they are outlines or [`bind_type_left_in_flow`] binds
+/// the frames.
+pub(super) fn reflow_threads_out_of_room(doc: &mut Document) -> Vec<FlowedThread> {
+    let db = FontDb::global();
+    // A frame listed again is laid out once.
+    let mut seen = HashSet::new();
+    let threads = std::mem::take(&mut doc.text_threads);
+    let (full, fitting): (Vec<_>, Vec<_>) = threads.into_iter().partition(|thread| {
+        let frames: Vec<_> = thread.iter().filter(|id| seen.insert(**id)).filter_map(|id| crate::cmd::threads::text_of(doc, *id)).collect();
+        frames.split_last().is_some_and(|(_, before)| before.iter().any(|t| vectorcraft_text::layout(db, t).overflow))
+    });
+    // Reflow takes the first place of a frame listed again.
+    let mut seen = HashSet::new();
+    let mut flowed = vec![];
+    for thread in &full {
+        let frames: Vec<_> = thread.iter().copied().filter(|id| seen.insert(*id)).collect();
+        let fonts = name_thread_faces(doc, &frames);
+        flowed.push((frames, fonts));
+    }
+    doc.text_threads = full;
+    if !doc.text_threads.is_empty() {
+        let none = Document::new(1.0, 1.0);
+        crate::cmd::threads::reflow(&none, doc);
+        if name_restyled_faces(doc, &flowed) {
+            // Fitted in the substitute, the text of those runs flows again in the faces they name.
+            crate::cmd::threads::reflow(&none, doc);
+        }
+    }
+    doc.text_threads.extend(fitting);
+    flowed
+}
+
+/// Name the shared face of its thread on each run of `flowed` that names none: a paragraph that two
+/// frames share takes one style as the thread flows, and a run whose font that changes loses its
+/// face. Whether any run got one.
+fn name_restyled_faces(doc: &mut Document, flowed: &[FlowedThread]) -> bool {
+    let mut any = false;
+    for (frames, fonts) in flowed {
+        for id in frames {
+            let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind) else { continue };
+            for r in t.runs.iter_mut().filter(|r| r.style.file_font_id.is_none()) {
+                r.style.file_font_id = shared_face(fonts, &r.style);
+                any |= r.style.file_font_id.is_some();
+            }
+        }
+    }
+    any
+}
+
+/// The face chosen for all the type of a thread in the family and style of `style`, among the
+/// thread's `fonts`.
+fn shared_face(fonts: &[ThreadFont], style: &CharStyle) -> Option<u32> {
+    fonts.iter().find(|f| f.measure.is_some() && f.matches(style)).and_then(|f| f.measure)
+}
+
+/// The frames of a thread and the fonts its type is drawn in that the file carries.
+pub(super) type FlowedThread = (Vec<NodeId>, Vec<ThreadFont>);
+
+/// Name on each run of `thread` the face the document keeps for it, so that text which moves to
+/// another frame stays in its face: the subset that covers the thread's type in a family and style
+/// ([`choose_thread_measuring_fonts`]), else the subset that draws the run's frame. Returns the
+/// thread's fonts. The frames' bindings, made for the text they held, are cleared.
+fn name_thread_faces(doc: &mut Document, thread: &[NodeId]) -> Vec<ThreadFont> {
+    let db = FontDb::global();
+    let mut fonts = thread_file_fonts(doc, thread);
+    choose_thread_measuring_fonts(doc, thread, &mut fonts, false, usize::MAX);
+    for id in thread {
+        let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind) else { continue };
+        let own = db.file_faces(t);
+        for (i, r) in t.runs.iter_mut().enumerate() {
+            r.style.file_font_id = shared_face(&fonts, &r.style).or_else(|| own.get(i)?.as_ref().map(|face| face.id()));
+        }
+        t.file_fonts = None;
+    }
+    fonts
+}
+
+/// Bind the frames of `flowed` that are still type to the fonts their runs name, and clear those
+/// names, which are not saved. A frame takes one subset for a family and style: the one that all of
+/// its type there names, else the first that covers that type, also for an installed font. Without
+/// either it draws in the substitute.
+pub(super) fn bind_type_left_in_flow(doc: &mut Document, flowed: &[FlowedThread]) {
+    let db = FontDb::global();
+    let images = std::mem::take(&mut doc.images);
+    for (frames, fonts) in flowed {
+        for id in frames {
+            let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind) else { continue };
+            let mut bound = HashSet::new();
+            let named_by_all = |f: &ThreadFont| {
+                let mut runs = t.runs.iter().filter(|r| !r.text.is_empty() && f.matches(&r.style)).peekable();
+                runs.peek().is_some() && runs.all(|r| r.style.file_font_id == Some(f.face.id()))
+            };
+            let kept: Vec<_> = fonts
+                .iter()
+                .filter(|f| named_by_all(f))
+                .chain(fonts.iter().filter(|f| f.covers(t)))
+                .filter(|f| bound.insert((&f.reference.family, &f.reference.style)))
+                .map(|f| f.reference.clone())
+                .collect();
+            for r in &mut t.runs {
+                r.style.file_font_id = None;
+            }
+            if !kept.is_empty() {
+                t.file_fonts = Some(Box::new(FileFonts::new(kept, &t.plain_text())));
+                db.bind_file_fonts(t, |key| images.get(key));
+            }
+            crate::cmd::typecmd::refresh_bounds(t);
+        }
+    }
+    doc.images = images;
+}
+
 /// Page `page_index` (0-based) read from a PDF or `.ai` (`read`, as [`super::page_document`] reads
 /// it) → (document, notes, false); for a `.ai` saved without PDF compatibility (its page only a
-/// placeholder), the file `name` read as `document.open` reads it with `opts`' password, from its
-/// editing copy alone → (document, notes, true). VectorCraft records that option in the native
-/// attachment; its PDF pages can still draw backgrounds or marks. So too, read with `opts` but every
-/// page, for the first page of a `.ai` or PDF whose PDF part can't be read and whose editing copy
-/// reads; the error of any other page stays.
+/// placeholder), the file `name` read as `document.open` reads it with `opts`' password, legacy name
+/// encoding and `textAs`, from its editing copy alone → (document, notes, true). VectorCraft records
+/// that option in the native attachment; its PDF pages can still draw backgrounds or marks. Either
+/// way the type of a VectorCraft document the file carries follows `textAs` too. `textAsDefault`
+/// never applies here. So too, read with `opts` but every page, for the first page of a `.ai` or PDF
+/// whose PDF part can't be read and whose editing copy reads; the error of any other page stays.
 pub(crate) fn page_or_editing_data(
     name: &str,
     bytes: &[u8],
@@ -809,14 +961,7 @@ pub(crate) fn page_or_editing_data(
                 let (mut doc, _, mut notes) = decode_native_file(&editing.data)?;
                 notes.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
                 initialize_file_threads(&mut doc, true, true);
-                let fonts = doc.composite_fonts.clone();
-                let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&fonts);
-                for note in Session::refresh_text_bounds(&mut doc) {
-                    if !notes.contains(&note) {
-                        notes.push(note);
-                    }
-                }
-                let (doc, notes) = outlined_if_asked(doc, notes, opts);
+                let (doc, notes) = restored_for_place(doc, notes, opts);
                 Ok((doc, notes, true))
             } else {
                 Ok((doc, notes, false))
@@ -824,8 +969,11 @@ pub(crate) fn page_or_editing_data(
         }
         Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
         Err(e) if is_placeholder(&e) => {
-            let l = load_with(name, bytes, &LoadOptions { password: opts.password.clone(), legacy_names: opts.legacy_names, ..Default::default() })?;
-            Ok((l.doc, l.warnings, true))
+            let whole = LoadOptions { password: opts.password.clone(), legacy_names: opts.legacy_names, text_as: opts.text_as, ..Default::default() };
+            let l = load_with(name, bytes, &whole)?;
+            // Opening restores a VectorCraft document with its type; art taken from it follows `textAs`.
+            let (doc, notes) = if l.restored { restored_for_place(l.doc, l.warnings, opts) } else { (l.doc, l.warnings) };
+            Ok((doc, notes, true))
         }
         Err(e) if page_index == 0 => match load_with(name, bytes, &LoadOptions { pages: None, ..opts.clone() }) {
             Ok(l) if l.editing_data => Ok((l.doc, l.warnings, true)),
@@ -861,6 +1009,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     let mut file_info = None;
     let mut converted = false;
     let mut preview_only = false;
+    let mut eps_preview = false;
     let mut icc_left_out = false;
     let mut editing_data = false;
     let mut visual_mismatch = false;
@@ -883,6 +1032,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             restore_or_import(editing, || {
                 let r = import(bytes, opts.editing_data, opts.trust_editing_data, opts.legacy_names)
                     .map_err(|e| err(format!("can't open `{}`: {e}", file_name(name))))?;
+                eps_preview = r.preview;
                 Ok((r.document, r.warnings))
             })?
         }
@@ -1273,6 +1423,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         restored,
         converted,
         preview_only,
+        eps_preview,
         editing_data,
         editor_copy,
         text_as,
@@ -1317,19 +1468,32 @@ fn import_svg_finding(
     sizing: vectorcraft_svg::ImportSizing,
 ) -> Result<vectorcraft_svg::Imported> {
     let _fonts = own_fonts_only();
-    // The importer reads on a thread of its own (for its stack): what may be read is what may be
-    // read here.
+    // The importer reads on a thread of its own (for its stack): what may be read, and how much of
+    // it, is what may be read here.
     let scope = crate::file_access::ScopeHandle::capture();
+    let limit = super::access::read_limit();
     // Paths are checked as stored in a document inside `folder` (only the folder is used).
     let document = folder.map(|f| std::path::Path::new(f).join("-").to_string_lossy().into_owned());
     let read = |path: &str| {
         scope.clone().run(|| {
             let path = &super::document_path(path, document.as_deref()).ok()?;
             // Only files (not folders or devices) are read.
-            file_stamp(path)?;
-            let bytes = read_file(path).ok()?;
-            let link = crate::cmd::links::link_info(path, &bytes);
-            Some((bytes, link))
+            let (size, _) = file_stamp(path)?;
+            let bytes = match limit {
+                Some(max) => super::with_read_limit(max, || read_file(path)),
+                None => read_file(path),
+            };
+            match bytes {
+                Ok(bytes) => {
+                    let link = crate::cmd::links::link_info(path, &bytes);
+                    Some((bytes, link))
+                }
+                // No bytes and the size: the file is there and is past the limit.
+                Err(e) if e.to_string() == super::READ_TOO_LARGE => {
+                    Some((vec![], vectorcraft_doc::LinkInfo { size: Some(size), ..vectorcraft_doc::LinkInfo::new(path) }))
+                }
+                Err(_) => None,
+            }
         })
     };
     vectorcraft_svg::import_noting_placeholders(text, &vectorcraft_svg::ImportOptions { folder, read: Some(&read) }, ids, sizing).map_err(err)
@@ -1385,10 +1549,11 @@ pub struct ReadFile {
     type_left: bool,
     /// The loaded fonts and search notes, held until the document opens.
     document_fonts: Option<crate::cmd::documentfonts::Loaded>,
-    /// The images of a raster image file as they were before the policies took them in.
-    taken: Option<TakenImages>,
+    /// The images of a raster image file as they were before the policies took them in. Boxed, as is
+    /// `tagged`: each holds a document, and an app keeps the read file in its own state.
+    taken: Option<Box<TakenImages>>,
     /// A document tagged with a profile as it was before the policies, unless an answer decided.
-    tagged: Option<TaggedDocument>,
+    tagged: Option<Box<TaggedDocument>>,
 }
 
 /// A document tagged with an RGB or CMYK profile as it was read, to apply Color Settings' policies
@@ -1406,12 +1571,12 @@ struct TaggedDocument {
 
 impl TaggedDocument {
     /// `doc` before the policies of `working`. `None` when it has no profile, which they leave alone.
-    fn of(doc: &Document, warnings: &[String], rest: Rest, working: std::sync::Arc<vectorcraft_color::cms::Cms>) -> Option<Self> {
+    fn of(doc: &Document, warnings: &[String], rest: Rest, working: std::sync::Arc<vectorcraft_color::cms::Cms>) -> Option<Box<Self>> {
         if crate::cmd::colormgmt::doc_profiles(doc) == (None, None) {
             return None;
         }
         let policies = ImagePolicies::of_settings(doc, working.settings());
-        Some(Self { working, policies, doc: doc.clone(), warnings: warnings.to_vec(), rest })
+        Some(Box::new(Self { working, policies, doc: doc.clone(), warnings: warnings.to_vec(), rest }))
     }
 
     /// Can the policies in force now do otherwise with the document's profiles?
@@ -1516,6 +1681,14 @@ impl Loaded {
             _ => true,
         });
     }
+
+    /// Takes the import notes to report for a document read as a library, those of what the import
+    /// left out first ([`is_loss_of`]), each group in the order the import gave them.
+    pub(crate) fn take_library_notes(&mut self) -> Vec<String> {
+        let mut notes = std::mem::take(&mut self.warnings);
+        notes.sort_by_key(|n| !is_loss_of(self.format.id, n));
+        notes
+    }
 }
 
 /// The policies of the working settings `working` for the images of `loaded`, a raster image file,
@@ -1557,6 +1730,7 @@ fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Resu
         restored: false,
         converted: false,
         preview_only: false,
+        eps_preview: false,
         editing_data: false,
         editor_copy: false,
         text_as: opts.text_as,
@@ -1747,7 +1921,7 @@ impl ReadFile {
             let st = vectorcraft_color::cms::working_settings();
             crate::cmd::colormgmt::ProfileQuestion::of(&tagged.doc, &st).is_some_and(|q| q.asked(&st))
         };
-        if !self.as_template && self.choice.is_none() && self.tagged.as_ref().is_some_and(asks) {
+        if !self.as_template && self.choice.is_none() && self.tagged.as_deref().is_some_and(asks) {
             self.apply_policies_again();
         }
         self.asked = self.question();
@@ -1787,7 +1961,7 @@ impl ReadFile {
         self.rest.is_some()
             || self.left.is_some()
             || self.type_left
-            || self.tagged.as_ref().is_some_and(TaggedDocument::changed)
+            || self.tagged.as_deref().is_some_and(TaggedDocument::changed)
             || self.taken.as_ref().is_some_and(|taken| taken.changed(&vectorcraft_color::cms::working_settings()).is_some())
     }
 
@@ -1841,7 +2015,7 @@ impl ReadFile {
         self.links = links;
         self.loaded.warnings.extend(notes.iter().cloned());
         let notes = [left.shown_notes, notes].concat();
-        self.taken = left.images.map(|policies| TakenImages { policies, doc: read, notes, policy_changed: self.policy_changed });
+        self.taken = left.images.map(|policies| Box::new(TakenImages { policies, doc: read, notes, policy_changed: self.policy_changed }));
         self.policy_changed |= changed;
         self.loaded.clear_resolved_link_warnings();
         if matches!(self.loaded.format.id, "dxf" | "dwg") {
@@ -1877,7 +2051,8 @@ impl ReadFile {
     /// Put a document tagged with a profile back as it was decoded, for [`Self::apply_answer`] to do
     /// the rest, when Color Settings changed since so that its policies can do otherwise with it.
     fn apply_policies_again(&mut self) {
-        if let Some(TaggedDocument { doc, warnings, rest, .. }) = self.tagged.take_if(|tagged| tagged.changed()) {
+        if let Some(tagged) = self.tagged.take_if(|tagged| tagged.changed()) {
+            let TaggedDocument { doc, warnings, rest, .. } = *tagged;
             (self.loaded.doc, self.loaded.warnings, self.rest) = (doc, warnings, Some(rest));
         }
     }
@@ -1964,6 +2139,7 @@ fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions
         restored: false,
         converted: false,
         preview_only: false,
+        eps_preview: false,
         editing_data: false,
         editor_copy: false,
         text_as: opts.text_as,
@@ -2092,21 +2268,7 @@ fn open_loaded(
         text_as,
         ..
     } = loaded.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
-    // EPS now has an ordinary Save path. Its preview, partial-program and damaged-editing
-    // fallbacks must ask before overwriting the richer source they could not fully read. Every
-    // warning of a `.cdr` drawing or a `.cmx` file names content the import left out or changed.
-    let losses: Vec<String> = warnings
-        .iter()
-        .filter(|w| {
-            is_loss(w)
-                || matches!(format.id, "cdr" | "cdt" | "cmx")
-                || (format.id == "eps"
-                    && (matches!(w.as_str(), EDITING_DAMAGED | EDITING_STALE)
-                        || w.starts_with("this file's PostScript couldn't be read")
-                        || w.starts_with("the file was read up to an error")))
-        })
-        .cloned()
-        .collect();
+    let losses: Vec<String> = warnings.iter().filter(|w| is_loss_of(format.id, w)).cloned().collect();
     let source_path = path.clone().filter(|_| !losses.is_empty());
     // A template (saved by Save as Template, or an .ait, .vctemplate, .cdt or .dwt file) opens as a
     // new untitled document.
@@ -2797,6 +2959,19 @@ pub(crate) fn file_clipped(d: &mut Document, image: Node, clip: Option<craft_geo
 /// Does this import note say that the file has something the document doesn't?
 fn is_loss(note: &str) -> bool {
     note == vectorcraft_pdf::OFF_ARTBOARD_NOTE || note == psdread::MULTICHANNEL_NOTE || vectorcraft_eps::is_loss(note)
+}
+
+/// [`is_loss`] for a note of a file of format `format`. EPS now has an ordinary Save path: its
+/// preview, partial-program and damaged-editing fallbacks must ask before overwriting the richer
+/// source they could not fully read. Every warning of a `.cdr` drawing or a `.cmx` file names
+/// content the import left out or changed.
+fn is_loss_of(format: &str, note: &str) -> bool {
+    is_loss(note)
+        || matches!(format, "cdr" | "cdt" | "cmx")
+        || (format == "eps"
+            && (matches!(note, EDITING_DAMAGED | EDITING_STALE)
+                || note.starts_with("this file's PostScript couldn't be read")
+                || note.starts_with("the file was read up to an error")))
 }
 
 /// Writing the file `target` for document `st`: not over the file `st` was read from when reading

@@ -1595,6 +1595,8 @@ font-technology	Variable	Variabla
 @id	fontsPanel.display	Rubriktypsnitt
 @id	fontPicker.scriptFilter	Skriftsystem
 @id	fontPicker.classScript	Skrivstil
+@id	fontsBrowse.variable	Variabelt
+@id	fontPicker.formatVariable	Variabelt
 	Search fonts	Sök typsnitt
 	Search installed fonts	Sök bland installerade typsnitt
 	Selected text	Markerad text
@@ -12818,7 +12820,7 @@ file-filter	Perspective grid presets	Förinställningar för perspektivrutnät
 @msg	rulerPAR must be from 0.1 to 10	rulerPAR måste vara från 0,1 till 10
 	Run on its own when the selection, a document or a layer changes	Köras automatiskt när markeringen, ett dokument eller ett lager ändras
 	Run Startup Scripts	Kör startskript
-	Sample	Sampla
+	Sample	Prov
 	Sample Text:	Exempeltext:
 	Saturation Jitter	Mättnadsvariation
 	Save Color Group to Swatches	Spara färggrupp i färgrutor

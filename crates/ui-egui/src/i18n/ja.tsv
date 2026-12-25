@@ -2193,6 +2193,8 @@ antiAlias	Sharp	シャープ
 @id	fontsPanel.display	ディスプレイ
 @id	fontPicker.scriptFilter	文字体系
 @id	fontPicker.classScript	スクリプト
+@id	fontsBrowse.variable	バリアブル
+@id	fontPicker.formatVariable	バリアブル
 @id	fontsBrowse.tabBrowse	探す
 	Search fonts	フォントを検索
 	Search installed fonts	インストール済みのフォントを検索
