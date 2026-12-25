@@ -453,7 +453,7 @@ impl Reader<'_> {
             }
             let paragraph = start..at + 1;
             start = at + 1;
-            let deleted = (ch.0 == '\u{7}' || mark.row_end || mark.cell_end) && self.deleted(ch, chpx);
+            let deleted = (ch.0 == '\u{7}' || mark.row_end || mark.cell_end) && self.deleted(ch, chpx, papx);
             let row = (!deleted).then_some(&mark.row);
             match ch.0 {
                 '\u{7}' if mark.row_end => scan.end_row(1, paragraph, row),
@@ -482,13 +482,20 @@ impl Reader<'_> {
         mark
     }
 
-    /// Is the mark `ch` deleted?
-    fn deleted(&mut self, ch: &Char, chpx: &[Run]) -> bool {
+    /// Is the mark `ch` deleted, in the formatting that [`Reader::read`] gives it?
+    fn deleted(&mut self, ch: &Char, chpx: &[Run], papx: &[Run]) -> bool {
+        let modifier = self.modifier(ch.3);
+        // What its paragraph's style says, or the style that its piece gives the paragraph.
+        let paragraph = run_at(papx, ch.1).and_then(|i| papx.get(i));
+        let (para, mut base) = self.sheet.paragraph_style(paragraph.map_or(0, |r| r.istd));
+        if let Some(m) = modifier.as_ref().filter(|m| !m.para.is_empty()) {
+            self.cells.read += m.para.len() + paragraph.map_or(0, |r| r.grpprl.len());
+            (_, base) = self.modified(paragraph, para, base, &m.para);
+        }
         let run = run_at(chpx, ch.1).and_then(|i| chpx.get(i));
         self.cells.read += run.map_or(0, |r| r.grpprl.len());
         let own = run.map_or_else(Direct::default, |r| Direct::of(r.grpprl));
-        let base = Chars::default();
-        let direct = match self.modifier(ch.3) {
+        let direct = match modifier {
             Some(m) if m.listed.is_empty() => own.followed_by(&m.chars),
             Some(m) => {
                 self.cells.read += m.listed.len();

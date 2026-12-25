@@ -19575,8 +19575,12 @@ are separated by tabs and each row is a paragraph. Of cells merged into one, onl
 What such a cell holds is left out without a warning, its pictures, text boxes, tables and note references included, and
 its paragraphs don't count in lists. A complex field that begins or ends in one still does, so that the text after the
 field is placed. A cell that says it is merged but follows no merged cell, in its row or in the same
-grid columns of the row above, keeps its text. A paragraph in a list, or in a style that puts it in one, takes the
-list level's indents and its number. Numbers written with a period after them in Arabic digits, letters, roman numerals
+grid columns of the row above, keeps its text. A cell deleted with Track Changes gives no text and adds no tab. When it
+is the first of the cells merged into one, the next one in its row gives its own text, and a cell of the row below is
+merged with that one only if it takes the same grid columns, so it can give its own text too. A deleted cell in a later
+row doesn't end the merged cells when all the cells merged across there take the same columns as the ones above them:
+the ones that are left are one blank cell, or none if all are deleted. A paragraph in a list, or in a style that puts it in one,
+takes the list level's indents and its number. Numbers written with a period after them in Arabic digits, letters, roman numerals
 or two or three digits, and bullets that are a dot, circle, square or dash, place as a list (`list`, with its `start`
 where the list would count to another number) when a tab follows them, as it does unless the level's `w:suff` says
 otherwise, and when the number is from 1 to 999,999,999; every other marker, such as `1)`, `2.1` or `0.`, and one
@@ -19799,7 +19803,10 @@ Of cells merged into one, only the first gives its text, as in a `.docx` documen
 adds no tab, and one merged into the cell above it, which has the same edges, is blank. Such a cell's text, pictures,
 text boxes, notes and tables are left out without a warning, and a field that begins or ends in it still does. A cell
 that says it is merged but follows no merged cell keeps its text, and so do all cells of a row that has another number of
-them than its table properties define.
+them than its table properties define. A deleted cell changes which cells are merged as in a `.docx` document: when it is
+the first of them, the next one in its row gives its own text, and the row below can give its own too, but in a later row
+it doesn't end the merged cells when all the cells merged across there have the same edges as the ones above them. The
+ones that are left are one blank cell, or none if all are deleted.
 `file.place` answers `format: "doc"`.
 
 ## PDF presets

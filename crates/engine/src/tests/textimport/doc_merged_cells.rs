@@ -6,7 +6,7 @@ use vectorcraft_doc::Justify;
 use super::super::docx_pictures;
 use super::super::links::png;
 use super::doc_pictures::{PIB, floating, place, png_blip, shape};
-use super::{HEADERS_PLACED, Word97, prls, prm0, session, with_headers};
+use super::{HEADERS_PLACED, Word97, prls, prm0, prm1, session, with_headers};
 
 const TABLES: &str = "the Word document's tables were placed as paragraphs with their cells separated by tabs";
 const FIELDS: &str = "the Word document's fields were placed as the text of their results";
@@ -377,6 +377,32 @@ fn a_deleted_cell_starts_no_set() {
     assert_eq!(placed(&[row(&[(ACROSS, "a"), (AFTER, "x"), (0, "c")])], 0), "x\tc\nAfter");
 }
 
+/// A cell's mark is also deleted by its paragraph's style, or by the style that its piece gives the
+/// paragraph, unless the mark's own properties say otherwise.
+#[test]
+fn a_cell_deleted_by_a_paragraph_style_starts_no_set() {
+    // The styles are Normal and one whose text is deleted; the piece's list gives the second one.
+    let styles = vec![Some((1, 0x0FFF, vec![], vec![])), Some((1, 0x0FFF, vec![], prls(&[(0x0800, &[1])])))];
+    let placed = |style: u16, prm: u16, own: &[u8]| {
+        let mut doc = document(&[row(&[(ACROSS, "a"), (AFTER, "x"), (0, "c")])]);
+        let text = doc.pieces[0].0;
+        // The first piece is the first cell.
+        doc.pieces = vec![(&text[..2], true), (&text[2..], true)];
+        doc.prms = vec![prm, 0];
+        doc.prcs = vec![prls(&[(0x4600, &[1, 0])])];
+        doc.papx[0].1 = style;
+        doc.chpx = vec![(0, 2, own.to_vec())];
+        Word97 { styles: styles.clone(), ..doc }
+    };
+    let text = |doc: &Word97| place(&mut session(), doc).0.plain_text();
+    assert_eq!(text(&placed(0, 0, &[])), "a\tc\nAfter");
+    assert_eq!(text(&placed(1, 0, &[])), "x\tc\nAfter");
+    assert_eq!(text(&placed(0, prm1(0), &[])), "x\tc\nAfter");
+    // sprmCFRMarkDel turned off, and the reverse of what the style says.
+    assert_eq!(text(&placed(1, 0, &prls(&[(0x0800, &[0])]))), "a\tc\nAfter");
+    assert_eq!(text(&placed(1, 0, &prls(&[(0x0800, &[0x81])]))), "a\tc\nAfter");
+}
+
 /// The only property that puts a cell's first paragraph in the table can be its piece's, as in a document
 /// last saved with fast save.
 #[test]
@@ -622,10 +648,8 @@ fn a_deleted_cell_without_a_width_ends_no_set() {
 /// the first cell of the set is deleted.
 #[test]
 fn the_blank_cell_after_a_deleted_one_has_no_line() {
-    let mut doc = document(&[
-        row(&[(0, "a"), (ACROSS | DOWN, "b"), (AFTER | DOWN, "")]),
-        row(&[(0, "c"), (ACROSS | BELOW, ""), (AFTER | BELOW, "")]),
-    ]);
+    let mut doc =
+        document(&[row(&[(0, "a"), (ACROSS | DOWN, "b"), (AFTER | DOWN, "")]), row(&[(0, "c"), (ACROSS | BELOW, ""), (AFTER | BELOW, "")])]);
     // The marks of the last row's cells.
     let c = doc.papx[4].0;
     doc.chpx = vec![(c + 1, c + 2, prls(&[(0x0800, &[1])])), (c + 2, c + 3, prls(&[(0x2A3E, &[1])]))];
