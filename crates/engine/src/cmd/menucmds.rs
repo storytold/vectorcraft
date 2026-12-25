@@ -190,7 +190,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rearrange All Artboards…",
             ["Object", "Artboards"],
             None,
-            "{layout?: gridByRow|gridByColumn|row|column (gridByRow; byColumn?: true is gridByColumn), order?: leftToRight|rightToLeft|topToBottom|bottomToTop (leftToRight; right-to-left mirrors the order along the rows; topToBottom and bottomToTop only with layout column: bottomToTop puts the first artboard at the bottom, and every other order puts it at the top), columns?: n (2; the rows for gridByColumn; row and column ignore it), spacing?: pt (20; below minus a grid row's height, the step past that row goes up instead of down, and below minus a grid column's width, the step past that column goes left instead of right; `at` is still the top-left of the cell in the grid's first row and column), moveArtwork?: true (each object of a layer or sublayer moves with the artboard its center is on, else the one it overlaps most, else the one whose bleed holds it, as artboard.move takes art; locked and hidden art, and art on a locked artboard, only with lockedAndHidden), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles), lockedAndHidden?: bool (default: prefs moveLockedWithArtboard), byColumn?: bool (an older way to ask for layout gridByColumn), indices?: [n] (lay out only these artboards, in document order; the others and their art and guides stay where they are), at?: [x, y] (the grid's top-left)} lay the artboards out in their order, the grid's top-left at `at`, else at the first artboard's laid out (with bottomToTop and no `at`, the column goes up from the first artboard, which stays where it is); a locked artboard stays where it is and keeps its place in the grid → {artboards, rows, columns; with indices also indices and moved, the count of artboards that moved}",
+            "{layout?: gridByRow|gridByColumn|row|column (gridByRow; byColumn?: true is gridByColumn), order?: leftToRight|rightToLeft|topToBottom|bottomToTop (leftToRight; right-to-left mirrors the order along the rows; topToBottom and bottomToTop only with layout column: bottomToTop puts the first artboard at the bottom, and every other order puts it at the top), columns?: n (2; the rows for gridByColumn; row and column ignore it), spacing?: pt (20; below minus a grid row's height, the step past that row goes up instead of down, and below minus a grid column's width, the step past that column goes left instead of right; `at` is still the top-left of the cell in the grid's first row and column), moveArtwork?: true (each object of a layer or sublayer moves with the artboard its center is on, else the one it overlaps most, else the one whose bleed holds it, as artboard.move takes art; locked and hidden art, and art on a locked artboard, only with lockedAndHidden), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles), lockedAndHidden?: bool (default: prefs moveLockedWithArtboard), byColumn?: bool (an older way to ask for layout gridByColumn), indices?: [n] (lay out only these artboards, in document order; the others and their art and guides stay where they are, and the grid can overlap them), at?: [x, y] (the grid's top-left)} lay the artboards out in their order, the grid's top-left at `at`; without `at` the first artboard laid out stays where it is, and the grid goes right and down from it (left and down with rightToLeft in a grid or a row, up with bottomToTop); a locked artboard stays where it is and keeps its place in the grid → {artboards, rows, columns; with indices also indices and moved, the count of artboards that moved}",
             has_doc,
             rearrange_artboards
         ),
@@ -2214,13 +2214,14 @@ fn rearrange_artboards(s: &mut Session, p: &Value) -> Result<Value> {
     let laid: Vec<usize> = picked.clone().unwrap_or_else(|| (0..count).collect());
     let rects: Vec<Rect> = laid.iter().filter_map(|i| d.artboards.get(*i)).map(|a| a.rect).collect();
     let sizes: Vec<(f64, f64)> = rects.iter().map(|r| (r.width(), r.height())).collect();
-    // The grid's top-left: `at`, else the first artboard laid out's.
+    // `at` is the grid's top-left. Without it the grid is laid out around the first artboard, which stays
+    // where it is in every order: its cell is at the right from right to left, and at the bottom from
+    // bottom to top.
     let start = rects.first().map_or(Point::ZERO, |r| r.origin());
     let (mut origins, rows, cols) = super::newdoc::rearrange_grid(&sizes, at.unwrap_or(start), layout, lines, spacing, order);
-    // Without `at`, a column from bottom to top goes up from the first artboard, which stays where it is.
     if at.is_none()
-        && order == Order::BottomToTop
         && let Some(&first) = origins.first()
+        && first != start
     {
         for o in &mut origins {
             *o = start + (*o - first);

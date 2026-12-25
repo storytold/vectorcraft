@@ -18824,8 +18824,8 @@ help page describes rearranging only the artboards picked with the Artboard tool
 spacing and move-artwork choices as for all artboards, and a click on the canvas that puts the arrangement in place.
 `artboard.rearrange {indices: [n…]}` lays out only those artboards (zero-based, sorted, an index given twice counts once),
 in document order, and leaves every other artboard, its art and its guides where they are; `at: [x, y]` puts the
-grid's top-left there, else at the first listed artboard's top-left (with `order` `bottomToTop` and no `at`, the column
-goes up from that artboard, which stays where it is). A listed locked artboard stays where it is and keeps its cell. With `moveArtwork`, Rearrange picks one owner for each object by its center or greatest overlap.
+grid's top-left there. Without `at`, with or without `indices`, the first artboard laid out stays where it is, and the grid
+goes right and down from it: left and down with `order` `rightToLeft` in a grid or a row, and up with `bottomToTop`. With `indices`, the grid can overlap an artboard that is not listed. A listed locked artboard stays where it is and keeps its cell. With `moveArtwork`, Rearrange picks one owner for each object by its center or greatest overlap.
 If neither finds an owner, Rearrange uses the first artboard that contains the object within its rectangle or bleed.
 An object moves only if its owner moves. `indices` that is not a list, an empty list, an entry that is not a whole number and an
 `at` that is not [x, y] are refused before anything moves, and an index past the last artboard is `no such artboard`.
@@ -18837,11 +18837,11 @@ panel's menu (Rearrange…), open the Rearrange dialog (key `artboard.rearrange`
 artboards the tool has selected, showing their count. With another tool Rearrange… is off. The panel's Rearrange
 button stays Rearrange All Artboards. Its OK changes nothing yet: the grid's outline follows the pointer, and the
 next press on the canvas runs `artboard.rearrange` with `indices` and `at` at the press, as one undo step. Enter, when
-no other control has the keyboard focus, runs it with `at` at the pointer over the canvas, else without `at` (the grid at the first selected artboard's top-left, or a column from bottom to top going up from that artboard).
+no other control has the keyboard focus, runs it with `at` at the pointer over the canvas, else without `at` (the first selected artboard stays where it is).
 A press with Space held pans or zooms as usual and places nothing. Esc, another tool or another document cancels it
 without an edit. The status bar reads "Click on the canvas to place the
-artboards (Esc cancels)" meanwhile. The top-left reference point, the outline, the fallback to the first artboard's
-corner and the rules for locked artboards and art on other artboards are VectorCraft's own. Object › Artboards ›
+artboards (Esc cancels)" meanwhile. The top-left reference point, the outline, the first artboard staying
+where it is without `at` and the rules for locked artboards and art on other artboards are VectorCraft's own. Object › Artboards ›
 Rearrange All Artboards…, the Artboards panel's Rearrange All Artboards… and the Properties panel's Rearrange All still
 lay out every artboard at once.
 
