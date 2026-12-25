@@ -8031,7 +8031,8 @@ pub(crate) const WARP_IMAGE_CELLS: usize = 10;
 
 /// The room, in objects, that a piece of a warped image needs when an envelope cuts it again: 3 × 3
 /// of the envelope's cells, of two triangles of three objects each, since the envelope makes at most
-/// 16 rows and columns of an image and a piece is half of one of its 10 × 10 cells. The cells are
+/// 16 rows and columns of an image and a piece is half of one of its 10 × 10 cells. A piece only a
+/// fraction of a point high can reach into more, as its overlap covers more of them. The cells are
 /// spent when they are made, and again in the finished art with the piece's clip group, its
 /// clipping path and the group of the cells.
 pub(crate) const BENT_PIECE_OBJECTS: usize = 2 * (3 * 3 * 6) + 3;

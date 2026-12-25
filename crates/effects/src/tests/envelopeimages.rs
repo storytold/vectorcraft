@@ -346,6 +346,27 @@ fn every_image_is_drawn_when_the_room_runs_out_between_them() {
     }
 }
 
+/// The finished art of an envelope counts once: the image of a second envelope is warped when there is
+/// room for both, though the first has spent almost half of it.
+#[test]
+fn a_finished_envelope_leaves_its_room_to_the_next() {
+    let warped = |id: u64| {
+        let mut n = enveloped(with_effects(image(), &[arch()]), squeeze(), bending());
+        n.id = NodeId(id);
+        Arc::new(n)
+    };
+    let both = Node::group(NodeId(110), vec![warped(111), warped(112)]);
+    let room = 2 * WARP_IMAGE_CELLS * WARP_IMAGE_CELLS * BENT_PIECE_OBJECTS;
+    IMAGES_CUT.with(|cut| cut.set(0));
+    let refused = generation_refusals();
+    with_generation_budget(2 * room, || expand_live_deep(None, &both));
+    let cut = IMAGES_CUT.with(std::cell::Cell::get);
+    IMAGES_CUT.with(|cut| cut.set(0));
+    with_generation_budget(2 * room, || expand_live_deep(None, &warped(111)));
+    assert_eq!(cut, 2 * IMAGES_CUT.with(std::cell::Cell::get), "both images are cut");
+    assert_eq!(generation_refusals(), refused);
+}
+
 /// The shadow, opacity, blend mode and opacity mask of an image or mesh stay on its bent art, once
 /// each. The copies of a Transform effect listed after an image's shadow each carry that shadow.
 #[test]

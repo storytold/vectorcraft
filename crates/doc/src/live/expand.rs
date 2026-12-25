@@ -1260,13 +1260,12 @@ pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usiz
 /// `None` when that makes more than `limit` objects and anchors. An evaluation running on this
 /// thread keeps its own budgets and its count of refusals.
 pub(crate) fn expanded_for_measuring(n: &Node, outline: Outliner, limit: usize) -> Option<Node> {
-    let (left, made_from, refusals) = (GENERATED_LEFT.replace(None), GENERATED_LIMIT.get(), GENERATION_REFUSALS.get());
+    let (left, refusals) = (GENERATED_LEFT.replace(None), GENERATION_REFUSALS.get());
     let budget = PlacementBudget::enter(limit, true);
     let art = expand_deep(n, outline);
     let over = PlacementBudget::refused();
     drop(budget);
     GENERATED_LEFT.set(left);
-    GENERATED_LIMIT.set(made_from);
     let refused = GENERATION_REFUSALS.replace(refusals) != refusals;
     (!over && !refused).then_some(art)
 }
@@ -1418,7 +1417,10 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
     }
     let mut out = if is_drawn_live(n) {
         let before = PlacementBudget::left();
-        let mut g = expanded_group_hooks(n, Hooks { in_knockout: None, ..hooks });
+        let mut g = {
+            let _unfinished = Unfinished::enter();
+            expanded_group_hooks(n, Hooks { in_knockout: None, ..hooks })
+        };
         let count = g.count();
         // A budget that counts anchors takes only what the expansion did not reserve itself.
         let placed = if placement_counts_anchors() { placement_size(&g).saturating_sub(before - PlacementBudget::left()) } else { count };
@@ -1527,8 +1529,9 @@ std::thread_local! {
     /// What is left of [`MAX_GENERATED`] for the evaluation running on this thread; `None` outside
     /// one.
     static GENERATED_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    /// What [`GENERATED_LEFT`] started at.
-    static GENERATED_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_GENERATED) };
+    /// What [`GENERATED_LEFT`] was before the live object whose finished art is charged next
+    /// ([`Unfinished`]); `None` outside one.
+    static UNFINISHED_FROM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// How often [`Generating::charge`] has refused objects on this thread.
     static GENERATION_REFUSALS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -1839,12 +1842,12 @@ pub fn fits_placement_work(count: usize) -> bool {
 }
 
 /// Can the evaluation running here still spend `count` objects ([`MAX_GENERATED`]), and as many again
-/// as it has spent so far? The pieces an envelope makes of an image are spent when they are made, and
-/// once more with the finished art that holds them. Nothing is spent here. The answer `false` counts
-/// as a refusal ([`generation_refusals`]), as the caller leaves art out.
+/// as it has spent on the live object it is making? The pieces an envelope makes of an image are spent
+/// when they are made, and once more with the finished art that holds them. Nothing is spent here. The
+/// answer `false` counts as a refusal ([`generation_refusals`]), as the caller leaves art out.
 pub fn fits_generation(count: usize) -> bool {
     let fits = GENERATED_LEFT.get().is_none_or(|left| {
-        let spent = GENERATED_LIMIT.get().saturating_sub(left);
+        let spent = UNFINISHED_FROM.get().map_or(0, |from| from.saturating_sub(left));
         count.saturating_add(spent) <= left
     });
     if !fits {
@@ -1865,10 +1868,8 @@ pub fn without_second_charge<T>(refusals: u64, f: impl FnOnce() -> T) -> T {
     let _repeaters = RestoreRepeaterWork(REPEATER_WORK.replace(None));
     let _charged = PlacementBudget(PLACEMENT_BUDGET.replace(None));
     let generated_left = GENERATED_LEFT.replace(None);
-    let generated_limit = GENERATED_LIMIT.get();
     let out = f();
     GENERATED_LEFT.set(generated_left);
-    GENERATED_LIMIT.set(generated_limit);
     out
 }
 
@@ -1891,6 +1892,27 @@ pub fn has_work_room(count: usize) -> bool {
     !counts_work() || PlacementBudget::left() >= count && !PlacementBudget::refused()
 }
 
+/// While it lives, a live object is being made whose finished art is charged afterwards, so what is
+/// spent on it is spent twice ([`fits_generation`]). One inside another counts from where the outer
+/// one started.
+struct Unfinished(Option<usize>);
+
+impl Unfinished {
+    fn enter() -> Self {
+        let outer = UNFINISHED_FROM.get();
+        if outer.is_none() {
+            UNFINISHED_FROM.set(GENERATED_LEFT.get());
+        }
+        Self(outer)
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        UNFINISHED_FROM.set(self.0);
+    }
+}
+
 /// The outermost live evaluation on this thread: it starts [`GENERATED_LEFT`] and ends it.
 struct Generating(bool);
 
@@ -1903,7 +1925,6 @@ impl Generating {
         let outermost = GENERATED_LEFT.get().is_none();
         if outermost {
             GENERATED_LEFT.set(Some(limit.min(MAX_GENERATED)));
-            GENERATED_LIMIT.set(limit.min(MAX_GENERATED));
         }
         Self(outermost)
     }
