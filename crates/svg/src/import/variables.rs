@@ -10,7 +10,8 @@
 //! usvg stops reading a block at a custom property, and at a function in a `var()`, so the
 //! declarations with either are taken out of the style sheets and `style` attributes.
 //!
-//! A value usvg can't read once it is replaced has usvg's own default, as one written that way has.
+//! A color import can't read once it is replaced counts as not set too ([`Given`]). Another value usvg
+//! can't read then has usvg's own default, as one written that way has.
 //!
 //! The style sheets count wherever they are, in `<metadata>`, `<foreignObject>` or `<switch>` too, as
 //! in browsers. Nothing is said of the elements usvg doesn't read, with all they hold: they draw
@@ -24,6 +25,7 @@ use std::rc::Rc;
 
 use craft_svg::tree::usvg::roxmltree;
 
+use super::colors::{Given, Unread};
 use super::css::{self, Styles, XNode, parse_decls, split_decls, strip_comments};
 use super::prepass::without_sheets;
 use super::{Edits, SVG_NS, budget};
@@ -509,6 +511,10 @@ struct Walk<'a, 'i> {
     open: Vec<Open<'a, 'i>>,
     /// The custom properties that have no value where one is needed.
     missing: Vec<String>,
+    /// Reads the colors.
+    colors: Given<'a>,
+    /// Something was written `color:inherit`.
+    inherits_color: bool,
 }
 
 impl<'a, 'i> Walk<'a, 'i> {
@@ -563,6 +569,7 @@ impl<'a, 'i> Walk<'a, 'i> {
                 }
             }
         }
+        let counts = counts && self.open.last().is_some_and(|o| o.draws);
         match self.scope.replaced(value, Scope::get) {
             Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
                 "" | "unset" | "revert" | "revert-layer" => unset.to_string(),
@@ -577,16 +584,29 @@ impl<'a, 'i> Walk<'a, 'i> {
                 _ if font.is_some() => {
                     css::font_longhands(v.trim()).into_iter().find(|(k, _)| *k == name).map_or_else(|| unset.to_string(), |(_, v)| v)
                 }
-                _ => v.trim().to_string(),
+                _ => self.colors.read(name, v.trim(), counts).unwrap_or_else(|| unset.to_string()),
             },
             Err(name) => {
-                let counts = counts && self.open.last().is_some_and(|o| o.draws);
                 if counts && self.missing.len() <= NAMED && !self.missing.iter().any(|m| m == name) {
                     self.missing.push(name.to_string());
                 }
                 unset.to_string()
             }
         }
+    }
+
+    /// `value` of property `name` as it is written on the last element entered. usvg passes over
+    /// `color:inherit` where no element above has a `color`: nothing is above the root, and
+    /// [`resolve`] gives the root one for the others.
+    fn written(&mut self, name: &str, value: String) -> String {
+        if name != "color" || value != "inherit" {
+            return value;
+        }
+        if self.open.len() == 1 {
+            return "black".into();
+        }
+        self.inherits_color = true;
+        value
     }
 
     /// The last element entered has the `paint-order` `value`; none, `inherit` and one too long to be one
@@ -608,6 +628,7 @@ impl<'a, 'i> Walk<'a, 'i> {
             let mut set = own.filter(|v| !has_var(v)).cloned();
             if let Some(value) = own.filter(|v| has_var(v)) {
                 let value = self.value(name, value, unset, true);
+                let value = self.written(name, value);
                 style.push(format!("{name}:{value}"));
                 set = Some(value);
             }
@@ -616,6 +637,8 @@ impl<'a, 'i> Walk<'a, 'i> {
             if let Some(a) = attribute.filter(|a| has_var(a.value())) {
                 let value = strip_comments(a.value());
                 let value = if is_valid(&value) { self.value(name, &value, unset, own.is_none()) } else { unset.to_string() };
+                // usvg takes the importance of the parent's value with `inherit`, over what overrides it here.
+                let value = if value == "inherit" && own.is_some() { "unset".to_string() } else { self.written(name, value) };
                 edits.set_value(a, &crate::xml_escape(&value));
                 set.get_or_insert(value);
             }
@@ -645,7 +668,7 @@ fn select_written(css: &str) -> bool {
 }
 
 /// Where the content of element `n` is in `svg`; `None` when it has none.
-fn content(svg: &str, n: XNode) -> Option<std::ops::Range<usize>> {
+pub(super) fn content(svg: &str, n: XNode) -> Option<std::ops::Range<usize>> {
     n.first_child()?;
     // Past the attributes, whose values may hold a `>`.
     let from = n.attributes().map(|a| a.range().end).max().unwrap_or(n.range().start);
@@ -696,6 +719,8 @@ pub(super) const UNRESOLVED: &str = "CSS variables couldn't be worked out";
 pub(super) struct Resolved {
     pub(super) svg: String,
     pub(super) warnings: Vec<String>,
+    /// The colors that can't be read, where there is no other.
+    pub(super) unread: Unread,
 }
 
 /// `svg`, whose XML is `xml`, with its custom properties worked out (see the module); `None` when it
@@ -736,7 +761,8 @@ pub(super) fn resolve(svg: &str, markers: &str, xml: &roxmltree::Document) -> Op
     let read = inlined.as_deref().map(super::parse).transpose().ok()?;
     let (into, target) = (inlined.as_deref().unwrap_or(svg), read.as_ref().unwrap_or(xml));
     let css = Styles::with_unsplit_fonts(xml);
-    let mut walk = Walk { scope: Scope { room: MAX_ADDED, ..Default::default() }, uses: Uses::new(xml), open: vec![], missing: vec![] };
+    let scope = Scope { room: MAX_ADDED, ..Default::default() };
+    let mut walk = Walk { scope, uses: Uses::new(xml), open: vec![], missing: vec![], colors: Given::new(xml), inherits_color: false };
     for (n, to) in elements().zip(target.descendants().filter(XNode::is_element)) {
         while walk.open.last().is_some_and(|o| Some(o.node) != n.parent_element()) {
             walk.leave();
@@ -747,6 +773,11 @@ pub(super) fn resolve(svg: &str, markers: &str, xml: &roxmltree::Document) -> Op
             walk.write(into, to, &declared, &mut edits);
         }
     }
+    let (root, written) = (xml.root_element(), target.root_element());
+    let is_unset = |v: &str| v.trim() == "inherit";
+    if walk.inherits_color && css.declared(root).get("color").is_none_or(|v| is_unset(v)) && written.attribute("color").is_none_or(is_unset) {
+        edits.set(into, written, "color", "black");
+    }
     if let Some(names) = listed(walk.missing.into_iter()) {
         warnings.push(format!("CSS variables without a usable value were left out: {names}"));
     }
@@ -754,11 +785,12 @@ pub(super) fn resolve(svg: &str, markers: &str, xml: &roxmltree::Document) -> Op
         warnings.push(format!("CSS variables set on or around a <use> don't change what it shows: {names}"));
     }
     if edits.conflict() {
-        return Some(Resolved { svg: svg.to_string(), warnings: vec![UNRESOLVED.into()] });
+        return Some(Resolved { svg: svg.to_string(), warnings: vec![UNRESOLVED.into()], unread: Unread::default() });
     }
+    let unread = walk.colors.unread;
     match edits.apply(into) {
-        std::borrow::Cow::Owned(svg) => Some(Resolved { svg, warnings }),
-        std::borrow::Cow::Borrowed(_) => inlined.map(|svg| Resolved { svg, warnings }),
+        std::borrow::Cow::Owned(svg) => Some(Resolved { svg, warnings, unread }),
+        std::borrow::Cow::Borrowed(_) => inlined.map(|svg| Resolved { svg, warnings, unread }),
     }
 }
 
@@ -775,8 +807,8 @@ mod tests {
     #[test]
     fn values_that_double_in_size_have_no_value_past_the_limit() {
         let chain: String = (1..=60).map(|i| format!("--v{i}:var(--v{0}) var(--v{0});", i - 1)).collect();
-        let out = resolved(&format!("--v0:red;{chain}"), r#"<path fill="var(--v60)"/><path stroke="var(--v2)"/>"#);
-        assert!(out.svg.contains(r#"stroke="red red red red""#), "{}", out.svg);
+        let out = resolved(&format!("--v0:red;{chain}"), r#"<path fill="var(--v60)"/><path font-family="var(--v2)"/>"#);
+        assert!(out.svg.contains(r#"font-family="red red red red""#), "{}", out.svg);
         assert!(out.svg.len() < 1000, "{}", out.svg.len());
         assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
     }
@@ -786,7 +818,7 @@ mod tests {
     fn what_variables_add_to_a_document_is_limited() {
         let long = "x".repeat(MAX_VALUE);
         let paths = 2 * MAX_ADDED / MAX_VALUE;
-        let out = resolved(&format!("--v:{long}"), &r#"<path fill="var(--v)"/>"#.repeat(paths));
+        let out = resolved(&format!("--v:{long}"), &r#"<path font-family="var(--v)"/>"#.repeat(paths));
         assert_eq!(out.svg.matches(&long).count(), MAX_ADDED / MAX_VALUE);
         assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
     }
@@ -819,7 +851,8 @@ mod tests {
             format!(r##"<svg xmlns="http://www.w3.org/2000/svg"><path id="s" fill="var({name}, red)"/><g style="{name}:blue">{uses}</g></svg>"##);
         let xml = roxmltree::Document::parse(&svg).unwrap();
         let css = Styles::new(&xml);
-        let mut walk = Walk { scope: Scope::default(), uses: Uses::new(&xml), open: vec![], missing: vec![] };
+        let mut walk =
+            Walk { scope: Scope::default(), uses: Uses::new(&xml), open: vec![], missing: vec![], colors: Given::default(), inherits_color: false };
         for n in xml.descendants().filter(XNode::is_element) {
             while walk.open.last().is_some_and(|o| Some(o.node) != n.parent_element()) {
                 walk.leave();
@@ -834,7 +867,7 @@ mod tests {
 
     #[test]
     fn what_a_variable_gives_is_apart_from_the_text_beside_it() {
-        let out = resolved("--n:9;--f:rgb", r#"<path stroke-width="var(--n)px"/><path fill="var(--f)(1,2,3)"/>"#);
+        let out = resolved("--n:9;--f:rgb", r#"<path stroke-width="var(--n)px"/><path font-family="var(--f)(1,2,3)"/>"#);
         assert!(out.svg.contains(r#""9 px""#) && out.svg.contains(r#""rgb (1,2,3)""#), "{}", out.svg);
     }
 
