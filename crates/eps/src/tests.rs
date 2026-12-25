@@ -3711,6 +3711,182 @@ fn ruby_is_written_with_its_type() {
     assert_eq!(moves(true), moves(false) + reading, "the reading's contours are written");
 }
 
+/// The middle of each underline and strikethrough bar of `t`, in the document.
+pub(crate) fn bar_middles(t: &vectorcraft_doc::TextObject) -> Vec<Point> {
+    use kurbo::Shape;
+    let db = vectorcraft_text::FontDb::global();
+    vectorcraft_text::decorations(&vectorcraft_text::layout(db, t), db, t).iter().map(|(_, bar)| t.xf * bar.bounding_box().center()).collect()
+}
+
+/// Underline and strikethrough bars are written in the paint the canvas draws them in: the
+/// characters' fill, the characters' stroke, and the type object's own fill and stroke.
+#[test]
+fn underline_and_strikethrough_are_written_with_their_type() {
+    use vectorcraft_doc::{CharStyle, FillLayer, StrokeLayer, TextObject};
+    let red = || Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let plain = CharStyle { size: 40.0, fill: Paint::None, ..CharStyle::default() };
+    let cases = [
+        ("characters' fill", CharStyle { fill: red(), ..plain.clone() }, vec![]),
+        ("characters' stroke", CharStyle { stroke: red(), stroke_width: 4.0, ..plain.clone() }, vec![]),
+        ("object's fill", plain.clone(), vec![AppearanceItem::Fill(FillLayer::new(red()))]),
+        ("object's stroke", plain, vec![AppearanceItem::Stroke(StrokeLayer::new(red(), 4.0))]),
+    ];
+    for (case, style, items) in cases {
+        // Wide spaces: the middle of a bar is clear of the letters.
+        let mut t = TextObject::point(Point::new(20.0, 100.0), "I        I", CharStyle { underline: true, strikethrough: true, ..style });
+        t.xf *= Affine::rotate(0.2);
+        let middles = bar_middles(&t);
+        assert_eq!(middles.len(), 2, "an underline and a strikethrough");
+        let red_at = |t: &TextObject, exported: bool| -> Vec<bool> {
+            let mut d = doc_with(|d| {
+                let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t.clone())));
+                n.appearance.items.clone_from(&items);
+                vec![n]
+            });
+            if exported {
+                d = import_with(&export(&d, &opts(&d), None, None).unwrap().bytes, false).unwrap().document;
+            }
+            let img = vectorcraft_testkit::raster::render_region(&d, Rect::new(0.0, 0.0, 200.0, 200.0), 4.0);
+            let is_red =
+                |p: &Point| vectorcraft_testkit::raster::channel_diff(img.pixel((p.x * 4.0) as u32, (p.y * 4.0) as u32), [255, 0, 0, 255]) < 24;
+            middles.iter().map(is_red).collect()
+        };
+        assert_eq!(red_at(&t, false), [true, true], "{case}: the canvas");
+        assert_eq!(red_at(&t, true), [true, true], "{case}: the EPS");
+        t.runs[0].style.underline = false;
+        let canvas = red_at(&t, false);
+        assert_eq!(canvas.iter().filter(|&&on| on).count(), 1, "{case}: the canvas, struck through alone");
+        assert_eq!(red_at(&t, true), canvas, "{case}: the EPS, struck through alone");
+    }
+}
+
+/// Where a strikethrough crosses a letter, a stroke outside the type leaves the fill clear, as on
+/// the canvas: a stroke of the characters and one of the type object itself.
+#[test]
+fn an_outside_stroke_stays_off_where_a_strikethrough_crosses_a_letter() {
+    use vectorcraft_doc::{CharStyle, StrokeAlign, StrokeLayer, TextObject};
+    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    let fill = CharStyle { size: 120.0, fill: Paint::solid(Color::rgb(1.0, 0.0, 0.0)), strikethrough: true, ..CharStyle::default() };
+    let characters = CharStyle { stroke: blue.clone(), stroke_width: 6.0, stroke_align: StrokeAlign::Outside, ..fill.clone() };
+    let object = StrokeLayer { align: StrokeAlign::Outside, ..StrokeLayer::new(blue, 6.0) };
+    for (case, style, items) in [("characters", characters, vec![]), ("object", fill, vec![AppearanceItem::Stroke(object)])] {
+        // The middle of the bar is in the stem of the letter.
+        let t = TextObject::point(Point::new(60.0, 150.0), "I", style);
+        let middles = bar_middles(&t);
+        assert_eq!(middles.len(), 1, "a strikethrough");
+        let d = doc_with(|d| {
+            let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+            n.appearance.items = items;
+            vec![n]
+        });
+        let back = import_with(&export(&d, &opts(&d), None, None).unwrap().bytes, false).unwrap().document;
+        for (name, d) in [("canvas", &d), ("EPS", &back)] {
+            let img = vectorcraft_testkit::raster::render_region(d, Rect::new(0.0, 0.0, 200.0, 200.0), 4.0);
+            assert!(img.count(|p| p == [0, 0, 255, 255]) > 1000, "{case}, {name}: the stroke shows");
+            let got = img.pixel((middles[0].x * 4.0) as u32, (middles[0].y * 4.0) as u32);
+            assert!(vectorcraft_testkit::raster::channel_diff(got, [255, 0, 0, 255]) < 24, "{case}, {name}: the crossing is filled: {got:?}");
+        }
+    }
+}
+
+/// An underline reaches under trailing spaces, past the type's bounds: a stroke outside the type
+/// leaves its fill clear there too.
+#[test]
+fn an_outside_stroke_reaches_an_underline_under_trailing_spaces() {
+    use kurbo::Shape;
+    use vectorcraft_doc::{CharStyle, StrokeAlign, TextObject};
+    let style = CharStyle {
+        size: 60.0,
+        fill: Paint::solid(Color::rgb(1.0, 0.0, 0.0)),
+        stroke: Paint::solid(Color::rgb(0.0, 0.0, 1.0)),
+        stroke_width: 6.0,
+        stroke_align: StrokeAlign::Outside,
+        underline: true,
+        ..CharStyle::default()
+    };
+    let t = TextObject::point(Point::new(20.0, 100.0), "I        ", style);
+    let db = vectorcraft_text::FontDb::global();
+    let lay = vectorcraft_text::layout(db, &t);
+    let bars = vectorcraft_text::decorations(&lay, db, &t);
+    assert_eq!(bars.len(), 1, "an underline");
+    let bar = t.xf.transform_rect_bbox(bars[0].1.bounding_box());
+    assert!(t.xf.transform_rect_bbox(lay.bounds).x1 + 20.0 < bar.x1, "the underline passes the type's bounds: {bar:?}, {:?}", lay.bounds);
+    let d = doc_with(|d| vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))]);
+    let back = import_with(&export(&d, &opts(&d), None, None).unwrap().bytes, false).unwrap().document;
+    let (inside, below) = (Point::new(bar.x1 - 10.0, bar.center().y), Point::new(bar.x1 - 10.0, bar.y1 + 3.0));
+    for (name, d) in [("canvas", &d), ("EPS", &back)] {
+        let img = vectorcraft_testkit::raster::render_region(d, Rect::new(0.0, 0.0, 200.0, 200.0), 4.0);
+        for (p, want) in [(inside, [255, 0, 0, 255]), (below, [0, 0, 255, 255])] {
+            let got = img.pixel((p.x * 4.0) as u32, (p.y * 4.0) as u32);
+            assert!(vectorcraft_testkit::raster::channel_diff(got, want) < 24, "{name} at {p:?}: {got:?}, want {want:?}");
+        }
+    }
+}
+
+/// The clip outside a shape leaves out all the shape covers, where its parts cross too, however
+/// small it is: the bars here are thinner than what uniting them at their own size would keep.
+#[test]
+fn the_clip_outside_crossing_bars_leaves_out_the_crossing() {
+    use kurbo::Shape;
+    for size in [0.1, 1.0, 100.0] {
+        let bar = |x0: f64, y0: f64, x1: f64, y1: f64| Rect::new(x0 * size, y0 * size, x1 * size, y1 * size);
+        let mut cross = bar(0.0, 0.48, 1.0, 0.52).to_path(0.1);
+        cross.extend(bar(0.48, 0.0, 0.52, 1.0).to_path(0.1));
+        let (clip, exact) = crate::scene::outside_clip(&cross, craft_geom::FillRule::NonZero, bar(-1.0, -1.0, 2.0, 2.0));
+        assert!(exact, "size {size}: the bars are united");
+        // By the even-odd rule.
+        let open = |x: f64, y: f64| clip.winding(Point::new(x * size, y * size)) % 2 != 0;
+        assert!(!open(0.5, 0.5), "size {size}: the crossing");
+        assert!(!open(0.2, 0.5) && !open(0.5, 0.2), "size {size}: the bars");
+        assert!(open(0.2, 0.2) && open(-0.5, 0.5), "size {size}: beside them");
+    }
+}
+
+/// The clip outside a shape drawn over itself in one contour leaves out what is covered twice: the
+/// middle of a five-pointed star, and of an outline that goes around twice.
+#[test]
+fn the_clip_outside_a_contour_that_crosses_itself_leaves_out_its_middle() {
+    use crate::scene::{crosses_itself, outside_clip};
+    use kurbo::Shape;
+    let closed = |points: Vec<Point>| craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true)).to_bezpath();
+    let around = |radius: f64, turns: f64| Point::new(50.0, 50.0) + radius * kurbo::Vec2::from_angle(turns * std::f64::consts::TAU);
+    let star = closed((0..5).map(|i| around(40.0, f64::from(i) * 0.4)).collect());
+    // The second time around is nearer the middle.
+    let twice = closed((0..12).map(|i| around(if i < 6 { 40.0 } else { 30.0 }, f64::from(i) / 6.0)).collect());
+    for (name, shape) in [("star", &star), ("twice around", &twice)] {
+        let (clip, exact) = outside_clip(shape, craft_geom::FillRule::NonZero, Rect::new(0.0, 0.0, 100.0, 100.0));
+        assert!(exact, "{name}: united");
+        assert_eq!(clip.winding(Point::new(50.0, 50.0)) % 2, 0, "{name}: its middle is covered");
+        assert_ne!(clip.winding(Point::new(5.0, 5.0)) % 2, 0, "{name}: beside it");
+    }
+    // Shapes that don't cross themselves are written as they are.
+    let bent = closed([(0.0, 0.0), (40.0, 0.0), (40.0, 10.0), (10.0, 10.0), (10.0, 40.0), (0.0, 40.0)].map(Point::from).to_vec());
+    for shape in [kurbo::Circle::new((50.0, 50.0), 40.0).to_path(1e-3), bent] {
+        assert!(!crosses_itself(&shape, usize::MAX));
+    }
+    assert!(crosses_itself(&kurbo::Circle::new((50.0, 50.0), 40.0).to_path(1e-3), 0), "more pairs than allowed");
+}
+
+/// Only contours that run in the same direction and cover the same place overlap, and a shape with
+/// more pairs to compare than allowed is taken to overlap.
+#[test]
+fn overlapping_contours_are_found_within_a_number_of_pairs() {
+    use crate::scene::contours_overlap;
+    let of = |rects: &[(Rect, bool)]| {
+        rects.iter().fold(kurbo::BezPath::new(), |mut all, (r, reversed)| {
+            let p = kurbo::Shape::to_path(r, 0.1);
+            all.extend(if *reversed { p.reverse_subpaths() } else { p });
+            all
+        })
+    };
+    let strip = |y: f64| Rect::new(0.0, y, 100.0, y + 5.0);
+    let apart = of(&[(strip(0.0), false), (strip(10.0), false), (strip(20.0), false)]);
+    assert!(!contours_overlap(&apart, 3), "three pairs, none overlapping");
+    assert!(contours_overlap(&apart, 2), "more pairs than allowed");
+    assert!(contours_overlap(&of(&[(strip(0.0), false), (strip(3.0), false)]), 3));
+    assert!(!contours_overlap(&of(&[(strip(0.0), false), (Rect::new(10.0, 1.0, 20.0, 4.0), true)]), 3), "a hole");
+}
+
 /// Type in 60 runs reads as many of its glyphs and ruby as the same type in one run, in an EPS and
 /// as outlines in a legacy `.ai` file.
 #[test]
