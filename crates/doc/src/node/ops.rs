@@ -80,8 +80,9 @@ impl Node {
     }
 
     /// Separate drawable type-path artwork from the characters for export preparation.
-    /// The enclosing group owns the source identity, effects and transparency. Frame effects
-    /// enclose only the path.
+    /// The enclosing group owns the source identity, transparency and effects, but for a visible
+    /// Pathfinder effect, which does nothing on type ([`crate::Effect::goes_on_art`]). Frame
+    /// effects enclose only the path.
     pub fn separate_type_path(&self) -> Option<Node> {
         let frame = self.type_path_shape()?;
         let mut text = self.clone();
@@ -98,7 +99,7 @@ impl Node {
         group.kind = NodeKind::Group { children: vec![Arc::new(frame), Arc::new(text)], clip: false };
         // The frame and characters still composite as one element inside a knockout group.
         group.knockout = Knockout::Off;
-        group.appearance = Appearance { effects: self.appearance.effects.clone(), ..Default::default() }.into();
+        group.appearance = Appearance { effects: self.appearance.effects_on_art(), ..Default::default() }.into();
         Some(group)
     }
 
@@ -477,9 +478,11 @@ impl Node {
                 self.with_own_paint(craft_geom::union_opt(self.visual(symbols), self.projected(Some(placed)).map(|b| b.inflate(o, o))), symbols)
             }
             // The letters can stand out of area type's frame or away from the path of type on a
-            // path. Type in perspective is measured by its projected frame or path alone.
+            // path, with inline graphics among them whose strokes paint past their room. Type in
+            // perspective is measured by its projected frame or path alone.
             NodeKind::Text(t) if self.projection().is_none() => {
-                let o = self.appearance.outset().max(t.char_paint_reach());
+                let inline_outset = symbols.map_or(0.0, |s| s.inline_outset(t));
+                let o = self.appearance.outset().max(t.char_paint_reach()).max(inline_outset);
                 craft_geom::union_opt(self.visual(symbols), t.letters_box().map(|b| t.xf.transform_rect_bbox(b).inflate(o, o)))
             }
             _ => self.visual(symbols),
@@ -1408,8 +1411,8 @@ impl Node {
     /// off a node that is not a plain group, [`crate::NodeExtras::clip_wrapper`] off one that is not
     /// a clip group, [`crate::NodeExtras::clip_paint_bounds`] off a node that has no matching direct clipping child,
     /// [`crate::NodeExtras::image_quad`] and [`crate::NodeExtras::embedded_profile`] off one that is
-    /// not an image, and [`crate::NodeExtras::art_stroke_scale`] off one that is
-    /// not a symbol instance. The native reader clears the same marks by kind, and also
+    /// not an image, [`crate::NodeExtras::instance_art`] off one that is not a group, and
+    /// [`crate::NodeExtras::art_stroke_scale`] off one that is not a symbol instance. The native reader clears the same marks by kind, and also
     /// checks an image's corners against its pixels. Call it after changing a node's kind in place.
     pub fn drop_marks_of_other_kinds(&mut self) {
         let plain_group = matches!(self.kind, NodeKind::Group { clip: false, .. });
@@ -1422,11 +1425,13 @@ impl Node {
             || (e.clip_wrapper && !clip_group)
             || (e.clip_paint_bounds.is_some() && !valid_clip_bounds)
             || (!image && (e.image_quad.is_some() || e.embedded_profile))
+            || (e.instance_art && !(plain_group || clip_group))
             || (!instance && e.art_stroke_scale.is_some());
         if stray {
             let mut e = self.extras_mut();
             e.clip_intersect &= plain_group;
             e.clip_wrapper &= clip_group;
+            e.instance_art &= plain_group || clip_group;
             if !valid_clip_bounds {
                 e.clip_paint_bounds = None;
             }

@@ -15,7 +15,7 @@ use vectorcraft_doc::{
 };
 
 use crate::export::Reuse;
-use crate::{ImportOptions, ImportSizing, SvgError, fnv1a};
+use crate::{ImportOptions, ImportSizing, Imported, LinkPlaceholder, SvgError, fnv1a};
 use css::XNode;
 use text::TextSlots;
 
@@ -63,6 +63,7 @@ mod files;
 mod foreign_object;
 mod fx;
 mod linear_rgb;
+mod nesting;
 mod server_transform;
 mod symbol_units;
 mod text;
@@ -211,38 +212,39 @@ pub(crate) fn svg_filters(svg: &str, room: usize, taken: impl Fn(&str) -> bool) 
 
 /// The document SVG text `svg` holds, read with `opts`, and the warnings about what it couldn't keep.
 pub(crate) fn import(svg: &str, opts: &ImportOptions, max_nodes: usize) -> Result<(Document, Vec<String>), SvgError> {
-    import_finding(svg, opts, max_nodes, &HashSet::new(), ImportSizing::Legacy).map(|(doc, warnings, _)| (doc, warnings))
+    import_finding(svg, opts, max_nodes, &HashSet::new(), ImportSizing::Legacy).map(|r| (r.document, r.warnings))
 }
 
-/// How deep `src`, the text usvg reads, nests: `height`, that of the SVG as it came, unless its ids
-/// repeat and `src` differs from it. A link can lead to another element in `src` then.
-fn height_as_read(src: &str, differs: bool, repeats_ids: bool, height: usize) -> Result<usize, SvgError> {
-    if !(repeats_ids && differs) {
+/// How deep `src`, the text usvg reads, nests, up to `most`: `height`, that of the SVG as it came,
+/// unless `src` `differs` from it. The prepass writes links in `style` attributes that the SVG has in
+/// rules usvg drops, and a link can lead to another element once the ids in a text are gone.
+fn height_as_read(src: &str, differs: bool, height: usize, most: usize) -> Result<usize, SvgError> {
+    if !differs {
         return Ok(height);
     }
-    depth::height(&parse(src)?, depth::MAX_ELEMENT_DEPTH).ok_or(SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH))
+    depth::height(&parse(src)?, most).ok_or(SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH))
 }
 
 /// [`import`], also finding the object made of each element whose id `wanted` lists (the first
-/// object named after it), by element id.
+/// object named after it), by element id, and the placeholders of the linked images not read.
 pub(crate) fn import_finding(
     svg: &str,
     opts: &ImportOptions,
     max_nodes: usize,
     wanted: &HashSet<String>,
     sizing: ImportSizing,
-) -> Result<(Document, Vec<String>, crate::Found), SvgError> {
+) -> Result<Imported, SvgError> {
     // Before anything reads the tree: the XML reader, usvg, and what is made of its tree, all by
     // recursion.
     let too_deep = || SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH);
-    // Before the style cascade of `depth::height` and the prepass, which keeps the declarations of
-    // each element it reads; measured again below on the text usvg reads when that differs.
+    // Before `depth::height` matches the style sheets' rules, and the style cascade of the prepass,
+    // which keeps the declarations of each element it reads; measured again below on the text usvg
+    // reads when that differs.
     let mut texts = Texts::default();
     let Source { svg, scan, xml, spent, mut warnings, unread, written } = Source::read(svg, &mut texts)?;
     let Some(height) = depth::height(&xml, depth::MAX_ELEMENT_DEPTH) else {
         return Err(too_deep());
     };
-    let repeats_ids = depth::repeats_ids(&xml);
     let (svg, found) = prepass(svg, &scan.markers, &xml, opts)?;
     // In the XML as written: the prepass's edits show the undisplayed objects, and HTML may be painted
     // with a custom property.
@@ -276,7 +278,7 @@ pub(crate) fn import_finding(
     let spent = spent.add(reuse.cost(spent.elements, once)).conversions_within(vectorcraft_render::installed_memory())?;
     let files = found.files;
     files.spent_by_svg(spent, reuse.into_images(once));
-    let height = height_as_read(&src, rewritten | (src != svg), repeats_ids, height)?;
+    let height = height_as_read(&src, rewritten | (src != svg), height, depth::MAX_ELEMENT_DEPTH)?;
     let tree = {
         let opt = usvg::Options {
             dpi: units.dpi as f32,
@@ -331,6 +333,7 @@ pub(crate) fn import_finding(
         ellipses: found.ellipses,
         mixing: found.mixing,
         clip_paths: clip_path_ids(&xml),
+        unpainted: found.unpainted,
         blending: HashMap::new(),
         screen: k,
         converted_nodes: 1,
@@ -514,7 +517,25 @@ pub(crate) fn import_finding(
         });
         im.found.retain(|_, id| retained.contains(id));
     }
-    Ok((im.doc, im.warnings, im.found))
+    let placeholders = placeholders(&im.doc, std::mem::take(&mut im.files.placeholders));
+    Ok(Imported { document: im.doc, warnings: im.warnings, found: im.found, placeholders })
+}
+
+/// The placeholders `doc` shows, of those `made` (each one's warning and the path its link keeps).
+/// One whose image isn't in the document (it isn't displayed) is left out.
+fn placeholders(doc: &Document, made: Vec<(String, String)>) -> Vec<LinkPlaceholder> {
+    if made.is_empty() {
+        return vec![];
+    }
+    let mut keys: HashMap<&str, &str> = HashMap::new();
+    doc.visit_images(|_, image| {
+        if let Some(link) = &image.link
+            && doc.images.get(&image.key).is_some_and(ImageBlob::is_proxy)
+        {
+            keys.insert(&link.path, &image.key);
+        }
+    });
+    made.into_iter().filter_map(|(warning, path)| Some(LinkPlaceholder { key: keys.get(path.as_str())?.to_string(), warning })).collect()
 }
 
 struct Importer {
@@ -582,6 +603,8 @@ struct Importer {
     mixing: HashSet<String>,
     /// The ids of the file's own clip paths ([`Importer::isolates`]).
     clip_paths: HashSet<String>,
+    /// Ids of the open paths our export marked as unpainted ([`prepass`]).
+    unpainted: HashSet<String>,
     /// Whether something in a group blends with the art below the group, unless it is isolated, by
     /// address in the usvg tree ([`Importer::blends`]).
     blending: HashMap<usize, bool>,

@@ -498,6 +498,7 @@ impl Importer {
                     off = off.max(uneven_stroke::off_by(obj.xf, st.width, 0.0));
                 }
                 ap.scale_strokes(if non_scaling { self.screen } else { obj.xf.determinant().abs().sqrt() });
+                ap.keep_strokes_in_range();
                 ap.set_contents_at(1);
                 ap
             });
@@ -1026,6 +1027,7 @@ impl Importer {
                     align_corners: false,
                 });
             }
+            sl.keep_in_range();
             stroke = Some(AppearanceItem::Stroke(sl));
         }
         let items = match p.paint_order() {
@@ -1036,7 +1038,9 @@ impl Importer {
     }
 
     fn path(&mut self, p: &usvg::Path, acc: Affine) -> Option<Node> {
-        if !p.is_visible() {
+        // usvg calls a path without fill and stroke invisible. Files use such paths as frames and guides,
+        // so only the ones our export marked are objects.
+        if !p.is_visible() && !(p.fill().is_none() && p.stroke().is_none() && self.unpainted.contains(p.id())) {
             return None;
         }
         let ellipse = if self.ellipses.contains(p.id()) { drawn_ellipse(p.data()) } else { None };
@@ -1154,6 +1158,7 @@ impl Importer {
             std::mem::take(&mut self.events),
             std::mem::take(&mut self.foreign),
             std::mem::take(&mut self.ellipses),
+            std::mem::take(&mut self.unpainted),
             std::mem::take(&mut self.mixing),
             std::mem::take(&mut self.clip_paths),
             std::mem::take(&mut self.filter_sources),
@@ -1171,6 +1176,7 @@ impl Importer {
             self.events,
             self.foreign,
             self.ellipses,
+            self.unpainted,
             self.mixing,
             self.clip_paths,
             self.filter_sources,
@@ -1222,6 +1228,7 @@ mod tests {
             ellipses: HashSet::new(),
             mixing: HashSet::new(),
             clip_paths: HashSet::new(),
+            unpainted: HashSet::new(),
             blending: HashMap::new(),
             screen: 1.0,
             converted_nodes: 0,

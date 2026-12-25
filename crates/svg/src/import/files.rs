@@ -61,6 +61,8 @@ pub(in crate::import) struct Files {
     within: Mutex<Vec<Option<Arc<SvgFile>>>>,
     /// The link of each linked raster or placeholder, by the address of the bytes usvg got.
     links: HashMap<usize, Linked>,
+    /// The warning of each placeholder and the path its link keeps, in the order warned of.
+    pub(in crate::import) placeholders: Vec<(String, String)>,
     /// An SVG image had text (which isn't imported).
     text: AtomicBool,
     /// How deep the SVGs around the SVG image being read nest, added up: usvg reads an SVG image
@@ -421,8 +423,10 @@ impl Files {
                     Some(outcome) => outcome.source,
                 };
                 let source = source.or_else(|why| {
-                    reading.warnings.push(format!("linked image '{h}' {why}: a placeholder keeps its place until it is relinked"));
+                    let warning = format!("linked image '{h}' {why}: a placeholder keeps its place until it is relinked");
+                    reading.warnings.push(warning.clone());
                     let bytes = Arc::new(reading.placeholder.get_or_insert_with(missing_placeholder).clone().ok_or(why)?);
+                    self.placeholders.push((warning, path.clone()));
                     self.links.insert(key(&bytes), Linked { link: LinkInfo::new(path), missing: true });
                     Ok::<_, &str>(Source::Raster(ImageKind::PNG, bytes))
                 });
@@ -492,7 +496,7 @@ impl Files {
         // Read from its own handle: the text stays borrowed while `svg` may be given back.
         let text = svg.text.clone();
         let Ok(xml) = super::parse(&text) else { return Outcome::shown(Source::Svg(svg)) };
-        // Measured before the style cascade of `depth::height`, as an SVG image is when usvg
+        // Measured before `depth::height` matches the rules, as an SVG image is when usvg
         // reads it ([`Files::svg_tree`]), which then refuses one past the limits, within what the
         // linked SVG files measured before it left: past it, its links aren't read, and the
         // selector tests it made still count.
@@ -883,8 +887,8 @@ impl Files {
             return leave_out(&self.too_deep, true);
         }
         let xml = super::parse(text).ok()?;
-        // What usvg would make of it, measured as the SVG holding it is (`import`), before the
-        // style cascade of `depth::height`. Its elements and copied styles count while usvg reads
+        // What usvg would make of it, measured as the SVG holding it is (`import`), before
+        // `depth::height` matches its rules. Its elements and copied styles count while usvg reads
         // it and stay counted when it decodes. An image that is too deep is left out. An image
         // past the other limits causes the whole SVG to be refused. Selector tests count whether
         // or not the image is shown.
@@ -951,7 +955,7 @@ impl Files {
         self.take_data_urls(&xml, &mut edits);
         super::server_transform::write_inherited(text, &xml, &mut edits);
         let keyed = edits.apply(text);
-        // What the edits add counts as text read. They leave the elements and styles measured above.
+        // What the edits add counts as text read. They leave the elements measured above.
         let read = self.svg_text.load(Ordering::Relaxed).saturating_add(keyed.len().saturating_sub(text.len()) as u64);
         if read > MAX_NESTED_SVG_TEXT {
             return leave_out(&self.too_much_svg_read, true);
@@ -963,6 +967,17 @@ impl Files {
             Cow::Borrowed(_) => None,
         };
         let Some(reuse) = circles::measure(edited.as_ref().unwrap_or(&xml)) else { return leave_out(&self.endless, true) };
+        // In a `style`, the edits can write links that the image has in text usvg doesn't read.
+        let height = match super::height_as_read(&keyed, matches!(keyed, Cow::Owned(_)), height, left) {
+            Ok(height) => height,
+            Err(e) => {
+                // It isn't shown: only its text and selector tests stay counted.
+                self.set_spent(budget::Cost { elements: spent.elements, bytes: spent.bytes, ..self.spent() });
+                // The text was read before the edits: any other error is about what they add to it.
+                let why = if matches!(e, SvgError::TooDeep(_)) { &self.too_deep } else { &self.too_much_svg_read };
+                return leave_out(why, true);
+            }
+        };
         let usage = self.asked.lock().ok().and_then(|a| *a).unwrap_or(Usage::ONCE);
         let around = self.within.lock().map_or(0, |w| w.len()) as u64 + 1;
         let all = spent.add(cost).add(reuse.cost(cost.elements, usage).inside(around));
