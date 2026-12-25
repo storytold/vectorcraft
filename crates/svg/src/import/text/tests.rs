@@ -110,6 +110,7 @@ fn uses_in_definitions_that_show_pass_their_properties_on() {
     };
     let shows = r##"<use href="#g" font-size="30"/>"##;
     let mask = format!(r#"<mask id="m">{shows}</mask>"#);
+    let region = r#"<flowRegion><rect width="90" height="90"/></flowRegion>"#;
     for body in [
         format!(r##"<symbol id="s">{shows}</symbol><use href="#s"/>"##),
         format!(r##"<symbol id="s">{shows}</symbol><symbol id="r"><use href="#s"/></symbol><use href="#r"/>"##),
@@ -124,6 +125,12 @@ fn uses_in_definitions_that_show_pass_their_properties_on() {
         format!(r##"<pattern id="p">{shows}</pattern><pattern id="q" href="#p"/><path fill="none" stroke="url(#q) red"/>"##),
         // A name that what is shown inherits from around it.
         format!(r##"<pattern id="p">{shows}</pattern><defs fill="url(#p)"><mask id="m"><path/></mask></defs><path mask="url(#m)"/>"##),
+        // The paint of a span, and of a text usvg doesn't read.
+        format!(r##"<pattern id="p">{shows}</pattern><text>a<tspan fill="url(#p)">b</tspan></text>"##),
+        format!(r##"<pattern id="p">{shows}</pattern><flowRoot>{region}<flowPara fill="url(#p)">b</flowPara></flowRoot>"##),
+        // The first child of a switch whose conditions hold, also after a flowed text that is left out.
+        format!(r#"<switch><g systemLanguage="de"/><o/>{shows}<g/></switch>"#),
+        format!("<switch><flowRoot><flowPara>b</flowPara></flowRoot>{shows}</switch>"),
     ] {
         assert!(copies(&body), "{body}");
     }
@@ -132,6 +139,16 @@ fn uses_in_definitions_that_show_pass_their_properties_on() {
         format!(r##"<symbol id="s">{shows}</symbol><symbol><use href="#s"/></symbol>"##),
         mask.clone(),
         format!(r##"{mask}<defs><path mask="url(#m)"/></defs>"##),
+        // In an element usvg doesn't read, also when a `<use>` links to it, and in one that shows nothing it holds.
+        format!("<o><g>{shows}</g></o>"),
+        format!(r#"<g xmlns:o="urn:o"><o:g>{shows}</o:g></g>"#),
+        format!(r##"<o id="o">{shows}</o><use href="#o"/>"##),
+        format!(r##"{mask}<o><path mask="url(#m)"/></o>"##),
+        format!("<path>{shows}</path>"),
+        format!("<text>a{shows}</text>"),
+        format!("<use>{shows}</use>"),
+        format!("<switch><g/>{shows}</switch>"),
+        format!("<switch><flowRoot>{region}<flowPara>b</flowPara></flowRoot>{shows}</switch>"),
     ] {
         assert!(!copies(&body), "{body}");
     }

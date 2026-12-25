@@ -12,9 +12,10 @@
 
 use std::collections::HashSet;
 
-use super::super::budget::{is_part, link_target};
+use super::super::budget::{is_part, link_target, svg_name};
+use super::super::foreign_object::usvg_reads;
 use super::super::prepass::tag_name_end;
-use super::super::unused_symbols::{ELSEWHERE, holding};
+use super::super::unused_symbols::{ELSEWHERE, SHAPES, holding};
 use super::super::variables::content;
 use super::*;
 
@@ -95,7 +96,7 @@ pub(super) fn text_uses(
         made: 0,
     };
     // One that nothing shows takes nothing from the limits, and those in definitions come last.
-    let displayed = displayed(xml, &uses.ids);
+    let displayed = displayed(xml, &uses.ids, slot_of);
     let defined = |n: &XNode| n.ancestors().any(|a| a.is_element() && is_definition(a.tag_name().name()));
     let (last, first): (Vec<_>, Vec<_>) = xml.descendants().filter(is_use).filter(|n| displayed.contains(&n.id())).partition(defined);
     for u in first.into_iter().chain(last) {
@@ -147,16 +148,22 @@ fn is_definition(name: &str) -> bool {
 /// The elements of `xml` that can show: those outside definitions, what they link to or name in a
 /// `url(#…)`, and what those hold and name in turn. What a style sheet names counts as shown.
 /// `shown` holds the elements a `<use>` finds by their ids; the other links find theirs in
-/// [`depth::by_id`].
-fn displayed<'a, 'i>(xml: &'a roxmltree::Document<'i>, shown: &HashMap<&'a str, XNode<'a, 'i>>) -> HashSet<roxmltree::NodeId> {
+/// [`depth::by_id`]. An element usvg doesn't read shows nothing, with all it holds, but for a text
+/// with a slot (`slot_of`), as a placeholder stands for it.
+fn displayed<'a, 'i>(
+    xml: &'a roxmltree::Document<'i>,
+    shown: &HashMap<&'a str, XNode<'a, 'i>>,
+    slot_of: &HashMap<roxmltree::NodeId, usize>,
+) -> HashSet<roxmltree::NodeId> {
+    let is_read = |n: &XNode| is_part(n) || slot_of.contains_key(&n.id());
     let named = depth::by_id(xml);
     let mut todo = vec![xml.root_element()];
     for sheet in xml.descendants().filter(|n| n.has_tag_name("style")) {
         todo.extend(sheet.children().filter_map(|c| c.text()).flat_map(urls).filter_map(|id| named.get(id).copied()));
     }
-    let (mut found, mut read) = (HashSet::new(), HashSet::new());
+    let (mut found, mut read, mut spans) = (HashSet::new(), HashSet::new(), HashSet::new());
     while let Some(n) = todo.pop() {
-        if !found.insert(n.id()) {
+        if !is_read(&n) || !found.insert(n.id()) {
             continue;
         }
         todo.extend(link_target(n, if n.tag_name().name() == "use" { shown } else { &named }));
@@ -164,9 +171,29 @@ fn displayed<'a, 'i>(xml: &'a roxmltree::Document<'i>, shown: &HashMap<&'a str, 
         for a in n.ancestors().take_while(|a| read.insert(a.id())) {
             todo.extend(a.attributes().flat_map(|a| urls(a.value())).filter_map(|id| named.get(id).copied()));
         }
-        todo.extend(n.children().filter(|c| c.is_element() && !is_definition(c.tag_name().name())));
+        // The spans of a text name paints of their own. Those in a text in another are read once.
+        let mut inside = if is_text(&n) { vec![n] } else { vec![] };
+        while let Some(span) = inside.pop() {
+            if spans.insert(span.id()) {
+                todo.extend(span.attributes().flat_map(|a| urls(a.value())).filter_map(|id| named.get(id).copied()));
+                inside.extend(span.children().filter(XNode::is_element));
+            }
+        }
+        todo.extend(shown_children(n, is_read));
     }
     found
+}
+
+/// The children of `n` that show in it, of those that are read (`is_read`): none in a shape, a text or
+/// a `<use>`, and in a `<switch>` only the first whose conditions hold.
+fn shown_children<'a, 'i>(n: XNode<'a, 'i>, is_read: impl Fn(&XNode) -> bool) -> impl Iterator<Item = XNode<'a, 'i>> {
+    let name = svg_name(n);
+    let holds = name.is_some_and(|name| name != "use" && !SHAPES.contains(&name));
+    let is_switch = name == Some("switch");
+    n.children()
+        .filter(move |c| holds && is_read(c) && (!is_switch || usvg_reads(*c)))
+        .take(if is_switch { 1 } else { usize::MAX })
+        .filter(|c| !is_definition(c.tag_name().name()))
 }
 
 /// The ids of the `url(#…)`s in `value` ([`depth::urls`]), and in each declaration and comment of it

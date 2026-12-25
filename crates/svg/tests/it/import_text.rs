@@ -407,15 +407,19 @@ fn a_use_of_a_container_past_the_limit_leaves_the_others_theirs() {
     assert_eq!(w.iter().filter(|w| w.contains("groups with text shown through <use> elements")).count(), 1, "{w:?}");
     // One whose text stays as it is needs no copy, and one that nothing shows doesn't count first.
     let group = |id: &str| format!(r##"<g id="{id}"><!--{}--><text y="50">HI</text></g>"##, "x".repeat(600 << 10));
-    let (d, w) = import_with_report(&svg(&format!(
-        r##"<defs>{}{}<symbol id="s"><use href="#a" font-size="30"/></symbol></defs><use href="#a"/><use href="#b" font-size="40"/>"##,
-        group("a"),
-        group("b")
-    )))
-    .unwrap();
-    let sizes: Vec<f64> = texts(&d).iter().map(|t| t.first_style().size).collect();
-    assert_eq!(sizes.len(), 2, "{sizes:?}");
-    assert!(close(sizes[0], 12.0, 1e-9) && close(sizes[1], 40.0, 1e-9), "{sizes:?} {w:?}");
+    let unseen = r##"<use href="#a" font-size="30"/>"##;
+    // In an unused symbol, an element the import doesn't read, and a switch that shows its first child.
+    for unseen in [format!("<symbol>{unseen}</symbol>"), format!("<unknown>{unseen}</unknown>"), format!("<switch><g/>{unseen}</switch>")] {
+        let (d, w) = import_with_report(&svg(&format!(
+            r##"<defs>{}{}</defs>{unseen}<use href="#a"/><use href="#b" font-size="40"/>"##,
+            group("a"),
+            group("b")
+        )))
+        .unwrap();
+        let sizes: Vec<f64> = texts(&d).iter().map(|t| t.first_style().size).collect();
+        assert_eq!(sizes.len(), 2, "{unseen} {sizes:?}");
+        assert!(close(sizes[0], 12.0, 1e-9) && close(sizes[1], 40.0, 1e-9), "{unseen} {sizes:?} {w:?}");
+    }
 }
 
 /// A container that can't be copied takes nothing from the limit on what is copied.

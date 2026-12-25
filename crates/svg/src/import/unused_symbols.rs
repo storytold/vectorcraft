@@ -9,7 +9,7 @@ use super::budget::{is_part, link_target, svg_name};
 use super::css::XNode;
 
 /// The elements that draw.
-const SHAPES: &[&str] = &["path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "image", "text"];
+pub(super) const SHAPES: &[&str] = &["path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "image", "text"];
 
 /// The elements whose content isn't drawn where it stands.
 pub(super) const ELSEWHERE: &[&str] = &["defs", "symbol", "clipPath", "mask", "pattern", "marker", "filter"];

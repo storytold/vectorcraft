@@ -350,7 +350,7 @@ fn browser_shows(n: XNode) -> bool {
 }
 
 /// Do the conditions on element `n` hold in usvg?
-fn usvg_reads(n: XNode) -> bool {
+pub(super) fn usvg_reads(n: XNode) -> bool {
     let known = |f: &str| f.split(' ').all(|f| f.strip_prefix(FEATURE).is_some_and(|f| FEATURES.contains(&f)));
     !n.has_attribute("requiredExtensions") && n.attribute("requiredFeatures").is_none_or(known) && is_english(n)
 }
