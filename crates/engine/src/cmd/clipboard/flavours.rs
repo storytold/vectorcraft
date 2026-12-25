@@ -9,9 +9,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use craft_geom::{Affine, Point};
+use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextObject};
+use vectorcraft_doc::{CanvasKind, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextObject};
 
 use crate::EngineError;
 
@@ -217,6 +217,9 @@ const COPY_PNG_SIDE: f64 = 4096.0;
 const MIN_COPY_PNG_SCALE: f64 = 0.01;
 /// What Copy says when the art is too large for its PNG.
 const TOO_LARGE_FOR_PNG: &str = "The art is too large to copy as a picture: other apps get no PNG of it";
+/// The note of a picture cut to the objects' visual bounds ([`Clipboard::cropped`]).
+const CUT_TO_VISUAL_BOUNDS: &str =
+    "The copied art reaches past the largest canvas: its picture is cut to the objects' visual bounds, and any art outside them is left out";
 /// Most bytes of text `clipboard.importText` takes.
 const MAX_TEXT: usize = 1 << 20;
 /// Most bytes of images the SVG markup may embed and still go out as plain text. A paste reads the
@@ -234,7 +237,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clipboard as PNG",
             [],
             None,
-            "{scale?: 1 (pixels per point, up to 64)} → {dataBase64, width, height (px), warnings} the copied objects cropped to their visual bounds, transparent around them (dataBase64 null when the clipboard is empty); warnings as for document.export (an image that couldn't be decoded, type in the fallback font or that doesn't fit its frame)",
+            "{scale?: 1 (pixels per point, up to 64)} → {dataBase64, width, height (px), warnings} the copied objects cropped to what they draw (brush art and effects included; to their visual bounds when that reaches past the largest canvas), transparent around them (dataBase64 null when the clipboard is empty); warnings as for document.export (an image that couldn't be decoded, type in the fallback font or that doesn't fit its frame)",
             always,
             export_png
         ),
@@ -243,7 +246,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clipboard as PDF",
             [],
             None,
-            "{} → {dataBase64, warnings} a one-page PDF of the copied objects, the page their visual bounds (dataBase64 null when the clipboard is empty); warnings as for document.export",
+            "{} → {dataBase64, warnings} a one-page PDF of the copied objects, the page the size of what they draw (brush art and effects included; their visual bounds when that reaches past the largest canvas) (dataBase64 null when the clipboard is empty); warnings as for document.export",
             always,
             export_pdf
         ),
@@ -297,7 +300,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load Metafile into Clipboard",
             [],
             None,
-            "{dataBase64 (EMF or WMF bytes), center?: [x, y]} replace the clipboard with the picture's objects (paths, clipping groups, images, point type; the images they use), centred on `center` (default: the first artboard) → {count, warnings}; records VectorCraft doesn't read are skipped with one warning; a picture cut short by a reader limit, images and pattern brushes that can't be read, clips that can't be applied and raster operations other than a plain copy each add a warning; then run edit.paste",
+            "{dataBase64 (EMF or WMF bytes), center?: [x, y]} replace the clipboard with the picture's objects (paths, clipping groups, images, point type; the images and patterns they use), centred on `center` (default: the first artboard) → {count, warnings}; records VectorCraft doesn't read are skipped with one warning; a picture cut short by a reader limit, images and pattern brushes that can't be read, clips that can't be applied and raster operations that can't be played each add a warning; then run edit.paste",
             has_doc,
             import_emf
         ),
@@ -334,6 +337,25 @@ fn type_only(n: &Node) -> bool {
 /// A PNG of the copied objects: (bytes, width, height in pixels, the encoder's warnings).
 pub type Png = (Vec<u8>, u32, u32, Vec<String>);
 
+fn has_area(b: &Rect) -> bool {
+    b.width() > 0.0 && b.height() > 0.0
+}
+
+/// The scale (pixels a point) of the PNG Copy offers of art `b` large: at most [`COPY_PNG_SIDE`]
+/// pixels a side, and `None` when even [`MIN_COPY_PNG_SCALE`], the encoder's smallest, can't bring
+/// it that small (rather than a PNG of up to a gigabyte of pixels).
+fn png_scale(b: Rect) -> Option<f64> {
+    Some((COPY_PNG_SIDE / b.width().max(b.height())).min(1.0)).filter(|s| *s >= MIN_COPY_PNG_SCALE)
+}
+
+/// A PNG of `doc`, whose one artboard is `b`, at `scale` pixels per point.
+fn png_of(doc: &Document, b: Rect, scale: f64) -> Result<Png> {
+    const C: &str = "clipboard.exportPng";
+    let (w, h) = vectorcraft_render::raster_size(b, scale).map_err(|e| bad(C, e))?;
+    let (png, warnings) = fileio::encode_with_warnings(doc, "png", &json!({ "scale": scale, "background": "transparent" }))?;
+    Ok((png, w, h, warnings))
+}
+
 impl Clipboard {
     /// The copied type objects' text, one object per line (`None` unless it holds type only).
     pub fn text(&self) -> Option<String> {
@@ -352,42 +374,78 @@ impl Clipboard {
         Some(lines.join("\n"))
     }
 
-    /// The objects as a document whose one artboard is their visual bounds (`None` when there are
-    /// none or they have no extent).
-    fn cropped(&self) -> Option<(Document, craft_geom::Rect)> {
-        let b = self.bounds().filter(|b| b.width() > 0.0 && b.height() > 0.0)?;
-        Some((fileio::with_single_artboard(self.to_document(), b, "Clipboard"), b))
+    /// The objects as a document whose one artboard is the box of their pictures: what they draw,
+    /// brush art and effects included ([`fileio::svg_art_page_bounds`]). Objects that draw nothing,
+    /// and art that reaches past the largest canvas, get their visual bounds ([`Self::bounds`], which
+    /// also place a paste), with the note [`CUT_TO_VISUAL_BOUNDS`] when those leave out art. `None`
+    /// when there are no objects or their visual bounds have no area.
+    fn cropped(&self) -> Option<(Document, Rect, Vec<String>)> {
+        let visual = self.bounds().filter(has_area)?;
+        let doc = self.to_document();
+        // The visual bounds, with room for rounding.
+        let whole = visual.inflate(0.01, 0.01);
+        let (b, notes) = match fileio::svg_art_page_bounds(&doc, false).filter(has_area) {
+            Some(drawn) if CanvasKind::Infinite.contains_rect(drawn) => (drawn, vec![]),
+            Some(drawn) if whole.union(drawn) != whole => (visual, vec![CUT_TO_VISUAL_BOUNDS.to_string()]),
+            _ => (visual, vec![]),
+        };
+        Some((fileio::with_single_artboard(doc, b, "Clipboard"), b, notes))
     }
 
     /// A PNG of the objects at `scale` pixels per point → (bytes, width, height, the warnings
     /// [`fileio::encode_with_warnings`] gives); `None` when there are none.
     pub fn png(&self, scale: f64) -> Result<Option<Png>> {
-        let Some(b) = self.bounds().filter(|b| b.width() > 0.0 && b.height() > 0.0) else { return Ok(None) };
-        self.png_over(b, scale).map(Some)
+        let Some((doc, b, mut notes)) = self.cropped() else { return Ok(None) };
+        let (png, w, h, warnings) = png_of(&doc, b, scale)?;
+        notes.extend(warnings);
+        Ok(Some((png, w, h, notes)))
     }
 
     /// A PNG of the objects over `b` at `scale` pixels per point, as [`Self::png`].
-    pub(super) fn png_over(&self, b: craft_geom::Rect, scale: f64) -> Result<Png> {
-        const C: &str = "clipboard.exportPng";
-        let doc = fileio::with_single_artboard(self.to_document(), b, "Clipboard");
-        let (w, h) = vectorcraft_render::raster_size(b, scale).map_err(|e| bad(C, e))?;
-        let (png, warnings) = fileio::encode_with_warnings(&doc, "png", &json!({ "scale": scale, "background": "transparent" }))?;
-        Ok((png, w, h, warnings))
+    #[cfg(feature = "craft-objects")]
+    pub(super) fn png_over(&self, b: Rect, scale: f64) -> Result<Png> {
+        png_of(&fileio::with_single_artboard(self.to_document(), b, "Clipboard"), b, scale)
+    }
+
+    /// The PNG Copy offers, at [`png_scale`], with the encoder's warnings. Brush art and effects can
+    /// make the picture too large for one: then no bytes, and the note that says so.
+    fn copy_png(&self) -> (Option<Vec<u8>>, Vec<String>) {
+        let Some((doc, b, mut notes)) = self.cropped() else { return (None, vec![]) };
+        let Some(scale) = png_scale(b) else { return (None, vec![TOO_LARGE_FOR_PNG.to_string()]) };
+        match png_of(&doc, b, scale) {
+            Ok((png, _, _, warnings)) => {
+                notes.extend(warnings);
+                (Some(png), notes)
+            }
+            Err(e) => {
+                log::warn!("clipboard PNG: {e}");
+                (None, vec![])
+            }
+        }
     }
 
     /// A one-page PDF of the objects (without the native document inside) → (bytes, the encoder's
     /// warnings); `None` when there are none.
     pub fn pdf(&self) -> Result<Option<(Vec<u8>, Vec<String>)>> {
-        let Some((doc, _)) = self.cropped() else { return Ok(None) };
-        fileio::encode_with_warnings(&doc, "pdf", &json!({ "preserveEditing": false })).map(Some)
+        self.encoded("pdf", &json!({ "preserveEditing": false }))
     }
 
-    /// An enhanced metafile (EMF) of the objects, its frame their visual bounds, with the encoder's
-    /// warnings; `None` when there are none.
+    /// The objects over the box of their pictures ([`Self::cropped`]) as a `format` file with options
+    /// `p` → (bytes, the notes); `None` when there are none.
+    fn encoded(&self, format: &str, p: &Value) -> Result<Option<(Vec<u8>, Vec<String>)>> {
+        let Some((doc, _, mut notes)) = self.cropped() else { return Ok(None) };
+        let (bytes, warnings) = fileio::encode_with_warnings(&doc, format, p)?;
+        notes.extend(warnings);
+        Ok(Some((bytes, notes)))
+    }
+
+    /// An enhanced metafile (EMF) of the objects, its frame the box of what they draw, with the
+    /// encoder's warnings; `None` when there are none.
     pub fn emf(&self) -> Result<Option<vectorcraft_metafile::Output>> {
-        let Some((doc, _)) = self.cropped() else { return Ok(None) };
+        let Some((doc, _, mut warnings)) = self.cropped() else { return Ok(None) };
         let made = fileio::encode_all(&doc, "emf", &json!({}))?;
-        let (warnings, changes_look) = (made.notes(), made.metafile_changes_look);
+        warnings.extend(made.notes());
+        let changes_look = made.metafile_changes_look;
         Ok(made.files.into_iter().next().map(|(_, bytes)| vectorcraft_metafile::Output { bytes, warnings, changes_look }))
     }
 
@@ -398,7 +456,9 @@ impl Clipboard {
 
     /// The MIME types of [`Self::flavours`], without making them, the text last. The EMF is before
     /// the PNG; once it is made, [`put_metafile_after_picture`] moves it when it changes how the art
-    /// looks.
+    /// looks. The app asks for the types on the UI thread, so the art is measured by its visual
+    /// bounds, without its brush art and effects: a PNG that those make too large is listed here and
+    /// left out when it is made ([`Self::flavour_data`]).
     pub fn flavour_types(&self, svg: bool, pdf: bool, emf: bool) -> Vec<&'static str> {
         if !self.has_art() {
             return vec![];
@@ -412,12 +472,9 @@ impl Clipboard {
             .collect()
     }
 
-    /// The scale (pixels a point) of the PNG Copy offers: at most [`COPY_PNG_SIDE`] pixels a side,
-    /// and `None` when even [`MIN_COPY_PNG_SCALE`], the encoder's smallest, can't bring it that small
-    /// (rather than a PNG of up to a gigabyte of pixels).
+    /// [`png_scale`] of the objects by their visual bounds.
     fn png_scale(&self) -> Option<f64> {
-        let side = self.bounds().map_or(1.0, |b| b.width().max(b.height()));
-        Some((COPY_PNG_SIDE / side).min(1.0)).filter(|s| *s >= MIN_COPY_PNG_SCALE)
+        self.bounds().map_or(Some(1.0), png_scale)
     }
 
     /// What Copy offers other apps, best first, with Include SVG Code (`svg`), On Copy: PDF (`pdf`)
@@ -454,12 +511,13 @@ impl Clipboard {
     }
 
     /// What a Copy of these objects notes before any flavour is made: the art is too large for
-    /// its PNG.
+    /// its PNG, by its visual bounds.
     pub fn copy_note(&self) -> Option<String> {
         (!self.is_empty() && self.png_scale().is_none()).then(|| TOO_LARGE_FOR_PNG.to_string())
     }
 
-    /// One of [`Self::flavour_types`], made. `svg` makes the SVG markup, which the SVG and, for art
+    /// One of [`Self::flavour_types`], made; without data when it can't be made (art too large to
+    /// render, which the PNG's notes say). `svg` makes the SVG markup, which the SVG and, for art
     /// other than type, the text are.
     pub fn flavour_data(&self, mime: &str, svg: impl FnOnce() -> Option<String>) -> MadeFlavour {
         let text = |text: Option<String>| MadeFlavour { data: text.map(String::into_bytes), ..MadeFlavour::default() };
@@ -475,11 +533,10 @@ impl Clipboard {
                 notes: emf.warnings,
                 changes_look: emf.changes_look,
             }),
-            _ => split(
-                self.png_scale()
-                    .and_then(|scale| self.png(scale).inspect_err(|e| log::warn!("clipboard PNG: {e}")).ok().flatten())
-                    .map(|(png, _, _, notes)| (png, notes)),
-            ),
+            _ => {
+                let (data, notes) = self.copy_png();
+                MadeFlavour { data, notes, changes_look: false }
+            }
         }
     }
 }
@@ -546,8 +603,10 @@ impl Session {
     }
 
     /// Replace the clipboard with `clip`, centred on `p`'s `center` (default: the first
-    /// artboard's centre), under a new [`Clipboard::import`] → the number of objects.
+    /// artboard's centre), under a new [`Clipboard::import`] → the number of objects. Pattern tiles
+    /// move with the objects, here and when they are pasted.
     pub(super) fn load_clipboard(&mut self, mut clip: Clipboard, p: &Value) -> Result<usize> {
+        clip.foreign = true;
         let center = match point_param(p, "center") {
             Some(c) => c,
             None => self.doc()?.doc.artboards.first().map(|a| a.rect.center()).unwrap_or_default(),
@@ -555,7 +614,7 @@ impl Session {
         if let Some(b) = clip.bounds() {
             let xf = Affine::translate(center - b.center());
             for n in &mut clip.nodes {
-                n.transform(xf, false);
+                n.transform(xf, vectorcraft_doc::Scaling { patterns: true, ..Default::default() });
             }
         }
         let count = clip.nodes.len();
