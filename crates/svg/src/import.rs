@@ -64,6 +64,7 @@ mod foreign_object;
 mod fx;
 mod linear_rgb;
 mod nesting;
+mod scan;
 mod server_transform;
 mod symbol_units;
 mod text;

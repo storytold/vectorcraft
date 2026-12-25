@@ -77,7 +77,7 @@ pub(crate) type Cuts = HashMap<String, Option<Rect>>;
 pub(crate) fn cuts(doc: &Document) -> Cuts {
     let boxes = doc.symbol_boxes();
     let sliced = doc.symbols.iter().filter(|s| doc.symbol_nine_slice(&s.name).is_some());
-    let cut = |s: &Symbol| boxes.art_bounds(&s.name).filter(|_| !vectorcraft_effects::needs_bake(&s.art));
+    let cut = |s: &Symbol| boxes.art_bounds(&s.name).filter(|_| !vectorcraft_effects::needs_reshaping(&s.art));
     sliced.map(|s| (s.name.clone(), cut(s))).collect()
 }
 
@@ -302,8 +302,34 @@ mod tests {
         let mut offset = with_symbol(Rect::new(0.0, 0.0, 40.0, 20.0), 0.0);
         let effect = vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 10}), visible: true };
         Arc::make_mut(&mut offset.symbols[0].art).appearance.effects.push(effect);
-        assert!(vectorcraft_effects::needs_bake(&offset.symbols[0].art));
+        assert!(vectorcraft_effects::needs_reshaping(&offset.symbols[0].art));
         assert_eq!(grid(offset, [0.25; 4]), None);
+    }
+
+    /// A color adjustment leaves the shape as it is, so art with one has the grid it has without it,
+    /// also in a group and when it is on a fill. Next to an effect that changes the shape, there is none.
+    #[test]
+    fn art_with_a_color_adjustment_keeps_its_grid() {
+        let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        let hue = || effect("adjust.hueSaturation", serde_json::json!({"hue": 90}));
+        let plain = with_symbol(Rect::new(0.0, 0.0, 40.0, 20.0), 0.0);
+        let want = grid(plain.clone(), [0.25, 0.1, 0.1, 0.25]);
+        assert_eq!(want, Some([10.0, 36.0, 18.0, 5.0]));
+        let mut own = plain.clone();
+        Arc::make_mut(&mut own.symbols[0].art).appearance.effects.push(hue());
+        let mut on_fill = plain.clone();
+        if let Some(fill) = Arc::make_mut(&mut on_fill.symbols[0].art).appearance.items.first_mut() {
+            fill.effects_mut().push(hue());
+        }
+        let mut grouped = own.clone();
+        let group = Node::group(grouped.alloc_id(), vec![own.symbols[0].art.clone()]);
+        grouped.symbols[0].art = Arc::new(group);
+        for (what, doc) in [("on the object", own.clone()), ("on its fill", on_fill), ("in a group", grouped)] {
+            assert!(vectorcraft_effects::needs_bake(&doc.symbols[0].art), "{what}");
+            assert_eq!(grid(doc, [0.25, 0.1, 0.1, 0.25]), want, "{what}");
+        }
+        Arc::make_mut(&mut own.symbols[0].art).appearance.effects.push(effect("path.offsetPath", serde_json::json!({"offset": 10})));
+        assert_eq!(grid(own, [0.25; 4]), None);
     }
 
     /// The guides cut the box that takes in the art's hidden objects

@@ -53,7 +53,7 @@ mod symbol_guides;
 mod tiff;
 
 pub use ai_editing::{
-    AiEditingOptions, AiEditingOutput, AiVersion, CREATOR_VERSION, CREATOR_VERSION_14, EpsEditingData, eps_editing_data, export_ai_editing,
+    AiEditingOptions, AiEditingOutput, AiVersion, CREATOR_VERSION, EpsEditingData, eps_editing_data, export_ai_editing,
     private_data as ai_private_data,
 };
 #[cfg(any(test, feature = "work-count"))]

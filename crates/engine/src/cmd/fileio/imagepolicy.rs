@@ -424,7 +424,7 @@ fn cmyk_table(exact: impl Fn([f32; 4]) -> Option<[f32; 4]>) -> Option<CmykLut> {
 
 /// The profile the PNG, JPEG or WebP image `bytes` embeds for its RGB samples, whether it can be
 /// used or not. Reads only the file's headers.
-fn rgb_icc(bytes: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn rgb_icc(bytes: &[u8]) -> Option<Vec<u8>> {
     use image::ImageDecoder as _;
     let mut decoder = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
     if !decoder.color_type().has_color() {

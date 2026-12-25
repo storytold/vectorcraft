@@ -15,6 +15,7 @@ use super::*;
 mod copies;
 mod on_path;
 mod v14;
+mod v15_v16;
 
 fn opts() -> AiEditingOptions {
     AiEditingOptions { title: "Sample".into(), created: Some(0), ..Default::default() }
@@ -111,9 +112,9 @@ fn assigned_icc_replaced_by_another_color_space_is_not_embedded() {
     assert!(warnings.iter().any(|w| w.contains(GRAY) && w.contains("color space")), "{warnings:?}");
 }
 
-/// An image's RGB samples are written as they are: in another space than the assigned profile's
-/// (sRGB without a profile of their own) they are warned about, and samples in its space, gray
-/// samples and data without a profile aren't.
+/// RGB samples in another space than the assigned profile's are written in sRGB: beside a profile
+/// that isn't sRGB they are warned about, and samples in its space, gray samples and data without a
+/// profile aren't.
 #[test]
 fn rgb_images_beside_another_rgb_profile_are_warned_about() {
     use vectorcraft_color::cms::{self, DISPLAY_P3, SRGB, WIDE_GAMUT_RGB};
@@ -126,13 +127,13 @@ fn rgb_images_beside_another_rgb_profile_are_warned_about() {
         craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &options).unwrap()
     };
     let gray = png_of(image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(3, 2, image::Luma([90]))));
-    let warned = |warnings: &[String]| warnings.iter().any(|w| w.contains("keep their own numbers"));
+    let warned = |warnings: &[String]| warnings.iter().any(|w| w.contains("are written in sRGB numbers"));
     for (png, profile, want) in [
         (rgb_png(), DISPLAY_P3, true),
         (rgb_png(), SRGB, false),
         (tagged(DISPLAY_P3), DISPLAY_P3, false),
         (tagged(SRGB), SRGB, false),
-        (tagged(WIDE_GAMUT_RGB), SRGB, true),
+        (tagged(WIDE_GAMUT_RGB), SRGB, false),
         (tagged(WIDE_GAMUT_RGB), DISPLAY_P3, true),
         (gray, DISPLAY_P3, false),
     ] {
@@ -148,6 +149,35 @@ fn rgb_images_beside_another_rgb_profile_are_warned_about() {
             assert!(!warned(&export_ai_editing(&doc, &opts()).unwrap().warnings), "{profile}: no profile written");
         });
     }
+}
+
+/// An image tagged with another profile is written in the colors it shows, and its tints as an ink
+/// come from the numbers it stores: the ProPhoto RGB gray 109, linear 0.217 at its gamma of 1.8, is
+/// sRGB 128. In a document in ProPhoto RGB its own numbers are written.
+#[test]
+fn tagged_images_are_written_in_the_colors_they_show() {
+    use vectorcraft_color::cms::{self, PROPHOTO_RGB};
+    use vectorcraft_color::swatch::REGISTRATION;
+
+    let img = craft_image_codecs::Image::from_u8(2, 1, craft_image_codecs::ChannelLayout::Rgb, vec![109, 109, 109, 255, 255, 255]).unwrap();
+    let img = img.with_icc(Some(cms::icc_bytes(PROPHOTO_RGB).unwrap().to_vec()));
+    let options = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
+    let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &options).unwrap();
+    let gray_of = |working: Option<&str>, colorize: bool| {
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        let mut im = image_node(&mut doc, ImageBlob::png(png.clone()), (2, 1), Affine::scale(10.0), None);
+        if colorize {
+            im.extras_mut().colorize = Some(Box::new(Paint::Solid { color: Color::BLACK, swatch: Some(REGISTRATION.into()), tint: 1.0 }));
+        }
+        doc.insert(Some(layer), usize::MAX, im).unwrap();
+        let program = cms::with_active(cms::for_document(working, None), || export_ai_editing(&doc, &opts()).unwrap().program);
+        let at = program.windows(4).position(|w| w == b"XI\r\n").unwrap() + 4;
+        program[at]
+    };
+    assert!(gray_of(None, false).abs_diff(128) <= 1, "{}", gray_of(None, false));
+    assert_eq!(gray_of(Some(PROPHOTO_RGB), false), 109);
+    assert_eq!(gray_of(None, true), 255 - 109, "the tint of the stored number");
 }
 
 /// `doc` written, then read back from the private data alone.
@@ -5270,6 +5300,44 @@ fn a_pattern_with_a_brushed_stroke_is_defined_by_its_tile_only_when_the_brushs_a
             a.walk(&mut |n| leaves += usize::from(n.visible && n.appearance.items.iter().any(|i| paint(i.paint()) == paint(&solid(LEAF)))));
         }
         assert!(hidden || leaves > 0, "{size} {in_symbol}: the brush art is missing");
+    }
+}
+
+/// A pattern whose tile holds a brushed stroke of as many pieces as may be placed to check it is
+/// written as a definition; one of one more piece is written as its tiles, with the warning.
+#[test]
+fn a_pattern_with_more_brush_pieces_than_are_checked_is_written_as_its_tiles() {
+    let mut doc = Document::new(200.0, 100.0);
+    let art = square(&mut doc, Rect::new(0.0, 0.0, 4.0, 4.0), LEAF);
+    let scatter = vectorcraft_brush::Scatter {
+        art,
+        size: (100.0, 100.0),
+        spacing: (100.0, 100.0),
+        scatter: (0.0, 0.0),
+        rotation: (0.0, 0.0),
+        colorization: vectorcraft_brush::Colorization::None,
+        ..Default::default()
+    };
+    let brush = vectorcraft_brush::Brush { name: "Scattered".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) };
+    vectorcraft_brush::store(&mut doc, std::slice::from_ref(&brush));
+    let line = shapes::line((10.0, 20.0).into(), (30.0, 20.0).into());
+    let mut drawn = Node::path(doc.alloc_id(), line.clone(), Appearance::basic(Paint::None, solid(Color::BLACK), 1.0));
+    drawn.appearance.stroke_mut().unwrap().brush = Some("Scattered".into());
+    let pieces = vectorcraft_brush::stroke_pieces(&doc, &brush, &line.to_bezpath(), drawn.appearance.stroke().unwrap()).len() as u64;
+    assert!(pieces > 2, "{pieces} pieces");
+    let mut tile = vectorcraft_doc::PatternDef::new("Leaves", vec![Arc::new(drawn)]);
+    tile.tile = Rect::new(0.0, 0.0, 40.0, 40.0);
+    doc.patterns.push(tile);
+    let fill = FillLayer::new(Paint::Pattern { pattern: "Leaves".into(), xf: Affine::IDENTITY });
+    let n = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 90.0)), vec![AppearanceItem::Fill(fill)]);
+    put(&mut doc, n);
+    for (limit, defined) in [(pieces, true), (pieces - 1, false)] {
+        writer::TILE_CHECK_LIMIT.with(|c| c.set(limit));
+        let (written, out) = (program(&doc), export_ai_editing(&doc, &opts()).unwrap());
+        writer::TILE_CHECK_LIMIT.with(|c| c.set(writer::MAX_TILE_CHECKS));
+        assert_eq!(written.contains("%AI3_BeginPattern"), defined, "limit {limit}");
+        assert_eq!(out.warnings.iter().any(|w| w == writer::PATTERNS), !defined, "limit {limit}: {:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::PATTERN_TILES), "limit {limit}: {:?}", out.warnings);
     }
 }
 
@@ -26985,6 +27053,83 @@ fn a_dynamic_instances_gradient_on_type_keeps_its_place() {
         assert_eq!(matches!(part.kind, NodeKind::Text(_)), !what.starts_with("outlined"), "{what}: {:?}", part.kind);
         assert_eq!(type_change_on_canvas(&back), type_change_on_canvas(&doc), "{what}");
     }
+}
+
+/// A stroke that a dynamic symbol's instance gives type without one stays as wide as on the canvas. An
+/// instance stays live only where the characters read back, which have no stroke weight, get that
+/// width from the change: type drawn at its own size, in characters without a weight or with one of
+/// 1 pt. The others are written as their art, whose characters hold the width.
+#[test]
+fn a_stroke_given_to_type_keeps_its_width() {
+    let blue = solid(Color::rgb(0.0, 0.0, 1.0));
+    // The type's own scale, its characters' stroke weight without paint, whether the symbol has
+    // 9-slice guides at twice its size, and the width on the canvas.
+    for (scale, weight, guided, width) in
+        [(1.0, 0.0, false, 1.0), (1.0, 1.0, false, 1.0), (1.0, 3.0, false, 3.0), (2.0, 0.0, false, 2.0), (1.0, 0.0, true, 2.0), (0.5, 0.0, true, 1.0)]
+    {
+        let what = format!("scale {scale}, weight {weight}, guided {guided}");
+        let change = vectorcraft_doc::SymbolOverride { path: vec![1], stroke: Some(blue.clone()), ..Default::default() };
+        let art = |doc: &mut Document| {
+            let frame = square(doc, Rect::new(0.0, 0.0, 20.0, 20.0), LEAF);
+            let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Tag", style(6.0, Color::BLACK));
+            t.xf = Affine::translate((2.0, 14.0)) * Affine::scale(scale);
+            t.runs[0].style.stroke_width = weight;
+            let label = text_node(doc, t);
+            group(doc, vec![frame, label], false)
+        };
+        let mut doc = dynamic_instance_doc(art, vec![change]);
+        if guided {
+            doc.unknown.insert("symbolSizes".into(), serde_json::json!({"Leaf": [40.0, 40.0]}));
+            doc.set_symbol_nine_slice("Leaf", Some(vectorcraft_doc::SymbolNineSlice::default()));
+            let xf = Affine::translate((10.0, 10.0)) * doc.symbol_natural_xf("Leaf");
+            let id = doc.layers[0].children().unwrap()[0].id;
+            doc.node_mut(id).unwrap().kind = NodeKind::SymbolInstance { symbol: "Leaf".into(), xf };
+        }
+        let back = read_back(&doc);
+        let one = &back.layers[0].children().unwrap()[0];
+        assert_eq!(matches!(one.kind, NodeKind::SymbolInstance { .. }), width == 1.0, "{what}");
+        let drawn = match &one.kind {
+            NodeKind::SymbolInstance { .. } => {
+                let changes = &one.extras().symbol_overrides;
+                vectorcraft_doc::symbol_overrides::changed_parts(&back.symbols[0].art, changes).next().unwrap()
+            }
+            _ => (**one).clone(),
+        };
+        let mut widths = vec![];
+        vectorcraft_doc::swatches::walk_with_masks(&drawn, &mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                let [a, b, ..] = t.xf.as_coeffs();
+                widths.extend(t.runs.iter().filter(|r| r.style.stroke == blue).map(|r| r3(r.style.stroke_width * a.hypot(b))));
+            } else if let Some(s) = n.appearance.stroke().filter(|s| s.paint == blue) {
+                widths.push(r3(s.width));
+            }
+        });
+        assert!(!widths.is_empty() && widths.iter().all(|w| *w == r3(width)), "{what}: {widths:?}");
+    }
+}
+
+/// Type with a stroke of its object's own is a group of its outlines in the definition, which a new
+/// fill would paint over: an instance that gives it one is written as its art, with the fill under
+/// the stroke. One that changes its opacity stays live.
+#[test]
+fn a_fill_given_to_type_with_a_stroke_of_its_own_is_written_as_its_art() {
+    let red = solid(Color::rgb(1.0, 0.0, 0.0));
+    let make = |change: vectorcraft_doc::SymbolOverride| {
+        let art = |doc: &mut Document| {
+            let frame = square(doc, Rect::new(0.0, 0.0, 20.0, 20.0), LEAF);
+            let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(2.0, 14.0), "Tag", style(6.0, Color::BLACK));
+            let mut label = text_node(doc, t);
+            let line = vectorcraft_doc::StrokeLayer::new(solid(Color::BLACK), 2.0);
+            label.appearance = Appearance { items: vec![AppearanceItem::Stroke(line)], ..Appearance::default() }.into();
+            group(doc, vec![frame, label], false)
+        };
+        dynamic_instance_doc(art, vec![vectorcraft_doc::SymbolOverride { path: vec![1], ..change }])
+    };
+    let (fills, _) = dynamic_instance_as_art(&make(vectorcraft_doc::SymbolOverride { fill: Some(red.clone()), ..Default::default() }));
+    assert!(fills.contains(&red), "{fills:?}");
+    let faded = make(vectorcraft_doc::SymbolOverride { opacity: Some(0.5), ..Default::default() });
+    let back = read_back(&faded);
+    assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
 }
 
 /// Exports `doc`, checks that its one instance is written as its art with [`writer::SYMBOL_ART`], and
