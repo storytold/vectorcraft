@@ -694,7 +694,7 @@ pub(crate) fn follow_contents(effects: &mut [Effect], a: Affine, outer: Affine, 
     if a == Affine::IDENTITY || !effects.iter().any(|e| follows(&e.id) || has_stored(e)) {
         return false;
     }
-    let mut changed = follow_stored(effects, a, outer, seed);
+    let mut changed = follow_stored(effects, |list| follow_contents(list, a, outer, seed));
     // The linear part of the Transform effects after the effect at hand, as `followed` reads it;
     // `None` once one of them holds the effect back, which they then leave as it is.
     let mut after = Some(Affine::IDENTITY);
@@ -986,14 +986,15 @@ fn counted_before(before: &[Effect]) -> Option<Vec<Effect>> {
 /// list, one with Random on by the shares of the object `seed` names; before one that makes copies,
 /// and before a random one without a `seed`, it counts at its own distances ([`followed`]). Only
 /// effects that [`follows`] accepts count, and Radial Blur does not: its reach depends on the size
-/// of the art. The effects then follow the linear map `back` too, for the box of art turned back by it.
+/// of the art. What they paint is then moved by `back` as a Transform effect after them would move
+/// it ([`follow_transform`]).
 fn room(before: &[Effect], seed: Option<u64>, back: Affine) -> Rect {
-    let (mut spread, mut around) = (0.0, Rect::ZERO);
-    let mut paint = |o: Vec2, blur: f64| around = around.union((around + o).inflate(blur.max(0.0), blur.max(0.0)));
     let mut before = followed(before, seed);
     if back != Affine::IDENTITY {
         before.to_mut().iter_mut().for_each(|e| follow_transform(e, back, Affine::IDENTITY));
     }
+    let (mut spread, mut around) = (0.0, Rect::ZERO);
+    let mut paint = |o: Vec2, blur: f64| around = around.union((around + o).inflate(blur.max(0.0), blur.max(0.0)));
     for fx in read_raster(&before) {
         match fx {
             RasterFx::DropShadow { dx, dy, blur, opacity, .. } if opacity > 0.0 => paint(Vec2::new(dx, dy), blur),
@@ -1009,14 +1010,8 @@ fn room(before: &[Effect], seed: Option<u64>, back: Affine) -> Rect {
 
 /// `b`, the bounds of the art a Transform effect with params `p` takes, with the [`room`] that the
 /// effects in its [`RASTER_BEFORE`] add on the object `seed` names: the box its reference point lies
-/// on.
-pub(crate) fn reference_box(b: Rect, p: &Value, seed: u64) -> Rect {
-    turned_reference_box(b, p, seed, Affine::IDENTITY)
-}
-
-/// [`reference_box`] of art that the linear map `back` has turned to the bounds `b`: the room turns
-/// with it.
-pub(crate) fn turned_reference_box(b: Rect, p: &Value, seed: u64, back: Affine) -> Rect {
+/// on. For bounds of the art moved by `back`, the room is that of the effects moved by it too.
+pub(crate) fn reference_box(b: Rect, p: &Value, seed: u64, back: Affine) -> Rect {
     match p.get(RASTER_BEFORE).and_then(read_stored).map(|before| room(&before, Some(seed), back)) {
         Some(r) => Rect::new(b.x0 + r.x0, b.y0 + r.y0, b.x1 + r.x1, b.y1 + r.y1),
         None => b,
@@ -1116,16 +1111,16 @@ pub(crate) fn pin_list(effects: &mut [Effect]) {
     }
 }
 
-/// [`follow_contents`] for the raster effects stored on the Transform effects of `effects`
-/// ([`RASTER_BEFORE`]), those of the object `seed` names: each list follows as it would if it were
-/// still listed there.
-fn follow_stored(effects: &mut [Effect], a: Affine, outer: Affine, seed: u64) -> bool {
+/// `follow` ([`follow_contents`], [`crate::placed::follow_effects`]) for the raster effects stored
+/// on the Transform effects of `effects` ([`RASTER_BEFORE`]): each list follows as it would if it
+/// were still listed there. `follow` tells whether it changed the list it was given.
+pub(crate) fn follow_stored(effects: &mut [Effect], follow: impl Fn(&mut [Effect]) -> bool) -> bool {
     let mut changed = false;
     for at in 0..effects.len() {
         let Some(mut list) = effects.get(at).and_then(stored_before) else { continue };
         let stored = list.len();
         list.extend(effects.iter().skip(at).map(without_stored));
-        if follow_contents(&mut list, a, outer, seed)
+        if follow(&mut list)
             && let Some(e) = effects.get_mut(at)
         {
             list.truncate(stored);
@@ -1134,21 +1129,6 @@ fn follow_stored(effects: &mut [Effect], a: Affine, outer: Affine, seed: u64) ->
         }
     }
     changed
-}
-
-/// `f` applied to each list that a Transform effect of `effects` stores ([`RASTER_BEFORE`]), with
-/// the effects from that one on after it, as if the stored ones were still listed there.
-pub(crate) fn with_stored(effects: &mut [Effect], mut f: impl FnMut(&mut [Effect])) {
-    for at in 0..effects.len() {
-        let Some(mut list) = effects.get(at).and_then(stored_before) else { continue };
-        let stored = list.len();
-        list.extend(effects.iter().skip(at).map(without_stored));
-        f(&mut list);
-        list.truncate(stored);
-        if let Some(e) = effects.get_mut(at) {
-            store_before(e, &list);
-        }
-    }
 }
 
 /// `f` applied to `e`, whose stored [`RASTER_BEFORE`] keeps its value.

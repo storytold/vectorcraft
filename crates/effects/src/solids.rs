@@ -2054,12 +2054,14 @@ pub(crate) fn reshape_members(n: &Node, before: &[Effect], shapes: &mut [Profile
         let ctx = GeomContext::of(n);
         // The first of them takes the bounds of all the members, so its reference point is on those.
         let mut before = before.to_vec();
-        if let Some(i) = before.iter().position(|e| e.visible && is_geometry(&e.id)) {
-            let mut params = crate::raster::geometry_params(&before, &before[i], None, ctx.seed);
-            crate::distort::pin_reference(&before[i].id, &mut params, ctx.seed, |back| {
+        if let Some(at) = before.iter().position(|e| e.visible && is_geometry(&e.id))
+            && let Some(e) = before.get(at).filter(|e| crate::distort::reference_map(&e.params).is_some())
+        {
+            let mut params = crate::raster::geometry_params(&before, e, None, ctx.seed);
+            crate::distort::pin_reference(&e.id, &mut params, ctx.seed, |back| {
                 shapes.iter().filter_map(|s| s.path.transformed(back).bounds()).reduce(|a, c| a.union(c))
             });
-            before[i].params = params;
+            before[at].params = params;
         }
         for s in shapes {
             s.path = apply_geometry_with(&before, &s.path, b, &ctx);

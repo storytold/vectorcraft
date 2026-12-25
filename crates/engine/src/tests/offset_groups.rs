@@ -435,6 +435,33 @@ fn offsets_of_a_pathfinder_group_in_symbol_art_follow_the_operation_around_the_a
     }
 }
 
+/// The operation around the art of a symbol instance gives the paths in the art the looks of their
+/// groups before a Transform effect on a group in the art runs, so the operation in that group takes
+/// see-through paths. The offsets are drawn the same way.
+#[test]
+fn offsets_in_a_moved_group_of_symbol_art_keep_the_looks_the_operation_around_the_art_gives() {
+    let opacities = |s: &Session, id: NodeId| -> Vec<f32> { node(s, id).children().unwrap().iter().map(|c| c.opacity).collect() };
+    let mut s = session();
+    let paths = [30.0, 35.0, 38.0, 40.0, 45.0, 50.0].map(|at| square(&mut s, at, 20.0));
+    let see_through = made(&mut s, "object.group", &paths[..2]);
+    let inner = made(&mut s, "object.group", &[see_through, paths[2]]);
+    let moved = made(&mut s, "object.group", &[inner, paths[3]]);
+    let art = made(&mut s, "object.group", &[moved, paths[4]]);
+    let outer = made(&mut s, "object.group", &[art, paths[5]]);
+    change(&mut s, see_through, |g| g.opacity = 0.5);
+    change(&mut s, art, |g| g.extras_mut().instance_art = true);
+    for (group, effect, params) in
+        [(inner, "pathfinder.add", json!({})), (moved, "distort.transform", json!({"moveH": 5})), (outer, "pathfinder.add", json!({}))]
+    {
+        change(&mut s, group, |g| g.appearance.effects.push(Effect { id: effect.into(), params, visible: true }));
+    }
+
+    let new = offset(&mut s, &[outer], 2.0);
+    assert_eq!(opacities(&s, new[0]), [0.5, 0.5, 1.0, 1.0, 1.0, 1.0], "the operation around the art");
+    let new = offset(&mut s, &[inner], 2.0);
+    assert_eq!(opacities(&s, new[0]), [0.5, 0.5, 1.0], "the operation in the moved group");
+}
+
 /// A Pathfinder operation takes the clipping path of a clip group in it as one more path, so the
 /// offsets of that clip group, selected by itself, come without a copy of it. A Trap effect only adds
 /// to what its members draw, so they keep theirs.

@@ -291,8 +291,8 @@ fn transformed(n: &Node, a: Affine) -> Node {
 /// their raster effects moved, turned, reflected and scaled with each copy in the same way
 /// ([`follow_carried`]). The copies are made about the bounds in `about`, the piece's bounds, with
 /// the Transform effect's params for the piece ([`params_on`]), and `left` lists the Transform
-/// effects left out of the piece ([`crate::Carry::hide_skipped`]); those left out after `t` are
-/// added to it. Returns the art and the raster effects from `t` on, as they ran.
+/// effects left out of the piece ([`crate::Carry::hide_skipped`]); those left out after `t` are added
+/// to it. Returns the art and the raster effects from `t` on, as they ran.
 pub(crate) fn copied_container_art(
     doc: Option<&Document>,
     n: &Node,

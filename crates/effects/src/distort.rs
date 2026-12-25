@@ -295,7 +295,8 @@ pub(crate) fn transform_affine(b: Rect, p: &Value, seed: u64) -> Affine {
     let share = |k: u64| if random { (noise(seed, k, 0, 0) + 1.0) / 2.0 } else { 1.0 };
     let scale = |key: &str, k: u64| 1.0 + (num(p, key, 100.0).clamp(-MAX_SCALE, MAX_SCALE) / 100.0 - 1.0) * share(k);
     let reflect = |key: &str| if flag(p, key, false) { -1.0 } else { 1.0 };
-    let o = pinned_reference(p).unwrap_or_else(|| craft_geom::reference_point(crate::raster::reference_box(b, p, seed), reference(p))).to_vec2();
+    let on_box = || craft_geom::reference_point(crate::raster::reference_box(b, p, seed, Affine::IDENTITY), reference(p));
+    let o = pinned_reference(p).unwrap_or_else(on_box).to_vec2();
     let m = move_values(p);
     let mut moved = Vec2::new(m.x * share(2), m.y * share(3));
     if let Some(map) = move_map(p) {
@@ -354,8 +355,9 @@ pub(crate) fn reference(p: &Value) -> usize {
     num(p, "reference", 4.0).clamp(0.0, 8.0) as usize
 }
 
-/// The [`REFERENCE_MAP`] of params `p`, scaled so that its largest coefficient is 1: the point it
-/// gives does not depend on its scale. `None` when there is none, or it has no inverse: its
+/// The [`REFERENCE_MAP`] of params `p`, at its own scale: a raster effect whose distance does not
+/// scale adds to the bounds what it adds in the file. One with extreme coefficients is scaled so that
+/// the largest is 1, to have a finite inverse. `None` when there is none, or it has no inverse: its
 /// determinant is no more than the rounding of the two products it is the difference of. A turn after
 /// a long stretch has a small determinant too, but its products do not cancel.
 pub(crate) fn reference_map(p: &Value) -> Option<Affine> {
@@ -365,15 +367,17 @@ pub(crate) fn reference_map(p: &Value) -> Option<Affine> {
     let [a, b, c, d] = m.map(|v| v / largest);
     let map = Affine::new([a, b, c, d, 0.0, 0.0]);
     let invertible = map.determinant().abs() > ROUNDING * ((a * d).abs() + (b * c).abs());
-    (map.is_finite() && invertible && map.inverse().is_finite()).then_some(map)
+    let own = Affine::new([m[0], m[1], m[2], m[3], 0.0, 0.0]);
+    let sized = if (1e-100..1e100).contains(&largest) && own.inverse().is_finite() { own } else { map };
+    (map.is_finite() && invertible && map.inverse().is_finite()).then_some(sized)
 }
 
 /// Finds the reference point of effect `id` with merged params `p` when it is a Transform effect in
 /// art that a placement turned or skewed ([`REFERENCE_MAP`]). `measure` gives the reference box of
 /// the geometry the effect takes, moved by the map it is given, which turns the geometry back to
-/// how its file has it. The room of the raster effects that `p` holds, on the object `seed` names, is
-/// turned back with it ([`crate::raster::turned_reference_box`]). The point goes in `p` in place of
-/// the map, and [`transform_affine`] uses it.
+/// how its file has it. What the raster effects before the effect add to that box
+/// ([`crate::raster::reference_box`], on the object `seed` names) is turned back too. The point goes
+/// in `p` in place of the map, and [`transform_affine`] uses it.
 pub(crate) fn pin_reference(id: &str, p: &mut Value, seed: u64, measure: impl FnOnce(Affine) -> Option<Rect>) {
     if id != "distort.transform" {
         return;
@@ -381,8 +385,7 @@ pub(crate) fn pin_reference(id: &str, p: &mut Value, seed: u64, measure: impl Fn
     let Some(map) = reference_map(p) else { return };
     let back = map.inverse();
     let Some(b) = measure(back) else { return };
-    let b = crate::raster::turned_reference_box(b, p, seed, back);
-    let at = map * craft_geom::reference_point(b, reference(p));
+    let at = map * craft_geom::reference_point(crate::raster::reference_box(b, p, seed, back), reference(p));
     if at.is_finite()
         && let Some(p) = p.as_object_mut()
     {

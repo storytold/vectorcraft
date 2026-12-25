@@ -653,6 +653,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
                 carry.apply(&mut art.appearance);
             }
             (art.opacity, art.blend, art.isolate) = (n.opacity, n.blend, n.isolate);
+            // The effects left out are known by their places in `n`'s whole list.
             art.appearance.effects = n.appearance.effects.clone();
             carry.hide_skipped(&mut art.appearance.effects);
             vectorcraft_doc::symbol_overrides::drop_instance_pathfinder(n, &mut art.appearance.effects);
