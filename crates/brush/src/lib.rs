@@ -1560,9 +1560,16 @@ pub fn stroke_pieces(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &Strok
     drawing_pieces(doc, brush, bp, stroke, None).0
 }
 
+/// The size of type `t` beside the anchors of paths, for a limit on copies: a byte of its text and of
+/// its ruby readings counts as an anchor, and a run without text as one byte.
+pub fn type_size(t: &vectorcraft_doc::TextObject) -> usize {
+    let runs = t.runs.iter().fold(0usize, |n, r| n.saturating_add(r.text.len().max(1)));
+    t.ruby.iter().fold(runs, |n, r| n.saturating_add(r.text.len()))
+}
+
 /// [`stroke_pieces`] of a brush with art of its own ([`Brush::has_art`]) for a caller that looks at
-/// no more than `left` objects and anchors: the pieces come off it as they are made, and none is
-/// made once it is 0. The last piece can hold more than was left.
+/// no more than `left` objects, anchors and bytes of type ([`type_size`]): the pieces come off it as
+/// they are made, and none is made once it is 0. The last piece can hold more than was left.
 pub fn stroke_pieces_within(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, left: &mut usize) -> Vec<Node> {
     let mut used = 0;
     let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);

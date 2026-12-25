@@ -501,6 +501,7 @@ impl Writer<'_> {
         let text = std::mem::replace(&mut self.body, body);
         if !std::mem::replace(&mut self.warnings, warnings).is_empty() {
             self.give_back(before, &text);
+            self.replaced_since(before);
             if self.left_out_since(before) {
                 self.warn(super::OBJECT_LIMIT);
             }

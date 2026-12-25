@@ -13,7 +13,7 @@ use super::{
     CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, PERCEPTUAL_STOPS, SERIES_PAINT, SPREAD, SPREAD_CAPPED, TYPE_STROKES,
 };
 use crate::gradient_key::gradient_key;
-use crate::scene::colorized_coverage;
+use crate::scene::{PATTERN_TILES, colorized_coverage};
 
 #[cfg(test)]
 thread_local! {
@@ -664,7 +664,9 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// A fill as an object of its own: patterns as their tiles clipped to the path.
+    /// A fill as an object of its own: patterns as their tiles clipped to the path. One that isn't
+    /// found fills the path gray, and one that needs more tiles than a fill places fills it with one
+    /// paint of its art.
     fn fill_object(&mut self, path: &PathData, rule: FillRule, f: &FillLayer) {
         if direct_fill(&f.paint) {
             return self.path_object(path, rule, Some(f), None);
@@ -700,7 +702,16 @@ impl<'a> Writer<'a> {
             return self.path_object(path, rule, Some(&flat), None);
         };
         let area = path.to_bezpath().bounding_box();
+        let slices = vectorcraft_effects::TileSlices::new(doc, def, *xf, Vec2::ZERO);
         let tiles = def.instances_in(*xf, area);
+        if tiles.is_empty() && def.exceeds_tile_limit(*xf, area) {
+            let (paint, overprint) = def.stand_in_paint(false).unwrap_or_else(|| (Paint::solid(Color::gray(0.5)), false));
+            if !paint.is_none() {
+                self.warn(PATTERN_TILES);
+                self.path_object(path, rule, Some(&FillLayer { paint, overprint: f.overprint || overprint, ..f.clone() }), None);
+            }
+            return;
+        }
         self.line("q");
         self.fill_rule(rule);
         let several = path.subpaths.len() > 1;
@@ -715,7 +726,7 @@ impl<'a> Writer<'a> {
         }
         let locked = self.locked;
         for t in &tiles {
-            self.node(t, locked);
+            self.node(slices.cut(t).as_ref().unwrap_or(t), locked);
         }
         self.lock(locked);
         self.line("Q");
@@ -1347,32 +1358,40 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// Type as its glyphs' outlines: a group of the paths of each run ([`Self::run_art`]).
+    /// Type as its glyphs' outlines with their underline and strikethrough bars: a group of the
+    /// paths of each run ([`Self::run_art`]) over the run's color glyphs.
     fn outlines(&mut self, t: &TextObject) {
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let bars = vectorcraft_text::decorations(&layout, vectorcraft_text::FontDb::global(), t);
         self.line("u");
         let glyphs = vectorcraft_text::ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
         let ruby = vectorcraft_text::ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
+        let bars = vectorcraft_text::ByRun::new(&bars, t.runs.len(), |(run, _)| *run);
         for (i, run) in t.runs.iter().enumerate() {
             let mut bp = BezPath::new();
-            // Ruby (furigana) glyphs in their base text's run's paint, as the canvas draws them.
-            for (_, g) in glyphs.of(i).chain(ruby.of(i)) {
+            for (_, g) in glyphs.of(i) {
                 bp.extend(g.outline.iter());
+                // Colour bitmap glyphs (emoji): their images, which the run's paint doesn't paint.
+                if let Some((image, to_text)) = g.placed_image() {
+                    self.image(Some(&image.blob), image.width, image.height, t.xf * to_text, None);
+                }
+                // COLR glyphs: their layers, as art, locked as the type is.
+                if let Some(art) = g.placed_colour(t.xf) {
+                    self.node(&art, self.locked);
+                }
+            }
+            // Ruby (furigana) glyphs in their base text's run's paint, and the run's underline and
+            // strikethrough bars, as the canvas draws them.
+            for (_, g) in ruby.of(i) {
+                bp.extend(g.outline.iter());
+            }
+            for (_, (_, bar)) in bars.of(i) {
+                bp.extend(bar.iter());
             }
             if bp.elements().is_empty() {
                 continue;
             }
             self.run_art(PathData::from_bezpath(&bp), &run.style, layout.bounds, t.xf);
-        }
-        // Colour bitmap glyphs (emoji): their images, which the runs' paint doesn't paint.
-        for g in &layout.glyphs {
-            if let Some((image, to_text)) = g.placed_image() {
-                self.image(Some(&image.blob), image.width, image.height, t.xf * to_text, None);
-            }
-            // COLR glyphs: their layers, as art.
-            if let Some(art) = g.placed_colour(t.xf) {
-                self.node(&art, false);
-            }
         }
         self.line("U");
     }
