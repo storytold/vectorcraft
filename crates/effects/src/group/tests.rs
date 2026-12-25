@@ -4372,30 +4372,57 @@ fn an_operation_past_its_budget_draws_the_raised_members_of_an_intertwine() {
     }
 }
 
+/// The area that an envelope around a compound shape of `members` clips to.
+fn area_clipped_by_bent_shape(members: Vec<Arc<Node>>) -> f64 {
+    use vectorcraft_doc::{EnvelopeKind, live};
+    let mut shape = Node::group(NodeId(41), members);
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = black().into();
+    let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: live::WARP_NET };
+    let envelope = NodeKind::Envelope {
+        content: vec![Arc::new(shape)],
+        kind: Box::new(warp),
+        fidelity: 50.0,
+        editing: false,
+        options: Default::default(),
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+    };
+    let mut envelope = Node::new(NodeId(42), envelope);
+    envelope.set_clipping_path(true);
+    let (path, rule) = crate::clip_outline(&envelope).unwrap();
+    po::area(&craft_geom::PathData::from_bezpath(&path), rule).abs()
+}
+
+/// Area type in a compound shape in an envelope that clips takes part as its glyphs: subtracted from a
+/// rectangle of the size of its frame, it leaves the rest of it, also when the frame is painted.
+#[test]
+fn a_painted_type_frame_in_a_clipping_envelope_is_no_part_of_its_compound_shape() {
+    use vectorcraft_text::test_fonts::{HEIGHT_FAMILY, height_font};
+    vectorcraft_text::FontDb::global().add_font(height_font(true).unwrap());
+    let frame = || shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+    let base = || Arc::new(Node::path(NodeId(40), frame(), black()));
+    let subtracted = |painted: bool| {
+        let style = CharStyle { font_family: HEIGHT_FAMILY.into(), size: 40.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+        let mut text = TextObject::point(Point::ZERO, "II", style);
+        text.kind = vectorcraft_doc::TextKind::Area { frame: frame() };
+        if painted {
+            text.type_path_paint = Some(Box::new(black()));
+        }
+        let mut text = Node::new(NodeId(43), NodeKind::Text(Box::new(text)));
+        text.extras_mut().shape_mode = ShapeMode::Subtract;
+        area_clipped_by_bent_shape(vec![base(), Arc::new(text)])
+    };
+    let (whole, painted, plain) = (area_clipped_by_bent_shape(vec![base()]), subtracted(true), subtracted(false));
+    assert!(plain > whole * 0.5 && plain < whole - 50.0, "{plain} of {whole}");
+    assert!((painted - plain).abs() < 1e-6, "{painted}, not {plain}");
+}
+
 /// A clipping path that is an envelope around a compound shape clips to the area the operation leaves,
 /// with a raised member of an Intertwine in it as without one.
 #[test]
 fn an_envelope_around_a_compound_shape_clips_to_the_area_it_leaves() {
-    use vectorcraft_doc::{EnvelopeKind, live};
     let base = || Arc::new(Node::path(NodeId(40), shapes::rectangle(Rect::new(0.0, -10.0, 20.0, 20.0)), black()));
-    let clipped = |members: Vec<Arc<Node>>| {
-        let mut shape = Node::group(NodeId(41), members);
-        shape.extras_mut().compound_shape = true;
-        shape.appearance = black().into();
-        let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: live::WARP_NET };
-        let envelope = NodeKind::Envelope {
-            content: vec![Arc::new(shape)],
-            kind: Box::new(warp),
-            fidelity: 50.0,
-            editing: false,
-            options: Default::default(),
-            frame: Box::new(craft_geom::Affine::IDENTITY),
-        };
-        let mut envelope = Node::new(NodeId(42), envelope);
-        envelope.set_clipping_path(true);
-        let (path, rule) = crate::clip_outline(&envelope).unwrap();
-        po::area(&craft_geom::PathData::from_bezpath(&path), rule).abs()
-    };
+    let clipped = area_clipped_by_bent_shape;
     let subtracted = |raised: bool| {
         let mut woven = raised_squares();
         if !raised {

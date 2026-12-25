@@ -444,7 +444,6 @@ pub(crate) fn settle(
     // An edit that makes the canvas infinite is laid out with its limit; one that makes it
     // standard keeps the infinite limit, so the checks see what ends past the standard one.
     let _limit = vectorcraft_doc::canvas::CoordLimit::set(before.coord_limit().max(doc.coord_limit()));
-    cmd::intertwine::settle_moved_copies(before, doc);
     // Global Edit: the other members take what the edit changed about the one it edited.
     if let Some(ge) = global_edit {
         let selected_before = if trimmed.is_none() { before_sel.objects.as_slice() } else { &[] };
@@ -454,6 +453,8 @@ pub(crate) fn settle(
             restore_peer_profiles(before, Arc::make_mut(doc), &spread.edited);
         }
     }
+    // After Global Edit, which can take the Pathfinder effect around a copy from the other members too.
+    cmd::intertwine::settle_moved_copies(before, doc);
     // The whole key moves, with the objects in it that the edit did not name. A clipping
     // group measures as its mask, so each object inside the key is checked on its own.
     let held_ids = held_keys.map(|keys| keys.hold(Arc::make_mut(doc))).unwrap_or_default();

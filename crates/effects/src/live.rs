@@ -89,11 +89,12 @@ pub(crate) fn bake_clip_appearance(n: &Node) -> Option<Node> {
 }
 
 /// The hooks that evaluate a live object in a clipping path for the region it clips to: type as its
-/// outlines, no opacity masks and, with Distort Appearance, geometry effects that bend with the art.
-/// `symbols` lists the document's symbols.
+/// glyphs alone in the paint of its characters, without its painted frame, no opacity masks and, with
+/// Distort Appearance, geometry effects that bend with the art. `symbols` lists the document's symbols.
 pub fn clip_region_hooks(symbols: Option<&Document>) -> Hooks<'_> {
     Hooks {
         outline: text_outliner(),
+        outline_clip: Some(&crate::clip::glyph_runs),
         appearance: Some(&bake_clip_appearance),
         clip_appearance: Some(&bake_clip_appearance),
         symbols,
