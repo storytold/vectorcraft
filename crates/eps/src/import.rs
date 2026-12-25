@@ -70,6 +70,8 @@ mod tests_illustrator;
 #[cfg(test)]
 mod tests_images;
 #[cfg(test)]
+mod tests_memory;
+#[cfg(test)]
 mod tests_native;
 #[cfg(test)]
 mod tests_page_fonts;
@@ -110,8 +112,9 @@ pub(crate) use ai::{
 };
 pub use ai::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
 pub(crate) use ate::{
-    MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_KERN_RUNS, MAX_SEGMENTS, MAX_SPACING_NUMBER, MAX_STORY, MAX_TAB_POSITION, MAX_TABS,
-    MAX_VALUES as MAX_TEXT_VALUES, STRAIGHT_TURN, dictionary_language_code, justification_percent, record_version, spacing_share, turn_under,
+    MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_KERN_RUNS, MAX_SEGMENTS, MAX_SHEETS as MAX_TEXT_SHEETS, MAX_SPACING_NUMBER, MAX_STORY,
+    MAX_STYLE_NAME_BYTES, MAX_TAB_POSITION, MAX_TABS, MAX_VALUES as MAX_TEXT_VALUES, NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE, STRAIGHT_TURN,
+    dictionary_language_code, justification_percent, linked_own_scales, record_version, spacing_share, turn_under,
 };
 pub use file_fonts::PageFonts;
 pub use native::{
@@ -226,6 +229,7 @@ impl Dsc {
 /// and leaves the error's name out.
 pub const POSTSCRIPT_ERRORS: &[(&str, &str)] = &[
     ("dictstackunderflow", "the program ends a dictionary it didn't begin"),
+    ("invalidaccess", "the program writes into a string that is read-only"),
     ("invalidfileaccess", "the program opens a file, which the reader can't do"),
     ("invalidrestore", "the program restores a saved state that was already restored"),
     ("ioerror", "data the program reads is damaged or cut short, or the program asks for a position in a file that has none"),
@@ -405,6 +409,7 @@ fn run_program(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect) -> Box<Ran> {
     doc.layers.clear();
     let mut it = Interp::new(ps, GState::default(), Out::new(doc, page, frame));
     it.illustrator = dsc.illustrator;
+    it.own_file = dsc.own_legacy || dsc.own_eps;
     let result = it.run();
     it.release();
     let fault = it.fault.take();

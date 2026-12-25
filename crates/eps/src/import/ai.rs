@@ -67,7 +67,7 @@ pub(crate) use read::with_image_limits;
 pub(crate) use read::{
     BLEND_BUDGET, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_NODES as MAX_EDITING_OBJECTS, MAX_SYMBOLS, ParsedStyle,
     join_and, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, read_over_page, read_parsed_style, read_program,
-    read_style_list, slot_frame, slot_of, symbol_art_member,
+    read_style_list, scale_perspective, slot_frame, slot_of, symbol_art_member, take_plane,
 };
 pub use read::{
     BindingRef, Brushes, GraphicStyles, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PaletteSwatches, PlacedEps, PlacedPage, STYLES_UNREAD, Structure,

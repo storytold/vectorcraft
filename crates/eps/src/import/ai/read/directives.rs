@@ -146,7 +146,7 @@ impl<'a> Reader<'a> {
             // GUARDS: a definition's art takes the file's art styles and hands them back, so a
             // section inside it would replace the file's own.
             if self.subreader_depth == 0 {
-                self.styles = crate::import::ai::style::art_styles_in(section, &mut self.names);
+                self.styles = crate::import::ai::style::art_styles_in(section, &mut self.names, self.styles_ppi);
                 self.read_arrowheads();
             }
             return Ok(());

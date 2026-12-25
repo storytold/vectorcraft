@@ -2906,6 +2906,28 @@ fn place_and_break_link_round_trip_geometry() {
     assert_eq!(n.appearance.stroke_width(), 1.0, "strokes are not scaled by normalisation");
 }
 
+/// Break Link leaves out the Pathfinder effect that `effect.apply` puts on one selected instance,
+/// which the instance does not draw. The art needs no group for it, and a group made for another
+/// effect carries that effect alone.
+#[test]
+fn break_link_leaves_out_an_instances_pathfinder_effect() {
+    for shadowed in [false, true] {
+        let mut s = session();
+        let (inst, ..) = make_symbol(&mut s);
+        select(&mut s, &[inst]);
+        s.execute("effect.apply", &json!({"effect": "pathfinder.add", "item": null})).unwrap();
+        if shadowed {
+            s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "item": null})).unwrap();
+        }
+        let effects = |n: &Node| n.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+        assert!(effects(&node(&s, inst)).contains(&"pathfinder.add".to_string()), "the effect is on the instance");
+        let r = s.execute("symbol.breakLink", &json!({"ids": [inst.0]})).unwrap();
+        let art = node(&s, NodeId(r["ids"][0].as_u64().unwrap()));
+        assert_eq!(matches!(art.kind, NodeKind::Group { .. }), shadowed);
+        assert_eq!(effects(&art), if shadowed { vec!["stylize.dropShadow"] } else { vec![] });
+    }
+}
+
 /// In Draw Behind, Place Symbol Instance puts the instance directly below the bottommost selected
 /// object (beside the compound path that holds a selected path, above a clipping path), or at the
 /// bottom of the current layer with nothing selected, selected and in one undo step. Draw Normal

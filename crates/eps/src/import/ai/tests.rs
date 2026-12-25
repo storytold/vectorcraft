@@ -899,7 +899,18 @@ fn images_and_meshes_in_an_ink_defined_in_rgb_match_its_swatch_in_a_cmyk_documen
     let other_used = used.replace(RGB_INK, &other);
     let brush = |colors: &str| brush_art("Dot art", 4.0).replace("0 g\n", colors) + &plugin_object(SCATTER, "Spray", SPRAY);
     let unused_brush_art = brush_art("Unused art", 4.0).replace("0 g\n", &format!("{other} 0 1 Xx\n"));
+    // A Pattern brush whose corner tile is in `ink`, with a tile named `end` at its end.
+    let rail = |ink: &str, end: &str| {
+        let params = format!("1 / Post art/ Knot art/ Knot art/ {end}/ / 0 1 /  1 0 1 0 1 0 0 0");
+        let knot = brush_art("Knot art", 4.0).replace("0 g\n", &format!("{ink} 0 1 Xx\n"));
+        brush_art("Post art", 4.0) + &knot + &plugin_object(PATTERN_BRUSH, "Rail", &params)
+    };
     let cases = [
+        (gradient(&other) + &rail(RGB_INK, "Post art"), layer("")),
+        // It names a tile the file doesn't hold, so it is left out.
+        (rail(&other, "Nowhere") + &gradient(RGB_INK), layer("")),
+        // A Scatter brush after it has its name, so it is left out.
+        (rail(&other, "Post art") + &plugin_object(SCATTER, "Rail", &SPRAY.replace("Dot art", "Post art")) + &gradient(RGB_INK), layer("")),
         (palette, layer(&other_used)),
         (gradient(&other), layer(&used)),
         (brush(&format!("{other} 0 1 Xx\n")), layer(&used)),
@@ -5368,6 +5379,67 @@ fn a_placed_files_dictionary_it_cant_read_leaves_a_linked_image() {
     }
 }
 
+/// An Image Trace object of a linked image is live; one of a page of a PDF file, which opens as a
+/// placed document, keeps its drawn art.
+#[test]
+fn a_tracing_of_a_linked_image_is_live_and_one_of_a_pdf_page_is_not() {
+    let page = "%_/ArtDictionary :\r%_2 /Int (AI11 PlacedPDFPageIndex) ,\r%_;\r%_\r";
+    for (path, dictionary, live) in [("/pics/photo.png", "", true), ("/art/flyer.pdf", page, false)] {
+        let r = read(&traced_placed_file("[5 0 0 -5 0 200]", path, dictionary)).unwrap();
+        let a = art(&r.doc);
+        assert_eq!((a.len(), r.placed_pages.len()), if live { (1, 0) } else { (2, 1) }, "{path}: {a:#?}");
+        assert_eq!(a.last().unwrap().extras().trace.is_some(), live, "{path}: {:?}", r.warnings);
+    }
+}
+
+/// A file with an Image Trace object whose source is the placed file at `path` by `matrix`, with
+/// `dictionary` after it, its drawn art the rectangle 50 90 70 100.
+fn traced_placed_file(matrix: &str, path: &str, dictionary: &str) -> Vec<u8> {
+    let preview = [&b"2 1 12 32 17 "[..], &[255, 255, 0, 0, 128, 0, 64, 0, 9, 9, 9, 9]].concat();
+    let after = format!(
+        "{dictionary}%_U\r%_/ArtDictionary :\r%_/Dictionary :\r%_0 /Int (adobe/vectorize/mode) ,\r%_; (adobe/vectorize/options) ,\r%_;\r%_9 () XW\r\
+         0 Ae\ru\r{RED}{}f\rU\r(Adobe Vectorized Object) 1 0 0 XP\r9 () XW\r",
+        rect_path(50.0, 90.0, 70.0, 100.0)
+    );
+    let data = hide_placed(&placed(true, matrix, path, Some(&preview), &after));
+    let at = data.windows(17).position(|w| w == b"%_%AI5_BeginPlace").unwrap();
+    [&data[..at], b"%_0 Ae\r%_u\r", &data[at..]].concat()
+}
+
+/// A linked image whose pixels aren't in the data shows a placeholder: a tracing of one keeps its
+/// drawn art, which a new trace of the placeholder would replace.
+#[test]
+fn a_tracing_of_a_linked_image_without_pixels_is_not_live() {
+    for (head, op, tail, live) in [("(a.tif) 0 XG\n", "XF", "", false), ("", "XI", "%FF00000000FFFF00000000FF\n", true)] {
+        let raster: String = raster7(head, "[ 5 0 0 5 0 10 ]", (2, 2), op, tail).lines().map(|l| format!("%_{l}\n")).collect();
+        let body = format!(
+            "%_0 Ae\n%_u\n{raster}%_U\n%_/ArtDictionary :\n%_/Dictionary :\n%_0 /Int (adobe/vectorize/mode) ,\n%_; (adobe/vectorize/options) ,\n%_;\n\
+             %_9 () XW\n0 Ae\nu\n{RED}{}f\nU\n(Adobe Vectorized Object) 1 0 0 XP\n9 () XW\n",
+            rect_path(0.0, 0.0, 10.0, 10.0)
+        );
+        let r = read_ok(&layer(&body));
+        let a = art(&r.doc);
+        assert_eq!(a.last().unwrap().extras().trace.is_some(), live, "{op}: {a:#?} {:?}", r.warnings);
+    }
+}
+
+/// A placed file's pixels start at its box's own corner or at the canvas point of art space's
+/// origin: the source image of a tracing is at the one where its drawn art is.
+#[test]
+fn a_tracings_placed_source_image_is_where_its_drawn_art_is() {
+    let canvas = crate::import::ate::CANVAS_CENTRE;
+    let from_canvas = format!("[5 0 0 -5 {} {}]", 50.0 - 5.0 * (canvas - 100.0), 100.0 + 5.0 * (canvas + 50.0));
+    for matrix in ["[5 0 0 -5 0 200]", from_canvas.as_str()] {
+        let data = traced_placed_file(matrix, "/pics/photo.png", "");
+        let at = data.windows(13).position(|w| w == b"%%EndComments").unwrap();
+        let r = read(&[&data[..at], b"%AI3_TemplateBox: 100 50 100 50\n", &data[at..]].concat()).unwrap();
+        let a = art(&r.doc);
+        let [image, traced] = a[0].children().unwrap().as_slice() else { panic!("{matrix}: {a:#?}") };
+        assert!(near(image.geometric_bounds().unwrap(), traced.geometric_bounds().unwrap()), "{matrix}: {image:#?}");
+        assert!(r.placed_elsewhere.is_empty(), "{matrix}: the page doesn't move it with the other placed files");
+    }
+}
+
 /// The dictionaries of the art in a placed file's opacity mask, read inside its own dictionary,
 /// don't speak for the placed file.
 #[test]
@@ -7527,29 +7599,234 @@ fn a_legacy_mask_rendering_mode_lasts_into_the_next_text_object() {
     assert!(matches!(inner[0].kind, NodeKind::Text(_)) && matches!(inner[1].kind, NodeKind::Path { clipping: false, .. }), "{inner:?}");
 }
 
-/// Type in a mask rendering mode that can't be one clipping path doesn't clip, with a warning: area type with linked
-/// areas (threaded frames), the type of wraparound text, and type in a compound path.
-#[test]
-fn legacy_type_used_as_a_mask_that_cannot_clip_is_left_unclipped() {
-    const WARNING: &str = "type used as a mask in linked areas, wraparound text or a compound path doesn't clip";
-    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
-    let linked = format!(
-        "1 To\n1 0 0 1 0 40 0 Tp\n{}n\nTP\n7 Tr\n/_Helvetica 12 Tf\n(Linked ) Tx\n1 0 0 1 60 40 0 Tp\n{}n\nTP\n(areas) Tx\nTO\n",
+/// Area type in two linked areas, set in rendering mode `mode`.
+fn linked_type(mode: &str) -> String {
+    format!(
+        "1 To\n1 0 0 1 0 40 0 Tp\n{}n\nTP\n{mode} Tr\n/_Helvetica 12 Tf\n(Linked ) Tx\n1 0 0 1 60 40 0 Tp\n{}n\nTP\n(areas) Tx\nTO\n",
         rect_path(0.0, 0.0, 50.0, 40.0),
         rect_path(60.0, 0.0, 110.0, 40.0)
-    );
-    let r = legacy_read(&format!("q\n{linked}{square}Q\n"));
+    )
+}
+
+/// The ids of the frames in `clip`, the clipping path made of a linked text object, checking that it is a plain group of
+/// type that clips to every frame.
+#[track_caller]
+fn linked_clip_frames(clip: &Arc<Node>) -> Vec<vectorcraft_doc::NodeId> {
+    let NodeKind::Group { children, clip: false } = &clip.kind else { panic!("a plain group: {:?}", clip.kind) };
+    for n in children {
+        assert!(matches!(n.kind, NodeKind::Text(_)) && n.visible && !n.locked, "{n:?}");
+    }
+    let ids: Vec<_> = children.iter().map(|n| n.id).collect();
+    assert_eq!(clip.clip_objects().iter().map(|n| n.id).collect::<Vec<_>>(), ids);
+    ids
+}
+
+const MASK_NOT_CLIPPED: &str = "some type used as a mask in linked areas, wraparound text or a compound path doesn't clip";
+
+/// Area type in linked areas set in rendering mode 7 is one mask (§5.7, §15.5.3): its frames, still threaded, are one
+/// clipping path, a group in the first place of what it clips, directly in the clipping group, in a group of its own
+/// there, and in a layer.
+#[test]
+fn legacy_linked_area_type_in_a_mask_rendering_mode_clips_as_one_clipping_path() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let linked = linked_type("7");
+    #[track_caller]
+    fn check(r: &Structure, children: &[Arc<Node>]) {
+        let [clip, art] = children else { panic!("the type and the square: {children:?}") };
+        let frames = linked_clip_frames(clip);
+        assert_eq!(frames.len(), 2);
+        let thread: Vec<_> = frames.into_iter().rev().collect();
+        assert_eq!(r.doc.text_threads, [thread], "the first frame is the top one");
+        assert!(clip.visible && matches!(art.kind, NodeKind::Path { clipping: false, .. }), "{art:?}");
+        assert_eq!(r.warnings, Vec::<String>::new());
+    }
+    for body in [format!("q\n{linked}{square}Q\n"), format!("q\n{square}{linked}Q\n"), format!("q\nu\n{linked}U\n{square}Q\n")] {
+        let r = legacy_read(&body);
+        let a = art(&r.doc);
+        let [group] = a.as_slice() else { panic!("{body}: {a:?}") };
+        let NodeKind::Group { children, clip: true } = &group.kind else { panic!("{body}: {:?}", group.kind) };
+        check(&r, children);
+    }
+    let r = legacy_read(&format!("{square}{linked}"));
+    let NodeKind::Layer { children, clip: true, .. } = &r.doc.layers[0].kind else { panic!("{:?}", r.doc.layers[0].kind) };
+    check(&r, children);
+}
+
+/// Beside a clipping path (`W`), linked type used as a mask narrows the clip set as one mask (§5.6.2): the later of the two
+/// clips a clipping group nested in the earlier one's.
+#[test]
+fn legacy_linked_area_type_used_as_a_mask_beside_a_clipping_path() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let (linked, path) = (linked_type("7"), format!("{}h\nW\nn\n", rect_path(0.0, 0.0, 30.0, 30.0)));
+    let is_path = |n: &Node| matches!(n.kind, NodeKind::Path { clipping: true, .. });
+    for (type_first, body) in [(true, format!("q\n{linked}{path}{square}Q\n")), (false, format!("q\n{path}{square}{linked}Q\n"))] {
+        let r = legacy_read(&body);
+        let a = art(&r.doc);
+        let NodeKind::Group { children, clip: true } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+        let [outer, nested] = children.as_slice() else { panic!("{children:?}") };
+        let NodeKind::Group { children: inner, clip: true } = &nested.kind else { panic!("{:?}", nested.kind) };
+        let [inner, square] = inner.as_slice() else { panic!("{inner:?}") };
+        let (text, path) = if type_first { (outer, inner) } else { (inner, outer) };
+        assert_eq!(linked_clip_frames(text).len(), 2, "{type_first}");
+        assert!(is_path(path) && matches!(square.kind, NodeKind::Path { clipping: false, .. }), "{type_first}");
+    }
+}
+
+/// The group of linked type used as a mask is hidden or locked as the type is, and its frames aren't on their own: a
+/// group clips to its shown members only. What the dictionary after the type sets stays on the frames.
+#[test]
+fn legacy_linked_area_type_used_as_a_mask_keeps_its_state() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let linked = linked_type("7");
+    let clip_of = |r: &Structure| {
+        let a = art(&r.doc);
+        let NodeKind::Group { children, clip: true } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+        children[0].clone()
+    };
+    let r = legacy_read(&format!("q\n1 A\n{linked}0 A\n{square}Q\n"));
+    let clip = clip_of(&r);
+    assert_eq!((linked_clip_frames(&clip).len(), clip.visible, clip.locked), (2, true, true));
+    let r = legacy_read(&format!("q\n1 Xw\n{linked}0 Xw\n{square}Q\n"));
+    let clip = clip_of(&r);
+    let NodeKind::Group { children, clip: false } = &clip.kind else { panic!("{:?}", clip.kind) };
+    assert_eq!((children.iter().map(|n| n.visible).collect::<Vec<_>>(), clip.visible, clip.locked), (vec![true, true], false, false));
+    let dict = "%_/ArtDictionary :\n%_(Story) /String (AIArtName) ,\n%_12.5 /Real (AI11TextWrapOffset) ,\n%_0 /Bool (AI11TextWrapInvert) ,\n%_;\n";
+    let r = read_ok(&layer(&format!("q\n{linked}{dict}{square}Q\n")));
+    let clip = clip_of(&r);
+    assert_eq!(linked_clip_frames(&clip).len(), 2);
+    let frames = clip.children().unwrap();
+    let wrap = Some(vectorcraft_doc::TextWrap { offset: 12.5, invert: false });
+    assert_eq!(frames.iter().map(|n| (n.name.as_deref(), wrap_of(n))).collect::<Vec<_>>(), [(None, wrap), (Some("Story"), wrap)]);
+}
+
+/// Linked type set in modes 4 to 6, or in a painted frame, keeps its paint and doesn't clip, with a warning: the group it
+/// would clip as isn't painted.
+#[test]
+fn painted_legacy_linked_area_type_used_as_a_mask_is_left_unclipped() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let paint = "0 0 0 1 k\n1 0 0 XA\n1 w\n";
+    let (black, red) = (Some(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Some(Color::rgb(1.0, 0.0, 0.0)));
+    let painted_frame = linked_type("7").replace("n\nTP", "f\nTP");
+    let cases = [
+        (linked_type("4"), (black, None), 0),
+        (linked_type("5"), (None, red), 0),
+        (linked_type("6"), (black, red), 0),
+        (painted_frame, (None, None), 2),
+    ];
+    for (text, kept, frames_painted) in cases {
+        let r = legacy_read(&format!("q\n{paint}{text}{square}Q\n"));
+        let a = art(&r.doc);
+        let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{text}: {:?}", a[0].kind) };
+        let [second, first, over] = children.as_slice() else { panic!("{text}: {children:?}") };
+        assert!(matches!(over.kind, NodeKind::Path { clipping: false, .. }), "{text}");
+        assert_eq!(r.doc.text_threads, [[first.id, second.id]], "{text}");
+        assert_eq!(run_paint(first), kept, "{text}");
+        let painted = [first, second].into_iter().filter(|n| matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.is_some())).count();
+        assert_eq!(painted, frames_painted, "{text}");
+        assert_eq!(r.warnings, [MASK_NOT_CLIPPED], "{text}");
+    }
+}
+
+/// Linked type used as a mask in the art of text that was never updated is one object there: a name after the text is
+/// that of the group of its frames, which clips what is around the text.
+#[test]
+fn legacy_linked_area_type_used_as_a_mask_in_text_that_was_never_updated_takes_its_name() {
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let name = "%_/ArtDictionary :\n%_(Heading) /String (AIArtName) ,\n%_;\n";
+    let r = read_ok(&layer(&format!("q\n{square}{}{name}Q\n", never_updated(&linked_type("7")))));
     let a = art(&r.doc);
-    let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
-    assert_eq!(children.len(), 3);
-    assert_eq!(r.doc.text_threads.len(), 1);
-    assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
-    // Also when the reader's limits leave one frame of a long story in linked areas.
+    let NodeKind::Group { children, clip: true } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    let [clip, art] = children.as_slice() else { panic!("{children:?}") };
+    assert_eq!(linked_clip_frames(clip).len(), 2);
+    assert_eq!((clip.name.as_deref(), art.name.as_deref()), (Some("Heading"), None));
+}
+
+/// Linked type used as a mask clips as long as the group of its frames fits in the document's levels. A level deeper, the
+/// document would clip to one frame alone, so it doesn't clip, with a warning.
+#[test]
+fn legacy_linked_area_type_used_as_a_mask_past_the_depth_limit_is_left_unclipped() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    // The layer, the groups, the clipping group, the group of frames and a frame.
+    let most = vectorcraft_doc::MAX_DEPTH - 4;
+    for (groups, clips) in [(most, true), (most + 1, false)] {
+        let r = legacy_read(&format!("{}q\n{}{square}Q\n{}", "u\n".repeat(groups), linked_type("7"), "U\n".repeat(groups)));
+        let mut node = art(&r.doc)[0].clone();
+        for _ in 0..groups {
+            let only = node.children().unwrap()[0].clone();
+            node = only;
+        }
+        let NodeKind::Group { children, clip } = &node.kind else { panic!("{:?}", node.kind) };
+        assert_eq!((*clip, children.len()), (clips, if clips { 2 } else { 3 }), "{groups} groups");
+        assert_eq!(r.warnings, if clips { vec![] } else { vec![MASK_NOT_CLIPPED] }, "{groups} groups");
+    }
+    // It fits in the art of text that was never updated, and not once a clipping path before that adds a level: the path
+    // clips. The name of the type, its XML id and its id in Asset Export go to its last frame, as they do after other
+    // linked type.
+    let path = format!("{}h\nW\nn\n", rect_path(0.0, 0.0, 30.0, 30.0));
+    let ids = "%_/ArtDictionary :\n%_5 /Real (artId) ,\n%_(Heading) /String (AIArtName) ,\n%_/XMLUID : (heading) ; (AI10_ArtUID) ,\n%_;\n";
+    let nested = format!("{}q\n{path}{}{ids}{square}Q\n{}", "u\n".repeat(most), never_updated(&linked_type("7")), "U\n".repeat(most));
+    let r = read_ok(&format!("{}{}", asset_record(&[("1", "Type", &[5])]), layer(&nested)));
+    let mut node = art(&r.doc)[0].clone();
+    for _ in 0..most {
+        let only = node.children().unwrap()[0].clone();
+        node = only;
+    }
+    let NodeKind::Group { children, clip: true } = &node.kind else { panic!("{:?}", node.kind) };
+    assert!(matches!(children[0].kind, NodeKind::Path { clipping: true, .. }), "{children:?}");
+    assert_eq!(children.iter().map(|n| n.name.as_deref()).collect::<Vec<_>>(), [None, None, Some("Heading"), None]);
+    assert_eq!(r.xml_ids.get("heading"), Some(&Some(children[2].id)));
+    assert_eq!(r.doc.assets.iter().map(|a| a.nodes.clone()).collect::<Vec<_>>(), [vec![children[2].id]]);
+    assert_eq!(r.warnings, [MASK_NOT_CLIPPED]);
+    // Written before the path, the type is a level less deep, and fits.
+    let r = legacy_read(&format!("{}q\n{}{path}{square}Q\n{}", "u\n".repeat(most), linked_type("7"), "U\n".repeat(most)));
+    let mut node = art(&r.doc)[0].clone();
+    for _ in 0..most {
+        let only = node.children().unwrap()[0].clone();
+        node = only;
+    }
+    let NodeKind::Group { children, clip: true } = &node.kind else { panic!("{:?}", node.kind) };
+    assert_eq!((linked_clip_frames(&children[0]).len(), children.len()), (2, 2));
+    assert_eq!(r.warnings, Vec::<String>::new());
+}
+
+/// Linked type in a clipping group stays its mask when the clipping paths around the group are too many to nest and are
+/// read as one.
+#[test]
+fn legacy_linked_area_type_used_as_a_mask_clips_inside_many_clipping_paths() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let paths = format!("{}h\nW\nn\n", rect_path(0.0, 0.0, 80.0, 80.0)).repeat(vectorcraft_doc::MAX_DEPTH);
+    let r = legacy_read(&format!("q\n{paths}q\n{}{square}Q\nQ\n", linked_type("7")));
+    let a = art(&r.doc);
+    let NodeKind::Group { children, clip: true } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    let [one, nested] = children.as_slice() else { panic!("{children:?}") };
+    assert!(matches!(one.kind, NodeKind::Path { clipping: true, .. }), "{one:?}");
+    let NodeKind::Group { children, clip: true } = &nested.kind else { panic!("{:?}", nested.kind) };
+    assert_eq!((linked_clip_frames(&children[0]).len(), children.len()), (2, 2));
+    assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+}
+
+/// Type in a mask rendering mode that can't be a clipping path doesn't clip, with a warning: the type of wraparound text,
+/// type in a compound path, and area type with linked areas some of which are past the reader's limits, or in an opacity
+/// mask's art, through whose frames the story isn't laid out.
+#[test]
+fn legacy_type_used_as_a_mask_that_cannot_clip_is_left_unclipped() {
+    const WARNING: &str = MASK_NOT_CLIPPED;
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let linked = linked_type("7");
+    // The reader's limits leave one frame of a long story in linked areas.
     let long = linked.replace("(areas) Tx", &format!("({}) Tx", "a".repeat(3_000_000)));
     let r = legacy_read(&format!("q\n{long}{square}Q\n"));
     let a = art(&r.doc);
     let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
     assert_eq!(children.len(), 2);
+    assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
+    // An opacity mask's art is outside the layers.
+    let mask_art: String = format!("{linked}{square}").lines().map(|l| format!("%_{l}\n")).collect();
+    let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{mask_art}%_X+\n%_(Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n");
+    let r = legacy_read(&format!("{square}{mask}"));
+    let Some(m) = art(&r.doc)[0].extras().mask.clone() else { panic!("an opacity mask") };
+    assert_eq!(m.art.children().map(Vec::len), Some(3), "{:?}", m.art);
+    assert_eq!(unclipped_texts(std::slice::from_ref(&m.art)), 2);
     assert!(r.warnings.iter().any(|w| w == WARNING), "{:?}", r.warnings);
     // Wraparound text: the type is what flows around the other objects, which it doesn't clip.
     let area = format!("1 To\n1 0 0 1 0 0 0 Tp\n{}n\nTP\n7 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(Around) Tx\nTO\n", rect_path(0.0, 0.0, 100.0, 80.0));
@@ -9031,6 +9308,29 @@ fn non_native_art_is_drawn_from_its_pdf_fitted_to_its_bounds() {
     assert_ne!(paths[0].id, paths[1].id);
 }
 
+/// The strokes of non-native art are kept within the range a document takes at the size the art is
+/// drawn at. The object's box is `scale` times 10 points: a 1-point square whose stroke stays on
+/// the PDF's 10-point page is drawn 10 times `scale` as large, and one whose stroke reaches past
+/// the page, which clips it, `scale` times. A weight past the range in the PDF that the scale
+/// brings into it is the PDF's weight scaled.
+#[test]
+fn non_native_arts_strokes_are_kept_in_range() {
+    let max = vectorcraft_doc::MAX_COORD;
+    for (weight, scale, want) in [(2, 100.0, 2000.0), (50_000, 100.0, max), (8_000_000, 0.25, 2_000_000.0)] {
+        let pdf = tiny_pdf(10.0, &format!("{weight} w 4 4 1 1 re S"));
+        let foreign = format!(
+            "/ForeignObject :\n1 /Version ,\n{scale} 0 0 {scale} 0 0  /RTransform ,\n0 0  /Origin ,\n0 0 10 10  /Bounds ,\n/Data ,\n{};\n0 0 Xd\n6 () XW\n0 Ae\n",
+            ascii85_comment_lines(&pdf)
+        );
+        let s = read_ok(&layer(&foreign));
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        let mut widths = vec![];
+        s.doc.walk(|n| widths.extend(n.appearance.stroke().map(|st| st.width)));
+        let [width] = widths[..] else { panic!("one stroke: {widths:?}") };
+        assert!((width - want).abs() < 1e-3, "{weight}: {width}");
+    }
+}
+
 /// Art that loses or may lose mixed inks is noted: a placed PDF imported with a note on them or
 /// holding a gradient that mixes a spot ink with another ink, a gradient mesh that mixes a spot
 /// ink with another ink, in a layer, a pattern, a symbol or the art of a brush that is kept, and a
@@ -10268,6 +10568,301 @@ fn a_group_with_a_listed_style_is_linked() {
     assert_eq!(a.len(), 1, "{a:#?}");
     assert!(matches!(a[0].kind, NodeKind::Group { .. }), "{a:#?}");
     assert_eq!(a[0].extras().graphic_style, Some(1));
+}
+
+/// The filter of a Gaussian Blur of `radius` points in a file of 72 pixels per inch.
+fn gaussian_blur(radius: f64) -> String {
+    format!(
+        "/BasicFilter :\n(Adobe PSL Gaussian Blur) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n{} /Real (blur) ,\n; /Dict ;\n /Part ,\n",
+        radius / 2.0
+    )
+}
+
+#[test]
+fn a_gaussian_blur_is_scaled_from_the_files_raster_effects_resolution() {
+    // GUARDS: the saved pixels came in as points, so a blur in a 300 ppi file was too wide.
+    let style = fill_style_with("Soft", "0 0 0 0 0 0 1 Xa\n", &gaussian_blur(4.0));
+    let styles = styles_and_list(&[style], &["Soft"]);
+    let square = layer(&styled_square("Soft"));
+    for (ppi, radius) in [(72, 4.0), (300, 0.96), (36, 8.0)] {
+        let settings = raster_settings(&format!("%_{ppi} /Int (dpi.) ,\n%_0 /Bool (mask) ,\n"));
+        // The settings follow the styles in the files; the other order reads the same.
+        for text in [format!("{styles}{settings}{square}"), format!("{settings}{styles}{square}")] {
+            let doc = read_ok(&text).doc;
+            let a = art(&doc);
+            for appearance in [&*a[0].appearance, &doc.graphic_styles[0].appearance] {
+                let [blur] = appearance.effects.as_slice() else { panic!("{ppi}: {appearance:?}") };
+                let read = blur.params["radius"].as_f64().unwrap();
+                assert!((read - radius).abs() < 1e-9, "{ppi}: {read}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_gaussian_blur_is_scaled_from_a_resolution_under_any_key_the_document_reads() {
+    // GUARDS: a `dpi.` or `AI Auto Rasterize` key in hex set the document's resolution, but the blur was
+    // read at 72 ppi; and a second `dpi.`, which the document leaves, replaced the first.
+    let style = fill_style_with("Soft", "0 0 0 0 0 0 1 Xa\n", &gaussian_blur(4.0));
+    let styles = styles_and_list(&[style], &["Soft"]);
+    let square = layer(&styled_square("Soft"));
+    let hex_settings = "<4149204175746f20526173746572697a65>";
+    for (dpi, settings) in [
+        ("<6470692e>", "(AI Auto Rasterize)"),
+        ("/dpi.", "(AI Auto Rasterize)"),
+        ("(dpi.)", hex_settings),
+        ("(dpi.)", "/Dict (AI Auto Rasterize)"),
+        ("(dpi.) ,\n%_72 /Int <6470692e>", "(AI Auto Rasterize)"),
+        ("(dpi.) ,\n%_5000 /Int (dpi.)", "(AI Auto Rasterize)"),
+        // A `dpi.` in a dictionary inside the settings isn't theirs.
+        ("(dpi.) ,\n%_/Dictionary :\n%_72 /Int (dpi.) ,\n%_; (other)", "(AI Auto Rasterize)"),
+    ] {
+        let document = raster_settings(&format!("%_300 /Int {dpi} ,\n")).replace("(AI Auto Rasterize)", settings);
+        let doc = read_ok(&format!("{styles}{document}{square}")).doc;
+        assert_eq!(doc.raster_effects_ppi, 300.0, "{dpi} {settings}");
+        let a = art(&doc);
+        let [blur] = a[0].appearance.effects.as_slice() else { panic!("{dpi} {settings}: {a:#?}") };
+        let read = blur.params["radius"].as_f64().unwrap();
+        assert!((read - 0.96).abs() < 1e-9, "{dpi} {settings}: {read}");
+    }
+}
+
+#[test]
+fn a_gaussian_blur_keeps_the_drawn_look_when_the_files_resolution_isnt_read() {
+    // GUARDS: a first `dpi.` that isn't a resolution was passed over, so the blur took a later one the
+    // document leaves, or 72 ppi, for its width.
+    let style = fill_style_with("Soft", "0 0 0 0 0 0 1 Xa\n", &gaussian_blur(4.0));
+    let styles = styles_and_list(&[style], &["Soft"]);
+    let square = layer(&styled_square("Soft"));
+    for (entries, ppi, radius) in [
+        ("%_(bad) /String (dpi.) ,\n%_300 /Int (dpi.) ,\n", 72.0, None),
+        ("%_/Int (dpi.) ,\n%_300 /Int (dpi.) ,\n", 72.0, None),
+        ("%_300 /Real (dpi.) ,\n", 72.0, None),
+        ("%_5000 /Int (dpi.) ,\n", 72.0, None),
+        ("%_0 /Bool (mask) ,\n", 72.0, Some(4.0)),
+        // A text value isn't a key, and a last entry that ends with a name needs no comma.
+        ("%_(dpi.) /String (note) ,\n%_300 /Int (dpi.) ,\n", 300.0, Some(0.96)),
+        ("%_300 /Int /dpi.\n", 300.0, Some(0.96)),
+    ] {
+        let r = read_ok(&format!("{styles}{}{square}", raster_settings(entries)));
+        assert_eq!(r.doc.raster_effects_ppi, ppi, "{entries}");
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{entries}: {a:#?}");
+        assert_eq!(matches!(a[0].kind, NodeKind::Path { .. }), radius.is_some(), "{entries}: {a:#?}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("drawn look")), radius.is_none(), "{entries}: {:?}", r.warnings);
+        let read = a[0].appearance.effects.first().and_then(|e| e.params["radius"].as_f64());
+        assert_eq!(read.is_some(), radius.is_some(), "{entries}: {a:#?}");
+        assert!(read.zip(radius).is_none_or(|(read, radius)| (read - radius).abs() < 1e-9), "{entries}: {read:?}");
+    }
+}
+
+#[test]
+fn a_gaussian_blur_is_scaled_from_the_dictionary_the_document_reads_as_its_raster_settings() {
+    // GUARDS: a `dpi.` in an array, or in a later dictionary or entry than the one the document reads,
+    // scaled the blur, while the document kept another resolution.
+    let style = fill_style_with("Soft", "0 0 0 0 0 0 1 Xa\n", &gaussian_blur(4.0));
+    let styles = styles_and_list(&[style], &["Soft"]);
+    let square = layer(&styled_square("Soft"));
+    let dict = |ppi: u32| format!("%_/Dictionary :\n%_{ppi} /Int (dpi.) ,\n%_;\n");
+    let key = "%_(AI Auto Rasterize) ,\n";
+    let in_array = format!("%_[\n{}%_]\n", dict(300));
+    for (entries, ppi) in [
+        (format!("{in_array}{key}"), 72.0),
+        (format!("{in_array}{}{key}", dict(150)), 150.0),
+        (format!("{}{in_array}{key}", dict(150)), 150.0),
+        (format!("%_/Array :\n%_300 /Int (dpi.) ,\n%_;\n{key}"), 72.0),
+        (format!("{}{}{key}", dict(150), dict(300)), 150.0),
+        (format!("{}{key}{}{key}", dict(150), dict(300)), 150.0),
+    ] {
+        let doc = read_ok(&format!("{styles}%_/Document :\n%_/Dictionary :\n{entries}%_; /NotRecorded ,\n%_;\n{square}")).doc;
+        assert_eq!(doc.raster_effects_ppi, ppi, "{entries}");
+        let a = art(&doc);
+        let [blur] = a[0].appearance.effects.as_slice() else { panic!("{entries}: {a:#?}") };
+        let read = blur.params["radius"].as_f64().unwrap();
+        assert!((read - 4.0 * 72.0 / ppi).abs() < 1e-9, "{entries}: {read}");
+    }
+}
+
+#[test]
+fn a_gaussian_blur_is_scaled_from_the_first_raster_settings_the_document_finds() {
+    // GUARDS: with settings in more than one dictionary, or in one the document doesn't look in, the
+    // blur was scaled from settings the document left, or kept its drawn look.
+    let style = fill_style_with("Soft", "0 0 0 0 0 0 1 Xa\n", &gaussian_blur(4.0));
+    let styles = styles_and_list(&[style], &["Soft"]);
+    let square = layer(&styled_square("Soft"));
+    let key = "%_(AI Auto Rasterize) ,\n";
+    let settings = |ppi: u32| format!("%_/Dictionary :\n%_{ppi} /Int (dpi.) ,\n%_;\n{key}");
+    let without = format!("%_/Dictionary :\n%_0 /Bool (mask) ,\n%_;\n{key}");
+    let held = |entries: &str| format!("%_/Dictionary :\n{entries}%_; (held) ,\n");
+    let deep = |levels: usize| (0..levels).fold(settings(300), |entries, _| held(&entries));
+    let document = |entries: &str| format!("%_/Document :\n{}%_;\n", held(entries));
+    for (data, ppi) in [
+        // The first dictionary with the entry, even when it gives no resolution.
+        (document(&format!("{}{}", held(&without), held(&settings(300)))), 72.0),
+        (document(&format!("{}{}", held(&settings(150)), held(&settings(300)))), 150.0),
+        // A dictionary's own entry goes before those of the dictionaries in it.
+        (document(&format!("{}{}", held(&settings(300)), settings(150))), 150.0),
+        (document(&format!("{}{without}", held(&settings(300)))), 72.0),
+        // An entry without a dictionary isn't one.
+        (document(&format!("%_5 /Int {key}{}", held(&settings(300)))), 300.0),
+        // An `/Array` dictionary's entries are looked in, a `[ … ]` and a value without a key aren't.
+        (document(&format!("%_/Array :\n%_/Dictionary :\n{}%_; ,\n%_; (list) ,\n", settings(300))), 300.0),
+        (document(&format!("%_[\n%_/Dictionary :\n{}%_;\n%_] (list) ,\n", settings(300))), 72.0),
+        (document(&format!("%_/Array :\n%_/Dictionary :\n{}%_;\n%_; (list) ,\n", settings(300))), 72.0),
+        // `--`, `X=` and `X+` leave the entry's dictionary, and another operator takes it.
+        (document(&format!("%_/Dictionary :\n{}%_; -- (list) ,\n", settings(300))), 300.0),
+        (document(&format!("%_/Dictionary :\n{}%_; X= X+ (list) ,\n", settings(300))), 300.0),
+        (document(&format!("%_/Dictionary :\n{}%_; H (list) ,\n", settings(300))), 72.0),
+        // A dictionary in an opacity mask's art isn't the entry's, and one before the art is.
+        (document(&format!("%_/Mask :\n%_X=\n%_/Dictionary :\n{}%_;\n%_X+\n%_(Art) ,\n%_; (mask) ,\n", settings(300))), 72.0),
+        (document(&format!("%_/Mask :\n%_/Dictionary :\n{}%_;\n%_X=\n%_X+\n%_(Art) ,\n%_; (mask) ,\n", settings(300))), 300.0),
+        // An operator in the art takes the one before it.
+        (document(&format!("%_/Mask :\n%_/Dictionary :\n{}%_;\n%_X=\n%_H\n%_X+\n%_(Art) ,\n%_; (mask) ,\n", settings(300))), 72.0),
+        // As deep as the document looks, and one deeper.
+        (document(&deep(7)), 300.0),
+        (document(&deep(8)), 72.0),
+        // A dictionary that isn't the `/Document`.
+        (format!("%_/Dictionary :\n{}%_;\n{}", settings(300), document(&settings(150))), 150.0),
+    ] {
+        let doc = read_ok(&format!("{styles}{data}{square}")).doc;
+        assert_eq!(doc.raster_effects_ppi, ppi, "{data}");
+        let a = art(&doc);
+        let [blur] = a[0].appearance.effects.as_slice() else { panic!("{data}: {a:#?}") };
+        let read = blur.params["radius"].as_f64().unwrap();
+        assert!((read - 4.0 * 72.0 / ppi).abs() < 1e-9, "{data}: {read}");
+    }
+}
+
+#[test]
+fn a_style_gradient_is_not_replaced_by_the_objects_own_of_another_swatch() {
+    // GUARDS: an object whose own fill is another gradient than its style's came in with its own one,
+    // with no warning, where the file shows the style's.
+    let ramp = |name: &str| GRADIENT_G.replace("(G)", &format!("({name})"));
+    let defs = format!("{}{}", ramp("G"), ramp("H"));
+    let rect = rect_path(0.0, 0.0, 10.0, 10.0);
+    let hidden_rect = rect.replace('\n', "\n%_");
+    let raster = raster7("", "[ 10 0 0 10 0 10 ]", (1, 1), "XI", "%FF0000\n") + "N\n";
+    let drawn = format!("Bb\n1 (G) 2 5 0 6 1 0 0 1 0 0 Bg\n{rect}f\n0 BB\n");
+    let blur = gaussian_blur(4.0);
+    for (extra, look, own, start) in [
+        (blur.as_str(), &raster, "H", None),
+        (blur.as_str(), &raster, "G", Some(0.0)),
+        // Without an effect, the drawn look has the style's gradient placed.
+        ("", &drawn, "H", Some(2.0)),
+    ] {
+        let style = fill_style_with("Shade", "Bb\n2 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n", extra);
+        let object = format!("0 Ae\nu\n{look}U\n%_Bb\n%_1 ({own}) 0 5 0 10 1 0 0 1 0 0 Bg\n%_{hidden_rect}f\n%_0 BB\n1 (Shade) XW\n");
+        let r = read_ok(&format!("{}{defs}{}", styles_and_list(&[style], &[]), layer(&object)));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{own} {extra}: {a:#?}");
+        assert_eq!(matches!(a[0].kind, NodeKind::Path { .. }), start.is_some(), "{own} {extra}: {a:#?}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("drawn look")), start.is_none(), "{own} {extra}: {:?}", r.warnings);
+        if let Some(start) = start {
+            let Paint::Gradient(g) = fill(&a[0]) else { panic!("{own} {extra}: {a:#?}") };
+            assert_eq!((g.swatch.as_deref(), g.geom.map(|g| g.start.x)), (Some("G"), Some(start)), "{own} {extra}");
+        }
+    }
+}
+
+#[test]
+fn objects_with_a_gaussian_blur_come_in_as_themselves_unless_a_style_gradient_needs_placing() {
+    // GUARDS: a Gaussian Blur left every object but type as its drawn look (an image), not editable.
+    let blurred_fill = fill_style_with("Soft", "0 0 0 0 0 0 1 Xa\n", &gaussian_blur(4.0));
+    let blurred_gradient = fill_style_with("SoftG", "Bb\n2 (G) 0 0 30 1 1 0 0 1 0 0 1 Bg\n0 BB\n", &gaussian_blur(4.0));
+    let blurred = format!(
+        "/KnownStyle :\n(Blur) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+         /BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n{};\n",
+        gaussian_blur(6.0)
+    );
+    let defs =
+        "%AI5_BeginGradient: (G)\n(G) 0 2 Bd\n[\n<00FF>\n0\n%_0 0 0 0 1 0 0 2 1 6 50 0 Bs\n%_0 0 0 0 0 0 1 2 1 6 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let hidden_rect = rect_path(0.0, 0.0, 10.0, 10.0).replace('\n', "\n%_");
+    let look = format!("0 Ae\nu\n{RED}{}f\nU\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let read_with = |object: &str| {
+        let r =
+            read_ok(&format!("{}{defs}{}", styles_and_list(&[blurred_fill.clone(), blurred_gradient.clone(), blurred.clone()], &[]), layer(object)));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{a:#?}");
+        (a[0].clone(), r.warnings.iter().any(|w| w.contains("drawn look")))
+    };
+    let effects = |n: &Node| n.appearance.effects.iter().map(|e| (e.id.clone(), e.params["radius"].as_f64())).collect::<Vec<_>>();
+    // A path with a fill of the style's colour.
+    let (path, drawn) = read_with(&format!("{look}%_{hidden_rect}f\n1 (Soft) XW\n"));
+    assert!(matches!(path.kind, NodeKind::Path { .. }) && !drawn, "{path:#?}");
+    assert_eq!(fill(&path).color(), Some(Color::rgb(0.0, 0.0, 1.0)));
+    assert_eq!(effects(&path), [("blur.gaussian".to_string(), Some(4.0))]);
+    // A group with no fills of its own blurs its members together.
+    let (group, drawn) = read_with(&format!("{look}%_0 Ae\n%_u\n%_{hidden_rect}f\n%_U\n1 (Blur) XW\n"));
+    assert!(matches!(group.kind, NodeKind::Group { .. }) && !drawn, "{group:#?}");
+    assert_eq!(effects(&group), [("blur.gaussian".to_string(), Some(6.0))]);
+    // The style's own gradient: the image the drawn look is places no gradient, so it stays.
+    let (kept, drawn) = read_with(&format!("{look}%_{hidden_rect}f\n1 (SoftG) XW\n"));
+    assert!(drawn && !matches!(kept.kind, NodeKind::Path { .. }), "{kept:#?}");
+    // The object's own gradient is placed in art space, as without the blur.
+    let own = format!("{look}%_Bb\n%_1 (G) 0 0 0 1 1 0 0 1 0 0 Bg\n%_10 0 0 10 5 5 Xm\n%_{hidden_rect}f\n%_0 BB\n1 (SoftG) XW\n");
+    let (path, drawn) = read_with(&own);
+    assert!(matches!(path.kind, NodeKind::Path { .. }) && !drawn, "{path:#?}");
+    assert!(matches!(fill(&path), Paint::Gradient(g) if g.geom.is_some()));
+    assert_eq!(effects(&path), [("blur.gaussian".to_string(), Some(4.0))]);
+    // Type takes the style's gradient fitted to it, blurred: its drawn look can't be retyped.
+    let own: String = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n7 /StoryIndex ,\n;\n".lines().map(|l| format!("%_{l}\n")).collect();
+    let type_look = format!(
+        "0 Ae\nu\n/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n{RED}{}f\nU\n0 0 Xd\n6 () XW\n",
+        rect_path(0.0, 0.0, 10.0, 10.0)
+    );
+    let (slot, drawn) = read_with(&format!("{type_look}{own}1 (SoftG) XW\n"));
+    assert!(slot_of(slot.name.as_deref()).is_some() && !drawn, "the type, not its look: {slot:#?}");
+    assert!(matches!(fill(&slot), Paint::Gradient(g) if g.geom.is_none() && g.angle == 30.0), "{slot:#?}");
+    assert_eq!(effects(&slot), [("blur.gaussian".to_string(), Some(4.0))]);
+}
+
+#[test]
+fn a_blur_with_a_radius_that_isnt_read_keeps_the_drawn_look() {
+    // GUARDS: a missing radius came in as 5 pt and one past 1000 pt as 1000, live, in place of the look.
+    for (radius, live) in [("2 /Real (blur) ,\n", true), ("", false), ("1000 /Real (blur) ,\n", false), ("-1 /Real (blur) ,\n", false)] {
+        let style = fill_style_with("Soft", "0 0 0 0 0 0 1 Xa\n", &gaussian_blur(4.0).replace("2 /Real (blur) ,\n", radius));
+        let r = read_ok(&format!("{}{}", styles_and_list(&[style], &[]), layer(&styled_square("Soft"))));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{radius}: {a:#?}");
+        assert_eq!(matches!(a[0].kind, NodeKind::Path { .. }), live, "{radius}: {a:#?}");
+        assert_eq!(a[0].appearance.effects.len(), usize::from(live), "{radius}: {a:#?}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("drawn look")), !live, "{radius}: {:?}", r.warnings);
+    }
+}
+
+#[test]
+fn a_style_gradient_is_fitted_only_where_the_drawn_look_isnt_an_image() {
+    // GUARDS: a feathered object, drawn as an image too, took the style's gradient fitted to its bounds.
+    let defs =
+        "%AI5_BeginGradient: (G)\n(G) 0 2 Bd\n[\n<00FF>\n0\n%_0 0 0 0 1 0 0 2 1 6 50 0 Bs\n%_0 0 0 0 0 0 1 2 1 6 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let feather =
+        "/BasicFilter :\n(Adobe Fuzzy Mask) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n3 /Real (Radius) ,\n; /Dict ;\n /Part ,\n";
+    let hidden_blur = gaussian_blur(4.0).replace("1 /Visible", "0 /Visible");
+    let rect = rect_path(0.0, 0.0, 10.0, 10.0);
+    let hidden_rect = rect.replace('\n', "\n%_");
+    let raster = raster7("", "[ 10 0 0 10 0 10 ]", (1, 1), "XI", "%FF0000\n") + "N\n";
+    let paths = format!("{RED}{rect}f\n");
+    for (extra, look, live) in [
+        (feather, &raster, false),
+        (feather, &paths, true),
+        // A blur that is off draws nothing: its look is paths, as without it.
+        (hidden_blur.as_str(), &paths, true),
+    ] {
+        let style = fill_style_with("Faded", "Bb\n2 (G) 0 0 30 1 1 0 0 1 0 0 1 Bg\n0 BB\n", extra);
+        let object = format!("0 Ae\nu\n{look}U\n%_{hidden_rect}f\n1 (Faded) XW\n");
+        let r = read_ok(&format!("{}{defs}{}", styles_and_list(&[style], &[]), layer(&object)));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{extra}: {a:#?}");
+        assert_eq!(matches!(a[0].kind, NodeKind::Path { .. }), live, "{extra}: {a:#?}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("drawn look")), !live, "{extra}: {:?}", r.warnings);
+        if live {
+            assert!(matches!(fill(&a[0]), Paint::Gradient(g) if g.geom.is_none() && g.angle == 30.0), "{extra}: {a:#?}");
+        } else {
+            let mut images = 0;
+            a[0].walk(&mut |n| images += usize::from(matches!(n.kind, NodeKind::Image(_))));
+            assert_eq!(images, 1, "the look's image stays: {a:#?}");
+        }
+    }
 }
 
 #[test]
@@ -13175,7 +13770,7 @@ fn mesh_envelope(shape: &str, editing: bool, content: &str, drawn: &str) -> Stri
 
 /// The mesh envelope that maps the box 40 20 160 80 onto itself, and what it draws of
 /// [`envelope_content`].
-fn flat_mesh() -> (String, vectorcraft_doc::live::EnvelopeKind, String) {
+pub(super) fn flat_mesh() -> (String, vectorcraft_doc::live::EnvelopeKind, String) {
     let flat = vectorcraft_doc::live::EnvelopeKind::Mesh {
         rows: 1,
         cols: 1,
@@ -14979,7 +15574,12 @@ fn a_pattern_brushs_tiles_come_in_turned_over() {
     ];
     for (which, tile) in tiles {
         let mut blocks = vec![];
-        tile.unwrap().walk(&mut |n| blocks.extend(n.path_data().is_some().then(|| n.geometric_bounds()).flatten()));
+        tile.unwrap().walk(&mut |n| {
+            if n.path_data().is_some() {
+                assert!(n.appearance.has_drawn_fill(), "{which}: a block is not filled: {:?}", n.geometric_bounds());
+                blocks.extend(n.geometric_bounds());
+            }
+        });
         blocks.sort_by(|a, b| a.width().total_cmp(&b.width()));
         let [narrow, wide] = blocks.as_slice() else { panic!("{which}: {blocks:?}") };
         assert!(narrow.center().y > wide.center().y, "{which}: the narrow block is below the wide one: {blocks:?}");
@@ -16868,6 +17468,79 @@ fn a_multi_layer_mask_in_a_group_or_sublayer() {
     assert_eq!(layer_trees(&read7(&nested).doc)[0].1, "k[c p] l[k[c p]] k[c p]");
 }
 
+/// Type in linked areas set in a mask rendering mode is one mask (§5.7) here too: each layer's copy is a group of all its
+/// frames, threaded on their own, and what is before it since `Mb` is masked.
+#[test]
+fn a_multi_layer_mask_can_be_linked_area_type() {
+    let body =
+        format!("{}Mb\n{}{}Md\n{}{END7}{}{}MB\n{END7}", begin7("A", 1), masked(5.0), linked_type("7"), masked(15.0), begin7("B", 1), masked(30.0));
+    let doc = read7(&body).doc;
+    let mut threads = vec![];
+    for (l, squares) in [(0, 2), (1, 1)] {
+        let [group] = doc.layers[l].children().unwrap().as_slice() else { panic!("layer {l}") };
+        let NodeKind::Group { children, clip: true } = &group.kind else { panic!("layer {l}: {:?}", group.kind) };
+        assert_eq!(mask_tree(&children[1..]), ["p"; 2][..squares].join(" "), "layer {l}");
+        let frames = linked_clip_frames(&children[0]);
+        assert_eq!(frames.len(), 2, "layer {l}");
+        threads.push(frames.into_iter().rev().collect::<Vec<_>>());
+    }
+    assert_eq!(doc.text_threads, threads);
+    assert_ne!(threads[0], threads[1], "each layer has a copy of its own");
+}
+
+/// Each layer's copy of a mask of type counts its characters and the points of its frames against the reader's limit of
+/// objects.
+#[test]
+fn copies_of_a_multi_layer_mask_of_type_count_its_characters_and_the_points_of_its_frames() {
+    let outline: String = std::iter::once("0 0 m\n".to_string()).chain((1..20_000).map(|i| format!("{} {} L\n", i % 50, i % 40))).collect();
+    let linked = linked_type("7").replacen(&rect_path(0.0, 0.0, 50.0, 40.0), &outline, 1);
+    let area = |frame: &str, text: &str| format!("1 To\n1 0 0 1 0 40 0 Tp\n{frame}n\nTP\n7 Tr\n/_Helvetica 12 Tf\n({text}) Tx\nTO\n");
+    let body = |mask: &str, layers: usize| {
+        let more: String = (0..layers).map(|i| format!("{}{}{END7}", begin7(&format!("L{i}"), 1), masked(15.0))).collect();
+        format!("{}Mb\n{mask}Md\n{}{END7}{more}{}MB\n{END7}", begin7("A", 1), masked(15.0), begin7("Z", 1))
+    };
+    let story = "a".repeat(20_000);
+    for mask in [linked, area(&outline, "Area"), area(&rect_path(0.0, 0.0, 50.0, 40.0), &story), point_type("7 Tr", &story)] {
+        assert_eq!(read7(&body(&mask, 1)).doc.layers.len(), 3);
+        let refused = read(mask_stream7(&body(&mask, 220)).as_bytes()).err();
+        assert_eq!(refused.as_deref(), Some("it has more than 4000000 objects"));
+    }
+}
+
+/// Linked type used as a mask past the document's levels doesn't clip, with a warning: the document would clip to one of
+/// its frames alone. It is a multi-layer mask, or in a clipping group that a multi-layer mask adds a level around.
+#[test]
+fn linked_area_type_a_multi_layer_mask_puts_past_the_depth_limit_is_left_unclipped() {
+    // The layer, the groups, the clipping group, the group of frames and a frame.
+    let most = vectorcraft_doc::MAX_DEPTH - 4;
+    for (groups, clips) in [(most, true), (most + 1, false)] {
+        let nested = format!("{}Mb\n{}Md\n{}MB\n{}", "u\n".repeat(groups), linked_type("7"), masked(15.0), "U\n".repeat(groups));
+        let r = read7(&format!("{}{nested}{END7}", begin7("A", 1)));
+        let mut node = r.doc.layers[0].clone();
+        for _ in 0..groups {
+            let only = node.children().unwrap()[0].clone();
+            node = only;
+        }
+        let [only] = node.children().unwrap().as_slice() else { panic!("{groups} groups: {:?}", node.kind) };
+        let NodeKind::Group { children, clip } = &only.kind else { panic!("{groups} groups: {:?}", only.kind) };
+        assert_eq!((*clip, children.len()), (clips, if clips { 2 } else { 3 }), "{groups} groups");
+        assert_eq!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), !clips, "{groups} groups: {:?}", r.warnings);
+    }
+    // The mask is a path, and its clipping group is a level more over the groups.
+    for (groups, clips) in [(most - 1, true), (most, false)] {
+        let inside = format!("{}q\n{}{}Q\n{}", "u\n".repeat(groups), linked_type("7"), masked(15.0), "U\n".repeat(groups));
+        let r = read7(&format!("{}{}{inside}MB\n{END7}", begin7("A", 1), mask_start()));
+        let mut node = r.doc.layers[0].children().unwrap()[0].children().unwrap()[1].clone();
+        for _ in 0..groups {
+            let only = node.children().unwrap()[0].clone();
+            node = only;
+        }
+        let NodeKind::Group { children, clip } = &node.kind else { panic!("{groups} groups: {:?}", node.kind) };
+        assert_eq!((*clip, children.len()), (clips, if clips { 2 } else { 3 }), "{groups} groups");
+        assert_eq!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), !clips, "{groups} groups: {:?}", r.warnings);
+    }
+}
+
 #[test]
 fn a_multi_layer_masks_path_can_be_painted_or_compound() {
     // `W f`: the path also paints, once, under what the mask covers after it: its fill is a path of its own in the first
@@ -16997,6 +17670,34 @@ fn a_layers_clipping_path_in_a_multi_layer_mask_clips_the_layer() {
     let path = format!("{}h\nW\nn\n", rect_path(10.0, 10.0, 190.0, 190.0));
     let body = format!("{}{}{}{path}{}MB\n{END7}", begin7("A", 1), mask_start(), masked(15.0), masked(30.0));
     assert_eq!(layer_trees(&read7(&body).doc), [("A".to_string(), "c k[c p p]".to_string(), true)]);
+}
+
+/// The clipping paths before a multi-layer mask, and among the objects it masks, stay the layer's own, in their order,
+/// over several masks in the layer.
+#[test]
+fn a_layers_clipping_paths_keep_their_order_around_several_multi_layer_masks() {
+    let path = |x0: f64, x1: f64| format!("{}h\nW\nn\n", rect_path(x0, x0, x1, x1));
+    let body = format!(
+        "{}{}{}{}{}MB\nMb\n{}{}Md\n{}{}MB\n{END7}",
+        begin7("A", 1),
+        path(10.0, 190.0),
+        masked(5.0),
+        mask_start(),
+        masked(15.0),
+        masked(20.0),
+        path(40.0, 120.0),
+        path(20.0, 170.0),
+        masked(30.0)
+    );
+    let doc = read7(&body).doc;
+    assert_eq!(layer_trees(&doc), [("A".to_string(), "c k[c p k[c p] k[c p p]]".to_string(), true)]);
+    let width = |n: &Node| n.geometric_bounds().unwrap().width();
+    let outer = doc.layers[0].children().unwrap();
+    let inner = outer[1].children().unwrap();
+    assert_eq!((width(&outer[0]), width(&inner[0])), (180.0, 150.0), "the first path is around the second");
+    for mask in &inner[2..] {
+        assert_eq!(width(&mask.children().unwrap()[0]), 80.0);
+    }
 }
 
 /// `Mb` before the first layer it covers and `MB` after the last one's `LB`.
