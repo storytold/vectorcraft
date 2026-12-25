@@ -105,6 +105,7 @@ impl TypeOutliner {
         let page = Use { on_page: true, ..Use::default() };
         // Settled for all the type first: outlining some of it can replace the objects around it.
         let mut texts: Vec<NodeId> = doc.layers.iter().flat_map(|layer| self.convertible(doc, layer, page)).collect();
+        self.keep_regions(doc, &mut texts);
         self.keep_layouts(doc, &mut texts);
         self.outline(doc, texts);
         let mut layers = std::mem::take(&mut doc.layers);
@@ -113,6 +114,27 @@ impl TypeOutliner {
         }
         doc.layers = layers;
         self.definitions(doc);
+    }
+
+    /// Take out of `texts`, the type of the layers of `doc` that becomes outlines, the type in a live
+    /// object that clips when other type there stays type: that object becomes one region with all the
+    /// type in it.
+    fn keep_regions(&mut self, doc: &Document, texts: &mut Vec<NodeId>) {
+        let outlined: HashSet<NodeId> = texts.iter().copied().collect();
+        // Each live object that clips, with whether all the type in it is in `texts`.
+        let mut whole: HashMap<NodeId, bool> = HashMap::new();
+        let before = texts.len();
+        texts.retain(|id| {
+            let Clips::Part { live: Some(live), .. } = clips_by(doc, *id) else { return true };
+            *whole.entry(live).or_insert_with(|| {
+                let mut all = true;
+                if let Some(n) = doc.node(live) {
+                    n.walk(&mut |c| all &= !is_type(c) || outlined.contains(&c.id));
+                }
+                all
+            })
+        });
+        self.held |= texts.len() < before;
     }
 
     /// Take out of `texts`, the type that becomes outlines, the type that other type which stays type
@@ -230,7 +252,8 @@ impl TypeOutliner {
     fn objects(&mut self, doc: &mut Document, art: &Arc<Node>, used: Use) -> Arc<Node> {
         // The objects of a document are found by id in its layers.
         let layers = std::mem::replace(&mut doc.layers, vec![Arc::clone(art)]);
-        let texts = self.convertible(doc, art, used);
+        let mut texts = self.convertible(doc, art, used);
+        self.keep_regions(doc, &mut texts);
         self.outline(doc, texts);
         let outlined = std::mem::replace(&mut doc.layers, layers);
         outlined.into_iter().next().unwrap_or_else(|| Arc::clone(art))
