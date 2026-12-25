@@ -492,6 +492,18 @@ impl Runtime {
         self.read.is_none() && !self.charged
     }
 
+    /// Whether nobody, or an account other than `id`, is signed in. False before the first reading.
+    pub(crate) fn is_not(&self, id: &str) -> bool {
+        match (&self.login, &self.account) {
+            // A reading loads the sign-in before the page shows its account.
+            (Some(login), _) => login.person.id != id,
+            (None, None) => false,
+            (None, Some(Account::SignedOut(_))) => true,
+            // While a confirmed sign-in is being saved, `shown` is still the account before it.
+            (None, Some(_)) => self.sign_in.as_ref().is_some_and(|sign_in| sign_in.dialog.is_none()) || self.shown.as_deref() != Some(id),
+        }
+    }
+
     /// The running sign-in, when `job` is its number.
     fn sign_in_of(&mut self, job: u64) -> Option<&mut SignIn> {
         self.sign_in.as_mut().filter(|sign_in| sign_in.job == job)

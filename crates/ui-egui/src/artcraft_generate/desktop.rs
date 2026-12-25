@@ -89,7 +89,8 @@ struct Left {
 
 /// What a thread reports.
 enum News {
-    AtStart(Left),
+    /// What the app left, and the identifier of the account it left it in; empty when that is not known.
+    AtStart(String, Left),
     Opened(Box<Result<Opened, Error>>),
     /// The list after a change, and what to say when the change could not be made.
     Listed(Result<Listing, Error>, Option<&'static str>),
@@ -265,6 +266,8 @@ pub struct Runtime {
     next_look: Option<f64>,
     /// How many looks were made.
     looks: u32,
+    /// The account with a picture without an answer that a look found while the account was not signed in.
+    untold: Option<String>,
     /// The account whose records are open or being opened, and its session.
     key: Option<(String, Secret)>,
     /// How many times an account was left, so that news from before the last time can be told apart.
@@ -311,6 +314,7 @@ impl Default for Runtime {
             updates: channel(),
             next_look: Some(0.0),
             looks: 0,
+            untold: None,
             key: None,
             opening: 0,
             open: None,
@@ -447,30 +451,36 @@ fn look_at_start(app: &mut VectorcraftApp, ctx: &Context) {
     runtime.looks += 1;
     let Some(folders) = host.folders else { return };
     let unread = Left { unread: true, ..Left::default() };
-    runtime.start(ctx, "", News::AtStart(unread), move |_| {
+    runtime.start(ctx, "", News::AtStart(String::new(), unread), move |_| {
         let (id, name) = match host.store.listed() {
             Ok(Some(listed)) => listed,
-            Ok(None) => return News::AtStart(Left::default()),
-            Err(_) => return News::AtStart(unread),
+            Ok(None) => return News::AtStart(String::new(), Left::default()),
+            Err(_) => return News::AtStart(String::new(), unread),
         };
-        let list = Records::open(&folders, &Person::new(id, name)).and_then(|records| records.jobs());
-        News::AtStart(list.map_or(unread, |list| Left {
+        let list = Records::open(&folders, &Person::new(id.clone(), name)).and_then(|records| records.jobs());
+        let left = list.map_or(unread, |list| Left {
             unfinished: list.jobs.iter().any(is_unfinished),
-            unsure: list.jobs.iter().any(|job| job.state == JobState::Unsure),
+            unsure: list.jobs.iter().any(is_unsure),
             unread: list.unreadable > 0,
-        }))
+        });
+        News::AtStart(id, left)
     });
 }
 
-/// Goes on with what the app left. The question about a picture waits for the person, so the sign-in is not read for it.
-/// What could not be read is looked at again a few times, unless the account was read since or the person was told to open
-/// the panel, which reads it.
-fn take_left(app: &mut VectorcraftApp, ctx: &Context, left: Left) {
+/// Goes on with what the app left in the account `id`. The question about a picture waits for the person, so the sign-in is
+/// not read for it, and while that account is not signed in it is told once its records are opened. What could not be read
+/// is looked at again a few times, unless the account was read since or the person was told to open the panel, which reads
+/// it.
+fn take_left(app: &mut VectorcraftApp, ctx: &Context, id: &str, left: Left) {
     if host(app).is_none() {
         return;
     }
     if left.unsure {
-        tell_unsure(app, ctx);
+        if app.artcraft_account.is_not(id) {
+            app.artcraft_generate.untold = Some(id.to_owned());
+        } else {
+            tell_unsure(app, ctx);
+        }
     }
     if app.artcraft_account.account.is_some() {
         return;
@@ -485,6 +495,11 @@ fn take_left(app: &mut VectorcraftApp, ctx: &Context, left: Left) {
 
 fn is_unfinished(job: &Job) -> bool {
     matches!(job.state, JobState::Making { .. } | JobState::Finished { .. }) || is_not_private(job)
+}
+
+/// It is not known whether the picture was started.
+fn is_unsure(job: &Job) -> bool {
+    job.state == JobState::Unsure
 }
 
 /// The picture is made, and other people may still see it.
@@ -563,7 +578,7 @@ fn open_of<'a>(app: &'a mut VectorcraftApp, account: &str) -> Option<&'a mut Ope
 fn take(app: &mut VectorcraftApp, ctx: &Context, Update { account, opening, news }: Update) {
     let is_current = opening == app.artcraft_generate.opening;
     match news {
-        News::AtStart(left) => take_left(app, ctx, left),
+        News::AtStart(id, left) => take_left(app, ctx, &id, left),
         News::Opened(opened) => {
             if is_current {
                 take_opened(app, ctx, account, *opened);
@@ -649,8 +664,25 @@ fn take_opened(app: &mut VectorcraftApp, ctx: &Context, account: String, opened:
         large: None,
         previewing: false,
     });
+    tell_untold(app, ctx);
     follow_all(app, ctx, opened.unfinished);
     settle_front(app, ctx);
+}
+
+/// Tells of the picture without an answer that waited for the open account. It waits on while the list may lack its row.
+fn tell_untold(app: &mut VectorcraftApp, ctx: &Context) {
+    let runtime = &mut app.artcraft_generate;
+    let Some(open) = &runtime.open else { return };
+    if runtime.untold.as_ref() != Some(&open.account) {
+        return;
+    }
+    let is_listed = open.list.jobs.iter().any(is_unsure);
+    if is_listed || open.list.unreadable == 0 {
+        runtime.untold = None;
+    }
+    if is_listed {
+        tell_unsure(app, ctx);
+    }
 }
 
 /// Finishes the pictures `left` that nobody works on.
@@ -719,7 +751,7 @@ fn take_open(app: &mut VectorcraftApp, ctx: &Context, account: &str, news: News)
             }
         }
         // [`take`] has the others.
-        News::Quiet | News::AtStart(_) | News::Opened(..) | News::Sent(_) | News::Followed(..) => {}
+        News::Quiet | News::AtStart(..) | News::Opened(..) | News::Sent(_) | News::Followed(..) => {}
     }
 }
 
@@ -756,6 +788,7 @@ fn take_list(app: &mut VectorcraftApp, ctx: &Context, mut list: Listing) {
     for (before, job) in known {
         tell_done(app, ctx, &before, &job);
     }
+    tell_untold(app, ctx);
     settle_front(app, ctx);
 }
 
@@ -778,7 +811,7 @@ fn settle_front(app: &mut VectorcraftApp, ctx: &Context) {
             runtime.front = Front::Job(job.id.clone());
         }
     }
-    let unsure = |id: &&JobId| open.job(id).is_some_and(|job| job.state == JobState::Unsure);
+    let unsure = |id: &&JobId| open.job(id).is_some_and(is_unsure);
     let unasked = |id: &&JobId| open.question.as_ref().is_none_or(|question| question.id != **id || question.is_lost());
     let front = if let Front::Job(id) = &runtime.front { Some(id) } else { None };
     if let Some(id) = front.filter(unsure).filter(unasked).cloned() {

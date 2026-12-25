@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use craft::artcraft_account::generate::SaveProblem;
 use craft::artcraft_account::{AccountConfig, ArtCraftAccount, Clock, SavedSignIn, SignInStore};
-use craft::artcraft_ui::{AccountName, Installation, ModelKey};
+use craft::artcraft_ui::{AccountName, Installation, ModelKey, SignedOut};
 use craft::quit::CloseAnswer;
 use craft::ui::dialog::HostedUnsavedChangesDialog;
 use craft::ui::shell::embed::CloseDecision;
@@ -871,6 +871,62 @@ fn a_start_tells_of_a_picture_without_an_answer() {
     let mut rig = Rig::started(rig.service);
     rig.until("the question", |rig| rig.app.ui.status.contains("did not answer about your picture"));
     assert!(rig.app.artcraft_account.account.is_none(), "the panel reads the sign-in when it is opened");
+}
+
+#[test]
+fn a_start_does_not_tell_of_a_picture_of_an_account_that_left() {
+    let mut rig = Rig::started(Service::start());
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    artcraft_account::start_reading(&mut rig.app, &ctx, false);
+    rig.until("the account", |rig| rig.app.artcraft_account.login.is_some());
+
+    let left = Left { unsure: true, ..Left::default() };
+    let tells = |app: &mut VectorcraftApp, id: &str| {
+        app.ui.status.clear();
+        take_left(app, &ctx, id, left);
+        app.ui.status.contains("did not answer about your picture")
+    };
+    assert!(!tells(&mut rig.app, "user_2"), "mira is signed in");
+    assert!(tells(&mut rig.app, "user_1"));
+    rig.app.artcraft_account.login = None;
+    rig.app.artcraft_account.account = Some(Account::SignedOut(SignedOut::ByChoice));
+    assert!(!tells(&mut rig.app, "user_1"), "nobody is signed in");
+}
+
+#[test]
+fn a_picture_without_an_answer_is_told_once_its_account_is_back() {
+    let mut rig = Rig::ready();
+    let answer = rig.service.hold(GENERATE);
+    rig.click("Generate for 5 credits");
+    rig.click("Send for 5 credits");
+    rig.until("the request", |rig| rig.service.count(GENERATE) == 1);
+    answer.send(None).unwrap();
+    rig.see("Did ArtCraft start this picture?");
+
+    let mut rig = Rig::started(rig.service);
+    let told = |rig: &Rig| rig.app.ui.status.contains("did not answer about your picture");
+    rig.app.artcraft_account.account = Some(Account::SignedOut(SignedOut::ByChoice));
+    rig.until("the look", |rig| rig.app.artcraft_generate.untold.is_some());
+    assert!(!told(&rig), "nobody is signed in");
+
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    artcraft_account::start_reading(&mut rig.app, &ctx, false);
+    rig.until("the question", |rig| told(rig));
+    assert_eq!(rig.app.artcraft_generate.untold, None);
+
+    // A list with a row that could not be read may lack the picture, so the notice waits for the next list.
+    let runtime = &mut rig.app.artcraft_generate;
+    runtime.untold = Some("user_1".to_owned());
+    let open = runtime.open.as_mut().unwrap();
+    let jobs = std::mem::take(&mut open.list.jobs);
+    open.list.unreadable = 1;
+    rig.app.ui.status.clear();
+    tell_untold(&mut rig.app, &ctx);
+    assert!(!told(&rig) && rig.app.artcraft_generate.untold.is_some());
+    let list = &mut rig.app.artcraft_generate.open.as_mut().unwrap().list;
+    (list.jobs, list.unreadable) = (jobs, 0);
+    tell_untold(&mut rig.app, &ctx);
+    assert!(told(&rig) && rig.app.artcraft_generate.untold.is_none());
 }
 
 #[test]

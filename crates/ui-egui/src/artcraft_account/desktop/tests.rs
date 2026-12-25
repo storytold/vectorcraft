@@ -1050,6 +1050,29 @@ fn a_charge_during_a_sign_in_is_read_once_the_sign_in_is_given_up() {
 }
 
 #[test]
+fn the_account_before_is_not_signed_in_while_another_ones_sign_in_is_saved() {
+    let mut runtime = Runtime::default();
+    assert!(!runtime.is_not("user_1"), "nothing is known before the first reading");
+    runtime.account = Some(Account::Locked(AccountName::new("mira").unwrap()));
+    runtime.shown = Some("user_1".to_owned());
+    assert!(!runtime.is_not("user_1"));
+    assert!(runtime.is_not("user_2"));
+
+    runtime.sign_in = Some(SignIn {
+        job: 1,
+        cancel: CancelToken::new(),
+        answer: None,
+        link: None,
+        dialog: None,
+        name: None,
+        no_browser: false,
+        interrupted: false,
+        stopped: false,
+    });
+    assert!(runtime.is_not("user_1"));
+}
+
+#[test]
 fn coming_back_to_the_window_reads_the_balance_again_after_a_rest() {
     let mut rig = Rig::signed_in();
     let read = |rig: &Rig| rig.service.count(CREDITS);
