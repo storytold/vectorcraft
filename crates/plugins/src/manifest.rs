@@ -260,8 +260,8 @@ pub enum Kind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PanelEvent {
-    /// The selection changed: another document came to the front, or other objects were selected
-    /// ([`crate::panel::Event::Selection`]).
+    /// The selection changed: another document came to the front, or other objects, or other
+    /// anchors or segments of them, were selected ([`crate::panel::Event::Selection`]).
     Selection,
     /// The active document or its persistent content changed.
     Document,
