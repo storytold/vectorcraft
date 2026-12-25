@@ -1,5 +1,6 @@
 //! The spot inks of separated images, which name their plates by ink rather than link to a swatch.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -33,14 +34,14 @@ pub(crate) fn free_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
 /// Gives the spot plates of images of `images` other ink names: `names` has an image's key and the
 /// new names by those its plates have. A renamed image is under a new key: the result is the new
 /// keys by the old, for [`show`]. An image whose plates can't take the names keeps its own.
-pub(crate) fn rename(
+pub(crate) fn rename<N: Borrow<HashMap<String, String>>>(
     images: &mut BTreeMap<String, ImageBlob>,
-    names: impl IntoIterator<Item = (String, HashMap<String, String>)>,
+    names: impl IntoIterator<Item = (String, N)>,
 ) -> HashMap<String, String> {
     let renamed: Vec<(String, String, ImageBlob)> = names
         .into_iter()
         .filter_map(|(key, names)| {
-            let blob = with_ink_names(images.get(&key)?, &names)?;
+            let blob = with_ink_names(images.get(&key)?, names.borrow())?;
             Some((key, blob.content_key(), blob))
         })
         .collect();
@@ -99,14 +100,15 @@ fn repoint(n: &mut Node, keys: &HashMap<String, String>) {
     }
 }
 
-/// [`show`] for the art of the layers, symbols and patterns of `doc`.
+/// [`show`] for the art of the layers, symbols, graph designs and patterns of `doc`.
 pub(crate) fn show_in(doc: &mut Document, keys: &HashMap<String, String>) {
     if keys.is_empty() {
         return;
     }
     let symbols = doc.symbols.iter_mut().map(|s| &mut s.art);
+    let designs = doc.graph_designs.iter_mut().map(|d| &mut d.art);
     let patterns = doc.patterns.iter_mut().flat_map(|p| &mut p.art);
-    for n in doc.layers.iter_mut().chain(symbols).chain(patterns) {
+    for n in doc.layers.iter_mut().chain(symbols).chain(designs).chain(patterns) {
         show(Arc::make_mut(n), keys);
     }
 }
@@ -162,5 +164,28 @@ mod tests {
         assert_eq!(keys, HashMap::from([(a.clone(), b.clone()), (b.clone(), a.clone())]));
         assert_eq!(images.len(), 3);
         assert_eq!([inks(&images[&a]), inks(&images[&b]), inks(&images[&c])], [["Black", "Harbor"], ["Black", "Harbor 2"], ["Harbor", "Harbor 2"]]);
+    }
+
+    /// The images of a document follow their new keys on its layers and in its symbols, graph designs
+    /// and patterns.
+    #[test]
+    fn the_images_of_all_the_art_are_shown_under_their_new_keys() {
+        use craft_geom::Affine;
+        use vectorcraft_doc::{GraphDesign, ImageObject, NodeId, PatternDef, Symbol};
+
+        let art = |id: u64| {
+            let xf = Affine::IDENTITY;
+            let image = ImageObject { key: "old".into(), width: 1, height: 1, xf, link: None, placement: Default::default(), pixels: None };
+            Arc::new(Node::new(NodeId(id), NodeKind::Image(Box::new(image))))
+        };
+        let mut doc = Document::new(10.0, 10.0);
+        doc.layers = vec![art(1)];
+        doc.symbols = vec![Symbol { name: "Symbol".into(), art: art(2), dynamic: false }];
+        doc.graph_designs = vec![GraphDesign { name: "Design".into(), art: art(3) }];
+        doc.patterns = vec![PatternDef::new("Pattern", vec![art(4)])];
+        show_in(&mut doc, &HashMap::from([("old".to_string(), "new".to_string())]));
+        let mut keys = vec![];
+        doc.visit_images(|_, image| keys.push(image.key.clone()));
+        assert_eq!(keys, ["new"; 4]);
     }
 }

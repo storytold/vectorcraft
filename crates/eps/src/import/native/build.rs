@@ -1775,15 +1775,16 @@ pub(super) fn same_ink(have: &Swatch, ink: &Swatch) -> bool {
     }
 }
 
-/// The swatch of `doc` in the color of the spot swatch `ink`, whose name another swatch has: one with
-/// that name and a number, or a new one.
-fn numbered_ink(doc: &mut Document, ink: &Swatch) -> String {
+/// The swatch of `doc` in the color of the spot swatch `ink` of `page`, whose name another swatch has:
+/// one with that name and a number, or a new one. Its name is no other swatch's of `page`, whose ink
+/// would then share a plate with this one.
+fn numbered_ink(doc: &mut Document, page: &Document, ink: &Swatch) -> String {
     let number = |s: &Swatch| s.name.rsplit_once(' ').and_then(|(_, n)| n.parse::<usize>().ok());
     let numbered = |s: &&Swatch| number(s).is_some_and(|n| s.name == ai::plates::numbered(&ink.name, n));
-    if let Some(have) = doc.swatches_iter().filter(numbered).find(|s| same_ink(s, ink)) {
+    if let Some(have) = doc.swatches_iter().filter(numbered).find(|s| same_ink(s, ink) && !page.swatch_name_taken(&s.name)) {
         return have.name.clone();
     }
-    let name = ai::plates::free_name(&ink.name, |n| doc.swatch_name_taken(n));
+    let name = ai::plates::free_name(&ink.name, |n| doc.swatch_name_taken(n) || page.swatch_name_taken(n));
     doc.swatches.push(Swatch { name: name.clone(), ..ink.clone() });
     name
 }
@@ -1889,14 +1890,14 @@ fn copy_page_resources(doc: &mut Document, page: &Document, nodes: &[&Node], nam
             None => doc.swatches.push(source.clone()),
             Some(existing) if existing == source || same_ink(existing, source) => {}
             Some(_) if source.spot => {
-                let numbered = numbered_ink(doc, source);
+                let numbered = numbered_ink(doc, page, source);
                 names.inks.insert(name, numbered);
             }
             Some(_) => return Err(format!("page art conflicts with swatch {name}")),
         }
     }
     if !names.inks.is_empty() {
-        let plates = copied.iter().map(|key| (key.clone(), names.inks.clone()));
+        let plates = copied.iter().map(|key| (key.clone(), &names.inks));
         names.images.extend(ai::plates::rename(&mut copies, plates));
     }
     for (key, blob) in copies {
@@ -4139,6 +4140,35 @@ mod candidate_tests {
             copy_page_resources(&mut doc, &page, &[&art], &mut names).unwrap();
             assert_eq!(names.inks.get("Harbor").map(String::as_str), Some("Harbor 5"));
             doc.swatches.push(spot("Harbor 3", cyan));
+        }
+    }
+
+    /// Two inks of the page in one color stay two, whether or not the document has the numbered one: the
+    /// ink that takes a number gets none that the page has for the other.
+    #[test]
+    fn page_art_keeps_two_inks_of_one_color_apart() {
+        use vectorcraft_color::{Color, Paint};
+
+        let (cyan, magenta) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 1.0, 0.0, 0.0));
+        let spot = |name: &str, color: Color| Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true };
+        let art = |name: &str| {
+            let inked = Paint::Solid { color: cyan, swatch: Some(name.into()), tint: 1.0 };
+            Node::path(NodeId(1), PathData::default(), Appearance::basic(inked, Paint::None, 1.0))
+        };
+        let (first, second) = (art("Harbor"), art("Harbor 2"));
+        for own in [vec![spot("Harbor", magenta)], vec![spot("Harbor", magenta), spot("Harbor 2", cyan)]] {
+            let (mut doc, mut page) = (Document::new(10.0, 10.0), Document::new(10.0, 10.0));
+            doc.swatches = own.into();
+            page.swatches = vec![spot("Harbor", cyan), spot("Harbor 2", cyan)].into();
+            let mut names = PageNames::default();
+            // One object after the other, so the second ink isn't in the art that names the first.
+            for node in [&first, &second] {
+                copy_page_resources(&mut doc, &page, &[node], &mut names).unwrap();
+            }
+            assert_eq!(names.inks, HashMap::from([("Harbor".to_string(), "Harbor 3".to_string())]));
+            let mut swatches: Vec<&str> = doc.swatches.iter().map(|s| s.name.as_str()).collect();
+            swatches.sort_unstable();
+            assert_eq!(swatches, ["Harbor", "Harbor 2", "Harbor 3"]);
         }
     }
 
