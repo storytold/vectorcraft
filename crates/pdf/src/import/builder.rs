@@ -3063,8 +3063,13 @@ fn shared_opacity(runs: &[GlyphRun]) -> Option<f32> {
 /// Moves the opacity that all the fills and strokes of `n` share to the object. An element of a PDF
 /// knockout group knocks out all of the area it paints, whatever its constant alpha (ISO 32000-1,
 /// 11.6.4.4; the reader does not report `/AIS`). An object's opacity does not lessen what it knocks
-/// out, and that of its fills, strokes and contents does. Different opacities stay where they are.
+/// out, and that of its fills, strokes and contents does. Different opacities stay where they are, and
+/// so do those of a path that isolates its blending: it was drawn in a group of its own
+/// ([`isolates_inside`]), where its fill shows through its stroke.
 fn lift_opacity(n: &mut Node) {
+    if n.isolate && n.appearance.items.len() > 1 {
+        return;
+    }
     let mut opacities = n.appearance.items.iter().map(AppearanceItem::opacity);
     let Some(opacity) = opacities.next().filter(|o| *o < 1.0) else { return };
     if !opacities.all(|o| o == opacity) {

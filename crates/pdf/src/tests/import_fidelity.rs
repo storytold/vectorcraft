@@ -1155,6 +1155,28 @@ fn a_fill_and_a_stroke_in_an_isolated_group_are_one_path_that_isolates_them() {
     }
 }
 
+/// A half-opaque fill shows through the half-opaque stroke of its path in an isolated group that is an
+/// element of a knockout group, so each of the two keeps its opacity.
+#[test]
+fn a_fill_shows_through_its_stroke_in_an_isolated_group_in_a_knockout_group() {
+    let g = first_extra(1);
+    let form = |entries: &str, resources: &str, data: &str| {
+        stream(
+            &format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency {entries} >> /Resources << {resources} >>"),
+            data,
+        )
+    };
+    let outer = form("/K true", &format!("/XObject << /In {} 0 R >>", g + 1), "0 g 5 5 10 10 re f /In Do");
+    let square = "40 40 20 20 re";
+    let art = format!("/Half gs /Pattern cs /P0 scn {square} f 1 0 1 RG 10 w {square} S");
+    let inner = form("/I true", &pattern_resources(g + 2, 1), &art);
+    let tiling = &tilings(g + 2, 20, &[MIXED_CELL])[0];
+    let d = open(&one_page("1 1 0 rg 0 0 100 100 re f /Out Do", &format!("/XObject << /Out {g} 0 R >>"), &[&outer, &inner, tiling]));
+    let isolating: Vec<(f32, Vec<f32>)> =
+        all(&d).iter().filter(|n| n.isolate).map(|n| (n.opacity, n.appearance.items.iter().map(AppearanceItem::opacity).collect())).collect();
+    assert_eq!(isolating, [(1.0, vec![0.5; 2])]);
+}
+
 /// Art drawn through a soft mask in a tiling pattern is grouped by where it is, whether the cell is read
 /// for it or known from the objects before it.
 #[test]
