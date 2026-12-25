@@ -682,10 +682,13 @@ pub(crate) fn images_made(n: &Node) -> u32 {
 /// 0 when it paints nothing.
 pub(crate) fn raster_pixels(d: &Document, n: &Node, below: bool, members: bool) -> u64 {
     if !below && let Some((art, r, _)) = rasterize_effect_art(d, n) {
+        if draws_view_items_alone(d, &art) {
+            return 0;
+        }
         // Measured as Object › Rasterize measures it.
         let scale = r.ppi.unwrap_or(d.raster_effects_ppi) / 72.0;
         let side = f64::from(vectorcraft_render::MAX_RASTER_SIDE);
-        let size = vectorcraft_render::drawn_bounds(d, &art).map(|b| {
+        let size = vectorcraft_render::rasterize_bounds(d, &art).map(|b| {
             let b = b.inflate(r.add_around, r.add_around);
             ((b.width() * scale).ceil().max(1.0), (b.height() * scale).ceil().max(1.0))
         });
@@ -702,15 +705,27 @@ pub(crate) fn raster_pixels(d: &Document, n: &Node, below: bool, members: bool) 
         .map_or(0, |(r, scale)| ((r.width() * scale).round() * (r.height() * scale).round()) as u64)
 }
 
+/// Does `whole` draw only guides and template layers, which an image of it leaves out? The dots that an
+/// inverted Vector Halftone fills their area with are other art.
+fn draws_view_items_alone(d: &Document, whole: &Node) -> bool {
+    effects::stroke::without_lobe_fallback(|| {
+        vectorcraft_render::rasterize_bounds(d, whole).is_none() && vectorcraft_render::drawn_bounds(d, whole).is_some()
+    })
+}
+
 /// The images Effect › Rasterize makes of `n`, keeping its spot inks when eligible, when
 /// that is its only visible raster effect and is its own (not a fill's or a stroke's): made of `n`
 /// without that effect and without its transparency, which stays on the object. When Transform
 /// effects after the Rasterize effect move or copy its image ([`vectorcraft_render::rasterize_stage`]),
 /// the image is made of the art before them once and placed by each of their maps, as the canvas
-/// draws it: with copies, a group of the placements with the lowest first. `None` otherwise, when
+/// draws it: with copies, a group of the placements with the lowest first. An empty group when `n`
+/// holds only guides and template layers, which no image shows. `None` otherwise, when
 /// those Transform effects flatten every placement, or when the image can't be made.
 fn rasterize_effect_image(d: &mut Document, n: &Node, report: Option<&mut FlattenReport>) -> Option<Node> {
     let (whole, r, maps) = rasterize_effect_art(d, n)?;
+    if draws_view_items_alone(d, &whole) {
+        return Some(Node::group(d.alloc_id(), vec![]));
+    }
     let p = json!({
         "ppi": r.ppi.unwrap_or(d.raster_effects_ppi),
         "colorModel": r.color_model.id(),

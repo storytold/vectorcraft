@@ -276,8 +276,10 @@ panel's trash, its menu's Delete Selection and Delete or Backspace run) opens a 
 those rows with `layer.delete` in the document the question was asked in. `layer.delete` itself deletes at once.
 
 New swatches and colour groups: `ui.newSwatch {spot?, global?, group?}` opens the `newSwatch` dialog prefilled from the active
-fill or stroke (fields as in `swatchOptions` plus `group`; a gradient or pattern only takes `name`) and
-`ui.newColorGroup {swatches?}` opens `newColorGroup` (fields `name`, `fromArtwork`, `toGlobal`, `includeTints`,
+fill or stroke (fields as in `swatchOptions`; of those, a gradient, a pattern or a tint only takes `name`). Its
+`addToLibrary` (false each time it opens), `library` (a library's id, or `/new` for Create New Library) and `newLibrary`
+(the new library's name) also add the swatch to a library, only on `ui.dialog.confirm`; when the library can't be saved,
+or no library has its id and the name it had when the dialog opened, no swatch is made and the dialog stays open. `ui.newColorGroup {swatches?}` opens `newColorGroup` (fields `name`, `fromArtwork`, `toGlobal`, `includeTints`,
 `swatches`); `ui.dialog.confirm` runs `swatch.new` / `swatch.newGroup`. `ui.colorGroupOptions {group?}` opens
 `colorGroupOptions` (field `name`) for `group`, or without it for the
 color group selected alone in the Swatches panel; its `ui.dialog.confirm` runs `swatch.renameGroup`. A refused name keeps
