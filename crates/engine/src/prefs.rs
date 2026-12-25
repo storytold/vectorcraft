@@ -166,6 +166,10 @@ pub struct Prefs {
     /// Artboard Options › Convert to Artboards Offset, in points: how far outside an object's bounds
     /// Convert to Artboards puts each edge of its artboard; negative, how far inside.
     pub convert_to_artboards_offset: f64,
+    /// Artboards Panel Click Selects the Artboard Tool: a plain click on an unlocked artboard's row in the
+    /// Artboards panel also chooses the Artboard tool. Off (the default), the click makes the artboard active and
+    /// keeps the tool in use.
+    pub artboards_panel_selects_tool: bool,
     /// Use the application checkerboard colors and size for a visible transparency grid.
     pub transparency_grid_override: bool,
     pub transparency_grid_size: GridSize,
@@ -385,7 +389,8 @@ pub struct Prefs {
     // Smart Guides
     /// Allow View snapping during tool gestures without changing individual modes.
     pub allow_snapping: bool,
-    /// Snap selection resizes to a size marked in the current document.
+    /// Snap selection resizes to a size marked in the current document. `select.markSizeReference` turns it on, and
+    /// `select.clearSizeReference` turns it off when no open document has a marked size left.
     pub snap_to_size_reference: bool,
     /// With Smart Guides on, snap to the edges and centers of the shown user slices.
     pub snap_to_slices: bool,
@@ -401,7 +406,10 @@ pub struct Prefs {
     pub type_path_angle_ticks: bool,
     pub anchor_path_labels: bool,
     pub measurement_labels: bool,
+    /// Kept for saved preferences and `prefs.set`; nothing reads it. Shift and Alt over a curve always show its normals
+    /// with the Measure & Inspect tool.
     pub measure_curve_normals: bool,
+    /// Measure & Inspect Tool Options › Curve Normal Divisions: the equal steps of a segment that Shift shows normals at.
     pub measure_curve_normal_divisions: u32,
     pub spacing_guides: bool,
     pub drawing_spacing_guides: bool,
@@ -564,9 +572,10 @@ pub struct Prefs {
     /// file's name and the Preset list of the format rows. Off by default; off, the dialog shows
     /// only its standard controls.
     pub export_for_screens_extended: bool,
-    /// File Handling › Export Selection: one asset per object; an object inside another selected
-    /// object is part of that object's asset. The default for `multiple` when File › Export
-    /// Selection is invoked without that parameter. Off by default.
+    /// File › Export Selection… makes one asset per object; an object inside another selected
+    /// object is part of that object's asset. The default for `multiple` when `file.exportSelection`
+    /// is run without that parameter. It has no row in the Preferences window: File › Export
+    /// Selection as Multiple Assets… makes one asset per object whatever it says. Off by default.
     #[serde(deserialize_with = "saved_true")]
     pub export_selection_per_object: bool,
     pub autosave_recovery: bool,
@@ -1038,6 +1047,7 @@ impl Default for Prefs {
             fade_region_outside_artboard: true,
             artboard_update_while_dragging: true,
             convert_to_artboards_offset: 0.0,
+            artboards_panel_selects_tool: false,
             transparency_grid_override: false,
             transparency_grid_size: GridSize::default(),
             transparency_grid_color1: GRID_COLOR_PRESETS[0].1[0].to_hex(),
@@ -1142,7 +1152,7 @@ impl Default for Prefs {
             anchor_path_labels: true,
             measurement_labels: true,
             measure_curve_normals: false,
-            measure_curve_normal_divisions: 20,
+            measure_curve_normal_divisions: vectorcraft_tools::addons::measure_inspect::DIVISIONS,
             spacing_guides: true,
             drawing_spacing_guides: false,
             distance_guides: true,

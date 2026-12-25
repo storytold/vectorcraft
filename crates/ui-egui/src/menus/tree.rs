@@ -110,6 +110,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                     ],
                 ),
                 c("Export Selection…", "file.exportSelection"),
+                c("Export Selection as Multiple Assets…", "file.exportSelectionMultiple"),
                 Sep,
                 c("Package…", "ui.packageDialog"),
                 sub("Scripts", crate::scripts_menu::items()),

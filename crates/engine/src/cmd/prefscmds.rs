@@ -13,6 +13,7 @@ use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, str_par
 use crate::units::Measure;
 use crate::{CONVERT_TO_ARTBOARDS_OFFSET_RANGE, ConfinedFolder, Prefs};
 use vectorcraft_doc::{GridPrefs, Unit};
+use vectorcraft_tools::addons::measure_inspect::DIVISIONS_RANGE;
 
 /// What kind of value a preference holds.
 #[derive(Clone, Copy, Debug)]
@@ -394,8 +395,22 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("typePathAngleTicks", "Smart Guides", "Display Options", "Angle Ticks for Type on a Path", bool),
     p!("anchorPathLabels", "Smart Guides", "Display Options", "Anchor/Path Labels", bool),
     p!("measurementLabels", "Smart Guides", "Display Options", "Measurement Labels", bool),
-    p!("measureCurveNormals", "Smart Guides", "Measure & Inspect", "Show Curve Normals", bool),
-    p!("measureCurveNormalDivisions", "Smart Guides", "Measure & Inspect", "Curve Normal Divisions", int(2, 1000)),
+    p!(
+        always "holding Shift or Alt over a curve with the Measure & Inspect tool",
+        "measureCurveNormals",
+        "Smart Guides",
+        "Measure & Inspect",
+        "Show Curve Normals",
+        bool
+    ),
+    p!(
+        at "Measure & Inspect Tool Options: Curve Normal Divisions",
+        "measureCurveNormalDivisions",
+        "Smart Guides",
+        "Measure & Inspect",
+        "Curve Normal Divisions",
+        int(DIVISIONS_RANGE.0 as i64, DIVISIONS_RANGE.1 as i64)
+    ),
     p!("spacingGuides", "Smart Guides", "Display Options", "Spacing Guides", bool),
     p!("drawingSpacingGuides", "Smart Guides", "Display Options", "Drawing Spacing Guides", bool),
     p!("distanceGuides", "Smart Guides", "Display Options", "Invoke Distance Guides", bool),
@@ -404,7 +419,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("snapToLastLocation", "Smart Guides", "Display Options", "Snap to Last Location", bool),
     p!("snapMovedNearest", "Smart Guides", "Display Options", "Snap Moved Objects by Nearest Point", bool),
     p!("allowSnapping", "Smart Guides", "", "Allow Snapping", bool),
-    p!("snapToSizeReference", "Smart Guides", "", "Snap to Size Reference", bool),
+    p!(at "Snapping menu: Mark Size Reference and Clear Size Reference", "snapToSizeReference", "Smart Guides", "", "Snap to Size Reference", bool),
     p!("snapToSlices", "Smart Guides", "", "Snap to Slices", bool),
     p!("forceSnapToGrid", "Smart Guides", "", "Force Snap to Grid", bool),
     p!("preferSnapTargetsOverGrid", "Smart Guides", "", "Prioritize Snap Targets Over Grid", bool),
@@ -556,7 +571,14 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("backgroundExport", "File Handling", "", "Enable Background Export", bool),
     p!("exportAsRasterOptions", "File Handling", "", "Show Raster Options in Export As", bool),
     p!("exportForScreensExtended", "File Handling", "", "Export for Screens: Show Extended Options", bool),
-    p!("exportSelectionPerObject", "File Handling", "", "Export Selection: One Asset Per Object", bool),
+    p!(
+        at "File › Export Selection as Multiple Assets…",
+        "exportSelectionPerObject",
+        "File Handling",
+        "",
+        "Export Selection: One Asset Per Object",
+        bool
+    ),
     p!("autosaveRecovery", "File Handling", "Data Recovery", "Automatically Save Recovery Data", bool),
     p!("autosaveInterval", "File Handling", "Data Recovery", "Save Every", int(1, 60)),
     p!("recoveryFolder", "File Handling", "Data Recovery", "Recovery Folder", text),
@@ -661,6 +683,8 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         "Convert to Artboards Offset",
         len(CONVERT_TO_ARTBOARDS_OFFSET_RANGE.0, CONVERT_TO_ARTBOARDS_OFFSET_RANGE.1, General)
     ),
+    // The Artboards panel: a plain click on a row also chooses the Artboard tool.
+    p!("artboardsPanelSelectsTool", "General", "Artboards Panel", "Artboards Panel Click Selects the Artboard Tool", bool),
 ];
 
 pub fn spec(key: &str) -> Option<&'static PrefSpec> {

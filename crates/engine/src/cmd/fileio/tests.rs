@@ -2793,7 +2793,11 @@ fn take_saved_files_lists_the_saves_of_a_documents_own_file() {
     let then_copied = paths(json!([save, save_copy(&copy)]));
     let copied = paths(json!([save_copy(&copy)]));
     let over_own = paths(json!([save_copy(&alias)]));
+    let roots = crate::file_access::AutomationRoots::new(&[&d], &[&d]).unwrap();
+    crate::file_access::confine(roots.as_ref(), || s.execute("document.save", &json!({}))).unwrap();
+    let confined = s.take_saved_files();
     let _ = std::fs::remove_dir_all(&d);
+    assert!(!first[0].scope.is_confined() && confined[0].scope.is_confined(), "each lists the roots it was saved under");
     assert_eq!(first.iter().map(|f| (f.path.as_str(), f.digest)).collect::<Vec<_>>(), [(own.as_str(), digest)]);
     assert_eq!(then_copied, [own.as_str()], "a copy saved to another file leaves the document's own save listed");
     assert!(copied.is_empty(), "a copy saved to another file is not the document's own: {copied:?}");

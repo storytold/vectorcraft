@@ -381,6 +381,16 @@ impl ScopeHandle {
         Self(SCOPE.with(|s| s.borrow().clone()), GATE.with(|g| g.borrow().clone()), GATE_READS_EXEMPT.with(std::cell::Cell::get))
     }
 
+    /// The automation roots of the calling thread, without the gate of the script command it runs.
+    pub(crate) fn capture_roots() -> Self {
+        Self(SCOPE.with(|s| s.borrow().clone()), None, false)
+    }
+
+    /// Whether automation roots are in force in this scope.
+    pub fn is_confined(&self) -> bool {
+        self.roots().is_some()
+    }
+
     /// [`ScopeHandle::capture`], except that a thread with no scope of its own takes the process's
     /// roots as they are now ([`confine_process`]): work captured before the process is confined
     /// stays unconfined on the thread that runs it, as it would have been had it run on the calling

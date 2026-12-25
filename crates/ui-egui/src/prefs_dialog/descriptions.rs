@@ -179,6 +179,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "convertToArtboardsOffset",
         "How far Convert to Artboards moves each edge of a new artboard out from the object's bounds; a negative value moves it in.",
     ),
+    (
+        "artboardsPanelSelectsTool",
+        "Clicking an unlocked artboard's row in the Artboards panel also chooses the Artboard tool; off, the click only makes the artboard active.",
+    ),
     // Type
     (
         "typeSizeIncrement",
@@ -396,14 +400,6 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("anchorPathLabels", "Names what a point snaps to, such as an anchor, a path or an alignment; off, points snap the same way without the names."),
     ("measurementLabels", "Shows distances, angles and how far art has moved next to the pointer while you draw or move it."),
-    (
-        "measureCurveNormals",
-        "While hovering over a curve with Measure & Inspect, hold Shift to see its sampled normals or Alt (Option) for the normal at the pointer.",
-    ),
-    (
-        "measureCurveNormalDivisions",
-        "Sets how many equal divisions of the Bézier parameter Measure & Inspect uses for curve normals while you hold Shift.",
-    ),
     ("spacingGuides", "Snaps moved or resized art to the same gap as between nearby objects, and marks the equal gaps."),
     (
         "drawingSpacingGuides",
@@ -424,7 +420,6 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("preferSnapTargetsOverGrid", "Prefer nearby Snap to Point and Smart Guide targets. Use the grid when no target is within reach."),
     ("allowSnapping", "Enables the snapping modes selected in the View and Snapping menus."),
-    ("snapToSizeReference", "Snaps a selection resize to the width or height marked in the Snapping menu."),
     ("snapToSlices", "With Smart Guides on, snaps to the edges and centers of the slices drawn with the Slice tool while they are shown."),
     ("forceSnapToGrid", "When Snap to Grid is on, always use the nearest grid line. Turn this off to snap only within two pixels on screen."),
     (
@@ -586,10 +581,6 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "exportForScreensExtended",
         "Export for Screens also shows Export Preset with Save and Delete buttons, Folders in place of Create Sub-folders, Insert for filename tokens, Start at, an example file name and a Preset list for the format rows; off, it shows the standard controls only.",
-    ),
-    (
-        "exportSelectionPerObject",
-        "File › Export Selection collects one asset per selected object; an object inside another selected object is part of that object's asset. When off, it collects the selection as one asset.",
     ),
     (
         "autosaveRecovery",
