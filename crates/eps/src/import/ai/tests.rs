@@ -7909,6 +7909,8 @@ fn legacy_japanese_layout_rules_that_are_off_are_not_warned() {
         "1 2 120 150 Xu",
         "0 1 120 150 Xu\n2 0 100 100 Xu",
         "0 1 120 150 Xu\n(b) Tx\n0 0 100 100 Xu",
+        // An overflow break that type follows was set with the rules it was read with.
+        "0 1 120 150 Xu\n(\\r) TX\n0 0 100 100 Xu",
     ];
     for attrs in on {
         assert_eq!(legacy_read(&object(attrs)).warnings, [JAPANESE_LAYOUT], "{attrs}");
@@ -7917,8 +7919,10 @@ fn legacy_japanese_layout_rules_that_are_off_are_not_warned() {
     // are not that object's.
     let hidden: String = object("0 1 120 150 Xu").lines().map(|l| format!("%_{l}\n")).collect();
     assert_eq!(legacy_read(&format!("{hidden}{}", object(""))).warnings, [JAPANESE_LAYOUT]);
-    let after = object("").replace("TO\n", "0 1 120 150 Xu\nTO\n");
-    assert_eq!(legacy_read(&after).warnings, Vec::<String>::new());
+    // Nor is an overflow break that ends the object, which is left out.
+    for after in ["0 1 120 150 Xu\nTO\n", "0 1 120 150 Xu\n(\\r) TX\nTO\n"] {
+        assert_eq!(legacy_read(&object("").replace("TO\n", after)).warnings, Vec::<String>::new(), "{after}");
+    }
 }
 
 /// `TG`, `Xu` and `Tu` with missing or non-numeric operands set nothing, so they give no warning.

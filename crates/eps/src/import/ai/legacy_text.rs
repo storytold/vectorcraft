@@ -134,6 +134,8 @@ struct ParaRun {
 struct PendingBreak {
     /// `TV` at the break.
     vertical: bool,
+    /// [`TypeState::japanese_layout`] at the break.
+    japanese_layout: bool,
     /// The attributes and [`TypeState::tabs_version`] of the empty paragraph the break ends, when
     /// it ends one that no character started.
     para: Option<(ParaStyle, u64)>,
@@ -1337,7 +1339,7 @@ impl Reader<'_> {
         if overflow && decoded == "\n" {
             if t.pending_break.is_none() {
                 let para = (!t.para_taken).then(|| (st.para.clone(), st.tabs_version));
-                t.pending_break = Some(PendingBreak { vertical: st.vertical, para });
+                t.pending_break = Some(PendingBreak { vertical: st.vertical, japanese_layout: st.japanese_layout, para });
             }
             return;
         }
@@ -1348,11 +1350,12 @@ impl Reader<'_> {
         }
         let decoded: String = decoded.chars().take(room).collect();
         st.chars += decoded.chars().count();
-        // A break read before these characters keeps the direction and paragraph attributes it was
-        // read with, and is the story's first character when nothing came before it.
+        // A break read before these characters keeps the direction, layout rules and paragraph
+        // attributes it was read with, and is the story's first character when nothing came before it.
         let brk = t.pending_break.take();
         if let Some(b) = &brk {
             t.add_direction(b.vertical, 1);
+            t.japanese_layout |= b.japanese_layout;
         }
         t.add_direction(st.vertical, decoded.chars().count());
         self.gs.used_by_art();
