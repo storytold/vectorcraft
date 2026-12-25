@@ -12746,6 +12746,12 @@ or repeat.
 The Repeats that `textToOutlines` replaces with placed copies have their own limit
 of 4,000,000 objects in all. Past it, the command fails without changes: "Expand Repeat: generated artwork exceeds the
 expansion limit".
+When a geometry effect that shows in art the command flattens can't be applied in full, for the reasons listed under
+Expand Appearance, the command fails without changes: "Flatten Transparency: a geometry effect could not be applied in
+full". This covers a live-effect plug-in that is missing, fails or is off in Safe Mode, and effects in the symbols,
+pattern tiles, opacity masks and placed documents of that art and on the clipping paths around it. `textToOutlines` also
+fails with this message for such an effect on type on a perspective plane or in a clipping path, and `strokesToOutlines`
+for one on a path whose strokes it outlines. An object that the command leaves as it is keeps its effects. Exports that flatten transparency draw the art as the canvas does, without the effect.
 The result reports `{ids, vector, rasterized, options}`. When an image in the art
 can't be decoded, the image that replaces the art does not show it, and the result also carries `warning`: "an image
 couldn't be decoded and is missing from the picture", the note raster exports give. The result also warns when a
@@ -13917,7 +13923,8 @@ flattens with the paint of its clipping path is one object, with the `id` of the
 `trimInnerStrokeLobes` overrides the General preference for this preview. The result includes `warning` if an outline
 was too complex to trim and kept its inner stroke lobes. When art cannot be outlined, the preview fails with the error
 that `object.flattenTransparency` gives, including for art without transparency that `textToOutlines` or
-`strokesToOutlines` changes.
+`strokesToOutlines` changes. It does not fail for a geometry effect that can't be applied in full: it reports on the art
+as the canvas draws it, without the effect.
 
 ```json
 {"name":"run_command","arguments":{"command":"flattener.preview","params":{"highlight":"allRasterized","preset":"low"}}}

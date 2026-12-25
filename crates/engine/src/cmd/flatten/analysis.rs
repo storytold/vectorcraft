@@ -241,6 +241,9 @@ pub(super) struct Scratch {
     pub(super) symbols_refused: bool,
     /// The patterns of placed files whose tiles hold such an instance.
     refused_tiles: BTreeSet<String>,
+    /// The patterns of placed files whose tiles hold a geometry effect that could not be applied in
+    /// full, in an evaluation that requires whole effects ([`effects::try_whole_effects`]).
+    incomplete_tiles: BTreeSet<String>,
     /// What counts as transparency in the tiles of a placed document's patterns.
     pub(super) o: FlattenOptions,
     alpha: ImageAlpha,
@@ -366,6 +369,7 @@ impl Scratch {
             live_refused: false,
             symbols_refused: false,
             refused_tiles: BTreeSet::new(),
+            incomplete_tiles: BTreeSet::new(),
             doc,
             o,
             alpha: ImageAlpha::default(),
@@ -512,7 +516,13 @@ impl Scratch {
         self.depth += 1;
         // A clipping path takes from the budget of the group or layer it clips.
         let apart = self.set_apart(self.apart || (!self.clipping && self.cannot_show(n, output)));
-        let plain = self.plain_inner(n, output);
+        // An effect that can't be applied in full does not count in art at 0% opacity whose shape
+        // nothing uses.
+        let plain = if effects::requires_whole_effects() && !self.clipping && !self.in_shapes && self.transparent(n) {
+            effects::measuring_effects(|| self.plain_inner(n, output))
+        } else {
+            self.plain_inner(n, output)
+        };
         self.set_apart(apart);
         self.depth -= 1;
         if let Some(symbol) = symbol {
@@ -861,25 +871,31 @@ impl Scratch {
         self.live_refused && self.outline_error.is_some()
     }
 
-    /// Add the patterns that show a pattern of [`Self::refused_tiles`] in their tiles to them.
-    fn spread_refused_tiles(&mut self) {
-        while !self.refused_tiles.is_empty() {
-            let shows = |a: &Arc<Node>| !self.refused_tile_bounds(a, false).is_empty();
-            let patterns = self.doc.patterns.iter().filter(|p| !self.refused_tiles.contains(&p.name));
+    /// The patterns `names` and those that show one of them in their tiles.
+    fn with_tiles_showing(&self, mut names: BTreeSet<String>) -> BTreeSet<String> {
+        while !names.is_empty() {
+            let shows = |a: &Arc<Node>| !self.tile_bounds(&names, a, false).is_empty();
+            let patterns = self.doc.patterns.iter().filter(|p| !names.contains(&p.name));
             let more: Vec<String> = patterns.filter(|p| p.art.iter().any(shows)).map(|p| p.name.clone()).collect();
             if more.is_empty() {
-                return;
+                break;
             }
-            self.refused_tiles.extend(more);
+            names.extend(more);
         }
+        names
     }
 
     /// Where plain art `n` shows a pattern of [`Self::refused_tiles`].
     fn refused_tile_bounds(&self, n: &Node, parent_knockout: bool) -> Vec<Rect> {
-        if self.refused_tiles.is_empty() {
+        self.tile_bounds(&self.refused_tiles, n, parent_knockout)
+    }
+
+    /// Where plain art `n` shows a pattern of `names`.
+    fn tile_bounds(&self, names: &BTreeSet<String>, n: &Node, parent_knockout: bool) -> Vec<Rect> {
+        if names.is_empty() {
             return vec![];
         }
-        let counts = |c: &Node, drawn: Drawn| paints_pattern_of(c, &self.refused_tiles, drawn);
+        let counts = |c: &Node, drawn: Drawn| paints_pattern_of(c, names, drawn);
         self.shown_bounds(&Sought { symbols: &self.doc.symbol_boxes(), counts: &counts, in_shapes: self.in_shapes }, n, parent_knockout)
     }
 
@@ -1350,13 +1366,26 @@ impl Scratch {
             for source in &read.doc.patterns {
                 let name = format!("{prefix}{}", source.name);
                 let art = self.doc.patterns.iter().find(|p| p.name == name).map(|p| p.art.clone()).unwrap_or_default();
-                let art: Vec<_> = art
-                    .iter()
-                    .map(|a| {
-                        let baked = if self.preparing { None } else { effects::bake_art(&mut self.doc, a) };
-                        Arc::new(self.plain(baked.as_ref().unwrap_or(a)))
-                    })
-                    .collect();
+                let mut plain_tile = || -> Vec<_> {
+                    art.iter()
+                        .map(|a| {
+                            let baked = if self.preparing { None } else { bake_shown(&mut self.doc, a, false) };
+                            Arc::new(self.plain(baked.as_ref().unwrap_or(a)))
+                        })
+                        .collect()
+                };
+                // An effect that can't be applied in full counts where art shows the tile. An image
+                // draws the tile from its live art, which finds the effect again, and
+                // `tiles_expanded` looks for the tiles it takes apart.
+                let art = if effects::requires_whole_effects() {
+                    let (art, incomplete) = effects::noting_incomplete_effects(plain_tile);
+                    if incomplete {
+                        self.incomplete_tiles.insert(name.clone());
+                    }
+                    art
+                } else {
+                    plain_tile()
+                };
                 if std::mem::take(&mut self.symbols_refused) && self.shows_instance(&art) {
                     self.refused_tiles.insert(name.clone());
                 }
@@ -1364,7 +1393,9 @@ impl Scratch {
                     pattern.art = art;
                 }
             }
-            self.spread_refused_tiles();
+            let (refused, incomplete) = (std::mem::take(&mut self.refused_tiles), std::mem::take(&mut self.incomplete_tiles));
+            self.refused_tiles = self.with_tiles_showing(refused);
+            self.incomplete_tiles = self.with_tiles_showing(incomplete);
             self.outline_error = outline_error;
             self.live_refused = live_refused;
             self.symbols_refused = symbols_refused;
@@ -1430,7 +1461,7 @@ impl Scratch {
         let own_effects = std::mem::take(&mut g.appearance.effects);
         let own_mask = g.extras_mut().mask.take();
         if bakes {
-            g = effects::bake_art(&mut self.doc, &g).unwrap_or(g);
+            g = self.bake_in_file(&g).unwrap_or(g);
         }
         // Masks are drawn whole, not taken apart as the art is: the symbols and geometry effects in
         // them, in the file's coordinates, are placed with it too. Baking the placement's own effects
@@ -1451,16 +1482,26 @@ impl Scratch {
         g.appearance.effects = own_effects;
         g.extras_mut().mask = own_mask;
         if bakes_own {
-            g = effects::bake_art(&mut self.doc, &g).unwrap_or(g);
+            g = self.bake_in_file(&g).unwrap_or(g);
         }
         (g, masks_fit)
     }
 
+    /// [`bake_shown`] for a placed document's art `g`. In a clipping path all of it counts, since art
+    /// clips at any opacity.
+    fn bake_in_file(&mut self, g: &Node) -> Option<Node> {
+        if self.clipping { effects::bake_art(&mut self.doc, g) } else { bake_shown(&mut self.doc, g, self.parent_knockout || self.in_shapes) }
+    }
+
     /// `n` with its pattern fills whose tile art has transparency expanded; `None` when it has
-    /// none.
+    /// none. A geometry effect in a tile that could not be applied in full fails the enclosing
+    /// evaluation that requires whole effects.
     fn tiles_expanded(&mut self, n: &Node) -> Option<Node> {
         if self.doc.patterns.is_empty() || !shows_transparent_tiles(&self.doc, n, &self.o) {
             return None;
+        }
+        if !self.tile_bounds(&self.incomplete_tiles, n, self.parent_knockout).is_empty() {
+            effects::note_incomplete_effect();
         }
         // Each shape is found by an id of its own.
         let n = self.doc.reid(n);
@@ -1727,7 +1768,7 @@ pub(super) fn clips_nothing_shown(d: &Document, id: NodeId) -> bool {
 }
 
 /// Whether object `id` of `d` or a group or layer around it paints the shapes of its members.
-fn paint_around(d: &Document, id: NodeId) -> bool {
+pub(super) fn paint_around(d: &Document, id: NodeId) -> bool {
     d.ancestry(id).into_iter().flatten().filter_map(|id| d.node(id)).any(|n| n.appearance.paints_members())
 }
 
@@ -2075,6 +2116,65 @@ fn clear_nonpainting_row_effects(n: &mut Node) {
     {
         clear_nonpainting_row_effects(Arc::make_mut(&mut mask.art));
     }
+}
+
+/// Take the art out of `n` that cannot draw, with its effects: the objects in it that are hidden or at 0%
+/// opacity, but for clipping paths and the members of compound shapes and live objects, and the effects
+/// of rows that do not paint. An object or row at 0% opacity stays as it is in a knockout group, where it
+/// removes the art below it, and in an object that draws with its shape ([`draws_member_shapes`]).
+/// `keep_clear` tells whether `n` is in one of those.
+pub(super) fn drop_hidden_art(n: &mut Node, keep_clear: bool) {
+    fn visit(n: &mut Node, knockout: bool, in_shapes: bool) {
+        if !knockout && !in_shapes {
+            for row in n.appearance.items.iter_mut().filter(|row| row.opacity() <= 0.0) {
+                row.effects_mut().clear();
+            }
+        }
+        if n.extras().mask.is_some()
+            && let Some(mask) = n.extras_mut().mask.as_mut().filter(|mask| !mask.disabled)
+        {
+            visit(Arc::make_mut(&mut mask.art), false, false);
+        }
+        // A compound shape and a live object can use the shapes of members that do not show, and a
+        // Shaper Group holds its original shapes at 0% opacity.
+        let uses_members = n.is_compound_shape() || n.extras().shaper.is_some();
+        if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || uses_members {
+            return;
+        }
+        let (knockout, in_shapes, clips) = (n.knocks_out(knockout), in_shapes || draws_member_shapes(n), n.clips());
+        let Some(children) = n.children_mut() else { return };
+        let mut first = clips;
+        children.retain_mut(|c| {
+            // What is in a clipping path clips at any opacity.
+            if std::mem::take(&mut first) {
+                return true;
+            }
+            let shows = c.visible && (c.opacity > 0.0 || knockout || in_shapes);
+            if shows {
+                visit(Arc::make_mut(c), knockout, in_shapes);
+            }
+            shows
+        });
+    }
+    visit(n, keep_clear, keep_clear);
+    clear_nonpainting_row_effects(n);
+}
+
+/// [`effects::bake_art`], where an effect that could not be applied in full fails the enclosing
+/// evaluation that requires whole effects ([`effects::try_whole_effects`]) only in art that shows
+/// ([`drop_hidden_art`], which takes `keep_clear`). The other art is left out of the result then.
+fn bake_shown(d: &mut Document, n: &Node, keep_clear: bool) -> Option<Node> {
+    if !effects::requires_whole_effects() {
+        return effects::bake_art(d, n);
+    }
+    let (baked, incomplete) = effects::noting_incomplete_effects(|| effects::bake_art(d, n));
+    if !incomplete {
+        return baked;
+    }
+    let mut shown = n.clone();
+    drop_hidden_art(&mut shown, keep_clear);
+    let baked = effects::bake_art(d, &shown);
+    baked.or(Some(shown))
 }
 
 /// Put `text`, the clipping path of group or layer `holder`, in pieces
@@ -2794,6 +2894,19 @@ pub(super) fn flatten_groups(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Shaper Group keeps its original shapes, which it holds at 0% opacity and its effects count on.
+    #[test]
+    fn art_that_does_not_show_stays_in_a_shaper_group() {
+        for shaper in [false, true] {
+            let mut sources = Node::group(NodeId(2), vec![]);
+            sources.opacity = 0.0;
+            let mut n = Node::group(NodeId(1), vec![Arc::new(sources), Arc::new(Node::group(NodeId(3), vec![]))]);
+            n.extras_mut().shaper = shaper.then(Default::default);
+            drop_hidden_art(&mut n, false);
+            assert_eq!(n.children().unwrap().len(), if shaper { 2 } else { 1 }, "shaper: {shaper}");
+        }
+    }
 
     #[test]
     fn the_source_of_glass_reaches_as_far_as_it_shifts() {

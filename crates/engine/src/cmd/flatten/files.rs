@@ -7,7 +7,9 @@ use std::collections::{HashMap, HashSet};
 use vectorcraft_doc::placed_document::MAX_DEPTH;
 use vectorcraft_doc::symbol_overrides::dynamic_art;
 
-use super::apply::stroked;
+use super::analysis::{fully_transparent, instance_group_as_drawn, shows_faces};
+use super::apply::{EFFECT_INCOMPLETE, stroked};
+use super::options::FlattenOptions;
 use super::{Document, EngineError, Node, NodeId, NodeKind, PlacedDocument, Result, effects};
 use crate::cmd::brushsym::{MAX_EXPAND_NODES, expand_drawn_instance, expands_as_drawn};
 use crate::cmd::place::document::{box_nodes, expand_read};
@@ -274,9 +276,21 @@ impl Files {
     }
 
     /// Replace symbol instance `id` of `d`, in a file's art, by the art it draws. One that stays
-    /// takes nothing off the limit.
-    pub(super) fn open_symbol(&mut self, d: &mut Document, id: NodeId) -> Result<()> {
+    /// takes nothing off the limit. The art drawn for an instance that shows is an error when a geometry
+    /// effect in it could not be applied in full, which only counts with
+    /// [`FlattenOptions::whole_effects`]; an instance that does not show then stays.
+    pub(super) fn open_symbol(&mut self, d: &mut Document, id: NodeId, o: &FlattenOptions) -> Result<()> {
         vectorcraft_doc::cancel::check()?;
+        if o.whole_effects
+            && let Some(inst) = d.node(id).filter(|n| expands_as_drawn(n))
+            && effects::noting_incomplete_effects(|| instance_group_as_drawn(d, inst, shows_faces(d, inst))).1
+        {
+            if d.is_visible(id) && !fully_transparent(d, id) {
+                return Err(EngineError::Other(EFFECT_INCOMPLETE.into()));
+            }
+            self.stay.insert(id);
+            return Ok(());
+        }
         let mut left = self.left;
         if expand_drawn_instance(d, id, &mut left)?.ok_or_else(too_many)? {
             self.left = left;
@@ -394,7 +408,8 @@ mod tests {
         let before = d.clone();
         for id in [NodeId(placed), mark] {
             let mut files = Files { left: 1, ..Files::new() };
-            let open = |d: &mut Document, files: &mut Files| if id == mark { files.open_symbol(d, id) } else { files.open(d, id, None) };
+            let o = FlattenOptions::default();
+            let open = |d: &mut Document, files: &mut Files| if id == mark { files.open_symbol(d, id, &o) } else { files.open(d, id, None) };
             assert!(open(&mut d, &mut files).unwrap_err().to_string().contains("too many objects"), "{id:?}");
             assert!(d == before, "a refused file or symbol changes nothing: {id:?}");
             files.left = 100;
@@ -569,14 +584,14 @@ mod tests {
 
         let before = d.clone();
         let mut files = Files { left: 100, ..Files::new() };
-        files.open_symbol(&mut d, id).unwrap();
+        files.open_symbol(&mut d, id, &FlattenOptions::default()).unwrap();
         let made = d.node(id).unwrap().count_with_masks() as u64;
         assert!(made > 9, "nine copies: {made}");
         assert_eq!(files.left, 100 - made);
 
         d = before.clone();
         let mut files = Files { left: made - 1, ..Files::new() };
-        assert!(files.open_symbol(&mut d, id).unwrap_err().to_string().contains("too many objects"));
+        assert!(files.open_symbol(&mut d, id, &FlattenOptions::default()).unwrap_err().to_string().contains("too many objects"));
         assert!(d == before, "a refused symbol changes nothing");
     }
 

@@ -174,11 +174,11 @@ pub use catalog::{
     plugin_effects, raster_px_range, texture_surface_range,
 };
 pub use distort::transform_translation;
-pub(crate) use geometry::{Budget, HiddenArt, apply_one, note_incomplete_effect, requires_whole_effects, trial_effects};
+pub(crate) use geometry::{Budget, HiddenArt, apply_one, trial_effects};
 pub use geometry::{
     Carry, GeomContext, IncompleteEffect, Steps, apply_geometry, apply_geometry_bez, apply_geometry_bez_carrying, apply_geometry_bez_showing,
-    apply_geometry_carrying, apply_geometry_with, is_id_seeded, live_outlines_failed, measuring_effects, requires_complete_outlines,
-    try_live_outlines, try_whole_effects,
+    apply_geometry_carrying, apply_geometry_with, is_id_seeded, live_outlines_failed, measuring_effects, note_incomplete_effect,
+    noting_incomplete_effects, requires_complete_outlines, requires_whole_effects, try_live_outlines, try_whole_effects, whole_effects_failed,
 };
 #[cfg(test)]
 pub(crate) use geometry::{MAX_EFFECT_LINES, apply_geometry_within};

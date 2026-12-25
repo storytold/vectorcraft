@@ -151,6 +151,11 @@ pub struct FlattenOptions {
     /// differs. Off for exports. Not a preset option.
     #[serde(skip)]
     pub in_layers: bool,
+    /// The flat art replaces the objects in the document, so the flattening fails when a geometry
+    /// effect of one of them could not be applied in full. Off for exports and the Flattener Preview,
+    /// which show the art as the canvas draws it. Not a preset option.
+    #[serde(skip)]
+    pub whole_effects: bool,
 }
 
 impl Default for FlattenOptions {
@@ -205,6 +210,7 @@ impl FlattenOptions {
             converted_spots: BTreeSet::new(),
             clip_layer_groups: vec![],
             in_layers: false,
+            whole_effects: false,
         }
     }
 
@@ -492,7 +498,7 @@ fn can_hold_group_effects(d: &Document, n: &Node) -> bool {
 /// Plan and apply the flattening using the current trimming setting. `unread` takes how many
 /// placed documents an outline option could not look into.
 fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targets, mut o: FlattenOptions, unread: &mut usize) -> Result<Value> {
-    o.in_layers = true;
+    (o.in_layers, o.whole_effects) = (true, true);
     let mut src = s.doc()?.doc.clone();
     let clip_layers = see_through_clip_layers(&src, &clip_layers, &o)?;
     let mut roots = named.clone();
