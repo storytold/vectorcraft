@@ -753,24 +753,18 @@ fn route_gate_changed(
 
 /// The slow loops among `hits`, which no changed line of the file touches, that the lint did not
 /// report at the base: only test builds had the loop, in a module file or in an inline module, or an
-/// allow comment left it out. `before` gives the file at the base, read under `base_ctx`, and `diff`
-/// its [`line_diff`]. A loop is known by the line of its hit, which the diff follows to the base, so a
-/// module that gets another name keeps its loops, and an equal loop elsewhere in the file does not
-/// stand in for one.
-fn newly_slow(
-    path: &str,
-    hits: &[Hit],
-    before: &dyn Fn(&str) -> Option<String>,
-    base_ctx: &Ctx,
-    diff: &dyn Fn(&str) -> Result<String, String>,
-) -> Result<Vec<Hit>, String> {
+/// allow comment left it out. The file at `base` is read under `base_ctx`. A loop is known by the line
+/// of its hit, which the diff follows to the base, so a module that gets another name keeps its loops,
+/// and an equal loop elsewhere in the file does not stand in for one.
+fn newly_slow(root: &Path, base: &str, path: &str, hits: &[Hit], base_ctx: &Ctx) -> Result<Vec<Hit>, String> {
     let slow = |h: &Hit| matches!(h.rule, Rule::NameScanInLoop | Rule::PairedSearch);
     if !hits.iter().any(slow) {
         return Ok(vec![]);
     }
-    let Some(base_src) = before(path) else { return Ok(vec![]) };
+    // With the blank lines at its start, which the lines of the diff count.
+    let Some(base_src) = read_git_blob_verbatim(root, base, path, MAX_FILE) else { return Ok(vec![]) };
     let known: HashSet<(Rule, usize)> = lint_file(path, &base_src, base_ctx).iter().filter(|h| slow(h)).map(|h| (h.rule, h.line)).collect();
-    let diff = diff(path)?;
+    let diff = line_diff(root, base, &format!(":(literal){path}"))?;
     let is_known = |h: &Hit| base_line(&diff, h.line).is_some_and(|line| known.contains(&(h.rule, line)));
     Ok(hits.iter().filter(|h| slow(h) && !is_known(h)).cloned().collect())
 }
@@ -882,7 +876,6 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         route_gate_changed(path, gates.get(path), base_gates.get(path), &base_overrides, &changed)
             || lost.get(path).is_some_and(|parents| parents.iter().any(|p| changed.contains_key(p)))
     };
-    let diff_of = |path: &str| line_diff(root, &base, &format!(":(literal){path}"));
     let (mut counted, mut older) = (vec![], 0usize);
     let sources = read_all(root, &present)?;
     let hits = parallel::map(&sources, |(path, src)| lint_file(path, src, &ctx));
@@ -890,7 +883,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let parent_changed = route_changed(&path);
         let lines = changed.get(&path).and_then(Option::as_ref);
         let untouched: Vec<Hit> = hits.iter().filter(|h| !touches(h, lines)).cloned().collect();
-        let slow = newly_slow(&path, &untouched, &read_base, &base_ctx, &diff_of)?;
+        let slow = newly_slow(root, &base, &path, &untouched, &base_ctx)?;
         for hit in hits {
             if touches(&hit, lines) || (hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit)) || slow.contains(&hit) {
                 counted.push(hit);
@@ -903,7 +896,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let Some(src) = read_work(path) else { continue };
         let hits = lint_file(path, &src, &ctx);
         counted.extend(hits.iter().filter(|h| h.rule == Rule::NeverRun && newly_off(path, &src, h)).cloned());
-        counted.extend(newly_slow(path, &hits, &read_base, &base_ctx, &diff_of)?);
+        counted.extend(newly_slow(root, &base, path, &hits, &base_ctx)?);
     }
     finish(&counted, older, present.len(), &base)
 }
@@ -21656,16 +21649,15 @@ mod tests {
         std::fs::create_dir_all(repo.join("crates/x/src")).unwrap();
         git(&repo, &["init", "--quiet"]).unwrap();
         let counted = |src: &str, lib: &str, base: Option<&str>| {
-            let read = |p: &str| base.filter(|_| p == child).map(str::to_owned);
-            let diff = |p: &str| {
-                std::fs::write(repo.join(p), base.unwrap()).unwrap();
-                git(&repo, &["add", "."]).unwrap();
-                let tree = git(&repo, &["write-tree"]).unwrap();
-                std::fs::write(repo.join(p), src).unwrap();
-                line_diff(&repo, &tree, &format!(":(literal){p}"))
-            };
+            // The file has another name at the base when it is new.
+            let before = repo.join(if base.is_some() { child } else { "crates/x/src/other.rs" });
+            let _ = std::fs::remove_file(repo.join(child));
+            std::fs::write(before, base.unwrap_or_default()).unwrap();
+            git(&repo, &["add", "-A"]).unwrap();
+            let tree = git(&repo, &["write-tree"]).unwrap();
+            std::fs::write(repo.join(child), src).unwrap();
             let hits = lint_file(child, src, &Ctx { module_cfgs: cfgs("mod child;\n"), ..ctx() });
-            let slow = newly_slow(child, &hits, &read, &Ctx { module_cfgs: cfgs(lib), ..ctx() }, &diff).unwrap();
+            let slow = newly_slow(&repo, &tree, child, &hits, &Ctx { module_cfgs: cfgs(lib), ..ctx() }).unwrap();
             slow.iter().map(|h| h.line).collect::<Vec<_>>()
         };
         for (lib, base, lines, case) in [
@@ -21676,6 +21668,9 @@ mod tests {
         ] {
             assert_eq!(counted(src, lib, base), lines, "{case}");
         }
+        // Blank lines at the start of the file count in both sources.
+        let blank = format!("\n\n{src}");
+        assert_eq!(counted(&format!("{blank}fn next() {{}}\n"), "mod child;\n", Some(&blank)), Vec::<usize>::new());
         // An inline module of the file, which has the lines of the loop at the base too.
         let inline = |attr: &str| format!("{attr}mod old {{\n{src}}}\n");
         for (attr, lines) in [("#[cfg(test)]\n", vec![3]), ("#[cfg(all(test, unix))]\n", vec![3]), ("#[cfg(unix)]\n", vec![]), ("\n", vec![])] {
