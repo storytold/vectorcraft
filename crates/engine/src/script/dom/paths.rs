@@ -32,7 +32,8 @@
 //!   otherwise, on a path with no area too. Assigning the other value reverses every subpath, so a
 //!   path with no area reverses each time it is assigned `NEGATIVE` and still reads `POSITIVE`. A
 //!   path that is the same reversed is left as it is.
-//!   Assigning a guide the value it does not have throws an error that says it is not available yet.
+//!   Assigning a guide the value it does not have throws an error that says it is not available yet,
+//!   or a `Cannot edit` error while guides are locked.
 //! - `pathItems.add()` and the shape creators make their path on top of the active layer (a layer's
 //!   or group's: on top of its contents), whatever the drawing mode, painted as new art is; `add()` makes a path with no points. `filled` and `stroked` set to true give a path with no fill or stroke new art's fill or
 //!   stroke (solid, gradient or pattern), or black when new art has none. `PathPoints.add()` adds
@@ -67,7 +68,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::path::{Anchor, AnchorKind, FillRule, PathData, SubPath};
-use craft_geom::{Affine, Point, Rect};
+use craft_geom::{Affine, Point, Rect, Vec2};
+use kurbo::ParamCurveArea;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::pattern::pattern_paint;
@@ -1219,27 +1221,55 @@ fn path_area(h: &super::Host, a: &[Data]) -> Answer {
 }
 
 /// The signed area of `pd`'s subpaths together: negative when they run counterclockwise on the page.
-/// Each subpath is measured from its first point, so its rounding error grows with its own size and
-/// not with its distance from the other subpaths. An area no larger than its rounding error is 0,
-/// so a line has no direction and does not hide another subpath's area. The points can have been
-/// rounded where their coordinates were larger, so the error counts them as at least
-/// [`ROUNDED_AT`] from the origin.
+/// Each subpath is measured from its first point, so its rounding error does not grow with its
+/// distance from the other subpaths. An area no larger than its rounding error ([`measured_area`])
+/// is 0, so a line has no direction and does not hide another subpath's area.
 fn area_of(pd: &PathData) -> f64 {
-    const ROUNDED_AT: f64 = 16384.0;
-    let largest = |sp: &SubPath| sp.anchors.iter().flat_map(|a| [a.p, a.h_in, a.h_out]).fold(0.0, |m: f64, p| m.max(p.x.abs()).max(p.y.abs()));
     let (mut area, mut rounding) = (0.0, 0.0);
     for sp in &pd.subpaths {
-        let Some(first) = sp.anchors.first().map(|a| a.p) else { continue };
-        let to_origin = Affine::translate(-first.to_vec2());
-        let near = SubPath::new(sp.anchors.iter().map(|a| a.transform(to_origin)).collect(), sp.closed);
-        let size = largest(&near);
-        let (own, error) = (near.signed_area(), float(sp.anchors.len() as u64) * size * (size + largest(sp).max(ROUNDED_AT)) * 1e-14);
+        let (own, error) = measured_area(sp);
         if own.abs() > error {
             area += own;
             rounding += error;
         }
     }
     if area.abs() <= rounding { 0.0 } else { area }
+}
+
+/// The signed area of `sp`, and how far rounding can put it from the exact area. An anchor out of
+/// place changes the area by the distance between the anchors beside it, and a point of a curve by
+/// the size of the curve too, so a part of the path that runs back along itself adds little however
+/// long it is. The points can have been rounded farther out, before they were moved, so each counts
+/// as at least [`crate::MAX_COORD`] from the origin.
+fn measured_area(sp: &SubPath) -> (f64, f64) {
+    let Some(first) = sp.anchors.first().map(|a| a.p) else { return (0.0, 0.0) };
+    let reach = |v: Vec2| v.x.abs().max(v.y.abs());
+    let at = |p: Point| reach(p.to_vec2()).max(crate::MAX_COORD);
+    let to_origin = Affine::translate(-first.to_vec2());
+    let near = SubPath::new(sp.anchors.iter().map(|a| a.transform(to_origin)).collect(), sp.closed);
+    let count = near.anchors.len();
+    let points = near.anchors.iter().map(|a| a.p);
+    let beside = points.clone().cycle().skip(count - 1).zip(points.cycle().skip(1));
+    let mut placed: f64 = sp.anchors.iter().zip(beside).map(|(a, (from, to))| at(a.p) * reach(to - from)).sum();
+    let (mut area, mut areas, mut products) = (0.0, 0.0, 0.0);
+    // The line that closes an open subpath ends at the origin, so it has no area here.
+    for i in 0..near.segment_count() {
+        // The triangle from the origin to the ends of the segment, and what a curve adds to it.
+        let c = near.segment(i);
+        let (start, chord) = (c.p0.to_vec2(), c.p3 - c.p0);
+        let mut own = start.cross(chord) / 2.0;
+        products += 2.0 * reach(start) * reach(chord);
+        if !near.segment_is_line(i) {
+            let size = [c.p1, c.p2, c.p3].into_iter().map(|p| reach(p - c.p0)).fold(0.0, f64::max);
+            own += (Affine::translate(-start) * c).signed_area();
+            products += 10.0 * size * size;
+            placed += 2.0 * at(sp.segment(i).p0) * size;
+        }
+        area += own;
+        areas += own.abs();
+    }
+    // A coordinate can have been rounded a few times, and adding up the segments rounds once for each.
+    (area, (2.0 * placed + products + float(count as u64) * areas) * f64::EPSILON)
 }
 
 /// `PolarityValues.NEGATIVE` while the path's `area` is negative, else `PolarityValues.POSITIVE`.

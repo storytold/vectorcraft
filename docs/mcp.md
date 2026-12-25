@@ -5752,8 +5752,9 @@ through `$`:
   Assigning the other value reverses every subpath of the path, so holes in it stay holes; its selected anchors and
   segments stay selected, and points read before throw `Stale path point`. A path with no area always reads `POSITIVE`
   and is reversed each time `NEGATIVE` is assigned. Assigning the value the path has, or any value on a path that is
-  the same reversed (such as one with no points or one corner point), runs no command. Assigning a guide the value it does not have throws an error that says it is not available
-  yet. `setEntirePath` takes at most 100,000 points and gives corner
+  the same reversed (such as one with no points or one corner point), runs no command. Assigning a guide the value it does not have
+  throws an error that says it is not available yet or, while guides are locked, a `Cannot edit` error that ends in
+  `guides are locked`. `setEntirePath` takes at most 100,000 points and gives corner
   points with no handles, keeping the path closed when it was; moving `anchor` leaves its handles where they are, and
   `pointType` changes only the type; `PathPoints.add()` adds a corner point at the last point, or at `[0, 0]`; a point
   whose index is past the end of its path throws `Stale path point`, and so does a point read before the script removed

@@ -2617,6 +2617,10 @@ fn polarity_reads_and_reverses_the_direction_of_a_path() {
     assert_eq!((undo_steps(&s), &r["slowestCommands"]), (steps + 1, &json!([])), "the value the path has runs no command");
     log(&mut s, "app.activeDocument.pathItems[0].polarity = PolarityValues.POSITIVE;");
     assert_eq!(anchor_points(&s, a), points);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(anchor_points(&s, a), reversed, "one Undo puts back the direction from before the assignment");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((anchor_points(&s, a), anchor_points(&s, b)), (points, other));
 }
 
 #[test]
@@ -2728,6 +2732,33 @@ fn polarity_of_a_path_without_an_area_reads_positive() {
     s.execute("path.create", &json!({"d": "M10 10 L10 10.5 L10.5 10.5 L10.5 10 Z M0 0 L3900000 0"})).unwrap();
     let out = log(&mut s, "var p = app.activeDocument.pathItems[0]; vc.log(p.polarity); vc.log(Math.abs(p.area + 0.25) < 1e-6);");
     assert_eq!(out, vec![json!("PolarityValues.NEGATIVE"), json!(true)]);
+    // Neither does a long line out and back in the same subpath, wherever the subpath starts.
+    for d in [
+        "M0 0 L0 1 L1 1 L1 0 L0 0 L3900000 0 Z",
+        "M3900000 0 L0 0 L0 1 L1 1 L1 0 L0 0 Z",
+        "M0 0 L0 1 L1 1 L1 0 L0 0 L3900000 3900000 Z",
+        "M3900000 3900000 L0 0 L0 1 L1 1 L1 0 L0 0 Z",
+    ] {
+        s.execute("path.create", &json!({"d": d})).unwrap();
+        let out = log(&mut s, "var p = app.activeDocument.pathItems[0]; vc.log(p.polarity); vc.log(Math.abs(p.area + 1) < 1e-6);");
+        assert_eq!(out, vec![json!("PolarityValues.NEGATIVE"), json!(true)], "{d}");
+    }
+    // A slanted line of three points keeps no direction when it is moved in from the end of the canvas.
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems.add(); p.setEntirePath([[10.1, 20.3], [60.4, 95.75], [135.85, 208.925]]);\
+         p.translate(3900000.7, 3800000.3); p.translate(-3900000.7, -3800000.3); vc.log(p.area); vc.log(p.polarity);",
+    );
+    assert_eq!(out, vec![json!(0), json!("PolarityValues.POSITIVE")]);
+    // A thin slanted shape of 20,002 points keeps its direction: its area is 1.22 square points.
+    let side = |x: f64| (0..=10_000).map(move |i| json!({"x": f64::from(i) + x, "y": i}));
+    let anchors: Vec<Value> = side(0.0).chain(side(1.0 / 8192.0).rev()).collect();
+    s.execute("path.create", &json!({"anchors": anchors, "closed": true})).unwrap();
+    let out = log(&mut s, "var p = app.activeDocument.pathItems[0]; vc.log(p.polarity); vc.log(Math.abs(p.area + 10000 / 8192) < 1e-3);");
+    assert_eq!(out, vec![json!("PolarityValues.NEGATIVE"), json!(true)]);
+    // A curve whose handles are on the slanted line between its ends has no area.
+    s.execute("path.create", &json!({"d": "M33.3 33.3 C43.1 62.7 57.1 104.7 71.9 149.1"})).unwrap();
+    assert_eq!(log(&mut s, "vc.log(app.activeDocument.pathItems[0].area);"), vec![json!(0)]);
 }
 
 /// A path that is the same reversed is not changed: no undo step, and its points stay valid.
@@ -2762,6 +2793,11 @@ fn polarity_of_a_guide_reads_and_refuses_a_change() {
     assert_eq!(out, vec![json!("PolarityValues.POSITIVE")]);
     let e = failure(&mut s, "app.activeDocument.pathItems[0].polarity = PolarityValues.NEGATIVE;");
     assert!(e.contains("Changing polarity on a guide is not available yet"), "{e}");
+    // While guides are locked the error says so, and the value the guide has still changes nothing.
+    s.set_guides_locked(true);
+    log(&mut s, "app.activeDocument.pathItems[0].polarity = PolarityValues.POSITIVE;");
+    let e = failure(&mut s, "app.activeDocument.pathItems[0].polarity = PolarityValues.NEGATIVE;");
+    assert!(e.contains("guides are locked"), "{e}");
     assert_eq!(art(&s), before);
 }
 
