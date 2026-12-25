@@ -38,7 +38,7 @@ Placed images are left out when the drawing only links to them, when they have n
 they are damaged or in a format VectorCraft does not read. A shape filled with such an image shows
 its own fill. Placed Flash movies (`SwfImport`) are left out. A tile fill is left unfilled, with a
 warning, when its art is missing, draws nothing or has no size, when its scale is not above 0, when
-it is inside its own art, or when the drawing already has 10,000 patterns. Tile fills nested more
+it is inside its own art or nested past the depth limit, or when the drawing already has 10,000 patterns. Tile fills nested more
 than 4 deep show the innermost ones in one color, with a warning. A tile that is turned, or that fills a
 shape with a transform of its own, opens with a warning (see Provenance). So does one with text in
 it, whose size comes from the text's frame. Pattern

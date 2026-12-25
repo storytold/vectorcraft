@@ -705,6 +705,17 @@ mod tests {
     }
 
     #[test]
+    fn a_tile_past_the_pattern_limit_leaves_its_shape_unfilled_with_a_warning() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        builder.doc.patterns = vec![PatternDef::new("Taken", Vec::new()); MAX_PATTERNS - 1];
+        let mut open = || builder.item(&Item::Path(tiled(vec![Item::Path(square(red))]))).unwrap();
+        assert_eq!(pattern_of(&open()), Some("Pattern 10000"));
+        assert!(open().appearance.items.is_empty(), "there is no room for another pattern");
+        assert_eq!(builder.warnings, ["tile fills past the safety limit were left unfilled"]);
+    }
+
+    #[test]
     fn a_shape_keeps_its_fill_each_time_a_tile_in_it_loses_its_image() {
         let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
         let inside = Item::Path(tiled(vec![Item::Image(placed(b"not an image file"))]));

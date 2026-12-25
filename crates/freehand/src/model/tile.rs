@@ -40,7 +40,9 @@ struct Cut {
 
 impl Cut {
     /// Whether the tile can be used again inside the objects of `stack`: the object is still around
-    /// it, and there is no more room than there was.
+    /// it, and there is no more room than there was. Only the first object is compared. When several
+    /// were the reason, the tile can lack art of one that is no longer around it. Comparing them all
+    /// would build a tile again for each set of objects around it.
     fn applies(&self, stack: &[u32]) -> bool {
         stack.get(self.at) == Some(&self.id) && stack.len() >= self.base
     }
@@ -73,7 +75,7 @@ impl Builder<'_> {
         if let Some(BuiltTile { tile, levels, cut }) = kept {
             // A tile around this one lacks the same art.
             self.cut_at = self.cut_at.min(cut.as_ref().map_or(usize::MAX, |cut| cut.at));
-            // A kept tile counts as deep as it would if it were built here.
+            // A kept tile that does not fit here is left out whole.
             let deepest = self.stack.len() + levels;
             if deepest > usize::from(self.depth_cap) {
                 self.note_too_deep();
@@ -382,6 +384,34 @@ mod tests {
         assert_eq!(tile.bounds, [0.0, -44.0, 34.0, 0.0], "all its squares");
         assert_eq!(tile.items.iter().map(tiles_deep).sum::<usize>(), 7, "one tile for each of the other groups");
         assert!(builder.notes.contains_key("cyclic or deeply nested objects were left out"), "{:?}", builder.notes);
+    }
+
+    #[test]
+    fn a_tile_cut_short_is_used_again_only_where_the_reason_is_still_around_it() {
+        let cut = Cut { at: 1, id: 7, base: 3 };
+        assert!(cut.applies(&[5, 7, 9]));
+        assert!(cut.applies(&[5, 7, 8, 9]), "deeper in the same object");
+        assert!(!cut.applies(&[5, 7]), "there is more room here");
+        assert!(!cut.applies(&[5, 6, 9]), "another object is there");
+        assert!(!cut.applies(&[]));
+    }
+
+    #[test]
+    fn a_tile_with_text_takes_its_size_from_the_frame_with_a_warning() {
+        let size = |id, value: u32| crate::records::Prop { kind: 0, id, num: value << 16 };
+        let text = crate::records::TextRec { xform: 0, text: 12, attrs: 0, props: vec![size(0x140C, 60), size(0x131C, 20)] };
+        let file = tile_file(vec![
+            Rec::Str("Ink".into()),
+            Rec::Paragraph(crate::records::ParaRec { block: 10, runs: vec![] }),
+            Rec::Story { paras: vec![11] },
+            Rec::Text(text),
+            Rec::List { ids: vec![5, 13] },
+            group(14),
+        ]);
+        let mut builder = Builder::new(&file, &Limits::default());
+        let (tile, _) = filled(&mut builder, rec(15), false).expect("a tile");
+        assert_eq!([tile.bounds[0], tile.bounds[2]], [0.0, 60.0], "the frame is wider than the square");
+        assert!(builder.notes.contains_key("the size of a tile with text in it was taken from the text's frame"), "{:?}", builder.notes);
     }
 
     #[test]
