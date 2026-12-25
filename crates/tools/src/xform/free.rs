@@ -18,7 +18,7 @@ use crate::drawn::transform_on_canvas;
 use crate::guides::PointSnap;
 use crate::guides::level::LevelSnap;
 use crate::guides::ticks::{TickSnap, rotation_ticks};
-use crate::select::{corner_travel, handle_cursor, matrix_json, scaled_box_size, screen_handle, selection_box};
+use crate::select::{corner_travel, handle_cursor, matrix_json, past_mark, scaled_box_size, screen_handle, selection_box};
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -438,7 +438,7 @@ impl Tool for FreeTransformTool {
         }
         o.extend(self.guides.iter().cloned());
         if let Some((p, t)) = &self.measure {
-            o.push(Overlay::Measure { p: *p + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: t.clone() });
+            o.push(Overlay::Measure { p: past_mark(cx, *p), text: t.clone() });
         }
         o
     }

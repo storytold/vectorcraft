@@ -340,6 +340,18 @@ fn pie_radius(g: &GraphSpec, full: f64, biggest: f64, total: f64) -> f64 {
     }
 }
 
+/// Whether graph `g` draws a legend beside the plot or across its top.
+fn draws_legend(g: &GraphSpec) -> bool {
+    g.legend && !g.series.is_empty() && !(g.kind == GraphKind::Pie && g.pie_legend_in_wedges)
+}
+
+/// Whether the legend of graph `g`, whose table has `nser` columns of values, has a swatch for series `s`: a scatter
+/// graph has a series for two columns, named by the first, and a series with a blank label has none.
+pub(super) fn has_swatch(g: &GraphSpec, nser: usize, s: usize) -> bool {
+    let (series, column) = if g.kind == GraphKind::Scatter { (nser.div_ceil(2), s * 2) } else { (nser, s) };
+    draws_legend(g) && s < series && g.series.get(column).is_some_and(|label| !blank_label(label))
+}
+
 impl<'a> Plot<'a> {
     fn new(d: &'a mut Document, g: &'a GraphSpec, column_looks: &'a [Option<ColumnArt>]) -> Self {
         let mut designs = marker_designs(d, g);
@@ -955,12 +967,10 @@ impl<'a> Plot<'a> {
 
     /// Legend: a swatch + label per series, right of the plot; the swatch joins its series group. Returns the labels.
     fn legend(&mut self) -> Vec<Arc<Node>> {
-        let g = self.g;
-        let legend_on = g.legend && !g.series.is_empty() && !(g.kind == GraphKind::Pie && g.pie_legend_in_wedges);
-        if !legend_on {
+        if !draws_legend(self.g) {
             return vec![];
         }
-        if g.legend_across_top { self.legend_across_top() } else { self.legend_beside() }
+        if self.g.legend_across_top { self.legend_across_top() } else { self.legend_beside() }
     }
 
     fn legend_series(&self) -> usize {
