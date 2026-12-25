@@ -2153,7 +2153,7 @@ fn magenta_cmyk_tiff(icc: Option<&[u8]>) -> Vec<u8> {
     use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
     let inks = [0u8, 255, 0, 0].repeat(16 * 16);
     let image = Image { width: 16, height: 16, data: &inks, photometric: Photometric::Separated, samples: 4, bits: 8, alpha: false };
-    write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc }).unwrap()
+    write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc, xmp: None }).unwrap()
 }
 
 /// The images of the document in front.

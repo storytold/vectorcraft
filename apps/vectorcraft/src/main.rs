@@ -32,6 +32,8 @@ mod automation_args;
 #[cfg(test)]
 mod build_channel;
 mod build_flavor;
+#[cfg(target_os = "linux")]
+mod caps_lock;
 mod clipboard;
 #[cfg(feature = "wgpu")]
 mod compositor_gpu;
@@ -281,6 +283,9 @@ fn nightly_root() -> Option<&'static std::path::Path> {
 
 struct App {
     app: VectorcraftApp,
+    /// The window's egui context, for the exit hook, which eframe gives none
+    /// ([`prefs::save_at_exit`]).
+    ctx: egui::Context,
     /// The crash log entries the launch notice is about, with the log folder, until the status bar
     /// has drawn the notice; then they are marked reported (`crash_notice::mark_reported`).
     pending_crash_notice: Option<(std::path::PathBuf, crash_notice::Previous)>,
@@ -327,6 +332,9 @@ struct App {
     /// The pen of a native Wayland main window, whose moves and presses the input hook adds to the
     /// frame ([`tablet::WaylandPen`]); `None` for any other window.
     wayland_pen: Option<tablet::WaylandPen>,
+    /// Keeps the canvas told of Caps Lock on native Wayland while the app runs ([`caps_lock::watch`]).
+    #[cfg(target_os = "linux")]
+    _caps_lock: Option<craft::window::CapsLockWatch>,
     /// wgpu draws the window on Metal layers, which [`mac_color_space::tag`] tags; the OpenGL
     /// renderer of a start with no Metal adapter has none (#11042).
     #[cfg(all(target_os = "macos", feature = "wgpu"))]
@@ -1092,6 +1100,8 @@ fn main() -> std::process::ExitCode {
                 let (pen, wayland_reader) = start_pen(&winit_window);
                 #[cfg(all(windows, not(target_vendor = "win7")))]
                 windows_tablet::start(&winit_window, ctx);
+                #[cfg(target_os = "linux")]
+                let caps_lock = caps_lock::watch(winit_window.as_ref());
                 let spec = vectorcraft_ui_egui::stylus::share_pen(spec, &mut services, pen);
                 let folders = settings.lock().get().ui.last_folders.clone();
                 let wake = {
@@ -1371,6 +1381,7 @@ fn main() -> std::process::ExitCode {
                 let window_frame = window_frame::service(cc, custom_titlebar);
                 Ok(Box::new(App {
                     app,
+                    ctx: cc.egui_ctx.clone(),
                     pending_crash_notice,
                     settings,
                     unsaved,
@@ -1392,6 +1403,8 @@ fn main() -> std::process::ExitCode {
                     min_frame,
                     last_frame_began: None,
                     wayland_pen,
+                    #[cfg(target_os = "linux")]
+                    _caps_lock: caps_lock,
                     #[cfg(all(target_os = "macos", feature = "wgpu"))]
                     metal_layers: cc.wgpu_render_state.is_some(),
                 }))

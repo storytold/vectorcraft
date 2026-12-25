@@ -2,17 +2,24 @@ use std::collections::{HashMap, HashSet};
 
 use vectorcraft_doc::appearance::AppearanceItem;
 use vectorcraft_doc::overprint::{DiscardWhite, image_overprints_whole};
+use vectorcraft_render::effects::stroke::trims_inner_lobes;
 
 use super::super::pathops::with_trim_param;
 use super::super::rasterfx;
+use super::super::variablecmds::settle_typing;
 use super::analysis::{draws_image, reach};
-use super::apply::{apply, apply_with_repeat_placement, needs_selected_repeat_placement, place_selected_repeat_sources, plan, plan_placed_sources};
+use super::apply::{
+    apply, apply_with_repeat_placement, group_clip_layers, needs_selected_repeat_placement, place_selected_repeat_sources, plan, plan_placed_sources,
+    see_through_clip_layers,
+};
+use super::files::unread_warning;
 use super::presets::{FlattenerPreset, saved_preset};
-use super::report::target_roots;
+use super::report::{Targets, target_roots};
 use super::{
     BTreeSet, Color, Deserialize, Document, EngineError, Node, NodeId, NodeKind, Paint, Rect, Result, Serialize, Session, Value, bad, effects, json,
     str_param,
 };
+use crate::cmd::switch_or;
 
 /// Object → Flatten Transparency settings: a preset's, adjusted by the command's params.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -65,6 +72,10 @@ pub struct FlattenOptions {
     /// process). Not a preset option.
     #[serde(skip)]
     pub converted_spots: BTreeSet<String>,
+    /// The clip groups that hold the art of clipping layers for this flattening. What flattens with
+    /// one stays in its layer, as with a clipping layer. Not a preset option.
+    #[serde(skip)]
+    pub clip_layer_groups: Vec<NodeId>,
 }
 
 impl Default for FlattenOptions {
@@ -116,6 +127,7 @@ impl FlattenOptions {
             overprinting_colorize: HashMap::new(),
             converts_process: false,
             converted_spots: BTreeSet::new(),
+            clip_layer_groups: vec![],
         }
     }
 
@@ -223,9 +235,9 @@ impl FlattenOptions {
     /// The visible images under object `root` of `d` (itself included) that
     /// [`Self::keeps_overprinting_colorize`] accepts under `white`, added to `out` with their image
     /// keys. Hidden objects and everything inside them are left out, and so are images inside a
-    /// knockout group or a clip group or clipping layer, the groups and layers around `root`
-    /// included: those stay transparency, which knocks out and clips as the groups do. `pixels`:
-    /// as [`Self::keeps_overprinting_colorize`] says.
+    /// knockout group, a blend object whose steps knock each other out, a clip group or a clipping
+    /// layer, the groups and layers around `root` included: those stay transparency, which knocks
+    /// out and clips as the groups do. `pixels`: as [`Self::keeps_overprinting_colorize`] says.
     pub(crate) fn overprinting_colorize_of(
         &self,
         d: &Document,
@@ -238,7 +250,7 @@ impl FlattenOptions {
         let ancestry = d.ancestry(root).unwrap_or_default();
         let (mut knockout, mut inside) = (false, false);
         for a in ancestry.iter().take(ancestry.len().saturating_sub(1)).filter_map(|id| d.node(*id)) {
-            knockout = a.knocks_out(knockout);
+            knockout = members_knock_out(a, knockout);
             inside |= knockout || a.clips();
         }
         self.overprinting_colorize_under(d, n, white, (knockout, inside), pixels, out);
@@ -265,7 +277,7 @@ impl FlattenOptions {
         {
             out.insert(n.id, im.key.clone());
         }
-        let knockout = n.knocks_out(knockout);
+        let knockout = members_knock_out(n, knockout);
         let inside = inside || knockout || n.clips();
         for c in n.children().into_iter().flatten() {
             self.overprinting_colorize_under(d, c, white, (knockout, inside), pixels, out);
@@ -311,15 +323,32 @@ impl FlattenOptions {
     }
 }
 
+/// Whether the members of `n`, in a group whose members knock each other out when `enclosing`, knock
+/// each other out: those of a knockout group, and the steps of a blend object whose knockout shows.
+fn members_knock_out(n: &Node, enclosing: bool) -> bool {
+    match n.kind {
+        NodeKind::Blend { .. } => n.knockout.resolve(enclosing) && vectorcraft_doc::blend::knockout_shows(n),
+        _ => n.knocks_out(enclosing),
+    }
+}
+
+const SELECT_OBJECTS: &str = "Flatten Transparency: select objects to flatten";
+
 pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.flattenTransparency";
     let o = s.flatten_options(p).map_err(|m| bad(C, m))?;
-    let roots = target_roots(s, p)?;
-    if roots.is_empty() {
-        return Err(EngineError::Other("Flatten Transparency: select objects to flatten".into()));
+    // A call that fails on its params leaves the typing in progress.
+    switch_or(p, "trimInnerStrokeLobes", trims_inner_lobes(), C)?;
+    let targets = target_roots(s, p)?;
+    if targets.roots.is_empty() && see_through_clip_layers(&s.doc()?.doc, &targets.clip_layers, &o)?.is_empty() {
+        return Err(EngineError::Other(SELECT_OBJECTS.into()));
     }
+    // The plan is made of the document with the typed text, which the edit applies it to.
+    settle_typing(s)?;
+    let targets = target_roots(s, p)?;
     let revision = s.doc()?.revision;
-    let mut out = with_trim_param(s, p, C, |s| flatten_roots(s, roots, o))?;
+    let mut unread = 0;
+    let mut out = with_trim_param(s, p, C, |s| flatten_targets(s, targets, o, &mut unread))?;
     // Planning can encounter a fallback even when there is no edit to apply.
     if s.doc()?.revision == revision
         && let Some(fields) = out.as_object_mut()
@@ -327,12 +356,30 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
         fields.remove("warning");
         fields.remove("warningDetails");
     }
+    // A placed document whose file can't be read stays linked, also when nothing else changes.
+    if let Some(warning) = unread_warning(unread) {
+        let mut details = out["warningDetails"].as_array().cloned().unwrap_or_default();
+        details.push(json!(warning));
+        out["warning"] = json!(details.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "));
+        out["warningDetails"] = json!(details);
+    }
     Ok(out)
 }
 
-/// Plan and apply the flattening using the current trimming setting.
-fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Result<Value> {
-    let src = s.doc()?.doc.clone();
+/// Plan and apply the flattening using the current trimming setting. `unread` takes how many
+/// placed documents an outline option could not look into.
+fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targets, mut o: FlattenOptions, unread: &mut usize) -> Result<Value> {
+    let mut src = s.doc()?.doc.clone();
+    let clip_layers = see_through_clip_layers(&src, &clip_layers, &o)?;
+    let mut roots = named.clone();
+    if !clip_layers.is_empty() {
+        let groups;
+        (roots, groups) = group_clip_layers(std::sync::Arc::make_mut(&mut src), roots, &clip_layers);
+        o.clip_layer_groups = groups.into_iter().map(|(group, _)| group).collect();
+    }
+    if roots.is_empty() {
+        return Err(EngineError::Other(SELECT_OBJECTS.into()));
+    }
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
@@ -347,14 +394,18 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Resu
             .collect::<Vec<_>>()
     };
     let mut warnings = if place_sources { vec![] } else { planning_warnings() };
+    // For a plan that changes nothing; applying one counts what the opened files leave.
+    *unread = planned.iter().flat_map(|p| &p.work).fold(0, |sum: usize, k| sum.saturating_add(k.unread));
     let options = serde_json::to_value(&o).unwrap_or_default();
     if planned.as_ref().is_some_and(|p| p.flat.is_empty() && !p.work.iter().any(|k| k.changes)) {
-        return Ok(json!({ "ids": roots.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": 0, "vector": 0, "options": options }));
+        return Ok(json!({ "ids": named.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": 0, "vector": 0, "options": options }));
     }
     let (ids, vector, rasterized, linked) = s.edit_with_placed_backdrops("Flatten Transparency", |d, sel, placed| {
         let threaded = crate::cmd::threads::frames(d);
+        // The same groups, with the same ids, as in `src`, which the plan is made of.
+        group_clip_layers(d, vec![], &clip_layers);
         let out = if let Some(planned) = planned {
-            apply(d, sel, planned, &o, placed)?
+            apply(d, sel, planned, &o, placed, unread)?
         } else {
             // The selected source roots become their placed copies before the plan measures or
             // replaces artwork. Keep all placements in the same bounded expansion operation.
@@ -362,7 +413,7 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Resu
             let roots = place_selected_repeat_sources(d, roots, &o, &mut expansion)?;
             let planned = plan_placed_sources(d, &roots, &o, true)?;
             warnings = planning_warnings();
-            let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion)?;
+            let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion, unread)?;
             let mut linked = expansion.into_linked();
             if !linked.is_empty() {
                 let mut surviving = HashSet::new();
@@ -389,6 +440,7 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Resu
             warnings.push(warning.to_owned());
         }
     }
+    warnings.extend(crate::cmd::bristle_strokes::warning(&src).map(str::to_owned));
     if !warnings.is_empty() {
         out["warning"] = json!(warnings.join("; "));
         out["warningDetails"] = json!(warnings);
@@ -490,7 +542,7 @@ impl<'a> Painters<'a> {
             .iter()
             .filter(|i| i.visible())
             .filter_map(|i| match i {
-                AppearanceItem::Stroke(s) if s.brush.is_some() => Some(16.0 * s.width.max(1.0) + 8.0),
+                AppearanceItem::Stroke(s) if s.brush.is_some() => Some(16.0 * s.brush_weight().max(1.0) + 8.0),
                 _ => None,
             })
             .fold(0.0_f64, f64::max);

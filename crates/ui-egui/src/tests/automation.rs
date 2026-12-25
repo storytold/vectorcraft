@@ -118,6 +118,79 @@ fn control_requests_stay_inside_the_roots() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// Every step of an action that a request plays stays inside the roots, also one that runs after the request: after a
+/// person's OK of a step's dialog, or in a later frame. A step whose dialog a request answers stays inside them too,
+/// when a person plays the action.
+#[test]
+fn the_steps_of_an_action_stay_inside_the_roots_after_the_request() {
+    use crate::panels::actions::{CONTINUE_PLAYBACK, PLAY_AT, PlaybackOptions, PlaybackSpeed, STOP_STEP, tests_support};
+    let (mut app, tx, base) = confined("action-steps");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let rectangle = json!(["shape.rectangle", {"x": 0, "y": 0, "width": 20, "height": 10}]);
+    let outside = json!(["file.place", {"path": s(base.join("outside/b.svg")), "link": false}]);
+    let stop = json!([STOP_STEP, {"message": "", "allowContinue": true}]);
+    let one = |name: &str, steps: &[&Value], dialogs: &[usize]| json!({"name": name, "steps": steps, "dialog_steps": dialogs});
+    app.ui.actions = action_list(json!([{"name": "set", "actions": [
+        one("dialog", &[&rectangle, &outside], &[0]),
+        one("paced", &[&rectangle, &outside], &[]),
+        one("answered", &[&outside, &rectangle], &[0]),
+        one("continued", &[&stop, &rectangle, &outside], &[]),
+    ]}]));
+    let play = |action: usize| json!({"set": 0, "action": action});
+    let refused = |text: &str| assert!(text.contains("outside the read root"), "{text}");
+    let objects = |app: &VectorcraftApp| app.session.active().unwrap().doc.node_count();
+
+    let r = request(&mut app, &tx, "engine.execute", json!({"command": PLAY_AT, "params": play(0)}));
+    assert_eq!(r["result"]["atDialog"], true, "{r}");
+    let before = objects(&app);
+    let top = open_dialogs(&app).pop().expect("the step's dialog").id;
+    answer_dialog(&mut app, top, &[], true);
+    refused(&app.ui.status);
+    assert_eq!(objects(&app), before + 1, "only the rectangle");
+    assert!(app.ui.action_playing.is_none());
+
+    app.ui.status.clear();
+    app.ui.action_playback = PlaybackOptions { speed: PlaybackSpeed::Step, ..Default::default() };
+    let r = request(&mut app, &tx, "engine.execute", json!({"command": PLAY_AT, "params": play(1)}));
+    assert_eq!(r["result"]["pending"], 1, "{r}");
+    // The first frame shows the step before, and the next one runs the step after it.
+    let play_on = |app: &mut VectorcraftApp| {
+        app.ui.status.clear();
+        tests_support::frame(app, 0.0);
+        tests_support::frame(app, 0.0);
+        refused(&app.ui.status);
+        assert!(app.ui.action_playing.is_none());
+    };
+    play_on(&mut app);
+
+    // A request that lets a person's action play on, at a step's dialog or at a stop, confines the steps after it.
+    app.run(PLAY_AT, play(0)).unwrap();
+    assert_eq!(request(&mut app, &tx, "ui.dialog.confirm", json!({}))["ok"], true);
+    // The window's next pass closes the dialog whose OK the app accepted. Until then no other dialog of a playback opens.
+    let accepted = open_dialogs(&app).pop().expect("the accepted dialog, which the next pass closes").id;
+    answer_dialog(&mut app, accepted, &[], true);
+    assert!(open_dialogs(&app).is_empty(), "the accepted dialog closed");
+    play_on(&mut app);
+    app.run(PLAY_AT, play(3)).unwrap();
+    let r = request(&mut app, &tx, "engine.execute", json!({"command": CONTINUE_PLAYBACK, "params": {}}));
+    assert_eq!(r["result"]["pending"], 1, "{r}");
+    play_on(&mut app);
+    // Continue in the stop's message box, as a request presses it, does the same.
+    app.run(PLAY_AT, play(3)).unwrap();
+    assert_eq!(request(&mut app, &tx, "ui.dialog.confirm", json!({"choice": "proceed"}))["ok"], true);
+    play_on(&mut app);
+
+    app.ui.action_playback = PlaybackOptions::default();
+    app.run(PLAY_AT, play(2)).unwrap();
+    let r = request(&mut app, &tx, "ui.dialog.confirm", json!({}));
+    refused(r["error"].as_str().expect("the request's OK is refused"));
+    let before = objects(&app);
+    let top = open_dialogs(&app).pop().expect("the dialog stays open").id;
+    answer_dialog(&mut app, top, &[], true);
+    assert!(objects(&app) > before + 1, "the person's OK places the file and draws the rectangle: {}", app.ui.status);
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// `app.save` (MCP's `save_file`) writes a native file with the save options it is given, without
 /// asking for them.
 #[test]
@@ -623,6 +696,7 @@ fn control_render_draws_the_trace_view_with_trace_views() {
     let result = pixels(&request(&mut app, &tx, "ui.render", json!({}))["result"]["pngBase64"]);
     let (beside, middle) = (view.get_pixel(10, 10).0, view.get_pixel(50, 50).0);
     assert!(beside[0] < 200 && beside[2] > 245, "the source image beside the disc: {beside:?}");
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(middle[..3].iter().all(|&c| c < 60), "the disc: {middle:?}");
     assert_eq!(result.get_pixel(10, 10).0, [255; 4], "the tracing result on white");
     let _ = std::fs::remove_dir_all(base);
@@ -2563,6 +2637,72 @@ fn injected_keys_and_pointer_input_cannot_approve_a_plugin_install() {
     assert!(open_dialogs(h.state()).is_empty(), "{:?}", h.state().ui.status);
     assert_eq!(vectorcraft_plugins::registry::granted(id).map(|g| g.hash), Some(vectorcraft_plugins::permissions::sha256_hex(&bytes)));
     h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
+}
+
+/// Automation neither chooses files for a plug-in nor runs it with the ones a person chose: a click
+/// it injects on Choose File… opens no file dialog, a value it sets names no file, and its confirm
+/// and its click on OK are refused, which leaves the dialog and the files to the person. The
+/// person's own OK runs the filter with them.
+#[test]
+fn automation_neither_chooses_a_plugins_files_nor_runs_it_with_them() {
+    use super::plugins::{at, window};
+    use egui_kittest::kittest::Queryable;
+    let refusal = "Only the person at the keyboard";
+    let output = r#"{"objects":[{"path":{"subpaths":[{"anchors":[{"p":[0,0]},{"p":[30,0]},{"p":[15,20]}]}]}}]}"#;
+    let file = std::env::temp_dir().join(format!("vc-ui-automation-files-{}.json", std::process::id()));
+    std::fs::write(&file, output).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default()).with_control(rx);
+    app.session.allow_plugin_grants_from_requests();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let id = "test.ui.files.automation";
+    let grant = json!(["doc.read", "doc.write", "files.read"]);
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Reader","kind":"filter","api":8,"permissions":{grant},"params":{{"art":{{"type":"file","label":"Art"}}}}}}"#
+    );
+    let wasm = wat::parse_str(vectorcraft_plugins::wat::returning_file(&manifest, "", 4096, r#"{"objects":[]}"#)).unwrap();
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant})).unwrap();
+    let mut h = window(app);
+    let picker = super::picks::scripted(h.state_mut());
+    h.state_mut().run("plugin.dialog", json!({"id": id})).unwrap();
+    // A whole frame of the window: the app's pass, then the pump of the dialogs' answers.
+    let frame = |h: &mut super::plugins::Window| {
+        let time = h.input_mut().time.unwrap_or(0.0) + 1.0;
+        at(h, time);
+        let ctx = h.ctx.clone();
+        crate::dialogs::host::pump(h.state_mut(), &ctx);
+    };
+    frame(&mut h);
+    frame(&mut h);
+
+    let choose = h.get_by_label("Choose File…").rect().center();
+    request_drawn(&mut h, &tx, "ui.click", json!({"x": choose.x, "y": choose.y}));
+    assert!(picker.requests().is_empty(), "no file dialog opens for an injected click");
+    assert!(h.state().ui.status.contains(refusal), "{:?}", h.state().ui.status);
+    let r = request_drawn(&mut h, &tx, "ui.dialog.set", json!({"field": "art", "value": [s(file.clone())]}));
+    assert_eq!(r["ok"], false, "{r}");
+
+    h.get_by_label("Choose File…").click();
+    frame(&mut h);
+    frame(&mut h);
+    assert_eq!(picker.requests().len(), 1, "the person's own click");
+    picker.answer(&[&s(file.clone())]);
+    crate::file_asks::poll(h.state_mut());
+    frame(&mut h);
+    assert_eq!(dialog_fields(h.state()).unwrap()["art"], json!([file.file_name().unwrap().to_string_lossy()]));
+
+    request_drawn(&mut h, &tx, "ui.dialog.confirm", json!({}));
+    assert_eq!((objects(h.state()), open_dialogs(h.state()).len()), (0, 1), "a confirm runs nothing");
+    let ok = h.get_by_label("OK").rect().center();
+    request_drawn(&mut h, &tx, "ui.click", json!({"x": ok.x, "y": ok.y}));
+    assert_eq!((objects(h.state()), open_dialogs(h.state()).len()), (0, 1), "an injected click on OK runs nothing");
+
+    h.get_by_label("OK").click();
+    frame(&mut h);
+    frame(&mut h);
+    assert_eq!((objects(h.state()), open_dialogs(h.state()).len()), (1, 0), "{:?}", h.state().ui.status);
+    h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
+    let _ = std::fs::remove_file(&file);
 }
 
 /// Edit Original and the Attributes panel's Browser button hand a file or URL to another app: a

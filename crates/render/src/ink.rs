@@ -9,7 +9,9 @@
 //! groups, knockouts and effects composite the planes exactly as they composite RGB, which is CMYK
 //! blending. [`compose`] reads each pixel's inks back and shows them through the working CMYK
 //! profile (a cached 4-D lookup table). Opacity masks keep taking their luminance from screen
-//! colours; RGB colours and placed images are separated into the working CMYK space first.
+//! colours; RGB colours and placed images are separated into the working CMYK space first. An effect
+//! that chooses its pixels by the art's tone (a transparent Bitmap, most Sketch filters) reads the
+//! composed screen colours, and its finished pixels are separated.
 //! Rich Black adds a coverage pass for eligible vector black. Image pixels paint no eligibility,
 //! so identical inks from a placed image keep their profile color, including under transparency.
 //!
@@ -159,7 +161,8 @@ impl Ink {
         matches!(self, Self::Darkened(..))
     }
 
-    fn darkness(self) -> Option<f32> {
+    /// How much this ink darkens the source colors, if it does.
+    pub(crate) fn darkness(self) -> Option<f32> {
         match self {
             Self::Darkened(_, bits, _) => Some(f32::from_bits(bits)),
             _ => None,
@@ -1091,7 +1094,7 @@ mod tests {
         use crate::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
         let data = [0, 255, 0, 0].repeat(16 * 16);
         let image = Image { width: 16, height: 16, data: &data, photometric: Photometric::Separated, samples: 4, bits: 8, alpha: false };
-        let bytes = write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc })?;
+        let bytes = write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc, xmp: None })?;
         Ok(ImageBlob::new("image/tiff", bytes))
     }
 
@@ -1102,7 +1105,8 @@ mod tests {
         for associated in [false, true] {
             let data = [255, 0, 0, 0, 9, 0, 0, 0, 0, 128, 9, 128, 0, 0, 0, 255, 9, 255];
             let image = Image { width: 3, height: 1, data: &data, photometric: Photometric::Separated, samples: 6, bits: 8, alpha: true };
-            let mut bytes = write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None }).unwrap();
+            let mut bytes =
+                write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None, xmp: None }).unwrap();
             // An unused extra sample followed by named alpha, matching native retained inks.
             let ifd = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
             let count = u16::from_le_bytes(bytes[ifd..ifd + 2].try_into().unwrap()) as usize;

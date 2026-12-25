@@ -4220,6 +4220,7 @@ fn smooth_needs_selection_and_brackets_resize() {
     let cx = cx(&d, &s, &p);
     let mut t = GestureTool::new("smooth");
     let acts = drag(&mut t, &cx, &[(50.0, 150.0), (250.0, 150.0)], Mods::default());
+    // test-lint: allow all-unguarded acts holds the actions of the press, the drag and the release
     assert!(acts.iter().all(|a| a.is_empty()));
     let mut b = GestureTool::new("blobBrush");
     b.key(&cx, ToolKey::BracketRight, Mods::default());

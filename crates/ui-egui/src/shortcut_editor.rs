@@ -465,8 +465,9 @@ fn opacity_preset_pattern() -> &'static str {
     tl!("Set Opacity to {percent}%")
 }
 
-/// Entry `e`'s label in the UI language. A plug-in's own name and its commands' labels, already in
-/// the UI language from the plug-in's translations, are not translated again.
+/// Entry `e`'s label in the UI language, by its command or effect id first, as the menus name it. A
+/// plug-in's own name and its commands' labels, already in the UI language from the plug-in's
+/// translations, are not translated again.
 fn shown_label(e: &Entry) -> Cow<'_, str> {
     if let Some(label) = opacity_preset_label(&e.key) {
         return Cow::Owned(label);
@@ -474,7 +475,12 @@ fn shown_label(e: &Entry) -> Cow<'_, str> {
     let plugin = e.key.starts_with("plugin:")
         || vectorcraft_engine::cmd::plugin::is_command_id(&e.key)
         || e.key.strip_prefix("effect:").and_then(vectorcraft_plugins::effect::plugin_id).is_some();
-    Cow::Borrowed(if plugin { &e.label } else { tl!(&e.label) })
+    if plugin {
+        return Cow::Borrowed(&e.label);
+    }
+    // A key is `id` or `id {params}`, and an effect's is `effect:<effect id>`.
+    let id = e.key.split(' ').next().unwrap_or(&e.key);
+    Cow::Borrowed(crate::i18n::t_id(id.strip_prefix("effect:").unwrap_or(id), &e.label))
 }
 
 /// A menu path in the UI language, one segment at a time; a plug-in's name after Object › Plug-ins
@@ -762,7 +768,7 @@ fn listed(keymap: &Keymap, e: &Entry) -> bool {
 /// Repeater Geometry, which fails without a `name` or `data`, and Select Slices and Highlight
 /// Variable, which clear the choice without one). New Symbol is left out because the Symbols panel
 /// runs it through the Symbol Options dialog.
-const NEEDS_A_PARAM: [&str; 89] = [
+const NEEDS_A_PARAM: [&str; 90] = [
     "transparency.set",
     "transparency.setOpacityMask",
     "stroke.set",
@@ -846,6 +852,7 @@ const NEEDS_A_PARAM: [&str; 89] = [
     "stroke.setAdvanced",
     "symbol.new",
     "symbol.options",
+    "text.newTypeStyle",
     "text.setFormat",
     "text.setRangeStyle",
     "text.setStyle",
@@ -3341,6 +3348,19 @@ mod tests {
         set(&mut app, "type.fitHeadline", "Cmd+Alt+Shift+F10").unwrap();
         let err = set(&mut app, "text.fitHeadline", "Cmd+Alt+Shift+F10").unwrap_err();
         assert!(err.ends_with("is already used by Type › Fit Headline (type.fitHeadline)"), "{err}");
+    }
+
+    /// An entry has the name its menu gives it: a command or an effect whose id has its own
+    /// translation shows that one, not the translation of its English label.
+    #[test]
+    fn an_entry_shows_the_translation_of_its_own_id() {
+        let pt = crate::i18n::Lang::from_code("pt-br").unwrap();
+        for (key, id, english) in [("livePaint.merge", "livePaint.merge", "Merge"), ("effect:pathfinder.add", "pathfinder.add", "Add")] {
+            let own = crate::i18n::tr_id(pt, id, english);
+            assert_ne!(own, crate::i18n::tr(pt, english), "{id} has its own translation");
+            let e = entry(key).unwrap();
+            assert_eq!(crate::i18n::in_language(pt, || shown_label(&e).into_owned()), own, "{key}");
+        }
     }
 
     /// No two entries of Keyboard Shortcuts have the same name in any UI language: each catalog

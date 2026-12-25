@@ -103,6 +103,23 @@ fn caret_and_selection_turn_with_the_columns() {
     assert_eq!(hit_byte(&l, c - Vec2::new(0.0, 6.0)), "§§".len());
 }
 
+/// Columns set tight enough to overlap: past the end of a short column, a click on a mark of the next
+/// column goes to that column, and one on the blank canvas beside the mark to the short column's end.
+#[test]
+fn a_click_where_columns_overlap_goes_to_the_mark_under_it() {
+    let mut t = vertical_styled("§\n§§§", CharStyle { size: 20.0, leading: Some(10.0), ..CharStyle::default() });
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 100.0, 105.0).to_path(0.1)) };
+    let l = layout(FontDb::global(), &t);
+    let mark = l.line_xf.inverse().transform_rect_bbox(ink(&l, l.glyphs.len() - 1));
+    let (short, next) = (&l.lines[0], &l.lines[1]);
+    let (on, beside) = (Point::new(mark.center().x, mark.y0 + 0.5), Point::new(mark.center().x, mark.y0 - 0.5));
+    assert!(mark.x0 > short.x1 && on.y < short.baseline + short.descent, "setup: past the short column's end, in its band");
+    assert!(beside.y > next.baseline - next.ascent, "setup: in the next column's band too");
+    let (last, byte) = (l.glyphs.last().unwrap(), hit_byte(&l, l.physical_point(on)));
+    assert!([last.byte, last.byte + last.len].contains(&byte), "on the mark: {byte}");
+    assert_eq!(hit_byte(&l, l.physical_point(beside)), "§".len(), "beside the mark");
+}
+
 #[test]
 fn area_type_starts_at_the_right_edge_and_wraps_to_the_left() {
     let mut t = vertical(&"§".repeat(12));
@@ -114,6 +131,7 @@ fn area_type_starts_at_the_right_edge_and_wraps_to_the_left() {
     let mut distinct = cols.clone();
     distinct.dedup();
     assert!(distinct.len() >= 2 && distinct.windows(2).all(|w| w[1] < w[0]), "columns right to left: {distinct:?}");
+    assert_eq!(l.glyphs.len(), 12);
     assert!(l.glyphs.iter().all(|g| g.outline.bounding_box().y1 <= 105.0 + 1e-6), "inside the frame");
 }
 
@@ -279,6 +297,7 @@ fn on_a_vertical_path_letters_keep_the_horizontal_path_pose() {
             let h = layout(FontDb::global(), &vertical);
             for i in 0..3 {
                 let (a, b) = (v.glyphs[i].xf.as_coeffs(), h.glyphs[i].xf.as_coeffs());
+                // test-lint: allow all-unguarded the first 4 of the 6 coefficients of an affine transform
                 assert!(a.iter().zip(b).take(4).all(|(a, b)| (a - b).abs() < 1e-9), "{effect:?} {to:?} glyph {i}: {a:?} against {b:?}");
             }
             let tangent = Vec2::new(to.0, to.1) / Vec2::new(to.0, to.1).hypot();
@@ -528,6 +547,7 @@ fn two_digits_stand_across_the_column_and_longer_numbers_lie_on_their_side() {
     let (before, after) = (ink(&l, 0), ink(&l, 3));
     assert!(after.center().y - before.center().y < 45.0, "the block takes one em (20 pt) of the column");
     let year: Vec<Rect> = (4..8).map(|i| ink(&l, i)).collect();
+    // test-lint: allow all-unguarded year holds the 4 digits 4..8
     assert!(year.windows(2).all(|w| w[1].center().y > w[0].center().y + 5.0), "2026 runs down the column on its side");
 }
 
@@ -620,6 +640,7 @@ fn numbers_keep_their_own_cells_down_the_column() {
         let after = first + digits;
         let g = &l.glyphs[first];
         assert!((g.advance - 20.0).abs() < 1e-9, "{block}: {g:?}");
+        // test-lint: allow all-unguarded each block above has 2 or 3 digits
         assert!(l.glyphs[first + 1..after].iter().all(|d| d.advance == 0.0), "{block}");
         assert!((l.glyphs[after].origin.y - (g.origin.y + 20.0)).abs() < 1e-9, "{block}: the next character follows the block's em");
         let inks = (first..after).map(|i| ink(&l, i)).reduce(|a, b| a.union(b)).unwrap();
@@ -895,6 +916,7 @@ fn baseline_shift_moves_an_upright_glyph_across_the_column() {
         let unrotated = at(3, 0.0, 10.0);
         let u = unrotated.glyphs.iter().find(|g| g.byte == 3).unwrap();
         let (a, b) = ((s.xf * s.unturned).as_coeffs(), u.xf.as_coeffs());
+        // test-lint: allow all-unguarded an affine transform has 6 coefficients
         assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6), "{rotation}°: {a:?} vs {b:?}");
     }
 }
@@ -1244,6 +1266,15 @@ fn an_upright_cff2_glyph_takes_its_origin_from_its_top_at_the_instance() {
     }
 }
 
+/// Whether no font draws full-width Japanese, from the advance of such a character in 20-point type.
+/// The test's log says so. The Japanese faces of craft-fonts are full width.
+pub(super) fn no_full_width_japanese_fonts(advance: f64) -> bool {
+    let missing = (advance - 20.0).abs() > 2.0;
+    // Without the faces of craft-fonts, `japanese_fonts` prints the reason.
+    assert!(!missing || !super::japanese_fonts(), "a Japanese character of the craft-fonts faces is {advance} wide in 20-point type");
+    missing
+}
+
 /// Mojikumi (JLREQ 3.1): with Line-end Punctuation Half Width, a closing mark ending a line is set
 /// half width, a closing mark followed by punctuation loses the space after it, and an opening
 /// bracket after another loses the space before it; vertical type the same way down the column.
@@ -1259,8 +1290,8 @@ fn mojikumi_halves_line_end_and_consecutive_punctuation() {
         layout(FontDb::global(), &t)
     };
     let solid = lay("一。", Mojikumi::None, false);
-    if (solid.glyphs[1].advance - 20.0).abs() > 2.0 {
-        return; // no font with full-width punctuation here
+    if no_full_width_japanese_fonts(solid.glyphs[1].advance) {
+        return;
     }
     for vertical_type in [false, true] {
         let adv = |text: &str, m| lay(text, m, vertical_type).glyphs.iter().map(|g| g.advance).collect::<Vec<_>>();
@@ -1299,8 +1330,8 @@ fn mojikumi_spaces_japanese_from_latin_by_a_quarter_em() {
         t.para.mojikumi = m;
         layout(FontDb::global(), &t)
     };
-    if (lay("雅", Mojikumi::None, false).glyphs[0].advance - 20.0).abs() > 2.0 {
-        return; // no font with full-width Japanese here
+    if no_full_width_japanese_fonts(lay("雅", Mojikumi::None, false).glyphs[0].advance) {
+        return;
     }
     for vertical_type in [false, true] {
         let extra = |text: &str| -> Vec<f64> {
@@ -1439,8 +1470,8 @@ fn mojikumi_sets_an_opening_bracket_flush_at_the_start_of_a_wrapped_line() {
         t.kind = TextKind::Area { frame: PathData::from_bezpath(&frame.to_path(0.1)) };
         layout(FontDb::global(), &t)
     };
-    if (lay("一「", Mojikumi::None, false).glyphs[1].advance - 20.0).abs() > 2.0 {
-        return; // no font with full-width punctuation here
+    if no_full_width_japanese_fonts(lay("一「", Mojikumi::None, false).glyphs[1].advance) {
+        return;
     }
     for vertical_type in [false, true] {
         let along = |r: Rect| if vertical_type { r.y0 } else { r.x0 };
@@ -1900,8 +1931,8 @@ fn burasagari_hangs_a_comma_or_full_stop_outside_the_line() {
         t.kind = TextKind::Area { frame: PathData::from_bezpath(&frame.to_path(0.1)) };
         layout(FontDb::global(), &t)
     };
-    if (lay("一、二", Burasagari::None, false).glyphs[1].advance - 20.0).abs() > 2.0 {
-        return; // no font with full-width punctuation here
+    if no_full_width_japanese_fonts(lay("一、二", Burasagari::None, false).glyphs[1].advance) {
+        return;
     }
     let advances = |l: &TextLayout, n: usize| l.glyphs.iter().take(n).map(|g| (g.advance * 100.0).round() / 100.0).collect::<Vec<_>>();
     for vertical_type in [false, true] {
@@ -1957,8 +1988,8 @@ fn kinsoku_set_decides_whether_a_small_kana_may_start_a_line() {
         t.kind = TextKind::Area { frame: PathData::from_bezpath(&frame.to_path(0.1)) };
         layout(FontDb::global(), &t)
     };
-    if (lay("雅", Kinsoku::Hard, false).glyphs[0].advance - 20.0).abs() > 2.0 {
-        return; // no font with full-width Japanese here
+    if no_full_width_japanese_fonts(lay("雅", Kinsoku::Hard, false).glyphs[0].advance) {
+        return;
     }
     for vertical_type in [false, true] {
         let lines = |k| lay("あカッ", k, vertical_type).glyphs.iter().map(|g| g.line).collect::<Vec<_>>();
@@ -1990,8 +2021,8 @@ fn kinsoku_shori_type_pushes_a_closing_bracket_in_or_out() {
         t.kind = TextKind::Area { frame: PathData::from_bezpath(&frame.to_path(0.1)) };
         layout(FontDb::global(), &t)
     };
-    if (lay(KinsokuShoriType::PushOutOnly, Justify::Left, false).glyphs[0].advance - 20.0).abs() > 2.0 {
-        return; // no font with full-width Japanese here
+    if no_full_width_japanese_fonts(lay(KinsokuShoriType::PushOutOnly, Justify::Left, false).glyphs[0].advance) {
+        return;
     }
     for vertical_type in [false, true] {
         let lines = |ty| lay(ty, Justify::Left, vertical_type).glyphs.iter().map(|g| g.line).collect::<Vec<_>>();
@@ -2077,6 +2108,7 @@ fn proportional_metrics_set_upright_glyphs_on_their_proportional_heights() {
     }
     let text = "「あ」、ッ漢。";
     let off = lay(text, "Shippori Mincho", false, Mojikumi::None);
+    assert_eq!(off.glyphs.len(), 7);
     assert!(off.glyphs.iter().all(|g| (g.advance - 20.0).abs() < 0.01), "off: an em each, as before: {:?}", adv(&off));
     let on = lay(text, "Shippori Mincho", true, Mojikumi::None);
     assert!(on.glyphs[0].advance < 12.0 && on.glyphs[4].advance < 16.0, "「 and ッ shorter: {:?}", adv(&on));
@@ -2165,4 +2197,27 @@ fn vertical_optical_to_auto_keeps_the_fonts_pair() {
     assert_eq!(expected.len(), 2);
     assert_ne!(expected, positions(&unkerned), "the font's A-V pair changes vertical positions");
     assert_eq!(positions(&mixed), expected, "vertical Optical keeps the A-V font pair across the style boundary");
+}
+
+/// #14335: Scale Text Attributes keeps the look of vertical type. An uneven stretch, which changes the
+/// height of the letters on their side and the width of the upright marks, stays on the object: it
+/// used to go into the Horizontal Scale, which stretched the letters the other way.
+#[test]
+fn scale_text_attributes_keeps_a_stretch_on_vertical_type() {
+    let on_page = |t: &TextObject| {
+        let l = layout(FontDb::global(), t);
+        assert!(l.glyphs.iter().any(|g| g.upright) && l.glyphs.iter().any(|g| !g.upright), "letters on their side and upright marks");
+        l.glyphs.iter().map(|g| (t.xf * g.outline.clone()).bounding_box()).collect::<Vec<_>>()
+    };
+    for (sx, sy, left) in [(3.0, 2.0, 1.5), (2.0, 3.0, 2.0 / 3.0), (-1.5, 1.5, 1.0)] {
+        let mut t = vertical("Wave\n§§ To");
+        t.xf = Affine::translate((40.0, 60.0)) * Affine::rotate(0.4) * Affine::scale_non_uniform(sx, sy);
+        let before = on_page(&t);
+        assert_eq!(t.try_scale_text_attributes(), Ok(true));
+        for (b, a) in before.iter().zip(on_page(&t)) {
+            assert!([b.x0 - a.x0, b.y0 - a.y0, b.x1 - a.x1, b.y1 - a.y1].iter().all(|d| d.abs() < 1e-6), "{sx} x {sy}: {b:?} became {a:?}");
+        }
+        assert!((t.runs[0].style.size - 20.0 * sy).abs() < 1e-9, "the even part goes into the size");
+        assert!((t.style_scale().unwrap().horizontal - left).abs() < 1e-9);
+    }
 }

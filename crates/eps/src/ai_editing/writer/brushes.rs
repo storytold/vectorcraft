@@ -398,7 +398,8 @@ impl Writer<'_> {
     }
 
     /// Brush `b` as it is written, with its art section's name, art and placement
-    /// ([`Self::brush_art_section`] writes it): `None` when the reader wouldn't read it back.
+    /// ([`Self::brush_art_section`] writes it): `None` when the reader wouldn't read it back, and for
+    /// an Art brush in version 14 data, whose older form holds fewer settings.
     fn brush_out(&mut self, b: &Brush) -> Option<BrushOut> {
         let plugin = crate::import::brush_plugin_name(&b.kind);
         let section = format!("Brush Art {}", self.brush_set.sections + 1);
@@ -408,6 +409,7 @@ impl Writer<'_> {
         let (params, art) = match &b.kind {
             BrushKind::Calligraphic(c) => (calligraphic_params(c), None),
             BrushKind::Scatter(s) => (scatter_params(s, &section)?, Some((s.art.clone(), Affine::IDENTITY))),
+            BrushKind::Art(_) if self.v14 => return None,
             BrushKind::Art(a) => (art_params(a, &section)?, Some((a.art.clone(), Affine::IDENTITY))),
             BrushKind::Pattern(_) | BrushKind::Bristle(_) => return None,
         };
@@ -514,7 +516,7 @@ impl Writer<'_> {
 
     /// The basic filter of stroke `st` with the brush it names: the brush's plug-in as the filter,
     /// its settings for the object, the stroke's style and the brush by name. `None` when the brush
-    /// isn't written live.
+    /// isn't written live, and for a Calligraphic stroke that follows its width points.
     pub(super) fn brush_filter(&mut self, s: &mut String, st: &StrokeLayer, visible: bool) -> Option<()> {
         let name = st.brush.as_deref()?;
         self.brush_set();
@@ -524,7 +526,11 @@ impl Writer<'_> {
         }
         let ops = self.color_ops(&st.paint, true);
         let mut d = String::new();
-        let title = match &kind {
+        let filter = super::styles::plugin_filter(plugin, visible)?;
+        match &kind {
+            // The reader gives a Calligraphic stroke no width points, so one that follows them is
+            // written as it is drawn.
+            BrushKind::Calligraphic(_) if st.brush_uses_width_profile && st.profile.is_some() => return None,
             BrushKind::Calligraphic(c) => {
                 let modes = c.modes().map(code);
                 for (key, value, variation, mode) in [
@@ -537,19 +543,16 @@ impl Writer<'_> {
                     let _ = writeln!(d, "{} /Int ({key}DependsOn) ,", mode as i64);
                 }
                 d.push_str("0 /Int (AngleRelativeTo) ,\n");
-                "(Calligraphic Brush) /Title ,\n"
             }
             BrushKind::Art(a) => {
                 d.push_str("15 /Int (Adobe Effect Expand Before Version) ,\n"); // brand-ok: the entry's name in the files
                 for ((key, kind), value) in ART_SETTINGS.iter().zip(art_settings(a)?) {
                     let _ = writeln!(d, "{} /{kind} ({key}) ,", nums6(&[value]));
                 }
-                "(Art Brush) /Title ,\n"
             }
             _ => return None,
-        };
-        super::styles::basic(s, plugin, true, visible);
-        s.push_str(title);
+        }
+        s.push_str(&filter);
         s.push_str("2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n");
         s.push_str(&d);
         s.push_str("/StrokeStyle : 0 R\n");

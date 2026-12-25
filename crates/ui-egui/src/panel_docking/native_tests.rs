@@ -1568,6 +1568,54 @@ fn floating_a_panel_closes_the_open_flyout_that_would_hide_its_window() {
     assert!(h.host.borrow().windows[&viewport].visible, "the tools window shows");
 }
 
+/// The options panel of a tool can float already in a window of its own: a double-click on the tool's button closes an
+/// open flyout, which draws above the panel windows, and brings the panel's window forward.
+#[test]
+fn double_clicking_a_tool_brings_its_floating_options_panel_forward() {
+    let (tool, panel) = (vectorcraft_tools::addons::corner_tool::ID, crate::addons::pathtools::ID);
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    h.app.run("toolbar.addTool", json!({"tool": tool, "slot": 0, "place": "after"})).unwrap();
+    let viewport = h.float(panel);
+    h.host.borrow_mut().focus = ViewportId::ROOT;
+    h.app.run("window.panel", json!({"panel": "color"})).unwrap();
+    h.frames(6);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("color"), "the Color flyout is open");
+    let label = vectorcraft_tools::tool_info(tool).map(|tool| tl!(tool.label));
+    let update = h.main_frame(vec![]).platform_output.accesskit_update.expect("the rail reports its buttons");
+    let bounds = update.nodes.iter().find(|(_, node)| node.toggled().is_some() && node.label() == label).and_then(|(_, node)| node.bounds());
+    let at = bounds.map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)).expect("the tool is on the rail");
+    let raised = h.host.borrow().windows[&viewport].focus_requests;
+    h.frame(vec![Event::PointerMoved(at), button(at, true)]);
+    h.frame(vec![button(at, false)]);
+    h.frame(vec![button(at, true)]);
+    h.frame(vec![button(at, false)]);
+    h.frames(6);
+    assert_eq!(h.app.ui.open_panel, None, "the flyout closed");
+    let host = h.host.borrow();
+    assert!(host.windows[&viewport].visible, "the panel's window shows");
+    assert!(host.windows[&viewport].focus_requests > raised, "the panel's window comes forward");
+}
+
+/// With the Tools panel floating in the window that has the keyboard, the options of a tool in a docked panel give the
+/// main window the keyboard, so what the user types reaches the field. While another app has the keyboard, they leave it.
+#[test]
+fn tool_options_in_a_docked_panel_take_the_keyboard_from_a_floating_tools_panel() {
+    for (case, other_app) in [("the Tools window has the keyboard", false), ("another app has it", true)] {
+        let mut h = Harness::new();
+        h.app.run("window.panel.dock", json!({"panel": crate::addons::pathtools::ID, "anchor": "layers"})).unwrap();
+        h.float("tools");
+        if other_app {
+            h.host.borrow_mut().focus = ViewportId::from_hash_of("a window of another app");
+        }
+        h.frames(2);
+        h.app.run("tool.options", json!({"tool": vectorcraft_tools::addons::corner_tool::ID})).unwrap();
+        let asks = |full: egui::FullOutput| full.viewport_output[&ViewportId::ROOT].commands.iter().any(|c| matches!(c, ViewportCommand::Focus));
+        let asked: Vec<bool> = (0..4).map(|_| asks(h.main_frame(vec![]))).collect();
+        assert_eq!(asked.contains(&true), !other_app, "{case}: {asked:?}");
+    }
+}
+
 /// A panel opened from the Window menu floats in an OS window that keeps showing while the art on
 /// the canvas is selected and moved, and the Selection tool's move ends where it is released.
 #[test]
@@ -1680,6 +1728,42 @@ fn a_native_appearance_windows_popovers_stay_open_when_their_window_takes_the_fo
             assert!(open(&h), "{opener}'s popover is still open {frame} frames after its window took the focus");
         }
     }
+}
+
+/// The Image Map list of a floating Attributes panel stays open while the focus settles after it opens: its popup
+/// window has the focus for a frame, no window of the app has it for two, and then the popup window has it again
+/// (#14289). A click on Rectangle then sets the object's image map.
+#[test]
+fn a_native_attributes_windows_image_map_list_stays_open_while_the_focus_settles() {
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    h.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+    h.app.run("select.all", json!({})).unwrap();
+    let image_map = |h: &Harness| h.app.session.attributes_info().image_map;
+    assert_eq!(image_map(&h), Some(vectorcraft_doc::ImageMap::None), "the object starts without an image map");
+    let viewport = h.float("attributes");
+    h.frames(2);
+    let at = h.control(viewport, Role::ComboBox, "Image Map").center();
+    let before: Vec<ViewportId> = h.host.borrow().windows.keys().copied().collect();
+    frame_in(&mut h, viewport, vec![Event::PointerMoved(at), button(at, true)]);
+    frame_in(&mut h, viewport, vec![button(at, false)]);
+    h.frames(1);
+    let popup = h.host.borrow().windows.iter().find(|(id, w)| !before.contains(id) && w.visible).map(|(id, _)| *id);
+    let popup = popup.expect("the Image Map list shows in a popup window");
+    for (focus, frames) in [(popup, 1), (ViewportId::from_hash_of("another app"), 2), (popup, 12)] {
+        h.host.borrow_mut().focus = focus;
+        h.frames(frames);
+    }
+    let shown = {
+        let host = h.host.borrow();
+        host.windows[&popup].drawn_in == host.main_frames
+    };
+    assert!(shown, "the list is still open after the focus settled");
+    let rectangle = h.control(popup, Role::ListBoxOption, "Rectangle").center();
+    frame_in(&mut h, popup, vec![Event::PointerMoved(rectangle), button(rectangle, true)]);
+    frame_in(&mut h, popup, vec![button(rectangle, false)]);
+    h.frames(2);
+    assert_eq!(image_map(&h), Some(vectorcraft_doc::ImageMap::Rectangle), "the pick sets the object's image map");
 }
 
 /// While a dialog shows, the palette windows are hidden and leave the canvas uncovered.

@@ -639,6 +639,7 @@ mod tests {
         let subs = shape_subpaths(&shape, &map);
         let areas: Vec<f64> = subs.iter().map(painted_area).collect();
         assert_eq!(subs.len(), 2, "areas {areas:?}");
+        // test-lint: allow all-unguarded areas holds the area of each of the 2 subpaths asserted above
         assert!(areas.iter().all(|a| a.abs() >= 100.0), "areas {areas:?}");
     }
 

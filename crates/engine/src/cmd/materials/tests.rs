@@ -126,6 +126,8 @@ fn gltf_base_color_downsampling_is_linear_and_alpha_aware() {
             json!({"name":name,"role":"baseColor","linear":false,"dataBase64":vectorcraft_format::base64_encode(&bytes.into_inner())}),
         );
         let exported = command(&mut s, "material.export", json!({"name":name,"format":"gltf"}));
+        let smaller = "The glTF material has pictures of at most 4096 pixels along a side; larger maps were made smaller.";
+        assert_eq!(exported["warnings"], json!([smaller]));
         let imported = command(
             &mut s,
             "material.import",
@@ -202,6 +204,27 @@ fn gltf_height_conversion_respects_each_surface_wrap_axis() {
         let expected = [0.5 - gx / length / 2.0, 0.5 + gy / length / 2.0, 0.5 + 1.0 / length / 2.0, 1.0].map(|v| (v * 255.0).round() as u8);
         assert_eq!(actual, expected, "exported normal sample for {wrap:?}");
     }
+}
+
+/// The document would keep an AVIF map as it is, which only builds with the decoder could draw.
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+#[test]
+fn avif_material_maps_are_refused() {
+    let avif = include_bytes!("../../../tests/fixtures/avif/quadrants.avif");
+    let mut s = set_up();
+    let name = import(&mut s);
+    let doc = s.doc().unwrap().doc.clone();
+    let map = json!({"name": name, "role": "baseColor", "dataBase64": vectorcraft_format::base64_encode(avif)});
+    let e = s.execute("material.setMap", &map).unwrap_err().to_string();
+    assert!(e.contains("read AVIF images"), "{e}");
+    assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &doc), "the map stays");
+    // A material package whose map is an AVIF file.
+    let exported = command(&mut s, "material.export", json!({"name": name, "format": "zip"}));
+    let zip = vectorcraft_format::base64_decode(exported["dataBase64"].as_str().unwrap()).unwrap();
+    let mut package = craft_zip::Archive::open(&zip, craft_zip::Limits { max_entries: 16, max_total_bytes: 1 << 20 }).unwrap();
+    let manifest = package.read("vectorcraft-material.json", 1 << 20).unwrap().unwrap();
+    let e = super::package::read_manifest(&manifest, |_| Ok(avif.to_vec())).err().unwrap();
+    assert!(e.contains("read AVIF images"), "{e}");
 }
 
 /// The open-format package keeps mapping parameters and original map bytes. Its MaterialX
@@ -311,8 +334,44 @@ fn material_asset_export_keeps_textures_and_mapping() {
     let uvs = &mesh.uv_sets[0];
     assert!(uvs.iter().any(|uv| (uv[0] + 2.75).abs() < 1e-5));
     assert!(uvs.iter().any(|uv| (uv[1] - 2.5).abs() < 1e-5));
-    command(&mut s, "assets.set3DFormat", json!({"assets":assets,"format":"obj"}));
-    assert!(s.execute("assets.export3D", &json!({"assets":assets})).is_err());
+    // The other formats name the material's pictures, and hold them or have them beside the file.
+    let mut files_in = |format: &str| -> Vec<(String, Vec<u8>)> {
+        command(&mut s, "assets.set3DFormat", json!({"assets":assets,"format":format}));
+        let exported = command(&mut s, "assets.export3D", json!({"assets":assets}));
+        let file =
+            |f: &Value| (f["name"].as_str().unwrap().to_string(), vectorcraft_format::base64_decode(f["dataBase64"].as_str().unwrap()).unwrap());
+        exported["files"].as_array().unwrap().iter().map(file).collect()
+    };
+    let picture = |files: &[(String, Vec<u8>)], name: &str| {
+        let (_, bytes) = files.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("no {name}"));
+        assert_eq!(image::load_from_memory(bytes).unwrap().to_rgba8().dimensions(), (8, 4), "{name}");
+    };
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-5;
+
+    let obj = files_in("obj");
+    let coords: Vec<Vec<f64>> = String::from_utf8(obj[0].1.clone())
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.strip_prefix("vt "))
+        .map(|l| l.split(' ').map(|v| v.parse().unwrap()).collect())
+        .collect();
+    // Up from the picture's bottom, so 2.5 down is -1.5.
+    assert!(coords.iter().any(|uv| near(uv[0], -2.75)) && coords.iter().any(|uv| near(uv[1], -1.5)), "{coords:?}");
+    let mtl = String::from_utf8(obj[1].1.clone()).unwrap();
+    for statement in ["map_Kd ", "map_Pr ", "map_Pm ", "norm "] {
+        picture(&obj, mtl.lines().find_map(|l| l.strip_prefix(statement)).unwrap_or_else(|| panic!("no {statement}in {mtl}")));
+    }
+
+    let usda = files_in("usda");
+    let layer = String::from_utf8(usda[0].1.clone()).unwrap();
+    let named: Vec<&str> = layer.lines().filter_map(|l| l.trim().strip_prefix("asset inputs:file = @")?.strip_suffix('@')).collect();
+    assert_eq!(named.len(), 3, "base color, metallic with roughness, and normal: {layer}");
+    for name in named {
+        picture(&usda, name);
+    }
+    let usdz = files_in("usdz");
+    assert_eq!(usdz.len(), 1);
+    assert!(usdz[0].0.ends_with(".usdz"));
 }
 
 #[cfg(unix)]

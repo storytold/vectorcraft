@@ -1,9 +1,10 @@
 use super::writer::Writer;
 use super::{
-    Affine, Arc, AreaOptions, BezPath, CharAlign, CharPosition, CharStyle, CompositeFont, Document, GlyphForm, Gradient, GradientKind, JAPANESE,
-    LeadingModel, Paint, ParaStyle, PathAlign, PathEffect, StrokeLayer, TextKind, TextObject, TextRun, Write, japanese_code, latin, ps,
-    with_selectors,
+    Affine, Arc, AreaOptions, BezPath, CharAlign, CharPosition, CharStyle, Color, CompositeFont, Document, GlyphForm, Gradient, GradientKind,
+    JAPANESE, LeadingModel, Paint, ParaStyle, PathAlign, PathData, PathEffect, StrokeLayer, TextKind, TextObject, TextRun, Write, japanese_code,
+    latin, ps, stroke, with_selectors,
 };
+use vectorcraft_doc::{LineCap, StrokeAlign};
 
 /// A gradient definition: `%AI5_BeginGradient: (name)`, `(name) type stops Bd`, `[`, the stops
 /// (`colorSpec colorStyle midPoint rampPoint %_Bs`, each with its midpoint to the next stop), `BD`,
@@ -312,4 +313,43 @@ pub(super) fn direct_fill(p: &Paint) -> bool {
 /// Can stroke `s` be written as the stroke of a path object (a plain line of a colour)?
 pub(super) fn direct_stroke(s: &StrokeLayer) -> bool {
     matches!(s.paint, Paint::Solid { .. }) && crate::ai_ops::plain_stroke(s)
+}
+
+/// The color a paint that isn't solid is written as where only a color can be: a gradient with
+/// stops as their average color, any other paint as a middle gray.
+pub(super) fn near_color(p: &Paint) -> Color {
+    match p {
+        Paint::Gradient(g) if !g.gradient.stops.is_empty() => average(&g.gradient),
+        _ => Color::gray(0.5),
+    }
+}
+
+/// Character stroke `s` as a plain line ([`direct_stroke`]): centered on the path, in a solid
+/// color, with its dashes as they are measured along the path. A dash pattern the format can't
+/// hold is left out, and the dots of a cap that paints them are dashes as long as the outline
+/// tolerance.
+pub(super) fn plain_line(s: &StrokeLayer) -> StrokeLayer {
+    let mut s = s.clone();
+    s.align = StrokeAlign::Center;
+    if !matches!(s.paint, Paint::Solid { .. }) {
+        s.paint = Paint::solid(near_color(&s.paint));
+    }
+    if let Some(d) = s.dash.as_mut().filter(|d| d.is_dashed()) {
+        d.align_corners = false;
+        if s.cap != LineCap::Butt {
+            d.pattern.iter_mut().filter(|v| **v == 0.0).for_each(|v| *v = stroke::OUTLINE_TOL);
+        }
+    }
+    if !crate::ai_ops::dash_fits(&s) {
+        s.dash = None;
+    }
+    s
+}
+
+/// Do the dashes of stroke `s` all miss `path`, so that it draws nothing there? A line too thin to
+/// keep an outline is drawn.
+pub(super) fn draws_nothing(path: &PathData, s: &StrokeLayer) -> bool {
+    let line = path.to_bezpath();
+    let width = stroke::aligned_width(s, stroke::is_closed(&line));
+    stroke::line_outline(&line, s, width, stroke::OUTLINE_TOL).elements().is_empty()
 }

@@ -189,6 +189,27 @@ fn home_takes_down_a_live_composition() {
     assert!(plain(&app, id).contains('が'), "the marked text stays as typed");
 }
 
+/// The window losing the focus ends a composition: the marked text stays as typed, and text typed later follows it.
+#[test]
+fn leaving_the_window_keeps_the_composed_text() {
+    let (mut app, id) = app_with_text("Same");
+    let ctx = crate::testing::ui_context();
+    ime_frame(&mut app, &ctx, vec![], |_| {});
+    ime_frame(&mut app, &ctx, vec![], |_| {});
+    begin_typing(&mut app, &ctx, id);
+    app.session.set_tool_option("select", &json!({"start": 4, "end": 4}));
+    ime_frame(&mut app, &ctx, vec![], |_| {});
+    ime_frame(&mut app, &ctx, vec![preedit("が", 1)], |_| {});
+    assert!(app.session.tool_composing());
+    ime_frame(&mut app, &ctx, vec![Event::WindowFocused(false)], |_| {});
+    assert!(!app.session.tool_composing(), "the composition ended with the focus");
+    assert!(app.ime_marked.is_none(), "nothing is marked");
+    assert_eq!(plain(&app, id), "Sameが");
+    ime_frame(&mut app, &ctx, vec![Event::WindowFocused(true)], |_| {});
+    ime_frame(&mut app, &ctx, vec![Event::Text("x".into())], |_| {});
+    assert_eq!(plain(&app, id), "Sameがx", "the next text does not replace it");
+}
+
 /// Closing the active document leaves no marked text for the next document and no composition.
 #[test]
 fn closing_the_document_takes_down_a_live_composition() {
