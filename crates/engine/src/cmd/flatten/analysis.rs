@@ -2154,12 +2154,15 @@ fn region_unpainted(d: &Document, holder: NodeId) -> bool {
 /// Whether type `id` of `d` draws nothing for its opacity, nor for that of the groups and layers around
 /// it ([`region_unpainted`]). For type in a live object, or in one with effects that can draw with its
 /// shapes ([`effects_mix_members`]), the outermost of those objects decides: a step of a blend shows
-/// between type at 0% opacity and other type.
+/// between type at 0% opacity and other type. On a page that is a knockout group, art at 0% opacity
+/// removes the art below it.
 fn type_unpainted(d: &Document, id: NodeId) -> bool {
     let around = d.ancestry(id).unwrap_or_default();
     let decides = |n: &Node| vectorcraft_doc::live::is_live(n) || effects_mix_members(n);
-    let outer = around.into_iter().find(|a| *a != id && d.node(*a).is_some_and(decides));
-    region_unpainted(d, outer.unwrap_or(id))
+    let outer = around.into_iter().find(|a| *a != id && d.node(*a).is_some_and(decides)).unwrap_or(id);
+    let (opacity, knockout) = enclosing_transparency_from(d, outer, d.page_knockout);
+    let transparent = opacity <= 0.0 || (!knockout && d.node(outer).is_some_and(|n| n.opacity <= 0.0));
+    transparent && region_unpainted(d, outer)
 }
 
 /// What object `id` of `d` clips as the clipping path of a clip group or clipping layer, or in it.
@@ -2240,9 +2243,14 @@ fn visible_fx(fx: &[Effect]) -> bool {
 /// The opacity of the groups and layers around object `id` of `d`, multiplied, leaving out those that
 /// are members of a knockout group, and whether the innermost one is a knockout group.
 pub(super) fn enclosing_transparency(d: &Document, id: NodeId) -> (f32, bool) {
+    enclosing_transparency_from(d, id, false)
+}
+
+/// [`enclosing_transparency`], where `page` tells whether the page is a knockout group.
+fn enclosing_transparency_from(d: &Document, id: NodeId, page: bool) -> (f32, bool) {
     let ancestry = d.ancestry(id).unwrap_or_default();
     let around = ancestry.iter().take(ancestry.len().saturating_sub(1)).filter_map(|id| d.node(*id));
-    around.fold((1.0, false), |(opacity, knockout), a| (if knockout { opacity } else { opacity * a.opacity }, a.knocks_out(knockout)))
+    around.fold((1.0, page), |(opacity, knockout), a| (if knockout { opacity } else { opacity * a.opacity }, a.knocks_out(knockout)))
 }
 
 /// Effects on the object or on one of its fills or strokes that draws them, not a hidden one
@@ -5095,6 +5103,14 @@ mod tests {
             let layer = d.layers[0].id;
             d.insert(Some(layer), usize::MAX, around).unwrap();
             assert_eq!(LiveClipWork::default().shows(&d, id), shows, "{what}");
+
+            // On a page that is a knockout group, all of them remove the art below, unless their layer
+            // is no part of it.
+            d.page_knockout = true;
+            for (knockout, on_page) in [(Knockout::Neutral, true), (Knockout::Off, shows)] {
+                d.node_mut(layer).unwrap().knockout = knockout;
+                assert_eq!(LiveClipWork::default().shows(&d, id), on_page, "{what}, page knockout, layer {knockout:?}");
+            }
         }
     }
 
