@@ -2021,9 +2021,10 @@ fn a_groups_only_fill_makes_hidden_paths_when_it_is_hidden() {
     }
 }
 
-/// The copies of a Shaper group with a fill of its own are placed about the faces, with a shadow
-/// listed before the Transform effect and without one, though the fill paints the original shapes
-/// too. With a geometry effect listed after the copies as well, one shadow paints around them all.
+/// The copies of a Shaper group with a fill of its own are placed about the faces, though the fill
+/// paints the original shapes too, and about the faces with their shadow when one is listed before
+/// the Transform effect. With a geometry effect listed after the copies as well, one shadow paints
+/// around them all.
 #[test]
 fn the_copies_of_a_shaper_group_with_its_own_fill_are_made_about_its_faces() {
     let own_fill = |effects: Vec<Effect>| {
@@ -2032,9 +2033,10 @@ fn the_copies_of_a_shaper_group_with_its_own_fill_are_made_about_its_faces() {
         g
     };
     let halved = || transform(json!({"scaleH": 50, "copies": 1}));
-    // The face 0..25 scaled 50 % about the middle of 0..75.
-    let face = Rect::new(18.75, 0.0, 31.25, 50.0);
-    for effects in [vec![halved()], vec![shadow(10.0, 0.0, 4.0), halved()]] {
+    // The face 0..25 scaled 50 % about the middle of the faces, 0..75, and about that of the faces
+    // with their shadow, which reaches 14 pt past them (0..89).
+    for (effects, left) in [(vec![halved()], 18.75), (vec![shadow(10.0, 0.0, 4.0), halved()], 22.25)] {
+        let face = Rect::new(left, 0.0, left + 12.5, 50.0);
         let art = crate::evaluate_container(None, &own_fill(effects.clone())).unwrap();
         let mut found = 0;
         art.walk(&mut |c| {
@@ -2045,12 +2047,12 @@ fn the_copies_of_a_shaper_group_with_its_own_fill_are_made_about_its_faces() {
         assert!(found > 0, "{} effects", effects.len());
     }
     let art = crate::evaluate_container(None, &own_fill(vec![shadow(10.0, 0.0, 4.0), halved()])).unwrap();
-    let want = [Rect::new(18.75, 0.0, 106.25, 50.0), Rect::new(0.0, 0.0, 175.0, 50.0)];
+    let want = [Rect::new(22.25, 0.0, 109.75, 50.0), Rect::new(0.0, 0.0, 175.0, 50.0)];
     assert!(rects_close(&copy_bounds(&art), &want), "{:?}", copy_bounds(&art));
-    // Copies of copies: the faces reach 0..175 together, and the fill 0..275.
+    // Copies of copies: the faces reach 0..175 together, 0..189 with the shadow, and the fill 0..275.
     let twice = own_fill(vec![shadow(10.0, 0.0, 4.0), transform(json!({"moveH": 100, "copies": 1})), halved()]);
     let art = crate::evaluate_container(None, &twice).unwrap();
-    let want = [Rect::new(43.75, 0.0, 181.25, 50.0), Rect::new(0.0, 0.0, 275.0, 50.0)];
+    let want = [Rect::new(47.25, 0.0, 184.75, 50.0), Rect::new(0.0, 0.0, 275.0, 50.0)];
     assert!(rects_close(&copy_bounds(&art), &want), "{:?}", copy_bounds(&art));
     let turned = own_fill(vec![shadow(10.0, 0.0, 4.0), halved(), transform(json!({"rotate": 90}))]);
     assert_eq!(crate::outer_effects(&turned).len(), 3);
