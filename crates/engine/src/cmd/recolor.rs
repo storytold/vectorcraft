@@ -499,8 +499,9 @@ impl<'a> Theme<'a> {
                     // template layers, which the guides cut: its placed art is measured without them.
                     if (area.is_some() || self.clip.is_some()) && d.symbol_nine_slice(symbol).is_some() {
                         let drawn = self.without_templates(&placed);
-                        let missed = area.is_some_and(|r| !self.touches(&drawn, r)) || !self.shows(&drawn, area);
-                        if matches!(drawn, Cow::Owned(_)) && missed {
+                        // The box of art without template layers is right as it is: another check
+                        // would only take from the clipping work the picks share.
+                        if matches!(drawn, Cow::Owned(_)) && (area.is_some_and(|r| !self.touches(&drawn, r)) || !self.shows(&drawn, area)) {
                             return;
                         }
                     }
@@ -833,6 +834,30 @@ fn mask_regions(art: &Node, budget: &mut usize) -> Vec<Region> {
     out
 }
 
+/// `d` with the template layers that are the whole art of a symbol or of an opacity mask as plain
+/// layers: the view draws them while it hides template layers too, without the ones inside them.
+fn with_template_roots_shown(d: &Document) -> Cow<'_, Document> {
+    fn show(root: &mut std::sync::Arc<Node>) {
+        if let NodeKind::Layer { template, .. } = &mut std::sync::Arc::make_mut(root).kind {
+            *template = false;
+        }
+    }
+    let masked = |n: &Node| n.extras().mask.as_deref().is_some_and(|m| m.art.is_template());
+    if !d.symbols.iter().any(|s| s.art.is_template()) && !d.any_node(masked) {
+        return Cow::Borrowed(d);
+    }
+    let mut shown = d.clone();
+    for symbol in shown.symbols.iter_mut().filter(|s| s.art.is_template()) {
+        show(&mut symbol.art);
+    }
+    shown.edit_nodes_where(masked, |n| {
+        if let Some(mask) = n.extras_mut().mask.as_deref_mut() {
+            show(&mut mask.art);
+        }
+    });
+    Cow::Owned(shown)
+}
+
 /// `n` as the view draws it while it hides template layers: without those in it, and with the art it
 /// draws in place of each blend, envelope or repeat that holds some, since their boxes still place
 /// that art. A clipping path keeps them: they add to its region. `None` when `n` holds no template
@@ -1035,7 +1060,8 @@ fn pick_theme(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     // Without the hidden template layers, in mask art, pattern tiles and symbols too. The emptied
     // layers keep the boxes that place other art, such as the box 9-slice guides cut.
-    let shown = if hide_templates { st.doc.without_template_layers_for_output() } else { Cow::Borrowed(&*st.doc) };
+    let rooted = if hide_templates { with_template_roots_shown(&st.doc) } else { Cow::Borrowed(&*st.doc) };
+    let shown = if hide_templates { rooted.without_template_layers_for_output() } else { Cow::Borrowed(&*rooted) };
     let d = &*shown;
     // Art isolated inside a hidden template layer does not show, and nothing else can be picked.
     let template = |id: &NodeId| st.doc.node(*id).is_some_and(Node::is_template);
@@ -2407,6 +2433,37 @@ mod tests {
         t.symbol_nodes = MAX_SYMBOL_NODES - 1;
         t.read(&inst, None, 0);
         assert!(t.samples.is_empty() && t.objects == 0, "nothing past the limit: {:?}", t.samples);
+    }
+
+    /// An instance placed through 9-slice guides charges the clipping work of its own box and of its
+    /// placed art, and nothing more for art without hidden template layers: with room for exactly
+    /// that, its color is read.
+    #[test]
+    fn an_instance_with_guides_charges_no_clipping_work_for_template_layers_it_lacks() {
+        let mut d = Document::new(100.0, 100.0);
+        let red = square(&mut d, 20.0, Paint::solid(RED));
+        let inst = symbol(&mut d, "Red", vec![red]);
+        d.set_symbol_nine_slice("Red", Some(Default::default()));
+        let placed = d.place_symbol_art("Red", &d.symbols[0].art, Affine::IDENTITY).unwrap();
+        for hide_templates in [false, true] {
+            let theme = |work: usize| {
+                let mut t = Theme::new(&d);
+                t.hide_templates = hide_templates;
+                t.clip = Some(vec![(Rect::new(0.0, 0.0, 50.0, 50.0).to_path(0.1), FillRule::NonZero)]);
+                t.work.set(work);
+                t
+            };
+            let mut alone = theme(0);
+            assert!(alone.shows(&inst, None));
+            alone.read(&placed, None, 1);
+            let needed = alone.work.get();
+            assert!(needed > 0 && has(&alone, RED));
+            let mut t = theme(THEME_WORK - needed);
+            t.read(&inst, None, 0);
+            assert!(has(&t, RED), "the art fits in the limit, templates hidden: {hide_templates}");
+            assert!(!t.clip_work_limited.get(), "nothing was left out, templates hidden: {hide_templates}");
+            assert_eq!(t.work.get(), THEME_WORK, "templates hidden: {hide_templates}");
+        }
     }
 
     /// An instance without 9-slice guides is counted as the renderer counts it, without the art of

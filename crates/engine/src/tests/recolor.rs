@@ -2615,6 +2615,49 @@ fn theme_picker_leaves_out_hidden_template_layers_inside_other_art() {
     }
 }
 
+/// The view draws a template layer that is the whole art of a symbol or of an opacity mask while it
+/// hides template layers, so `hideTemplates` leaves out only the template layers inside it.
+#[test]
+fn theme_picker_reads_a_template_layer_that_is_the_whole_art_of_a_symbol_or_mask() {
+    let click = json!({"picks": [{"at": [10, 10]}], "hideTemplates": true});
+    for guides in [false, true] {
+        let mut s = session();
+        s.edit("test", |d, _| {
+            let blue = square_node(d, [0.0, 0.0], [0.0, 0.0, 1.0]);
+            let red = square_node(d, [20.0, 0.0], [1.0, 0.0, 0.0]);
+            let inner = std::sync::Arc::new(template_layer(d, vec![red]));
+            let art = std::sync::Arc::new(template_layer(d, vec![blue, inner]));
+            d.symbols.push(vectorcraft_doc::Symbol { name: "Traced".into(), art, dynamic: false });
+            d.set_symbol_nine_slice("Traced", guides.then(Default::default));
+            let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Traced".into(), xf: craft_geom::Affine::IDENTITY });
+            let first = d.layers[0].id;
+            d.insert(Some(first), usize::MAX, instance).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(theme_shown_and_hidden(&mut s), [vec![BLUE, RED], vec![BLUE]], "a symbol, guides: {guides}");
+        assert_eq!(pick_theme(&mut s, click.clone()), [BLUE], "a click on the instance, guides: {guides}");
+    }
+
+    // White mask art over the blue square, and more in an inner template layer over the red one.
+    let mut s = session();
+    s.edit("test", |d, _| {
+        let blue = square_node(d, [10.0, 10.0], [0.0, 0.0, 1.0]);
+        let red = square_node(d, [50.0, 10.0], [1.0, 0.0, 0.0]);
+        let over_blue = square_node(d, [10.0, 10.0], [1.0, 1.0, 1.0]);
+        let over_red = square_node(d, [50.0, 10.0], [1.0, 1.0, 1.0]);
+        let inner = std::sync::Arc::new(template_layer(d, vec![over_red]));
+        let mask = template_layer(d, vec![over_blue, inner]);
+        let mut art = Node::group(d.alloc_id(), vec![blue, red]);
+        art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+        let first = d.layers[0].id;
+        d.insert(Some(first), usize::MAX, art).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(theme_shown_and_hidden(&mut s), [vec![BLUE, RED], vec![BLUE]], "an opacity mask");
+}
+
 /// A blend that joins two groups at `at`, each a square of its color over a square of `below` in a
 /// template layer `down` points lower.
 fn blend_with_templates(d: &mut Document, at: [[f64; 2]; 2], colors: [[f32; 3]; 2], below: [f32; 3], down: f64) -> Node {

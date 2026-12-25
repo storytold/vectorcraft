@@ -11653,7 +11653,8 @@ that limit is left out; `clipWorkLimited` is true and the dialog reports that th
 The pixels read inside clip groups are tested against at most
 4,000,000 clipping-path elements in all; the picks of an image inside clip groups that would pass that are left out. Hidden or fully transparent objects and fill or stroke items are left out, and locked
 objects are read. Template layers are read unless `hideTemplates` is true (default false), which leaves them out, in
-pattern tiles, symbols and mask art too; the dialog passes true while View > Hide Template hides them. Measuring
+pattern tiles, symbols and mask art too; the dialog passes true while View > Hide Template hides them. A template
+layer that is itself the whole art of a symbol or of an opacity mask is still read, as the canvas draws it. Measuring
 blends, envelopes and repeats without them makes at most 4,000,000 objects in all; past that, such an object is
 measured with them. As VectorCraft's own rule, each object read weighs the same, shared among its colors (an image's
 among its pixels; the vector art a symbol instance places counts as one object, and each image it places counts on
