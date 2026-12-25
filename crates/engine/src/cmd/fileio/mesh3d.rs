@@ -714,6 +714,9 @@ pub(crate) struct TextureBudget {
     pub plain: bool,
     /// Graphics went without a picture on a part with a library surface, which shows its own maps.
     pub covered: bool,
+    /// Art that Map Art maps onto an object was left out past its drawing limits
+    /// ([`vectorcraft_render::effects::three_d_meshes_to_export`]).
+    pub unmapped: bool,
     /// No gradient or pattern without graphics gets a picture.
     pub colors_only: bool,
 }

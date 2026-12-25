@@ -20269,7 +20269,9 @@ gray for a pattern. These rules are VectorCraft's own:
 - The Wireframe surface exports the solid without mapped art. So do maps past the limits under
   [Map Art in three-d.md](three-d.md#map-art): 400,000 path elements on the caps, and 400,000 points on the walls, the
   bevels or Revolve's side, with at most 400,000 path elements on each of them. The file holds every surface, so the art
-  on surfaces that the view hides counts too.
+  on surfaces that the view hides counts too, and a file can leave out art that the canvas draws. `warnings` says when
+  mapped art is left out past these limits. With Invisible Geometry the faces are not written in place of that art, also
+  where the canvas draws them, and an object with nothing left to write is refused.
 - On a facet of a bevel whose opposite edges differ in length, the canvas stretches the art over the whole facet, and a
   texture over two triangles would not match it. The export divides such facets, into up to 64 cells along an edge, so
   that the art lies within about a quarter of a point of its place on the canvas. The cells put corners along the
