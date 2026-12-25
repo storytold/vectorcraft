@@ -214,8 +214,8 @@ impl PanelReference {
 /// Options › Registration) where the instance's transform puts it, with the box's reference point
 /// nearest it: after a flip the art's top-left corner is the box's top-right one. X, Y, W and H go by
 /// the box square to the page ([`VectorcraftApp::selection_page_box`]), and so do Scale by Percentage and
-/// the Properties panel's flips; the rotations, the shears and the Transform panel's flips go by the
-/// bounding box, which turns with the art, so a selection turned and turned back is where it was.
+/// the flips; the rotations and the shears go by the bounding box, which turns with the art, so a
+/// selection turned and turned back is where it was.
 pub fn panel_reference(app: &VectorcraftApp, bx: &OrientedBox) -> PanelReference {
     let Some((q, projected)) = symbol_registration(app) else {
         let index = app.ui.transform_panel.reference_point;
@@ -229,7 +229,7 @@ pub fn panel_reference(app: &VectorcraftApp, bx: &OrientedBox) -> PanelReference
 }
 
 /// The page point the reference of the selection's bounding box is at, as the `origin` param of rotations,
-/// shears and reflections; `Null` with nothing selected.
+/// shears and flips along that box; `Null` with nothing selected.
 pub(crate) fn reference_origin(app: &mut VectorcraftApp) -> Value {
     app.selection_box().map_or(Value::Null, |b| panel_reference(app, &b).origin())
 }
@@ -958,20 +958,10 @@ pub(crate) fn turned_flip_icons(degrees: f64) -> [&'static str; 2] {
     if nearer_quarter_turn(degrees) { [FLIP_TOP_BOTTOM_ICON, FLIP_LEFT_RIGHT_ICON] } else { [FLIP_LEFT_RIGHT_ICON, FLIP_TOP_BOTTOM_ICON] }
 }
 
-/// The icons of the Transform panel's Flip Horizontal and Flip Vertical buttons, in that order. Its
-/// flips mirror along the selection's bounding box, which turns with rotated objects
-/// ([`vectorcraft_doc::Document::bbox_angle`]), so the icons follow the box's angle
-/// ([`turned_flip_icons`]).
-pub fn flip_icons(app: &mut VectorcraftApp) -> [IconId; 2] {
-    let angle = app.selection_box().map_or(0.0, |b| b.angle);
-    turned_flip_icons(angle).map(IconId::new)
-}
-
-/// The left-right and the top-bottom flip along the page's axes, in that order, whatever the angle of
-/// the selection's bounding box: the Properties panel's flip buttons.
-pub(crate) fn page_flips() -> [CommandRef; 2] {
-    [FLIP_HORIZONTAL, FLIP_VERTICAL].map(|id| CommandRef::with_params(id, json!({"basis": "page"})))
-}
+/// The flip buttons of the Transform and Properties panels, the left-right one first: each one's
+/// command and icon. The flips act along the page's axes, so the icons stay the same while the
+/// selection's bounding box is turned.
+pub(crate) const FLIP_BUTTONS: [(&str, &str); 2] = [(FLIP_HORIZONTAL, FLIP_LEFT_RIGHT_ICON), (FLIP_VERTICAL, FLIP_TOP_BOTTOM_ICON)];
 
 /// Whether the panel shows the object controls, whose options have two display sizes.
 pub(crate) fn has_object_options(app: &VectorcraftApp) -> bool {
@@ -999,9 +989,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     });
     shear_field(app, ui, ShearAxis::Vertical);
     Row::new().show(ui, |ui, _| {
-        let [horizontal, vertical] = flip_icons(app);
-        IconButton::command(horizontal, FLIP_HORIZONTAL).show(ui);
-        IconButton::command(vertical, FLIP_VERTICAL).show(ui);
+        for (flip, icon) in FLIP_BUTTONS {
+            IconButton::command(IconId::new(icon), flip).show(ui);
+        }
     });
     // Live shape properties (a path with live corners is no shape), ruled off from the fields as the options are.
     if let Some(n) = first_selected(app)
@@ -1189,9 +1179,6 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
         set(id, CommandState::new().title(title).checked(value == current));
     }
     set(REGISTRATION_POINT, CommandState::new().title(tl!("Use Registration Point for Symbol")).checked(prefs.use_registration_point_for_symbol));
-    for (flip, title) in page_flips().into_iter().zip([tl!("Flip Horizontal"), tl!("Flip Vertical")]) {
-        states.set(flip, CommandState::new().title(title).enabled(has));
-    }
 }
 
 /// Runs the panel menu row `id`; `None` for an id that is not one of its rows. An error is also shown in the status bar.
@@ -1203,7 +1190,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
     Some(result)
 }
 
-/// The command a menu row runs. The flips take `basis` as `object.reflect` does, but default to the bounding box.
+/// The command a menu row runs. The flips take `basis` as `object.reflect` does: `"page"`, the default, or `"box"`.
 fn menu_command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     if let Some((value, _)) = PATTERN_MODES.iter().find(|(_, row)| *row == id) {
         return Some(pref(app, "transformPanelPatterns", json!(value)));
@@ -1235,11 +1222,11 @@ fn menu_command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Re
             crate::dialogs::transform::open_with_origin(app, crate::dialogs::transform::Kind::Scale, |app| Some(page_reference_origin(app)));
             Ok(json!({"dialog": "object.scale"}))
         }
-        // The flips mirror across the panel's reference point, as its flip buttons do.
+        // The flips mirror across the panel's reference point, on the box that `basis` names.
         FLIP_HORIZONTAL | FLIP_VERTICAL => {
             let axis = if id == FLIP_HORIZONTAL { "vertical" } else { "horizontal" };
-            let basis = params.get("basis").filter(|b| !b.is_null()).cloned().unwrap_or_else(|| json!("box"));
-            let origin = if basis == "page" { page_reference_origin(app) } else { reference_origin(app) };
+            let basis = params.get("basis").filter(|b| !b.is_null()).cloned().unwrap_or_else(|| json!("page"));
+            let origin = if basis == "box" { reference_origin(app) } else { page_reference_origin(app) };
             try_transform(app, "object.reflect", json!({"axis": axis, "origin": origin, "basis": basis}))
         }
         ALIGN_NEW_OBJECTS => match app.session.active().map(|st| st.doc.setup.align_new_objects_to_pixel_grid) {

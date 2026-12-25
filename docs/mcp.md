@@ -15482,10 +15482,10 @@ about the center of the turned box, as it did when it was recorded. With `basis:
 `copy` or with `objects: false`, the whole objects or their pattern tiles transform, along the box. The journal entry
 records the `basis` used, so a recorded action replays in the same frame; a saved step without `basis` plays along the
 page's axes. `object.transformAgain` repeats the transform's page matrix, also after Reset Bounding Box. The Scale and
-Reflect dialogs, the Properties panel's flips and the `transform` tool act along the page's axes. The Properties panel's
-flips and the Transform panel's Scale by Percentage use the reference point of the bounds square to the page. The
-Transform panel's flips, the Scale tool and the Reflect tool's default axis and Shift steps follow the box; a Reflect axis drawn with the
-tool is the line drawn on the page.
+Reflect dialogs, the flips of the Transform and Properties panels and the `transform` tool act along the page's axes. The
+two panels' flips and the Transform panel's Scale by Percentage use the reference point of the bounds square to the page.
+The Scale tool and the Reflect tool's default axis and Shift steps follow the box; a Reflect axis drawn with the tool is
+the line drawn on the page.
 
 A Shear tool drag also acts along the box: it slides the art along the box's width or its height, whichever is nearer
 the direction of the drag. Selections whose objects stand at different angles, and anchors selected with Direct
