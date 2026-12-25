@@ -114,7 +114,7 @@ pub fn suggest_pairs(glyphs: &std::collections::BTreeMap<char, (BezPath, u16)>, 
         if let Some((path, _)) = glyphs.get(&ch) {
             crate::font_design::validate_coordinates(path).map_err(|e| format!("{e}\n{ch}"))?;
             if path.is_empty() || path.area() == 0. {
-                return Err(format!("Draw a closed path with a nonzero fill area on each mapped artboard.\n{ch}"));
+                return Err(crate::font_design::empty_glyph(ch));
             }
         }
     }
@@ -182,6 +182,12 @@ mod tests {
         assert_eq!(suggest_pairs(&glyphs, "AVAVA", &pairs, 80).unwrap_or_default(), pairs);
         let full = (0..10920).filter_map(|i| char::from_u32(0x4e00 + i)).map(|ch| format!("{ch}V -5")).collect::<Vec<_>>().join(", ");
         assert!(suggest_pairs(&glyphs, "AV", &full, 80).is_ok_and(|pairs| pairs == full));
+    }
+    #[test]
+    fn suggestions_name_the_letter_that_is_not_drawn() {
+        let block = Rect::new(50., 0., 450., 700.).to_path(0.1);
+        let glyphs = [('A', (block, 500)), ('V', (BezPath::new(), 500))].into();
+        assert_eq!(suggest_pairs(&glyphs, "AV", "", 80), Err(crate::font_design::empty_glyph('V')));
     }
     #[test]
     fn margins_translate_without_rescaling() -> Result<(), String> {
