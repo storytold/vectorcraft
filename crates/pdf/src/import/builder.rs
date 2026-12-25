@@ -626,10 +626,12 @@ impl<'p> Builder<'p> {
         self.stack.last().map_or(0, |f| f.children.len())
     }
 
-    /// Does it show whether a group of `children` is isolated: is there blending or overprinting inside?
-    fn isolation_shows(&self, children: &[Arc<Node>]) -> bool {
-        // This app writes the opacity of an object as an isolated group round it.
-        let own_opacity = self.written_here && matches!(children, [only] if !only.is_container());
+    /// Does it show whether a group of `children` with `opacity` is isolated: is there blending or
+    /// overprinting inside?
+    fn isolation_shows(&self, children: &[Arc<Node>], opacity: f32) -> bool {
+        // This app writes the opacity of an object as an isolated group round it. The cell of a see-through
+        // object then blends with nothing below the object. An opaque group is one that isolates its art.
+        let own_opacity = self.written_here && matches!(children, [only] if !only.is_container() && (opacity < 1.0 || only.opacity < 1.0));
         Node::children_blend(children, &mut |c| c.blends_through())
             || (!own_opacity && holds_blending_cell(children, &self.cell_blends))
             || children_overprint(children)
@@ -699,7 +701,7 @@ impl<'p> Builder<'p> {
                 let outer = knockout && !own && self.open_groups.draws_elements() && art.len() == 1 && several(art, &self.stencil_masks);
                 let knockout = knockout && !outer;
                 // Knockout only shows with several objects.
-                let isolate = isolate && self.isolation_shows(&children);
+                let isolate = isolate && self.isolation_shows(&children, opacity);
                 // In a knockout group, a form with a transparency of its own round nothing but another
                 // group is that group with both: an opacity or a mask left on the group in it would lessen
                 // what the element knocks out.

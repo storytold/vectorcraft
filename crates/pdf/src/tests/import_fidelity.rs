@@ -1264,16 +1264,41 @@ fn a_blending_pattern_in_two_uses_is_not_read_for_each_object() {
     assert_eq!((patterned(&r.document).len(), r.document.patterns.len()), (400, 2), "{:?}", r.warnings);
 }
 
-/// The swatches of a file this app wrote open as they were, also those with a blend mode in their art. The
-/// same file under another app's name shows what its patterns say.
-#[test]
-fn a_swatch_with_a_blend_mode_in_its_art_opens_as_it_was() {
+/// An empty document with a swatch whose art multiplies, and a square filled with the swatch.
+fn blended_swatch() -> (Document, Node) {
     let mut art = rect(Rect::new(0.0, 0.0, 20.0, 20.0), Color::rgb(0.0, 1.0, 1.0));
     art.blend = BlendMode::Multiply;
     let mut blank = Document::new(100.0, 100.0);
     blank.patterns.push(vectorcraft_doc::PatternDef::new("Blended", vec![Arc::new(art)]));
     let mut square = rect(Rect::new(40.0, 40.0, 60.0, 60.0), Color::BLACK);
     square.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Blended"));
+    (blank, square)
+}
+
+/// An isolated group round one object painted with a swatch that blends stays in a file this app wrote: it
+/// keeps the swatch from blending with the art below the group. An object with an opacity does that itself.
+#[test]
+fn an_isolated_group_round_one_object_in_a_blended_swatch_stays() {
+    for (opacity, groups) in [(1.0, 1), (0.5, 0)] {
+        let (mut d, mut square) = blended_swatch();
+        (square.id, square.opacity) = (d.alloc_id(), opacity);
+        let mut group = Node::group(NodeId(0), vec![Arc::new(square)]);
+        group.isolate = true;
+        add(&mut d, group);
+        for round in 0..2 {
+            d = roundtrip(&d);
+            let isolated = all(&d).iter().filter(|n| n.isolate && matches!(n.kind, NodeKind::Group { .. })).count();
+            assert_eq!(isolated, groups, "{opacity}, round {round}");
+            assert_eq!(patterned(&d), [(BlendMode::Normal, vec![BlendMode::Multiply])], "{opacity}, round {round}");
+        }
+    }
+}
+
+/// The swatches of a file this app wrote open as they were, also those with a blend mode in their art. The
+/// same file under another app's name shows what its patterns say.
+#[test]
+fn a_swatch_with_a_blend_mode_in_its_art_opens_as_it_was() {
+    let (blank, square) = blended_swatch();
     let written = |opacity: f32| {
         let (mut d, mut square) = (blank.clone(), square.clone());
         square.opacity = opacity;
