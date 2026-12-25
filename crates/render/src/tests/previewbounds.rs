@@ -845,7 +845,12 @@ fn an_image_ends_at_the_strokes_of_a_placed_instance() {
             let outer = with(group(&mut d, members), &[rasterize(true, false, 0.0)]);
             // The image around the turned square starts between two of the half-point pixels that are read.
             let tolerance = if expected.is_some() { 1e-6 } else { 0.5 };
+            // The white image alone paints out to the measured box, with no help from the editing box.
+            let mut page = d.clone();
+            insert(&mut page, outer.clone());
+            let drawn = painted(&page).unwrap();
             let measured = assert_measured_as_painted(d, outer, tolerance, &what);
+            assert!(near(measured, drawn, tolerance), "{what}: measured {measured:?}, painted {drawn:?}");
             assert!(expected.is_none_or(|e| near(measured, e, 1e-6)), "{what}: {measured:?}");
         }
     }
