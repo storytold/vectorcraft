@@ -367,6 +367,87 @@ fn a_press_takes_the_anchor_on_a_masks_edge_past_a_nearer_hidden_one() {
     assert_eq!(down, vec![Action::Exec("select.anchors".into(), json!({"id": art.0, "anchors": [[0, 1]], "mode": "set"}))]);
 }
 
+/// Beside a hidden anchor of the art under the pointer, and on the mask's edge, the cursor and the
+/// hover mark show the anchor of the path behind that a click there takes. A handle's end that takes
+/// the click first leaves no mark.
+#[test]
+fn hover_shows_the_anchor_a_press_takes_past_a_mask() {
+    use vectorcraft_doc::{Appearance, Node};
+    let line = |id, points: &[Point]| Node::path(id, PathData::single(craft_geom::SubPath::polyline(points, false)), Appearance::default_art());
+    let (mut d, _, clip, art) = doc_with_masked_square();
+    // The mask ends at x = 500, just short of the end of the line it clips.
+    *d.node_mut(art).unwrap() = line(art, &[Point::new(450.0, 450.0), Point::new(500.5, 450.0)]);
+    let (layer, behind) = (d.layers[0].id, d.alloc_id());
+    let end = Point::new(498.0, 452.0);
+    let (none, paint) = (Selection::default(), paint());
+    let without = d.clone();
+    d.insert(Some(layer), 0, line(behind, &[end, Point::new(498.0, 480.0)])).unwrap();
+    let mut handled = d.clone();
+    let selected = handled.alloc_id();
+    let mut path = craft_geom::SubPath::polyline(&[Point::new(600.0, 600.0), Point::new(620.0, 600.0)], false);
+    path.anchors[0].h_out = Point::new(497.5, 450.0);
+    handled.insert(Some(layer), 0, Node::path(selected, PathData::single(path), Appearance::default_art())).unwrap();
+    let handle = anchors_of(selected, &[(0, 0)]);
+    for (p, hit) in [(Point::new(496.5, 450.0), art), (Point::new(499.0, 450.0), clip)] {
+        let c = cx(&d, &none, &paint);
+        assert_eq!(hit_test(&d, p, c.selection_hit_options()).map(|h| h.leaf), Some(hit));
+        let mut tool = DirectSelectionTool::new(false);
+        assert_eq!(tool.cursor(&c, p, Mods::default()), Cursor::DirectAnchor, "{p:?}");
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Move, p.x, p.y));
+        assert_eq!(tool.hover_mark(&c), Some((behind, end)), "{p:?}");
+        assert_eq!(
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Down, p.x, p.y)),
+            vec![Action::Exec("select.anchors".into(), json!({"id": behind.0, "anchors": [[0, 0]], "mode": "set"}))]
+        );
+        assert_eq!(hovered_anchor(&cx(&without, &none, &paint), p), None, "nothing behind at {p:?}");
+        let c = cx(&handled, &handle, &paint);
+        let mut tool = DirectSelectionTool::new(false);
+        assert_eq!(hovered_anchor(&c, p), None, "a handle's end at {p:?}");
+        assert_eq!(tool.cursor(&c, p, Mods::default()), Cursor::ArrowHollow, "a handle's end at {p:?}");
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Move, p.x, p.y));
+        assert_eq!(tool.hover_mark(&c), None, "a handle's end at {p:?}");
+        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Down, p.x, p.y)), vec![Action::Begin("Reshape".into())]);
+    }
+}
+
+/// Beside a corner of the mask, the anchor of the art drawn over it is marked, as a press takes it,
+/// and not the corner; away from that anchor the corner is. Neither is where a handle's end takes the press.
+#[test]
+fn hover_marks_the_clipped_arts_anchor_over_the_masks_corner() {
+    use vectorcraft_doc::{Appearance, Node};
+    let (mut d, g, clip, art) = doc_with_masked_square();
+    let (end, corner) = (Point::new(498.0, 403.0), Point::new(500.0, 400.0));
+    let line = PathData::single(craft_geom::SubPath::polyline(&[Point::new(450.0, 450.0), end], false));
+    *d.node_mut(art).unwrap() = Node::path(art, line, Appearance::default_art());
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    assert_eq!(hit_test(&d, end, c.selection_hit_options()).map(|h| h.leaf), Some(clip));
+    for (at, id, anchor) in [(end, art, end), (Point::new(501.0, 399.0), clip, corner)] {
+        assert_eq!(hovered_anchor(&c, at), Some((id, anchor)), "{at:?}");
+        assert_eq!(
+            DirectSelectionTool::new(false).pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y)),
+            vec![Action::Exec("select.anchors".into(), json!({"id": id.0, "anchors": [[0, 1]], "mode": "set"}))]
+        );
+    }
+    // Also with the clip group selected, whose anchors come first.
+    for (at, group) in [(end, None), (Point::new(501.0, 399.0), Some(g))] {
+        let mut d = d.clone();
+        let mut path = craft_geom::SubPath::polyline(&[Point::new(600.0, 600.0), Point::new(620.0, 600.0)], false);
+        path.anchors[0].h_out = at;
+        let (layer, handled) = (d.layers[0].id, d.alloc_id());
+        d.insert(Some(layer), 0, Node::path(handled, PathData::single(path), Appearance::default_art())).unwrap();
+        let mut s = anchors_of(handled, &[(0, 0)]);
+        if let Some(g) = group {
+            s.add(g);
+        }
+        let c = ToolContext { anchor_path_labels: false, ..cx(&d, &s, &p) };
+        assert_eq!(hit_handle(&c, at, c.point_tol()), Some((handled, 0, 0, true)), "{at:?}");
+        let mut tool = DirectSelectionTool::new(false);
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+        assert_eq!(tool.hover_mark(&c), None, "the handle's end at {at:?}");
+    }
+}
+
 /// A lone anchor that a mask hides opens no way to the anchors around it.
 #[test]
 fn a_lone_anchor_a_mask_hides_is_passed_over() {
@@ -426,6 +507,30 @@ fn a_spine_point_a_mask_hides_is_passed_over() {
         let at = |q| hit_spine_point(&c, q, c.point_tol()).map(|(id, ..)| id);
         assert_eq!(at(shown), Some(blend));
         assert_eq!(at(hidden), reached.then_some(blend), "{:?} selected", s.objects);
+    }
+}
+
+/// A selected blend that is itself a key of another blend shows its own spine, not the outer one: a
+/// point of the outer spine that a mask hides is passed over then, and taken with a plain key selected.
+#[test]
+fn a_selected_inner_blend_leaves_the_outer_spines_hidden_points() {
+    use vectorcraft_doc::{Appearance, Node};
+    let (mut d, inner, _) = blend_doc();
+    let layer = d.layers[0].id;
+    let second = d.remove(inner).unwrap();
+    let [mask, first, outer, g] = std::array::from_fn(|_| d.alloc_id());
+    let square = |id: NodeId, r: Rect| std::sync::Arc::new(Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art()));
+    let keys = vec![square(first, Rect::new(50.0, 300.0, 70.0, 320.0)), second];
+    let blend = std::sync::Arc::new(Node::new(outer, NodeKind::Blend { children: keys, spec: Default::default() }));
+    let children = vec![square(mask, Rect::new(150.0, 250.0, 300.0, 400.0)), blend];
+    d.insert(Some(layer), 1, Node::new(g, NodeKind::Group { children, clip: true })).unwrap();
+    let p = paint();
+    for (id, reached) in [(first, true), (inner, false)] {
+        let mut s = Selection::default();
+        s.set([id]);
+        let c = cx(&d, &s, &p);
+        let found = hit_spine_point(&c, Point::new(60.0, 310.0), c.point_tol()).map(|(id, ..)| id);
+        assert_eq!(found, reached.then_some(outer), "{id:?} selected");
     }
 }
 
