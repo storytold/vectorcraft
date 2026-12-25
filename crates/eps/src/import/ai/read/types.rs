@@ -494,6 +494,9 @@ pub(super) struct SymbolHead {
     /// `AI13PatternRegistrationType` in the dictionary after the art.
     pub(super) registration: Option<f64>,
     pub(super) dynamic: bool,
+    /// The objects of its art that have an id for the instances' changes, with that id
+    /// ([`super::dynamic`]).
+    pub(super) parts: Vec<(NodeId, String)>,
     /// The writer declares its pattern matrices to be in symbol-art coordinates (version 1).
     pub(super) pattern_space: bool,
     /// Art the reader left out (type it can't place, a placed file, non-native art, an image it
@@ -725,6 +728,10 @@ pub const STYLES_UNREAD: &str = "the graphic styles its style list names couldn'
 /// The note for type whose art style isn't taken as its appearance when its drawn look is copies of
 /// the type, which the import doesn't keep: the type comes in with its characters' own paint alone.
 pub(crate) const TYPE_STYLE_UNREAD: &str = "type whose appearance couldn't be kept came in with only its characters' own fill and stroke: its other fills, strokes and effects were left out";
+
+/// The note for an instance of a dynamic symbol with a change of its own that isn't read
+/// ([`super::dynamic`]).
+pub(crate) const INSTANCE_CHANGES_LEFT_OUT: &str = "changes to instances of dynamic symbols that VectorCraft can't read were left out";
 
 /// The note for a `/ForeignObject` (non-native art, the content of a placed PDF, which the editor
 /// shows but doesn't edit) whose PDF can't be read.
