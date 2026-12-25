@@ -1871,6 +1871,7 @@ fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
             ("patterns", "fillPattern", "name"),
             ("charStyles", "charStyle", "name"),
             ("paraStyles", "paraStyle", "name"),
+            ("texts", "text", "name"),
         ] {
             if let Some(item) = got[list].get(0) {
                 let _ = no_panic(s.execute("library.use", &json!({"library": lib, "kind": kind, "item": item[key]})));
@@ -1903,7 +1904,7 @@ fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
 
 /// A Libraries panel library of the rich document's first object (a graphic) and its gradient, a
 /// colour, a color theme with a tint of a spot ink, a pattern, its type's character and paragraph
-/// styles and a group, exported, made once.
+/// styles, a text item and a group, exported, made once.
 fn saved_library() -> String {
     static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     TEXT.get_or_init(|| {
@@ -1924,6 +1925,8 @@ fn saved_library() -> String {
         for kind in ["charStyle", "paraStyle"] {
             s.execute("library.add", &json!({"kind": kind})).unwrap();
         }
+        let type_object = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Fuzz\ntext"})).unwrap()["id"].clone();
+        s.execute("library.add", &json!({"kind": "text", "ids": [type_object]})).unwrap();
         s.execute(
             "library.createGroup",
             &json!({"name": "Logos", "items": [{"kind": "graphic", "item": g}, {"kind": "fillColor", "item": "#336699"}]}),
@@ -4009,6 +4012,9 @@ fn arb_ps_token() -> impl Strategy<Value = String> {
             "/a 1 def save /a 2 def", "restore", "save dup restore", "1 dict save exch /k 1 put", "cachestatus", "/n 0 def save /n n 1 add store",
             // Executable strings and keys other than names (PLRM 3rd ed., `cvx`, `load`).
             "(>>) cvx", "(1 2 add) cvx exec", "(x) cvx dup exec", "0 load", "1 { } def", "(mark) cvx cvlit",
+            // What the interpreter is, run by name and looked up.
+            "statusdict", "/product", "/revision", "/version", "product", "version", "revision", "serialnumber", "known", "anchorsearch",
+            "statusdict /product get (V) anchorsearch", "systemdict /version get cvr", "statusdict begin",
             // CID-keyed fonts found by name over predefined CMaps, horizontal and vertical.
             "/Ryumin-Light-90ms-RKSJ-H", "/Ryumin-Light-EUC-V", "/Ryumin-Light-H", "/GBT-EUC-H", "/KSCms-UHC-V", "/UniJIS-UTF16-V",
             "[/Ryumin-Light]", "composefont", "<93fa967b8540fd0d41>", "<c7d1a4a4467c>"

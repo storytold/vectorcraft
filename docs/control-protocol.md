@@ -169,7 +169,9 @@ No matches return an empty array. The result retains catalogue order.
 Swatch editors: `engine.execute` with `ui.swatchOptions {name}` opens the `swatchOptions` dialog for a colour swatch
 (fields `name`, `spot`, `global`, `mode`: `gray`/`rgb`/`hsb`/`lab`/`cmyk`/`web`, `color`: `"#rrggbb"` or a colour object,
 `preview`), which previews on the canvas while open; `ui.dialog.confirm` applies it with `swatch.edit` as one undo
-step and `ui.dialog.cancel` rolls the preview back. Under the colour it shows the out-of-gamut warning (in RGB, HSB
+step (none when nothing changed) and `ui.dialog.cancel` rolls the preview back. The sliders show `color` in `mode`, and
+confirming converts it to that mode; the `color` field stays as it is until a slider, the hex field or a warning sets
+it. Under the colour it shows the out-of-gamut warning (in RGB, HSB
 and Lab) and the out-of-web-color warning (in every mode but `web`); a click on one sets `color` to the correction
 and `mode` to `cmyk` for the gamut correction, or to `rgb` for a web correction of a `gray`, `lab` or `cmyk` colour.
 The warnings are not fields: set `color` and `mode` to apply a correction from a script. For a gradient swatch the dialog has `name` only (it shows the
@@ -330,8 +332,8 @@ recolours as usual; with nothing selected the colours themselves are the rows an
 new colour group (`swatch.newGroup`, named by the `groupName` field).
 
 Color panel options: `ui.colorPanel {mode?, options?, recentColors?, rgbPercent?, popup?}` picks the panel's mode as its
-panel menu does (`grayscale`, `rgb`, `hsb`, `cmyk` or `websafe`; the active color converts to the mode's model as one
-undo step, and a rejected conversion leaves the previous mode selected), shows (`options: true`) or hides (`false`)
+panel menu does (`grayscale`, `rgb`, `hsb`, `cmyk` or `websafe`; the panel shows the active color's values in that mode
+without changing the color or adding an undo step), shows (`options: true`) or hides (`false`)
 the options, and checks (`recentColors: true`) or unchecks
 (`false`) Show Recent Colors, which shows or hides the panel's Recent Colors row. Applied colors still join the list
 while the row is hidden, and the Swatches panel keeps its own row. `rgbPercent: true` shows the RGB mode's R, G and B
