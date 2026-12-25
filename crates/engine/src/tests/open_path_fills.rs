@@ -283,6 +283,7 @@ fn a_pdf_holds_a_level_line_and_an_unjoined_box_as_open_paths() {
 /// CAD drawings and plots have no unpainted path: the open path is in them as plain lines.
 #[test]
 fn drawings_and_plots_hold_the_open_path_as_lines() {
+    vectorcraft_cad::dwg::allow_in_process();
     for p in [json!({"format": "dxf"}), json!({"format": "dwg"}), json!({"format": "hpgl"})] {
         let mut s = session();
         let id = filled(&mut s, BENT);
@@ -331,11 +332,16 @@ fn vector_files_fill_only_the_closed_subpath_of_a_path() {
     for p in formats {
         let mut s = session();
         filled(&mut s, "M20 20 L80 20 L80 70 M10 80 L30 80 L30 95 Z");
-        // The widths and heights of what is filled.
+        // The widths and heights of what is filled. The members of a compound path have its appearance
+        // and draw nothing of their own.
         let fills = |s: &mut Session| -> Vec<(f64, f64)> {
-            let mut out = vec![];
+            let (mut out, mut members) = (vec![], std::collections::HashSet::new());
             drawn(s, &p).walk(|n| {
+                if let NodeKind::Compound { children, .. } = &n.kind {
+                    members.extend(children.iter().map(|c| c.id));
+                }
                 if paints(n, true)
+                    && !members.contains(&n.id)
                     && let Some(b) = n.geometric_bounds()
                 {
                     out.push((b.width().round(), b.height().round()));
@@ -353,7 +359,8 @@ fn vector_files_fill_only_the_closed_subpath_of_a_path() {
 /// object of the document, so a file has only the line.
 #[test]
 fn a_brushs_unpainted_open_paths_are_not_written_along_the_stroke() {
-    for p in [json!({"format": "dxf"}), json!({"format": "eps"}), json!({"format": "pdf", "preserveEditing": false})] {
+    let svg = json!({"format": "svg", "preserveEditing": false});
+    for p in [json!({"format": "dxf"}), json!({"format": "eps"}), json!({"format": "pdf", "preserveEditing": false}), svg] {
         let mut s = session();
         let art = filled(&mut s, "M10 10 L18 10 L18 18");
         run(&mut s, "brush.new", json!({"type": "scatter", "name": "Corners", "ids": [art.0]}));
@@ -452,6 +459,35 @@ fn a_picture_file_shows_no_fill_and_keeps_its_size() {
     assert!(png(&mut s).1 != plain.1, "the fill shows with the setting off");
 }
 
+/// Object › Rasterize makes its image over what is drawn: a shadow 60 pt below the fill of an open path
+/// makes it taller only while the fill is drawn. The image has the same room on every side, as far as
+/// the shadow reaches below: 60 pt above and below the 50 pt tall path.
+#[test]
+fn a_rasterized_open_path_has_no_room_for_the_shadow_of_its_undrawn_fill() {
+    let height = |on: bool| {
+        let mut s = session();
+        let id = filled(&mut s, BENT);
+        s.edit("Fixture", |d, _| {
+            let shadow = json!({"x": 0, "y": 60, "blur": 0});
+            let fill = d.node_mut(id).unwrap().appearance.fill_mut().unwrap();
+            fill.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: shadow, visible: true });
+            Ok(())
+        })
+        .unwrap();
+        set(&mut s, on);
+        run(&mut s, "object.rasterize", json!({"ids": [id.0], "ppi": 72}));
+        let mut found = vec![];
+        doc(&s).walk(|n| {
+            if let NodeKind::Image(image) = &n.kind {
+                found.push(image.height);
+            }
+        });
+        let [height] = found[..] else { panic!("{} images", found.len()) };
+        height
+    };
+    assert_eq!((height(true), height(false)), (50, 60 + 50 + 60));
+}
+
 /// A path in a transparent group stays in a PDF version that flattens transparency.
 #[test]
 fn flattened_transparency_keeps_the_unpainted_path() {
@@ -512,9 +548,11 @@ fn an_instance_without_the_paths_stroke_keeps_the_open_path_in_a_file() {
 #[test]
 fn an_svg_shares_a_symbols_art_with_the_setting_on() {
     let mut s = session();
-    let open = filled(&mut s, BENT);
+    // The art is 20 pt each way, the size symbol art is kept at: an instance that scales it can't
+    // share art with a stroke, which keeps its weight.
+    let open = filled(&mut s, "M20 20 L40 20 L40 35");
     stroked(&mut s, open);
-    let rect = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 60, "width": 40, "height": 30}))["id"].clone();
+    let rect = run(&mut s, "shape.rectangle", json!({"x": 20, "y": 30, "width": 10, "height": 10}))["id"].clone();
     let group = run(&mut s, "object.group", json!({"ids": [open.0, rect]}))["id"].clone();
     run(&mut s, "symbol.new", json!({"name": "Mark", "type": "dynamic", "ids": [group]}));
     run(&mut s, "symbol.place", json!({"name": "Mark", "x": 50, "y": 50}));

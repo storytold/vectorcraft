@@ -37,6 +37,38 @@ fn mask_count(n: &Node) -> u64 {
     n.extras().mask.as_ref().unwrap().art.count_with_masks() as u64
 }
 
+/// A repeat of an instance in a mask keeps the pieces of its art apart under a Pathfinder effect of
+/// its own, which does nothing on a repeat.
+#[test]
+fn a_repeat_in_a_mask_is_not_combined_by_its_pathfinder_effect() {
+    let mut d = Document::new(100.0, 100.0);
+    let square = |id, x: f64| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), look))
+    };
+    let art = Arc::new(Node::group(NodeId(2), vec![square(3, 0.0), square(4, 5.0)]));
+    d.symbols.push(Symbol { name: "Pair".into(), art, dynamic: false });
+    let shown = |combine: bool| {
+        let instance = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Pair".into(), xf: Affine::IDENTITY });
+        let mut repeat = Node::new(NodeId(6), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(instance)], 2.0, 2.0)));
+        if combine {
+            repeat.appearance.effects.push(fx("pathfinder.add", json!({})));
+        }
+        let mut n = masked(1, repeat);
+        assert!(draw_masks(&d, &mut n, &mut 1000));
+        let (mut paths, mut combining) = (0, 0);
+        n.extras().mask.as_ref().unwrap().art.walk(&mut |n| {
+            assert!(!matches!(n.kind, NodeKind::Repeat(_)), "the repeat becomes its copies");
+            paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+            combining += usize::from(crate::has_pathfinder(n));
+        });
+        (paths, combining)
+    };
+    let plain = shown(false);
+    assert!(plain.0 > 1 && plain.1 == 0, "{plain:?}");
+    assert_eq!(shown(true), plain);
+}
+
 /// The objects that geometry effects make in mask art come out of the budget, in the mask itself and
 /// in the art of a symbol it shows. A mask that needs more than is left stays as it is, and so do
 /// the masks after it.
@@ -248,8 +280,7 @@ fn copies_of_an_instance_past_the_reach_of_a_document_are_not_charged() {
 
 /// An object at 0% opacity in a mask keeps its geometry effects and takes nothing from the budget,
 /// except where it still gives shape: in a knockout group, in a compound shape and in a group with a
-/// fill of its own. The same goes for one in the linked mask of an object in the mask, and for any
-/// object in such a mask that is disabled.
+/// fill of its own. So do an object at 0% opacity in the mask of a member, and a disabled mask.
 #[test]
 fn members_that_draw_nothing_keep_their_effects_and_take_nothing() {
     let d = Document::new(100.0, 100.0);
@@ -265,9 +296,9 @@ fn members_that_draw_nothing_keep_their_effects_and_take_nothing() {
     let mut disabled = masked(6, Node { opacity: 1.0, ..(*clear).clone() });
     disabled.extras_mut().mask.as_mut().unwrap().disabled = true;
     let cases = [
+        ("a member of a member's mask", Arc::new(masked(6, group(7, vec![clear.clone()]))), Knockout::Neutral, true),
+        ("a member's disabled mask", Arc::new(disabled), Knockout::Neutral, true),
         ("a member", clear.clone(), Knockout::Neutral, true),
-        ("an object in the mask of a member", Arc::new(masked(6, group(5, vec![clear.clone()]))), Knockout::Neutral, true),
-        ("an object in the disabled mask of a member", Arc::new(disabled), Knockout::Neutral, true),
         ("a member of a group", Arc::new(group(5, vec![clear.clone()])), Knockout::Neutral, true),
         ("a member of a knockout group", clear.clone(), Knockout::On, false),
         ("a member of a compound shape", Arc::new(shape), Knockout::Neutral, false),

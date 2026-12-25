@@ -34,12 +34,100 @@ impl Inks {
         let n = pixels(width, height)?;
         (data.len() as u64 == n * 4).then_some(Self { width, height, data })
     }
+
+    /// [`ImageBlob::cmyk_tiff_with_icc_at`] of these inks, without a second copy of them in memory.
+    pub fn into_cmyk_tiff(self, icc: Option<&[u8]>, ppi: Option<(f64, f64)>) -> Option<ImageBlob> {
+        let icc = icc.filter(|icc| icc_color_space(icc) == Some(*b"CMYK"));
+        let tiff = write_cmyk_tiff(self.width, self.height, Samples::Eight(self.data), ppi, icc)?.ok()?;
+        Some(ImageBlob::new("image/tiff", tiff))
+    }
 }
 
 /// `width` × `height` when it is a CMYK image's size: not empty, at most [`MAX_CMYK_PIXELS`].
 fn pixels(width: u32, height: u32) -> Option<u64> {
     let n = width as u64 * height as u64;
     (n > 0 && n <= MAX_CMYK_PIXELS).then_some(n)
+}
+
+/// There isn't enough memory for the pixels of an image.
+#[derive(Clone, Copy, Debug, PartialEq, thiserror::Error)]
+#[error("{}", TooLarge::MESSAGE)]
+pub struct TooLarge;
+
+impl TooLarge {
+    /// The error's text, for the readers whose errors are text.
+    pub const MESSAGE: &'static str = "the image is too large to read";
+}
+
+#[cfg(any(test, feature = "image-room"))]
+thread_local! {
+    static IMAGE_ROOM: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// What `f` gives when [`reserved`] and [`zeroed`] have no memory for more than `bytes` bytes at a
+/// time on this thread, for tests (the `image-room` feature, dev-dependencies only).
+#[cfg(any(test, feature = "image-room"))]
+#[doc(hidden)]
+pub fn with_image_room<T>(bytes: usize, f: impl FnOnce() -> T) -> T {
+    let before = IMAGE_ROOM.replace(bytes);
+    let out = f();
+    IMAGE_ROOM.set(before);
+    out
+}
+
+/// An empty buffer with room for `len` samples of an image, or [`TooLarge`] when there isn't
+/// enough memory, where `Vec::with_capacity` would end the app.
+pub fn reserved<T>(len: usize) -> Result<Vec<T>, TooLarge> {
+    #[cfg(any(test, feature = "image-room"))]
+    test_room::<T>(len)?;
+    let mut samples = Vec::new();
+    samples.try_reserve_exact(len).map_err(|_| TooLarge)?;
+    Ok(samples)
+}
+
+/// `len` samples of 0, or [`TooLarge`] when there isn't enough memory. The system gives the memory
+/// zeroed, so a damaged file that declares a large size uses only what its data fills.
+pub fn zeroed<T: bytemuck::Zeroable>(len: usize) -> Result<Vec<T>, TooLarge> {
+    #[cfg(any(test, feature = "image-room"))]
+    test_room::<T>(len)?;
+    bytemuck::try_zeroed_vec(len).map_err(|()| TooLarge)
+}
+
+/// The refusal [`with_image_room`] asks for.
+#[cfg(any(test, feature = "image-room"))]
+fn test_room<T>(len: usize) -> Result<(), TooLarge> {
+    if len.saturating_mul(size_of::<T>()) > IMAGE_ROOM.get() { Err(TooLarge) } else { Ok(()) }
+}
+
+/// A copy of `samples`, or [`TooLarge`] when there isn't enough memory.
+pub fn copied<T: Copy>(samples: &[T]) -> Result<Vec<T>, TooLarge> {
+    let mut copy = reserved(samples.len())?;
+    copy.extend_from_slice(samples);
+    Ok(copy)
+}
+
+/// 16-bit `samples` at 8 bits each, rounded to the nearest.
+fn eight_bit(samples: &[u16]) -> Result<Vec<u8>, TooLarge> {
+    let mut out = reserved(samples.len())?;
+    out.extend(samples.iter().map(|&s| u8::try_from((u32::from(s) + 128) / 257).unwrap_or(u8::MAX)));
+    Ok(out)
+}
+
+/// Is there memory for the inks of an image of `size` (width, height), `sample_bytes` bytes each?
+/// Asked before a decoder that doesn't say when it has none. A size that isn't read as inks
+/// ([`MAX_CMYK_PIXELS`], [`crate::MAX_RASTER_ALLOC`]) passes: the decoder refuses it itself.
+fn room_for_inks((width, height): (u32, u32), sample_bytes: u64) -> Result<(), TooLarge> {
+    let bytes = pixels(width, height).map(|n| n * 4 * sample_bytes).filter(|&bytes| bytes <= crate::MAX_RASTER_ALLOC);
+    match bytes {
+        Some(bytes) => reserved::<u8>(usize::try_from(bytes).map_err(|_| TooLarge)?).map(drop),
+        None => Ok(()),
+    }
+}
+
+/// Did the codec stop because the system had no memory for a buffer? It reports that as a limit, as
+/// it does a side or a strip past its own limits, which other readers can take.
+fn refused_memory(e: &craft_image_codecs::CodecError) -> bool {
+    matches!(e, craft_image_codecs::CodecError::LimitExceeded(why) if why.starts_with("cannot allocate"))
 }
 
 /// The number of colour components of JPEG `bytes` (its frame header); `None` when they aren't a
@@ -539,19 +627,22 @@ fn planar<R: std::io::Read + std::io::Seek>(d: &mut tiff::decoder::Decoder<R>) -
     d.find_tag_unsigned::<u16>(tiff::tags::Tag::PlanarConfiguration).ok().flatten().is_some_and(|p| p != 1)
 }
 
-/// The samples of the `n` pixels of the TIFF `d` reads, `per` to a pixel (the number its color
-/// type has), pixel by pixel and 8 bits each (16-bit samples rounded to the nearest), whether the
-/// file stores each pixel's samples together or one plane per channel. `None` when they don't decode to
-/// that many samples, which includes images whose planes together need more than the decoder's
-/// limit (256 MiB of samples), and, before any decoding, files with more than
-/// [`MAX_EXTRA_SAMPLES_PIXEL`] samples a pixel, files whose samples aren't unsigned integers (a
+/// The samples of the `n` pixels of the 8-bit gray image the TIFF `d` reads. `None` when they don't
+/// decode to that many samples, which includes images that need more than the decoder's limit (256
+/// MiB of samples), and, before any decoding, files whose samples aren't unsigned integers (a
 /// SampleFormat other than 1) and ones whose samples with the row the decoder reads each strip or
 /// tile into ([`row_buffer`]) take more than [`crate::MAX_RASTER_ALLOC`].
-pub(crate) fn read_samples(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>, n: usize, per: usize) -> Option<Vec<u8>> {
-    Some(match read_samples_at_depth(d, n, per)? {
-        Samples::Eight(v) => v,
-        Samples::Sixteen(v) => v.iter().map(|&s| u8::try_from((u32::from(s) + 128) / 257).unwrap_or(u8::MAX)).collect(),
-    })
+pub(crate) fn gray_samples(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>, n: usize) -> Option<Vec<u8>> {
+    let row = row_buffer(d)?;
+    if u64::try_from(n).ok()?.checked_add(row)? > crate::MAX_RASTER_ALLOC {
+        return None;
+    }
+    let mut buf = tiff::decoder::DecodingResult::U8(Vec::new());
+    d.read_image_to_buffer(&mut buf).ok()?;
+    match buf {
+        tiff::decoder::DecodingResult::U8(v) if v.len() == n => Some(v),
+        _ => None,
+    }
 }
 
 /// Samples of an image, pixel by pixel, at the depth its file stores them.
@@ -577,13 +668,25 @@ enum SampleSlice<'a> {
     Sixteen(&'a [u16]),
 }
 
-/// [`read_samples`], keeping 16-bit samples at 16 bits.
-fn read_samples_at_depth<R: std::io::Read + std::io::Seek>(d: &mut tiff::decoder::Decoder<R>, n: usize, per: usize) -> Option<Samples> {
+/// The samples of the `n` pixels of the TIFF `d` reads, `per` to a pixel (the number its color
+/// type has), pixel by pixel, at the 8 or 16 bits the file has, whether it stores each pixel's
+/// samples together or one plane per channel. `None` when they don't decode to that many samples,
+/// and, before any decoding, for samples of more than the decoder's limit (256 MiB), files with
+/// more than [`MAX_EXTRA_SAMPLES_PIXEL`] samples a pixel, files whose samples aren't unsigned
+/// integers (a SampleFormat other than 1) and ones whose samples with the row the decoder reads each
+/// strip or tile into ([`row_buffer`]) take more than [`crate::MAX_RASTER_ALLOC`]. An error when
+/// there isn't enough memory for them.
+fn read_samples_at_depth<R: std::io::Read + std::io::Seek>(
+    d: &mut tiff::decoder::Decoder<R>,
+    n: usize,
+    per: usize,
+) -> Option<Result<Samples, TooLarge>> {
     // Checked from the tags, before anything is decoded.
     let row = row_buffer(d)?;
     let bytes = u64::from(d.colortype().ok()?.bit_depth().div_ceil(8));
     let need = u64::try_from(n).ok()?.checked_mul(u64::try_from(per).ok()?)?.checked_mul(bytes)?;
-    if need.checked_add(row)? > crate::MAX_RASTER_ALLOC {
+    let decoded = u64::try_from(tiff::decoder::Limits::default().decoding_buffer_size).ok()?;
+    if need > decoded || need.checked_add(row)? > crate::MAX_RASTER_ALLOC {
         return None;
     }
     decode_samples(d, n, per)
@@ -591,37 +694,57 @@ fn read_samples_at_depth<R: std::io::Read + std::io::Seek>(d: &mut tiff::decoder
 
 /// [`read_samples_at_depth`] without its checks, for a decoder that [`with_output_room`] made. Its tags
 /// can't be read once its limits are set: the decoder holds a tag's values to its decoding limit.
-fn decode_samples<R: std::io::Read + std::io::Seek>(d: &mut tiff::decoder::Decoder<R>, n: usize, per: usize) -> Option<Samples> {
-    let mut buf = tiff::decoder::DecodingResult::U8(Vec::new());
-    let layout = d.read_image_to_buffer(&mut buf).ok()?;
+fn decode_samples<R: std::io::Read + std::io::Seek>(d: &mut tiff::decoder::Decoder<R>, n: usize, per: usize) -> Option<Result<Samples, TooLarge>> {
+    use tiff::decoder::{DecodingResult, DecodingSampleType};
+    let layout = d.image_buffer_layout().ok()?;
+    let len = n.checked_mul(per)?;
+    let sample_bytes = match layout.sample_type? {
+        DecodingSampleType::U8 => 1,
+        DecodingSampleType::U16 => 2,
+        _ => return None,
+    };
+    if Some(layout.complete_len) != len.checked_mul(sample_bytes) {
+        return None;
+    }
+    // The decoder reads into this buffer: one it makes itself ends the app without the memory.
+    let buf = if sample_bytes == 1 { zeroed(len).map(DecodingResult::U8) } else { zeroed(len).map(DecodingResult::U16) };
+    let mut buf = match buf {
+        Ok(buf) => buf,
+        Err(e) => return Some(Err(e)),
+    };
+    d.read_image_bytes(buf.as_buffer(0).as_bytes_mut()).ok()?;
     match buf {
-        tiff::decoder::DecodingResult::U8(v) => chunky(v, layout.planes, n, per).map(Samples::Eight),
-        tiff::decoder::DecodingResult::U16(v) => chunky(v, layout.planes, n, per).map(Samples::Sixteen),
+        DecodingResult::U8(v) => chunky(v, layout.planes, n, per).map(|v| v.map(Samples::Eight)),
+        DecodingResult::U16(v) => chunky(v, layout.planes, n, per).map(|v| v.map(Samples::Sixteen)),
         _ => None,
     }
 }
 
 /// `data`, the samples of `n` pixels, `per` to a pixel, stored in `planes` planes, as the samples
 /// pixel by pixel; `None` when it doesn't hold that many samples or a plane per sample. The copy
-/// of a planar file's samples is allocated once, at its length.
-fn chunky<T: Copy>(data: Vec<T>, planes: usize, n: usize, per: usize) -> Option<Vec<T>> {
+/// of a planar file's samples is allocated once, at its length; an error when there isn't enough
+/// memory for it.
+fn chunky<T: Copy>(data: Vec<T>, planes: usize, n: usize, per: usize) -> Option<Result<Vec<T>, TooLarge>> {
     if Some(data.len()) != n.checked_mul(per) {
         return None;
     }
     if planes <= 1 {
-        return Some(data);
+        return Some(Ok(data));
     }
     if planes != per {
         return None;
     }
+    let mut out = match reserved(data.len()) {
+        Ok(out) => out,
+        Err(e) => return Some(Err(e)),
+    };
     let planes: Vec<&[T]> = data.chunks_exact(n).collect();
-    let mut out = Vec::with_capacity(data.len());
     for i in 0..n {
         for p in &planes {
             out.push(*p.get(i)?);
         }
     }
-    Some(out)
+    Some(Ok(out))
 }
 
 /// The color space an ICC profile's header names (bytes 16 to 19, such as `RGB `, `GRAY` or
@@ -1028,17 +1151,22 @@ thread_local! {
 /// The samples of CMYK TIFF `bytes` (8 or 16 bits), their inks together or one plane per ink, with
 /// the TIFF's CMYK ICC profile; `None` for other images, CMYK ones with alpha, ones larger than
 /// [`MAX_CMYK_PIXELS`], truncated ones, and ones whose samples take more than
-/// [`crate::MAX_RASTER_ALLOC`].
-fn tiff_source(bytes: &[u8]) -> Option<CmykSource> {
+/// [`crate::MAX_RASTER_ALLOC`]. An error when there isn't enough memory for them.
+fn tiff_source(bytes: &[u8]) -> Option<Result<CmykSource, TooLarge>> {
     if !is_tiff(bytes) || oversized_tiff(bytes).is_some() || oversized_tiff_metadata(bytes) {
         return None;
     }
-    let photometric = tiff::decoder::Decoder::new(Cursor::new(bytes))
-        .ok()
-        .and_then(|mut header| header.find_tag_unsigned::<u16>(tiff::tags::Tag::PhotometricInterpretation).ok().flatten());
+    let mut header = tiff::decoder::Decoder::new(Cursor::new(bytes)).ok();
+    let photometric = header.as_mut().and_then(|header| header.find_tag_unsigned::<u16>(tiff::tags::Tag::PhotometricInterpretation).ok().flatten());
     // Keep the codec fallback for unfamiliar headers, but don't decompress known non-CMYK images.
     if photometric.is_some_and(|value| value != tiff::tags::PhotometricInterpretation::CMYK as u16) {
         return None;
+    }
+    if let Some(mut header) = header
+        && let (Ok(tiff::ColorType::CMYK(bits @ (8 | 16))), Ok(size)) = (header.colortype(), header.dimensions())
+        && let Err(e) = room_for_inks(size, u64::from(bits / 8))
+    {
+        return Some(Err(e));
     }
     let limits =
         craft_image_codecs::Limits { max_pixels: MAX_CMYK_PIXELS, max_alloc: crate::MAX_RASTER_ALLOC, ..craft_image_codecs::Limits::default() };
@@ -1046,7 +1174,11 @@ fn tiff_source(bytes: &[u8]) -> Option<CmykSource> {
     // Header and metadata readers use IFD0; keep samples on the same page.
     #[cfg(test)]
     CMYK_TIFF_PIXELS_STARTED.with(|count| count.set(count.get() + 1));
-    let mut img = craft_image_codecs::decode_tiff_page(bytes, 0, &opts).ok()?;
+    let mut img = match craft_image_codecs::decode_tiff_page(bytes, 0, &opts) {
+        Ok(img) => img,
+        Err(e) if refused_memory(&e) => return Some(Err(TooLarge)),
+        Err(_) => return None,
+    };
     if img.layout() != craft_image_codecs::ChannelLayout::Cmyk
         || img.warnings.iter().any(|w| matches!(w, craft_image_codecs::DecodeWarning::Truncated { .. }))
     {
@@ -1057,41 +1189,75 @@ fn tiff_source(bytes: &[u8]) -> Option<CmykSource> {
     let icc = cmyk_icc(img.icc.take()).filter(|p| p.len() <= MAX_TIFF_ICC as usize);
     let samples = match img.sample_type() {
         craft_image_codecs::SampleType::U8 => Samples::Eight(img.into_data()),
-        craft_image_codecs::SampleType::U16 => Samples::Sixteen(img.to_u16_samples()?),
+        craft_image_codecs::SampleType::U16 => {
+            let pairs = img.data().as_chunks::<2>().0;
+            match reserved(pairs.len()) {
+                Ok(mut samples) => {
+                    samples.extend(pairs.iter().map(|&pair| u16::from_ne_bytes(pair)));
+                    Samples::Sixteen(samples)
+                }
+                Err(e) => return Some(Err(e)),
+            }
+        }
         _ => return None,
     };
-    Some(CmykSource { width, height, samples, icc })
+    Some(Ok(CmykSource { width, height, samples, icc }))
 }
 
-/// The ink amounts of a four-component JPEG, 8 bits each, with its CMYK ICC profile.
-fn jpeg_source(bytes: &[u8]) -> Option<CmykSource> {
-    let Inks { width, height, data } = jpeg_inks(bytes)?;
-    Some(CmykSource { width, height, samples: Samples::Eight(data), icc: cmyk_icc(jpeg_icc(bytes)) })
+/// The ink amounts of a four-component JPEG, 8 bits each, with its CMYK ICC profile. An error when
+/// there isn't enough memory for them.
+fn jpeg_source(bytes: &[u8]) -> Option<Result<CmykSource, TooLarge>> {
+    Some(jpeg_inks(bytes)?.map(|Inks { width, height, data }| CmykSource {
+        width,
+        height,
+        samples: Samples::Eight(data),
+        icc: cmyk_icc(jpeg_icc(bytes)),
+    }))
 }
 
 /// A Deflate-compressed CMYK TIFF of `width` × `height` pixels of `samples` (inks together, 8 or 16
 /// bits as they are given), declaring the resolution `ppi` when both of its values are finite and
 /// above 0, and carrying `icc` as tag 34675 (ICCProfile, of type UNDEFINED); `None` when it can't be
-/// written.
-fn write_cmyk_tiff(width: u32, height: u32, samples: SampleSlice<'_>, ppi: Option<(f64, f64)>, icc: Option<&[u8]>) -> Option<Vec<u8>> {
-    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, TiffCompression, encode};
-    let mut img = match samples {
-        SampleSlice::Eight(data) => Image::from_u8(width, height, ChannelLayout::Cmyk, data.to_vec()).ok()?,
-        SampleSlice::Sixteen(data) => Image::from_u16(width, height, ChannelLayout::Cmyk, data).ok()?,
+/// written, and an error when there isn't enough memory for its samples.
+fn write_cmyk_tiff(width: u32, height: u32, samples: Samples, ppi: Option<(f64, f64)>, icc: Option<&[u8]>) -> Option<Result<Vec<u8>, TooLarge>> {
+    write_described_cmyk_tiff(width, height, samples, ppi, icc, None)
+}
+
+/// [`write_cmyk_tiff`], with the ImageDescription `description`.
+fn write_described_cmyk_tiff(
+    width: u32,
+    height: u32,
+    samples: Samples,
+    ppi: Option<(f64, f64)>,
+    icc: Option<&[u8]>,
+    description: Option<&str>,
+) -> Option<Result<Vec<u8>, TooLarge>> {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, TiffCompression, encode};
+    let (depth, data) = match samples {
+        Samples::Eight(data) => (SampleType::U8, data),
+        Samples::Sixteen(samples) => match reserved(samples.len().checked_mul(2)?) {
+            Ok(mut data) => {
+                data.extend(samples.iter().flat_map(|s| s.to_ne_bytes()));
+                (SampleType::U16, data)
+            }
+            Err(e) => return Some(Err(e)),
+        },
     };
+    let mut img = Image::from_raw(width, height, ChannelLayout::Cmyk, depth, data).ok()?;
     img.icc = icc.map(<[u8]>::to_vec);
     let dpi = ppi
         .filter(|(x, y)| [x, y].iter().all(|v| v.is_finite() && **v > 0.0))
         .map(|(x, y)| (x as f32, y as f32))
         .filter(|(x, y)| *x > 0.0 && *y > 0.0);
     img.meta.dpi = dpi;
+    img.meta.text.extend(description.map(|text| ("Description".into(), text.into())));
     let opts = EncodeOptions {
         tiff_compression: TiffCompression::Deflate,
         embed_icc: icc.is_some(),
-        embed_metadata: dpi.is_some(),
+        embed_metadata: dpi.is_some() || description.is_some(),
         ..EncodeOptions::default()
     };
-    encode(&img, Format::Tiff, &opts).ok()
+    encode(&img, Format::Tiff, &opts).ok().map(Ok)
 }
 
 impl ImageBlob {
@@ -1103,8 +1269,7 @@ impl ImageBlob {
     /// [`ImageBlob::cmyk_tiff`], declaring the resolution `ppi` (horizontal, vertical pixels per
     /// inch) when it is given and both are finite and above 0.
     pub fn cmyk_tiff_at(inks: &Inks, ppi: Option<(f64, f64)>) -> Option<Self> {
-        let tiff = write_cmyk_tiff(inks.width, inks.height, SampleSlice::Eight(&inks.data), ppi, None)?;
-        Some(Self::new("image/tiff", tiff))
+        inks.clone().into_cmyk_tiff(None, ppi)
     }
 
     /// [`ImageBlob::cmyk_tiff`], carrying `icc` as tag 34675 (ICCProfile) when it is a profile of
@@ -1116,9 +1281,7 @@ impl ImageBlob {
     /// [`ImageBlob::cmyk_tiff_with_icc`], declaring the resolution `ppi` as
     /// [`ImageBlob::cmyk_tiff_at`] does.
     pub fn cmyk_tiff_with_icc_at(inks: &Inks, icc: Option<&[u8]>, ppi: Option<(f64, f64)>) -> Option<Self> {
-        let icc = icc.filter(|icc| icc_color_space(icc) == Some(*b"CMYK"));
-        let tiff = write_cmyk_tiff(inks.width, inks.height, SampleSlice::Eight(&inks.data), ppi, icc)?;
-        Some(Self::new("image/tiff", tiff))
+        inks.clone().into_cmyk_tiff(icc, ppi)
     }
 
     /// Does the image hold CMYK samples (a four-component JPEG or a CMYK TIFF)? Reads only its
@@ -1143,10 +1306,16 @@ impl ImageBlob {
     }
 
     /// The ink amounts of a CMYK image; `None` for other images, and ones that can't be decoded
-    /// or are larger than [`MAX_CMYK_PIXELS`].
+    /// or are larger than [`MAX_CMYK_PIXELS`] or than the free memory.
     pub fn cmyk(&self) -> Option<Inks> {
+        self.try_cmyk().ok().flatten()
+    }
+
+    /// [`Self::cmyk`], with an error for a CMYK image there isn't enough memory to read: for callers
+    /// that would otherwise read the image as RGB and store it without its inks.
+    pub fn try_cmyk(&self) -> Result<Option<Inks>, TooLarge> {
         let bytes = self.bytes.as_slice();
-        if bytes.starts_with(&[0xFF, 0xD8]) { jpeg_inks(bytes) } else { tiff_inks(bytes) }
+        if bytes.starts_with(&[0xFF, 0xD8]) { jpeg_inks(bytes).transpose() } else { tiff_inks(bytes) }
     }
 
     /// Whether a pixel of a CMYK image that isn't fully transparent has black ink, read at up to 16
@@ -1155,14 +1324,15 @@ impl ImageBlob {
     pub fn has_black(&self) -> Option<bool> {
         let bytes = self.bytes.as_slice();
         if has_cmyk_alpha(bytes) {
-            let image = read_extra_samples(bytes, 0, true)?;
+            let image = read_extra_samples(bytes, 0, true)?.ok()?;
             let n = usize::try_from(pixels(image.width, image.height)?).ok()?;
             return Some((0..n).any(|i| {
                 let (first, alpha) = image.pixel(i);
                 alpha > 0.0 && image.level(first, 3, alpha) > 0.0
             }));
         }
-        let source = if bytes.starts_with(&[0xFF, 0xD8]) { jpeg_source(bytes) } else { tiff_source(bytes).or_else(|| legacy_tiff_samples(bytes)) }?;
+        let source =
+            if bytes.starts_with(&[0xFF, 0xD8]) { jpeg_source(bytes) } else { tiff_source(bytes).or_else(|| legacy_tiff_samples(bytes)) }?.ok()?;
         Some(match source.samples {
             Samples::Eight(v) => v.as_chunks::<4>().0.iter().any(|px| px[3] > 0),
             Samples::Sixteen(v) => v.as_chunks::<4>().0.iter().any(|px| px[3] > 0),
@@ -1174,9 +1344,15 @@ impl ImageBlob {
     /// other images, and for a profile that isn't one of CMYK colors. Reads only the file's
     /// headers and tags.
     pub fn cmyk_icc_profile(&self) -> Option<Vec<u8>> {
+        cmyk_icc(self.icc_of_cmyk_image())
+    }
+
+    /// The ICC profile a CMYK image carries, as [`Self::cmyk_icc_profile`] reads it, also one that
+    /// isn't of CMYK colors.
+    pub fn icc_of_cmyk_image(&self) -> Option<Vec<u8>> {
         let bytes = self.bytes.as_slice();
         if jpeg_components(bytes) == Some(4) {
-            return cmyk_icc(jpeg_icc(bytes));
+            return jpeg_icc(bytes);
         }
         let mut d = tiff_decoder(bytes)?;
         match d.colortype() {
@@ -1189,7 +1365,7 @@ impl ImageBlob {
             }
             _ => return None,
         }
-        cmyk_icc(tiff_icc(&mut d))
+        tiff_icc(&mut d)
     }
 
     /// The ink amounts around pixel (`x`, `y`) of a CMYK image, in the pixel space of an image
@@ -1235,7 +1411,7 @@ impl ImageBlob {
         let bytes = self.bytes.as_slice();
         let normalized = |inks: [f64; 4], alpha: f64| (inks.map(|ink| (ink / 65_535.0) as f32), (alpha / 65_535.0) as f32);
         if has_cmyk_alpha(bytes) {
-            let image = read_extra_samples(bytes, 0, true).ok_or("could not decode CMYK alpha samples")?;
+            let image = read_extra_samples(bytes, 0, true).and_then(Result::ok).ok_or("could not decode CMYK alpha samples")?;
             return Ok(crate::pixels::grid_average(
                 image.width,
                 image.height,
@@ -1253,7 +1429,8 @@ impl ImageBlob {
             return Ok(None);
         }
         let (width, height, samples) = if self.is_cmyk16() {
-            let source = tiff_source(bytes).or_else(|| legacy_tiff_samples(bytes)).ok_or("could not decode CMYK samples")?;
+            let source = tiff_source(bytes).or_else(|| legacy_tiff_samples(bytes));
+            let source = source.and_then(Result::ok).ok_or("could not decode CMYK samples")?;
             (source.width, source.height, source.samples)
         } else {
             let inks = self.cmyk().ok_or("could not decode CMYK samples")?;
@@ -1322,30 +1499,49 @@ fn sample_inks(inks: &Inks, x: f64, y: f64, size: u32) -> Option<[u8; 4]> {
 }
 
 /// The ink amounts of a four-component JPEG (its samples inverted back; YCCK converted to CMYK
-/// first, as JPEG readers do).
-fn jpeg_inks(bytes: &[u8]) -> Option<Inks> {
+/// first, as JPEG readers do). An error when there isn't enough memory for them.
+fn jpeg_inks(bytes: &[u8]) -> Option<Result<Inks, TooLarge>> {
+    jpeg_inks_from(bytes, craft_image_codecs::jpeg_inks::decode_jpeg_inks)
+}
+
+/// [`jpeg_inks`], with the samples `decode` reads. A decoder can need more memory than the inks take:
+/// a progressive JPEG's coefficients are held beside them.
+fn jpeg_inks_from(
+    bytes: &[u8],
+    decode: impl FnOnce(&[u8], &craft_image_codecs::Limits) -> Result<craft_image_codecs::Image, craft_image_codecs::CodecError>,
+) -> Option<Result<Inks, TooLarge>> {
+    if jpeg_components(bytes) == Some(4)
+        && let Some(size) = craft_image_codecs::jpeg_inks::jpeg_dimensions(bytes)
+        && let Err(e) = room_for_inks(size, 1)
+    {
+        return Some(Err(e));
+    }
     let limits =
         craft_image_codecs::Limits { max_pixels: MAX_CMYK_PIXELS, max_alloc: crate::MAX_RASTER_ALLOC, ..craft_image_codecs::Limits::default() };
-    let image = craft_image_codecs::jpeg_inks::decode_jpeg_inks(bytes, &limits).ok()?;
+    let image = match decode(bytes, &limits) {
+        Ok(image) => image,
+        Err(e) if refused_memory(&e) => return Some(Err(TooLarge)),
+        Err(_) => return None,
+    };
     let (w, h) = image.dimensions();
-    Inks::new(w, h, image.into_data())
+    Inks::new(w, h, image.into_data()).map(Ok)
 }
 
 /// The ink amounts of a CMYK TIFF (16-bit samples to 8 bits), its inks stored together or one plane
 /// per ink. `None` for other images, ones larger than [`MAX_CMYK_PIXELS`], and the files
-/// [`read_samples`] refuses: more than [`MAX_EXTRA_SAMPLES_PIXEL`] samples a pixel, samples that
-/// aren't unsigned integers, or samples that with the decoder's row take more than
-/// [`crate::MAX_RASTER_ALLOC`].
-fn tiff_inks(bytes: &[u8]) -> Option<Inks> {
-    let source = tiff_source(bytes).or_else(|| legacy_tiff_samples(bytes))?;
+/// [`read_samples_at_depth`] refuses: more than [`MAX_EXTRA_SAMPLES_PIXEL`] samples a pixel, samples
+/// that aren't unsigned integers, or samples that with the decoder's row take more than
+/// [`crate::MAX_RASTER_ALLOC`]. An error when there isn't enough memory for them.
+fn tiff_inks(bytes: &[u8]) -> Result<Option<Inks>, TooLarge> {
+    let Some(source) = tiff_source(bytes).or_else(|| legacy_tiff_samples(bytes)).transpose()? else { return Ok(None) };
     let data = match source.samples {
         Samples::Eight(v) => v,
-        Samples::Sixteen(v) => v.into_iter().map(|s| u8::try_from((u32::from(s) + 128) / 257).unwrap_or(u8::MAX)).collect(),
+        Samples::Sixteen(v) => eight_bit(&v)?,
     };
-    Inks::new(source.width, source.height, data)
+    Ok(Inks::new(source.width, source.height, data))
 }
 
-fn legacy_tiff_samples(bytes: &[u8]) -> Option<CmykSource> {
+fn legacy_tiff_samples(bytes: &[u8]) -> Option<Result<CmykSource, TooLarge>> {
     // A CMYK TIFF whose alpha follows another extra sample (e.g. ExtraSamples [0, 1]) is given
     // ColorType::CMYK by the `tiff` crate, so ImageBlob::is_cmyk() is true and its inks are kept.
     let (kind, mut d) = tiff(bytes)?;
@@ -1355,7 +1551,7 @@ fn legacy_tiff_samples(bytes: &[u8]) -> Option<CmykSource> {
     }
     let n = usize::try_from(pixels(w, h)?).ok()?;
     let samples = read_samples_at_depth(&mut d, n, 4)?;
-    Some(CmykSource { width: w, height: h, samples, icc: None })
+    Some(samples.map(|samples| CmykSource { width: w, height: h, samples, icc: None }))
 }
 
 /// CMYK TIFF `bytes` that no orientation turns ([`turned_cmyk`] stores the others) as Open and
@@ -1363,36 +1559,84 @@ fn legacy_tiff_samples(bytes: &[u8]) -> Option<CmykSource> {
 /// doesn't read, their inks together in a CMYK TIFF with the resolution `ppi`, at the 8 or 16 bits
 /// the file has, carrying the file's CMYK ICC profile. `None` for other images, for CMYK TIFFs
 /// with an extra sample named as alpha and for ones whose inks [`ImageBlob::cmyk`] doesn't read.
-pub fn stored_cmyk_tiff(bytes: &[u8], ppi: Option<(f64, f64)>) -> Option<Vec<u8>> {
-    let source = tiff_source(bytes)?;
-    let (_, mut d) = tiff(bytes)?;
+/// An error when there isn't enough memory for the inks or the stored bytes.
+pub fn stored_cmyk_tiff(bytes: &[u8], ppi: Option<(f64, f64)>) -> Result<Option<Vec<u8>>, TooLarge> {
+    let Some(source) = tiff_source(bytes).transpose()? else { return Ok(None) };
+    let Some((_, mut d)) = tiff(bytes) else { return Ok(None) };
     if !planar(&mut d) {
-        return Some(bytes.to_vec());
+        // Decoded only to check that they read: their memory is free for the copy.
+        drop(source);
+        return copied(bytes).map(Some);
     }
-    write_cmyk_tiff(source.width, source.height, source.samples.as_slice(), ppi, source.icc.as_deref())
+    write_cmyk_tiff(source.width, source.height, source.samples, ppi, source.icc.as_deref()).transpose()
 }
+
+/// The bytes of a turned CMYK TIFF with its width and height ([`turned_cmyk`]).
+pub type TurnedTiff = (Vec<u8>, (u32, u32));
 
 /// CMYK JPEG or TIFF `bytes` that `orientation` turns or flips, as Open and Place store them: their
 /// inks turned and written again as a CMYK TIFF with the resolution `ppi` of the turned pixels,
 /// with the turned width and height. A TIFF keeps its 8 or 16 bits, a JPEG has 8, and both keep
 /// their CMYK ICC profile (a JPEG's put together from all its APP2 segments). `None` for other
 /// images, for CMYK TIFFs with an extra sample named as alpha and for CMYK images whose inks
-/// [`ImageBlob::cmyk`] doesn't read.
-pub fn turned_cmyk(bytes: &[u8], orientation: image::metadata::Orientation, ppi: Option<(f64, f64)>) -> Option<(Vec<u8>, (u32, u32))> {
-    let CmykSource { width, height, samples, icc } = if bytes.starts_with(&[0xFF, 0xD8]) { jpeg_source(bytes) } else { tiff_source(bytes) }?;
+/// [`ImageBlob::cmyk`] doesn't read. An error when there isn't enough memory to read, turn or write
+/// the inks.
+pub fn turned_cmyk(bytes: &[u8], orientation: image::metadata::Orientation, ppi: Option<(f64, f64)>) -> Result<Option<TurnedTiff>, TooLarge> {
+    let source = if bytes.starts_with(&[0xFF, 0xD8]) { jpeg_source(bytes) } else { tiff_source(bytes) };
+    let Some(CmykSource { width, height, samples, icc }) = source.transpose()? else { return Ok(None) };
     // Four inks to a pixel, turned as four channels of the same depth are.
-    let mut px = match samples {
-        Samples::Eight(v) => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(width, height, v)?),
-        Samples::Sixteen(v) => image::DynamicImage::ImageRgba16(image::ImageBuffer::from_raw(width, height, v)?),
+    let px = match samples {
+        Samples::Eight(v) => image::RgbaImage::from_raw(width, height, v).map(image::DynamicImage::ImageRgba8),
+        Samples::Sixteen(v) => image::ImageBuffer::from_raw(width, height, v).map(image::DynamicImage::ImageRgba16),
     };
+    let Some(mut px) = px else { return Ok(None) };
+    if orientation.to_exif() >= 5 {
+        // A quarter turn writes the pixels to a second buffer; the others turn them in place.
+        reserved::<u8>(px.as_bytes().len())?;
+    }
     px.apply_orientation(orientation);
     let size = (px.width(), px.height());
     let samples = match px {
         image::DynamicImage::ImageRgba16(v) => Samples::Sixteen(v.into_raw()),
         other => Samples::Eight(other.into_rgba8().into_raw()),
     };
-    let tiff = write_cmyk_tiff(size.0, size.1, samples.as_slice(), ppi, icc.as_deref())?;
-    Some((tiff, size))
+    let tiff = write_cmyk_tiff(size.0, size.1, samples, ppi, icc.as_deref()).transpose()?;
+    Ok(tiff.map(|tiff| (tiff, size)))
+}
+
+/// CMYK JPEG or TIFF `bytes` written again as a CMYK TIFF without an ICC profile, each pixel's ink
+/// amounts (0..1) as `map` gives them, with the resolution `ppi` and the ImageDescription
+/// `description`. A TIFF keeps its 8 or 16 bits, a JPEG has 8. `None` when `map` gives `None`, for
+/// other images, for CMYK TIFFs with an extra sample named as alpha and for CMYK images whose inks
+/// [`ImageBlob::cmyk`] doesn't read or that there isn't enough memory for.
+pub fn untagged_cmyk_tiff(
+    bytes: &[u8],
+    ppi: Option<(f64, f64)>,
+    description: Option<&str>,
+    mut map: impl FnMut([f32; 4]) -> Option<[f32; 4]>,
+) -> Option<Vec<u8>> {
+    let source = if bytes.starts_with(&[0xFF, 0xD8]) {
+        jpeg_source(bytes)?
+    } else if has_cmyk_alpha(bytes) {
+        return None;
+    } else {
+        tiff_source(bytes).or_else(|| legacy_tiff_samples(bytes))?
+    };
+    let mut source = source.ok()?;
+    // `as` limits an ink amount to the samples' range.
+    match &mut source.samples {
+        Samples::Eight(v) => {
+            for px in v.as_chunks_mut::<4>().0 {
+                *px = map(px.map(|v| f32::from(v) / 255.0))?.map(|v| (v * 255.0).round() as u8);
+            }
+        }
+        Samples::Sixteen(v) => {
+            for px in v.as_chunks_mut::<4>().0 {
+                *px = map(px.map(|v| f32::from(v) / 65_535.0))?.map(|v| (v * 65_535.0).round() as u16);
+            }
+        }
+    }
+    write_described_cmyk_tiff(source.width, source.height, source.samples, ppi, None, description)?.ok()
 }
 
 /// A TIFF whose pixels have samples after their colour, which the image decoder doesn't read at
@@ -1411,20 +1655,31 @@ pub fn turned_cmyk(bytes: &[u8], orientation: image::metadata::Orientation, ppi:
 /// than [`MAX_EXTRA_SAMPLES_PIXEL`], ones whose samples aren't unsigned integers (a SampleFormat
 /// other than 1) and ones whose samples, with the copy a planar file needs, the row the decoder
 /// reads each strip or tile into and the RGBA pixels, take more than [`crate::MAX_RASTER_ALLOC`];
-/// those are refused from the file's tags, before any decoding.
-pub fn extra_samples_tiff_rgba(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3]) -> Option<image::RgbaImage> {
-    let (w, h, rgba, _) = extra_samples_tiff_pixels(bytes, rgb, false)?;
-    image::RgbaImage::from_raw(w, h, rgba)
+/// those are refused from the file's tags, before any decoding. An error when there isn't enough
+/// memory for the samples or the pixels.
+pub fn extra_samples_tiff_rgba(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3]) -> Result<Option<image::RgbaImage>, TooLarge> {
+    let pixels = extra_samples_tiff_pixels(bytes, rgb, false).transpose()?;
+    Ok(pixels.and_then(|(w, h, rgba, _)| image::RgbaImage::from_raw(w, h, rgba)))
+}
+
+/// [`extra_samples_tiff_rgba`] with CMYK converted through the CMYK profile the TIFF embeds, or
+/// the active color settings when it has no usable one ([`crate::source_icc::cmyk_source`]). The
+/// profile is read only for a TIFF with CMYK pixels to convert.
+pub fn extra_samples_tiff_srgb(bytes: &[u8]) -> Result<Option<image::RgbaImage>, TooLarge> {
+    let cms = std::cell::LazyCell::new(|| crate::source_icc::cmyk_source(tiff_icc_profile(bytes).as_deref()));
+    extra_samples_tiff_rgba(bytes, |c| cms.cmyk_to_srgb(c, false))
 }
 
 /// CMYK TIFF extra samples decoded as straight 8-bit inks and a separate alpha plane.
 /// Uses the same alpha selection, unpremultiplication and allocation limits as the RGBA reader.
-/// Returns `Ok(None)` for images without CMYK alpha and an error when named alpha cannot be read.
+/// Returns `Ok(None)` for images without CMYK alpha and an error when named alpha cannot be read,
+/// [`TooLarge::MESSAGE`] when that is for want of memory.
 pub fn extra_samples_tiff_inks(bytes: &[u8]) -> Result<Option<(Inks, Vec<u8>)>, &'static str> {
     if !has_cmyk_alpha(bytes) {
         return Ok(None);
     }
-    let (w, h, inks, alpha) = extra_samples_tiff_pixels(bytes, |_| [0.0; 3], true).ok_or("could not decode CMYK alpha samples")?;
+    let pixels = extra_samples_tiff_pixels(bytes, |_| [0.0; 3], true).ok_or("could not decode CMYK alpha samples")?;
+    let (w, h, inks, alpha) = pixels.map_err(|_| TooLarge::MESSAGE)?;
     Ok(Some((Inks::new(w, h, inks).ok_or("invalid CMYK alpha dimensions")?, alpha)))
 }
 
@@ -1472,7 +1727,7 @@ impl TiffExtraSamples {
     }
 }
 
-fn read_extra_samples(bytes: &[u8], output: u64, strict_alpha: bool) -> Option<TiffExtraSamples> {
+fn read_extra_samples(bytes: &[u8], output: u64, strict_alpha: bool) -> Option<Result<TiffExtraSamples, TooLarge>> {
     use tiff::tags::Tag;
     let mut d = tiff_decoder(bytes)?;
     // The decoder gives no color type to a CMYK file that has six or more samples besides the
@@ -1503,20 +1758,29 @@ fn read_extra_samples(bytes: &[u8], output: u64, strict_alpha: bool) -> Option<T
     } else {
         (decode_samples(&mut with_output_room(d, bytes.len(), n, given, kind?.bit_depth(), output)?, n, given)?, given)
     };
+    let data = match data {
+        Ok(data) => data,
+        Err(e) => return Some(Err(e)),
+    };
     // (the alpha's sample in a pixel, is it associated?), when the pixel has that sample.
     let alpha = alpha.map(|(i, associated)| (colour + i, associated));
     if strict_alpha && alpha.is_some_and(|(at, _)| at >= samples) {
         return None;
     }
     let alpha = alpha.filter(|(at, _)| *at < samples);
-    Some(TiffExtraSamples { width: w, height: h, data, samples, white_is_zero: photometric == Some(0), color: colour, alpha })
+    Some(Ok(TiffExtraSamples { width: w, height: h, data, samples, white_is_zero: photometric == Some(0), color: colour, alpha }))
 }
 
-fn extra_samples_tiff_pixels(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3], keep_inks: bool) -> Option<ExtraPixels> {
-    let image = read_extra_samples(bytes, if keep_inks { 5 } else { 4 }, keep_inks)?;
+fn extra_samples_tiff_pixels(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3], keep_inks: bool) -> Option<Result<ExtraPixels, TooLarge>> {
+    let image = match read_extra_samples(bytes, if keep_inks { 5 } else { 4 }, keep_inks)? {
+        Ok(image) => image,
+        Err(e) => return Some(Err(e)),
+    };
     let n = usize::try_from(pixels(image.width, image.height)?).ok()?;
-    let mut out = Vec::with_capacity(n.checked_mul(4)?);
-    let mut alphas = Vec::with_capacity(if keep_inks { n } else { 0 });
+    let (mut out, mut alphas) = match (reserved(n.checked_mul(4)?), reserved(if keep_inks { n } else { 0 })) {
+        (Ok(out), Ok(alphas)) => (out, alphas),
+        (Err(e), _) | (_, Err(e)) => return Some(Err(e)),
+    };
     for i in 0..n {
         let (first, alpha) = image.pixel(i);
         let opacity = (alpha * 255.0).round() as u8;
@@ -1534,13 +1798,13 @@ fn extra_samples_tiff_pixels(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3], k
         out.extend([r, g, b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
         out.push(opacity);
     }
-    Some((image.width, image.height, out, alphas))
+    Some(Ok((image.width, image.height, out, alphas)))
 }
 
 /// Why a TIFF compressed with CCITT Group 3 wasn't read ([`group3_tiff_rgba`]).
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum Group3Error {
-    /// Its pixels would take more than [`crate::MAX_RASTER_ALLOC`] as RGBA.
+    /// Its pixels would take more than [`crate::MAX_RASTER_ALLOC`] as RGBA, or than the free memory.
     #[error("an image of {w} × {h} pixels is too large to draw")]
     TooLarge { w: u32, h: u32 },
     /// A strip or tile ends before its last row or can't be decoded (it holds a code the decoder
@@ -1570,8 +1834,9 @@ fn damage(kind: craft_stream_codecs::CcittErrorKind) -> &'static str {
 /// runs are 1 bits, as libtiff writes them, and PhotometricInterpretation 0 shows 0 bits as white
 /// and 1 shows them as black. FillOrder 2 (each byte's lowest bit first) is read too. Together, the
 /// strips and tiles are read from at most as many bytes as the file has. `None` for other images;
-/// an error when the pixels would take more than [`crate::MAX_RASTER_ALLOC`] as RGBA, a tile is
-/// larger than that allowance, or a strip or tile can't be decoded or ends before its last row.
+/// an error when the pixels would take more than [`crate::MAX_RASTER_ALLOC`] or than the free
+/// memory as RGBA, a tile is larger than that allowance, or a strip or tile can't be decoded or
+/// ends before its last row.
 pub fn group3_tiff_rgba(bytes: &[u8]) -> Option<Result<image::RgbaImage, Group3Error>> {
     use craft_stream_codecs::{CcittErrorKind as DecodeError, CcittParams, decode_ccitt_raw};
     use tiff::tags::Tag;
@@ -1616,7 +1881,9 @@ pub fn group3_tiff_rgba(bytes: &[u8]) -> Option<Result<image::RgbaImage, Group3E
     if chunks > offsets.len().min(counts.len()) as u64 {
         return damaged(DecodeError::UnexpectedEof);
     }
-    let mut gray = vec![zero; usize::try_from(u64::from(w) * u64::from(h)).ok()?];
+    let n = usize::try_from(u64::from(w) * u64::from(h)).ok()?;
+    let Ok(mut gray) = reserved(n) else { return Some(Err(Group3Error::TooLarge { w, h })) };
+    gray.resize(n, zero);
     let mut budget = bytes.len();
     for (i, (&offset, &count)) in (0..chunks).zip(offsets.iter().zip(&counts)) {
         let (x0, y0) = (u32::try_from(i % u64::from(across)).ok()? * cw, u32::try_from(i / u64::from(across)).ok()? * ch);
@@ -1652,8 +1919,9 @@ pub fn group3_tiff_rgba(bytes: &[u8]) -> Option<Result<image::RgbaImage, Group3E
         }
         put_rows(&mut gray, (w, h), (x0, y0), cw, &out.data, zero);
     }
-    let gray = image::GrayImage::from_raw(w, h, gray)?;
-    Some(Ok(image::DynamicImage::ImageLuma8(gray).to_rgba8()))
+    let Ok(mut rgba) = reserved(n.checked_mul(4)?) else { return Some(Err(Group3Error::TooLarge { w, h })) };
+    rgba.extend(gray.iter().flat_map(|&v| [v, v, v, u8::MAX]));
+    image::RgbaImage::from_raw(w, h, rgba).map(Ok)
 }
 
 /// The decoded rows `packed` of a strip or tile of a Group 3 TIFF ([`group3_tiff_rgba`]), `columns`
@@ -1681,6 +1949,135 @@ fn put_rows(out: &mut [u8], size: (u32, u32), (x0, y0): (u32, u32), columns: u32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`super::extra_samples_tiff_rgba`] with the memory it needs.
+    fn extra_samples_tiff_rgba(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3]) -> Option<image::RgbaImage> {
+        super::extra_samples_tiff_rgba(bytes, rgb).expect("the memory for its samples")
+    }
+
+    /// [`super::stored_cmyk_tiff`] with the memory it needs.
+    fn stored_cmyk_tiff(bytes: &[u8], ppi: Option<(f64, f64)>) -> Option<Vec<u8>> {
+        super::stored_cmyk_tiff(bytes, ppi).expect("the memory for its inks")
+    }
+
+    /// [`super::tiff_source`] with the memory it needs.
+    fn tiff_source(bytes: &[u8]) -> Option<CmykSource> {
+        super::tiff_source(bytes).transpose().expect("the memory for its inks")
+    }
+
+    /// A CMYK TIFF of three pixels in one row that stores one plane per ink.
+    fn planar_inks() -> Vec<u8> {
+        let entries = [
+            (256, 4, vec![3]),
+            (257, 4, vec![1]),
+            (258, 3, vec![8; 4]),
+            (259, 3, vec![1]),
+            (262, 3, vec![5]),
+            (273, 4, vec![8, 11, 14, 17]),
+            (277, 3, vec![4]),
+            (278, 4, vec![1]),
+            (279, 4, vec![3; 4]),
+            (284, 3, vec![2]),
+        ];
+        tiff_file(false, &entries, &[255, 0, 12, 0, 255, 34, 7, 0, 56, 0, 0, 78])
+    }
+
+    /// A CMYK image is an error with one byte less than the memory for its samples or for the bytes
+    /// stored for it, so no caller goes on to read it as RGB. With that memory it reads.
+    #[test]
+    fn a_cmyk_image_without_the_memory_for_its_inks_is_an_error() {
+        use image::metadata::Orientation::Rotate90;
+        // 12 bytes of ink each; the chunky file is longer than that, and is stored as it is.
+        let planar = planar_inks();
+        let chunky = stored_cmyk_tiff(&planar, None).expect("written with its inks together");
+        let inks = tiff_inks(&chunky).unwrap().map(|inks| inks.data);
+        assert_eq!(inks, Some(vec![255, 0, 7, 0, 0, 255, 0, 0, 12, 34, 56, 78]));
+        assert!(chunky.len() > 12);
+        for (what, file) in [("planar", &planar), ("chunky", &chunky)] {
+            assert_eq!(with_image_room(11, || super::stored_cmyk_tiff(file, None)), Err(TooLarge), "{what}: its samples");
+            assert_eq!(with_image_room(11, || super::turned_cmyk(file, Rotate90, None)), Err(TooLarge), "{what}: turned");
+            assert_eq!(with_image_room(12, || super::turned_cmyk(file, Rotate90, None)).unwrap().unwrap().1, (1, 3), "{what}: turned");
+        }
+        assert_eq!(with_image_room(12, || super::stored_cmyk_tiff(&planar, None)), Ok(Some(chunky.clone())), "planar");
+        assert_eq!(with_image_room(chunky.len() - 1, || super::stored_cmyk_tiff(&chunky, None)), Err(TooLarge), "chunky: its bytes");
+        assert_eq!(with_image_room(chunky.len(), || super::stored_cmyk_tiff(&chunky, None)), Ok(Some(chunky.clone())), "chunky");
+        // A CMYK JPEG, whose size its frame header gives.
+        let mut jpg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpg, 100).encode(&[10; 16 * 8 * 4], 16, 8, jpeg_encoder::ColorType::Cmyk).unwrap();
+        assert_eq!(with_image_room(16 * 8 * 4 - 1, || super::turned_cmyk(&jpg, Rotate90, None)), Err(TooLarge), "JPEG");
+        assert_eq!(with_image_room(16 * 8 * 4, || super::turned_cmyk(&jpg, Rotate90, None)).unwrap().unwrap().1, (8, 16), "JPEG");
+        let blob = ImageBlob::new("image/jpeg", jpg);
+        assert_eq!(with_image_room(16 * 8 * 4 - 1, || blob.try_cmyk()), Err(TooLarge), "a stored JPEG");
+        assert_eq!(with_image_room(16 * 8 * 4 - 1, || blob.cmyk()), None, "a stored image reads without its inks");
+        assert!(blob.cmyk().is_some());
+    }
+
+    /// Recoloring a CMYK image without the memory for its inks leaves it alone: read as RGB, it
+    /// would come back without them.
+    #[test]
+    fn a_cmyk_image_without_the_memory_for_its_inks_is_not_recolored_as_rgb() {
+        use vectorcraft_color::Color;
+        let inks = Inks::new(2, 1, vec![255, 0, 0, 0, 0, 255, 0, 0]).unwrap();
+        let blob = ImageBlob::cmyk_tiff(&inks).unwrap();
+        let black = |_: Color| Color::cmyk(0.0, 0.0, 0.0, 1.0);
+        assert!(with_image_room(7, || blob.map_colors(false, black)).is_none());
+        let recolored = blob.map_colors(false, black).and_then(|blob| blob.cmyk());
+        assert_eq!(recolored.map(|inks| inks.data), Some(vec![0, 0, 0, 255, 0, 0, 0, 255]));
+    }
+
+    /// Only the codec's failed allocations count as an image too large for the memory: a file past
+    /// one of its own limits still goes to the other readers.
+    #[test]
+    fn a_codec_limit_is_not_a_failed_allocation() {
+        let limit = |why: &str| refused_memory(&craft_image_codecs::CodecError::LimitExceeded(why.into()));
+        assert!(limit("cannot allocate 12 bytes for the image"));
+        assert!(!limit("a 300000000 byte strip or tile"));
+        assert!(!refused_memory(&craft_image_codecs::CodecError::InvalidImage("cannot allocate".into())));
+    }
+
+    /// A CMYK JPEG whose inks fit but whose decoder is refused memory of its own is too large, not a
+    /// file without inks. One past the decoder's limits has no inks to give, as a damaged one.
+    #[test]
+    fn a_cmyk_jpeg_whose_decoder_is_refused_memory_is_an_error() {
+        use craft_image_codecs::CodecError::{InvalidImage, LimitExceeded};
+        let mut jpg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpg, 100).encode(&[10; 16 * 8 * 4], 16, 8, jpeg_encoder::ColorType::Cmyk).unwrap();
+        let read = |e| with_image_room(16 * 8 * 4, || jpeg_inks_from(&jpg, |_, _| Err(e)));
+        assert_eq!(read(LimitExceeded("cannot allocate 1024 elements for the image".into())), Some(Err(TooLarge)));
+        assert_eq!(read(LimitExceeded("1024 bytes exceed max_alloc 512".into())), None, "a limit");
+        assert_eq!(read(InvalidImage("JPEG inks: no size".into())), None, "damaged");
+        let inks = with_image_room(16 * 8 * 4, || jpeg_inks(&jpg)).unwrap().unwrap();
+        assert_eq!((inks.width, inks.height, inks.data.len()), (16, 8, 16 * 8 * 4));
+    }
+
+    /// 16-bit inks take twice the memory, as read and as written.
+    #[test]
+    fn sixteen_bit_inks_without_their_memory_are_an_error() {
+        let samples = Samples::Sixteen(vec![1000, 0, 65_535, 7]);
+        assert_eq!(with_image_room(7, || write_cmyk_tiff(1, 1, samples.clone(), None, None)), Some(Err(TooLarge)), "written");
+        let tiff = with_image_room(8, || write_cmyk_tiff(1, 1, samples.clone(), None, None)).unwrap().unwrap();
+        assert_eq!(with_image_room(7, || super::turned_cmyk(&tiff, image::metadata::Orientation::Rotate90, None)), Err(TooLarge), "read");
+        assert!(tiff_source(&tiff).is_some_and(|source| source.samples == samples), "read with its memory");
+        let blob = ImageBlob::new("image/tiff", tiff);
+        assert_eq!(with_image_room(7, || blob.cmyk()), None, "a stored image reads without its inks");
+        assert!(blob.cmyk().is_some());
+    }
+
+    /// A TIFF with alpha is an error with one byte less than the memory for its samples or its
+    /// RGBA pixels.
+    #[test]
+    fn a_tiff_with_alpha_without_the_memory_for_its_pixels_is_an_error() {
+        let read = |room: usize, file: &[u8]| with_image_room(room, || super::extra_samples_tiff_rgba(file, |_| [0.0; 3]));
+        let refused = Err(TooLarge);
+        // Three pixels of six samples: the samples take more than the RGBA pixels.
+        let cmyk = extras_tiff::<Cmyk6x8>(&[0, 2], &[255, 0, 0, 0, 9, 128].repeat(3));
+        assert_eq!(read(17, &cmyk), refused, "its samples");
+        assert!(read(18, &cmyk).unwrap().is_some());
+        // Two pixels of gray and alpha: the RGBA pixels take more than the samples.
+        let gray = extras_tiff::<GrayExtra8>(&[2], &[10, 255, 20, 128]);
+        assert_eq!(read(7, &gray), refused, "its pixels");
+        assert!(read(8, &gray).unwrap().is_some());
+    }
 
     #[test]
     fn a_cmyk_tiff_with_alpha_reads_as_rgba() {
@@ -1923,6 +2320,16 @@ mod tests {
         let [[r0, g0, b0, a0], [r1, g1, b1, a1]] = img.as_raw().as_chunks::<4>().0 else { panic!("two recolored pixels") };
         assert_eq!([a0, a1], [&128, &255], "the original alpha survives recoloring");
         assert_eq!([r0, g0, b0], [r1, g1, b1], "both pixels have the new color");
+    }
+
+    /// A CMYK image with alpha is already CMYK, so a conversion to CMYK leaves it as it is.
+    #[test]
+    fn converting_an_alpha_cmyk_tiff_to_cmyk_leaves_it_as_it_is() {
+        use vectorcraft_color::cms;
+
+        let b = ImageBlob::new("image/tiff", extras_tiff::<Cmyk6x8>(&[2, 0], &[0, 255, 0, 0, 128, 11]));
+        assert!(!b.is_cmyk(), "the color type names the alpha");
+        assert!(b.convert_to_cmyk(false, |c| c.in_model(cms::Model::Cmyk)).is_ok_and(|new| new.is_none()));
     }
 
     fn assert_alpha_cmyk_recolor_uses_enabled_profile<C: tiff::encoder::colortype::ColorType>(
@@ -2186,7 +2593,7 @@ mod tests {
         let bytes = file.into_inner();
         let mut d = tiff::decoder::Decoder::new(Cursor::new(&bytes[..])).unwrap();
         assert_eq!(row_buffer(&mut d), Some(0), "unsigned: no extra row");
-        assert_eq!(read_samples_at_depth(&mut d, 2, 1), Some(Samples::Eight(vec![64, 128])));
+        assert_eq!(read_samples_at_depth(&mut d, 2, 1), Some(Ok(Samples::Eight(vec![64, 128]))));
     }
 
     /// The copy that puts a planar file's samples pixel by pixel is allocated at its length, so
@@ -2197,7 +2604,7 @@ mod tests {
         let (n, per) = (11u8, 3u8);
         let data: Vec<u8> = (0..n * per).collect();
         let len = data.len();
-        let out = chunky(data, usize::from(per), usize::from(n), usize::from(per)).unwrap();
+        let out = chunky(data, usize::from(per), usize::from(n), usize::from(per)).unwrap().unwrap();
         let pixel_by_pixel: Vec<u8> = (0..n).flat_map(|i| (0..per).map(move |p| p * n + i)).collect();
         assert_eq!(out, pixel_by_pixel);
         assert!(out.capacity() >= len && out.capacity() < len.next_power_of_two(), "capacity {} for {len} samples", out.capacity());
@@ -2704,6 +3111,39 @@ mod tests {
     }
 
     #[test]
+    fn an_untagged_cmyk_tiff_keeps_the_depth_resolution_and_description_of_mapped_inks() {
+        let swap = |[c, m, y, k]: [f32; 4]| Some([m, c, y, k]);
+        let icc = |tiff: &[u8]| ImageBlob::new("image/tiff", tiff.to_vec()).cmyk_icc_profile();
+        // A CMYK profile header is enough for a file to be tagged with it.
+        let mut profile = vec![0u8; 132];
+        profile[..4].copy_from_slice(&132u32.to_be_bytes());
+        profile[16..20].copy_from_slice(b"CMYK");
+        let ppi = Some((300.0, 150.0));
+        let write = |samples| write_cmyk_tiff(2, 1, samples, ppi, Some(&profile)).unwrap().unwrap();
+        let eight = write(Samples::Eight(vec![10, 20, 30, 40, 0, 255, 1, 2]));
+        let sixteen = write(Samples::Sixteen(vec![1000, 2001, 3, 4, 0, 65_535, 1, 2]));
+        let swapped = [Samples::Eight(vec![20, 10, 30, 40, 255, 0, 1, 2]), Samples::Sixteen(vec![2001, 1000, 3, 4, 65_535, 0, 1, 2])];
+        for (tiff, want) in [&eight, &sixteen].into_iter().zip(swapped) {
+            assert_eq!(icc(tiff).as_deref(), Some(&profile[..]));
+            let made = untagged_cmyk_tiff(tiff, ppi, Some("a note"), swap).unwrap();
+            assert_eq!(icc(&made), None);
+            assert_eq!(tiff_source(&made).unwrap().samples, want);
+            let (x, y) = crate::ppi::resolution(&made).unwrap();
+            assert!((x - 300.0).abs() < 0.1 && (y - 150.0).abs() < 0.1, "{x} × {y}");
+            let mut d = tiff_decoder(&made).unwrap();
+            assert_eq!(d.get_tag_ascii_string(tiff::tags::Tag::ImageDescription).unwrap(), "a note");
+            assert!(untagged_cmyk_tiff(tiff, ppi, None, |_| None).is_none(), "the map stops it");
+            assert!(with_image_room(7, || untagged_cmyk_tiff(tiff, ppi, None, swap)).is_none(), "without the memory for its inks");
+        }
+        assert!(untagged_cmyk_tiff(b"not an image", None, None, swap).is_none());
+        // An alpha after another extra sample would be lost with the four inks alone.
+        let pixel = [10, 20, 30, 40, 5, 128];
+        let alpha = tagged_extras_tiff::<Cmyk6x8>(&[0, 1], &pixel, Some(&profile));
+        assert!(ImageBlob::new("image/tiff", alpha.clone()).is_cmyk());
+        assert!(untagged_cmyk_tiff(&alpha, None, None, swap).is_none());
+    }
+
+    #[test]
     fn cmyk_samples_stay_with_the_first_tiff_directory() {
         use tiff::encoder::{TiffEncoder, colortype::CMYK8};
         use tiff::tags::Tag;
@@ -2930,7 +3370,7 @@ mod tests {
     fn mesh_grid_keeps_faint_16_bit_ink() {
         let cyan = [32u16, 32, 64, 64];
         let samples: Vec<_> = cyan.into_iter().flat_map(|c| [c, 0, 0, 0]).collect();
-        let tiff = write_cmyk_tiff(4, 1, SampleSlice::Sixteen(&samples), None, None).unwrap();
+        let tiff = write_cmyk_tiff(4, 1, Samples::Sixteen(samples.clone()), None, None).unwrap().unwrap();
         let blob = ImageBlob::new("image/tiff", tiff);
         let grid = blob.grid_cmyk_samples(1, 2).unwrap().unwrap();
         assert_eq!(grid[1], ([48.0 / 65_535.0, 0.0, 0.0, 0.0], 1.0));

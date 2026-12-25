@@ -24,7 +24,8 @@
 //!   corner), painted `N n F f S s B b` (lower case closes first); guides `(N) *` before and after
 //!   the path (§6); fill rule `XR`; overprint `O`/`R`; stroke `w J j M d`.
 //! - Colours (§5.4): `g`/`G` (grey), `k`/`K` (CMYK), `Xa`/`XA` (`r g b`), `x`/`X` (a spot colour
-//!   at a tint). Gradient fills (§3.5.3): the path, `Bb`, a radial's highlight `x y angle fraction
+//!   at a tint), `Xx`/`XX` (one that an RGB document writes in RGB, `r g b (name) tint 1`).
+//!   Gradient fills (§3.5.3): the path, `Bb`, a radial's highlight `x y angle fraction
 //!   Bh` (`0 0 0 0 Bh` at the center, §3.5.5, §3.5.6), `1 (name) x y angle length 1 0 0 1 0 0 Bg`,
 //!   `f` (or `F`), and `0 BB`, or `2 BB` (`1 BB` open) to stroke it too.
 //! - Images (§8.1, §8.4): `%AI5_File:`, `%AI5_BeginRaster`,
@@ -79,8 +80,8 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape, SubPath, Vec2
 use vectorcraft_color::cms::Cms;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
-    AppearanceItem, AreaOptions, CharAlign, CharPosition, CharStyle, CompositeFont, Document, FillLayer, GlyphForm, ImageBlob, Justify, LeadingModel,
-    Node, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, StrokeLayer, TextKind, TextObject, TextRun,
+    AppearanceItem, AreaOptions, CharAlign, CharPosition, CharStyle, ColorMode, CompositeFont, Document, FillLayer, GlyphForm, ImageBlob, Justify,
+    LeadingModel, Node, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, StrokeLayer, TextKind, TextObject, TextRun,
 };
 use vectorcraft_effects::stroke;
 
@@ -130,7 +131,8 @@ const HUE_STOPS: &str = "gradients mixed around the hue wheel are written in pro
 const PERCEPTUAL_STOPS: &str = "Perceptual gradients are written in process colors, with the colors between their stops as stops of their own (at most 256; legacy .ai gradients mix their stops' colors directly)";
 /// Wedges a conic gradient is written as: one a degree.
 const CONIC_WEDGES: usize = 360;
-const STROKES: &str = "strokes a plain line can't draw (inside or outside the path, variable width, complex dash patterns, gradients, brushes, arrowheads) are written as filled outlines";
+const STROKES: &str = "strokes a plain line can't draw (inside or outside the path, variable width, complex dash patterns, gradients, brushes, arrowheads, characters of stretched or sheared type) are written as filled outlines";
+const TYPE_STROKES: &str = "strokes on the characters of stretched or sheared type that are too complex or too thin to outline are written as thick in every direction, and, where they still can't be outlined, as plain lines of one color, centered on the characters' edges and solid if their dash pattern is too complex";
 const IMAGE_ALPHA: &str = "transparent image pixels are written over white";
 const IMAGE_INK: &str = "colorized images other than black-and-white masks are written in RGB, without their spot color or overprint";
 const LIVE: &str = "symbols, blends, envelopes, meshes, repeats, placed documents, intertwines and distorted images are written as their art";
@@ -265,9 +267,14 @@ fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyA
     for (i, (name, _)) in w.spots.iter().enumerate() {
         let _ = writeln!(s, "{} {}", if i == 0 { "%%DocumentCustomColors:" } else { "%%+" }, latin_string(name));
     }
-    for (i, (name, cmyk)) in w.spots.iter().enumerate() {
+    for (i, (name, full)) in w.spots.iter().filter(|(_, full)| full.rgb.is_none()).enumerate() {
         s.push_str(if i == 0 { "%%CMYKCustomColor: " } else { "%%+ " });
-        ps::push_nums(&mut s, &cmyk.map(f64::from));
+        ps::push_nums(&mut s, &full.cmyk.map(f64::from));
+        let _ = writeln!(s, "{}", latin_string(name));
+    }
+    for (i, (name, rgb)) in w.spots.iter().filter_map(|(name, full)| Some((name, full.rgb?))).enumerate() {
+        s.push_str(if i == 0 { "%%RGBCustomColor: " } else { "%%+ " });
+        ps::push_nums(&mut s, &rgb.map(f64::from));
         let _ = writeln!(s, "{}", latin_string(name));
     }
     for (i, writer::Font { name, .. }) in w.fonts.iter().enumerate() {

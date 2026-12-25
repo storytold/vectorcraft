@@ -515,6 +515,8 @@ impl StackDialog for DxfImportDialog {
         }))
     }
 
+    super::batch::sets_all_or_none!(choices);
+
     /// The layout is kept as typed: a layout the file lacks is refused when OK imports, with the
     /// dialog still open.
     fn set_json_field(&mut self, ctx: &egui::Context, field: &str, value: Value) -> Result<(), String> {
@@ -724,9 +726,10 @@ fn show(
     let can_pick = !io::is_web(app) && file_asks::can(app, PickKind::Open);
     let dialog = DxfImportDialog::new(place.is_some(), file.clone(), info, choices, path.clone(), can_pick);
     let source = Source { place: place.map(|p| other_place_params(p, &["dxf"])), name: name.to_string(), path, file, converted };
-    // OK reads the references in the file access scope the previews read them in.
+    // OK reads the references in the file access scope the previews read them in, narrowed to that of the caller that
+    // gives it.
     let scope = dialog.scope.clone();
-    open_held(app, dialog, move |app, choices| scope.clone().run(|| confirm(app, &source, choices))).is_some()
+    open_held(app, dialog, move |app, choices| scope.clone().within_current().run(|| confirm(app, &source, choices))).is_some()
 }
 
 /// `file.place` with params `p` asks first (true) when they name a `.dxf`, `.dwg`, `.dws` or `.dwt`
@@ -1873,6 +1876,21 @@ mod tests {
         }
     }
 
+    /// OK given inside automation roots on a dialog the person opened reads no reference outside those roots.
+    #[test]
+    fn ok_reads_references_in_the_scope_of_the_caller_that_gives_it() {
+        let (host_path, moved, _gone) = missing_reference("scope-ok");
+        let allowed = std::path::Path::new(&host_path).parent().unwrap().join("allowed");
+        std::fs::create_dir_all(&allowed).unwrap();
+        let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&allowed], &[]).unwrap().unwrap();
+        let mut app = host::app();
+        let bytes = std::fs::read(&host_path).unwrap();
+        io::open_bytes(&mut app, &host_path, &bytes, Some(host_path.clone())).unwrap();
+        set(&app, "xrefPaths", json!({"Plan": moved}));
+        vectorcraft_engine::file_access::confine(Some(&roots), || host::confirm(&mut app, KIND)).unwrap();
+        assert!(app.session.active().unwrap().doc.symbols.is_empty(), "OK leaves out the reference outside the roots");
+    }
+
     #[test]
     fn a_request_confined_to_fewer_files_than_the_dialog_cannot_locate_references() {
         for threaded in [false, true] {
@@ -1907,6 +1925,24 @@ mod tests {
             host::confirm(&mut app, KIND).unwrap();
             assert!(app.session.active().unwrap().doc.symbols.is_empty(), "OK does not read it either");
         }
+    }
+
+    /// A refused batch keeps the located references, also for a request that may not locate them itself.
+    #[test]
+    fn a_refused_batch_from_a_narrower_request_keeps_located_references() {
+        let (host_path, moved, _gone) = missing_reference("refused-batch");
+        let mut app = host::app();
+        let bytes = std::fs::read(&host_path).unwrap();
+        io::open_bytes(&mut app, &host_path, &bytes, Some(host_path.clone())).unwrap();
+        host::set(&app, KIND, "xrefPaths", json!({"Plan": moved}));
+        let located = host::fields(&app, KIND)["xrefPaths"].clone();
+        assert!(located.get("Plan").is_some(), "{located}");
+        let allowed = std::path::Path::new(&host_path).with_file_name("moved");
+        let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&allowed], &[]).unwrap().unwrap();
+        vectorcraft_engine::file_access::confine(Some(&roots), || {
+            crate::dialogs::batch::refused_in::<DxfImportDialog>(&app, &[("xrefPaths", json!({})), ("fit", json!("yes"))]);
+        });
+        assert_eq!(host::fields(&app, KIND)["xrefPaths"], located);
     }
 
     #[test]

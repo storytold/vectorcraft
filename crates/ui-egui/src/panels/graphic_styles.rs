@@ -289,10 +289,17 @@ impl<'a> Paints<'a> {
         h.finish()
     }
 
+    /// Does `g` draw with a brush: a brushed stroke of its own, or one in the tile art of a pattern
+    /// it paints with?
+    fn draws_with_brush(self, g: &GraphicStyle) -> bool {
+        uses_brush(g) || !g.brushes_with_tiles(self.patterns).is_empty()
+    }
+
     /// Hash the stored brush list once for `styles`, which share it. `None` marks the default
-    /// brushes. 0 when none of `styles` strokes with a brush, since [`look_hash`] then reads no hash.
+    /// brushes. 0 when none of `styles` draws with a brush ([`Self::draws_with_brush`]), since
+    /// [`look_hash`] then reads no hash.
     fn brush_hash(self, styles: &[GraphicStyle]) -> u64 {
-        if !styles.iter().any(uses_brush) {
+        if !styles.iter().any(|g| self.draws_with_brush(g)) {
             return 0;
         }
         let mut h = DefaultHasher::new();
@@ -302,9 +309,10 @@ impl<'a> Paints<'a> {
 }
 
 /// Hash the appearance, transparency, referenced patterns, color mode, and active color settings
-/// and profiles of `g`. For a style with a brushed stroke, include the hash of the entire brush
-/// list that [`render`] makes available to pattern tiles and brush artwork. For a style that can
-/// mix two spot inks ([`may_mix_inks`]), include the hash of the document's inks.
+/// and profiles of `g`. For a style that draws with a brush ([`Paints::draws_with_brush`]), include
+/// the hash of the entire brush list that [`render`] makes available to pattern tiles and brush
+/// artwork. For a style that can mix two spot inks ([`may_mix_inks`]), include the hash of the
+/// document's inks.
 fn look_hash(paints: Paints, brush_hash: u64, ink_hash: u64, g: &GraphicStyle) -> u64 {
     let mut h = DefaultHasher::new();
     super::color_key().hash(&mut h);
@@ -316,7 +324,7 @@ fn look_hash(paints: Paints, brush_hash: u64, ink_hash: u64, g: &GraphicStyle) -
             serde_json::to_vec(p).unwrap_or_default().hash(&mut h);
         }
     }
-    if uses_brush(g) {
+    if paints.draws_with_brush(g) {
         brush_hash.hash(&mut h);
     }
     if may_mix_inks(g) {
@@ -360,7 +368,7 @@ fn render(paints: Paints, g: &GraphicStyle, look: ThumbLook, px: u32) -> Option<
     // In the document's color mode, so the style shows its colors as the document's art does.
     let mut doc = Document::new_with_mode(SIDE, SIDE, paints.mode);
     doc.patterns = paints.patterns.to_vec();
-    if uses_brush(g)
+    if paints.draws_with_brush(g)
         && let Some(b) = paints.brushes
     {
         doc.unknown.insert("brushes".into(), Value::Array(b.to_vec()));
@@ -1318,8 +1326,7 @@ pub(crate) fn open_library(app: &mut VectorcraftApp, p: &Value) -> Result<Value,
 
 /// `graphicStyle.loadLibrary` params, then open the library in its panel.
 pub(crate) fn load_library(app: &mut VectorcraftApp, params: Value) -> Result<Value, String> {
-    let r = app.run("graphicStyle.loadLibrary", params)?;
-    open_library(app, &json!({ "library": r["library"] }))
+    library_panel::load_and_open::<GraphicStyleLibraries>(app, params)
 }
 
 /// Other Library…: load the library (or document) at `path`, else one picked in an open dialog.
@@ -1601,6 +1608,31 @@ mod tests {
         let updated = shown_library(Arc::new(lib));
         assert_ne!(updated[0].look, original[0].look, "the brushed style tracks changes to other brushes");
         assert_eq!(updated[1].look, original[1].look, "the plain stroke keeps its thumbnail hash");
+    }
+
+    /// A style whose only brushed strokes are in its pattern's tile draws them with the library's
+    /// brushes, and its thumbnail is made again when those brushes change.
+    #[test]
+    fn a_library_thumbnail_draws_the_brushes_of_its_pattern_tiles() {
+        let app = app();
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        stroke.brush = Some("Nib".into());
+        let tile_art = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() };
+        let line = Node::path(NodeId(1), shapes::rectangle(craft_geom::Rect::new(2.0, 2.0, 18.0, 18.0)), tile_art);
+        let hatch = PatternDef { tile: craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0), ..PatternDef::new("Hatch", vec![Arc::new(line)]) };
+        let fill = Paint::Pattern { pattern: "Hatch".into(), xf: Default::default() };
+        let hatched = GraphicStyle::new("Hatched", Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(fill))], ..Default::default() });
+        let nib = |size: f64| json!({"name": "Nib", "type": "calligraphic", "angle": 30.0, "roundness": 20.0, "size": size});
+        let lib = StyleLibrary { styles: vec![hatched], patterns: vec![hatch], brushes: vec![nib(10.0)], ..Default::default() };
+        let wider = StyleLibrary { brushes: vec![nib(40.0)], ..lib.clone() };
+        let without = StyleLibrary { brushes: vec![], ..lib.clone() };
+
+        let look = ThumbLook::of(&app, Preview::Square);
+        let picture = |lib: &StyleLibrary| render(Paints::library(lib), &lib.styles[0], look, 40).unwrap().pixels;
+        assert!(picture(&lib) != picture(&without), "the tile strokes are drawn with the library's brush");
+        let looks = |lib: StyleLibrary| shown_library(Arc::new(lib))[0].look;
+        assert_ne!(looks(lib.clone()), looks(wider), "the thumbnail follows the brushes the tile uses");
+        assert_ne!(looks(lib), looks(without));
     }
 
     /// Is `c` the slash's red?

@@ -17,8 +17,10 @@
 ## Current workspace requirements (2026-12-22)
 
 The workspace manifest specifies Rust 1.100 and edition 2024.
-[`rust-toolchain.toml`](../rust-toolchain.toml) selects Rust 1.101.0
-with rustfmt, Clippy and the WebAssembly target.
+[`rust-toolchain.toml`](../rust-toolchain.toml) selects the stable
+channel with rustfmt, Clippy and the WebAssembly target. rustup does not update an
+installed stable by itself: run `rustup update stable` after a Rust release, so that
+your build and lints match the CI gate, which installs the newest stable in each run.
 [`Cargo.toml`](../Cargo.toml) declares egui and eframe 0.37 and the
 shared library and UI dependency revisions. The committed
 [`Cargo.lock`](../Cargo.lock) records the resolved dependency set.
@@ -210,7 +212,8 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
   `font-folder-tests` step of `cargo xtask ci` runs without `VECTORCRAFT_EMBED_FONTS`, in CI's
   `font-tests` job. The text library tests read the build's font folder, and the CLI test checks
   that a missing folder is reported in JSON and on stderr.
-- Web (wasm32) builds embed only BIZ UDPGothic Regular (+4.7 MB of `.wasm`), to stay well under
+- Web (wasm32) builds embed only BIZ UDPGothic Regular (+4.7 MB of `.wasm`) and a few characters of
+  Noto Sans CJK SC for the language names (see Localisation below), to stay well under
   static hosts' per-file limits (Cloudflare Pages: 25 MiB). Shippori Mincho, which this repo used to
   embed everywhere, was 8.7 MB, so the web build is still smaller than before.
 - Document text: the Japanese faces join the font database after the bundled fonts (Mincho first),
@@ -230,11 +233,11 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
   language's at once and the others the first time text needs them.
 - Document tab titles: desktop builds also embed the Noto Sans Condensed SemiBold row of the
   checkout's opt-in `fonts/latin-manifest.txt` (`Embed::tab_face` in `crates/text/build.rs`).
-  By default, standard-size document tab titles use this face, scaled to the x-height of the
+  By default, document tab titles use this face, scaled to the x-height of the
   semibold face. The document font list omits the condensed face. Without `CRAFT_FONTS_DIR`, on the web, or
   with a checkout that lacks the row (a build warning), these titles use the semibold face.
   Preferences › User Interface › Document Tabs › Regular-Width Tab Titles (`regularWidthTabTitles`, off by default)
-  draws standard-size tab titles in the semibold face instead. Builds without the condensed face hide the row.
+  draws document tab titles in the semibold face instead. Builds without the condensed face hide the row.
   `prefs.set` still stores the value without changing tab titles.
 - Tests that need Japanese or Georgian glyphs skip with a message when built without craft-fonts. The FreeBSD
   CI job and every release job (`release.yml`) check craft-fonts out at a pinned commit; release
@@ -293,7 +296,8 @@ Desktop builds load craft-fonts' Arabic families into the document font database
 Arabic first, the fallback for Arabic text; the others are picked by name).
 
 The web build doesn't embed them (wasm size). Instead `crates/text/web-fonts.txt` lists the faces
-it fetches from beside the wasm, `startup` (before the app starts) or `background` (after):
+it fetches from beside the wasm, `startup` (before the app starts), `background` (after) or `demand`
+(only when the interface's text needs the face's script):
 
 - `crates/text/build.rs` turns the list into `vectorcraft_text::WEB_FONTS` (URL
   `fonts/<sha16>/<file>` and the SRI hash, from the craft-fonts manifest).
@@ -399,10 +403,16 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   rows.
 - Not translated on purpose: names that are user data (layers, swatches, fonts, documents), the tab
   title's colour mode, command ids and parameter names inside messages. Not done yet: locale-aware number
-  and date formats, right-to-left layout. Chinese and Japanese UI text
-  is drawn with craft-fonts' BIZ UDPGothic when the build embeds it (see Fonts above), else with an installed
+  and date formats, right-to-left layout. Japanese UI text is drawn with craft-fonts' BIZ UDPGothic and
+  Chinese UI text with its Noto Sans CJK SC when the build has them (see Fonts above), else with an installed
   system font; the glyph test checks Latin and Cyrillic catalogs always and the CJK ones only with craft-fonts.
-  A Traditional Chinese UI font is still to be added to craft-fonts for the web build.
+  The web build compiles in BIZ UDPGothic Regular and fetches Noto Sans CJK SC (16.4 MB) for either Chinese
+  interface, or when interface text such as a layer name has a Han character that BIZ UDPGothic lacks.
+  Traditional Chinese then shows the mainland forms of its characters. The web does not offer Chinese without that face.
+  The language names in Preferences › User Interface and the Language menu do not fetch it, nor the 2 MB Korean face:
+  `crates/text/build.rs` cuts the characters of 简体中文 and 한국어 that BIZ UDPGothic lacks from Noto Sans CJK SC into a
+  face of a few kilobytes (`crates/text/build/language_names.rs`), and the web build compiles that face in. A language
+  whose name needs another large face takes its characters into `CHARS` there.
 
 ## Cursors
 
@@ -529,6 +539,10 @@ Most commands refuse a parameter that their params text does not list. The comma
 
 The rule reads the text the way the engine does, and the keys written in the `json!` of an `execute` or a `preview` that has to succeed: one followed by `unwrap()`, `expect(…)`, `?` or an `unwrap_or_else` that panics. When a function gives the error to its caller, with a `?`, with a `return` or as its value, also from a branch of an `if` or a `match`, the rule follows the calls to the one in the test. It follows an id and parameters through a function or a closure of the file, such as `run(&mut s, "paint.setStroke", json!({…}))`. It does not report a call that the test expects to be refused, a `replay`, a key that another command of the same function takes, parameters held in a local, or a command whose text leaves its keys open. It reads one file at a time: it reports a key in a function that gives the error to its caller with a `?` and that only other files call, even when a test there expects the refusal. Functions that call each other count as called by other files when nothing else in the file calls them. To give such a key on purpose, write `// test-lint: allow unlisted-param <reason>` on the line above it.
 
+`cargo xtask command-params`, a step of `cargo xtask ci`, checks the whole workspace, because an edit of a params text can break a test that the change does not touch. It fails on each hit of `unlisted-param`, and on each parameter that the code of a command reads and its text does not list. `Session::execute` refuses such a parameter, or for a command in `UNCHECKED` the text hides it. Only the `{…}` at the start of the text, and one that follows it after `or` or `|`, lists parameters: a key that the prose after it describes is refused too. The step reads a text with the engine's own code (`crates/engine/src/cmd/params/text.rs`).
+
+The step follows the second parameter of the function or closure that runs a command, `p`, into the engine's functions that take it as `p` or `&p`, and reports `p.get("key")`, `p.contains_key("key")` and `p["key"]`, also with the key in a constant or given to a function (`bool_or(p, "key", false)`). It does not report a read that a command which lists the key reaches too, or that other code can reach: a function that the engine also calls with a value of its own, or that it passes as a value. It does not follow a method (`self.apply(p)`), and it leaves out a read that code leaves to saved steps (`if s.replaying() { … }`, or after `if !s.replaying() { return … }`), because saved steps can hold keys that `execute` refuses.
+
 ### Waits and memory bounds
 
 The lint also fails on a hit of these three rules:
@@ -575,6 +589,12 @@ The rule does not report a check for any ink (`p[3] > 0`, `*p != Color32::WHITE`
 
 The rule does not report an object that has no fill either, because a symbol instance has its effects on such a row. It does not report a test that sets the stroke, replaces the entries or passes `&mut n` on, an `edit` of the same file that names a paint, assigns the entry or passes it on, or an `edit` of another file whose name says that it paints, such as `with_stroke`. When the missing stroke is the point of the test, write `// test-lint: allow unpainted-stroke <reason>` above the edit.
 
+### Bounds of paths that draw nothing
+
+`doc.walk(|n| if matches!(n.kind, NodeKind::Path { .. }) { boxes.extend(n.geometric_bounds()) })` takes a path without a fill and a stroke like any other. A test that compares the boxes passes when the art loses its paint, and fails when an unpainted path is added that changes nothing on the page. The lint also fails on a hit of `unpainted-bounds`, which reports a `walk` in test code whose closure keeps the bounds of the paths with `push`, `extend` or `union` and reads nothing else of an object than its kind and its bounds. Take only the paths that draw, `n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke()`, or assert in the closure that each path does. The appearance of a compound path paints its members, whose own appearance can be empty, so take the `NodeKind::Compound` there. When the test also has to notice a path without paint, keep whether each path draws next to its bounds.
+
+The rule does not report a closure that reads the appearance, the id or the name of the object, that reads a field of the path or passes the object or its path to a function, that takes other objects than paths too, that takes only clipping paths, that has a `match`, an `else`, a `return` or a `!`, or that only counts paths. When a path without paint is the point of the test, write `// test-lint: allow unpainted-bounds <reason>` above the `walk`.
+
 ### Objects a test looks up by id
 
 A new document counts ids from 2, and `Document::insert` does not raise the count to the id of the object it takes. `bake_document` and `bake` give the art they make the next ids, so `out.node(NodeId(900))` can be a piece of another object once there is enough art. The lint also fails on a hit of `written-id`, which reports two lookups:
@@ -617,7 +637,7 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   other tests would see, because `cargo test` runs a binary's tests as threads of one process (nextest
   runs each test in its own process). In `crates/engine/tests`: the Color Settings
   (`color_settings.rs`), the font database and Fonts folder (`removed_font.rs`, `font_folder.rs`,
-  `text_import_fuzz.rs`), installed plug-ins (`plugin_export.rs`, `plugin_fuzz.rs`), Trim Inner Stroke
+  `font_install.rs`, `text_import_fuzz.rs`), installed plug-ins (`plugin_export.rs`, `plugin_fuzz.rs`), Trim Inner Stroke
   Lobes on Tight Curves (`trim_inner_lobes.rs`, and the file of that name in `crates/effects/tests`), the working
   directory (`open_relative_path.rs`) and every command run with junk parameters
   (`command_sweep.rs`); the `system_fonts` tests of `vectorcraft-text` and `vectorcraft-pdf` too. The
@@ -719,9 +739,10 @@ Alignment buttons are physical (Align Left is left in either direction). New typ
 Hebrew grows to the left of a point type's anchor. Imported text keeps its own alignment, and SVG
 import pins the direction SVG implies (left to right unless `direction: rtl`).
 
-Vertical type keeps its logical order down the column. SVG export outlines text with right-to-left
-lines (with a warning) until it is written with `direction`/`unicode-bidi`; PDF and raster exports
-use the laid-out glyphs. No font is bundled for these scripts: the installed fonts' fallback
+Vertical type keeps its logical order down the column. SVG export writes bidirectional type
+as live text with `direction`/`unicode-bidi` where the bidi algorithm puts every line in the laid-out
+order, and as outlines (with a warning) otherwise and on a path; PDF and raster exports use the
+laid-out glyphs. No font is bundled for these scripts: the installed fonts' fallback
 covers them (the web build needs a font with that coverage).
 
 ## Verified PngSuite corpus
@@ -768,8 +789,7 @@ the switch; source artwork, source history and the internal clipboard are preser
 to the source tab resumes a move (Alt copies). Escape or release outside the canvas cancels.
 Changing the source revision or unexpectedly changing/closing the destination cancels a stale
 transfer; focus loss, touch cancellation and multitouch cancel too. Moving tabs under a stationary
-pointer does not activate further tabs until the pointer moves. The close icon does not activate a tab during a drag. Overflow-menu hover activation and
-dragging into a floating document window that is an OS window of its own remain outside this change.
+pointer does not activate further tabs until the pointer moves. The close icon does not activate a tab during a drag. Overflow-menu hover activation remains outside this change.
 
 Under Window › Arrange › Tile, a Selection move released over another document's pane copies the
 artwork into that document through `edit.dropSelection`, with no tab hover first. The pane becomes
@@ -793,12 +813,30 @@ current document floats copies it into the main window's document. A floating wi
 another view of the source document takes a move, and Alt copies. The release is taken at the start
 of the frame, before any canvas sees it, so a release in the first frame over a window still drops the
 artwork. A release on a window's title bar, rulers or scroll bars, or after Escape, changes neither
-document. A floating window that is an OS window of its own, the default on Windows, macOS and X11,
-does not take the artwork: its pointer positions are in that window's points, not the main window's.
+document.
+
+A floating window that is an OS window of its own, the default on Windows, macOS and X11, takes
+artwork dragged from the main window or from another document's OS window, and artwork dragged out
+of it lands in the main window's document or another OS window's. Only the window the button was
+pressed in receives the pointer, so its position is converted through the desktop place and pixel
+density of both windows. The rules are the ones above: another document gets a copy, another view of
+the same document gets a move or, with Alt, a copy, and the document that takes the artwork gains one
+undo step and becomes the current one, its window with the keyboard. The frontmost window under the
+pointer takes the artwork: a document, panel or tab in a window behind another one there takes
+nothing, and neither does a window that was minimized or closed during the drag. The source then
+keeps its artwork where it was, as it does after Escape or a release between the windows. The app
+takes the window that had the keyboard last for the frontmost one, so with a window manager that does
+not raise a clicked window, a window that looks to be in front can take nothing where it overlaps the
+source's. An OS window takes the artwork once it has drawn a frame with the pointer over it; a
+release before that changes nothing. Dragging between separate windows is VectorCraft's own behavior.
+Wayland tells an app neither where its windows are nor where the pointer is outside them, so
+documents float inside the main window there.
 Evidence: the `doc_windows` tests drive real pointer frames from the main window's canvas into a
 floating window (rotated and zoomed, and in the frame the pointer arrives), from a floating window
 into the main window's pane, into a floating view of the same document, and onto a title bar and
-after Escape, and check that no OS window's pane is noted.
+after Escape. `doc_windows/os_drag_tests.rs` does the same between OS windows, in both directions and
+from one to another, on displays of different density, by a rest on a tab of the main window,
+over a window that covers those tabs, and over a covered, minimized or closed window.
 The cited regressions assert the internal clipboard; they do not exercise the native
 system-clipboard adapter. Tab activation resets the Selection tool through
 `Session::set_active`; gesture regressions verify it is idle after switching, dropping

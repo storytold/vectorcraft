@@ -131,8 +131,9 @@ impl Kind {
     }
 }
 
-/// The document and the art selected in it, which the panel's selection follows.
-type SelectedArt = (u64, Vec<u64>);
+/// The document, its reverts ([`vectorcraft_engine::DocState::reverts`]) and the art selected in it, which the panel's
+/// selection follows.
+type SelectedArt = ((u64, u64), Vec<u64>);
 
 #[derive(Clone, Debug)]
 struct OpenGroup {
@@ -199,12 +200,14 @@ pub(crate) struct Model {
 
 impl Model {
     fn art(app: &VectorcraftApp) -> Option<SelectedArt> {
-        app.session.active().map(|st| (st.uid, st.selection.objects.iter().map(|id| id.0).collect()))
+        app.session.active().map(|st| ((st.uid, st.reverts), st.selection.objects.iter().map(|id| id.0).collect()))
     }
 
     fn same_art(app: &VectorcraftApp, last: &Option<SelectedArt>) -> bool {
         match (app.session.active(), last) {
-            (Some(st), Some((uid, ids))) => st.uid == *uid && st.selection.objects.iter().map(|id| id.0).eq(ids.iter().copied()),
+            (Some(st), Some((document, ids))) => {
+                (st.uid, st.reverts) == *document && st.selection.objects.iter().map(|id| id.0).eq(ids.iter().copied())
+            }
             (None, None) => true,
             _ => false,
         }
@@ -222,7 +225,8 @@ impl Model {
     }
 
     /// Whether the selection is still the one the panel showed last: neither another document nor other art has been
-    /// selected since, which [`Model::focus`] clears it for on the next pass.
+    /// selected since, and File › Revert has not replaced the document, which [`Model::focus`] clears it for on the next
+    /// pass.
     fn selection_is_current(&self, app: &VectorcraftApp) -> bool {
         self.seen.as_ref().is_none_or(|(last, _)| Self::same_art(app, last))
     }
@@ -267,23 +271,18 @@ impl Model {
         self.index.get(d)
     }
 
-    /// Selected `old` renamed to `new`, or dropped from the selection with `None`; the lead and the anchor follow.
-    fn rename(&mut self, old: &str, new: Option<&str>) {
-        let moved = |k: &SwatchKey| -> Option<SwatchKey> {
-            if name_of(k) != old {
-                return Some(k.clone());
-            }
-            let new = new?.to_string();
-            Some(match k {
-                SwatchKey::Group(_) => SwatchKey::Group(new),
-                SwatchKey::Swatch(_) => SwatchKey::Swatch(new),
-                _ => k.clone(),
-            })
-        };
+    /// The selected row `old` becomes `new`, or leaves the selection with `None`; the lead and the anchor follow.
+    fn replace(&mut self, old: &SwatchKey, new: Option<&SwatchKey>) {
         let s = &mut self.state.selection;
-        s.items = s.items.iter().filter_map(moved).collect();
-        s.lead = s.lead.as_ref().and_then(moved);
-        s.anchor = s.anchor.as_ref().and_then(moved);
+        match new {
+            Some(new) => s.items.iter_mut().filter(|k| *k == old).for_each(|k| k.clone_from(new)),
+            None => s.items.retain(|k| k != old),
+        }
+        for k in [&mut s.lead, &mut s.anchor] {
+            if k.as_ref() == Some(old) {
+                *k = new.cloned();
+            }
+        }
     }
 }
 
@@ -372,6 +371,16 @@ pub(crate) fn selected(app: &VectorcraftApp) -> Vec<String> {
     selected_in(app, &app.ui.swatches_panel, &index_of(app))
 }
 
+/// Selects the swatches `names` of the active document ([`Model::set_swatches`]), also when the last pass of the panel saw
+/// another document or other art, or the panel has not been shown.
+pub(crate) fn select_swatches(app: &mut VectorcraftApp, names: Vec<String>) {
+    let art = Model::art(app);
+    let model = &mut app.ui.swatches_panel;
+    let swatch = model.seen.take().and_then(|(_, swatch)| swatch);
+    model.seen = Some((art, swatch));
+    model.set_swatches(names);
+}
+
 /// The names of the active document ([`Model::index`]); an empty index without a document.
 pub(crate) fn index_of(app: &VectorcraftApp) -> Arc<SwatchIndex> {
     app.session.active().map_or_else(Default::default, |st| app.ui.swatches_panel.index(&st.doc))
@@ -384,6 +393,48 @@ fn selected_in(app: &VectorcraftApp, model: &Model, index: &SwatchIndex) -> Vec<
     let mut names = model.names();
     names.retain(|n| n == REGISTRATION || index.name_taken(&st.doc, n));
     names
+}
+
+/// Keeps [`vectorcraft_engine::DocState::selected_swatches`] current before a command or a script runs: the selected
+/// swatches and those of the selected color groups in the active document, and none in the others. A selection the
+/// next pass clears ([`Model::selection_is_current`]) counts as none. A script drops an open dialog's preview before it
+/// runs, so the groups' swatches are those of the document beneath the preview.
+pub(crate) fn remember_selection(app: &mut VectorcraftApp) {
+    let mut names = BTreeSet::new();
+    let model = &app.ui.swatches_panel;
+    if let Some(st) = app.session.active()
+        && !model.state.selection.items.is_empty()
+        && model.selection_is_current(app)
+    {
+        let mut groups = BTreeSet::new();
+        for key in &model.state.selection.items {
+            match key {
+                SwatchKey::Swatch(name) => {
+                    names.insert(name.clone());
+                }
+                SwatchKey::Group(name) => {
+                    groups.insert(name.as_str());
+                }
+                _ => {}
+            }
+        }
+        if !groups.is_empty() {
+            let doc = st.interaction.as_ref().map_or(&st.doc, |it| &it.doc);
+            names.extend(
+                doc.swatch_groups.iter().filter(|g| groups.contains(g.name.as_str())).flat_map(|g| g.swatches.iter().map(|w| w.name.clone())),
+            );
+        }
+    }
+    let active = app.session.active().map(|st| st.uid);
+    let stale: Vec<u64> = app.session.documents().iter().filter(|st| !st.selected_swatches.is_empty()).map(|st| st.uid).collect();
+    for uid in stale {
+        if let Some(st) = app.session.document_mut(uid) {
+            st.selected_swatches.clear();
+        }
+    }
+    if let Some(st) = active.and_then(|uid| app.session.document_mut(uid)) {
+        st.selected_swatches = names;
+    }
 }
 
 /// The names the panel highlights: `sel` plus the swatches of selected colour groups (clicking a folder selects the
@@ -537,7 +588,8 @@ fn active_swatch(app: &VectorcraftApp) -> Option<String> {
 pub(crate) fn swatch_of(d: &Document, paint: &Paint) -> Option<String> {
     match paint {
         Paint::Solid { swatch: Some(n), tint, .. } => {
-            let tint_swatch = d.swatches_iter().find(|w| w.tint_of() == Some((n.as_str(), *tint)));
+            // At 100% the color is the global swatch itself, whatever tint swatch also holds it.
+            let tint_swatch = (*tint < 1.0).then(|| d.swatches_iter().find(|w| w.tint_of() == Some((n.as_str(), *tint)))).flatten();
             Some(tint_swatch.map_or(n.clone(), |w| w.name.clone()))
         }
         // A process colour isn't linked: the swatch of that very colour.
@@ -1424,10 +1476,10 @@ pub(crate) fn sole_selected_group(app: &VectorcraftApp) -> Option<String> {
 
 /// Command `id` ran with `params` and replied `reply`: a color group that `swatch.renameGroup` or `swatch.editGroup`
 /// renamed stays selected in the panel under its new name, and Shift-click still extends the selection from it.
-/// Ungroup Color Group and Delete Swatch take the names they removed out of the selection, so a group that later takes
-/// such a name is not selected in its place. The steps of a `command.batch` are followed in order up to the first step
-/// that is not one of [`KEEPS_GROUPS`]: such a step may switch documents or replace a group, and the selection stays as
-/// it is from there.
+/// Ungroup Color Group and Delete Swatch take the groups they removed out of the selection, so a group that later takes
+/// such a name is not selected in its place ([`follow_swatch_edit`] follows the swatches). The steps of a
+/// `command.batch` are followed in order up to the first step that is not one of [`KEEPS_GROUPS`]: such a step may
+/// switch documents or replace a group, and the selection stays as it is from there.
 pub(crate) fn after_command(app: &mut VectorcraftApp, id: &str, params: &Value, reply: &Value) {
     match id {
         "swatch.renameGroup" | "swatch.editGroup" => {
@@ -1463,13 +1515,43 @@ pub(crate) fn after_command(app: &mut VectorcraftApp, id: &str, params: &Value, 
 
 fn group_changed(app: &mut VectorcraftApp, old: &str, new: Option<&str>) {
     let model = &mut app.ui.swatches_panel;
-    model.rename(old, new);
+    model.replace(&SwatchKey::Group(old.into()), new.map(|new| SwatchKey::Group(new.into())).as_ref());
     if let Some(st) = app.session.active() {
         let document = (st.uid, st.reverts);
         model.navigation.group_changed(document, &mut model.state.browser.filter, old, new);
         let popup = &mut app.ui.popup_views.swatches;
         popup.navigation.group_changed(document, &mut popup.browser.filter, old, new);
     }
+}
+
+/// The panel's selection after `edit` in the document `uid`, whichever command, script, Undo or Redo made it: a renamed
+/// swatch stays selected, and a removed one is not selected again when Undo brings it back or another swatch takes its
+/// name. The selection is that of the document the last pass saw, or before any pass the active one's.
+pub(crate) fn follow_swatch_edit(app: &mut VectorcraftApp, uid: u64, edit: &vectorcraft_engine::swatch_state::SwatchEdit) {
+    use vectorcraft_engine::swatch_state::SwatchEdit;
+    let model = &mut app.ui.swatches_panel;
+    let document = match &model.seen {
+        Some((art, _)) => art.as_ref().map(|((uid, _), _)| *uid),
+        None => app.session.active().map(|st| st.uid),
+    };
+    if document != Some(uid) {
+        return;
+    }
+    match edit {
+        SwatchEdit::Rename { from, to } => model.replace(&SwatchKey::Swatch(from.clone()), Some(&SwatchKey::Swatch(to.clone()))),
+        SwatchEdit::Presence { name, present: false, .. } => model.replace(&SwatchKey::Swatch(name.clone()), None),
+        SwatchEdit::Presence { .. } => {}
+    }
+}
+
+/// Clears the selected swatches after more swatch edits than the session keeps notices of: a rename among the lost ones
+/// may have left a selected name to another swatch. Selected color groups stay selected.
+pub(crate) fn forget_selected_swatches(app: &mut VectorcraftApp) {
+    let s = &mut app.ui.swatches_panel.state.selection;
+    let kept = |k: &SwatchKey| !matches!(k, SwatchKey::Swatch(_));
+    s.items.retain(kept);
+    s.lead = s.lead.take().filter(kept);
+    s.anchor = s.anchor.take().filter(kept);
 }
 
 /// The batch steps the panel's selection follows: they act on the active document only, and

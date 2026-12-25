@@ -4,6 +4,7 @@
 //! read back, and damaged files read without a panic. Placing them with their layers as objects
 //! (`file.place`'s `layers` and `hiddenLayers`), and `document.psdInfo`.
 
+use craft_psd::path::{PsdKnot, PsdSubpath, VectorMaskBlock};
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::{Node, NodeKind};
@@ -29,6 +30,10 @@ struct L {
     divider: Option<u32>,
     /// Rect, default color, flags and the mask's pixels.
     mask: Option<([i32; 4], u8, u8, Vec<u8>)>,
+    /// What the mask data holds after the flags.
+    mask_tail: Vec<u8>,
+    /// The pixels of channel −3, the user mask on its own.
+    user_mask: Option<Vec<u8>>,
     /// Extra tagged blocks.
     blocks: Vec<([u8; 4], Vec<u8>)>,
     /// Zipped channels: with prediction when `true`.
@@ -58,6 +63,8 @@ fn layer(name: &'static str, rect: [i32; 4], rgba: [u8; 4]) -> L {
         hidden: false,
         divider: None,
         mask: None,
+        mask_tail: vec![0, 0],
+        user_mask: None,
         blocks: vec![],
         zip: None,
         bare: false,
@@ -196,7 +203,14 @@ fn layer_info(layers: &[L], depth: u16, rle: bool, psb: bool) -> Vec<u8> {
             for v in [mt, ml, mb, mr] {
                 mask.extend(v.to_be_bytes());
             }
-            mask.extend([*default, *flags, 0, 0]);
+            mask.extend([*default, *flags]);
+            mask.extend(&l.mask_tail);
+            mask.resize(mask.len().next_multiple_of(4), 0);
+        }
+        if let Some(pixels) = &l.user_mask {
+            let mut d = vec![0, 0];
+            d.extend(pixels.iter().flat_map(|&p| sample_of(p, depth)));
+            channels.push((-3, d));
         }
         for v in l.rect {
             records.extend(v.to_be_bytes());
@@ -1050,7 +1064,7 @@ fn a_clipping_base_knockout_isnt_applied_when_its_clip_doesnt_fit() {
 fn a_knockout_group_that_comes_in_as_a_layer_counts_its_clipped_layers_once() {
     let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
     let empty = L { bare: true, ..layer("Empty", [0, 0, 2, 2], [0, 0, 0, 0]) };
-    // A fill whose shape is a vector mask, with a layer clipped to it: neither is drawn.
+    // A fill whose vector mask can't be read, with a layer clipped to it: neither is drawn.
     let mut soco = vec![0; 8];
     for (key, v) in [(b"Rd  doub", 255.0f64), (b"Grn doub", 0.0), (b"Bl  doub", 51.0)] {
         soco.extend(key);
@@ -1172,8 +1186,8 @@ fn what_doesnt_come_in_is_said() {
     let mut shape = layer("Shape", [1, 1, 3, 2], [255, 0, 51, 255]);
     shape.blocks.push((*b"SoCo", soco.clone()));
     shape.blocks.push((*b"vmsk", vec![0; 8]));
-    // One with its vector mask only, no pixels: not drawn, rather than its color over the canvas,
-    // and the layer clipped to it isn't either.
+    // One that stores no pixels and whose vector mask can't be read: not drawn, rather than its
+    // color over the canvas, and the layer clipped to it isn't either.
     let mut outline = layer("Outline", [0, 0, 0, 0], [0; 4]);
     outline.blocks.push((*b"SoCo", soco));
     outline.blocks.push((*b"vsms", vec![0; 8]));
@@ -1192,7 +1206,7 @@ fn what_doesnt_come_in_is_said() {
         "2 adjustment layers were not applied",
         "1 fill layer was not drawn",
         "the layer effects of 1 layer weren't drawn",
-        "the vector masks of 2 layers",
+        "the vector masks of 1 layer weren't applied",
         "the knockout of 1 layer wasn't applied",
         "1 layer clipped to a fill layer that wasn't drawn was left out",
     ] {
@@ -1885,7 +1899,7 @@ fn an_adjustment_layer_over_transparent_pixels_changes_what_is_below_the_group()
 /// a pass-through group still changes what is below the group, and a shallow knockout hidden that
 /// way merges nothing, so the adjustment layers below it stay kept. A layer's mask hides all of it
 /// when it hides each of its pixels that isn't fully transparent, and a group's when it hides each
-/// such pixel of the group's layers, whatever the mask's value elsewhere; a layer hidden that way
+/// such pixel of the group's visible layers, whatever the mask's value elsewhere; a layer hidden that way
 /// hides the layers clipped to it too. The layers in a pass-through group hidden that way don't
 /// count as drawing below an adjustment layer above the group.
 #[test]
@@ -1980,6 +1994,20 @@ fn an_adjustment_layer_over_layers_their_masks_hide_changes_what_is_below_the_gr
         group("Folder", b"pass"),
         dodge(),
     ];
+    // The same mask over a group whose only pixel outside it is of a hidden layer and one clipped to
+    // that: neither draws.
+    let hidden_in_group = [
+        under(),
+        group_end(),
+        group_end(),
+        half_photo(),
+        L { hidden: true, ..photo() },
+        L { clipped: true, ..layer("Red", [0, 0, 1, 2], [200, 0, 0, 255]) },
+        corner(group("Inner", b"norm")),
+        adjustment("Invert", b"nvrt", &[]),
+        group("Folder", b"pass"),
+        dodge(),
+    ];
     // A layer its mask hides, with a layer clipped to it.
     let clipped_base = [
         under(),
@@ -2001,6 +2029,7 @@ fn an_adjustment_layer_over_layers_their_masks_hide_changes_what_is_below_the_gr
         ("layer covered where it draws", &corner_layer[..], inverted),
         ("group covered where it draws", &corner_group[..], inverted),
         ("group drawn outside its mask", &drawn_group[..], [[10, 20, 30, 255], [155, 155, 155, 255]]),
+        ("hidden layer outside a group's mask", &hidden_in_group[..], inverted),
         ("clipped base", &clipped_base[..], inverted),
     ];
     let rows = |layers: &[L]| {
@@ -2010,6 +2039,146 @@ fn an_adjustment_layer_over_layers_their_masks_hide_changes_what_is_below_the_gr
     let got: Vec<_> = cases.iter().map(|(what, layers, _)| (*what, rows(layers))).collect();
     let want: Vec<_> = cases.iter().map(|(what, _, want)| (*what, want.to_vec())).collect();
     assert_eq!(got, want);
+}
+
+/// `layers` in `levels` groups, one inside the other, each with a layer mask that shows only column
+/// 1, below Invert in a pass-through group over an opaque layer. A layer in a mode VectorCraft lacks
+/// on top merges it all.
+fn in_masked_groups(levels: usize, layers: impl IntoIterator<Item = L>) -> Vec<L> {
+    let mut all = vec![layer("Under", [0, 0, 1, 3], [10, 20, 30, 255])];
+    all.extend(std::iter::repeat_n(group_end(), levels + 1));
+    all.extend(layers);
+    let masked = L { mask: Some(([0, 1, 1, 2], 0, 0, vec![255])), ..group("Masked", b"norm") };
+    all.extend(std::iter::repeat_n(masked, levels));
+    all.push(adjustment("Invert", b"nvrt", &[]));
+    all.push(group("Folder", b"pass"));
+    all.push(L { blend: b"lddg", ..layer("Dodge", [0, 0, 1, 3], [0, 0, 0, 255]) });
+    all
+}
+
+/// Finding out whether the masks of nested groups hide their layers decodes each layer's
+/// transparency once, not once for each group around it, and still finds the one pixel that shows.
+#[test]
+fn nested_masked_groups_decode_each_transparency_once() {
+    const LEVELS: usize = 5;
+    let photo = || layer("Photo", [0, 0, 1, 3], [100, 100, 100, 255]);
+    let holed = || L { alpha: Some(vec![255, 0, 255]), ..photo() };
+    let inside = [holed(), holed(), holed(), photo()];
+    let asked = inside.len();
+    psdlayers::LOOK_DECODES.set(0);
+    let (s, r) = open(&file(3, 1, &in_masked_groups(LEVELS, inside), 8, false, false), json!({}));
+    let decodes = psdlayers::LOOK_DECODES.get();
+    // The layers in the groups, and at most the two outside them.
+    assert!((asked..=asked + 2).contains(&decodes), "{decodes} decodes: {r}");
+    let under = [10, 20, 30, 255];
+    assert_eq!(row_of(&s, &s.doc().unwrap().doc.layers[0]), [under, [155, 155, 155, 255], under], "{r}");
+}
+
+/// What is decoded to find out whether a group's mask hides its layers has an allowance for the
+/// whole import. Past it nothing more is decoded for that, the layers are taken to draw, and a
+/// warning says so.
+#[test]
+fn decoding_to_find_what_a_group_mask_hides_is_limited() {
+    let photo = || layer("Photo", [0, 0, 1, 3], [100, 100, 100, 255]);
+    let holed = || L { alpha: Some(vec![255, 0, 255]), ..photo() };
+    let inside = [holed(), holed(), holed(), holed(), photo()];
+    let count = inside.len();
+    let f = file(3, 1, &in_masked_groups(1, inside), 8, false, false);
+    // Each transparency takes 3 bytes: 8 bytes are room for two at most.
+    for (allowance, decoded, warned) in [(u64::MAX, count..=count + 2, false), (8, 1..=2, true)] {
+        psdlayers::LOOK_DECODES.set(0);
+        psdlayers::LOOK_ALLOWANCE.set(allowance);
+        let imported = psdlayers::import(&f, false, 1 << 20, |c| [c[0], c[1], c[2]]);
+        psdlayers::LOOK_ALLOWANCE.set(u64::MAX);
+        let decodes = psdlayers::LOOK_DECODES.get();
+        assert!(decoded.contains(&decodes), "{allowance}: {decodes} decodes");
+        let (doc, warnings) = imported.unwrap().unwrap();
+        assert!(!doc.layers.is_empty(), "{allowance}");
+        assert_eq!(warnings.iter().any(|w| w == psdlayers::UNCHECKED_WARNING), warned, "{allowance}: {warnings:?}");
+    }
+}
+
+/// Whether a group's mask hides its layers is asked for the group and again for the adjustment
+/// layers kept below it: a mask whose data is cut short is read for that once, as an intact one is.
+#[test]
+fn a_damaged_group_mask_is_read_once_to_find_what_it_hides() {
+    let layers = in_masked_groups(1, [layer("Photo", [0, 0, 1, 3], [100, 100, 100, 255])]);
+    let cut_short = |l: &L| L { mask: l.mask.clone().map(|(rect, default, flags, _)| (rect, default, flags, vec![])), ..l.clone() };
+    for layers in [layers.clone(), layers.iter().map(cut_short).collect()] {
+        psdlayers::LOOK_MASKS.set(0);
+        // A damaged mask may leave the file without layers: only the reads matter here.
+        let _ = psdlayers::import(&file(3, 1, &layers, 8, false, false), false, 1 << 20, |c| [c[0], c[1], c[2]]);
+        assert_eq!(psdlayers::LOOK_MASKS.get(), 1);
+    }
+}
+
+/// An import that is canceled stops with an error before it decodes a layer.
+#[test]
+fn a_canceled_layer_import_decodes_nothing() {
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+    let f = file(3, 1, &in_masked_groups(1, [layer("Photo", [0, 0, 1, 3], [100, 100, 100, 255])]), 8, false, false);
+    let token = CancelToken::new();
+    token.cancel();
+    psdlayers::LOOK_DECODES.set(0);
+    let imported = scope(&token, None, || psdlayers::import(&f, false, 1 << 20, |c| [c[0], c[1], c[2]]));
+    assert_eq!(imported.err().as_deref(), Some("cancelled"));
+    assert_eq!(psdlayers::LOOK_DECODES.get(), 0);
+
+    // An opaque CMYK layer, which nothing asks about before it is drawn.
+    let opaque = L { inks: Some([191, 127, 63, 223]), ..layer("Opaque", [0, 0, 1, 1], [0, 0, 0, 255]) };
+    let f = cmyk_file(1, 1, &[opaque], 8, &[]);
+    psdlayers::ALPHA_DECODES.set(0);
+    let imported = scope(&token, None, || psdlayers::import(&f, false, 1 << 20, |c| [c[0], c[1], c[2]]));
+    assert_eq!(imported.err().as_deref(), Some("cancelled"));
+    assert_eq!(psdlayers::ALPHA_DECODES.get(), 0);
+}
+
+/// A transparency is read to find what a group mask hides only when it fits the memory allowed
+/// together with the bits made from it.
+#[test]
+fn the_bits_of_the_shown_pixels_count_against_the_memory_allowed() {
+    let mut layers = in_masked_groups(1, [layer("Photo", [0, 0, 1, 100], [100, 100, 100, 255])]);
+    // One pixel each, so that both fit where the wide layer doesn't.
+    for l in layers.iter_mut().filter(|l| ["Under", "Dodge"].contains(&l.name)) {
+        *l = L { blend: l.blend, ..layer(l.name, [0, 0, 1, 1], [10, 20, 30, 255]) };
+    }
+    let f = file(100, 1, &layers, 8, false, false);
+    let reads = |allowed: u64| {
+        psdlayers::LOOK_DECODES.set(0);
+        // The wide layer is too large to draw either way: only the reads matter here.
+        let _ = psdlayers::import(&f, false, allowed, |c| [c[0], c[1], c[2]]);
+        psdlayers::LOOK_DECODES.get()
+    };
+    // The wide layer has 100 bytes of transparency and up to 14 of bits.
+    assert_eq!(reads(114), reads(113) + 1);
+}
+
+/// Two sets of pixels meet where both have one, whichever columns of the canvas they start at and
+/// whether either has all of its place.
+#[test]
+fn shown_pixels_meet_where_both_have_one() {
+    let rows = |pattern: &'static [&'static str]| move |x: usize, y: usize| pattern[y].as_bytes()[x] == b'#';
+    let (ring, dot): (&[&str], &[&str]) = (&["###########", "#.........#", "###########"], &["...", ".#.", "..."]);
+    let block: &[&str] = &["##", "##"];
+    let read = |pattern: &'static [&'static str], left: i64, top: i64| {
+        let place = [left, top, left + pattern[0].len() as i64, top + pattern.len() as i64];
+        psdlayers::Shown::read(place, rows(pattern)).unwrap()
+    };
+    let has = |pattern: &'static [&'static str], x: i64, y: i64| {
+        let (w, h) = (pattern[0].len() as i64, pattern.len() as i64);
+        (0..w).contains(&x) && (0..h).contains(&y) && rows(pattern)(x as usize, y as usize)
+    };
+    for other in [dot, block, ring] {
+        for (left, top) in (-13..=13).flat_map(|left| (-3..=3).map(move |top| (left, top))) {
+            let expected = (0..3).any(|y| (0..11).any(|x| has(ring, x, y) && has(other, x - left, y - top)));
+            // The same offset from a canvas column that is a multiple of eight, and from one that isn't.
+            for at in [-8, 5] {
+                let (a, b) = (read(ring, at, 0), read(other, at + left, top));
+                assert_eq!((a.meets(&b), b.meets(&a)), (expected, expected), "{other:?} at {left}, {top} from {at}");
+            }
+        }
+    }
+    assert!(!read(&["..", ".."], 0, 0).meets(&psdlayers::Shown::solid([0, 0, 2, 2])));
 }
 
 /// Damaged Invert, Threshold and Posterize layers, masked and clipped, open without a panic.
@@ -2193,9 +2362,112 @@ fn cmyk_layers_and_fills_keep_their_inks() {
     assert!(cmyk_blob(d, &kids[0]).is_cmyk() && !cmyk_blob(d, &kids[3]).is_cmyk());
 }
 
+/// Placed with its layers, a file's opaque CMYK layers follow Color Settings' CMYK policy as an embedded
+/// image does: Preserve Numbers takes the file's profile off, and Convert to Working Space also
+/// gives the inks that print the same colors.
+#[test]
+fn placed_cmyk_layers_follow_the_cmyk_policy() {
+    use vectorcraft_color::{Color, cms};
+    let (profile, resources) = profile_resource(cms::FOGRA52_CMYK);
+    let ink = |name, x| L { inks: Some([191, 127, 63, 223]), ..layer(name, [0, x, 2, x + 2], [0, 0, 0, 255]) };
+    let f = cmyk_file(4, 4, &[ink("Left", 0), ink("Right", 2)], 8, &resources);
+    let stored = [64u8, 128, 192, 32];
+    let own = std::sync::Arc::new(cms::IccProfile::from_bytes(None, &profile).unwrap());
+    let Some(Color::Cmyk { c, m, y, k }) = cms::for_document(None, None).tagged_cmyk(&own, stored.map(|v| f32::from(v) / 255.0)) else {
+        panic!("the profile converts")
+    };
+    let converted = [c, m, y, k].map(|v| (v * 255.0).round() as u8);
+    assert_ne!(converted, stored, "the profiles differ");
+    for (policy, inks) in [(cms::Policy::PreserveNumbers, stored), (cms::Policy::Convert, converted)] {
+        let settings = cms::ColorSettings { cmyk_policy: policy, ..Default::default() };
+        let active = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+        let (s, r) = cms::with_active(active, || place(&f, json!({"layers": true})));
+        let r = r.unwrap();
+        assert_eq!(r["warnings"], json!([]), "{policy:?}");
+        let d = &s.doc().unwrap().doc;
+        let g = placed(&s, &r);
+        let layers = g.children().unwrap();
+        assert_eq!(layers.len(), 2);
+        for l in layers {
+            let blob = cmyk_blob(d, l);
+            assert!(blob.cmyk_icc_profile().is_none(), "{policy:?}: in the document's profile");
+            let got = blob.cmyk().unwrap().data;
+            assert_eq!(got.len(), 16);
+            assert!(got.iter().zip(inks.iter().cycle()).all(|(a, b)| a.abs_diff(*b) <= 1), "{policy:?}: {got:?}, not {inks:?}");
+        }
+        assert_eq!(d.images.len(), 1, "{policy:?}: the file's own pixels are left out");
+    }
+}
+
+/// Opened with its layers, a file's opaque CMYK layers follow Color Settings' CMYK policy too, with
+/// one warning that says what became of their profile, and the document opens with unsaved changes.
+#[test]
+fn opened_cmyk_layers_follow_the_cmyk_policy() {
+    use vectorcraft_color::cms;
+    let (_, resources) = profile_resource(cms::FOGRA52_CMYK);
+    let ink = |name, x| L { inks: Some([191, 127, 63, 223]), ..layer(name, [0, x, 2, x + 2], [0, 0, 0, 255]) };
+    let f = cmyk_file(4, 4, &[ink("Left", 0), ink("Right", 2)], 8, &resources);
+    for (policy, says) in [(cms::Policy::PreserveNumbers, "was not used"), (cms::Policy::Convert, "were converted")] {
+        let settings = cms::ColorSettings { cmyk_policy: policy, ..Default::default() };
+        let active = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+        let (s, r) = cms::with_active(active, || open(&f, json!({})));
+        let warnings = r["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "{policy:?}: {warnings:?}");
+        assert!(warnings[0].as_str().unwrap().contains(says), "{policy:?}: {warnings:?}");
+        let ds = s.doc().unwrap();
+        assert!(ds.is_dirty(), "{policy:?}");
+        assert_eq!(ds.doc.layers.len(), 2, "{policy:?}");
+        for l in &ds.doc.layers {
+            let blob = cmyk_blob(&ds.doc, &l.children().unwrap()[0]);
+            assert!(blob.cmyk_icc_profile().is_none(), "{policy:?}: in the document's profile");
+            let kept = blob.cmyk().unwrap().data == [64, 128, 192, 32].repeat(4);
+            assert_eq!(kept, policy == cms::Policy::PreserveNumbers, "{policy:?}: the inks");
+        }
+        assert_eq!(ds.doc.images.len(), 1, "{policy:?}: the file's own pixels are left out");
+    }
+}
+
+/// Opened with its layers, an RGB file's images follow Color Settings' RGB policy as its CMYK layers
+/// follow the CMYK policy: Off keeps their color numbers without the profile, and Convert to Working
+/// Space converts them from it. The swapped profile makes the red number the green light.
+#[test]
+fn opened_rgb_layers_follow_the_rgb_policy() {
+    use super::tests_psdread::{icc_resource, near, swapped_rgb_profile, tagged_png};
+    use vectorcraft_color::cms;
+    let layers = [layer("Left", [0, 0, 2, 2], [200, 40, 90, 255]), layer("Right", [0, 2, 2, 4], [10, 200, 30, 255])];
+    let f = file_in(4, 4, &layers, 8, (false, false), 3, &icc_resource(&swapped_rgb_profile()));
+    let cases = [
+        (cms::Policy::Off, "was not used", [[200, 40, 90, 255], [10, 200, 30, 255]]),
+        (cms::Policy::Convert, "were converted", [[40, 200, 90, 255], [200, 10, 30, 255]]),
+    ];
+    for (policy, says, colors) in cases {
+        let settings = cms::ColorSettings { rgb_policy: policy, ..Default::default() };
+        let active = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+        let (s, r) = cms::with_active(active, || open(&f, json!({})));
+        let warnings = r["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "{policy:?}: {warnings:?}");
+        assert!(warnings[0].as_str().unwrap().contains(says), "{policy:?}: {warnings:?}");
+        let ds = s.doc().unwrap();
+        assert!(ds.is_dirty(), "{policy:?}");
+        assert_eq!(ds.doc.layers.len(), 2, "{policy:?}");
+        for (l, color) in ds.doc.layers.iter().zip(colors) {
+            let (stored, px) = tagged_png(cmyk_blob(&ds.doc, &l.children().unwrap()[0]));
+            assert_eq!(stored, None, "{policy:?}, {}: in the working space", name(l));
+            let got = px.get_pixel(0, 0).0;
+            assert!(near(got, color, 1), "{policy:?}, {}: {got:?}, not {color:?}", name(l));
+        }
+        assert_eq!(ds.doc.images.len(), 2, "{policy:?}: the file's own pixels are left out");
+    }
+}
+
 /// The generic CMYK profile, and the image resources that embed it in a file (resource 1039).
 fn cmyk_profile_resource() -> (std::sync::Arc<[u8]>, Vec<u8>) {
-    let profile = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::GENERIC_CMYK).unwrap();
+    profile_resource(vectorcraft_color::cms::GENERIC_CMYK)
+}
+
+/// The built-in CMYK profile `name`, and the image resources that embed it in a file.
+fn profile_resource(name: &str) -> (std::sync::Arc<[u8]>, Vec<u8>) {
+    let profile = vectorcraft_color::cms::icc_bytes(name).unwrap();
     let mut resources = b"8BIM".to_vec();
     resources.extend(1039u16.to_be_bytes());
     resources.extend([0, 0]);
@@ -2203,6 +2475,357 @@ fn cmyk_profile_resource() -> (std::sync::Arc<[u8]>, Vec<u8>) {
     resources.extend(profile.iter());
     resources.resize(resources.len().next_multiple_of(2), 0);
     (profile, resources)
+}
+
+/// The images of an RGB file's layers and merges, PSD and PSB, 8 and 16 bits, keep the file's color
+/// numbers and carry the profile it embeds; the image of a layer mask carries none. A CMYK or Lab
+/// fill's color is converted into the profile, and an RGB fill's numbers stay. Opened and placed
+/// alike.
+#[test]
+fn rgb_layers_carry_the_embedded_profile() {
+    use super::tests_psdread::{icc_resource, near, swapped_rgb_profile, tagged_png};
+    use vectorcraft_color::cms::{Lab, lab::lab_to_srgb};
+    let icc = swapped_rgb_profile();
+    let fill = |name: &'static str, values: &[(&[u8], f64)]| {
+        let mut l = layer(name, [0, 0, 0, 0], [0; 4]);
+        l.blocks.push((*b"SoCo", descriptor(values)));
+        l
+    };
+    let mut plain = layer("Plain", [0, 0, 2, 2], [200, 40, 90, 128]);
+    plain.mask = Some(([0, 0, 1, 1], 0, 0, vec![200]));
+    let layers = [
+        plain,
+        layer("Base", [0, 0, 2, 2], [10, 200, 30, 255]),
+        L { clipped: true, ..layer("Clipped", [0, 0, 2, 2], [200, 40, 90, 255]) },
+        fill("Rgb", &[(b"redFloat", 0.0), (b"greenFloat", 1.0), (b"blueFloat", 0.0)]),
+        fill("Cmyk", &[(b"Cyn ", 0.0), (b"Mgnt", 100.0), (b"Ylw ", 60.0), (b"Blck", 20.0)]),
+        fill("Lab", &[(b"Lmnc", 60.0), (b"A   ", 50.0), (b"B   ", 30.0)]),
+    ];
+    let bytes = |c: [f32; 3]| c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    // An sRGB color in the profile's numbers: red and green trade places.
+    let in_file = |[r, g, b]: [u8; 3]| [g, r, b, 255];
+    let [cmyk, lab] =
+        [vectorcraft_color::cms::active().cmyk_to_srgb([0.0, 1.0, 0.6, 0.2], false), lab_to_srgb(Lab { l: 60.0, a: 50.0, b: 30.0 })].map(bytes);
+    assert!(cmyk[0].abs_diff(cmyk[1]) > 40 && lab[0].abs_diff(lab[1]) > 40, "{cmyk:?} {lab:?}");
+    let want = [
+        ("Plain", [200, 40, 90, 128]),
+        ("Base + Clipped", [200, 40, 90, 255]),
+        ("Rgb", [0, 255, 0, 255]),
+        ("Cmyk", in_file(cmyk)),
+        ("Lab", in_file(lab)),
+    ];
+    for (depth, psb) in [(8, false), (16, false), (8, true)] {
+        let what = format!("{depth} bits, PSB {psb}");
+        let f = file_in(4, 4, &layers, depth, (false, psb), 3, &icc_resource(&icc));
+        let check = |d: &vectorcraft_doc::Document, images: &[std::sync::Arc<Node>]| {
+            assert_eq!(images.len(), want.len(), "{what}");
+            for (n, (title, color)) in images.iter().zip(want) {
+                assert_eq!(name(n), title, "{what}");
+                let (stored, px) = tagged_png(cmyk_blob(d, n));
+                assert!(stored.as_ref() == Some(&icc), "{what}, {title}: carries the profile");
+                let got = px.get_pixel(0, 0).0;
+                assert!(near(got, color, 1), "{what}, {title}: {got:?}, not {color:?}");
+            }
+        };
+        let (s, _) = open(&f, json!({}));
+        let d = &s.doc().unwrap().doc;
+        check(d, &d.layers.iter().map(|l| l.children().unwrap()[0].clone()).collect::<Vec<_>>());
+        let mask = d.layers[0].extras().mask.as_deref().expect("a mask");
+        let (stored, px) = tagged_png(cmyk_blob(d, &mask.art));
+        assert_eq!((stored, px.get_pixel(0, 0).0), (None, [200, 200, 200, 255]), "{what}: the mask");
+        let (s, r) = place(&f, json!({"layers": true}));
+        check(&s.doc().unwrap().doc, placed(&s, &r.unwrap()).children().unwrap());
+    }
+}
+
+/// A Grayscale fill keeps its tone in a file tagged with a profile of another curve: 50% black is
+/// half of sRGB's range, linear 0.214, which ProPhoto RGB's gamma of 1.8 stores as 108.
+#[test]
+fn a_gray_fill_is_converted_into_the_embedded_profile() {
+    use super::tests_psdread::{icc_resource, near, tagged_png};
+    let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::PROPHOTO_RGB).unwrap();
+    let mut fill = layer("Gray", [0, 0, 0, 0], [0; 4]);
+    fill.blocks.push((*b"SoCo", descriptor(&[(b"Gry ", 50.0)])));
+    let (s, _) = open(&file_in(1, 1, &[fill], 8, (false, false), 3, &icc_resource(&icc)), json!({}));
+    let d = &s.doc().unwrap().doc;
+    let (stored, px) = tagged_png(cmyk_blob(d, &d.layers[0].children().unwrap()[0]));
+    assert!(stored.as_deref() == Some(&icc[..]), "carries the profile");
+    let got = px.get_pixel(0, 0).0;
+    assert!(near(got, [108, 108, 108, 255], 1), "{got:?}");
+}
+
+/// With a profile nothing converts into, a fill in a color other than RGB keeps its sRGB numbers
+/// and carries no profile, while an RGB fill and a layer's pixels carry it.
+#[test]
+fn a_fill_that_cannot_convert_into_the_profile_stays_srgb() {
+    use super::tests_psdread::{icc_resource, one_way_rgb_profile, tagged_png};
+    let icc = one_way_rgb_profile();
+    let fill = |title, block| L { blocks: vec![(*b"SoCo", block)], ..layer(title, [0, 0, 0, 0], [0; 4]) };
+    let layers = [
+        layer("Pixels", [0, 0, 1, 1], [200, 40, 90, 255]),
+        fill("Rgb", descriptor(&[(b"Rd  ", 200.0), (b"Grn ", 40.0), (b"Bl  ", 90.0)])),
+        fill("Gray", descriptor(&[(b"Gry ", 50.0)])),
+    ];
+    let (s, _) = open(&file_in(1, 1, &layers, 8, (false, false), 3, &icc_resource(&icc)), json!({}));
+    let d = &s.doc().unwrap().doc;
+    let want = [("Pixels", true, [200, 40, 90, 255]), ("Rgb", true, [200, 40, 90, 255]), ("Gray", false, [128, 128, 128, 255])];
+    assert_eq!(d.layers.len(), want.len());
+    for (l, (title, tagged, color)) in d.layers.iter().zip(want) {
+        let (stored, px) = tagged_png(cmyk_blob(d, &l.children().unwrap()[0]));
+        assert!(stored.as_deref() == tagged.then_some(&icc[..]), "{title}: the profile");
+        assert_eq!(px.get_pixel(0, 0).0, color, "{title}");
+    }
+}
+
+/// A merge with a fill that can't be converted into the file's profile is made in sRGB and carries
+/// no profile, whichever layer the fill is and whether it is clipped, blended, adjusted, a knockout
+/// or in a faded group. A merge without such a fill, or with one that is hidden (at 0 opacity, in a
+/// group at 0 opacity or whose mask hides the fill, though the mask shows other pixels, or clipped to
+/// a layer it doesn't overlap or whose mask hides it), keeps the file's numbers and its profile. The
+/// profile shows (128, 40, 90) as lightness 50.2, sRGB gray 119.
+#[test]
+fn merges_with_a_fill_that_cannot_convert_into_the_profile_are_srgb() {
+    use super::tests_psdread::{icc_resource, near, one_way_rgb_profile, tagged_png};
+    let icc = one_way_rgb_profile();
+    let pixels = || layer("Pixels", [0, 0, 1, 2], [128, 40, 90, 255]);
+    // A fill whose layer mask shows it on the left pixel only.
+    let fill = |values: &[(&[u8], f64)]| L {
+        blocks: vec![(*b"SoCo", descriptor(values))],
+        mask: Some(([0, 0, 1, 1], 0, 0, vec![255])),
+        ..layer("Fill", [0, 0, 0, 0], [0; 4])
+    };
+    let gray = || fill(&[(b"Gry ", 50.0)]);
+    let red = || fill(&[(b"Rd  ", 200.0), (b"Grn ", 40.0), (b"Bl  ", 90.0)]);
+    let invert = || adjustment("Invert", b"nvrt", &[]);
+    let (kept, shown, inverted) = ([128, 40, 90, 255], [119, 119, 119, 255], [127, 215, 165, 255]);
+    let in_group = |head: L| vec![pixels(), group_end(), gray(), head, invert()];
+    // A layer of the right pixel alone, and the fill clipped to it without a mask of its own.
+    let offset = || layer("Offset", [0, 1, 1, 2], [10, 0, 0, 255]);
+    let whole = || L { clipped: true, mask: None, ..gray() };
+    let offset_top = || layer("Top", [0, 1, 1, 2], [128, 40, 90, 255]);
+    let masked = |l: L, mask: [u8; 2]| L { mask: Some(([0, 0, 1, 2], 0, 0, mask.to_vec())), ..l };
+    // The fill beside that layer in a group that isn't Pass Through, with these mask values.
+    let isolated = |mask: Vec<u8>| {
+        vec![pixels(), group_end(), gray(), offset(), L { mask: Some(([0, 0, 1, 2], 0, 0, mask)), ..group("Group", b"norm") }, invert()]
+    };
+    // The right pixel alone, where the fill doesn't show.
+    let right = L { alpha: Some(vec![0, 255]), ..pixels() };
+    let dodge = L { blend: b"lddg", ..layer("Dodge", [0, 0, 1, 2], [10, 0, 0, 255]) };
+    let cases = [
+        ("clipped", vec![pixels(), L { clipped: true, ..gray() }], false, [[128, 128, 128, 255], shown]),
+        ("Linear Dodge", vec![pixels(), L { blend: b"lddg", ..gray() }], false, [[247, 247, 247, 255], shown]),
+        ("below", vec![gray(), L { blend: b"lddg", ..pixels() }], false, [[247, 247, 247, 255], shown]),
+        ("adjusted", vec![pixels(), gray(), invert()], false, [[127, 127, 127, 255], [136, 136, 136, 255]]),
+        ("a knockout", vec![group_end(), pixels(), knockout(gray(), 1, 255), group("Group", b"norm")], false, [[128, 128, 128, 255], shown]),
+        (
+            "in a faded group",
+            vec![pixels(), group_end(), gray(), L { opacity: 128, ..group("Group", b"pass") }, invert()],
+            false,
+            [[131, 131, 131, 255], [136, 136, 136, 255]],
+        ),
+        ("an RGB fill", vec![pixels(), L { clipped: true, ..red() }], true, [[200, 40, 90, 255], kept]),
+        ("hidden by its opacity", vec![pixels(), L { clipped: true, opacity: 0, ..gray() }], true, [kept, kept]),
+        ("beside the merge", vec![pixels(), L { clipped: true, ..red() }, gray()], true, [[200, 40, 90, 255], kept]),
+        ("clipped beside its base", vec![right, L { clipped: true, ..gray() }, dodge], true, [[10, 0, 0, 255], [138, 40, 90, 255]]),
+        ("in a group at 0 opacity", in_group(L { opacity: 0, ..group("Group", b"pass") }), true, [inverted, inverted]),
+        (
+            "in a group its mask hides",
+            in_group(L { mask: Some(([0, 0, 1, 2], 0, 0, vec![0, 0])), ..group("Group", b"pass") }),
+            true,
+            [inverted, inverted],
+        ),
+        (
+            "in a group its mask shows",
+            in_group(L { mask: Some(([0, 0, 1, 2], 0, 0, vec![255, 0])), ..group("Group", b"pass") }),
+            false,
+            [[127, 127, 127, 255], [136, 136, 136, 255]],
+        ),
+        (
+            "in a group whose mask hides the fill alone",
+            in_group(L { mask: Some(([0, 0, 1, 2], 0, 0, vec![0, 255])), ..group("Group", b"pass") }),
+            true,
+            [inverted, inverted],
+        ),
+        ("in an isolated group whose mask hides the fill alone", isolated(vec![0, 255]), true, [inverted, [245, 255, 255, 255]]),
+        ("in an isolated group whose mask shows the fill", isolated(vec![255, 0]), false, [[127, 127, 127, 255], [136, 136, 136, 255]]),
+        ("clipped to a layer at an offset", vec![pixels(), offset(), whole(), invert()], false, [[136, 136, 136, 255], [127, 127, 127, 255]]),
+        (
+            "clipped where only its group's mask hides it",
+            vec![pixels(), group_end(), offset(), whole(), L { mask: Some(([0, 0, 1, 2], 0, 0, vec![255, 0])), ..group("Group", b"pass") }, invert()],
+            true,
+            [inverted, inverted],
+        ),
+        // The mask of the base, or of a kept group, stays apart, so the image holds the fill's own
+        // numbers where the mask hides them.
+        (
+            "clipped where its base's mask hides it",
+            vec![masked(pixels(), [0, 255]), L { clipped: true, ..gray() }],
+            true,
+            [[128, 128, 128, 255], kept],
+        ),
+        (
+            "clipped where its base's mask shows it",
+            vec![masked(pixels(), [1, 0]), L { clipped: true, ..gray() }],
+            false,
+            [[128, 128, 128, 255], shown],
+        ),
+        (
+            "clipped to an adjustment layer whose mask hides it",
+            vec![masked(invert(), [0, 255]), L { clipped: true, ..pixels() }, L { clipped: true, ..gray() }],
+            true,
+            [[128, 128, 128, 255], kept],
+        ),
+        (
+            "the base at 0 fill, under a layer its mask hides and one it shows",
+            vec![
+                knockout(masked(gray(), [0, 255]), 0, 0),
+                L { clipped: true, ..layer("Left", [0, 0, 1, 1], [10, 0, 0, 255]) },
+                L { clipped: true, ..offset_top() },
+            ],
+            true,
+            [[10, 0, 0, 255], kept],
+        ),
+        (
+            "in a clipped group where the base's mask hides it",
+            vec![masked(pixels(), [0, 255]), group_end(), gray(), offset(), L { clipped: true, ..group("Group", b"norm") }],
+            true,
+            [[128, 128, 128, 255], [10, 0, 0, 255]],
+        ),
+        (
+            "in a clipping base whose mask hides it",
+            vec![group_end(), gray(), offset(), masked(group("Group", b"norm"), [0, 255]), L { clipped: true, ..offset_top() }],
+            true,
+            [[128, 128, 128, 255], kept],
+        ),
+        (
+            "in a clipping base whose mask shows it",
+            vec![group_end(), gray(), offset(), masked(group("Group", b"norm"), [255, 0]), L { clipped: true, ..offset_top() }],
+            false,
+            [[128, 128, 128, 255], shown],
+        ),
+        (
+            "merged in a kept group whose mask hides it",
+            vec![group_end(), pixels(), L { clipped: true, ..gray() }, masked(group("Group", b"norm"), [0, 255])],
+            true,
+            [[128, 128, 128, 255], kept],
+        ),
+        (
+            "merged in a kept group whose mask shows it",
+            vec![group_end(), pixels(), L { clipped: true, ..gray() }, masked(group("Group", b"norm"), [255, 0])],
+            false,
+            [[128, 128, 128, 255], shown],
+        ),
+    ];
+    for (what, layers, tagged, want) in cases {
+        let (s, r) = open(&file_in(2, 1, &layers, 8, (false, false), 3, &icc_resource(&icc)), json!({}));
+        let d = &s.doc().unwrap().doc;
+        // A group that is kept holds the merge.
+        let merged = if name(&d.layers[0]) == "Group" { &d.layers[0].children().unwrap()[0] } else { &d.layers[0] };
+        assert!(name(merged).contains(" + "), "{what}: a merged layer: {r}");
+        let (stored, px) = tagged_png(cmyk_blob(d, &merged.children().unwrap()[0]));
+        assert!(stored.as_deref() == tagged.then_some(&icc[..]), "{what}: the profile");
+        assert_eq!(px.dimensions(), (2, 1), "{what}");
+        let got = [px.get_pixel(0, 0).0, px.get_pixel(1, 0).0];
+        assert!(near(got[0], want[0], 2) && near(got[1], want[1], 2), "{what}: {got:?}, not {want:?}");
+    }
+}
+
+/// A fill that can't be converted into the file's profile, whose merge needs more memory than
+/// allowed, leaves the merge below it with the file's numbers and profile.
+#[test]
+fn a_merge_not_made_with_an_unconvertible_fill_keeps_the_profile_below() {
+    use super::tests_psdread::{icc_resource, one_way_rgb_profile, tagged_png};
+    let icc = one_way_rgb_profile();
+    let layers = [
+        layer("Low", [0, 0, 1, 1], [128, 40, 90, 255]),
+        L { blend: b"lddg", ..layer("Dodge", [0, 0, 1, 1], [10, 0, 0, 255]) },
+        L { blend: b"lddg", blocks: vec![(*b"SoCo", descriptor(&[(b"Gry ", 50.0)]))], ..layer("Fill", [0, 0, 0, 0], [0; 4]) },
+    ];
+    // The fill's 32 × 32 canvas takes 16,384 bytes, and the merge's another 16,384 beside it.
+    let allowed = 20_000;
+    assert!(icc.len() < allowed, "the profile fits: {}", icc.len());
+    let f = file_in(32, 32, &layers, 8, (false, false), 3, &icc_resource(&icc));
+    let (doc, warnings) = psdlayers::import(&f, false, allowed as u64, |c| [c[0], c[1], c[2]]).unwrap().unwrap();
+    assert_eq!(doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), ["Low + Dodge", "Fill"], "{warnings:?}");
+    let (stored, px) = tagged_png(cmyk_blob(&doc, &doc.layers[0].children().unwrap()[0]));
+    assert!(stored.as_deref() == Some(&icc[..]), "the merge below keeps the profile");
+    assert_eq!(px.get_pixel(0, 0).0, [138, 40, 90, 255]);
+}
+
+/// The layer mask of a fill that can't be converted into the file's profile is read once for all the
+/// layers clipped to the fill: reading its 1,024 bytes for each of 200 empty ones would take more than
+/// the import's allowance, 8 times the 20,000 bytes allowed for one image.
+#[test]
+fn a_clipping_base_mask_is_read_once_for_its_clipped_layers() {
+    use super::tests_psdread::{icc_resource, one_way_rgb_profile};
+    let icc = one_way_rgb_profile();
+    let mut layers = vec![L {
+        blocks: vec![(*b"SoCo", descriptor(&[(b"Gry ", 50.0)]))],
+        mask: Some(([0, 0, 32, 32], 0, 0, vec![255; 1024])),
+        ..layer("Fill", [0, 0, 0, 0], [0; 4])
+    }];
+    layers.extend((0..200).map(|_| L { clipped: true, ..layer("Empty", [0, 0, 0, 0], [0; 4]) }));
+    let f = file_in(32, 32, &layers, 8, (false, false), 3, &icc_resource(&icc));
+    let (doc, warnings) = psdlayers::import(&f, false, 20_000, |c| [c[0], c[1], c[2]]).unwrap().unwrap();
+    assert_eq!(doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), ["Fill"], "{warnings:?}");
+}
+
+/// The copies of the RGB profile the layers carry take at most the memory allowed for one image:
+/// with room for two and a half, two of four layers carry it, and the others hold sRGB pixels.
+#[test]
+fn layer_profiles_fit_the_allowance_for_one_image() {
+    use super::tests_psdread::{icc_resource, near, swapped_rgb_profile, tagged_png};
+    let icc = swapped_rgb_profile();
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let layers = [60, 90, 120, 150].map(|b| layer("Layer", [0, 0, 1, 1], [200, 40, b, 255]));
+    let f = file_in(1, 1, &layers, 8, (false, false), 3, &icc_resource(&icc));
+    let tagged = |allowed: usize| {
+        let (doc, warnings) = psdlayers::import(&f, false, allowed as u64, cms).unwrap().unwrap();
+        assert_eq!((doc.layers.len(), warnings), (4, vec![]));
+        let mut tagged = 0;
+        for (l, b) in doc.layers.iter().zip([60, 90, 120, 150]) {
+            let (stored, px) = tagged_png(cmyk_blob(&doc, &l.children().unwrap()[0]));
+            let got = px.get_pixel(0, 0).0;
+            if let Some(stored) = stored {
+                assert!(stored == icc);
+                assert_eq!(got, [200, 40, b, 255]);
+                tagged += 1;
+            } else {
+                assert!(near(got, [40, 200, b, 255], 1), "{got:?} for blue {b}");
+            }
+        }
+        tagged
+    };
+    assert_eq!(tagged(icc.len() * 5 / 2), 2);
+    assert_eq!(tagged(icc.len() * 4), 4);
+}
+
+/// A CMYK layer with transparency converts its inks through the CMYK profile the file embeds, and
+/// through the active color settings with a damaged one.
+#[test]
+fn cmyk_layers_with_transparency_convert_through_the_embedded_profile() {
+    use super::tests_psdread::{black_ink_only_profile, icc_resource, near, tagged_png};
+    let icc = black_ink_only_profile();
+    let mut broken = icc.clone();
+    broken[36] = b'x';
+    let layers = [
+        L { inks: Some([0, 255, 255, 255]), ..layer("Cyan", [0, 0, 1, 1], [0, 0, 0, 128]) },
+        L { inks: Some([255, 255, 255, 127]), ..layer("Gray", [0, 0, 1, 1], [0, 0, 0, 128]) },
+    ];
+    let colors = |icc: &[u8]| {
+        let (s, _) = open(&cmyk_file(1, 1, &layers, 8, &icc_resource(icc)), json!({}));
+        let d = &s.doc().unwrap().doc;
+        [0, 1].map(|i| {
+            let (stored, px) = tagged_png(cmyk_blob(d, &d.layers[i].children().unwrap()[0]));
+            assert_eq!(stored, None, "the pixels are sRGB");
+            px.get_pixel(0, 0).0
+        })
+    };
+    // The profile's cyan prints nothing; black ink at 128 of 255 is L 49.8, sRGB gray 118.
+    let [cyan, gray] = colors(&icc);
+    assert!(near(cyan, [255, 255, 255, 128], 1) && near(gray, [118, 118, 118, 128], 2), "{cyan:?} {gray:?}");
+    let [cyan, _] = colors(&broken);
+    assert!(cyan[0] < 128, "cyan in the active settings: {cyan:?}");
 }
 
 /// Every layer kept as inks holds its own copy of the file's profile, which counts against the
@@ -2677,11 +3300,16 @@ fn records_with_a_damaged_mask_or_name_open_as_the_merged_image() {
 #[test]
 fn damaged_layers_never_panic() {
     let mut masked = layer("Masked", [0, 0, 3, 3], [1, 2, 3, 255]);
-    masked.mask = Some(([1, 1, 2, 2], 0, 0, vec![200]));
+    // A vector mask of two subpaths, drawn in channel −2, the user mask on its own, and densities.
+    masked.mask = Some(([1, 1, 2, 2], 0, 8 | 16, vec![200]));
+    masked.mask_tail = [&user_place([1, 1, 2, 2], 0, 0)[..], &[1 | 4, 200, 100]].concat();
+    masked.user_mask = Some(vec![90]);
+    masked.blocks.push((*b"vmsk", vector_mask(0, false, &[square(1, 0.0, 0.0, 1.0, 1.0), square(2, 0.25, 0.25, 0.5, 0.5)])));
     let layers = [
         layer("A", [0, 0, 3, 3], [255, 0, 0, 255]),
         group_end(),
         masked,
+        solid_shape("Shape", 0, &[square(1, 0.0, 0.0, 0.5, 0.5)]),
         L { clipped: true, ..layer("C", [0, 0, 3, 3], [0, 0, 255, 255]) },
         L { blend: b"lbrn", ..layer("D", [0, 0, 2, 2], [9, 9, 9, 255]) },
         group("G", b"pass"),
@@ -3457,6 +4085,680 @@ fn psd_info_reports_a_truncated_layer_comps_descriptor() {
     assert_eq!(r["layers"], 1);
     assert_eq!(r["layerComps"], json!([]));
     assert_eq!(r["layerCompsError"], "the layer comps can't be read");
+}
+
+/// A closed rectangle of a vector mask, its edges as fractions of the canvas, combined with what
+/// is before it by `operation` (1 add, 2 subtract, 3 intersect, 0 exclude, −1 the same component).
+fn square(operation: i16, left: f64, top: f64, right: f64, bottom: f64) -> PsdSubpath {
+    let knots = [(left, top), (right, top), (right, bottom), (left, bottom)].map(|p| PsdKnot { linked: true, pre: p, anchor: p, post: p });
+    PsdSubpath { closed: true, operation, knots: knots.to_vec() }
+}
+
+/// The data of a `vmsk` block: its flags (1 invert, 2 not linked, 4 disabled), whether it starts
+/// filled, and its subpaths.
+fn vector_mask(flags: u32, full: bool, subpaths: &[PsdSubpath]) -> Vec<u8> {
+    VectorMaskBlock { version: 3, flags, path: craft_psd::path::PathData::from_subpaths(subpaths, full) }.to_bytes()
+}
+
+/// A solid red fill layer that stores no pixels, shaped by a vector mask.
+fn solid_shape(name: &'static str, flags: u32, subpaths: &[PsdSubpath]) -> L {
+    let mut l = layer(name, [0; 4], [0; 4]);
+    l.blocks.push((*b"SoCo", red()));
+    l.blocks.push((*b"vmsk", vector_mask(flags, false, subpaths)));
+    l
+}
+
+fn red() -> Vec<u8> {
+    descriptor(&[(b"redFloat", 1.0), (b"greenFloat", 0.0), (b"blueFloat", 0.0)])
+}
+
+/// The mask data fields of the user mask on its own: its flags, default color, and its place as
+/// top, left, bottom, right.
+fn user_place(rect: [i32; 4], default: u8, flags: u8) -> Vec<u8> {
+    let mut d = vec![flags, default];
+    d.extend(rect.iter().flat_map(|v| v.to_be_bytes()));
+    d
+}
+
+/// The box of `n`, a path, as left, top, right, bottom, and its fill color.
+fn path_of(n: &Node) -> ([f64; 4], vectorcraft_color::Color) {
+    assert!(matches!(n.kind, NodeKind::Path { .. }), "{} isn't a path", name(n));
+    let b = n.geometric_bounds().unwrap();
+    ([b.x0, b.y0, b.x1, b.y1], n.appearance.fill().and_then(|f| f.paint.color()).unwrap())
+}
+
+/// How much mask `m` shows of a layer at each of `points`, of 255: its gray value there, or what it
+/// gives beyond its pixels.
+fn mask_values<const N: usize>(s: &Session, m: &vectorcraft_doc::OpacityMask, points: [(i64, i64); N]) -> [u8; N] {
+    let ((left, top), px) = pixels_of(s, &m.art);
+    points.map(|(x, y)| {
+        let at = (u32::try_from(x - left as i64), u32::try_from(y - top as i64));
+        match at {
+            (Ok(x), Ok(y)) if x < px.width() && y < px.height() => px.get_pixel(x, y).0[0],
+            _ => u8::from(!m.clip) * 255,
+        }
+    })
+}
+
+/// Whether mask `m` shows a layer fully at each of `points` (`None` where it shows it in part).
+fn shown_at(s: &Session, m: &vectorcraft_doc::OpacityMask, points: [(i64, i64); 4]) -> [Option<bool>; 4] {
+    mask_values(s, m, points).map(|v| if matches!(v, 0 | 255) { Some(v == 255) } else { None })
+}
+
+/// A solid color fill layer that stores no pixels comes in as the path of its vector mask, filled
+/// with its color: read from a fill layer's block or a shape's, and in CMYK in a CMYK file. With
+/// its vector mask switched off it covers the canvas.
+#[test]
+fn a_solid_color_shape_without_pixels_comes_in_as_its_path() {
+    let outline = [square(1, 0.25, 0.25, 0.75, 0.5)];
+    let mut shape = layer("Shape", [0; 4], [0; 4]);
+    shape.blocks.push((*b"vscg", [&b"SoCo"[..], &red()].concat()));
+    shape.blocks.push((*b"vsms", vector_mask(0, false, &outline)));
+    let layers = [solid_shape("Fill", 0, &outline), shape, solid_shape("Off", 4, &outline)];
+    let (s, r) = open(&file(16, 16, &layers, 8, false, false), json!({}));
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(r["warnings"], json!([]), "{r}");
+    for l in &d.layers[..2] {
+        let kids = l.children().unwrap();
+        assert_eq!(path_of(&kids[0]), ([4.0, 4.0, 12.0, 8.0], vectorcraft_color::Color::from_display_rgb([1.0, 0.0, 0.0])), "{}", name(l));
+        assert!(l.extras().mask.is_none(), "the path isn't masked again");
+    }
+    assert_eq!(image_of(&s, &d.layers[2]).1.dimensions(), (16, 16), "with its vector mask switched off");
+    let mut inks = layer("Inks", [0; 4], [0; 4]);
+    inks.blocks.push((*b"SoCo", descriptor(&[(b"Cyn ", 0.0), (b"Mgnt", 100.0), (b"Ylw ", 50.0), (b"Blck", 0.0)])));
+    inks.blocks.push((*b"vmsk", vector_mask(0, false, &outline)));
+    let (s, r) = open(&cmyk_file(16, 16, &[inks], 8, &[]), json!({}));
+    let kids = s.doc().unwrap().doc.layers[0].children().unwrap();
+    assert_eq!(path_of(&kids[0]).1, vectorcraft_color::Color::cmyk(0.0, 1.0, 0.5, 0.0), "{r}");
+}
+
+/// A path can't carry a profile: in a file with an RGB profile, a solid shape's RGB numbers are
+/// converted from it, the red of a profile whose red and green are swapped into green, and its
+/// Grayscale color, which isn't in the file's numbers, stays.
+#[test]
+fn a_solid_color_shape_is_converted_from_the_embedded_profile() {
+    let outline = [square(1, 0.25, 0.25, 0.75, 0.5)];
+    let mut gray = layer("Gray", [0; 4], [0; 4]);
+    gray.blocks.push((*b"SoCo", descriptor(&[(b"Gry ", 50.0)])));
+    gray.blocks.push((*b"vmsk", vector_mask(0, false, &outline)));
+    let icc = super::tests_psdread::icc_resource(&super::tests_psdread::swapped_rgb_profile());
+    let (s, r) = open(&file_in(16, 16, &[solid_shape("Red", 0, &outline), gray], 8, (false, false), 3, &icc), json!({}));
+    let layers = &s.doc().unwrap().doc.layers;
+    for (l, want) in layers.iter().zip([[0.0, 1.0, 0.0], [0.5; 3]]) {
+        let color = path_of(&l.children().unwrap()[0]).1;
+        let vectorcraft_color::Color::Rgb { r: red, g: green, b: blue } = color else { panic!("{}: {color:?}", name(l)) };
+        let near = [red, green, blue].iter().zip(want).all(|(got, want)| (got - want).abs() < 0.005);
+        assert!(near, "{}: {color:?}, not {want:?}", name(l));
+    }
+    assert_eq!(layers.len(), 2, "{r}");
+}
+
+/// The canvas of a 16 × 16 file, for reading a vector mask alone.
+const FRAME: psdvector::Frame = psdvector::Frame { size: (16.0, 16.0), shift: (0.0, 0.0), limit: (1000.0, 1000.0) };
+
+/// The subpaths of a vector mask add, subtract, intersect and exclude in order; one that says −1
+/// belongs to the component before it. A first one that subtracts or intersects cuts a full canvas.
+#[test]
+fn vector_mask_subpaths_combine_as_their_operations_say() {
+    // Only in the first square, in both, only in the second, and in neither.
+    let points = [(2, 2), (6, 6), (10, 10), (14, 14)];
+    let cases = [
+        (0, [1, 1], [true, true, true, false]),
+        (0, [1, 2], [true, false, false, false]),
+        (0, [1, 3], [false, true, false, false]),
+        (0, [1, 0], [true, false, true, false]),
+        (0, [1, -1], [true, false, true, false]),
+        (0, [2, 1], [false, true, true, true]),
+        (0, [2, 2], [false, false, false, true]),
+        (0, [3, 1], [true, true, true, false]),
+        (1, [1, 2], [false, true, true, true]),
+    ];
+    for (flags, [a, b], want) in cases {
+        let data = vector_mask(flags, false, &[square(a, 0.0, 0.0, 0.5, 0.5), square(b, 0.25, 0.25, 0.75, 0.75)]);
+        let mask = psdvector::VectorMask::read(&data, FRAME, 255, &mut 100).unwrap().unwrap();
+        let (left, top, gray, outside) = mask.gray([0, 0, 16, 16]).unwrap();
+        let got = points.map(|(x, y): (i64, i64)| {
+            let at = (u32::try_from(x - left), u32::try_from(y - top));
+            let v = match at {
+                (Ok(x), Ok(y)) if x < gray.width() && y < gray.height() => gray.get_pixel(x, y).0[0],
+                _ => outside,
+            };
+            assert!(matches!(v, 0 | 255), "{flags} {a} {b}: {v} at {x}, {y}");
+            v == 255
+        });
+        assert_eq!(got, want, "flags {flags}, operations {a} and {b}");
+    }
+}
+
+/// A vector mask without a path hides the layer, unless it starts filled or is inverted. One of
+/// another version, cut short, with an unknown operation or a point past the coordinate limit, and
+/// one whose subpaths need more knots combined than allowed, can't be read.
+#[test]
+fn a_vector_mask_that_cant_be_read_is_told_from_an_empty_one() {
+    let read = |data: &[u8], allowance: usize| psdvector::VectorMask::read(data, FRAME, 255, &mut { allowance });
+    let empty = read(&vector_mask(0, false, &[]), 0).unwrap().expect("an empty path hides the layer");
+    assert_eq!(empty.gray([0, 0, 16, 16]).unwrap().3, 0);
+    assert!(!empty.is_plain());
+    assert!(read(&vector_mask(0, true, &[]), 0).unwrap().is_none());
+    assert!(read(&vector_mask(1, false, &[]), 0).unwrap().is_none());
+    let one = vector_mask(0, false, &[square(1, 0.0, 0.0, 0.5, 0.5)]);
+    assert!(read(&one, 0).unwrap().is_some(), "one component needs no combining");
+    let mut version = one.clone();
+    version[3] = 2;
+    let far = vector_mask(0, false, &[square(1, 0.0, 0.0, 100.0, 0.5)]);
+    let operation = vector_mask(0, false, &[square(7, 0.0, 0.0, 0.5, 0.5)]);
+    for (what, data) in
+        [("version", &version[..]), ("cut short", &one[..one.len() - 26]), ("far", &far), ("operation", &operation), ("no flags", &one[..4])]
+    {
+        assert!(read(data, 100).is_err(), "{what}");
+    }
+    let two = vector_mask(0, false, &[square(1, 0.0, 0.0, 0.5, 0.5), square(2, 0.25, 0.25, 0.75, 0.75)]);
+    assert!(read(&two, 5).is_err() && read(&two, 100).is_ok());
+}
+
+/// A closed subpath of one knot with both handles drawn out is a loop that shows what it encloses.
+/// An open one, and a closed one without both handles, encloses nothing.
+#[test]
+fn a_loop_of_one_knot_is_part_of_the_vector_mask() {
+    let anchor = (0.25, 0.25);
+    let read = |closed: bool, pre: (f64, f64), post: (f64, f64)| {
+        let knot = PsdKnot { linked: false, pre, anchor, post };
+        let data = vector_mask(0, false, &[PsdSubpath { closed, operation: 1, knots: vec![knot] }]);
+        psdvector::VectorMask::read(&data, FRAME, 255, &mut 100).unwrap().unwrap()
+    };
+    // From (4, 4) out to (7, 7) and back.
+    let mask = read(true, (0.25, 0.75), (0.75, 0.25));
+    assert!(mask.is_plain());
+    let (left, top, gray, outside) = mask.gray([0, 0, 16, 16]).unwrap();
+    assert_eq!((left, top, outside), (4, 4, 0));
+    assert_eq!(gray.get_pixel(1, 1).0[0], 255, "the pixel at 5, 5 is inside the loop");
+    for (closed, pre, post) in [(false, (0.25, 0.75), (0.75, 0.25)), (true, anchor, anchor), (true, anchor, (0.75, 0.25))] {
+        assert!(!read(closed, pre, post).is_plain(), "{closed} {pre:?} {post:?}");
+    }
+}
+
+/// A merge whose layer has a vector mask too large to read in the memory allowed isn't made: the
+/// layers stay apart and keep their masks. Below a layer in a mode VectorCraft lacks, in an
+/// isolated and in a pass-through group, and clipped to a layer.
+#[test]
+fn a_vector_mask_past_the_memory_allowed_leaves_the_merge_unmade() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let folder = |mode: &'static [u8; 4]| {
+        let mut g = group("Folder", mode);
+        g.blocks.push((*b"vmsk", vector_mask(0, false, &[square(1, 0.0, 0.0, 1.0, 1.0)])));
+        g
+    };
+    let small = |name: &'static str| layer(name, [0, 0, 2, 2], [100, 50, 0, 255]);
+    let burn = || L { blend: b"lbrn", ..small("Burn") };
+    let normal = "1 layer in blend modes VectorCraft doesn't have came in as Normal: the merge needs more memory than allowed";
+    let unclipped = "1 layer clipped to the layer below came in unclipped: the merge needs more memory than allowed";
+    let cases = [
+        ("isolated", vec![group_end(), small("In"), folder(b"norm"), burn()], ["Folder", "Burn"], 0, normal),
+        ("pass-through", vec![group_end(), small("In"), folder(b"pass"), burn()], ["Folder", "Burn"], 0, normal),
+        ("clipped", vec![small("Base"), group_end(), small("In"), L { clipped: true, ..folder(b"norm") }], ["Base", "Folder"], 1, unclipped),
+    ];
+    for (what, layers, names, masked, said) in cases {
+        let f = file(16, 16, &layers, 8, false, false);
+        // The mask's 16 × 16 pixels take 256 bytes; each layer's canvas takes 64.
+        let (doc, warnings) = psdlayers::import(&f, false, 200, cms).unwrap_or_else(|e| panic!("{what}: {e}")).unwrap();
+        assert_eq!(doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), names, "{what}: {warnings:?}");
+        assert_eq!(warnings, [said], "{what}");
+        let mask = doc.layers[masked].extras().mask.as_deref().unwrap_or_else(|| panic!("{what}: no mask"));
+        assert_eq!(path_of(&mask.art).0, [0.0, 0.0, 16.0, 16.0], "{what}");
+        // With the memory for it, the merge is made.
+        let (doc, _) = psdlayers::import(&f, false, 1 << 20, cms).unwrap().unwrap();
+        assert_eq!(doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), [names.join(" + ")], "{what}");
+    }
+    // A pass-through group that draws nothing doesn't need its mask: the merge around it is made.
+    let nothing = |name: &'static str| L { bare: true, ..layer(name, [0, 0, 1, 1], [0; 4]) };
+    let f = file(16, 16, &[small("Base"), group_end(), nothing("In"), folder(b"pass"), burn()], 8, false, false);
+    let (doc, warnings) = psdlayers::import(&f, false, 200, cms).unwrap().unwrap();
+    assert_eq!(doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), ["Base + Folder + Burn"], "{warnings:?}");
+}
+
+/// A merge that would draw a solid color shape without stored pixels in more memory than allowed
+/// isn't made: the shape still comes in as its path. Below and in a mode VectorCraft lacks, in a
+/// group, on both sides of a clip, and as a knockout.
+#[test]
+fn a_shape_past_the_memory_allowed_leaves_the_merge_unmade() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let shape = || solid_shape("Shape", 0, &[square(1, 0.0, 0.0, 1.0, 1.0)]);
+    let small = |name: &'static str| layer(name, [0, 0, 2, 2], [100, 50, 0, 255]);
+    let burn = || L { blend: b"lbrn", ..small("Burn") };
+    let normal = "1 layer in blend modes VectorCraft doesn't have came in as Normal: the merge needs more memory than allowed";
+    let unclipped = "1 layer clipped to the layer below came in unclipped: the merge needs more memory than allowed";
+    let cases = [
+        ("below", vec![shape(), burn()], ["Shape", "Burn"], 0, normal),
+        ("in the mode", vec![small("Base"), L { blend: b"lbrn", ..shape() }], ["Base", "Shape"], 1, normal),
+        ("in a group", vec![group_end(), shape(), group("Folder", b"norm"), burn()], ["Folder", "Burn"], 0, normal),
+        ("clip base", vec![shape(), L { clipped: true, ..small("Top") }], ["Shape", "Top"], 0, unclipped),
+        ("clipped", vec![small("Base"), L { clipped: true, ..shape() }], ["Base", "Shape"], 1, unclipped),
+    ];
+    let whole = |mut n: &Node| {
+        while let Some(kids) = n.children() {
+            n = &kids[0];
+        }
+        assert_eq!(path_of(n), ([0.0, 0.0, 16.0, 16.0], vectorcraft_color::Color::from_display_rgb([1.0, 0.0, 0.0])));
+    };
+    for (what, layers, names, at, said) in cases {
+        let f = file(16, 16, &layers, 8, false, false);
+        // The shape's 16 × 16 pixels take 1,024 bytes; each other layer's canvas takes 64.
+        let (doc, warnings) = psdlayers::import(&f, false, 200, cms).unwrap_or_else(|e| panic!("{what}: {e}")).unwrap();
+        assert_eq!(doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), names, "{what}: {warnings:?}");
+        assert_eq!(warnings, [said], "{what}");
+        whole(&doc.layers[at]);
+        // With the memory for it, the merge is made.
+        let (doc, _) = psdlayers::import(&f, false, 1 << 20, cms).unwrap().unwrap();
+        assert_eq!(doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), [names.join(" + ")], "{what}");
+    }
+    let layers = [group_end(), small("Lower"), knockout(shape(), 1, 255), group("Group", b"norm")];
+    let (doc, warnings) = psdlayers::import(&file(16, 16, &layers, 8, false, false), false, 200, cms).unwrap().unwrap();
+    assert_eq!(warnings, ["the knockout of 1 layer wasn't applied"]);
+    whole(sublayer(&doc.layers[0], "Shape"));
+}
+
+/// A group holding a shape or a mask that never fits the memory allowed isn't drawn again for each
+/// merge around it: 40 nested groups, each with a layer in a mode VectorCraft lacks above the next
+/// group, walk at most as many layer lists as the file has records.
+#[test]
+fn groups_past_the_memory_allowed_are_drawn_once_however_deep_they_nest() {
+    const LEVELS: usize = 40;
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let small = |name: &'static str| layer(name, [0, 0, 2, 2], [100, 50, 0, 255]);
+    let all = [square(1, 0.0, 0.0, 1.0, 1.0)];
+    let masked = |blend: &'static [u8; 4]| {
+        let mut g = group("Masked", blend);
+        g.blocks.push((*b"vmsk", vector_mask(0, false, &all)));
+        vec![group_end(), small("In"), g]
+    };
+    // On a canvas 16 pixels wide, the shape takes 1,024 bytes to read and 4,096 for its canvas, and
+    // the mask 256; on one 64 pixels wide, the mask takes 4,096. The last case has a layer below the
+    // next group in each one.
+    for (case, blend, inner, side, allowed, below) in [
+        ("a shape in isolated groups", b"norm", vec![solid_shape("Shape", 0, &all)], 16, 200, false),
+        ("a shape in pass-through groups", b"pass", vec![solid_shape("Shape", 0, &all)], 16, 200, false),
+        ("a shape whose canvas doesn't fit", b"norm", vec![solid_shape("Shape", 0, &all)], 16, 1500, false),
+        ("the mask of an isolated group", b"norm", masked(b"norm"), 16, 200, false),
+        ("the mask of a pass-through group", b"pass", masked(b"pass"), 16, 200, false),
+        ("the mask of a pass-through group above layers", b"pass", masked(b"pass"), 64, 4000, true),
+    ] {
+        let mut layers = vec![];
+        for _ in 0..LEVELS {
+            layers.push(group_end());
+            layers.extend(below.then(|| small("Below")));
+        }
+        layers.extend(inner);
+        for _ in 0..LEVELS {
+            layers.extend([L { blend: b"lbrn", ..small("Burn") }, group("Group", blend)]);
+        }
+        psdlayers::WALKS.set((0, layers.len()));
+        let imported = psdlayers::import(&file(side, side, &layers, 8, false, false), false, allowed, cms);
+        let (walked, _) = psdlayers::WALKS.replace((0, usize::MAX));
+        let (doc, warnings) = imported.unwrap_or_else(|e| panic!("{case}: {e}, after {walked} walks for {} records", layers.len())).unwrap();
+        assert_eq!(doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), ["Group"], "{case}: {warnings:?}");
+    }
+}
+
+/// A group that can't be drawn beside a knockout's canvas is drawn again for a merge that holds
+/// less: beside "K", the knockout inside "M" isn't made and leaves pixels for M's mask, which is too
+/// large to read; for "Burn" it is made and leaves none.
+#[test]
+fn a_group_too_large_beside_a_knockout_still_merges_without_it() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let small = |name: &'static str| layer(name, [0, 0, 2, 2], [100, 50, 0, 255]);
+    let mut masked = group("M", b"norm");
+    masked.blocks.push((*b"vmsk", vector_mask(0, false, &[square(1, 0.0, 0.0, 1.0, 1.0)])));
+    let layers = [
+        group_end(),
+        group_end(),
+        group_end(),
+        small("Lower"),
+        knockout(small("Cut"), 1, 0),
+        masked,
+        group("Folder", b"norm"),
+        knockout(small("K"), 1, 255),
+        L { blend: b"lbrn", ..small("Burn") },
+        group("Outer", b"norm"),
+    ];
+    let (doc, warnings) = psdlayers::import(&file(16, 16, &layers, 8, false, false), false, 200, cms).unwrap().unwrap();
+    let names: Vec<&str> = doc.layers[0].children().unwrap().iter().map(|c| name(c)).collect();
+    assert_eq!(names, ["Folder + K + Burn"], "{warnings:?}");
+}
+
+/// The same with the mask of a pass-through group: beside "K", "Top" isn't clipped to "P", whose
+/// mask is too large to read; for "Burn" it is, and the two leave no pixels for the mask to hide.
+#[test]
+fn a_pass_through_mask_too_large_beside_a_knockout_still_merges_without_it() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let small = |name: &'static str| layer(name, [0, 0, 2, 2], [100, 50, 0, 255]);
+    let mut pass = group("P", b"pass");
+    pass.blocks.push((*b"vmsk", vector_mask(0, false, &[square(1, 0.0, 0.0, 1.0, 1.0)])));
+    let layers = [
+        group_end(),
+        group_end(),
+        group_end(),
+        layer("Clear", [0, 0, 2, 2], [100, 50, 0, 0]),
+        pass,
+        L { clipped: true, ..small("Top") },
+        group("Folder", b"norm"),
+        knockout(small("K"), 1, 255),
+        L { blend: b"lbrn", ..small("Burn") },
+        group("Outer", b"norm"),
+    ];
+    let (doc, warnings) = psdlayers::import(&file(16, 16, &layers, 8, false, false), false, 200, cms).unwrap().unwrap();
+    let names: Vec<&str> = doc.layers[0].children().unwrap().iter().map(|c| name(c)).collect();
+    assert_eq!(names, ["Folder + K + Burn"], "{warnings:?}");
+}
+
+/// A pass-through group that can't be drawn beside the copy of what is below it is still drawn
+/// alone: "Cut", a knockout at 0 fill between "Left" and "Right", cuts nothing and isn't said.
+#[test]
+fn a_group_too_large_onto_a_canvas_is_still_drawn_alone() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let small = |name: &'static str, rect: [i32; 4]| layer(name, rect, [100, 50, 0, 255]);
+    let layers = [
+        group_end(),
+        small("Left", [0, 0, 1, 1]),
+        small("Right", [0, 15, 1, 16]),
+        group_end(),
+        small("Middle", [0, 7, 2, 9]),
+        knockout(group("Cut", b"pass"), 1, 0),
+        group("Folder", b"norm"),
+        L { blend: b"lbrn", ..small("Burn", [0, 0, 1, 1]) },
+    ];
+    // The canvas of "Left" and "Right" takes 256 bytes, and 32 more while it is made; beside a copy
+    // of it, the 64 bytes of Middle's canvas don't fit.
+    let (doc, warnings) = psdlayers::import(&file(16, 16, &layers, 8, false, false), false, 288, cms).unwrap().unwrap();
+    assert_eq!(doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), ["Folder", "Burn"], "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("knockout")), "{warnings:?}");
+}
+
+/// A merge that would read an opaque CMYK layer as RGBA past the memory allowed isn't made when the
+/// layer's inks fit: both layers come in with their inks.
+#[test]
+fn a_cmyk_layer_whose_rgba_read_doesnt_fit_leaves_the_merge_unmade() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let lower = L { inks: Some([191, 127, 63, 223]), ..layer("Lower", [0, 0, 1000, 1200], [0, 0, 0, 255]) };
+    let top = L { blend: b"diss", rect: [0, 0, 1, 1], name: "Top", ..lower.clone() };
+    let allowed = psdlayers::ink_tiff_bytes(4 * 1200 * 1000, 0);
+    let (doc, warnings) = psdlayers::import(&cmyk_file(1200, 1000, &[lower, top], 8, &[]), false, allowed, cms).unwrap().unwrap();
+    assert_eq!(doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), ["Lower", "Top"], "{warnings:?}");
+    assert_eq!(warnings, ["1 layer in blend modes VectorCraft doesn't have came in as Normal: the merge needs more memory than allowed"]);
+    let inks: Vec<bool> = doc.layers.iter().map(|l| cmyk_blob(&doc, &l.children().unwrap()[0]).is_cmyk()).collect();
+    assert_eq!(inks, [true, true], "each layer keeps its inks");
+}
+
+/// The vector mask of a layer with pixels, and of a group, becomes an opacity mask holding its
+/// path: white, clipping to it, or black when it is inverted; switched off when it is disabled, and
+/// not linked when it isn't.
+#[test]
+fn vector_masks_become_opacity_masks_of_their_path() {
+    use vectorcraft_color::Color;
+    let outline = [square(1, 0.25, 0.25, 0.75, 0.5)];
+    for (flags, color, clip, disabled, linked) in [
+        (0, Color::WHITE, true, false, true),
+        (1, Color::BLACK, false, false, true),
+        (2, Color::WHITE, true, false, false),
+        (4, Color::WHITE, true, true, true),
+    ] {
+        let masked = |mut l: L| {
+            l.blocks.push((*b"vmsk", vector_mask(flags, false, &outline)));
+            l
+        };
+        let layers = [
+            masked(layer("Pixels", [0, 0, 16, 16], [1, 2, 3, 255])),
+            group_end(),
+            layer("In", [0, 0, 16, 16], [1, 2, 3, 255]),
+            masked(group("Group", b"norm")),
+        ];
+        let (s, r) = open(&file(16, 16, &layers, 8, false, false), json!({}));
+        assert_eq!(r["warnings"], json!([]), "{flags}: {r}");
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(d.layers.len(), 2);
+        for l in &d.layers {
+            let m = l.extras().mask.as_deref().expect("a mask");
+            assert_eq!(path_of(&m.art), ([4.0, 4.0, 12.0, 8.0], color), "{flags} {}", name(l));
+            assert_eq!((m.clip, m.disabled, m.linked), (clip, disabled, linked), "{flags} {}", name(l));
+        }
+    }
+}
+
+/// A layer mask and a vector mask show a layer where both do. Where the file stores the two
+/// combined, the layer mask on its own is used with the path; the combined one is used when the
+/// path can't be read or the layer mask on its own isn't stored.
+#[test]
+fn a_layer_mask_and_a_vector_mask_combine_once() {
+    // The layer mask shows the left half; the vector mask the top half.
+    let half = vec![255u8; 8 * 16];
+    let top = vector_mask(0, false, &[square(1, 0.0, 0.0, 1.0, 0.5)]);
+    let points = [(4, 4), (12, 4), (4, 12), (12, 12)];
+    let quarter = [Some(true), Some(false), Some(false), Some(false)];
+    let softer = [Some(true), None, Some(false), Some(false)];
+    let masked = |flags: u8, pixels: Vec<u8>, tail: Vec<u8>, user: Option<Vec<u8>>, vector: &[u8]| {
+        let mut l = layer("Masked", [0, 0, 16, 16], [1, 2, 3, 255]);
+        l.mask = Some(([0, 0, 16, 8], 0, flags, pixels));
+        l.mask_tail = tail;
+        l.user_mask = user;
+        l.blocks.push((*b"vmsk", vector.to_vec()));
+        l
+    };
+    let user = || user_place([0, 0, 16, 8], 0, 0);
+    // The combined pixels are stored as 0 over the left half where they must not be used.
+    let cases = [
+        ("apart", masked(0, half.clone(), vec![0, 0], None, &top), quarter),
+        ("both stored", masked(8, vec![0; 8 * 16], user(), Some(half.clone()), &top), quarter),
+        // A density of the layer mask, after its place or before it.
+        ("density last", masked(8 | 16, vec![0; 8 * 16], [user(), vec![1, 100]].concat(), Some(half.clone()), &top), softer),
+        ("density first", masked(8 | 16, vec![0; 8 * 16], [vec![1, 100], user()].concat(), Some(half.clone()), &top), softer),
+        ("unreadable path", masked(8, half.clone(), user(), Some(vec![0; 8 * 16]), &top[..20]), [Some(true), Some(false), Some(true), Some(false)]),
+        (
+            "user mask without a place",
+            masked(8 | 16, half.clone(), vec![0; 8], Some(vec![0; 8 * 16]), &top),
+            [Some(true), Some(false), Some(true), Some(false)],
+        ),
+        ("no user mask pixels", masked(8, half.clone(), user(), None, &top), [Some(true), Some(false), Some(true), Some(false)]),
+    ];
+    for (what, l, want) in cases {
+        let (s, r) = open(&file(16, 16, &[l], 8, false, false), json!({}));
+        assert_eq!(r["warnings"], json!([]), "{what}: {r}");
+        let m = s.doc().unwrap().doc.layers[0].extras().mask.as_deref().expect("a mask");
+        assert_eq!(shown_at(&s, m, points), want, "{what}");
+    }
+    // Without a user mask, the combined pixels are the path's: only the path is used.
+    let (s, _) = open(&file(16, 16, &[masked(8, half, vec![0, 0], None, &top)], 8, false, false), json!({}));
+    let m = s.doc().unwrap().doc.layers[0].extras().mask.as_deref().unwrap();
+    assert_eq!(path_of(&m.art).0, [0.0, 0.0, 16.0, 8.0]);
+    // A vector mask that is switched off is left out beside a layer mask that is on.
+    let off = vector_mask(4, false, &[square(1, 0.0, 0.0, 1.0, 0.5)]);
+    let (s, _) = open(&file(16, 16, &[masked(0, vec![255; 8 * 16], vec![0, 0], None, &off)], 8, false, false), json!({}));
+    let m = s.doc().unwrap().doc.layers[0].extras().mask.as_deref().unwrap();
+    assert_eq!((m.disabled, shown_at(&s, m, points)), (false, [Some(true), Some(false), Some(true), Some(false)]));
+}
+
+/// The densities of a layer mask and of a vector mask make what they hide show in part, over the
+/// whole layer; a feather isn't applied, which the warnings say.
+#[test]
+fn mask_densities_apply_and_feathers_are_said() {
+    let top = vector_mask(0, false, &[square(1, 0.0, 0.0, 1.0, 0.5)]);
+    let mask_of = |tail: Vec<u8>, vector: Option<&[u8]>| {
+        let mut l = layer("Masked", [0, 0, 16, 16], [1, 2, 3, 255]);
+        l.mask = Some(([0, 0, 8, 16], 0, 16, vec![255; 8 * 16]));
+        l.mask_tail = tail;
+        if let Some(v) = vector {
+            l.mask.as_mut().unwrap().2 |= 8;
+            l.blocks.push((*b"vmsk", v.to_vec()));
+        }
+        let (s, r) = open(&file(16, 16, &[l], 8, false, false), json!({}));
+        let mask = s.doc().unwrap().doc.layers[0].extras().mask.as_deref().unwrap().clone();
+        (s, mask, r["warnings"].clone())
+    };
+    // The mask's size, and its values in the half it shows and in the half it hides.
+    let gray = |s: &Session, m: &vectorcraft_doc::OpacityMask| (pixels_of(s, &m.art).1.dimensions(), mask_values(s, m, [(3, 3), (3, 12)]));
+    // A density of 100 of 255 hides that much of 255.
+    let softened = ((16, 16), [255, 155]);
+    let (s, m, warnings) = mask_of(vec![1, 100], None);
+    assert_eq!((gray(&s, &m), warnings), (softened, json!([])), "the layer mask's density");
+    let (s, m, warnings) = mask_of(vec![4, 100], Some(&top));
+    assert_eq!((gray(&s, &m), warnings), (softened, json!([])), "the vector mask's density");
+    // Without its feather, a mask keeps its hard edges: the layer mask's pixels, the vector mask's path.
+    let feather = |bit: u8| [&[bit][..], &2.0f64.to_be_bytes()].concat();
+    let said = json!(["the mask feather of 1 layer wasn't applied"]);
+    let (s, m, warnings) = mask_of(feather(2), None);
+    assert_eq!((gray(&s, &m), warnings), (((16, 8), [255, 0]), said.clone()), "the layer mask's feather");
+    let (_, m, warnings) = mask_of(feather(8), Some(&top));
+    assert_eq!((path_of(&m.art).0, m.clip, warnings), ([0.0, 0.0, 16.0, 8.0], true, said), "the vector mask's feather");
+}
+
+/// A mask at a lower density covers its layer's pixels only, and stays unlinked. One of a group
+/// covers the canvas; when that needs more memory than allowed, the density isn't applied, which
+/// the warnings say, and the layers still come in.
+#[test]
+fn a_mask_at_a_lower_density_is_as_large_as_its_layer() {
+    let mut small = layer("Small", [4, 4, 8, 8], [1, 2, 3, 255]);
+    small.mask = Some(([0, 0, 0, 0], 0, 8 | 16, vec![]));
+    small.mask_tail = vec![4, 100];
+    small.blocks.push((*b"vmsk", vector_mask(2, false, &[square(1, 0.0, 0.0, 0.375, 1.0)])));
+    let (s, _) = open(&file(16, 16, &[small], 8, false, false), json!({}));
+    let m = s.doc().unwrap().doc.layers[0].extras().mask.as_deref().unwrap();
+    let ((x, y), px) = pixels_of(&s, &m.art);
+    assert_eq!(((x, y), px.dimensions(), m.linked), ((4.0, 4.0), (4, 4), false));
+    assert_eq!((px.get_pixel(1, 1).0[0], px.get_pixel(2, 1).0[0]), (255, 155));
+    let mut folder = group("Folder", b"norm");
+    folder.mask = Some(([0, 0, 8, 16], 0, 16, vec![255; 8 * 16]));
+    folder.mask_tail = vec![1, 100];
+    let f = file(16, 16, &[group_end(), layer("In", [0, 0, 4, 4], [1, 2, 3, 255]), folder], 8, false, false);
+    // The group's gray mask takes 5 bytes a pixel: 640 for the half it is stored over, 1280 for the canvas.
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    for (allowed, clip, said) in
+        [(2000, false, vec![]), (700, true, vec!["the mask density of 1 layer wasn't applied: the mask needs more memory than allowed"])]
+    {
+        let (doc, warnings) = psdlayers::import(&f, false, allowed, cms).unwrap().unwrap();
+        assert_eq!(warnings, said, "{allowed}");
+        assert_eq!(doc.layers[0].extras().mask.as_deref().map(|m| m.clip), Some(clip), "{allowed}");
+    }
+    // A small layer mask that fits, beside a vector mask as large as the canvas, which doesn't.
+    let mut folder = group("Folder", b"norm");
+    folder.mask = Some(([0, 0, 1, 1], 255, 0, vec![0]));
+    folder.blocks.push((*b"vmsk", vector_mask(0, false, &[square(1, 0.0, 0.0, 1.0, 1.0)])));
+    let f = file(16, 16, &[group_end(), layer("In", [0, 0, 4, 4], [1, 2, 3, 255]), folder], 8, false, false);
+    for (allowed, clip, said) in [(2000, true, vec![]), (700, false, vec!["the vector masks of 1 layer weren't applied"])] {
+        let (doc, warnings) = psdlayers::import(&f, false, allowed, cms).unwrap().unwrap();
+        assert_eq!(warnings, said, "{allowed}");
+        assert_eq!(doc.layers[0].extras().mask.as_deref().map(|m| m.clip), Some(clip), "{allowed}");
+    }
+}
+
+/// A gradient shape without pixels isn't drawn, and neither is a layer clipped to it, also when its
+/// path can't be read and the file stores its vector mask drawn.
+#[test]
+fn a_layer_clipped_to_an_undrawn_shape_with_a_drawn_mask_is_left_out() {
+    let mut gradient = layer("Gradient", [0; 4], [0; 4]);
+    gradient.blocks.push((*b"GdFl", vec![0; 8]));
+    gradient.blocks.push((*b"vmsk", vector_mask(0, false, &[square(7, 0.0, 0.0, 0.5, 0.5)])));
+    gradient.mask = Some(([0, 0, 2, 2], 0, 8, vec![255; 4]));
+    let clipped = L { clipped: true, ..layer("Clipped", [0, 0, 4, 4], [0, 0, 255, 255]) };
+    let (s, r) = open(&file(4, 4, &[layer("Under", [0, 0, 1, 1], [1, 2, 3, 255]), gradient, clipped], 8, false, false), json!({}));
+    assert_eq!(s.doc().unwrap().doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), ["Under"]);
+    assert!(r["warnings"].to_string().contains("1 layer clipped to a fill layer that wasn't drawn was left out"), "{r}");
+}
+
+/// The vector masks of the layers that show are read before those of hidden layers and of the
+/// layers in hidden groups, which would otherwise use up what the file's masks may take.
+#[test]
+fn layers_that_show_come_before_hidden_ones() {
+    use psdlayers::Item;
+    let items = [Item::Group(2, vec![Item::Layer(0), Item::Layer(1)]), Item::Layer(3), Item::Group(5, vec![Item::Layer(4)])];
+    assert_eq!(psdlayers::shown_first(&items, &|i| matches!(i, 2 | 4)), [3, 5, 2, 0, 1, 4]);
+}
+
+/// A shape layer that stores its pixels has its vector mask in them: it comes in as them, without
+/// a mask made of the path again. One that stores none is said not to be drawn when it holds a
+/// gradient, and so is a stroke that is switched on; a fill that is switched off draws nothing.
+#[test]
+fn shapes_that_store_pixels_arent_masked_again_and_undrawn_parts_are_said() {
+    let outline = [square(1, 0.25, 0.25, 0.75, 0.5)];
+    let mut stored = L { rect: [4, 4, 8, 12], rgba: [255, 0, 0, 255], ..solid_shape("Stored", 0, &outline) };
+    stored.mask = Some(([4, 4, 8, 12], 0, 8, vec![0; 32]));
+    stored.blocks.push((*b"vstk", b"strokeEnabledbool\x01".to_vec()));
+    let (s, r) = open(&file(16, 16, &[stored], 8, false, false), json!({}));
+    let l = &s.doc().unwrap().doc.layers[0];
+    assert_eq!((image_of(&s, l).0, l.extras().mask.is_none(), &r["warnings"]), ((4.0, 4.0), true, &json!([])));
+    let mut stroked = solid_shape("Stroked", 0, &outline);
+    stroked.blocks.push((*b"vstk", b"strokeEnabledbool\x01fillEnabledbool\x01".to_vec()));
+    let mut unfilled = solid_shape("Unfilled", 0, &outline);
+    unfilled.blocks.push((*b"vstk", b"strokeEnabledbool\x01fillEnabledbool\x00".to_vec()));
+    let mut gradient = layer("Gradient", [0; 4], [0; 4]);
+    gradient.blocks.push((*b"vscg", b"GdFl\x00\x00\x00\x10".to_vec()));
+    gradient.blocks.push((*b"vmsk", vector_mask(0, false, &outline)));
+    let (s, r) = open(&file(16, 16, &[stroked, unfilled, gradient], 8, false, false), json!({}));
+    assert_eq!(s.doc().unwrap().doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), ["Stroked"]);
+    let w = r["warnings"].to_string();
+    assert!(w.contains("the strokes of 2 shape layers weren't drawn") && w.contains("1 fill layer was not drawn"), "{w}");
+}
+
+/// A layer clipped to a shape shows inside the shape only, and an adjustment layer changes only
+/// what its vector mask shows.
+#[test]
+fn clips_and_adjustments_go_through_vector_masks() {
+    let left = || square(1, 0.0, 0.0, 0.5, 1.0);
+    let clipped = L { clipped: true, ..layer("Clipped", [0, 0, 4, 4], [0, 0, 255, 255]) };
+    let (s, r) = open(&file(4, 4, &[solid_shape("Shape", 0, &[left()]), clipped], 8, false, false), json!({}));
+    let l = &s.doc().unwrap().doc.layers[0];
+    assert_eq!((name(l), &r["warnings"]), ("Shape + Clipped", &json!([])));
+    let m = l.extras().mask.as_deref().expect("the shape's vector mask");
+    assert_eq!((path_of(&m.art).0, m.clip), ([0.0, 0.0, 2.0, 4.0], true));
+    assert_eq!(image_of(&s, l).1.dimensions(), (2, 4), "the merge covers the shape, not the canvas");
+    let mut invert = adjustment("Invert", b"nvrt", &[]);
+    invert.blocks.push((*b"vmsk", vector_mask(0, false, &[left()])));
+    let (s, r) = open(&file(4, 1, &[layer("Red", [0, 0, 1, 4], [255, 0, 0, 255]), invert], 8, false, false), json!({}));
+    let (cyan, red) = ([0, 255, 255, 255], [255, 0, 0, 255]);
+    assert_eq!(row_of(&s, &s.doc().unwrap().doc.layers[0]), [cyan, cyan, red, red], "{r}");
+}
+
+/// A layer comp that moves a layer moves its vector mask with it.
+#[test]
+fn a_layer_comp_moves_the_vector_mask() {
+    let mut l = layer("One", [0, 0, 8, 8], [1, 2, 3, 255]);
+    l.blocks.push((*b"vmsk", vector_mask(0, false, &[square(1, 0.0, 0.0, 0.25, 0.25)])));
+    let offset = D::Obj(vec![("Hrzn", D::Long(3)), ("Vrtc", D::Long(2))]);
+    let l = with_comps(l, vec![comp_setting(&[1], vec![("Ofst", offset)])]);
+    let f = file_in(16, 16, &[l], 8, (false, false), 3, &comps_resource(&[(1, "Move", "", 2)]));
+    let (s, _) = open(&f, json!({"layerComp": 1}));
+    let l = &s.doc().unwrap().doc.layers[0];
+    let m = l.extras().mask.as_deref().unwrap();
+    assert_eq!((image_of(&s, l).0, path_of(&m.art).0), ((3.0, 2.0), [3.0, 2.0, 7.0, 6.0]));
+    // A move that would take the path past the coordinate limit leaves the shape where it is.
+    let far = D::Obj(vec![("Hrzn", D::Unit(b"#Pxl", crate::MAX_COORD - 3.0)), ("Vrtc", D::Long(0))]);
+    let shape = with_comps(solid_shape("Shape", 0, &[square(1, 0.0, 0.0, 0.25, 0.25)]), vec![comp_setting(&[1], vec![("Ofst", far)])]);
+    let f = file_in(16, 16, &[shape], 8, (false, false), 3, &comps_resource(&[(1, "Move", "", 2)]));
+    let (s, r) = open(&f, json!({"layerComp": 1}));
+    assert_eq!(r["warnings"], json!(["1 layer's settings for the layer comp can't be read: it came in as the file stores it"]));
+    assert_eq!(path_of(&s.doc().unwrap().doc.layers[0].children().unwrap()[0]).0, [0.0, 0.0, 4.0, 4.0]);
+}
+
+/// A solid shape placed with its file's layers is one path of its color, like an opened one.
+#[test]
+fn a_placed_solid_shape_is_a_path() {
+    let f = file(16, 16, &[solid_shape("Shape", 0, &[square(1, 0.25, 0.25, 0.75, 0.5)])], 8, false, false);
+    let (s, r) = place(&f, json!({"layers": true}));
+    let g = placed(&s, &r.unwrap());
+    let shape = &g.children().unwrap()[0];
+    let ([left, top, right, bottom], color) = path_of(shape);
+    assert_eq!((name(shape), right - left, bottom - top), ("Shape", 8.0, 4.0));
+    assert_eq!(color, vectorcraft_color::Color::from_display_rgb([1.0, 0.0, 0.0]));
+}
+
+/// A vector mask that can't be read isn't applied when the mask the file draws from it is switched
+/// off with the layer mask: the warnings say so, and a solid shape isn't drawn over the canvas.
+#[test]
+fn an_unreadable_vector_mask_beside_a_disabled_layer_mask_is_said() {
+    let unreadable = [square(7, 0.0, 0.0, 0.5, 0.5)];
+    let mut pixels = layer("Pixels", [0, 0, 4, 4], [1, 2, 3, 255]);
+    pixels.blocks.push((*b"vmsk", vector_mask(0, false, &unreadable)));
+    let off = |l: L| L { mask: Some(([0, 0, 2, 2], 0, 2 | 8, vec![255; 4])), ..l };
+    let (s, r) = open(&file(4, 4, &[off(pixels), off(solid_shape("Shape", 0, &unreadable))], 8, false, false), json!({}));
+    assert_eq!(s.doc().unwrap().doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), ["Pixels"]);
+    assert!(r["warnings"].to_string().contains("the vector masks of 2 layers weren't applied"), "{r}");
 }
 
 #[test]

@@ -2,12 +2,13 @@
 //! Dialog values are drafts until Save, which sets the style of new dimensions.
 use crate::chrome::rank;
 use crate::edits::apply_number;
+use crate::font_library::LibraryFonts;
 use crate::font_menu::{picker_settings, store_picker_settings};
 use crate::panels::{color_key, live_run, srgba, stroke};
 use crate::{VectorcraftApp, i18n};
 use craft::behavior::Proposal;
 use craft::color_ui::ui::{ColorPickerDialog, ColorPickerResult};
-use craft::font_manager::picker::{FontFilters, FontPicker, FontPickerSettings};
+use craft::font_manager::picker::{FamilySet, FontFilters, FontPicker, FontPickerSettings};
 use craft::theme::variant::Tone;
 use craft::theme::{Rgba, Srgba};
 use craft::ui::buttons::Button;
@@ -218,6 +219,8 @@ pub(crate) struct DimensionDialog {
     /// The settings the app holds, to tell when the picker changed them.
     font_stored: FontPickerSettings,
     filters: FontFilters,
+    /// The user's font library, whose filters the family picker offers. `pump` keeps it current.
+    library: Arc<LibraryFonts>,
     requests: HostRequests,
     held: HeldAnswer<DimensionOptions>,
     document: Option<(u64, u64)>,
@@ -227,7 +230,7 @@ pub(crate) struct DimensionDialog {
 
 impl DimensionDialog {
     /// The dialog over `style`, tied to the document it opened for and its color mode.
-    fn new(style: DimensionOptions, font: FontPickerSettings, document: Option<(u64, u64)>, cmyk: bool) -> Self {
+    fn new(style: DimensionOptions, font: FontPickerSettings, library: Arc<LibraryFonts>, document: Option<(u64, u64)>, cmyk: bool) -> Self {
         DimensionDialog {
             id: dialog_id(KIND),
             draft: style.clone(),
@@ -235,6 +238,7 @@ impl DimensionDialog {
             font_stored: font.clone(),
             font,
             filters: FontFilters::default(),
+            library,
             requests: HostRequests::new(),
             held: HeldAnswer::new(),
             document,
@@ -283,6 +287,8 @@ impl StackDialog for DimensionDialog {
         serde_fields(&self.draft)
     }
 
+    super::batch::sets_all_or_none!(draft);
+
     /// For `ui.dialog.set`, as the Arrow Style menu sets them: an `arrowStyle` set alone draws that style's own head,
     /// and a built-in head set as `arrowHead` sets both values of its Arrow Style entry (`tick` with no `arrowHead` for
     /// `Slash`, `filled` with `Barbed` for `Barbed`). The default style has no `arrowHead` field and still takes one.
@@ -320,8 +326,9 @@ impl StackDialog for DimensionDialog {
     }
 
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<DimensionOptions>> {
-        let DimensionDialog { draft, opened, font, filters, requests, held, cmyk, .. } = self;
+        let DimensionDialog { draft, opened, font, filters, library, requests, held, cmyk, .. } = self;
         let cmyk = *cmyk;
+        let sets: Vec<_> = library.family_sets().collect();
         let finish = held.is_accepted();
         let reset = ResetFooter::new(ui, None, true);
         let refused = held.refusal().map(|(reason, at)| (reason.clone(), at.clone()));
@@ -340,7 +347,7 @@ impl StackDialog for DimensionDialog {
             if finish && !measure::active(ui.ctx()) {
                 form.request_close_as(CloseReason::Activated);
             }
-            dialog_rows(ui, form, o, font, filters, refused.as_ref(), cmyk)
+            dialog_rows(ui, form, o, &mut FontList { settings: &mut *font, filters: &mut *filters, sets: &sets }, refused.as_ref(), cmyk)
         });
         let FormOutput { closed, picked, requests: filed, .. } = shown;
         requests.extend(filed);
@@ -371,7 +378,8 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let style = app.session.tool_options_of("dimension")["style"].clone();
     let o: DimensionOptions = serde_json::from_value(style).unwrap_or_default();
     let document = app.session.active().map(|state| (state.uid, state.reverts));
-    let dialog = DimensionDialog::new(o, picker_settings(app), document, crate::panels::color::cmyk_document(app));
+    let library = crate::font_library::fonts(app);
+    let dialog = DimensionDialog::new(o, picker_settings(app), library, document, crate::panels::color::cmyk_document(app));
     let dialogs = app.dialogs().ok_or("no window")?;
     dialogs.with(|host| host.open(dialog));
     Ok(json!({"dialog":KIND}))
@@ -379,15 +387,21 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
 
 /// Runs once a frame: sets the tool's style from a Save the dialog filed and answers it, keeps the family picker's
 /// settings, and applies the colour the Properties section's picker answered.
-/// Keeps the dialog's colour mode current and requests a repaint when it changes.
+/// Keeps the dialog's color mode and font library current and requests a repaint when one of them changes.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(dialogs) = app.dialogs() else { return };
     let id = dialog_id(KIND);
     let cmyk = crate::panels::color::cmyk_document(app);
+    let library = app.font_library.current();
     let (filed, font) = dialogs.with(|host| match host.get_mut_by_id::<DimensionDialog>(id) {
         Some(dialog) => {
             if dialog.cmyk != cmyk {
                 dialog.cmyk = cmyk;
+                ctx.request_repaint();
+            }
+            if !Arc::ptr_eq(&dialog.library, library) {
+                dialog.library = Arc::clone(library);
+                library.keep_known_sets(&mut dialog.filters.sets);
                 ctx.request_repaint();
             }
             let document = dialog.document;
@@ -479,14 +493,20 @@ fn update(app: &mut VectorcraftApp, id: u64, o: &DimensionOptions) {
     }
 }
 
+/// What the dialog's family picker draws with.
+struct FontList<'a> {
+    settings: &'a mut FontPickerSettings,
+    filters: &'a mut FontFilters,
+    sets: &'a [FamilySet<'a>],
+}
+
 /// The rows of the dialog's body, in the order the sections have always shown them, with the colors drawn as
 /// [`Edited::cmyk`] says. Returns whether the draft can be saved.
 fn dialog_rows(
     ui: &mut Ui,
     form: &mut FormCx<'_, '_>,
     o: &mut DimensionOptions,
-    font: &mut FontPickerSettings,
-    filters: &mut FontFilters,
+    font: &mut FontList<'_>,
     refused: Option<&(Label, DimensionOptions)>,
     cmyk: bool,
 ) -> bool {
@@ -521,7 +541,7 @@ fn dialog_rows(
         e.set |= check_row(ui, "Hide Extension Lines", &mut o.hide_extensions);
     });
     GroupBox::new(tl!("Dimension Text"), None).show(ui, |ui, _| {
-        font_rows(ui, o, font, filters);
+        font_rows(ui, o, font);
         text_rows(ui, o, e, true);
     });
     if let Some(request) = edited.pick {
@@ -691,13 +711,14 @@ fn arrow_style_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
 }
 
 /// The dimension text's family and style.
-fn font_rows(ui: &mut Ui, o: &mut DimensionOptions, font: &mut FontPickerSettings, filters: &mut FontFilters) {
+fn font_rows(ui: &mut Ui, o: &mut DimensionOptions, font: &mut FontList<'_>) {
     let catalog = FontDb::global().catalog();
     Field::new(tl!("Font Family")).show(ui, |ui, _| {
         let before = o.font_family.clone();
         let picked = FontPicker::new(tl!("Font Family"), Bind::bound(&mut o.font_family), catalog)
-            .settings(Bind::bound(&mut *font))
-            .filters(Bind::bound(&mut *filters))
+            .settings(Bind::bound(&mut *font.settings))
+            .filters(Bind::bound(&mut *font.filters))
+            .sets(font.sets)
             .properties(true)
             .preview_text("123.45")
             .show(ui)
@@ -1462,6 +1483,22 @@ mod tests {
         set(id, "arrowHead", json!("Slash")).unwrap();
         assert_eq!(fields(id)["arrowStyle"], "tick");
         assert!(fields(id).get("arrowHead").is_none());
+    }
+
+    /// A refused batch keeps a stroke arrowhead, which setting its Arrow Style again would clear.
+    #[test]
+    fn a_refused_batch_keeps_the_arrowhead() {
+        let (app, fx) = driven();
+        let ctx = fx.ctx().clone();
+        let host = WindowDialogs::of(&ctx, &WindowKey::main());
+        let id = reopen(&app, &host);
+        host.with(|h| h.set_json_field(&ctx, id, "arrowHead", json!("Barbed"))).unwrap();
+        host.with(|h| {
+            let dialog = h.get_mut_by_id::<DimensionDialog>(id).unwrap();
+            let before = dialog.draft.clone();
+            crate::dialogs::batch::refused(dialog, &[("scale", json!("1:10")), ("arrowHead", json!("Nope"))]);
+            assert_eq!(dialog.draft, before);
+        });
     }
 
     /// The Arrow Style list names each arrowhead once, with the four older styles first, and each

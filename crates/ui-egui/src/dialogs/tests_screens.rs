@@ -66,6 +66,19 @@ fn open(app: &mut VectorcraftApp) {
     assert_eq!(kind(app).as_deref(), Some(export_for_screens::KIND));
 }
 
+/// In a pane too narrow for both tabs, the More tabs menu opens the tab that does not fit.
+#[test]
+fn the_more_tabs_menu_opens_the_assets_tab() {
+    let fields = Rc::new(RefCell::new(Map::new()));
+    let drawn = Rc::clone(&fields);
+    let app = VectorcraftApp::new(Session::new(), Services::default());
+    let mut panel = crate::tests::panel_harness::Panel::showing(app, move |_, ui| {
+        export_for_screens::item_tabs(ui, &mut drawn.borrow_mut(), false);
+    });
+    panel.pick_hidden_tab("Assets");
+    assert_eq!(fields.borrow().get("tab"), Some(&json!("assets")));
+}
+
 #[test]
 fn filename_pattern_numbers_the_artboards_and_reopens_with_the_exported_value() {
     let (mut app, log) = app(2, true);
@@ -380,6 +393,27 @@ fn the_dialogs_own_rows_and_settings_get_no_unused_option_notes() {
     let r = app.session.execute("document.exportForScreens", &p).unwrap();
     let unused: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("was not used")).collect();
     assert!(unused.is_empty(), "{unused:?}");
+}
+
+/// A resolution kept in a format's settings, which no file uses, is left out of the dialog, from the
+/// document's settings and from a preset. The format's other settings and the row's resolution stay.
+#[test]
+fn a_resolution_in_kept_format_settings_is_left_out_of_the_dialog() {
+    let (mut app, _) = app(1, true);
+    let kept = json!({"formats": [{"format": "png", "scale": "300ppi"}], "settings": {"png": {"ppi": 150, "interlaced": true}}});
+    app.run("assets.settings.set", kept.clone()).unwrap();
+    app.run("document.exportPresets.save", json!({"name": "Print", "settings": kept})).unwrap();
+    open(&mut app);
+    let opened = values(&app);
+    let mut applied = opened.clone();
+    applied.insert("formats".into(), json!([{"format": "png", "scale": "1x", "suffix": ""}]));
+    applied.insert("settings".into(), json!({}));
+    screen_formats::apply_preset(&mut applied, &preset(&mut app, "Print")).unwrap();
+    for (from, fields) in [("document", &opened), ("preset", &applied)] {
+        let png = &fields["settings"]["png"];
+        assert_eq!((png.get("ppi"), &png["interlaced"]), (None, &json!(true)), "{from}: {png}");
+        assert_eq!(fields["formats"][0]["scale"], "300ppi", "{from}");
+    }
 }
 
 #[test]
@@ -712,6 +746,35 @@ fn edits_after_ok_do_not_reach_the_files() {
     background::wait_all(&mut app);
     assert_eq!(*files.lock().unwrap(), want, "the document as it was at OK");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two exports written in the background one after the other each journal their step, except an asset
+/// export behind an Export for Screens: it would play with the settings that one leaves in the document.
+#[test]
+fn a_background_export_behind_another_keeps_its_step() {
+    let (screens, assets) = ("document.exportForScreens", "assets.export");
+    for (first, second, kept) in [(screens, screens, true), (assets, screens, true), (assets, assets, true), (screens, assets, false)] {
+        let gate = Gate::default();
+        let (mut app, _, files) = app_with_worker(1, &gate);
+        app.run("select.all", json!({})).unwrap();
+        app.run("assets.add", json!({"multiple": false})).unwrap();
+        background_export(&mut app, true);
+        let dir = temp_folder("two-steps");
+        let folders = ["first", "second"].map(|name| dir.join(name).to_string_lossy().replace('\\', "/"));
+        let start = app.session.journal.len();
+        for (id, folder) in [first, second].into_iter().zip(&folders) {
+            let p = json!({"folder": folder, "formats": [{"format": "svg"}]});
+            assert_eq!(crate::io::export_files(&mut app, id, p).unwrap()["background"], true);
+        }
+        assert_eq!(app.session.journal.len(), start, "no file is finished yet");
+        gate.open();
+        background::wait_all(&mut app);
+        assert_eq!(written(&files).len(), 2, "{first}, {second}");
+        let steps: Vec<_> = app.session.journal.since(start).iter().map(|(id, p)| (id.as_str(), p["folder"].as_str().unwrap())).collect();
+        let want = [(first, folders[0].as_str()), (second, folders[1].as_str())];
+        assert_eq!(steps, want[..if kept { 2 } else { 1 }], "{first}, {second}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// An export into the folder its export preset keeps, with no folder of its own, is written in the
@@ -1820,6 +1883,18 @@ fn setting_the_export_preset_field_applies_the_preset() {
     let Reply::Done(r) = crate::control::handle(&mut app, &ctx, &req) else { panic!("not done") };
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!((field(&app, "exportPreset"), field(&app, "subfolderBy")), (json!("Logo Package"), json!("scale")));
+}
+
+/// A refused batch keeps the choice of folder per item, which the older field for it would replace.
+#[test]
+fn a_refused_batch_keeps_a_folder_per_item() {
+    let (mut app, _) = app(1, false);
+    open(&mut app);
+    set(&mut app, "folders", json!("item"));
+    let prefix = field(&app, "prefix");
+    let batch = [("prefix", json!("x")), ("exportPreset", json!("Never saved"))];
+    super::batch::refused_in::<super::export_for_screens::ExportForScreensDialog>(&app, &batch);
+    assert_eq!((field(&app, "folders"), field(&app, "prefix")), (json!("item"), prefix));
 }
 
 /// The Asset Export panel menu's Import Preset… and Export Preset… show their file dialogs off the UI

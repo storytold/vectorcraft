@@ -172,7 +172,9 @@
 //! - `cache-key`: two tests of a file that put a placed file in the process's cache under one key
 //!   ([`cache_key`]).
 //! - `unlisted-param`: a parameter given to a command whose params text does not list it, which not
-//!   every command refuses ([`command_params`]).
+//!   every command refuses ([`command_params`]). `cargo xtask command-params` reports each hit of the
+//!   workspace, and the parameters that the code of a command reads and its text does not list
+//!   ([`command_reads`]).
 //! - `session-fonts`: a test about composite fonts that lays out type of two sessions without
 //!   lending the fonts of each document ([`session_fonts`]).
 //! - `set-compare`: an `assert_eq!` of a list collected into a set with another set the test builds,
@@ -209,6 +211,8 @@
 //! - `color-presence`: a check that some pixel of a picture has a color, wherever it is
 //!   ([`color_presence`]).
 //! - `unpainted-stroke`: an edit of the stroke of an object that has no stroke ([`unpainted_stroke`]).
+//! - `unpainted-bounds`: a list of the bounds of every path in some art, with the paths that draw
+//!   nothing ([`unpainted_bounds`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -241,6 +245,8 @@ mod cache_key;
 mod clock_step;
 mod color_presence;
 mod command_params;
+pub mod command_reads;
+mod command_specs;
 mod deep_stack;
 mod default_brush;
 mod default_swatch;
@@ -275,6 +281,7 @@ mod shared_state;
 mod tag_count;
 mod timed_gate;
 mod unbounded_wait;
+mod unpainted_bounds;
 mod unpainted_stroke;
 mod value_skip;
 mod written_id;
@@ -382,10 +389,11 @@ pub enum Rule {
     FillPresence,
     ColorPresence,
     UnpaintedStroke,
+    UnpaintedBounds,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 57] = [
+    pub const ALL: [Rule; 58] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -443,6 +451,7 @@ impl Rule {
         Rule::FillPresence,
         Rule::ColorPresence,
         Rule::UnpaintedStroke,
+        Rule::UnpaintedBounds,
     ];
 
     pub fn id(self) -> &'static str {
@@ -504,6 +513,7 @@ impl Rule {
             Rule::FillPresence => "fill-presence",
             Rule::ColorPresence => "color-presence",
             Rule::UnpaintedStroke => "unpainted-stroke",
+            Rule::UnpaintedBounds => "unpainted-bounds",
         }
     }
 
@@ -633,6 +643,9 @@ impl Rule {
             }
             Rule::UnpaintedStroke => {
                 "edit the entry that has the paint: `items[0]` for the fill, or find it with `items.iter_mut().find(|item| item.is_fill())`; or give the object a stroke"
+            }
+            Rule::UnpaintedBounds => {
+                "take only the paths that draw, or assert that each path draws: `n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke()`; for the members of a compound path, look at the compound"
             }
         }
     }
@@ -787,7 +800,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     }
     let beside = read_all(root, &helper_files)?;
     // A test of any crate can run a command, so the commands are read wherever the change is.
-    let commands: Vec<String> = files.iter().filter(|p| command_params::declares(p)).cloned().collect();
+    let commands: Vec<String> = files.iter().filter(|p| command_specs::declares(p)).cloned().collect();
     let params = command_params::listed(&read_all(root, &commands)?);
     let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections: section_name::titles(&beside), params };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
@@ -3021,6 +3034,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(fill_presence::hits(&file));
     hits.extend(color_presence::hits(&file));
     hits.extend(unpainted_stroke::hits(&file));
+    hits.extend(unpainted_bounds::hits(&file));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };

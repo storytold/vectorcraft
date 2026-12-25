@@ -409,7 +409,28 @@ impl WidthProfile {
     /// Pre-index all step clusters (`<= 1e-9` consecutive knot spacing) once in `O(N)` so repeated
     /// lookups over dense profiles run in `O(log C)` without rescanning clusters.
     pub fn step_clusters(&self) -> StepClusters {
-        let pts = &self.points;
+        Self::clusters_of(&self.points)
+    }
+    /// The (left, right) factors just before and just after `u` as the stroke's outline of an open path
+    /// draws them: the limits of the step [`Self::step_clusters`] has at `u`, or the width there. Only the
+    /// points around `u` are read.
+    pub fn drawn_around(&self, u: f64) -> ((f64, f64), (f64, f64)) {
+        let p = &self.points;
+        let mut from = p.partition_point(|q| q.0 < u).saturating_sub(1);
+        while from > 0 && (p[from].0 - p[from - 1].0).abs() <= 1e-9 {
+            from -= 1;
+        }
+        let mut to = p.partition_point(|q| q.0 < u);
+        while to < p.len() && (to == 0 || p[to].0 <= u + 1e-12 || (p[to].0 - p[to - 1].0).abs() <= 1e-9) {
+            to += 1;
+        }
+        Self::clusters_of(&p[from..to]).at(u).unwrap_or_else(|| {
+            let v = self.at(u);
+            (v, v)
+        })
+    }
+    /// [`Self::step_clusters`] of the points `pts`.
+    fn clusters_of(pts: &[(f64, f64, f64)]) -> StepClusters {
         let mut clusters = Vec::new();
         let mut i = 0;
         while i < pts.len() {
@@ -604,16 +625,27 @@ impl AngleProfile {
         if v.is_finite() { v } else { 0.0 }
     }
 
+    /// How far a pen angle turns from `from` to `to`, in degrees, the shorter way round. Half a turn
+    /// goes counter-clockwise (180°), also where rounding makes it a little less or more.
+    pub fn turn(from: f64, to: f64) -> f64 {
+        let turn = craft_geom::normalize_deg(to - from);
+        if turn.abs() > 180.0 - 1e-9 { 180.0 } else { turn }
+    }
+
     /// A profile from (position, degrees) samples in order along the stroke: non-finite ones are
-    /// dropped, each sample is joined to the one before it the shorter way round, and the curve is
-    /// simplified to within 1° and kept to [`PressureProfile::MAX_POINTS`]. `None` without a sample.
+    /// dropped, each sample is joined to the one before it the shorter way round ([`Self::turn`]),
+    /// and the curve is simplified to within 1° and kept to [`PressureProfile::MAX_POINTS`]. `None`
+    /// without a sample.
     pub fn from_samples(samples: impl IntoIterator<Item = (f64, f64)>) -> Option<Self> {
         let mut prev: Option<f64> = None;
         let pts: Vec<(f64, f64)> = samples
             .into_iter()
             .filter(|(t, a)| t.is_finite() && a.is_finite())
             .map(|(t, a)| {
-                let a = prev.map_or(craft_geom::normalize_deg(a), |p| p + craft_geom::normalize_deg(a - p));
+                // Whole turns are added to the sample itself, so the sums' rounding does not move one
+                // at ±180°, where a brush's value jumps.
+                let raw = craft_geom::normalize_deg(a);
+                let a = prev.map_or(raw, |p| raw + 360.0 * ((p + Self::turn(p, raw) - raw) / 360.0).round());
                 prev = Some(a);
                 (t.clamp(0.0, 1.0), a)
             })
@@ -638,7 +670,7 @@ impl AngleProfile {
         let end = old.map_or(Some(0.0), |o| o.points.last().map(|p| p.1));
         let added = added.map(|a| {
             let shift = match (end, a.points.first()) {
-                (Some(end), Some(&(_, start))) => end + craft_geom::normalize_deg(start - end) - start,
+                (Some(end), Some(&(_, start))) => end + Self::turn(end, start) - start,
                 _ => 0.0,
             };
             Self { points: a.points.iter().map(|&(t, v)| (t, v + shift)).collect() }
@@ -1234,6 +1266,15 @@ mod tests {
         assert_eq!(separate.step_clusters().at(0.125), Some(((1.0, 1.0), (0.5, 0.5))));
         assert_eq!(separate.step_clusters().at(0.125 + 5e-10), Some(((0.5, 0.5), (0.0, 0.0))));
         assert_eq!(separate.step_clusters().at(0.125 + 2e-10), None);
+
+        // Reading only the points around a position gives the same limits as all the clusters.
+        for profile in [&interior_start, &interior_end, &straddle, &triple, &separate, &WidthProfile { points: vec![] }] {
+            let clusters = profile.step_clusters();
+            for u in profile.points.iter().map(|q| q.0).chain([0.0, 0.125 + 2e-10, 0.25, 0.5, 1.0]) {
+                let width = profile.at(u);
+                assert_eq!(profile.drawn_around(u), clusters.at(u).unwrap_or((width, width)), "{:?} at {u}", profile.points);
+            }
+        }
 
         // shifted_by rotates a closed profile into path coordinates with matched 0/1 knots and seam_limits at `start`.
         let shifted = WidthProfile::taper_start().shifted_by(0.25);

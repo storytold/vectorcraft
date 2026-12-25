@@ -62,10 +62,10 @@ pub const DRAWS_NEW_ART: [&str; 13] = [
 /// Artboard tool had selected for its commands and for Paste in Place, in Front and in Back; the artboards and art Cut and Copy took with that
 /// tool chosen; the matched artwork an Artboard tool drag carried; the view's center the app
 /// passes to Edit Symbol; the source box inferred by Free Distort; the characters the Type tool had
-/// selected for Change Case; the open drawings a font collection export lists by index; and the flag
-/// that keeps a screen export from writing a second time); an action leaves them out
-/// ([`Session::journal_for_action`]).
-const REPLAY_ONLY: [(&str, &str); 48] = [
+/// selected for Change Case or a library's Place Inline; the open drawings a font collection export lists by index; and the flag
+/// that keeps a screen export from writing a second time), and the library New Swatch also added to,
+/// which a replay passes over; an action leaves them out ([`Session::journal_for_action`]).
+const REPLAY_ONLY: [(&str, &str); 51] = [
     ("action.batch", "resolvedBatchSteps"),
     ("command.batch", crate::cmd::fileio::REPEAT_COMMITTED_TRANSFORM),
     ("edit.copy", "artboard"),
@@ -112,15 +112,19 @@ const REPLAY_ONLY: [(&str, &str); 48] = [
     ("command.batch", "artboard"),
     ("artboard.move", "matchedArt"),
     ("type.changeCase", "selectedText"),
+    ("library.use", "selectedText"),
     ("document.exportFontCollection", "documents"),
     ("document.exportForScreens", crate::cmd::fileio::SCREEN_EXPORT_REMEMBER_ONLY),
+    ("swatch.new", "addToLibrary"),
+    ("swatch.new", "newLibrary"),
 ];
 
 pub(crate) fn svg_source_unchanged(id: &str, result: &Value) -> bool {
     id == "document.editSvgSource" && result.get("changed").and_then(Value::as_u64) == Some(0)
 }
 
-/// `p`, the params of command `id`, without its [`REPLAY_ONLY`] values or batch step flags for files already written.
+/// `p`, the params of command `id` and those of a `command.batch`'s steps, without their [`REPLAY_ONLY`] values or batch step flags for files already written,
+/// and those of an `action.batch`'s New Swatch steps without their library.
 /// A `select.all` `editing` id becomes true: the action does not name the frame of this document.
 pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
     let strip = |id: &str, p: &mut Value| {
@@ -143,9 +147,16 @@ pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
     };
     strip(id, p);
     // Batches don't nest: one level of steps.
-    if id == "command.batch"
-        && let Some(Value::Array(steps)) = p.get_mut("commands")
-    {
+    let Some(Value::Array(steps)) = p.get_mut("commands") else { return };
+    // The app passes nothing to the steps of a Batch run: their artboards are the ones its caller
+    // gave, and only the library of a New Swatch is left out.
+    if id == "action.batch" {
+        for step in steps.iter_mut().filter(|step| step["command"] == "swatch.new") {
+            if let Some(Value::Object(p)) = step.get_mut("params") {
+                p.retain(|key, _| !matches!(key.as_str(), "addToLibrary" | "newLibrary"));
+            }
+        }
+    } else if id == "command.batch" {
         for step in steps {
             if let Some(step) = step.as_object_mut() {
                 step.remove(crate::cmd::fileio::PREVIEW_OUTPUT_RECORDED);
@@ -167,6 +178,8 @@ const WAIT_FOR_TOOL_EDIT: &[&str] = &[
     "document.exportFontSpecimen",
     "document.exportFontFeatures",
     "document.exportFontCollection",
+    "document.installFont",
+    "document.removeInstalledFont",
     "script.run",
     "command.batch",
     "document.find",
@@ -192,6 +205,21 @@ const WAIT_FOR_TOOL_EDIT: &[&str] = &[
 /// its own state (the active artboard) applies them first itself.
 pub fn waits_for_tool_edit(id: &str) -> bool {
     find_command(id).is_some_and(|spec| spec.journal || WAIT_FOR_TOOL_EDIT.contains(&id))
+}
+
+/// Does command `id` change the fonts available or the Language packs and lay the type of the open documents out again
+/// as it runs? A selected range of text can then be lost, and the reply may hold a warning about it.
+pub fn refreshes_fonts(id: &str) -> bool {
+    matches!(
+        id,
+        "text.rescanFonts"
+            | "text.addFontFiles"
+            | "text.useDocumentFonts"
+            | "document.installFont"
+            | "document.removeInstalledFont"
+            | "proof.installPack"
+            | "proof.removePack"
+    )
 }
 
 /// Is command `id` a query that replaces the clipboard, or the copied Repeater geometry? A script's

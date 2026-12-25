@@ -18,9 +18,10 @@ use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use egui::Ui;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Document;
+use vectorcraft_doc::text::{CharStyle, TypeStyles, same_attr};
 use vectorcraft_engine::cmd::{fileio, textstyles};
 
-use super::character::{end_typing, shared_in_type, text_editing, text_style};
+use super::character::{at_caret, end_typing, shared_in_type, text_editing, text_style};
 use super::memo::Memo;
 use super::paragraph::shared_para;
 use super::selection_len;
@@ -128,7 +129,7 @@ fn duplicate(app: &mut VectorcraftApp, kind: Kind, names: &[String]) {
     }
 }
 
-type StyleRows = Vec<(String, Map<String, Value>, u64)>;
+type StyleRows = Vec<(String, textstyles::StyleAttrs, u64)>;
 
 struct DisplayRows {
     rows: Vec<TextStyleRow>,
@@ -185,7 +186,10 @@ fn styles(app: &mut VectorcraftApp, kind: Kind) -> Rc<StyleRows> {
                     .map(|s| {
                         (
                             s["name"].as_str().unwrap_or("").to_string(),
-                            s["attrs"].as_object().cloned().unwrap_or_default(),
+                            textstyles::StyleAttrs {
+                                attrs: s["attrs"].as_object().cloned().unwrap_or_default(),
+                                chars: s["charAttrs"].as_object().cloned().unwrap_or_default(),
+                            },
                             s["uses"].as_u64().unwrap_or(0),
                         )
                     })
@@ -212,19 +216,51 @@ fn current(app: &VectorcraftApp, kind: Kind) -> Option<Option<String>> {
     }
 }
 
-/// Whether any character (paragraph styles: paragraph) the panel acts on differs from the style
-/// attributes `attrs` in one of them.
-fn has_overrides(app: &VectorcraftApp, kind: Kind, attrs: &Map<String, Value>) -> bool {
+/// Whether any character (paragraph styles: paragraph) the panel acts on differs from the
+/// attributes of `style` in one of them. Where paragraph styles set character attributes, a
+/// character without a character style differs from the Normal style, and a paragraph's characters
+/// from the paragraph's style, where they differ from the look their styles give them together.
+fn has_overrides(app: &VectorcraftApp, kind: Kind, style: &textstyles::StyleAttrs) -> bool {
+    let attrs = &style.attrs;
     let found = std::cell::Cell::new(false);
     let differs = |m: Map<String, Value>| {
-        let different = attrs.iter().any(|(k, v)| m.get(k) != Some(v));
+        let different = attrs.iter().any(|(k, v)| !same_attr(k, m.get(k), Some(v)));
         found.set(different);
         different
     };
+    let layered = |cur: &CharStyle| kind == Kind::Para || cur.style_name.is_none();
+    let styles = app.session.active().map(|st| TypeStyles::of(&st.doc)).filter(TypeStyles::holds_chars);
+    if let Some(styles) = &styles {
+        // The looks, with the attributes of them to compare, by the paragraph style and the character
+        // style. A paragraph style has those of the Normal one under its own, and the Normal character
+        // style those the paragraph's style lays over it too.
+        type Look = (Vec<String>, Map<String, Value>);
+        let mut looks: HashMap<[Option<String>; 2], Look> = HashMap::new();
+        super::character::each_style(app, |_, para, cur, _| {
+            if found.get() || !layered(cur) {
+                return;
+            }
+            let (keys, look) = looks.entry([para.style_name.clone(), cur.style_name.clone()]).or_insert_with(|| {
+                let (para, name) = (para.style_name.as_deref(), cur.style_name.as_deref());
+                let mut keys: Vec<String> = styles.para_attrs(para).keys().cloned().collect();
+                if kind == Kind::Char {
+                    keys.extend(attrs.keys().cloned());
+                }
+                (keys, textstyles::char_run_attrs(&styles.layered(para, name)))
+            });
+            if keys.is_empty() {
+                return;
+            }
+            let m = textstyles::char_run_attrs(cur);
+            found.set(keys.iter().any(|k| !same_attr(k, m.get(k), look.get(k)) && !styles.char_style_sets(cur, k)));
+        });
+    }
     // The shared readers still visit the selection. An empty definition has nothing to compare,
     // and one differing style is enough for the override indicator.
     let same = match kind {
-        Kind::Char => shared_in_type(app, |s| found.get() || (!attrs.is_empty() && differs(textstyles::char_run_attrs(s)))),
+        Kind::Char => {
+            shared_in_type(app, |s| found.get() || (!attrs.is_empty() && !(styles.is_some() && layered(s)) && differs(textstyles::char_run_attrs(s))))
+        }
         Kind::Para => shared_para(app, |p| found.get() || (!attrs.is_empty() && differs(textstyles::para_attrs(p)))),
     };
     same != Some(false)
@@ -321,7 +357,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui, kind: Kind) {
         .current(cur_id, overridden)
         .target(text_style(app).is_some() || selection_len(app) > 0)
         // A character style has nothing to apply to at a bare caret; the panel then reports a status instead.
-        .text_selected(text_editing(app).is_none_or(|(_, a, b)| a != b))
+        .text_selected(text_editing(app).is_none_or(|range| !at_caret(app, range)))
         // [Normal Character Style] takes Style Options, Duplicate and Redefine, as [Normal Paragraph Style] does.
         .base_character_style(true)
         .highlighting(true);

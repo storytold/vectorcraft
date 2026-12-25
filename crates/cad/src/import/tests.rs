@@ -1587,6 +1587,37 @@ fn scaled_inserts_scale_their_blocks_dashes_and_polyline_widths() {
     assert_ne!(symbol_of(one), symbol_of(ten));
 }
 
+/// A polyline's width and a linetype's dashes, scaled by `$LTSCALE`, come in within the range a
+/// document takes.
+#[test]
+fn polyline_widths_and_dashes_are_kept_in_range() {
+    let max = vectorcraft_doc::MAX_COORD;
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    for (ltscale, width, dash, want) in [("2", "3", [20.0, 10.0], 3.0), ("1000000", "9000000", [max, max], max)] {
+        let e = [
+            (0, "LINE"),
+            (6, "DASHED"),
+            (10, "0"),
+            (20, "0"),
+            (11, "100"),
+            (21, "0"),
+            (0, "LWPOLYLINE"),
+            (90, "2"),
+            (70, "0"),
+            (43, width),
+            (10, "0"),
+            (20, "10"),
+            (10, "100"),
+            (20, "10"),
+        ];
+        let doc = open(&drawing(&[(9, "$LTSCALE"), (40, ltscale)], &tables, &[], &e), &points()).document;
+        let art = leaves(&doc);
+        let [line, wide] = &art[..] else { panic!("{art:?}") };
+        assert_eq!(dash_and_weight(line).0, dash);
+        assert_eq!(dash_and_weight(wide), (vec![], want));
+    }
+}
+
 #[test]
 fn dashes_on_a_hidden_layer_leave_a_block_one_symbol_for_every_scale() {
     let tables = [
@@ -3000,6 +3031,35 @@ fn drawings_the_export_writes_read_back() {
             let w = stroked.appearance.stroke().unwrap().width;
             assert!((w - 2.0).abs() < 0.2, "{version:?}: lineweight {w}");
         }
+    }
+}
+
+/// A binary DXF holds the groups of the ASCII one, with 1-byte (R12, R13) and 2-byte group codes and
+/// with escaped (before 2007) and UTF-8 text, and opens as the same drawing.
+#[test]
+fn a_binary_export_reads_back_as_the_ascii_one() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    Arc::make_mut(&mut doc.layers[0]).name = Some("Größe".into());
+    let id = doc.alloc_id();
+    let rect = shapes::rectangle(Rect::new(20.0, 20.0, 120.0, 70.0));
+    let look = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)), 2.0);
+    doc.insert(Some(layer), 0, Node::path(id, rect, look)).unwrap();
+    for version in [crate::DxfVersion::R12, crate::DxfVersion::R13, crate::DxfVersion::R2004, crate::DxfVersion::R2018] {
+        let ascii = crate::DxfOptions { version, unit: Unit::Points, region: doc.artboards[0].rect, ..crate::DxfOptions::default() };
+        let binary = crate::DxfOptions { binary: true, ..ascii.clone() };
+        let (ascii, binary) = (crate::export(&doc, &ascii).unwrap(), crate::export(&doc, &binary).unwrap());
+        assert!(ascii.bytes.starts_with(b"  0"), "{version:?}: ASCII by default");
+        assert!(binary.bytes.starts_with(BINARY_SENTINEL), "{version:?}");
+        assert_eq!(craft_dxf::parse(&binary.bytes).unwrap(), craft_dxf::parse(&ascii.bytes).unwrap(), "{version:?}");
+        assert_eq!(binary.warnings, ascii.warnings, "{version:?}");
+        let (want, got) = (open(&ascii.bytes, &points()), open(&binary.bytes, &points()));
+        let art = |r: &Imported| leaves(&r.document).iter().map(bounds).collect::<Vec<_>>();
+        assert!(!art(&want).is_empty(), "{version:?}");
+        assert_eq!(art(&got), art(&want), "{version:?}");
+        let layers = |r: &Imported| r.document.layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
+        assert_eq!(layers(&got), layers(&want), "{version:?}");
+        assert_eq!(got.warnings, want.warnings, "{version:?}");
     }
 }
 

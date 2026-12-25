@@ -107,11 +107,12 @@ std::thread_local! {
 /// [`FontDb::generation`](crate::FontDb::generation) change only on this thread: a change on another
 /// thread (a system font loaded for a character no loaded font covers, fonts added, a rescan, a
 /// composite font set or removed) waits until it is dropped, before it publishes anything. So does a
-/// change of the hyphenation exceptions ([`crate::set_hyphenation_exceptions`]), the other input of
-/// [`crate::layout_inputs`]. A change on this thread waits until no other thread holds one, unless
-/// every other thread that holds one is itself waiting to change fonts. Tests hold it to count the
-/// layouts that a cache keyed on the generation keeps. The guards one thread holds count as one,
-/// until the last of them is dropped, in whatever order they are.
+/// change of the hyphenation exceptions ([`crate::set_hyphenation_exceptions`]) or the Language packs
+/// ([`crate::hyphen::change_language_packs`]), the other inputs of [`crate::layout_inputs`]. A change
+/// on this thread waits until no other thread holds one, unless every other thread that holds one is
+/// itself waiting to change fonts. Tests hold it to count the layouts that a cache keyed on the
+/// generation keeps. The guards one thread holds count as one, until the last of them is dropped, in
+/// whatever order they are.
 pub struct SteadyFonts {
     /// Dropped on the thread that made it.
     _thread: std::marker::PhantomData<*const ()>,
@@ -997,8 +998,9 @@ pub const MATRA_FAMILY: &str = "Matratest Sans";
 
 /// A test-only cmap over bundled Source Sans 3: Devanagari Ka uses a, the vowel sign I (drawn
 /// before its consonant) uses i and the nukta uses the period. The `GSUB` table's `dev2` script has
-/// a `nukt` ligature of Ka and the nukta into N, and a `salt` single substitution of Ka by b.
-/// Family [`MATRA_FAMILY`]. `None` when it can't be built.
+/// a `nukt` ligature of Ka and the nukta into N, a `salt` single substitution of Ka by b, and an
+/// `ss01` ligature of the vowel sign and Ka, in the order they are drawn, into U. Family
+/// [`MATRA_FAMILY`]. `None` when it can't be built.
 pub fn matra_font() -> Option<Vec<u8>> {
     use write_fonts::tables::cmap::Cmap;
     use write_fonts::tables::gsub::{
@@ -1023,16 +1025,20 @@ pub fn matra_font() -> Option<Vec<u8>> {
     let ligature = LigatureSet::new(vec![Ligature::new(gid('N')?, vec![gid('.')?])]);
     let nukt = LigatureSubstFormat1::new(CoverageFormat1::new(vec![ka]).into(), vec![ligature]);
     let salt = SingleSubstFormat2::new(CoverageFormat1::new(vec![ka]).into(), vec![gid('b')?]);
-    // Features sorted by tag, as OpenType requires: `nukt`, then `salt`.
+    let signed = LigatureSet::new(vec![Ligature::new(gid('U')?, vec![ka])]);
+    let ss01 = LigatureSubstFormat1::new(CoverageFormat1::new(vec![gid('i')?]).into(), vec![signed]);
+    // Features sorted by tag, as OpenType requires: `nukt`, `salt`, then `ss01`.
     let features = FeatureList::new(vec![
         FeatureRecord::new(Tag::new(b"nukt"), Feature::new(None, vec![0])),
         FeatureRecord::new(Tag::new(b"salt"), Feature::new(None, vec![1])),
+        FeatureRecord::new(Tag::new(b"ss01"), Feature::new(None, vec![2])),
     ]);
     let lookups = SubstitutionLookupList::new(vec![
         SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![nukt])),
         SubstitutionLookup::Single(Lookup::new(Default::default(), vec![salt.into()])),
+        SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![ss01])),
     ]);
-    let scripts = ScriptList::new(vec![ScriptRecord::new(Tag::new(b"dev2"), Script::new(Some(LangSys::new(vec![0, 1])), vec![]))]);
+    let scripts = ScriptList::new(vec![ScriptRecord::new(Tag::new(b"dev2"), Script::new(Some(LangSys::new(vec![0, 1, 2])), vec![]))]);
     builder.add_table(&Gsub::new(scripts, features, lookups)).ok()?;
     for r in font.table_directory.table_records() {
         let tag = Tag::new(&r.tag().to_be_bytes());
@@ -1268,11 +1274,13 @@ pub const CAPPED_CANDIDATES_FAMILY: &str = "Captest Sans";
 
 /// The bundled Source Sans 3 Regular, its `cmap` kept, with a `GSUB` table for `a` of an `aalt`
 /// alternate substitution that lists `b` 512 times (the longest set read: 512 values to try) and a
-/// `salt` single substitution that gives `c`. Family [`CAPPED_CANDIDATES_FAMILY`]. `None` when it
-/// can't be built.
-pub fn capped_candidates_font() -> Option<Vec<u8>> {
+/// `salt` single substitution that gives `c`. With `emptied`, `aalt` also takes `b` away, so that
+/// none of its values leaves a glyph. Family [`CAPPED_CANDIDATES_FAMILY`]. `None` when it can't be
+/// built.
+pub fn capped_candidates_font(emptied: bool) -> Option<Vec<u8>> {
     use write_fonts::tables::gsub::{
-        AlternateSet, AlternateSubstFormat1, Gsub, SingleSubst, SingleSubstFormat2, SubstitutionLookup, SubstitutionLookupList,
+        AlternateSet, AlternateSubstFormat1, Gsub, MultipleSubstFormat1, Sequence, SingleSubst, SingleSubstFormat2, SubstitutionLookup,
+        SubstitutionLookupList,
     };
     use write_fonts::tables::layout::{CoverageFormat1, Feature, FeatureList, FeatureRecord, LangSys, Lookup, Script, ScriptList, ScriptRecord};
     use write_fonts::types::GlyphId16;
@@ -1289,14 +1297,192 @@ pub fn capped_candidates_font() -> Option<Vec<u8>> {
     let cover = || CoverageFormat1::new(vec![a]);
     let alternates = AlternateSubstFormat1::new(cover().into(), vec![AlternateSet::new(vec![gid('b')?; 512])]);
     let salt = SingleSubst::from(SingleSubstFormat2::new(cover().into(), vec![gid('c')?]));
+    let empty = MultipleSubstFormat1::new(CoverageFormat1::new(vec![gid('b')?]).into(), vec![Sequence::new(vec![])]);
     let lookups = SubstitutionLookupList::new(vec![
         SubstitutionLookup::Alternate(Lookup::new(Default::default(), vec![alternates])),
         SubstitutionLookup::Single(Lookup::new(Default::default(), vec![salt])),
+        SubstitutionLookup::Multiple(Lookup::new(Default::default(), vec![empty])),
     ]);
+    let aalt = if emptied { vec![0, 2] } else { vec![0] };
     let records =
-        vec![FeatureRecord::new(Tag::new(b"aalt"), Feature::new(None, vec![0])), FeatureRecord::new(Tag::new(b"salt"), Feature::new(None, vec![1]))];
+        vec![FeatureRecord::new(Tag::new(b"aalt"), Feature::new(None, aalt)), FeatureRecord::new(Tag::new(b"salt"), Feature::new(None, vec![1]))];
     let scripts = ScriptList::new(vec![ScriptRecord::new(Tag::new(b"DFLT"), Script::new(Some(LangSys::new(vec![0, 1])), vec![]))]);
     builder.add_table(&Gsub::new(scripts, FeatureList::new(records), lookups)).ok()?;
+    for r in font.table_directory.table_records() {
+        let tag = Tag::new(&r.tag().to_be_bytes());
+        if !builder.contains(tag) {
+            builder.add_raw(tag, font.table_data(r.tag())?.as_bytes());
+        }
+    }
+    Some(builder.build())
+}
+
+/// The family of [`substitutions_in_text_font`].
+pub const SUBSTITUTIONS_IN_TEXT_FAMILY: &str = "Intexttest Sans";
+
+/// The bundled Source Sans 3 Regular, its `cmap` kept, with a `GSUB` table whose glyphs depend on
+/// the text: `calt` gives `C` for an `a` before `b`, `dlig` joins `f` + `i` into `W` and
+/// after that `j` + `f` into `R`, `liga` joins `c` + `b` into `V`, `ss03` gives an `a` before `x` an
+/// alternate of the set `a`, `D`, `E`, `ss04` joins `d` + `i` into `U`, and both `liga` and `dlig`
+/// join `g` + `i` into `T`. `ss05` gives an `a` before `x` an alternate of the set `D`, `E`, `D`,
+/// `F`, and a `d` before `i` that `ss04` leaves apart the glyph `G` when a `y` comes first. `liga`
+/// joins `q` and a combining acute into `Q`, both `liga` and `dlig` join `h` and the acute into `H`,
+/// `salt` gives a `q` the glyph `S`, and `cv01` gives a `Q` the glyph `Y`. Family
+/// [`SUBSTITUTIONS_IN_TEXT_FAMILY`]. `None` when it can't be built.
+pub fn substitutions_in_text_font() -> Option<Vec<u8>> {
+    use write_fonts::tables::gsub::{
+        AlternateSet, AlternateSubstFormat1, Gsub, Ligature, LigatureSet, LigatureSubstFormat1, SingleSubst, SingleSubstFormat2, SubstitutionLookup,
+        SubstitutionLookupList,
+    };
+    use write_fonts::tables::layout::{
+        ChainedSequenceContext, ChainedSequenceContextFormat3, CoverageFormat1, Feature, FeatureList, FeatureRecord, LangSys, Lookup, Script,
+        ScriptList, ScriptRecord, SequenceLookupRecord,
+    };
+    use write_fonts::types::GlyphId16;
+
+    const BASE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+    let font = skrifa::FontRef::new(BASE).ok()?;
+    let charmap = font.charmap();
+    let family = SUBSTITUTIONS_IN_TEXT_FAMILY;
+    let name = name_table(&[(1, family), (2, "Regular"), (4, "Intexttest Sans Regular"), (5, "Version 1.000"), (6, "IntexttestSans-Regular")])?;
+    let mut builder = FontBuilder::new();
+    builder.add_raw(Tag::new(b"name"), name);
+    let gid = |c| Some(GlyphId16::new(u16::try_from(charmap.map(c)?.to_u32()).ok()?));
+    let cover = |c| Some(CoverageFormat1::new(vec![gid(c)?]));
+    let ligature = |first, second, to| {
+        let set = LigatureSet::new(vec![Ligature::new(gid(to)?, vec![gid(second)?])]);
+        Some(SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![LigatureSubstFormat1::new(cover(first)?.into(), vec![set])])))
+    };
+    // Lookup `nested` on `on` between the glyphs of `last` and `next`.
+    let between = |last: Option<char>, on, next, nested| {
+        let last = last.map(|c| Some(cover(c)?.into())).into_iter().collect::<Option<Vec<_>>>()?;
+        let records = vec![SequenceLookupRecord::new(0, nested)];
+        let context = ChainedSequenceContextFormat3::new(last, vec![cover(on)?.into()], vec![cover(next)?.into()], records);
+        Some(ChainedSequenceContext::from(context).into())
+    };
+    let contexts = |contexts| SubstitutionLookup::ChainContextual(Lookup::new(Default::default(), contexts));
+    let single = |from, to| {
+        let single = SingleSubst::from(SingleSubstFormat2::new(cover(from)?.into(), vec![gid(to)?]));
+        Some(SubstitutionLookup::Single(Lookup::new(Default::default(), vec![single])))
+    };
+    let alternates = |set: &str| {
+        let set = AlternateSet::new(set.chars().map(gid).collect::<Option<Vec<_>>>()?);
+        Some(SubstitutionLookup::Alternate(Lookup::new(Default::default(), vec![AlternateSubstFormat1::new(cover('a')?.into(), vec![set])])))
+    };
+    // No feature lists lookups 6, 7, 10 and 11: only the contexts reach them.
+    let lookups = SubstitutionLookupList::new(vec![
+        contexts(vec![between(None, 'a', 'b', 6)?]),
+        ligature('f', 'i', 'W')?,
+        ligature('c', 'b', 'V')?,
+        contexts(vec![between(None, 'a', 'x', 7)?]),
+        ligature('d', 'i', 'U')?,
+        ligature('g', 'i', 'T')?,
+        single('a', 'C')?,
+        alternates("aDE")?,
+        ligature('j', 'f', 'R')?,
+        contexts(vec![between(None, 'a', 'x', 10)?, between(Some('y'), 'd', 'i', 11)?]),
+        alternates("DEDF")?,
+        single('d', 'G')?,
+        ligature('q', '\u{301}', 'Q')?,
+        ligature('h', '\u{301}', 'H')?,
+        single('q', 'S')?,
+        single('Q', 'Y')?,
+    ]);
+    let record = |tag, lookups: &[u16]| FeatureRecord::new(Tag::new(tag), Feature::new(None, lookups.to_vec()));
+    let records = vec![
+        record(b"calt", &[0]),
+        record(b"cv01", &[15]),
+        record(b"dlig", &[1, 5, 8, 13]),
+        record(b"liga", &[2, 5, 12, 13]),
+        record(b"salt", &[14]),
+        record(b"ss03", &[3]),
+        record(b"ss04", &[4]),
+        record(b"ss05", &[9]),
+    ];
+    let script = || Script::new(Some(LangSys::new(vec![0, 1, 2, 3, 4, 5, 6, 7])), vec![]);
+    let scripts = ScriptList::new(vec![ScriptRecord::new(Tag::new(b"DFLT"), script()), ScriptRecord::new(Tag::new(b"latn"), script())]);
+    builder.add_table(&Gsub::new(scripts, FeatureList::new(records), lookups)).ok()?;
+    for r in font.table_directory.table_records() {
+        let tag = Tag::new(&r.tag().to_be_bytes());
+        if !builder.contains(tag) {
+            builder.add_raw(tag, font.table_data(r.tag())?.as_bytes());
+        }
+    }
+    Some(builder.build())
+}
+
+/// The family of [`limited_search_font`].
+pub const LIMITED_SEARCH_FAMILY: &str = "Limittest Sans";
+
+/// The first glyph of the alternates of [`limited_search_font`]: `ss01=1` gives an `a` this glyph,
+/// `ss01=16` the 15th after it, `ss02=1` the 16th.
+pub const LIMITED_SEARCH_FIRST: u16 = 300;
+
+/// The bundled Source Sans 3 Regular, its `cmap` kept, with a `GSUB` table whose contexts pass the
+/// limits of [`crate::alternates_in_context`]. After an `x`, each of `ss01` to `ss20` gives an `a`
+/// 16 alternates of its own ([`LIMITED_SEARCH_FIRST`]), and `swsh` gives an `a` or a `c` the glyph
+/// `W`. `swsh` also gives an `e` the glyph `D` when an `x` comes 31 or 32 `o` before it or after it.
+/// Family [`LIMITED_SEARCH_FAMILY`]. `None` when it can't be built.
+pub fn limited_search_font() -> Option<Vec<u8>> {
+    use write_fonts::tables::gsub::{
+        AlternateSet, AlternateSubstFormat1, Gsub, SingleSubst, SingleSubstFormat2, SubstitutionLookup, SubstitutionLookupList,
+    };
+    use write_fonts::tables::layout::{
+        ChainedSequenceContext, ChainedSequenceContextFormat3, CoverageFormat1, CoverageTable, Feature, FeatureList, FeatureRecord, LangSys, Lookup,
+        Script, ScriptList, ScriptRecord, SequenceLookupRecord,
+    };
+    use write_fonts::types::GlyphId16;
+
+    const BASE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+    const SETS: u16 = 20;
+    let font = skrifa::FontRef::new(BASE).ok()?;
+    let charmap = font.charmap();
+    let family = LIMITED_SEARCH_FAMILY;
+    let name = name_table(&[(1, family), (2, "Regular"), (4, "Limittest Sans Regular"), (5, "Version 1.000"), (6, "LimittestSans-Regular")])?;
+    let mut builder = FontBuilder::new();
+    builder.add_raw(Tag::new(b"name"), name);
+    let gid = |c| Some(GlyphId16::new(u16::try_from(charmap.map(c)?.to_u32()).ok()?));
+    let (a, c, e) = (gid('a')?, gid('c')?, gid('e')?);
+    let cover = |glyphs: &[GlyphId16]| CoverageTable::from(CoverageFormat1::new(glyphs.to_vec()));
+    // Lookup `nested` on one of `glyphs` with the glyphs of `before` and `after` around it, the
+    // nearest first in both.
+    let context = |glyphs: &[GlyphId16], before: &[GlyphId16], after: &[GlyphId16], nested| {
+        let around = |side: &[GlyphId16]| side.iter().map(|g| cover(&[*g])).collect::<Vec<_>>();
+        let records = vec![SequenceLookupRecord::new(0, nested)];
+        ChainedSequenceContext::from(ChainedSequenceContextFormat3::new(around(before), vec![cover(glyphs)], around(after), records))
+    };
+    let x = gid('x')?;
+    // The sets' contexts are lookups 0 to 19 and the swashes' is lookup 20. No feature lists the
+    // lookups they call: 21 to 40 for the sets and 41 for the swashes.
+    let mut lookups: Vec<SubstitutionLookup> = (0..SETS)
+        .map(|set| SubstitutionLookup::ChainContextual(Lookup::new(Default::default(), vec![context(&[a], &[x], &[], SETS + 1 + set).into()])))
+        .collect();
+    let mut swashes = vec![context(&[a, c], &[x], &[], 2 * SETS + 1).into()];
+    for between in [31, 32] {
+        let mut far = vec![gid('o')?; between];
+        far.push(x);
+        swashes.push(context(&[e], &far, &[], 2 * SETS + 1).into());
+        swashes.push(context(&[e], &[], &far, 2 * SETS + 1).into());
+    }
+    lookups.push(SubstitutionLookup::ChainContextual(Lookup::new(Default::default(), swashes)));
+    for set in 0..SETS {
+        let first = LIMITED_SEARCH_FIRST + 16 * set;
+        let glyphs = (first..first + 16).map(GlyphId16::new).collect();
+        let alternates = AlternateSubstFormat1::new(cover(&[a]), vec![AlternateSet::new(glyphs)]);
+        lookups.push(SubstitutionLookup::Alternate(Lookup::new(Default::default(), vec![alternates])));
+    }
+    let single = SingleSubst::from(SingleSubstFormat2::new(cover(&[a, c, e]), vec![gid('W')?, gid('W')?, gid('D')?]));
+    lookups.push(SubstitutionLookup::Single(Lookup::new(Default::default(), vec![single])));
+    let mut records: Vec<FeatureRecord> = (0..SETS)
+        .map(|set| {
+            let n = u8::try_from(set + 1).unwrap_or(0);
+            FeatureRecord::new(Tag::new(&[b's', b's', b'0' + n / 10, b'0' + n % 10]), Feature::new(None, vec![set]))
+        })
+        .collect();
+    records.push(FeatureRecord::new(Tag::new(b"swsh"), Feature::new(None, vec![SETS])));
+    let script = || Script::new(Some(LangSys::new((0..=SETS).collect())), vec![]);
+    let scripts = ScriptList::new(vec![ScriptRecord::new(Tag::new(b"DFLT"), script()), ScriptRecord::new(Tag::new(b"latn"), script())]);
+    builder.add_table(&Gsub::new(scripts, FeatureList::new(records), SubstitutionLookupList::new(lookups))).ok()?;
     for r in font.table_directory.table_records() {
         let tag = Tag::new(&r.tag().to_be_bytes());
         if !builder.contains(tag) {
@@ -2094,6 +2280,15 @@ pub fn ideograph_optical_font() -> Option<Vec<u8>> {
     remapped_source_sans(IDEOGRAPH_OPTICAL_FAMILY, "IdeographProfileSans-Regular", &[('日', 'A'), ('本', 'V'), ('カ', 'T'), ('な', 'o'), ('Ｗ', 'W')])
 }
 
+/// The family of [`two_script_font`], a Japanese name.
+pub const TWO_SCRIPT_FAMILY: &str = "見本ゴシック";
+
+/// A face made for Japanese, as its name tells, that maps the Latin A to the bundled Source Sans 3
+/// `A` outline, and the ideograph 日 and the kana カ to its `V` and `T` outlines.
+pub fn two_script_font() -> Option<Vec<u8>> {
+    remapped_source_sans(TWO_SCRIPT_FAMILY, "MihonGothic-Regular", &[('A', 'A'), ('カ', 'T'), ('日', 'V')])
+}
+
 /// A face named `family` that maps only the characters of `mapping` to the bundled Source Sans 3
 /// outlines of their letters, with no `GPOS` or `kern` table.
 fn remapped_source_sans(family: &str, postscript: &str, mapping: &[(char, char)]) -> Option<Vec<u8>> {
@@ -2675,27 +2870,19 @@ pub fn family_style_version(family: &str, face: FamilyStyle<'_>, version: &str) 
 /// name `postscript`, whose family also has the Japanese name `local` (a Windows Japanese family
 /// record, name ID 1), as fonts made for Japanese have. `None` when it can't be built.
 pub fn localized_font(family: &str, local: &str, style: &str, postscript: &str) -> Option<Vec<u8>> {
-    const SOURCE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
     const ENGLISH: u16 = 0x0409;
     const JAPANESE: u16 = 0x0411;
-    let font = skrifa::FontRef::new(SOURCE).ok()?;
     let full = format!("{family} {style}");
-    let records = [(ENGLISH, 1, family), (ENGLISH, 2, style), (ENGLISH, 4, &full), (ENGLISH, 6, postscript), (JAPANESE, 1, local)];
-    let n = u16::try_from(records.len()).ok()?;
-    let (mut name, mut strings) = (Vec::new(), Vec::new());
-    for v in [0, n, 6 + 12 * n] {
-        name.extend_from_slice(&v.to_be_bytes());
-    }
-    for (language, id, s) in records {
-        let bytes: Vec<u8> = s.encode_utf16().flat_map(u16::to_be_bytes).collect();
-        for v in [3, 1, language, id, u16::try_from(bytes.len()).ok()?, u16::try_from(strings.len()).ok()?] {
-            name.extend_from_slice(&v.to_be_bytes());
-        }
-        strings.extend(bytes);
-    }
-    name.extend(strings);
+    multilingual_font(&[(ENGLISH, 1, family), (ENGLISH, 2, style), (ENGLISH, 4, &full), (ENGLISH, 6, postscript), (JAPANESE, 1, local)])
+}
+
+/// The bundled Source Sans 3 Regular with a `name` table of Windows records (language id, name id,
+/// string), for a font named in several languages. `None` when it can't be built.
+pub fn multilingual_font(records: &[(u16, u16, &str)]) -> Option<Vec<u8>> {
+    const SOURCE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+    let font = skrifa::FontRef::new(SOURCE).ok()?;
     let mut builder = FontBuilder::new();
-    builder.add_raw(Tag::new(b"name"), name);
+    builder.add_raw(Tag::new(b"name"), crate::file_font::localized_name_table(records)?);
     for r in font.table_directory.table_records() {
         let tag = Tag::new(&r.tag().to_be_bytes());
         if !builder.contains(tag) {
