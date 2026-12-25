@@ -497,6 +497,41 @@ impl Document {
         clips
     }
 
+    /// Whether each root of stored art, in the order of the layers and then of the art of symbols,
+    /// graph designs and patterns and of [`Document::mounted_art`], may be drawn in a knockout group.
+    /// Instances of one symbol can be inside and outside such a group, so a symbol's art may be, and
+    /// so may a graph design's and mounted art. A pattern's tile is a picture of its own.
+    pub(crate) fn roots_in_knockout_groups(&self) -> Vec<bool> {
+        self.stored_roots().map(|(_, root)| self.root_in_knockout_group(root)).collect()
+    }
+
+    fn root_in_knockout_group(&self, root: StoredRoot) -> bool {
+        match root {
+            StoredRoot::Layer(_) => self.page_knockout,
+            StoredRoot::Symbol(_) | StoredRoot::GraphDesign(_) | StoredRoot::Mounted(_) => true,
+            StoredRoot::Pattern { .. } => false,
+        }
+    }
+
+    /// Whether stored object `id` ([`Self::stored_node`]) may be drawn where the objects around it
+    /// knock each other out ([`Node::members_knock_out`]): in the layers as the canvas draws it, and
+    /// in the art of a symbol, a graph design or [`Document::mounted_art`] as if an instance were in a
+    /// knockout group. Opacity-mask art takes no part in a knockout group around its object.
+    pub fn stored_in_knockout_group(&self, id: NodeId) -> bool {
+        let Some((place, steps)) = self.stored_path(id) else { return false };
+        let Some((mut n, root)) = self.stored_roots().find(|(_, r)| *r == place.root) else { return false };
+        let mut enclosing = self.root_in_knockout_group(root);
+        for step in &steps {
+            enclosing = match step {
+                Step::Mask => false,
+                Step::Child(_) => n.members_knock_out(enclosing),
+            };
+            let Some(next) = at(n, std::slice::from_ref(step)) else { return false };
+            n = next;
+        }
+        enclosing
+    }
+
     /// Gives the objects outside the layer tree (in opacity-mask art and in the art of symbols,
     /// graph designs and patterns) whose id is 0, past the id range, or already taken by an object
     /// visited before them (the layer tree's own objects first) a new id, so every stored object
@@ -624,6 +659,27 @@ mod tests {
         assert_eq!(before.graph_designs[0].art.name, None, "the earlier document is unchanged");
         d.stored_node_mut(NodeId(11)).unwrap().name = Some("mask".into());
         assert_eq!(d.stored_node(NodeId(11)).unwrap().0.name.as_deref(), Some("mask"));
+    }
+
+    /// An object in a symbol or a graph design may be drawn in a knockout group unless a group of the
+    /// art itself has the setting off. One in a pattern or in mask art is only in the groups of that art.
+    #[test]
+    fn stored_objects_that_may_be_in_a_knockout_group_are_told_apart() {
+        use crate::Knockout::{Off, On};
+        let grouped = |id: u64, knockout: crate::Knockout, member: u64| {
+            let mut g = Node::group(NodeId(id), vec![Arc::new(rect(member))]);
+            g.knockout = knockout;
+            Arc::new(g)
+        };
+        let mut d = doc([12, 13, 14]);
+        d.symbols.push(Symbol { name: "Off".into(), art: grouped(30, Off, 31), dynamic: false });
+        d.patterns.push(PatternDef::new("On", vec![grouped(32, On, 33)]));
+        let ids = [10, 11, 12, 13, 14, 30, 31, 32, 33, 99];
+        let may_be = |d: &Document| ids.map(|id| d.stored_in_knockout_group(NodeId(id)));
+        assert_eq!(may_be(&d), [false, false, true, true, false, true, false, false, true, false]);
+        assert_eq!(d.roots_in_knockout_groups(), [false, true, true, true, false, false], "the layer, two symbols, the design and two patterns");
+        d.page_knockout = true;
+        assert_eq!(may_be(&d), [true, false, true, true, false, true, false, false, true, false], "Page Knockout Group");
     }
 
     /// A clip group's first object is its clipping path in every stored art, with what it holds. Its

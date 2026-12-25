@@ -756,7 +756,8 @@ impl Writer<'_> {
             self.state.take(),
             self.gs.replace(Xy::OPAQUE),
             (self.clip.take(), std::mem::take(&mut self.shown)),
-            self.block_end,
+            // The tile takes no part in a knockout group around the object it paints.
+            (self.block_end, std::mem::take(&mut self.knocks_out)),
             // The tile's masks' objects are written with their art styles, those of no other art.
             (std::mem::replace(&mut self.styled, self.pattern_styled.get(name).cloned().unwrap_or_default()), self.mask_level.take()),
             (in_symbol, self.root_entries.take(), self.instance_entries.take(), self.block_start),
@@ -788,7 +789,7 @@ impl Writer<'_> {
             self.state,
             self.gs,
             (self.clip, self.shown),
-            self.block_end,
+            (self.block_end, self.knocks_out),
             (self.styled, self.mask_level),
             (self.in_symbol, self.root_entries, self.instance_entries, self.block_start),
         ) = saved;

@@ -503,8 +503,8 @@ impl Document {
         if self.has_placed() {
             let doc = self.clone();
             let mut steps = Steps { next_id: doc.peek_next_id(), objects: crate::live::MAX_GENERATED };
-            for root in roots_mut(self) {
-                update(root, &doc, (false, doc.page_knockout), &mut steps);
+            for (root, enclosing) in roots_mut(self).zip(doc.roots_in_knockout_groups()) {
+                update(root, &doc, (false, enclosing), &mut steps);
             }
             // The groups use the resources and swatches that were mounted, so they are the document's own.
             self.placed_reads.mounted = Default::default();
@@ -2868,6 +2868,37 @@ mod tests {
         let mut painted = false;
         inner[1].walk(&mut |n| painted |= matches!(n.kind, NodeKind::Path { .. }) && !n.appearance.items.is_empty());
         assert!(painted, "the clipped placed document keeps its art");
+    }
+
+    /// For older apps, a neutral placed document in the art of a symbol or a graph design gets
+    /// Knockout Group Off, because an instance in a knockout group draws that art too. In a pattern's
+    /// tile and in opacity-mask art it stays neutral, and in the layers it follows Page Knockout Group.
+    #[test]
+    fn placed_documents_in_stored_art_get_the_knockout_they_need_for_older_apps() {
+        for page_knockout in [false, true] {
+            let mut d = Document::new(200.0, 200.0);
+            d.page_knockout = page_knockout;
+            let art = |id: u64| Arc::new(small_art("stored-knockout", id, 0.0));
+            let mut plain = Node::group(NodeId(20), vec![art(12)]);
+            plain.knockout = crate::Knockout::Off;
+            d.symbols.push(Symbol { name: "Shared".into(), art: Arc::new(Node::group(NodeId(21), vec![art(11), Arc::new(plain)])), dynamic: false });
+            d.graph_designs.push(crate::GraphDesign { name: "Design".into(), art: art(13) });
+            d.patterns.push(crate::PatternDef::new("Tile", vec![art(14)]));
+            let owner = Node::path(NodeId(22), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)), Appearance::default_art());
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, small_art("stored-knockout", 10, 0.0)).unwrap();
+            d.insert(Some(layer), 1, owner.with_mask(Some(Box::new(crate::OpacityMask::new(small_art("stored-knockout", 15, 0.0), true))))).unwrap();
+            d.placed_as_groups();
+            assert!(!d.has_placed());
+            let knockout = |id: u64| d.stored_node(NodeId(id)).unwrap().0.knockout;
+            use crate::Knockout::{Neutral, Off};
+            let in_layer = if page_knockout { Off } else { Neutral };
+            assert_eq!(
+                [10, 11, 12, 13, 14, 15].map(knockout),
+                [in_layer, Off, Neutral, Off, Neutral, Neutral],
+                "Page Knockout Group: {page_knockout}"
+            );
+        }
     }
 
     /// The steps of a blend turn a placed document from one key to the next, so in a clipping path

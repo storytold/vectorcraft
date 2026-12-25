@@ -19033,6 +19033,55 @@ fn a_repeats_art_never_knocks_itself_out() {
     }
 }
 
+/// A neutral repeat in a symbol is written with knockout off whichever instance comes first, as an
+/// instance in a knockout group draws the same definition. In a pattern's tile and in opacity-mask
+/// art, which take no part in a knockout group around the object, it stays neutral.
+#[test]
+fn a_repeat_in_art_of_its_own_gets_no_knockout_from_the_object_around() {
+    for (place, want) in [
+        ("a symbol first drawn in a knockout group", Knockout::Off),
+        ("a symbol first drawn elsewhere", Knockout::Off),
+        ("a pattern", Knockout::Neutral),
+        ("an opacity mask", Knockout::Neutral),
+    ] {
+        let mut doc = Document::new(200.0, 100.0);
+        let a = Arc::new(square(&mut doc, Rect::new(10.0, 10.0, 20.0, 20.0), Color::gray(0.5)));
+        let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::mirror(vec![a], 90.0, 10.0)));
+        let repeat = named(repeat, "Copies");
+        let member = match place {
+            "a pattern" => {
+                let mut tile = vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(repeat)]);
+                tile.tile = Rect::new(-100.0, -100.0, 200.0, 200.0);
+                doc.patterns.push(tile);
+                let fill = FillLayer::new(patterned("Tile", Affine::IDENTITY));
+                painted(&mut doc, shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 90.0)), vec![AppearanceItem::Fill(fill)])
+            }
+            "an opacity mask" => {
+                let owner = square(&mut doc, Rect::new(0.0, 0.0, 60.0, 60.0), Color::BLACK);
+                owner.with_mask(Some(Box::new(OpacityMask::new(repeat, true))))
+            }
+            _ => {
+                doc.symbols.push(Symbol { dynamic: false, name: "Shared".into(), art: Arc::new(repeat) });
+                instance(&mut doc, "Shared", Affine::IDENTITY)
+            }
+        };
+        if place == "a symbol first drawn elsewhere" {
+            let first = instance(&mut doc, "Shared", Affine::translate((0.0, 40.0)));
+            put(&mut doc, first);
+        }
+        let mut outer = group(&mut doc, vec![member], false);
+        outer.knockout = Knockout::On;
+        put(&mut doc, outer);
+        let mut found = vec![];
+        read_back(&doc).visit_stored(|n, _| {
+            if n.name.as_deref() == Some("Copies") {
+                found.push(n.knockout);
+            }
+        });
+        assert_eq!(found, [want], "{place}");
+    }
+}
+
 /// `points`, a grid of `rows + 1` rows of `cols + 1` points, as `cols + 1` rows of `rows + 1`.
 fn transpose(points: Vec<kurbo::Point>, rows: usize, cols: usize) -> Vec<kurbo::Point> {
     (0..=cols).flat_map(|c| (0..=rows).map(move |r| (r, c))).map(|(r, c)| points[r * (cols + 1) + c]).collect()

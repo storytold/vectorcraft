@@ -1067,10 +1067,8 @@ pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
     let clip = a.clip.or_else(|| d.stored_in_clipping_path(id).then_some(a.frame));
     let mut out = n.clone();
     out.kind = editable_art(d, &mut a.doc, a.nodes, clip, m, cmd)?.0.kind;
-    // The parts of a placed document never knock each other out. Stored art may be drawn in a
-    // knockout group, and with Off it draws the same outside one.
-    let enclosing = d.node(id).is_none() || super::super::live::in_knockout_group(d, id);
-    out.knockout = vectorcraft_doc::live::group_knockout(&n, enclosing);
+    // The parts of a placed document never knock each other out.
+    out.knockout = vectorcraft_doc::live::group_knockout(&n, d.stored_in_knockout_group(id));
     if d.node(id).is_none() {
         *d.stored_node_mut(id).ok_or(EngineError::NoNode(id))? = out;
         return Ok(());

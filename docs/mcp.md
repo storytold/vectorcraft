@@ -12182,8 +12182,8 @@ unselected. Outside saved-step playback, the `repeaterReleaseSelectsShapes` pref
 effects of the Repeat itself go on a
 group around them, with the Repeat's id; without effects, its opacity, blend mode, isolation and opacity mask
 go on a single released object that has none of its own, or else on a new group. Knockout Group is off on what takes
-them where the Repeat's setting would make its shapes knock each other out, which the copies of a Repeat never do. A Repeat with none of these gives its
-objects back as they are, without a group. `object.repeat.expand` keeps the
+them where the Repeat's setting would make its shapes knock each other out, which the copies of a Repeat never do. A Repeat with none of these, a neutral Knockout Group and
+Opacity & Mask Define Knockout Shape off gives its objects back as they are, without a group. `object.repeat.expand` keeps the
 effects, transparency and object attributes (text wrap included) of a Repeat on the group of its copies, so the drawing
 stays the same and the effects stay live; Object › Expand Appearance expands them. The Object › Expand menu item is
 dimmed for a Repeat or group with effects until then, while the `object.expand` command expands the copies and the

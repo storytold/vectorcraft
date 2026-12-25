@@ -1457,11 +1457,12 @@ impl<'a> Writer<'a> {
         // The art's objects (not those inside its symbols, live objects or pattern tiles, which are
         // deeper) may be written with their art styles.
         let level = self.mask_level.replace((self.hidden, self.nest));
-        let rebound = self.on_path.rebound;
+        // The art takes no part in a knockout group around the object, as on the canvas.
+        let (rebound, knocks_out) = (self.on_path.rebound, std::mem::take(&mut self.knocks_out));
         for c in members {
             self.node(c);
         }
-        self.on_path.rebound = rebound;
+        (self.on_path.rebound, self.knocks_out) = (rebound, knocks_out);
         self.mask_level = level;
         self.hidden -= 1;
         self.nest -= 1;

@@ -889,6 +889,41 @@ fn an_editable_copy_of_a_document_with_a_knockout_group_draws_the_same() {
     }
 }
 
+/// Break Link where a placed document is stored gives a neutral one Knockout Group Off in a symbol's
+/// art, which an instance in a knockout group draws too. It stays neutral in a group with the setting
+/// off, in a pattern's tile and in opacity-mask art.
+#[test]
+fn an_editable_copy_in_stored_art_gets_the_knockout_it_needs() {
+    use vectorcraft_doc::Knockout::{Neutral, Off, On};
+    let dir = Folder::new("placed-stored-knockout");
+    let src = dir.file("art.vectorcraft");
+    source(&src, 100.0, 50.0, RED, 0);
+    for (stored, want) in [("symbol", Off), ("group in a symbol", Neutral), ("pattern", Neutral), ("opacity mask", Neutral)] {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let art = d.node(id).unwrap().clone();
+        d.remove(id).unwrap();
+        let mut owner = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0)), look(BLUE));
+        match stored {
+            "pattern" => d.patterns.push(vectorcraft_doc::PatternDef::new("Stored", vec![Arc::new(art)])),
+            "opacity mask" => owner.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true))),
+            _ => {
+                let mut root = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+                root.knockout = if stored == "symbol" { Neutral } else { Off };
+                d.symbols.push(vectorcraft_doc::Symbol { name: "Stored".into(), art: Arc::new(root), dynamic: false });
+            }
+        }
+        let mut around = Node::group(d.alloc_id(), vec![Arc::new(owner)]);
+        around.knockout = On;
+        d.insert(Some(d.layers[0].id), 0, around).unwrap();
+        let r = s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(r["embedded"], json!([id.0]), "{stored}: {r}");
+        let copy = s.doc().unwrap().doc.stored_node(id).unwrap().0;
+        assert_eq!((copy.kind_label(), copy.knockout), ("Clip Group", want), "{stored}");
+    }
+}
+
 /// What the sublayer in the art of [`dressed_art`] is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Sublayer {
