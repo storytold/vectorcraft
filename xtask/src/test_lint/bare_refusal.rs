@@ -50,6 +50,15 @@ struct Table {
     body: Span,
 }
 
+/// A refusal that the test asks for.
+struct Refusal {
+    /// The code that asks for it: the `assert!` with the call, or the functions that the call can run.
+    asks: Vec<Span>,
+    /// The arguments of the call that can be the parameters of the command, with the item when it is one of
+    /// a list.
+    given: Vec<(usize, Option<usize>)>,
+}
+
 pub(super) fn hits(file: &File) -> Vec<Hit> {
     let m = &file.m;
     if !contains(m, b"is_err") || !contains(m, b"json!") {
@@ -61,30 +70,39 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
     for table in loops.filter_map(|at| table(m, &all, at)) {
         let calls = calls_at(m, table.body.0, table.body.1).into_iter().filter(|(_, name, _)| !name.ends_with('!'));
         let calls: Vec<_> = calls.map(|(at, name, method)| (at, name, method, arguments(m, at))).collect();
-        for (params, given) in (0..table.names.len()).filter_map(|i| Some((i, row_keys(file, &table, i)?))) {
+        for (params, rows) in (0..table.names.len()).filter_map(|i| Some((i, row_keys(file, &table, i)?))) {
             for id in (0..table.names.len()).filter(|&i| table.rows.iter().all(|row| is_text(m, row[i]))) {
                 let (id, params) = (&table.names[id], &table.names[params]);
                 let place = |args: &[Span], name: &str| args.iter().position(|&arg| is_name(m, arg, name));
-                let refused = |(at, name, method, args): &(usize, String, bool, Vec<Span>)| {
-                    place(args, id).is_some_and(|i| fails(m, *at).is_some() || !method && refuses(file, &all, name, *at, i))
+                let refusal = |(at, name, method, args): &(usize, String, bool, Vec<Span>)| {
+                    let i = place(args, id)?;
+                    match fails(m, *at) {
+                        Some(asks) => Some(Refusal { asks: vec![asks], given: (0..args.len()).map(|i| (i, None)).collect() }),
+                        None if *method => None,
+                        None => refuses(file, &all, name, *at, i),
+                    }
                 };
                 // `shows(&s, cmd, &want)` does not run the command with what the row expects of it.
                 let works = |call: &(usize, String, bool, Vec<Span>)| {
                     RUNS.contains(&call.1.as_str()) && place(&call.3, id).is_some() && place(&call.3, params).is_some()
                 };
-                if !calls.iter().any(|call| works(call) && !refused(call) && !can_fail(m, call.0)) {
+                if !calls.iter().any(|call| works(call) && refusal(call).is_none() && !can_fail(m, call.0)) {
                     continue;
                 }
                 // A call that also takes the parameters of the row can add the bad one to them.
-                for (at, _, _, args) in calls.iter().filter(|call| refused(call) && place(&call.3, params).is_none()) {
-                    let Some((new, missing)) = args.iter().find_map(|&arg| lacking(file, arg, &given)) else { continue };
+                for call in calls.iter().filter(|call| place(&call.3, params).is_none()) {
+                    let Some(Refusal { asks, given }) = refusal(call) else { continue };
+                    let (at, _, _, args) = call;
+                    let found = given.iter().find_map(|&(i, item)| lacking(file, *args.get(i)?, item, &rows));
+                    let Some((new, missing)) = found else { continue };
                     let note = format!("a row of the loop gives `{missing}`, and `{id}` can be refused without it, whatever `{new}` holds");
                     let mut hit = file.hit(*at, Rule::BareRefusal, file.test_at(*at), note);
                     hit.last = file.lines.of(args.last().map_or(*at, |arg| arg.1));
                     // A row that gains a parameter makes an older check of a refusal prove nothing.
                     hit.gates.extend(file.lines.of(table.list.0)..=file.lines.of(table.list.1 - 1));
-                    // `.is_err()` can be on a line after the arguments.
-                    if let Some((from, to)) = fails(m, *at) {
+                    // `.is_err()` can be on a line after the arguments, and a function that no longer reads the
+                    // error or adds the other parameters makes an older call of it prove nothing.
+                    for (from, to) in asks {
                         hit.gates.extend(file.lines.of(from)..=file.lines.of(to - 1));
                     }
                     if hits.iter().all(|seen| (seen.line, &seen.note) != (hit.line, &hit.note)) {
@@ -158,11 +176,17 @@ fn written(file: &File, arg: Span) -> Option<BTreeSet<String>> {
 }
 
 /// A key of the `json!` that `arg` is, or of one in the list that it is, which no row gives, with a key
-/// of a row that it lacks.
-fn lacking(file: &File, arg: Span, rows: &[BTreeSet<String>]) -> Option<(String, String)> {
+/// of a row that it lacks. With `item`, only that one of the list counts.
+fn lacking(file: &File, arg: Span, item: Option<usize>, rows: &[BTreeSet<String>]) -> Option<(String, String)> {
     let m = &file.m;
     let (from, to) = unborrowed(m, arg);
-    let given = if m.get(from) == Some(&b'[') { split_args(m, from + 1, matching(m, from)?) } else { vec![(from, to)] };
+    let mut given = vec![(from, to)];
+    if m.get(from) == Some(&b'[') {
+        given = split_args(m, from + 1, matching(m, from)?);
+        if let Some(item) = item {
+            given = vec![*given.get(item)?];
+        }
+    }
     given.into_iter().filter_map(|one| written(file, one)).find_map(|keys| {
         let new = keys.iter().find(|key| rows.iter().all(|row| !row.contains(*key)))?;
         let missing = rows.iter().flatten().find(|key| !keys.contains(*key))?;
@@ -206,28 +230,29 @@ fn can_fail(m: &[u8], at: usize) -> bool {
     matches!(next_method(m, at), Some((b"unwrap_err" | b"expect_err" | b"err" | b"is_err", _)))
 }
 
-/// Whether the call of `name` at `at` runs a function of the file that asks only that the command in its
+/// The call of `name` at `at`, when it runs a function of the file that asks only that the command in its
 /// argument `id` fails, with parameters that the function does not make itself.
-fn refuses(file: &File, all: &[Callable], name: &str, at: usize, id: usize) -> bool {
+fn refuses(file: &File, all: &[Callable], name: &str, at: usize, id: usize) -> Option<Refusal> {
     let m = &file.m;
-    let asks = |own: usize| {
+    // The parameters of the function that it gives the command, with the item when it gives one of a list.
+    let forwarded = |own: usize| {
         let Callable { params, body, span, .. } = &all[own];
-        let Some(id) = params.get(id) else { return false };
+        let Some(id) = params.get(id) else { return vec![] };
         let lent = |name: &str| is_mut_ref(m, name, (span.0, body.0));
         // An error in a local can be read, or given to the caller.
-        let reads = [&b"unwrap_err"[..], b"expect_err", b"Err", b"err"].iter().any(|word| !words(m, word, body.0, body.1).is_empty());
+        if [&b"unwrap_err"[..], b"expect_err", b"Err", b"err"].iter().any(|word| !words(m, word, body.0, body.1).is_empty()) {
+            return vec![];
+        }
         // `for p in bad`, `for p in bad.iter()`
         let each = |local: &str, run: usize| {
-            words(m, b"for", body.0, run).into_iter().any(|at| {
+            words(m, b"for", body.0, run).into_iter().find_map(|at| {
                 let open = at + m[at..run].iter().position(|&c| c == b'{').unwrap_or(0);
                 let head = norm(&m[at..open]);
-                let list = head.strip_prefix("for").and_then(|head| head.trim_start_matches('&').strip_prefix(local)?.strip_prefix("in"));
-                let list = list.map(|list| list.trim_start_matches('&'));
-                let list = list.map(|list| list.strip_suffix(".iter()").unwrap_or(list));
-                list.filter(|list| params.iter().any(|own| own == list)).is_some_and(|list| {
-                    let around = matching(m, open).is_some_and(|close| close > run);
-                    around && !changes(m, list, lent(list), (body.0, at)) && !changes(m, local, lent(list), (open, run))
-                })
+                let list = head.strip_prefix("for")?.trim_start_matches('&').strip_prefix(local)?.strip_prefix("in")?.trim_start_matches('&');
+                let list = list.strip_suffix(".iter()").unwrap_or(list);
+                let index = params.iter().position(|param| param == list)?;
+                let around = matching(m, open).is_some_and(|close| close > run);
+                (around && !changes(m, list, lent(list), (body.0, at)) && !changes(m, local, lent(list), (open, run))).then_some(index)
             })
         };
         // `p`, `&p`, `p.clone()` or `&bad[0]` of a parameter that the function has not changed, and not
@@ -237,22 +262,37 @@ fn refuses(file: &File, all: &[Callable], name: &str, at: usize, id: usize) -> b
             let name = m[from..to].iter().take_while(|&&c| is_ident(c)).count();
             let rest = &m[from + name..to];
             let local = std::str::from_utf8(&m[from..from + name]).unwrap_or_default();
-            let whole = name > 0 && (rest.is_empty() || rest == b".clone()" || rest.starts_with(b"["));
-            whole
-                && match source(m, all, local, from) {
-                    Some(Source::Param(..)) => !changes(m, local, lent(local), (body.0, from)),
-                    Some(Source::Let(_)) => false,
-                    None => each(local, from),
+            if name == 0 || !(rest.is_empty() || rest == b".clone()" || rest.starts_with(b"[")) {
+                return vec![];
+            }
+            match source(m, all, local, from) {
+                Some(Source::Param(..)) if changes(m, local, lent(local), (body.0, from)) => vec![],
+                Some(Source::Param(owner, index)) if owner == own => {
+                    let item = rest.strip_prefix(b"[").and_then(|rest| rest.strip_suffix(b"]"));
+                    vec![(index, item.and_then(|item| std::str::from_utf8(item).ok()?.trim().parse::<usize>().ok()))]
                 }
+                // A closure in the function can get any of them: `bad.iter().for_each(check)`.
+                Some(Source::Param(..)) => (0..params.len()).map(|index| (index, None)).collect(),
+                Some(Source::Let(_)) => vec![],
+                None => each(local, from).map(|index| (index, None)).into_iter().collect(),
+            }
         };
         let runs = |run: usize| {
             let args = arguments(m, run);
             let after = args.iter().position(|&arg| is_name(m, arg, id)).map_or(args.len(), |i| i + 1);
-            args[after..].iter().any(|&arg| given(arg))
+            args[after..].iter().flat_map(|&arg| given(arg)).collect::<Vec<_>>()
         };
-        !reads && calls_at(m, body.0, body.1).into_iter().any(|(run, ..)| fails(m, run).is_some() && runs(run))
+        calls_at(m, body.0, body.1).into_iter().filter(|&(run, ..)| fails(m, run).is_some()).flat_map(|(run, ..)| runs(run)).collect()
     };
-    called(file, all, name, at).into_iter().any(asks)
+    let mut refusal = Refusal { asks: vec![], given: vec![] };
+    for own in called(file, all, name, at) {
+        let given = forwarded(own);
+        if !given.is_empty() {
+            refusal.asks.push((all[own].span.0, all[own].span.1 + 1));
+            refusal.given.extend(given);
+        }
+    }
+    (!refusal.given.is_empty()).then_some(refusal)
 }
 
 /// Whether the parameter `name` in the list `span` of a function or closure is a `&mut`.
@@ -407,8 +447,42 @@ mod tests {
             "fn refuses(s: &mut Session, cmd: &str, bad: &[Value]) {\nassert!(bad[0][\"width\"] == Value::Null);\nlog(bad.len());\nassert!(s.execute(cmd, &bad[0]).is_err());\n}\n",
             "fn refuses(s: &mut Session, cmd: &str, mut bad: Vec<Value>) {\nassert!(s.execute(cmd, &bad[0]).is_err());\nbad[0][\"width\"] = json!(30);\ns.execute(cmd, &bad[0]).unwrap();\n}\n",
             "fn refuses(s: &mut Session, cmd: &str, mut bad: Vec<Value>) {\nbad.extend([Value::Null]);\nfor p in &bad {\nlog(p);\nassert!(s.execute(cmd, p).is_err());\n}\n}\n",
+            "fn refuses(s: &mut Session, cmd: &str, bad: &[Value]) {\nlet check = |p: &Value| assert!(s.execute(cmd, p).is_err());\nbad.iter().for_each(check);\n}\n",
         ] {
             assert_eq!(hits("crates/x/src/tests.rs", &format!("{helper}{test}")).len(), 1, "{helper}");
+        }
+    }
+
+    #[test]
+    fn only_the_parameters_that_a_helper_gives_the_command_count() {
+        let (all, lacks) = ("json!({\"width\": 30, \"patterns\": \"no\"})", "json!({\"patterns\": 0})");
+        let two =
+            "fn refuses(s: &mut Session, cmd: &str, context: &Value, bad: &Value) {\nlog(context);\nassert!(s.execute(cmd, bad).is_err());\n}\n";
+        let each = "fn refuses(s: &mut Session, cmd: &str, context: &Value, bad: &[Value]) {\nlog(context);\nfor p in bad {\nassert!(s.execute(cmd, p).is_err());\n}\n}\n";
+        let second = "fn refuses(s: &mut Session, cmd: &str, bad: &[Value]) {\nlog(&bad[0]);\nassert!(s.execute(cmd, &bad[1]).is_err());\n}\n";
+        for (helper, args, count) in [
+            (two, format!("&{lacks}, &{all}"), 0),
+            (two, format!("&{all}, &{lacks}"), 1),
+            (each, format!("&{lacks}, &[{all}]"), 0),
+            (each, format!("&{all}, &[{all}, {lacks}]"), 1),
+            (second, format!("&[{lacks}, {all}]"), 0),
+            (second, format!("&[{all}, {lacks}]"), 1),
+        ] {
+            let test =
+                format!("#[test]\nfn t() {{\nfor (cmd, p) in {ROWS} {{\nrefuses(&mut s, cmd, {args});\ns.execute(cmd, &p).unwrap();\n}}\n}}\n");
+            assert_eq!(hits("crates/x/src/tests.rs", &format!("{helper}{test}")).len(), count, "{helper}{args}");
+        }
+    }
+
+    #[test]
+    fn a_change_of_the_helper_that_asks_for_the_refusal_counts() {
+        let src = format!(
+            "{REFUSES}fn other() {{}}\n#[test]\nfn t() {{\nfor (cmd, p) in {ROWS} {{\nrefuses(&mut s, cmd, &[json!({{\"patterns\": 0}})]);\ns.execute(cmd, &p).unwrap();\n}}\n}}\n"
+        );
+        let found = hits("crates/x/src/tests.rs", &src);
+        assert_eq!(found.iter().map(|h| h.line).collect::<Vec<_>>(), [13]);
+        for (line, touched) in [(1, true), (2, true), (3, true), (5, true), (6, false), (8, false), (13, true), (14, false)] {
+            assert_eq!(touches(&found[0], Some(&[line].into())), touched, "line {line}");
         }
     }
 
