@@ -1011,12 +1011,17 @@ thread_local! {
 /// Until it is dropped, [`members_as_drawn`] gives a compound shape as the one path it takes part in
 /// an operation as ([`compound_shape_operand`]), not as the art it draws. [`leaves`] and [`shape_art`]
 /// hold it for all the art they make, the inline graphics of type and the live objects in a symbol
-/// included.
+/// included. The art of an opacity mask is no operand ([`as_painted`]).
 struct OperandArt(bool);
 
 impl OperandArt {
     fn enter() -> Self {
         Self(OPERAND_ART.replace(true))
+    }
+
+    /// The other way round: until it is dropped, a compound shape is given as the art it draws.
+    fn leave() -> Self {
+        Self(OPERAND_ART.replace(false))
     }
 }
 
@@ -2754,8 +2759,10 @@ pub(crate) fn in_region<T>(region: bool, f: impl FnOnce() -> T) -> T {
 }
 
 /// Run `f` for painted art, such as that of an opacity mask, also inside a clipping path that an export
-/// bakes ([`crate::bake::with_clipping_path`]) or that other art is made for ([`in_region`]).
+/// bakes ([`crate::bake::with_clipping_path`]) or that other art is made for ([`in_region`]). A compound
+/// shape in it draws its art, also while the art of an operand is made ([`OperandArt`]).
 pub(crate) fn as_painted<T>(f: impl FnOnce() -> T) -> T {
+    let _operand = OperandArt::leave();
     in_region(false, || crate::bake::with_clipping_path(false, f))
 }
 
