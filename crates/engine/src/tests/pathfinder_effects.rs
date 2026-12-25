@@ -712,6 +712,36 @@ fn expand_envelope_leaves_the_effect_of_type_off_a_clipping_path() {
     }
 }
 
+/// Expand Appearance of an envelope in a group with a 3D effect makes the type it bends one shape in a
+/// group, and no two of the objects it leaves have the same id.
+#[test]
+fn expand_appearance_in_a_3d_group_gives_the_shape_of_bent_type_its_own_id() {
+    let mut s = session();
+    let r = s.execute("text.create", &json!({"text": "Hi", "x": 20, "y": 60})).unwrap();
+    let text = NodeId(r["id"].as_u64().unwrap());
+    edit(&mut s, text, |n| {
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        let mut run = t.runs[0].clone();
+        run.style.fill = red();
+        t.runs.push(run);
+    });
+    select(&mut s, &[text]);
+    let r = s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
+    let envelope = NodeId(r["id"].as_u64().unwrap());
+    let solid = group(&mut s, &[envelope], "threeD.extrude");
+    let moved = Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true };
+    edit(&mut s, envelope, |n| n.appearance.effects.push(moved));
+    select(&mut s, &[envelope]);
+    s.execute("effect.expandAppearance", &json!({})).unwrap();
+
+    let (mut paths, mut ids) = (0, std::collections::HashSet::new());
+    node(&s, solid).walk(&mut |n| {
+        paths += usize::from(n.path_data().is_some());
+        assert!(ids.insert(n.id), "{:?} is the id of two objects", n.id);
+    });
+    assert_eq!(paths, 1, "the two runs are one shape");
+}
+
 /// Outline Stroke puts the fill and the outlined stroke of a path in a group, without the path's
 /// visible Pathfinder effect. One part alone is no group and keeps the effect listed.
 #[test]

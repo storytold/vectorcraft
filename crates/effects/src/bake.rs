@@ -1150,21 +1150,24 @@ pub fn separate_type_path(doc: &Document, n: &Node) -> Option<Node> {
 /// clips is in none. Bent type ([`vectorcraft_doc::NodeExtras::bent_type`]) becomes the one object its
 /// faces are built from where its own 3D effect builds them, or that of an object around it
 /// ([`in_faces`]), in `art` or around the object of `doc` that `art` has the id of. Its outlines stay
-/// apart elsewhere.
-pub fn settle_object_pieces(doc: &Document, art: &mut Node, clipping: bool) {
-    settle_object_pieces_in(doc, art, clipping, false);
+/// apart elsewhere. Returns whether bent type became one object: the path in its group then has the
+/// group's id, and [`fresh_ids`] gives it one of its own.
+pub fn settle_object_pieces(doc: &Document, art: &mut Node, clipping: bool) -> bool {
+    settle_object_pieces_in(doc, art, clipping, false)
 }
 
 /// [`settle_object_pieces`] of `art` that can be a copy, which `doc` does not hold: `solid` is set
 /// when a 3D effect on an object around it builds faces from it ([`builds_faces`]).
-pub fn settle_object_pieces_in(doc: &Document, art: &mut Node, clipping: bool, solid: bool) {
+pub fn settle_object_pieces_in(doc: &Document, art: &mut Node, clipping: bool, solid: bool) -> bool {
     fn holds(n: &Node, marked: &dyn Fn(&Node) -> bool) -> bool {
         marked(n)
             || n.extras().mask.as_ref().is_some_and(|mask| holds(&mask.art, marked))
             || n.children().into_iter().flatten().any(|child| holds(child, marked))
     }
     /// `clipping` as above, and in `solid` whether a 3D effect around `art` builds faces from it.
-    fn settle(doc: &Document, art: &mut Node, clipping: bool, solid: bool) {
+    /// Returns whether bent type became one object.
+    fn settle(doc: &Document, art: &mut Node, clipping: bool, solid: bool) -> bool {
+        let mut one_object = false;
         let builds = !clipping && holds(art, &|n| n.extras().object_pieces || n.extras().bent_type.is_some()) && builds_faces(doc, art);
         if art.extras().object_pieces {
             if art.awaits_faces() && !builds {
@@ -1177,25 +1180,28 @@ pub fn settle_object_pieces_in(doc: &Document, art: &mut Node, clipping: bool, s
                 && let Some(joined) = crate::solids::bent_type::joined(art)
             {
                 *art = joined;
+                one_object = true;
             }
             art.extras_mut().bent_type = None;
         }
         if let Some(mask) = art.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
-            settle(doc, Arc::make_mut(&mut mask.art), false, false);
+            one_object |= settle(doc, Arc::make_mut(&mut mask.art), false, false);
         }
         let clips = art.clips();
         let solid = !clipping && (builds || solid);
         for (index, child) in art.children_mut().into_iter().flatten().enumerate() {
             let clipping = if clips { index == 0 } else { clipping };
-            settle(doc, Arc::make_mut(child), clipping, solid && !clipping);
+            one_object |= settle(doc, Arc::make_mut(child), clipping, solid && !clipping);
         }
+        one_object
     }
     let bent = holds(art, &|n| n.extras().bent_type.is_some());
     // Most art holds none, and keeps the objects it shares.
-    if bent || holds(art, &|n| n.extras().object_pieces) {
-        let solid = bent && !clipping && (solid || in_faces(doc, art.id));
-        settle(doc, art, clipping, solid);
+    if !bent && !holds(art, &|n| n.extras().object_pieces) {
+        return false;
     }
+    let solid = bent && !clipping && (solid || in_faces(doc, art.id));
+    settle(doc, art, clipping, solid)
 }
 
 /// Does a visible 3D effect on `n` itself build faces?

@@ -93,12 +93,18 @@ fn unmark(n: &mut Node) {
     }
 }
 
+/// Is `c`, in the art of bent type, an inline graphic or a piece of a bent image (a bitmap glyph)? A 3D
+/// effect takes neither from type outside an envelope ([`super::profile`]), and neither here.
+fn is_left_out(c: &Node) -> bool {
+    c.extras().inline_art || c.extras().warp_piece
+}
+
 /// The subpaths of `c`, one of the outlines of bent type. A clip group, the tiles of a pattern fill,
-/// gives the path that clips it, which is the outline the tiles fill. Inline graphics and the pieces
-/// of bent images give none.
+/// gives the path that clips it, which is the outline the tiles fill. Art that [`is_left_out`] gives
+/// none.
 fn outline_of(c: &Node) -> Vec<SubPath> {
     fn add(c: &Node, out: &mut Vec<SubPath>) {
-        if c.extras().inline_art || c.extras().warp_piece {
+        if is_left_out(c) {
             return;
         }
         if let Some(path) = c.path_data() {
@@ -118,18 +124,21 @@ fn outline_of(c: &Node) -> Vec<SubPath> {
 }
 
 /// The painting fills and strokes of the first of `outlines` that has one, or `None` when that
-/// outline holds pattern tiles.
+/// outline holds pattern tiles. Art that [`is_left_out`] has none and is no tile.
 fn first_paints(outlines: &[Arc<Node>]) -> Option<Vec<AppearanceItem>> {
-    let paints = |c: &Node| -> Vec<AppearanceItem> { c.appearance.items.iter().filter(|i| crate::paints(i)).cloned().collect() };
-    for c in outlines.iter().filter(|c| !c.extras().inline_art && !c.extras().warp_piece) {
-        let (mut first, mut tiles) = (vec![], false);
-        c.walk(&mut |n| {
-            tiles |= n.clips();
-            if first.is_empty() && n.path_data().is_some() {
-                first = paints(n);
-            }
-        });
-        if tiles {
+    /// Puts the first paints in `c` in `first` when it is empty. Returns whether `c` holds tiles.
+    fn look(c: &Node, first: &mut Vec<AppearanceItem>) -> bool {
+        if is_left_out(c) {
+            return false;
+        }
+        if first.is_empty() && c.path_data().is_some() {
+            *first = c.appearance.items.iter().filter(|i| crate::paints(i)).cloned().collect();
+        }
+        c.children().into_iter().flatten().fold(c.clips(), |tiles, c| look(c, first) || tiles)
+    }
+    for c in outlines {
+        let mut first = vec![];
+        if look(c, &mut first) {
             return None;
         }
         if !first.is_empty() {

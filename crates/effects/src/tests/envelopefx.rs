@@ -971,6 +971,23 @@ fn framed_type(id: u64) -> Node {
     n
 }
 
+/// [`type_painted`] whose first characters have a bitmap glyph among them.
+fn type_with_a_bitmap_glyph(id: u64, fill: bool) -> Node {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colour_bitmap_family, colour_bitmap_font};
+    static FONT: std::sync::Once = std::sync::Once::new();
+    FONT.call_once(|| {
+        vectorcraft_text::FontDb::global().add_font(colour_bitmap_font(true).expect("the test font builds"));
+    });
+    let mut n = type_painted(id, fill, false);
+    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+    t.runs[0].text = format!("{COLOUR_CHAR}I");
+    t.runs[0].style.font_family = colour_bitmap_family(true).into();
+    let mut images = 0;
+    crate::outline_text(&n).expect("outlines").walk(&mut |c| images += usize::from(matches!(c.kind, NodeKind::Image(_))));
+    assert_eq!(images, 1, "the bitmap of the glyph");
+    n
+}
+
 /// The one shape and the paint that a 3D effect takes from type `n` outside an envelope: a path when
 /// the type has fills or strokes of its own, otherwise that path in a group.
 fn as_one_object(n: &Node) -> Node {
@@ -1044,7 +1061,8 @@ fn exported_colors(doc: &Document, n: Node) -> Vec<(Rect, Paint)> {
 
 /// A 3D effect on bent type builds the faces of one bent object from it, in the paint that it gives
 /// type outside an envelope: its own fill or stroke, or that of its first characters or its frame.
-/// Expanded into a document, it draws the same faces.
+/// The bitmap of a glyph is left out, as it is there. Expanded into a document, the type draws the same
+/// faces.
 #[test]
 fn a_3d_effect_builds_the_faces_of_bent_type_once() {
     let doc = Document::new(400.0, 400.0);
@@ -1055,6 +1073,8 @@ fn a_3d_effect_builds_the_faces_of_bent_type_once() {
         ("its own fill and stroke", type_painted(102, true, true)),
         ("the fills of its characters", two_run_type(102)),
         ("a painted frame", framed_type(102)),
+        ("the fills of its characters, with a bitmap glyph", type_with_a_bitmap_glyph(102, false)),
+        ("its own fill, with a bitmap glyph", type_with_a_bitmap_glyph(102, true)),
     ] {
         for effect in [extrude(), revolve()] {
             let what = format!("{what}, {}", effect.id);
