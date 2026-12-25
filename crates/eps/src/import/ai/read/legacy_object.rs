@@ -181,6 +181,8 @@ impl Reader<'_> {
             }
         }
         for n in &mut art {
+            // The state around the object is not the one its art was read with.
+            self.own_states.insert(n.id, n.visible);
             n.visible &= !self.gs.hidden;
             n.locked |= self.gs.locked;
         }
@@ -251,6 +253,9 @@ impl Reader<'_> {
     /// A clipping text paints nothing, so its own transparency stays. Keep the other state of
     /// the object that the group stood for, with its name separate from the slot's story.
     pub(super) fn legacy_clipping_slot(&mut self, group: &Node, mut slot: Node) -> Node {
+        if let Some(own) = self.own_states.get(&group.id).copied() {
+            self.own_states.insert(slot.id, own && slot.visible);
+        }
         slot.visible &= group.visible;
         slot.locked |= group.locked;
         if self.hidden_ids.remove(&group.id) {
