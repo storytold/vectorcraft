@@ -37,7 +37,8 @@
 //! - `app.open {path}` (any readable format) / `app.save {path?, svg?: {…SVG options}}` / `app.quit`
 //!   (`file.close`, `file.closeAll` and `app.quit` first open a `saveChanges` dialog for each
 //!   modified document: `ui.dialog.confirm` saves, set `choice: "dontSave"` then confirm to close
-//!   without saving)
+//!   without saving; `app.quit` returns `{"pending": "generateImageQuit"}` while a picture of the
+//!   Generate Image panel is being made or not private yet, and only the person quits then)
 //! - `app.export {path?, format?, …document.export options}`: encoded by the engine, written through
 //!   the host; the document keeps its path. No path → `{dataBase64, format, bytes}` (as headless)
 //! - `wait: true` on `app.save` and `app.export`: the file is written before the reply, even with
@@ -1678,7 +1679,7 @@ fn find_control(app: &VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
     let _ = app;
     match craft::automation::access::access_method(method, p, &WindowHost::of(ctx), egui::ViewportId::ROOT) {
         #[cfg(not(target_arch = "wasm32"))]
-        Some(Ok(found)) if crate::artcraft_generate::hides(app, &found) => err(craft::automation::access::NO_CONTROL),
+        Some(Ok(found)) if crate::artcraft_generate::hides(app, ctx, p, &found) => err(craft::automation::access::NO_CONTROL),
         Some(r) => wrap(r),
         None => err(format!("unknown method `{method}`")),
     }
@@ -2023,8 +2024,9 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             }
             wrap(if wait { crate::background::in_foreground(app, |app| save_or_export(app, method, &p)) } else { save_or_export(app, method, &p) })
         }
-        // As the menu's Quit: `{"pending": "saveChanges"}` while a modified document is asked
-        // about; otherwise null, and the host closes the window (#830).
+        // As the menu's Quit: `{"pending": "generateImageQuit"}` while a picture being made is asked
+        // about, `{"pending": "saveChanges"}` while a modified document is; otherwise null, and the
+        // host closes the window (#830).
         "app.quit" => wrap(app.run("app.quit", json!({}))),
         other => err(format!("unknown method `{other}`")),
     }

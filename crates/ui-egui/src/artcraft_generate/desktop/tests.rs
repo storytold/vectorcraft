@@ -96,10 +96,10 @@ impl Service {
             stages: Mutex::default(),
             window: Mutex::default(),
         });
-        let answers = Arc::clone(&service);
+        let answers = Arc::downgrade(&service);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let service = Arc::clone(&answers);
+                let Some(service) = answers.upgrade() else { return };
                 std::thread::spawn(move || service.serve(stream));
             }
         });
@@ -194,6 +194,13 @@ impl Service {
         let (status, body) = held.map_or_else(|| self.usual(&path), |held| held.recv().unwrap_or(None))?;
         let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
         stream.write_all(&[head.into_bytes(), body].concat()).ok()
+    }
+}
+
+impl Drop for Service {
+    /// Wakes the thread that listens, which ends without the service.
+    fn drop(&mut self) {
+        let _ = TcpStream::connect(self.address.trim_start_matches("http://"));
     }
 }
 
@@ -718,7 +725,7 @@ fn news_of_a_picture_does_not_take_back_an_answered_quit() {
     let mut job = rig.app.artcraft_generate.open.as_ref().unwrap().list.jobs[0].clone();
     job.state = JobState::Unsure;
     crate::unsaved::quit_with_picture(&mut rig.app).unwrap();
-    let update = Update { account: "user_1".to_owned(), news: News::Job(Box::new(job)) };
+    let update = Update { account: "user_1".to_owned(), opening: rig.app.artcraft_generate.opening, news: News::Job(Box::new(job)) };
     rig.app.artcraft_generate.updates.0.send(update).unwrap();
     tick(&mut rig.app, &ctx);
     assert!(rig.quits());
@@ -743,15 +750,127 @@ fn a_closed_panel_tells_of_a_picture_that_needs_the_person() {
     let ctx = rig.app.ui_ctx.clone().unwrap();
     rig.app.run("window.panel.close", json!({"panel": ID})).unwrap();
     rig.settle();
-    // Only the account page of Preferences shows the pictures.
-    crate::prefs_dialog::open(&mut rig.app, Some("General"));
+    // No page of Preferences shows the pictures, not even the one of the account.
+    crate::prefs_dialog::open(&mut rig.app, Some(artcraft_account::PAGE));
     let making = rig.app.artcraft_generate.open.as_ref().unwrap().list.jobs[0].clone();
-    for (state, says) in [(JobState::Finished { why: Some(SaveProblem::Disk) }, "is not saved"), (JobState::Unsure, "did not answer")] {
+    let ready = || JobState::Ready { file: PathBuf::from("picture.png") };
+    let steps = [
+        (JobState::Finished { why: Some(SaveProblem::Disk) }, Privacy::NotYet, "is not saved"),
+        (JobState::Unsure, Privacy::NotYet, "did not answer"),
+        (ready(), Privacy::NotYet, "It used 5 credits."),
+        (ready(), Privacy::Failed, "could not make it private"),
+        (JobState::Sending, Privacy::NotYet, ""),
+        (ready(), Privacy::Failed, "could not make it private"),
+    ];
+    for (state, private, says) in steps {
+        rig.app.ui.status.clear();
         let mut job = making.clone();
-        job.state = state;
+        (job.state, job.private) = (state, private);
         take_job(&mut rig.app, &ctx, job);
         assert!(rig.app.ui.status.contains(says), "{}", rig.app.ui.status);
     }
+}
+
+#[test]
+fn a_control_elsewhere_is_found_also_when_a_description_has_its_name() {
+    let mut rig = Rig::ready();
+    let finds = |rig: &mut Rig, name: &str| {
+        let found = rig.control("ui.find", json!({"name": name}));
+        matches!(found, craft::automation::Reply::Done(answer) if answer["ok"] == json!(true))
+    };
+    let body = rig.app.artcraft_generate.drawn.as_ref().unwrap().place;
+    let elsewhere = named(&rig.settle()).into_iter().filter(|(_, role, _, at)| *role == Role::Button && !body.contains(*at));
+    let name = elsewhere.map(|(_, _, name, _)| name).find(|name| finds(&mut rig, name)).expect("a button outside the panel");
+    rig.app.artcraft_generate.draft.description.clone_from(&name);
+    rig.settle();
+    assert!(finds(&mut rig, &name), "{name}");
+
+    // As for a control that is scrolled out of the panel.
+    rig.app.artcraft_generate.drawn.as_mut().unwrap().place = Rect::NOTHING;
+    assert!(!finds(&mut rig, "Generate for 5 credits"));
+
+    // No frame was drawn since.
+    rig.app.run("window.panel.close", json!({"panel": ID})).unwrap();
+    assert!(!finds(&mut rig, "Generate for 5 credits"));
+}
+
+#[test]
+fn a_tooltip_with_a_description_is_not_described() {
+    let (mut rig, _state) = Rig::making();
+    let body = rig.app.artcraft_generate.drawn.as_ref().unwrap().place;
+    let buttons = named(&rig.settle()).into_iter().filter(|(_, role, _, at)| *role == Role::Button && !body.contains(*at));
+    let mut tips = buttons.filter_map(|(_, _, _, at)| {
+        rig.frame(2.0, vec![Event::PointerMoved(at)]);
+        rig.frame(2.0, vec![]);
+        named(&rig.settle()).into_iter().find(|(_, role, _, at)| *role == Role::Tooltip && !body.contains(*at))
+    });
+    let tip = tips.next().expect("a tooltip outside the panel").2;
+    drop(tips);
+    let finds = |rig: &mut Rig| {
+        let found = rig.control("ui.find", json!({"name": tip, "role": "Tooltip"}));
+        matches!(found, craft::automation::Reply::Done(answer) if answer["ok"] == json!(true))
+    };
+    assert!(finds(&mut rig), "{tip}");
+    rig.app.artcraft_generate.open.as_mut().unwrap().list.jobs[0].description.clone_from(&tip);
+    assert!(!finds(&mut rig), "{tip}");
+}
+
+#[test]
+fn news_from_before_the_account_was_opened_again_does_not_replace_the_list() {
+    let mut rig = Rig::ready();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    let before = rig.app.artcraft_generate.opening;
+    leave(&mut rig.app, &ctx, false);
+    rig.until("the records", |rig| rig.app.artcraft_generate.open.is_some());
+    let is_read = |rig: &mut Rig| rig.app.artcraft_generate.open.as_ref().unwrap().readings == 0;
+    rig.until("the list", is_read);
+
+    let old = Listing { jobs: vec![], unreadable: 7, permission: Some(Permission::Always), low_told: None };
+    take(&mut rig.app, &ctx, Update { account: "user_1".to_owned(), opening: before, news: News::Listed(Ok(old), None) });
+    let open = rig.app.artcraft_generate.open.as_ref().unwrap();
+    assert!(open.list.unreadable == 0 && open.list.permission.is_none());
+    assert_eq!(open.readings, 1, "what the thread changed is read");
+    rig.until("the list", is_read);
+
+    // The person still hears that something they asked for did not work.
+    let failed = News::Retried(JobId::parse(&"0".repeat(32)).unwrap(), Again::Private, Box::new(Err(lost())));
+    take(&mut rig.app, &ctx, Update { account: "user_1".to_owned(), opening: before, news: failed });
+    assert!(rig.app.ui.status.contains("could not be made private"), "{}", rig.app.ui.status);
+}
+
+#[test]
+fn a_start_that_cannot_read_the_records_looks_again() {
+    let (mut rig, state) = Rig::making();
+    let service = Arc::clone(&rig.service);
+    rig.app.artcraft_generate.work.cancel();
+    drop(state);
+    rig.until("the end of the work", |rig| finishing(&rig.app) == 0);
+    drop(rig);
+    let (records, aside) = (service.folders().records, service.folder.path().join("aside"));
+    std::fs::rename(&records, &aside).unwrap();
+    std::fs::write(&records, "in the way").unwrap();
+    let mut rig = Rig::started(service);
+    rig.until("the first look", |rig| rig.app.artcraft_generate.looks > 0 && rig.app.artcraft_generate.next_look.is_some());
+    assert!(rig.app.artcraft_account.account.is_none(), "the sign-in is read only for a picture");
+
+    std::fs::remove_file(&records).unwrap();
+    std::fs::rename(&aside, &records).unwrap();
+    rig.until("the picture", |rig| rig.app.ui.status.contains("Your picture is ready."));
+}
+
+#[test]
+fn a_start_tells_of_a_picture_without_an_answer() {
+    let mut rig = Rig::ready();
+    let answer = rig.service.hold(GENERATE);
+    rig.click("Generate for 5 credits");
+    rig.click("Send for 5 credits");
+    rig.until("the request", |rig| rig.service.count(GENERATE) == 1);
+    answer.send(None).unwrap();
+    rig.see("Did ArtCraft start this picture?");
+
+    let mut rig = Rig::started(rig.service);
+    rig.until("the question", |rig| rig.app.ui.status.contains("did not answer about your picture"));
+    assert!(rig.app.artcraft_account.account.is_none(), "the panel reads the sign-in when it is opened");
 }
 
 #[test]
@@ -814,9 +933,45 @@ fn removing_the_descriptions_at_sign_out_leaves_only_the_picture() {
     state.send(rig.service.usual(JOB)).unwrap();
     rig.see("Your picture is ready.");
     rig.until("the end of the work", |rig| finishing(&rig.app) == 0);
+    // While another app holds the lock of the records, the row goes in this process alone.
+    let record = files_in(&folders.records).into_iter().find(|file| file.extension().is_some_and(|extension| extension == "json"));
+    let lock = std::fs::File::create(record.unwrap().with_file_name("change.lock")).unwrap();
+    lock.lock().unwrap();
+    assert!(!forget_pictures(&folders, "user_1"), "the description is still on the disk");
+    assert!(written());
+    drop(lock);
+
     assert!(forget_pictures(&folders, "user_1"));
     assert!(!written());
     assert_eq!(rig.service.pictures().len(), 1);
+}
+
+#[test]
+fn removing_the_descriptions_takes_a_record_whose_file_was_lost() {
+    for can_write in [true, false] {
+        let mut rig = Rig::ready();
+        let answer = rig.service.hold(GENERATE);
+        rig.click("Generate for 5 credits");
+        rig.click("Send for 5 credits");
+        rig.until("the request", |rig| rig.service.count(GENERATE) == 1);
+        let folders = rig.service.folders();
+        let is_record = |file: &PathBuf| {
+            file.extension().is_some_and(|extension| extension == "json") && std::fs::read_to_string(file).unwrap().contains(DESCRIPTION)
+        };
+        let record = files_in(&folders.records).into_iter().find(is_record).unwrap();
+        std::fs::remove_file(&record).unwrap();
+        answer.send(Some((400, b"{}".to_vec()))).unwrap();
+        rig.until("the refusal", |rig| matches!(rig.app.artcraft_generate.front, Front::Failed(..)));
+        let rows = || Records::open(&folders, &Person::new("user_1", "")).unwrap().jobs().unwrap().jobs.len();
+        assert!(!record.exists() && rows() == 1, "the record is in memory alone");
+
+        let lock = std::fs::File::create(record.with_file_name("change.lock")).unwrap();
+        if !can_write {
+            lock.lock().unwrap();
+        }
+        assert_eq!(forget_pictures(&folders, "user_1"), can_write, "a record in memory can still be written");
+        assert!(!record.exists() && rows() == 0);
+    }
 }
 
 #[test]

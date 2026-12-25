@@ -1032,6 +1032,24 @@ fn turning_artcraft_off_stops_a_reading_before_its_next_request() {
 }
 
 #[test]
+fn a_charge_during_a_sign_in_is_read_once_the_sign_in_is_given_up() {
+    let mut rig = Rig::signed_in();
+    let _approval = rig.service.hold();
+    rig.click("Use Another Account...");
+    rig.see("Waiting for your approval...");
+    let read = rig.service.count(CREDITS);
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    read_after_charge(&mut rig.app, &ctx);
+    rig.settle();
+    assert_eq!(rig.service.count(CREDITS), read);
+    assert!(!rig.app.artcraft_account.balance_is_current(), "the balance shown is from before the charge");
+
+    rig.escape();
+    rig.until(|rig| rig.app.artcraft_account.balance_is_current());
+    assert_eq!(rig.service.count(CREDITS), read + 1);
+}
+
+#[test]
 fn coming_back_to_the_window_reads_the_balance_again_after_a_rest() {
     let mut rig = Rig::signed_in();
     let read = |rig: &Rig| rig.service.count(CREDITS);
