@@ -1614,6 +1614,11 @@ fn shading_patterns_not_extended_paint_only_between_their_ends() {
     let ([clip], [outline]) = (clips.as_slice(), art.as_slice()) else { panic!("{:#?}", objects(&r.document)) };
     assert!((clip.x0 - 30.0).abs() < 1e-6 && (clip.x1 - 60.0).abs() < 1e-6, "{clip:?}");
     assert!(matches!(fill(outline), Some(Paint::Gradient(_))), "{outline:?}");
+    // An entry of `Coords` that isn't a number is no part of its ends, as it is none of the gradient.
+    let r = read(&format!("{} {square}", shading_pattern(2, "/Coords [30 0 /a /b /c /d 60 0]", "matrix")));
+    let (clips, _) = clips_and_art(&r);
+    let [clip] = clips.as_slice() else { panic!("{clips:?}") };
+    assert!((clip.x0 - 30.0).abs() < 1e-6 && (clip.x1 - 60.0).abs() < 1e-6, "{clip:?}");
     // From a point to a circle it paints the circle.
     let r = read(&format!("{} {square}", shading_pattern(3, "/Coords [50 50 0 50 50 30]", "matrix")));
     let (clips, _) = clips_and_art(&r);

@@ -442,6 +442,8 @@ impl Interp<'_> {
         let frame = std::mem::replace(&mut self.out.frame, frame);
         let merge = self.out.merge.take();
         let (last_clip, repeated) = (self.out.last_clip.take(), self.out.repeated.take());
+        // It shares no clip at a gradient's ends with the art around it.
+        let ends = self.out.ends.take();
         // The art isn't in the groups open around it.
         let groups = std::mem::take(&mut self.out.groups);
         let too_deep = std::mem::take(&mut self.out.too_deep);
@@ -452,6 +454,7 @@ impl Interp<'_> {
         (self.out.page, self.out.frame, self.out.merge) = (page, frame, merge);
         (self.out.groups, self.out.too_deep) = (groups, too_deep);
         (self.out.last_clip, self.out.repeated) = (last_clip, repeated);
+        self.out.ends = ends;
         (self.g, self.saved) = (g, saved);
         r?;
         let mut nodes = vectorcraft_doc::clipnest::nest(&mut self.out.doc, art);
@@ -880,10 +883,18 @@ pub(crate) type EndsKey = (Option<f64>, [Option<f64>; 6], [bool; 2]);
 
 /// The entries [`shading_extent`] reads of shading `sh`, copied: a program can change them in the
 /// dictionary while the gradient made of it is still the color, or is in a saved graphics state.
+/// Of the `Coords`, the numbers: the gradient is made of those alone.
 fn ends_of(sh: &DictRef) -> DictRef {
     let d = sh.borrow();
-    let first = |k: &str, n: usize| d.get(&Key::name(k)).and_then(Obj::items).map(|v| Obj::array(v.borrow().iter().take(n).cloned().collect()));
-    let entries = [("ShadingType", d.get(&Key::name("ShadingType")).cloned()), ("Coords", first("Coords", 6)), ("Extend", first("Extend", 2))];
+    let copied = |k: &str, n: usize, keep: fn(&&Obj) -> bool| {
+        let items = d.get(&Key::name(k)).and_then(Obj::items)?;
+        Some(Obj::array(items.borrow().iter().filter(keep).take(n).cloned().collect()))
+    };
+    let entries = [
+        ("ShadingType", d.get(&Key::name("ShadingType")).cloned()),
+        ("Coords", copied("Coords", 6, |o| o.as_num().is_some())),
+        ("Extend", copied("Extend", 2, |_| true)),
+    ];
     DictRef::new(entries.into_iter().filter_map(|(k, v)| Some((Key::name(k), v?))).collect())
 }
 
