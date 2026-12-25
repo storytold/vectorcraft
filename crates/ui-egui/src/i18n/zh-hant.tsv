@@ -6710,6 +6710,15 @@ lighting	Light	光源
 @msg	Sent “{title}” to {to}	已將 “{title}” 傳送至 {to}
 @msg	Sent “{title}” to {to}. The spooler replied: {note}	已將 “{title}” 傳送至 {to}。列印佇列的回覆：{note}
 @msg	the default printer	預設印表機
+@msg	Printing {title}	正在列印 {title}
+@msg	Printing from a script	正在從指令碼列印
+@msg	Printing from a script…	正在從指令碼列印…
+@msg	Printing from scripts is not available here: the script's print jobs were not sent	此處無法從指令碼列印：未傳送指令碼的列印工作
+@msg	Printing to a printer is not available here: set jobOptions.file to print to a file	此處無法使用印表機列印：請設定 jobOptions.file 以列印至檔案
+@msg	Printing “{title}”: pick the printer in the browser's print dialog	正在列印「{title}」：請在瀏覽器的列印對話框中選擇印表機
+@msg	{e} ({sent} of {_1} print jobs were sent)	{e} (已傳送 {sent} 個列印工作，共 {_1} 個)
+@msg	The printer {_1} is no longer installed: the script's print jobs were not sent	印表機 {_1} 已不再安裝：未傳送指令碼的列印工作
+@msg	Choose a printer before applying driver options.	請先選擇印表機，再套用驅動程式選項。
 @msg	raster effects on object {object}: requested {requested} ppi, achieved {achieved} ppi due to the 64 million pixel cap	物件 {object} 上的點陣效果：要求 {requested} ppi，受 6400 萬像素上限限制，實際為 {achieved} ppi
 @msg	unknown parameter `{key}`; the command takes: {keys}	未知的參數 `{key}`；此指令接受：{keys}
 @msg	the params must be an object, not {got}	參數必須是物件，而不是 {got}
@@ -6883,6 +6892,11 @@ lighting	Light	光源
 	Artboard {n} of {total}	工作區域 {n} / {total}
 	File {n} of {total}	檔案 {n} / {total}
 	Encoding and writing the file…	正在編碼並寫入檔案…
+@msg	Opening {name}	正在開啟 {name}
+@msg	Converting {name}	正在轉換 {name}
+	Reading the file…	正在讀取檔案…
+	Page {n} of {total}	頁面 {n} / {total}
+@plural	{n} more file waiting|{n} more files waiting	另有 {n} 個檔案等待中
 @plural	{n} more export waiting|{n} more exports waiting	另有 {n} 個匯出等待中
 	Continue in Background	在背景繼續
 	Cancel Export	取消匯出

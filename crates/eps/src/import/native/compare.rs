@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::HashMap;
 
 use vectorcraft_doc::{ColorMode, Symbol};
@@ -102,6 +101,12 @@ fn in_inks(doc: &Document) -> Box<Document> {
     let mut d = Box::new(doc.clone());
     d.color_mode = ColorMode::Cmyk;
     d
+}
+
+/// A new renderer for a comparison, on the heap, as [`without_undrawn`]'s copy is.
+#[inline(never)]
+fn new_renderer() -> Box<vectorcraft_render::Renderer> {
+    Box::new(vectorcraft_render::Renderer::new())
 }
 
 /// A premultiplied pixel seen on white.
@@ -572,7 +577,7 @@ pub(super) struct PageView {
     boards: Vec<Rect>,
     sheets: Vec<Sheet>,
     samples: u32,
-    layers: vectorcraft_render::Renderer,
+    layers: Box<vectorcraft_render::Renderer>,
     flowed_paths: FlowedPaths,
     /// As the frame's.
     non_printing: bool,
@@ -620,7 +625,7 @@ impl PageView {
         }
         // Drawn on nothing and then seen on white: blending modes have no page to blend with, as in
         // the app that wrote the file.
-        let mut renderer = vectorcraft_render::Renderer::new();
+        let mut renderer = new_renderer();
         let pages = planned
             .into_iter()
             .map(|(ra, region, scale, moved)| {
@@ -632,7 +637,7 @@ impl PageView {
             boards,
             sheets,
             samples,
-            layers: vectorcraft_render::Renderer::new(),
+            layers: new_renderer(),
             flowed_paths: FlowedPaths::default(),
             non_printing: frame.non_printing,
             cmyk: frame.page.color_mode == ColorMode::Cmyk,
@@ -1065,8 +1070,8 @@ fn difference(a: &Document, ra: Rect, b: &Document, rb: Rect) -> Difference {
     let scale = compare_scale(ra);
     // A renderer each: the two documents' images can share their keys and not their pixels.
     let samples = comparison_samples(a);
-    let x = comparison_render(&mut vectorcraft_render::Renderer::new(), a, ra, scale, samples);
-    let y = comparison_render(&mut vectorcraft_render::Renderer::new(), b, rb, scale, samples);
+    let x = comparison_render(&mut new_renderer(), a, ra, scale, samples);
+    let y = comparison_render(&mut new_renderer(), b, rb, scale, samples);
     let mut areas = vec![];
     type_areas(a, ra, scale, &mut areas);
     type_areas(b, rb, scale, &mut areas);
@@ -1076,36 +1081,39 @@ fn difference(a: &Document, ra: Rect, b: &Document, rb: Rect) -> Difference {
 /// The raster of one visible page, reused while weighing its candidate artboards.
 pub(super) struct PageComparison<'a> {
     page: vectorcraft_render::Rendered,
-    layers: Cow<'a, Document>,
-    layer_renderer: vectorcraft_render::Renderer,
+    layers: &'a Document,
+    /// `layers` as they print, when that isn't as they are ([`as_printed`]).
+    printed: Option<Box<Document>>,
+    layer_renderer: Box<vectorcraft_render::Renderer>,
     /// The layers in inks, with a renderer of their own, when the page's transparency can be blended
     /// in either colors ([`blends_in_either`]).
-    in_inks: Option<(Box<Document>, vectorcraft_render::Renderer)>,
+    in_inks: Option<(Box<Document>, Box<vectorcraft_render::Renderer>)>,
     scale: f64,
     samples: u32,
 }
 
 impl<'a> PageComparison<'a> {
     pub(super) fn new(visible: &Document, page: Rect, layers: &'a Document) -> Self {
-        let layers = as_printed(layers).map_or(Cow::Borrowed(layers), |printed| Cow::Owned(*printed));
+        let printed = as_printed(layers);
         let scale = compare_scale(page);
         let samples = comparison_samples(visible);
         #[cfg(test)]
         REFERENCE_PAGE_DRAWS.with(|draws| draws.set(draws.get() + 1));
-        let rendered = comparison_render(&mut vectorcraft_render::Renderer::new(), visible, page, scale, samples);
+        let rendered = comparison_render(&mut new_renderer(), visible, page, scale, samples);
         // The two documents' images can share their keys and have different pixels. Keep a
         // separate renderer for the same candidate layers across all the boards weighed.
         #[cfg(test)]
         CANDIDATE_LAYER_RENDERERS.with(|count| count.set(count.get() + 1));
-        let in_inks =
-            blends_in_either(visible.color_mode == ColorMode::Cmyk, &layers).then(|| (in_inks(&layers), vectorcraft_render::Renderer::new()));
-        Self { page: rendered, layers, layer_renderer: vectorcraft_render::Renderer::new(), in_inks, scale, samples }
+        let drawn = printed.as_deref().unwrap_or(layers);
+        let in_inks = blends_in_either(visible.color_mode == ColorMode::Cmyk, drawn).then(|| (in_inks(drawn), new_renderer()));
+        Self { page: rendered, layers, printed, layer_renderer: new_renderer(), in_inks, scale, samples }
     }
 
     /// The share of differing pixels, in the colors that draw `board` closer to the page. Choosing an
     /// artboard uses the total alone.
     pub(super) fn difference(&mut self, board: Rect) -> f64 {
-        let rendered = comparison_render(&mut self.layer_renderer, &self.layers, board, self.scale, self.samples);
+        let layers = self.printed.as_deref().unwrap_or(self.layers);
+        let rendered = comparison_render(&mut self.layer_renderer, layers, board, self.scale, self.samples);
         let on_screen = self.share(&rendered);
         let Some((layers, renderer)) = &mut self.in_inks else { return on_screen };
         let rendered = comparison_render(renderer, layers, board, self.scale, self.samples);

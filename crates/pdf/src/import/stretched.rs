@@ -6,7 +6,8 @@
 use vectorcraft_doc::stroke_geometry::stretched::{FileLine, LINE_OUTLINE, MAX_OUTLINE, MAX_OUTLINED, MEAN_WEIGHTS, stretch};
 
 use super::state::{Builder, line_cap, mean_scale, stroke_layer};
-use super::{Affine, Appearance, AppearanceItem, BezPath, FillLayer, Node, Paint, PathData, Rect, Shape, StrokeLayer, StrokeProps};
+use super::{Affine, Appearance, AppearanceItem, BezPath, FillLayer, Node, Paint, PathData, StrokeLayer, StrokeProps};
+use crate::import_text::outlines_glyph;
 
 /// How many objects back the type a line may belong to is looked for.
 const MAX_LINES_BACK: usize = 1024;
@@ -91,15 +92,15 @@ impl Builder<'_> {
                 let ap = Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() };
                 Some(Node::path(self.id(), PathData::from_bezpath(bp), ap))
             }
-            DrawnLine::Outline(outline) => Some(self.line_outline(&outline, Some(bp.bounding_box()), st)),
+            DrawnLine::Outline(outline) => Some(self.line_outline(&outline, Some(bp.clone()), st)),
             DrawnLine::Nothing => None,
         }
     }
 
     /// `outline`, the outline of the line `st` (its stroke of the mean weight), as a filled path.
-    /// `along`: the bounds of the path the line goes along, by which the line is measured, when a
-    /// stroke of the mean weight may stand for it on the page's type.
-    pub(super) fn line_outline(&mut self, outline: &BezPath, along: Option<Rect>, st: StrokeLayer) -> Node {
+    /// `along`: the path the line goes along, by which the line is measured, when a stroke of the
+    /// mean weight may stand for it on the page's type.
+    pub(super) fn line_outline(&mut self, outline: &BezPath, along: Option<BezPath>, st: StrokeLayer) -> Node {
         let mut fill = FillLayer::new(st.paint.stroke_as_fill());
         (fill.opacity, fill.overprint) = (st.opacity, st.overprint);
         let ap = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() };
@@ -111,23 +112,23 @@ impl Builder<'_> {
         n
     }
 
-    /// A line that paints nothing along a path with the bounds `along`, on a glyph: as an outline
-    /// without points, so that the type still finds a stroke for each glyph. The import leaves out
-    /// those no type takes.
-    pub(super) fn unpainted_line(&mut self, along: Rect, st: StrokeLayer) -> Node {
+    /// A line that paints nothing along the path `along`, on a glyph: as an outline without points,
+    /// so that the type still finds a stroke for each glyph. The import leaves out those no type
+    /// takes.
+    pub(super) fn unpainted_line(&mut self, along: BezPath, st: StrokeLayer) -> Node {
         self.line_outline(&BezPath::new(), Some(along), st)
     }
 
-    /// Is a path with the bounds `b`, drawn next, the outline of a glyph of the type before it,
-    /// whose glyphs before that one are each followed by their line?
-    pub(super) fn follows_glyph(&self, b: Rect) -> bool {
+    /// Is the path `along`, drawn next, the outline of a glyph of the type before it, whose glyphs
+    /// before that one are each followed by their line?
+    pub(super) fn follows_glyph(&self, along: &BezPath) -> bool {
         if self.mask.is_some() {
             return false;
         }
         let Some(frame) = self.stack.last() else { return false };
         for (i, n) in frame.children.iter().rev().take(MAX_LINES_BACK).enumerate() {
             if let Some(facts) = self.lines.get(&n.id) {
-                return facts.ink.get(i).is_some_and(|ink| crate::import_lines::is_box_of(b, *ink));
+                return facts.ink.get(i).zip(facts.ink_areas.get(i)).is_some_and(|(ink, area)| outlines_glyph(along, *ink, area));
             }
             if !self.outlined_lines.contains_key(&n.id) && !matches!(n.appearance.items.as_slice(), [AppearanceItem::Stroke(_)]) {
                 return false;

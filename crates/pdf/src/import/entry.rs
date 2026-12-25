@@ -511,6 +511,7 @@ fn read_opened(
         let view = b.place_page(ab, shown, ai.then(|| crate::pages::boxes(page, xf)));
         // The first id of this page's art.
         let first_id = b.next;
+        b.pages.starts.push(vectorcraft_doc::NodeId(first_id));
         #[cfg(any(test, feature = "read-count"))]
         crate::import_scan::FORM_CONTENT_WALKED.set(0);
         let scan = scan_page(page, &mut ocgs, all_on, &mut b.fonts, pdf.decode_limits().max_decoded_stream());
@@ -661,7 +662,7 @@ fn read_opened(
         };
         if let Some(art) = layer.children_mut() {
             keep_file_fonts(art, &b.lines, &kept, &b.images);
-            crate::import_lines::rebuild(art, &b.lines, &b.outlined_lines);
+            crate::import_lines::rebuild(art, &b.lines, &b.pages, &b.outlined_lines);
         }
         doc.layers.push(Arc::new(layer));
     }
@@ -757,7 +758,7 @@ fn shown_bounds(nodes: &[Arc<Node>], outlined: &OutlinedLines) -> Option<Rect> {
     let bounds = nodes.iter().filter_map(|n| match &n.kind {
         NodeKind::Group { children, clip: false } => shown_bounds(children, outlined),
         NodeKind::Group { clip: true, .. } => n.geometric_bounds().filter(|b| b.area() > 0.0),
-        _ => n.geometric_bounds().map(|b| outlined.get(&n.id).map_or(b, |(along, _)| *along)),
+        _ => n.geometric_bounds().map(|b| outlined.get(&n.id).map_or(b, |(along, _)| along.bounding_box())),
     });
     bounds.reduce(|a, b| a.union(b))
 }
@@ -871,10 +872,11 @@ fn shift_ai_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder<
         }
         // What the page's lines of type were is told where their glyphs are (the outlines
         // stroked on them are looked for there), so that moves with them.
-        let inks = b.lines.iter_mut().filter(|(id, _)| id.0 >= first_id).flat_map(|(_, facts)| &mut facts.ink);
-        let strokes = b.outlined_lines.iter_mut().filter(|(id, _)| id.0 >= first_id).map(|(_, (along, _))| along);
-        for at in inks.chain(strokes) {
-            *at = *at + kurbo::Vec2::new(dx, 0.0);
+        for ink in b.lines.iter_mut().filter(|(id, _)| id.0 >= first_id).flat_map(|(_, facts)| &mut facts.ink) {
+            *ink = *ink + kurbo::Vec2::new(dx, 0.0);
+        }
+        for (_, (along, _)) in b.outlined_lines.iter_mut().filter(|(id, _)| id.0 >= first_id) {
+            along.apply_affine(shift);
         }
     }
     dx
@@ -888,6 +890,7 @@ fn clip_past_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder
             if n.visual_bounds().is_some_and(|r| !contains(page_box, r)) {
                 let clip = Arc::new(b.clip_node(&shown.to_path(0.1), FillRule::NonZero));
                 *n = Arc::new(Node::new(b.id(), NodeKind::Group { children: vec![clip, n.clone()], clip: true }));
+                b.pages.clips.insert(n.id);
                 clipped = true;
             }
         }

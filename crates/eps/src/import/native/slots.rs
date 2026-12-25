@@ -26,7 +26,8 @@ pub(super) const LAYERS_UNREAD: &str = "the file's layers weren't read";
 pub(super) const DREW_DIFFERENTLY: &str = "objects that drew differently from the file's own page came in as its art";
 
 /// Does this import note say that the file has something the document doesn't (hidden text, art or
-/// layers that could not be read, or the page's type that no text object takes or may not take)?
+/// layers that could not be read, the look of type whose art style wasn't read, or the page's type
+/// that no text object takes or may not take)?
 /// Writing the document over the file would lose it for good.
 pub fn is_loss(note: &str) -> bool {
     note.ends_with(TEXT_LEFT_OUT)
@@ -34,6 +35,7 @@ pub fn is_loss(note: &str) -> bool {
         || note.ends_with("they came in as the page's art")
         || note.starts_with(ai::WARPED_TYPE_DRAWN)
         || crate::import::is_graphic_style_tile_loss(note)
+        || note == ai::TYPE_STYLE_UNREAD
         || note == PAGE_TYPE_LEFT_OUT
         || note == PAGE_TYPE_UNCHECKED
         || [ART_LEFT_OUT, LAYERS_UNREAD, DREW_DIFFERENTLY, crate::import::graphics::TOO_MUCH, crate::import::graphics::FAR_AWAY]

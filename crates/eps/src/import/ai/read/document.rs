@@ -24,6 +24,20 @@ fn ruler_unit(v: u8) -> Option<Unit> {
     })
 }
 
+/// Gives the drawn art each live envelope in the layers of `doc` took the place of the envelope's
+/// own properties (name, transparency, opacity mask…): some are written after the envelope's `XP`,
+/// and the art put back in the envelope's place has them too.
+fn take_envelope_properties(drawn: &mut [(NodeId, Node)], doc: &Document) {
+    if drawn.is_empty() {
+        return;
+    }
+    let places = doc.index_paths(drawn.iter().map(|(id, _)| *id));
+    for (id, art) in drawn {
+        let Some(envelope) = places.get(id).and_then(|at| doc.node_at(at)) else { continue };
+        *art = Node { id: art.id, kind: art.kind.clone(), ..envelope.clone() };
+    }
+}
+
 /// `base`, or the first of "base 2", "base 3"… not in `taken`, as [`Document::free_swatch_name`]
 /// gives it when `taken` holds the document's swatch and colour group names; `taken` takes the
 /// name returned.
@@ -142,9 +156,9 @@ pub(super) fn crops_are_artboards(creator: &[u8]) -> bool {
 /// The `AI Auto Rasterize` dictionary of the `/Document` (Document Raster Effects Settings) into
 /// `doc`: `dpi.` the resolution (`/Int`, 1 to 2400), `mask`, `alis` and `spot` the clipping mask,
 /// anti-aliasing and Preserve Spot Colors (`/Bool`), `padd` the room added around the object
-/// (`/Real`, points), and `colr` the color model and background (`/Int`: 0 the document's model on
-/// white, 4 the document's model, transparent, 6 grayscale, transparent). A value of another type,
-/// out of range or not one of these leaves the setting as it is.
+/// (`/Real`, points), and `colr` the color model and background (`/Int`: 0 RGB or 1 CMYK on white, 4
+/// RGB or 5 CMYK, transparent, all four read as the document's model, and 6 grayscale, transparent).
+/// A value of another type, out of range or not one of these leaves the setting as it is.
 fn raster_settings(r: &Obj, doc: &mut Document) {
     use vectorcraft_doc::rastersettings::{MAX_ADD_AROUND, RasterColorModel};
     use vectorcraft_doc::setup::Background;
@@ -165,8 +179,8 @@ fn raster_settings(r: &Obj, doc: &mut Document) {
         s.add_around = pad;
     }
     let model = match typed(r, "colr", "Int") {
-        Some(0.0) => Some((RasterColorModel::Document, Background::White)),
-        Some(4.0) => Some((RasterColorModel::Document, Background::Transparent)),
+        Some(0.0 | 1.0) => Some((RasterColorModel::Document, Background::White)),
+        Some(4.0 | 5.0) => Some((RasterColorModel::Document, Background::Transparent)),
         Some(6.0) => Some((RasterColorModel::Grayscale, Background::Transparent)),
         _ => None,
     };
@@ -735,8 +749,16 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
 }
 
 impl Reader<'_> {
+    /// The swatch colors of the styles that are one paint, which the text document's characters name
+    /// for their fills and strokes, in the order of the styles' names.
+    pub(super) fn type_colors(&self) -> Vec<(&String, &(Paint, Option<super::Named>))> {
+        let mut colors: Vec<_> = self.styles.iter().filter_map(|(style, st)| Some((style, st.simple_color.as_ref()?))).collect();
+        colors.sort_by_key(|(style, _)| *style);
+        colors
+    }
+
     /// Style-only ink definitions, in a stable order after artwork and header definitions.
-    fn style_colors(&self) -> impl Iterator<Item = &super::Named> {
+    pub(super) fn style_colors(&self) -> impl Iterator<Item = &super::Named> {
         let mut styles: Vec<_> = self.styles.iter().collect();
         styles.sort_by_key(|(name, _)| *name);
         styles.into_iter().flat_map(|(_, style)| &style.named)
@@ -892,7 +914,12 @@ impl<'a> Reader<'a> {
             self.ruler_units = outer.ruler_units;
         }
         self.names.absorb(outer.names);
-        for n in outer.custom_colors {
+        self.extend_custom_colors(outer.custom_colors);
+    }
+
+    /// Add custom colors up to the header's limit, keeping the first definition of each name.
+    pub(super) fn extend_custom_colors(&mut self, colors: impl IntoIterator<Item = super::Named>) {
+        for n in colors {
             if self.custom_colors.len() < super::directives::MAX_CUSTOM_COLORS && !self.custom_colors.iter().any(|c| c.name == n.name) {
                 self.custom_colors.push(n);
             }
@@ -1028,6 +1055,11 @@ impl<'a> Reader<'a> {
             n.extras_mut().colorize_clear_on_screen = kind == 2.0;
         }
         self.constraint_art(o);
+        if let Some(turn) = o.text("BBAccumRotation")
+            && let Some(id) = self.last_object().map(|n| n.id)
+        {
+            self.turned = Some((id, turn.trim().parse().unwrap_or(f64::NAN)));
+        }
         self.asset_art(o);
         self.placed_page(o);
         // A blend's key object or spine.
@@ -1593,6 +1625,7 @@ impl<'a> Reader<'a> {
         self.order_symbols();
         drop_commented_copies(&mut self.doc.layers, &self.hidden_ids);
         self.paint_slot_frames();
+        self.paint_symbol_frames();
         self.name_ungrouped_type();
         super::on_path::apply(&mut self.doc, &self.on_path);
         let mut held = std::collections::HashSet::new();
@@ -1687,11 +1720,7 @@ impl<'a> Reader<'a> {
             }
             None => false,
         };
-        // The swatch colors of the styles that are one paint, which the text document's characters
-        // name for their fills and strokes, in the order of the styles' names.
-        let mut type_colors: Vec<(&String, &(Paint, Option<super::Named>))> =
-            self.styles.iter().filter_map(|(style, st)| Some((style, st.simple_color.as_ref()?))).collect();
-        type_colors.sort_by_key(|(style, _)| *style);
+        let type_colors = self.type_colors();
         let type_named: Vec<super::Named> = type_colors.iter().filter_map(|(_, (_, named))| named.clone()).collect();
         let renamed = self.file_swatches(&mut doc, own_palette, &type_named);
         let type_colors: Vec<(String, Paint)> = type_colors
@@ -1791,6 +1820,8 @@ impl<'a> Reader<'a> {
             })
             .chain(type_colors)
             .collect();
+        let mut envelopes_drawn = self.envelopes_drawn;
+        take_envelope_properties(&mut envelopes_drawn, &doc);
         name_legacy_slots(&mut self.xml_ids, &self.legacy_slot_ids);
         Ok(Structure {
             doc,
@@ -1809,7 +1840,7 @@ impl<'a> Reader<'a> {
             placed_elsewhere: self.placed_elsewhere,
             placed_pages: self.placed_pages,
             placed_eps: self.placed_eps,
-            envelopes_drawn: self.envelopes_drawn,
+            envelopes_drawn,
             warped_type: super::super::envelope::WarpedType {
                 looks: self.warped_type,
                 dashed: self.dashed_type,

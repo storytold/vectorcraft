@@ -241,11 +241,10 @@ impl<'a> Device<'a> for Builder<'_> {
                 DrawnLine::Outline(outline) => ((mean, mean), Some(outline)),
                 DrawnLine::Nothing => {
                     self.last_fill = None;
-                    let along = bp.bounding_box();
-                    if self.follows_glyph(along) {
+                    if self.follows_glyph(&bp) {
                         let mut st = stroke_layer(paint, opacity, p, (mean, mean));
                         st.overprint = overprint;
-                        let n = self.unpainted_line(along, st);
+                        let n = self.unpainted_line(bp, st);
                         self.push_node(n);
                     }
                     return;
@@ -298,7 +297,7 @@ impl<'a> Device<'a> for Builder<'_> {
                         fill.name = Some(STROKED_FILL.into());
                     }
                     // The type's stroke of the mean weight would not reach the page as the strip does.
-                    let along = (!strip).then(|| bp.bounding_box());
+                    let along = (!strip).then_some(bp);
                     let n = self.line_outline(&outline, along, st);
                     let n = wrap(self, n);
                     self.push_node(n);

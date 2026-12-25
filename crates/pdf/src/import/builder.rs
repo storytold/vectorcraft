@@ -18,7 +18,7 @@ use super::{
     luminance, mask_spec, mesh_shading, shading_gradient,
 };
 use crate::import_fonts::program_facts;
-use crate::import_text::in_reading_order;
+use crate::import_text::{in_reading_order, outlines_glyph};
 use crate::import_transfer::{TRANSFER_NOTE, Transfer, blends};
 use vectorcraft_doc::stroke_geometry::stretched::{LINE_OUTLINE, shown_scale};
 use vectorcraft_text::FileFontInfo;
@@ -88,6 +88,7 @@ impl<'p> Builder<'p> {
             parked: vec![],
             held: vec![],
             lost: None,
+            fill_pass: Default::default(),
             text_as,
             embedded_fonts: true,
             actual: Default::default(),
@@ -136,6 +137,7 @@ impl<'p> Builder<'p> {
             white_images: false,
             last_fill: None,
             lines: HashMap::new(),
+            pages: Default::default(),
             line_outlines: true,
             outlined: 0,
             enlarged: 1.0,
@@ -204,6 +206,7 @@ impl<'p> Builder<'p> {
         self.parked.clear();
         self.held.clear();
         self.lost = None;
+        self.fill_pass.clear();
         self.mask = None;
         self.masked.clear();
         self.marked.clear();
@@ -700,6 +703,7 @@ impl<'p> Builder<'p> {
     pub(super) fn flush_text(&mut self) {
         self.finish_text();
         self.lost = None;
+        self.fill_pass.clear();
     }
 
     /// Finish the open line of type ([`Self::end_text`]) and the outlines it was kept as. Unlike
@@ -1106,14 +1110,13 @@ impl<'p> Builder<'p> {
         }
         let (p, opacity) = self.paint(paint, true, walked);
         let Some(line) = &self.text else { return false };
-        let Some(ink) = line.ink.last() else { return false };
+        let (Some(ink), Some(area)) = (line.ink.last(), line.ink_areas.last()) else { return false };
         if line.held.len() + 1 != line.ink.len() || opacity < 0.999 || !line.last_fill().is_some_and(|f| *f == p) {
             return false;
         }
         let mut bp = path.clone();
         bp.apply_affine(transform);
-        let b = bp.bounding_box();
-        if !crate::import_lines::is_box_of(b, *ink) {
+        if !outlines_glyph(&bp, *ink, area) {
             return false;
         }
         // Every painted path takes its turn in the scan's overprint list, a held one too.
@@ -1123,7 +1126,7 @@ impl<'p> Builder<'p> {
             let mean = mean_scale(transform);
             let mut st = stroke_layer(p, opacity, props, (mean, mean));
             st.overprint = overprint;
-            self.unpainted_line(b, st)
+            self.unpainted_line(bp, st)
         });
         if let Some(line) = &mut self.text {
             line.held.push(n);
@@ -1856,7 +1859,7 @@ impl<'p> Builder<'p> {
             return self.actual_type3_glyph(font_key, at, look, opacity, advance);
         }
         let text = visual_glyph_text(text);
-        let place = |line: &mut TextLine| line.push(&look, at, opacity, advance, &text);
+        let place = |line: &mut TextLine| !line.over_fill && line.push(&look, at, opacity, advance, &text);
         self.flush_glyphs();
         self.flush_type3();
         if let (Some(s), Some(line)) = (&look.stroke, &mut self.text)
@@ -1880,7 +1883,7 @@ impl<'p> Builder<'p> {
     /// Glyph `o` as type: added to the line being gathered (or starting one). `false`: it keeps
     /// its outline (no Unicode text, mirrored, not type mode, or in a span whose ActualText is
     /// empty). No `paint`: invisible text,
-    /// type with neither fill nor stroke.
+    /// type with neither fill nor stroke. It is placed by `m`, its `stroke` by `ctm` alone.
     pub(super) fn type_glyph(
         &mut self,
         o: &craft::pdf::interpret::font::OutlineGlyph,
@@ -1893,6 +1896,7 @@ impl<'p> Builder<'p> {
         if self.text_as != TextAs::Text || self.nested > 0 || self.actual.textless() {
             return false;
         }
+        let scale = mean_scale(ctm);
         let authored = self.actual.active();
         let key = o.font_cache_key();
         let glyph = o.glyph_id().to_u32();
@@ -2021,6 +2025,12 @@ impl<'p> Builder<'p> {
             None => line.push(&look, at, opacity, advance, &text),
         };
         let stroking = look.fill.is_none() && look.stroke.is_some();
+        // A see-through stroke, or one over a see-through fill, goes on a line of such strokes
+        // alone: [`import_lines`] makes one object of it and the line filled below it.
+        let over_fill = stroking && self.fill_pass.stroke(key, at, opacity, &text);
+        if look.fill.is_some() {
+            self.fill_pass.fill(key, at, opacity, &text);
+        }
         // A stroke over a glyph filled before it, on the open line or one the same operator's
         // kerning finished: matched once its stroke pass ends.
         if let Some(s) = &look.stroke
@@ -2047,9 +2057,10 @@ impl<'p> Builder<'p> {
         if stroking {
             self.end_fills();
         }
-        if !self.text.as_mut().is_some_and(place) {
+        if !self.text.as_mut().is_some_and(|line| line.over_fill == over_fill && place(line)) {
             self.park_text(!stroking);
             let mut line = TextLine::new(at, opacity);
+            line.over_fill = over_fill;
             place(&mut line);
             self.text = Some(line);
         }
@@ -2079,7 +2090,7 @@ impl<'p> Builder<'p> {
             && !ink.elements().is_empty()
         {
             ink.apply_affine(m);
-            line.ink.push(ink.bounding_box());
+            line.add_ink(&ink);
             line.has_painted_ink |= painted;
         }
         true

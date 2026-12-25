@@ -12,7 +12,8 @@
 //! ([`Waiting`]): the interface keeps drawing, and [`pump_waiting`] goes on with the close once the
 //! writing is done. Work that has run [`export_progress::DELAY`] shows a prompt ([`WAITS`]) with
 //! Cancel, which keeps the document open; Quit's can also quit without waiting. A control client's
-//! close waits for the files before it replies.
+//! close waits for the files before it replies. Quit also waits for a font that is being installed or
+//! removed ([`background::look_up_to_the_end`]).
 
 use craft::quit::{CloseAnswer, CloseGuard, CloseScope, GuardStep};
 use craft::ui::dialog::{DialogResult, HostedUnsavedChangesDialog, PromptChoice, StandardPrompt, UnsavedChangesDialog, dialog_id};
@@ -32,7 +33,9 @@ const SAVING: &str = "saving";
 /// The key of the prompt shown while a close or Quit waits for files still being written.
 const WAITS: &str = "closeWaits";
 
-/// How long the recovery copies made before the app closes wait for one being written in the background.
+/// How long the recovery copies made before the app closes wait for one being written in the background, and how long
+/// Quit Without Waiting gives a font being installed or removed until it is written to the font store
+/// ([`background::wait_awaited_within`]).
 const COPY_WAIT: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 100 } else { 2000 });
 
 /// The prompt of a close that waits: Continue in Background hides it and the close still follows,
@@ -73,6 +76,8 @@ pub(crate) struct Waiting {
     all: Option<Then>,
     /// What the open prompt is about.
     prompt: Option<Subject>,
+    /// The open prompt is about a font being installed or removed, and no file.
+    prompt_font: bool,
     /// What Continue in Background hid the prompt of.
     hidden: Option<Subject>,
     /// Quit Without Waiting: the window closes at the host's next request.
@@ -137,7 +142,8 @@ pub(crate) fn finish_tool_edit(app: &mut VectorcraftApp) {
 }
 
 /// Whether the files a close follows are still being written: those of its document, of every open
-/// document for Close All, and every one for Quit. Quit Without Waiting follows none.
+/// document for Close All, and every one for Quit, which also follows a font being installed or removed. Quit
+/// Without Waiting follows none.
 fn writing(app: &VectorcraftApp, subject: Subject) -> bool {
     let bg = &app.background;
     match subject {
@@ -174,7 +180,11 @@ fn put_off(app: &mut VectorcraftApp, subject: Subject) -> Option<Value> {
     if background::answers_client(app) {
         let answered = answer_writing(app);
         if writing(app, subject) || answered.is_some() {
-            background::wait_all(app);
+            if subject.0 == Then::Quit {
+                background::wait_before_quit(app);
+            } else {
+                background::wait_all(app);
+            }
         }
         if let Some(uid) = answered {
             finish_save(app, uid);
@@ -233,14 +243,16 @@ pub(crate) fn pump_waiting(app: &mut VectorcraftApp, ctx: &egui::Context) {
     app.close_waits.finished = false;
     read_prompt(app);
     let waits = subject(app).filter(|s| writing(app, *s));
-    // Queued work starts only while no dialog is open over its document, so the prompt goes once no job is left.
-    let now = waits.filter(|_| !app.background.jobs.is_empty());
+    // Queued work starts only while no dialog is open over its document, so the prompt goes once no job is left before it.
+    let now = waits.filter(|_| app.background.oldest().is_some());
     // Queued work of another document does not cut into typing either, and a close ends the typing.
     if waits.is_some() && now.is_none() && app.session.active().is_some_and(|d| d.interaction.as_ref().is_some_and(|it| it.label == "Typing")) {
         crate::panels::character::end_typing(app);
         ctx.request_repaint();
     }
-    if app.close_waits.prompt.is_some_and(|shown| now != Some(shown)) {
+    // Once only a font is left, the prompt opens again to say so.
+    let font = app.background.only_awaits();
+    if app.close_waits.prompt.is_some_and(|shown| now != Some(shown) || app.close_waits.prompt_font != font) {
         app.close_waits.prompt = None;
         if let Some(dialogs) = app.dialogs() {
             dialogs.with(|h| {
@@ -309,20 +321,26 @@ fn show_prompt(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let prompt = wait_prompt(app, about);
     dialogs.with(|h| h.open(WaitPrompt(prompt)));
     app.close_waits.prompt = Some(about);
+    app.close_waits.prompt_font = app.background.only_awaits();
     ctx.request_repaint();
 }
 
-/// The prompt of the waiting close `about`, naming the first document it waits for.
+/// The prompt of the waiting close `about`, naming the first document it waits for, or a font when that is all.
 fn wait_prompt(app: &VectorcraftApp, about: Subject) -> StandardPrompt {
     let waits = |d: &&DocState| about.1.map_or_else(|| app.background.writes_for(d.uid), |uid| uid == d.uid);
+    let font = app.background.only_awaits();
     let message = match app.session.documents().iter().find(waits) {
         Some(doc) => crate::i18n::fmt(tl!("“{name}” is still being saved or exported."), &[("name", &doc.title())]),
+        None if font => tl!("A font is still being installed or removed.").to_owned(),
         None => tl!("Files are still being written.").to_owned(),
     };
     let quits = about.0.scope() == CloseScope::Quit;
     let what = match about.0 {
         Then::Close => tl!("The document closes once its file is written."),
         Then::CloseAll => tl!("The documents close once their files are written."),
+        Then::Quit | Then::QuitNow if font => {
+            tl!("The app quits once that is done. If you quit without waiting, the font may not be installed or removed.")
+        }
         Then::Quit | Then::QuitNow => {
             tl!("The app quits once the files are written. If you quit without waiting, changes that are not written yet may be lost.")
         }
@@ -388,6 +406,7 @@ fn quit_unseen(app: &mut VectorcraftApp) {
         vectorcraft_engine::cmd::recovery::forget_all(&mut app.session);
     } else {
         copy_changes(app);
+        background::wait_awaited_within(app, COPY_WAIT);
     }
     app.close_waits.quit_now = true;
     app.ui.status = "quit".into();
@@ -453,6 +472,7 @@ fn close_all_then(app: &mut VectorcraftApp, then: Then) -> Result<Value, String>
         return ask(app, i, then);
     }
     if then == Then::QuitNow {
+        background::wait_awaited_within(app, COPY_WAIT);
         // What is still being written may not end up saved: its recovery copies stay.
         app.close_waits.quit_now = true;
         app.ui.status = "quit".into();
@@ -976,7 +996,7 @@ mod tests {
     const CONTROL_DONT_SAVE: &str = r#"`ui.dialog.set {field: "choice", value: "dontSave"}` then confirm"#;
     const CONTROL_APPLY_TO_ALL: &str = r#"`ui.dialog.set {field: "applyToAll", value: true}` before confirm"#;
     const CONTROL_ONE_REQUEST: &str = r#"`ui.dialog.set {fields: [{field: "choice", value: "dontSave"}], action: "confirm"}`"#;
-    const MCP_DONT_SAVE: &str = r#"`{set: [{field: "choice", value: "dontSave"}]}` followed by a second call with `{action: "confirm"}`"#;
+    const MCP_DONT_SAVE: &str = r#"`{set: [{field: "choice", value: "dontSave"}], action: "confirm"}`"#;
     const MCP_APPLY_TO_ALL: &str = r#"adding `{field: "applyToAll", value: true}` to `set`"#;
 
     /// Each documented Don't Save sequence closes the requested documents without writing a file,
@@ -1023,31 +1043,15 @@ mod tests {
                     ("ui.dialog.confirm", json!({})),
                 ],
             ),
+            // MCP's answer_dialog sends the same request for its documented calls.
+            ("one request", false, vec![("ui.dialog.set", json!({ "fields": [{ "field": "choice", "value": "dontSave" }], "action": "confirm" }))]),
             (
-                "control protocol one request",
-                false,
-                vec![("ui.dialog.set", json!({ "fields": [{ "field": "choice", "value": "dontSave" }], "action": "confirm" }))],
-            ),
-            (
-                "control protocol one request applyToAll",
+                "one request applyToAll",
                 true,
                 vec![(
                     "ui.dialog.set",
                     json!({ "fields": [{ "field": "choice", "value": "dontSave" }, { "field": "applyToAll", "value": true }], "action": "confirm" }),
                 )],
-            ),
-            (
-                "MCP Don't Save",
-                false,
-                vec![("ui.dialog.set", json!({ "fields": [{ "field": "choice", "value": "dontSave" }] })), ("ui.dialog.confirm", json!({}))],
-            ),
-            (
-                "MCP applyToAll",
-                true,
-                vec![
-                    ("ui.dialog.set", json!({ "fields": [{ "field": "choice", "value": "dontSave" }, { "field": "applyToAll", "value": true }] })),
-                    ("ui.dialog.confirm", json!({})),
-                ],
             ),
         ] {
             let mut app = app();
@@ -1059,6 +1063,10 @@ mod tests {
             for (method, params) in requests {
                 let r = control(&mut app, &ctx, method, params.clone());
                 assert!(r.get("error").is_none_or(Value::is_null), "{name}: {method} {params} is refused: {r}");
+                // A reply without `dialog` makes answer_dialog confirm again, which would answer the next question.
+                if params.get("action").is_some() {
+                    assert_eq!(r["result"]["dialog"]["fields"]["choice"], "dontSave", "{name}: {r}");
+                }
             }
             pump(&mut app, &ctx);
             assert_eq!(docs(&app), if apply_to_all { 0 } else { 1 }, "{name}: the requested documents close");
@@ -1304,6 +1312,17 @@ mod tests {
             answer(&mut app, &ctx, CloseAnswer::Save);
             crate::background::wait_all(&mut app);
             pump(&mut app, &ctx);
+            // The message about the failed save is open: a save in the background keeps the quit waiting for it.
+            let told = Some(("Can't save “a.vectorcraft”.".to_string(), "disk full".to_string()));
+            assert_eq!(crate::dialogs::confirm::open_message(&app), told);
+            assert_eq!((docs(&app), app.closing.is_some()), (2, background));
+            // Closed as its Close button closes it.
+            let message = crate::tests_picks::open_dialogs(&app).last().map(|d| d.id).unwrap();
+            app.dialogs().unwrap().with(|h| h.cancel_by_id(&ctx, message));
+            pump(&mut app, &ctx);
+            // The quit has stopped, and does not start again.
+            pump_waiting(&mut app, &ctx);
+            assert!(!app.close_waits.any() && !app.close_waits.quits());
             assert_eq!((docs(&app), copies(&store)), (2, 2));
             let dirty: Vec<bool> = app.session.documents().iter().map(|d| d.is_dirty()).collect();
             assert_eq!(dirty, vec![true, true]);

@@ -990,7 +990,6 @@ pub(crate) mod testutil {
             slices_locked: false,
             auto_add_delete: true,
             select_new_art: true,
-            scissors_cut_width_profile: false,
             select_width_edited_paths: false,
             width_start_arrow: false,
             selection_tolerance: 3.0,
@@ -1003,6 +1002,7 @@ pub(crate) mod testutil {
             double_click_isolate: true,
             double_click_adds_anchor: false,
             paintbrush_click_dot: false,
+            corner_tool_last_radius: false,
             select_behind: true,
             behind_armed: false,
             highlight_anchors: true,
@@ -1042,6 +1042,7 @@ pub(crate) mod testutil {
             precise_cursors: false,
             global_edit: &[],
             interaction_doc: None,
+            interaction_base: None,
         }
     }
 

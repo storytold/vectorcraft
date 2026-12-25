@@ -168,6 +168,9 @@ pub(super) struct Builder<'p> {
     /// ([`Builder::hold_stroke`]), a boundary of stroke passes ([`Builder::end_fills`]) or
     /// anything else drawn ([`Builder::flush_text`]).
     pub(super) lost: Option<crate::import_text::LostFills>,
+    /// The glyphs filled last, for a see-through stroke pass over them, until anything else is
+    /// drawn ([`Builder::flush_text`]).
+    pub(super) fill_pass: crate::import_text::FillPass,
     pub(super) text_as: TextAs,
     /// Fonts the file embeds are kept (ImportOptions::embedded_fonts).
     pub(super) embedded_fonts: bool,
@@ -265,6 +268,8 @@ pub(super) struct Builder<'p> {
     pub(super) last_fill: Option<(NodeId, BezPath)>,
     /// What each line of type made tells beyond its text object ([`crate::import_lines`]).
     pub(super) lines: HashMap<NodeId, LineFacts>,
+    /// Which page each object is on, and which are clipped to it.
+    pub(super) pages: crate::import_lines::PageArt,
     /// Lines wider in one direction than in another are drawn as their outlines
     /// ([`crate::ImportOptions::line_outlines`]).
     pub(super) line_outlines: bool,
@@ -279,9 +284,9 @@ pub(super) struct Builder<'p> {
     pub(super) outlined_lines: OutlinedLines,
 }
 
-/// The bounds of the path a line goes along, and its stroke of the mean weight, by the path made of
-/// the line's outline.
-pub(crate) type OutlinedLines = HashMap<NodeId, (Rect, StrokeLayer)>;
+/// The path a line goes along, and its stroke of the mean weight, by the path made of the line's
+/// outline.
+pub(crate) type OutlinedLines = HashMap<NodeId, (BezPath, StrokeLayer)>;
 
 pub(super) fn blend(b: craft::pdf::interpret::BlendMode) -> BlendMode {
     use craft::pdf::interpret::BlendMode as H;
@@ -425,13 +430,23 @@ fn dash_in_range(dash: Dash) -> Option<Dash> {
     in_range(&offset).then_some(Dash { pattern, offset, ..dash })
 }
 
-/// The stroke `p` draws type with in `paint` under the matrix `ctm`: width, cap, join, miter limit
-/// and dashes as [`stroke_layer`] takes them (#7741). Type has a stroke of one weight, the mean one
-/// under a matrix that stretches.
+/// Does `a` draw a circle as a circle, its axes within a fifth of a percent of each other?
+fn keeps_circles(a: Affine) -> bool {
+    let [a, b, c, d, ..] = a.as_coeffs();
+    // The sum and the difference of the ellipse's axes, in either order.
+    let (p, q) = ((a + d).hypot(b - c), (a - d).hypot(b + c));
+    p.min(q) <= p.max(q) * 1e-3
+}
+
+/// The stroke `p` draws type with in `paint` under `ctm` (user space to the document): width, cap,
+/// join, miter limit and dashes as [`stroke_layer`] takes them (#7741). Type has a stroke of one
+/// weight, the mean one under a matrix that stretches. A hairline has device width, the same in
+/// every direction.
 pub(super) fn type_stroke(paint: Paint, p: &StrokeProps, ctm: Affine) -> TypeStroke {
     let scale = mean_scale(ctm);
     let st = stroke_layer(paint, 1.0, p, (scale, scale));
-    TypeStroke { paint: st.paint, width: st.width, cap: st.cap, join: st.join, miter_limit: st.miter_limit, dash: st.dash }
+    let round_pen = p.line_width == 0.0 || keeps_circles(ctm);
+    TypeStroke { paint: st.paint, width: st.width, cap: st.cap, join: st.join, miter_limit: st.miter_limit, dash: st.dash, round_pen }
 }
 
 /// The most entries of a dash array kept (an even count keeps it a pattern of dashes and gaps).
