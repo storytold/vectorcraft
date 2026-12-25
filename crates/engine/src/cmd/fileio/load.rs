@@ -2324,7 +2324,8 @@ pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
 /// A Pixar picture file is recognized by its magic number ([`super::pxrread::is_pxr`]) and read by
 /// [`super::pxrread::decode`], which does the same.
 /// A HEIC or HEIF file is recognized by its `ftyp` brands ([`super::heifread::is_heif`]) and read
-/// by [`super::heifread::decode`], which does the same.
+/// by [`super::heifread::decode`], which does the same. Its RGB samples, and those of a JPEG 2000
+/// file ([`super::jp2read::decode`]), keep their numbers and the RGB ICC profile they are in.
 /// An AVIF file is recognized by its `ftyp` brands ([`super::avifread::is_avif`]) and read by
 /// [`super::avifread::decode`], which does the same; its EXIF resolution sizes it.
 /// A Targa file, which starts with no signature, is recognized by its header
@@ -2387,12 +2388,14 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>) -> Result
         return as_png(img, icc, jxlread::oriented_resolution(ppi, orientation));
     }
     if super::jp2read::is_jpeg2000(bytes) {
-        return as_png(super::jp2read::decode(bytes, MAX_RASTER_ALLOC).map_err(err)?, None, ppi);
+        let (img, icc) = super::jp2read::decode(bytes, MAX_RASTER_ALLOC).map_err(err)?;
+        return samples_png(img.into(), icc, ppi);
     }
     if super::heifread::is_heif(bytes) {
         // The EXIF resolution describes the stored pixels; a quarter turn swaps its axes.
         let ppi = ppi.map(|(x, y)| if super::heifread::quarter_turned(bytes) { (y, x) } else { (x, y) });
-        return as_png(super::heifread::decode(bytes, MAX_RASTER_ALLOC).map_err(err)?, None, ppi);
+        let (img, icc) = super::heifread::decode(bytes, MAX_RASTER_ALLOC).map_err(err)?;
+        return samples_png(img.into(), icc, ppi);
     }
     if super::avifread::is_avif(bytes) {
         // The resolution is read from the EXIF item the decoder finds, with the container's turn.
@@ -2550,8 +2553,9 @@ pub(crate) fn pixels_png(img: &image::DynamicImage) -> Result<RasterImage> {
 
 /// Effect › Distort › Glass › Load Texture…: encoded image `bytes`, in any format [`raster_image`]
 /// reads, as the `textureImage` Glass stores ([`LoadedTexture::to_stored`]). The pixels are decoded
-/// within [`MAX_RASTER_ALLOC`], counted as RGBA, as the renderer decodes them (#1717); a CMYK image
-/// is converted with the active color settings.
+/// within [`MAX_RASTER_ALLOC`], counted as RGBA, as the renderer decodes them (#1717). A texture has
+/// no profile: gray and RGB samples are converted to sRGB from the one the image embeds, and a CMYK
+/// image is converted with the active color settings.
 pub fn texture_image(bytes: &[u8]) -> Result<String> {
     if let Some(note) = too_large_note(bytes) {
         return Err(err(note));
@@ -2575,7 +2579,8 @@ pub fn texture_image(bytes: &[u8]) -> Result<String> {
         }
         None => {
             let kind = craft_image_codecs::detect(&blob.bytes).ok_or_else(|| err("the image can't be read as a texture"))?;
-            let img = vectorcraft_doc::decode::decode_image(kind, &blob.bytes, MAX_RASTER_ALLOC).map_err(err)?.0.to_rgba8();
+            let (img, icc) = vectorcraft_doc::decode::decode_image(kind, &blob.bytes, MAX_RASTER_ALLOC).map_err(err)?;
+            let img = vectorcraft_doc::source_icc::in_srgb(img, icc.as_deref()).into_rgba8();
             LoadedTexture::from_rgba(img.width(), img.height(), img.as_raw())
         }
     };

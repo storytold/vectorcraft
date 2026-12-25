@@ -2304,6 +2304,36 @@ fn outlining_painted_clipping_type_keeps_its_paint() {
     }
 }
 
+/// The outlines of clipping type with an Outline Stroke effect without a width keep the 6 pt strokes
+/// that the effect takes, in the region and in the fill that covers it.
+#[test]
+fn outlining_clipping_type_keeps_the_strokes_that_outline_stroke_takes() {
+    use craft_geom::Shape;
+    use vectorcraft_color::{Color, Paint};
+
+    let mut s = session();
+    let (art, t) = (backdrop(&mut s), type_at(&mut s, 120.0, "HI"));
+    let g = clip(&mut s, t, art);
+    apply(&mut s, t, "path.outlineStroke");
+    s.edit("Paint the type", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(t).unwrap().kind else { panic!("type") };
+        for r in &mut t.runs {
+            r.style.fill = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+            (r.style.stroke, r.style.stroke_width) = (Paint::solid(Color::BLACK), 6.0);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let want = region(&node(&s, g));
+    run(&mut s, "select.set", json!({"ids": [g.0]}));
+    run(&mut s, "type.createOutlines", json!({}));
+    let inner = first_clip(&node(&s, g)).unwrap();
+    inner.walk(&mut |part| assert!(!matches!(part.kind, NodeKind::Text(_))));
+    assert_same_region("the region", region(&inner), want);
+    let (fill, _) = vectorcraft_render::effects::clip_outline(&inner.children().unwrap()[1]).unwrap();
+    assert_same_region("the fill", (fill.bounding_box(), fill.area().abs()), want);
+}
+
 /// Clipping type's stroke stays outside its glyph region after geometry effects.
 #[test]
 fn outlining_uneven_clipping_type_with_offset_keeps_its_region() {

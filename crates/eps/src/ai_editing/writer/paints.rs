@@ -470,10 +470,10 @@ impl Writer<'_> {
     }
 
     /// Does a plain line of `s`'s paint draw it ([`Self::direct`], and the line style operators can
-    /// write it)? A gradient on a stroke is newer than version 14 files, and one along or across the
+    /// write it)? Gradients on strokes are in files from version 16 on, and one along or across the
     /// stroke is written as pieces of it ([`Self::stroke_gradient_art`]).
     pub(super) fn direct_stroke(&self, s: &StrokeLayer) -> bool {
-        if (self.v14 && matches!(s.paint, Paint::Gradient(_))) || s.path_gradient().is_some() {
+        if (!self.version.holds(16) && matches!(s.paint, Paint::Gradient(_))) || s.path_gradient().is_some() {
             return false;
         }
         let [a, b, c, d, ..] = self.to_art.as_coeffs();
