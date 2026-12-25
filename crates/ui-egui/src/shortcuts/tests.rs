@@ -1069,9 +1069,11 @@ fn cmd_alt_shift_period_and_comma_step_the_font_size_by_five() {
 
 #[test]
 fn a_shortcut_on_export_selection_opens_export_for_screens() {
-    let mut app = app_with_shortcut("file.exportSelection", "F");
-    frame(&mut app, press_f());
-    assert_eq!(dialog_kind(&app).as_deref(), Some("exportForScreens"), "{}", app.ui.status);
+    for id in ["file.exportSelection", "file.exportSelectionMultiple"] {
+        let mut app = app_with_shortcut(id, "F");
+        frame(&mut app, press_f());
+        assert_eq!(dialog_kind(&app).as_deref(), Some("exportForScreens"), "{id}: {}", app.ui.status);
+    }
 }
 
 #[test]

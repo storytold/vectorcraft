@@ -248,6 +248,43 @@ fn text_and_its_strokes_come_from_the_page_into_the_layer_of_its_text_object() {
     assert!(super::tests::program_warnings(&r.warnings).is_empty(), "{:?}", r.warnings);
 }
 
+/// The stroke of type drawn under a transform that stretches it is its outline, filled: it goes
+/// with the type into the text object as a stroke does.
+#[test]
+fn stretched_strokes_of_type_stay_with_it() {
+    let words = layer("Words", true, "/AI11Text :\n0 /FreeUndo ,\n;\n\n0 0 Xd");
+    let art = native(&(layer("Art", true, &square(10, 10)) + &words));
+    let (show, path) = ("10 50 moveto (Hi) show", "10 50 moveto (Hi) false charpath");
+    // The type and its outline, stroked, or filled and stroked, after the type or before it.
+    for (body, want) in [
+        (format!("{show} {path} 2 setlinewidth stroke"), &["text", "path"][..]),
+        (format!("{show} {path} gsave fill grestore 2 setlinewidth stroke"), &["text", "path", "path"]),
+        (format!("{path} gsave fill grestore 2 setlinewidth stroke {show}"), &["path", "path", "text"]),
+    ] {
+        let page = format!("{}\n1.25 1 scale /Helvetica findfont 12 scalefont setfont {body}", page_square(10, 10));
+        let r = import(&eps(&page, &art)).unwrap();
+        assert_eq!(names(&r.document), ["Art", "Words"], "{body}: {:?}", r.warnings);
+        assert_eq!(kinds(&r.document.layers[1]), want, "{body}: {:?}", r.warnings);
+        assert!(r.document.layers[1].children().unwrap().iter().all(|n| n.appearance.stroke().is_none()), "{body}");
+    }
+    // A line that a strong stretch makes reach 16 pt past the letters, and one of its mean weight
+    // less than 6 pt.
+    let (show, path) = ("2 50 moveto (H) show", "2 50 moveto (H) false charpath");
+    for (body, want) in [
+        (format!("{show} {path} 4 setlinewidth stroke"), &["text", "path"][..]),
+        (format!("{path} gsave fill grestore 4 setlinewidth stroke {show}"), &["path", "path", "text"]),
+    ] {
+        let page = format!("{}\n8 1 scale /Helvetica findfont 8 scalefont setfont {body}", page_square(10, 10));
+        let r = import(&eps(&page, &art)).unwrap();
+        assert_eq!(names(&r.document), ["Art", "Words"], "{body}: {:?}", r.warnings);
+        assert_eq!(kinds(&r.document.layers[1]), want, "{body}: {:?}", r.warnings);
+        // It comes in as the page draws it, not as the even stroke it is matched by.
+        let words = r.document.layers[1].children().unwrap();
+        let widest = words.iter().filter(|n| n.appearance.stroke().is_none()).filter_map(|n| n.geometric_bounds()).map(|b| b.width());
+        assert!(widest.fold(0.0, f64::max) > 70.0, "{body}: {words:?}");
+    }
+}
+
 /// A point type object in the legacy format (`To` … `TO`), as an EPS saved for Illustrator 10
 /// keeps its type in the editing data: no `/AI11Text` for the page's type to go in.
 fn legacy_text(x: u32, y: u32, text: &str) -> String {
@@ -11103,9 +11140,8 @@ fn a_freeform_gradient_in_a_symbols_art_is_placed_from_the_top_of_the_box() {
     }
     let read = |tags: &str| {
         let object = freeform_object("20 30 m\n60 30 L\n60 80 L\n20 80 L\n20 30 L", tags);
-        let symbol = format!("%AI14_BeginSymbol\n(Dot) 0 Ae\n{object}\n%AI10_EndSymbol\n");
-        let instance = "/SymbolInstance :\n(Dot) /SymbolRef ,\n[1 0 0 1 50 10] /Matrix ,\n;";
-        let art = native(&(freeform_style(&[]) + &symbol + &layer("Art", true, instance)));
+        let instance = "/SymbolInstance :\n(Dot) /SymbolRef ,\n1 0 0 -1 50 90 /RTransformMatrix\n;\n9 () XW\n";
+        let art = native(&(freeform_style(&[]) + &symbol_def("Dot", &object, 1) + &layer("Art", true, instance)));
         let (d, _) = crate::ai_alone(&private(&art)).unwrap();
         let mut read = vec![];
         paints(&d.symbols[0].art, &mut read);

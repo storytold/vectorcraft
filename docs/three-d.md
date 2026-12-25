@@ -4,7 +4,7 @@ The other three 3D types of **Effect › 3D and Materials** next to [Revolve](re
 live effect: the source path stays editable, the effect draws shaded vector faces, and SVG/PDF export, native
 saves and **Object › Expand Appearance** use the same evaluator.
 
-Select a path, compound path, type, clipping group, blend, symbol instance, or a group or layer of them, then choose
+Select a path, compound path, type, clipping group, blend, envelope, repeat, symbol instance, or a group or layer of them, then choose
 **Effect › 3D and Materials › Extrude & Bevel…**, **Inflate…** or
 **Rotate…**. The options dialog opens beside the artboard with tabs:
 
@@ -415,13 +415,15 @@ them all. The members stay editable: moving or editing one reshapes the solids. 
   when a solid is transparent.
 - When every solid is opaque, all members' faces are drawn in one back-to-front order; otherwise each solid is drawn
   on its own, the backmost member's first.
-- Hidden members and guides are left out. A group holding a live object other than a blend (an envelope, a mesh, a
-  repeat) is refused with a message saying what to release or expand; so is one with more than 4,096 shapes.
+- Hidden members and guides are left out. A group holding a gradient mesh, a placed document or an
+  Intertwine is refused with a message saying what to release or expand; so is one with more than 4,096 shapes.
 
-## Clipping groups, blends and symbol instances
+<a id="clipping-groups-blends-and-symbol-instances"></a>
+
+## Clipping groups, blends, envelopes, repeats and symbol instances
 
 Every 3D effect (Extrude & Bevel, Extrude & Bevel (Classic), Inflate, Rotate, Rotate (Classic), Revolve and Revolve (Classic)) also applies to a clipping
-group, a blend or a symbol instance, alone or inside a group or layer. The help page says that effects apply to
+group, a blend, an envelope, a repeat or a symbol instance, alone or inside a group or layer. The help page says that effects apply to
 objects, groups or layers ([Apply and modify effects](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/apply-filter-effects/apply-and-modify-effects.html)),
 that a clipping mask hides everything outside its shape ([Clipping masks](https://helpx.adobe.com/illustrator/using/clipping-masks.html)),
 and that a blend is treated as one object ([Blending objects](https://helpx.adobe.com/illustrator/using/blending-objects.html)).
@@ -433,12 +435,15 @@ solids are ([Groups](#groups)), turned about one shared axis.
   draws no solid. A clipping group inside another keeps what both clips show. A clip that shows none of the art
   leaves nothing to build, and the effect is refused.
 - A blend builds from its key objects and its steps, each in its own paint, in their order.
+- An envelope builds from its bent art, and a repeat (grid, radial, mirror or Repeater) from its copies, cut to the
+  boundary of a clipped Repeater. Expanding either leaves the effect on a group of that art, a clipping group for a
+  clipped Repeater, which draws the same solid. Releasing either leaves the effect on a group of the source art, so the solid is that of the source.
 - A symbol instance builds from its symbol's art where the instance places it. Redefining the symbol reshapes the
   solid. An instance of a symbol that is not in the document, a symbol that holds an instance of itself, or art
   nested more than 64 levels deep is refused.
-- Inside a 3D group, the geometry effects of a clipping group, a blend or a symbol instance reshape the art it shows,
+- Inside a 3D group, the geometry effects of a clipping group, a live object or a symbol instance reshape the art it shows,
   as a group's do. Inside a clipping group, a group's geometry effects reshape its members before the clip cuts them.
-- Art whose symbol instances, blends and clipping groups take more than 262,144 objects to go through (counting
+- Art whose symbol instances, blends, envelopes, repeats and clipping groups take more than 262,144 objects to go through (counting
   hidden objects, and a symbol's art once for each instance that shows it) is refused.
 - The objects stay live: editing the clipping path, the blend's keys or the symbol reshapes the solid.
 - An image is refused, alone or in a group: trace it first with Object › Image Trace › Make. The help page routes
@@ -540,7 +545,7 @@ Existing documents keep their appearance unless a preset is chosen.
 
 ### Lighting widget
 
-On the 3D and Materials panel's Lighting tab, above the list of lights, a sphere shows every light of the
+On the 3D and Materials panel's Lighting tab, below the list of lights, a sphere shows every light of the
 effect where it shines from, as the public
 [3D and Materials panel options](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/3d-materials-panel-options.html)
 page describes for dragging light sources around the object. The sphere is seen from the front: a light's
@@ -553,7 +558,8 @@ is drawn larger, above the others.
   down and is one undo step when it is released.
 - **Move Light to Back** moves the selected light behind the object, and **Move Light to Front** moves it back
   in front, as the page's "Move selected light to the back/front of object" does. It sets the same
-  `lightBehind` (or a list light's `behind`) as the **Light behind the object** checkbox.
+  `lightBehind` (or a list light's `behind`) as the **Light behind the object** checkbox. In the panel the button
+  is on the line of **Add Light** (plus icon) and **Delete Light** (trash icon), above the sphere.
 - Each light takes the keyboard focus. Left and Right turn the focused light around the object by 1°
   (counterclockwise and clockwise), Up and Down raise and lower it by 1°, and Shift makes each step 15°. Each
   press changes only the setting it moves and is one undo step. A
@@ -579,7 +585,7 @@ One to ten directional lights. **Lights** selects the light whose settings and a
 
 | Option | |
 |---|---|
-| Color | Opaque RGB light color, white by default. In the panel and the effect dialog, click **OK** in the Color Picker to apply the light color. |
+| Color | Opaque RGB light color, white by default. The panel shows the swatch beside the list of lights. In the panel and the effect dialog, click **OK** in the Color Picker to apply the light color. |
 | Intensity | 0–100 %, default 80 %: the light's brightness. |
 | Rotation | −180° to 180°: round the object on the page. Our reading: 0° is on the object's right, counterclockwise, as Illustrator's other angles. |
 | Height | 0° to 90°: from beside the object (0°) to straight in front of it (90°). |
@@ -969,8 +975,8 @@ out, perspective). No Adobe software, assets, presets or bevel shapes were used.
   drawn in pieces about as long as a wall slice is wide (fewer near the limit of 32,768 facets). The piece drawn
   on top can still lie a few points behind another nearby piece.
 - Extrude & Bevel and Rotate retain planar shading. Colored Inflate uses smooth vector lighting; white-light Inflate keeps its original polygon shading; bounded cell triangulation leaves a cell flat when it contains a complete hole or an unusually complex/degenerate contour. Its geometric silhouette is still a polygon approximation.
-- Paths, compound paths, type, clipping groups, blends, symbol instances and groups or layers of them (see
-  [Groups](#groups) and [Clipping groups, blends and symbol instances](#clipping-groups-blends-and-symbol-instances));
+- Paths, compound paths, type, clipping groups, blends, envelopes, repeats, symbol instances and groups or layers of them (see
+  [Groups](#groups) and [Clipping groups, blends, envelopes, repeats and symbol instances](#clipping-groups-blends-and-symbol-instances));
   images have to be traced first, and other live objects expanded. Revolve on a group sweeps its members about one
   axis ([revolve.md](revolve.md)). One 3D effect per object.
 - Curves are followed within 1/2000 of the shape's size (at least 0.05 pt), so a small curve takes a few points

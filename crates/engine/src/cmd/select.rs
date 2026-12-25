@@ -45,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Mark Size Reference",
             [],
             None,
-            "{} store the selected objects' width and height in points for snapping a resize in this document → {width, height}",
+            "{} store the selected objects' width and height in points and snap a resize in this document to them; turns the snapToSizeReference preference on and, when it was off, clears the sizes marked in other open documents → {width, height, warning?: given while Allow Snapping is off, which suspends the snap}",
             has_selection,
             mark_size_reference
         ),
@@ -54,12 +54,9 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clear Size Reference",
             [],
             None,
-            "{} clear the dimensions marked for resize snapping in this document",
+            "{} stop snapping a resize to the marked size in this document; turns the snapToSizeReference preference off when no other open document has a marked size",
             has_doc,
-            |s, _| {
-                s.doc_mut()?.snap_size_reference = None;
-                ok()
-            }
+            clear_size_reference
         ),
         cmd!("select.inverse", "Inverse", ["Select"], None, "{}", has_doc, inverse),
         cmd!("select.nextAbove", "Next Object Above", ["Select"], Some("Cmd+Alt+]"), "{}", has_selection, |s, _| step(s, 1)),
@@ -288,6 +285,9 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
+/// Marks the selection's size in the current document and turns on the snap to it. When the snap was off, the marks of
+/// the other open documents are cleared, so it does not come back in them. A selection without a usable size is an
+/// error that keeps the earlier marks and the preference.
 fn mark_size_reference(s: &mut Session, _: &Value) -> Result<Value> {
     const CMD: &str = "select.markSizeReference";
     let bounds = s.shown_box(&s.doc()?.selection.objects).ok_or_else(|| bad(CMD, "the selection has no bounds"))?;
@@ -295,8 +295,27 @@ fn mark_size_reference(s: &mut Session, _: &Value) -> Result<Value> {
     if !width.is_finite() || !height.is_finite() || (width <= 0.0 && height <= 0.0) {
         return Err(bad(CMD, "the selection has no usable dimensions"));
     }
+    if !s.prefs.snap_to_size_reference {
+        for st in &mut s.docs {
+            st.snap_size_reference = None;
+        }
+    }
     s.doc_mut()?.snap_size_reference = Some([width, height]);
-    Ok(json!({"width": width, "height": height}))
+    s.prefs.snap_to_size_reference = true;
+    let mut marked = json!({"width": width, "height": height});
+    if !s.prefs.allow_snapping {
+        marked["warning"] = json!("The size is marked. Resizing does not snap to it while Allow Snapping is off.");
+    }
+    Ok(marked)
+}
+
+/// Clears the current document's marked size, and turns the snap off unless another open document has a marked size.
+fn clear_size_reference(s: &mut Session, _: &Value) -> Result<Value> {
+    s.doc_mut()?.snap_size_reference = None;
+    if !s.docs.iter().any(DocState::has_size_reference) {
+        s.prefs.snap_to_size_reference = false;
+    }
+    ok()
 }
 
 /// The attributes Select Similar Objects (`select.similar`) selects by, in its menu's order, each

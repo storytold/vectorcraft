@@ -1678,6 +1678,20 @@ fn split_type_keeps_its_underline_and_right_to_left_order() {
     let records = vec![(18, le(&[1])), (82, font_of("Arial", true)), (37, le(&[2])), (84, text_out(1000, "Hiy", &[12000, 500, 1000]))];
     let back = import(&hand_emf(20000, 3000, &records)).unwrap();
     assert_eq!(texts_at(&back.document), vec![("H".to_string(), vec![10.0]), ("iy".to_string(), vec![130.0, 135.0])]);
+    let whole = vec![(18, le(&[1])), (82, font_of("Arial", true)), (37, le(&[2])), (84, text_out(1000, "Hiy", &[]))];
+    let whole = import(&hand_emf(20000, 3000, &whole)).unwrap();
+    // Each piece, and type without advances, keeps the ink it was laid out with, its underline included.
+    for (d, pieces) in [(&back.document, 2), (&whole.document, 1)] {
+        let mut texts = 0;
+        for n in all(d) {
+            let NodeKind::Text(t) = n.kind else { continue };
+            let (_, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), &t);
+            assert!(ink.is_some(), "{:?} draws", t.plain_text());
+            assert_eq!(t.ink(), Some(ink), "{:?}", t.plain_text());
+            texts += 1;
+        }
+        assert_eq!(texts, pieces);
+    }
     let bars: Vec<Rect> =
         all(&back.document).iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).filter_map(|n| n.geometric_bounds()).collect();
     assert_eq!(bars.len(), 1, "{bars:?}");
