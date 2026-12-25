@@ -106,7 +106,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Knife",
             [],
             None,
-            "{points: [[x,y]…] (pen values after x and y are checked as path.freehand checks them and do not change the cut), fidelity?: pt (optional, from 0.000015625 to about 3195)} cut closed shapes (selected, or all when nothing is selected; in isolation mode only those in the isolated object) along the polyline → {ids}. The Knife's freehand drag sends one screen pixel as its fit tolerance. A fitted cut is used when it reduces anchor count and keeps the number of pieces and the number of contours per piece. An invalid fidelity is refused and changes nothing.",
+            "{points: [[x,y]…] (pen values after x and y are checked as path.freehand checks them and do not change the cut), fidelity?: pt (optional, from 0.000015625 to about 3195)} cut closed shapes (selected, or all when nothing is selected; in isolation mode only those in the isolated object) along the polyline → {ids}. The pieces share the cut edge, so no gap is left between them. A cut that splits off no piece changes nothing. Art that cannot be cut, such as art with too many segments, stays as it is with a `warning`, and is an error when nothing else was cut. The Knife's freehand drag sends one screen pixel as its fit tolerance. A fitted cut is used when it reduces anchor count and keeps the number of pieces and the number of contours per piece. An invalid fidelity is refused and changes nothing.",
             has_doc,
             knife
         ),

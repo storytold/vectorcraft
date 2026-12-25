@@ -2251,14 +2251,171 @@ fn knife_alt_drag_cuts_along_a_straight_line() {
         let ps = paths(&s);
         assert_eq!(ps.len(), 2, "{m:?}");
         let small = ps.iter().map(|(_, p)| area(p)).fold(f64::INFINITY, f64::min);
-        assert!((small - left).abs() < 30.0, "{m:?}: {small}");
-        // The Knife leaves a narrow slit, so each piece's boundary lies just beside the center line.
+        assert!((small - left).abs() < 1e-3, "{m:?}: {small}");
+        // Both pieces end on the line itself, so no gap is left between them.
         for (_, piece) in &ps {
             let anchors = &piece.subpaths[0].anchors;
-            assert!(anchors.iter().any(|a| a.p.distance(top) < 0.1), "{m:?}: missing top cut boundary near {top:?}: {anchors:?}");
-            assert!(anchors.iter().any(|a| a.p.distance(bottom) < 0.1), "{m:?}: missing bottom cut boundary near {bottom:?}: {anchors:?}");
+            assert!(anchors.iter().any(|a| a.p.distance(top) < 1e-3), "{m:?}: missing top cut boundary at {top:?}: {anchors:?}");
+            assert!(anchors.iter().any(|a| a.p.distance(bottom) < 1e-3), "{m:?}: missing bottom cut boundary at {bottom:?}: {anchors:?}");
         }
     }
+}
+
+/// A Knife cut removes nothing: the pieces of a circle cut by a curved drag have the circle's area
+/// together, along the drag's points and along the path fitted to them.
+#[test]
+fn knife_pieces_keep_the_whole_area() {
+    let points: Vec<_> = (0..=60).map(|i| f64::from(i) / 60.0).map(|t| [80.0 + 240.0 * t, 200.0 + 30.0 * (t * 5.0).sin()]).collect();
+    for params in [json!({"points": points}), json!({"points": points, "fidelity": 1.0})] {
+        let mut s = session();
+        let r = s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 200, "height": 200})).unwrap();
+        let whole = area(&path(&s, NodeId(r["id"].as_u64().unwrap())));
+        s.execute("path.knife", &params).unwrap();
+        let ps = paths(&s);
+        assert_eq!(ps.len(), 2, "{params}");
+        let total: f64 = ps.iter().map(|(_, p)| area(p)).sum();
+        // A gap 0.05 pt wide along the cut takes more than 10 pt².
+        assert!((total - whole).abs() < 0.5, "{params}: {total}, not {whole}");
+    }
+}
+
+/// The drag comes in from the left, crosses itself around a rectangle 20 by 30 pt and ends inside
+/// the shape. The Knife cuts that rectangle out, and the ends of the drag leave no edge in the rest.
+#[test]
+fn knife_cuts_out_the_loop_of_a_drag() {
+    let mut s = session();
+    rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    s.execute("path.knife", &json!({"points": [[90, 150], [160, 150], [160, 180], [140, 180], [140, 120]]})).unwrap();
+    let mut ps: Vec<PathData> = paths(&s).into_iter().map(|(_, p)| p).collect();
+    ps.sort_by(|a, b| area(a).total_cmp(&area(b)));
+    let [cut_out, rest] = &ps[..] else { panic!("two pieces, not {ps:?}") };
+    assert!((area(cut_out) - 600.0).abs() < 1e-3, "{cut_out:?}");
+    assert!((area(rest) - 9400.0).abs() < 1e-3, "{rest:?}");
+    assert_eq!((cut_out.subpaths.len(), rest.subpaths.len()), (1, 2), "the rest is the square with a hole: {rest:?}");
+}
+
+/// A cut through the hole of a path gives two pieces without a hole, and a cut that stops in the
+/// hole changes nothing.
+#[test]
+fn knife_cuts_a_path_through_its_hole() {
+    let mut s = session();
+    let r = s.execute("path.create", &json!({"d": "M100 100H200V200H100Z M130 130V170H170V130Z"})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let (before, undo) = (path(&s, id), s.doc().unwrap().history.undo.len());
+    let stopped = s.execute("path.knife", &json!({"points": [[150, 90], [150, 150]]})).unwrap();
+    assert_eq!(stopped["ids"], json!([]));
+    assert_eq!((path(&s, id), s.doc().unwrap().history.undo.len()), (before, undo));
+    s.execute("path.knife", &json!({"points": [[150, 90], [150, 210]]})).unwrap();
+    let ps = paths(&s);
+    assert_eq!(ps.len(), 2);
+    for (_, piece) in &ps {
+        assert_eq!(piece.subpaths.len(), 1, "{piece:?}");
+        assert!((area(piece) - 4200.0).abs() < 1e-3, "{piece:?}");
+    }
+}
+
+/// A path that crosses itself is cut along the drag alone, not also where it crosses itself.
+#[test]
+fn knife_does_not_cut_a_path_where_it_crosses_itself() {
+    let mut s = session();
+    // Two squares that overlap, 17500 pt² together under the non-zero rule.
+    s.execute("path.create", &json!({"d": "M100 100H200V200H100Z M150 150H250V250H150Z"})).unwrap();
+    s.execute("path.knife", &json!({"points": [[90, 175], [260, 175]]})).unwrap();
+    let ps = paths(&s);
+    assert_eq!(ps.len(), 2, "{ps:?}");
+    let total: f64 = ps.iter().map(|(_, p)| area(p)).sum();
+    assert!((total - 17500.0).abs() < 1e-3, "{total}");
+}
+
+/// A cut that ends inside one island of a compound path changes nothing: the islands stay one object.
+#[test]
+fn knife_partial_cut_keeps_the_islands_of_a_compound_path_together() {
+    let mut s = session();
+    let ids = [100.0, 300.0].map(|x| rect(&mut s, x, 100.0, 100.0, 100.0).0);
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let (before, undo) = (paths(&s), s.doc().unwrap().history.undo.len());
+    let r = s.execute("path.knife", &json!({"points": [[150, 50], [150, 150]]})).unwrap();
+    assert_eq!(r["ids"], json!([]));
+    assert_eq!((paths(&s), s.doc().unwrap().history.undo.len()), (before, undo));
+}
+
+/// The pieces of a cut clipping path stay in one path. A second Knife cut or the Eraser keeps the
+/// first cut between them, also when that cut a piece out of the middle.
+#[test]
+fn a_clipping_path_keeps_an_earlier_knife_cut() {
+    let line = |x: i32| ("path.knife", json!({"points": [[x, 90], [x, 210]]}));
+    // Cuts out the rectangle from (140, 150) to (160, 180).
+    let loop_cut = ("path.knife", json!({"points": [[90, 150], [160, 150], [160, 180], [140, 180], [140, 120]]}));
+    let erase = ("path.eraseRegion", json!({"rect": [180, 180, 30, 30]}));
+    let square = "M100 100H200V200H100Z";
+    // With a larger square beside it that runs the other way.
+    let two = "M100 100H200V200H100Z M300 100V300H500V100Z";
+    for (d, first, second, want) in [
+        (square, line(130), line(170), vec![3000.0, 3000.0, 4000.0]),
+        // The square without the piece (its outline and the hole), split at x 120, and the piece.
+        (square, loop_cut.clone(), line(120), vec![600.0, 600.0, 2000.0, 8000.0]),
+        (two, loop_cut, line(120), vec![600.0, 600.0, 2000.0, 8000.0, 40000.0]),
+        (square, line(130), erase, vec![3000.0, 6600.0]),
+    ] {
+        let mut s = session();
+        let art = rect(&mut s, 0.0, 0.0, 600.0, 400.0);
+        let mask = NodeId(s.execute("path.create", &json!({"d": d})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+        s.execute("object.clippingMask.make", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [mask.0]})).unwrap();
+        for (command, params) in [&first, &second] {
+            s.execute(command, params).unwrap();
+        }
+        let mut areas: Vec<f64> = path(&s, mask).subpaths.iter().map(|sp| sp.area().abs()).collect();
+        areas.sort_by(f64::total_cmp);
+        assert_eq!(areas.len(), want.len(), "{first:?} {second:?}: {areas:?}");
+        for (got, want) in areas.iter().zip(&want) {
+            assert!((got - want).abs() < 1e-3, "{first:?} {second:?}: {areas:?}");
+        }
+    }
+}
+
+/// Squares of a compound path that share an edge are split along the drag only, not also where they meet.
+#[test]
+fn knife_does_not_split_a_compound_path_where_its_squares_meet() {
+    let mut s = session();
+    let ids = [100.0, 200.0].map(|x| rect(&mut s, x, 100.0, 100.0, 100.0).0);
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let r = s.execute("path.knife", &json!({"points": [[150, 90], [150, 210]]})).unwrap();
+    assert_eq!(r["ids"].as_array().unwrap().len(), 2, "{r}");
+}
+
+/// Art with too many segments to cut stays as it is with a warning, and the drag still cuts the rest.
+#[test]
+fn knife_cuts_the_rest_when_some_art_cannot_be_cut() {
+    let mut s = session();
+    let n = craft_pathops::SHAPE_BUILDER_MAX_SEGMENTS;
+    // A comb: a rectangle with a zigzag left edge.
+    let teeth = (0..=n).map(|i| json!({"x": if i % 2 == 0 { 100.0 } else { 101.0 }, "y": 100.0 + 0.01 * i as f64}));
+    let ends = [json!({"x": 200.0, "y": 100.0 + 0.01 * n as f64}), json!({"x": 200.0, "y": 100.0})];
+    let r = s.execute("path.create", &json!({"anchors": teeth.chain(ends).collect::<Vec<_>>(), "closed": true})).unwrap();
+    let comb = NodeId(r["id"].as_u64().unwrap());
+    let before = path(&s, comb);
+    rect(&mut s, 120.0, 120.0, 40.0, 40.0);
+    s.execute("select.none", &json!({})).unwrap();
+    let out = s.execute("path.knife", &json!({"points": [[140, 90], [140, 210]]})).unwrap();
+    assert_eq!(out["ids"].as_array().unwrap().len(), 2, "the rectangle is in two pieces");
+    assert!(out["warning"].as_str().is_some_and(|w| w.starts_with("Some art was left uncut")), "{}", out["warning"]);
+    assert!(path(&s, comb) == before, "the comb changed");
+}
+
+/// A drag with more segments than the cut can be worked out for is refused and changes nothing.
+#[test]
+fn knife_refuses_a_drag_with_too_many_segments() {
+    let mut s = session();
+    let id = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    let (before, undo) = (path(&s, id), s.doc().unwrap().history.undo.len());
+    let points: Vec<_> = (0..=craft_pathops::SHAPE_BUILDER_MAX_SEGMENTS).map(|i| [90.0 + 0.001 * i as f64, 150.0]).collect();
+    let err = s.execute("path.knife", &json!({"points": points})).unwrap_err().to_string();
+    assert!(err.contains("the cut cannot be made on this art"), "{err}");
+    assert_eq!((path(&s, id), s.doc().unwrap().history.undo.len()), (before, undo));
 }
 
 #[test]
