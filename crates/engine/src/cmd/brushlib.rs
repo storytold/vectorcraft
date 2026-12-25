@@ -1191,6 +1191,7 @@ pub(crate) fn dry_media() -> BrushLibrary {
         let mut g = Grain(0xc4a2_c0a1);
         let mut parts = vec![];
         let mut x0 = 0.0;
+        #[allow(clippy::while_float, reason = "each piece but the last is at least 14 pt long, so at most seven fit")]
         while x0 < 100.0 {
             let x1 = (x0 + g.range(14.0, 24.0)).min(100.0);
             let x1 = if 100.0 - x1 < 8.0 { 100.0 } else { x1 };

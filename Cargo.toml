@@ -211,6 +211,10 @@ panic = "deny"
 todo = "deny"
 unimplemented = "deny"
 unreachable = "deny"
+# A `while` that compares floats can run for billions of passes, or never end once its step no longer
+# changes the value. Count the passes, or allow the loop with what bounds it. A nursery lint: check its
+# hits when the toolchain moves.
+while_float = "deny"
 
 # Workspace crates keep line tables, so panics and backtraces name file and line; dependencies
 # carry no debug info. Full debug info would make the dev target dir several times larger.

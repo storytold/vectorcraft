@@ -212,6 +212,12 @@
 //! - `unpainted-bounds`: a list of the bounds of every path in some art, with the paths that draw
 //!   nothing ([`unpainted_bounds`]).
 //!
+//! Two rules read code that ships, for work that grows with the square of what a file holds:
+//! - `name-scan-in-loop`: a loop that searches a list by name and adds to the same list
+//!   ([`name_scan`]).
+//! - `paired-search`: a loop that searches the rest of a text twice on each pass and uses the nearer
+//!   result ([`paired_search`]).
+//!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
 //! or a test function.
@@ -260,10 +266,13 @@ mod font_skip;
 mod font_version;
 mod held_wait;
 mod link_time;
+mod loops;
 mod memo;
 mod message_borrow;
+mod name_scan;
 mod name_scopes;
 mod os_paths;
+mod paired_search;
 mod panel_dialog;
 mod parallel;
 mod path_word;
@@ -386,10 +395,12 @@ pub enum Rule {
     ColorPresence,
     UnpaintedStroke,
     UnpaintedBounds,
+    NameScanInLoop,
+    PairedSearch,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 58] = [
+    pub const ALL: [Rule; 60] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -448,6 +459,8 @@ impl Rule {
         Rule::ColorPresence,
         Rule::UnpaintedStroke,
         Rule::UnpaintedBounds,
+        Rule::NameScanInLoop,
+        Rule::PairedSearch,
     ];
 
     pub fn id(self) -> &'static str {
@@ -510,6 +523,8 @@ impl Rule {
             Rule::ColorPresence => "color-presence",
             Rule::UnpaintedStroke => "unpainted-stroke",
             Rule::UnpaintedBounds => "unpainted-bounds",
+            Rule::NameScanInLoop => "name-scan-in-loop",
+            Rule::PairedSearch => "paired-search",
         }
     }
 
@@ -642,6 +657,12 @@ impl Rule {
             }
             Rule::UnpaintedBounds => {
                 "take only the paths that draw, or assert that each path draws: `n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke()`; for the members of a compound path, look at the compound"
+            }
+            Rule::NameScanInLoop => {
+                "keep the names in a `HashSet` next to the list, or their places in a `HashMap`, filled before the loop: a file with many names makes the loop take the square of their number. If the list stays short, say what limits it in an allow comment"
+            }
+            Rule::PairedSearch => {
+                "search once for whichever comes first, with `rest.find(['{', ';'])` or a helper like `find_any` in crates/svg/src/import/scan.rs, or search for the second only up to the first: a text that holds one of them many times makes each pass read all of the rest"
             }
         }
     }
@@ -3031,6 +3052,8 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(color_presence::hits(&file));
     hits.extend(unpainted_stroke::hits(&file));
     hits.extend(unpainted_bounds::hits(&file));
+    hits.extend(name_scan::hits(&file));
+    hits.extend(paired_search::hits(&file));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };

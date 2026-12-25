@@ -310,6 +310,7 @@ impl Rasterize {
                 let (i0, i1) = (u0.floor().max(c0), u1.ceil().min(c1));
                 let (j0, j1) = (v0.floor().max(r0), v1.ceil().min(r1));
                 let mut j = j0;
+                #[allow(clippy::while_float, reason = "the rows and columns are kept inside the image's")]
                 while j < j1 {
                     let mut i = i0;
                     while i < i1 {

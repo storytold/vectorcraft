@@ -822,6 +822,7 @@ fn wrap(i: &mut Interp, folder: bool, me: &Value, answer: Value) -> JsResult<Val
         let out = i.heap.alloc_object(Object::new(Class::Array { length: 0, length_writable: true }, Some(array_proto)));
         i.rooted(&[Value::Object(out)], |i| {
             let mut at = 0.0;
+            #[allow(clippy::while_float, reason = "each pass takes fuel, which ends the loop")]
             while at < n {
                 i.use_fuel()?;
                 let fs = i.get_value(&answer, &crate::value::number_to_str(at).flat())?;
@@ -1074,6 +1075,7 @@ fn get_files(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<V
             let c = classes(i)?;
             let mut kept = 0.0;
             let mut at = 0.0;
+            #[allow(clippy::while_float, reason = "each pass takes fuel, which ends the loop")]
             while at < n {
                 i.use_fuel()?;
                 let e = i.get_value(&entries, &crate::value::number_to_str(at).flat())?;
