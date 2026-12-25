@@ -115,6 +115,7 @@ fn marquee_selection_preference_drives_the_selection_tool() {
 }
 
 #[test]
+// test-lint: allow census the test is that the spec table, the Prefs fields and the categories list each other, so it reads every entry
 fn every_spec_matches_a_prefs_field_and_back() {
     let all = Prefs::default().to_json();
     let obj = all.as_object().unwrap();
@@ -3684,6 +3685,7 @@ fn a_straight_segment_dragged_by_direct_selection_lands_on_a_ruler_guide() {
         gesture(&mut s, v, &[(Down, x, 175.0), (Drag, (x + to) / 2.0, 175.0), (Drag, to, 175.0), (Up, to, 175.0)]);
         let mut xs: Vec<f64> = s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors.iter().map(|a| a.p.x).collect();
         xs.sort_by(f64::total_cmp);
+        assert_eq!(xs.len(), 4);
         assert!(
             xs[..2].iter().all(|x| (x - g).abs() < 1e-9),
             "whole: {whole}, the side's anchors are {:?} pt off the guide",
