@@ -1282,10 +1282,11 @@ impl<'a> Writer<'a> {
             return None;
         }
         let graph = n.extras().graph.as_deref();
-        if self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && graph.is_some_and(|g| !crate::ai_graph::bands_kept_in_cmyk(g)) {
+        let cmyk = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
+        if cmyk && graph.is_some_and(|g| !crate::ai_graph::bands_kept_in_cmyk(g)) {
             return None;
         }
-        crate::ai_graph::records(n, self.to_art)
+        crate::ai_graph::records(n, self.to_art, cmyk)
     }
 
     /// The graph bound by `id` ([`Self::bound_id`]), whose art was written from `start` on, charged

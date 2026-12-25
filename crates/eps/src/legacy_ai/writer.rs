@@ -376,7 +376,8 @@ impl<'a> Writer<'a> {
         }
         // A graph on the layers keeps its data and settings when its records read back whole.
         let graph = match n.extras().graph.is_some() {
-            true if self.nest == 0 && !self.in_graph => crate::ai_graph::records(n, self.to_art),
+            // These files don't say that the document is in CMYK.
+            true if self.nest == 0 && !self.in_graph => crate::ai_graph::records(n, self.to_art, false),
             _ => None,
         };
         if n.extras().graph.is_some() && graph.is_none() {

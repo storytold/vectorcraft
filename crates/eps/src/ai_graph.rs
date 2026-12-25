@@ -64,8 +64,9 @@ pub(crate) struct Records {
 pub(crate) const END: &str = "%_GS";
 
 /// The records of graph `n` (a group holding [`vectorcraft_doc::NodeExtras::graph`]), its art written
-/// through `to_art`; `None` when the reader would not read them back as the same graph.
-pub(crate) fn records(n: &Node, to_art: Affine) -> Option<Records> {
+/// through `to_art`; `None` when the reader would not read them back as the same graph. `cmyk`: the
+/// file says it is a CMYK document's.
+pub(crate) fn records(n: &Node, to_art: Affine, cmyk: bool) -> Option<Records> {
     let g = n.extras().graph.as_deref()?;
     let NodeKind::Group { children, clip: false } = &n.kind else { return None };
     (n.visible && n.extras().mask.is_none() && all_shown(n)).then_some(())?;
@@ -97,7 +98,7 @@ pub(crate) fn records(n: &Node, to_art: Affine) -> Option<Records> {
     let plot = to_art.transform_rect_bbox(r);
     (plot.is_finite() && plot.width() > 0.0 && plot.height() > 0.0).then_some(())?;
     let line = g.kind == GraphKind::Line;
-    let tags = series_groups(children, width, first_col, line, line && g.filled_lines)?;
+    let tags = series_groups(children, width, first_col, line, (line && g.filled_lines).then_some(cmyk))?;
     draws_axes(n, r).then_some(())?;
     let placed = n.geometric_bounds()?;
     (r.x0 >= placed.x0 - EDGE && r.y0 >= placed.y0 - EDGE && r.x1 <= placed.x1 + EDGE && r.y1 <= placed.y1 + EDGE).then_some(())?;
@@ -350,11 +351,18 @@ fn plain_paint(p: &Node) -> Option<(Option<Paint>, Option<Line>)> {
 /// `series` the table has, each once, of paths [`as_drawn`] with one fill and one line alike, caps,
 /// joins, miter limit and dashes included ([`plain_paint`]), without a setting the series would lose
 /// ([`held_by_series`]), every path filled unless the graph draws lines (`line`). With filled lines
-/// (`bands`), a filled path outlined as [`band_outline`] says, without dashes, is a band, any other
-/// filled path is a [`square`] marker or swatch, and the line of the paths that are not bands is the
-/// series' line, as the reader reads it. Its column is the table's: after the label column when there
-/// is one (`first_col`). `None` when a series has no such group.
-fn series_groups(children: &[std::sync::Arc<Node>], series: usize, first_col: usize, line: bool, bands: bool) -> Option<HashMap<NodeId, String>> {
+/// (`bands`, which holds whether the file says it is a CMYK document's), a filled path outlined as
+/// [`band_outline`] says, without dashes, is a band, any other filled path is a [`square`] marker or
+/// swatch, and the line of the paths that are not bands is the series' line, as the reader reads it.
+/// Its column is the table's: after the label column when there is one (`first_col`). `None` when a
+/// series has no such group.
+fn series_groups(
+    children: &[std::sync::Arc<Node>],
+    series: usize,
+    first_col: usize,
+    line: bool,
+    bands: Option<bool>,
+) -> Option<HashMap<NodeId, String>> {
     let mut tags = HashMap::new();
     let mut seen = vec![false; series];
     for c in children {
@@ -369,10 +377,10 @@ fn series_groups(children: &[std::sync::Arc<Node>], series: usize, first_col: us
         for p in paths {
             (as_drawn(p) && held_by_series(p)).then_some(())?;
             let (fill, outline) = plain_paint(p)?;
-            if bands && fill.is_some() && band_outline(outline.as_ref(), false) {
+            if bands.is_some_and(|cmyk| fill.is_some() && band_outline(outline.as_ref(), cmyk)) {
                 // A band, or a mark outlined as one, which the reader reads as a band.
                 (!dashed(outline.as_ref())).then_some(())?;
-            } else if bands && fill.is_some() && !square(p) {
+            } else if bands.is_some() && fill.is_some() && !square(p) {
                 return None;
             } else {
                 strokes.push(outline);
@@ -772,10 +780,10 @@ mod tests {
     /// its art.
     #[test]
     fn tables_up_to_the_readers_limits_are_written() {
-        assert!(records(&sized(MAX_GRAPH_CATEGORIES, 1), Affine::IDENTITY).is_some_and(|r| r.head.contains("%_10000 1 0 0 Gz\n")));
-        assert!(records(&sized(MAX_GRAPH_CATEGORIES + 1, 1), Affine::IDENTITY).is_none());
-        assert!(records(&sized(1, MAX_GRAPH_SERIES), Affine::IDENTITY).is_some_and(|r| r.tags.len() == MAX_GRAPH_SERIES));
-        assert!(records(&sized(1, MAX_GRAPH_SERIES + 1), Affine::IDENTITY).is_none());
+        assert!(records(&sized(MAX_GRAPH_CATEGORIES, 1), Affine::IDENTITY, false).is_some_and(|r| r.head.contains("%_10000 1 0 0 Gz\n")));
+        assert!(records(&sized(MAX_GRAPH_CATEGORIES + 1, 1), Affine::IDENTITY, false).is_none());
+        assert!(records(&sized(1, MAX_GRAPH_SERIES), Affine::IDENTITY, false).is_some_and(|r| r.tags.len() == MAX_GRAPH_SERIES));
+        assert!(records(&sized(1, MAX_GRAPH_SERIES + 1), Affine::IDENTITY, false).is_none());
     }
 
     /// A graph whose first series has marks stroked alike is written with its records, dashes the
@@ -798,7 +806,7 @@ mod tests {
                 ap.items.push(AppearanceItem::Stroke(stroke.clone()));
                 std::sync::Arc::make_mut(mark).appearance = ap.into();
             }
-            records(&n, Affine::IDENTITY).is_some()
+            records(&n, Affine::IDENTITY, false).is_some()
         };
         let written = |strokes: &[StrokeLayer]| written_with(strokes, false);
         let plain = StrokeLayer::new(Paint::solid(vectorcraft_color::Color::BLACK), 2.0);
@@ -828,7 +836,7 @@ mod tests {
             let stroke = std::sync::Arc::make_mut(axis).appearance.items.iter_mut().find(|item| !item.is_fill()).unwrap();
             *stroke.overprint_mut() = true;
         }
-        assert!(records(&n, Affine::IDENTITY).is_some());
+        assert!(records(&n, Affine::IDENTITY, false).is_some());
     }
 
     /// Tick-mark counts of 0, which mean one tick mark as 1 does, are written as 1, the count the
@@ -838,7 +846,7 @@ mod tests {
         let mut g = sample::spec(GraphKind::Column);
         (g.tick_marks, g.right_tick_marks, g.category_tick_marks) = (0, 0, 0);
         let n = sample::graph(&mut vectorcraft_doc::Document::new(400.0, 300.0), g);
-        let head = records(&n, Affine::IDENTITY).map(|r| r.head).unwrap_or_default();
+        let head = records(&n, Affine::IDENTITY, false).map(|r| r.head).unwrap_or_default();
         let marks: Vec<&str> = head.lines().filter(|l| l.ends_with(" GA")).map(|l| l.split(' ').nth(5).unwrap_or("")).collect();
         assert_eq!(marks, ["1", "1", "1"], "{head}");
     }

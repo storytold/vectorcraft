@@ -73,8 +73,10 @@ const SETTLE_COLOR: f32 = 1e-4;
 /// How far a color shown between two points may move: three 8-bit steps.
 const SETTLE_SHOWN: f32 = 3.0 / 255.0;
 /// How far apart (a display channel) the corners of a patch may show for their mix in RGB and in CMYK
-/// to show nearly the same ([`same_between`]).
-const CLOSE_CORNERS: f32 = 0.05;
+/// to show nearly the same ([`same_between`]). A channel shows (1 − ink) × (1 − black) with the device
+/// formulas, so the two mixes differ by at most a quarter of what the corners' black does, which is
+/// no more than the corners show: [`SETTLE_SHOWN`] at most.
+const CLOSE_CORNERS: f32 = 4.0 * SETTLE_SHOWN;
 /// How far (a CIE76 difference) a Lab swatch's color may move when it is written in RGB.
 const SETTLE_LAB: f32 = 2.0;
 

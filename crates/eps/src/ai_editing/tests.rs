@@ -15803,9 +15803,18 @@ fn a_cmyk_documents_live_art_of_rgb_colors_stays_live_where_it_draws_the_same() 
     doc.color_mode = ColorMode::Cmyk;
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(!out.warnings.iter().any(|w| w == writer::GRAPHS), "{:?}", out.warnings);
-    let graphs = sample::graphs(&read_back(&doc));
+    let back = read_back(&doc);
+    let graphs = sample::graphs(&back);
     assert_eq!(graphs.len(), 1);
     assert!(sample::same(&sample::graphs(&doc)[0].0, &graphs[0].0));
+    // The bands read back are outlined in the CMYK equivalent of black, and stay bands when the
+    // document is saved again.
+    assert_eq!(back.color_mode, ColorMode::Cmyk);
+    let out = export_ai_editing(&back, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::GRAPHS), "saved again: {:?}", out.warnings);
+    let again = sample::graphs(&read_back(&back));
+    assert_eq!(again.len(), 1, "saved again");
+    assert!(sample::same(&graphs[0].0, &again[0].0), "saved again");
 }
 
 /// A drawn look's strokes warn only where its art style leaves them out: a path with a drop shadow and
