@@ -32,6 +32,13 @@ impl Session {
         });
         // Clicks find an image's own fills and strokes where their effects draw them.
         vectorcraft_doc::hit::set_image_paint(vectorcraft_render::effects::image_paint);
+        // Clicks and marquees find the letters that stand out of a type area or off a type path.
+        vectorcraft_doc::hit::set_letter_boxes(vectorcraft_render::effects::preview::letter_boxes);
+        // An image that a renderer found it can't decode covers nothing.
+        vectorcraft_doc::hit::set_image_decodes(
+            |blob| vectorcraft_render::image_known_decodable(blob) != Some(false),
+            vectorcraft_render::undecodable_images_noted,
+        );
         vectorcraft_doc::hit::set_text_outline(|symbols, text, reserve, place_inline| {
             vectorcraft_render::effects::outline_text_with_inlines(
                 symbols,
@@ -122,6 +129,7 @@ impl Session {
             replaying: false,
             shape_drawn: false,
             prefs_resets: Vec::new(),
+            deleted_export_presets: Default::default(),
             saved_files: Vec::new(),
             tool_panic: None,
             tool_resets: 0,
@@ -137,6 +145,7 @@ impl Session {
             gradient_mid: None,
             gradient_midpoint_writes: 0,
             active_appearance_item: None,
+            appearance_item_writes: 0,
             eyedropper_sample: None,
             last_solid: Color::WHITE,
             last_gradient: GradientPaint::new(Default::default()),
@@ -175,6 +184,8 @@ impl Session {
             plugin_files: None,
             #[cfg(not(target_arch = "wasm32"))]
             own_dirs: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            own_fonts: None,
             panel_states: Default::default(),
             plugin_checked: Vec::new(),
             plugin_calling: None,
@@ -207,6 +218,7 @@ impl Session {
             place_queue_roots: None,
             place_queue_loads: 0,
             image_hand_off: None,
+            embed_hand_off: None,
             trace_hand_off: None,
             centerline_hand_off: None,
             concept: Default::default(),
@@ -214,6 +226,8 @@ impl Session {
             place_cursor_requests: false,
             package_hand_off: None,
             screens_hand_off: None,
+            mesh_hand_off: None,
+            print_hand_off: None,
             web_hand_off: None,
             replace_check: None,
             recovery: Default::default(),
@@ -231,8 +245,10 @@ impl Session {
             liquify_stroke: None,
             plane_widget_press: false,
             pointer_held: false,
+            tool_pressed: false,
             holds_previews: false,
             sampled_preview: None,
+            feeds_samples: false,
             tool_drag: None,
             ended_gesture: false,
             press_drag: None,
@@ -279,6 +295,8 @@ impl Session {
             script_unfenced: None,
             script_printers: None,
             script_prints: Vec::new(),
+            script_workspaces: None,
+            script_workspace_changes: Vec::new(),
             window_views: vec![],
             script_copy_first: cfg!(target_arch = "wasm32"),
         }
@@ -413,6 +431,7 @@ impl Session {
         }
         self.keep_tool_settings();
         self.tool = self.make_tool(self.tool.id());
+        self.tool_pressed = false;
         self.tool_resets = self.tool_resets.wrapping_add(1);
         self.tool_set_since_reset = false;
     }
@@ -1104,7 +1123,7 @@ fn type_is_measured(clip: &Clipboard, now: u64) -> bool {
 /// [`measure_document`] measures a document's: inline graphics, text wrap and complete threads
 /// follow. `None` when none of its type has been measured yet: pasting measures that.
 fn clipboard_in_fonts_now(clip: &Clipboard) -> Option<Clipboard> {
-    let before = clip.to_document();
+    let before = clip.measuring_document();
     if !text_trees(&before).any(|n| has_text_where(n, &mut |t| t.cached_bounds.is_some())) {
         return None;
     }
@@ -1136,18 +1155,12 @@ pub(super) fn refresh_repeaters(st: &mut DocState, inputs: cmd::repeater::Render
     let mut sampled = st.doc.clone();
     let mut selection = st.selection.clone();
     let mut inline = st.inline_resolved.clone();
-    super::edit::refresh_repeater_dependents(
-        &mut sampled,
-        &mut selection,
-        &mut inline,
-        &st.doc,
-        &HashSet::new(),
-        &mut cmd::textwrap::WrapRefreshBudget::new(),
-        Some(inputs),
-    )?;
+    let mut wrap = cmd::textwrap::WrapRefreshBudget::new();
+    super::edit::refresh_repeater_dependents(&mut sampled, &mut selection, &mut inline, &st.doc, &HashSet::new(), &mut wrap, Some(inputs))?;
     if Arc::ptr_eq(&sampled, &st.doc) {
         return Ok(false);
     }
+    cmd::refresh_symbol_variants(&st.doc, &mut sampled, &mut wrap)?;
     if let (Some(before), Some(after)) = (&st.doc.symbol_edit, &mut Arc::make_mut(&mut sampled).symbol_edit) {
         after.changed = before.changed;
     }
@@ -1214,7 +1227,7 @@ fn text_trees_mut(doc: &mut Document) -> impl Iterator<Item = &mut Arc<Node>> {
 }
 
 /// Whether tree `n` (opacity mask art included) holds type that `pick` picks.
-fn has_text_where(n: &Node, pick: &mut dyn FnMut(&TextObject) -> bool) -> bool {
+pub(crate) fn has_text_where(n: &Node, pick: &mut dyn FnMut(&TextObject) -> bool) -> bool {
     matches!(&n.kind, NodeKind::Text(t) if pick(t))
         || n.extras().mask.as_deref().is_some_and(|m| has_text_where(&m.art, pick))
         || n.children().is_some_and(|ch| ch.iter().any(|c| has_text_where(c, pick)))
@@ -1222,11 +1235,14 @@ fn has_text_where(n: &Node, pick: &mut dyn FnMut(&TextObject) -> bool) -> bool {
 
 /// Run `act` on the type in tree `n` (opacity mask art included) that `pick` picks. Only the nodes
 /// on the way to such type are copied.
-fn each_text_where(n: &mut Arc<Node>, pick: &mut dyn FnMut(&TextObject) -> bool, act: &mut dyn FnMut(&mut TextObject)) {
-    if !has_text_where(n, pick) {
-        return;
+pub(crate) fn each_text_where(n: &mut Arc<Node>, pick: &mut dyn FnMut(&TextObject) -> bool, act: &mut dyn FnMut(&mut TextObject)) {
+    if has_text_where(n, pick) {
+        each_text_in(Arc::make_mut(n), pick, act);
     }
-    let n = Arc::make_mut(n);
+}
+
+/// [`each_text_where`] for a node that is already the caller's to change.
+pub(crate) fn each_text_in(n: &mut Node, pick: &mut dyn FnMut(&TextObject) -> bool, act: &mut dyn FnMut(&mut TextObject)) {
     if let NodeKind::Text(t) = &mut n.kind
         && pick(t)
     {

@@ -20,8 +20,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::Rect;
-use vectorcraft_doc::{Document, Node, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{Document, Node, NodeKind, SliceArea, SymbolBoxes};
 
+use crate::addons::halftone::{restore_uncut_strokes, uncut_strokes};
+use crate::effects::stroke::without_lobe_fallback;
 use crate::{AntiAlias, RenderOptions, Rendered, Renderer, fx};
 
 /// A raster file format.
@@ -71,6 +73,9 @@ pub struct RasterExportOptions {
     /// Appearance of Black › Printing / Exporting › Output All Blacks as Rich Black: pure CMYK
     /// black (K alone at 100%) becomes RGB black in RGB raster exports (document values unchanged).
     pub rich_black: bool,
+    /// JPEG, TIFF, WebP and PSD: an XMP packet to store in the file, at most [`jpeg::MAX_XMP`] bytes
+    /// in a JPEG. The other formats leave it out.
+    pub xmp: Option<String>,
 }
 
 impl Default for RasterExportOptions {
@@ -90,6 +95,7 @@ impl Default for RasterExportOptions {
             tga: tga::TgaOptions::default(),
             psd: psd::PsdOptions::default(),
             rich_black: false,
+            xmp: None,
         }
     }
 }
@@ -98,6 +104,27 @@ impl RasterExportOptions {
     /// Pixels per point.
     pub fn scale(&self) -> f64 {
         self.ppi / 72.0
+    }
+
+    /// Pixel size of `region` exported as `format`, or an error when it is larger than this
+    /// computer can export: more than [`crate::raster_size`] allows, or, for a grayscale TIFF, which
+    /// is drawn in tiles past that size, more than the file or the memory beside `held` bytes of
+    /// other files of the same export holds.
+    pub fn pixel_size(&self, region: Rect, format: RasterFormat, held: u64) -> Result<(u32, u32), String> {
+        let scale = self.scale();
+        let (w, h) = crate::region_pixels(region, scale);
+        if scale.is_finite() && self.tiled(format, w, h) {
+            crate::options::check_tiled_size(w, h, held)?;
+            tiff::check_gray_size(w, h, &self.tiff)?;
+            return Ok((w, h));
+        }
+        crate::raster_size(region, scale)
+    }
+
+    /// Is an image of `w` × `h` pixels drawn in tiles and written as they come
+    /// ([`tiff::export_gray`])?
+    pub fn tiled(&self, format: RasterFormat, w: u32, h: u32) -> bool {
+        format == RasterFormat::Tiff && self.tiff.color_model == jpeg::ColorModel::Gray && crate::options::needs_tiles(w, h)
     }
 
     /// What the renderer draws for `format`: template layers and guides left out, over the background
@@ -131,9 +158,9 @@ impl RasterExportOptions {
                     jpeg::ColorModel::Cmyk => jpeg::separated(img),
                     model => jpeg::screen_pixels(img, model == jpeg::ColorModel::Gray),
                 };
-                jpeg::encode(&px, img.width, img.height, self.quality, Some(self.ppi), &self.jpeg)
+                self.encode_jpeg(&px, img.width, img.height)
             }
-            RasterFormat::WebP => webp(img, (!self.webp_lossless).then_some(self.quality), self.webp_embed_icc),
+            RasterFormat::WebP => webp(img, (!self.webp_lossless).then_some(self.quality), self.webp_embed_icc, self.xmp.as_deref()),
             RasterFormat::Png8 | RasterFormat::Gif => {
                 let ix = quantize::quantize(&img.to_straight(), img.width, img.height, &self.palette);
                 match format {
@@ -141,10 +168,19 @@ impl RasterExportOptions {
                     _ => png::encode_indexed(&ix, &png::PngOptions { ppi: Some(self.ppi), interlaced: self.interlaced }),
                 }
             }
-            RasterFormat::Tiff => tiff::encode(img, self.ppi, &self.tiff),
+            RasterFormat::Tiff => tiff::encode(img, self.ppi, self.xmp.as_deref(), &self.tiff),
             RasterFormat::Bmp => bmp::encode(&img.to_straight(), img.width, img.height, self.ppi, &self.bmp, &self.palette),
             RasterFormat::Tga => tga::encode(&img.to_straight(), img.width, img.height, &self.tga),
-            RasterFormat::Psd => psd::encode(img, self.ppi, &self.psd),
+            RasterFormat::Psd => psd::encode(img, self.ppi, self.xmp.as_deref(), &self.psd),
+        }
+    }
+
+    /// The samples `px` (see [`jpeg::encode`]) as a JPEG with these settings and [`Self::xmp`].
+    fn encode_jpeg(&self, px: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+        let file = jpeg::encode(px, width, height, self.quality, Some(self.ppi), &self.jpeg)?;
+        match &self.xmp {
+            Some(xmp) => jpeg::with_xmp(file, xmp),
+            None => Ok(file),
         }
     }
 
@@ -166,18 +202,22 @@ impl Renderer {
     }
 
     /// Render `region` of `doc` (an artboard or any rect) as exported and encode it as `format`.
-    /// Callers check the size first ([`crate::raster_size`]). A CMYK JPEG or TIFF is drawn as ink
-    /// amounts ([`Renderer::render_region_inks`]); a PSD with its layers ([`Self::export_psd`]).
+    /// Callers check the size first ([`RasterExportOptions::pixel_size`]). A CMYK JPEG or TIFF is
+    /// drawn as ink amounts ([`Renderer::render_region_inks`]); a PSD with its layers
+    /// ([`Self::export_psd`]); a large grayscale TIFF in tiles.
     pub fn export_region(&mut self, doc: &Document, region: Rect, format: RasterFormat, opts: &RasterExportOptions) -> Result<Vec<u8>, String> {
         if format == RasterFormat::Psd {
             return self.export_psd(doc, region, opts).map(|(file, _)| file);
         }
+        let (w, h) = crate::region_pixels(region, opts.scale());
+        if opts.tiled(format, w, h) {
+            return tiff::export_gray(self, doc, region, opts);
+        }
         if opts.cmyk(format) {
-            let (w, h) = crate::region_pixels(region, opts.scale());
             let inks = self.render_region_inks(doc, region, opts.scale(), &opts.render_options(format));
             return match format {
-                RasterFormat::Tiff => tiff::encode_samples(&inks, w, h, opts.ppi, &opts.tiff),
-                _ => jpeg::encode(&inks, w, h, opts.quality, Some(opts.ppi), &opts.jpeg),
+                RasterFormat::Tiff => tiff::encode_samples(&inks, w, h, opts.ppi, opts.xmp.as_deref(), &opts.tiff),
+                _ => opts.encode_jpeg(&inks, w, h),
             };
         }
         let img = self.render_region_with(doc, region, opts.scale(), &opts.render_options(format));
@@ -200,14 +240,15 @@ pub fn on_white(p: &[u8; 4]) -> [u8; 3] {
 
 /// WebP: lossless (`VP8L`) when `lossy_quality` is `None`, else lossy (`VP8 `, with an `ALPH`
 /// chunk when some pixels are not opaque) at that quality 0–100. With `embed_icc` the file is
-/// extended (`VP8X`) and holds the sRGB profile in an `ICCP` chunk.
-pub(crate) fn webp(img: &Rendered, lossy_quality: Option<u8>, embed_icc: bool) -> Result<Vec<u8>, String> {
+/// extended (`VP8X`) and holds the sRGB profile in an `ICCP` chunk; with `xmp` it is extended too
+/// and holds that packet in an `XMP ` chunk.
+pub(crate) fn webp(img: &Rendered, lossy_quality: Option<u8>, embed_icc: bool, xmp: Option<&str>) -> Result<Vec<u8>, String> {
     let icc = if embed_icc {
         Some(vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::SRGB).map_err(|e| format!("WebP colour profile: {e}"))?.to_vec())
     } else {
         None
     };
-    let src = craft_image_codecs::Image::from_raw(
+    let mut src = craft_image_codecs::Image::from_raw(
         img.width,
         img.height,
         craft_image_codecs::ChannelLayout::Rgba,
@@ -216,6 +257,7 @@ pub(crate) fn webp(img: &Rendered, lossy_quality: Option<u8>, embed_icc: bool) -
     )
     .map_err(|e| format!("WebP encoding failed: {e}"))?
     .with_icc(icc);
+    src.meta.xmp = xmp.map(str::to_string);
     let opts = craft_image_codecs::EncodeOptions {
         webp_lossless: lossy_quality.is_none(),
         webp_quality: lossy_quality.unwrap_or(100).min(100),
@@ -257,26 +299,57 @@ fn vp8_partition_at_limit(file: &[u8]) -> bool {
 /// each measured by [`crate::effect_bounds`]: with its strokes and its effects (the effects of
 /// groups, layers, type and images included), symbol instances by their art, and a Shaper group
 /// without effects of its own by the art it shows. A layer's own fills, strokes and effects are
-/// measured without its template sublayers ([`Document::without_template_sublayers`]). `None` when
-/// nothing would be drawn.
+/// measured without its template sublayers ([`Document::without_template_sublayers`]). A brushed
+/// stroke is measured by its width: [`output_bounds`] holds the brush art too. `None` when nothing
+/// would be drawn.
 pub fn art_bounds(doc: &Document) -> Option<Rect> {
     art_bounds_as_held(&doc.without_template_sublayers())
 }
 
 /// [`art_bounds`] of `doc` with the art of its template sublayers, which the effects of the layers
-/// that hold them read: what a file that writes template layers draws.
+/// that hold them read: for a caller that has emptied them, or that draws `doc` as it is.
 pub fn art_bounds_as_held(doc: &Document) -> Option<Rect> {
     let drawn = doc.with_open_fills_hidden();
     let symbols = drawn.symbol_boxes();
     drawn.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, drawn_bounds(&symbols, l)))
 }
 
-/// The first artboard (else the art, [`art_bounds`]) rendered with a transparent background, its
+/// [`art_bounds`] grown to the brush art that brushed strokes draw: the page of an export that is
+/// the size of its art. `None` when nothing would be drawn.
+pub fn output_bounds(doc: &Document) -> Option<Rect> {
+    output_bounds_as_held(&doc.without_template_sublayers())
+}
+
+/// [`output_bounds`] of `doc` with the art of its template sublayers, as [`art_bounds_as_held`]
+/// measures it.
+pub fn output_bounds_as_held(doc: &Document) -> Option<Rect> {
+    let drawn = doc.with_open_fills_hidden();
+    let symbols = drawn.symbol_boxes();
+    drawn.layers.iter().fold(art_bounds_as_held(&drawn), |acc, l| craft_geom::union_opt(acc, fx::brush_art_bounds(&symbols, l)))
+}
+
+/// The slices of `doc` as laid out ([`Document::slice_layout`]), with auto slices that also hold the
+/// brush art and effects an export draws ([`output_bounds`]) when Clip to Artboard is off. The canvas,
+/// `slice.list` and Save for Web share it, so a slice has the same number and rectangle in each.
+pub fn slice_layout(doc: &Document) -> Vec<SliceArea> {
+    doc.slice_layout_with(|| slice_reach(doc))
+}
+
+/// What the auto slices of [`slice_layout`] hold besides the art by its stroke widths. Strokes met
+/// while measuring count for no export warning: what is written may not show them.
+pub fn slice_reach(doc: &Document) -> Option<Rect> {
+    let uncut = uncut_strokes();
+    let bounds = without_lobe_fallback(|| output_bounds(&doc.without_edit_modes()));
+    restore_uncut_strokes(uncut);
+    bounds
+}
+
+/// The first artboard (else the art, [`output_bounds`]) rendered with a transparent background, its
 /// longer side `max_side` pixels: the picture of a native file's embedded preview, and of the
 /// thumbnail `vectorcraft-cli thumbnail` writes for file managers. `None` when the document has
 /// no artboard and no art, or the region can't be rendered at that size ([`crate::raster_size`]).
 pub fn first_artboard(doc: &Document, max_side: u32) -> Option<Rendered> {
-    let r = doc.artboards.first().map(|a| a.rect).or_else(|| art_bounds(doc))?;
+    let r = doc.artboards.first().map(|a| a.rect).or_else(|| output_bounds(doc))?;
     let scale = f64::from(max_side) / r.width().max(r.height());
     crate::raster_size(r, scale).ok()?;
     Some(Renderer::new().render_region(&doc.without_template_sublayers(), r, scale, false))
@@ -297,7 +370,8 @@ pub fn first_artboard_png(doc: &Document, max_side: u32) -> Result<Option<Vec<u8
 /// evaluated art, where it draws them; retained objects stay whole. A clipping result
 /// with additional visible layer effects is measured as a whole to include their reach. The geometry
 /// effects of a layer without a Pathfinder effect, and a non-clipping layer's own effects other
-/// than geometry and Pathfinder effects, are not measured. `None` when no object overlaps `rect`.
+/// than geometry and Pathfinder effects, are not measured, those that each copy of its Transform
+/// effect carries included. `None` when no object overlaps `rect`.
 /// Fit to Artwork Bounds measures the full swept stroke, including inner lobes.
 pub fn art_bounds_on(doc: &Document, rect: Rect) -> Option<Rect> {
     art_bounds_on_with(doc, rect, None)
@@ -321,6 +395,7 @@ impl crate::Renderer {
 }
 
 fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>) -> Option<Rect> {
+    let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
     let drawn = doc.with_open_fills_hidden();
     let doc: &Document = &drawn;
     // Art flush with an edge from outside can overlap it by a rounding error (#1295).
@@ -331,6 +406,12 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
             && n.id == parent
             && !n.appearance.effects.iter().any(|e| e.visible)
             && !n.appearance.items.iter().any(crate::effects::paints)
+    }
+    /// Is `n` a copy that the Transform effect of layer `layer` made, in the layer's evaluated art,
+    /// with the raster effects listed before that effect (`carried`)? Those effects are the layer's
+    /// own, which a layer that doesn't clip leaves out of these bounds.
+    fn is_carrying_copy(n: &Node, layer: vectorcraft_doc::NodeId, carried: bool) -> bool {
+        carried && matches!(n.kind, NodeKind::Group { clip: false, .. }) && n.id == layer && !n.appearance.items.iter().any(crate::effects::paints)
     }
     /// Bounds of an evaluated object's painting contents: containers with paint of their own are
     /// measured whole, and unpainted result pieces are left out.
@@ -355,10 +436,14 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
         members: Arc<[Arc<Node>]>,
         retained: std::collections::HashSet<*const Node>,
         copies: bool,
+        /// Each copy carries the raster effects listed before the Transform effect of the source, the
+        /// layer being measured. The copies of a layer in it are measured with their effects.
+        carried: bool,
     }
     type Members = std::collections::HashMap<*const Node, Rc<MemberLookup>>;
     // Clipping art needs no member lookup; other art shares one lookup across all placements of each source.
-    fn evaluated_members(symbols: &SymbolBoxes, art: &Node, source: &Node, cache: &mut Members) -> Rc<MemberLookup> {
+    // `measured`: `source` is the layer being measured, not a layer in it.
+    fn evaluated_members(symbols: &SymbolBoxes, art: &Node, source: &Node, measured: bool, cache: &mut Members) -> Rc<MemberLookup> {
         if art.clips() {
             return Rc::new(MemberLookup::default());
         }
@@ -370,7 +455,8 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                     .into();
                 let retained = source.children().into_iter().flatten().map(Arc::as_ptr).collect();
                 let copies = crate::effects::geometry_makes_copies(&source.appearance.effects);
-                Rc::new(MemberLookup { members, retained, copies })
+                let carried = measured && crate::effects::outer_effects(source).len() < source.appearance.effects.len();
+                Rc::new(MemberLookup { members, retained, copies, carried })
             })
             .clone()
     }
@@ -440,7 +526,7 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
             // Geometry keeps result members in order, including pieces that share a source ID.
             // Each placement starts that sequence again. A member and its traps share an ID, so
             // pointer identity before geometry tells which objects stayed whole.
-            if is_placement(c, art.id) {
+            if is_placement(c, art.id) || is_carrying_copy(c, source.id, lookup.carried) {
                 let bounds = if lookup.copies {
                     on_members(symbols, c, source, members, lookup, cache, keep)
                 } else {
@@ -488,7 +574,7 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                 }
                 NodeKind::Layer { clip: false, .. } => {
                     let source = member.map_or(c.as_ref(), |m| m.as_ref());
-                    let members = evaluated_members(symbols, c, source, cache);
+                    let members = evaluated_members(symbols, c, source, false, cache);
                     on_members(symbols, c, source, &members.members, &members, cache, keep)
                 }
                 NodeKind::Group { .. } if c.appearance.items.iter().any(crate::effects::paints) => {
@@ -541,7 +627,7 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                     if let Some(art) = crate::effects::evaluate_container(Some(doc), n) {
                         let mut pieces = Vec::new();
                         let mut cache = Members::new();
-                        let members = evaluated_members(symbols, &art, n, &mut cache);
+                        let members = evaluated_members(symbols, &art, n, true, &mut cache);
                         // Each painted object keeps its own bounds, inside placement groups and non-clipping layers too.
                         let _ = on_members(symbols, &art, n, &members.members, &members, &mut cache, &mut |b| {
                             pieces.push(b);
@@ -677,6 +763,7 @@ fn piece_bounds(c: &Node, keep: &mut dyn FnMut(Rect) -> Option<Rect>, measure: &
 /// except in a group or layer with effects of its own that keep all its members (`without_undrawn`
 /// lists them). Symbol instances are measured by their art in `symbols`.
 pub fn drawn_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
     drawn_bounds_with(symbols, n, None, None)
 }
 
@@ -743,19 +830,9 @@ fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node, held: Option<&Arc<Node>>, 
 
 /// `n`, a group or layer that doesn't clip, without the hidden objects, guides and template layers
 /// in it and in the groups and layers in it that don't clip, or `None` when it holds none of them
-/// or is anything else. A Shaper group keeps all its members, and so does a group or layer with a
-/// visible geometry, Pathfinder, Crop Marks or 3D effect, or with a visible effect on one of its
-/// own visible fills or strokes.
+/// or is anything else. One whose own effects read them ([`fx::keeps_undrawn`]) keeps all its members.
 fn without_undrawn(n: &Node) -> Option<Node> {
-    use crate::effects;
-    let keeps_all = n.extras().shaper.is_some()
-        || effects::has_geometry(&n.appearance.effects)
-        || effects::has_pathfinder(n)
-        || effects::has_crop_marks(n)
-        || effects::has_revolve(n)
-        || effects::has_solid(n)
-        || n.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(|e| e.visible));
-    if keeps_all || !matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) {
+    if fx::keeps_undrawn(n) || !matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) {
         return None;
     }
     let undrawn = |c: &Node| !c.visible || c.is_guide() || c.is_template();
