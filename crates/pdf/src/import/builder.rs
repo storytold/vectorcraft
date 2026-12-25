@@ -365,7 +365,9 @@ impl<'p> Builder<'p> {
     }
 
     /// Add `n`, drawn now, to the art, after the glyphs kept as outlines before it: left out (with a
-    /// warning) once the import's objects are spent ([`TOO_MANY_OBJECTS`]).
+    /// warning) once the import's objects are spent ([`TOO_MANY_OBJECTS`]). A group is one painted object
+    /// too, such as a gradient cut at its ends, the patches of a mesh or glyphs that replace each other.
+    /// It takes the blend mode of the graphics state, and its art has none.
     pub(super) fn push_node(&mut self, mut n: Node) {
         self.write_glyphs();
         let Some(left) = self.objects_left.checked_sub(1) else {
@@ -374,7 +376,7 @@ impl<'p> Builder<'p> {
             return;
         };
         self.objects_left = left;
-        if self.blend != BlendMode::Normal && !n.is_container() {
+        if self.blend != BlendMode::Normal {
             n.blend = self.blend;
         }
         if self.mask.is_some() {
@@ -592,12 +594,14 @@ impl<'p> Builder<'p> {
                     grouped(children, child_groups, rest).for_each(|(c, g)| self.emit_in(c, g));
                     None
                 } else if let [only] = children.as_slice()
-                    && !only.is_container()
+                    && (!only.is_container() || (blend == BlendMode::Normal && self.open_groups.draws_elements() && blended_shading(only)))
                     && !isolate
                     && !knockout
                     && (mask.is_none() || only.extras().mask.is_none())
                 {
-                    // A single object in a group: fold opacity, blend and mask into the object.
+                    // A single object in a group: fold opacity, blend and mask into the object. In a
+                    // knockout group that goes for a blended gradient or mesh in a clip group or a group
+                    // of patches too: left in this group, it does not blend with the art below.
                     let mut only = (**only).clone();
                     only.opacity *= opacity;
                     if blend != BlendMode::Normal {
@@ -1771,6 +1775,7 @@ impl<'p> Builder<'p> {
         let mut transfer = None;
         let spec = match art {
             Some(mut art) => {
+                unblend_bottom(&mut art);
                 let backdrop = luminance(&crate::import_color::backdrop_color(&m.background_color()));
                 let gray = gray_backdrop(m);
                 // Its ink counts as painted, as in the check that adopts the profile alone.
@@ -2902,6 +2907,26 @@ fn unwrap_clips(children: &mut Vec<Arc<Node>>, depth: usize) -> Vec<Node> {
         clips.push(clip);
     }
     clips
+}
+
+/// Gives the bottom object of `art`, the art of a soft mask, and of each group that is at its bottom the
+/// Normal blend mode: they have nothing below them to blend with, as blending in the art doesn't reach the
+/// backdrop of the mask.
+fn unblend_bottom(art: &mut [Arc<Node>]) {
+    let Some(bottom) = art.first_mut() else { return };
+    let n = Arc::make_mut(bottom);
+    n.blend = BlendMode::Normal;
+    if let NodeKind::Group { children, clip } = &mut n.kind {
+        // The first child of a clip group is its clip.
+        unblend_bottom(children.get_mut(usize::from(*clip)..).unwrap_or_default());
+    }
+}
+
+/// Is `n`, in a knockout group, the clip group of a gradient or a mesh, or the group of the patches of a
+/// mesh, with a blend mode ([`Builder::push_node`])? The groups of the file in a knockout group have a
+/// knockout flag of their own.
+fn blended_shading(n: &Node) -> bool {
+    n.blend != BlendMode::Normal && n.knockout == Knockout::Neutral && matches!(n.kind, NodeKind::Group { .. })
 }
 
 /// Can `n`, all the art of a form in a knockout group, take the transparency of the form: its opacity,

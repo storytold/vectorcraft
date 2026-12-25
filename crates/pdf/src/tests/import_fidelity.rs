@@ -484,6 +484,34 @@ fn a_transfer_function_reaches_the_gradients_and_images_of_a_soft_mask() {
     assert!(v.abs_diff(32) <= 1, "{v}");
     assert!(!notes_transfer(&r), "{:?}", r.warnings);
 
+    // Art with a blend mode at the bottom of the mask has nothing to blend with: a shape, a gradient that
+    // ends at x = 80, and that one in an isolated group.
+    let bounded = "/Shading << /S << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 80 0] /Extend [false false] /Function << /FunctionType 2 /Domain [0 1] /C0 [0.5] /C1 [0.5] /N 1 >> >> >>";
+    let form = stream(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >> /Resources << /ExtGState << /Mul << /BM /Multiply >> >> {bounded} >>"
+        ),
+        "/Mul gs /S sh",
+    );
+    let resources = format!("{bounded} /XObject << /X {{0}} >>");
+    for content in ["/Mul gs 0.5 g 0 0 80 100 re f", "/Mul gs /S sh", "/X Do"] {
+        let r = transferred("Luminosity", cube, content, &resources, &[&form]);
+        assert!(!notes_transfer(&r), "{content}: {:?}", r.warnings);
+        let mut read = 0;
+        the_mask(&r.document).1.art.walk(&mut |n| {
+            assert_eq!(n.blend, BlendMode::Normal, "{content}");
+            let Some(f) = n.appearance.fill() else { return };
+            let color = match &f.paint {
+                Paint::Gradient(g) => g.gradient.sample(0.5).0,
+                paint => paint.color().expect("a gradient or a solid fill"),
+            };
+            let lum = crate::import_mask::luminance(&color);
+            assert!((lum - 0.125).abs() < 0.01, "{content}: {lum}");
+            read += 1;
+        });
+        assert_eq!(read, 1, "{content}");
+    }
+
     let cell =
         stream("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 9 9] /XStep 9 /YStep 9 /Resources << >>", "1 g 0 0 5 5 re f");
     let r = transferred("Luminosity", cube, "/Pattern cs /P scn 0 0 50 50 re f", "/Pattern << /P {0} >>", &[&cell]);
@@ -1401,6 +1429,126 @@ fn blended_objects_of_a_knockout_group_in_a_knockout_group_reach_the_page() {
         let drawn = vectorcraft_testkit::raster::render_artboard(&glyphs_in_a_knockout_group(yellow, Round::Knockout(other), ops));
         for (at, want) in [(5, beside), (20, half.0), (40, half.1), (55, beside), (70, half.1), (85, beside)] {
             vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+        }
+    }
+}
+
+/// A yellow page with a form over it, a knockout group or not: a magenta square and then `ops`. /X1 is a
+/// group of `inner` that does not knock out. Everything else is cyan: the patterns and shadings /L, an
+/// axial gradient from x = 15 to 45 only, /R, a radial one in a circle of that width, /T, a mesh of two
+/// triangles that make the rectangle from 15, 30 to 45, 70, and /O, a mesh of one triangle that covers
+/// x = 12 to 88 up to y = 60. The graphics state /M multiplies, /H is 50% opaque, /HM is both,
+/// and /SM multiplies through a soft mask that is 50% left of x = 30.
+fn shadings_in_a_form(knockout: bool, ops: &str, inner: &str) -> Document {
+    let x = first_extra(1);
+    let gradient = |kind: u32, coords: &str| {
+        format!(
+            "<< /ShadingType {kind} /ColorSpace /DeviceRGB /Coords [{coords}] /Extend [false false] /Function << /FunctionType 2 /Domain [0 1] /C0 [0 1 1] /C1 [0 1 1] /N 1 >> >>"
+        )
+    };
+    let shadings =
+        [("L", gradient(2, "15 0 45 0")), ("R", gradient(3, "30 50 0 30 50 15")), ("T", format!("{} 0 R", x + 3)), ("O", format!("{} 0 R", x + 4))];
+    let named: String = shadings.iter().map(|(name, sh)| format!("/{name} {sh} ")).collect();
+    let patterns: String = shadings.iter().map(|(name, sh)| format!("/{name} << /PatternType 2 /Shading {sh} >> ")).collect();
+    let form = |knockout: bool, ops: &str| {
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K {knockout} >> /Resources << /XObject << /X1 {} 0 R >> /Shading << {named} >> /Pattern << {patterns} >> /ExtGState << /M << /BM /Multiply >> /H << /ca 0.5 /CA 0.5 >> /HM << /ca 0.5 /CA 0.5 /BM /Multiply >> /SM << /BM /Multiply /SMask << /S /Luminosity /G {} 0 R >> >> >> >>",
+                x + 1,
+                x + 2
+            ),
+            ops,
+        )
+    };
+    let mask = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>",
+        "0.5 g 0 0 30 100 re f 1 g 30 0 70 100 re f",
+    );
+    let mesh = |corners: &[[u8; 2]]| stream(TRIANGLE_MESH, &hex(&corners.iter().flat_map(|[x, y]| [0, *x, *y, 0, 255, 255]).collect::<Vec<u8>>()));
+    let two = mesh(&[[15, 30], [45, 30], [45, 70], [15, 30], [45, 70], [15, 70]]);
+    let one = mesh(&[[0, 0], [100, 0], [50, 250]]);
+    let outer = form(knockout, &format!("1 0 1 rg 0 0 100 100 re f {ops}"));
+    let extra = [&outer, &form(false, inner), &mask, &two, &one];
+    open(&one_page("1 1 0 rg 0 0 100 100 re f /X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &extra.map(String::as_str)))
+}
+
+/// What paints x = 15 to 45 of [`shadings_in_a_form`] at 50 pt of the height, and opens as a group: a
+/// gradient in a clip group of the area it paints, and a mesh of several patches or in a clip group.
+const BOUNDED_SHADINGS: [&str; 9] = [
+    "/Pattern cs /L scn 10 40 40 20 re f",
+    "/Pattern cs /R scn 10 40 40 20 re f",
+    "/Pattern cs /T scn 10 25 40 50 re f",
+    "/Pattern cs /T scn 10 40 40 20 re f",
+    "/Pattern cs /O scn 15 40 30 20 re f",
+    "/Pattern CS /L SCN 20 w 10 50 m 50 50 l S",
+    "/Pattern CS /T SCN 20 w 10 50 m 50 50 l S",
+    "10 40 40 20 re W n /L sh",
+    "/T sh",
+];
+
+/// How many objects of `d` multiply.
+fn multiplied(d: &Document) -> usize {
+    all(d).iter().filter(|n| n.blend == BlendMode::Multiply).count()
+}
+
+/// A gradient that does not extend past its ends and a mesh blend with the art below them as one object, in
+/// the blend mode of the graphics state (ISO 32000-1, 11.3.5 and 11.6.3), at its opacity and through its
+/// soft mask, whether a clip cuts them or not. In a knockout group they replace the art of the group below
+/// them and blend with what is below the group (11.4.6).
+#[test]
+fn gradients_and_meshes_that_open_as_groups_keep_the_blend_mode_of_the_graphics_state() {
+    // Cyan (0, 1, 1) multiplied with the magenta (1, 0, 1) is (0, 0, 1), and with the yellow (1, 1, 0) of
+    // the page (0, 1, 0). At 50% that is (0.5, 0, 1) on the magenta and (0.5, 1, 0) on the yellow.
+    let (blue, half_blue) = ([0, 0, 255], [128, 0, 255]);
+    let (green, half_green) = ([0, 255, 0], [128, 255, 0]);
+    // The graphics state and the colors at x = 20 and 40.
+    let cases = [
+        (false, "M", [blue, blue]),
+        (false, "HM", [half_blue, half_blue]),
+        (false, "SM", [half_blue, blue]),
+        (true, "M", [green, green]),
+        (true, "HM", [half_green, half_green]),
+    ];
+    for shading in BOUNDED_SHADINGS {
+        for (knockout, state, [left, right]) in cases {
+            for clip in ["", CORNERS_CUT] {
+                let d = shadings_in_a_form(knockout, &format!("q {clip} /{state} gs {shading} Q"), "");
+                assert_eq!(multiplied(&d), 1, "{shading} in {state}, {knockout}: the blend mode is there once");
+                let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+                for (at, want) in [(7, [255, 0, 255]), (20, left), (40, right), (55, [255, 0, 255])] {
+                    vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+                }
+            }
+        }
+    }
+}
+
+/// In a knockout group the object that has the blend mode of such a gradient or mesh has the soft mask of
+/// the graphics state too: neither is left inside the element.
+#[test]
+fn a_masked_gradient_or_mesh_in_a_knockout_group_has_its_mask_and_blend_mode_on_one_object() {
+    for shading in BOUNDED_SHADINGS {
+        for clip in ["", CORNERS_CUT] {
+            let d = shadings_in_a_form(true, &format!("q {clip} /SM gs {shading} Q"), "");
+            assert_eq!(multiplied(&d), 1, "{shading}");
+            assert_eq!(the_mask(&d).0.blend, BlendMode::Multiply, "{shading}");
+        }
+    }
+}
+
+/// A blended gradient or mesh that is all the art of a form drawn at 50% blends with the art below the
+/// form, and with the page when the form is an element of a knockout group.
+#[test]
+fn a_blended_gradient_or_mesh_alone_in_a_see_through_form_blends_with_the_art_below_it() {
+    for shading in BOUNDED_SHADINGS {
+        // As at 50% in the test above.
+        for (knockout, want) in [(false, [128, 0, 255]), (true, [128, 255, 0])] {
+            let d = shadings_in_a_form(knockout, "/H gs /X1 Do", &format!("/M gs {shading}"));
+            assert_eq!(multiplied(&d), 1, "{shading}");
+            let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+            for (at, want) in [(7, [255, 0, 255]), (20, want), (40, want), (55, [255, 0, 255])] {
+                vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+            }
         }
     }
 }
