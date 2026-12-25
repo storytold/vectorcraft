@@ -291,7 +291,7 @@ pub fn layered_ai_with_mismatch(
         // The editing data's locks, read again only here (and only when its layers could be read):
         // the layers read below are spent on the editable document, which most files open as.
         if layers_read {
-            match ai::read_over_page(&data, false, names) {
+            match ai::read_locks(&data, names) {
                 Ok(layers) => {
                     let private_layers: Vec<LockTree> = layers.doc.layers.iter().map(|l| LockTree::from_node(l)).collect();
                     apply_private_layer_locks(&mut visible.layers, &private_layers);
@@ -751,7 +751,9 @@ fn use_variables(data: &[u8], doc: &mut Document, warnings: &mut Vec<String>, na
 /// it is when the palette is empty. Whether the palette's swatches came in. `names` reads the
 /// palette's names and keeps the notes on those the swatches take.
 fn use_palette(data: &[u8], doc: &mut Document, names: &mut ai::Names) -> bool {
-    let Some(ai::PaletteSwatches { swatches, groups, patterns, images }) = ai::palette(data, &doc.patterns, names) else { return false };
+    let Some(ai::PaletteSwatches { swatches, groups, patterns, images }) = ai::palette(data, &doc.patterns, doc.color_mode, names) else {
+        return false;
+    };
     for (key, blob) in images {
         doc.images.entry(key).or_insert(blob);
     }
@@ -786,7 +788,7 @@ fn add_notes(warnings: &mut Vec<String>, notes: Vec<String>) {
 /// and keeps the notes on them.
 fn use_brushes(data: &[u8], doc: &mut Document, have: usize, warnings: &mut Vec<String>, names: &mut ai::Names) {
     let page = doc.patterns.get(..have).unwrap_or(&doc.patterns);
-    let Some(ai::Brushes { brushes, patterns, images, notes }) = ai::brushes(data, page, names) else { return };
+    let Some(ai::Brushes { brushes, patterns, images, notes }) = ai::brushes(data, page, doc.color_mode, names) else { return };
     for (key, blob) in images {
         doc.images.entry(key).or_insert(blob);
     }
@@ -833,7 +835,7 @@ fn use_styles(
     };
     let pattern_placement_known = !matches!(page, LibraryPage::Pdf { trim: Some(PdfTrim { transform: None, .. }), .. });
     let ai::GraphicStyles { mut styles, patterns, images, swatches, canvas_scale, warning } =
-        ai::graphic_styles(data, visible_space.is_some(), page_patterns, visible_space, pattern_placement_known, names);
+        ai::graphic_styles(data, visible_space.is_some(), page_patterns, doc.color_mode, visible_space, pattern_placement_known, names);
     if let Some(warning) = warning.filter(|note| !warnings.contains(note)) {
         warnings.push(warning);
     }
