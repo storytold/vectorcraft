@@ -870,7 +870,8 @@ mod tests {
         };
         let options = EnvelopeOptions { distort_appearance: true, ..Default::default() };
         let enveloped = |symbol: &str| bent(&doc, instance(10, symbol), options);
-        let places: [(&str, &dyn Fn(&str) -> Node); 2] = [("on the page", &page), ("in an envelope", &enveloped)];
+        type Place<'a> = (&'a str, &'a dyn Fn(&str) -> Node);
+        let places: [Place; 2] = [("on the page", &page), ("in an envelope", &enveloped)];
         for (what, drawn) in places {
             let want = drawn("Effect first");
             assert_drawn_alike(&drawn("Instance"), &want, what);

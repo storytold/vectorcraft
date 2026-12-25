@@ -763,25 +763,39 @@ fn transform_copies_in_perspective_past_the_work_limit_are_refused_before_any_is
 }
 
 /// A 3D effect on a group builds from the flat art of a symbol instance in perspective that has a 3D
-/// effect of its own, as the instance draws the solid of its flat art outside the group.
+/// effect of its own, as the instance draws the solid of its flat art outside the group. The geometry
+/// effects of that instance stay on the member, which has not run them; those of a member drawn on its
+/// plane are in its art.
 #[test]
 fn a_member_in_perspective_with_its_own_three_d_effect_builds_from_its_flat_art() {
     let d = document();
-    let resolved = |on_plane: bool, own: bool| {
+    // The box of the resolved art, and the effects left on its one member.
+    let resolved = |on_plane: bool, effects: &[&str]| {
         let mut group = instances_on_planes("Box", 1);
         let member = Arc::make_mut(&mut group.children_mut().unwrap()[0]);
         if !on_plane {
             member.extras_mut().perspective = None;
         }
-        if own {
-            *member = with(member.clone(), EXTRUDE, json!({}));
+        for id in effects {
+            *member = with(member.clone(), id, json!({}));
         }
         let art = source::resolve(Some(&d), &group, "Extrude & Bevel").unwrap();
-        art.geometric_bounds().unwrap()
+        let members = art.children().unwrap();
+        assert_eq!(members.len(), 1);
+        (art.geometric_bounds().unwrap(), members[0].appearance.effects.clone())
     };
-    let flat = resolved(false, false);
-    assert!(flat.x1 - resolved(true, false).x1 > 5.0, "the plane moves the art of a plain member");
-    assert!(close(resolved(true, true), flat, 1e-6), "{:?}, not {flat:?}", resolved(true, true));
+    let (flat, _) = resolved(false, &[]);
+    assert!(flat.x1 - resolved(true, &[]).0.x1 > 5.0, "the plane moves the art of a plain member");
+    let (own, _) = resolved(true, &[EXTRUDE]);
+    assert!(close(own, flat, 1e-6), "{own:?}, not {flat:?}");
+
+    let offset = "path.offsetPath";
+    assert!(resolved(true, &[offset]).1.is_empty(), "the art on the plane has the offset");
+    let (want_box, want) = resolved(false, &[offset, EXTRUDE]);
+    assert_eq!(want.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [offset, EXTRUDE]);
+    let (own, left) = resolved(true, &[offset, EXTRUDE]);
+    assert!(close(own, want_box, 1e-6), "{own:?}, not {want_box:?}");
+    assert_eq!(left, want, "the member still has its offset to run");
 }
 
 /// Symbols that hold several instances of others multiply at each level: the art of one in perspective
