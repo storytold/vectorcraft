@@ -12008,7 +12008,10 @@ Repeater nor a group around it that Object Expand expands has a geometry effect,
 whose linked opacity mask, or that of an object in its art, holds an image, a symbol instance, a live object or type
 with inline graphics (a disabled mask counts too); a copy with an image in its art that has a linked opacity mask; a
 copy of a symbol inside that symbol's own art; and the copies past the 262,144 objects that the art of such copies, of
-the other symbol instances with geometry effects and of the images in the group can hold together. Repeat Expand also keeps uncolored symbol copies linked.
+the other symbol instances with geometry effects and of the images in the group can hold together. A copy of either kind
+stays only while the art around it does: when Object Expand makes an image of the Repeater or of a group around it for
+a raster effect such as Gaussian Blur, Feather or Inner Glow, the image takes the place of the copies in it, and the
+reply does not list them. A Drop Shadow or an Outer Glow goes below the art and leaves the copies. Repeat Expand also keeps uncolored symbol copies linked.
 Release and Expand accept `ids` to target specific Repeats; without `ids`, they use the selection. Target lists must not contain both a Repeat and one of its descendants. The panel footer targets only the displayed Repeater.
 Object › Repeat › Convert to Symbol Set (`object.repeater.toSymbolSet`, also a button and a menu row of the Repeater
 panel) replaces each selected Repeater, or each one in `ids`, by a symbol set that the symbolism tools can change: a group
