@@ -1045,10 +1045,9 @@ impl<'a> Reader<'a> {
         // image's opacity mask or its shadows, glows, feathers and blurs, which the look doesn't
         // hold; `image_look`'s `blurs_follow` tells whether a blur before a Transform draws in the
         // file's order. Transforms don't move an opacity mask, so an image whose own alpha channel
-        // became one keeps its look with them. A stroke with
-        // dashes aligned to corners and path ends, whose fitting is VectorCraft's own, is compared
-        // with its drawn look too, within checks of its own
-        // ([`crate::import::ai::MAX_DASH_CHECKS`]) and without weighing the page: the envelopes'
+        // became one keeps its look with them. A stroke with dashes aligned to corners and path
+        // ends, whose fitting is VectorCraft's own, is compared with its drawn look too, within
+        // checks of its own ([`crate::import::ai::MAX_DASH_CHECKS`]) and without weighing the page: the envelopes'
         // checks and share of the page check stay theirs alone. Type with such dashes waits over
         // its drawn look until it is laid out
         // ([`crate::import::ai::envelope::WarpedType::settle_dashed`]). A stroke with one centered

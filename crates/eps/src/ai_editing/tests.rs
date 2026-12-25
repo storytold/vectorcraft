@@ -19073,6 +19073,37 @@ fn a_transformed_image_at_the_object_limit_leaves_another_image_its_shadow() {
     }
 }
 
+/// An image keeps its Transform where applying it would not keep the shadow of the image above it,
+/// whose opacity mask takes the room, or would cost it a shadow of its own.
+#[test]
+fn a_transform_that_saves_no_shadow_stays_live() {
+    let moved = fx("distort.transform", serde_json::json!({"moveH": 20.0}));
+    let (large, small) = (SPECKLED_WHOLE - 2, 8 * 8 * 3 + 2);
+    let mut masked = Document::new(200.0, 200.0);
+    let below = warped_photo(&mut masked, vec![moved.clone()]);
+    put(&mut masked, below);
+    let mut above = speckled_photo(&mut masked);
+    above.appearance.effects = vec![drop_shadow()];
+    let art = image_node(&mut masked, ImageBlob::png(seeded_png(3, (16, 16))), (16, 16), Affine::new([8.0, 0.0, 0.0, 8.0, 20.0, 10.0]), None);
+    put(&mut masked, with_mask(above, art));
+    let mut shadowed = Document::new(200.0, 200.0);
+    for effects in [vec![moved, drop_shadow()], vec![drop_shadow()]] {
+        let mut n = speckled_photo(&mut shadowed);
+        n.appearance.effects = effects;
+        put(&mut shadowed, n);
+    }
+    for (what, doc, limit, kept) in [("a mask", masked, 2 * large + small, [1, 0]), ("its own shadow", shadowed, 4 * large - 1, [2, 0])] {
+        let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(limit));
+        let (out, back) = (export_ai_editing(&doc, &opts()), read_back(&doc));
+        writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+        let warnings = out.unwrap().warnings;
+        assert!(warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
+        assert!(!warnings.iter().any(|w| w == writer::IMAGE_DATA), "{what}: {warnings:?}");
+        let found: Vec<usize> = back.layers[0].children().unwrap().iter().map(|n| n.appearance.effects.len()).collect();
+        assert_eq!(found, kept, "{what}: {:#?}", lines(&back));
+    }
+}
+
 /// An image whose Gaussian Blur comes with a shadow, which no style holds, takes no room from the
 /// Transform of an image below it: without room for both twice, the Transform stays live.
 #[test]

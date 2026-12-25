@@ -1414,7 +1414,10 @@ impl Writer<'_> {
             if self.has_room(twice.objects) && self.payload_bytes.saturating_add(twice.bytes) <= super::images::max_image_data() {
                 return true;
             }
-            self.image_effects_short = self.image_effects_short || (self.room_without_shapes(twice) && self.style_holds(n, orig));
+            if !self.image_effects_short && self.room_without_shapes(twice) {
+                let whole = twice.plus(self.mask_room(orig));
+                self.image_effects_short = self.room_without_shapes(whole) && self.style_holds(n, orig);
+            }
             return false;
         }
         let map_changes = orig.appearance.effects.iter().any(warp_map_changes);
@@ -1430,6 +1433,22 @@ impl Writer<'_> {
         self.drawn_warps += usize::from(!map_changes);
         self.warn(if map_changes { EARLIER_WARPS } else { WARPED_IMAGES });
         false
+    }
+
+    /// The room that the art of `orig`'s opacity mask takes, at least: an object for each object and
+    /// group in it, and the data of its images.
+    fn mask_room(&mut self, orig: &Node) -> ImageRoom {
+        let (doc, mut room) = (self.doc, ImageRoom::default());
+        if let Some(mask) = &orig.extras().mask {
+            mask.art.walk(&mut |m| {
+                let bytes = match &m.kind {
+                    NodeKind::Image(im) => self.style_image_bytes(m, &doc.shown_image(m, im)).unwrap_or(0),
+                    _ => 0,
+                };
+                room = room.plus(ImageRoom { objects: 1, bytes });
+            });
+        }
+        room
     }
 
     /// Whether `orig`, a [`raster_effects_image`] (`n` as baking left it), has an art style that holds
@@ -1887,6 +1906,7 @@ impl Writer<'_> {
                 // Written as its drawn look, one that isn't a group has no group either.
                 let group = usize::from(!matches!(n.kind, NodeKind::Group { clip: false, .. }));
                 self.image_shapes = self.image_shapes.plus(ImageRoom { objects: own + group, bytes: own_bytes });
+                self.shaped_effects_written |= orig.appearance.effects.iter().any(raster_effect);
             }
             return Styling::Written;
         }

@@ -393,6 +393,8 @@ pub(super) struct Writer<'a> {
     image_effects_written: bool,
     /// An image was written so with Transforms, or with a Warp and such effects.
     image_shapes_written: bool,
+    /// One of those has shadows, glows, feathers or blurs as well, which its drawn look leaves out.
+    shaped_effects_written: bool,
     /// What those images take beside their drawn looks: the image itself and the group of the look.
     image_shapes: ImageRoom,
     /// That room in the pattern and symbol definitions written.
@@ -847,6 +849,7 @@ impl<'a> Writer<'a> {
             image_effects: ImageEffects::All,
             image_effects_written: false,
             image_shapes_written: false,
+            shaped_effects_written: false,
             image_shapes: ImageRoom::default(),
             definition_image_shapes: ImageRoom::default(),
             image_effects_short: false,
@@ -1014,11 +1017,12 @@ impl<'a> Writer<'a> {
 
     /// [`Self::fewer_image_effects`] when data that holds images with effects twice or more left an
     /// image out for the limit on image data, or went past it with the first copies of other images:
-    /// without those effects the limit may have room for every image. So too where Transforms and Warps
-    /// left no room for the shadows, glows, feathers and blurs of another image.
+    /// without those effects the limit may have room for every image. So too where Transforms
+    /// left no room for the shadows, glows, feathers and blurs of another image, unless an image with
+    /// Transforms or a Warp has such effects too, which it would lose.
     pub(super) fn image_effects_cut(&self) -> Option<ImageEffects> {
         let cut = self.image_left_out || self.payload_bytes > images::max_image_data();
-        let short = self.image_shapes_written && self.image_effects_short;
+        let short = self.image_shapes_written && self.image_effects_short && !self.shaped_effects_written;
         self.fewer_image_effects().filter(|_| cut || short)
     }
 
