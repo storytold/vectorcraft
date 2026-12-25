@@ -132,13 +132,32 @@ fn moved_in_clip(first: &Node, i: usize, count: usize, v14: bool) -> bool {
     super::clip_path(first).is_none() || (apart && (i == 0 || i >= count || super::visible_items(first).iter().any(|i| i.is_fill())))
 }
 
-/// `overrides` with their gradients placed on the art as its definition holds it: symbol space is
-/// mapped by `xf` there ([`symbol_guides::definition_xf`]).
-fn changes_held(overrides: &[SymbolOverride], xf: Affine) -> Cow<'_, [SymbolOverride]> {
+/// `overrides` of the parts of symbol art `art` with their gradients placed on the art as its
+/// definition holds it: symbol space is mapped by `xf` there ([`symbol_guides::definition_xf`]).
+/// A gradient without a place of its own is first fixed to its fit on the part in `art`, as
+/// [`Node::transform`] does, when fitting it again after `xf` would give another place.
+fn changes_held<'a>(art: &Node, overrides: &'a [SymbolOverride], xf: Affine) -> Cow<'a, [SymbolOverride]> {
     if xf == Affine::IDENTITY {
         return Cow::Borrowed(overrides);
     }
+    let refits = vectorcraft_doc::node::keeps_gradient_fit(xf);
     let mut held = overrides.to_vec();
+    for (o, given) in held.iter_mut().zip(overrides) {
+        if refits || ![&o.fill, &o.stroke].into_iter().flatten().any(|p| matches!(p, Paint::Gradient(g) if !g.is_placed())) {
+            continue;
+        }
+        // The part with the change on it, whose stroke has the weight it is drawn with. Characters
+        // hold their paint in the type's own space.
+        let changed = vectorcraft_doc::symbol_overrides::changed_parts(art, std::slice::from_ref(given)).next();
+        let Some(part) = changed.filter(|n| !matches!(n.kind, NodeKind::Text(_))) else { continue };
+        let Some(bounds) = part.geometric_bounds() else { continue };
+        if let Some(Paint::Gradient(g)) = &mut o.fill {
+            g.pin(bounds);
+        }
+        if let (Some(Paint::Gradient(g)), Some(s)) = (&mut o.stroke, part.appearance.stroke()) {
+            g.pin(s.paint_bounds(bounds));
+        }
+    }
     for paint in held.iter_mut().flat_map(|o| [&mut o.fill, &mut o.stroke]).flatten() {
         if let Paint::Gradient(g) = paint {
             g.transform(xf);
@@ -232,7 +251,7 @@ impl Writer<'_> {
             && self.keeps_scale(symbol, xf)
             && (overrides.is_empty()
                 || sym.is_some_and(|s| {
-                    let held = changes_held(overrides, symbol_guides::definition_xf(doc, symbol));
+                    let held = changes_held(&s.art, overrides, symbol_guides::definition_xf(doc, symbol));
                     let Some(json) = changes_kept(&s.art, &held, &mut self.symbol_omissions, self.v14) else { return false };
                     let e = format!("%_{} /String ({OVERRIDES_KEY}) ,\n", ps::bytes(hex_encode(&json).as_bytes()));
                     self.instance_entries = Some((n.id, e));

@@ -22503,6 +22503,52 @@ fn a_nine_slice_instances_gradient_is_at_the_natural_size() {
     assert_eq!([geom.start.x, geom.start.y, geom.end.x, geom.end.y].map(r3), [0.0, 0.0, 80.0, 0.0].map(r3));
 }
 
+/// Where the gradients of the fill and the stroke that a dynamic instance gives a 20 pt square with
+/// a 2 pt stroke are, once the symbol, with 9-slice guides and natural size `size`, is read back. The
+/// gradients run at 45 degrees and have no place of their own.
+fn unplaced_changes_read_back(size: [f64; 2]) -> [Option<vectorcraft_color::gradient::GradientGeom>; 2] {
+    let slanted = || Some(Paint::Gradient(Box::new(GradientPaint { angle: 45.0, ..GradientPaint::new(sunset()) })));
+    let change = vectorcraft_doc::SymbolOverride { path: vec![0], fill: slanted(), stroke: slanted(), ..Default::default() };
+    let art = |doc: &mut Document| {
+        let look = Appearance::basic(solid(LEAF), solid(Color::BLACK), 2.0);
+        let frame = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look);
+        let middle = square(doc, Rect::new(8.0, 5.0, 12.0, 10.0), Color::BLACK);
+        group(doc, vec![frame, middle], false)
+    };
+    let mut doc = dynamic_instance_doc(art, vec![change]);
+    doc.unknown.insert("symbolSizes".into(), serde_json::json!({"Leaf": size}));
+    doc.set_symbol_nine_slice("Leaf", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let back = read_back(&doc);
+    let one = &back.layers[0].children().unwrap()[0];
+    assert!(matches!(one.kind, NodeKind::SymbolInstance { .. }), "{:?}", one.kind);
+    let [change] = &one.extras().symbol_overrides[..] else { panic!("{one:?}") };
+    [&change.fill, &change.stroke].map(|p| {
+        let Some(Paint::Gradient(g)) = p else { panic!("{p:?}") };
+        g.geom
+    })
+}
+
+/// A gradient without a place of its own that a dynamic symbol's instance gives a part is fitted to
+/// the part before the art takes its natural size, the fill's to the part's box and the stroke's to
+/// that box with the stroke. A natural size of the same shape as the art leaves it without a place.
+#[test]
+fn a_nine_slice_instances_unplaced_gradient_keeps_its_place_at_the_natural_size() {
+    use vectorcraft_color::gradient::GradientGeom;
+    let wide = Affine::scale_non_uniform(4.0, 2.0);
+    let want = [Rect::new(0.0, 0.0, 20.0, 20.0), Rect::new(-1.0, -1.0, 21.0, 21.0)].map(|fitted| {
+        let mut geom = GradientGeom::fit(GradientKind::Linear, fitted, 45.0);
+        geom.transform(wide, GradientKind::Linear);
+        geom
+    });
+    let points = |g: GradientGeom| [g.start.x, g.start.y, g.end.x, g.end.y].map(r3);
+    let got = unplaced_changes_read_back([80.0, 40.0]).map(|g| g.map(points));
+    assert_eq!(got, want.map(|g| Some(points(g))));
+    let refitted = GradientGeom::fit(GradientKind::Linear, Rect::new(0.0, 0.0, 80.0, 40.0), 45.0);
+    assert_ne!(points(want[0]), points(refitted), "fitting the gradient to the scaled part gives another place");
+
+    assert_eq!(unplaced_changes_read_back([40.0, 40.0]), [None, None]);
+}
+
 /// Exports `doc`, checks that its one instance is written as its art with [`writer::SYMBOL_ART`], and
 /// returns the fills of the paths it reads back as and the opacities of all its objects.
 fn dynamic_instance_as_art(doc: &Document) -> (Vec<Paint>, Vec<f32>) {
