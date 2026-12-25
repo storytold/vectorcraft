@@ -1448,6 +1448,26 @@ fn flat_art_left_out_for_its_copies_is_a_generation_refusal() {
     assert_eq!(refused(1000), (true, true));
 }
 
+/// Art on a plane that a limit leaves out of a group with a 3D effect stays out of what an envelope bends:
+/// the baked art is there without it, so the envelope does not bend the source art in its place.
+#[test]
+fn flat_art_left_out_of_a_solid_is_left_out_of_the_baked_art() {
+    let d = document();
+    let baked = |copies: u32| {
+        let params = json!({"moveH": 1, "copies": copies});
+        let mut n = Node::group(NodeId(50), vec![Arc::new(rect(31, 0.0, 0.0, 10.0, 10.0, 0.0))]);
+        n = with(with(n, "distort.transform", params.clone()), "distort.transform", params);
+        n.extras_mut().flat_of = Some(Box::new(craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]])));
+        let solid = with(Node::group(NodeId(49), vec![Arc::new(n)]), EXTRUDE, json!({}));
+        let art = crate::bake::bake_appearance(Some(&d), &solid).expect("art to bend instead of the group");
+        let mut paths = 0;
+        art.walk(&mut |c| paths += usize::from(matches!(c.kind, NodeKind::Path { .. })));
+        paths
+    };
+    assert!(baked(3) > 0, "the solid of the copies");
+    assert_eq!(baked(1000), 0, "nothing is left to make a solid of");
+}
+
 /// Each piece of a gradient mesh builds a solid of its own: a patch whose color hardly changes gives a
 /// few pieces and a uniform one a single piece, all with the paint of the mesh there.
 #[test]

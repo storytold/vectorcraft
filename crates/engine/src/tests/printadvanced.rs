@@ -2286,6 +2286,69 @@ fn simulated_character_outlines_fit_the_gradients_of_a_projected_instance_to_the
     assert!(from.distance(start) < 0.05 && to.distance(end) < 0.05, "{from:?} to {to:?} in print, {start:?} to {end:?} on the canvas");
 }
 
+/// A symbol of overprinting type beside a Repeat of `side` by `side` chips, 14 pt apart from (20, 20), and
+/// an instance of it in perspective, in an envelope when `bent`. The box of the last chip comes with it.
+fn projected_type_and_repeat(side: u32, bent: bool) -> (Document, Rect) {
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    let mut doc = Document::new(300.0, 100.0);
+    let chip = patch(&mut doc, "Repeated chip", Color::BLACK, Rect::new(20.0, 20.0, 32.0, 32.0));
+    let mut grid = RepeatSpec::grid(vec![Arc::new(chip)], 2.0, 2.0);
+    if let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+        (*rows, *cols) = (side, side);
+    }
+    let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(grid));
+    let glyph = text(&mut doc, true, &[]);
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(repeat)]);
+    define(&mut doc, "Chips", art);
+    let mut placed = instance(&mut doc, "Chips instance", "Chips", Affine::IDENTITY);
+    attach_projection(&mut placed, Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.005, 0.0, 1.0]]).to_array());
+    if bent {
+        // The frame holds the box of the instance and its art, so both give the envelope the same bounds.
+        let anchor = patch(&mut doc, "Warp bounds", Color::BLACK, Rect::new(-200.0, -200.0, 300.0, 300.0));
+        placed = print_envelope(&mut doc, vec![Arc::new(anchor), Arc::new(placed)], 55.0);
+    }
+    insert(&mut doc, placed);
+    let last = 20.0 + 14.0 * f64::from(side - 1);
+    (doc, Rect::new(last, last, last + 12.0, last + 12.0))
+}
+
+/// The art of a symbol instance in perspective that print outlines for its overprinting type is on its
+/// plane with the Repeat beside that type, on the page and in an envelope.
+#[test]
+fn simulated_character_outlines_project_the_live_objects_beside_the_type() {
+    for bent in [false, true] {
+        let (mut doc, flat) = projected_type_and_repeat(2, bent);
+        let drawn = |doc: &Document| {
+            let object = doc.layers[0].children().unwrap()[0].as_ref();
+            let art = if bent { vectorcraft_render::effects::expanded_live_group(Some(doc), object) } else { object.clone() };
+            named(&art, "Repeated chip").expect("the symbol art").geometric_bounds().unwrap()
+        };
+        let (left, right) = if bent {
+            let shown = drawn(&doc);
+            (shown.x0, shown.x1)
+        } else {
+            (flat.x0 / (1.0 + 0.005 * flat.x0), flat.x1 / (1.0 + 0.005 * flat.x1))
+        };
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        let printed = drawn(&doc);
+        assert!(
+            (printed.x0 - left).abs() < 0.05 && (printed.x1 - right).abs() < 0.05,
+            "bent: {bent}: {printed:?} in print, {left} to {right} on the canvas"
+        );
+    }
+}
+
+/// The copies that print makes of a Repeat to project it count toward the artwork limit.
+#[test]
+fn simulated_character_outlines_charge_the_live_objects_they_project() {
+    let (mut doc, _) = projected_type_and_repeat(320, false);
+    let before = doc.clone();
+    let error = outline_simulated_characters("file.print", &mut doc, 100_000).unwrap_err();
+    assert!(error.to_string().contains("print artwork limit"), "{error}");
+    assert!(doc == before, "the refusal leaves the document unchanged");
+}
+
 /// A symbol instance in perspective with a 3D effect draws the solid of its flat art, so print keeps the
 /// art flat, on the page and in an envelope.
 #[test]

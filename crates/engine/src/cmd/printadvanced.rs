@@ -595,7 +595,8 @@ impl<'a> CharacterOutlines<'a> {
             let flat = depth.in_envelope && !depth.in_live;
             if let Some(projection) = projection.filter(|_| !flat) {
                 let _fitted = effects::FittedGradients::enter(depth.in_envelope);
-                // Linked masks are evaluated and outlined for projection, so charge that art too.
+                // The live objects in the art and in linked masks are evaluated for projection, so
+                // charge what they make too.
                 let failure = Cell::new(None);
                 let reserve = |nodes| match self.charge(nodes) {
                     Ok(()) => true,

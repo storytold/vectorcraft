@@ -5320,9 +5320,10 @@ fn project_instances(n: &mut Node, h: &craft_geom::Homography, projected: &dyn F
     }
 }
 
-/// [`project_leaves`] for print artwork: the art that evaluating and outlining linked masks makes
-/// is charged to `reserve`, live art while it is generated. `false` once `reserve` refuses, and
-/// `art` is then incomplete.
+/// [`project_leaves`] for print artwork, whose live objects other than gradient meshes are evaluated
+/// first, as a projection reaches only the paths, images and meshes in groups and layers. The art that
+/// this and evaluating and outlining linked masks make is charged to `reserve`, live art while it is
+/// generated. `false` once `reserve` refuses, and `art` is then incomplete.
 pub fn project_leaves_reserving(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>, reserve: &dyn Fn(usize) -> bool) -> bool {
     let refused = Cell::new(false);
     let charge = |nodes| {
@@ -5330,6 +5331,11 @@ pub fn project_leaves_reserving(art: &mut Node, h: &craft_geom::Homography, doc:
         refused.set(!accepted);
         accepted
     };
+    let mut holds_live = false;
+    art.walk(&mut |c| holds_live |= vectorcraft_doc::live::is_live(c) && !matches!(c.kind, NodeKind::Mesh(_)));
+    if holds_live && charge(0) {
+        *art = outlined_painted_art(doc, art, Some(&charge));
+    }
     let outlined = |m: &Node| if charge(0) { outlined_mask_art(doc, m, Some(&charge)) } else { m.clone() };
     linking_design_masks(art, Some(h), &outlined, |art| project_art(art, h, false, Some(&charge)));
     !refused.get()

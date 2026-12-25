@@ -922,6 +922,25 @@ mod tests {
         }
     }
 
+    /// The effects of an object run on the pieces of its fills and strokes before their 3D effects, which
+    /// the pieces keep. A group's own effects reshape the solids of its members instead.
+    #[test]
+    fn the_effects_of_an_object_run_on_its_pieces_before_their_3d_effects() {
+        let mut piece = square(31, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        piece.appearance.effects.push(crate::new_effect(crate::EXTRUDE, &serde_json::json!({})).unwrap());
+        let mut pieces = Node::group(NodeId(40), vec![Arc::new(piece)]);
+        let params = serde_json::json!({"offset": 10});
+        pieces.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
+        let doc = Document::new(100.0, 100.0);
+        let keeps_solids = |art: Option<Node>| {
+            let mut any = false;
+            art.expect("the effects reshape the art").walk(&mut |c| any |= makes_solid(c));
+            any
+        };
+        assert!(keeps_solids(piece_group_effects(Some(&doc), &pieces)));
+        assert!(!keeps_solids(crate::group::evaluate_container(Some(&doc), &pieces)));
+    }
+
     /// The geometry effects of an instance in perspective run on its flat art before a 3D effect of the
     /// group around it makes a solid, on the page and in an envelope.
     #[test]

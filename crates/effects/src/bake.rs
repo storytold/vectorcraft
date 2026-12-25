@@ -2430,17 +2430,25 @@ type OutlineStroke = fn(&PathData, FillRule, &StrokeLayer) -> Result<Option<Path
 
 /// Bake path appearance using `outline` for unbrushed strokes, or preserve the strokes if it is `None`.
 /// With `weightless`, the strokes of no weight whose effects can draw stay ([`crate::draws_effects`]).
-/// `Ok(None)` as well when the placement work limit refuses the art.
+/// `Ok(None)` as well when the placement work limit refuses the art. When a limit leaves out flat art that
+/// a 3D effect would make a solid of ([`crate::reshape::flat_art_drawn`]) and the rest gives no solid, the
+/// art without it.
 fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineStroke>, weightless: bool) -> Result<Option<Node>, TooComplex> {
-    use vectorcraft_doc::live::reserve_placement_work;
+    use vectorcraft_doc::live::{generation_refusals, reserve_placement_work};
 
     if !reserve_placement_work(|| 0) {
         return Ok(None);
     }
+    let refusals = generation_refusals();
     let flat = (crate::has_revolve(n) || crate::has_solid(n)).then(|| crate::reshape::flat_art_drawn(doc, n)).flatten();
+    let left_out = generation_refusals() != refusals;
     let n = flat.as_ref().unwrap_or(n);
     if let Some(m) = crate::revolve_art_drawn_in(doc, n).or_else(|| crate::solid_art_drawn_in(doc, n)) {
         return Ok(Some(solids_as_drawn(n, m)));
+    }
+    if left_out {
+        // Without this the caller would draw the art that the limit refused.
+        return Ok(flat);
     }
     if matches!(n.kind, NodeKind::Image(_) | NodeKind::Mesh(_)) {
         let art = crate::reshape::art_to_bend(doc, n);
