@@ -112,6 +112,19 @@ fn notes_have_the_number_format_of_the_document() {
         let position =
             r#"<mc:AlternateContent><mc:Choice Requires="w14"/><mc:Fallback><w:pos w:val="pageBottom"/></mc:Fallback></mc:AlternateContent>"#;
         assert_eq!(place(&[position, &two].concat()), expected, "{kind} after another block");
+        // Of blocks in one another, the inner one gives its fallback first.
+        let around = |inner: &str| {
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="w14">{inner}</mc:Choice><mc:Fallback><w:numFmt w:val="upperRoman"/></mc:Fallback></mc:AlternateContent>"#
+            )
+        };
+        assert_eq!(place(&around(&two)), expected, "{kind} in another block");
+        let within = four.replace(r#"<w:numFmt w:val="upperLetter"/>"#, &two);
+        assert_eq!(place(&within), expected, "{kind} with a block in the fallback");
+        // One VectorCraft doesn't have either leaves it to the outer one.
+        let warning = format!("the Word document's {notes} in a number format VectorCraft doesn't have were numbered I, II, III");
+        let expected = (text(["IV", "V"]), vec![moved(notes, "IV"), warning]);
+        assert_eq!(place(&around(&four.replace("upperLetter", "chicago"))), expected, "{kind} with the outer fallback");
     }
 }
 
@@ -282,6 +295,9 @@ fn values_that_are_not_listed_count_as_left_out() {
     }
     let body = paragraph(&refers("One", 1));
     assert_eq!(placed(&body, &footnotes("x", "3", "")), expected("3"), "the document's own format");
+    // The listed format in the same block counts, without a warning.
+    let block = r#"<mc:AlternateContent><mc:Choice Requires="w14"><w:numFmt w:val="x"/></mc:Choice><mc:Fallback><w:numFmt w:val="lowerLetter"/></mc:Fallback></mc:AlternateContent><w:numStart w:val="3"/>"#;
+    assert_eq!(placed(&body, &numbered("footnote", block)), expected("c"), "with a fallback");
 }
 
 /// One settings part gives the notes their numbers and even pages their header, which comes after the

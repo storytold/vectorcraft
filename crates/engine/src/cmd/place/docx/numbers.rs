@@ -33,7 +33,8 @@
 //!   the page of a later one.
 //! - Settings that are in the package but can't be read are the default ones, with a warning. A
 //!   property that isn't one the standard lists, and a starting number past 65,535, count as left out,
-//!   and a starting number of 0 is 1.
+//!   and a starting number of 0 is 1. In a compatibility block with such a number format, the next one
+//!   in the block that is listed counts.
 //! - A note belongs to the section its reference is in, and one referred to in a text box to the last
 //!   section, since text boxes are read after the main text.
 //! - A `w:sectPr` in a table, a text box or a note ends no section, and neither does one whose
@@ -60,7 +61,7 @@ enum Restart {
 /// The number format that one level gives.
 #[derive(Clone, Copy)]
 struct Given {
-    /// The style that writes it, or the one its compatibility block has in its place; None when
+    /// The style that writes it, or the one a compatibility block has in its place; None when
     /// VectorCraft has neither.
     style: Option<NumberStyle>,
     /// VectorCraft doesn't have the format itself.
@@ -82,14 +83,8 @@ impl Properties {
         ["footnotePr", "endnotePr"].map(|name| {
             let Some(n) = n.and_then(|n| child(n, name)) else { return Self::default() };
             let value = |name: &str| child(n, name).and_then(|c| attr(c, "val")).map(str::trim);
-            // A custom format is in a compatibility block, with the one for programs without it.
-            let format = |c: &El| {
-                let own = style(formats(c).next()?);
-                let fallback = || c.elements().find(|f| f.name == "mc:Fallback").and_then(|f| formats(f).find_map(style));
-                Some(Given { style: own.or_else(fallback), replaced: own.is_none() })
-            };
             Self {
-                format: n.elements().find_map(format),
+                format: n.elements().find_map(given),
                 start: value("numStart").and_then(|v| v.parse().ok()),
                 restart: match value("numRestart") {
                     Some("continuous") => Some(Restart::Never),
@@ -175,9 +170,25 @@ const FORMATS: [&str; 63] = [
     "custom",
 ];
 
-/// The `w:numFmt` elements whose format is one of [`FORMATS`]: `n` itself and those in it.
-fn formats(n: &El) -> impl Iterator<Item = &El> {
-    std::iter::once(n).chain(n.descendants()).filter(|c| local(c) == Some("numFmt") && attr(c, "val").is_some_and(|v| FORMATS.contains(&v)))
+/// Whether `n` is a `w:numFmt` whose format is one of [`FORMATS`].
+fn listed(n: &El) -> bool {
+    local(n) == Some("numFmt") && attr(n, "val").is_some_and(|v| FORMATS.contains(&v))
+}
+
+/// The number format that `n` is or, for a compatibility block, the first one in it. One VectorCraft
+/// doesn't have takes the style of the block's `mc:Fallback`. Blocks can be in one another: the
+/// innermost one with such a style gives it.
+fn given(n: &El) -> Option<Given> {
+    if listed(n) {
+        let style = style(n);
+        return Some(Given { style, replaced: style.is_none() });
+    }
+    let (from, mut format) = n.elements().find_map(|c| Some((c, given(c)?)))?;
+    // When the format is the fallback's own, the fallback has been read and has no style.
+    if format.style.is_none() && from.name != "mc:Fallback" {
+        format.style = n.elements().find(|c| c.name == "mc:Fallback").and_then(given).and_then(|fallback| fallback.style);
+    }
+    Some(format)
 }
 
 /// The style that writes the format of the `w:numFmt` element `n`; None for one VectorCraft doesn't

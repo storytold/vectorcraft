@@ -19662,12 +19662,13 @@ the document. A starting number is that of the document's first note and of the 
 are digits (01, 02, 03 and 001, 002, 003 included), letters and roman numerals, both of which are digits past 3,999.
 Numbers in the formats `bullet`, `bahtText`, `dollarText` and `decimalHalfWidth` are 1, 2, 3 for footnotes and endnotes
 alike, without a warning. Three changes are named in `warnings`: numbers in any other format have the one the file gives for programs without it
-(`mc:Fallback`), or else are 1, 2, 3 or i, ii, iii; numbers that restart on each page restart at each section that starts
+(`mc:Fallback`, of the innermost block that has a format VectorCraft has), or else are 1, 2, 3 or i, ii, iii; numbers that restart on each page restart at each section that starts
 on a new page (not at one of the type `continuous` or `nextColumn`), and are named when an earlier note could be on the
 same page; and when the document's settings are there but can't be read, the numbers are those of a document without
 them. A starting number of 0 is 1, and one that isn't a whole number from 0 to 65,535 counts as left out: that of a
 section gives way to the document's, and that of the document to 1. A number format that isn't one of those the file
-format lists counts as left out in the same way, without a warning. A note referred to in a text box counts after the main text's, in the last
+format lists counts as left out in the same way, without a warning, unless its compatibility block
+(`mc:AlternateContent`) has a listed one after it, as in `mc:Fallback`, which then counts. A note referred to in a text box counts after the main text's, in the last
 section. These are VectorCraft's own rules. A reference with a custom mark (`w:customMarkFollows`) keeps that mark
 and is not counted. The place of the notes is VectorCraft's own rule. A note is placed once, and another reference to it
 repeats its number. A note that is only referred to in hidden or deleted text or in a field's instructions is left out and not counted. `warnings`
