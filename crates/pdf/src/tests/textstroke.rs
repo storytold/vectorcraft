@@ -746,8 +746,9 @@ fn a_stroke_takes_the_text_of_its_own_fill_among_those_at_one_origin() {
 
 /// See-through strokes of a line of spans that touch are drawn in the file's order: one after a
 /// stroke at another opacity is an object of its own. Those apart share an object for each opacity,
-/// also with stroked spaces between them. An opaque one stays on the filled line. An opacity that
-/// comes after others in turn still has an object.
+/// also with stroked spaces between them. An opaque one stays on the filled line, unless it touches a
+/// see-through one before it and no glyph after it: then it is an object over that one. An opacity
+/// that comes after others in turn still has an object.
 #[test]
 fn the_strokes_of_a_line_of_spans_keep_the_order_they_overlap_in() {
     const HALF: f32 = 128.0 / 255.0;
@@ -767,7 +768,13 @@ fn the_strokes_of_a_line_of_spans_keep_the_order_they_overlap_in() {
         (spans(["Q", "H", "Q"], touching), vec![(1.0, vec![]), (QUARTER, vec![0]), (HALF, vec![1]), (QUARTER, vec![2])]),
         (spans(["Q", "H", "Q"], apart), vec![(1.0, vec![]), (QUARTER, vec![0, 2]), (HALF, vec![1])]),
         (spaced.map(|(state, x, text)| span(state, x, text)).concat(), vec![(1.0, vec![]), (QUARTER, vec![0, 2]), (HALF, vec![1])]),
+        // Over the first stroke, the opaque one would cover the fill of the glyph after it too.
         (spans(["H", "O", "H"], touching), vec![(1.0, vec![1]), (HALF, vec![0, 2])]),
+        (spans(["H", "O", "O"], touching), vec![(1.0, vec![1]), (HALF, vec![0]), (1.0, vec![2])]),
+        (spans(["H", "O", "H"], [20, 35, 160]), vec![(1.0, vec![]), (HALF, vec![0, 2]), (1.0, vec![1])]),
+        (spans(["H", "O", "H"], apart), vec![(1.0, vec![1]), (HALF, vec![0, 2])]),
+        // Strokes at one opacity that touch share an object, as other type at one opacity does.
+        (spans(["H", "H", "O"], touching), vec![(1.0, vec![]), (HALF, vec![0, 1]), (1.0, vec![2])]),
         (format!("{in_turn}{}", span("E", 140, "A")), turns),
     ] {
         let content = format!("1 j BT 2 Tr /F1 48 Tf {shown} 0 Tr ET");

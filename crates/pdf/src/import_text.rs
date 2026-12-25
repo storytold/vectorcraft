@@ -107,6 +107,30 @@ pub(crate) struct TypeStroke {
     pub opacity: Option<f32>,
 }
 
+/// Overlaps every other area but [`NOWHERE`].
+const EVERYWHERE: Rect = Rect::new(f64::MIN, f64::MIN, f64::MAX, f64::MAX);
+
+/// Overlaps no other area, and is nothing in a union.
+const NOWHERE: Rect = Rect::new(f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+
+impl TypeStroke {
+    /// How far the stroke of glyphs whose ink is `ink` may reach (document space): around it, half the
+    /// stroke's width, times the miter limit where its corners are mitered. [`EVERYWHERE`] when the pen
+    /// isn't [round](Self::round_pen), [`NOWHERE`] for glyphs without ink.
+    fn reach(&self, ink: Rect) -> Rect {
+        if ink == NOWHERE {
+            return NOWHERE;
+        }
+        if !self.round_pen {
+            return EVERYWHERE;
+        }
+        // The corner of a square cap at the end of a dash is the farthest otherwise.
+        let corner = if self.join == LineJoin::Miter { self.miter_limit.max(std::f64::consts::SQRT_2) } else { std::f64::consts::SQRT_2 };
+        let around = self.width / 2.0 * corner;
+        ink.inflate(around, around)
+    }
+}
+
 /// What a run of type is drawn with: its font (cache key, family and style), size, horizontal
 /// scale, fill and stroke.
 #[derive(Clone, Debug, PartialEq)]
@@ -984,10 +1008,17 @@ impl TextLine {
     /// same.
     ///
     /// Strokes that may touch stay in the order the file draws them: a stroke goes on the first line
-    /// at its opacity that isn't below a stroke it may reach ([`stroke_reaches`](Self::stroke_reaches)).
+    /// at its opacity that isn't below a stroke it may reach ([`TypeStroke::reach`]). So does a stroke
+    /// at the opacity of an opaque line that may reach one taken off before it, unless it would then
+    /// cover what the line paints after it
+    /// ([`strokes_clear_of_later_runs`](Self::strokes_clear_of_later_runs)). Strokes at one opacity
+    /// that touch, with none at another between them, share a line whatever the file's text knockout
+    /// (`TK`), as other type at one opacity does.
+    ///
     /// Of at most [`MAX_SPLIT_STROKES`](Self::MAX_SPLIT_STROKES) lines, one is kept for each opacity to
     /// come, so a stroke past the others goes on the last line at its opacity whatever it touches.
-    /// One at a further opacity stays on the line, at the line's opacity.
+    /// One at the line's opacity with no such line, or at a further opacity, stays on the line, at the
+    /// line's opacity.
     pub fn split_strokes(&mut self) -> Vec<Self> {
         self.flush_stroke();
         let own = |(look, _, text): &(Look, f64, String)| look.stroke.as_ref().and_then(|stroke| stroke.opacity).filter(|_| !text.is_empty());
@@ -1005,18 +1036,25 @@ impl TextLine {
         let mut over: Vec<(f32, Rect)> = vec![];
         // The line over this one that the stroke of each run goes on.
         let mut goes_on: Vec<Option<usize>> = Vec::with_capacity(self.runs.len());
-        for (run, reach) in self.runs.iter().zip(self.stroke_reaches()) {
-            let Some(opacity) = own(run) else {
+        let inks = self.run_inks();
+        let reaches: Vec<Rect> =
+            self.runs.iter().zip(&inks).map(|((look, ..), ink)| look.stroke.as_ref().map_or(NOWHERE, |stroke| stroke.reach(*ink))).collect();
+        let clear = self.strokes_clear_of_later_runs(&inks, &reaches);
+        for ((run, reach), clear) in self.runs.iter().zip(reaches).zip(clear) {
+            let own = own(run);
+            let above = over.iter().rposition(|(_, all)| all.overlaps(reach));
+            // A stroke at the line's opacity leaves it only to go over one taken off before it.
+            if own.is_none() && !(clear && above.is_some()) {
                 goes_on.push(None);
                 continue;
-            };
-            let from = over.iter().rposition(|(_, all)| all.overlaps(reach)).unwrap_or(0);
+            }
+            let (opacity, from) = (own.unwrap_or(self.opacity), above.unwrap_or(0));
             let mut found = over.iter().skip(from).position(|(o, _)| *o == opacity).map(|i| from.saturating_add(i));
             if found.is_none() {
                 let last = over.iter().rposition(|(o, _)| *o == opacity);
                 let to_come = opacities.iter().filter(|o| !over.iter().any(|(p, _)| p == *o)).count();
                 let left = Self::MAX_SPLIT_STROKES.saturating_sub(over.len());
-                if left == 0 || (last.is_some() && left <= to_come) {
+                if left == 0 || ((last.is_some() || own.is_none()) && left <= to_come) {
                     found = last;
                 } else {
                     found = Some(over.len());
@@ -1048,32 +1086,44 @@ impl TextLine {
         strokes
     }
 
-    /// How far the stroke of each run may reach (document space): the ink of its glyphs, and around it
-    /// half the stroke's width, times the miter limit where its corners are mitered. Everywhere for a
-    /// run whose ink isn't known or whose pen isn't round ([`TypeStroke::round_pen`]), nowhere for one
-    /// of spaces.
-    fn stroke_reaches(&self) -> Vec<Rect> {
-        const EVERYWHERE: Rect = Rect::new(f64::MIN, f64::MIN, f64::MAX, f64::MAX);
-        // Overlaps no other, and is nothing in a union.
-        const NOWHERE: Rect = Rect::new(f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    /// Whether the stroke of each run, at the line's opacity and `reaches` far, may go over the rest of
+    /// the line: it reaches no glyph filled after it, whose runs' ink is `inks`, and no later stroke
+    /// that stays on the line. None may on a see-through line, where the object's opacity makes a stroke
+    /// replace the fill below it.
+    fn strokes_clear_of_later_runs(&self, inks: &[Rect], reaches: &[Rect]) -> Vec<bool> {
+        let opaque = self.opacity >= 0.999;
+        // What the runs after this one paint on the line.
+        let mut later = NOWHERE;
+        let clear = self.runs.iter().zip(inks.iter().zip(reaches)).rev().map(|((look, ..), (ink, reach))| {
+            let stroked = look.stroke.as_ref().is_some_and(|stroke| stroke.opacity.is_none());
+            let clear = opaque && stroked && !reach.overlaps(later);
+            if look.fill.is_some() {
+                later = later.union(*ink);
+            }
+            if stroked && !clear {
+                later = later.union(*reach);
+            }
+            clear
+        });
+        let mut clear: Vec<bool> = clear.collect();
+        clear.reverse();
+        clear
+    }
+
+    /// The ink of each run's glyphs (document space): [`EVERYWHERE`] for a run whose ink isn't known,
+    /// [`NOWHERE`] for one of spaces.
+    fn run_inks(&self) -> Vec<Rect> {
         let mut inks = self.ink.iter().zip(&self.ink_chars).peekable();
         let mut end = 0usize;
-        let reach = |(look, _, text): &(Look, f64, String)| {
+        let run_ink = |(_, _, text): &(Look, f64, String)| {
             end = end.saturating_add(text.chars().count());
             let mut ink: Option<Rect> = None;
             while let Some((glyph, _)) = inks.next_if(|(_, at)| **at < end) {
                 ink = Some(ink.map_or(*glyph, |all| all.union(*glyph)));
             }
-            if ink.is_none() && text.chars().all(is_space) {
-                return NOWHERE;
-            }
-            let Some((ink, stroke)) = ink.zip(look.stroke.as_ref()).filter(|(_, stroke)| stroke.round_pen) else { return EVERYWHERE };
-            // The corner of a square cap at the end of a dash is the farthest otherwise.
-            let corner = if stroke.join == LineJoin::Miter { stroke.miter_limit.max(std::f64::consts::SQRT_2) } else { std::f64::consts::SQRT_2 };
-            let around = stroke.width / 2.0 * corner;
-            ink.inflate(around, around)
+            ink.unwrap_or(if text.chars().all(is_space) { NOWHERE } else { EVERYWHERE })
         };
-        self.runs.iter().map(reach).collect()
+        self.runs.iter().map(run_ink).collect()
     }
 
     /// Has the baseline turned (more than about 3° from the first glyph to the last)?
