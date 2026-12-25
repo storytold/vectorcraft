@@ -6119,15 +6119,69 @@ fn a_groups_outline_stroke_takes_the_stroke_beside_a_fill_with_its_own_effect() 
         assert!((fill.x0 - 18.0).abs() < 0.01 && (fill.x1 - 32.0).abs() < 0.01, "{what}: {fill:?}");
     }
 
-    // The clipping path's region is that of its fill and of its stroke, which stays in place.
-    let mut path = member(serde_json::json!({"moveH": 20}));
+    // After a Transform effect that copies a shadow with the group.
+    let shadow = effect("stylize.dropShadow", serde_json::json!({"x": 0, "y": 5, "blur": 0}));
+    let mut copied = with_effect(grouped(10, member(serde_json::json!({"moveH": 20}))), shadow);
+    copied.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveV": 100, "copies": 1})));
+    copied.appearance.effects.push(outline());
+    let mut found = vec![];
+    fills(&evaluate_container(None, &copied).unwrap(), &mut found);
+    assert_eq!(found.len(), 2, "copied: {found:?}");
+    assert!(found.iter().all(|f| (f.x0 - 18.0).abs() < 0.01 && (f.x1 - 32.0).abs() < 0.01), "copied: {found:?}");
+
+    // In the art of a symbol instance with the effect.
+    let doc = doc_with_symbols(vec![("s", member(serde_json::json!({"moveH": 20})))]);
+    let drawn = drawn_group(&doc, vec![with_effect(instance_of(6, "s"), outline())], effect("distort.transform", serde_json::json!({"moveV": 5})));
+    let mut found = vec![];
+    fills(&drawn, &mut found);
+    let [fill] = found.as_slice() else { panic!("instance: one fill: {found:?}") };
+    assert!((fill.x0 - 18.0).abs() < 0.01 && (fill.x1 - 32.0).abs() < 0.01, "instance: {fill:?}");
+
+    // As a shape of a Pathfinder operation, where the outline of the stroke is a shape as well.
+    let operand = with_effect(grouped(11, member(serde_json::json!({"moveH": 20}))), outline());
+    let united = Node::group(NodeId(10), vec![Arc::new(operand), sq(2, 0.0, Color::BLACK)]);
+    let shapes = pathfinder_children(None, &with_effect(united, effect("pathfinder.add", serde_json::json!({}))), None).unwrap();
+    let x1 = shapes.iter().filter_map(|n| n.geometric_bounds()).map(|b| b.x1).fold(f64::MIN, f64::max);
+    assert!((x1 - 32.0).abs() < 0.01, "operand: {x1}");
+
+    // The region of a clipping path is that of its fill and of its stroke, which stays in place. A
+    // Transform effect of the path that scales it 200 % with its stroke makes the square 20 pt wide,
+    // its fill's move 40 pt and the stroke 8 pt, clipping or not. The fill is painted once, below
+    // the clipped art.
+    let scale = effect("distort.transform", serde_json::json!({"scaleH": 200, "scaleV": 200, "strokes": true}));
+    for (scaled, x0, x1) in [(false, -2.0, 32.0), (true, -9.0, 59.0)] {
+        let mut path = member(serde_json::json!({"moveH": 20}));
+        if scaled {
+            path = with_effect(path, scale.clone());
+        }
+        let mut found = vec![];
+        fills(&evaluate_container(None, &with_effect(grouped(10, path.clone()), outline())).unwrap(), &mut found);
+        let [fill] = found.as_slice() else { panic!("scaled {scaled}: one fill: {found:?}") };
+        assert!((fill.x1 - x1).abs() < 0.01, "not clipping, scaled {scaled}: {fill:?}");
+        path.set_clipping_path(true);
+        let mut clipped = with_effect(Node::group(NodeId(10), vec![Arc::new(path), sq(2, 0.0, Color::BLACK)]), outline());
+        clipped.set_clips(true);
+        let drawn = evaluate_container(None, &clipped).unwrap();
+        let clip = &drawn.children().unwrap()[0];
+        let b = craft_geom::Shape::bounding_box(&crate::clip_outline(clip).unwrap().0);
+        assert!((b.x0 - x0).abs() < 0.01 && (b.x1 - x1).abs() < 0.01, "clipping path, scaled {scaled}: {b:?}");
+        let mut found = vec![];
+        fills(&clip.clip_paint().stroke.expect("the stroke paints"), &mut found);
+        assert!(found.is_empty(), "the fill paints above the art too, scaled {scaled}: {found:?}");
+    }
+
+    // Where the path stood is no part of the region once its fill and stroke both moved away.
+    let mut path = member(serde_json::json!({"moveH": 20, "strokes": true}));
+    for i in path.appearance.items.iter_mut().filter(|i| !i.is_fill()) {
+        i.effects_mut().push(effect("distort.transform", serde_json::json!({"moveH": 20})));
+    }
+    let mut path = with_effect(path, scale);
     path.set_clipping_path(true);
     let mut clipped = with_effect(Node::group(NodeId(10), vec![Arc::new(path), sq(2, 0.0, Color::BLACK)]), outline());
     clipped.set_clips(true);
     let drawn = evaluate_container(None, &clipped).unwrap();
-    let region = crate::clip_outline(&drawn.children().unwrap()[0]).unwrap().0;
-    let b = craft_geom::Shape::bounding_box(&region);
-    assert!((b.x0 + 2.0).abs() < 0.01 && (b.x1 - 32.0).abs() < 0.01, "clipping path: {b:?}");
+    let b = craft_geom::Shape::bounding_box(&crate::clip_outline(&drawn.children().unwrap()[0]).unwrap().0);
+    assert!((b.x0 - 31.0).abs() < 0.01 && (b.x1 - 59.0).abs() < 0.01, "moved with its stroke: {b:?}");
 }
 
 /// A member that an inset of its fill, of its own or of a group around it shrinks to nothing takes

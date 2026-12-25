@@ -550,14 +550,18 @@ fn transform_art_pieces(n: &Node) -> Option<Node> {
         let mut extras = p.extras_mut();
         (extras.attrs, extras.trace, extras.wrap) = (None, None, None);
         drop(extras);
+        // The effects below scale a hidden stroke as they do the path's own.
+        crate::reshape::keep_outlined_stroke(&plain.appearance, &mut p);
         (!p.appearance.items.is_empty()).then_some(p)
     };
     let mut children = vec![];
-    for p in [part(true), part(false)].into_iter().flatten() {
+    for (fill, p) in [true, false].into_iter().filter_map(|fill| part(fill).map(|p| (fill, p))) {
         let art = if crate::has_transform_art(&p) { crate::reshape(None, &p, None)? } else { p };
         // The art keeps the other geometry effects of the fills and strokes live.
         let mut art = clip_effects_applied(&art, true, || true).unwrap_or(art);
-        crate::reshape::keep_outlined_stroke(&n.appearance, &mut art);
+        if fill {
+            drop_stroke_pieces(&mut art);
+        }
         children.push(std::sync::Arc::new(art));
     }
     let mut group = n.clone();
@@ -568,6 +572,21 @@ fn transform_art_pieces(n: &Node) -> Option<Node> {
     group.kind = NodeKind::Group { children, clip: false };
     group.set_clipping_path(n.is_clipping_path());
     Some(group)
+}
+
+/// Remove from `n`, the art of the fills of a clipping path, the paths that hold only the hidden
+/// stroke beside those fills ([`crate::reshape::keep_outlined_stroke`]): they are no part of the
+/// region. Those that hold a fill keep it.
+fn drop_stroke_pieces(n: &mut Node) {
+    let NodeKind::Group { children, .. } = &mut n.kind else { return };
+    children.retain_mut(|c| {
+        if matches!(c.kind, NodeKind::Group { .. }) {
+            drop_stroke_pieces(std::sync::Arc::make_mut(c));
+            return c.children().is_some_and(|ch| !ch.is_empty());
+        }
+        let items = &c.appearance.items;
+        items.is_empty() || items.iter().any(vectorcraft_doc::AppearanceItem::is_fill)
+    });
 }
 
 /// The path or compound path that `n`'s own geometry effects make of it, with its fills and strokes

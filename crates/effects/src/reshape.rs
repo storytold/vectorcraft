@@ -851,15 +851,15 @@ thread_local! {
     static OUTLINED_MEMBERS: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Until it is dropped, the members drawn with their own effects are those of a group or layer with
-/// an Outline Stroke effect, or lie at any depth in one: the pieces that a path's fill becomes keep
-/// the path's stroke for that effect ([`keep_outlined_stroke`]).
+/// Until it is dropped, the members drawn with their own effects are those of a group, layer or live
+/// object with an Outline Stroke effect, or lie at any depth in one: the pieces that a path's fill
+/// becomes keep the path's stroke for that effect ([`keep_outlined_stroke`]).
 pub(crate) struct OutlinedMembers(bool);
 
 impl OutlinedMembers {
-    /// Draw the members of `n`, in the groups and layers that already count.
-    pub(crate) fn enter(n: &Node) -> Self {
-        Self(OUTLINED_MEMBERS.replace(OUTLINED_MEMBERS.get() || outlines_stroke(&n.appearance.effects)))
+    /// Draw the members of an object with `effects`, in the ones that already count.
+    pub(crate) fn enter(effects: &[Effect]) -> Self {
+        Self(OUTLINED_MEMBERS.replace(OUTLINED_MEMBERS.get() || outlines_stroke(effects)))
     }
 }
 
@@ -4008,6 +4008,8 @@ fn copied_raster_art(
                 hoist_copies(&mut art);
             }
             if items {
+                // The effects from `t` on, applied below, reshape the pieces.
+                let _outlined = OutlinedMembers::enter(n.appearance.effects.get(t..).unwrap_or_default());
                 transform_items(&mut art, doc);
             }
             let mut ran = source.appearance.effects.clone();

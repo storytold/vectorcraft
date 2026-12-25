@@ -1948,8 +1948,6 @@ fn prepare_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem)
         {
             // The members' raster effects then follow the group's own Transform effects as well.
             let _later = crate::raster::LaterGroups::enter(n);
-            // An Outline Stroke effect of the group takes its width from the members' strokes.
-            let _outlined = crate::reshape::OutlinedMembers::enter(n);
             // What the live members draw and the other members share one total of placed art.
             let _total = PlacedTotal::enter();
             // The live members with their own effects, then the other members with theirs.
@@ -2141,11 +2139,14 @@ fn faces_bounds(source: &Node, piece: &Node) -> Option<Rect> {
 /// `n` left out of it ([`crate::Carry::hide_skipped`]).
 fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&AppearanceItem) -> bool) -> (Node, crate::Carry) {
     let (mut m, guides, source) = copied_container_source(doc, n, t, keep);
+    // An Outline Stroke effect after the Transform effect is not among the effects of the source.
+    let outlined = crate::reshape::OutlinedMembers::enter(&n.appearance.effects);
     let (mut piece, mut left) = evaluate_container_carrying(doc, &source, keep).unwrap_or_else(|| {
         let mut p = source.clone();
         p.appearance.effects = crate::raster::without_geometry(&p.appearance.effects, n.id.0);
         (p, crate::Carry::default())
     });
+    drop(outlined);
     piece.appearance.effects.retain(|e| !is_pathfinder(&e.id));
     // The piece is one copy: the transparency, opacity mask and guides stay on the art.
     piece.name = None;
