@@ -2501,22 +2501,27 @@ fn with_drawn_art<'a>(
     if there.is_empty() {
         return None;
     }
-    // One inside another's art goes with it: only the outermost are put back (a place inside
-    // another place fails the whole put-back).
-    let mut inside = std::collections::HashSet::new();
-    for n in there.iter().filter_map(|(id, ..)| put_back.node(*id)) {
-        n.walk(&mut |c| {
-            if c.id != n.id {
-                inside.insert(c.id);
-            }
-        });
-    }
+    let inside = inside_of(&put_back, there.iter().map(|(id, ..)| *id));
     let outermost = there.iter().filter(|(id, ..)| !inside.contains(id)).map(|(id, art, _)| (*id, art.clone())).collect();
     put_back.insert_beside(outermost, true).ok()?;
     let more = prune_unseen(frame, view, &mut put_back, reflow);
     let note = compare(frame, view, &put_back, reflow).ok()?;
     let says = there.into_iter().map(|(.., say)| *say).collect();
     Some((put_back, unseen + more, (says, note)))
+}
+
+/// The nodes inside the envelopes `ids` of `doc`. An envelope inside another one goes with its drawn art:
+/// only the outermost are put back (a place inside another place fails [`Document::insert_beside`]).
+fn inside_of(doc: &Document, ids: impl Iterator<Item = NodeId>) -> std::collections::HashSet<NodeId> {
+    let mut inside = std::collections::HashSet::new();
+    for n in ids.filter_map(|id| doc.node(id)) {
+        n.walk(&mut |c| {
+            if c.id != n.id {
+                inside.insert(c.id);
+            }
+        });
+    }
+    inside
 }
 
 /// [`with_drawn_art`] for only some of the envelopes, where the page doesn't hold every envelope of type
@@ -2663,11 +2668,10 @@ fn drawn_in_place(nodes: &[Arc<Node>], ids: &BTreeSet<NodeId>, plain: bool, out:
 /// objects that differ come in as the page's art), one the page holds against them keeps its drawn
 /// art.
 fn type_drawn(doc: &mut Document, drawn: &[(NodeId, Vec<Node>, &str)], held: &BTreeSet<NodeId>) -> bool {
-    let typed: Vec<(NodeId, Vec<Node>)> = drawn
-        .iter()
-        .filter(|(id, _, say)| *say == ai::ENVELOPE_TYPE_DRAWN && held.contains(id) && doc.node(*id).is_some())
-        .map(|(id, art, _)| (*id, art.clone()))
-        .collect();
+    let back = |(id, _, say): &&(NodeId, Vec<Node>, &str)| *say == ai::ENVELOPE_TYPE_DRAWN && held.contains(id) && doc.node(*id).is_some();
+    let inside = inside_of(doc, drawn.iter().filter(back).map(|(id, ..)| *id));
+    let typed: Vec<(NodeId, Vec<Node>)> =
+        drawn.iter().filter(back).filter(|(id, ..)| !inside.contains(id)).map(|(id, art, _)| (*id, art.clone())).collect();
     if typed.is_empty() || doc.insert_beside(typed, true).is_err() {
         return false;
     }
@@ -5255,6 +5259,35 @@ mod candidate_tests {
             drawn.push((id, vec![art], ai::ENVELOPE_TYPE_DRAWN));
         }
         (doc, drawn)
+    }
+
+    /// Where an envelope of type the page holds back lies inside another one it holds back, the outer one gets
+    /// its drawn art back, which is the inner one's too, and so does one beside them. An inner one whose
+    /// outer envelope stays live gets its own.
+    #[test]
+    fn an_envelope_of_type_inside_another_goes_with_its_drawn_art() {
+        let black = vectorcraft_color::Color::BLACK;
+        let at = |x: f64| Rect::new(x, 10.0, x + 20.0, 30.0);
+        for outer_held in [true, false] {
+            // The envelope beside the others.
+            let (mut doc, mut drawn) = stand_ins(&[at(60.0)], &[at(64.0)]);
+            let layer = doc.layers[0].id;
+            let inner = filled_rect(&mut doc, at(10.0), black);
+            let inner_id = inner.id;
+            let outer = doc.alloc_id();
+            doc.insert(Some(layer), 0, Node::group(outer, vec![Arc::new(inner)])).unwrap();
+            for id in [outer, inner_id] {
+                let art = filled_rect(&mut doc, at(14.0), black);
+                drawn.push((id, vec![art], ai::ENVELOPE_TYPE_DRAWN));
+            }
+            let held = drawn.iter().map(|(id, ..)| *id).filter(|id| outer_held || *id != outer).collect();
+            assert!(type_drawn(&mut doc, &drawn, &held), "drawn art is put back, outer held: {outer_held}");
+            let there = |id: NodeId| doc.node(id).is_some();
+            let art = |i: usize| there(drawn[i].1[0].id);
+            assert_eq!((there(drawn[0].0), art(0)), (false, true), "the one beside them, outer held: {outer_held}");
+            assert_eq!((there(outer), art(1)), (!outer_held, outer_held), "the outer one, held: {outer_held}");
+            assert_eq!((there(inner_id), art(2)), (false, !outer_held), "the inner one, outer held: {outer_held}");
+        }
     }
 
     /// The page holds an envelope of type against layers that don't draw as it only where the
