@@ -149,7 +149,7 @@ impl PageClips {
 /// (`outlined`) has the stroke of its mean weight.
 fn line_of<'a>(n: &Node, outlined: &'a OutlinedLines) -> Option<(Cow<'a, BezPath>, StrokeLayer)> {
     let NodeKind::Path { path, clipping: false, guide: false, live: None, .. } = &n.kind else { return None };
-    if n.extras().mask.is_some() || n.opacity < 0.999 || n.blend != BlendMode::Normal {
+    if n.extras().mask.is_some() || n.opacity < 0.999 || n.blend != BlendMode::Normal || n.isolate {
         return None;
     }
     match (outlined.get(&n.id), n.appearance.items.as_slice()) {

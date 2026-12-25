@@ -807,6 +807,7 @@ fn run_steps(
         let (v, noted) = match step {
             Ok(done) => {
                 s.follow_bookmarks();
+                crate::script::note_selecting_step(s, &id, &params, &done.0);
                 done
             }
             Err(e) => match restored.then(|| skipped_restoration(&e)).flatten() {
