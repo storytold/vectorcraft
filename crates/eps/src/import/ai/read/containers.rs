@@ -13,7 +13,7 @@ use super::{
 };
 use crate::import::ai::envelope::WarpedLook;
 use kurbo::Point;
-use vectorcraft_doc::{TextKind, TextObject, TextWrap, VariableKind};
+use vectorcraft_doc::{TextKind, TextObject, TextWrap, VariableKind, VariantLookup};
 
 /// The note for a text frame whose transparency can't be kept apart from its text's.
 const FRAME_TRANSPARENCY: &str =
@@ -1561,19 +1561,20 @@ impl<'a> Reader<'a> {
             let nested = vectorcraft_doc::symbol_overrides::part(art, path).map(|n| &n.kind);
             matches!(nested, Some(NodeKind::SymbolInstance { symbol, .. }) if symbol == name)
         };
+        let mut variants = VariantLookup::default();
         for (named, mut v) in std::mem::take(&mut self.symbol_variants) {
             let Some(of) = names.get(&v.of) else { continue };
             v.of.clone_from(of);
-            let Some(own) = self.doc.symbols.iter().find(|s| s.name == named).map(|s| &s.art) else { continue };
+            let Some(own) = variants.symbol(&self.doc, &named).map(|s| &s.art) else { continue };
             let drawn = !v.swaps.is_empty()
                 && v.swaps.iter_mut().all(|swap| {
                     let Some(symbol) = names.get(&swap.symbol) else { return false };
                     swap.symbol.clone_from(symbol);
                     shows(own, &swap.path, symbol)
                 })
-                && self.doc.variant_holds(own, &v);
+                && variants.holds(&self.doc, own, &v);
             if drawn {
-                self.doc.set_symbol_variant(&named, Some(&v));
+                variants.set(&mut self.doc, &named, Some(&v));
             }
         }
         // A symbol made a variant after one that has it as a replacement can end that one's link.

@@ -28,8 +28,8 @@ use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::text::{KINSOKU_NAME_MAX, KINSOKU_SETS_MAX};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, CompositeFont, Document, Effect, GraphDesign, GraphicStyle, ImageBlob, Kinsoku, KinsokuSet, Node,
-    NodeKind, PatternDef, Symbol, SymbolExportType, SymbolNineSlice, SymbolRegistration, TextStyleDef, comparable_art, name_template_sources,
-    name_template_sources_in,
+    NodeKind, PatternDef, Symbol, SymbolExportType, SymbolNineSlice, SymbolRegistration, TextStyleDef, VariantLookup, comparable_art,
+    name_template_sources, name_template_sources_in,
 };
 
 use super::super::brushsym::{set_natural_size, stored_natural_size};
@@ -984,8 +984,9 @@ impl SwatchChoices {
     }
 }
 
-/// How pasted art is relinked to the document's resources.
-#[derive(Clone, Debug, Default)]
+/// How pasted art is relinked to the document's resources. It grows with each resource the paste
+/// places, so it has no `Clone`.
+#[derive(Debug, Default)]
 struct Relink {
     renames: BTreeMap<Res, BTreeMap<String, String>>,
     plate_names: BTreeMap<String, BTreeMap<String, String>>,
@@ -1578,12 +1579,13 @@ fn components(uses: &[Vec<usize>]) -> Vec<(Vec<usize>, bool)> {
 /// definition is compared as soon as the names of those it uses are picked, so a pick that does
 /// not fit is dropped with every combination that follows from it; at most 65,536 comparisons are
 /// made. `None` when no combination fits, or none was found within that many comparisons. `held`: the
-/// names in `d`.
+/// names in `d`. The renames of `out` hold the names picked while the definitions are compared, and
+/// are as they were afterwards.
 fn names_of_loop(
     d: &Document,
     looped: &[Def<'_>],
     clipboard: &Clipboard,
-    out: &Imported,
+    out: &mut Imported,
     resources: &Defs<'_>,
     held: &mut HeldNames,
 ) -> Option<Vec<String>> {
@@ -1596,14 +1598,42 @@ fn names_of_loop(
     for (i, uses) in uses_of(looped, resources).iter().enumerate() {
         compare_at[uses.iter().copied().fold(i, usize::max)].push(i);
     }
-    let mut guess = Imported { relink: out.relink.clone(), merged_swatches: out.merged_swatches.clone(), ..Imported::default() };
+    let renamed = |(res, own): (Res, &str)| out.relink.renames.get(&res)?.get(own).cloned();
+    let before: Vec<Option<String>> = looped.iter().map(|def| renamed(def.key())).collect();
+    let found = fitting_names(d, looped, clipboard, out, held, &names, &compare_at);
+    for (def, name) in looped.iter().zip(before) {
+        let (res, own) = def.key();
+        let Some(renames) = out.relink.renames.get_mut(&res) else { continue };
+        match name {
+            Some(name) => renames.insert(own.to_string(), name),
+            None => renames.remove(own),
+        };
+        if renames.is_empty() {
+            out.relink.renames.remove(&res);
+        }
+    }
+    found
+}
+
+/// The first of the `names` of each definition of `looped` that fit together ([`names_of_loop`]). The
+/// definitions of `compare_at[k]` are compared once the name at `k` is picked. Leaves the last names
+/// picked in the renames of `out`.
+fn fitting_names(
+    d: &Document,
+    looped: &[Def<'_>],
+    clipboard: &Clipboard,
+    out: &mut Imported,
+    held: &mut HeldNames,
+    names: &[Vec<String>],
+    compare_at: &[Vec<usize>],
+) -> Option<Vec<String>> {
     let (mut pick, mut budget, mut k) = (vec![0usize; looped.len()], 1usize << 16, 0);
     loop {
         let (res, own) = looped[k].key();
-        guess.relink.renames.entry(res).or_default().insert(own.to_string(), names[k][pick[k]].clone());
+        out.relink.renames.entry(res).or_default().insert(own.to_string(), names[k][pick[k]].clone());
         let fits = compare_at[k].iter().all(|&i| {
             budget = budget.saturating_sub(1);
-            looped[i].same_in(d, held, &names[i][pick[i]], clipboard, &guess)
+            looped[i].same_in(d, held, &names[i][pick[i]], clipboard, out)
         });
         if fits && k + 1 == looped.len() {
             return Some(names.iter().zip(&pick).map(|(l, &p)| l[p].clone()).collect());
@@ -1967,6 +1997,8 @@ impl Clipboard {
         // loop adds to them.
         let mut names_held = HeldNames::default();
         let mut swatch_names: Option<HashSet<String>> = None;
+        // The document's variants, told of each symbol and variant the loop adds.
+        let mut variants = VariantLookup::default();
         for (def, looped, starts) in steps {
             fresh &= looped;
             if !looped {
@@ -1977,7 +2009,7 @@ impl Clipboard {
             // document's of its name, as outside a loop.
             if let Some(group) = starts.filter(|_| !same_doc) {
                 matched.clear();
-                match names_of_loop(d, group, self, &out, &resources, &mut names_held) {
+                match names_of_loop(d, group, self, &mut out, &resources, &mut names_held) {
                     Some(names) => {
                         for (def, name) in group.iter().zip(names) {
                             let (res, own) = def.key();
@@ -2041,8 +2073,10 @@ impl Clipboard {
                             v.swaps.iter_mut().for_each(|swap| swap.symbol = out.relink.renamed(Res::Symbol, &swap.symbol));
                             v
                         });
-                        if let Some(v) = linked.filter(|v| d.variant_holds(&def.art, v)) {
-                            d.set_symbol_variant(&name, Some(&v));
+                        // `place` put the symbol at the end of the document's.
+                        variants.added(d);
+                        if let Some(v) = linked.filter(|v| variants.holds(d, &def.art, v)) {
+                            variants.set(d, &name, Some(&v));
                         }
                         added_symbols.insert(name);
                     }
@@ -2114,7 +2148,7 @@ impl Clipboard {
         // A source that draws a variant the document has linked to its symbol stays unnamed, so that
         // it follows the symbol's name.
         let mut names = std::mem::take(&mut out.relink.template_names);
-        names.retain(|name, of| d.variant_base(&out.relink.renamed(Res::Symbol, name)) != Some(of.as_str()));
+        names.retain(|name, of| variants.base(d, &out.relink.renamed(Res::Symbol, name)) != Some(of.as_str()));
         out.relink.template_names = names;
         self.import_graphic_styles(d, used, same_doc, &mut out);
         self.import_graph_designs(d, used, same_doc, &mut out)?;
@@ -3242,6 +3276,55 @@ mod tests {
         assert_eq!(image_copies(&images, "a").collect::<Vec<_>>(), ["a", "a 10", "a 2", "a 2 2"]);
         assert_eq!(image_copies(&images, "a 2").collect::<Vec<_>>(), ["a 2", "a 2 2"]);
         assert_eq!(image_copies(&images, "c").count(), 0);
+    }
+
+    /// Dynamic symbol `name`, whose art holds an instance of symbol `nested`.
+    fn holding(name: &str, nested: &str) -> Symbol {
+        use vectorcraft_doc::NodeId;
+        let instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: nested.into(), xf: craft_geom::Affine::IDENTITY });
+        Symbol { name: name.into(), art: Arc::new(Node::group(NodeId(1), vec![Arc::new(instance)])), dynamic: true }
+    }
+
+    /// The names of a loop are tried in the paste's own renames, which are as they were afterwards,
+    /// whether the document has the loop or not.
+    #[test]
+    fn trying_the_names_of_a_loop_leaves_the_renames_as_they_were() {
+        let clip = Clipboard { symbols: vec![holding("Hen", "Egg"), holding("Egg", "Hen")], ..Clipboard::default() };
+        let looped: Vec<Def<'_>> = clip.symbols.iter().map(|s| Def::Symbol(s, None)).collect();
+        let resources = clip.defs(&clip.graph_designs);
+        let (mut had, mut other) = (Document::new(100.0, 100.0), Document::new(100.0, 100.0));
+        had.symbols = clip.symbols.clone();
+        other.symbols = vec![holding("Hen", "Egg"), holding("Egg", "Nest")];
+        let earlier = BTreeMap::from([(Res::Symbol, BTreeMap::from([("Hen".to_string(), "Hen 7".to_string())]))]);
+        for (d, found) in [(&had, Some(vec!["Hen".to_string(), "Egg".to_string()])), (&other, None)] {
+            for renames in [BTreeMap::new(), earlier.clone()] {
+                let mut out = Imported { relink: Relink { renames: renames.clone(), ..Relink::default() }, ..Imported::default() };
+                assert_eq!(names_of_loop(d, &looped, &clip, &mut out, &resources, &mut HeldNames::default()), found);
+                assert_eq!(out.relink.renames, renames);
+            }
+        }
+    }
+
+    /// A pasted variant is linked to its base symbol when the symbol that replaces the nested one
+    /// comes in with the same paste, after another variant has been linked.
+    #[test]
+    fn a_pasted_variant_is_linked_when_its_replacement_symbol_comes_in_with_it() {
+        use vectorcraft_doc::{SymbolSwap, SymbolVariant};
+        let mut d = Document::new(100.0, 100.0);
+        let plain = |name: &str| Symbol { name: name.into(), art: Arc::new(Node::group(vectorcraft_doc::NodeId(1), vec![])), dynamic: false };
+        d.symbols = vec![holding("Card", "Dot"), plain("Dot"), plain("Star")];
+        let swap =
+            |symbol: &str| SymbolVariant { of: "Card".into(), swaps: vec![SymbolSwap { path: vec![0], symbol: symbol.into(), scale: [1.0, 1.0] }] };
+        let clip = Clipboard {
+            symbols: vec![holding("Card with Star", "Star"), plain("Sun"), holding("Card with Sun", "Sun")],
+            symbol_variants: BTreeMap::from([("Card with Star".to_string(), swap("Star")), ("Card with Sun".to_string(), swap("Sun"))]),
+            ..Clipboard::default()
+        };
+        let mut used = Used::default();
+        used.names.entry(Res::Symbol).or_default().extend(clip.symbols.iter().map(|s| s.name.clone()));
+        clip.import_used(&mut d, &used, &SwatchChoices::default(), true).unwrap();
+        let expected = [("Card with Star".to_string(), swap("Star")), ("Card with Sun".to_string(), swap("Sun"))];
+        assert_eq!(d.symbol_variants(), expected);
     }
 
     #[test]

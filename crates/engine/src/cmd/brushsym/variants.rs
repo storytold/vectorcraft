@@ -3,10 +3,10 @@
 //! This module makes the variants and keeps their art as the base symbol has it with the replacements
 //! in it, and every edit drops the variants nothing draws.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash as _, Hasher as _};
 
-use vectorcraft_doc::{SymbolSwap, SymbolVariant, TextKind, symbol_overrides};
+use vectorcraft_doc::{SymbolSwap, SymbolVariant, TextKind, VariantLookup, symbol_overrides};
 
 use super::symbols::{art_symbols, rename_everywhere, selected_instances};
 use super::{
@@ -56,11 +56,12 @@ pub(super) fn replace_nested(s: &mut Session, p: &Value, ids: &[NodeId], path: O
         return Err(EngineError::Other("no symbol instances selected".into()));
     }
     let d = &s.doc()?.doc;
+    let variants = VariantLookup::default();
     let mut plan: Vec<(NodeId, String, Vec<SymbolSwap>)> = Vec::with_capacity(ids.len());
     for id in ids {
         let Some(NodeKind::SymbolInstance { symbol, .. }) = d.node(*id).map(|n| &n.kind) else { continue };
-        let base = d.base_symbol(symbol);
-        let sym = d.symbols.iter().find(|x| x.name == base).ok_or_else(|| bad(cmd, format!("no symbol named `{base}`")))?;
+        let base = variants.base_symbol(d, symbol);
+        let sym = variants.symbol(d, base).ok_or_else(|| bad(cmd, format!("no symbol named `{base}`")))?;
         dynamic::refuse_static(sym, cmd)?;
         let path = match &path {
             Some(path) => path.clone(),
@@ -69,13 +70,13 @@ pub(super) fn replace_nested(s: &mut Session, p: &Value, ids: &[NodeId], path: O
         let Some(NodeKind::SymbolInstance { symbol: own, .. }) = symbol_overrides::part(&sym.art, &path).map(|n| &n.kind) else {
             return Err(bad(cmd, "the object at path is not a symbol instance in the symbol's art"));
         };
-        if d.symbols_hold([name], base) {
+        if variants.symbols_hold(d, [name], base) {
             return Err(EngineError::Other("a symbol can't hold an instance of itself".into()));
         }
-        let mut swaps = d.symbol_variant(symbol).map(|v| v.swaps).unwrap_or_default();
+        let mut swaps = variants.variant(d, symbol).map(|v| v.swaps.clone()).unwrap_or_default();
         if !swaps.iter().any(|swap| swap.path == path && swap.symbol == name) {
             swaps.retain(|swap| swap.path != path);
-            if d.base_symbol(own) != name {
+            if variants.base_symbol(d, own) != name {
                 swaps.push(d.symbol_swap(path, own, name));
             }
         }
@@ -184,29 +185,32 @@ pub(crate) fn refresh_symbol_variants(before: &Document, doc: &mut Arc<Document>
 /// when flowing area type around the replacements exceeds the limit of `wrap`.
 pub(crate) fn derive_variants(d: &mut Document, wrap: &mut WrapRefreshBudget) -> Result<()> {
     let mut plain = vec![];
+    // The symbols keep their names and places here, so one lookup serves every variant.
+    let mut variants = VariantLookup::default();
     for (name, mut v) in d.symbol_variants() {
-        let Some(base) = d.symbols.iter().find(|s| s.name == v.of) else { continue };
+        let Some(base) = variants.symbol(d, &v.of) else { continue };
         let (art, dynamic) = (base.art.clone(), base.dynamic);
         let kept = v.swaps.len();
         v.swaps.retain(|swap| {
             dynamic
                 && symbol_overrides::part(&art, &swap.path).is_some_and(|n| matches!(n.kind, NodeKind::SymbolInstance { .. }))
-                && d.symbols.iter().any(|s| s.name == swap.symbol)
-                && !d.symbols_hold([swap.symbol.as_str()], &v.of)
+                && variants.place(d, &swap.symbol).is_some()
+                && !variants.symbols_hold(d, [swap.symbol.as_str()], &v.of)
         });
         if v.swaps.len() != kept {
-            d.set_symbol_variant(&name, Some(&v));
+            variants.set(d, &name, Some(&v));
         }
         SymbolOptions::of(d, &v.of).give(d, &name);
-        let Some(own) = d.symbols.iter().find(|s| s.name == name).map(|s| s.art.clone()) else { continue };
+        let Some(place) = variants.place(d, &name) else { continue };
+        let Some(own) = d.symbols.get(place).map(|s| s.art.clone()) else { continue };
         // Type that already flows around the replacements is not laid out again.
-        let swapped = d.art_with_swaps(&art, &v.swaps);
+        let swapped = variants.art_with_swaps(d, &art, &v.swaps);
         let flows = !same_stored_wrap_inputs(&art, &swapped) && same_but_ids(&[without_wrap(&own)], &[without_wrap(&swapped)]);
         let art = if flows { own.clone() } else { refresh_changed_stored_wrap(&art, swapped, wrap)? };
         // The art keeps its objects' ids while it draws the same.
         let same = same_but_ids(std::slice::from_ref(&own), std::slice::from_ref(&art));
         let art = if same { own } else { Arc::new(d.reid_with_connectors(&art)) };
-        if let Some(own) = d.symbols.iter_mut().find(|s| s.name == name) {
+        if let Some(own) = d.symbols.get_mut(place) {
             (own.art, own.dynamic) = (art, dynamic);
         }
         if v.swaps.is_empty() {
@@ -234,7 +238,9 @@ pub(super) fn rename_variants(d: &mut Document, renamed: &str) {
         if let Some(sym) = d.symbols.iter_mut().find(|s| s.name == old) {
             sym.name.clone_from(&new);
         }
-        forget_symbol(d, &old);
+        // Another symbol of the old name goes with it.
+        d.symbols.retain(|s| s.name != old);
+        forget_settings(d, &old);
         d.set_symbol_variant(&new, Some(&v));
         names.push((old, new));
     }
@@ -265,11 +271,12 @@ pub(super) fn placed_symbols(d: &Document, also: Vec<String>) -> BTreeSet<String
     // `also` can hold every symbol, so each one's art is looked up instead of searched for.
     let mut arts: HashMap<&str, Vec<&Node>> = HashMap::new();
     d.symbols.iter().for_each(|sym| arts.entry(&sym.name).or_default().push(&sym.art));
+    let variants = VariantLookup::default();
     let mut used = BTreeSet::new();
     while let Some(name) = todo.pop() {
         if !used.contains(&name) {
             arts.get(name.as_str()).into_iter().flatten().for_each(|art| art_symbols(art, &mut todo));
-            todo.extend(d.variant_base(&name).map(str::to_string));
+            todo.extend(variants.base(d, &name).map(str::to_string));
             used.insert(name);
         }
     }
@@ -290,14 +297,17 @@ pub(crate) fn drop_unused_variants(d: &mut Document) {
     }
     let listed = d.listed_symbols().map(|s| s.name.clone()).collect();
     let used = placed_symbols(d, listed);
-    for (name, _) in variants.iter().filter(|(name, _)| !used.contains(name)) {
-        forget_symbol(d, name);
-    }
+    forget_symbols(d, &variants.into_iter().map(|(name, _)| name).filter(|name| !used.contains(name)).collect());
 }
 
-/// Delete the definition of symbol `name` with everything the document keeps under its name.
-pub(super) fn forget_symbol(d: &mut Document, name: &str) {
-    d.symbols.retain(|x| x.name != name);
+/// Delete the definitions of the symbols `names` with everything the document keeps under their names.
+pub(super) fn forget_symbols(d: &mut Document, names: &HashSet<String>) {
+    d.symbols.retain(|x| !names.contains(&x.name));
+    names.iter().for_each(|name| forget_settings(d, name));
+}
+
+/// Delete everything the document keeps under the name of symbol `name`.
+fn forget_settings(d: &mut Document, name: &str) {
     set_natural_size(d, name, None);
     d.set_symbol_registration(name, SymbolRegistration::CENTER);
     d.clear_symbol_export_type(name);
@@ -309,9 +319,10 @@ pub(super) fn forget_symbol(d: &mut Document, name: &str) {
 /// Reset Symbol Instance for instances `ids`: each shows its symbol's own nested symbols and drops
 /// its appearance changes.
 pub(super) fn reset(d: &mut Document, ids: &[NodeId]) {
+    let variants = VariantLookup::default();
     for id in ids {
         let base = match d.node(*id).map(|n| &n.kind) {
-            Some(NodeKind::SymbolInstance { symbol, .. }) => d.base_symbol(symbol).to_string(),
+            Some(NodeKind::SymbolInstance { symbol, .. }) => variants.base_symbol(d, symbol).to_string(),
             _ => continue,
         };
         show_symbol(d, *id, &base);

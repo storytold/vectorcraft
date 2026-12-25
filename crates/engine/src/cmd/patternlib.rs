@@ -348,13 +348,6 @@ pub(crate) fn existing_pattern(d: &Document, lib: &Document, name: &str) -> Opti
     found.first().map(|p| p.name.clone())
 }
 
-/// The name of the first swatch of `d` that paints with pattern `pattern` as placed in its own
-/// space, as a pattern's own swatch does.
-pub(crate) fn pattern_swatch(d: &Document, pattern: &str) -> Option<String> {
-    let paint = pattern_paint(pattern);
-    d.swatches_iter().find(|w| w.paint == paint).map(|w| w.name.clone())
-}
-
 /// A pattern of `shapes` filled with black on the tile `w` × `h` from the origin (`tile_type`:
 /// how the tiles are laid out).
 fn add(d: &mut Document, name: &str, w: f64, h: f64, tile_type: TileType, shapes: Vec<PathData>) {

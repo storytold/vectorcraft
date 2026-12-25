@@ -2094,6 +2094,39 @@ fn area_type_flows_around_a_replaced_nested_wrap_object() {
     assert_eq!((widths(&s, "Note"), widths(&s, "Note [1: Star]")), (vec![40.0], vec![20.0]));
 }
 
+/// The art of many variants is worked out again with a few reads of the document's symbols, not one
+/// for each variant.
+#[test]
+fn many_variants_are_worked_out_again_with_a_few_reads_of_the_symbols() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Symbol, SymbolSwap, SymbolVariant};
+    const N: usize = 60;
+    let instance = |symbol: &str| Arc::new(Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY }));
+    let holding = |symbol: &str| Arc::new(Node::group(NodeId(1), vec![instance(symbol)]));
+    let mut d = Document::new(100.0, 100.0);
+    let plain = |name: String| Symbol { name, art: Arc::new(Node::group(NodeId(1), vec![])), dynamic: false };
+    for i in 0..N {
+        // Its art is out of date: it holds the symbol's own nested one.
+        d.symbols.push(Symbol { name: format!("Card {i}"), art: holding("Dot"), dynamic: true });
+        d.symbols.push(plain(format!("Star {i}")));
+        let swaps = vec![SymbolSwap { path: vec![0], symbol: format!("Star {i}"), scale: [1.0, 1.0] }];
+        d.set_symbol_variant(&format!("Card {i}"), Some(&SymbolVariant { of: "Card".into(), swaps }));
+    }
+    d.symbols.push(plain("Dot".into()));
+    d.symbols.push(Symbol { name: "Card".into(), art: holding("Dot"), dynamic: true });
+    let mut d = Arc::new(d);
+    let before = vectorcraft_doc::symbols_read();
+    crate::cmd::refresh_symbol_variants(&Document::new(1.0, 1.0), &mut d, &mut crate::cmd::textwrap::WrapRefreshBudget::new()).unwrap();
+    let read = vectorcraft_doc::symbols_read() - before;
+    assert!(read <= 10 * d.symbols.len(), "{read} symbols read");
+    assert_eq!(d.symbol_variants().len(), N);
+    for i in 0..N {
+        let art = &d.symbols.iter().find(|y| y.name == format!("Card {i}")).unwrap().art;
+        let NodeKind::SymbolInstance { symbol, .. } = &art.children().unwrap()[0].kind else { panic!("an instance") };
+        assert_eq!(*symbol, format!("Star {i}"));
+    }
+}
+
 /// Pasting a cut instance after its symbol's art was put in another order keeps what the instance
 /// showed, as an instance of an ordinary symbol.
 #[test]

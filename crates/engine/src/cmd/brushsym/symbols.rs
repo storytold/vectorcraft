@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use super::dynamic::{fit_overrides, type_id, type_param};
 use super::symbolism::{Grid, Mean, Method, Sides, look, mean, method_param, natural_side, record_set_density, spacing, spray_modes, wrap_angle};
 use super::{
@@ -7,7 +9,7 @@ use super::{
     switch_or,
 };
 use crate::cmd::{edit::roots_in_paint_order, textwrap::WrapRefreshBudget};
-use vectorcraft_doc::VariantBases;
+use vectorcraft_doc::{VariantBases, VariantLookup};
 
 // ---------- symbols ----------
 
@@ -278,8 +280,8 @@ pub(in crate::cmd) fn delete_unused_symbols(d: &mut Document) -> usize {
 }
 
 /// Take the symbols `names`, and what `d` stores by their names, out of it.
-fn remove_symbols(d: &mut Document, names: &std::collections::HashSet<String>) {
-    names.iter().for_each(|name| super::variants::forget_symbol(d, name));
+fn remove_symbols(d: &mut Document, names: &HashSet<String>) {
+    super::variants::forget_symbols(d, names);
     if d.unknown.get(CURRENT_SYMBOL).and_then(Value::as_str).is_some_and(|current| names.contains(current)) {
         d.unknown.remove(CURRENT_SYMBOL);
     }
@@ -1032,16 +1034,21 @@ pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
         None => vec![name_param(p, C)?.to_string()],
     };
     let d = &s.doc()?.doc;
-    if let Some(name) = names.iter().find(|n| !d.symbols.iter().any(|x| &x.name == *n)) {
+    let variants = VariantLookup::default();
+    if let Some(name) = names.iter().find(|n| variants.place(d, n).is_none()) {
         return Err(bad(C, format!("no symbol named `{name}`")));
     }
     // A symbol goes with its variants, and a variant's name stands for its base symbol.
     let several = names.len() > 1;
+    let mut of_base: HashMap<String, Vec<String>> = HashMap::new();
+    for (name, v) in d.symbol_variants() {
+        of_base.entry(v.of).or_default().push(name);
+    }
     let mut family: Vec<String> = Vec::with_capacity(names.len());
-    for name in names.iter().flat_map(|n| d.symbol_family(d.base_symbol(n))) {
-        if !family.contains(&name) {
-            family.push(name);
-        }
+    let mut bases = HashSet::new();
+    for base in names.iter().map(|n| variants.base_symbol(d, n)).filter(|base| bases.insert(*base)) {
+        family.push(base.to_string());
+        family.extend(of_base.remove(base).unwrap_or_default());
     }
     let names = family;
     let expand = switch_or(p, "expandInstances", true, C)?;
@@ -1135,10 +1142,11 @@ pub(super) fn symbol_replace(s: &mut Session, p: &Value) -> Result<Value> {
     // Instances that already show the symbol leave the document as it is, and no undo step is added.
     crate::cmd::colorcmds::edit_if_changed(s, "Replace Symbol", |before, d| {
         let new = natural_size(d, &name);
+        let variants = VariantLookup::default();
         for id in &ids {
             let (old, other) = match d.node(*id).map(|n| &n.kind) {
                 // An instance of a variant already shows its base symbol, with its own changes.
-                Some(NodeKind::SymbolInstance { symbol, .. }) if d.variant_base(symbol) == Some(name.as_str()) => continue,
+                Some(NodeKind::SymbolInstance { symbol, .. }) if variants.base(d, symbol) == Some(name.as_str()) => continue,
                 Some(NodeKind::SymbolInstance { symbol, .. }) => (natural_size(d, symbol), *symbol != name),
                 _ => continue,
             };
@@ -1342,11 +1350,12 @@ pub(super) fn symbol_spray(s: &mut Session, p: &Value) -> Result<Value> {
             Some(g) => d.node(g).and_then(|n| n.children()).map(|c| c.iter().map(|c| c.id).collect()).unwrap_or_default(),
             None => family_instances(d, &name),
         };
+        let variants = VariantLookup::default();
         let doomed: Vec<NodeId> = scope
             .into_iter()
             .filter(|id| {
                 d.node(*id).is_some_and(|n| {
-                    matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if d.base_symbol(symbol) == name)
+                    matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if variants.base_symbol(d, symbol) == name)
                         && n.geometric_bounds().is_some_and(|b| pts.iter().any(|q| q.distance(b.center()) <= radius))
                 }) && vectorcraft_tools::in_isolation(d, st.isolation, *id)
             })
