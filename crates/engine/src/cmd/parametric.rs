@@ -147,6 +147,10 @@ pub struct Rule {
     pub reference: bool,
     #[serde(default)]
     pub offset: [f64; 2],
+    // An open value field or captured label drag must not follow a deleted
+    // dimension to an identical replacement. Older drawings have no ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dimension_id: Option<NodeId>,
     #[serde(default)]
     fixed: Vec<f64>,
     #[serde(default)]
@@ -378,7 +382,8 @@ fn command(s: &mut Session, p: &Value) -> Result<Value> {
                 let fixed = if kind == Fix { geo[0].coordinates() } else { vec![] };
                 let topology = picks.iter().map(|p| geometry::topology(doc, *p)).collect::<Result<_>>()?;
                 changed = Some(sketch.rules.len());
-                sketch.rules.push(Rule { kind, picks, expression, reference, offset, fixed, topology, turned: 0 });
+                let dimension_id = kind.dimension().then(|| doc.alloc_id());
+                sketch.rules.push(Rule { kind, picks, expression, reference, offset, dimension_id, fixed, topology, turned: 0 });
             }
             Edit::Update { index, expression, reference } => {
                 let r = sketch.rules.get_mut(index).ok_or_else(missing)?;
@@ -429,6 +434,28 @@ fn command(s: &mut Session, p: &Value) -> Result<Value> {
         sketch.save(doc)?;
         Ok(json!({"index":changed,"rules":sketch.rules.len()}))
     })
+}
+
+// A filter can return only its inputs and new art. The solve that follows
+// must not turn that into permission to reshape a linked path elsewhere.
+pub(super) fn check_filter_scope(before: &Document, doc: &Document, inputs: &[NodeId]) -> Result<()> {
+    if !Sketch::present(doc) {
+        return Ok(());
+    }
+    let Ok(sketch) = Sketch::load(doc) else { return Ok(()) };
+    let inputs: std::collections::HashSet<_> = inputs.iter().copied().collect();
+    for pick in sketch.rules.iter().filter(|r| !r.reference).flat_map(|r| &r.picks) {
+        let id = pick.node;
+        if !inputs.contains(&id)
+            && let (Some(old), Some(new)) = (before.node(id), doc.node(id))
+            && old.path_data() != new.path_data()
+            // The filter receives a compound as one input, including its contours.
+            && !before.ancestry(id).is_some_and(|path| path.iter().any(|p| inputs.contains(p)))
+        {
+            return Err(err("A parametric rule would move artwork outside the filter inputs. Include the linked paths and try again."));
+        }
+    }
+    Ok(())
 }
 
 // Every edit and interactive preview goes through the existing transaction.

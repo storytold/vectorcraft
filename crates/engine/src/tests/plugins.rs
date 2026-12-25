@@ -9309,3 +9309,33 @@ fn isolated_compound_only_refuses_a_scope_that_reaches_it() {
     assert!(result.is_err(), "an isolated compound member is also unsupported");
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
+
+#[test]
+fn a_filter_cannot_move_a_parametric_peer_outside_its_inputs() {
+    let mut s = session();
+    let a = run(&mut s, "path.create", json!({"d":"M10 10 L60 10"}))["id"].clone();
+    let b = run(&mut s, "path.create", json!({"d":"M10 70 L60 70"}))["id"].clone();
+    run(&mut s, "parametric.edit", json!({"action":"add","kind":"equal","picks":[{"node":a},{"node":b}]}));
+    run(&mut s, "select.set", json!({"ids":[a]}));
+    let longer = PathData::single(SubPath::polyline(&[Point::new(10., 10.), Point::new(100., 10.)], false));
+    let id = "test.engine.parametric.filter";
+    let output = |objects: Value| tpl::returning(&tpl::manifest(id, "filter", "{}"), &json!({"objects":objects}).to_string());
+    install_wat(&mut s, &output(json!([{"id":a,"path":longer}])));
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let result = s.execute("plugin.run", &json!({"id":id}));
+    assert_eq!(s.doc().unwrap().doc, before, "a filter must not resize an unselected path");
+    assert_eq!(s.doc().unwrap().selection, selection);
+    assert!(result.unwrap_err().to_string().contains("outside the filter"));
+
+    // The same edit is valid when both paths are supplied to the filter.
+    install_wat(&mut s, &output(json!([{"id":a,"path":longer},{"id":b}])));
+    run(&mut s, "plugin.run", json!({"id":id,"ids":[a,b]}));
+    let length = |node: &Value| {
+        let id = NodeId(node.as_u64().unwrap());
+        s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().bounds().unwrap().width()
+    };
+    assert!(length(&a) > 60. && (length(&a) - length(&b)).abs() < 1e-5);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc().unwrap().doc, before);
+}

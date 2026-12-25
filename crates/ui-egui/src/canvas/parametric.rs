@@ -39,6 +39,8 @@ use vectorcraft_engine::cmd::parametric::{self as model, Kind, Part, Pick, Sketc
 #[derive(Default)]
 pub(crate) struct SketchUi {
     uid: Option<u64>,
+    // Undo and Revert can free a dimension's ID for reuse in the same tab.
+    history: (u64, u64),
     overlays: overlays::Visibility,
     dimension: Option<dimension_tool::DimensionTool>,
     hint_status: u64,
@@ -456,9 +458,15 @@ fn start(app: &mut VectorcraftApp, kind: Kind, mut picks: Vec<Pick>, index: Opti
 }
 
 fn reset_document(app: &mut VectorcraftApp) {
-    let uid = app.session.active().map(|s| s.uid);
+    let active = app.session.active();
+    let uid = active.map(|s| s.uid);
+    let history = active.map(|s| (s.reverts, s.history_restores)).unwrap_or_default();
     if uid != app.sketch.uid {
-        app.sketch = SketchUi { uid, ..Default::default() };
+        app.sketch = SketchUi { uid, history, ..Default::default() };
+    } else if history != app.sketch.history {
+        app.sketch.history = history;
+        app.sketch.dragging = None;
+        app.sketch.editor = None;
     }
 }
 impl SketchUi {
@@ -1452,6 +1460,46 @@ mod tests {
                 assert!(app.sketch.editor.is_none() && !app.sketch.error.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn replacing_a_dimension_with_an_identical_one_drops_the_old_draft() {
+        let mut app = app();
+        let id = app.run("path.create", json!({"d":"M10 20 L110 20"})).unwrap()["id"].as_u64().unwrap();
+        let line = Pick::object(vectorcraft_doc::NodeId(id));
+        let add = json!({"action":"add","kind":Distance,"picks":[line],"expression":"100"});
+        assert!(command(&mut app, add.clone()));
+        reset_document(&mut app);
+        start(&mut app, Distance, vec![line], Some(0));
+        let mut ed = app.sketch.editor.take().unwrap();
+        ed.field = "140".into();
+        app.run("parametric.edit", json!({"action":"remove","index":0})).unwrap();
+        app.run("parametric.edit", add).unwrap();
+        let before = app.session.active().unwrap().doc.clone();
+        assert!(!ed.submit(&mut app, None));
+        assert_eq!(before, app.session.active().unwrap().doc);
+    }
+
+    #[test]
+    fn undo_and_recreate_cannot_redirect_a_captured_dimension_drag() {
+        let mut app = app();
+        let ctx = crate::testing::ui_context();
+        let id = app.run("path.create", json!({"d":"M60 85 L220 85"})).unwrap()["id"].as_u64().unwrap();
+        let line = Pick::object(vectorcraft_doc::NodeId(id));
+        let add = json!({"action":"add","kind":Distance,"picks":[line],"expression":"160"});
+        assert!(command(&mut app, add.clone()));
+        frame(&mut app, &ctx, false, vec![]);
+        let at = app.sketch.labels[0].0.center();
+        frame(&mut app, &ctx, false, vec![Event::PointerMoved(at), press(at, true, false)]);
+        assert!(app.sketch.dragging.is_some());
+        app.run("edit.undo", json!({})).unwrap();
+        app.run("parametric.edit", add).unwrap();
+        let dest = at + vec2(18., 20.);
+        frame(&mut app, &ctx, false, vec![Event::PointerMoved(dest)]);
+        frame(&mut app, &ctx, false, vec![press(dest, false, false)]);
+        let sketch = Sketch::load(&app.session.active().unwrap().doc).unwrap();
+        assert_eq!(sketch.rules[0].offset, [0., 0.]);
+        assert!(app.sketch.dragging.is_none());
     }
 
     #[test]

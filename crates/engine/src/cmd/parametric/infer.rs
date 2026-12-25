@@ -237,7 +237,8 @@ fn candidate(doc: &Document, id: NodeId, sub: usize, hint: &Value) -> Option<Rul
         return None;
     }
     let topology = picks.iter().map(|p| geometry::topology(doc, *p)).collect::<Result<Vec<_>>>().ok()?;
-    let rule = Rule { kind, picks, topology, turned: 0, expression: String::new(), reference: false, fixed: vec![], offset: [0.; 2] };
+    let rule =
+        Rule { kind, picks, topology, turned: 0, expression: String::new(), reference: false, dimension_id: None, fixed: vec![], offset: [0.; 2] };
     let mut errors = vec![];
     solve::residual(&rule, &g, 0., &mut errors).ok()?;
     errors.iter().all(|x| x.abs() < 1e-6).then_some(rule)
