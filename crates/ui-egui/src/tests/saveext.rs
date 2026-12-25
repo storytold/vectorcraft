@@ -537,14 +537,14 @@ fn the_replace_question_exports_nothing_without_the_document_that_asked() {
     }
 }
 
-/// The part of the app that asked for the file hears in English why the replace question's OK does not go on.
-#[test]
-fn the_replace_question_tells_the_requester_that_its_document_closed() {
-    use crate::file_asks::{Owner, closed};
+/// An [`on_disk`] app whose save panel answer asks whether to replace the `proof.pdf` that is there, for a requester
+/// that hears why its file is not written → (the app, the folder, what the requester heard).
+fn proof_asking(tag: &str) -> (VectorcraftApp, PathBuf, Written) {
+    use crate::file_asks::Owner;
 
-    let (mut app, picker, dir) = on_disk("told");
+    let (mut app, picker, dir) = on_disk(tag);
     std::fs::write(dir.join("proof.pdf"), b"the old proof").unwrap();
-    let told = Rc::new(RefCell::new(Vec::new()));
+    let told = Written::default();
     let t = told.clone();
     let ask = |app: &mut VectorcraftApp| {
         let reply = io::save::ask_save_path(
@@ -554,17 +554,41 @@ fn the_replace_question_tells_the_requester_that_its_document_closed() {
             ("pdf".into(), |_| false),
             |path| Ok(path.to_string_lossy().into_owned()),
             Some(move |_: &mut VectorcraftApp, error: &str| t.borrow_mut().push(error.to_string())),
-            |_, _| panic!("the closed document exports nothing"),
+            |_, _| panic!("nothing is exported"),
         );
         Ok::<_, String>(reply)
     };
     save_via(&mut app, &picker, ask, (&in_dir(&dir, "proof"), None));
     assert_eq!(replace_asked(&app).as_deref(), Some("proof.pdf"));
+    (app, dir, told)
+}
+
+/// The part of the app that asked for the file hears in English why the replace question's OK does not go on.
+#[test]
+fn the_replace_question_tells_the_requester_that_its_document_closed() {
+    let (mut app, dir, told) = proof_asking("told");
     assert!(app.session.close_document(0));
     answer_replace(&mut app, true);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(*told.borrow(), ["The document was closed while its file dialog was open"]);
-    assert_eq!(app.ui.status, closed());
+    assert_eq!(app.ui.status, crate::file_asks::closed());
+}
+
+/// When a plug-in run keeps the document that asked from being made active, the requester and the status bar give
+/// that refusal, not that the document was closed.
+#[test]
+fn the_replace_question_tells_the_requester_that_a_plugin_holds_the_documents() {
+    let (mut app, dir, told) = proof_asking("held");
+    app.run("file.new", json!({"width": 200, "height": 160})).unwrap();
+    super::plugin_runs::hold_documents(&mut app);
+    answer_replace(&mut app, true);
+    let kept = std::fs::read(dir.join("proof.pdf")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let busy = vectorcraft_engine::EngineError::PluginBusy.to_string();
+    assert_eq!(*told.borrow(), [busy.as_str()]);
+    assert_eq!(app.ui.status, busy);
+    assert_eq!(kept, b"the old proof");
+    assert_eq!(app.session.active_index(), Some(1), "the other document stays active");
 }
 
 /// Export for Office draws its picture before the save panel opens. The replace question's OK writes it also after

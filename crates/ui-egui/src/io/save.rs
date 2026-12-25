@@ -1434,9 +1434,9 @@ pub(crate) fn ask_save_path(
             if let Some(why) = source.and_then(|source| file_asks::return_to(app, source).err()) {
                 // The requester gets the English text and translates it where it draws it.
                 if let Some(on_failure) = on_failure {
-                    on_failure(app, why);
+                    on_failure(app, &why);
                 }
-                return Err(tl!(why).into());
+                return Err(tl!(&why).into());
             }
             let result = then(app, path);
             if let Err(error) = &result

@@ -350,13 +350,24 @@ fn retired(app: &VectorcraftApp, uid: u64, reverts: u64) -> Option<&'static str>
 }
 
 /// Makes drawing `uid` active again for a request made at its revert count `reverts`. The error says in English
-/// why the drawing can no longer receive the answer ([`retired`]).
-pub(crate) fn return_to(app: &mut VectorcraftApp, (uid, reverts): (u64, u64)) -> Result<(), &'static str> {
+/// why the drawing can no longer receive the answer ([`retired`]), or is that of `document.activate`.
+pub(crate) fn return_to(app: &mut VectorcraftApp, (uid, reverts): (u64, u64)) -> Result<(), String> {
     match retired(app, uid, reverts) {
-        Some(why) => Err(why),
-        None if on_document(app, uid, Some(reverts)) => Ok(()),
-        None => Err(CLOSED),
+        Some(why) => Err(why.into()),
+        None => activate(app, uid),
     }
+}
+
+/// Makes drawing `uid` active when it is open and another one is. The error is that of `document.activate`, such as
+/// the refusal of commands while a plug-in runs.
+fn activate(app: &mut VectorcraftApp, uid: u64) -> Result<(), String> {
+    let index = app.session.documents().iter().position(|d| d.uid == uid);
+    if let Some(i) = index
+        && app.session.active_index() != index
+    {
+        app.run("document.activate", json!({ "index": i }))?;
+    }
+    Ok(())
 }
 
 /// Make the original drawing active before running a continuation. The status bar explains why
@@ -369,7 +380,7 @@ fn on_document(app: &mut VectorcraftApp, uid: u64, generation: Option<u64>) -> b
 /// drawing is closed, or was reverted since, the status bar shows `closed` or `reverted` and the
 /// answer is false.
 pub(crate) fn back_to(app: &mut VectorcraftApp, uid: u64, generation: Option<u64>, closed: &str, reverted: &str) -> bool {
-    let Some((i, state)) = app.session.documents().iter().enumerate().find(|(_, d)| d.uid == uid) else {
+    let Some(state) = app.session.documents().iter().find(|d| d.uid == uid) else {
         app.status(closed);
         return false;
     };
@@ -377,9 +388,7 @@ pub(crate) fn back_to(app: &mut VectorcraftApp, uid: u64, generation: Option<u64
         app.status(reverted);
         return false;
     }
-    if app.session.active_index() != Some(i)
-        && let Err(e) = app.run("document.activate", json!({ "index": i }))
-    {
+    if let Err(e) = activate(app, uid) {
         app.status(e);
         return false;
     }
