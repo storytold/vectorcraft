@@ -521,11 +521,12 @@ fn paints_as(piece: &Node, items: &[AppearanceItem]) -> bool {
     !items.is_empty() && piece.path_data().is_some() && painted.len() == items.len() && painted.iter().zip(items).all(|(a, b)| same(a, b))
 }
 
-/// Give `to`, the group of the flat pieces of `from`, the effects of `from`
-/// ([`Node::effects_on_pieces`]). With a 3D effect only on a fill or stroke of `from`, each piece
+/// Give `to`, the group of the flat pieces of `from`, the effects of `from`: all of them with a
+/// visible 3D effect on `from` itself, otherwise the ones that go on its art. A Pathfinder effect
+/// never combines the flat pieces. With a 3D effect only on a fill or stroke of `from`, each piece
 /// that carries it builds faces of its own, and the visible Pathfinder effects of `from` go on
 /// those pieces and combine the faces of each.
-fn dress_pieces(from: &Node, to: &mut Node) {
+pub fn dress_pieces(from: &Node, to: &mut Node) {
     to.take_effects_on_pieces(from);
     if from.runs_pathfinder() && to.appearance.effects.len() < from.appearance.effects.len() {
         let combining: Vec<crate::Effect> = from.appearance.effects.iter().filter(|e| !e.goes_on_art()).cloned().collect();

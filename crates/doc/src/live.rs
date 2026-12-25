@@ -65,7 +65,7 @@ pub use envelope::{
 };
 pub use expand::{
     DepthOutliner, Hooks, MAX_GENERATED, MAX_HOOK_DEPTH, Outliner, PatternTiles, affine_near, charge_generated, charging_unreserved, counts_work,
-    expand_deep, expand_deep_hooks, expand_deep_mounted_hooks, expand_live, expand_live_hooks, expand_live_with, expanded_group,
+    dress_pieces, expand_deep, expand_deep_hooks, expand_deep_mounted_hooks, expand_live, expand_live_hooks, expand_live_with, expanded_group,
     expanded_group_bounded, expanded_group_charged, expanded_group_hooks, expanded_group_with_children, expanded_repeat_group_charged,
     expanded_repeat_group_drawing, forget_generation_refusals, generation_left, generation_refusals, has_work_room, is_drawn_live, is_live,
     mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image, move_warp_piece, note_generation_refusal, reserve_copy_work,

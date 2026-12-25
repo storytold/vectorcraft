@@ -2012,7 +2012,10 @@ fn prepare_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem)
         carry.hide_skipped(&mut m.appearance.effects);
     }
     m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
-    m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
+    // Those of one object's flat pieces stay for the faces that its 3D effect builds from the art.
+    if !m.awaits_faces() {
+        m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
+    }
     Some(PreparedContainer { m, guides, paint, carry, before_effects })
 }
 

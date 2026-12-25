@@ -7611,18 +7611,14 @@ fn transform_items(art: &mut Node, doc: Option<&Document>) {
 }
 
 /// Path or compound path `n` as [`transform_items`] makes it into a group; `None` when it stays one
-/// object. A Pathfinder effect of `n` does not combine the pieces ([`Node::take_effects_on_pieces`]).
+/// object.
 pub(crate) fn item_pieces(doc: Option<&Document>, n: &Node) -> Option<Node> {
     if !n.appearance.items.iter().any(item_makes_piece) {
         return None;
     }
     let mut art = n.clone();
     transform_items(&mut art, doc);
-    if !matches!(art.kind, NodeKind::Group { .. }) {
-        return None;
-    }
-    art.take_effects_on_pieces(n);
-    Some(art)
+    matches!(art.kind, NodeKind::Group { .. }).then_some(art)
 }
 
 /// Is `e` an effect that makes a fill's or stroke's piece of a path an object of its own: a
@@ -7649,8 +7645,9 @@ fn item_makes_piece(item: &AppearanceItem) -> bool {
 }
 
 /// `leaf`, a path or compound path with a fill or stroke whose own Transform effect has Transform
-/// Patterns or Scale Strokes & Effects on, as a group with its id, name, transparency and object
-/// effects. In paint order, each such fill or stroke is a path of its own: the leaf's geometry after
+/// Patterns or Scale Strokes & Effects on, as a group with its id, name, transparency and the object
+/// effects that go on its pieces ([`vectorcraft_doc::live::dress_pieces`]): a Pathfinder effect does
+/// not combine them. In paint order, each such fill or stroke is a path of its own: the leaf's geometry after
 /// the geometry effects of that fill or stroke before its first such Transform effect, transformed
 /// as [`transform_leaf`] transforms an object with that effect's map, copies and options, so the
 /// stroke's weight and dashes, the distances of the effects before the Transform effect and its
@@ -7902,6 +7899,7 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
     leaf.appearance.contents_index = None;
     leaf.knockout = vectorcraft_doc::Knockout::Off;
     leaf.kind = NodeKind::Group { children: pieces, clip: false };
+    vectorcraft_doc::live::dress_pieces(&original, leaf);
 }
 
 /// Apply the visible geometry effects left on the fills or strokes of each path under `p` (a

@@ -1011,6 +1011,47 @@ mod tests {
         assert_drawn_alike(&drawn("United"), &drawn("Plain"), "with a Pathfinder effect of the path");
     }
 
+    /// The pieces of [`envelopes_keep_the_fills_of_a_path_apart_that_its_pathfinder_effect_leaves_alone`]
+    /// stay apart in flat art drawn on a plane for a 3D effect, and the Pathfinder effect of a path
+    /// with a 3D effect stays to combine the faces: on the group for one on the path, also after the
+    /// path's geometry effect ran, and on the piece with it for one on a fill.
+    #[test]
+    fn the_pieces_of_a_path_on_a_plane_keep_its_pathfinder_effect_for_faces_only() {
+        let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        let extrude = || effect("threeD.extrude", serde_json::json!({"depth": 10}));
+        let mut look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let still = look.items[0].clone();
+        look.items[0].effects_mut().push(effect("distort.transform", serde_json::json!({"moveH": 10, "strokes": true})));
+        look.items.push(still);
+        look.effects.push(effect("pathfinder.add", serde_json::json!({})));
+        let united = square(31, look);
+        let combines = |n: &Node| n.appearance.effects.iter().any(|e| crate::is_pathfinder(&e.id));
+
+        let mut flat = Node::group(NodeId(30), vec![Arc::new(united.clone())]);
+        assert!(crate::reshape::draw_instance_on_plane(None, &mut flat, PLANE, &crate::reshape::SymbolNodes::default()));
+        assert!(boxes(&flat).len() > 1, "the fills are objects of their own");
+        flat.walk(&mut |n| assert!(!crate::group::has_pathfinder(n), "{n:?}"));
+
+        let mut raised = united.clone();
+        let offset = effect("path.offsetPath", serde_json::json!({"offset": 1}));
+        raised.appearance.effects.splice(0..0, [offset, extrude()]);
+        let pieces = crate::reshape::item_pieces(None, &raised).unwrap();
+        let reshaped = crate::group::evaluate_container(None, &pieces).unwrap();
+        assert!(!crate::has_geometry(&reshaped.appearance.effects), "the geometry effect ran");
+        assert!(reshaped.awaits_faces() && combines(&reshaped), "{reshaped:?}");
+
+        let mut face = united;
+        face.appearance.items[1].effects_mut().push(extrude());
+        let pieces = crate::reshape::item_pieces(None, &face).unwrap();
+        assert!(!combines(&pieces), "the flat pieces stay apart");
+        let mut solids = 0;
+        pieces.walk(&mut |n| {
+            assert_eq!(combines(n), crate::has_solid(n), "{n:?}");
+            solids += usize::from(crate::has_solid(n));
+        });
+        assert_eq!(solids, 1);
+    }
+
     /// The geometry effect of a painted clipping path in the symbol of an instance in perspective
     /// reshapes its region and its stroke alike, both after the plane draws the path.
     #[test]
