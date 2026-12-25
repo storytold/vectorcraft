@@ -85,6 +85,41 @@ fn a_property_without_a_value_counts_as_not_set() {
     assert_eq!(empty, ("lime", vec![]));
 }
 
+/// A color import can't read is passed over when the declaration is read, and a `var()` can only give
+/// one after that: then the property counts as not set.
+#[test]
+fn a_variable_and_a_color_that_cannot_be_read_agree_on_what_is_left() {
+    let inside = |rect: &str| drawn("", &format!(r#"<g fill="lime">{RECT} {rect}/></g>"#));
+    assert_eq!(inside(r#"style="fill:var(--c, red);fill:lab(1 2 3)""#), ("red", vec![]));
+    assert_eq!(inside(r#"style="--c:lab(1 2 3);fill:var(--c);fill:red""#), ("red", vec![]));
+    let named = vec!["colors that can't be read were left out: lab(1 2 3)".to_string()];
+    for rect in [r#"style="--c:lab(1 2 3);fill:red;fill:var(--c)""#, r#"style="--c:lab(1 2 3)" fill="var(--c)""#, r#"fill="var(--no, lab(1 2 3))""#] {
+        assert_eq!(inside(rect), ("lime", named.clone()), "{rect}");
+    }
+    // The colors import reads and usvg doesn't.
+    assert_eq!(inside(r#"style="--c:rgba(255,0,0,50%);fill:var(--c)""#), ("half red", vec![]));
+    let gradient = r#"<linearGradient id="g"><stop stop-color="red"/></linearGradient>"#;
+    assert_eq!(drawn("", &format!(r#"{gradient}{RECT} style="--g:URL(#g);fill:var(--g)"/>"#)), ("red", vec![]));
+    // An attribute that isn't set doesn't bring the parent's importance over the `style`.
+    let important = format!(r#"<g style="fill:lime!important">{RECT} fill="var(--no)" style="fill:red"/></g>"#);
+    assert_eq!(drawn("", &important), ("red", vec![]));
+}
+
+/// The `color` such an element has without one is the initial one, not another of its own.
+#[test]
+fn a_color_without_a_value_is_black_where_no_element_above_has_one() {
+    let named = vec!["colors that can't be read were left out: lab(1 2 3)".to_string()];
+    let missing = vec!["CSS variables without a usable value were left out: --no".to_string()];
+    for (color, warnings) in [("--c:lab(1 2 3);color:var(--c)", named), ("color:var(--no)", missing), ("--c:currentcolor;color:var(--c)", vec![])] {
+        let body = format!(r#"{RECT} color="red" fill="currentColor" style="{color}"/>"#);
+        assert_eq!(drawn("", &body), ("black", warnings.clone()), "{color}");
+        assert_eq!(drawn("", &format!(r#"<g color="lime">{body}</g>"#)), ("lime", warnings.clone()), "{color}");
+        let root = svg("", &format!(r#"{RECT} fill="currentColor"/>"#)).replacen("<svg ", &format!(r#"<svg color="red" style="{color}" "#), 1);
+        let (doc, _) = import_with_report(&root).unwrap();
+        assert_eq!(render_artboard(&doc).pixel(20, 20)[..3], [0, 0, 0], "{color} on the root");
+    }
+}
+
 /// A property in a cycle has no value. One that refers to it, or lies between two cycles, does.
 #[test]
 fn only_the_variables_of_a_cycle_have_no_value() {
@@ -152,6 +187,8 @@ fn type_svg_images_and_filters_have_the_variables_too() {
     };
     assert_eq!(image(r#"fill="var(--c)""#), ("red", vec![]));
     assert_eq!(image(r#"fill="var(--no)""#).1.len(), 1, "named from inside an image");
+    let named = vec!["colors that can't be read were left out: lab(1 2 3)".to_string()];
+    assert_eq!(image(r#"style="--c:lab(1 2 3);fill:red;fill:var(--c)""#), ("black", named));
 
     let filter = svg(":root{--c:red}", r#"<filter id="f"><feFlood flood-color="var(--c)"/></filter>"#);
     let (filters, _) = svg_filters(&filter, 10, |_| false).unwrap();
