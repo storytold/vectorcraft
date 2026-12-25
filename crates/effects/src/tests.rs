@@ -1879,6 +1879,27 @@ fn zigzag_and_roughen_keep_real_points_on_very_far_segments() {
     }
 }
 
+/// A short line far out has a normal and its ridges are spaced along it, so smooth ridges keep their
+/// handles.
+#[test]
+fn zigzag_keeps_the_normals_and_handles_of_a_short_line_far_out() {
+    use craft_geom::{Anchor, CubicBez, Vec2};
+    for x in [2.0f64.powi(512), 1e200, 1.5e308] {
+        let (a, b) = (Point::new(x, 0.0), Point::new(x, 100.0));
+        for t in [0.0, 0.5, 1.0] {
+            let n = crate::util::normal_at(&CubicBez::new(a, a, b, b), t);
+            assert!((n - Vec2::new(1.0, 0.0)).hypot() < 1e-12, "{x:e} at {t}: {n:?}");
+        }
+        let path = PathData::single(SubPath::new(vec![Anchor::corner(a), Anchor::corner(b)], false));
+        let out = crate::distort::zig_zag(&path, Rect::new(x, 0.0, x, 100.0), &json!({"ridges": 1, "size": 10, "points": "smooth"}), 100);
+        let anchors = &out.subpaths[0].anchors;
+        let ys: Vec<f64> = anchors.iter().map(|q| q.p.y).collect();
+        assert!(matches!(ys[..], [y0, y1, y2] if y0 == 0.0 && close(y1, 50.0, 1e-3) && y2 == 100.0), "{x:e}: {ys:?}");
+        // A third of the 50 pt to the next ridge.
+        assert!(close(anchors[1].h_out.y - ys[1], 50.0 / 3.0, 1e-3), "{x:e}: {:?}", anchors[1]);
+    }
+}
+
 #[test]
 fn offset_path_grows_and_shrinks() {
     let grow = run("path.offsetPath", json!({"offset": 10, "joins": "miter"}), &square()).bounds().unwrap();

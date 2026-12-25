@@ -1,8 +1,8 @@
 //! Parameter parsing, deterministic noise and path-mapping helpers.
 
-use craft_geom::{Affine, Anchor, CubicBez, ParamCurve, PathData, PathSeg, Point, Rect, SubPath, Vec2};
+use craft_geom::{Anchor, CubicBez, ParamCurve, PathData, Point, Rect, SubPath, Vec2};
 use serde_json::Value;
-use vectorcraft_doc::segment_length::{segment_scale, working_scale};
+use vectorcraft_doc::segment_length::{full_size, near_copy, working_scale};
 
 /// Number param (also accepts numeric strings such as `"10 pt"`); non-finite → default.
 pub fn num(p: &Value, key: &str, default: f64) -> f64 {
@@ -138,15 +138,20 @@ fn turn_tangent(prev: Point, p: Point, next: Point) -> Vec2 {
 
 /// Unit normal (left of travel direction in y-down coordinates) of cubic `c` at `t`.
 pub fn normal_at(c: &CubicBez, t: f64) -> Vec2 {
-    let scale = segment_scale(&PathSeg::Cubic(*c));
-    let c = if scale == 1.0 { *c } else { Affine::scale(scale) * *c };
+    let (map, scale) = near_copy([c.p0, c.p1, c.p2, c.p3]);
+    let c = map * *c;
     let eps = 1e-4;
     let a = c.eval((t - eps).max(0.0));
     let b = c.eval((t + eps).min(1.0));
-    let mut d = b - a;
+    // The tolerances are distances on the curve itself, not on its copy.
+    let mut d = full_size(b - a, scale);
     if d.hypot() < 1e-12 {
-        d = c.p3 - c.p0;
+        d = full_size(c.p3 - c.p0, scale);
     }
+    if d.hypot() < 1e-12 {
+        return Vec2::ZERO;
+    }
+    let d = d * working_scale(d.x.abs().max(d.y.abs()));
     let len = d.hypot();
-    if len < 1e-12 { Vec2::ZERO } else { Vec2::new(d.y / len, -d.x / len) }
+    Vec2::new(d.y / len, -d.x / len)
 }

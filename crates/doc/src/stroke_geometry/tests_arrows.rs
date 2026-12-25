@@ -199,6 +199,25 @@ fn a_curve_near_the_largest_number_is_trimmed_at_real_points() {
     }
 }
 
+/// An arrowhead points along a 100 pt handle, however long the rest of the curve is.
+#[test]
+fn an_arrowhead_follows_a_short_handle_of_a_very_long_curve() {
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+    (st.arrow_align, st.cap) = (ArrowAlign::Extend, LineCap::Butt);
+    let points = [(0.0, 0.0), (0.0, 100.0), (1e200, 1e200), (1e200, 1e200)];
+    for at_start in [true, false] {
+        let kind = Some(Arrowhead::Triangle);
+        (st.start_arrow, st.end_arrow) = if at_start { (kind, None) } else { (None, kind) };
+        let [a, b, c, d] = if at_start { points } else { [points[3], points[2], points[1], points[0]] };
+        let mut curve = BezPath::new();
+        curve.move_to(a);
+        curve.curve_to(b, c, d);
+        let p = stroke_pieces(&curve, &st);
+        // A solid head 4 pt long, straight up from the end at the origin.
+        assert!(p.heads[0].tip.distance(Point::new(0.0, -4.0)) < 1e-9, "at start {at_start}: {:?}", p.heads[0].tip);
+    }
+}
+
 #[test]
 fn half_arrows_barb_on_their_own_side() {
     // Pointing along +x on a y-down page, left is −y.

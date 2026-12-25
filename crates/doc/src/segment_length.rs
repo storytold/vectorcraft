@@ -11,7 +11,7 @@ use std::ops::Range;
 
 use craft_geom::bez::{CORNER_COS, tangent, unit};
 use craft_geom::path::measured_arclen;
-use kurbo::{Affine, ParamCurve, ParamCurveArclen, PathSeg, Point, Vec2};
+use kurbo::{Affine, ParamCurve, ParamCurveArclen, ParamCurveDeriv, PathSeg, Point, Vec2};
 
 /// The largest x or y, in size, of a segment's control points for which the segment is measured as
 /// it is. Document coordinates are far inside it, and [`measured_arclen`] measures this far.
@@ -24,15 +24,18 @@ const FINEST: f64 = 1e-14;
 /// square of a few times this is still a number.
 const SQUARE_LIMIT: f64 = 1e150;
 
-/// The largest x or y, in size, of `seg`'s control points; infinity when one is not finite.
-fn farthest(seg: &PathSeg) -> f64 {
+/// The control points of `seg`, the last one repeated for a line or a quadratic segment.
+fn control_points(seg: &PathSeg) -> [Point; 4] {
     match seg {
         PathSeg::Line(l) => [l.p0, l.p1, l.p1, l.p1],
         PathSeg::Quad(q) => [q.p0, q.p1, q.p2, q.p2],
         PathSeg::Cubic(c) => [c.p0, c.p1, c.p2, c.p3],
     }
-    .iter()
-    .fold(0.0, |far: f64, p| if p.is_finite() { far.max(p.x.abs()).max(p.y.abs()) } else { f64::INFINITY })
+}
+
+/// The largest x or y, in size, of `points`; infinity when one is not finite.
+fn farthest(points: [Point; 4]) -> f64 {
+    points.iter().fold(0.0, |far: f64, p| if p.is_finite() { far.max(p.x.abs()).max(p.y.abs()) } else { f64::INFINITY })
 }
 
 /// The power of two that brings `far` below [`MEASURE_LIMIT`]. It scales a coordinate and a length
@@ -49,8 +52,36 @@ pub fn working_scale(far: f64) -> f64 {
 }
 
 /// [`working_scale`] for `seg`.
-pub fn segment_scale(seg: &PathSeg) -> f64 {
-    working_scale(farthest(seg))
+fn segment_scale(seg: &PathSeg) -> f64 {
+    working_scale(farthest(control_points(seg)))
+}
+
+/// The map from `points` to a copy of them near the origin, and the copy's scale, when a coordinate
+/// is past `limit`; otherwise no change and 1. The copy starts at the origin and is scaled down only
+/// as far as the distances between the points need, so a short segment far out keeps its size.
+fn near_map(points: [Point; 4], limit: f64) -> (Affine, f64) {
+    let far = farthest(points);
+    if far <= limit || !far.is_finite() {
+        return (Affine::IDENTITY, 1.0);
+    }
+    let scale = scale_down(far);
+    let [start, ..] = points;
+    let reach = farthest(points.map(|p| Point::new(p.x * scale - start.x * scale, p.y * scale - start.y * scale)));
+    let scale = if reach / scale <= limit { 1.0 } else { scale * scale_down(reach) };
+    (Affine::new([scale, 0.0, 0.0, scale, -scale * start.x, -scale * start.y]), scale)
+}
+
+/// The map from `points` to a copy whose distances can be squared, and the copy's scale. Read a
+/// distance on the copy with [`full_size`] before comparing it with one in points.
+pub fn near_copy(points: [Point; 4]) -> (Affine, f64) {
+    near_map(points, SQUARE_LIMIT)
+}
+
+/// `v`, worked out on a copy at `scale`, at the size of the original, or as it is where that passes
+/// the largest number.
+pub fn full_size(v: Vec2, scale: f64) -> Vec2 {
+    let full = v * (1.0 / scale);
+    if full.is_finite() { full } else { v }
 }
 
 /// The point at parameter `t` of `seg`, also where kurbo's sums pass the largest number.
@@ -65,10 +96,21 @@ pub fn segment_part(seg: &PathSeg, range: Range<f64>) -> PathSeg {
     if scale == 1.0 { seg.subsegment(range) } else { Affine::scale(1.0 / scale) * (Affine::scale(scale) * *seg).subsegment(range) }
 }
 
-/// The unit direction of `seg` at parameter `t`, also where squares pass the largest number.
+/// The unit direction of `seg` at parameter `t`, also where squares pass the largest number. It is
+/// [`tangent`], which takes a derivative or handle of 1e-9 or less for none. On a scaled copy those
+/// are compared at the size of `seg`, so a short handle on a very long curve still counts.
 pub fn segment_tangent(seg: &PathSeg, t: f64) -> Vec2 {
     let scale = segment_scale(seg);
-    if scale == 1.0 { tangent(seg, t) } else { tangent(&(Affine::scale(scale) * *seg), t) }
+    if scale == 1.0 {
+        return tangent(seg, t);
+    }
+    let candidates = match Affine::scale(scale) * *seg {
+        PathSeg::Line(l) => [l.p1 - l.p0; 3],
+        PathSeg::Quad(q) => [q.deriv().eval(t).to_vec2(), q.p2 - q.p0, q.p2 - q.p0],
+        PathSeg::Cubic(c) if t < 0.5 => [c.deriv().eval(t).to_vec2(), c.p2 - c.p0, c.p3 - c.p0],
+        PathSeg::Cubic(c) => [c.deriv().eval(t).to_vec2(), c.p3 - c.p1, c.p3 - c.p0],
+    };
+    direction(candidates.map(|v| full_size(v, scale)).into_iter().find(|v| v.hypot() > 1e-9).unwrap_or_default())
 }
 
 /// Do segments `a` and `b` (`b` following `a`) meet at a corner? [`craft_geom::bez::kink`] for
@@ -82,20 +124,17 @@ pub fn direction(v: Vec2) -> Vec2 {
     unit(v * working_scale(v.x.abs().max(v.y.abs())))
 }
 
-/// `seg`, or a copy scaled down when a coordinate is past [`MEASURE_LIMIT`], and the copy's scale.
-/// `None` for a segment with a coordinate that is not finite.
+/// `seg`, or a copy near the origin when a coordinate is past [`MEASURE_LIMIT`], and the copy's
+/// scale. `None` for a segment with a coordinate that is not finite.
 fn within_limit(seg: &PathSeg) -> Option<(PathSeg, f64)> {
-    let far = farthest(seg);
-    if far <= MEASURE_LIMIT {
-        return Some((*seg, 1.0));
-    }
-    let scale = scale_down(far);
-    far.is_finite().then(|| (Affine::scale(scale) * *seg, scale))
+    let points = control_points(seg);
+    let (map, scale) = near_map(points, MEASURE_LIMIT);
+    farthest(points).is_finite().then(|| (map * *seg, scale))
 }
 
-/// The length of `seg` to `accuracy`, or on a segment with a coordinate past 1e9 to about 4e-14 of
-/// that coordinate where that is coarser. A length past the largest number is that number. A
-/// segment with a coordinate that is not finite has length 0.
+/// The length of `seg` to `accuracy`, or on a segment that reaches more than 1e9 pt from its start
+/// to about 4e-14 of that distance where that is coarser. A length past the largest number is that
+/// number. A segment with a coordinate that is not finite has length 0.
 pub fn segment_length(seg: &PathSeg, accuracy: f64) -> f64 {
     match within_limit(seg) {
         Some((seg, 1.0)) => measured_arclen(&seg, accuracy),
@@ -222,6 +261,44 @@ mod tests {
             assert!(segment_kink(&first, &line((0.5, 0.0), (0.5, 1.5))), "{scale:e}: a right angle");
             let d = direction(Vec2::new(3.0 / 5.0, 4.0 / 5.0) * scale);
             assert!((d - Vec2::new(0.6, 0.8)).hypot() < 1e-12, "{scale:e}: {d:?}");
+        }
+    }
+
+    /// A segment 100 pt long is measured and points the same way wherever it is.
+    #[test]
+    fn a_short_segment_far_out_keeps_its_length_and_direction() {
+        for x in [0.0, 1e10, 1e151, 1e200, 1.5e308] {
+            let line = |a: f64, b: f64| PathSeg::Line(Line::new((x, a), (x, b)));
+            let quad = PathSeg::Quad(QuadBez::new((x, 0.0), (x, 50.0), (x, 100.0)));
+            let retracted = PathSeg::Cubic(CubicBez::new((x, 0.0), (x, 0.0), (x, 100.0), (x, 100.0)));
+            for seg in [line(0.0, 100.0), quad, retracted] {
+                let len = segment_length(&seg, 1e-6);
+                assert!((len - 100.0).abs() < 1e-5, "{seg:?}: {len}");
+                let middle = segment_param(&seg, len, len / 2.0, 1e-6);
+                assert!((middle - 0.5).abs() < 1e-6, "{seg:?}: {middle}");
+                for t in [0.0, 0.5, 1.0] {
+                    let d = segment_tangent(&seg, t);
+                    assert!((d - Vec2::new(0.0, 1.0)).hypot() < 1e-12, "{seg:?} at {t}: {d:?}");
+                }
+            }
+            assert!(!segment_kink(&line(0.0, 10.0), &line(10.0, 15.0)), "{x:e}: straight on");
+            assert!(segment_kink(&line(0.0, 10.0), &line(10.0, -5.0)), "{x:e}: turned back");
+        }
+    }
+
+    /// The handle at the end of a curve gives its direction there, however far the curve goes. One
+    /// too short to have a direction is passed over for the next control point, as on any curve.
+    #[test]
+    fn a_short_handle_on_a_far_curve_gives_its_direction() {
+        for far in [1e6, 1e200, 1.5e308] {
+            let curve = |handle: f64| CubicBez::new((0.0, 0.0), (0.0, handle), (far, far), (far, far));
+            for (handle, want) in [(100.0, Vec2::new(0.0, 1.0)), (1e-10, Vec2::new(0.5f64.sqrt(), 0.5f64.sqrt()))] {
+                let c = curve(handle);
+                let back = CubicBez::new(c.p3, c.p2, c.p1, c.p0);
+                let (start, end) = (segment_tangent(&PathSeg::Cubic(c), 0.0), segment_tangent(&PathSeg::Cubic(back), 1.0));
+                assert!((start - want).hypot() < 1e-9, "{far:e}, {handle}: {start:?}");
+                assert!((end + want).hypot() < 1e-9, "{far:e}, {handle}: {end:?}");
+            }
         }
     }
 

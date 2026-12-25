@@ -422,6 +422,21 @@ fn a_curve_near_the_largest_number_is_dashed_at_real_points() {
     assert!(matches!(dots[..], [dot] if near(dot.at.x / 1e307, 0.0, 1e-9) && near(dot.dir.x, 1.0, 1e-9)), "{dots:?}");
 }
 
+/// The dots on short lines far out point along them, down the first and back up the second.
+#[test]
+fn dots_on_short_lines_far_out_follow_them() {
+    let mut path = BezPath::new();
+    path.move_to((1e200, 0.0));
+    path.line_to((1e200, 10.0));
+    path.line_to((1e200, -5.0));
+    let dots = dash(&path, &dashed(&[0.0, 3.0], 0.0)).unwrap().dots;
+    let want = [(0.0, 1.0), (3.0, 1.0), (6.0, 1.0), (9.0, 1.0), (8.0, -1.0), (5.0, -1.0), (2.0, -1.0), (-1.0, -1.0), (-4.0, -1.0)];
+    assert_eq!(dots.len(), want.len(), "{dots:?}");
+    for (dot, (y, dir)) in dots.iter().zip(want) {
+        assert!(near(dot.at.y, y, 1e-9) && near(dot.dir.x, 0.0, 1e-9) && near(dot.dir.y, dir, 1e-9), "{dot:?}, not at {y}");
+    }
+}
+
 /// The dashes of `d` as (start x, end x), for dashes along the x axis.
 fn spans_x(d: &Dashed) -> Vec<(f64, f64)> {
     let mut out = vec![];
