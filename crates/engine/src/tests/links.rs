@@ -3325,6 +3325,254 @@ fn confined_svg_output_checks_the_images_of_placed_documents() {
     }
 }
 
+/// Save at `src` a file whose line is drawn with a scatter brush of the linked image at `photo`,
+/// which the brush art holds itself or, with `symbol`, through a symbol. Without `used` the file
+/// keeps the brush and its line has a plain stroke.
+fn photo_brush_source(src: &str, photo: &str, symbol: bool, used: bool) {
+    use std::sync::Arc;
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node, Symbol};
+
+    let mut inner = session();
+    let a = place(&mut inner, photo);
+    let d = Arc::make_mut(&mut inner.doc_mut().unwrap().doc);
+    let mut art = d.remove(a).unwrap();
+    if symbol {
+        d.symbols.push(Symbol { name: "Photo".into(), art, dynamic: false });
+        art = Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Photo".into(), xf: Default::default() }));
+    }
+    let scatter = Scatter { art: Node::clone(&art), ..Default::default() };
+    vectorcraft_brush::store(d, &[Brush { name: "Photos".into(), kind: BrushKind::Scatter(scatter) }]);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = used.then(|| "Photos".into());
+    let line = Node::path(d.alloc_id(), craft_geom::shapes::line((100.0, 150.0).into(), (300.0, 150.0).into()), look);
+    d.insert(Some(d.layers[0].id), 0, line).unwrap();
+    save(&mut inner, src);
+}
+
+/// A confined caller's SVG of a placed document whose stroke is drawn with a brush of its own file:
+/// the art of that brush is checked with the rest of the art the file writes, whether the placed
+/// document has effects or another object is written as an image of its effects. An image outside the
+/// read roots in that art refuses the file. One inside them, or in a brush no stroke uses, does not.
+#[test]
+fn confined_svg_output_checks_the_images_of_placed_documents_brushes() {
+    use crate::file_access::{AutomationRoots, confine};
+
+    let away = Folder::new("svg-placed-brush-away");
+    let home = Folder::new("svg-placed-brush-home");
+    let roots = AutomationRoots::new(&[home.0.as_path()], &[home.0.as_path()]).unwrap();
+    let (outside, inside) = (away.file("photo.png"), home.file("photo.png"));
+    for photo in [&outside, &inside] {
+        write(photo, &png(60, 30, RED));
+    }
+    let src = home.file("src.vectorcraft");
+    let cases = [(&outside, false, true), (&outside, true, true), (&outside, false, false), (&inside, false, true), (&inside, true, true)];
+    for (photo, symbol, used) in cases {
+        photo_brush_source(&src, photo, symbol, used);
+        for (reshaped, imaged) in [(false, false), (true, false), (false, true)] {
+            let case = format!("outside {}, symbol {symbol}, used {used}, reshaped {reshaped}, imaged {imaged}", *photo == outside);
+            let mut s = session();
+            let id = place(&mut s, &src);
+            if reshaped {
+                let p = json!({"ids": [id.0], "item": null, "effect": "distort.transform", "params": {"moveH": 10}});
+                s.execute("effect.apply", &p).unwrap();
+            }
+            if imaged {
+                let r = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+                s.execute("effect.apply", &json!({"ids": [r["id"]], "item": null, "effect": "rasterize", "params": {}})).unwrap();
+            }
+            for format in ["svg", "svgz"] {
+                let p = json!({"format": format, "images": "link"});
+                let names = svg_text(&s.execute("document.serialize", &p).unwrap()).contains("photo.png");
+                assert_eq!(names, used, "{case}, {format}: the file names the image of a brush its strokes use");
+                let r = confine(roots.as_ref(), || s.execute("document.serialize", &p));
+                if names && *photo == outside {
+                    let e = r.expect_err(&case).to_string();
+                    assert!(e.contains("a linked image file is outside the read roots") && !e.contains("photo.png"), "{case}, {format}: {e}");
+                } else {
+                    assert!(r.is_ok(), "{case}, {format}: {:?}", r.err());
+                }
+            }
+        }
+    }
+}
+
+/// A confined caller's SVG of a placed document inside an envelope or in the art of the document's
+/// own brush: an image outside the read roots in the art of its file refuses the SVG.
+#[test]
+fn confined_svg_output_checks_placed_documents_in_live_objects_and_brushes() {
+    use crate::file_access::{AutomationRoots, confine};
+    use std::sync::Arc;
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node};
+
+    let away = Folder::new("svg-placed-inside-away");
+    let home = Folder::new("svg-placed-inside-home");
+    let roots = AutomationRoots::new(&[home.0.as_path()], &[home.0.as_path()]).unwrap();
+    for (photo, outside) in [(away.file("photo.png"), true), (home.file("photo.png"), false)] {
+        write(&photo, &png(60, 30, RED));
+        let src = home.file("src.vectorcraft");
+        let mut inner = session();
+        place(&mut inner, &photo);
+        save(&mut inner, &src);
+        for holder in ["envelope", "brush"] {
+            let mut s = session();
+            let id = place(&mut s, &src);
+            if holder == "envelope" {
+                s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+                s.execute("object.envelope.makeWithWarp", &json!({"style": "arch", "bend": 0})).unwrap();
+            } else {
+                let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+                let scatter = Scatter { art: Node::clone(&d.remove(id).unwrap()), ..Default::default() };
+                vectorcraft_brush::store(d, &[Brush { name: "Cards".into(), kind: BrushKind::Scatter(scatter) }]);
+                let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+                look.stroke_mut().unwrap().brush = Some("Cards".into());
+                let line = Node::path(d.alloc_id(), craft_geom::shapes::line((100.0, 150.0).into(), (300.0, 150.0).into()), look);
+                d.insert(Some(d.layers[0].id), 0, line).unwrap();
+            }
+            for format in ["svg", "svgz"] {
+                let r = confine(roots.as_ref(), || s.execute("document.serialize", &json!({"format": format, "images": "link"})));
+                if outside {
+                    let e = r.expect_err(holder).to_string();
+                    assert!(e.contains("a linked image file is outside the read roots"), "{holder}, {format}: {e}");
+                } else {
+                    assert!(r.is_ok(), "{holder}, {format}: {:?}", r.err());
+                }
+            }
+        }
+    }
+}
+
+/// A confined caller's files that also hold the art of placed documents (`.ai` files, EPS files with
+/// `editableEps`, PDFs with Preserve Editing whose art reaches past the artboards, native files of a
+/// version without placed documents) name the images in that art: an image outside the read roots,
+/// colorized or not, or a relative path kept of one that names another folder, refuses them. Files
+/// that name the placed file alone are written.
+#[test]
+fn confined_editing_copies_check_the_images_of_placed_documents() {
+    use crate::file_access::{AutomationRoots, confine};
+
+    let away = Folder::new("editing-copy-placed-away");
+    let home = Folder::new("editing-copy-placed-home");
+    let roots = AutomationRoots::new(&[home.0.as_path()], &[home.0.as_path()]).unwrap();
+    let mut gray = vec![];
+    image::GrayImage::from_raw(2, 1, vec![0, 255]).unwrap().write_to(&mut std::io::Cursor::new(&mut gray), image::ImageFormat::Png).unwrap();
+    // The relative path kept of the last image leads to a folder its path does not name.
+    let elsewhere = "../editing-copy-private/photo.png";
+    let cases = [
+        ("inside", &home, None, false),
+        ("outside", &away, None, true),
+        ("colorized", &away, None, true),
+        ("relative path inside", &home, Some("photo.png"), false),
+        ("relative path outside", &home, Some(elsewhere), true),
+    ];
+    for (case, folder, relative, outside) in cases {
+        let photo = folder.file("photo.png");
+        let src = home.file("src.vectorcraft");
+        let mut inner = session();
+        if case == "colorized" {
+            write(&photo, &gray);
+            let a = place(&mut inner, &photo);
+            inner.execute("paint.setFill", &json!({"ids": [a.0], "color": "#ff0000"})).unwrap();
+        } else {
+            write(&photo, &png(60, 30, RED));
+            place(&mut inner, &photo);
+        }
+        let mut d = Document::clone(&inner.doc().unwrap().doc);
+        d.update_links(|l| l.relative = relative.map(String::from));
+        write(&src, &vectorcraft_format::save_file(&d));
+        let mut s = session();
+        place(&mut s, &src);
+        let run = |s: &mut Session, cmd: &str, p: Value, copied: bool| {
+            let r = confine(roots.as_ref(), || s.execute(cmd, &p));
+            if copied && outside {
+                let e = r.expect_err(cmd).to_string();
+                assert!(e.contains("a linked image file is outside the read roots") && !e.contains("photo.png"), "{case}, {cmd} {p}: {e}");
+            } else {
+                assert!(r.is_ok(), "{case}, {cmd} {p}: {:?}", r.err());
+            }
+        };
+        let eps = |editable: bool| json!({"format": "eps", "editableEps": editable, "previewFormat": "none", "thumbnails": false});
+        for cmd in ["document.serialize", "document.export"] {
+            run(&mut s, cmd, json!({"format": "ai"}), true);
+            run(&mut s, cmd, json!({"format": "ai", "editingData": false}), false);
+            run(&mut s, cmd, json!({"format": "pdf", "preserveEditing": true}), false);
+            run(&mut s, cmd, json!({"format": "vectorcraft"}), false);
+            run(&mut s, cmd, json!({"format": "vectorcraft", "version": vectorcraft_format::PLACED_SINCE - 1}), true);
+        }
+        run(&mut s, "document.export", eps(true), true);
+        run(&mut s, "document.export", eps(false), false);
+        run(&mut s, "file.saveCopy", json!({"path": home.file("copy.ai")}), true);
+        // The native row looks at the same document first and is no reason to skip the `.ai` row.
+        run(&mut s, "document.exportForScreens", json!({"zip": true, "formats": [{"format": "vectorcraft"}, {"format": "ai"}]}), true);
+        run(&mut s, "document.exportForScreens", json!({"zip": true, "formats": [{"format": "vectorcraft"}]}), false);
+        // Include Bleed: a PDF is written with the artboards as they are, so art in the bleed is
+        // past them.
+        let bleed = json!({"zip": true, "includeBleed": true, "formats": [{"format": "pdf", "preserveEditing": true}]});
+        s.execute("document.setup", &json!({"bleed": 9})).unwrap();
+        run(&mut s, "document.exportForScreens", bleed.clone(), false);
+        s.execute("shape.rectangle", &json!({"x": -5, "y": 20, "width": 20, "height": 20})).unwrap();
+        run(&mut s, "document.exportForScreens", bleed, true);
+        s.execute("shape.rectangle", &json!({"x": -300, "y": 20, "width": 20, "height": 20})).unwrap();
+        run(&mut s, "document.export", json!({"format": "pdf", "preserveEditing": true}), true);
+    }
+}
+
+/// Export for Screens rows of one document that hold the art of its placed documents are each
+/// checked: a native file of a version without placed documents leaves out the art of a placed file's
+/// brush, which a `.ai` file holds.
+#[test]
+fn confined_screens_rows_each_check_the_art_of_placed_documents() {
+    use crate::file_access::{AutomationRoots, confine};
+
+    let away = Folder::new("screens-placed-rows-away");
+    let home = Folder::new("screens-placed-rows-home");
+    let roots = AutomationRoots::new(&[home.0.as_path()], &[home.0.as_path()]).unwrap();
+    let (photo, src) = (away.file("photo.png"), home.file("src.vectorcraft"));
+    write(&photo, &png(60, 30, RED));
+    photo_brush_source(&src, &photo, false, true);
+    let mut s = session();
+    place(&mut s, &src);
+    let native = json!({"format": "vectorcraft", "version": vectorcraft_format::PLACED_SINCE - 1});
+    let mut export = |rows: Value| confine(roots.as_ref(), || s.execute("document.exportForScreens", &json!({"zip": true, "formats": rows})));
+    let r = export(json!([native]));
+    assert!(r.is_ok(), "the native file names no image: {:?}", r.err());
+    let e = export(json!([native, {"format": "ai"}])).expect_err("the .ai file names the brush's image").to_string();
+    assert!(e.contains("a linked image file is outside the read roots"), "{e}");
+}
+
+/// A confined caller's native file of a version without placed documents: the relative path kept of
+/// the document's own image is followed from the document's folder, whatever the image's path is, so
+/// one inside the read roots does not refuse the file when a placed document is there too.
+#[test]
+fn confined_older_native_files_follow_the_documents_own_relative_paths() {
+    use crate::file_access::{AutomationRoots, confine};
+
+    let home = Folder::new("older-native-own-relative");
+    let roots = AutomationRoots::new(&[home.0.as_path()], &[home.0.as_path()]).unwrap();
+    let (photo, copy, src) = (home.file("photo.png"), home.file("images/photo.png"), home.file("src.vectorcraft"));
+    for path in [&photo, &copy] {
+        write(path, &png(60, 30, RED));
+    }
+    let mut inner = session();
+    inner.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
+    save(&mut inner, &src);
+    let mut s = session();
+    place(&mut s, &photo);
+    place(&mut s, &src);
+    save(&mut s, &home.file("poster.vectorcraft"));
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).update_links(|l| {
+        if l.name() == "photo.png" {
+            l.relative = Some("images/photo.png".into());
+        }
+    });
+    let p = json!({"format": "vectorcraft", "version": vectorcraft_format::PLACED_SINCE - 1});
+    let r = confine(roots.as_ref(), || s.execute("document.export", &p));
+    assert!(r.is_ok(), "{:?}", r.err());
+}
+
 /// A confined caller's SVG of a symbol holding a visible rectangle and a hidden linked image outside
 /// the read roots: the file leaves the hidden image out of the symbol and is written, unless hidden
 /// layers are kept, which writes the image and refuses the file.

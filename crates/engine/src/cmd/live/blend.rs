@@ -121,7 +121,7 @@ pub(super) fn blend_make(s: &mut Session, p: &Value) -> Result<Value> {
     let rings = switch_or(p, "rings", rings0, C)?;
     let stroke_edges = switch_or(p, "strokeEdges", edges0, C)?;
     let id = s.edit("Make Blend", |d, sel| {
-        wrap(d, sel, &roots, |id, nodes| {
+        wrap(d, sel, &roots, C, |id, nodes| {
             let (children, starts, matches) = merge_keys(nodes, &starts);
             // A blend taking more keys keeps its name, transparency and spine; a new one is a
             // knockout group, so translucent steps don't show through each other.

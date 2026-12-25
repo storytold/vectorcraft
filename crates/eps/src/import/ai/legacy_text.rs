@@ -1178,16 +1178,23 @@ impl Reader<'_> {
         Ok(())
     }
 
-    /// Call `f` on the other frames of the threaded text object just read, whose first frame is
-    /// the last object ([`Reader::end_text`]): the opacity mask and text wrap of the object's
-    /// dictionary apply to every frame.
+    /// The frames after the first of the threaded text object just read, whose first frame is the last
+    /// object ([`Reader::end_text`]); none after any other object. The object's own dictionary can hold
+    /// threads too, in its opacity mask's art, so its thread isn't always the last one read. Threads
+    /// are read in the order of their first frames' ids.
+    pub(super) fn other_linked_frames(&self) -> &[NodeId] {
+        let last = self.frames.last().filter(|_| self.after_object).and_then(|fr| fr.children.last());
+        let threads = &self.doc.text_threads;
+        last.and_then(|n| threads.binary_search_by_key(&Some(n.id), |t| t.first().copied()).ok())
+            .and_then(|k| threads.get(k)?.split_first())
+            .map_or(&[], |(_, rest)| rest)
+    }
+
+    /// Call `f` on the other frames of the threaded text object just read
+    /// ([`Reader::other_linked_frames`]): the opacity mask and text wrap of the object's dictionary
+    /// apply to every frame.
     pub(super) fn each_linked_frame(&mut self, mut f: impl FnMut(&mut Node)) {
-        if !self.after_object {
-            return;
-        }
-        let Some(first) = self.frames.last().and_then(|fr| fr.children.last()).map(|n| n.id) else { return };
-        let Some(thread) = self.doc.text_threads.last().filter(|t| t.first() == Some(&first)) else { return };
-        let rest: HashSet<NodeId> = thread.iter().skip(1).copied().collect();
+        let rest: HashSet<NodeId> = self.other_linked_frames().iter().copied().collect();
         let Some(fr) = self.frames.last_mut() else { return };
         for n in fr.children.iter_mut().rev().skip(1).take(rest.len()).filter(|n| rest.contains(&n.id)) {
             f(n);
