@@ -18322,7 +18322,11 @@ style (and the styles each is based on) and direct formatting; theme fonts are r
 justified with a low, medium or high kashida length (`w:jc` `lowKashida`, `mediumKashida` or `highKashida`) is
 justified with `kashida` `"short"`, `"medium"` or `"long"` (see [Insert Kashidas](#insert-kashidas)), and one
 justified with `both` has none. Table cells
-are separated by tabs and each row is a paragraph. A paragraph in a list, or in a style that puts it in one, takes the
+are separated by tabs and each row is a paragraph. Of cells merged into one, only the first gives its text: one that
+`w:hMerge` merges into the cell to its left adds no tab, and one that `w:vMerge` merges into the cell above it is blank.
+What such a cell holds is left out without a warning, its pictures, text boxes, tables and note references included, and
+its paragraphs don't count in lists. A cell that says it is merged but follows no merged cell, in its row or in the same
+grid columns of the row above, keeps its text. A paragraph in a list, or in a style that puts it in one, takes the
 list level's indents and its number. Numbers written with a period after them in Arabic digits, letters, roman numerals
 or two or three digits, and bullets that are a dot, circle, square or dash, place as a list (`list`, with its `start`
 where the list would count to another number) when a tab follows them, as it does unless the level's `w:suff` says
@@ -18382,7 +18386,8 @@ The text of a DrawingML table (`a:tbl`), in a locked canvas or another drawing, 
 paragraph with its cells separated by tabs, as in a table of the main text, in the paragraph formatting of its last cell
 that has a paragraph and is not merged into another, without a bullet's indents. Of cells merged into one, only the
 first gives its text. A cell merged into the one to its left adds no tab, and one merged into the cell above it is
-blank. A table without text is left out. Table styles, fills and borders are not placed.
+blank, as in a table of the main text, but the cell above only has to take its first column, not the same columns. A
+table without text is left out. Table styles, fills and borders are not placed.
 
 The footnotes, then the endnotes, of a Word document are placed after its text and text boxes with their formatting, in
 the order in which the text refers to them. Each note starts a new paragraph, and the text of the text boxes anchored in
@@ -18399,7 +18404,7 @@ unpacked, in that order, each notes part with its relationships: a notes part th
 it leave is left out. With a main text's part of 4 MiB and notes parts of 7 MiB each, the footnotes are placed and the
 endnotes are left out. A notes part that the text doesn't refer to, or that is itself left out for its size, takes none
 of the 16 MiB. A reference in deleted text, or in a run with its own hidden formatting, doesn't count as one here; a
-reference that a style hides or that is in a field's instructions does.
+reference that a style hides, or that is in a field's instructions or in a cell merged into another, does.
 
 The headers and footers of a Word document come after its notes with their formatting, each from a new paragraph and each
 one once, not once for each page: for each section its headers and then its footers, those of the first page, of odd

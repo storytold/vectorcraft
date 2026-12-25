@@ -301,7 +301,7 @@ fn a_bullet_in_a_cell_does_not_indent_its_row() {
 #[test]
 fn merged_cells_of_a_table_place_the_text_of_the_first_one() {
     let word = |props: &str, text: &str| format!("<w:tc><w:tcPr>{props}</w:tcPr>{}</w:tc>", paragraph(&words(text)));
-    let below = |props: &str| format!("<w:tc><w:tcPr>{props}<w:vMerge/></w:tcPr><w:p/></w:tc>");
+    let below = |props: &str| word(&format!("{props}<w:vMerge/>"), "x");
     let (across, down) = (r#"<w:gridSpan w:val="2"/>"#, r#"<w:vMerge w:val="restart"/>"#);
     let right = r#"<a:p><a:pPr algn="r"/><a:r><a:t>last</a:t></a:r></a:p>"#;
     let rows = [
@@ -329,23 +329,37 @@ fn merged_cells_of_a_table_place_the_text_of_the_first_one() {
         ),
         ([cell("", &line("n")), cell("", right), cell(r#"vMerge="1""#, &line("x"))], [word("", "n"), word("", "last"), below("")].concat()),
         ([cell("", &line("p")), cell("", &line("q")), cell("", &line("r"))], ["p", "q", "r"].map(|text| word("", text)).concat()),
+        // Cells that say they are merged below and beside cells that are not.
+        (
+            [cell("", &line("s")), cell(r#"hMerge="1""#, &line("t")), cell(r#"vMerge="1""#, &line("u"))],
+            [word("", "s"), word("<w:hMerge/>", "t"), word("<w:vMerge/>", "u")].concat(),
+        ),
     ];
     let word_table: String = rows.iter().map(|(_, cells)| format!("<w:tr>{cells}</w:tr>")).collect();
     let drawn: Vec<String> = rows.iter().map(|(cells, _)| cells.concat()).collect();
     let drawn: Vec<&str> = drawn.iter().map(String::as_str).collect();
     let body = [words("Text"), run(&boxed(&format!("<w:tbl>{word_table}</w:tbl>"))), canvas(&table_frame(&drawn))];
     let (t, warnings) = place(&mut session(), &document(&body.concat()));
-    let text = "wide\tc\ntall\te\tf\n\th\ti\nbig\tk\n\tm\nn\tlast\t\np\tq\tr";
+    let text = "wide\tc\ntall\te\tf\n\th\ti\nbig\tk\n\tm\nn\tlast\t\np\tq\tr\ns\tt\tu";
     assert_eq!(t.plain_text(), format!("Text\n{text}\n{text}"));
     assert_eq!(warnings, [BOXES]);
     // The row whose last cell is merged into the one above it has the formatting of the cell before.
     let styles = t.paragraph_styles();
-    assert_eq!(styles.len(), 15);
-    assert_eq!([styles[13].justify, styles[14].justify], [Justify::Right, Justify::Left]);
+    assert_eq!(styles.len(), 17);
+    assert_eq!([styles[14].justify, styles[15].justify], [Justify::Right, Justify::Left]);
 
     let first = [cell(r#"hMerge="1" vMerge="1""#, &line("a")), cell(r#"vMerge="1""#, &line("b"))].concat();
     let (t, _) = place(&mut session(), &document(&[words("Text"), canvas(&table_frame(&[&first]))].concat()));
     assert_eq!(t.plain_text(), "Text\na\tb");
+
+    // The lower row of a merged cell across two columns, which doesn't say how many it has, or doesn't say
+    // that its second cell is merged across.
+    let big = [cell(r#"gridSpan="2" rowSpan="2""#, &line("big")), cell(r#"hMerge="1""#, &line("x")), cell("", &line("k"))].concat();
+    for (second, text) in [(r#"hMerge="1" vMerge="1""#, "Text\nbig\tk\n\tm"), (r#"vMerge="1""#, "Text\nbig\tk\n\t\tm")] {
+        let lower = [cell(r#"vMerge="1""#, &line("x")), cell(second, &line("x")), cell("", &line("m"))].concat();
+        let (t, _) = place(&mut session(), &document(&[words("Text"), canvas(&table_frame(&[&big, &lower]))].concat()));
+        assert_eq!(t.plain_text(), text);
+    }
 }
 
 /// A blank cell, with or without a paragraph, keeps its place in its row, and a row without cells is no

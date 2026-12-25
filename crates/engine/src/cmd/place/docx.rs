@@ -12,6 +12,10 @@
 //!   `w:noBreakHyphen` and `w:softHyphen` are their hyphens. Text in insertions, moves, hyperlinks,
 //!   smart tags, content controls, custom XML and simple fields is read, and of a complex field,
 //!   its result.
+//! - Merged cells ([`merged`]): the text of cells merged into one is that of the first. A cell that
+//!   continues one to its left has no tab, and one that continues one above it is blank. What a covered
+//!   cell holds is left out as deleted text is: its pictures, text boxes, tables and notes with it, and
+//!   its paragraphs don't count in lists.
 //! - Character formatting: the font (`w:rFonts`: `w:asciiTheme`, `w:ascii`, `w:hAnsiTheme`, then
 //!   `w:hAnsi`; a theme font is the theme's major or minor Latin font), the size, bold, italic,
 //!   underline (every style but `none`), strikethrough and double strikethrough, all caps, small
@@ -78,6 +82,7 @@ use crate::cmd::fileio::zip::{self, Archive, ReadError};
 mod background;
 mod headers;
 mod lists;
+mod merged;
 mod notes;
 mod pictures;
 mod shape_text;
@@ -874,16 +879,7 @@ impl<'a> Reader<'a> {
 
     /// A table: each row a paragraph, its cells separated by tabs.
     fn table(&mut self, tbl: &'a El, depth: usize) {
-        // The rows with cells, without the ones deleted with Track Changes.
-        let deleted = |n: &El, props: &str, mark: &str| child(n, props).is_some_and(|p| child(p, mark).is_some());
-        let mut rows: Vec<Vec<&El>> = vec![];
-        for row in items(tbl, "tr", depth).into_iter().filter(|row| !deleted(row, "trPr", "del")) {
-            let mut cells = items(row, "tc", depth);
-            cells.retain(|cell| !deleted(cell, "tcPr", "cellDel"));
-            if !cells.is_empty() {
-                rows.push(cells);
-            }
-        }
+        let rows = merged::word_rows(tbl, depth);
         if rows.is_empty() {
             return;
         }
@@ -892,11 +888,26 @@ impl<'a> Reader<'a> {
         if self.in_line() {
             self.pending = self.pending.or(joined);
         }
-        self.rows(rows, |r, cell| r.block(cell, depth + 1));
+        let blank = self.default_paragraph();
+        self.rows(rows, blank, |r, cell| r.block(cell, depth + 1));
     }
 
-    /// The rows of a table, each a paragraph whose cells, which `read` reads, are separated by tabs.
-    fn rows<T>(&mut self, rows: Vec<Vec<T>>, read: impl Fn(&mut Self, T)) {
+    /// The formatting of an empty paragraph in the default paragraph style, and of its mark.
+    fn default_paragraph(&self) -> (Para, Chars) {
+        let (mut para, mut mark) = (Para::default(), Chars::default());
+        para.apply(&self.default_para);
+        mark.apply(&self.default_run, true);
+        for s in self.chain(self.default_style.as_deref()) {
+            para.apply(&s.para);
+            mark.apply(&s.run, true);
+        }
+        (para, mark)
+    }
+
+    /// The rows of a table, each a paragraph whose cells, which `read` reads, are separated by tabs. A
+    /// covered cell takes the formatting of the cell before it in its row, and `blank` has that of the
+    /// first one.
+    fn rows<'e>(&mut self, rows: merged::Rows<'e>, blank: (Para, Chars), read: impl Fn(&mut Self, &'e El)) {
         for row in rows {
             for cell in row {
                 if self.full {
@@ -904,7 +915,14 @@ impl<'a> Reader<'a> {
                 }
                 self.flush();
                 self.tables += 1;
-                read(self, cell);
+                match cell {
+                    Some(cell) => read(self, cell),
+                    None => {
+                        // No line is drawn along the tab to a blank cell.
+                        let (para, mark) = self.cell_end.unwrap_or(blank);
+                        self.pending = Some((para, Chars { underline: false, strike: false, dstrike: false, ..mark }));
+                    }
+                }
                 // The cell's last paragraph goes on in the next cell, after a tab, whether or not
                 // its mark is hidden.
                 let joined = self.joined.take();

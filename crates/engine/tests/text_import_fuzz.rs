@@ -519,9 +519,24 @@ fn word97(
 
 /// A well-formed paragraph, or a table row of two such paragraphs.
 fn arb_docx_paragraph() -> impl Strategy<Value = String> {
+    // The table has two such rows, whose cells may say that they are merged, in agreement with each other
+    // or not.
+    let merge = prop::sample::select(vec![
+        "",
+        "<w:vMerge w:val=\"restart\"/>",
+        "<w:vMerge/>",
+        "<w:hMerge w:val=\"restart\"/>",
+        "<w:hMerge/>",
+        "<w:gridSpan w:val=\"4294967295\"/><w:vMerge w:val=\"x\"/>",
+        "<w:cellDel/><w:vMerge w:val=\"restart\"/>",
+    ]);
+    let cell = (merge, arb_docx_para()).prop_map(|(merge, para)| format!("<w:tc><w:tcPr>{merge}</w:tcPr>{para}</w:tc>"));
+    let skipped =
+        prop::sample::select(vec!["", "<w:trPr><w:gridBefore w:val=\"1\"/></w:trPr>", "<w:trPr><w:gridBefore w:val=\"4294967295\"/></w:trPr>"]);
+    let row = (skipped, prop::collection::vec(cell, 2)).prop_map(|(skipped, cells)| format!("<w:tr>{skipped}{}</w:tr>", cells.concat()));
     prop_oneof![
         3 => arb_docx_para(),
-        1 => (arb_docx_para(), arb_docx_para()).prop_map(|(a, b)| format!("<w:tbl><w:tr><w:tc>{a}</w:tc><w:tc>{b}</w:tc></w:tr></w:tbl>")),
+        1 => prop::collection::vec(row, 2).prop_map(|rows| format!("<w:tbl>{}</w:tbl>", rows.concat())),
     ]
 }
 

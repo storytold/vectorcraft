@@ -21,12 +21,11 @@
 //! - A table (`a:tbl`, §21.1.3.13) has the rows and tabs of one of WordprocessingML: each row is a
 //!   paragraph, whose cells (`a:tc`) are separated by tabs, and which has the paragraph formatting of its
 //!   last cell with a paragraph. Of the cells merged into one, only the first has text, which is that of
-//!   the merged cell: [MS-OI29500] §2.1 says on §21.1.3.13 and §21.1.3.16 which these are. A cell that
-//!   continues one to its left (`hMerge`) is no cell, and one that continues one above it (`vMerge`) is a
-//!   blank cell without a paragraph. The rows and tabs are then those of a WordprocessingML table with
-//!   `w:gridSpan` and blank `w:vMerge` cells. The text that a `w:vMerge` cell does have is placed, unlike
-//!   that of a `vMerge` cell here. A bullet's paragraph has no margin and no indent at its start in a
-//!   table, where they would be those of the row. The table's style, fills and borders are not read.
+//!   the merged cell: [MS-OI29500] §2.1 says on §21.1.3.13 and §21.1.3.16 which these are. The rule for
+//!   both kinds of table is in [`super::merged`]: a cell that continues one to its left (`hMerge`) is no
+//!   cell, and one that continues one above it (`vMerge`) is a blank cell without a paragraph. A bullet's
+//!   paragraph has no margin and no indent at its start in a table, where they would be those of the row.
+//!   The table's style, fills and borders are not read.
 //!
 //! - <https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.drawing.textshape>
 //! - <https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.drawing.runproperties>
@@ -38,6 +37,7 @@
 //! - <https://learn.microsoft.com/en-us/openspecs/office_standards/ms-oi29500/87e635df-37bf-42ef-87b6-fdd8abac88e1>
 //! - <https://learn.microsoft.com/en-us/openspecs/office_standards/ms-oi29500/f9366bfc-1f6c-4e97-a2f5-40f83aebb61c>
 
+use super::merged::shape_rows;
 use super::pictures::{emu, get, has_fill, number, percentage};
 use super::{Align, Chars, El, Kashida, Para, ParaProps, Reader, RunProps, Script, hex};
 
@@ -60,29 +60,7 @@ pub(super) fn has_text(body: &El) -> bool {
 
 /// Does the table `table` (`a:tbl`) have a cell with more than blank paragraphs?
 pub(super) fn table_has_text(table: &El) -> bool {
-    table_rows(table).into_iter().flatten().flatten().any(has_text)
-}
-
-/// The rows of the table `table` (`a:tbl`) that have cells, each cell as its text (`a:txBody`). None: the
-/// cell is blank, or its text is that of the cell above it that it is merged into.
-fn table_rows(table: &El) -> Vec<Vec<Option<&El>>> {
-    let mut rows = vec![];
-    for row in table.elements().filter(|n| n.name == "a:tr") {
-        let mut cells = vec![];
-        for cell in row.elements().filter(|n| n.name == "a:tc") {
-            let merged = |name: &str| is_on(cell, name) == Some(true);
-            // The first cell has none to its left, nor the first row one above it, to be merged into.
-            if !cells.is_empty() && merged("hMerge") {
-                continue;
-            }
-            let covered = !rows.is_empty() && merged("vMerge");
-            cells.push(get(cell, "a:txBody").filter(|_| !covered));
-        }
-        if !cells.is_empty() {
-            rows.push(cells);
-        }
-    }
-    rows
+    shape_rows(table).into_iter().flatten().flatten().filter_map(|cell| get(cell, "a:txBody")).any(has_text)
 }
 
 /// The formatting of text that nothing formats.
@@ -93,12 +71,13 @@ fn unformatted() -> Chars {
 impl Reader<'_> {
     /// Reads the text of the table `table` (`a:tbl`).
     pub(super) fn shape_table(&mut self, table: &El) {
-        self.rows(table_rows(table), |r, body| {
-            if let Some(body) = body {
+        let blank = (Para::default(), unformatted());
+        self.rows(shape_rows(table), blank, |r, cell| {
+            if let Some(body) = get(cell, "a:txBody") {
                 r.shape_text(body);
             }
             // A cell without a paragraph takes the formatting of the one before it in its row.
-            r.pending = r.pending.or(r.cell_end).or_else(|| Some((Para::default(), unformatted())));
+            r.pending = r.pending.or(r.cell_end).or(Some(blank));
         });
     }
 
@@ -252,6 +231,6 @@ fn bullet(n: &El) -> Option<bool> {
 }
 
 /// Whether `n`'s attribute `name` is on. None: `n` doesn't say.
-fn is_on(n: &El, name: &str) -> Option<bool> {
+pub(super) fn is_on(n: &El, name: &str) -> Option<bool> {
     n.attr(name).map(|v| matches!(v.trim(), "1" | "true" | "on"))
 }
