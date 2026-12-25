@@ -1,9 +1,10 @@
 //! Strings in fonts over Adobe's predefined CMaps (<https://github.com/adobe-type-tools/cmap-resources>)
 //! read as characters: the codes of a predefined Unicode CMap are the characters; those of the
 //! others map to CIDs of a character collection, whose CID → Unicode CMap gives the characters.
-//! Used by legacy `.ai` type in composite fonts and by type in CID-keyed fonts found by name.
+//! Used by legacy `.ai` type in composite fonts and by type in CID-keyed fonts found by name, also
+//! over the Identity CMaps and the file's own, whose CIDs [`cid_text`] reads.
 
-use craft_pdf::interpret::hayro_cmap::{BfString, CMap, CMapName, load_embedded};
+use craft_pdf::interpret::hayro_cmap::{BfString, CMap, CMapName, CidFamily, load_embedded};
 
 /// How a composite font's strings decode.
 #[derive(Debug)]
@@ -303,11 +304,63 @@ fn cid_codes(cmap: &str) -> Option<CMapCodes> {
         let (name, high_bit) = stand_in(stem?).flatten()?;
         Some((read(name)?, high_bit))
     })?;
-    let table = codes.metadata().character_collection.as_ref()?.family.ucs2_cmap()?;
-    let unicode = CMap::parse(load_embedded(table)?, load_embedded)?;
+    let unicode = cid_unicode(codes.metadata().character_collection.as_ref()?.family.ucs2_cmap()?)?;
     // A row-and-cell code read in its EUC form falls in the EUC CMap's code space.
     let space = if high_bit { stand_in(stem?).flatten().and_then(|(name, _)| code_space(name)) } else { code_space(cmap) };
     Some(CMapCodes::Cids { codes: Box::new(codes), unicode: Box::new(unicode), high_bit, space })
+}
+
+/// The CID → Unicode CMap `table` of a character collection ([`CidFamily::ucs2_cmap`]).
+pub(super) fn cid_unicode(table: CMapName<'static>) -> Option<CMap> {
+    CMap::parse(load_embedded(table)?, load_embedded)
+}
+
+/// The characters CID `cid` stands for in its character collection's CID → Unicode CMap
+/// `unicode`; `None` when it stands for none, or for a private-use character only. An accent on
+/// its own, which the CMap gives as a combining mark, is the character that takes a space of its
+/// own.
+pub(super) fn cid_text(unicode: &CMap, cid: u32) -> Option<String> {
+    let text: String = match unicode.lookup_bf_string(cid)? {
+        BfString::Char(c) => String::from(match c {
+            '\u{300}' => '`',
+            '\u{301}' => '´',
+            '\u{302}' => 'ˆ',
+            '\u{303}' => '~',
+            '\u{304}' => '¯',
+            '\u{305}' => '‾',
+            '\u{306}' => '˘',
+            '\u{307}' => '˙',
+            '\u{308}' => '¨',
+            '\u{30a}' => '˚',
+            '\u{30b}' => '˝',
+            '\u{30c}' => 'ˇ',
+            '\u{328}' => '˛',
+            c => c,
+        }),
+        BfString::String(s) => s,
+    };
+    // Private-use characters say nothing in another font: some CIDs have only one, others one
+    // before the characters it says how to join (U+F862).
+    let private = |c: char| matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..);
+    let text: String = text.chars().filter(|&c| c != char::REPLACEMENT_CHARACTER && !c.is_control() && !private(c)).collect();
+    (!text.is_empty()).then_some(text)
+}
+
+/// The character collection of the CIDFonts that PostScript printers and PDF readers have
+/// installed, which files name without carrying them: the Japanese ones of Adobe Technical Note
+/// #5014 (appendix A.2, <https://adobe-type-tools.github.io/font-tech-notes/pdfs/5014.CIDFont_Spec.pdf>)
+/// and those of the Asian font packs, as ReportLab lists them
+/// (<https://sources.debian.org/data/main/p/python-reportlab/1.13-1/pdfbase/_cidfontdata.py>).
+/// `None` for other names.
+pub(super) fn known_cid_font(name: &str) -> Option<CidFamily> {
+    Some(match name {
+        "Ryumin-Light" | "GothicBBB-Medium" | "HeiseiMin-W3" | "HeiseiKakuGo-W5" => CidFamily::AdobeJapan1,
+        "STSong-Light" => CidFamily::AdobeGB1,
+        "MSung-Light" | "MHei-Medium" => CidFamily::AdobeCNS1,
+        // Files spell the second name both ways.
+        "HYSMyeongJo-Medium" | "HYGoThic-Medium" | "HYGothic-Medium" => CidFamily::AdobeKorea1,
+        _ => return None,
+    })
 }
 
 /// The code space of predefined CMap `cmap`, as Adobe's CMap files give it

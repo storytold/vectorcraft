@@ -87,11 +87,6 @@ pub struct Prefs {
     /// with no named brush, draws a dot at the click with the current stroke. Off (the default),
     /// the click draws nothing.
     pub paintbrush_click_draws_dot: bool,
-    /// General › Corner Tool Uses Last Corner Radius: on, a corner radius or kind set in a
-    /// panel, the Control bar, the Contextual Task Bar or the Corners pop-up while the Corner Tool
-    /// is active, and the radius a drag with the tool leaves, are what its next click cuts with.
-    /// Off (the default), the tool keeps its own radius and kind.
-    pub corner_tool_uses_last_radius: bool,
     /// General › Repeat › Open Repeat Options After Making a Repeat (off by default).
     /// Radial, Grid and Mirror open Repeat Options after making a repeat. Cancel can undo
     /// a standalone make only while it is still the document's last edit.
@@ -1015,7 +1010,6 @@ impl Default for Prefs {
             ease_arc_ends: false,
             keep_ellipse_anchors_live: false,
             paintbrush_click_draws_dot: false,
-            corner_tool_uses_last_radius: false,
             repeat_options_on_make: false,
             repeater_last_settings: false,
             repeat_preview_radial_mirror: false,

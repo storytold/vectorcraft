@@ -757,6 +757,13 @@ impl Writer<'_> {
         self.missing_anchors = c.missing_anchors;
     }
 
+    /// The art written since `c` was taken out, and is written again another way: none of it counts as
+    /// left out yet, for objects or for anchors.
+    pub(super) fn forget_left_out(&mut self, c: Charges) {
+        (self.left_out, self.left_out_anchors) = (c.left_out, c.left_out_anchors);
+        self.replaced_since(c);
+    }
+
     /// Where the copy of art written next starts, for [`Self::copy_whole`].
     pub(super) fn copy_start(&self) -> CopyStart {
         CopyStart {
