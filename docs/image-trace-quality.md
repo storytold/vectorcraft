@@ -56,6 +56,57 @@ nothing changes: 14, 72, 199 and 98 colours, the same paths, anchors and rendere
 9.15 and 1.00 ΔE00), time within run-to-run spread.
 
 
+## Flat Logo keeps the colors of thin art
+
+Flat Logo found its colors in flat areas and in strokes at least two whole pixels wide. A thinner
+stroke has only blended pixels, so its color was left out and the stroke was drawn in the nearest
+colors of the rest. Now, after the other colors are found, the middle pixels of strokes up to five
+pixels wide are read, and a color they gather around is added when it is none of these:
+
+- a mix of two or three known colors next to it, blended as pixel values or as light;
+- a known color thinned by the ground the stroke lies on, in brightness and hue together or, in an
+  uneven image, each on its own, as JPEG blends them;
+- a known color tinted by subpixel smoothing, or sharpened past itself (by up to 60 RGB steps);
+- in an uneven image, a known color that rings beside an edge, as in a JPEG: its brightness goes past
+  itself by up to a quarter of the step at the edge, up to half of its hue comes from the color beside
+  it, and it is cut off at black and at full strength. The color is left out when more than half of its
+  pixels can be explained this way.
+
+A flat pixel, or one on a transparent ground, skips the blend tests when the stroke runs on in the
+same color for four times its width. A color found more often in shaded areas wider than a stroke
+than in strokes is a gradient's, and is added only when enough of its strokes lie away from there. A
+picture that had blended edges before the thin colors were added is not softened as a hard-edged one.
+A line a pixel wide is still lost in a hard-edged picture that is softened to smooth its outlines.
+An even opaque area at least seven pixels across is not drawn as a mix with a thin stroke's color. In
+an uneven image, neither is an opaque pixel more than two pixels from such a stroke, or one close to
+another color. A pixel nearer the stroke's color than any other keeps it, unless it lies on an edge
+between two other colors that mix to it, away from the strokes.
+
+A color needs at least eight joined pixels, and up to 0.1% of the picture as the image gets more
+uneven. The colors added this way never go past the Colors setting, which white is not counted in. The
+rules and their numbers are VectorCraft's own.
+
+Tests (code-drawn): `thin_rings_beside_solid_art_keep_their_colors`, `thin_rings_in_a_jpeg_keep_their_colors`,
+`edges_faint_strokes_and_jpeg_speckle_add_no_color`, `hairlines_gaps_and_subpixel_stems_add_no_color`,
+`hard_edged_lines_a_pixel_wide_keep_their_color`, `a_flat_area_is_no_mix_with_a_thin_color`,
+`a_speckled_area_away_from_a_thin_color_is_no_mix_with_it`,
+`an_edge_between_solid_colors_gets_no_thin_color_in_a_jpeg`, `thin_colors_stay_within_the_colors_setting`,
+`only_a_wide_opaque_area_gives_up_a_stroke_color` and the unit tests in `crates/trace/src/logo/thin.rs`,
+such as `a_known_color_that_rings_beside_an_edge_is_no_color`.
+
+Measured on 998 pictures used locally and not committed (icons, logos, text, line art, code-drawn
+shapes and photos at 128 to 512 px, clean, as JPEGs of quality 75 and 40, and enlarged), median and
+mean: color difference (ΔE00) 0.61 and 1.32 to 0.54 and 1.23, pixels of a clearly wrong color 0.32%
+and 4.7% to 0.23% and 2.9%, colors of the art missing 0.47 to 0.30 per picture, colors not in the art
+0.22 to 0.27. A median trace has 107 paths (was 101) and 1,144 points (was 1,074). On 1,956 pictures
+of other icons, logos and flags at 96 to 720 px, the mean color difference went from 0.99
+to 0.94, the pixels of a clearly wrong color from 1.8% to 1.2%, the colors missing from 0.47 to 0.34
+and the colors not in the art from 0.03 to 0.07. A trace takes about 5% to 8% more
+processor time. A thin outline in black or another dark color, beside white and a strong color, can be
+left out in a JPEG, or in a picture made smaller with a filter that sharpens, because a color that rings
+looks the same there. On small JPEGs and photos some pictures still gain a dark color that is not in the
+art.
+
 ## Large images
 Images over 1500 px on a side are traced with a warning that they trace more slowly (Flat Logo names
 the size it traced at instead; see
@@ -272,6 +323,24 @@ where it left 10 and 3 Colors 14 where it left 12. On the same images Sketched A
 the other sections of this file, and in the Image Trace entries of
 [target-app-parity.md](target-app-parity.md), were measured at the earlier values.
 Test: `presets_have_their_paths_corners_and_noise` in `crates/trace/src/tests.rs`.
+
+## Corners of a gentle turn in Black and White
+Below Paths 100, a Black and White trace smooths its edges over a length that grows with the image. A
+corner that turned less than Corners asks for (49° at Corners 75) was smoothed with them, so an angle of
+140° between two straight edges came out round. `logo::sharp` now finds a corner that turns by 60% of
+that angle or more, and by at least 30°, where the edge on each side follows a line or a gentle curve
+within 0.1 px and the turn happens at one place. It puts the corner where the two sides meet.
+
+Measured on 452 images of 256 to 2,048 px (drawn shapes, logos, icons, text and photos; clean, JPEG and
+without anti-aliasing), before and after: Black and White Logo misses 2,786 true corners (was 3,471), with
+25,647 false ones (was 25,635) and 158,124 anchors (was 159,073); the median root mean square
+difference from the drawn art is 3.97% (was 4.04%). Silhouettes misses 9,392 (was 10,717) and Sketched Art 4,800 (was 6,388). Default's median share of
+wrong pixels rises from 0.180% to 0.182%. Traces take about 2% longer. The color and gray modes do not change.
+Two gentle corners stay round when they are closer than the length of edge checked on each side: about
+10 px, or at Paths 50 about 8 px for each 1,000 px of the image's longer side where that is more, and
+twice that at Paths 0. A bend whose curve is about 3 px long or less (a radius of about 4 px for a turn of
+40°) can become a sharp corner, less than 1 px outside the bend. Rough scans and enlarged pictures change little.
+Tests: `fit::sharp_corner_tests` and `logo::sharp::tests`.
 
 ## High Fidelity Photo in Full Tone
 High Fidelity Photo traces with Palette › Full Tone at Color detail 85 and Method › Abutting. It traced

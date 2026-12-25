@@ -43,7 +43,13 @@ fn every_panel_names_its_controls_and_reports_their_values() {
     let mut without_controls: Vec<&str> = crate::state::all_panels().map(|(id, _)| id).collect();
     for (scene, app) in SCENES {
         for (id, _) in crate::state::all_panels() {
-            let mut panel = Panel::showing(app(), move |app, ui| crate::dock::panel_body(app, ui, id));
+            let mut app = app();
+            // This panel shows its controls once a job has read the font list, which these frames do not wait for.
+            #[cfg(not(target_arch = "wasm32"))]
+            if id == super::FONTS_ID {
+                super::fonts::tests::open_sample(&mut app);
+            }
+            let mut panel = Panel::showing(app, move |app, ui| crate::dock::panel_body(app, ui, id));
             panel.frame();
             found.extend(panel.unannounced().into_iter().map(|problem| format!("{id} ({scene}): {problem}")));
             if panel.controls() > 0 {
