@@ -425,10 +425,11 @@ pub(crate) fn update_reply_status(reply: &Value) -> String {
 
 /// The status bar's line `status` with the `warnings` of a command's reply after it.
 pub(crate) fn with_warnings(status: String, reply: &Value) -> String {
-    // Some warnings end with a period of their own.
+    // Some warnings end with a period of their own, and so do some errors `status` ends with.
+    let bare = |s: &str| s.strip_suffix('.').unwrap_or(s).to_string();
     let warnings = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
-    let warnings = warnings.map(|w| w.strip_suffix('.').unwrap_or(w)).collect::<Vec<_>>().join(". ");
-    if warnings.is_empty() { status } else { format!("{status}. {warnings}") }
+    let warnings = warnings.map(bare).collect::<Vec<_>>().join(". ");
+    if warnings.is_empty() { status } else { format!("{}. {warnings}", bare(&status)) }
 }
 
 /// `links.embed` with `p` from a menu, a shortcut or a toolbar: Embed Image without the counts. The

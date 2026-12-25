@@ -565,8 +565,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
 }
 
 /// Relink: each row's file, one `links.relink` each (copied into the document's folder with
-/// `copy`). The status line names the first file that fails to relink, or gives what the relinked
-/// files warn of when none fails, and the other files still relink. From Linked File Not Found, the
+/// `copy`). The status line names the first file that fails to relink, if any, and gives what the
+/// relinked files warn of, and the other files still relink. From Linked File Not Found, the
 /// rows left without a file and the rows that failed to relink go back to it, then the modified
 /// files are offered for update; what the relinked files warn of joins the open's notes.
 fn relink(app: &mut VectorcraftApp, d: &Fields) -> Result<Value, String> {
@@ -597,21 +597,20 @@ fn relink(app: &mut VectorcraftApp, d: &Fields) -> Result<Value, String> {
         }
     }
     let n = relinked.len();
-    match failed.first() {
+    let status = match failed.first() {
         Some(f) => {
             let (name, reason) = (f["name"].as_str().unwrap_or_default(), f["error"].as_str().unwrap_or_default());
-            app.status(crate::i18n::msg_n(
+            Some(crate::i18n::msg_n(
                 n as u64,
                 "Relinked {n} image; {name} couldn't be relinked: {reason}",
                 "Relinked {n} images; {name} couldn't be relinked: {reason}",
                 &[("name", name), ("reason", reason)],
-            ));
+            ))
         }
-        None if n > 0 => {
-            let status = crate::panels::links::relinked_status(n);
-            app.status(crate::panels::links::with_warnings(status, &json!({ "warnings": warnings })));
-        }
-        None => {}
+        None => (n > 0).then(|| crate::panels::links::relinked_status(n)),
+    };
+    if let Some(status) = status {
+        app.status(crate::panels::links::with_warnings(status, &json!({ "warnings": warnings })));
     }
     if flag(d, "back") {
         let mut notes = notes(d);

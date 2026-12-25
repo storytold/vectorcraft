@@ -4052,8 +4052,10 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   `document.open`, `file.newFromTemplate`, `file.place`, `clipboard.importImage`, `links.replaceEmbedded`,
   `links.relink`, `links.embed` and a data set's image make the choice, linked images included; `links.update` keeps
   the one the image has. An embedded CMYK profile that can't convert leaves the document's CMYK profile in use, with a
-  warning. So do the other policies, and a profile whose header doesn't say that it is one of CMYK colors, such as an
-  RGB profile in a CMYK TIFF, without one. A CMYK image with transparency becomes RGB when it is read (below): it keeps
+  warning. Under `preserveEmbedded`, a profile whose header doesn't say that it is one of CMYK colors, such as an RGB
+  profile in a CMYK TIFF, leaves the document's in use too, without a warning. So do `off` and `preserveNumbers`,
+  whatever the image embeds. `convert` converts the inks into the document's profile (below), and warns of a profile that
+  can't be used, an RGB one in a CMYK TIFF included. A CMYK image with transparency becomes RGB when it is read (below): it keeps
   neither its inks nor its profile, and has no warning when that profile can't be used. A CMYK document shows every
   image's inks through its own profile. A raster image file that `document.open` or `file.newFromTemplate` reads follows the
   policies as an embedded image does (below), and so do the opaque layers of a CMYK PSD or PSB file and the images of
@@ -25709,7 +25711,8 @@ of the plug-in that ran, and the desktop app shows it in the status bar after th
 installing it needs a person's approval. It is also given the objects of those kinds in the resolved scope to read, in paint order from the
 bottom, with at most 16 MiB of pixels and 16 MiB of type runs over one run (an object that doesn't fit what the objects
 before it left comes with `pixelsOmitted` or `truncated`; an image that reaches the decoder counts toward the pixels
-even when decoding fails). Every object counts toward the input's half of the plug-in's memory cap, ids, bounds,
+even when decoding fails, and an image that would show through a 17th embedded CMYK profile, counting ones that can't convert, comes with
+`pixelsOmitted` too). Every object counts toward the input's half of the plug-in's memory cap, ids, bounds,
 transforms and names included: pixels and runs that don't fit come the same way, and an object whose other fields don't
 fit makes `plugin.run` return a memory-budget error naming the object and its size, with nothing changed. A path or compound path that doesn't fit makes it return the
 memory-budget error `the selection is too large to hand over`, `the layer is too large to hand over`, or

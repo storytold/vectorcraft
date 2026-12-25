@@ -740,6 +740,37 @@ fn images_that_embed_different_profiles_reuse_their_tables() {
     assert!(!Arc::ptr_eq(&display_table(&mut kept, &active, a), &first[1]), "used longest ago, so gone");
 }
 
+/// One input takes images with [`MAX_INPUT_PROFILES`] embedded profiles, here ones that can't convert,
+/// which count as the others do. One with
+/// another profile comes with `pixelsOmitted`, not decoded; images with the profiles used before it,
+/// and one that shows through the working profile, still have their pixels.
+#[test]
+fn an_input_converts_through_a_limited_number_of_embedded_profiles() {
+    let (mut d, _, layer, _) = mixed();
+    let inks = vectorcraft_doc::cmyk::Inks::new(1, 1, vec![0, 255, 0, 0]).unwrap();
+    let mut place = |n: usize, own: bool| {
+        // A CMYK profile header of its own for each `n`.
+        let mut icc = vec![0u8; 400];
+        for (at, bytes) in [(0, &400u32.to_be_bytes()), (12, b"prtr"), (16, b"CMYK"), (20, b"Lab "), (36, b"acsp")] {
+            icc[at..at + 4].copy_from_slice(bytes);
+        }
+        icc[399] = n as u8;
+        let key = format!("k{n}");
+        d.images.insert(key.clone(), ImageBlob::cmyk_tiff_with_icc(&inks, Some(&icc)).unwrap());
+        let mut image = image_node(&mut d, &key, (1, 1), None);
+        image.extras_mut().embedded_profile = own;
+        d.insert(Some(layer), usize::MAX, image).unwrap()
+    };
+    let mut ids: Vec<NodeId> = (0..=MAX_INPUT_PROFILES).map(|n| place(n, true)).collect();
+    ids.extend([place(0, true), place(MAX_INPUT_PROFILES, false)]);
+    DECODES.with(|n| n.set(0));
+    let (bytes, _) = encode_input_with(&d, &ids, &[InputKind::Image], usize::MAX).unwrap();
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    let omitted: Vec<bool> = v["objects"].as_array().unwrap().iter().map(|o| o["pixelsOmitted"] == json!(true)).collect();
+    assert_eq!(omitted, [vec![false; MAX_INPUT_PROFILES], vec![true, false, false]].concat());
+    assert_eq!(DECODES.with(|n| n.get()), MAX_INPUT_PROFILES + 2, "the one past the limit isn't decoded");
+}
+
 /// The image object for `key` in `d`'s layer, `size` pixels.
 fn placed(d: &mut Document, layer: NodeId, key: &str, size: (u32, u32)) -> NodeId {
     let n = image_node(d, key, size, None);
@@ -1100,7 +1131,7 @@ fn input_totals_cover_images_and_type_in_order() {
     let size: usize = ["runs", "paragraphs"].iter().map(|k| one["text"][k].to_string().len() - 2).sum();
     // A 2 × 1 image is 12 characters of base64: two fit 30, the third doesn't.
     let ids = [text, text2, embedded, image2, image3];
-    let left = Allowance { pixels: 30, text: size, input: usize::MAX };
+    let left = Allowance { pixels: 30, text: size, ..Allowance::FULL };
     let (bytes, read_only) = encode_input_within(&d, &ids, &InputKind::ALL, None, left).unwrap();
     let v: Value = serde_json::from_slice(&bytes).unwrap();
     let objects = v["objects"].as_array().unwrap();

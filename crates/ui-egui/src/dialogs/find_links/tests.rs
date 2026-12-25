@@ -265,6 +265,30 @@ fn relink_warnings_join_the_open_notes() {
     });
 }
 
+/// Relink in the dialog opened from the Links panel: the status bar names the file that failed and
+/// also what the file that was relinked warns of, which nothing shows later.
+#[test]
+fn a_failed_file_leaves_the_warnings_of_the_relinked_ones_in_the_status_bar() {
+    drive::with_default_colors(|| {
+        let root = folder("failed-and-warned");
+        let mut app = app_for(&root);
+        opened_without(&mut app, &root, &["a.png", "b.png"]);
+        let (inks, broken) = (at(&root, "found/inks.tif"), at(&root, "found/broken.png"));
+        write(&inks, &drive::unusable_cmyk_tiff());
+        write(&broken, b"not an image");
+        drive::answer::<MissingLinksDialog>(&mut app, &[], false);
+        app.run("ui.findLinksInFolder", json!({"folder": root.join("found")})).unwrap();
+        let picks: Vec<&PathBuf> =
+            found(&app)["missing"].as_array().unwrap().iter().map(|row| if row["name"] == "a.png" { &inks } else { &broken }).collect();
+        assert_eq!(picks.len(), 2);
+        drive::answer::<FindLinksDialog>(&mut app, &[("picks", json!(picks))], true);
+        let status = &app.ui.status;
+        assert!(status.starts_with("Relinked 1 image; b.png couldn't be relinked: "), "{status}");
+        assert!(status.contains(&format!(". {}: ", inks.display())), "{status}");
+        assert!(!status.contains(".. "), "{status}");
+    });
+}
+
 /// A file is chosen when the choice is clear: the only same file, else the only file. A row the
 /// user chose for keeps its choice as the search goes on.
 #[test]
