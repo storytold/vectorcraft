@@ -485,8 +485,9 @@ impl CanvasTool for SessionTool<'_> {
         }
         // A tool option being typed in the Properties panel applies to the stroke this press begins.
         crate::panels::properties::commit_tool_draft(&mut app);
-        // A length being typed in the Path Length panel goes to the paths it was typed for.
-        crate::panels::path_length::commit_draft(&mut app);
+        // A length being typed in the Path Length panel goes to the paths it was typed for. The canvas has not shown them at
+        // that length yet, so the press still picks from the art it was aimed at.
+        let shown = crate::panels::path_length::commit_draft(&mut app);
         let mut ev = pointer_event(PointerKind::Down, pointer, cx);
         // Brush Options' Key Color pick samples the click whatever is held: Cmd or Ctrl lends no selection tool.
         let key_pick = crate::dialogs::brush_art_options::key_color_pick_active(&app);
@@ -509,7 +510,9 @@ impl CanvasTool for SessionTool<'_> {
             crate::shortcuts::note_tool_use(&mut app);
         } else if sampler || !intercepted {
             super::context_widget::landed(&mut app, &self.ctx, self.view);
+            app.session.set_press_shown(shown);
             dispatch(&mut app, &ev, self.view);
+            app.session.set_press_shown(None);
             // An Alt-press that sizes the brush, and a press a running script refused, began no stroke.
             app.canvas.brush_press = app.session.tool_wants_ticks() && !app.session.script_running();
         }

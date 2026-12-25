@@ -7,8 +7,9 @@
 //! through the active Fill/Stroke proxy, a style click applies it to the selected type, a double
 //! click on a color theme adds it to the document's swatches, a graphic or a text item is dragged
 //! onto the canvas to place a copy, a double click places a text item too, and a double click opens a
-//! graphic as a document whose Save puts the art back into the library. A text item's menu also places
-//! it without its styles, or inline in the type being edited. Libraries are kept on this machine.
+//! graphic as a document whose Save puts the art back into the library. A text item dropped on type
+//! goes into its text at the character under the pointer, and its menu also places it without its
+//! styles, or inline in the type being edited. Libraries are kept on this machine.
 //!
 //! The search field filters the items by name; items move into user-named groups, shown as
 //! sections after the ungrouped items that drag to reorder; and the panel menu exports the library
