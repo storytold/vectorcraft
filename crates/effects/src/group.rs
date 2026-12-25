@@ -687,6 +687,10 @@ struct RefusedShape {
     spent: bool,
     /// Did a live-effect plug-in leave a shape in it without a piece ([`SymbolNodes::note_emptied`])?
     emptied: bool,
+    /// Had a limit stopped the drawing of members by then ([`DrawnFrame::cut_short`])?
+    cut_short: bool,
+    /// How many [`members_as_drawn`] calls were running: nested too deep, they leave members as they are.
+    frames: usize,
 }
 
 /// How much of the room for symbol art is taken at one moment.
@@ -787,7 +791,8 @@ fn refused_key(n: &Node) -> (NodeId, usize) {
 /// Did the evaluation that is running find `n`, with the same members, past the budget already: its area
 /// as a compound shape, or with `effects`, the result of its Pathfinder effects? Counts in `nodes` that
 /// its symbol art passed the limit and that a plug-in left a shape in it without a piece, as gathering
-/// its members does.
+/// its members does. An answer found where a limit can have left members without their own effects does
+/// not count where they still get them ([`DrawnFrame::cut_short`], [`RefusedShape::frames`]).
 fn refused_before(n: &Node, effects: Option<&[vectorcraft_doc::Effect]>, hooked: bool, nodes: &SymbolNodes) -> bool {
     let found = REFUSED.with_borrow(|refused| {
         let RefusedShapes { drawing, shapes, .. } = refused.as_ref().filter(|r| !r.shapes.is_empty())?;
@@ -795,6 +800,8 @@ fn refused_before(n: &Node, effects: Option<&[vectorcraft_doc::Effect]>, hooked:
         let counted = CountedArt::now(nodes);
         let same = |r: &&RefusedShape| {
             r.counted.refuses(counted, r.spent)
+                && (!r.cut_short || DrawnFrame::cut_short())
+                && r.frames <= DRAWN.get().0
                 && r.effects.as_deref() == effects
                 && r.own_fill == (effects.is_some() && has_visible_fill(n))
                 && (r.hooked, r.drawing) == (hooked, *drawing)
@@ -829,6 +836,8 @@ fn note_refused(n: &Node, effects: Option<&[vectorcraft_doc::Effect]>, hooked: b
         counted,
         spent: nodes.spent(),
         emptied,
+        cut_short: DrawnFrame::cut_short(),
+        frames: DRAWN.get().0,
     };
     REFUSED.with_borrow_mut(|refused| {
         if let Some(refused) = refused {
@@ -2250,6 +2259,13 @@ impl DrawnFrame {
         }
         DRAWN.with(|d| d.set((frames, members + 1)));
         true
+    }
+
+    /// Do the members that are left stay as they are now, because the calls running have visited all
+    /// they may or a placement limit has refused art?
+    fn cut_short() -> bool {
+        let (frames, members) = DRAWN.get();
+        frames > 0 && members >= crate::SYMBOL_ART_MAX_NODES || !vectorcraft_doc::live::reserve_placement_work(|| 0)
     }
 }
 

@@ -5024,6 +5024,102 @@ fn a_shape_past_the_limits_with_one_outline_hook_is_gathered_with_another() {
     assert!(refused(), "after the clipping path");
 }
 
+/// An answer that a shape is past the limits stands only for the same visible fill of its own, inside or
+/// outside an envelope, and the same symbols around it.
+#[test]
+fn a_shape_past_the_limits_is_gathered_again_with_another_fill_or_in_other_art() {
+    let nodes = SymbolNodes::default();
+    let _scope = RefusedScope::enter(None);
+    let note = |n: &Node, effects: Option<&[Effect]>| note_refused(n, effects, true, &nodes, CountedArt::now(&nodes), false);
+    let refused = |n: &Node, effects: Option<&[Effect]>| refused_before(n, effects, true, &nodes);
+
+    let add = [effect("pathfinder.add", serde_json::json!({}))];
+    let plain = Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK)]);
+    let mut filled = plain.clone();
+    filled.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)))];
+    note(&plain, Some(&add));
+    assert!(refused(&plain, Some(&add)));
+    assert!(!refused(&filled, Some(&add)), "with a fill of its own");
+    note(&filled, Some(&add));
+    assert!(refused(&filled, Some(&add)));
+
+    let mapped = compound_of(11, vec![sq(2, 0.0, Color::BLACK)]);
+    nodes.for_envelope(|| note(&mapped, None));
+    assert!(!refused(&mapped, None), "outside the envelope");
+    assert!(nodes.for_envelope(|| refused(&mapped, None)));
+
+    let shown = compound_of(12, vec![sq(3, 0.0, Color::BLACK)]);
+    let (s, t) = (["s".to_string()], ["t".to_string()]);
+    in_symbols(&s, || note(&shown, None));
+    assert!(!refused(&shown, None), "outside the symbol");
+    assert!(!in_symbols(&t, || refused(&shown, None)), "in another symbol");
+    assert!(in_symbols(&s, || refused(&shown, None)));
+}
+
+/// An answer found before the total of placed art was past its limit does not stand after it, and one
+/// found where a limit left members without their own effects does not stand where they get them.
+#[test]
+fn a_shape_past_the_limits_is_gathered_again_when_its_members_are_drawn_in_another_way() {
+    let nodes = SymbolNodes::default();
+    let _scope = RefusedScope::enter(None);
+    let note = |n: &Node| note_refused(n, None, true, &nodes, CountedArt::now(&nodes), false);
+    let refused = |n: &Node| refused_before(n, None, true, &nodes);
+
+    let placed = compound_of(10, vec![sq(1, 0.0, Color::BLACK)]);
+    note(&placed);
+    with_placed_room(0, || {
+        assert!(refused(&placed), "a full total");
+        DRAWN_PLACED.set((u64::MAX, false));
+        assert!(!refused(&placed), "a total past the limit");
+        note(&placed);
+        assert!(refused(&placed));
+    });
+
+    let visited = compound_of(11, vec![sq(2, 0.0, Color::BLACK)]);
+    with_members_spent(|| note(&visited));
+    assert!(!refused(&visited), "outside the drawing");
+    assert!(!with_members_left(1, || refused(&visited)), "with a member left to visit");
+    assert!(with_members_spent(|| refused(&visited)));
+    note(&visited);
+    assert!(refused(&visited) && with_members_spent(|| refused(&visited)));
+
+    let deep = compound_of(13, vec![sq(4, 0.0, Color::BLACK)]);
+    {
+        let _outer = DrawnFrame::enter().unwrap();
+        note(&deep);
+        let _inner = DrawnFrame::enter().unwrap();
+        assert!(refused(&deep), "deeper");
+    }
+    assert!(!refused(&deep), "less deep");
+
+    let worked = compound_of(12, vec![sq(3, 0.0, Color::BLACK)]);
+    let made = vectorcraft_doc::live::with_placement_work(&mut 0, || {
+        assert!(!vectorcraft_doc::live::reserve_placement_work(|| 1));
+        note(&worked);
+        assert!(refused(&worked));
+        ((), 0)
+    });
+    assert!(made.is_none());
+    assert!(!refused(&worked), "without the limit on the work");
+}
+
+/// The members of nested compound shapes past the limits are visited a few times for each level, so a
+/// nest that visits fewer members than the drawing may gives each of them its own effects.
+#[test]
+fn members_of_nested_compound_shapes_past_the_limits_all_get_their_effects() {
+    let levels = 8;
+    let n = nested_past_the_limits(levels, |id, members| with_effect(compound_of(id, members), moved_by_1()));
+    let visits = 3 * levels * n.count() as u64;
+    let art = with_members_left(visits, || evaluate_container(None, &n).unwrap());
+    let (paths, _, effects) = paths_and_rest(&art);
+    assert_eq!(effects, 0, "every shape's own effect is applied");
+    let moves: Vec<f64> = std::iter::repeat_n(8.0, 200).chain((1..8).rev().map(f64::from)).collect();
+    assert_eq!(paths.len(), moves.len());
+    for (i, (path, x)) in paths.iter().zip(moves).enumerate() {
+        assert!(near(*path, Rect::new(x, 0.0, x + 10.0, 10.0)), "square {i}: {path:?}");
+    }
+}
+
 /// The ruler guides of a layer with a Pathfinder effect, a Transform effect that copies its art, or
 /// fills and strokes of its own take no part: they stay last in the layer, once and unchanged.
 #[test]
