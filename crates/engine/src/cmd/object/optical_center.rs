@@ -295,7 +295,10 @@ enum BrushPlacement {
 /// of a stroke with an opacity or a blend mode of its own are in one group, which draws nothing at an
 /// opacity of 0. They are looked at one by one: the renderer draws a hidden one too.
 pub(in crate::cmd) fn brush_pieces_can_draw(doc: &Document, pieces: &[Node]) -> bool {
-    let draws = |piece: &Node| brush_art_can_draw(doc, piece, BrushPlacement::Stamped, 0, 0);
+    let brushes = BrushCoverage::default();
+    // An effect of the object the brush draws can give a line in the art an area.
+    let page = Tiles { reshaped: true, ..brushes.page() };
+    let draws = |piece: &Node| brush_art_can_draw(doc, piece, BrushPlacement::Stamped, 0, page);
     let grouped = |piece: &Node| piece.opacity < 1.0 || piece.blend != vectorcraft_color::BlendMode::Normal;
     pieces.iter().any(|piece| draws(piece) || (piece.opacity > 0.0 && grouped(piece) && piece.children().into_iter().flatten().any(|c| draws(c))))
 }
