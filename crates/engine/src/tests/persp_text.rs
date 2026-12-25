@@ -1752,6 +1752,29 @@ fn an_instance_whose_art_reaches_past_the_horizon_is_not_attached() {
     assert_eq!((node(&s, id), undo_len(&s)), (flat, steps));
 }
 
+/// A move that takes only the art of an instance past the plane's horizon is refused, and the
+/// instance and the undo history stay as they are. The art lies at least 200 pt to the left of the
+/// instance's origin, and the square about that origin stays in front of the viewer.
+#[test]
+fn moving_the_art_of_an_instance_past_the_horizon_is_refused() {
+    let mut s = art_session();
+    let id = insert(&mut s, |d| instance(d, "Art", craft_geom::Affine::new([-1.0, 0.0, 0.0, 1.0, 750.0, 60.0])));
+    s.execute("perspective.attach", &json!({"ids": [id.0], "plane": "right"})).unwrap();
+    let (before, steps) = (node(&s, id), undo_len(&s));
+    let (from, to) = (Point::new(600.0, 380.0), Point::new(100.0, 380.0));
+    let g = grid(&s);
+    let offset = g.plane_delta(Plane::Right, 0.0, from, to).unwrap();
+    let square = before.geometric_bounds().unwrap();
+    for corner in [(square.x0, square.y0), (square.x1, square.y1)] {
+        let at = g.to_plane(Plane::Right, Point::from(corner)).unwrap();
+        assert!(g.to_page(Plane::Right, at + offset).is_some(), "{corner:?} stays in front of the viewer");
+    }
+    let p = json!({"ids": [id.0], "from": [from.x, from.y], "to": [to.x, to.y], "snap": false});
+    let e = s.execute("perspective.move", &p).unwrap_err();
+    assert!(e.to_string().contains("would cross the horizon"), "{e}");
+    assert_eq!((node(&s, id), undo_len(&s)), (before, steps));
+}
+
 /// An instance on a plane whose projection puts part of its art behind the viewer can still be moved
 /// there, released and attached again.
 #[test]
