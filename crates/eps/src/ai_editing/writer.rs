@@ -220,6 +220,8 @@ pub(super) struct Writer<'a> {
     clip: Option<PathData>,
     /// Symbols, live objects and pattern tiles being written inside one another.
     nest: u32,
+    /// Do the objects of the group or layer being written knock each other out?
+    knocks_out: bool,
     /// The XML ids objects are named with so far.
     ids: HashSet<String>,
     /// The number the next object named after each XML id tries first.
@@ -486,6 +488,7 @@ impl<'a> Writer<'a> {
             block_end: usize::MAX,
             clip: None,
             nest: 0,
+            knocks_out: false,
             ids: HashSet::new(),
             next: HashMap::new(),
             brushes: None,
@@ -767,6 +770,8 @@ impl<'a> Writer<'a> {
         );
         self.xml_id(if name.is_empty() { "Layer" } else { name });
         self.state = None;
+        let around = self.knocks_out;
+        self.knocks_out = n.knockout.resolve(around);
         if clips {
             self.clipped(children);
         } else if *clip && !children.is_empty() {
@@ -781,6 +786,7 @@ impl<'a> Writer<'a> {
         for c in after {
             self.node(c);
         }
+        self.knocks_out = around;
         let xy = Xy::of(n);
         if xy != Xy::PLAIN {
             // Always written: the layer takes the `Xy` its own state block has.
@@ -870,6 +876,14 @@ impl<'a> Writer<'a> {
 
     /// One object: its state before it, its transparency, and its name and opacity mask after it.
     fn node(&mut self, n: &Node) {
+        let around = self.knocks_out;
+        self.knocks_out = n.knockout.resolve(around);
+        self.node_in(n, around);
+        self.knocks_out = around;
+    }
+
+    /// [`Self::node`], where `around` is whether the objects next to `n` knock each other out.
+    fn node_in(&mut self, n: &Node, around: bool) {
         let tag = self.series_tag.take();
         if let NodeKind::Layer { .. } = n.kind {
             return self.write_layer(n, &[]);
@@ -904,14 +918,8 @@ impl<'a> Writer<'a> {
             _ => None,
         };
         self.state(n.locked, !n.visible);
-        let mut xy = Xy::of(n);
-        if masked_warp_pieces(n) {
-            // The reader gives the pieces no mark, and a knockout group's member then knocks out
-            // what it paints without its opacity mask: each piece would hide the pieces below it.
-            // Without knockout, a partly transparent image draws its alpha twice only where the
-            // pieces overlap.
-            xy.knockout = Knockout::Off;
-        }
+        let xy = Xy { knockout: written_knockout(n, mesh.is_some(), around), ..Xy::of(n) };
+        self.knocks_out = xy.knockout.resolve(around);
         let start = self.body.len();
         // An image's copy written as the part that its opacity mask, among other regions, shows.
         let mut mask_window = None;
@@ -2346,6 +2354,20 @@ fn clip_path(n: &Node) -> Option<(PathData, FillRule)> {
         _ => return None,
     };
     path.subpaths.iter().any(|sp| !sp.anchors.is_empty()).then_some((path, rule))
+}
+
+/// The Knockout Group that `n` is written with, where `around` is whether the objects next to it
+/// knock each other out and `mesh` whether it is written as a gradient mesh.
+fn written_knockout(n: &Node, mesh: bool, around: bool) -> Knockout {
+    // The reader gives the pieces no mark, and a knockout group's member then knocks out what it
+    // paints without its opacity mask: each piece would hide the pieces below it. Without knockout,
+    // a partly transparent image draws its alpha twice only where the pieces overlap.
+    if masked_warp_pieces(n) {
+        return Knockout::Off;
+    }
+    // Of the live objects written as a group of their art, only the steps of a blend knock each
+    // other out.
+    if mesh { n.knockout } else { vectorcraft_doc::live::group_knockout(n, around) }
 }
 
 /// Is `n` a knockout group of the pieces of a mesh-warped image cut by opacity masks

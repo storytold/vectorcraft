@@ -11,7 +11,7 @@ use vectorcraft_render::effects::stroke::{Dot, aligned_width, dash, dash_kept, i
 
 use super::super::colormgmt::{CMYK_BPC_WARNING, doc_cms};
 use super::super::oncanvas::{holding, stored_offset};
-use super::common::{fix_ids, ids_json, is_mesh, keep_own_look, replace_with, roots_param, selected_of};
+use super::common::{fix_ids, ids_json, in_knockout_group, is_mesh, keep_own_look, replace_with, roots_param, selected_of};
 use super::envelope::{outline_of, rows_cols};
 use super::{
     Color, Document, EngineError, EnvelopeKind, GradientMesh, MeshAppearance, Node, NodeId, NodeKind, Paint, Point, Result, Session, Value, bad,
@@ -1735,22 +1735,12 @@ fn mesh_group(d: &mut Document, n: &Node, left: &mut MeshBudget) -> Result<Node>
     if !m.is_valid() {
         return Err(EngineError::Other("Expand Gradient Mesh: the gradient mesh is damaged; nothing was expanded".into()));
     }
-    let (mut wraps, mut knocked_out) = (false, d.page_knockout);
-    for p in d.ancestry(n.id).unwrap_or_default().iter().filter_map(|i| d.node(*i)) {
-        wraps |= p.extras().wrap.is_some();
-        if p.id != n.id {
-            knocked_out = p.knocks_out(knocked_out);
-        }
-    }
+    let wraps = d.ancestry(n.id).unwrap_or_default().iter().filter_map(|i| d.node(*i)).any(|p| p.extras().wrap.is_some());
+    let enclosing = in_knockout_group(d, n.id);
     let pieces = if wraps { m.pieces(8) } else { m.overlapping_pieces(8) };
     left.take(&pieces)?;
     let mut g = live::expanded_group_with_children(n, live::mesh_piece_nodes(m, pieces));
-    // A mesh is one element. An explicit knockout setting on the leaf cannot become active
-    // between its pieces when it becomes a group.
-    if knocked_out || n.knockout == vectorcraft_doc::Knockout::On {
-        g.knockout = vectorcraft_doc::Knockout::Off;
-    }
-    keep_own_look(n, &mut g);
+    keep_own_look(n, &mut g, enclosing);
     fix_ids(d, &mut g);
     Ok(g)
 }

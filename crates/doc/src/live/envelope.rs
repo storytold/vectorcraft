@@ -885,6 +885,7 @@ pub(super) fn expand_envelope(
         prepaid: None,
         hidden: false,
         scope: MaskScope::default(),
+        knocks_out: false,
     };
     members.map(|c| map_node(c, &Warper { hidden: hooks.skips(c), ..w })).collect::<Option<Vec<_>>>().unwrap_or_default()
 }

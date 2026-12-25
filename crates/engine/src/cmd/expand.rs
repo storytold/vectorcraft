@@ -1224,6 +1224,9 @@ fn expand_live_with_transparent_image_patterns(
         }
         made.set(made.get() + size);
         g.id = *id;
+        if vectorcraft_doc::live::draws_as_one_element(n) {
+            g.knockout = vectorcraft_doc::live::group_knockout(n, super::live::in_knockout_group(d, *id));
+        }
         fresh_ids(d, &mut g);
         *d.node_mut(*id).ok_or(EngineError::NoNode(*id))? = g;
         count += 1;

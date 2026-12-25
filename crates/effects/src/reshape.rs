@@ -1610,8 +1610,8 @@ fn visible_live_geometry_effects(n: &Node) -> bool {
 /// Check `n` itself and recurse through visible members of groups and layers. Use [`as_art_opts`]
 /// to replace live objects that have visible geometry effects of their own with their reshaped
 /// art. Give symbol instances and type as their art through `outline` and charge symbol art to
-/// `nodes`. The result keeps the live object's knockout setting, except
-/// that a blend's Knockout On becomes Off if its steps show no knockout. Before building another
+/// `nodes`. The result keeps a blend's knockout setting, except that On becomes Off if its steps
+/// show no knockout; the art of another live object never knocks itself out. Before building another
 /// replacement, charge `frame` for the replacement's node count, including masks. If
 /// `source_charged` is true, count only growth over the source subtree for a replacement.
 /// A bending Warp on a live object whose expanded art contains a masked image records incomplete
@@ -2193,14 +2193,15 @@ pub fn builds_solid(n: &Node) -> bool {
     crate::solids::resolves_live(n) && (crate::has_solid(n) || crate::has_revolve(n))
 }
 
-/// The Knockout Group of `art`, the art of live object `n`: that of `n`, except that it is Off when
-/// a 3D effect of `n` builds a solid ([`builds_solid`]), and that a blend's Knockout On is Off when
-/// its steps show no knockout.
+/// The Knockout Group of `art`, the art of live object `n`, whatever is around `n`: that of a blend,
+/// except that On is Off when its steps show no knockout, and Off when a 3D effect of `n` builds a
+/// solid ([`builds_solid`]) and for the other live objects
+/// ([`vectorcraft_doc::live::draws_as_one_element`]).
 fn live_knockout(n: &Node, art: &Node) -> vectorcraft_doc::Knockout {
-    if builds_solid(n) {
+    if builds_solid(n) || vectorcraft_doc::live::draws_as_one_element(n) {
         return vectorcraft_doc::Knockout::Off;
     }
-    if matches!(n.kind, NodeKind::Blend { .. }) && n.knockout == vectorcraft_doc::Knockout::On && !vectorcraft_doc::blend::knockout_shows(art) {
+    if n.knockout == vectorcraft_doc::Knockout::On && !vectorcraft_doc::blend::knockout_shows(art) {
         return vectorcraft_doc::Knockout::Off;
     }
     n.knockout

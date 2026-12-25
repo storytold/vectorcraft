@@ -228,7 +228,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand",
             ["Object", "Envelope Distort"],
             None,
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace the selected envelopes by groups of their distorted content (type outlined), keeping name, effects, opacity, blend mode, isolation, knockout, opacity mask and object attributes; fails and changes nothing when Distort Appearance needs the outline of a stroke that is too complex to outline, or when a geometry effect the distorted content replaces can't be applied in full (too complex, or its plug-in fails, is missing or is turned off) → {ids, warning?: a stroke outline was too complex to trim}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace the selected envelopes by groups of their distorted content (type outlined), keeping name, effects, opacity, blend mode, isolation, opacity mask and object attributes, with Knockout Group off where the envelope's setting would make the content knock itself out; fails and changes nothing when Distort Appearance needs the outline of a stroke that is too complex to outline, or when a geometry effect the distorted content replaces can't be applied in full (too complex, or its plug-in fails, is missing or is turned off) → {ids, warning?: a stroke outline was too complex to trim}",
             has_envelope,
             env_expand
         ),

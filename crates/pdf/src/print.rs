@@ -693,7 +693,7 @@ impl Placing {
         self.check_limit((level.is_none_or(|at| self.heights.deepest(doc, &g, at) <= vectorcraft_doc::depth::MAX_DRAWN_DEPTH)).then_some(()))?;
         self.undistorted |= vectorcraft_effects::holds_distorted_repeater(doc, n, Default::default());
         g.appearance.effects = n.appearance.effects.clone();
-        if vectorcraft_effects::builds_solid(n) {
+        if vectorcraft_effects::builds_solid(n) || vectorcraft_doc::live::draws_as_one_element(n) {
             g.knockout = vectorcraft_doc::Knockout::Off;
         }
         g.extras_mut().attrs = n.extras().attrs.clone();
@@ -1472,15 +1472,15 @@ mod repeater_review_tests {
         assert!(matches!(doc.symbols[index].art.kind, NodeKind::Group { .. }), "the Repeater was placed for separations");
     }
 
-    /// The solids of a 3D effect on a Repeater placed for separations never knock each other out,
-    /// as on the canvas. Without a visible 3D effect the group keeps the Repeater's setting.
+    /// The copies of a Repeater placed for separations never knock each other out, as on the canvas,
+    /// and neither do the solids of its 3D effect.
     #[test]
-    fn a_placed_repeaters_solids_never_knock_each_other_out() {
+    fn a_placed_repeaters_copies_never_knock_each_other_out() {
         use craft_geom::shapes;
         use vectorcraft_doc::repeater::BackdropMode;
         use vectorcraft_doc::{Appearance, Knockout, RepeatKind, RepeatSpec};
 
-        for (visible, want) in [(true, Knockout::Off), (false, Knockout::On)] {
+        for visible in [true, false] {
             let mut doc = Document::new(100.0, 100.0);
             let shape = |id, size| Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, size, size)), Appearance::default_art());
             let (mark, boundary) = (shape(doc.alloc_id(), 5.0), shape(doc.alloc_id(), 20.0));
@@ -1500,7 +1500,7 @@ mod repeater_review_tests {
             let group = doc.node(id).unwrap();
             assert!(matches!(group.kind, NodeKind::Group { .. }), "{:?}", group.kind);
             assert_eq!(group.appearance.effects.len(), 1);
-            assert_eq!(group.knockout, want, "3D effect visible: {visible}");
+            assert_eq!(group.knockout, Knockout::Off, "3D effect visible: {visible}");
         }
     }
 

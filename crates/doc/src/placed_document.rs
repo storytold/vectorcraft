@@ -407,28 +407,31 @@ impl Document {
             walk_all(n, &mut |c| hit |= matches!(c.kind, NodeKind::PlacedDocument(_)));
             hit
         }
-        fn update(n: &mut Arc<Node>, doc: &Document) {
+        // `enclosing`: whether the objects around `n` knock each other out.
+        fn update(n: &mut Arc<Node>, doc: &Document, enclosing: bool) {
             if !holds(n) {
                 return;
             }
             if matches!(n.kind, NodeKind::PlacedDocument(_)) {
                 let mut g = crate::live::expanded_group_hooks(n, crate::live::Hooks { symbols: Some(doc), ..Default::default() });
+                g.knockout = crate::live::group_knockout(n, enclosing);
                 g.appearance = n.appearance.clone();
                 *n = Arc::new(g);
             }
             // The art shown may hold placed documents too.
             let n = Arc::make_mut(n);
             if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-                update(&mut m.art, doc);
+                update(&mut m.art, doc, false);
             }
+            let within = n.members_knock_out(enclosing);
             for c in n.children_mut().into_iter().flatten() {
-                update(c, doc);
+                update(c, doc, within);
             }
         }
         if self.has_placed() {
             let doc = self.clone();
             for root in roots_mut(self) {
-                update(root, &doc);
+                update(root, &doc, doc.page_knockout);
             }
         }
     }

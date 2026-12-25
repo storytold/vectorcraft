@@ -156,7 +156,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release",
             ["Object", "Repeat"],
             None,
-            "{ids?: Repeat ids (default: selection), selectShapesOnly?: bool (default: the repeaterReleaseSelectsShapes preference; false in a saved step that omits it or gives null)} release the repeats back to their source art, which keeps each repeat's own effects (on a group around the art, with the repeat's id), opacity, blend mode, isolation, knockout and opacity mask (on a single object, or on a group around several), and select the released art, or that group; with selectShapesOnly true, a Repeater's boundary is released unselected and only its shapes are selected, inside such a group too → {ids (the objects that replace the repeats: the released art, or the group around it, selected or not)}",
+            "{ids?: Repeat ids (default: selection), selectShapesOnly?: bool (default: the repeaterReleaseSelectsShapes preference; false in a saved step that omits it or gives null)} release the repeats back to their source art, which keeps each repeat's own effects (on a group around the art, with the repeat's id), opacity, blend mode, isolation and opacity mask (on a single object, or on a group around several, with Knockout Group off where the repeat's setting would make the art knock itself out), and select the released art, or that group; with selectShapesOnly true, a Repeater's boundary is released unselected and only its shapes are selected, inside such a group too → {ids (the objects that replace the repeats: the released art, or the group around it, selected or not)}",
             has_repeat,
             repeat_release
         ),
@@ -174,7 +174,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Repeat",
             [],
             None,
-            "{ids?: Repeat ids (default: selection)} replace the repeats by groups of their instances, keeping each repeat's effects, transparency and object attributes; sampled symbol colors become editable artwork, with copies in perspective or with visible fill or stroke effects kept linked → {ids, linkedSampledSymbols?, warning?}",
+            "{ids?: Repeat ids (default: selection)} replace the repeats by groups of their instances, keeping each repeat's effects, transparency and object attributes, with Knockout Group off where the repeat's setting would make the instances knock each other out; sampled symbol colors become editable artwork, with copies in perspective or with visible fill or stroke effects kept linked → {ids, linkedSampledSymbols?, warning?}",
             has_repeat,
             repeat_expand
         ),
@@ -1229,11 +1229,12 @@ fn past_expansion_limit(label: &str) -> EngineError {
     EngineError::Other(format!("{label}: generated artwork exceeds the expansion limit"))
 }
 
-/// Live object `n` as the group that `expanded` holds, with `n`'s own look. Each copy in it gets its
-/// own ids, and what the copy records by id (the objects on a path, a connector's ends) names them.
+/// Live object `n`, its knockout settled ([`super::live::settle_knockouts`]), as the group that
+/// `expanded` holds, with `n`'s own look. Each copy in it gets its own ids, and what the copy records
+/// by id (the objects on a path, a connector's ends) names them.
 fn nested_group(d: &mut Document, n: &Node, expanded: Option<(Node, usize)>, label: &str) -> Result<Node> {
     let (mut group, _) = expanded.ok_or_else(|| past_expansion_limit(label))?;
-    super::live::keep_own_look(n, &mut group);
+    super::live::keep_own_look(n, &mut group, false);
     for copy in group.children_mut().into_iter().flatten() {
         *copy = Arc::new(d.reid_with_connectors(copy));
     }
@@ -1322,7 +1323,11 @@ impl<'a> RepeatExpansion<'a> {
     /// Place a Repeat, recording new IDs for the source IDs the caller already chose to track.
     /// Flattening a selected descendant uses one placement for all selected source roots.
     pub(super) fn replace_tracking(&mut self, d: &mut Document, id: NodeId, nested: bool, tracked: &mut HashMap<NodeId, Vec<NodeId>>) -> Result<()> {
-        let Some(n) = d.node(id).cloned() else { return Ok(()) };
+        let Some(mut n) = d.node(id).cloned() else { return Ok(()) };
+        // The Repeats in it that become copies too, with `nested`, need their own settings before
+        // they are laid out in it.
+        let enclosing = super::live::in_knockout_group(d, id);
+        super::live::settle_knockouts(&mut n, enclosing, &|r| pattern::is_repeat(r) && (nested || r.id == id));
         let mut art = self.copies(d, &n, tracked)?;
         let mut final_ids: HashMap<_, _> = tracked.values().flatten().map(|id| (*id, *id)).collect();
         self.finish_copies(d, &mut art, nested, 0, &mut final_ids)?;
@@ -1339,8 +1344,9 @@ impl<'a> RepeatExpansion<'a> {
         self.linked_sampled_symbols
     }
 
-    /// Repeat `n` as a group of its copies that draws as `n` did, with `n`'s object effects and
-    /// attributes ([`super::live::keep_own_look`]).
+    /// Repeat `n`, its knockout settled ([`super::live::settle_knockouts`]), as a group of its
+    /// copies that draws as `n` did, with `n`'s object effects and attributes
+    /// ([`super::live::keep_own_look`]).
     fn copies(&mut self, d: &mut Document, n: &Node, tracked: &mut HashMap<NodeId, Vec<NodeId>>) -> Result<Node> {
         let expanded = vectorcraft_doc::live::expanded_repeat_group_charged(n, d, &mut self.copies_left);
         self.placed_group(d, n, expanded, "Expand Repeat", tracked)
@@ -1362,7 +1368,7 @@ impl<'a> RepeatExpansion<'a> {
         tracked: &mut HashMap<NodeId, Vec<NodeId>>,
     ) -> Result<Node> {
         let (mut group, _) = expanded.ok_or_else(|| past_expansion_limit(label))?;
-        super::live::keep_own_look(n, &mut group);
+        super::live::keep_own_look(n, &mut group, false);
         for child in group.children_mut().into_iter().flatten() {
             fix_ids(d, Arc::make_mut(child), self.placed, tracked);
         }
@@ -1375,6 +1381,15 @@ impl<'a> RepeatExpansion<'a> {
     /// a Repeat in its keys becomes its steps first, and an envelope with one in its content becomes
     /// the art it draws. `label` starts the error of an expansion past the limit.
     pub(super) fn expand_nested(&mut self, d: &mut Document, art: &mut Node, label: &str) -> Result<()> {
+        if !holds_repeat(art) {
+            return Ok(());
+        }
+        super::live::settle_knockouts(art, false, &|n| vectorcraft_doc::live::draws_as_one_element(n) && holds_repeat(n));
+        self.expand_settled(d, art, label)
+    }
+
+    /// [`Self::expand_nested`] once the knockout of what becomes copies is settled.
+    fn expand_settled(&mut self, d: &mut Document, art: &mut Node, label: &str) -> Result<()> {
         if !holds_repeat(art) {
             return Ok(());
         }
@@ -1394,7 +1409,7 @@ impl<'a> RepeatExpansion<'a> {
             }
             NodeKind::Envelope { content, .. } if holds(content) => {
                 let left = &mut self.copies_left;
-                *art = super::live::envelope_art(d, art, |d, n| {
+                *art = super::live::envelope_art(d, art, false, |d, n| {
                     let expanded = vectorcraft_render::effects::expanded_live_group_charged(Some(d), n, left);
                     expanded.map(|(group, _)| group).ok_or_else(|| past_expansion_limit(label))
                 })?;
@@ -1405,7 +1420,7 @@ impl<'a> RepeatExpansion<'a> {
             self.expand_nested(d, Arc::make_mut(&mut mask.art), label)?;
         }
         for child in art.children_mut().into_iter().flatten() {
-            self.expand_nested(d, Arc::make_mut(child), label)?;
+            self.expand_settled(d, Arc::make_mut(child), label)?;
         }
         Ok(())
     }
@@ -1423,6 +1438,11 @@ impl<'a> RepeatExpansion<'a> {
             mark_materialized_samples(art, self.placed);
             if let Some(id) = final_ids.get_mut(&original_id) {
                 *id = art.id;
+            }
+            // The Repeats in the symbol's art become copies too. Nothing here tells what is around
+            // the instance, so they get the setting they need in a knockout group.
+            if nested {
+                super::live::settle_knockouts(art, true, &pattern::is_repeat);
             }
         }
         if matches!(art.kind, NodeKind::SymbolInstance { .. }) && art.extras().repeater_color.is_some() {

@@ -325,7 +325,7 @@ fn members_as_art(
                 let mut expanded = crate::live::expanded_live_group(Some(doc), n);
                 // A distorted Repeater's boundary effects run before its own effects.
                 expanded.appearance.effects.extend(n.appearance.effects.iter().cloned());
-                if crate::builds_solid(n) {
+                if crate::builds_solid(n) || vectorcraft_doc::live::draws_as_one_element(n) {
                     expanded.knockout = vectorcraft_doc::Knockout::Off;
                 }
                 expanded

@@ -1305,8 +1305,8 @@ fn an_envelope_and_a_repeat_in_a_group_keep_their_3d_effects() {
 }
 
 /// In a group with a geometry effect, the solids of a live object with a 3D effect never knock each
-/// other out, as they do not outside the group. Without a visible 3D effect its art keeps the
-/// Knockout Group of the object.
+/// other out, as they do not outside the group. Without a visible 3D effect the steps of a blend
+/// knock each other out as its Knockout Group says, and the copies of a repeat never do.
 #[test]
 fn the_solids_of_a_live_member_never_knock_each_other_out() {
     use vectorcraft_doc::Knockout;
@@ -1315,8 +1315,8 @@ fn the_solids_of_a_live_member_never_knock_each_other_out() {
         Arc::make_mut(key).opacity = 0.5;
     }
     let repeat = Node::new(NodeId(20), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(square_at_100())], 10.0, 10.0)));
-    for (what, live) in [("blend", blend), ("repeat", repeat)] {
-        for (visible, want) in [(true, Knockout::Off), (false, Knockout::On)] {
+    for (what, live, flat) in [("blend", blend, Knockout::On), ("repeat", repeat, Knockout::Off)] {
+        for (visible, want) in [(true, Knockout::Off), (false, flat)] {
             let mut solid = effect(crate::solids::EXTRUDE, serde_json::json!({}));
             solid.visible = visible;
             // A visible effect, so that the object's art is made with its effects either way.

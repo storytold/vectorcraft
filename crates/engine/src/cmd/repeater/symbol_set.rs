@@ -89,7 +89,8 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
 /// are added to `symbols`.
 fn symbol_set(d: &mut Document, id: NodeId, work: &mut RepeatExpansion, symbols: &mut SymbolNames) -> Result<(NodeId, Node, Option<Node>)> {
     let spec = read(d, id, CONVERT)?;
-    let repeater = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
+    let mut repeater = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
+    repeater.knockout = vectorcraft_doc::live::group_knockout(&repeater, crate::cmd::live::in_knockout_group(d, id));
     // The copies of an inner Repeater keep the colors it samples, but an instance colors all its art.
     if spec.samples_colors() && spec.drawn_art().iter().any(|source| holds_sampling(source)) {
         return Err(EngineError::Other(format!(

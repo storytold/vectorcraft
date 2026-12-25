@@ -2128,6 +2128,9 @@ impl Writer<'_> {
                     self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                 }
                 let mut g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
+                if vectorcraft_doc::live::draws_as_one_element(n) {
+                    g.knockout = vectorcraft_doc::live::group_knockout(n, self.knockout);
+                }
                 // A distorted image inside instances that scale it is cut as finely on the page as
                 // one placed directly.
                 let stretch = vectorcraft_doc::image_quad::max_stretch(self.instance_xf);

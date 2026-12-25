@@ -241,7 +241,9 @@ pub(crate) fn settle_members(d: &mut Document, placed: &[(NodeId, Option<NodeId>
     let (kept, lone): (Vec<NodeId>, Vec<NodeId>) =
         lone.into_iter().partition(|g| d.node(*g).is_some_and(|n| n.children().is_some_and(|c| c.len() == 1) && !bare(n)));
     for g in &kept {
+        let enclosing = super::live::in_knockout_group(d, *g);
         let n = d.node_mut(*g).ok_or(EngineError::NoNode(*g))?;
+        n.knockout = vectorcraft_doc::live::group_knockout(n, enclosing);
         if let NodeKind::Intertwine { children } = &mut n.kind {
             let children = std::mem::take(children)
                 .into_iter()
@@ -276,10 +278,13 @@ pub(crate) fn settle_members(d: &mut Document, placed: &[(NodeId, Option<NodeId>
 
 /// Replace Intertwine group `id` by a plain group of the art it draws
 /// ([`vectorcraft_doc::intertwine::expand`]: its objects, then each part drawn over the others as a
-/// clip group), keeping everything about the group itself; the generated art gets ids of its own.
+/// clip group), keeping everything about the group itself but a Knockout Group that would make them
+/// knock each other out ([`vectorcraft_doc::live::group_knockout`]); the generated art gets ids of
+/// its own.
 fn expand_group(d: &mut Document, id: NodeId) -> Result<()> {
     let Some(mut g) = d.node(id).cloned() else { return Ok(()) };
     let NodeKind::Intertwine { children } = &g.kind else { return Ok(()) };
+    g.knockout = vectorcraft_doc::live::group_knockout(&g, super::live::in_knockout_group(d, id));
     g.kind = NodeKind::Group { children: vectorcraft_doc::intertwine::expand(children).into_iter().map(Arc::new).collect(), clip: false };
     super::live::fix_ids(d, &mut g);
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;

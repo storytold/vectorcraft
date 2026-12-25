@@ -5506,9 +5506,10 @@ mod tests {
         let placed = s.execute("file.place", &json!({"path": path, "at": [10, 10]})).unwrap();
         let id = NodeId(placed["ids"][0].as_u64().unwrap());
         let doc = s.doc().unwrap().doc.with_placed_art().into_owned();
-        for knockout in [Knockout::On, Knockout::Neutral, Knockout::Off] {
+        // The art of a placement never knocks itself out.
+        for (set, knockout) in [(Knockout::On, Knockout::Off), (Knockout::Neutral, Knockout::Neutral), (Knockout::Off, Knockout::Off)] {
             let mut n = doc.node(id).unwrap().clone();
-            n.knockout = knockout;
+            n.knockout = set;
             let mut scratch = None;
             expand_see_through(&doc, &mut scratch, &mut n);
             assert!(n.is_container(), "translucent source art is exposed");

@@ -1224,6 +1224,14 @@ impl Node {
         matches!(self.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && self.knockout.resolve(enclosing)
     }
 
+    /// Whether the objects in this node knock each other out, inside a group (or page) where that
+    /// is `enclosing`: as [`Self::knocks_out`] for a group or layer, and by the same rule for the
+    /// steps of a blend. Those of any other object never do
+    /// ([`crate::live::draws_as_one_element`]).
+    pub fn members_knock_out(&self, enclosing: bool) -> bool {
+        self.knocks_out(enclosing) || (matches!(self.kind, NodeKind::Blend { .. }) && self.knockout.resolve(enclosing))
+    }
+
     /// A plain group or layer that is neutral to knockout and has no transparency or appearance
     /// of its own: inside a knockout group its children composite as the group's own children.
     pub fn passes_knockout_through(&self) -> bool {

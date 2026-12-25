@@ -388,6 +388,31 @@ fn expand_turns_the_group_into_plain_art_that_ungroups() {
     assert!(matches!(s.doc().unwrap().doc.node(g).unwrap().kind, NodeKind::Intertwine { .. }));
 }
 
+/// The objects of an Intertwine group never knock each other out, so translucent rings show through
+/// each other after Object › Expand too, with Knockout Group On or neutral in a knockout group.
+#[test]
+fn expand_keeps_translucent_objects_showing_through_each_other() {
+    for grouped in [false, true] {
+        let mut s = session();
+        let (g, a, b) = intertwined(&mut s);
+        s.execute("transparency.set", &json!({"ids": [a.0, b.0], "opacity": 50})).unwrap();
+        select(&mut s, &[g]);
+        if grouped {
+            s.execute("object.group", &json!({})).unwrap();
+        }
+        s.execute("transparency.set", &json!({"knockout": "on"})).unwrap();
+        select(&mut s, &[g]);
+        let before = render(&s);
+        assert!(before.pixel(50, 30)[3] > before.pixel(35, 26)[3] + 30, "grouped {grouped}: the crossing shows both rings");
+        s.execute("object.expand", &json!({"fill": false, "stroke": false})).unwrap();
+        let group = s.doc().unwrap().doc.node(g).unwrap();
+        assert!(matches!(group.kind, NodeKind::Group { .. }), "grouped {grouped}");
+        assert_eq!(group.knockout, vectorcraft_doc::Knockout::Off, "grouped {grouped}");
+        let off = before.pixels.iter().zip(&render(&s).pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(off <= 2, "grouped {grouped}: the drawing changes by {off}");
+    }
+}
+
 /// Expand reaches an Intertwine group inside a selected group, and with every option on also
 /// outlines the strokes of the rings and of the part drawn over the other one.
 #[test]

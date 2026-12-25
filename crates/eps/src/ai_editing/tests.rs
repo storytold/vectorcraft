@@ -17203,6 +17203,42 @@ fn envelopes_the_reader_cannot_open_live_are_written_as_their_art() {
     assert!(repeat.warnings.iter().any(|w| w == writer::LIVE) && !repeat.warnings.iter().any(|w| w == writer::ENVELOPES), "{:?}", repeat.warnings);
 }
 
+/// The copies of a repeat never knock each other out, so the group of its art is written with
+/// knockout off where the repeat has it on, or neutral in a knockout group or layer. Elsewhere the
+/// group is neutral, as the repeat is.
+#[test]
+fn a_repeats_art_never_knocks_itself_out() {
+    use Knockout::{Neutral, Off, On};
+    for (own, around, in_layer, want) in [
+        (On, Neutral, false, Off),
+        (Neutral, On, false, Off),
+        (Neutral, On, true, Off),
+        (Neutral, Neutral, false, Neutral),
+        (Neutral, Off, false, Neutral),
+    ] {
+        let mut doc = Document::new(200.0, 100.0);
+        let a = Arc::new(square(&mut doc, Rect::new(10.0, 10.0, 20.0, 20.0), Color::gray(0.5)));
+        let mut repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![a], 8.0, 12.0)));
+        repeat.knockout = own;
+        let mut outer = group(&mut doc, vec![named(repeat, "Copies")], false);
+        if in_layer {
+            Arc::make_mut(&mut doc.layers[0]).knockout = around;
+        } else {
+            outer.knockout = around;
+        }
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, outer).unwrap();
+        let (back, _, _) = envelope_back(&doc);
+        let mut found = vec![];
+        back.walk(&mut |n| {
+            if n.name.as_deref() == Some("Copies") {
+                found.push(n.knockout);
+            }
+        });
+        assert_eq!(found, [want], "the repeat has {own:?}, around it {around:?}, the layer's: {in_layer}");
+    }
+}
+
 /// `points`, a grid of `rows + 1` rows of `cols + 1` points, as `cols + 1` rows of `rows + 1`.
 fn transpose(points: Vec<kurbo::Point>, rows: usize, cols: usize) -> Vec<kurbo::Point> {
     (0..=cols).flat_map(|c| (0..=rows).map(move |r| (r, c))).map(|(r, c)| points[r * (cols + 1) + c]).collect()

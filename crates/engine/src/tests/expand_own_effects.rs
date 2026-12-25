@@ -138,8 +138,8 @@ const OVERLAPPING: [(&str, &str, &str); 3] = [
     ("repeat", "object.repeat.expand", "object.repeat.release"),
 ];
 
-/// A blend, an envelope or a grid repeat of two squares at 50% opacity that overlap by 16×16,
-/// selected.
+/// A blend, an envelope or a repeat ([`REPEATS`], or a grid for `repeat`) of two squares at 50%
+/// opacity that overlap by 16×16, selected.
 fn overlapping(kind: &str) -> (Session, NodeId) {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
@@ -149,6 +149,13 @@ fn overlapping(kind: &str) -> (Session, NodeId) {
     let (command, params) = match kind {
         "blend" => ("object.blend.make", json!({"steps": 1})),
         "envelope" => ("object.envelope.makeWithWarp", json!({"style": "arc", "bend": 20})),
+        "radial" => ("object.repeat.radial", json!({"instances": 2, "radius": 14})),
+        "mirror" => ("object.repeat.mirror", json!({})),
+        "clipped Repeater" | "whole Repeater" => {
+            let boundary = rect(&mut s, 10, 10, 80, 80);
+            select(&mut s, &[squares[0], squares[1], boundary]);
+            ("object.repeater.make", json!({"clipped": kind == "clipped Repeater"}))
+        }
         _ => ("object.repeat.grid", json!({"rows": 1, "cols": 2, "hSpacing": 4})),
     };
     let id = id_of(&s.execute(command, &params).unwrap());
@@ -193,12 +200,120 @@ fn expand_keeps_the_translucent_solids_of_a_live_object_showing_through_each_oth
     }
 }
 
-/// Release leaves a 3D effect on a group around the art, whose solids show through each other as
-/// those of the live object do.
+/// Expand leaves the drawing of overlapping translucent art as it was, whatever the Knockout Group
+/// of the live object. The steps of a blend knock each other out as the setting says, and so do
+/// those of the group it becomes. The art of an envelope or a repeat never does, so its group has
+/// the setting Off where On, or neutral in a knockout group (`inherited`), would make it.
 #[test]
-fn release_turns_knockout_off_only_with_a_visible_3d_effect() {
+fn expand_keeps_the_drawing_of_a_live_object_with_a_knockout_group() {
+    for kind in ["blend", "envelope"].into_iter().chain(REPEATS) {
+        let expand = match kind {
+            "blend" => "object.blend.expand",
+            "envelope" => "object.envelope.expand",
+            _ => "object.repeat.expand",
+        };
+        for (setting, on) in [("on", true), ("neutral", false), ("off", false), ("inherited", true)] {
+            let (mut s, id) = overlapping(kind);
+            let own = if setting == "inherited" { "neutral" } else { setting };
+            s.execute("transparency.set", &json!({"knockout": own})).unwrap();
+            if setting == "inherited" {
+                s.execute("object.group", &json!({})).unwrap();
+                s.execute("transparency.set", &json!({"knockout": "on"})).unwrap();
+                select(&mut s, &[id]);
+            }
+            let (doc, before) = (s.doc().unwrap().doc.clone(), render(&s));
+            let knocks_out = on && kind == "blend";
+            for (command, params, most) in [(expand, json!({}), 2), ("object.expand", json!({"fill": false, "stroke": false}), 10)] {
+                select(&mut s, &[id]);
+                s.execute(command, &params).unwrap();
+                let off = apart(&before, &render(&s));
+                assert!(off <= most, "{kind}, knockout {setting}: {command} changes the drawing by {off}");
+                if command == expand {
+                    let group = node(&s, id);
+                    assert!(matches!(group.kind, NodeKind::Group { .. }), "{kind}: {command} makes a group");
+                    let want = if on && !knocks_out { Knockout::Off } else { doc.node(id).unwrap().knockout };
+                    assert_eq!(group.knockout, want, "{kind}, knockout {setting}");
+                    // The art does overlap: with the other setting the group draws something else.
+                    let other = if knocks_out { "off" } else { "on" };
+                    s.execute("transparency.set", &json!({"ids": [id.0], "knockout": other})).unwrap();
+                    assert!(apart(&before, &render(&s)) > 30, "{kind}, knockout {setting}: the art overlaps");
+                    s.execute("edit.undo", &json!({})).unwrap();
+                }
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert!(s.doc().unwrap().doc.layers == doc.layers, "{kind}, knockout {setting}: Undo brings back the live object");
+            }
+        }
+    }
+}
+
+/// A live object in a live object: Object › Expand leaves the drawing as it was with Knockout Group
+/// On for the inner one, or neutral in a knockout group that the outer one repeats or bends.
+#[test]
+fn object_expand_keeps_the_drawing_of_a_nested_live_object_with_a_knockout_group() {
+    for outer in ["envelope", "repeat"] {
+        for inner in ["envelope", "repeat"] {
+            for grouped in [false, true] {
+                let nested = |knockout: &str| {
+                    let (mut s, id) = overlapping(inner);
+                    let mut member = id;
+                    if grouped {
+                        member = id_of(&s.execute("object.group", &json!({})).unwrap());
+                    }
+                    s.execute("transparency.set", &json!({"knockout": knockout})).unwrap();
+                    let (command, params) = match outer {
+                        "envelope" => ("object.envelope.makeWithWarp", json!({"ids": [member.0], "style": "arc", "bend": 20})),
+                        _ => ("object.repeat.grid", json!({"ids": [member.0], "rows": 1, "cols": 2, "hSpacing": 4})),
+                    };
+                    let made = id_of(&s.execute(command, &params).unwrap());
+                    select(&mut s, &[made]);
+                    (s, made)
+                };
+                let what = format!("{inner} in {outer}, grouped {grouped}");
+                let (mut s, made) = nested("on");
+                let before = render(&s);
+                let off = apart(&before, &render(&nested("off").0));
+                assert!(off <= 2, "{what}: the inner object is one element, but the setting changes the drawing by {off}");
+                s.execute("object.expand", &json!({"fill": false, "stroke": false})).unwrap();
+                let mut live = 0;
+                node(&s, made).walk(&mut |n| live += usize::from(vectorcraft_doc::live::is_live(n)));
+                assert_eq!(live, 0, "{what}: nothing stays live");
+                let off = apart(&before, &render(&s));
+                assert!(off <= 10, "{what}: the drawing changes by {off}");
+            }
+        }
+    }
+}
+
+/// Release of an envelope or a repeat in a knockout group leaves its art drawing together, on a
+/// group whose Knockout Group is Off.
+#[test]
+fn release_in_a_knockout_group_keeps_the_art_together() {
+    for (kind, _, release) in OVERLAPPING.into_iter().filter(|(kind, ..)| *kind != "blend") {
+        let (mut s, id) = overlapping(kind);
+        s.execute("transparency.set", &json!({"opacity": 80})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        s.execute("transparency.set", &json!({"knockout": "on"})).unwrap();
+        select(&mut s, &[id]);
+        let ids = s.execute(release, &json!({})).unwrap()["ids"].clone();
+        let group = node(&s, NodeId(ids[0].as_u64().unwrap()));
+        assert!(matches!(group.kind, NodeKind::Group { .. }), "{kind}: {release} leaves a group");
+        assert_eq!((group.opacity, group.knockout), (0.8, Knockout::Off), "{kind}");
+    }
+}
+
+/// The Knockout Group that a group taking the place of a flat live object of `kind` whose setting
+/// is On has: only the steps of a blend knock each other out.
+fn flat_on(kind: &str) -> Knockout {
+    if kind == "blend" { Knockout::On } else { Knockout::Off }
+}
+
+/// Release leaves an effect on a group around the art, which draws together as in the live object:
+/// the solids of a 3D effect show through each other, and so does the art of an envelope or a
+/// repeat.
+#[test]
+fn release_keeps_knockout_only_for_a_blend_without_a_visible_3d_effect() {
     for (kind, _, release) in OVERLAPPING {
-        for (effect, want) in [("threeD.extrude", Knockout::Off), ("stylize.dropShadow", Knockout::On)] {
+        for (effect, want) in [("threeD.extrude", Knockout::Off), ("stylize.dropShadow", flat_on(kind))] {
             let (mut s, id) = overlapping(kind);
             s.execute("effect.apply", &json!({"effect": effect, "item": null})).unwrap();
             s.execute("transparency.set", &json!({"knockout": "on"})).unwrap();
@@ -211,11 +326,13 @@ fn release_turns_knockout_off_only_with_a_visible_3d_effect() {
     }
 }
 
-/// A live object without a 3D effect, or with a hidden one, keeps its Knockout Group through Expand.
+/// A live object without a 3D effect, or with a hidden one, keeps a neutral or Off Knockout Group
+/// through Expand outside a knockout group. On stays On for a blend and becomes Off for an envelope
+/// or a repeat.
 #[test]
-fn expand_keeps_the_knockout_setting_without_a_visible_3d_effect() {
+fn expand_turns_knockout_on_off_for_an_envelope_or_a_repeat() {
     for (kind, expand, _) in OVERLAPPING {
-        for (setting, want) in [("on", Knockout::On), ("neutral", Knockout::Neutral), ("off", Knockout::Off)] {
+        for (setting, want) in [("on", flat_on(kind)), ("neutral", Knockout::Neutral), ("off", Knockout::Off)] {
             for hidden in [false, true] {
                 let (mut s, id) = overlapping(kind);
                 if hidden {
@@ -251,8 +368,8 @@ fn object_expand_keeps_the_effects_of_a_nested_repeat() {
     assert!(apart(&before, &render(&s)) <= 1);
 }
 
-/// Transparency and object attributes stay on the group, and a fill of the live object's own, which
-/// does not draw, stays undrawn.
+/// Transparency and object attributes stay on the group, whose members do not knock each other out,
+/// and a fill of the live object's own, which does not draw, stays undrawn.
 #[test]
 fn expand_keeps_transparency_and_attributes_and_draws_no_new_fill() {
     for kind in REPEATS.into_iter().chain(["envelope"]) {
@@ -266,7 +383,7 @@ fn expand_keeps_transparency_and_attributes_and_draws_no_new_fill() {
         s.execute(command, &json!({})).unwrap();
         let g = node(&s, id);
         assert!(matches!(g.kind, NodeKind::Group { .. }), "{kind}");
-        assert_eq!((g.opacity, g.blend, g.isolate, g.knockout), (live.opacity, live.blend, live.isolate, live.knockout), "{kind}");
+        assert_eq!((g.opacity, g.blend, g.isolate, g.knockout), (live.opacity, live.blend, live.isolate, Knockout::Off), "{kind}");
         assert_eq!(g.extras(), live.extras(), "{kind}");
         assert!(apart(&before, &render(&s)) <= 1, "{kind}");
     }

@@ -213,13 +213,12 @@ fn objects_a_pathfinder_group_loses_do_not_hide_those_an_effect_makes() {
     }
 }
 
-/// The art of a mask that shows a repeat with a 3D effect keeps the effect on a group whose solids do
-/// not knock each other out, whatever the Knockout Group of the repeat. Without one it keeps the
-/// repeat's setting.
+/// The art of a mask that shows a repeat keeps its 3D effect on a group whose members do not knock
+/// each other out, whatever the Knockout Group of the repeat, with the effect visible or hidden.
 #[test]
-fn the_solids_of_a_repeat_in_a_mask_never_knock_each_other_out() {
+fn the_copies_of_a_repeat_in_a_mask_never_knock_each_other_out() {
     let d = Document::new(100.0, 100.0);
-    for (visible, want) in [(true, Knockout::Off), (false, Knockout::On)] {
+    for visible in [true, false] {
         let mut repeat = Node::new(NodeId(3), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(copied(2))], 5.0, 5.0)));
         repeat.appearance.effects.push(Effect { visible, ..fx(crate::EXTRUDE, json!({})) });
         repeat.knockout = Knockout::On;
@@ -229,7 +228,7 @@ fn the_solids_of_a_repeat_in_a_mask_never_knock_each_other_out() {
         let art = &n.extras().mask.as_ref().unwrap().art;
         assert!(matches!(art.kind, NodeKind::Group { .. }), "{:?}", art.kind);
         assert_eq!(art.appearance.effects[0].id, crate::EXTRUDE);
-        assert_eq!(art.knockout, want, "3D effect visible: {visible}");
+        assert_eq!(art.knockout, Knockout::Off, "3D effect visible: {visible}");
     }
 }
 
