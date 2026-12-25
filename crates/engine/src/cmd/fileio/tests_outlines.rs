@@ -795,20 +795,23 @@ fn type_in_masks_that_do_not_show_leaves_the_graphics_limit_to_type_that_does() 
 }
 
 /// An enabled opacity mask draws the root of its art also when that is hidden, so type with inline
-/// graphics in it, and in a mask of that root, takes from the limit of the type that shows.
+/// graphics that is that root, is in it or is in a mask of it takes from the limit of the type that
+/// shows.
 #[test]
 fn type_in_mask_art_with_a_hidden_root_takes_from_the_limit_of_type_that_shows() {
-    for nested in [false, true] {
+    for case in ["the root", "in the root", "in a mask of the root"] {
         let mut d = Document::new(200.0, 200.0);
         let dot = square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
         add_symbol(&mut d, "Dot", dot);
         let word = label(&mut d, "A", (20.0, 60.0), Color::BLACK);
         let word = turned_on_a_plane(with_graphics(word, &["Dot"]));
-        let mut root = if nested {
-            let inner = square(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), Color::BLACK);
-            masked(inner, word)
-        } else {
-            group(&mut d, vec![word])
+        let mut root = match case {
+            "the root" => word,
+            "in the root" => group(&mut d, vec![word]),
+            _ => {
+                let inner = square(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), Color::BLACK);
+                masked(inner, word)
+            }
         };
         root.visible = false;
         let block = square(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), Color::BLACK);
@@ -816,8 +819,8 @@ fn type_in_mask_art_with_a_hidden_root_takes_from_the_limit_of_type_that_shows()
 
         let mut out = d.clone();
         super::outlines::TypeOutliner::with_graphics(vectorcraft_doc::MAX_SYMBOL_NODES, 0).document(&mut out);
-        assert_eq!(count(&d, is_type), 1, "in a mask of the root: {nested}");
-        assert_eq!(count(&out, is_type), 0, "in a mask of the root: {nested}");
+        assert_eq!(count(&d, is_type), 1, "{case}");
+        assert_eq!(count(&out, is_type), 0, "{case}");
     }
 }
 
