@@ -882,7 +882,7 @@ impl WidthVariation<'_> {
 
 /// Sample authored knots explicitly, including both limits of steps and the closed profile seam, on
 /// a subpath `l` long.
-fn profile_marks(stroke: &StrokeLayer, (l, closed): (f64, bool), profile: &WidthProfile) -> Vec<f64> {
+pub(crate) fn profile_marks(stroke: &StrokeLayer, (l, closed): (f64, bool), profile: &WidthProfile) -> Vec<f64> {
     let mut marks = Vec::new();
     let mut add = |p: f64| {
         let s = p * l;
@@ -911,12 +911,13 @@ fn profile_marks(stroke: &StrokeLayer, (l, closed): (f64, bool), profile: &Width
     marks
 }
 
-fn active_profile(stroke: &StrokeLayer) -> Option<&WidthProfile> {
+/// The width profile the stroke's brush takes its size from.
+pub(crate) fn active_profile(stroke: &StrokeLayer) -> Option<&WidthProfile> {
     stroke.profile.as_ref().filter(|_| stroke.brush_uses_width_profile)
 }
 
 /// The width factors of `profile` at the share `fraction` of a subpath's length.
-fn profile_sides(stroke: &StrokeLayer, closed: bool, profile: &WidthProfile, fraction: f64) -> (f64, f64) {
+pub(crate) fn profile_sides(stroke: &StrokeLayer, closed: bool, profile: &WidthProfile, fraction: f64) -> (f64, f64) {
     let at = if closed { fraction.rem_euclid(1.0) } else { fraction.clamp(0.0, 1.0) };
     if closed && (at - stroke.profile_start_norm()).abs() <= 1e-12 {
         let (before, after) = profile.seam_limits();
@@ -1527,7 +1528,7 @@ pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer,
             marks: &marks,
             seam_marks: [None; 4],
             corners: &[],
-            room: brush_room::room(brush_room::art_width(stroke), 1.0),
+            room: brush_room::room(stroke.brush_weight(), 1.0),
             profile: profile.is_some(),
             constant: profile.is_some_and(vectorcraft_doc::WidthProfile::is_even),
             extensions: [None; 2],

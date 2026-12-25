@@ -59,6 +59,8 @@ pub(super) fn read(decoded: Decoded, destination: &Cms) -> (Clipboard, Report) {
     if let Some(children) = layer.children_mut() {
         *children = nodes;
     }
+    // The strokes have the scale of every transform they paste through.
+    layer.keep_strokes_in_range();
     r.doc.layers = vec![Arc::new(layer)];
     r.doc.fix_next_id();
     Clipboard::measure_read(&mut r.doc, fonts);

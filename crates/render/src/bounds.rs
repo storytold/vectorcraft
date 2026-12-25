@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use vectorcraft_doc::placed_document::BrushOwners;
+
 use super::{BezPath, Document, FillRule, Node, NodeKind, Rect, SymbolBoxes, brush_fx, fx};
 
 /// Bounds of everything `n` paints, as the renderer culls it: its members, strokes, brush art and
@@ -18,17 +20,19 @@ fn as_drawn<R>(doc: &Document, n: &Node, measure: impl FnOnce(&SymbolBoxes, &Nod
 /// [`painted_bounds`] with symbol instances measured by their art in `symbols` (made with
 /// [`Document::symbol_boxes`]).
 pub fn painted_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let _brushes = BrushOwners::name();
     brush_fx::cull_bounds(symbols, n)
 }
 
 /// The bounds an image of everything `n` paints needs: [`painted_bounds`], with the brush art measured as
 /// it is drawn where those leave room for it.
 pub fn painted_extent(doc: &Document, n: &Node) -> Option<Rect> {
-    painted_extent_with(&doc.symbol_boxes(), n)
+    as_drawn(doc, n, painted_extent_with)
 }
 
 /// [`painted_extent`] with symbol instances measured by their art in `symbols`.
 pub fn painted_extent_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let _brushes = BrushOwners::name();
     if brush_fx::holds_brushed(symbols, n) {
         craft_geom::union_opt(effect_bounds(symbols, n), drawn_bounds_with(symbols, n))
     } else {
@@ -46,6 +50,7 @@ pub fn painted_extent_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// it. Symbol instances are measured by their art in `symbols`; branching external art uses
 /// conservative viewport bounds after the shared output placement limit.
 pub fn effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let _brushes = BrushOwners::name();
     effect_bounds_with(symbols, n, None, None)
 }
 
@@ -62,6 +67,7 @@ impl crate::Renderer {
         if crate::effects::plugin_revision() != self.plugin_revision {
             self.check_plugins(symbols.document());
         }
+        let _brushes = BrushOwners::name();
         effect_bounds_with(symbols, n, Some(n), Some(self))
     }
 }
@@ -356,9 +362,19 @@ pub fn drawn_bounds(doc: &Document, n: &Node) -> Option<Rect> {
 }
 
 /// [`drawn_bounds`] with symbol instances measured by their art in `symbols` (made with
-/// [`Document::symbol_boxes`]).
+/// [`Document::symbol_boxes`]). Art that shows placed files is measured with the resources of the
+/// files read, as the canvas draws it.
 pub fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    fx::painted_reach(symbols, n)
+    let _brushes = BrushOwners::name();
+    // Asked first, as `symbols` keep the answer: without a file read, `n` is not walked.
+    let placed = symbols.placed_resources().filter(|_| crate::placed_document::shows_placed_document(symbols, n));
+    let placed = placed.as_deref().map(Document::symbol_boxes);
+    fx::painted_reach(placed.as_ref().unwrap_or(symbols), n)
+}
+
+/// [`drawn_bounds_with`] without the reach of `n`'s own raster effects: what they run on.
+pub fn effect_source_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    fx::drawn_bounds(symbols, n)
 }
 
 /// For a path or compound path whose own Rasterize effect is followed by Transform effects that
