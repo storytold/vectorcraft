@@ -1,8 +1,10 @@
 //! File → Package…: where the package folder goes, its name, and what it collects (the linked
 //! files, in a folder of their own or not, relinked or not; the fonts; the report). A document
 //! never saved is saved first (Save As); unsaved changes are saved before packaging, as File → Save
-//! does: a file that another app changed is asked about, and the package follows the answer. When
-//! that save fails or is canceled no package is written. The web downloads the package as a zip.
+//! does: when that save asks a question first (about a file that another app changed, files to replace
+//! beside the document, what replacing the document's file loses, or the format's options), the package
+//! follows the answer. When that save fails or is canceled no package is written. The web downloads the
+//! package as a zip.
 //!
 //! Fields: `folder` (the location), `name` (the package folder), `copyLinks`, `linksFolder`,
 //! `relink`, `copyFonts`, `report`. OK runs `file.package` with them, then offers to show the
@@ -179,22 +181,18 @@ fn save_and_package(app: &mut VectorcraftApp, job: PackageJob, task: Option<Arc<
     let document = job.document;
     require_package_document(app, document)?;
     let asking = io::ReplaceAsk::new(app, "");
-    // The package holds the document as saved: when the save fails, or asks a question and writes
-    // nothing yet, no package is written. It follows the save that compares the file, asks about a
-    // file that another app changed, or asks where to save.
+    // The package holds the document as saved: when the save fails, no package is written. When the
+    // save compares the file, or asks a question first, the package follows the save that goes on.
     let mut saving = None;
     if app.session.active().is_some_and(|st| st.is_dirty()) {
-        // The save would give up an open save panel of the document, and the file picked there.
-        if io::save::picks(app, document.0) {
+        // The save would give up an open save panel of the document, and the file picked there, or ask
+        // again what an earlier package's save still asks.
+        if io::save::picks(app, document.0) || io::save::asked(app, document.0) {
             return Err(file_asks::busy().into());
         }
         let r = io::save::save_before_close(app)?;
         if r.get("pending").is_some() {
-            if io::save::flow_asks(app, document.0) {
-                package_after_save(app, job, task)?;
-            }
-            // Another question (the save would replace a file that loses what opening it left out)
-            // leaves no package to make.
+            package_after_save(app, job, task, &r)?;
             return Ok(r);
         }
         // Background Save: the save is written on the worker, and its result decides the package.
@@ -213,60 +211,52 @@ fn save_and_package(app: &mut VectorcraftApp, job: PackageJob, task: Option<Arc<
         background::after(app, id, move |_, r| *applied.borrow_mut() = Some(r.clone()));
         background::wait_all(app);
         if let Some(r) = outcome.take().filter(|r| !saved(r)) {
-            return r;
+            let r = r?;
+            if r.get("pending").is_some() {
+                package_after_save(app, job, task, &r)?;
+            }
+            return Ok(r);
         }
         saving = None;
     }
     package_now(app, job, task, saving, asking)
 }
 
-/// Package the document once its save, which compares its file, asks about it or picks one now, has written it.
-/// The package holds the artwork of `task`, or of the document as it is now: it can be edited meanwhile. A save
-/// that fails or is canceled leaves no package.
-fn package_after_save(app: &mut VectorcraftApp, job: PackageJob, task: Option<Arc<Mutex<PackageWork>>>) -> Result<(), String> {
+/// Writes a package once its document is saved. The flag says that the save asked a question first, so the document
+/// may have another file than when the package was prepared.
+type Start = Box<dyn FnOnce(&mut VectorcraftApp, bool) -> Result<Value, String>>;
+
+/// Package the document once its save, which replied `reply` and compares its file, picks one or asks a question now,
+/// has written it. The package holds the artwork of `task`, or of the document as it is now: it can be edited
+/// meanwhile. A save that fails or is canceled leaves no package.
+fn package_after_save(app: &mut VectorcraftApp, job: PackageJob, task: Option<Arc<Mutex<PackageWork>>>, reply: &Value) -> Result<(), String> {
     let task = match task {
         Some(task) => task,
         None => prepare_ahead(app, &job)?,
     };
     job.later.set(true);
-    package_once_saved(app, job, task)
+    let (document, label) = (job.document.0, job.label.clone());
+    let start = move |app: &mut VectorcraftApp, _: bool| {
+        let asking = io::ReplaceAsk::new(app, "");
+        package_now(app, job, Some(task), None, asking)
+    };
+    package_once_saved(app, document, reply, label, Box::new(start))
 }
 
-/// Package `task` once the document's save, whose flow goes on now, has written it.
-fn package_once_saved(app: &mut VectorcraftApp, job: PackageJob, task: Arc<Mutex<PackageWork>>) -> Result<(), String> {
-    let document = job.document.0;
-    io::save::follow(app, document, move |app, r| {
+/// Runs `start`, a package of `document`, once the document's save, which replied `reply` and goes on after an answer,
+/// has written it.
+fn package_once_saved(app: &mut VectorcraftApp, document: u64, reply: &Value, label: String, start: Start) -> Result<(), String> {
+    io::save::follow(app, document, reply, move |app, r| {
         if !saved(&r) {
             return;
         }
         let in_background = r.is_ok_and(|r| r["background"] == true);
         let saving = app.background.jobs.last().map(background::Job::id).filter(|_| in_background);
-        let label = job.label.clone();
-        let waiting = Rc::new(RefCell::new(Some((job, task))));
-        if let Some(id) = saving {
-            // Cancel Export drops the queued package, which alone keeps it.
-            let (waiting, scope) = (Rc::downgrade(&waiting), ScopeHandle::capture());
-            background::after(app, id, move |app, r| {
-                // A location that refuses the file makes an earlier File › Save go on with the save panel.
-                if matches!(r, Ok(r) if r.get("pending").is_some())
-                    && io::save::flow_asks(app, document)
-                    && let Some((job, task)) = waiting.upgrade().and_then(|w| w.take())
-                    && let Err(e) = scope.run(|| package_once_saved(app, job, task))
-                {
-                    app.status(e);
-                }
-            });
-        }
-        let start = move |app: &mut VectorcraftApp| {
-            let Some((job, task)) = waiting.take() else { return Ok(Value::Null) };
-            let asking = io::ReplaceAsk::new(app, "");
-            package_now(app, job, Some(task), None, asking)
-        };
         // Queued work is not recorded: the package of a save written at once comes at once while an action records.
         if saving.is_none() && app.ui.recording.is_some() {
-            package_in_front(app, document, start);
+            package_in_front(app, document, |app| start(app, true));
         } else {
-            queue_after(app, document, saving, label, start);
+            queue_after(app, document, saving, label, Box::new(move |app: &mut VectorcraftApp, _: bool| start(app, true)));
         }
     })
 }
@@ -287,20 +277,31 @@ fn package_in_front(app: &mut VectorcraftApp, document: u64, start: impl FnOnce(
 }
 
 /// Queue `start`, a package of `document`, behind the save job `saving`, when there is one: it does not start when
-/// that save fails or is canceled. It waits in the queue, where Cancel Export reaches it.
-fn queue_after(
-    app: &mut VectorcraftApp,
-    document: u64,
-    saving: Option<u64>,
-    label: String,
-    start: impl FnOnce(&mut VectorcraftApp) -> Result<Value, String> + 'static,
-) {
+/// that save fails or is canceled, and follows the save that goes on when that save asks a question instead of writing.
+/// It waits in the queue, where Cancel Export reaches it.
+fn queue_after(app: &mut VectorcraftApp, document: u64, saving: Option<u64>, label: String, start: Start) {
     let written = Rc::new(Cell::new(saving.is_none()));
+    let waiting = Rc::new(RefCell::new(Some(start)));
     if let Some(id) = saving {
-        let result = written.clone();
-        background::after(app, id, move |_, r| result.set(saved(r)));
+        // Cancel Export drops the queued package, which alone keeps `start`.
+        let (result, waiting, scope, label) = (written.clone(), Rc::downgrade(&waiting), ScopeHandle::capture(), label.clone());
+        background::after(app, id, move |app, r| {
+            result.set(saved(r));
+            // The save asks about files beside the document that came to be there, or its location refuses the file and
+            // File › Save goes on with the save panel.
+            if let Ok(reply) = r
+                && reply.get("pending").is_some()
+                && let Some(start) = waiting.upgrade().and_then(|w| w.take())
+                && let Err(e) = scope.run(|| package_once_saved(app, document, reply, label, start))
+            {
+                app.status(e);
+            }
+        });
     }
-    let start = move |app: &mut VectorcraftApp| if written.get() { start(app) } else { Ok(Value::Null) };
+    let start = move |app: &mut VectorcraftApp| match waiting.take().filter(|_| written.get()) {
+        Some(start) => start(app, false),
+        None => Ok(Value::Null),
+    };
     let waits = if app.session.prefs.background_export { Waits::Document } else { Waits::All };
     background::queue_for(app, document, waits, background::Kind::Export, label, start);
 }
@@ -353,16 +354,24 @@ fn write_after(
     saving: Option<u64>,
     asking: io::ReplaceAsk,
 ) -> Result<Value, String> {
-    let PackageJob { document, label, later, .. } = job;
     let enabled = app.session.prefs.background_export;
-    let (in_background, queued_label) = (later.clone(), label.clone());
-    let start = move |app: &mut VectorcraftApp| write_package(app, task, label, enabled, in_background, asking);
     // The package starts once the save is written, and not at all when the save fails or is canceled.
     if saving.is_some() {
-        later.set(true);
-        queue_after(app, document.0, saving, queued_label, start);
+        job.later.set(true);
+        let (document, label) = (job.document.0, job.label.clone());
+        let start = move |app: &mut VectorcraftApp, asked: bool| {
+            if asked {
+                let asking = io::ReplaceAsk::new(app, "");
+                return package_now(app, job, Some(task), None, asking);
+            }
+            write_package(app, task, job.label, enabled, job.later, asking)
+        };
+        queue_after(app, document, saving, label, Box::new(start));
         return Ok(json!({ "background": true }));
     }
+    let PackageJob { label, later, .. } = job;
+    let (in_background, queued_label) = (later.clone(), label.clone());
+    let start = move |app: &mut VectorcraftApp| write_package(app, task, label, enabled, in_background, asking);
     if !enabled && !downloads(app) && background::queues(app, Waits::All) {
         later.set(true);
         return background::queue(app, Waits::All, background::Kind::Export, queued_label, start);

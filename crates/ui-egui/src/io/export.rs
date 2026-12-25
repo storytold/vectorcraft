@@ -48,9 +48,7 @@ pub(crate) fn take_selection(params: &Value) -> Result<(bool, Value), String> {
 /// File → Cancel Export (the progress dialog's Cancel): every export running in the background
 /// stops and writes nothing more, and a package that waits for its document's save is not made → `{cancelled: n}`.
 pub fn cancel_exports(app: &mut VectorcraftApp) -> Value {
-    let n = app.background.cancel_exports();
-    #[cfg(not(target_arch = "wasm32"))]
-    let n = n + super::save::drop_follows(app);
+    let n = app.background.cancel_exports() + super::save::drop_follows(app);
     if n > 0 {
         app.status(EXPORT_CANCELLED);
         app.background.export_cancel_line = Some(app.ui.status_sets);

@@ -12,6 +12,7 @@ use serde_json::Value;
 use super::host::{self, HeldOptions};
 use super::{dxf_options, eps_options, export_as, hpgl_options, office_export, png_options, save_options, svg_options, text_export};
 use crate::VectorcraftApp;
+use crate::io::save::{SaveQuestion, drop_asked, run_answered};
 
 /// What runs once the dialog that confirmed has closed. It has no reply to give: its failure goes to the status
 /// line, and a command that returns a value calls the step itself.
@@ -101,7 +102,7 @@ impl ExportDialogs {
     }
 
     /// The id of the dialog opened last, for a caller that opened it through a kind's own `open`.
-    pub(super) fn last_id(&self) -> Option<DialogId> {
+    pub(crate) fn last_id(&self) -> Option<DialogId> {
         self.0.last().map(|o| o.id)
     }
 }
@@ -141,6 +142,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, kind: Export, selection: bool, dial
     };
     let id = host::open_held_with(app, dialog, answer, options)?;
     app.export_dialogs.0.retain(|o| o.id != id);
+    drop_asked(app, SaveQuestion::Options(id));
     app.export_dialogs.0.push(Open { id, document, kind, selection, export_as_scope: app.export_as_scope, after: None });
     Some(id)
 }
@@ -239,9 +241,12 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
             // The dialog closed: the step after an OK runs, a cancelled one has none.
             if let Some(i) = app.export_dialogs.0.iter().position(|o| o.id == id) {
                 let mut record = app.export_dialogs.0.remove(i);
+                let question = SaveQuestion::Options(id);
                 if let Some(after) = record.after.take() {
-                    let result = record.check_source(app).and_then(|()| after(app));
+                    let result = run_answered(app, question, false, |app| record.check_source(app).and_then(|()| after(app)));
                     report(app, result);
+                } else {
+                    drop_asked(app, question);
                 }
             }
             continue;

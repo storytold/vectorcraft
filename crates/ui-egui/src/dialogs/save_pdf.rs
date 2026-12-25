@@ -36,7 +36,7 @@ use super::host::{HeldOptions, open_held_with};
 use crate::{VectorcraftApp, file_asks, io};
 
 /// The `pending` reply of a save that waits for the Save PDF dialog.
-const PENDING: &str = "savePdf";
+pub(crate) const PENDING: &str = "savePdf";
 /// Why a Summary cannot be written without the dialog.
 const NOT_OPEN: &str = "the Save PDF dialog is not open";
 const WRONG_DOCUMENT: &str = "Return to the original drawing to save the PDF or its summary";
@@ -256,6 +256,7 @@ fn open_dialog(app: &mut VectorcraftApp, dialog: HostedPdfExport, job: Option<Sa
     // The flattener preset it opens with is the one a later choice is compared with, before any frame too.
     let flattener_preset = Some(dialog.settings().flattener_preset.clone());
     let id = dialogs.with(|host| host.open(dialog));
+    io::save::drop_asked(app, io::save::SaveQuestion::Options(id));
     app.save_pdf = Some(SavePdfOpen {
         id,
         job,
@@ -340,6 +341,7 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
         dialogs.with(|host| {
             host.take_by_id::<HostedPdfExport>(id);
         });
+        io::save::drop_asked(app, io::save::SaveQuestion::Options(id));
         return true;
     };
     for event in filed.events {
@@ -433,7 +435,10 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
     }
     if let Some(answer) = filed.ok {
         let reply = match &open.job {
-            Some(job) => check_source(app, open).and_then(|()| write(app, job, &answer)),
+            Some(job) => {
+                let question = io::save::SaveQuestion::Options(id);
+                io::save::run_answered(app, question, true, |app| check_source(app, open).and_then(|()| write(app, job, &answer)))
+            }
             None => save_preset(app, &open.editing, &answer),
         };
         // A write that asks first (the save panel, or whether to replace the file the document was opened from) closes

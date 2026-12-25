@@ -303,10 +303,10 @@ pub(super) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
         Mode::SaveCopy => "file.saveCopy",
     };
     // The command runs in OK, so a refusal keeps the dialog open; nothing follows its closing.
-    match suggested_from {
+    io::save::run_answered(app, io::save::SaveQuestion::Options(open.id), true, |app| match suggested_from {
         Some(base) => io::save_under_host_suggestion(app, fileio::SaveMode::SaveAs, &params, base),
         None => super::export_as::scoped(app, export_as_scope, |app| app.run(id, params)),
-    }
+    })
     .map(|_| None)
 }
 

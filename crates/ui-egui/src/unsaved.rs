@@ -242,7 +242,7 @@ fn put_off(app: &mut VectorcraftApp, subject: Subject) -> Option<Value> {
         }
         // A close before it that still waits for its Save answer is not replaced by this one.
         let saving = app.closing.as_ref().is_some_and(|closing| closing.saving.is_some());
-        let follows = |doc: &u64| saving || subject.1.is_none_or(|uid| uid == *doc);
+        let follows = |(doc, _): &(u64, u64)| saving || subject.1.is_none_or(|uid| uid == *doc);
         if asked.is_none() && app.saves.replace_unanswered.iter().any(follows) {
             return Some(json!({ "pending": crate::dialogs::confirm::REPLACE_FILES }));
         }

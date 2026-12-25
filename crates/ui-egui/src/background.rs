@@ -722,6 +722,18 @@ pub(crate) fn queue(
     Ok(queued_reply())
 }
 
+/// Runs `f` ahead of the queued work: what it starts does not wait for that work, and what it queues comes before it.
+pub(crate) fn ahead<T>(app: &mut VectorcraftApp, f: impl FnOnce(&mut VectorcraftApp) -> T) -> T {
+    if app.background.from_queue.is_some() {
+        return f(app);
+    }
+    app.background.from_queue = Some(0);
+    // A panic caught further up still leaves the queue as it was.
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app)));
+    app.background.from_queue = None;
+    r.unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
 /// Work that has to be done before the command returns ([`in_foreground`]) can't be queued.
 fn may_queue(app: &VectorcraftApp) -> Result<(), String> {
     if app.background.foreground {
@@ -819,9 +831,10 @@ fn ready(app: &VectorcraftApp, i: usize) -> bool {
         Waits::All => !bg.jobs.is_empty() || !before.is_empty(),
         Waits::Document => bg.running_for(queued.doc) || before.iter().any(|q| q.doc == queued.doc),
     };
-    // A save that starts a flow, or a copy, follows the save that still compares its file or asks about it.
+    // A save that starts a flow, or a copy, follows the save that still compares its file or asks about it, and one
+    // whose question a package waits for.
     #[cfg(not(target_arch = "wasm32"))]
-    let busy = busy || (!queued.key.is_empty() && crate::io::save::flow_asks(app, queued.doc));
+    let busy = busy || (!queued.key.is_empty() && (crate::io::save::flow_asks(app, queued.doc) || crate::io::save::asked(app, queued.doc)));
     !busy && !crate::io::save::held(app, queued.doc)
 }
 

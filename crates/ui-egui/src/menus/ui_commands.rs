@@ -2032,7 +2032,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.packageDialog",
         "Package…",
         "Cmd+Alt+Shift+P",
-        "{} open Package for the saved document (dialog `package`: folder, name, copyLinks, linksFolder, relink, copyFonts, report; a document never saved asks to Save As first); OK saves unsaved changes, asking first when another app changed the document's file (Replace or Save As goes on with the package, Cancel makes none, and neither does a save that also asks about replacing files beside the document), runs file.package (the web downloads the zip), asking first whether to replace files of the package that are there (dialog `replaceFiles`), and offers file.showPackage",
+        "{} open Package for the saved document (dialog `package`: folder, name, copyLinks, linksFolder, relink, copyFonts, report; a document never saved asks to Save As first); OK saves unsaved changes, asking first when another app changed the document's file, when the save would replace files beside the document or when replacing the document's file loses what opening it left out (the package follows the save that the answer goes on with, and Cancel makes none), runs file.package (the web downloads the zip), asking first whether to replace files of the package that are there (dialog `replaceFiles`), and offers file.showPackage",
     ),
     (
         crate::panels::actions::RENAME_ACTION,
