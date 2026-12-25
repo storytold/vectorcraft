@@ -990,7 +990,7 @@ fn give_item(a: &AppearanceItem, b: &AppearanceItem, m: &AppearanceItem, n: &mut
     use AppearanceItem::{Fill, Stroke};
     match (a, b, m, n) {
         (Fill(a), Fill(b), Fill(m), Fill(n)) => {
-            let FillLayer { paint, opacity, blend, visible, effects, overprint, source_inks: _, plate_source: _, open: _ } = m;
+            let FillLayer { paint, opacity, blend, visible, effects, overprint, source_inks: _, plate_source: _, darkened: _, open: _ } = m;
             give_fields!(a, b, n: paint, opacity, blend, visible, effects, overprint);
         }
         (Stroke(a), Stroke(b), Stroke(m), Stroke(n)) => give_stroke(a, b, m, n),
@@ -1003,6 +1003,7 @@ fn give_stroke(a: &StrokeLayer, b: &StrokeLayer, m: &StrokeLayer, n: &mut Stroke
         source_inks: _,
         plate_source: _,
         brush_placement: _,
+        darkened: _,
         paint,
         width,
         cap,

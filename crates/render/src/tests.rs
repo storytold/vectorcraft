@@ -28,6 +28,7 @@ mod keptpath;
 mod knockout;
 mod layeropts;
 mod longstroke;
+mod mappedart;
 mod memory;
 mod meshwarp;
 mod movedstroke;

@@ -2279,10 +2279,12 @@ pub fn expand_leaf(d: &mut Document, n: &Node, stroke_art: StrokeArt) -> Option<
 
 /// `p` with the opacity and blend mode of its only fill or stroke as its own (the same look, and a
 /// basic appearance). They stay on a fill or stroke whose raster effects all paint below it:
-/// its shadows and outer glows show through it, and would not through the object.
+/// its shadows and outer glows show through it, and would not through the object. They stay on one
+/// drawn as overprinting ([`AppearanceItem::darkened`]) too, whose blend mode a 3D effect leaves out.
 fn hoist_transparency(mut p: Node) -> Node {
     if p.has_default_transparency()
         && let [item] = p.appearance.items.as_mut_slice()
+        && !item.darkened()
     {
         let fx = crate::raster_effects(item.effects());
         if !fx.is_empty() && fx.iter().all(crate::RasterFx::is_below) {
@@ -2489,6 +2491,7 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
                         let fill = FillLayer {
                             source_inks: st.source_inks.clone(),
                             overprint: st.overprint,
+                            darkened: st.darkened,
                             opacity: st.opacity,
                             blend: st.blend,
                             effects,

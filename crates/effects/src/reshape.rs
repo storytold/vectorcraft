@@ -1564,6 +1564,7 @@ fn filled_stroke<E>(piece: &Node, ap: &mut Appearance, xf: Affine, reserve: &imp
         blend: st.blend,
         effects: st.effects.clone(),
         overprint: st.overprint,
+        darkened: st.darkened,
         ..vectorcraft_doc::FillLayer::new(st.paint.stroke_as_fill())
     };
     Ok(Some(Node::path(piece.id, region, Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() })))

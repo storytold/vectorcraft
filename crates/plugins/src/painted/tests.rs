@@ -428,6 +428,10 @@ fn piece_and_row_opacity_blend_and_effects_decode_in_order() {
     let copies = items(&base.items[0], &pieces[0]);
     let opacity: Vec<f32> = copies.iter().map(|i| if let AppearanceItem::Fill(f) = i { f.opacity } else { -1.0 }).collect();
     assert_eq!(opacity, [1.0, 0.25]);
+    // On a fill drawn as overprinting: a blending mode of the look is the copy's own.
+    let drawn = AppearanceItem::Fill(FillLayer { blend: BlendMode::Darken, darkened: true, ..FillLayer::new(Paint::solid(Color::BLACK)) });
+    let knockout: Vec<BlendMode> = items(&drawn, &pieces[0]).iter().map(AppearanceItem::knockout_blend).collect();
+    assert_eq!(knockout, [BlendMode::Normal, BlendMode::ColorBurn]);
 }
 
 /// Every bad look refuses the whole result, naming the field: an opacity that is not a number from

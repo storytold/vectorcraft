@@ -1463,7 +1463,7 @@ fn ring_appearance(a: &Appearance, b: &Appearance, fill_side: Side, full: f64, t
         let near = if tc < 0.5 { Side::A } else { Side::B };
         if near == fill_side {
             o.blend = fill.blend;
-            o.overprint = fill.overprint;
+            (o.overprint, o.darkened) = (fill.overprint, fill.darkened);
         }
     }
     out

@@ -188,9 +188,10 @@ struct Shown {
 /// Hash into `h` what the evaluation of `n` reads from the document and from placed files: the
 /// tilings ([`crate::pattern::hash_tiling`]) of the patterns in the paints of its objects
 /// ([`node_paints`]) and in those dynamic symbol instances keep ([`override_paints`]), the address
-/// of the art of each symbol that an instance or an inline graphic of type shows with its 9-slice
-/// guides and natural size, and the address of the read of each placed file that [`vectorcraft_doc::PlacedDocument::art_in`] shows (none before
-/// the file is read), the mounted reads of its nested files, its brush scope, and whether that art is the crossed box
+/// of the art of each symbol that an instance, an inline graphic of type or a 3D effect
+/// ([`mapped_symbols`]) shows with its 9-slice guides and natural size, and the address of the read
+/// of each placed file that [`vectorcraft_doc::PlacedDocument::art_in`] shows (none before the file is read), the
+/// mounted reads of its nested files, its brush scope, and whether that art is the crossed box
 /// ([`vectorcraft_doc::placed_document::Crossed`]), and the address of the document's pixels for each image whose
 /// own fills or strokes follow them ([`crate::effects::follows_image_pixels`]). It walks `n` and
 /// then, one at a time from a list, the opacity-mask, pattern and symbol art it finds, each pattern
@@ -222,7 +223,9 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
                 NodeKind::SymbolInstance { symbol, .. } => Some(symbol.as_str()),
                 _ => None,
             };
-            for symbol in instance.into_iter().chain(runs.iter().filter_map(|r| Some(r.inline.as_ref()?.symbol.as_str()))) {
+            let mapped = mapped_symbols(c);
+            let inline = runs.iter().filter_map(|r| Some(r.inline.as_ref()?.symbol.as_str()));
+            for symbol in instance.into_iter().chain(inline).chain(mapped.iter().map(String::as_str)) {
                 if let Some(s) = symbols.symbol(symbol) {
                     (Arc::as_ptr(&s.art) as usize).hash(h);
                     // Names that share the same art can place it differently.
@@ -267,6 +270,17 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
         });
         next = todo.pop();
     }
+}
+
+/// The symbols that the 3D effects of `n`, and of the type path of type `n`, map onto their faces.
+fn mapped_symbols(n: &Node) -> Vec<String> {
+    let mut names = crate::effects::graphic_symbols(n);
+    if let NodeKind::Text(t) = &n.kind
+        && let Some(paint) = t.type_path_paint.as_deref()
+    {
+        names.extend(crate::effects::appearance_graphic_symbols(paint));
+    }
+    names
 }
 
 /// Is `address` not in `seen` yet? It is added when it isn't.

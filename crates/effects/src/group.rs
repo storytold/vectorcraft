@@ -1083,7 +1083,8 @@ fn styled(src: &Node, path: PathData, outline: bool) -> Node {
         let layer = top_painting_fill(&src.appearance).or_else(|| src.appearance.items.iter().rev().find(|i| paints(i)));
         let mut stroke = StrokeLayer::new(layer.map_or(Paint::None, |i| i.paint().clone()), 1.0);
         if let Some(i) = layer {
-            (stroke.opacity, stroke.blend, stroke.overprint) = (i.opacity(), i.blend(), i.overprint());
+            (stroke.opacity, stroke.blend) = (i.opacity(), i.blend());
+            (stroke.overprint, stroke.darkened) = (i.overprint(), i.darkened());
         }
         appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() };
     }

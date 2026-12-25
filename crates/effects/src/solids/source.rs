@@ -609,7 +609,7 @@ impl Resolver<'_> {
                         if let Some(area) = cut(&outline, outline_rule)? {
                             let mut fill = FillLayer::new(s.paint.stroke_as_fill());
                             fill.opacity = s.opacity;
-                            fill.blend = s.blend;
+                            (fill.blend, fill.darkened) = (s.blend, s.darkened);
                             // The cut leaves an area to fill in place of the stroke that a gradient runs along or across.
                             let one_color = if self.place && s.path_gradient().is_some() { one_color.with_gradients() } else { one_color };
                             pieces.push(Arc::new(one_color.on(shape(n, area, FillRule::NonZero, vec![AppearanceItem::Fill(fill)]))));

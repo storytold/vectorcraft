@@ -1076,11 +1076,9 @@ fn composites_facets(facets: &[Facet], paint: &Paint, colored: bool) -> bool {
 }
 
 /// `item`'s paint, its opacity times `member` (the opacity of the objects it is in) and its blend.
+/// The faces of a solid do not overprint, so the blend is the one `item` knocks out with.
 fn paint_of(item: &AppearanceItem, member: f32) -> (Paint, f32, BlendMode) {
-    match item {
-        AppearanceItem::Fill(f) => (f.paint.clone(), f.opacity * member, f.blend),
-        AppearanceItem::Stroke(s) => (s.paint.clone(), s.opacity * member, s.blend),
-    }
+    (item.paint().clone(), item.opacity() * member, item.knockout_blend())
 }
 
 /// `item`'s paint, borrowed (for checks that must not copy it).
