@@ -469,7 +469,7 @@ fn cumulative_lengths(pts: &[Point]) -> Vec<f64> {
 }
 
 /// Most pieces [`map_nonlinear`] splits one segment into.
-const MAX_PIECES: usize = 64;
+pub const MAX_PIECES: usize = 64;
 
 /// How many pieces of about `piece` a segment of length `len` is split into: one to `most`.
 pub fn pieces(len: f64, piece: f64, most: usize) -> usize {

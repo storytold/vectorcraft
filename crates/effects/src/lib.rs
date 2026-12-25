@@ -157,7 +157,8 @@ pub use svg_filter::SVG_FILTER;
 pub use trap::TRAP;
 pub use type_overlap::glyphs_overlap;
 pub use type_reach::{
-    ProjectedBounds, clipping_type, glyphs_box, has_bars, past_box, placed_type_reach, type_reach_past, type_reach_within, without_bars,
+    ProjectedBounds, clipping_type, clipping_type_in, glyphs_box, has_bars, past_box, placed_type_reach, stretches_type, type_reach_past,
+    type_reach_within, united_type, without_bars,
 };
 pub use util::flag;
 pub use vectorcraft_three_d::PlanarFace;

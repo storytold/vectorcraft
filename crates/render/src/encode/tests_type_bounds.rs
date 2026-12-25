@@ -118,6 +118,22 @@ fn type_in_symbols_blends_and_clips_is_measured_by_its_letters() {
     ends_with_the_paint(&holding(d, n), "a clip group");
 }
 
+/// A lowered underline reaches past the type's box on one side, and an instance that turns or mirrors
+/// it is measured by the bar where it is drawn, without room on the other sides.
+#[test]
+fn a_lowered_underline_in_a_turned_or_mirrored_instance_is_measured_where_it_is_drawn() {
+    let _fonts = fonts_steady();
+    let mirrored = Affine::translate((400.0, 0.0)) * Affine::scale_non_uniform(-1.0, 1.0);
+    let quarter = Affine::translate((320.0, 0.0)) * Affine::rotate(std::f64::consts::FRAC_PI_2);
+    for (what, xf) in [("in place", Affine::IDENTITY), ("mirrored", mirrored), ("turned a quarter", quarter)] {
+        let mut d = page();
+        let art = type_at(&mut d, 60.0, "HOME", CharStyle { underline: true, baseline_shift: -80.0, ..letters(None) });
+        d.symbols.push(Symbol { dynamic: false, name: "Sign".into(), art: Arc::new(art) });
+        let n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Sign".into(), xf });
+        ends_with_the_paint(&holding(d, n), what);
+    }
+}
+
 /// Only type under a visible Rasterize effect keeps its layout box.
 #[test]
 fn rasterize_on_other_art_or_a_hidden_fill_leaves_type_measured_by_its_letters() {

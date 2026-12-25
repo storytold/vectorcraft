@@ -89,8 +89,8 @@ pub use outline::{
     set_outline_handle,
 };
 pub use warp::{
-    WARP_NET, WarpNet, WarpStyle, fit_piece, map_handles_within, map_nonlinear, map_nonlinear_within, map_smooth_within, pieces, uses_net,
-    warp_point, warp_version,
+    MAX_PIECES as MAX_WARP_PIECES, WARP_NET, WarpNet, WarpStyle, fit_piece, map_handles_within, map_nonlinear, map_nonlinear_within,
+    map_smooth_within, pieces, uses_net, warp_point, warp_version,
 };
 
 #[cfg(test)]

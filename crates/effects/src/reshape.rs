@@ -3270,7 +3270,7 @@ fn separate_type_clip_with<E>(
 }
 
 /// Is a visible Outline Stroke effect among `effects`?
-fn outlines_stroke(effects: &[Effect]) -> bool {
+pub(crate) fn outlines_stroke(effects: &[Effect]) -> bool {
     effects.iter().any(|e| e.visible && e.id == "path.outlineStroke")
 }
 
