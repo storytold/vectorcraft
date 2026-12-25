@@ -18,7 +18,8 @@ use super::reader::point;
 /// The longest name a lookup keeps, in bytes: every entity using it copies it. CAD apps allow 255
 /// characters.
 const MAX_NAME: usize = 1024;
-/// The most bytes of leaders' texts that are measured for want of a stored width.
+/// The most bytes of leaders' texts, formatting codes included, that are measured for want of a
+/// stored width.
 const MAX_MEASURED_BYTES: usize = if cfg!(test) { 4 << 10 } else { 1 << 20 };
 /// The block that names no arrowhead.
 pub(super) const NO_ARROW: &str = "_NONE";
@@ -47,6 +48,7 @@ pub(crate) struct Refs {
     pub constants: HashMap<String, HashSet<(String, Constant)>>,
     /// The dimension styles by upper-case name.
     dims: HashMap<String, Dim>,
+    /// The multiline styles, their linetypes in upper case.
     mlines: Vec<MLineStyle>,
     mline_handles: HashMap<u64, usize>,
     mline_names: HashMap<String, usize>,
@@ -75,8 +77,12 @@ impl TextWidth {
         if let Some(width) = stored_width(&Groups(own), 42) {
             return Some(Self::Stored(width));
         }
+        // The contents as stored, codes included: text past the limit is not read at all.
+        let chunks = own.iter().filter(|t| t.code == 3).chain(own.iter().find(|t| t.code == 1));
+        let stored = chunks.filter_map(Tag::str_ref).map(str::len).sum();
+        let left = bytes.checked_sub(stored)?;
         let mut text = mtext(&model::MText::read(e.tags), e.tags).filter(|t| !t.text.contains('\t'))?;
-        *bytes = bytes.checked_sub(text.text.len())?;
+        *bytes = left;
         text.family = family_of(&text, styles).map(str::to_string);
         Some(Self::Drawn { text: Box::new(text), width: OnceCell::new() })
     }
@@ -305,7 +311,10 @@ impl Refs {
             refs.dims.insert(style.name.to_uppercase(), dim);
         }
         let named = |s: &MLineStyle| s.elements.iter().all(|e| e.linetype.len() <= MAX_NAME);
-        for style in doc.objects_of("MLINESTYLE").filter_map(MLineStyle::read).filter(named) {
+        for mut style in doc.objects_of("MLINESTYLE").filter_map(MLineStyle::read).filter(named) {
+            for e in &mut style.elements {
+                e.linetype = e.linetype.trim().to_uppercase();
+            }
             let at = refs.mlines.len();
             if let Some(handle) = style.handle {
                 refs.mline_handles.insert(handle, at);
