@@ -14777,6 +14777,30 @@ fn a_group_holding_a_linked_image_keeps_its_effect() {
     assert!(im.link.is_some());
 }
 
+/// A group with a drop shadow holds its image twice, in its drawn look and as itself. Where the limit
+/// on image data has room for one copy only, the group is written without the shadow, with the warning
+/// about effects and not the one about copies left out, and with its image once.
+#[test]
+fn a_shadowed_group_whose_image_fits_once_loses_its_effect_and_not_the_image() {
+    let mut doc = Document::new(200.0, 100.0);
+    // 48 bytes of samples after a line end.
+    let im = image_node(&mut doc, ImageBlob::png(seeded_png(1, (4, 4))), (4, 4), Affine::scale(10.0), None);
+    let g = with_effects(group(&mut doc, vec![im], false), &[drop_shadow()]);
+    put(&mut doc, g);
+    for (limit, copies) in [(2 * 50, 2), (2 * 50 - 1, 1)] {
+        let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(limit));
+        let (out, back) = (export_ai_editing(&doc, &opts()).unwrap(), read_back(&doc));
+        writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+        assert_eq!(String::from_utf8_lossy(&out.program).matches("%AI5_BeginRaster").count(), copies, "{limit}");
+        assert!(!out.warnings.iter().any(|w| w == writer::IMAGE_DATA), "{limit}: {:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w == writer::EFFECTS), copies == 1, "{limit}: {:?}", out.warnings);
+        let g = &back.layers[0].children().unwrap()[0];
+        assert_eq!(g.appearance.effects.len(), copies - 1, "{limit}: {g:?}");
+        let [member] = g.children().unwrap().as_slice() else { panic!("{limit}: {g:#?}") };
+        assert!(matches!(member.kind, NodeKind::Image(_)), "{limit}: {member:?}");
+    }
+}
+
 /// A link to a graphic style that isn't written warns; one that is written doesn't.
 #[test]
 fn a_link_left_out_warns() {
