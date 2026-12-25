@@ -3,7 +3,7 @@
 
 use vectorcraft_doc::live::EnvelopeOptions;
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{Effect, RepeatSpec};
+use vectorcraft_doc::{BlendPairMatches, BlendSpec, ClipPaintBounds, Effect, RepeatSpec};
 
 use super::super::read_symbols::join;
 use super::*;
@@ -161,6 +161,74 @@ fn a_source_that_still_shows_a_copy_keeps_its_name() {
     assert_eq!(left_out, HashSet::from(["Other read".to_owned()]));
     let want = [("S read".to_owned(), Some("S".to_owned())), ("Other".to_owned(), None)];
     assert_eq!(shown(apart.node(id).unwrap()), want);
+}
+
+/// The source of a repeat that has a name of its own keeps it when a source without a name, in the art of
+/// another symbol, has the same id.
+#[test]
+fn a_named_source_keeps_its_name_beside_one_without_a_name_and_with_its_id() {
+    let mut doc = with_symbol();
+    let placing = repeat_of(&mut doc, "S");
+    put(&mut doc, placing);
+    let source = read_instance(&mut doc, "S");
+    for (symbol, name) in [("Plain", None), ("Named", Some("Tile"))] {
+        let mut source = source.clone();
+        source.name = name.map(String::from);
+        let art = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::radial(vec![Arc::new(source)], 3, Some(40.0))));
+        doc.symbols.push(Symbol { dynamic: false, name: symbol.into(), art: Arc::new(art) });
+    }
+
+    let (mut apart, copies) = doc.read_symbols_apart().unwrap();
+    assert_eq!(shown(&apart.symbols[1].art), [("S read".to_owned(), Some("S".to_owned()))]);
+    assert_eq!(shown(&apart.symbols[2].art), [("S read".to_owned(), Some("Tile".to_owned()))]);
+    join(&mut apart, &doc, &copies, std::iter::empty());
+    assert_eq!(apart.symbols, doc.symbols);
+}
+
+/// Baking gives the objects of a symbol and of its copy other ids, and the objects that name others by
+/// their ids follow them. The copy goes when they name the same objects of the art and stays when they
+/// name others.
+#[test]
+fn a_copy_whose_objects_have_other_ids_goes() {
+    for same in [true, false] {
+        let mut doc = with_symbol();
+        let mut squares = |n: usize| -> Vec<Arc<Node>> {
+            (0..n).map(|i| Arc::new(square(&mut doc, Rect::new(0.0, 0.0, 10.0 + i as f64, 10.0), Color::BLACK))).collect()
+        };
+        let (clipped, keys) = (squares(3), squares(2));
+        let pair = BlendPairMatches { keys: [keys[0].id, keys[1].id], layout: vec![], members: vec![], contours: vec![] };
+        let bounds = ClipPaintBounds { clip: clipped[0].id, paint: vec![clipped[1].id] };
+        let spec = BlendSpec { matches: vec![pair], ..Default::default() };
+        let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        let mut holder = Node::group(doc.alloc_id(), clipped);
+        holder.extras_mut().clip_paint_bounds = Some(Box::new(bounds));
+        Arc::make_mut(&mut doc.symbols[0].art).children_mut().unwrap().extend([Arc::new(holder), Arc::new(blend)]);
+        let placing = repeat_of(&mut doc, "S");
+        put(&mut doc, placing);
+        let reading = read_instance(&mut doc, "S");
+        put(&mut doc, reading);
+
+        let (mut apart, copies) = doc.read_symbols_apart().unwrap();
+        let mut art = Node::clone(&apart.symbols[1].art);
+        let mut seen = HashSet::new();
+        walk_with_masks(&doc.symbols[0].art, &mut |n| {
+            seen.insert(n.id);
+        });
+        vectorcraft_effects::fresh_ids(&mut apart, &mut art, &mut seen);
+        let holder = Arc::make_mut(&mut art.children_mut().unwrap()[2]);
+        let third = holder.children().unwrap()[2].id;
+        let mut extras = holder.extras_mut();
+        let bounds = extras.clip_paint_bounds.as_mut().unwrap();
+        assert_ne!(Some(&**bounds), doc.symbols[0].art.children().unwrap()[2].extras().clip_paint_bounds.as_deref(), "new ids");
+        if !same {
+            bounds.paint = vec![third];
+        }
+        drop(extras);
+        apart.symbols[1].art = Arc::new(art);
+
+        let left_out = join(&mut apart, &doc, &copies, std::iter::empty());
+        assert_eq!(left_out.len(), usize::from(same), "the same objects {same}");
+    }
 }
 
 /// A copy whose baked art is not that of its symbol stays for the instances that show it, and so does a

@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use vectorcraft_doc::repeater_template::template_name_in;
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
@@ -39,7 +40,7 @@ struct Names<'a> {
     /// The names of the symbols by the names of their copies.
     of: HashMap<&'a str, &'a str>,
     /// [`unnamed_sources`].
-    unnamed: HashSet<NodeId>,
+    unnamed: HashSet<(NodeId, String)>,
 }
 
 impl Names<'_> {
@@ -63,7 +64,11 @@ impl Names<'_> {
             let Some(mut changed) = self.put_back(c) else { continue };
             // A source that still shows a copy, with other art changed in its opacity mask, keeps the name.
             let shows_symbol_again = matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if self.of.contains_key(symbol.as_str()));
-            if matches!(n.kind, NodeKind::Repeat(_)) && shows_symbol_again && self.unnamed.contains(&c.id) {
+            if matches!(n.kind, NodeKind::Repeat(_))
+                && shows_symbol_again
+                && let Some(name) = &c.name
+                && self.unnamed.contains(&(c.id, name.clone()))
+            {
                 Arc::make_mut(&mut changed).name = None;
             }
             if let Some(slot) = new.get_or_insert_with(|| n.clone()).children_mut().and_then(|children| children.get_mut(i)) {
@@ -74,13 +79,16 @@ impl Names<'_> {
     }
 }
 
-/// The sources of the repeats of `doc` that have no name of their own.
-fn unnamed_sources(doc: &Document) -> HashSet<NodeId> {
+/// The sources of the repeats of `doc` that have no name of their own, each with the name that
+/// [`Document::read_symbols_apart`] gives it with a copy. The objects of several symbols can share an id,
+/// so the id alone does not tell a source without a name from one that has another name.
+fn unnamed_sources(doc: &Document) -> HashSet<(NodeId, String)> {
     let mut unnamed = HashSet::new();
     for root in doc.art_roots() {
         walk_with_masks(root, &mut |n| {
             if matches!(n.kind, NodeKind::Repeat(_)) {
-                unnamed.extend(n.children().into_iter().flatten().filter(|c| c.name.is_none()).map(|c| c.id));
+                let sources = n.children().into_iter().flatten().filter(|c| c.name.as_deref().is_none_or(str::is_empty));
+                unnamed.extend(sources.filter_map(|c| Some((c.id, template_name_in(c, Some(doc))?.to_owned()))));
             }
         });
     }
@@ -139,17 +147,49 @@ fn differing(doc: &Document, names: &Names) -> HashSet<String> {
 /// Whether `a` and `b` are the same art but for the ids of the objects in them: baking gives the art it
 /// makes new ones.
 fn same_art(a: &Node, b: &Node) -> bool {
-    fn without_ids(n: &Node) -> Node {
-        let mut new = Node { id: NodeId(0), ..n.clone() };
-        if let Some(mask) = new.extras_if_any().and_then(|e| e.mask.as_mut()) {
+    a == b || without_ids(a) == without_ids(b)
+}
+
+/// The art tree `root` with every id 0, and with the places of the objects in the tree where an object
+/// names others by their ids. The art of an opacity mask is a tree of its own.
+fn without_ids(root: &Node) -> Node {
+    let (mut places, mut place) = (HashMap::new(), u64::MAX);
+    root.walk(&mut |n| {
+        // An id that repeats names the first object that has it.
+        places.entry(n.id).or_insert(NodeId(place));
+        place -= 1;
+    });
+    without_ids_in(root, &places)
+}
+
+/// [`without_ids`] for `n`, in a tree whose objects have the `places` by their ids.
+fn without_ids_in(n: &Node, places: &HashMap<NodeId, NodeId>) -> Node {
+    let mut new = Node { id: NodeId(0), ..n.clone() };
+    let name = |id: &mut NodeId| *id = places.get(id).copied().unwrap_or(*id);
+    if let Some(e) = new.extras_if_any() {
+        if let Some(mask) = e.mask.as_mut() {
             mask.art = Arc::new(without_ids(&mask.art));
         }
-        for c in new.children_mut().into_iter().flatten() {
-            *c = Arc::new(without_ids(c));
+        if let Some(bounds) = e.clip_paint_bounds.as_mut() {
+            bounds.rename(places);
         }
-        new
+        if let Some(connector) = e.connector.as_mut() {
+            [&mut connector.start, &mut connector.end].into_iter().flatten().for_each(|link| name(&mut link.object));
+        }
+        if let Some(on_path) = e.objects_on_path.as_mut() {
+            name(&mut on_path.path);
+            on_path.members.iter_mut().for_each(|m| name(&mut m.id));
+        }
     }
-    a == b || without_ids(a) == without_ids(b)
+    if let NodeKind::Blend { spec, .. } = &mut new.kind {
+        for pair in &mut spec.matches {
+            pair.keys.iter_mut().chain(pair.members.iter_mut().flatten().flatten()).for_each(name);
+        }
+    }
+    for c in new.children_mut().into_iter().flatten() {
+        *c = Arc::new(without_ids_in(c, places));
+    }
+    new
 }
 
 /// The symbols among `copies` that `doc` and `styled` show, at any depth of symbols.
