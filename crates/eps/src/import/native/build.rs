@@ -1,6 +1,6 @@
 use super::compare::{
     FlowedPaths, MAX_DIFFERENCE, MAX_PAGES_COMPARED, MAX_PIXELS_COMPARED, MAX_SOLID_DIFFERENCE, PAST_THE_PAGE, PageComparison, PageView, compare,
-    comparison_samples, non_printing_in, on_page, pixels_compared,
+    comparison_samples, non_printing_in, off_page, on_page, pixels_compared,
 };
 use super::mask_type::{MaskPlaces, MaskType, mask_frames, mask_type_made, masks_hold_type, masks_show_type, take_mask_type};
 use super::plan::{FlowedPathMatches, StoryReads, made_only, made_or_blank, make_slots, plan, readable_all, shows_made_words, spelling};
@@ -368,10 +368,15 @@ fn left_out_of_comparisons(page: Page, mut restyled: Vec<Rect>, placeholders: Ve
     restyled
 }
 
-/// The boxes of `doc`'s symbol instances and groups `ids`, instances measured by their symbols' art.
-fn instance_boxes(doc: &Document, ids: &[NodeId]) -> Vec<Rect> {
-    let symbols = doc.symbol_boxes();
-    ids.iter().filter_map(|id| doc.node(*id)?.visual_bounds_with(&symbols)).collect()
+/// The boxes of `doc`'s symbol instances and groups `ids`, instances measured by their symbols' art. One
+/// on a layer that the page doesn't draw ([`off_page`]; `non_printing` as in [`Frame`]) has none, so
+/// the other art there is compared.
+fn instance_boxes(doc: &Document, ids: &[NodeId], non_printing: bool) -> Vec<Rect> {
+    if ids.is_empty() {
+        return vec![];
+    }
+    let (symbols, undrawn) = (doc.symbol_boxes(), off_page(doc, non_printing));
+    ids.iter().filter(|id| !undrawn.contains(id)).filter_map(|id| doc.node(*id)?.visual_bounds_with(&symbols)).collect()
 }
 
 /// A single PDF page capped at the format's 14,400-unit limit, without user-space scaling.
@@ -863,7 +868,7 @@ pub(super) fn build_weighing(
     match frame {
         Some(frame) => {
             let mut view = PageView::new(&frame).with_flowed_paths(flowed_paths).with_reflow(reflow);
-            restyled.extend(instance_boxes(&doc, &restyled_instances));
+            restyled.extend(instance_boxes(&doc, &restyled_instances, frame.non_printing));
             view.restyled(&restyled, frame.rect);
             // The placed files' other placement starts from the layers as read: which text the page
             // doesn't draw is weighed again with the images there, since an image that covered a
@@ -4203,11 +4208,37 @@ mod candidate_tests {
         let xf = Affine::translate((40.0, 30.0)) * Affine::scale(3.0);
         let id = doc.alloc_id();
         doc.insert(Some(doc.layers[0].id), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Box".into(), xf })).unwrap();
-        let boxes = super::instance_boxes(&doc, &[NodeId(id.0 + 100), id]);
+        let boxes = super::instance_boxes(&doc, &[NodeId(id.0 + 100), id], false);
         assert_eq!(boxes.len(), 1, "{boxes:?}");
         let b = boxes[0];
         for (side, want) in [(b.x0, 37.0), (b.y0, 24.0), (b.x1, 43.0), (b.y1, 36.0)] {
             assert!((side - want).abs() < 1e-6, "{b:?}");
+        }
+    }
+
+    /// The box of an instance on a template layer, or on a layer whose Print option is off, isn't left
+    /// out of the comparison with a page that doesn't draw that layer, also from a group on a sublayer of
+    /// it. A page with the layers that don't print draws the second.
+    #[test]
+    fn an_instance_on_a_layer_the_page_does_not_draw_has_no_box() {
+        // GUARDS: the box hid a difference of other art there from the page check.
+        let mut doc = Document::new(100.0, 100.0);
+        let boxed = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default());
+        doc.symbols.push(Symbol { name: "Box".into(), art: Arc::new(boxed), dynamic: false });
+        let (id, inner) = (doc.alloc_id(), doc.alloc_id());
+        let instance = |id| Arc::new(Node::new(id, NodeKind::SymbolInstance { symbol: "Box".into(), xf: Affine::IDENTITY }));
+        let mut sublayer = Node::layer(doc.alloc_id(), "Sublayer", vectorcraft_doc::LayerColor::Preset(0));
+        sublayer.children_mut().unwrap().push(Arc::new(Node::group(doc.alloc_id(), vec![instance(inner)])));
+        let mut layer = Node::layer(doc.alloc_id(), "Layer", vectorcraft_doc::LayerColor::Preset(0));
+        layer.children_mut().unwrap().extend([instance(id), Arc::new(sublayer)]);
+        for (is_template, prints, drawn) in [(false, true, [2, 2]), (false, false, [0, 2]), (true, true, [0, 0])] {
+            let mut layer = layer.clone();
+            if let NodeKind::Layer { template, printable, .. } = &mut layer.kind {
+                (*template, *printable) = (is_template, prints);
+            }
+            doc.layers = vec![Arc::new(layer)];
+            let boxes = [false, true].map(|non_printing| super::instance_boxes(&doc, &[id, inner], non_printing).len());
+            assert_eq!(boxes, drawn, "template: {is_template}, prints: {prints}");
         }
     }
 

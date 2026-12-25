@@ -1395,18 +1395,23 @@ impl Writer<'_> {
                 #[cfg(test)]
                 GROUP_STYLES_TRIED.set(GROUP_STYLES_TRIED.get() + 1);
             }
-            if let NodeKind::SymbolInstance { symbol, xf } = &orig.kind
-                && !self.styled_instance(orig, symbol, *xf)
-            {
-                return false;
-            }
-            let Some(name) = self.object_style(n, orig) else {
-                // The entries that [`Self::styled_instance`] prepared.
-                if matches!(orig.kind, NodeKind::SymbolInstance { .. }) {
-                    self.instance_entries = None;
+            if let NodeKind::SymbolInstance { symbol, xf } = &orig.kind {
+                let charges = self.charges();
+                if !self.styled_instance(orig, symbol, *xf) {
+                    return false;
                 }
-                return false;
-            };
+                let name = self.object_style(n, orig);
+                let left_out = self.left_out;
+                if name.is_some_and(|name| self.styled_object(n, orig, &name, None, None)) {
+                    return true;
+                }
+                // The entries that [`Self::styled_instance`] prepared and, in a copy of art, the texts it
+                // charged, which the instance written without a style charges itself.
+                self.instance_entries = None;
+                self.give_back(charges, "");
+                return self.left_out != left_out;
+            }
+            let Some(name) = self.object_style(n, orig) else { return false };
             let left_out = self.left_out;
             // Without room even for the start of it, the object is left out.
             return self.styled_object(n, orig, &name, None, None) || self.left_out != left_out;
