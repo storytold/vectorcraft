@@ -953,6 +953,152 @@ fn overprint_black_keeps_the_cyan_under_near_and_freeform_blacks_on_postscript_p
     assert_eq!((fills(&p.plates[0]), fills(&p.plates[3])), (1, 4), "the cyan plate, the Black plate");
 }
 
+/// In-RIP Separations plan one sheet an artboard, in the CMYK amounts the plates of Separations hold and
+/// the spot inks that print as spot inks.
+#[test]
+fn in_rip_separations_plan_one_page_in_the_inks_of_the_plates() {
+    let at = |x: f64| Rect::new(x, 10.0, x + 20.0, 30.0);
+    let spot = |name: &str| Paint::Solid { color: Color::cmyk(0.0, 0.1, 0.4, 0.0), swatch: Some(name.into()), tint: 0.5 };
+    let mut d = doc(
+        200.0,
+        100.0,
+        &[
+            (at(10.0), rgb(1.0, 0.0, 0.0)),
+            (at(40.0), Paint::solid(Color::Gray { k: 0.25 })),
+            (at(70.0), spot("Ink A")),
+            (at(100.0), spot("Ink B")),
+            (at(130.0), Paint::solid(Color::cmyk(0.004, 0.0, 0.0, 1.0))),
+        ],
+    );
+    for name in ["Ink A", "Ink B"] {
+        d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.0)), global: true, spot: true });
+    }
+    let mut look = Appearance::basic(Paint::None, rgb(0.0, 0.5, 1.0), 2.0);
+    look.stroke_mut().unwrap().brush = Some("Nib".into());
+    let brushed = d.alloc_id();
+    d.insert(d.default_layer(), 0, Node::path(brushed, shapes::line((160.0, 50.0).into(), (190.0, 50.0).into()), look)).unwrap();
+    let planned = |mode: &str| {
+        let inks = json!([{"name": "Ink B", "convertToProcess": true}, {"name": "Magenta", "print": false}]);
+        let opts = PrintOptions { settings: settings(json!({"output": {"mode": mode, "inks": inks}})), postscript: true, ..Default::default() };
+        plan(&d, &opts).unwrap()
+    };
+    let fill = |doc: &Document, x: f64| {
+        let mut found = None;
+        doc.walk(|n| {
+            if n.path_data().and_then(|p| p.bounds()).is_some_and(|b| b.x0 == x) {
+                found = n.appearance.fill().map(|f| f.paint.clone());
+            }
+        });
+        found.unwrap()
+    };
+    let p = planned("inRipSeparations");
+    assert_eq!((p.sheets.len(), p.plates.len(), p.sheets[0].plate, p.order.clone()), (1, 0, None, vec![0]));
+    let inks: Vec<(&str, bool)> = p.device_inks.iter().map(|i| (i.name.as_str(), i.print)).collect();
+    assert_eq!(inks, [("Cyan", true), ("Magenta", false), ("Yellow", true), ("Black", true), ("Ink A", true)]);
+    // A spot ink keeps its link; the ink set to convert is process art.
+    assert_eq!(fill(&p.doc, 70.0), spot("Ink A"));
+    assert!(p.doc.swatch("Ink A").unwrap().spot && !p.doc.swatch("Ink B").unwrap().spot);
+    // A brushed stroke keeps its own paint for the writer to make the brush art from.
+    let stroke = p.doc.node(brushed).unwrap().appearance.stroke().unwrap();
+    assert!(matches!(stroke.paint, Paint::Solid { color: Color::Cmyk { .. }, .. }), "{:?}", stroke.paint);
+    assert_eq!(stroke.plate_source.as_deref(), Some(&rgb(0.0, 0.5, 1.0)));
+    // The process colors hold what the plates of Separations do.
+    let plates = planned("separations");
+    assert!(plates.device_inks.is_empty());
+    let amount = |plate: &Document, x: f64| match fill(plate, x) {
+        Paint::Solid { color: Color::Gray { k }, .. } => k,
+        other => panic!("a plate is gray: {other:?}"),
+    };
+    let ink = |name: &str| {
+        let i = plates.sheets.iter().find(|s| s.ink.as_ref().is_some_and(|i| i.name == name)).and_then(|s| s.plate).unwrap();
+        &plates.plates[i]
+    };
+    for x in [10.0, 40.0, 100.0] {
+        let Paint::Solid { color: Color::Cmyk { c, y, k, .. }, swatch: None, .. } = fill(&p.doc, x) else { panic!("x={x}: {:?}", fill(&p.doc, x)) };
+        assert_eq!((c, y, k), (amount(ink("Cyan"), x), amount(ink("Yellow"), x), amount(ink("Black"), x)), "x={x}");
+    }
+    assert_eq!(fill(&p.doc, 40.0), Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.25)));
+    // A black's trace of another ink is left out.
+    assert_eq!(fill(&p.doc, 130.0), Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
+}
+
+#[test]
+fn in_rip_separations_keep_the_colors_of_a_symbol_that_an_opacity_mask_uses() {
+    let square = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+    let mut d = doc(200.0, 100.0, &[]);
+    let art = Node::path(d.alloc_id(), square.clone(), Appearance::basic(rgb(0.0, 1.0, 0.0), Paint::None, 0.0));
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Mark".into(), art: Arc::new(art), dynamic: false });
+    let instance = |id| Node::new(id, NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY });
+    let (mask, drawn) = (instance(d.alloc_id()), instance(d.alloc_id()));
+    let masked = Node::path(d.alloc_id(), square, Appearance::basic(rgb(1.0, 0.0, 0.0), Paint::None, 0.0))
+        .with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true))));
+    let masked_id = masked.id;
+    d.insert(d.default_layer(), 0, masked).unwrap();
+    d.insert(d.default_layer(), 1, drawn).unwrap();
+    let opts = PrintOptions { settings: settings(json!({"output": {"mode": "inRipSeparations"}})), ..Default::default() };
+    let p = plan(&d, &opts).unwrap();
+    let paint = |name: &str| p.doc.symbols.iter().find(|s| s.name == name).unwrap().art.appearance.fill_paint();
+    let mask = &p.doc.node(masked_id).unwrap().extras().mask.as_deref().unwrap().art;
+    let NodeKind::SymbolInstance { symbol, .. } = &mask.kind else { panic!("the mask is a symbol instance") };
+    assert_eq!(paint(symbol), rgb(0.0, 1.0, 0.0), "the mask's own copy");
+    assert!(matches!(paint("Mark"), Paint::Solid { color: Color::Cmyk { .. }, .. }), "drawn art is in CMYK");
+}
+
+#[test]
+fn an_in_rip_pdf_page_converts_brush_art_with_the_other_art() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+
+    let green = Paint::solid(Color::cmyk(0.6, 0.0, 0.8, 0.1));
+    let mut d = doc(200.0, 100.0, &[(Rect::new(10.0, 10.0, 190.0, 30.0), green.clone())]);
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let tip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 8.0)), Appearance::basic(green.clone(), Paint::None, 0.0));
+    let ribbon = BrushKind::Art(ArtBrush { art: tip, colorization: Colorization::None, ..Default::default() });
+    let brushes = [Brush { name: "Ribbon".into(), kind: ribbon }, vectorcraft_brush::find(&d, "3 pt. Round").unwrap()];
+    vectorcraft_brush::store(&mut d, &brushes);
+    for (brush, y) in brushes.iter().zip([50.0, 80.0]) {
+        let mut look = Appearance::basic(Paint::None, green.clone(), 1.0);
+        look.stroke_mut().unwrap().brush = Some(brush.name.clone());
+        let line = Node::path(d.alloc_id(), shapes::line((20.0, y).into(), (180.0, y).into()), look);
+        d.insert(d.default_layer(), 0, line).unwrap();
+    }
+    // Colors of the fill, the brush's own art and the brush that paints with the stroke's color.
+    let painted = |preserve: bool| {
+        let color = json!({"profile": vectorcraft_color::cms::FOGRA51_CMYK, "preserveNumbers": preserve});
+        // On paper the size of the artboard, the art stands where the document has it.
+        let paper = json!({
+            "media": "custom", "width": 200, "height": 100, "autoRotate": false,
+            "color": color, "output": {"mode": "inRipSeparations"}
+        });
+        let report = job(&d, paper);
+        let page = pages(&report.bytes).remove(0).1;
+        [20.0, 50.0, 80.0].map(|y| {
+            let (_, paint) = page.iter().find(|(r, _)| r.y0 <= y && y <= r.y1).unwrap_or_else(|| panic!("no art at {y}: {page:?}"));
+            paint.color().unwrap()
+        })
+    };
+    let [fill, art, nib] = painted(true);
+    assert_eq!((art, nib), (fill, fill), "every number is kept");
+    let [converted, art, nib] = painted(false);
+    assert_ne!(converted, fill, "the profile converts the fill");
+    assert_eq!((art, nib), (converted, converted), "brush art converts as the fill does");
+}
+
+#[test]
+fn in_rip_separations_need_an_ink_and_only_postscript_asks_for_them() {
+    let d = doc(200.0, 100.0, &[(Rect::new(10.0, 10.0, 30.0, 30.0), Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)))]);
+    let report = job(&d, json!({"output": {"mode": "inRipSeparations"}}));
+    assert_eq!(pages(&report.bytes).len(), 1);
+    let noted = |postscript| {
+        let opts = PrintOptions { settings: settings(json!({"output": {"mode": "inRipSeparations"}})), postscript, ..Default::default() };
+        plan(&d, &opts).unwrap().setting_notes.iter().any(|n| n.contains("only PostScript output asks"))
+    };
+    assert_eq!((noted(false), noted(true)), (true, false));
+    let off: Vec<_> = ["Cyan", "Magenta", "Yellow", "Black"].iter().map(|n| json!({"name": n, "print": false})).collect();
+    let opts =
+        PrintOptions { settings: settings(json!({"output": {"mode": "inRipSeparations", "inks": off}})), postscript: true, ..Default::default() };
+    assert!(matches!(plan(&d, &opts), Err(PdfError::BadSetting(why)) if why.contains("no ink is set to print")));
+}
+
 #[test]
 fn overprint_black_keeps_the_cyan_under_a_near_black_linked_to_a_missing_swatch_on_postscript_plates() {
     // 0.4% cyan beside 100% K, linked to a swatch the document lacks: it separates from its own
@@ -1745,6 +1891,29 @@ fn separations_use_the_cmyk_profile_assigned_to_the_document() {
     assert!(working > 0.0, "the working CMYK profile separates grey into four inks: cyan {working}");
     d.color_profiles.cmyk = Some(vectorcraft_color::cms::DEVICE_CMYK.into());
     assert_eq!(cyan(&d), 0.0, "Device CMYK puts a neutral grey on the black plate only");
+}
+
+#[test]
+fn composite_print_converts_with_the_retained_printer_profile() {
+    use vectorcraft_color::cms;
+
+    let d = doc(100.0, 100.0, &[(Rect::new(10.0, 10.0, 90.0, 90.0), rgb(1.0, 0.0, 0.0))]);
+    let name = "PDF Print Test Printer";
+    let register = |builtin| cms::register_icc(&cms::icc_bytes(builtin).unwrap(), Some(name.into())).unwrap();
+    let settings = json!({"color": {"profile": name, "preserveNumbers": false}});
+    cms::with_active(Arc::new(cms::Cms::default()), || {
+        register(cms::DISPLAY_P3);
+        let before = pages(&job(&d, settings.clone()).bytes);
+        let retained = cms::RetainedProfile::resolve(name).unwrap();
+
+        register(cms::SRGB);
+        let replacement = pages(&job(&d, settings.clone()).bytes);
+        let deferred = cms::RetainedProfile::with_lookups(vec![retained], || pages(&job(&d, settings).bytes));
+        assert!(cms::unregister_icc(name));
+
+        assert_ne!(before, replacement, "the two profiles produce different output colors");
+        assert_eq!(deferred, before, "the job converts with the original profile");
+    });
 }
 
 /// PDF print embeds font subsets (where the font's license allows it) whatever Fonts says: None

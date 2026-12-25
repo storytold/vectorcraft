@@ -313,6 +313,19 @@ fn set_normalizes_strings_labels_and_colours() {
     assert!(!s.prefs.scale_strokes);
 }
 
+/// Contrast starts at Standard and takes High and System by id or label.
+#[test]
+fn contrast_takes_standard_high_and_system() {
+    let mut s = Session::new();
+    assert_eq!(s.prefs.ui_contrast, "standard");
+    for (value, saved) in [("System", "system"), ("high", "high"), ("system", "system"), ("Standard", "standard")] {
+        s.execute("prefs.set", &json!({"key": "uiContrast", "value": value})).unwrap();
+        assert_eq!(s.prefs.ui_contrast, saved);
+    }
+    assert!(s.execute("prefs.set", &json!({"key": "uiContrast", "value": "auto"})).is_err());
+    assert_eq!(s.prefs.ui_contrast, "standard");
+}
+
 #[test]
 fn batch_set_is_atomic() {
     let mut s = Session::new();
@@ -3646,6 +3659,12 @@ fn settling_a_deferred_preview_keeps_its_warning() {
     assert_eq!(s.doc().unwrap().history.undo.len(), before, "the preview was a step of its own, and Undo took it back");
     let r = s.execute("edit.redo", &json!({})).unwrap();
     assert!(r.get("warning").is_none() && r.get("previewWarning").is_none(), "nothing was settled: {r}");
+
+    // Preparing a print job settles the preview too, and its reply has the warning.
+    let mut s = deferred_bloat("Bloat", true, "selection");
+    let (_, r) = s.prepare_print(&json!({}), None).unwrap();
+    assert!(r["previewWarning"].as_str().is_some_and(|w| w.contains("type")), "{r}");
+    assert_eq!(r["previewWarning"], r["warning"], "{r}");
 
     let mut s = deferred_bloat("Bloat", true, "selection");
     let r = s.execute("edit.clearHistory", &json!({})).unwrap();
