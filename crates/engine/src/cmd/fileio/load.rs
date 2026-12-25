@@ -1321,7 +1321,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         // A `layerComp` the file doesn't list is an error.
         "psd" | "psb" if opts.layers => {
             let comp = super::psdcomps::chosen(bytes, opts.layer_comp.as_ref()).map_err(|e| bad("document.open", e))?;
-            match super::psdlayers::import_active(bytes, opts.hidden_layers, comp.as_ref()) {
+            let layers = super::psdlayers::import_active(bytes, opts.hidden_layers, comp.as_ref());
+            // A canceled read isn't layers that can't be read.
+            vectorcraft_doc::cancel::check()?;
+            match layers {
                 Ok(Some((doc, warnings))) => (doc, warnings, false),
                 Ok(None) => {
                     let (doc, note) = noted_raster_doc(&title, bytes)?;

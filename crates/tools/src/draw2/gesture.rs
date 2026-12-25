@@ -49,7 +49,8 @@ use vectorcraft_doc::{AngleProfile, NodeId, NodeKind};
 
 use super::{FEEDBACK, blob_area, blob_tip, eraser_tip, points_json, polyline};
 use crate::guides::DrawSnap;
-use crate::{Action, Cursor, Mods, Overlay, PenPose, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::select::past_mark;
+use crate::{Action, Cursor, Mods, Overlay, PenPose, PointerEvent, PointerKind, TipRing, Tool, ToolContext, ToolKey};
 use area::{AreaKey, AreaPreview, StepTips};
 use line::LinePreview;
 use settle::{Settle, settle_ends};
@@ -228,9 +229,15 @@ pub struct GestureTool {
     /// Where the pointer went down, before any snap: a straight Knife cut released there cuts
     /// nothing, even when its press snapped elsewhere.
     pressed: Point,
+    /// Where the pointer is, also when Shift keeps the Blob Brush's stroke away from it: the length
+    /// label shows beside it.
+    raw: Point,
     /// Where the Blob Brush's or the Eraser's tip outline shows: the pointer over the canvas,
     /// unless Cmd/Ctrl lends a selection tool or Alt the Smooth tool.
     tip_at: Option<Point>,
+    /// The tip is on the line of the Eraser's Shift-drag and not at the pointer, so the canvas
+    /// shows it and the pointer does not.
+    tip_on_line: bool,
     /// Alt as it was at the last pointer event; the release can select a new path after the tool
     /// returns, so the Bristle tip checks the current selection when overlays are drawn.
     tip_alt: bool,
@@ -955,7 +962,9 @@ impl GestureTool {
             close_within: 15.0,
             snap: DrawSnap::default(),
             pressed: Point::ZERO,
+            raw: Point::ZERO,
             tip_at: None,
+            tip_on_line: false,
             tip_alt: false,
             bristle_pen: None,
             light: false,
@@ -1161,14 +1170,17 @@ impl GestureTool {
     /// [`Self::constrained`] for a drag to `p`: the Eraser's tip outline shows where its stroke
     /// is, on the line of a Shift-drag.
     fn constrained_drag(&mut self, cx: &ToolContext, p: Point, m: Mods) -> Point {
+        let pointer = p;
         let p = self.constrained(cx, p, m);
         if self.id == "eraser" && self.tip_at.is_some() {
             self.tip_at = Some(p);
+            self.tip_on_line = p != pointer;
         }
         p
     }
 
     fn pointer_tip(&mut self, cx: &ToolContext, ev: &PointerEvent) {
+        self.tip_on_line = false;
         if self.has_tip_modes() {
             self.tip_at = (!ev.mods.cmd && !self.blob_alt_smooths(ev.mods)).then_some(ev.pos);
         } else if self.id == "paintbrush" {
@@ -1180,24 +1192,26 @@ impl GestureTool {
         }
     }
 
-    /// The Blob Brush's or the Eraser's tip at the pointer, before and while painting: its outline
-    /// `size` across at its angle and roundness (as the pen varies them while it erases or
-    /// paints, [`Self::tip_now`]), at the zoom, black on a white halo so it reads on
-    /// any art. Precise cursors show only the crosshair, and smoothing shows no tip.
-    fn tip_outline(&self, cx: &ToolContext) -> Vec<Overlay> {
-        let Some(at) = self.tip_at.filter(|_| !self.smoothing && !cx.precise_cursors) else { return vec![] };
+    /// The Blob Brush's or the Eraser's tip before and while painting, and where its center is: its
+    /// outline `size` across at its angle and roundness (as the pen varies them while it erases or
+    /// paints, [`Self::tip_now`]), and the Paintbrush's Bristle tip under a pen that turns. Precise
+    /// cursors show only the crosshair, and smoothing and the Eraser's marquee show no tip.
+    fn tip(&self, cx: &ToolContext) -> Option<(Point, TipRing)> {
+        let at = self.tip_at.filter(|_| !self.smoothing && !cx.precise_cursors)?;
+        if self.active && self.points.len() >= 2 && self.marquee_rect().is_some() {
+            return None;
+        }
         if self.id == "paintbrush" {
             if !self.active && self.tip_alt && has_selected_smooth_path(cx) {
-                return vec![];
+                return None;
             }
-            let Some((pose, pressure)) = self.bristle_pen else { return vec![] };
-            let Some(name) = vectorcraft_brush::current(cx.doc) else { return vec![] };
-            let Some(brush) = vectorcraft_brush::find(cx.doc, &name) else { return vec![] };
-            let BrushKind::Bristle(bristle) = brush.kind else { return vec![] };
+            let (pose, pressure) = self.bristle_pen?;
+            let name = vectorcraft_brush::current(cx.doc)?;
+            let BrushKind::Bristle(bristle) = vectorcraft_brush::find(cx.doc, &name)?.kind else { return None };
             let [pressure, tilt, bearing, rotation, _] = super::pen_controls(pressure, Some(pose), super::pen_bearing(pose));
             let size = bristle.size.max(0.1) * cx.paint.stroke_width.max(0.0) * (0.5 + pressure) * (1.25 - 0.5 * tilt);
             if size <= 0.0 {
-                return vec![];
+                return None;
             }
             let roundness = match bristle.shape {
                 BristleShape::RoundFan | BristleShape::FlatFan => 0.25,
@@ -1205,23 +1219,16 @@ impl GestureTool {
                 _ => 0.8,
             };
             let angle = std::f64::consts::TAU * (bearing + rotation - 1.0);
-            let circle = kurbo::Shape::to_path(&kurbo::Circle::new(Point::ORIGIN, size / 2.0), size.max(0.1) * 0.05);
-            let path = Affine::translate(at.to_vec2()) * Affine::rotate(-angle) * Affine::scale_non_uniform(1.0, roundness) * circle;
-            return vec![
-                Overlay::Path { path: path.clone(), color: [0xff, 0xff, 0xff], width: 3.0, dashed: false },
-                Overlay::Path { path, color: [0, 0, 0], width: 1.0, dashed: false },
-            ];
+            return Some((at, TipRing { radius: size / 2.0, map: Affine::rotate(-angle) * Affine::scale_non_uniform(1.0, roundness) }));
         }
         let [angle, roundness, size] = self.tip_now();
-        let tip = if self.id == "blobBrush" { blob_tip(angle, roundness) } else { eraser_tip(angle, roundness) };
-        let r = size / 2.0;
-        // A tolerance relative to the radius: four arcs at any size or zoom.
-        let circle = kurbo::Shape::to_path(&kurbo::Circle::new(Point::ORIGIN, r), 0.1 * r.max(1e-6));
-        let path = Affine::translate(at.to_vec2()) * tip * circle;
-        vec![
-            Overlay::Path { path: path.clone(), color: [0xff, 0xff, 0xff], width: 3.0, dashed: false },
-            Overlay::Path { path, color: [0, 0, 0], width: 1.0, dashed: false },
-        ]
+        let map = if self.id == "blobBrush" { blob_tip(angle, roundness) } else { eraser_tip(angle, roundness) };
+        Some((at, TipRing { radius: size / 2.0, map }))
+    }
+
+    /// The tip on the canvas, while it is not at the pointer ([`Tool::pointer_ring`]).
+    fn tip_outline(&self, cx: &ToolContext) -> Vec<Overlay> {
+        self.tip(cx).filter(|_| self.tip_on_line).map_or_else(Vec::new, |(at, ring)| ring.overlays(at))
     }
 
     /// The Eraser's marquee: the rectangle from the press point to the pointer, or with Shift held
@@ -1919,6 +1926,7 @@ impl Tool for GestureTool {
     }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
+        self.raw = p;
         self.pointer_tip(cx, ev);
         if let Some(out) = self.marquee_pointer(cx, ev) {
             return out;
@@ -2171,6 +2179,9 @@ impl Tool for GestureTool {
         self.clear();
         if began { stale.into_iter().chain([Action::Commit]).collect() } else { vec![] }
     }
+    fn pointer_ring(&self, cx: &ToolContext) -> Option<TipRing> {
+        self.tip(cx).filter(|_| !self.tip_on_line).map(|(_, ring)| ring)
+    }
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         self.area_pending.set(false);
         self.band_pending.set(false);
@@ -2262,9 +2273,7 @@ impl Tool for GestureTool {
             o.push(Overlay::Path { path: polyline(&self.points), color, width: 1.0, dashed: false });
         }
         if cx.measurement_labels && self.id == "blobBrush" && !self.smoothing {
-            let last = self.points[self.points.len() - 1];
-            let length = self.length;
-            o.push(Overlay::Measure { p: last + craft_geom::Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: format!("L: {}", cx.len(length)) });
+            o.push(Overlay::Measure { p: past_mark(cx, self.raw), text: format!("L: {}", cx.len(self.length)) });
         }
         // Over the stroke's footprint, which reaches the tip's edge at the pointer.
         o.extend(self.tip_outline(cx));
