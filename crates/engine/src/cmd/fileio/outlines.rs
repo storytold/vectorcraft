@@ -3,6 +3,7 @@
 //! the definitions of symbols, graph designs, patterns and brushes.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
@@ -105,7 +106,7 @@ impl TypeOutliner {
         let page = Use { on_page: true, ..Use::default() };
         // Settled for all the type first: outlining some of it can replace the objects around it.
         let mut texts: Vec<NodeId> = doc.layers.iter().flat_map(|layer| self.convertible(doc, layer, page)).collect();
-        self.keep_layouts(doc, &mut texts);
+        self.keep_layouts(doc, &doc.text_threads, &mut texts);
         self.outline(doc, texts);
         let mut layers = std::mem::take(&mut doc.layers);
         for layer in &mut layers {
@@ -115,25 +116,27 @@ impl TypeOutliner {
         self.definitions(doc);
     }
 
-    /// Take out of `texts`, the type that becomes outlines, the type that other type which stays type
-    /// lays its text out by.
+    /// Take out of `texts`, the type of the layers of `doc` that becomes outlines, the type that other
+    /// type which stays type lays its text out by. A layer here can also be the art of an opacity mask
+    /// or a definition ([`Self::objects`]).
     ///
-    /// - The other frames of its story. A live object that clips becomes one region with all the type
-    ///   in it, and can be past a limit, so the stories with a frame in one stay type, along with the
-    ///   rest of the type there.
-    /// - The type in an object with a text wrap, when area type that can go around it stays type: that
-    ///   text goes around the box of type and around the letters of its outlines.
-    fn keep_layouts(&mut self, doc: &Document, texts: &mut Vec<NodeId>) {
-        let (mut wrapped, mut flows) = (HashSet::new(), vec![]);
-        for layer in &doc.layers {
-            wrapping(layer, &mut wrapped, &mut flows);
+    /// - The other frames of its story, one of `threads`. A live object that clips becomes one region
+    ///   with all the type in it, and can be past a limit, so the stories with a frame in one stay
+    ///   type, along with the rest of the type there.
+    /// - The type that shapes a text wrap, when area type below the wrap stays type ([`Wraps`]): that
+    ///   text goes around the box of type. In a group it goes around the letters of its outlines, and
+    ///   the outlines of type with a wrap of its own have none.
+    fn keep_layouts(&mut self, doc: &Document, threads: &[Vec<NodeId>], texts: &mut Vec<NodeId>) {
+        if texts.is_empty() {
+            return;
         }
-        if doc.text_threads.is_empty() && wrapped.is_empty() {
+        let wraps = Wraps::of(&doc.layers);
+        if threads.is_empty() && wraps.shaping.is_empty() {
             return;
         }
         // The live object that clips and holds each type, looked up once for all the passes below.
         let mut lives: HashMap<NodeId, NodeId> = HashMap::new();
-        for id in texts.iter().chain(doc.text_threads.iter().flatten()) {
+        for id in texts.iter().chain(threads.iter().flatten()) {
             if let Clips::Part { live: Some(live), .. } = clips_by(doc, *id) {
                 lives.insert(*id, live);
             }
@@ -144,12 +147,11 @@ impl TypeOutliner {
             let before = texts.len();
             let outlined: HashSet<NodeId> = texts.iter().copied().collect();
             let stays = |id: &NodeId| doc.node(*id).is_some_and(is_type) && (!outlined.contains(id) || region(*id).is_some());
-            let kept: HashSet<NodeId> = doc.text_threads.iter().filter(|thread| thread.iter().any(stays)).flatten().copied().collect();
+            let kept: HashSet<NodeId> = threads.iter().filter(|thread| thread.iter().any(stays)).flatten().copied().collect();
             regions.extend(kept.iter().filter_map(|id| region(*id)));
             texts.retain(|id| !kept.contains(id) && !region(*id).is_some_and(|live| regions.contains(&live)));
-            if !wrapped.is_empty() && flows.iter().any(|id| !outlined.contains(id) || kept.contains(id)) {
-                texts.retain(|id| !wrapped.contains(id));
-            }
+            let held = wraps.held(|id| !outlined.contains(id) || kept.contains(id));
+            texts.retain(|id| !held.contains(id));
             if texts.len() == before {
                 break;
             }
@@ -226,11 +228,13 @@ impl TypeOutliner {
     }
 
     /// `art` with the type of its objects that can as outlines ([`Self::convertible`]), its opacity
-    /// masks left as they are.
+    /// masks left as they are. Type that text in `art` goes around stays type when that text does
+    /// ([`Self::keep_layouts`]). The stories of a document that is opened are those of its layers.
     fn objects(&mut self, doc: &mut Document, art: &Arc<Node>, used: Use) -> Arc<Node> {
         // The objects of a document are found by id in its layers.
         let layers = std::mem::replace(&mut doc.layers, vec![Arc::clone(art)]);
-        let texts = self.convertible(doc, art, used);
+        let mut texts = self.convertible(doc, art, used);
+        self.keep_layouts(doc, &[], &mut texts);
         self.outline(doc, texts);
         let outlined = std::mem::replace(&mut doc.layers, layers);
         outlined.into_iter().next().unwrap_or_else(|| Arc::clone(art))
@@ -335,10 +339,16 @@ impl TypeOutliner {
         }
     }
 
-    /// A pattern repeats by its stored tile, whatever the box of its art.
+    /// A pattern repeats by its stored tile, whatever the box of its art. Its objects are looked at
+    /// together: text in one goes around the others.
     fn pattern(&mut self, doc: &mut Document, pattern: &mut PatternDef) {
-        for art in &mut pattern.art {
-            *art = self.definition(doc, art, Use::default(), |_, _| true);
+        if !pattern.art.iter().any(|art| holds_type(art)) {
+            return;
+        }
+        let tile = Arc::new(Node::group(doc.alloc_id(), pattern.art.clone()));
+        let out = self.definition(doc, &tile, Use::default(), |_, _| true);
+        if let Some(art) = out.children() {
+            pattern.art.clone_from(art);
         }
     }
 
@@ -377,19 +387,76 @@ fn is_type(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Text(_))
 }
 
-/// Add the type in the objects of `n` that have a text wrap to `wrapped`, and the area type that can
-/// go around them to `flows`: that of layers and groups.
-fn wrapping(n: &Node, wrapped: &mut HashSet<NodeId>, flows: &mut Vec<NodeId>) {
-    if n.extras().wrap.is_some() && !matches!(n.kind, NodeKind::Layer { .. }) {
-        n.walk(&mut |c| wrapped.extend(is_type(c).then_some(c.id)));
-        return;
-    }
-    match &n.kind {
-        NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. }) => flows.push(n.id),
-        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
-            children.iter().for_each(|c| wrapping(c, wrapped, flows));
+/// The text wraps of some art. Hidden objects count: showing them lays the text out by them.
+#[derive(Default)]
+struct Wraps {
+    /// The area type that can go around objects with a text wrap, that of layers and groups, bottom
+    /// first.
+    flows: Vec<NodeId>,
+    /// The type that shapes a text wrap, each with the part of `flows` below the wrap in its layer.
+    /// Objects of a file can share an id, so an id can be here more than once.
+    shaping: Vec<(NodeId, Range<usize>)>,
+}
+
+impl Wraps {
+    /// The text wraps of `roots`: layers, or the art of a definition or an opacity mask.
+    fn of(roots: &[Arc<Node>]) -> Self {
+        let mut wraps = Self::default();
+        for root in roots {
+            let first = wraps.flows.len();
+            match &root.kind {
+                // Text in a definition or a mask that is a plain group goes around the objects of the
+                // group, and a wrap of the group itself is around none of its text.
+                NodeKind::Group { children, clip: false } => children.iter().for_each(|c| wraps.add(c, first)),
+                _ => wraps.add(root, first),
+            }
         }
-        _ => {}
+        wraps
+    }
+
+    /// Add those of `n`, in a layer whose area type starts at `first`.
+    fn add(&mut self, n: &Node, first: usize) {
+        if n.extras().wrap.is_some() && !n.is_layer() {
+            self.shape(n, first);
+            return;
+        }
+        match &n.kind {
+            NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. }) => self.flows.push(n.id),
+            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => children.iter().for_each(|c| self.add(c, first)),
+            _ => {}
+        }
+    }
+
+    /// Add the type that shapes the wrap around `n`: a clip group is wrapped by its clipping path, and
+    /// a plain group by its members.
+    fn shape(&mut self, n: &Node, first: usize) {
+        match &n.kind {
+            NodeKind::Group { children, clip: false } => children.iter().for_each(|c| self.shape(c, first)),
+            _ => {
+                let art = if n.clips() { n.children().and_then(|c| c.first()).map(Arc::as_ref) } else { Some(n) };
+                let below = first..self.flows.len();
+                if let Some(art) = art {
+                    art.walk(&mut |c| {
+                        if is_type(c) {
+                            self.shaping.push((c.id, below.clone()));
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    /// The type that shapes the wraps above area type for which `stays` holds.
+    fn held(&self, stays: impl Fn(&NodeId) -> bool) -> HashSet<NodeId> {
+        // How many of the area type objects before each place stay type.
+        let mut staying = vec![0usize];
+        let mut found = 0;
+        for id in &self.flows {
+            found += usize::from(stays(id));
+            staying.push(found);
+        }
+        let any = |below: &Range<usize>| staying.get(below.start) != staying.get(below.end);
+        self.shaping.iter().filter(|(_, below)| any(below)).map(|(id, _)| *id).collect()
     }
 }
 

@@ -495,6 +495,164 @@ fn type_with_a_text_wrap_stays_type_beside_area_type_that_does() {
     }
 }
 
+/// A card, area type on it that stays type when `held`, and a word over them that the area type goes
+/// around when `wraps`.
+fn wrapped_card(d: &mut Document, held: bool, wraps: bool) -> Vec<Node> {
+    let card = square(d, Rect::new(0.0, 0.0, 160.0, 160.0), Color::WHITE);
+    let mut below = area(d, "The quick brown fox jumps over the lazy dog", Rect::new(10.0, 10.0, 150.0, 150.0));
+    if held {
+        below.appearance.effects.push(Effect { id: CROP_MARKS.into(), params: json!({}), visible: true });
+    }
+    let mut word = label(d, "Hi", (20.0, 60.0), Color::BLACK);
+    word.extras_mut().wrap = wraps.then(TextWrap::default);
+    vec![card, below, word]
+}
+
+/// How many type objects the stored brushes of `d` hold.
+fn brush_types(d: &Document) -> usize {
+    let mut found = 0;
+    for brush in d.unknown.get(vectorcraft_brush::DOC_KEY).map(vectorcraft_brush::parse_library).unwrap_or_default() {
+        for art in brush.art() {
+            walk_with_masks(art, &mut |n| found += usize::from(is_type(n)));
+        }
+    }
+    found
+}
+
+/// In a symbol, a symbol that another one shows, an opacity mask of the page and of a symbol, a graph
+/// design, a pattern whose tile holds the objects side by side and a brush, type with a text wrap stays
+/// type when the area type it is over does. Without a wrap, or over area type that becomes outlines, it
+/// becomes outlines.
+#[test]
+fn type_with_a_text_wrap_in_definitions_and_masks_stays_type_beside_area_type_that_does() {
+    for place in ["symbol", "nested symbol", "mask", "mask in a symbol", "design", "pattern", "brush"] {
+        for (held, wraps, types) in [(false, true, 0), (true, false, 1), (true, true, 2)] {
+            let mut d = Document::new(200.0, 200.0);
+            let objects = wrapped_card(&mut d, held, wraps);
+            if place == "pattern" {
+                let art = objects.into_iter().map(Arc::new).collect();
+                d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 160.0, 160.0), ..PatternDef::new("Words", art) });
+            } else {
+                let art = group(&mut d, objects);
+                match place {
+                    "symbol" | "nested symbol" => add_symbol(&mut d, "Word", art),
+                    "mask" | "mask in a symbol" => {
+                        let block = square(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), Color::BLACK);
+                        let block = masked(block, art);
+                        if place == "mask" { add(&mut d, block) } else { add_symbol(&mut d, "Word", block) }
+                    }
+                    "design" => d.graph_designs.push(GraphDesign { name: "Coin".into(), art: Arc::new(art) }),
+                    "brush" => {
+                        let brush = Brush { name: "Stamp".into(), kind: BrushKind::Scatter(Scatter { art, ..Scatter::default() }) };
+                        d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), json!([brush]));
+                    }
+                    _ => panic!("{place}"),
+                }
+            }
+            if place == "nested symbol" {
+                let inside = instance(&mut d, "Word", 0.0, 0.0);
+                let art = group(&mut d, vec![inside]);
+                add_symbol(&mut d, "Card", art);
+                let shown = instance(&mut d, "Card", 10.0, 10.0);
+                add(&mut d, shown);
+            }
+
+            let (out, warnings) = outlined(&d);
+            let what = format!("{place}, held: {held}, wraps: {wraps}");
+            assert_eq!(count(&d, is_type) + brush_types(&d), 2, "{what}");
+            assert_eq!(count(&out, is_type) + brush_types(&out), types, "{what}");
+            assert_eq!(warnings, if held { vec![HELD] } else { vec![] }, "{what}");
+        }
+    }
+}
+
+/// In a layer and in a symbol, only type that shapes a text wrap above the area type stays type with
+/// it: a word with a wrap below that text, and one that a wrapped clip group clips, become outlines, and
+/// the clipping path of the clip group stays type.
+#[test]
+fn only_type_that_shapes_a_text_wrap_above_the_area_type_stays_type() {
+    for in_symbol in [false, true] {
+        for (place, types) in [("below", 1), ("clipped", 1), ("clipping path", 2)] {
+            let mut d = Document::new(200.0, 200.0);
+            let mut objects = wrapped_card(&mut d, true, place == "below");
+            if place == "below" {
+                objects.swap(1, 2);
+            } else {
+                let word = objects.pop().unwrap();
+                let block = square(&mut d, Rect::new(10.0, 10.0, 100.0, 100.0), Color::BLACK);
+                let (mut clip, content) = if place == "clipped" { (block, word) } else { (word, block) };
+                clip.set_clipping_path(true);
+                let mut art = group(&mut d, vec![clip, content]);
+                art.set_clips(true);
+                art.extras_mut().wrap = Some(TextWrap::default());
+                objects.push(art);
+            }
+            let art = group(&mut d, objects);
+            if in_symbol {
+                add_symbol(&mut d, "Word", art);
+            } else {
+                add(&mut d, art);
+            }
+
+            let (out, warnings) = outlined(&d);
+            let what = format!("{place}, in a symbol: {in_symbol}");
+            assert_eq!(count(&d, is_type), 2, "{what}");
+            assert_eq!(count(&out, is_type), types, "{what}");
+            assert_eq!(warnings, [HELD], "{what}");
+        }
+    }
+}
+
+/// Two words with a text wrap and the same id, one of them alone in a layer above, stay type when the
+/// area type below the other one does.
+#[test]
+fn wrapped_type_with_a_repeated_id_stays_type_beside_area_type_that_does() {
+    let mut d = Document::new(200.0, 200.0);
+    let objects = wrapped_card(&mut d, true, true);
+    let twin = objects[2].clone();
+    let art = group(&mut d, objects);
+    add(&mut d, art);
+    let mut above = d.layers[0].as_ref().clone();
+    above.id = d.alloc_id();
+    *above.children_mut().unwrap() = vec![Arc::new(twin)];
+    d.layers.push(Arc::new(above));
+
+    let (out, warnings) = outlined(&d);
+    assert_eq!(count(&out, is_type), 3);
+    assert_eq!(warnings, [HELD]);
+}
+
+/// When the wraps of a symbol are worked out again, as an edit of the symbol does, its area type goes
+/// around the same shape as before its type became outlines, also when the group of its objects has a
+/// text wrap of its own.
+#[test]
+fn area_type_of_a_symbol_opened_as_outlines_goes_around_the_same_shape() {
+    let around = |d: &Document| {
+        let stored = Arc::clone(&d.symbols[0].art);
+        let art = vectorcraft_doc::text::resolve_symbol_wrap(&stored, true, |_| {}).unwrap_or(stored);
+        let mut found = vec![];
+        art.walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                found.extend(t.wrap.iter().cloned());
+            }
+        });
+        found
+    };
+    for group_wraps in [false, true] {
+        let mut d = Document::new(200.0, 200.0);
+        let objects = wrapped_card(&mut d, true, true);
+        let mut art = group(&mut d, objects);
+        art.extras_mut().wrap = group_wraps.then(TextWrap::default);
+        add_symbol(&mut d, "Word", art);
+        let before = around(&d);
+        assert_eq!(before.len(), 1, "the group wraps: {group_wraps}");
+
+        let (out, warnings) = outlined(&d);
+        assert_eq!(around(&out), before, "the group wraps: {group_wraps}");
+        assert_eq!(warnings, [HELD], "the group wraps: {group_wraps}");
+    }
+}
+
 /// Type with an inline graphic stays type in a group with a fill and in a group that a Pathfinder
 /// effect unites, which take its letters alone. Without the graphic it becomes outlines there.
 #[test]
