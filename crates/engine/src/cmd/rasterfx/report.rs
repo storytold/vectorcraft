@@ -150,8 +150,10 @@ impl FlattenReport {
                 self.record(original, first);
             }
         } else if let NodeKind::Image(image) = &image.kind {
-            let [pixel_size, ..] = image.xf.as_coeffs();
-            let achieved_ppi = 72.0 / pixel_size;
+            // The length of a pixel row's step, which stays the same when the image is turned or
+            // reflected.
+            let [a, b, ..] = image.xf.as_coeffs();
+            let achieved_ppi = 72.0 / a.hypot(b);
             if achieved_ppi + 1e-6 < self.requested_ppi {
                 self.reductions.push(Reduction { id: original.id, name: original.name.clone(), achieved_ppi });
             }
@@ -250,6 +252,28 @@ mod tests {
         let warnings = report.warnings();
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("achieved 1200.0 ppi"), "{:?}", warnings);
+    }
+
+    /// A Transform effect after a Rasterize effect can turn or reflect the image.
+    #[test]
+    fn a_turned_or_reflected_image_has_the_resolution_of_its_pixels() {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.raster_effects_ppi = 300.0;
+        let original = &doc.layers[0];
+        let quarter_turn = Affine::rotate(std::f64::consts::FRAC_PI_2);
+        for map in [Affine::FLIP_X, Affine::FLIP_Y, quarter_turn, Affine::rotate(0.5)] {
+            let warnings = |ppi: f64| {
+                let mut image = image(ppi);
+                let NodeKind::Image(placed) = &mut image.kind else { panic!("an image") };
+                placed.xf = map * placed.xf;
+                let mut report = FlattenReport::new(Which::All, &doc);
+                report.record(original, &image);
+                report.warnings()
+            };
+            assert_eq!(warnings(300.0), Vec::<String>::new(), "{map:?}");
+            let capped = warnings(150.0);
+            assert!(matches!(&capped[..], [w] if w.contains("achieved 150.0 ppi")), "{map:?}: {capped:?}");
+        }
     }
 
     #[test]
