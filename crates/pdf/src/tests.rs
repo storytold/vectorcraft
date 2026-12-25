@@ -1677,6 +1677,12 @@ fn unwritable_mask_art_that_shows_nothing_keeps_masked_objects() {
     let below = rect_node(Rect::new(-1e10, 50.0, 90.0, 90.0), Color::BLACK);
     let mut outside_clip = Node::group(NodeId(0), vec![Arc::new(clip), Arc::new(below)]);
     outside_clip.set_clips(true);
+    // The art in this clipping path only touches its edge.
+    let clip = shapes::rectangle(Rect::new(-1e10, 0.0, 10.0, 90.0));
+    let clip = Node::path(NodeId(0), clip, Appearance::basic(Paint::None, Paint::None, 0.0));
+    let beside = rect_node(Rect::new(10.0, 20.0, 30.0, 30.0), Color::BLACK);
+    let mut touching = Node::group(NodeId(0), vec![Arc::new(clip), Arc::new(beside)]);
+    touching.set_clips(true);
     for (what, art) in [
         ("off the page", rect_node(Rect::new(-1e10, 0.0, -10.0, 90.0), Color::BLACK)),
         ("clear path", clear),
@@ -1693,6 +1699,7 @@ fn unwritable_mask_art_that_shows_nothing_keeps_masked_objects() {
         ("clipping path with nothing in it", clipped_away),
         ("clipping path of clear art", clear_member),
         ("art outside its clipping path", outside_clip),
+        ("art touching the edge of its clipping path", touching),
     ] {
         let (warnings, paths) = mask_report(doc(100.0, 100.0), art, &PdfOptions::uncompressed());
         assert!(!warnings.iter().any(|w| w.contains("opacity mask")), "{what}: {warnings:?}");
@@ -1738,6 +1745,47 @@ fn unwritable_pattern_and_brush_art_in_masks_counts_where_its_paint_shows() {
             let noted = warnings.iter().any(|w| w.contains("art in an opacity mask is too large or too far away"));
             assert_eq!((noted, written), (paths == 1, paths), "{what} at {opacity}: {warnings:?}");
         }
+    }
+}
+
+/// A pattern fill in mask art counts where it shows art of its tile: not when that art is clear, and
+/// not for the art in a part of the tile that the fill doesn't show.
+#[test]
+fn unwritable_pattern_fills_in_masks_count_where_their_tile_art_shows() {
+    let small = Rect::new(0.0, 0.0, 100.0, 100.0);
+    // Its period can't be written, so its tiles are drawn one by one.
+    let huge = Rect::new(0.0, 0.0, 2e9, 2e9);
+    let near = rect_node(Rect::new(0.0, 0.0, 40.0, 40.0), Color::BLACK);
+    let mut clear = near.clone();
+    clear.opacity = 0.0;
+    let mut corner = rect_node(Rect::new(60.0, 60.0, 80.0, 80.0), Color::BLACK);
+    corner.appearance = far_gradient(1.0).appearance;
+    // A freeform gradient without points or stops still paints.
+    let mut freeform = near.clone();
+    freeform.appearance.set_fill(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Freeform, vec![])))));
+    let grouped = Node::group(NodeId(0), vec![Arc::new(near.clone()), Arc::new(corner.clone())]);
+    let far = Rect::new(-1e10, 0.0, 90.0, 90.0);
+    let square = |from: f64, to: f64| Rect::new(from, from, to, to);
+    for (what, tile, art, moved, filled, omitted) in [
+        ("far path of a clear tile", small, vec![clear], 0.0, far, false),
+        ("far path of a tile with art", small, vec![near.clone()], 0.0, far, true),
+        ("far path of a tile with a freeform gradient without stops", small, vec![freeform], 0.0, far, true),
+        ("part of the tile without the far art", small, vec![corner.clone()], 0.0, square(10.0, 30.0), false),
+        ("part of the tile with the far art", small, vec![corner.clone()], 0.0, square(50.0, 90.0), true),
+        ("part of the tile without the far art of a group", small, vec![grouped], 0.0, square(10.0, 30.0), false),
+        ("edge of two tiles without the far art", small, vec![corner.clone()], 50.0, square(40.0, 60.0), false),
+        ("moved tile with the far art", small, vec![corner.clone()], 50.0, square(10.0, 30.0), true),
+        ("part of a huge tile without the far art", huge, vec![near.clone(), corner.clone()], 0.0, square(10.0, 30.0), false),
+        ("part of a huge tile with the far art", huge, vec![near, corner], 0.0, square(50.0, 90.0), true),
+    ] {
+        let mut d = doc(100.0, 100.0);
+        let art = art.into_iter().map(Arc::new).collect();
+        d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Tile", art) });
+        let mut tiled = rect_node(filled, Color::BLACK);
+        tiled.appearance.set_fill(Paint::Pattern { pattern: "Tile".into(), xf: Affine::translate((moved, moved)) });
+        let (warnings, paths) = mask_report(d, tiled, &PdfOptions::uncompressed());
+        let noted = warnings.iter().any(|w| w.contains("art in an opacity mask is too large or too far away"));
+        assert_eq!((noted, paths), (omitted, if omitted { 1 } else { 2 }), "{what}: {warnings:?}");
     }
 }
 

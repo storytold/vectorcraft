@@ -285,3 +285,10 @@ pub(super) fn address(n: &Node) -> usize {
 pub(super) fn rects_overlap(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
+
+/// Whether `a` and `b` have some area in common. Boxes that only touch have none, and neither has a
+/// box without an area.
+pub(super) fn rects_share_area(a: Rect, b: Rect) -> bool {
+    let shared = a.intersect(b);
+    shared.x0 < shared.x1 && shared.y0 < shared.y1
+}

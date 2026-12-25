@@ -6,7 +6,6 @@ use super::MAX_INLINE_DEPTH;
 use super::exporter::{GlyphLine, blend, in_range, norm, to_path, writable, xf};
 use super::images::{ImageKey, embed};
 use super::nodes::{PaintOverprint, opaque_paint};
-use super::paint::{item_shows, paint_shows};
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Color, Cow, Embedding, Exporter, Fill, FillRule, Glyph, GlyphId, KrillaGlyph, LineCap, LineJoin,
     ListMarker, Mark, Node, NormalizedF32, Paint, Path, Rect, Shape, Size, Stroke, StrokeLayer, Surface, TextLayout, TextObject, krilla, write,
@@ -161,7 +160,7 @@ impl Exporter<'_> {
                 let style = (1.0, BlendMode::Normal, overprint);
                 let rule = krilla::paint::FillRule::NonZero;
                 let page = text_page.unwrap_or(page);
-                if let Some(path) = ex.art_path(s, &outlines, 0.0, shown.filter(|_| paint_shows(fill, 1.0)))
+                if let Some(path) = ex.art_path(s, &outlines, 0.0, shown.filter(|_| ex.paint_shows(fill, 1.0)))
                     && !ex.area(s, (&path, &outlines), rule, fill, style, layout.bounds, outlines.bounding_box(), true, page)
                 {
                     if let Some(paint) = ex.paint(s, fill, layout.bounds) {
@@ -216,7 +215,7 @@ impl Exporter<'_> {
             if run.style.has_stroke() {
                 let st = run.style.stroke_layer();
                 s.push_transform(&text_space);
-                let path = self.art_path(s, &bp, st.reach(), shown.filter(|_| paint_shows(&st.paint, st.opacity)));
+                let path = self.art_path(s, &bp, st.reach(), shown.filter(|_| self.paint_shows(&st.paint, st.opacity)));
                 s.pop();
                 if let Some(path) = path {
                     self.character_stroke(s, (&bp, &path), &st, page, layout.bounds, t.xf);
@@ -350,7 +349,7 @@ impl Exporter<'_> {
     /// Fill a type object's glyph outlines `bp` with its own fill `fl` at full opacity, in a group
     /// that has the fill's (`tb`: the type's bounds).
     fn fill_opaque(&mut self, s: &mut Surface, fl: &FillLayer, bp: &BezPath, page: Rect, tb: Rect) {
-        let Some(path) = self.art_path(s, bp, 0.0, paint_shows(&fl.paint, fl.opacity).then_some(page)) else { return };
+        let Some(path) = self.art_path(s, bp, 0.0, self.paint_shows(&fl.paint, fl.opacity).then_some(page)) else { return };
         let opaque = AppearanceItem::Fill(FillLayer { opacity: 1.0, ..fl.clone() });
         self.text_items(s, &[opaque], (bp, None), &path, page, tb);
     }
@@ -373,7 +372,7 @@ impl Exporter<'_> {
             AppearanceItem::Fill(fl) => fl.paint.contour_outset(),
             AppearanceItem::Stroke(st) => st.reach() + if st.brush.is_some() { brushes } else { 0.0 },
         };
-        if let Some(reach) = items.into_iter().filter(|i| item_shows(i)).map(reach).reduce(f64::max) {
+        if let Some(reach) = items.into_iter().filter(|i| self.item_shows(i)).map(reach).reduce(f64::max) {
             self.outline_past_limits(s, bp, reach, Some(page));
         }
     }
@@ -619,7 +618,7 @@ impl Exporter<'_> {
         for g in glyphs.filter(|g| !is_svg_glyph(g)) {
             let image = g.placed_image().map(|(image, to_text)| to_text.transform_rect_bbox(image.rect()));
             let art = g.colour.as_ref().and_then(|art| art.geometric_bounds()).map(|b| g.xf.transform_rect_bbox(b));
-            let outline = (!g.outline.elements().is_empty() && paint_shows(fill, 1.0)).then(|| g.outline.control_box());
+            let outline = (!g.outline.elements().is_empty() && self.paint_shows(fill, 1.0)).then(|| g.outline.control_box());
             for ink in [image, art, outline].into_iter().flatten() {
                 self.past_limits(ink, shown);
             }

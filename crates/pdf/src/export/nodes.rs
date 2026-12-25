@@ -7,7 +7,9 @@ use vectorcraft_doc::{MaskId, OpacityMask};
 
 use crate::tags::Tagging;
 
-use super::exporter::{UNDECODED, address, blend, color, constant_mask, cover, in_range, norm, rects_overlap, rule, to_path, writable, xf};
+use super::exporter::{
+    UNDECODED, address, blend, color, constant_mask, cover, in_range, norm, rects_overlap, rects_share_area, rule, to_path, writable, xf,
+};
 use super::transparency::{draws_members, isolates};
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Document, Exporter, Fill, FillRule, GradientKind, LineCap, LineJoin, Mark, Node, NodeKind,
@@ -756,14 +758,33 @@ impl Exporter<'_> {
         if self.image_left_out.is_none() || writable(s, Affine::IDENTITY, clip) {
             return false;
         }
-        let shows = |n: &Arc<Node>| {
-            draws_something(n, self.knockout, self.non_printing)
-                && self.painted_box(n).is_some_and(|b| rects_overlap(b, page) && rects_overlap(b, clip))
-        };
+        let shows =
+            |n: &Arc<Node>| self.draws_something(n, self.knockout) && self.painted_box(n).is_some_and(|b| rects_share_area(b.intersect(clip), page));
         if rest.iter().any(shows) {
             self.past_limits(clip, Some(page));
         }
         true
+    }
+
+    /// Whether some of `n` is drawn: it isn't hidden, clear, unpainted, a guide or a layer that isn't
+    /// written (with [`Exporter::non_printing`], layers that don't print are). A clear object counts
+    /// where the objects next to it `knock_out` each other. Live art, type, images and symbols count
+    /// unless hidden or clear.
+    fn draws_something(&self, n: &Node, knock_out: bool) -> bool {
+        if !n.visible || (n.opacity <= 0.0 && !knock_out) {
+            return false;
+        }
+        let paints = || n.appearance.items.iter().any(|i| self.item_shows(i));
+        match &n.kind {
+            NodeKind::RulerGuide { .. } | NodeKind::Path { guide: true, .. } => false,
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => paints(),
+            NodeKind::Layer { template, printable, .. } if *template || !(*printable || self.non_printing) => false,
+            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
+                let knock_out = n.knocks_out(knock_out);
+                paints() || children.iter().any(|c| self.draws_something(c, knock_out))
+            }
+            _ => true,
+        }
     }
 
     /// [`Self::node`] with the box of `n` in `measured`, when its parent measured it.
@@ -1115,7 +1136,7 @@ impl Exporter<'_> {
             let Some((art, transform, origin)) = mounted else { return };
             if !(writable(s, Affine::IDENTITY, p.bounds()) && in_range(&transform.as_coeffs())) {
                 if self.image_left_out.is_some()
-                    && draws_something(&art, self.knockout, self.non_printing)
+                    && self.draws_something(&art, self.knockout)
                     && let Some(b) = self.painted_box(&art)
                 {
                     self.past_limits(transform.transform_rect_bbox(b), Some(page));
@@ -1300,8 +1321,8 @@ impl Exporter<'_> {
     #[inline(never)]
     fn shape_past_limits(&mut self, s: &Surface, n: &Node, bp: &BezPath, page: Rect) {
         if self.image_left_out.is_some()
-            && n.appearance.items.iter().any(super::paint::item_shows)
             && !writable(s, Affine::IDENTITY, bp.control_box())
+            && n.appearance.items.iter().any(|i| self.item_shows(i))
             && let Some(painted) = self.painted_box(n)
         {
             self.past_limits(painted, Some(page));
@@ -1407,7 +1428,7 @@ impl Exporter<'_> {
         let (opacity, mode, _) = style;
         if let Paint::Pattern { pattern, xf } = p {
             // The tiles of a clear pattern, or of one off the page, show nothing.
-            let unseen = opacity <= 0.0 || !rects_overlap(area, page);
+            let unseen = opacity <= 0.0 || !rects_share_area(area, page);
             self.with_unseen(unseen, |ex| ex.pattern_area(s, ((geometry, clip), rule), (pattern.as_str(), *xf), (opacity, mode), area, page));
             return true;
         }
@@ -1453,7 +1474,9 @@ impl Exporter<'_> {
         if def.nests_too_deep(at, self.pattern_depth) {
             return self.one_paint_pattern(s, clip, (def, PATTERN_NESTED), (opacity, mode), area, page);
         }
-        if self.pattern_fill(s, clip, (name, at), (opacity, mode), page) {
+        // Opacity mask art shows only in the area, so only what the page shows there matters.
+        let shown = self.image_left_out.is_some().then(|| area.intersect(page));
+        if self.pattern_fill(s, clip, (name, at), (opacity, mode), page, shown) {
             return;
         }
         if def.exceeds_tile_limit(at, area) {
@@ -1462,7 +1485,7 @@ impl Exporter<'_> {
         let pushes = self.clip_area(s, clip, (opacity, mode), page);
         self.warn("pattern fills with tiles too large for PDF are written as their tiles");
         let tagging = std::mem::take(&mut self.tagging);
-        self.tile_instances(s, def, at, area);
+        self.tile_instances(s, def, at, area, shown.as_ref().map(std::slice::from_ref));
         self.tagging = tagging;
         self.tagging.spell_out();
         for _ in 0..pushes {
@@ -1521,8 +1544,11 @@ impl Exporter<'_> {
     /// that also turns or scales, the patterns in its symbol, brush and live art are not placed with
     /// it, except in the symbol instances that 9-slice guides cut. The cell of a tiling pattern is
     /// drawn this way too ([`Self::tiling`]).
+    ///
+    /// `shown`: in opacity mask art, the parts of `area` that show. What can't be written of an object
+    /// is noted only in the parts it reaches ([`Self::tile_page`]). `None` when all of `area` shows.
     #[inline(never)]
-    pub(super) fn tile_instances(&mut self, s: &mut Surface, def: &vectorcraft_doc::PatternDef, at: Affine, area: Rect) {
+    pub(super) fn tile_instances(&mut self, s: &mut Surface, def: &vectorcraft_doc::PatternDef, at: Affine, area: Rect, shown: Option<&[Rect]>) {
         let runs = super::paint::tile_art(def, &self.symbols);
         let (mounted_origin, placement) = (self.mounted_origin, self.tile_placement);
         self.pattern_depth += 1;
@@ -1547,7 +1573,8 @@ impl Exporter<'_> {
                             s.push_transform(&xf(placed));
                         }
                         for (n, _) in art {
-                            self.node(s, n, local_area, true);
+                            let page = shown.map_or(Some(local_area), |shown| self.tile_page(n, placed, shown));
+                            self.with_unseen(page.is_none(), |ex| ex.node(s, n, page.unwrap_or(local_area), true));
                         }
                         if moved {
                             s.pop();
@@ -1568,7 +1595,9 @@ impl Exporter<'_> {
                             if cut.is_some() {
                                 self.symbol_nodes = nodes;
                             }
-                            self.node(s, cut.as_ref().unwrap_or(&n), area, true);
+                            let n = cut.as_ref().unwrap_or(&n);
+                            let page = shown.map_or(Some(area), |shown| self.tile_page(n, Affine::IDENTITY, shown));
+                            self.with_unseen(page.is_none(), |ex| ex.node(s, n, page.unwrap_or(area), true));
                         }
                     }
                 }
@@ -1578,8 +1607,18 @@ impl Exporter<'_> {
         (self.mounted_origin, self.tile_placement) = (mounted_origin, placement);
     }
 
-    /// Fill `clip` with pattern `name` as a [tiling pattern](Self::tiling). `false`, with nothing
-    /// drawn, when it can't be written as one.
+    /// The box round the `shown` parts that object `n` of a tile, placed by `placed`, reaches, in the
+    /// space of `n`. `None` when it reaches none of them.
+    #[inline(never)]
+    fn tile_page(&self, n: &Node, placed: Affine, shown: &[Rect]) -> Option<Rect> {
+        let to_art = placed.inverse();
+        let painted = self.painted_box(n);
+        let parts = shown.iter().map(|part| to_art.transform_rect_bbox(*part));
+        parts.filter(|part| painted.is_none_or(|b| rects_share_area(b, *part))).reduce(|a, b| a.union(b))
+    }
+
+    /// Fill `clip` with pattern `name` as a [tiling pattern](Self::tiling), of which `shown` shows in
+    /// opacity mask art. `false`, with nothing drawn, when it can't be written as one.
     #[inline(never)]
     fn pattern_fill(
         &mut self,
@@ -1588,8 +1627,9 @@ impl Exporter<'_> {
         (name, at): (&str, Affine),
         (opacity, mode): (f32, BlendMode),
         page: Rect,
+        shown: Option<Rect>,
     ) -> bool {
-        let Some(paint) = self.tiling(s, name, at) else { return false };
+        let Some(paint) = self.tiling(s, name, at, shown) else { return false };
         if mode != BlendMode::Normal {
             s.push_blend_mode(blend(mode));
         }
@@ -1759,7 +1799,7 @@ impl Exporter<'_> {
         } else if contour {
             self.contour_stroke_left_out();
         } else {
-            self.outline_past_limits(s, &region, 0.0, super::paint::paint_shows(&st.paint, st.opacity).then_some(page));
+            self.outline_past_limits(s, &region, 0.0, self.paint_shows(&st.paint, st.opacity).then_some(page));
         }
     }
 
@@ -1780,7 +1820,7 @@ impl Exporter<'_> {
         }
         let w = stroke::for_writer_placed(bp, r, st, self.tile_placement);
         let reach = w.reach(st, bp.control_box());
-        let shown = super::paint::paint_shows(&st.paint, st.opacity).then_some(page);
+        let shown = self.paint_shows(&st.paint, st.opacity).then_some(page);
         let Some(paint) = self.paint(s, &st.paint, st.paint_bounds(bounds)) else {
             self.paint_past_limits(&st.paint, reach, shown);
             return;
@@ -2471,26 +2511,6 @@ fn one_paint(n: &Node) -> bool {
         plain && i.effects().is_empty() && matches!(i.paint(), Paint::Solid { .. })
     });
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && n.appearance.effects.is_empty() && simple && items.next().is_none()
-}
-
-/// Whether some of `n` is drawn: it isn't hidden, clear, unpainted, a guide or a layer that isn't
-/// written (`non_printing`: layers that don't print are). A clear object counts where the objects
-/// next to it `knock_out` each other. Live art, type, images and symbols count unless hidden or clear.
-fn draws_something(n: &Node, knock_out: bool, non_printing: bool) -> bool {
-    if !n.visible || (n.opacity <= 0.0 && !knock_out) {
-        return false;
-    }
-    let paints = || n.appearance.items.iter().any(super::paint::item_shows);
-    match &n.kind {
-        NodeKind::RulerGuide { .. } | NodeKind::Path { guide: true, .. } => false,
-        NodeKind::Path { .. } | NodeKind::Compound { .. } => paints(),
-        NodeKind::Layer { template, printable, .. } if *template || !(*printable || non_printing) => false,
-        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
-            let knock_out = n.knocks_out(knock_out);
-            paints() || children.iter().any(|c| draws_something(c, knock_out, non_printing))
-        }
-        _ => true,
-    }
 }
 
 /// Whether element `c` of a knockout group is as opaque as its knockout shape wherever it paints: at

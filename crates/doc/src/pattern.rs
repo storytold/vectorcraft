@@ -478,11 +478,11 @@ impl PatternDef {
     /// [`Self::nests_too_deep`]): the first solid fill or stroke its art shows, or the first visible
     /// stop of a gradient (the first visible point of a freeform one that has its own). `Paint::None`
     /// for art that paints nothing, and `None` for art whose color isn't looked up (images, symbols,
-    /// type, brushed strokes, other patterns and art with an opacity mask, unless the mask is black
-    /// all over and hides it). `brushed` tells whether a stroke draws with a brush: one that names a
-    /// brush the document lacks draws as a plain line. In a document separated for one plate
-    /// (`plate`), an overprinting item without a paint is one that puts no ink on that plate, and is
-    /// the first there too, so that every plate takes the same item.
+    /// type, brushed strokes, other patterns, freeform gradients without points or stops, and art with
+    /// an opacity mask, unless the mask is black all over and hides it). `brushed` tells whether a
+    /// stroke draws with a brush: one that names a brush the document lacks draws as a plain line. In a
+    /// document separated for one plate (`plate`), an overprinting item without a paint is one that
+    /// puts no ink on that plate, and is the first there too, so that every plate takes the same item.
     pub fn stand_in_paint(&self, plate: bool, brushed: &dyn Fn(&StrokeLayer) -> bool) -> Option<StandIn> {
         let mut search = StandInSearch { plate, brushed, other: false, reshaped: false };
         let first = self.art.iter().find_map(|a| search.object(a, None));
@@ -734,6 +734,8 @@ impl StandInSearch<'_> {
                         return shown(Paint::solid(p.color), p.opacity);
                     }
                 }
+                // One without points or stops is drawn from the points placed automatically.
+                Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform && g.gradient.stops.is_empty() => self.other = true,
                 Paint::Gradient(g) => {
                     if let Some(s) = g.gradient.stops.iter().find(|s| s.opacity > 0.0) {
                         // A spot ink mixed with process inks is written as the mix looks.
