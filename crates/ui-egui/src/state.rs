@@ -729,6 +729,8 @@ pub struct UiState {
     pub learn_practice: crate::panels::learn::Practice,
     /// The Learn panel's tutorials finished and steps marked done, saved with the preferences.
     pub learn_progress: crate::panels::learn::progress::Progress,
+    /// Preferences › ArtCraft Account: whether this app uses ArtCraft, on in a file that doesn't say.
+    pub artcraft: crate::artcraft_account::Settings,
     pub control_bar: bool,
     /// The Control bar is docked to the bottom of the window instead of the top
     /// (`window.control.dock`).
@@ -833,6 +835,10 @@ pub struct UiState {
     #[serde(default, deserialize_with = "crate::chrome::deserialize_status_bar_show")]
     pub status_bar_show: crate::chrome::StatusBarShow,
     pub help_bar: bool,
+    /// Whether the Document Bar shows, once Window › Document Bar set it in the current workspace (none: on in Touch
+    /// and off elsewhere, [`crate::workspaces::document_bar_on`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_bar: Option<bool>,
     pub view: ViewFlags,
     #[serde(skip)]
     pub brush_key_color_pick: Option<BrushKeyColorPick>,
@@ -1754,7 +1760,7 @@ impl UiState {
         if !legacy.is_empty() {
             self.shortcut_sets = crate::keymap::stored::legacy(&legacy.overrides, legacy.set.as_deref(), &legacy.holds);
         }
-        crate::shortcut_editor::drop_saved_clicks(&mut self.shortcut_sets);
+        crate::shortcut_editor::clean_saved_sets(&mut self.shortcut_sets);
         self
     }
 
@@ -1841,6 +1847,7 @@ impl Default for UiState {
             learn_locate: None,
             learn_practice: Default::default(),
             learn_progress: Default::default(),
+            artcraft: Default::default(),
             control_bar: false,
             control_bar_bottom: false,
             control_bar_floating: false,
@@ -1869,6 +1876,7 @@ impl Default for UiState {
             status_bar: true,
             status_bar_show: crate::chrome::StatusBarShow::CurrentTool,
             help_bar: true,
+            document_bar: None,
             view: ViewFlags::default(),
             brush_key_color_pick: None,
             rearrange_placement: None,

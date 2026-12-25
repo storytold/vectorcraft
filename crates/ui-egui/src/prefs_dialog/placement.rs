@@ -51,7 +51,6 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "easeArcEnds",
                     "keepEllipseAnchorsLive",
                     "paintbrushClickDrawsDot",
-                    "cornerToolUsesLastRadius",
                 ],
             ),
             section(
@@ -155,6 +154,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "ctrlClickSelectsBehind",
                     "keepDrawingToolDuringSelectionHold",
                     "zoomToSelection",
+                    "arrowKeysNudgeAfterLayersClick",
                     "reshapeKeepsHandleAngles",
                     "cmdDragScalesHandles",
                     "altDragKeepsCopy",

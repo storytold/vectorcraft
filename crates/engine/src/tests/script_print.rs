@@ -566,6 +566,130 @@ fn file_print_max_pages_composes_only_what_fits() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+fn prepared(s: &mut Session, params: Value) -> Result<crate::cmd::print::PrintTask> {
+    s.prepare_print(&params, None).map(|(task, _)| task)
+}
+
+/// `Session::prepare_print` checks a `file.print` job without composing it, and the job composes
+/// the document as it was when it was prepared, also once the document is closed.
+#[test]
+fn a_prepared_print_composes_the_document_as_it_was() {
+    let base = folder("prepared-document");
+    let mut s = session(&base);
+    for bad in [
+        json!({"path": "/tmp/job.pdf"}),
+        json!({"format": "postscript", "level": 1}),
+        json!({"settings": {"advanced": {"flattenerPreset": "nope"}}}),
+        json!({"includeArtboardFill": "yes"}),
+        json!({"settings": {"copies": 0}}),
+        json!({"settings": {"artboards": "range", "range": "9"}}),
+        json!({"settings": {"artboards": "range", "range": "9", "skipBlank": true}}),
+        json!({"settings": {"artboards": "range", "range": "9", "output": {"mode": "separations"}}}),
+        json!({"spoolerCopies": true, "format": "postscript"}),
+    ] {
+        let journaled = s.journal.len();
+        assert!(prepared(&mut s, bad.clone()).is_err(), "{bad}");
+        assert!(s.print_hand_off.is_none());
+        assert_eq!(s.journal.len(), journaled, "{bad}");
+    }
+    // Whether there is any art to print is known once the job is composed.
+    let mut empty = Session::new();
+    empty.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+    let blank = prepared(&mut empty, json!({"settings": {"artboards": "ignore"}})).unwrap();
+    assert!(blank.compose().err().unwrap().to_string().contains("nothing to print"));
+    // So is which artboards are blank: they take no part in the limit on pages.
+    empty.execute("artboard.new", &json!({"x": 200, "y": 0, "width": 100, "height": 80})).unwrap();
+    empty.execute("artboard.new", &json!({"x": 400, "y": 0, "width": 100, "height": 80})).unwrap();
+    assert!(prepared(&mut empty, json!({"settings": {"skipBlank": true, "copies": 999}})).is_ok());
+    assert!(prepared(&mut empty, json!({"settings": {"copies": 999}})).is_err(), "2,997 pages");
+    let tiled = prepared(&mut s, json!({"settings": {"scaling": "tileFull", "tileRange": "99"}})).unwrap();
+    assert!(tiled.compose().err().unwrap().to_string().contains("tileRange"));
+    let task = prepared(&mut s, json!({"settings": {"copies": 3}})).unwrap();
+    assert!(s.print_hand_off.is_none());
+    s.execute("artboard.new", &json!({"x": 400, "y": 0, "width": 100, "height": 80})).unwrap();
+    let composed = task.compose().unwrap();
+    let bytes = composed.bytes.expect("the job is composed");
+    assert_eq!(vectorcraft_pdf::info(&bytes, None).unwrap().pages.len(), 6, "two artboards, three copies");
+    assert_eq!((&composed.reply["pages"], &composed.reply["format"]), (&json!(6), &json!("pdf")));
+    // A print queue that makes the copies gets one, with their number.
+    let queued = prepared(&mut s, json!({"spoolerCopies": true, "settings": {"copies": 2, "collate": false}})).unwrap();
+    // Past `maxPages` nothing is composed.
+    let over = prepared(&mut s, json!({"maxPages": 5, "settings": {"copies": 2}})).unwrap();
+    let ps = prepared(&mut s, json!({"format": "postscript"})).unwrap();
+    s.execute("document.close", &json!({"force": true})).unwrap();
+    let queued = queued.compose().unwrap();
+    assert_eq!(vectorcraft_pdf::info(&queued.bytes.unwrap(), None).unwrap().pages.len(), 3);
+    assert_eq!((&queued.reply["pages"], &queued.reply["copies"], &queued.reply["collate"]), (&json!(6), &json!(2), &json!(false)));
+    let over = over.compose().unwrap();
+    assert!(over.bytes.is_none());
+    assert_eq!(over.reply, json!({"pages": 6, "format": "pdf"}), "three artboards now, two copies");
+    assert!(ps.compose().unwrap().bytes.is_some_and(|b| b.starts_with(b"%!PS-Adobe-3.0\n")));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A prepared job converts colors through its own document's profile and sets type in its own
+/// composite font, also when another document has come to the front before it is composed.
+#[test]
+fn a_prepared_print_keeps_its_documents_colors_and_fonts() {
+    use vectorcraft_color::cms;
+    if !super::in_own_process("tests::script_print::a_prepared_print_keeps_its_documents_colors_and_fonts") {
+        return;
+    }
+    let base = folder("prepared-colors");
+    let mut s = session(&base);
+    s.execute("edit.assignProfile", &json!({"cmyk": cms::FOGRA52_CMYK})).unwrap();
+    s.execute("paint.setFill", &json!({"color": {"c": 0.8, "m": 0.2, "y": 0.1, "k": 0.1}})).unwrap();
+    let colors = json!({"format": "postscript", "dataFormat": "ascii", "settings": {"advanced": {"printAsBitmap": true}}});
+    let type_outlines = json!({"format": "postscript", "dataFormat": "ascii"});
+    let art = |task: crate::cmd::print::PrintTask| {
+        let bytes = task.compose().unwrap().bytes.unwrap();
+        String::from_utf8(bytes).unwrap().lines().filter(|l| !l.starts_with("%%CreationDate")).collect::<Vec<_>>().join("\n")
+    };
+    let colors_in_front = art(prepared(&mut s, colors.clone()).unwrap());
+    let colors_waiting = prepared(&mut s, colors).unwrap();
+    let font =
+        |size: f64| json!([{"name": "Print Composite", "parts": {"kanji": {"font": "Source Sans 3"}, "roman": {"font": "Inter", "size": size}}}]);
+    s.execute("type.compositeFonts.set", &json!({"fonts": font(50.0)})).unwrap();
+    s.execute("text.create", &json!({"x": 10, "y": 100, "text": "Label", "size": 32, "font": "Print Composite"})).unwrap();
+    let type_in_front = art(prepared(&mut s, type_outlines.clone()).unwrap());
+    let type_waiting = prepared(&mut s, type_outlines).unwrap();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("type.compositeFonts.set", &json!({"fonts": font(100.0)})).unwrap();
+    assert_ne!(cms::active_settings().cmyk, cms::FOGRA52_CMYK, "another document's profiles are active");
+    assert!(art(colors_waiting) == colors_in_front, "the colors are converted through the job's document");
+    assert!(art(type_waiting) == type_in_front, "the type is set in the job's document's font");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn a_prepared_print_composes_after_its_profiles_are_removed() {
+    use vectorcraft_color::cms;
+
+    if !super::in_own_process("tests::script_print::a_prepared_print_composes_after_its_profiles_are_removed") {
+        return;
+    }
+    let base = folder("prepared-profiles");
+    let mut s = session(&base);
+    let (printer, source) = ("Prepared Print Test Printer", "Prepared Print Test Source");
+    let register = |name: &str| cms::register_icc(&cms::icc_bytes(cms::DISPLAY_P3).unwrap(), Some(name.into())).unwrap();
+    register(printer);
+    let params = |profile: &str| json!({"settings": {"color": {"profile": profile, "preserveNumbers": false}}});
+    let to_printer = prepared(&mut s, params(printer)).unwrap();
+    assert!(cms::unregister_icc(printer));
+    let err = prepared(&mut s, params(printer)).err().expect("new jobs must reject the removed profile");
+    assert!(err.to_string().contains(printer), "{err}");
+    let composed = to_printer.compose().expect("the job keeps its printer profile");
+    assert!(composed.bytes.is_some_and(|bytes| bytes.starts_with(b"%PDF-")));
+
+    register(source);
+    s.execute("edit.assignProfile", &json!({"rgb": source})).unwrap();
+    let from_source = prepared(&mut s, params(cms::GENERIC_CMYK)).unwrap();
+    assert!(cms::unregister_icc(source));
+    let composed = from_source.compose().expect("the job keeps its source profile for CMYK conversion");
+    assert!(composed.bytes.is_some_and(|bytes| bytes.starts_with(b"%PDF-")));
+    let _ = std::fs::remove_dir_all(base);
+}
+
 #[test]
 fn a_print_job_file_can_be_read_and_assigned_to_another_job() {
     let base = folder("file-getter");
@@ -736,7 +860,6 @@ fn options_that_are_not_available_throw() {
         ("o.PPDName = '/etc/cups/ppd/office.ppd';", "PrintOptions.PPDName is not available yet"),
         ("j.name = 'Job';", "PrintJobOptions.name is not available yet"),
         ("j.printArea = PrintingBounds.ARTWORKBOUNDS;", "PrintingBounds.ARTWORKBOUNDS is not available yet"),
-        ("o.colorSeparationOptions.colorSeparationMode = PrintColorSeparationMode.INRIPSEPARATION;", "INRIPSEPARATION is not available yet"),
         ("o.colorManagementOptions.colorProfileMode = PrintColorProfile.PRINTERPROFILE;", "PRINTERPROFILE is not available yet"),
         ("o.colorSeparationOptions.inkList = [];", "PrintColorSeparationOptions.inkList is not available yet"),
         ("o.fontOptions.downloadFonts = PrintFontDownloadMode.DOWNLOADCOMPLETE;", "PrintFontOptions.downloadFonts is not available yet"),
@@ -1017,6 +1140,7 @@ fn option_groups_print_what_their_settings_print() {
         ),
         ("o.coordinateOptions.orientation = PrintOrientation.LANDSCAPE;", json!({"autoRotate": false, "orientation": "landscape"})),
         ("o.colorSeparationOptions.colorSeparationMode = PrintColorSeparationMode.HOSTBASEDSEPARATION;", json!({"output": {"mode": "separations"}})),
+        ("o.colorSeparationOptions.colorSeparationMode = PrintColorSeparationMode.INRIPSEPARATION;", json!({"output": {"mode": "inRipSeparations"}})),
         (
             "var m = o.pageMarksOptions; m.trimMarks = true; m.registrationMarks = true; m.trimMarksWeight = 1;",
             json!({"marks": {"trim": true, "registration": true, "weight": 1.0}}),

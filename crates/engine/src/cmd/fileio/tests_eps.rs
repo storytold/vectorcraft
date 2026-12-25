@@ -87,6 +87,32 @@ fn eps_covers_the_art_y_up_from_the_first_artboard_with_a_preview_and_the_docume
     assert_eq!(dsc(&ps, "LanguageLevel").as_deref(), Some("2"));
 }
 
+/// The bounding box of type with a 10 pt stroke ends half the weight past its letters: room for the
+/// longest miter the stroke allows is not in it. Export Selection crops to the same art.
+#[test]
+fn the_bounding_box_of_stroked_type_ends_at_its_strokes() {
+    let mut s = session(400.0, 300.0, 1);
+    let id = s.execute("text.create", &json!({"x": 60, "y": 150, "text": "HOME", "size": 60})).unwrap()["id"].as_u64().unwrap();
+    s.execute("text.setStyle", &json!({"ids": [id], "style": "Bold"})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let rect = |v: &[f64]| craft_geom::Rect::new(v[0], v[1], v[2], v[3]);
+    let boxes = |s: &mut Session| {
+        let r = s.execute("document.exportEps", &json!({"previewFormat": "none"})).unwrap();
+        let eps: Vec<f64> = dsc(&postscript(&b64(&r)), "BoundingBox").unwrap().split(' ').map(|v| v.parse().unwrap()).collect();
+        let r = s.execute("document.exportSelection", &json!({"format": "png"})).unwrap();
+        let b: Vec<f64> = r["bounds"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        [rect(&eps), craft_geom::Rect::new(b[0], b[1], b[0] + b[2], b[1] + b[3])]
+    };
+    let letters = boxes(&mut s);
+    s.execute("text.setStyle", &json!({"ids": [id], "stroke": "#000000", "strokeWidth": 10})).unwrap();
+    // The sides of a bounding box are whole points.
+    let (half, rounding) = (5.0, 1.5);
+    for (what, (letters, stroked)) in ["EPS", "Export Selection"].into_iter().zip(letters.into_iter().zip(boxes(&mut s))) {
+        let (least, most) = (letters.inflate(half - rounding, half - rounding), letters.inflate(half + rounding, half + rounding));
+        assert!(stroked.contains_rect(least) && most.contains_rect(stroked), "{what}: {letters:?} became {stroked:?}");
+    }
+}
+
 #[test]
 fn use_artboards_writes_a_file_per_artboard_named_with_an_underscore() {
     let mut s = session(100.0, 100.0, 2);
@@ -526,6 +552,125 @@ fn a_fading_image_over_art_painted_by_its_layer_keeps_that_art() {
     assert!(off <= 6, "the file prints colors {off}/255 off at {at:?}");
 }
 
+/// Art that only the fill of its layer paints stays under a half-opaque object of the same layer or
+/// of the layer above, and shows through it.
+#[test]
+fn a_half_opaque_object_over_art_painted_by_its_layer_keeps_that_art() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for layer_above in [false, true] {
+        let mut s = session(400.0, 200.0, 1);
+        unpainted_rect(&mut s, [20.0, 20.0, 60.0, 120.0]);
+        filled_rect(&mut s, [40.0, 40.0, 120.0, 60.0], "#dc1428");
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut above = vectorcraft_doc::Node::layer(doc.alloc_id(), "Above", vectorcraft_doc::LayerColor::Preset(1));
+        let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
+        let yellow = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(255, 221, 0));
+        let mut fill = vectorcraft_doc::Appearance::basic(yellow, vectorcraft_color::Paint::None, 0.0);
+        fill.set_contents_at(1);
+        layer.appearance = fill.into();
+        let members = layer.children_mut().unwrap();
+        std::sync::Arc::make_mut(members.last_mut().unwrap()).opacity = 0.5;
+        if layer_above {
+            *above.children_mut().unwrap() = vec![members.pop().unwrap()];
+            doc.layers.push(std::sync::Arc::new(above));
+        }
+        let (bytes, _, w) = flat_eps(&mut s, "medium");
+        assert!(image_notes(&w).0, "layer above {layer_above}: {w:?}");
+        for area in [[22.0, 22.0, 38.0, 138.0], [44.0, 44.0, 76.0, 96.0]] {
+            let (off, at) = printed_difference(&s, &bytes, craft_geom::Rect::new(area[0], area[1], area[2], area[3]), |_, _| false);
+            assert!(off <= 6, "layer above {layer_above}: the file prints colors {off}/255 off at {at:?}");
+        }
+    }
+}
+
+/// The flattener preset of a PostScript job flattens an image with see-through pixels with the art
+/// under it, one with only clear pixels at Level 2 alone. A PDF job keeps both images.
+#[test]
+fn postscript_printing_flattens_a_see_through_image_over_art() {
+    use crate::cmd::printadvanced::{JobFormat, PreparedNotes, prepare_noting};
+    use vectorcraft_eps::Level;
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fading = red_png(120, 60, fade);
+    let clear = red_png(120, 60, |x| if x < 60 { 255 } else { 0 });
+    for (name, png, level, flattened) in [
+        ("fading", &fading, Some(Level::Three), true),
+        ("fading", &fading, Some(Level::Two), true),
+        ("fading", &fading, None, false),
+        ("clear", &clear, Some(Level::Three), false),
+        ("clear", &clear, Some(Level::Two), true),
+        ("clear", &clear, None, false),
+    ] {
+        let mut s = session(400.0, 200.0, 1);
+        let image = image_over_yellow(&mut s, png, [20.0, 20.0, 200.0, 120.0]);
+        let doc = &s.doc().unwrap().doc;
+        let vectorcraft_doc::NodeKind::Image(placed) = &doc.node(vectorcraft_doc::NodeId(image)).unwrap().kind else { panic!("the placed image") };
+        let set = serde_json::from_value(json!({"advanced": {"flattenerPreset": "medium"}})).unwrap();
+        let mut notes = PreparedNotes::default();
+        let format = level.map_or(JobFormat::Pdf(Default::default()), JobFormat::PostScript);
+        let prepared = prepare_noting("file.print", doc, &set, &[], false, format, &mut notes).unwrap().unwrap();
+        let kept = prepared.any_node(|n| matches!(&n.kind, vectorcraft_doc::NodeKind::Image(im) if im.key == placed.key));
+        assert_eq!((kept, notes.images_flattened), (!flattened, flattened), "{name}, {level:?}");
+    }
+}
+
+/// `file.print` to PostScript takes the language level into account and says when an image was
+/// flattened. An image over bare paper is written over white with its own pixels.
+#[test]
+fn a_postscript_job_says_when_a_see_through_image_is_flattened() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fading = red_png(120, 60, fade);
+    let clear = red_png(120, 60, |x| if x < 60 { 255 } else { 0 });
+    let over = [20.0, 20.0, 200.0, 120.0];
+    let beside = [220.0, 20.0, 40.0, 40.0];
+    for (png, under, level, expected) in [
+        (&fading, over, 3, (true, false)),
+        (&fading, over, 2, (true, false)),
+        (&fading, beside, 3, (false, true)),
+        (&clear, over, 3, (false, false)),
+        (&clear, over, 2, (true, false)),
+    ] {
+        let mut s = session(400.0, 200.0, 1);
+        image_over_yellow(&mut s, png, under);
+        let r = s.execute("file.print", &json!({"format": "postscript", "level": level})).unwrap();
+        assert_eq!(image_notes(&warnings(&r)), expected, "level {level}, {under:?}: {r}");
+    }
+}
+
+/// A PostScript job reports a flattened image for a pattern fill whose tile image is see-through
+/// only when the fill is expanded. A scaled fill whose tile also holds a symbol instance is not.
+#[test]
+fn a_postscript_job_reports_pattern_tile_images_only_when_the_fill_is_expanded() {
+    use crate::cmd::printadvanced::{JobFormat, PreparedNotes, prepare_noting};
+    use vectorcraft_doc::{Node, NodeId, NodeKind};
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let tile = vectorcraft_format::base64_encode(&red_png(32, 32, |_| 100));
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="200" viewBox="0 0 400 200"><defs><pattern id="p" patternUnits="userSpaceOnUse" width="32" height="32"><image width="32" height="32" xlink:href="data:image/png;base64,{tile}"/></pattern></defs><rect x="32" y="32" width="128" height="96" fill="url(#p)"/></svg>"##
+    );
+    for (symbol, reported) in [(false, true), (true, false)] {
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"name": "p.svg", "dataBase64": vectorcraft_format::base64_encode(svg.as_bytes())})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut shape = None;
+        doc.walk(|n| {
+            if matches!(n.appearance.fill_paint(), vectorcraft_color::Paint::Pattern { .. }) {
+                shape = Some(n.id);
+            }
+        });
+        let shape = doc.node_mut(shape.expect("the filled shape")).unwrap();
+        let vectorcraft_color::Paint::Pattern { pattern, .. } = shape.appearance.fill_paint() else { panic!("the pattern fill") };
+        shape.appearance.set_fill(vectorcraft_color::Paint::Pattern { pattern, xf: kurbo::Affine::scale(2.0) });
+        if symbol {
+            let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Default::default() });
+            doc.patterns[0].art.push(std::sync::Arc::new(instance));
+        }
+        let set = serde_json::from_value(json!({"advanced": {"flattenerPreset": "medium"}})).unwrap();
+        let mut notes = PreparedNotes::default();
+        prepare_noting("file.print", doc, &set, &[], false, JobFormat::PostScript(vectorcraft_eps::Level::Three), &mut notes).unwrap();
+        assert_eq!(notes.images_flattened, reported, "symbol {symbol}");
+    }
+}
+
 /// Where a fading image reaches past the art under it, it fades into the white paper, also with a
 /// preset that has Anti-alias off.
 #[test]
@@ -594,6 +739,8 @@ fn a_fading_image_with_nothing_under_it_is_not_flattened() {
 
 /// Clipped art under a fading image counts only where its clipping path shows it, in a clip group
 /// and in a clipping layer. A bar that meets the clipped art and the image keeps them in one group.
+/// Where a flattened image reaches past the shown part it keeps its fade, whose pixels are written
+/// over white with the warning. With art under all of it, none are.
 #[test]
 fn a_fading_image_beside_the_shown_part_of_clipped_art_is_not_flattened() {
     use std::sync::Arc;
@@ -603,7 +750,9 @@ fn a_fading_image_beside_the_shown_part_of_clipped_art_is_not_flattened() {
         s.execute("paint.setFill", &json!({"ids": [id], "color": "#ffdd00"})).unwrap();
         id
     };
-    for (layer, shown, flattened) in [(false, 10.0, false), (false, 60.0, true), (true, 10.0, false), (true, 60.0, true)] {
+    // The image goes from 20 to 140 pt past the left edge of the shown part.
+    let shown_parts = [(10.0, false, true), (60.0, true, true), (160.0, true, false)];
+    for (layer, (shown, flattened, over_white)) in [false, true].into_iter().flat_map(|layer| shown_parts.map(|part| (layer, part))) {
         let mut s = session(400.0, 200.0, 1);
         let art = rect(&mut s, 20.0, 20.0, 200.0, 120.0);
         let clip = rect(&mut s, 20.0, 20.0, shown, 120.0);
@@ -626,8 +775,8 @@ fn a_fading_image_beside_the_shown_part_of_clipped_art_is_not_flattened() {
             s.execute("object.group", &json!({"ids": [clipped, bar, image]})).unwrap();
         }
         let (_, code, w) = flat_eps(&mut s, "medium");
-        assert_eq!(image_notes(&w), (flattened, !flattened), "clipping layer {layer}, {shown} pt shown: {w:?}");
-        assert!(flattened || code.contains("/Width 120"), "clipping layer {layer}: {code}");
+        assert_eq!(image_notes(&w), (flattened, over_white), "clipping layer {layer}, {shown} pt shown: {w:?}");
+        assert_eq!(code.contains("/Width 120 "), !flattened, "clipping layer {layer}, {shown} pt shown: {code}");
     }
 }
 
