@@ -2037,6 +2037,10 @@ enum SharedArt {
     SampledSolid,
 }
 
+/// The art a [`BrushSearch`] has an answer for, its name, and the [`BrushSearch::pattern_depth`] the
+/// answer is for; `None` is for every depth.
+type SharedArtKey = (SharedArt, String, Option<u32>);
+
 /// The name of the stain instance `n` puts on its symbol's art
 /// ([`vectorcraft_doc::symbol_overrides::stain`]), as far as it decides which of the symbol's paints
 /// are white: one name for every stain that leaves no white, nor a color close to white, and the
@@ -2063,8 +2067,8 @@ struct BrushSearch<'a, 'd> {
     /// The answer for each symbol's and pattern's art, and each symbol's art as an instance
     /// changes it, once found, and [`Self::mixes`] and [`Self::blends`] for that art: false while
     /// it is being looked through, so that art that uses itself ends the search. The answer for art
-    /// that draws patterns is for one [`Self::pattern_depth`]; `None` is for every depth.
-    seen: HashMap<(SharedArt, String, Option<u32>), (bool, bool, bool)>,
+    /// that draws patterns is for one [`Self::pattern_depth`].
+    seen: HashMap<SharedArtKey, (bool, bool, bool)>,
     /// Whether the art looked through so far draws a pattern, whose writing depends on
     /// [`Self::pattern_depth`].
     by_depth: bool,
