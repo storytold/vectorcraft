@@ -33,6 +33,7 @@ use craft_geom::kurbo::{CubicBez, ParamCurve, PathEl, Shape};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::color::{BlendMode, GradientPaint, Paint};
+use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, FillLayer, InlineBounds, InlinePlacement, Node, NodeId, NodeKind, Scaling, Symbol, SymbolBoxes,
     VariantBases,
@@ -368,6 +369,18 @@ fn anchors(path: &PathData) -> usize {
     path.subpaths.iter().map(|s| s.anchors.len()).sum()
 }
 
+/// The anchors that placing a copy of `art` moves: those of all its objects, hidden ones included,
+/// and of the art of the opacity masks that move with them ([`MaskScope`]).
+fn placed_anchors(art: &Node) -> usize {
+    fn count(n: &Node, outer: MaskScope) -> usize {
+        let scope = outer.at(n);
+        let mask = n.extras().mask.as_ref().filter(|m| scope.moves(m)).map_or(0, |m| count(&m.art, scope.mask_art()));
+        let own = n.own_anchors().saturating_add(mask);
+        n.children().into_iter().flatten().fold(own, |sum, c| sum.saturating_add(count(c, scope)))
+    }
+    count(art, MaskScope::default())
+}
+
 /// Cached symbol reads for one effect evaluation, or for the texture pictures of one 3D export
 /// ([`mesh_graphics_art`]). All reads share a work budget, and a read that exhausts it leaves later
 /// uncached reads without capacity.
@@ -537,6 +550,7 @@ fn pieces_in(doc: &Document, symbol: &Symbol, cx: &mut Reading<'_, '_>) -> Resul
                         return Ok(None);
                     }
                     spend_on_art(cx.work, art, &mut |_| {})?;
+                    worked(placed_anchors(art).saturating_mul(ANCHOR_WORK));
                     let mut art = art.clone();
                     // The canvas draws an inline graphic whatever the visibility of its symbol's art.
                     art.visible = true;

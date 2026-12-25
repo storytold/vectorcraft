@@ -398,7 +398,7 @@ impl Node {
     /// opacity mask: a path's with its uncut outline, the frame or path of type with the outlines it
     /// wraps around, a blend's spine, the outline or points of an envelope, the points of a gradient
     /// mesh, and the reshaped outline a Repeater keeps of its boundary.
-    pub(crate) fn own_anchors(&self) -> usize {
+    pub fn own_anchors(&self) -> usize {
         use crate::live::EnvelopeKind;
 
         match &self.kind {

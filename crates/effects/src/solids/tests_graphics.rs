@@ -1,7 +1,7 @@
 use craft_geom::shapes;
 use serde_json::json;
 use vectorcraft_doc::color::Color;
-use vectorcraft_doc::{CharStyle, InlineArt, StrokeLayer, Symbol, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{CharStyle, InlineArt, OpacityMask, StrokeLayer, Symbol, TextKind, TextObject, TextRun};
 
 use super::super::{EXTRUDE, INFLATE, ROTATE, graphic_frame, solid_art_in, three_d_params_as, validate_three_d_in, validate_three_d_params};
 use super::*;
@@ -1422,6 +1422,40 @@ fn copying_the_art_of_an_inline_graphic_charges_for_all_of_it() {
     d.symbols.push(Symbol { dynamic: false, name: "Own".into(), art: Arc::new(own) });
     let own = d.symbols.iter().find(|s| s.name == "Own").unwrap();
     assert_eq!(pieces_of(&d, own, &mut (MAX_WORK - hidden)).map(|p| p.len()), Ok(1));
+}
+
+/// Placing the art of an inline graphic copies its anchors, those of hidden objects and linked
+/// opacity masks included, and each copy counts in the work that the checks of a plug-in's 3D effects
+/// share. The art of an unlinked mask stays where it is and is not copied.
+#[test]
+fn placing_an_inline_graphic_counts_the_anchors_it_copies() {
+    let work = |anchors: usize, mask: Option<bool>| {
+        let mut d = document();
+        let points: Vec<Point> = (0..anchors).map(|i| Point::new(i as f64, 0.0)).collect();
+        let mut line = Node::path(NodeId(40), PathData::single(SubPath::polyline(&points, false)), Appearance::default());
+        line.visible = false;
+        let mut shown = square(41, Rect::new(0.0, 0.0, 10.0, 10.0), Paint::solid(red()));
+        let mut members = vec![];
+        match mask {
+            Some(linked) => shown.extras_mut().mask = Some(Box::new(OpacityMask { linked, ..OpacityMask::new(line, true) })),
+            None => members.push(Arc::new(line)),
+        }
+        members.push(Arc::new(shown));
+        let art = Node::group(NodeId(42), members);
+        d.symbols.push(Symbol { dynamic: false, name: "Dense".into(), art: Arc::new(art) });
+        let mut label = type_showing("Dense");
+        let NodeKind::Text(text) = &mut label.kind else { panic!("type") };
+        let graphic = text.runs[1].clone();
+        text.runs.push(graphic);
+        let label = Symbol { dynamic: false, name: "Label".into(), art: Arc::new(label) };
+        let before = graphics_work();
+        assert_eq!(pieces_of(&d, &label, &mut 0).map(|p| p.len()), Ok(3), "the letter and two graphics");
+        graphics_work() - before
+    };
+    let more = 2 * 1000 * ANCHOR_WORK as u64;
+    assert_eq!(work(1010, None), work(10, None) + more, "1000 more hidden anchors, copied for each of the two graphics");
+    assert_eq!(work(1010, Some(true)), work(10, Some(true)) + more, "1000 more anchors in a linked mask");
+    assert_eq!(work(1010, Some(false)), work(10, Some(false)), "1000 more anchors in an unlinked mask");
 }
 
 /// Symbol `name`, whose art is a blue square clipped by unpainted type with `graphics` inline
