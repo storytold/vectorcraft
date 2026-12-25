@@ -280,6 +280,7 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
         outer = back.outer.map(Arc::unwrap_or_clone).unwrap_or_default();
         st.revision += 1;
         st.rollbacks += 1;
+        st.symbol_entries_taken_back.push(st.doc.peek_next_id()..now.peek_next_id());
     } else {
         edit_out(s, true, "Exit Symbol Editing Mode", |d, sel| {
             finish(d, sel);

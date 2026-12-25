@@ -99,19 +99,23 @@ fn elem(pairs: &[(u32, u32)]) -> Vec<u8> {
     elem_at(pairs, 9)
 }
 
+/// An attribute list with room for one pair more than it holds. Only version 8 stores the empty
+/// room.
 fn elem_at(pairs: &[(u32, u32)], version: u8) -> Vec<u8> {
     let mut w = Buf(Vec::new());
-    // Version 8 has no leading skip. The first u16 is the pair count.
-    if version >= 9 {
-        w.u16(0);
-    }
-    w.u16(u16::try_from(pairs.len()).unwrap_or(0));
-    w.u16(0);
+    let count = u16::try_from(pairs.len()).unwrap_or(0);
+    let room = count.saturating_add(1);
+    w.u16(room);
+    w.u16(count);
+    w.u16(room);
     w.id(0);
     w.id(0);
     for (name, value) in pairs {
         w.id(*name);
         w.id(*value);
+    }
+    if version <= 8 {
+        w.zeros(4);
     }
     w.0
 }
