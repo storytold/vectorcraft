@@ -308,7 +308,7 @@ impl<'a> Reader<'a> {
         let last = kids.last().map(|n| n.id);
         // What is written after a compound path takes the place of the transparency its parts were all painted with.
         let look = if matches!(kind, Kind::Compound) { self.painted_look(kids.iter()) } else { None };
-        let painted: Option<usize> = look.map(|look| kids.iter_mut().map(|n| set_look(n, look)).sum());
+        let painted: Option<usize> = look.map(|look| kids.iter_mut().map(|n| set_look(n, look, &self.type_looks)).sum());
         let own = kids.iter().map(look_of).collect();
         let looks = kids.iter().map(|n| self.type_looks.get(&n.id).copied()).collect();
         for (i, kid) in kids.into_iter().enumerate() {
@@ -350,14 +350,15 @@ impl<'a> Reader<'a> {
         let gs = &self.gs;
         let state = (gs.opacity, gs.blend, gs.isolate, gs.knockout_shape);
         let (mut types, mut grouped) = (vec![], vec![]);
+        let type_looks = std::mem::take(&mut self.type_looks);
         if let Some((parts, added)) = self.last_parts() {
             added.set = true;
             for ((n, own), look) in parts.iter_mut().zip(&added.own).zip(&added.looks) {
                 if added.painted.is_some() {
-                    set_look(n, state);
+                    set_look(n, state, &type_looks);
                     if !is_type(n) {
                         each_plain_part(n, &mut |c| {
-                            grouped.extend(is_type(c).then_some(c.id));
+                            grouped.push(c.id);
                             false
                         });
                     }
@@ -368,6 +369,7 @@ impl<'a> Reader<'a> {
                 types.extend(look.map(|look| (n.id, look)));
             }
         }
+        self.type_looks = type_looks;
         // Type with a transparency from the container doesn't show as it was painted.
         for id in grouped {
             self.type_looks.remove(&id);
@@ -515,6 +517,7 @@ impl<'a> Reader<'a> {
                 let mut paint = self.nested_type_paint(std::slice::from_ref(&k))?;
                 let to = if paths.is_empty() { &mut under } else { &mut over };
                 to.append(&mut paint);
+                self.forget_grouped_looks(&k, false);
                 take_type(vec![k], &mut paths, &mut under, &mut over);
             }
             kids = paths;
@@ -550,6 +553,21 @@ impl<'a> Reader<'a> {
             made => made,
         };
         Ok((node, painted))
+    }
+
+    /// Type in `n` that is `in_seen_through` groups, plain ones with a transparency of their own, doesn't show as it was
+    /// painted, also where the group's leaves its values as they are, such as the same blending mode: take it out of
+    /// [`Reader::type_looks`], before [`take_type`] takes it out of the groups.
+    fn forget_grouped_looks(&mut self, n: &Node, in_seen_through: bool) {
+        if in_seen_through {
+            self.type_looks.remove(&n.id);
+        }
+        if let NodeKind::Group { children, clip: false } = &n.kind {
+            let in_seen_through = in_seen_through || look_of(n) != NO_TRANSPARENCY;
+            for c in children {
+                self.forget_grouped_looks(c, in_seen_through);
+            }
+        }
     }
 
     /// The group that stands for a compound path whose type doesn't clip with its paths: the type `under` them, the compound
@@ -3403,13 +3421,14 @@ fn clear_look(n: &mut Node) -> usize {
 }
 
 /// Give `n`, a member of a compound path with type, the transparency `look` in place of its own and of that of the paths in
-/// it. In a plain group, which [`ungrouped`] leaves out, each member gets it. → how many objects it looked at.
-fn set_look(n: &mut Node, look: PartState) -> usize {
-    if matches!(&n.kind, NodeKind::Group { children, clip: false } if !children.is_empty()) {
+/// it. In a plain group, which [`ungrouped`] leaves out, each member gets it. A group with an entry in `type_looks`
+/// ([`Reader::type_looks`]) stands for the type in it and gets it itself. → how many objects it looked at.
+fn set_look(n: &mut Node, look: PartState, type_looks: &HashMap<NodeId, PartState>) -> usize {
+    if matches!(&n.kind, NodeKind::Group { children, clip: false } if !children.is_empty()) && !type_looks.contains_key(&n.id) {
         (n.opacity, n.blend, n.isolate, n.knockout_shape) = NO_TRANSPARENCY;
         let mut looked = 1;
         for c in n.children_mut().into_iter().flatten() {
-            looked += set_look(Arc::make_mut(c), look);
+            looked += set_look(Arc::make_mut(c), look, type_looks);
         }
         return looked;
     }
@@ -4616,6 +4635,21 @@ mod tests {
             assert!(reader.parts_transparency(), "{opacity}");
             let opacities: Vec<f32> = reader.frames[0].children.iter().map(|n| n.opacity).collect();
             assert_eq!((opacities, reader.type_cut_work), (expected.to_vec(), left), "{opacity}");
+        }
+    }
+
+    /// A transparency for a plain group goes to its members, and for a group that stands for type with two opacity masks to
+    /// the group itself, which then still has the one that it counts as painted with.
+    #[test]
+    fn a_group_that_stands_for_masked_type_takes_a_transparency_itself() {
+        let look = |opacity: f32| (opacity, BlendMode::Normal, false, false);
+        for (stands, opacities, looked) in [(true, (0.25, 1.0), 2), (false, (1.0, 0.25), 2)] {
+            let mut group = group_of(2, vec![Node::path(NodeId(1), PathData::default(), Default::default())], false);
+            group.opacity = 0.5;
+            let type_looks = HashMap::from_iter(stands.then_some((group.id, look(0.5))));
+            assert_eq!(set_look(&mut group, look(0.25), &type_looks), looked, "stands for type: {stands}");
+            let member = group.children().and_then(|c| c.first()).map(|c| c.opacity);
+            assert_eq!((group.opacity, member), (opacities.0, Some(opacities.1)), "stands for type: {stands}");
         }
     }
 

@@ -9829,6 +9829,13 @@ fn the_transparency_after_a_compound_path_replaces_that_of_type_painted_as_its_p
     let doc = legacy_read(&format!("*u\n{inner}*U\n")).doc;
     let parts: Vec<f32> = art(&doc)[0].children().unwrap().iter().map(|n| type_opacity(n)).collect();
     assert_eq!(parts, [0.125, 0.125]);
+    // So does type whose group, which a path is in too, has the blending mode that the type was painted with.
+    let multiply = "1 1 0 0 0 Xy\n";
+    let grouped = format!("{multiply}u\n{text}{bar}U\n{multiply}6 () XW\n");
+    let doc = legacy_read(&format!("*u\n{grouped}*U\n{half}0 0 Xd\n6 () XW\n")).doc;
+    let group = &art(&doc)[0];
+    let blends: Vec<BlendMode> = group.children().unwrap().iter().map(|n| n.blend).collect();
+    assert_eq!((group.opacity, group.blend, blends), (0.5, BlendMode::Normal, vec![BlendMode::Multiply, BlendMode::Normal]));
     // Type with an opacity mask, in a group with one that is inverted: the group made for that has the type's transparency.
     let mask = on_hidden_lines(&mask_dictionary(&format!("1 g\n{}f\n", rect_path(0.0, 0.0, 5.0, 5.0))));
     let inverted = mask.replace("%_; (AI9_Mask) ,\n", "%_1 /Bool (Inverted) ,\n%_; (AI9_Mask) ,\n");
