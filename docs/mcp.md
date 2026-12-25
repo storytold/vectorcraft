@@ -6661,8 +6661,8 @@ through `$`:
   the word was, and ranges of the white space still hold it. Ruby goes with the words it is over, and stays when some
   of them stay. Each frame that holds some of the words is edited with one `text.editRange`, and when one of them is
   hidden or locked, in a hidden or locked layer or group, or on a locked artboard, the call throws `Cannot edit` with
-  nothing changed. A run lays a frame out again for `lines` only after the frame, the
-  fonts or the hyphenation exceptions changed, or when the lines it keeps would hold more than 64 MB, which gives
+  nothing changed. A run lays a frame out again for `lines` only after the frame, the fonts, the hyphenation
+  exceptions or the Language packs changed, or when the lines it keeps would hold more than 64 MB, which gives
   up all but those of the text read last, whatever their size; it lays a threaded frame out once for its own lines and
   once for its story's. Each byte laid out counts as 64 bytes of the data the run passes.
 - A `Document` also has `variables`, `dataSets`, `activeDataset`, `variablesLocked`, `importVariables(file)` and
@@ -8074,6 +8074,15 @@ empty mask and enters mask editing: art drawn then becomes the mask, and the mas
 until `transparency.stopEditingOpacityMask`. While a mask is edited, `object.exitIsolation` (Esc, the isolation bar's
 back arrow, Exit Isolation Mode) leaves mask editing the same way, in one undo step. Saves and exports never include
 the editing layer. With gradient mesh points picked, `opacity` goes to those points (see Picking several mesh points).
+`transparency.set` with `target: "contents"` changes the objects inside the given or selected groups, layers and blends,
+`isolate`, `knockout` and `knockoutShape` included, and the groups, layers and blends keep their own values. While a mask
+is edited, a call without `ids` or `id` changes the masked object itself, or the objects inside it with
+`target: "contents"`. An object that holds no others, such as a path, is changed itself either way. The contents of a layer that `layer.target` targets, or whose mask is edited, are its visible,
+unlocked art that is not on a locked artboard: its other objects keep their values. After `layer.target` with
+`preserveSelection: true`, the contents are the objects that stayed selected. With `ids` or `id`, the hidden and locked
+objects inside change too. A member of a compound path or compound shape, given or selected, takes the values itself,
+as in the `appearance.*` commands, and the compound keeps its own. A graph does not store `isolate`, `knockout` and
+`knockoutShape` for the paths of a series.
 
 ```json
 {"name":"run_command","arguments":{"command":"transparency.set","params":{"ids":[12],"opacity":40,"blend":"Multiply"}}}
@@ -8502,9 +8511,13 @@ the shape of an earlier merge, also after an original shape has moved.
 When a Shaper Group's own Transform effect makes copies, each copy holds the faces and strokes the group draws and
 carries the raster effects listed before that effect, such as Drop Shadow. A group with a fill or stroke of its own and a
 geometry effect listed after the copies keeps one set of raster effects around all of them instead. So does a group with
-a visible Rasterize or SVG filter also listed before that Transform effect, and one with a linked opacity mask, a 3D
-effect, Crop Marks, Vector Halftone, a live-effect plug-in that paints, a perspective, or a painted fill or stroke with
-geometry effects of its own. The group's
+a visible Rasterize or SVG filter also listed before that Transform effect, and one with a linked opacity mask,
+Crop Marks, Vector Halftone, a live-effect plug-in that paints, a perspective, or a painted fill or stroke with
+geometry effects of its own. The copies of the solids that a 3D effect of the group or of any other object draws carry
+those raster effects too, and each shadow is drawn once. On any object with a 3D effect, a visible Rasterize, SVG
+filter or color adjustment also listed before that Transform effect, a linked opacity mask, or a live-effect plug-in
+that paints listed after the 3D effect keeps one set of raster effects around all the copies of the solids instead. The
+group's
 Pathfinder effects combine those faces and strokes and leave the original shapes out. `effect.expandAppearance` on a
 group with a geometry or Pathfinder effect, or with a painted fill or stroke of its own, turns it into an ordinary group
 without its original shapes.
@@ -8530,7 +8543,11 @@ opacity masks and inline graphics in type do not change the areas.
 A geometry effect on an Intertwine group itself reshapes the objects and the parts drawn over others together, as it does
 in the plain group Object › Expand makes. The group's raster effects draw around all of that art, the copies of a
 Transform effect included. The overlap areas are found before the group's own effects, so `at` and `area`, and the
-Intertwine tool, take places on the objects as they are without them.
+Intertwine tool, take places on the objects as they are without them. A Transform effect with `random` on moves, scales
+and turns the parts of an object drawn over others by the same values as the object, and `object.expand` keeps the
+values that are drawn. The exception is a blend whose keys have such an effect and whose keys and steps do not fit the
+limit on generated objects: the part of it drawn over others can then take other values than the blend, and
+`object.expand` fails with "Expand: the blends would make too many objects" and changes nothing.
 
 `layer.move` and `node.move` add objects to an Intertwine group: an object placed inside the group or beside one of its
 members becomes a member, drawn in its row's order, with no arranged areas; the other members keep theirs. An object
@@ -12177,6 +12194,14 @@ supplied geometry, and the shared window keeps the other panels, its place and i
 {path}`, `window.symbolLibrary.other {path}` and `window.brushLibrary.other {path}` load a file and open it the same
 way.
 
+`swatch.library.load`, `graphicStyle.loadLibrary`, `symbol.loadLibrary` and `brush.loadLibrary` list in `warnings` the
+import notes of the document they read as a library, those of what the import left out first. The list is empty when
+there are none, and for a swatch library or `.vcstyles` file. With `path`, the images an SVG links to and
+the external references of a DXF or DWG drawing are looked for from the file's folder, as `document.open` does. An
+image larger than 256 MB (VectorCraft's own limit) that an SVG links to is not read: a placeholder and a note take its
+place. The status bar shows the notes as it does for an opened document when Other Library…, Locate Library… or Recolor
+Artwork's Other Library… loads the document. They are not shown again when a persistent panel reopens at startup.
+
 `ui.libraryPanel {panel, library?, view?, showFind?, persistent?}` sets one panel: `library` shows another library
 of its kind in that panel (what Previous Library and Next Library do; a library open in a panel of its own is
 brought forward instead), `view` is `smallThumb`, `mediumThumb`, `largeThumb`, `smallList` or `largeList`,
@@ -13342,11 +13367,16 @@ paper color, or white, with the artboards hidden; and white in Outline view. A t
 document counts as no art, unless it or a container of it has a fill, stroke or live effect. A click between the shapes
 of a symbol instance's art copies from the instance, and a Shift-click there samples what shows through, the paper
 included, unless the instance has a stroke or live effect or is in perspective, or a container of it has a fill, stroke
-or live effect. What a live effect such as a drop shadow draws outside its object, and brush art away from its stroke,
-are not sampled: the click takes the art or paper under them. A click where no art shows samples no paper, and does
-nothing, on the transparency grid, outside every artboard, with Alt, while a pick is armed (`stop`, `freeformPoint` or
-`brushKeyColor`), while a pattern is edited, while View Opacity Mask shows a mask, or for a fill while gradient mesh
-points are picked. An Alt-click or an armed pick on art works as usual.
+or live effect. A click in a gap of a path's pattern copies from the path, and a Shift-click there samples what shows
+through. It takes no paper there when the path has a live effect, a brush draws a stroke of it, or a container of it has
+a fill, stroke or live effect. Tiles, symbols and placed documents whose art has a Transform effect with `random` give no
+paper in their gaps, except when the effect is only in template layers that View > Hide Template hides. Those layers are
+not sampled, also in a pattern's tiles: a click that samples a color takes the art or paper under them, and a plain click
+on the path with the pattern still copies from the path. What a live effect such as a drop shadow draws outside its object, and brush art away from its stroke, are not sampled,
+also when the object is in a pattern's tile or a symbol's art: the click takes the art or paper under them. A click where
+no art shows samples no paper, and does nothing, on the transparency grid, outside every artboard, with Alt, while a pick
+is armed (`stop`, `freeformPoint` or `brushKeyColor`), while a pattern is edited, while View Opacity Mask shows a mask,
+or for a fill while gradient mesh points are picked. An Alt-click or an armed pick on art works as usual.
 The Eyedropper converts gray and RGB pixels with a usable embedded ICC profile to sRGB before averaging them.
 Color sampling of solid path fills and strokes combines paint opacity with the artwork beneath,
 for both native and placed art. CMYK samples combine ink amounts. In preview, translucent fills use their generated
@@ -18600,7 +18630,8 @@ name for a placed composite font"; or an error for an invalid definition as stor
 "`<name>` can't name a composite font", "a composite font keeps at most 64 character sets" or a part's size out of range.
 Placement does not trim composite font or character set names as `type.compositeFonts.set` does.
 
-`file.place.info` describes a file without placing it and `image.info` reports a placed image's link, colour mode and
+`file.place.info` describes a file without placing it, read with the `text`, `dxf`, `importer` and `params` that
+`file.place` takes, and `image.info` reports a placed image's link, colour mode and
 effective ppi. `file.place.queue` loads the place cursor (the `place` tool) with several files: headless, drive it
 with `pointer_gesture` (a click places at 100% with the top-left corner there, except an HP-GL plot is centered
 where its queued box would be, with pages left out from the first that would pass the canvas edge and a warning;
@@ -19803,8 +19834,8 @@ The text of the text boxes in headers and footers follows them by the same rules
 text box anchored in a header or footer that is not placed is left out with it, under the warning about that header or
 footer and with none of its own, and one in a group, which has no anchor of its own, is always placed. The headers and
 footers of a section whose text is hidden or deleted are placed like those of any other section. Table cells are separated by tabs and each row is a paragraph, and a field, a page number included,
-places as its result. Hidden and deleted text, field instructions, floating pictures and shapes, shapes drawn in the
-text, symbols that name their own font and comments are left out, and so are a text box anchored in text that is left out, a note referred to in
+places as its result. Hidden and deleted text, field instructions, drawn shapes, pictures in a group or filling a shape,
+symbols that name their own font and comments are left out, and so are a text box anchored in text that is left out, a note referred to in
 such text or at the start of a field with no result, and text boxes, notes, headers and footers that can't be read (one damaged text box leaves out every text box of the main text, or every one of the headers and footers, one damaged note every note of its kind, and one damaged header or footer all headers and footers); the text boxes of headers and footers that
 can't be read are left out with them, and so are the headers and footers of a document with more than 100,000 sections.
 A text box whose anchor can't be read is placed after the text boxes with an anchor, among the ones in a group in the
@@ -19812,9 +19843,10 @@ order the document lists them all, even when it is anchored in hidden or deleted
 and a warning says that such text boxes were placed. That holds for every text box when the list of anchors has a wrong
 size, or is missing or empty though the main text has anchors, and otherwise for the text boxes whose own entry gives a
 position that holds no anchor; the text boxes of headers and footers have a list of their own. Anchors in placed text
-that no text box takes count as floating pictures. A text box, note, header or footer with only blank text places nothing, and no
+that no text box takes are those of floating pictures and shapes. A text box, note, header or footer with only blank text places nothing, and no
 warning says that it was placed; an automatic number that shows in a note's own text is not blank.
-`warnings` names the kinds of content left out or changed (floating pictures and drawn shapes, symbols, fields, tracked
+`warnings` names the kinds of content left out or changed (drawn shapes, with the floating pictures in a
+group or filling a shape, floating pictures and shapes that can't be read, symbols, fields, tracked
 changes, tables, text boxes, footnotes, endnotes, headers and footers, and comments), each warning once; content of one kind
 that was partly placed and partly left out has a warning for each, except the text boxes left out with a header or
 footer that is not placed, and a field with no result is left out with its own warning. An inline picture, and the picture
@@ -19825,10 +19857,15 @@ total before it is unpacked. One that doesn't fit is left out without being unpa
 after it can still be placed. An `.emz` or `.wmz` file in a picture follows the rule of a `.docx` document. A picture both linked and embedded
 is placed from its embedded copy. A hidden picture, or one in hidden or deleted text or in a field's instructions, is
 left out without a warning of its own. A picture whose shape has more than 256 records is left out as damaged, whatever
-its size. So is one whose file is past the first 256 after the shape, except that one that is linked as well is left out
-as linked, and one whose crop leaves less than a thousandth of the image has no warning. A document last saved with fast save places as it was
+its size. So is an inline one whose file is past the first 256 after the shape, except that one that is linked as well is left out
+as linked, and one whose crop leaves less than a thousandth of the image has no warning. A floating picture is an inline graphic
+where its anchor is in the main text or in a placed header or footer, at the size of the rectangle the document gives it, with the same rules and limits,
+with three exceptions. The shape holds the file or gives its number among the files of the document's drawings, which can be past 256. A floating picture
+whose shape is damaged or has more than 256 records is left out under the warning about floating pictures and shapes that can't be read. The file counts
+towards the 64 MiB of the stream that holds it, and a document with a larger stream is refused. No more than 65,536
+records of the document's drawings are read, and floating pictures and shapes after those are left out. A document last saved with fast save places as it was
 last saved, with the formatting its piece table gives the changed text. Documents saved by Word 6.0 or Word 95 and encrypted or password-protected documents
-are refused, and so are a stream of text or formatting larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
+are refused, and so are a stream of text, formatting or floating pictures larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
 16,384 pages of properties, 100,000 runs of character or of paragraph properties, 16 MiB of properties in its styles,
 sections, property runs and piece table (a piece's paragraph properties count once for each paragraph they change, and
 properties that depend on the text's own formatting once for each run), or 100,000 paragraphs (hidden and deleted ones
@@ -19908,7 +19945,11 @@ reads one, a hidden layer's objects hidden, without paths of one point that pain
 `clipboard.importText {text, table?}` (point text in the default type style; cells copied from a spreadsheet,
 tab-separated rows with the same number of cells, become a group `Table` of point type per cell over 0.5 pt
 `Gridlines`, unless `table: false`), each centred on `center`
-(default: the first artboard); then any `edit.paste*` command pastes it. In the desktop app it stays what Paste takes
+(default: the first artboard); then any `edit.paste*` command pastes it. What reading an SVG, PDF, EPS, metafile or CAD
+drawing left out or changed is listed in the import's `warnings` and again in those of each `edit.paste*` that pastes it,
+which the desktop app shows in the status bar (the first of several and how many there are, with all of them in the
+message's hover; a batch that also asks to select characters again after the type was laid out again shows them all
+with that request). A later paste without warnings, also in a batch, clears that message. In the desktop app it stays what Paste takes
 until something is copied, in VectorCraft or in another app; on Windows and Linux a copy in another app is noticed when
 it changes the clipboard's text or, with no text on it, which files were copied or else the first format Paste reads,
 and an import made while another app keeps the clipboard from being read counts what the next Paste finds there as
@@ -20033,7 +20074,7 @@ without its formatting, taking the style at the caret.
 
 ## DXF export
 
-`document.exportDxf` (also `document.export` / `export` with format `dxf`) writes a CAD drawing, ASCII DXF R12 to 2018
+`document.exportDxf` (also `document.export` / `export` with format `dxf`) writes a CAD drawing, ASCII or binary DXF R12 to 2018
 (`version`: `R12`, `R13`, `R14`, `2000`, `2004`, `2007`, `2010`, `2013`, `2018`; default `2018`). Each layer becomes a
 DXF layer (hidden layers switched off, locked ones locked, non-printing ones not plotted; template layers left out),
 straight paths become polylines (an open path of one straight segment becomes a line, except for a stroke weight
@@ -20063,7 +20104,10 @@ it could not fill a trimmed outline, it reports the fallback separately.
 `false`, and `dxfPreset` does not set it) writes each group as a block definition holding its contents, placed by one
 INSERT on its layer at the origin, unscaled; a group inside it becomes a block placed inside that block, and a group
 that writes nothing writes no block. Block names come from the group names (`Group` for an unnamed one), made unique
-with `_2`, `_3`…. `selectedOnly` writes only the
+with `_2`, `_3`…. `binary: true` (Binary DXF; default `false`, and `dxfPreset` does not set it) writes the same drawing
+as a [binary DXF](http://images.autodesk.com/adsk/files/autocad_2012_pdf_dxf-reference_enu.pdf) of the chosen version,
+with the values of the ASCII file. It is refused when a curve written as a spline has more than 10,920 segments, whose
+counts don't fit in the format's 16 bits. A DWG export doesn't use `binary` and notes that in `warnings`. `selectedOnly` writes only the
 selected objects in their layers (every export takes it), and `useArtboards: true` writes one drawing per chosen
 artboard holding the art over it. `dxfPreset: "cnc"` (CNC / CAM; default `"custom"`) sets the options for cutting
 software that the call does not give: version `2000` (the oldest version that has both lightweight polylines and lineweights), `unit:
@@ -21695,7 +21739,7 @@ would find nothing to collect: a layer with nothing in it but ruler guides and e
 
 `assets.export {assets?, folder?, zip?}` writes each asset's art alone, cropped to it and named after it, in every
 format row of the document's export settings, the ones Export for Screens remembers (`document.exportSettings`); any
-`formats`, `preset`, `settings`, `prefix` or `subfolders` given win for that export. `assets.settings.set` changes
+`formats`, `preset`, `settings`, `prefix`, `subfolders` or `folders` given win for that export. `assets.settings.set` changes
 those shared settings (not an undo step); its `subfolders: true` sets Export for Screens' Folders to a folder per row,
 and `subfolders: false` sets a folder per row (without `exportPreset`, also a folder per format or item) back to All
 in One Folder. Its `openLocation: true|false`
@@ -21750,11 +21794,20 @@ effect, flat and unlit. Every face shows the point of the art it is made from: a
 with the twist and taper undone, a Revolve's surface the point of the profile that sweeps through it, and a Revolve's
 end cap the paint of its rim. Transparent stops and a pattern's gaps are clear in the texture. This placement is
 VectorCraft's own rule. A gradient fitted to type fits its layout, and art inside a clipping path keeps the part of the
-gradient that the clipping path shows. A contour gradient, a gradient along or across a stroke, a freeform gradient on
-type or on art inside a clipping path, a gradient on art that a Transform, Free Distort or Warp effect changes before the
-3D effect, a pattern on art that a Transform effect with Transform Patterns changes before it, and the paint of a Revolve's or
-an Extrude & Bevel's side that shows graphics are exported in one color, the average of the gradient's stops, or gray
-for a pattern. So is a pattern that the document does not have. A solid with a library surface has no texture of its
+gradient that the clipping path shows. The effects before the 3D effect, of the object, its groups, and its fill or
+stroke, move the paint as they move it on flat art: a gradient follows Transform, Free Distort and the Warp effects, and
+a pattern follows Transform with Transform Patterns on. When that gives a paint that the 3D effect draws a different
+place on each copy of a Transform effect, each copy is a solid of its own; otherwise, as for a pattern with Transform
+Patterns off, the copies are one solid. One Transform makes at most 64 such solids. Past that, when the copies of an
+Extrude & Bevel or Inflate would have more faces than one object takes, when the group would pass the 4,096 shapes that
+an effect takes, and before a 3D (Classic) effect, the copies are one solid. They are one solid too, however
+many there are, when the 3D effect is on a fill or stroke, with the Transform on the object or on that fill or stroke. A
+paint that would differ between copies that are one solid is one color: a gradient, and a pattern with Transform Patterns on. A contour gradient, a gradient along or across a
+stroke, a freeform gradient on type, on art inside a clipping path or on art that one of these effects moves, and the
+paint of a Revolve's or an Extrude & Bevel's side that shows graphics are exported in one color, the average of the
+gradient's stops, or gray for a pattern, and `warnings` says so. A pattern that the document does not have is gray
+without a warning, except where copies that are one solid would each have it in a different place: `warnings` then
+reports it as a paint in one color. A solid with a library surface has no texture of its
 gradient or pattern either: the surface's own base color replaces the paint, and a surface without one takes the paint's
 one color.
 Graphics mapped onto a plane or onto Extrude & Bevel's front or back cap (`threeD.mapGraphic`) are exported as a PNG
@@ -21828,8 +21881,8 @@ picture, and leaves them out. Graphics mapped onto an object with a library surf
 shows its own maps. The reply's `warnings` names certain changes and omissions, such as maps scaled down to
 4096 pixels along a side, and is not a full list. No warning is added for maps left out because they have no effect on
 the surface, for a factor drawn into a picture (a color in OBJ, or a normal map's strength in OBJ, USDA and USDZ),
-for a mirror image that OBJ draws beside a picture, or for a gradient or pattern exported in one color because of its
-kind or its place, such as a contour gradient. The pictures of one
+for a mirror image that OBJ draws beside a picture, or for a gradient or pattern exported in one color under a library
+surface. The pictures of one
 asset with a library surface take at most 128 MiB, and so does a whole `.gltf` file, which holds them as base64. In OBJ,
 USDA and USDZ, where a picture that several materials share counts once, they also hold at most 536,870,912 pixels, the
 PNG maps prepared for them take at most 128 MiB, and drawing them takes at most 2,147,483,648 pixels, equal pictures
@@ -23397,10 +23450,11 @@ Languages other than English are spell-checked from **Language packs**: one per 
 Hunspell dictionary, hyphenation patterns and licence texts, published by storytold/craft-i18n (release
 `language-packs-2`, whose `index.json` VectorCraft pins by its sha256). They are installed into the font store folder
 the Craft apps share, so a pack installed in another Craft app is used here too. A language's dictionary is looked up
-in an installed pack, then in the system's Hunspell dictionaries. German, Polish, Portuguese and Italian text also
-hyphenates from its installed pack. French, Spanish, Dutch, Danish, Finnish and the eleven Indian languages with
-bundled patterns hyphenate without a pack and do not read a pack's patterns. The desktop app and `vectorcraft-cli`
-read the installed packs; the web app has none, and no `proof.*` commands.
+in an installed pack, then in the system's Hunspell dictionaries. Text also hyphenates from its language's installed
+pack, except in English, in French, Spanish, Dutch, Danish, Finnish and the eleven Indian languages with bundled
+patterns, which hyphenate without a pack and do not read a pack's patterns, and in the six languages listed under
+`proof.installPack`. The desktop app and `vectorcraft-cli` read the installed packs; the web app has none, and no
+`proof.*` commands.
 
 - `proof.packs {refresh?}` lists the packs of the index fetched last (`packs`, each with `locale`, `name`, `size` in
   bytes, `licence`, `class`, `spelling`, `hyphenation` and `installed`), the packs in use (`installed`), the installs
@@ -23409,13 +23463,28 @@ read the installed packs; the web app has none, and no `proof.*` commands.
   used instead of the pinned one (`indexOverride`, from `CRAFT_LANGUAGE_PACK_INDEX`) and whether there is a store to
   install into (`available`), and the languages of the front document's visible, unlocked type that have no
   dictionary (`missing`: each `lang` with the `locale` of the pack that has one, `null` before the index is first
-  fetched, and `hyphenation`, `true` when the language has no break points without the pack and gets them from it; a
-  language the fetched index has no dictionary for is left out). `refresh: true` fetches the index again.
+  fetched, and `hyphenation`, `true` when the language has no break points without the pack and gets them from it,
+  which before the index is first fetched is known only for German, Italian, Polish and Portuguese; a language the
+  fetched index has no dictionary for is left out). `refresh: true` fetches the index again.
 - `proof.installPack {locale}` downloads a pack, checks its sha256 and installs it (fetching the index first when it
   doesn't list the locale). Every open document is laid out and checked again with it: spelling uses its dictionary,
-  and German, Italian, Polish and Portuguese type hyphenates with its patterns, if it has any. In other languages it
-  adds no break points. `locale` is the pack's tag, like `nl` or `pt-br` (`pt_BR` reads as `pt-br`).
-- `proof.removePack {locale}` removes an installed pack, not while it installs.
+  and type in its language hyphenates with its patterns, if it has any, within the paragraph's hyphenation settings.
+  A word with a letter that the patterns don't have stays whole, except in Bulgarian, Turkish and Russian, where
+  VectorCraft's own rules break it, as they break every word while no pack with patterns is installed. English,
+  French, Spanish, Dutch, Danish, Finnish, Hindi, Marathi, Gujarati, Bengali, Punjabi, Tamil, Telugu, Kannada,
+  Malayalam, Odia and Assamese keep the break points VectorCraft has for them, with or without a pack. A pack adds
+  no break points in Sanskrit, Nepali, Konkani, Maithili, Bhojpuri and Kashmiri, written in Devanagari. `locale` is
+  the pack's tag, like `nl` or `pt-br` (`pt_BR` reads as `pt-br`). Type tagged with a region reads that region's pack
+  first (`de-AT` reads `de-at`), then the one for the language. Text in linked frames flows between them again, and the
+  Type tool's caret or selected characters are followed into the frame they moved to. When the characters cannot be
+  selected there, because they are split between two frames or moved into a locked or hidden one, nothing stays selected.
+  An install that ends before the command returns (`{installed: true}`) first keeps typing in progress as its own undo
+  step, and its reply has a `warning` when the selection was lost. An install in the background (`{started: true}`)
+  replies before the documents are laid out, so its reply never has the `warning`; it lays out a document once typing in
+  it has ended, and the app shows the warning in its status bar.
+- `proof.removePack {locale}` removes an installed pack, not while it installs. Typing in progress is kept as its own
+  undo step first. Every open document is laid out and checked again without the pack, and the reply has a `warning`
+  when the selection was lost, as above.
 
 Installs and index fetches need downloading on. Only the person using a Craft app turns it on, with their own click
 (in VectorCraft: Install, Refresh List or Get Language Pack in Edit › Preferences › Language Packs, or in the bar over
@@ -28876,16 +28945,16 @@ records the value used, and a replay of that entry scales corners the same way w
 
 | Command | Parameters (default) | Does |
 |---|---|---|
-| `addon.arrange.grid` | `layout`: `grid`, `row`, `column` (`grid`); `columns`: 1…10000 (⌈√count⌉, never more than the count); `gapX` pt (10), `gapY` pt (`gapX`), each −1000000…1000000; `centerOnArtboard` (false) | Lays the objects out in their stacking order from the back, left to right and top to bottom. Each cell is as wide as the widest object in its column and as tall as the tallest in its row, and each object is centred in its cell. The grid starts at the selection's top-left, or is centred on the artboard under the selection's centre (the first artboard when none is there). → `{count}` |
-| `addon.arrange.offset` | `direction`: `row` (left to right), `column` (top to bottom) (`row`); `gap` pt, −1000000…1000000 (10; negative overlaps the objects); `order`: `stacking` (stacking order from the back), `position` (by left edge in a row, by top edge in a column; equal edges keep their stacking order) (`stacking`); `reverse` (false) | Chains the objects one after another in that order: the first stays where it is, and each later one moves only along the direction so that its left (top) edge is `gap` past the right (bottom) edge of the one before it; its place across the direction stays. An object aligned to the pixel grid snaps to it after it moves, so the gap before it can differ from `gap`, and the next one starts from where it snapped. An Objects on Path group is measured with its members put back on the path after it moves. Measured by visual bounds, a clipping group by its mask. Needs two objects or more. → `{count}` |
-| `addon.arrange.swap` | `size` (false); `scaleStrokes` (the Scale Strokes & Effects preference); `corners` (the Scale Corners preference) | Swaps the bounds centres of exactly two selected objects (off otherwise); with `size`, each also takes the other's width and height. |
-| `addon.arrange.replace` | `fit`: `keep`, `bounds` (the replaced object's width and height), `proportional` (fits inside them) (`keep`); `scaleStrokes`; `corners` (the Scale Corners preference); `keep` (false) | Puts a copy of the topmost selected object centred on each of the other selected objects, in that object's place in the stacking order; the replaced objects are deleted unless `keep` (the copy then goes right above each). Needs two objects or more; the copies are selected. → `{ids}` |
-| `addon.arrange.size` | `width`, `height` pt, 0.001…1000000 (at least one); `proportional` (false: a side not given stays; true: it follows the given one in proportion); `reference` 0…8 (4, the centre); `scaleStrokes`; `corners` (the Scale Corners preference) | Gives every selected object that width and height, keeping its reference point in place (the 9-point grid row by row from the top-left). |
+| `addon.arrange.grid` | `layout`: `grid`, `row`, `column` (`grid`); `columns`: 1…10000 (⌈√count⌉, never more than the count); `gapX` pt (10), `gapY` pt (`gapX`), each −1000000…1000000; `centerOnArtboard` (false); `patterns` (the Transform Pattern Tiles preference) | Lays the objects out in their stacking order from the back, left to right and top to bottom. Each cell is as wide as the widest object in its column and as tall as the tallest in its row, and each object is centred in its cell. The grid starts at the selection's top-left, or is centred on the artboard under the selection's centre (the first artboard when none is there). → `{count}` |
+| `addon.arrange.offset` | `direction`: `row` (left to right), `column` (top to bottom) (`row`); `gap` pt, −1000000…1000000 (10; negative overlaps the objects); `order`: `stacking` (stacking order from the back), `position` (by left edge in a row, by top edge in a column; equal edges keep their stacking order) (`stacking`); `reverse` (false); `patterns` (the Transform Pattern Tiles preference) | Chains the objects one after another in that order: the first stays where it is, and each later one moves only along the direction so that its left (top) edge is `gap` past the right (bottom) edge of the one before it; its place across the direction stays. An object aligned to the pixel grid snaps to it after it moves, so the gap before it can differ from `gap`, and the next one starts from where it snapped. An Objects on Path group is measured with its members put back on the path after it moves. Measured by visual bounds, a clipping group by its mask. Needs two objects or more. → `{count}` |
+| `addon.arrange.swap` | `size` (false); `scaleStrokes` (the Scale Strokes & Effects preference); `corners` (the Scale Corners preference); `patterns` (the Transform Pattern Tiles preference) | Swaps the bounds centres of exactly two selected objects (off otherwise); with `size`, each also takes the other's width and height. |
+| `addon.arrange.replace` | `fit`: `keep`, `bounds` (the replaced object's width and height), `proportional` (fits inside them) (`keep`); `scaleStrokes`; `corners` (the Scale Corners preference); `patterns` (the Transform Pattern Tiles preference); `keep` (false) | Puts a copy of the topmost selected object centred on each of the other selected objects, in that object's place in the stacking order; the replaced objects are deleted unless `keep` (the copy then goes right above each). Needs two objects or more; the copies are selected. → `{ids}` |
+| `addon.arrange.size` | `width`, `height` pt, 0.001…1000000 (at least one); `proportional` (false: a side not given stays; true: it follows the given one in proportion); `reference` 0…8 (4, the centre); `scaleStrokes`; `corners` (the Scale Corners preference); `patterns` (the Transform Pattern Tiles preference) | Gives every selected object that width and height, keeping its reference point in place (the 9-point grid row by row from the top-left). |
 | `addon.arrange.match` | `source`: `key` (the key object, `select.key`), `top` (the frontmost selected object), `bottom` (the backmost) (the key object when the selection has one, else `top`); `size`: `none`, `width` (the height follows in proportion), `height` (the width follows in proportion), `both` (`none`); `rotate` (false); `stacking` (false); `reference` 0…8 (4, the center); `scaleStrokes`; `corners` (the Scale Corners preference); `patterns` (the Transform Pattern Tiles preference); at least one of `size`, `rotate` and `stacking` | Makes the other selected objects (at most 20000) match the source, which stays as it is. `size` gives each one the source's width, height or both, measured in each object's own bounding-box frame after it is turned, with no smallest scale; the side that follows in proportion follows the object's box before the match. Art that is aligned to the pixel grid is measured before it snaps. `rotate` turns each one to the source's bounding-box angle; both keep each object's reference point in place. `stacking` puts the others directly above the source, in its layer or group, in the order they had. `source: "key"` without a key object, a `size` that takes a width or a height the source or a target does not have, a `size` that a stroke or an effect that does not scale keeps a target from reaching, and a `stacking` match that would move a clipping path, are refused. When the others are already directly above the source, a `stacking` match leaves their places as they are; otherwise it is also refused when the source's layer or group or a target's own layer or group is locked, when it would take a target out of the blend input it is in (a blend's input objects and the art inside each one stay in that input; to restack the blend itself, select the whole blend), when it would put a target where the Layers panel does not allow it (among a blend's inputs, for example), or when it would move art into, out of or within a Live Paint group. A turned object with a live effect that moves it keeps its measured reference point in place. With Use Preview Bounds, for an object the match turns that carries a visible geometry or 3D effect or a live compound shape on itself or on art inside it, or a visible geometry or 3D effect in the art of a symbol it places, the match is refused when pixel snapping would move that object's reference point or change a dimension it was asked to match. The same refusal applies, with or without Use Preview Bounds, to a turned object that is pixel-aligned or holds pixel-aligned art or an instance of a pixel-aligned symbol. To match places, use `object.align {to: "key"}`. → `{source, count}` |
 | `addon.arrange.groupOverlapping` | none | Groups the selected objects (at most 20000) wherever their visual bounds overlap or touch, chains included: when A overlaps B and B overlaps C, all three go in one group. Only objects in the same layer or group are grouped together; objects that overlap nothing stay as they are. Each new group goes where its frontmost member was in the stacking order, and the groups and the objects left alone stay selected; with nothing overlapping it makes no step. Needs two objects or more. → `{groups: [id…], grouped}` (how many objects went into groups) |
 | `addon.arrange.groupRows` | `direction`: `row` (vertical extents), `column` (horizontal extents) (`row` when omitted; `null` is invalid). Parameters must be an object. | Groups the selected objects (at most 20000) into one group for each row (column): an object joins a row when its visual bounds overlap the row's extent from top to bottom (left to right). Measurement includes strokes and vector effects, measures a clipping group by its mask, and excludes raster effects such as shadows, glows, and blurs. Extents that only touch stay apart, and an object that overlaps two rows joins them into one. Only objects in the same layer or group and on the same artboard (the one holding the object's center, else the one it overlaps most) share a row. Objects outside all artboards, locked or hidden objects, clipping masks, layers, and sublayers stay in place. Every grouping candidate must have a parent that is a layer or group. The command rejects selections containing editable live blend keys, direct children of Shaper groups, live compound shapes, Objects on Path groups, or Live Paint groups, and any descendants of live graphs. Complete live groups and graphs can be grouped with other artwork. An object alone in its row stays as it is. Each new group goes where its frontmost member was in the stacking order, and the groups (top to bottom, or left to right) and the objects left alone stay selected; with no row of two objects or more it makes no step. Needs two objects or more. → `{groups: [id…], grouped}` (how many objects went into groups) |
 | `addon.arrange.randomizeOpacity` | `min`, `max` % 0…100 (30, 100; `min` not more than `max`); `seed` whole number (0); `ids` (the selection) | Gives each selected object its own opacity (the object opacity the Transparency panel sets), picked at random and evenly from `min` to `max`; the same seed, objects and range give the same opacities. Groups take one opacity of their own; the objects inside keep theirs. A run that changes no opacity, such as `min` and `max` both at the opacity every object has, records no undo step. → `{count}` |
-| `addon.arrange.sort` | `by`, `apply`: `width`, `height`, `area` (width × height), `x` (left edge), `y` (top edge), `opacity` (%), `stacking` (stacking order from the back) (`area`, `stacking`); `order`: `ascending` (small to large), `descending` (large to small), `random` (`ascending`); `distribute` (false); `seed` whole number (0, for `random`); `scaleStrokes`; `corners` (the Scale Corners preference); `ids` (the selection) | Sorts the selected objects (at most 20000) by `by` and gives them the values of `apply` in that order: the first gets the smallest value. Without `distribute` the objects trade the values they have; with it the values step evenly from the smallest to the largest. A width, height or area changes about each object's centre (an area in proportion), a place moves the top-left corner. Stacking order always trades places, and only among objects in the same layer or group. Needs two objects or more. → `{count}` |
+| `addon.arrange.sort` | `by`, `apply`: `width`, `height`, `area` (width × height), `x` (left edge), `y` (top edge), `opacity` (%), `stacking` (stacking order from the back) (`area`, `stacking`); `order`: `ascending` (small to large), `descending` (large to small), `random` (`ascending`); `distribute` (false); `seed` whole number (0, for `random`); `scaleStrokes`; `corners` (the Scale Corners preference); `patterns` (the Transform Pattern Tiles preference); `ids` (the selection) | Sorts the selected objects (at most 20000) by `by` and gives them the values of `apply` in that order: the first gets the smallest value. Without `distribute` the objects trade the values they have; with it the values step evenly from the smallest to the largest. A width, height or area changes about each object's centre (an area in proportion), a place moves the top-left corner. Stacking order always trades places, and only among objects in the same layer or group. Needs two objects or more. → `{count}` |
 | `addon.arrange.artboardGuides` | `offset` pt −1000000…1000000 (0: on the artboard's edges; more than 0 outside them, less than 0 inside); `artboards` [index…] (0-based; the active artboard); `artboard` index (the active artboard, which the app passes; the view's when left out, and the journal then records it for a replay); `all` (false; true: every artboard; not with `artboards`) | Adds a rectangular guide path around each of those artboards, `offset` from its edges, on the topmost top-level layer named Artboard Guides (made above the other layers when there is none; it keeps its lock and visibility). It acts on artboards, not on the selection. The guides have the current paint, which `view.guides.release` gives back with the path. A guide anywhere in that layer with the same rectangle is not added again, and a run that adds none makes no step. An inset that leaves an artboard no width or no height, and a guide edge past the document's coordinate limit (4,000,000 pt from the origin on a standard canvas, 1,000,000,000 pt on an infinite canvas), are errors. Off without artboards. → `{ids, layer, skipped}` |
 | `addon.arrange.markBounds` | `style`: `corners`, `rectangle` (`corners`); `bounds`: `geometric` (strokes not counted), `visual` (strokes, brush art and effects as drawn) (`geometric`); `length` pt 0.001…1000000 (10, for `corners`); `weight` pt 0.01…1000 (1); `color` (`#ff0000`; an RGB color takes the document's color mode) | Draws marks on the bounds of each selected object (at most 20000), not around the whole selection: a group named Corner Marks of four L-shaped marks, one on each corner with its two legs running inward along the edges (each leg at most half the side it runs along), or a rectangle named Bounds. The marks have no fill and the stroke given, and go directly above their object, or above the outermost clip group, clipping sublayer or live object (a blend, compound path, compound shape, Shaper group, Objects on Path group, Live Paint group, dimension, graph, flare, envelope, mesh, repeat, intertwine, Image Trace group, generated art group, graph series, graph design copy or clipping pieces group) that holds it, so a blend key or compound shape operand gets its marks outside the live object. In isolation mode, an object whose marks would go outside the isolated art is an error that makes no step. Selected parts of compound paths, envelopes, meshes, repeats, Shaper groups and blends with a stored spine or Align to Path, and hidden Image Trace sources, are measured as the outermost such live object, with one set of marks per object. Other blend keys and compound shape operands keep their own bounds. A clip group is measured by its clipping path and other groups by their members together. Guides and objects without bounds, such as empty groups, get no marks, and with `corners` neither does an object whose sides are too short for any leg; a selection with nothing to mark is an error that makes no step. The marks are selected. → `{ids, count}` |
 

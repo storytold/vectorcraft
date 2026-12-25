@@ -85,9 +85,8 @@ pub mod package;
 pub mod packs;
 mod paint;
 mod panelcmds;
-pub(crate) use panelcmds::{
-    FONT_REFLOW_SELECTION_WARNING, follow_paste, font_reflow_selection, paste_place, restore_font_reflow_selection, story_frames_in,
-};
+pub use panelcmds::FONT_REFLOW_SELECTION_WARNING;
+pub(crate) use panelcmds::{follow_paste, font_reflow_selection, paste_place, restore_font_reflow_selection, story_frames_in};
 pub mod params;
 pub mod patch;
 mod path;

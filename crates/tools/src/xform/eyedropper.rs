@@ -18,7 +18,9 @@
 //! bounding box and a transparent part of an image or a placed document (unless a fill, a stroke or
 //! a live effect of it or of its container may paint there). A click between the shapes of a symbol
 //! instance's art copies the instance's attributes, and a Shift-click there samples the paper
-//! through the gap under the same conditions (the instance's own fill only stains its art). A drop
+//! through the gap under the same conditions (the instance's own fill only stains its art). A gap in
+//! a path's pattern works the same way, unless the path has a live effect or a brush draws a stroke
+//! of it. Template layers that View > Hide Template hides leave such gaps too. A drop
 //! shadow outside its object, or brush art away from its stroke, is not hit, so the paper under it
 //! is sampled. An armed pick (a gradient stop, say) still waits for an object, Alt has nothing to
 //! paint onto, picked mesh points keep their fills, and no paper is sampled on the transparency
@@ -218,9 +220,9 @@ impl Sampler<'_> {
 }
 
 /// The Eyedropper's hit options: a click inside a fill or among characters samples it too,
-/// whatever Object and Type Object Selection by Path Only say.
+/// whatever Object and Type Object Selection by Path Only say. Hidden template layers do not supply color.
 fn sample_options(cx: &ToolContext) -> HitOptions {
-    HitOptions { path_only: false, type_path_only: false, ..cx.hit_options() }
+    HitOptions { path_only: false, type_path_only: false, hide_templates: cx.hide_templates, ..cx.hit_options() }
 }
 
 /// The visible object under `p`, using the Eyedropper's source selection rules.
@@ -508,11 +510,9 @@ fn color_under(s: &mut Sampler, doc: &Document, levels: &mut [Option<Document>],
             }
             if alpha > 0.0 {
                 front.push((c, alpha, id));
-            } else if n.opacity > 0.0 && has_live_effect(n, |id| !vectorcraft_effects::is_geometry_only(id))
-                || h.ancestry.iter().any(|a| *a != id && *a != h.leaf && paints(a))
-            {
-                // The path is sampled with its geometry effects, but its other effects and the
-                // paint of its containers are not sampled.
+            } else if n.opacity > 0.0 && paints_past_sample(n) || h.ancestry.iter().any(|a| *a != id && *a != h.leaf && paints(a)) {
+                // The path is sampled with its geometry effects, but not all it draws is, and the
+                // paint of its containers is not sampled.
                 s.coverage_unknown = true;
             }
             passed.insert(id);
@@ -553,16 +553,35 @@ fn reports_empty(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_) | NodeKind::SymbolInstance { .. })
 }
 
-/// Has `n`, or a fill or stroke that it draws, a visible live effect whose id `counts`? A symbol
+/// Has `n`, or a fill or stroke that it draws, a visible live effect that `counts`? A symbol
 /// instance passes the effects of a visible fill or stroke on to its art even without a paint.
-fn has_live_effect(n: &Node, counts: impl Fn(&str) -> bool) -> bool {
+fn has_live_effect(n: &Node, counts: impl Fn(&vectorcraft_doc::Effect) -> bool) -> bool {
     let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
-    let any = |effects: &[vectorcraft_doc::Effect]| effects.iter().any(|effect| effect.visible && counts(&effect.id));
+    let any = |effects: &[vectorcraft_doc::Effect]| effects.iter().any(|effect| effect.visible && counts(effect));
     any(&n.appearance.effects)
         || n.appearance
             .items
             .iter()
             .any(|item| item.visible() && item.opacity() > 0.0 && (instance || !item.paint().is_none()) && any(item.effects()))
+}
+
+/// Can path `n` paint where [`path_paint_sample`] gives no color: has it a live effect that does more
+/// than change its outline, a stroke that a brush draws, or a Transform effect that also scales its
+/// strokes or moves its patterns?
+fn paints_past_sample(n: &Node) -> bool {
+    let moves_paint = |effects: &[vectorcraft_doc::Effect]| {
+        effects.iter().any(|effect| {
+            effect.visible
+                && effect.id == "distort.transform"
+                && ["patterns", "strokes"].iter().any(|key| vectorcraft_effects::flag(&effect.params, key, false))
+        })
+    };
+    has_live_effect(n, |effect| !vectorcraft_effects::is_geometry_only(&effect.id))
+        || moves_paint(&n.appearance.effects)
+        || n.appearance.items.iter().any(|item| {
+            let brushed = matches!(item, vectorcraft_doc::AppearanceItem::Stroke(stroke) if stroke.brush.is_some());
+            item.visible() && item.opacity() > 0.0 && !item.paint().is_none() && (brushed || moves_paint(item.effects()))
+        })
 }
 
 /// Can the appearance of `n` paint where its contents are empty: has it a visible fill or stroke,
@@ -1063,12 +1082,45 @@ fn art_color_at(s: &mut Sampler, levels: &mut [Option<Document>], art: impl Into
     for id in placed {
         s.require_coverage(scratch.remove(id).ok())?;
     }
+    let mut seeded = false;
     for mut n in art {
+        seeded |= paints_by_id(&n, s.opts.hide_templates);
         renumber(scratch, &mut n);
         s.require_coverage(scratch.insert(Some(layer), usize::MAX, n).ok())?;
     }
     let opts = HitOptions { scope: None, tol: 0.0, outline: false, ..s.opts };
-    color_under(s, scratch, deeper, p, opts).map(|(c, _)| c)
+    let color = color_under(s, scratch, deeper, p, opts).map(|(c, _)| c);
+    // With their new ids, objects that a Random Transform effect places are not where the canvas draws them.
+    s.coverage_unknown |= seeded && color.is_none();
+    color
+}
+
+/// Does art `n` paint something that a Transform effect with Random places by the object's id?
+fn paints_by_id(n: &Node, hide_templates: bool) -> bool {
+    n.visible && n.opacity > 0.0 && !(hide_templates && n.is_template()) && placed_by_id(n, hide_templates, true)
+}
+
+/// Does a Transform effect with Random place `n` or something in it by its id? With `alone`, `n` is
+/// drawn as itself, and a fill or stroke that draws nothing does not count. Otherwise `n` is a
+/// clipping path or a part of an object made from its members, such as a blend, an envelope or a
+/// group with a live effect, and its shape counts whatever it paints.
+fn placed_by_id(n: &Node, hide_templates: bool, alone: bool) -> bool {
+    let seeded = vectorcraft_effects::is_id_seeded;
+    let own = if alone {
+        has_live_effect(n, seeded)
+    } else {
+        n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|item| item.effects())).any(seeded)
+    };
+    let group = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+    let plain = alone && group && n.extras().shaper.is_none() && !has_live_effect(n, |_| true);
+    // Hidden members still shape the steps of a blend and the outline of a compound path.
+    let takes_hidden = matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Compound { .. });
+    own || n.children().into_iter().flatten().enumerate().any(|(i, c)| {
+        // A hidden clipping path still clips.
+        let clip = i == 0 && n.clips();
+        let shown = c.visible && c.opacity > 0.0 && !(hide_templates && c.is_template());
+        (clip || takes_hidden || shown) && placed_by_id(c, hide_templates, plain && !clip)
+    })
 }
 
 /// Gives `n` and everything in it new ids from `doc` (pattern instances all have id 0).
@@ -1516,7 +1568,9 @@ impl EyedropperTool {
         }
         match sample_under(cx, p, read_files, MAX_WORK) {
             PointSample::Color(color, source) => Some(Click::Sample { color, source, meshes, stop }),
-            PointSample::Empty if reports_empty(n) && !cx.outline => self.artboard_paper(cx, p, mods),
+            // No art paints the point: a gap in the source's own art, or in a path's pattern. The sample
+            // of a path with a live effect can miss what the effect draws, so it gives no paper.
+            PointSample::Empty if !cx.outline && (reports_empty(n) || !has_live_effect(n, |_| true)) => self.artboard_paper(cx, p, mods),
             PointSample::Empty | PointSample::Unavailable => None,
         }
     }
@@ -2090,13 +2144,13 @@ mod tests {
             *template = true;
         }
         assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&crate::testutil::cx(&d, &s, &p), &click)), "#00ff00");
-        // A hidden layer is not a hit. The click is still on the artboard, so it samples the paper.
+        // A template layer that the view hides and a hidden layer are not hits. The click is still on the
+        // artboard, so it samples the paper.
+        let paper = vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&d.setup.paper())}))];
+        let hidden_template = ToolContext { hide_templates: true, ..crate::testutil::cx(&d, &s, &p) };
+        assert_eq!(EyedropperTool::default().pointer(&hidden_template, &click), paper, "View > Hide Template removes its pixels from sampling");
         d.node_mut(l).unwrap().visible = false;
-        let paper = color_json(&d.setup.paper());
-        assert_eq!(
-            EyedropperTool::default().pointer(&crate::testutil::cx(&d, &s, &p), &click),
-            vec![Action::Exec("paint.sampleColor".into(), json!({"color": paper}))]
-        );
+        assert_eq!(EyedropperTool::default().pointer(&crate::testutil::cx(&d, &s, &p), &click), paper);
         // Distorted with its left and right swapped, the blue pixel is drawn at the left.
         d.node_mut(l).unwrap().visible = true;
         let q = [(30.0, 0.0), (0.0, 0.0), (0.0, 10.0), (40.0, 10.0)].map(|(x, y)| craft_geom::Point::new(x, y));
@@ -3376,6 +3430,131 @@ mod tests {
         d.node_mut(id).unwrap().appearance.set_fill(Paint::Pattern { pattern: "Halves".into(), xf: tiny });
         assert_eq!(sampled_hex(&at(&d, 150.05)), "#ff0000");
         assert_eq!(sampled_hex(&at(&d, 150.15)), "#0000ff");
+    }
+
+    #[test]
+    fn hidden_template_layers_in_pattern_tiles_do_not_supply_color() {
+        use craft_geom::Rect;
+        use vectorcraft_doc::{LayerColor, NodeId};
+        let (mut d, id) = doc_with_rect();
+        let tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let blue = filled_rect(tile, Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+        let mut template = Node::layer(NodeId(0), "Template", LayerColor::Preset(0));
+        if let NodeKind::Layer { template: is_template, children, .. } = &mut template.kind {
+            *is_template = true;
+            children.push(filled_rect(tile, Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
+        }
+        let mut pattern = vectorcraft_doc::PatternDef::new("Template tile", vec![blue, std::sync::Arc::new(template)]);
+        pattern.tile = tile;
+        d.patterns.push(pattern);
+        d.node_mut(id).unwrap().appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Template tile"));
+        let (s, p) = (Selection::default(), paint());
+        let at = Point::new(135.0, 155.0);
+        let shown = cx(&d, &s, &p);
+        let hidden = ToolContext { hide_templates: true, ..cx(&d, &s, &p) };
+        assert_eq!(sample_color_at(&shown, at).map(|c| c.to_hex()), Some("#ff0000".into()), "the template supplies color while shown");
+        assert_eq!(sample_color_at(&hidden, at).map(|c| c.to_hex()), Some("#0000ff".into()), "hiding templates reveals the lower tile art");
+
+        // With only the template layer in the tile, hiding it leaves a gap that shows the paper.
+        d.patterns[0].art.remove(0);
+        let shift = PointerEvent::new(PointerKind::Down, at.x, at.y).with_mods(Mods { shift: true, ..Default::default() });
+        let click = |d: &Document, hide_templates: bool| {
+            EyedropperTool::default().pointer(&ToolContext { hide_templates, ..crate::testutil::cx(d, &s, &p) }, &shift)
+        };
+        let paper = vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&d.setup.paper())}))];
+        assert_eq!(sampled_hex(&click(&d, false)), "#ff0000", "the template is shown");
+        assert_eq!(click(&d, true), paper, "the hidden template leaves the paper");
+        // A live effect of the path may paint there, also when the path lies under another one with a gap.
+        let mut covered = d.clone();
+        let above = covered.alloc_id();
+        let mut top = d.node(id).unwrap().clone();
+        top.id = above;
+        covered.insert(Some(d.layers[0].id), usize::MAX, top).unwrap();
+        assert_eq!(click(&covered, true), paper, "two paths with gaps");
+        for (effect, params) in [
+            ("stylize.dropShadow", json!({"x": 0, "y": 0, "blur": 0})),
+            ("distort.transform", json!({"moveH": 5, "patterns": true})),
+            ("distort.transform", json!({"scaleH": 110, "strokes": true})),
+        ] {
+            let effect = vectorcraft_doc::Effect { id: effect.into(), params, visible: true };
+            for d in [&d, &covered] {
+                let mut changed = d.clone();
+                changed.node_mut(id).unwrap().appearance.effects.push(effect.clone());
+                assert!(click(&changed, true).is_empty(), "{effect:?}");
+            }
+        }
+        let mut moved = d.clone();
+        let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true };
+        moved.node_mut(id).unwrap().appearance.effects.push(effect);
+        assert!(click(&moved, true).is_empty(), "an effect that changes only the outline");
+        // A Random Transform effect in the tile places its art elsewhere than the sample does.
+        let mut random = d.clone();
+        let mut dot = (*filled_rect(Rect::new(0.0, 0.0, 1.0, 1.0), Paint::solid(Color::BLACK))).clone();
+        let effect =
+            |random: bool| vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 0.5, "random": random}), visible: true };
+        dot.appearance.effects = vec![effect(false)];
+        random.patterns[0].art.push(std::sync::Arc::new(dot.clone()));
+        assert_eq!(click(&random, true), paper, "a gap beside the dot");
+        dot.appearance.effects = vec![effect(true)];
+        let dot = std::sync::Arc::new(dot);
+        *random.patterns[0].art.last_mut().unwrap() = dot.clone();
+        assert!(click(&random, true).is_empty(), "the canvas may show the dot there");
+        // The effect of a fill counts when the fill has a paint.
+        let mut row = (*dot).clone();
+        let effects = std::mem::take(&mut row.appearance.effects);
+        *row.appearance.items[0].effects_mut() = effects.clone();
+        *random.patterns[0].art.last_mut().unwrap() = std::sync::Arc::new(row.clone());
+        assert!(click(&random, true).is_empty(), "the effect of a painted fill");
+        row.appearance.set_fill(Paint::None);
+        assert_eq!(*row.appearance.items[0].effects(), effects, "the fill without paint keeps its effect");
+        *random.patterns[0].art.last_mut().unwrap() = std::sync::Arc::new(row);
+        assert_eq!(click(&random, true), paper, "a fill without paint draws nothing");
+        // A symbol instance's art takes the effects of its fill, also of one without paint.
+        let art = filled_rect(Rect::new(0.0, 0.0, 1.0, 1.0), Paint::solid(Color::BLACK));
+        random.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Dot".into(), art });
+        let mut instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: craft_geom::Affine::IDENTITY });
+        *random.patterns[0].art.last_mut().unwrap() = std::sync::Arc::new(instance.clone());
+        assert_eq!(click(&random, true), paper, "a gap beside the instance");
+        instance.appearance.set_fill(Paint::None);
+        *instance.appearance.items[0].effects_mut() = effects;
+        *random.patterns[0].art.last_mut().unwrap() = std::sync::Arc::new(instance);
+        assert!(click(&random, true).is_empty(), "the canvas may show the instance's dot there");
+        // The effect of a clipping path's fill moves the region it clips to, also without paint and while hidden.
+        let mut clip = (*filled_rect(Rect::new(0.0, 0.0, 1.0, 1.0), Paint::None)).clone();
+        clip.set_clipping_path(true);
+        for (is_random, visible) in [(false, true), (true, true), (true, false)] {
+            clip.visible = visible;
+            *clip.appearance.items[0].effects_mut() = vec![effect(is_random)];
+            let clipped = filled_rect(tile, Paint::solid(Color::BLACK));
+            let mut group = Node::group(NodeId(0), vec![std::sync::Arc::new(clip.clone()), clipped]);
+            group.set_clips(true);
+            *random.patterns[0].art.last_mut().unwrap() = std::sync::Arc::new(group);
+            let clicked = click(&random, true);
+            if is_random {
+                assert!(clicked.is_empty(), "the canvas may show the clipped art there, visible: {visible}");
+            } else {
+                assert_eq!(clicked, paper, "a gap beside the clipped art");
+            }
+        }
+        // The effect paints nothing in a template layer that is hidden.
+        let mut in_template = d.clone();
+        let template = std::sync::Arc::make_mut(&mut in_template.patterns[0].art[0]);
+        *template.children_mut().unwrap() = vec![dot];
+        assert_eq!(click(&in_template, true), paper, "a hidden template layer with the dot");
+        // The art of a brush may reach into the gap from a stroke that the click does not hit.
+        let mut brushed = d.clone();
+        let look = &mut brushed.node_mut(id).unwrap().appearance;
+        look.set_stroke(Paint::solid(Color::BLACK));
+        assert_eq!(click(&brushed, true), paper, "a plain stroke does not reach the gap");
+        brushed.node_mut(id).unwrap().appearance.stroke_mut().unwrap().brush = Some("Charcoal".into());
+        assert!(click(&brushed, true).is_empty(), "the brush's art may paint in the gap");
+        let look = &mut d.node_mut(id).unwrap().appearance;
+        look.set_fill(Paint::None);
+        look.set_stroke(vectorcraft_doc::pattern::pattern_paint("Template tile"));
+        look.stroke_mut().unwrap().width = 100.0;
+        assert_eq!(click(&d, true), paper, "a gap in the pattern of a stroke");
+        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().brush = Some("Charcoal".into());
+        assert!(click(&d, true).is_empty(), "the brush's art may paint in the gap");
     }
 
     /// Tile art painted with another pattern is sampled where that tile draws it: the inner

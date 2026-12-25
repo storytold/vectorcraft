@@ -2401,6 +2401,12 @@ impl Session {
         self.with_tool_cx(view, |t, cx| t.drawing_end(cx))
     }
 
+    /// The outline of the active tool's brush tip while its center is at the pointer (see
+    /// `Tool::pointer_ring`).
+    pub fn tool_pointer_ring(&mut self, view: ViewInfo) -> Option<vectorcraft_tools::TipRing> {
+        self.with_tool_cx(view, |t, cx| t.pointer_ring(cx))
+    }
+
     /// The perspective grid's overlays: the grid, and the Plane Switching Widget with its Hide Grid
     /// button while the widget shows (the start of [`Self::overlays`]).
     pub fn grid_overlays(&self, view: ViewInfo) -> Vec<Overlay> {
