@@ -159,7 +159,8 @@ pub fn exports_three_d(n: &Node) -> bool {
 /// Does `n` carry a 3D effect ([`exports_three_d`]) that takes the art `n` shows: nothing in it
 /// that can't become a solid, such as an image or a missing symbol, and no more objects than
 /// [`MAX_THREE_D_MEMBERS`], the pieces of its gradient meshes counted? `n` draws flat with the
-/// effect otherwise. The symbols come from `doc`.
+/// effect otherwise, and also when a solid of the art it takes is past the limits, which this does
+/// not find out: it builds no solids. The symbols come from `doc`.
 pub fn takes_three_d_art(doc: Option<&Document>, n: &Node) -> bool {
     if !exports_three_d(n) {
         return false;

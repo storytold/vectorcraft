@@ -441,8 +441,9 @@ solids are ([Groups](#groups)), turned about one shared axis.
   quads, joined where the color hardly changes. Expanding a mesh that has a 3D effect, or is in a group with one, makes
   pieces that meet without overlapping, so the group draws the same solids. A mesh of more than 4,096 pieces
   is refused, and so is the group it expands into. When the effect does not take the mesh or the group it is in, such as
-  a group that passes that limit with its other objects, the drawing stays flat, and the expanded pieces reach under
-  their neighbors, as those of a mesh without a 3D effect do. These are VectorCraft's own rules.
+  a group that passes that limit with its other objects or holds a shape with too many points for a solid, the drawing
+  stays flat, and the expanded pieces reach under their neighbors, as those of a mesh without a 3D effect do. These are
+  VectorCraft's own rules.
 - An envelope builds from its bent art, and a repeat (grid, radial, mirror or Repeater) from its copies, cut to the
   boundary of a clipped Repeater. Expanding either leaves the effect on a group of that art, a clipping group for a
   clipped Repeater, which draws the same solid. Releasing either leaves the effect on a group of the source art, so the solid is that of the source.
