@@ -12684,6 +12684,28 @@ fn a_group_with_its_own_fill_over_live_art_comes_in_with_it_where_it_draws_as_it
     }
 }
 
+/// A drawn look with an opacity mask that is on, where the group has none, stays: the group would
+/// open unmasked. A disabled one doesn't matter.
+#[test]
+fn a_group_with_its_own_fill_keeps_a_look_masked_on_its_own() {
+    // GUARDS: over plain members the group took the look's place, and the mask was gone.
+    let square = |x: f64| format!("{RED}{}f\n", rect_path(x, 0.0, x + 10.0, 10.0));
+    let look = format!("0 0 0 0 0 0 1 Xa\n{}f\n{}f\n", rect_path(0.0, 0.0, 10.0, 10.0), rect_path(20.0, 0.0, 30.0, 10.0));
+    // Black over the left half of the second square hides that half.
+    let black = format!("0 0 0 1 0 0 0 Xa\n{}f\n", rect_path(20.0, 0.0, 25.0, 10.0));
+    let own = hidden_once(&format!("0 Ae\nu\n{}{}U\n", square(0.0), square(20.0)));
+    let styles = format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", fill_style("Blue", "0 0 0 0 0 0 1 Xa\n"));
+    for disabled in [0, 1] {
+        let mask = format!("/ArtDictionary :\n/Mask :\n{disabled} /Bool (Disabled) ,\nX=\n{black}X+\n (Art) ,\n; (AI9_Mask) ,\n;\n");
+        let r = read_ok(&(styles.clone() + &layer(&format!("0 Ae\nu\n{look}U\n{mask}{own}1 (Blue) XW\n"))));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "disabled {disabled}: {a:#?}");
+        let live = disabled == 1;
+        assert_eq!(a[0].appearance.items.is_empty(), !live, "disabled {disabled}: {a:#?}");
+        assert_eq!(a[0].extras().mask.is_some(), !live, "disabled {disabled}: {a:#?}");
+    }
+}
+
 /// What isn't read keeps a group's drawn look only where it may show: not when it is hidden, in a
 /// hidden object or in a disabled opacity mask. Under a clipping path it shows.
 #[test]

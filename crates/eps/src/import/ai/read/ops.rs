@@ -1056,10 +1056,15 @@ impl<'a> Reader<'a> {
         });
         // So is a group whose own fills and strokes paint what is checked ([`Outline::Checked`]), such
         // as a live blend, within [`super::member_looks::MAX_PAINT_WORK`]. An envelope's drawn art can
-        // take its place again, so the group must draw the same with that too.
+        // take its place again, so the group must draw the same with that too. Aligned dashes need a
+        // check of their own below, so without one left nothing is drawn here.
         let appearance = appearance.filter(|ap| {
-            let Some(group) = read.filter(|st| !st.items.is_empty()).and_then(|_| group_as_shown(object, look, states)) else { return true };
-            if unread_around || self.in_brush_art || !comparable_with(&group, look, hidden, &self.hidden_ids) {
+            let none = HashSet::new();
+            let copies = if hidden { &none } else { &self.hidden_ids };
+            let shown = read.filter(|st| !st.items.is_empty()).and_then(|_| group_as_shown(object, look, states, copies));
+            let Some(group) = shown else { return true };
+            let no_check = aligns_dashes(ap) && self.dash_checks == 0;
+            if no_check || unread_around || self.in_brush_art || !comparable_with(&group, look, hidden, &self.hidden_ids) {
                 return false;
             }
             let layer = self.doc.alloc_id();
@@ -1273,6 +1278,16 @@ fn take_group_mask(look: &mut Node, object: &mut Node) {
 /// Does `n` or anything in it have an opacity mask? Deeper than [`MAX_DEPTH`] counts as yes.
 fn masked(n: &Node, depth: usize) -> bool {
     depth > MAX_DEPTH || n.extras().mask.is_some() || n.children().into_iter().flatten().any(|c| masked(c, depth + 1))
+}
+
+/// Does the drawn look `n` have an opacity mask that is on, on itself or on something in it that
+/// shows? With `all` (a hidden look, drawn as shown) hidden objects count too. The objects in
+/// `copies` don't. Deeper than [`MAX_DEPTH`] counts as yes.
+fn mask_shows(n: &Node, all: bool, copies: &HashSet<NodeId>, depth: usize) -> bool {
+    let drawn = |c: &Node| (all || c.visible) && !copies.contains(&c.id);
+    depth > MAX_DEPTH
+        || n.extras().mask.as_ref().is_some_and(|m| !m.disabled)
+        || n.children().into_iter().flatten().any(|c| drawn(c) && mask_shows(c, all, copies, depth + 1))
 }
 
 /// Does `n` or anything shown in it (to [`MAX_DEPTH`]) paint? Any object other than a path, a
@@ -1988,21 +2003,24 @@ fn put_back_alike(
 }
 
 /// Group `object` as it is compared with `look`, its drawn look, when its own fills and strokes paint
-/// something there other than its members' own outlines ([`Outline`]), and `None` when they don't. A
-/// hidden one shows what it holds as its look does then ([`show_look_members`], by `own` and
-/// `joined`), and it has the look's isolation and knockout, which the file writes there.
-fn group_as_shown(object: &Node, look: &Node, (own, joined): (&HashMap<NodeId, bool>, &HashSet<NodeId>)) -> Option<Node> {
-    if !matches!(object.kind, NodeKind::Group { .. })
-        || slot_of(object.name.as_deref()).is_some()
-        || (look.visible && members_outline(object, 0) == Outline::Own)
-    {
+/// something there other than its members' own outlines ([`Outline`]) or its look has an opacity mask
+/// that the group doesn't, and `None` otherwise. A hidden one shows what it holds as its look does
+/// then ([`show_look_members`], by `own` and `joined`), and it has the look's isolation and knockout,
+/// which the file writes there. The objects of the look in `copies` aren't drawn with it.
+fn group_as_shown(object: &Node, look: &Node, (own, joined): (&HashMap<NodeId, bool>, &HashSet<NodeId>), copies: &HashSet<NodeId>) -> Option<Node> {
+    if !matches!(object.kind, NodeKind::Group { .. }) || slot_of(object.name.as_deref()).is_some() {
+        return None;
+    }
+    let mask_on = object.extras().mask.as_ref().is_some_and(|m| !m.disabled);
+    let look_masks = !mask_on && mask_shows(look, !look.visible, copies, 0);
+    if look.visible && !look_masks && members_outline(object, 0) == Outline::Own {
         return None;
     }
     let mut group = object.clone();
     if !look.visible {
         group.visible = false;
         show_look_members(&mut group, own, joined);
-        if members_outline(&group, 0) == Outline::Own {
+        if !look_masks && members_outline(&group, 0) == Outline::Own {
             return None;
         }
     }
@@ -3560,7 +3578,8 @@ mod tests {
         };
         // Whether the group takes the fill, and whether it is checked against its look then.
         let look = Node::group(NodeId(10), vec![]);
-        let checked = |group: &Node, look: &Node| group_as_shown(group, look, (&HashMap::new(), &HashSet::new())).is_some();
+        let checked =
+            |group: &Node, look: &Node| group_as_shown(group, look, (&HashMap::new(), &HashSet::new()), &HashSet::from([NodeId(20)])).is_some();
         for (what, member, takes, checks) in [
             ("a symbol instance", instance(), false, true),
             ("an image", Arc::new(Node::new(NodeId(5), NodeKind::Image(Box::new(image)))), false, true),
@@ -3590,10 +3609,33 @@ mod tests {
         hidden_look.visible = false;
         assert!(checked(&Node::group(NodeId(3), vec![Arc::new(unseen_blend.clone())]), &hidden_look));
         assert!(!checked(&Node::group(NodeId(3), vec![square(4, red()), Arc::new(unseen_blend)]), &hidden_look));
+        // A mask that is on in the look and not on the group is checked over plain members too, on the
+        // look itself or in it. One on both isn't, nor a disabled one.
+        for (disabled, checks) in [(false, true), (true, false)] {
+            let mask = masked(disabled).extras().mask.clone();
+            let plain = Node::group(NodeId(3), vec![square(4, red())]);
+            let (mut on_look, mut on_group) = (look.clone(), plain.clone());
+            on_look.extras_mut().mask = mask.clone();
+            assert_eq!(checked(&plain, &on_look), checks, "disabled: {disabled}");
+            assert_eq!(checked(&plain, &Node::group(NodeId(10), vec![masked(disabled)])), checks, "in the look, disabled: {disabled}");
+            on_group.extras_mut().mask = mask;
+            assert!(!checked(&on_group, &on_look), "on both, disabled: {disabled}");
+            let mut hidden = on_look;
+            hidden.visible = false;
+            assert_eq!(checked(&plain, &hidden), checks, "hidden, disabled: {disabled}");
+        }
+        // Nor does one on something in the look that isn't drawn: hidden, or a copy (object 20).
+        let (mut unseen, mut copy) = (Node::clone(&masked(false)), Node::clone(&masked(false)));
+        unseen.visible = false;
+        copy.id = NodeId(20);
+        for undrawn in [unseen, copy] {
+            let plain = Node::group(NodeId(3), vec![square(4, red())]);
+            assert!(!checked(&plain, &Node::group(NodeId(10), vec![square(11, red()), Arc::new(undrawn)])));
+        }
         // The look's knockout is the group's.
         let mut knocked_out = look;
         knocked_out.knockout = Knockout::On;
-        let group = group_as_shown(&Node::group(NodeId(3), vec![blend()]), &knocked_out, (&HashMap::new(), &HashSet::new()));
+        let group = group_as_shown(&Node::group(NodeId(3), vec![blend()]), &knocked_out, (&HashMap::new(), &HashSet::new()), &HashSet::new());
         assert_eq!(group.map(|g| g.knockout), Some(Knockout::On));
         // Members nested past the reader's limit count as ones that don't.
         let deep = (0..=MAX_DEPTH).fold(square(4, red()), |n, _| Arc::new(Node::group(NodeId(3), vec![n])));
