@@ -297,6 +297,46 @@ fn puppet_turn_rehovers_only_after_a_canvas_release() {
     assert!(!ring(&mut app), "release outside the canvas restores no hover");
 }
 
+/// The number keys reach the Paintbrush on the canvas with a Bristle brush, 0 and those past the perspective planes'
+/// included, and set the brush's paint opacity. In Presentation Mode they leave it.
+#[test]
+fn the_canvas_gives_the_paintbrush_the_number_keys_with_a_bristle_brush() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.run("brush.setCurrent", serde_json::json!({"name": "Bristle Round"})).unwrap();
+    app.select_tool("paintbrush");
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    for (screen_mode, key, opacity) in
+        [(0, egui::Key::Num2, 20.0), (0, egui::Key::Num8, 80.0), (0, egui::Key::Num0, 100.0), (3, egui::Key::Num3, 100.0)]
+    {
+        app.ui.screen_mode = screen_mode;
+        frame(&mut app, &ctx, vec![]);
+        let press = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        frame(&mut app, &ctx, vec![press(true), press(false)]);
+        frame(&mut app, &ctx, vec![]);
+        let brush = app.run("brush.get", serde_json::json!({"name": "Bristle Round"})).unwrap();
+        assert_eq!(brush["opacity"].as_f64(), Some(opacity), "{key:?}");
+    }
+}
+
+/// A plain number key pressed before Cmd in the same frame still sets the opacity.
+#[test]
+fn a_number_key_pressed_just_before_cmd_is_not_lost() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.run("brush.setCurrent", serde_json::json!({"name": "Bristle Round"})).unwrap();
+    app.select_tool("paintbrush");
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, vec![]);
+    let key = egui::Event::Key { key: egui::Key::Num3, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    frame(&mut app, &ctx, vec![key, egui::Event::ModifiersChanged(egui::Modifiers::COMMAND)]);
+    frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+    let brush = app.run("brush.get", serde_json::json!({"name": "Bristle Round"})).unwrap();
+    assert_eq!(brush["opacity"].as_f64(), Some(30.0));
+}
+
 /// What a press of a Liquify tool on a rectangle's edge did.
 struct HeldPress {
     /// The points of the stroke the release committed.
@@ -498,14 +538,87 @@ fn a_hold_on_the_canvas_adds_nothing_to_a_control_requests_stroke() {
     }
 }
 
-/// The Blob Brush's or the Eraser's tip outline at the pointer, as the canvas draws it this pass.
-fn shows_tip(app: &mut VectorcraftApp) -> bool {
-    let view = app.view_info();
-    app.session.overlays(view).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::Path { .. }))
+/// Is the pointer the canvas last asked for a brush tip: a black ring on a white halo with its center marked?
+fn shows_tip(ctx: &egui::Context) -> bool {
+    use craft::behavior::{Cursor, PaintedCursor, RingTone};
+    matches!(
+        craft::ui::runtime::cursor::current(ctx),
+        Some(Cursor::Painted(
+            PaintedCursor::Circle { centre: true, tone: RingTone::BlackOnWhite, .. }
+                | PaintedCursor::Outline { centre: true, tone: RingTone::BlackOnWhite, .. }
+        ))
+    )
 }
 
-/// Use Precise Cursors or Caps Lock, or both, gives the Blob Brush and the Eraser only the crosshair: the tool draws no
-/// tip outline around it. With both off, each shows its own pointer and the tip outline.
+/// The Blob Brush, the Eraser and a liquify tool give the cursor service their tip and its center mark as one cursor, as
+/// wide as the tip is at the zoom, and the canvas draws no ring of its own that could trail the pointer.
+#[test]
+fn a_brush_tip_and_its_center_are_one_cursor() {
+    use craft::behavior::{Cursor, PaintedCursor};
+    for (tool, option) in [("blobBrush", "size"), ("eraser", "size"), ("warp", "diameter")] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+        app.select_tool(tool);
+        app.session.set_tool_option(option, &serde_json::json!(40));
+        let ctx = crate::testing::ui_context();
+        frame(&mut app, &ctx, vec![]);
+        let view = app.canvas_view().unwrap();
+        let at = view.to_screen(Point::new(200.0, 150.0));
+        for step in [0.0, 1.0] {
+            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at + egui::vec2(step, 0.0))]);
+        }
+        assert!(shows_tip(&ctx), "{tool}: {:?}", craft::ui::runtime::cursor::current(&ctx));
+        let Some(Cursor::Painted(PaintedCursor::Circle { radius, .. })) = craft::ui::runtime::cursor::current(&ctx) else {
+            panic!("{tool}: a round tip is a circle")
+        };
+        let want = view.to_screen(Point::new(20.0, 0.0)).x - view.to_screen(Point::ZERO).x;
+        assert!((radius - want).abs() < 0.01, "{tool}: {radius} points, not {want}");
+        let info = app.view_info();
+        assert_eq!(app.session.overlays(info), vec![], "{tool}: the canvas draws no ring");
+        // For a pointer that cannot show it, the canvas draws the ring.
+        let ring = tip_on_canvas(&mut app, info, Point::new(200.0, 150.0));
+        assert!(matches!(&ring[..], [vectorcraft_tools::Overlay::Path { .. }, ..]), "{tool}: {ring:?}");
+    }
+}
+
+/// The system shows no cursor for a finger, so the canvas draws the brush tip under it; a desktop pen moves the cursor.
+#[test]
+fn a_finger_has_no_cursor_to_show_the_brush_tip() {
+    use crate::touch::{Source, set_pen_seen, set_source, without_cursor};
+    assert!(without_cursor(true, false), "a finger");
+    assert!(!without_cursor(false, false), "a mouse");
+    assert!(!without_cursor(true, true), "a desktop pen");
+    set_source(Source::Pen);
+    assert!(without_cursor(true, true), "a pen on a touch screen");
+    set_source(Source::Mouse);
+    set_pen_seen(false);
+}
+
+/// Under a finger the brush tip is the canvas's alone: the pointer does not ask for it too, since the framework would
+/// paint a second ring there wherever the window takes no cursor image. A mouse after the finger has it again.
+#[test]
+fn a_finger_has_one_brush_tip() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("eraser");
+    app.session.set_tool_option("size", &serde_json::json!(40));
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let at = app.canvas_view().unwrap().to_screen(Point::new(200.0, 150.0));
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    assert!(shows_tip(&ctx) && pointer_shows_tip(&app, &ctx), "a mouse");
+    let touch = |phase| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos: at, force: None };
+    frame(&mut app, &ctx, vec![touch(egui::TouchPhase::Start), egui::Event::PointerMoved(at)]);
+    assert!(!shows_tip(&ctx) && !pointer_shows_tip(&app, &ctx), "a finger: {:?}", craft::ui::runtime::cursor::current(&ctx));
+    let info = app.view_info();
+    assert!(!tip_on_canvas(&mut app, info, Point::new(200.0, 150.0)).is_empty(), "the canvas has it");
+    frame(&mut app, &ctx, vec![touch(egui::TouchPhase::End), egui::Event::PointerMoved(at)]);
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at + egui::vec2(1.0, 0.0))]);
+    assert!(shows_tip(&ctx), "the mouse again");
+}
+
+/// Use Precise Cursors or Caps Lock, or both, gives the Blob Brush and the Eraser only the crosshair. With both off, each
+/// shows its tip.
 #[test]
 fn precise_cursors_hide_the_brush_tip_outline() {
     use craft::ui::runtime::windows::WindowHost;
@@ -526,7 +639,7 @@ fn precise_cursors_hide_the_brush_tip_outline() {
             let case = format!("{tool}, Use Precise Cursors {preference}, Caps Lock {caps_lock}");
             assert_eq!(app.session.caps_lock, caps_lock, "{case}: the session takes the host's Caps Lock state");
             assert_eq!(app.view_info().precise, precise, "{case}");
-            assert_eq!(shows_tip(&mut app), !precise, "{case}");
+            assert_eq!(shows_tip(&ctx), !precise, "{case}");
             assert_eq!(craft::ui::runtime::cursor::current(&ctx) == crosshair, precise, "{case}");
         }
     }
@@ -578,25 +691,25 @@ fn the_caps_lock_command_gives_the_brushes_the_crosshair() {
     frame(&mut app, &ctx, vec![]);
     let at = app.canvas_view().unwrap().to_screen(Point::new(200.0, 150.0));
     frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
-    assert!(shows_tip(&mut app));
+    assert!(shows_tip(&ctx));
     app.run("view.capsLock", serde_json::json!({"on": true})).unwrap();
     frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at + egui::vec2(1.0, 0.0))]);
     assert!(app.session.caps_lock, "the host's unchanged state leaves the command's in place");
-    assert!(!shows_tip(&mut app));
+    assert!(!shows_tip(&ctx));
     assert_eq!(craft::ui::runtime::cursor::current(&ctx), crosshair);
     app.run("view.capsLock", serde_json::json!({"on": false})).unwrap();
     frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
-    assert!(shows_tip(&mut app));
+    assert!(shows_tip(&ctx));
     assert_ne!(craft::ui::runtime::cursor::current(&ctx), crosshair);
     // With the host's Caps Lock on, the command turns it off for the tools and the canvas's pointer alike.
     WindowHost::of(&ctx).set_caps_lock(Some(true));
     frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at + egui::vec2(1.0, 0.0))]);
-    assert!(!shows_tip(&mut app));
+    assert!(!shows_tip(&ctx));
     assert_eq!(craft::ui::runtime::cursor::current(&ctx), crosshair);
     app.run("view.capsLock", serde_json::json!({"on": false})).unwrap();
     frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
     assert!(!app.session.caps_lock);
-    assert!(shows_tip(&mut app));
+    assert!(shows_tip(&ctx));
     assert_ne!(craft::ui::runtime::cursor::current(&ctx), crosshair);
 }
 

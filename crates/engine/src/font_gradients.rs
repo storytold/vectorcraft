@@ -86,6 +86,13 @@ pub(crate) fn collect(doc: &Document, boards: &[(char, Rect, Affine)], wanted: &
     Ok(gradients)
 }
 
+/// The placed gradient of a color layer that is not drawn yet.
+pub(crate) fn stand_in() -> GradientPaint {
+    let mut paint = GradientPaint::new(vectorcraft_color::Gradient::default());
+    paint.pin(Rect::new(0., 0., 1000., 1000.));
+    paint
+}
+
 pub(crate) fn colors(paint: &GradientPaint) -> impl Iterator<Item = [u8; 3]> + '_ {
     paint.gradient.stops.iter().map(stop_rgb)
 }

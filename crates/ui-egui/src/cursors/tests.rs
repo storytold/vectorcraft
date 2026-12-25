@@ -65,6 +65,72 @@ fn app_image(c: Cursor, scale: f32, standard: bool) -> craft::ui::runtime::curso
     image.unwrap_or_else(|| panic!("{c:?} has no image at {scale}"))
 }
 
+/// A flat brush tip in the app's look is one cursor image: the ellipse at the zoom and the center mark on the hotspot, both
+/// black in a white halo. A tip too large for an image keeps the mark in the ring's frame.
+#[test]
+fn a_brush_tip_is_one_image_with_its_center_on_the_hotspot() {
+    use craft::ui::canvas::{CanvasSpace, ToolContext};
+    use craft::ui::primitives::painted_image;
+    use craft::ui::runtime::cursor::BrushTipMarks;
+    use craft::ui::runtime::env::Env;
+    let zoom = 2.0;
+    let view = cb::CanvasView::new(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0)), craft_geom::Point::ZERO, zoom);
+    let cx = ToolContext::new(view.rect, Some(CanvasSpace::new(view, 1.0)));
+    // 40 by 20 pt: its edges are 40 and 20 points from the center at 200%.
+    let ring = TipRing { radius: 20.0, map: craft_geom::Affine::scale_non_uniform(1.0, 0.5) };
+    let cb::Cursor::Painted(painted) = tip_cursor(Cursor::BlobBrush, ring, &cx, &view) else { panic!("a brush tip is painted") };
+    let mut seen = None;
+    app_context(1.0, false)
+        .run_ui(Default::default(), |ui| {
+            let env = Env::of(ui);
+            seen = Some((painted_image(&env, &painted, 1.0), env.get::<BrushTipMarks>()));
+        })
+        .textures_delta
+        .clear();
+    let (image, marks) = seen.expect("the pass ran");
+    let image = image.expect("the tip fits a cursor image");
+    assert_eq!(marks, BrushTipMarks::WithRing);
+    let hot = image.hotspot.map(usize::from);
+    let pixel = |x: usize, y: usize| -> [u8; 4] {
+        let at = (y * usize::from(image.size[0]) + x) * 4;
+        image.rgba[at..at + 4].try_into().unwrap()
+    };
+    let black = |p: [u8; 4]| p[3] > 128 && p[..3].iter().all(|c| *c < 96);
+    let white = |p: [u8; 4]| p[3] > 128 && p[..3].iter().all(|c| *c > 160);
+    assert!(black(pixel(hot[0], hot[1])), "the center mark is on the hotspot: {:?}", pixel(hot[0], hot[1]));
+    // Outward along each axis from beyond the center mark: nothing, then the ring's halo and its line near its edge.
+    for (dx, dy, edge) in [(1, 0, 40), (0, 1, 20)] {
+        let along = |d: usize| pixel(hot[0] + dx * d, hot[1] + dy * d);
+        assert_eq!(along(edge / 2 + 2)[3], 0, "the tip is open between its center and its edge");
+        let near = || (edge - 3..=edge + 2).map(along);
+        assert!(near().any(black) && near().any(white), "the edge is {edge} points out: {:?}", near().collect::<Vec<_>>());
+    }
+}
+
+/// The mark in a brush tip leaves the ring readable: a tip narrower than the center cross needs, on either axis, is its
+/// ring alone, unless it is so long that the ring does not show where the pointer is. A stroke that would close its path
+/// has the closing circle in place of the cross.
+#[test]
+fn a_brush_tips_mark_fits_the_tip() {
+    use craft::ui::canvas::{CanvasSpace, ToolContext};
+    let view = cb::CanvasView::new(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0)), Point::ZERO, 1.0);
+    let cx = ToolContext::new(view.rect, Some(CanvasSpace::new(view, 1.0)));
+    let marks = |c, radius, roundness| {
+        let ring = TipRing { radius, map: craft_geom::Affine::rotate(0.5) * craft_geom::Affine::scale_non_uniform(1.0, roundness) };
+        match tip_cursor(c, ring, &cx, &view) {
+            cb::Cursor::Painted(PaintedCursor::Circle { centre, badge, .. } | PaintedCursor::Outline { centre, badge, .. }) => (centre, badge),
+            other => panic!("a ring: {other:?}"),
+        }
+    };
+    assert_eq!(marks(Cursor::Eraser, 20.0, 1.0), (true, None));
+    assert_eq!(marks(Cursor::Eraser, 3.0, 1.0), (false, None), "a small tip");
+    assert_eq!(marks(Cursor::Eraser, 20.0, 0.1), (false, None), "a flat tip");
+    assert_eq!(marks(Cursor::Eraser, 500.0, 0.01), (true, None), "a long flat tip");
+    assert_eq!(marks(Cursor::Crosshair, 3.0, 1.0), (true, None), "a tool that aims keeps its cross");
+    assert!(takes_tip(Cursor::PaintbrushClose, false), "a closing stroke keeps its tip");
+    assert_eq!(marks(Cursor::PaintbrushClose, 20.0, 1.0), (false, Some(CursorBadge::Close)));
+}
+
 /// A selected anchor fills the square badge while the arrow body remains the hollow pointer.
 #[test]
 fn hovering_a_path_anchor_keeps_the_arrow_white_and_marks_its_selection() {
@@ -310,6 +376,40 @@ fn tools_are_told_apart_by_their_pointer() {
     for (i, tool) in tools.iter().enumerate() {
         assert!(tool.rgba != crosshair.rgba, "tool {i} is the plain crosshair");
         assert!(tools[..i].iter().all(|other| other.rgba != tool.rgba), "tool {i} looks like one before it");
+    }
+}
+
+/// The line, arc, spiral and grid tools keep the plain crosshair where it is, in one image with their mark: every pixel
+/// of the crosshair is the same at 100% and 200% display scale, its middle stays clear, and the mark is drawn below and
+/// right of the arms, different for each tool.
+#[test]
+fn the_line_tools_add_their_mark_to_the_same_crosshair() {
+    let window = |c: Cursor, scale: f32| {
+        let b = app_image(c, scale, false);
+        drawn_pixels(&egui::CustomCursorImage { rgba: b.rgba.clone(), size: b.size, hotspot: b.hotspot })
+    };
+    for scale in [1.0, 2.0] {
+        let crosshair = window(Cursor::Crosshair, scale);
+        let reach = crosshair.iter().map(|(x, y, _)| (*x).max(*y)).max().unwrap_or_default();
+        let mut marks: Vec<Vec<(isize, isize, [u8; 4])>> = Vec::new();
+        for c in [Cursor::LineSegment, Cursor::Arc, Cursor::ThreePointArc, Cursor::Spiral, Cursor::RectangularGrid, Cursor::PolarGrid] {
+            let (mark, arms): (Vec<_>, Vec<_>) = window(c, scale).into_iter().partition(|pixel| !crosshair.contains(pixel));
+            assert_eq!(arms, crosshair, "{c:?} at {scale}: the crosshair's own pixels");
+            assert!(mark.iter().any(|(_, _, px)| px[3] >= 200 && px[..3].iter().all(|v| *v < 128)), "{c:?} at {scale}: the mark has ink");
+            assert!(mark.iter().all(|(x, y, _)| *x > 0 && *y > 0), "{c:?} at {scale}: the mark is below and right of the middle");
+            assert!(mark.iter().any(|(x, y, _)| *x > reach && *y > reach), "{c:?} at {scale}: the mark reaches past the arms");
+            if matches!(c, Cursor::RectangularGrid | Cursor::PolarGrid) {
+                // White between two dark pixels of one row: the grid's cells are not filled with ink.
+                let dark = |(_, _, px): &(isize, isize, [u8; 4])| px[..3].iter().all(|v| *v < 128);
+                let cell = mark.iter().any(|(x, y, px)| {
+                    let row = || mark.iter().filter(|p| p.1 == *y && dark(p));
+                    px.iter().all(|v| *v > 200) && row().any(|p| p.0 < *x) && row().any(|p| p.0 > *x)
+                });
+                assert!(cell, "{c:?} at {scale}: the grid's cells are white");
+            }
+            assert!(!marks.contains(&mark), "{c:?} at {scale} looks like one before it");
+            marks.push(mark);
+        }
     }
 }
 

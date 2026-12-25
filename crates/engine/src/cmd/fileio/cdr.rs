@@ -54,6 +54,8 @@ const BITMAPS_CUT: &str = "CDR bitmaps past the import limits, placed outside th
 const PATTERN_INKS: &str = "CDR two-color patterns too detailed to open as paths became images, with their CMYK and spot colors as RGB";
 const TEXT_STROKES: &str = "outlines on stretched or skewed CDR text were approximated, and their width varies around the characters";
 const TEXT_REPAIRED: &str = "CDR text with a damaged frame or size was kept: it opened as point type or at 12 pt";
+/// Shown for `.cdr` and `.cmx` files alike.
+const SPOTS_CUT: &str = "spot colors past the import limits were opened as process colors";
 
 const CMX_UNSUPPORTED_OBJECTS: &str =
     "CMX text, images, rectangles, ellipses, clipping paths and other objects VectorCraft doesn't read yet were left out";
@@ -115,6 +117,8 @@ const MAX_MASTER_COPIES: usize = 1 << 23;
 const MAX_GUIDES: usize = 100_000;
 /// The most layers made from the master page's and the pages' layers: VectorCraft's own limit.
 const MAX_LAYERS: usize = 10_000;
+/// The most spot colors kept as swatches: VectorCraft's own limit. The others become process colors.
+const MAX_SPOTS: usize = 10_000;
 
 /// Is `bytes` a `.cdr` drawing this importer reads?
 pub(super) fn is_cdr(bytes: &[u8]) -> bool {
@@ -168,6 +172,9 @@ fn build(d: &cd::Drawing, note: fn(Warning) -> &'static str, pages_cut: &str, bi
     }
     if b.bitmaps_left_out > 0 {
         warnings.push(bitmaps_cut.to_string());
+    }
+    if b.spots_cut {
+        warnings.push(SPOTS_CUT.to_string());
     }
     if b.pattern_inks_lost {
         warnings.push(PATTERN_INKS.to_string());
