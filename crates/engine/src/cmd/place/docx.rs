@@ -1091,10 +1091,6 @@ impl<'a> Reader<'a> {
                 m.list = None;
             } else {
                 picture = self.pictures.bullet(bullet, characters);
-                if picture.is_none() {
-                    // The characters are placed after all.
-                    self.lists.tell(m.changed);
-                }
             }
             if picture.is_some() {
                 // How wide a picture is isn't known here, so its marker starts where the first line
@@ -1102,8 +1098,6 @@ impl<'a> Reader<'a> {
                 (m.list, m.right) = (None, false);
                 m.text = std::iter::repeat_n(INLINE_CHAR, characters).collect();
             }
-        } else {
-            self.lists.tell(m.changed);
         }
         if m.text.is_empty() {
             // The tab after a blank marker takes the first line's text to the start indent.
@@ -1121,6 +1115,10 @@ impl<'a> Reader<'a> {
         let symbol = |(c, font): (char, Option<usize>)| matches!(c, '\u{F000}'..='\u{F0FF}') || font.is_some_and(|f| self.symbol_font(f));
         let list = m.list.filter(|l| !in_table && (l.number.is_none() || !self.line_start().or(first).is_some_and(symbol)));
         if list.is_some() {
+            // A list draws no marker in a line without text.
+            if self.line_start().or(first).is_some() {
+                self.lists.tell(m.changed);
+            }
             self.para.rtl = direction;
             self.para.list = list;
             self.para.right_marker = m.right;
@@ -1150,6 +1148,9 @@ impl<'a> Reader<'a> {
             if rtl {
                 self.para.first = self.para.first.max(0.0);
             }
+        }
+        if picture.is_none() {
+            self.lists.tell(m.changed);
         }
         let mut chars = self.mark;
         if m.not_in_mark_font {
