@@ -71,8 +71,10 @@ pub use expand::{
     mesh_warp_image, move_warp_piece, reserve_copy_work, reserve_placement_work, subtree_has_live, warp_piece_corners, with_generation_budget,
     with_inner_placement_work, with_placement_work, without_second_charge,
 };
+pub use expand::{RepeaterCharges, RepeatersInMask, shows_hidden_members, with_distorted_repeater_work};
 pub(crate) use expand::{
-    expanded_clip_group, expanded_with_placed_frames, max_char_reach, max_outset, max_outset_enveloped, max_outset_turned, warp_image_pieces,
+    expanded_clip_group, expanded_for_measuring, expanded_with_placed_frames, max_char_reach, max_outset, max_outset_enveloped, max_outset_turned,
+    placement_counts_anchors, placement_size, warp_image_pieces,
 };
 pub use expand::{fits_generation, fits_placement_work};
 #[cfg(test)]
@@ -1486,6 +1488,23 @@ mod tests {
         assert!(m.pieces(8).is_empty(), "invalid meshes produce no pieces");
     }
 
+    /// A limit that the pieces fit gives them all, and one below their number, or below the number
+    /// of patches, gives none.
+    #[test]
+    fn mesh_pieces_within_a_limit_are_all_of_them_or_none() {
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut m = GradientMesh::for_path(&square, 1, 2, Color::rgb(1.0, 0.0, 0.0), MeshAppearance::Flat, 0.0).unwrap();
+        m.points[0].color = Color::rgb(0.0, 0.0, 1.0);
+        let all = m.pieces(8);
+        assert!(all.len() > 2, "one patch keeps its quads");
+        assert_eq!(m.pieces_within(8, all.len()), Some(all.clone()));
+        for most in [all.len() - 1, 2, 1, 0] {
+            assert_eq!(m.pieces_within(8, most), None, "{most}");
+        }
+        m.points.pop();
+        assert_eq!(m.pieces_within(8, 0), Some(vec![]), "a damaged mesh has no pieces");
+    }
+
     #[test]
     fn opaque_mesh_pieces_overlap_across_patches_without_changing_paint() {
         let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
@@ -1639,6 +1658,29 @@ mod tests {
         let piece = Arc::make_mut(&mut children[0]);
         piece.extras_mut().warp_piece = false;
         assert!(piece.knockout_outline().is_none());
+    }
+
+    /// The group of a mesh-warped image's pieces leaves out the image's visible Pathfinder effect,
+    /// which does nothing on an image, and keeps the hidden one.
+    #[test]
+    fn mesh_warp_image_leaves_out_the_images_pathfinder_effect() {
+        let im = crate::ImageObject {
+            key: "pic".into(),
+            width: 4,
+            height: 4,
+            xf: Affine::scale(10.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
+        let kept = [effect("pathfinder.divide", false), effect("stylize.dropShadow", true)];
+        let mut n = Node::new(NodeId(3), NodeKind::Image(Box::new(im.clone())));
+        n.appearance.effects = vec![effect("pathfinder.add", true)];
+        n.appearance.effects.extend(kept.clone());
+        for masked in [false, true] {
+            assert_eq!(mesh_warp_image(&n, &im, &|p| p, 2, false, masked).appearance.effects, kept, "masked {masked}");
+        }
     }
 
     /// A bending map moves the pieces of a mesh-warped image with the pixels at their corners, so that

@@ -240,12 +240,13 @@ impl Walk {
     }
 
     /// What the next step takes, besides copies of its [`Walk::work`]: a copy of a text of the property
-    /// it is in, or the next property read into a tree.
+    /// it is in, or what is read of the next property into a tree.
     pub(crate) fn cost(&self) -> Cost {
         if let Some(open) = &self.open {
             return Cost { room: open.longest, lookups: 0 };
         }
-        self.roots.get(self.next).and_then(|root| self.props.get(root.prop)).and_then(|prop| Tree::cost(&prop.value).ok()).unwrap_or_default()
+        let next = self.roots.get(self.next).and_then(|root| Some((root, self.props.get(root.prop)?)));
+        next.and_then(|(root, prop)| Tree::part_cost(&prop.value, &root.steps).ok()).unwrap_or_default()
     }
 
     /// Moves the walk on by one node. The walk goes on with the next property after an error.

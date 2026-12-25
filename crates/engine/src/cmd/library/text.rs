@@ -101,7 +101,7 @@ pub(super) fn text_of(s: &mut Session, p: &Value, cmd: &str) -> Result<(LibraryT
     let name = item_name(name.as_deref(), &t);
     measure(doc, &mut t);
     let kept = Clipboard::gather(doc, vec![Node::new(NodeId(1), NodeKind::Text(Box::new(t)))]);
-    let art = stored_art(&kept, "the type draws nothing", cmd)?;
+    let art = stored_art(&kept, doc.color_mode, "the type draws nothing", cmd)?;
     Ok((LibraryText { name, data: art.data, thumbnail: art.thumbnail }, loses_look))
 }
 

@@ -65,6 +65,28 @@ fn outlined_text_lists_the_font_that_looks_like_it() {
 }
 
 #[test]
+fn a_search_can_be_for_some_words_or_a_marquee() {
+    let mut s = session();
+    let serif = outlined(&mut s, "Handgloves", "Source Serif 4", "Regular");
+    s.execute("object.move", &json!({"ids": [serif], "dx": 0, "dy": 200})).unwrap();
+    let sans = outlined(&mut s, "Handgloves", "Source Sans 3", "Regular");
+    s.execute("select.set", &json!({"ids": [sans, serif]})).unwrap();
+    let [upper, lower] = [Rect::new(0.0, 0.0, 600.0, 200.0), Rect::new(0.0, 200.0, 600.0, 400.0)];
+    let first = |area, members: &[usize]| {
+        let run = SimilarSearch::prepare_in(&s, area, members).unwrap();
+        run.run_in(10, FontDb::global(), &away()).unwrap().fonts[0].clone()
+    };
+    let (all, _) = SimilarSearch::prepare(&s).unwrap().pieces().unwrap();
+    for (part, family) in [(upper, "Sans Elsewhere"), (lower, "Serif Elsewhere")] {
+        let members: Vec<usize> = (0..all.len()).filter(|i| part.contains(all[*i].path.bounding_box().center())).collect();
+        for found in [first(None, &members), first(Some(part), &[])] {
+            assert_eq!(found.family, family);
+            assert!(found.likeness > 0.9, "{found:?}");
+        }
+    }
+}
+
+#[test]
 fn a_family_that_is_here_is_not_listed() {
     let mut s = session();
     outlined(&mut s, "Handgloves", "Source Serif 4", "Regular");

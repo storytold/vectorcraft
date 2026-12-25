@@ -1,5 +1,5 @@
 //! Object-level effects on objects that aren't paths: type, placed images, symbol instances and
-//! live objects (blends, envelopes, meshes, repeats).
+//! live objects (blends, envelopes, meshes, repeats, placed documents, Intertwine groups).
 //!
 //! Geometry effects reach them through outlines: [`outline_art`] turns the object into plain paths
 //! (glyph outlines, the evaluated live object, the symbol's art) and [`reshape`] runs each effect
@@ -47,6 +47,7 @@ pub fn needs_outline(n: &Node) -> bool {
             | NodeKind::Mesh(_)
             | NodeKind::Repeat(_)
             | NodeKind::PlacedDocument(_)
+            | NodeKind::Intertwine { .. }
     )
 }
 
@@ -756,10 +757,9 @@ fn enter_member(n: &Node) -> Option<Box<dyn std::any::Any>> {
 
 /// While the live objects in `n`, a group, layer or live object, are evaluated, the Transform
 /// effects of `n` count among those their raster effects still go through
-/// ([`crate::raster::LaterGroups`]). `None` for an Intertwine, which takes no geometry effects, for
-/// paths, and for an object whose 3D effect keeps its effects on it
-/// ([`crate::group::members_as_drawn`], [`builds_solid`]). The boundary's effects on a distorted
-/// Repeater's copies count before the Repeater's own.
+/// ([`crate::raster::LaterGroups`]). `None` for paths, and for an object whose 3D effect keeps its
+/// effects on it ([`crate::group::members_as_drawn`], [`builds_solid`]). The boundary's effects on a
+/// distorted Repeater's copies count before the Repeater's own.
 pub(crate) fn later_effects_of(n: &Node) -> Option<Box<dyn std::any::Any>> {
     // A tuple drops its fields in order, the last one entered first.
     own_later_effects(n).map(|own| Box::new((boundary_later_effects(n), own)) as Box<dyn std::any::Any>)
@@ -2358,6 +2358,11 @@ pub fn outline_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) 
     outline_art_with(doc, doc, n, symbol_art, &outline_text, (&SymbolNodes::default(), &[], None), false)
 }
 
+/// [`outline_art`], returning `None` if a limit left inline artwork out ([`placed_inline`]).
+pub fn outline_art_with_complete_inlines(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
+    with_complete_inlines(|| outline_art(doc, n, symbol_art))
+}
+
 /// [`outline_art`] with live objects evaluated through `outline` inside the art of the symbols
 /// named in `shown` ([`resolved`]), or given as `symbol_art` when `n` is a live object that is
 /// evaluated already; with
@@ -2631,12 +2636,11 @@ pub(crate) fn symbol_art_with(
 
 /// The art that `n`, a live object inside the art being evaluated, draws with the effects of its
 /// own, as [`reshape`] gives it on its own: its geometry effects applied, and its remaining effects
-/// but Pathfinder, which only a group or layer draws, on the group of that art. A blend, an envelope
-/// or a repeat with a 3D effect keeps all of them in order on the group, as a group with one does
-/// ([`crate::group::members_as_drawn`]); any other live object draws flat, so its 3D effects are
-/// left out ([`builds_solid`]). An Intertwine takes no geometry effects of its own, so they are left
-/// out. The art keeps the Knockout Group of `n`, Off for the solids of 3D effects
-/// ([`live_knockout`]). Type in the art stays type unless geometry effects, a 3D effect or a
+/// but Pathfinder, which only a group or layer draws, on the group of that art. A live object
+/// with a 3D effect keeps all of them in order on the group, as a group with one does
+/// ([`crate::group::members_as_drawn`]); a placed document draws flat, so its 3D effects are
+/// left out ([`builds_solid`]). The art keeps the Knockout Group of `n`, Off for the solids of 3D
+/// effects ([`live_knockout`]). Type in the art stays type unless geometry effects, a 3D effect or a
 /// distorted Repeater reshape it. `None` when `n` has no visible effect. With `reserve`, live art is
 /// charged while it is generated, and what outlining type and the effects add to it once `n`'s art
 /// is made; a refusal gives an empty group. With `draw`, which comes without `reserve`, the symbol
@@ -4128,6 +4132,47 @@ fn one_piece(n: &Node) -> Node {
     Node::group(n.id, vec![Arc::new(one)])
 }
 
+/// For `n`, a path or compound path whose own effects list a Rasterize effect, Transform effects
+/// that move its image and then raster effects only ([`crate::raster::placed_image_end`]): a group
+/// with `n`'s id, name, transparency and opacity mask and those last raster effects, whose one
+/// member is `n` with the effects before them. The member's image keeps its pixel grid in each place
+/// the Transform effects put it ([`crate::rasterize_stage`]), and the group's effects paint around
+/// what the member paints. `None` for any other object, and for one drawn through other art: with a
+/// 3D effect, Crop Marks, Vector Halftone, a color adjustment, a live-effect plug-in that paints
+/// what it returns, or copies that each carry the raster effects listed before them
+/// ([`copied_raster_at`]).
+pub fn placed_image_group(n: &Node) -> Option<Node> {
+    if !matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. }) || n.projection().is_some() {
+        return None;
+    }
+    let end = crate::raster::placed_image_end(&n.appearance.effects, n.id.0)?;
+    if crate::has_solid(n)
+        || crate::has_revolve(n)
+        || crate::has_crop_marks(n)
+        || crate::addons::halftone::has_halftone(n)
+        || crate::has_adjustment(n)
+        || has_painted_effects(n)
+        || copied_raster_at(n).is_some()
+    {
+        return None;
+    }
+    let effects = crate::raster::within_image_limits(&n.appearance.effects, n.id.0);
+    let (placed, _) = effects.split_at(end);
+    // Transform effects that go into the member keep the reference point that the raster effects
+    // before them give them.
+    let later = crate::raster::pinned_in_image(&effects, end, n.id.0);
+    let (around, on_the_art): (Vec<Effect>, Vec<Effect>) = later.into_iter().filter(|e| e.visible).partition(|e| crate::is_raster(&e.id));
+    let mut group = one_piece(n);
+    for piece in group.children_mut()?.iter_mut().map(Arc::make_mut) {
+        (piece.name, piece.visible) = (None, true);
+        // A Transform effect with Transform Objects off can still scale the strokes and move the
+        // patterns of the art.
+        piece.appearance.effects = placed.iter().chain(&on_the_art).cloned().collect();
+    }
+    group.appearance.effects = around;
+    Some(dressed_keeping_effects(group, n))
+}
+
 /// Is `n` a path or compound path whose visible geometry effects, its own or those of a fill or
 /// stroke that paints, [`own_effects_art`] applies, an image with visible geometry effects of
 /// its own or with a fill or stroke that paints a shape, or a symbol instance with visible geometry
@@ -4573,8 +4618,10 @@ fn project_placed_mask(art: &mut Node, h: &craft_geom::Homography, reserve: Opti
 /// object with effects of its own ([`live_member_art`]) itself.
 /// With `reserve`, live art is charged while it is evaluated, also that of live objects with
 /// effects, and outlined type and what effects add when they are made.
-/// The mask is painted art, also that of an object in a clipping path.
+/// The mask is painted art, also that of an object in a clipping path. Distorted Repeaters in it take
+/// nothing from what an export lets them generate ([`vectorcraft_doc::live::RepeatersInMask`]).
 pub(crate) fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Option<ReserveArtwork<'_>>) -> Node {
+    let _mask = vectorcraft_doc::live::RepeatersInMask::enter();
     crate::group::as_painted(|| outlined_painted_art(doc, art, reserve))
 }
 
@@ -6121,7 +6168,7 @@ fn put_back_inlines(art: &mut Node, held: Vec<(usize, Node)>) {
 /// Largest factor a Transform effect's Scale Strokes & Effects scales one object's strokes by
 /// (its copies stop before one would take more), so stroke weights stay finite where the geometry
 /// doesn't grow with them (a horizontal line stretched vertically).
-const MAX_STROKE_SCALE: f64 = 1.0e6;
+pub(crate) const MAX_STROKE_SCALE: f64 = 1.0e6;
 
 /// How a Transform effect with `options` scales what it maps: strokes, effects and patterns as
 /// its options say.

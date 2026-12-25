@@ -641,6 +641,43 @@ fn a_pathfinder_effect_on_a_path_with_a_bent_pattern_fill_combines_nothing() {
     assert_moved(&moved, &want, 0.0, "the tiles");
 }
 
+/// With a visible 3D effect before it, the Pathfinder effect of an object in an envelope stays on the
+/// group of its bent art, whose faces it combines: type, a symbol instance, and a path with a bent
+/// pattern fill. It stays off that art when the 3D effect is hidden, comes after it, or is on the
+/// pattern fill, which leaves flat tiles.
+#[test]
+fn a_pathfinder_effect_after_a_3d_effect_stays_on_the_art_of_an_object() {
+    let (mut doc, instance) = with_instance();
+    let dot = shapes::rectangle(Rect::new(5.0, 5.0, 15.0, 15.0));
+    let dot = Node::path(NodeId(109), dot, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let mut dots = PatternDef::new("Dots", vec![Arc::new(dot)]);
+    dots.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+    doc.patterns.push(dots);
+    let mut patterned = stroked();
+    patterned.appearance = Appearance::basic(pattern_paint("Dots"), Paint::None, 0.0).into();
+    let tiles = EnvelopeOptions { distort_pattern_fills: true, ..Default::default() };
+    let (extrude, add) = (fx("threeD.extrude", json!({})), fx("pathfinder.add", json!({})));
+    let hidden = Effect { visible: false, ..extrude.clone() };
+    for (order, effects, kept) in [
+        ("after it", [extrude.clone(), add.clone()], 1),
+        ("before it", [add.clone(), extrude.clone()], 0),
+        ("after a hidden one", [hidden, add.clone()], 0),
+    ] {
+        for (what, object, options) in [
+            ("type", two_run_type(102), EnvelopeOptions::default()),
+            ("a symbol instance", instance.clone(), EnvelopeOptions::default()),
+            ("a path with a pattern fill", patterned.clone(), tiles),
+        ] {
+            let art = expand_live_deep(Some(&doc), &squeezed(with_effects(&object, &effects), options));
+            assert_eq!(combining(&art), kept, "{what}, {order}");
+        }
+    }
+    let mut on_fill = with_effects(&patterned, &[add]);
+    on_fill.appearance.items[0].effects_mut().push(extrude);
+    let art = expand_live_deep(Some(&doc), &squeezed(on_fill, tiles));
+    assert_eq!(combining(&art), 0, "the 3D effect on the pattern fill");
+}
+
 /// A group in an envelope keeps its Pathfinder effect, which combines its members.
 #[test]
 fn a_pathfinder_effect_on_a_group_in_an_envelope_combines_its_members() {

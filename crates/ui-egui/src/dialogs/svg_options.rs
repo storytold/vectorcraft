@@ -333,7 +333,7 @@ pub(super) fn preview_params(app: &VectorcraftApp, mode: Mode, selection: bool, 
     Ok(super::export_as::exported(selection, json!({ "svg": written_options(&app.session, mode, f)? })))
 }
 
-type SelectionCrop = fn(&vectorcraft_engine::DocState, &str, bool) -> vectorcraft_engine::Result<(vectorcraft_doc::Document, craft_geom::Rect)>;
+type SelectionCrop = fn(&vectorcraft_engine::DocState, &str, &str) -> vectorcraft_engine::Result<(vectorcraft_doc::Document, craft_geom::Rect)>;
 
 /// The SVG file that the SVG options `svg` write for one page of the document `st`, and the
 /// document it is drawn from. With `selection` (Export Selection) the page is the selection alone,
@@ -371,7 +371,7 @@ pub(crate) fn encode_page<'a>(
     let params = json!({ "svg": opts });
     fileio::check_linked_scripts("document.export", "svg", st, &params).map_err(|e| e.to_string())?;
     let (doc, crop_fallback) = if selection {
-        let (cropped, fallback) = with_lobe_fallback(|| crop(st, "document.exportSelection", false));
+        let (cropped, fallback) = with_lobe_fallback(|| crop(st, "document.exportSelection", "svg"));
         (Cow::Owned(cropped.map_err(|e| e.to_string())?.0), fallback)
     } else {
         (Cow::Borrowed(&*st.doc), false)

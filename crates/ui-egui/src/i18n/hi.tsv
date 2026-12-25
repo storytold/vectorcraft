@@ -1182,7 +1182,7 @@ arrowhead	Feather	पंख
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	CMYK रंग
-	CMYK colours print with their own values; off, they go through the colour settings too.	ऑन होने पर CMYK रंग अपने मानों के साथ प्रिंट होते हैं; ऑफ़ होने पर उन पर भी कलर सेटिंग्स लागू होती हैं।
+	CMYK colors print with their own values; off, they go through the color settings too.	ऑन होने पर CMYK रंग अपने मानों के साथ प्रिंट होते हैं; ऑफ़ होने पर उन पर भी कलर सेटिंग्स लागू होती हैं।
 	CMYK Equivalents	CMYK समकक्ष
 	CMYK Images	CMYK इमेज
 	CMYK profile in effect	इफ़ेक्ट में CMYK प्रोफ़ाइल
@@ -1329,7 +1329,7 @@ arrowhead	Feather	पंख
 	Complete	पूरा करना
 	Complexity:	जटिलता:
 	Composite	समग्र
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	कंपोज़िट रंग इस प्रोफ़ाइल में कन्वर्ट होते हैं; CMYK प्रोफ़ाइल होने पर सेपरेशन्स भी इसी से बनते हैं।
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	कंपोज़िट रंग इस प्रोफ़ाइल में कन्वर्ट होते हैं; CMYK प्रोफ़ाइल होने पर सेपरेशन्स भी इसी से बनते हैं।
 	Compound	कम्पाउंड
 	Compound 2	कम्पाउंड 2
 	Compound Path	कंपाउंड पाथ
@@ -2435,6 +2435,176 @@ arrowhead	Feather	पंख
 	Font Technology	फ़ॉन्ट प्रौद्योगिकी
 	Font:	फ़ॉन्ट:
 	Fonts	फ़ॉन्ट
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	{style} लागू करें
+	Available to all apps	सभी ऐप के लिए उपलब्ध
+	Cancel the download	डाउनलोड रद्द करें
+	Cancel the download of {style}	{style} का डाउनलोड रद्द करें
+	Couldn't save where this family should be available: {error}	यह फ़ैमिली कहाँ उपलब्ध हो, यह सेटिंग सहेजी नहीं जा सकी: {error}
+	Left in your system's fonts folder because the copies changed: {files}	कॉपी बदल जाने के कारण ये फ़ाइलें आपके सिस्टम के फ़ॉन्ट फ़ोल्डर में छोड़ दी गईं: {files}
+	Couldn't copy to your system's fonts folder: {error}	आपके सिस्टम के फ़ॉन्ट फ़ोल्डर में कॉपी नहीं हो सका: {error}
+	Not copied to your system's fonts folder: {file} is in the way	आपके सिस्टम के फ़ॉन्ट फ़ोल्डर में कॉपी नहीं हुआ: वहाँ {file} नाम की फ़ाइल पहले से है
+	Not copied to your system's fonts folder: {file} already has the font name {name}	आपके सिस्टम के फ़ॉन्ट फ़ोल्डर में कॉपी नहीं हुआ: {file} में फ़ॉन्ट नाम {name} पहले से है
+	Couldn't download	डाउनलोड नहीं हो सका
+	Couldn't install	इंस्टॉल नहीं हो सका
+	Couldn't remove	हटाया नहीं जा सका
+	Couldn't update system fonts	सिस्टम फ़ॉन्ट अपडेट नहीं हो सके
+	Designed by {designer}	डिज़ाइन: {designer}
+	Downloading	डाउनलोड हो रहा है
+	Install All	सभी इंस्टॉल करें
+	Install for All Apps	सभी ऐप के लिए इंस्टॉल करें
+	More Install All options	“सभी इंस्टॉल करें” के और विकल्प
+	Install for Craft Apps Only	केवल Craft ऐप के लिए इंस्टॉल करें
+	Install {style}	{style} इंस्टॉल करें
+	Installed on this system	इस सिस्टम पर इंस्टॉल है
+	Installing	इंस्टॉल हो रहा है
+	Keep in Craft apps only	केवल Craft ऐप में रखें
+	Kept in Craft apps only	केवल Craft ऐप में रखा गया
+	Languages · {n}	भाषाएँ · {n}
+	{list} and {n} more	{list} और {n} अन्य
+	License	लाइसेंस
+	License text	लाइसेंस का टेक्स्ट
+	Loading…	लोड हो रहा है…
+	Make available to all apps	सभी ऐप के लिए उपलब्ध कराएँ
+	No styles	कोई शैली नहीं
+	Not curated	समीक्षित नहीं
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	यह फ़ैमिली आपके जोड़े स्रोत ({url}) से आती है। Craft इसके फ़ॉन्ट या उनके लाइसेंस की समीक्षा नहीं करता।
+	Select a font to see its styles.	शैलियाँ देखने के लिए कोई फ़ॉन्ट चुनें।
+	Notice	कानूनी सूचना
+	Only in Craft apps: {reason}	केवल Craft ऐप में: {reason}
+	Preview downloads this font ({size}) for this session without installing it.	प्रीव्यू इस फ़ॉन्ट ({size}) को इंस्टॉल किए बिना इस सत्र के लिए डाउनलोड करता है।
+	{what} {percent}	{what} {percent}
+	{what}…	{what}…
+	Remove All	सभी हटाएँ
+	Remove {style}	{style} हटाएँ
+	Removing	हटाया जा रहा है
+	Retry	फिर कोशिश करें
+	Show License Text	लाइसेंस का टेक्स्ट दिखाएँ
+	Show Notice	कानूनी सूचना दिखाएँ
+@plural	{n} style|{n} styles	{n} शैली|{n} शैलियाँ
+	{styles}, {size}	{styles}, {size}
+@plural	{n} style installed|{n} styles installed	{n} शैली इंस्टॉल है|{n} शैलियाँ इंस्टॉल हैं
+	Some styles haven't been copied to your system's fonts folder yet	कुछ शैलियाँ अभी तक आपके सिस्टम के फ़ॉन्ट फ़ोल्डर में कॉपी नहीं हुई हैं
+	System fonts are removed with your system's own font tools.	सिस्टम फ़ॉन्ट आपके सिस्टम के अपने फ़ॉन्ट टूल से हटाए जाते हैं।
+	Remove it with your system's font tools	इसे अपने सिस्टम के फ़ॉन्ट टूल से हटाएँ
+	Updating system fonts	सिस्टम फ़ॉन्ट अपडेट हो रहे हैं
+	Upstream: {url}	मूल प्रोजेक्ट: {url}
+	Couldn't remove copies from your system's fonts folder: {error}	आपके सिस्टम के फ़ॉन्ट फ़ोल्डर से कॉपी हटाई नहीं जा सकीं: {error}
+	Preview of {family} unavailable	{family} का प्रीव्यू उपलब्ध नहीं है
+	Unavailable	अनुपलब्ध
+	Add a source	स्रोत जोड़ें
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	आपके जोड़े स्रोत की समीक्षा नहीं होती: केवल वही इंडेक्स जोड़ें जिन पर आपको भरोसा है। फिर भी हर फ़ॉन्ट को उपयोग से पहले उसके इंडेक्स से जाँचा जाता है।
+	Added. It downloads once downloads are allowed.	स्रोत जोड़ा गया। डाउनलोड की अनुमति मिलने पर यह डाउनलोड होगा।
+	Allow downloads to update	अपडेट करने के लिए डाउनलोड की अनुमति दें
+	Changed since added	जोड़ने के बाद बदला है
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	इस पते का इंडेक्स वह नहीं है जो यहाँ से पहली बार डाउनलोड हुआ था। इस स्रोत से इंस्टॉल करने से पहले इसे जाँच लें।
+	The source couldn't be added: {error}	स्रोत जोड़ा नहीं जा सका: {error}
+	The source couldn't be removed: {error}	स्रोत हटाया नहीं जा सका: {error}
+	Downloading the sources…	स्रोत डाउनलोड हो रहे हैं…
+@plural	{n} family|{n} families	{n} फ़ैमिली|{n} फ़ैमिली
+	Index address	इंडेक्स का पता
+	Font list from {date}	{date} की फ़ॉन्ट सूची
+	Remove {source}	{source} हटाएँ
+	Font sources	फ़ॉन्ट स्रोत
+	Update sources	स्रोत अपडेट करें
+	All categories	सभी श्रेणियाँ
+	All sources	सभी स्रोत
+	Allow Downloads	डाउनलोड की अनुमति दें
+	Allow font downloads	फ़ॉन्ट डाउनलोड की अनुमति दें
+	Alphabet	वर्णमाला
+	Answer the question about downloads first.	पहले डाउनलोड के बारे में सवाल का जवाब दें।
+	Any language	कोई भी भाषा
+	Any script	कोई भी लिपि
+	Apply {family}	{family} लागू करें
+	Cancel the download of {family}	{family} का डाउनलोड रद्द करें
+	Families	फ़ैमिली
+	Clear Filters	फ़िल्टर साफ़ करें
+	Clear Search	खोज साफ़ करें
+	Keep fonts in Craft apps only	फ़ॉन्ट केवल Craft ऐप में रखें
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	बंद होने पर: “इंस्टॉल करें” फ़ॉन्ट को सभी ऐप के लिए आपके सिस्टम के फ़ॉन्ट फ़ोल्डर में भी कॉपी करता है। पहले से इंस्टॉल फ़ॉन्ट अपनी सेटिंग बनाए रखते हैं।
+	From each font's source, only when you install or preview a font.	हर फ़ॉन्ट के स्रोत से, केवल तब जब आप कोई फ़ॉन्ट इंस्टॉल या प्रीव्यू करें।
+	Downloads are off	डाउनलोड बंद हैं
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	जो फ़ॉन्ट इंस्टॉल नहीं हैं, उनका नमूना प्रीव्यू करने के बाद दिखता है। जब तक आप अनुमति न दें, कुछ भी डाउनलोड नहीं होता।
+	{what}: {error}	{what}: {error}
+	Filters are narrowing the list. Clear them to search every font.	फ़िल्टर के कारण सूची सीमित है। सभी फ़ॉन्ट में खोजने के लिए उन्हें साफ़ करें।
+@plural	Filters: {n} on|Filters: {n} on	फ़िल्टर: {n} चालू|फ़िल्टर: {n} चालू
+	Hide installed fonts	इंस्टॉल किए फ़ॉन्ट छिपाएँ
+	The font indexes can't be read: {error}	फ़ॉन्ट इंडेक्स पढ़े नहीं जा सकते: {error}
+	Install {family}	{family} इंस्टॉल करें
+	Fonts you install from Browse go here, for every Craft app.	जो फ़ॉन्ट आप “ब्राउज़ करें” से इंस्टॉल करते हैं, वे हर Craft ऐप के लिए यहाँ आते हैं।
+	Installed from {source}	{source} से इंस्टॉल है
+	The {source} family of this name is installed. Install offers to replace it.	इस नाम की {source} वाली फ़ैमिली इंस्टॉल है। “इंस्टॉल करें” उसे बदलने का विकल्प देता है।
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	हर Craft ऐप फ़ॉन्ट भंडार के फ़ॉन्ट उपयोग करता है। सिस्टम फ़ॉन्ट आपके सिस्टम के अपने फ़ॉन्ट टूल से जोड़े और हटाए जाते हैं।
+	Nothing is installed until you allow downloads.	जब तक आप डाउनलोड की अनुमति न दें, कुछ भी इंस्टॉल नहीं होता।
+	Can't open the font list	फ़ॉन्ट सूची नहीं खुल रही
+	The list on this computer is damaged. Your installed fonts still work.	इस कंप्यूटर पर मौजूद सूची ख़राब हो गई है। आपके इंस्टॉल किए फ़ॉन्ट अब भी काम करते हैं।
+	A newer font list couldn't be used in full, so the list in use stays.	नई फ़ॉन्ट सूची का पूरा उपयोग नहीं हो सका, इसलिए मौजूदा सूची बनी रहेगी।
+	A newer font list needs an app update.	नई फ़ॉन्ट सूची के लिए ऐप को अपडेट करना ज़रूरी है।
+	A newer font list failed its check, so it wasn't used.	नई फ़ॉन्ट सूची जाँच में विफल रही, इसलिए उसका उपयोग नहीं किया गया।
+	The font list offered is older than the one in use, so it wasn't used.	मिली हुई फ़ॉन्ट सूची मौजूदा सूची से पुरानी है, इसलिए उसका उपयोग नहीं किया गया।
+	Couldn't check for a newer font list. Showing the built-in list.	नई फ़ॉन्ट सूची की जाँच नहीं हो सकी। ऐप में शामिल सूची दिखाई जा रही है।
+	Couldn't check for a newer font list. Showing the list from {date}.	नई फ़ॉन्ट सूची की जाँच नहीं हो सकी। {date} की सूची दिखाई जा रही है।
+	Loading fonts…	फ़ॉन्ट लोड हो रहे हैं…
+	Looking for installed fonts…	इंस्टॉल किए फ़ॉन्ट खोजे जा रहे हैं…
+	More options for {family}	{family} के और विकल्प
+	{shown} of {total} families	{total} में से {shown} फ़ैमिली
+	No installed fonts match	कोई इंस्टॉल किया फ़ॉन्ट मेल नहीं खाता
+	No fonts match	कोई फ़ॉन्ट मेल नहीं खाता
+	No fonts match “{text}”	“{text}” से कोई फ़ॉन्ट मेल नहीं खाता
+	This family comes from a source you added. Craft doesn't review it.	यह फ़ैमिली आपके जोड़े स्रोत से आती है। Craft इसकी समीक्षा नहीं करता।
+	You're offline	आप ऑफ़लाइन हैं
+	Samples load when you reconnect.	फिर से कनेक्ट होने पर नमूने लोड होंगे।
+	Font previews are unavailable	फ़ॉन्ट प्रीव्यू उपलब्ध नहीं हैं
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	प्रीव्यू सर्वर {server} तक पहुँचा नहीं जा सकता: {error}। सेटिंग्स → उन्नत में पता जाँचें।
+	{what} {percent} %	{what} {percent}%
+	{what}, {percent}% of {size}	{what}, {size} का {percent}%
+	Remove…	हटाएँ…
+	Try {family} again	{family} के लिए फिर कोशिश करें
+	Same name installed	इसी नाम का फ़ॉन्ट इंस्टॉल है
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	फ़ॉन्ट भंडार के बाहर इंस्टॉल किए गए एक फ़ॉन्ट का यही नाम है। इस फ़ॉन्ट को इंस्टॉल करने के लिए उसे अपने सिस्टम के फ़ॉन्ट टूल से हटाएँ।
+	Sample Text	नमूना टेक्स्ट
+@id	fontsBrowse.script	लिपि
+	Search fonts	फ़ॉन्ट खोजें
+	Search installed fonts	इंस्टॉल किए फ़ॉन्ट खोजें
+	Selected text	चुना गया टेक्स्ट
+	Sentence	वाक्य
+	Show Details	विवरण दिखाएँ
+	Show Installed	इंस्टॉल किए फ़ॉन्ट दिखाएँ
+	{source}: {error}	{source}: {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	{n} फ़ॉन्ट स्रोत लोड नहीं हो सका|{n} फ़ॉन्ट स्रोत लोड नहीं हो सके
+	Try Again	फिर कोशिश करें
+	Try another name.	दूसरा नाम आज़माएँ।
+	Your text	आपका टेक्स्ट
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	{family} ({size}) को {source} से डाउनलोड किया जाएगा। आपका जवाब हर ArtCraft ऐप पर लागू होगा।
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	{family} ({size}) को आपके जोड़े स्रोत {source} के सर्वर {host} से डाउनलोड किया जाएगा। आपका जवाब हर ArtCraft ऐप पर लागू होगा।
+	Allow font downloads?	फ़ॉन्ट डाउनलोड की अनुमति दें?
+	Downloads stay allowed until you turn them off.	जब तक आप डाउनलोड बंद नहीं करते, उनकी अनुमति बनी रहती है।
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Craft Font Manager {source} से {family} ({size}) डाउनलोड करता है, और उपयोग से पहले हर फ़ाइल जाँचता है।
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Craft Font Manager आपके जोड़े स्रोत {source} के सर्वर {host} से {family} ({size}) डाउनलोड करता है, और उपयोग से पहले हर फ़ाइल जाँचता है।
+	Download from {source}?	{source} से डाउनलोड करें?
+	The Craft apps only setting couldn't be applied: {error}	“केवल Craft ऐप” सेटिंग लागू नहीं की जा सकी: {error}
+	Download canceled.	डाउनलोड रद्द किया गया।
+	{family} is installed.	{family} इंस्टॉल हो गया है।
+	Font store	फ़ॉन्ट भंडार
+	Handwriting	हस्तलेख
+	Monospace	मोनोस्पेस
+	There are no font files to remove.	हटाने के लिए कोई फ़ॉन्ट फ़ाइल नहीं है।
+	Not Now	अभी नहीं
+	Only you can make this change, with your own click or key press. An automation client can't.	यह बदलाव केवल आप ही अपने क्लिक या कुंजी दबाकर कर सकते हैं। कोई ऑटोमेशन क्लाइंट इसे नहीं कर सकता।
+	{family} couldn't be removed: {error}	{family} को हटाया नहीं जा सका: {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	Craft ऐप इस फ़ॉन्ट का उपयोग बंद कर देंगे। इसका उपयोग करने वाले डॉक्यूमेंट में इसकी जगह दूसरा फ़ॉन्ट दिखेगा।
+	Remove {family}?	{family} को हटाएँ?
+	{family} is already installed from {installed}. Replace it with the {source} version?	{family} पहले से {installed} से इंस्टॉल है। उसे {source} वाले संस्करण से बदलें?
+	Replace {family}?	{family} को बदलें?
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	{installed} से {family} इंस्टॉल हो रहा है। यह पूरा होने पर आप उसे {source} वाले संस्करण से बदल सकते हैं।
+	A font from {installed} is being removed. Try again when that finishes.	{installed} का एक फ़ॉन्ट हटाया जा रहा है। यह पूरा होने पर फिर कोशिश करें।
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	फ़ॉन्ट भंडार के बाहर इंस्टॉल किए गए एक फ़ॉन्ट का नाम पहले से {family} या उसकी किसी शैली वाला है, और फ़ॉन्ट भंडार उसे बदल नहीं सकता। {source} वाला संस्करण इंस्टॉल करने के लिए पहले उस फ़ॉन्ट को अपने सिस्टम के फ़ॉन्ट टूल से हटाएँ।
+	{family} can't be installed	{family} इंस्टॉल नहीं हो सकता
+	Sans serif	सैन्स सेरिफ़
+	Serif	सेरिफ़
+	The download setting couldn't be saved: {error}	डाउनलोड सेटिंग सहेजी नहीं जा सकी: {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	आपके सिस्टम के फ़ॉन्ट फ़ोल्डर में {families} के फ़ॉन्ट अपडेट नहीं हो सके। कारण देखने के लिए कोई फ़ैमिली खोलें।
+	Your system's fonts folder couldn't be updated: {error}	आपके सिस्टम का फ़ॉन्ट फ़ोल्डर अपडेट नहीं हो सका: {error}
 	Fonts in Document	डॉक्यूमेंट में फ़ॉन्ट
 	Fonts in Document: {count}	डॉक्यूमेंट में फ़ॉन्ट: {count}
 	fonts not copied: {fonts}	फ़ॉन्ट कॉपी नहीं हुए: {fonts}
@@ -2805,7 +2975,7 @@ arrowhead	Feather	पंख
 	Horizontal Scale	क्षैतिज स्केल
 	Horizontal Scale %	क्षैतिज स्केल %
 	Horizontal:	क्षैतिज:
-	How colours outside the press's gamut are separated.	प्रेस के बाहर के रंग कैसे अलग हो जाते हैं।
+	How colors outside the press's gamut are separated.	प्रेस के बाहर के रंग कैसे अलग हो जाते हैं।
 	HTML and Images	एचटीएमएल और इमेज
 	Hue	ह्यू
 	Hue Shift	ह्यू शिफ़्ट
