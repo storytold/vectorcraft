@@ -18542,11 +18542,13 @@ image an earlier one is inside, with each Rasterize after a Transform effect cou
 eight placed images are nested in the last one. When the images would pass 4,004 draws or that depth, the first
 Transform effects copy the art instead of an image, and the Rasterize after them makes its image of the copied art.
 As many of the later images as the limits allow stay nested. When the copied art can't be painted as one path, as
-with both a fill and a stroke, Rasterize makes one image of all the copies. An image is placed as often as the
-Transform effects ask, however many anchors its art has, but the copies stop before one reaches more than
-1,000,000,000 pt from the origin. Copies of the art stop at 2,000,000 anchors in all, and the rest are left out. After a Rasterize with a transparent background, Feather, Inner Glow and `clippingMask` follow the
+with both a fill and a stroke, Rasterize makes one image of all the copies. The number of anchors in its art
+does not limit how often an image is placed, but the copies stop before one would reach past 1,000,000,000 pt from
+the origin. Copies of the art stop there too, and at 2,000,000 anchors in all; the rest are left out. After a Rasterize with a transparent background, Feather, Inner Glow and `clippingMask` follow the
 outline of the art in the places of the images. That outline stops at 2,000,000 anchors or about 8,000,000 drawn
-lines, the original's place first, and the images past it are clipped away. Places that overlap are followed as one
+lines, the original's place first, and Feather and `clippingMask` clip away the images past it. Inner Glow leaves those
+images drawn, without a glow. The first place is always in it, also when
+its outline alone passes those limits. Places that overlap are followed as one
 area. When the art of such places is too complex to resolve, or winds more than eight times around a point, each of
 its subpaths is followed on its own with its holes filled in, or as its box, and Expand Appearance leaves the object
 as it is. Where the places of an image would need more than 2,000,000 anchors, a later Transform effect takes its
