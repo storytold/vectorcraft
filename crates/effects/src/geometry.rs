@@ -872,7 +872,9 @@ thread_local! {
 pub struct IncompleteEffect;
 
 /// Run `evaluate` with [`EFFECT_INCOMPLETE`] set to `state`, and return what it leaves there. The
-/// enclosing evaluation gets its own state back.
+/// enclosing evaluation gets its own state back. Where whole effects are required, an evaluation past
+/// the steps left for 3D geometry ([`vectorcraft_three_d::within_geometry_work`]) leaves
+/// `Some(true)`, wherever in it a stage was refused.
 fn with_effect_state<T>(state: Option<bool>, evaluate: impl FnOnce() -> T) -> (T, Option<bool>) {
     struct Restore(Option<bool>);
     impl Drop for Restore {
@@ -883,13 +885,15 @@ fn with_effect_state<T>(state: Option<bool>, evaluate: impl FnOnce() -> T) -> (T
 
     let _restore = Restore(EFFECT_INCOMPLETE.replace(state));
     let output = evaluate();
-    (output, EFFECT_INCOMPLETE.get())
+    (output, EFFECT_INCOMPLETE.get().map(|incomplete| incomplete || !spend_geometry_work(0)))
 }
 
 /// Evaluate live geometry for an edit that replaces the effects with what they make. `Err` when a
 /// geometry effect in it could not be applied in full: its result passed the geometry budget, a
 /// Transform effect made fewer copies than it asks for, a live-effect plug-in failed, is missing or
-/// is turned off, or an object's linked opacity mask could not take the effect with it.
+/// is turned off, or an object's linked opacity mask could not take the effect with it. `Err` as well
+/// when the steps counted pass those left for 3D geometry
+/// ([`vectorcraft_three_d::within_geometry_work`]).
 pub fn try_whole_effects<T>(evaluate: impl FnOnce() -> T) -> Result<T, IncompleteEffect> {
     let (output, state) = with_effect_state(Some(false), evaluate);
     if state == Some(true) { Err(IncompleteEffect) } else { Ok(output) }

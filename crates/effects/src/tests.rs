@@ -1124,6 +1124,41 @@ fn an_incomplete_effect_fails_only_the_evaluation_it_is_in() {
     assert_eq!(crate::try_whole_effects(|| ()), Ok(()), "nothing is left from the calls before");
 }
 
+/// An effect that the steps left for 3D geometry refuse is reported as incomplete, whichever of its
+/// counts is refused, and one that takes no steps is whole.
+#[test]
+fn an_effect_past_the_steps_left_is_incomplete() {
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let offset = |by: f64| [fx("path.offsetPath", json!({"offset": by}))];
+    let steps = |effects: &[Effect]| {
+        let before = vectorcraft_three_d::geometry_work();
+        within(effects, &square, Budget::EFFECTS);
+        vectorcraft_three_d::geometry_work() - before
+    };
+    let limited = |effects: &[Effect], left: u64| {
+        vectorcraft_three_d::within_geometry_work(left, || crate::try_whole_effects(|| within(effects, &square, Budget::EFFECTS)))
+    };
+    let (wide, none) = (offset(5.0), offset(0.0));
+    // An offset of 0 counts the anchors read before it and made after it, and outlines nothing.
+    let (all, read) = (steps(&wide), steps(&none) / 2);
+    assert!(read > 0 && all > 2 * read);
+    let drawn = within(&wide, &square, Budget::EFFECTS);
+    assert_ne!(drawn, square);
+    assert_eq!(limited(&wide, all), Ok(drawn));
+    // Refused before the effect runs, and as Offset Path outlines the square.
+    for left in [read - 1, read] {
+        assert_eq!(limited(&wide, left), Err(crate::IncompleteEffect), "{left} steps");
+    }
+    assert_eq!(limited(&none, 2 * read), Ok(square.clone()), "an offset of 0 is whole");
+    let trial = || crate::trial_effects(|| within(&wide, &square, Budget::EFFECTS));
+    let reported = vectorcraft_three_d::within_geometry_work(read, || crate::try_whole_effects(|| assert_eq!(trial(), (square.clone(), true))));
+    assert_eq!(reported, Err(crate::IncompleteEffect), "the steps stay taken after a trial");
+    let empty = PathData::default();
+    let of_empty = || apply_geometry_within(&wide, &empty, Rect::ZERO, &GeomContext::default(), Budget::EFFECTS);
+    let whole = vectorcraft_three_d::within_geometry_work(0, || crate::try_whole_effects(of_empty));
+    assert_eq!(whole, Ok(empty.clone()), "an empty path takes no steps");
+}
+
 /// #3578: stacked Roughens multiply their points (up to 2000 a segment); the anchors they make
 /// stay within the budget, each Roughen spacing its points further apart where it must.
 #[test]

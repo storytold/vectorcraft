@@ -1475,9 +1475,12 @@ fn cut_through(solid: &[Facet], stroke: &mut Vec<Facet>, room: &mut usize, check
 /// Face `s` (polygon `c`) cut where its depth meets that of face `wall` (convex polygon `outline`,
 /// turning with sign `turn`): its piece nearer the viewer than the wall's plane and its piece
 /// farther. `None` when the two do not overlap on the drawing or `s` is on one side of the wall's
-/// plane wherever they do.
+/// plane wherever they do, and when comparing them takes more steps than are left for 3D geometry
+/// ([`spend_geometry_work`]).
 fn cut(s: &Facet, c: &[Point], wall: &Facet, outline: &[Point], turn: f64) -> Option<(Facet, Facet)> {
-    spend_geometry_work(OVERLAP_WORK);
+    if !spend_geometry_work(OVERLAP_WORK) {
+        return None;
+    }
     let ahead = |p: Point| Some(s.depth_at(p)? - wall.depth_at(p)?);
     let overlap = clip_convex(c, outline, turn);
     centroid(&overlap)?;
@@ -2001,9 +2004,12 @@ impl RingFinder {
 
 /// Whether face `a` is nearer the viewer than face `b` where their polygons overlap on the drawing,
 /// measured at the middle of the overlap. `None` when they do not overlap, when either polygon is
-/// not convex, or when they are at the same depth there.
+/// not convex, when they are at the same depth there, or when comparing them takes more steps than are
+/// left for 3D geometry ([`spend_geometry_work`]).
 fn nearer_where_overlapping(a: &Placed, b: &Placed) -> Option<bool> {
-    spend_geometry_work(OVERLAP_WORK);
+    if !spend_geometry_work(OVERLAP_WORK) {
+        return None;
+    }
     let (pa, pb) = (a.plane?, b.plane?);
     let turn = convex(&b.outline)?;
     convex(&a.outline)?;

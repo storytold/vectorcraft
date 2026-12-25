@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Rect, SubPath};
 use craft_pathops as po;
+use vectorcraft_doc::intertwine::tier_areas;
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::{Appearance, AppearanceItem, BlendSpacing, Document, FillLayer, Node, NodeKind, RepeatKind};
 use vectorcraft_three_d::{spend_boolean_work, spend_face_work, spend_geometry_work};
@@ -660,11 +661,17 @@ impl Resolver<'_> {
     }
 }
 
-/// The anchors of every object in the symbol art `art` ([`Node::own_anchors`]), with those in the art of
+/// The anchors that placing `n` itself moves: its own ([`Node::own_anchors`]) and those of the areas
+/// where it is drawn over other members of an Intertwine group ([`tier_areas`]).
+fn placed_anchors(n: &Node) -> usize {
+    tier_areas(n).fold(n.own_anchors(), |sum, (_, area)| sum.saturating_add(area.anchor_count()))
+}
+
+/// The anchors of every object in the symbol art `art` ([`placed_anchors`]), with those in the art of
 /// the opacity masks that placing it moves ([`MaskScope::moves`]). An unlinked mask stays where it is,
 /// and every instance shares its art.
 fn anchors_to_place(art: &Node) -> usize {
-    sum_within(art, MaskScope::default(), &mut |_| false, &Node::own_anchors)
+    sum_within(art, MaskScope::default(), &mut |_| false, &placed_anchors)
 }
 
 /// The steps of 3D geometry one object counts as when a Transform effect moves or copies it, as many
@@ -675,17 +682,17 @@ const OBJECT_WORK: usize = 32;
 /// effect counts as: its objects and their anchors, with those in the art of the opacity masks that
 /// move with it, as [`anchors_to_place`] takes them.
 pub(crate) fn placing_work(n: &Node) -> usize {
-    let work = |c: &Node| c.own_anchors().saturating_mul(ANCHOR_WORK).saturating_add(OBJECT_WORK);
+    let work = |c: &Node| placed_anchors(c).saturating_mul(ANCHOR_WORK).saturating_add(OBJECT_WORK);
     sum_within(n, MaskScope::default(), &mut |_| false, &work)
 }
 
-/// The anchors of every object in `made`, the copies that a live object made, with those in the art of
-/// their opacity masks. The copies of a repeat each hold the art of an unlinked mask, which counts for
-/// each; art that copies share counts once.
+/// The anchors of every object in `made`, the copies that a live object made ([`placed_anchors`]), with
+/// those in the art of their opacity masks. The copies of a repeat each hold the art of an unlinked
+/// mask, which counts for each; art that copies share counts once.
 fn anchors_of(made: &[Arc<Node>]) -> usize {
     let mut seen = HashSet::new();
     let mut first = |art: &Arc<Node>| seen.insert(Arc::as_ptr(art));
-    made.iter().fold(0, |sum, n| sum.saturating_add(sum_within(n, MaskScope::default(), &mut first, &Node::own_anchors)))
+    made.iter().fold(0, |sum, n| sum.saturating_add(sum_within(n, MaskScope::default(), &mut first, &placed_anchors)))
 }
 
 /// What `each` gives for every object in `n`, which is in the scope `outer`, and in the art of its
