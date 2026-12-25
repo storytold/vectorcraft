@@ -27,6 +27,8 @@ pub struct PropertiesUi {
     quick_actions_global_edit_open: bool,
     /// The panel's More Options popover is open.
     pub more_options_open: bool,
+    /// The Grid Options popover of the Rulers & Grids section is open.
+    pub(crate) grid_options_open: bool,
     /// The cache of `appearance_section::edited_strokes_profiled`, keyed by (document uid, revision,
     /// active Appearance row).
     pub edited_profiled: Option<(ProfiledKey, bool)>,
@@ -49,7 +51,12 @@ pub struct PropertiesUi {
 impl PropertiesUi {
     /// Focus, edits and nested controls need a real body pass while they are active.
     pub(crate) fn memo_pending(&self) -> bool {
-        self.focus_selection.is_some() || self.tool_draft.is_some() || self.global_edit_open || self.more_options_open || self.stroke_popover_open
+        self.focus_selection.is_some()
+            || self.tool_draft.is_some()
+            || self.global_edit_open
+            || self.more_options_open
+            || self.grid_options_open
+            || self.stroke_popover_open
     }
 
     /// The panel remeasures the edited sections when the interaction ends.
@@ -190,6 +197,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let inspector = Inspector::new(tl!("Properties")).title_strength(HeaderStrength::Quiet);
     let Some(key) = target_key(app) else {
         close_paint_popovers(app, ui);
+        close_grid_options(app, ui);
         // The panel's own empty state, inside the roomy pad: the inspector's notice has no pad of its own.
         inspector.target("no-document").show(ui, |ui, _| {
             super::empty_state(ui, "settings", tl!("No document open"), tl!("Open a document to see its properties."));
@@ -205,6 +213,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let guides = super::transform::selected_guides(app);
     if editing_artboards || (first.is_none() && guides.is_some()) {
         close_paint_popovers(app, ui);
+    }
+    // The document's sections, which hold the Grid Options button, show with nothing selected.
+    if editing_artboards || first.is_some() || guides.is_some() {
+        close_grid_options(app, ui);
     }
     let header = heading(first.as_deref(), n_sel, editing_artboards, guides.is_some());
     let content = content_key(app);
@@ -268,6 +280,13 @@ fn close_paint_popovers(app: &mut VectorcraftApp, ui: &Ui) {
     }
     super::close_properties_paint_popover(app);
     app.ui.properties_panel.stroke_popover_open = false;
+}
+
+/// Closes the Grid Options popover when its button is not shown, so it does not open again with the button.
+fn close_grid_options(app: &mut VectorcraftApp, ui: &Ui) {
+    if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+        app.ui.properties_panel.grid_options_open = false;
+    }
 }
 
 /// What the sections show besides the document's revision: the document, the selection, the tool and isolation mode.
@@ -648,6 +667,7 @@ pub(crate) fn previewing_type(app: &VectorcraftApp) -> bool {
 mod appearance_section;
 mod artboard_sections;
 mod document_sections;
+mod grid_options;
 mod object_sections;
 mod selection_sections;
 mod tool_section;

@@ -283,6 +283,42 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} toggle General › Use Precise Cursors: the drawing tools' pointers become a crosshair → true when on",
     ),
     (
+        "view.grid.dots",
+        "Show Grid as Dots",
+        "",
+        "{} switch the gridStyle preference between dots and lines, as Lines and Dots in Grid Options do; prefs.set sets one of them, and the gridlineEvery and gridSubdivisions preferences beside it → true when dots",
+    ),
+    (
+        "view.grid.inBack",
+        "Grids in Back",
+        "",
+        "{} toggle the gridsInBack preference, as Grid Options does: the grid is drawn behind the artwork, or over it when off → true when on",
+    ),
+    (
+        "view.grid.pixelGrid",
+        "Show Pixel Grid Above 600% Zoom",
+        "",
+        "{} toggle the showPixelGrid preference, as Grid Options does: a line at the edge of every document pixel at 600% zoom or more, drawn only while view.pixelPreview is on → true when on",
+    ),
+    (
+        "view.grid.forceSnap",
+        "Force Snap to Grid",
+        "",
+        "{} toggle the forceSnapToGrid preference, as Grid Options does: while view.snapToGrid is on, points always go to the nearest gridline; off, only within two pixels on screen → true when on",
+    ),
+    (
+        "view.grid.preferSnapTargets",
+        "Prioritize Snap Targets Over Grid",
+        "",
+        "{} toggle the preferSnapTargetsOverGrid preference, as Grid Options does: while view.snapToGrid is on, a Snap to Point or Smart Guides target within reach wins over the grid → true when on",
+    ),
+    (
+        "view.grid.snapNudges",
+        "Snap Keyboard Nudges to Grid",
+        "",
+        "{} toggle the snapKeyboardNudgesToGrid preference, as Grid Options does: while view.snapToGrid is on, a plain arrow key moves selected artwork or anchors to the next gridline → true when on",
+    ),
+    (
         "imageTrace.preview",
         "Image Trace Preview",
         "",

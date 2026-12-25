@@ -15,6 +15,7 @@ use serde_json::json;
 use vectorcraft_doc::Unit;
 
 use super::artboard_sections::rearrange_button;
+use super::selection_sections::{Live, SectionProps};
 use crate::VectorcraftApp;
 use crate::edits::EditPath;
 use crate::panels::transform;
@@ -25,7 +26,8 @@ use crate::panels::transform;
 ///
 /// Every section but Appearance shows in a `MemoView` keyed on what it reads, header and body together,
 /// so a frame that changes none of it replays the whole section. What a section picks comes back
-/// through an `Outbox` and runs after it. Appearance's Fill and Stroke rows show in a `MemoView` of
+/// through an `Outbox` and runs after it. Rulers & Grids also has the Grid Options popover
+/// ([`super::grid_options`]), and runs in every pass while that is open. Appearance's Fill and Stroke rows show in a `MemoView` of
 /// their own ([`super::appearance_section::fill_stroke_rows`]).
 pub(super) fn document_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
     let lang = crate::i18n::current();
@@ -39,7 +41,8 @@ pub(super) fn document_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
         app.run("document.setUnits", json!({ "units": u.label() })).ok();
     }
     super::section(tl!("Appearance")).show(ui, |ui, _| super::appearance_section::fill_stroke_rows(app, ui));
-    memoized("properties-rulers", ShownProps { shown: shown(app, &RULERS), lang }, rulers_section, ui);
+    let rulers = ShownInputs { shown: shown(app, &RULERS), live: Live(app.ui.properties_panel.grid_options_open), lang };
+    memoized("properties-rulers", SectionProps { app, inputs: rulers }, rulers_section, ui);
     memoized("properties-guides", ShownProps { shown: shown(app, &GUIDES), lang }, guides_section, ui);
     // Preferences › User Interface › Hide Snap Options in the Properties Panel.
     if !app.session.prefs.hide_properties_snap_options {
@@ -104,7 +107,7 @@ fn document_section(p: &mut DocumentProps<'_>, ui: &mut Ui) {
 }
 
 /// The Rulers & Grids section: its header and [`rulers_body`].
-fn rulers_section(p: &mut ShownProps, ui: &mut Ui) {
+fn rulers_section(p: &mut SectionProps<'_, ShownInputs>, ui: &mut Ui) {
     super::section(tl!("Rulers & Grids")).show(ui, |ui, _| rulers_body(p, ui));
 }
 
@@ -170,12 +173,23 @@ fn document_body(p: &mut DocumentProps<'_>, ui: &mut Ui) {
     });
 }
 
-/// What the Rulers & Grids and Guides sections read: whether each of their toggles is on. The Show and Hide commands
-/// they run name the change in their labels and report no checked state, so the buttons read the state itself.
+/// What the Guides section reads: whether each of its toggles is on. The Show and Hide commands it runs name the change
+/// in their labels and report no checked state, so the buttons read the state itself.
 #[derive(MemoProps)]
 struct ShownProps {
     /// Whether each of the section's commands is on, in their order; `false` past the last one.
     shown: [bool; 3],
+    #[memo_props(hash = "an interface language: an index into the languages offered")]
+    lang: crate::i18n::Lang,
+}
+
+/// What the Rulers & Grids section reads: what [`ShownProps`] holds, and whether it runs in every pass.
+#[derive(MemoProps)]
+struct ShownInputs {
+    /// Whether each of the section's commands is on, in their order.
+    shown: [bool; 3],
+    /// Whether the section runs in every pass: while the Grid Options popover, which shows preferences, is open.
+    live: Live,
     #[memo_props(hash = "an interface language: an index into the languages offered")]
     lang: crate::i18n::Lang,
 }
@@ -195,28 +209,35 @@ fn shown(app: &VectorcraftApp, commands: &[(&str, &str)]) -> [bool; 3] {
     shown
 }
 
-/// A row of icon toggles for `commands`, each on while its `shown` entry is. The enabled state and the tooltip come
-/// from the command, which each click runs (Trim View dims the grid and guides buttons and keeps their settings).
-fn view_toggles(commands: &[(&'static str, &'static str)], shown: &[bool; 3], ui: &mut Ui) {
+/// Icon toggles for `commands`, each on while its `shown` entry is, with `after` run after each one to add what belongs
+/// beside it. The enabled state and the tooltip come from the command, which each click runs (Trim View dims the grid
+/// and guides buttons and keeps their settings).
+fn view_toggles(commands: &[(&'static str, &'static str)], shown: &[bool; 3], ui: &mut Ui, mut after: impl FnMut(&'static str, &mut Ui)) {
     Row::new().show(ui, |ui, _| {
         for (&(command, icon), &on) in commands.iter().zip(shown) {
             ToggleButton::new(Label::Empty, Bind::given(on)).command(CommandRef::new(command)).icon(IconId::new(icon)).icon_only().show(ui);
+            after(command, ui);
         }
     });
 }
 
-/// The Rulers & Grids section's body.
-fn rulers_body(p: &mut ShownProps, ui: &mut Ui) {
+/// The Rulers & Grids section's body, with the Grid Options button beside Show Grid.
+fn rulers_body(p: &mut SectionProps<'_, ShownInputs>, ui: &mut Ui) {
     #[cfg(test)]
     tests::count_run();
-    view_toggles(&RULERS, &p.shown, ui);
+    let app = &mut *p.app;
+    view_toggles(&RULERS, &p.inputs.shown, ui, |command, ui| {
+        if command == "view.grid" {
+            super::grid_options::button(app, ui);
+        }
+    });
 }
 
 /// The Guides section's body: Show Guides and Smart Guides.
 fn guides_body(p: &mut ShownProps, ui: &mut Ui) {
     #[cfg(test)]
     tests::count_run();
-    view_toggles(&GUIDES, &p.shown, ui);
+    view_toggles(&GUIDES, &p.shown, ui, |_, _| {});
 }
 
 /// What the Snap Options section reads: whether Snap to Point and Snap to Grid are on.
