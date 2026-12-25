@@ -1105,7 +1105,9 @@ File menu details: `file.openRecent1`…`file.openRecent30` open the recent file
 lists (0 hides them all; `file.recentFiles` returns the listed paths; under a read root, `ui.menu.list` and
 `file.recentFiles` leave out the files outside it and `file.openRecentN` answers `no such recent file` for one), `file.reveal` shows the document's file in the
 system file manager (desktop only; answers `{path}`), and `file.newFromTemplate` without params opens a file picker
-in the Templates folder (preference `templatesFolder`). Older native files open as "<name> [Converted]" (preference
+in the Templates folder (preference `templatesFolder`). In the desktop app the picked file is decoded off the UI
+thread as File › Open does it: `file.cancelOpen` drops it and `file.openInBackground` closes its progress window. With
+`path` the document opens before the reply. Older native files open as "<name> [Converted]" (preference
 `appendConverted`), so their Save asks for a new `.vectorcraft` name. Native files reopen at the view they were saved
 with.
 
