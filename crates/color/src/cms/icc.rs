@@ -118,6 +118,8 @@ struct Direct {
     to_dest: Option<Arc<Transform>>,
     /// The source black's luminance in the linear destination (0: no compensation).
     black: f32,
+    /// Whether compensation was asked for but the source black can't be measured.
+    bpc_skipped: bool,
 }
 
 impl std::fmt::Debug for IccProfile {
@@ -278,9 +280,10 @@ std::thread_local! {
     pub(super) static PRESS_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Whether two CMYK profiles have the same paper and convert through the same tables. Curves that
-/// change nothing don't count.
-fn same_tables(a: &Profile, b: &Profile) -> bool {
+/// Whether two CMYK profiles are of one press: the same paper, and inks that look the same through
+/// the same tables. Curves that change nothing don't count. The tables that separate colors have to
+/// be there for the same intents, but their inks may differ, as they do between versions of the app.
+fn same_press(a: &Profile, b: &Profile) -> bool {
     let same = |a: &Option<Lut>, b: &Option<Lut>| match (a, b) {
         (Some(a), Some(b)) => {
             let working = |s: &&Stage| !matches!(s, Stage::Curves(curves) if curves.iter().all(Curve::is_identity));
@@ -292,7 +295,8 @@ fn same_tables(a: &Profile, b: &Profile) -> bool {
     a.pcs == b.pcs
         && a.class == b.class
         && a.white_point == b.white_point
-        && a.a2b.iter().zip(&b.a2b).chain(a.b2a.iter().zip(&b.b2a)).all(|(a, b)| same(a, b))
+        && a.a2b.iter().zip(&b.a2b).all(|(a, b)| same(a, b))
+        && a.b2a.iter().zip(&b.b2a).all(|(a, b)| a.is_some() == b.is_some())
 }
 
 impl IccProfile {
@@ -398,15 +402,16 @@ impl IccProfile {
     }
 
     /// The built-in CMYK space whose generated profile this is: the one it is named after, when it
-    /// holds that space's paper and tables. Not its bytes: files of earlier versions pack the same
-    /// tables differently. They are compared once for each profile.
+    /// holds that space's paper and its tables from inks to colors. Not its bytes: files of earlier
+    /// versions pack the same tables differently and separate some colors into other inks. They are
+    /// compared once for each profile.
     pub(super) fn builtin_cmyk(&self) -> Option<&'static str> {
         let name = self.described_cmyk?;
         let same = *self.generated_cmyk.get_or_init(|| {
             #[cfg(test)]
             PRESS_COMPARISONS.with(|count| count.set(count.get() + 1));
             let generated = super::builtin_icc_bytes(name).ok().and_then(|file| Profile::parse(&file).ok());
-            generated.is_some_and(|generated| same_tables(&self.profile, &generated))
+            generated.is_some_and(|generated| same_press(&self.profile, &generated))
         });
         same.then_some(name)
     }
@@ -417,9 +422,14 @@ impl IccProfile {
         self.described_cmyk == Some(name) && self.builtin_cmyk() == Some(name)
     }
 
-    /// The generated perceptual and saturation tables already map zero to press black.
-    fn has_generated_cmyk_tables(&self) -> bool {
-        self.source.is_some() && self.builtin_cmyk().is_some()
+    /// Whether this is a built-in press's file whose table for `intent`, perceptual or saturation,
+    /// already maps zero to press black, as the generated one does: a dark gray separates the same.
+    fn compensates_black(&self, intent: Intent) -> bool {
+        let name = self.source.as_ref().and_then(|_| self.builtin_cmyk());
+        let generated = name.and_then(|name| super::builtin_icc_bytes(name).ok()).and_then(|file| Self::from_bytes(None, &file).ok());
+        let gray = |p: &Self| p.from_srgb([0.2; 3], intent);
+        let grays = generated.and_then(|generated| gray(self).zip(gray(&generated)));
+        grays.is_some_and(|(own, generated)| own.iter().zip(&generated).all(|(a, b)| (a - b).abs() < 0.005))
     }
 
     fn channels(&self) -> usize {
@@ -488,15 +498,34 @@ impl IccProfile {
         Some(dst.into_iter().map(unit).collect())
     }
 
-    /// The device values of black, to measure the profile's black with. `None` when they can't be
-    /// told: a malformed table gives values that aren't numbers, which aren't limited to 0 here.
+    /// The device values of black, to measure the profile's black with. A CMYK profile's are the
+    /// inks of its perceptual table: the black that the press is meant to print, where the
+    /// colorimetric table may go on to darker inks. Other profiles, and one whose perceptual table
+    /// has no black below L* 50, have those of the colorimetric table. They are the same for every
+    /// intent, so that inks convert into the RGB they are shown with. `None` when the colorimetric
+    /// table gives black no number.
     fn black_device(&self) -> Option<Vec<f32>> {
+        let rel = Intent::RelativeColorimetric;
+        let darkest = self.table_device(0.0, rel)?;
+        // The black of a version 4 perceptual table is the reference medium's, but the tables
+        // generated for the built-in presses start at zero, also in files of earlier versions.
+        let reference = self.profile.version.0 >= 4 && self.described_cmyk.is_none();
+        let black = if reference { lab::linear_to_srgb(REFERENCE_MEDIUM_BLACK) } else { 0.0 };
+        let press = (self.kind == ProfileKind::Cmyk).then(|| self.table_device(black, Intent::Perceptual)).flatten();
+        let dark = |inks: &Vec<f32>| self.to_srgb(inks, rel).is_some_and(|shown| lab::srgb_to_lab(shown).l <= 50.0);
+        press.filter(dark).or(Some(darkest))
+    }
+
+    /// The device values that the table for `intent` gives the sRGB `gray`. `None` without such a
+    /// table, and when a malformed one gives values that aren't numbers, which aren't limited to 0
+    /// here.
+    fn table_device(&self, gray: f32, intent: Intent) -> Option<Vec<f32>> {
         let mut dst = vec![0.0f32; self.channels()];
         // Exactly: sampled curves limit what isn't a number as well.
-        let options = TransformOptions { intent: CmsIntent::RelativeColorimetric, bpc: false, precise_float: false };
-        let measured = self.inverse_xf(Intent::RelativeColorimetric).is_some();
+        let options = TransformOptions { intent: cms_intent(intent), bpc: false, precise_float: false };
+        let measured = self.inverse_xf(intent).is_some();
         let xf = measured.then(|| Transform::exact_with_options(Builtin::Srgb.profile(), &self.profile, options).ok())??;
-        eval(&xf, &[0.0; 3], &mut dst)?;
+        eval(&xf, &[gray; 3], &mut dst)?;
         dst.iter().all(|v| v.is_finite()).then(|| dst.into_iter().map(unit).collect())
     }
 
@@ -525,22 +554,48 @@ impl IccProfile {
     /// Device values (RGB / CMYK / Gray, 0..1) → `dest`'s RGB, converted directly with `intent`:
     /// not through sRGB, so colours outside sRGB keep their place in a wider space. With `bpc`
     /// (and an intent other than absolute), this profile's black maps onto the destination's
-    /// black (black-point compensation, the darkest ink the profile prints becoming RGB 0 rather
-    /// than a dark grey). `None` when `dest` isn't RGB or no transform can be built.
+    /// black (black-point compensation, the inks of [`Self::black_device`] and darker ones becoming
+    /// RGB 0 rather than a dark grey). `None` when `dest` isn't RGB or no transform can be built.
     pub fn to_rgb_of(&self, dest: &IccProfile, v: &[f32], intent: Intent, bpc: bool) -> Option<[f32; 3]> {
+        self.to_rgb_of_with_status(dest, v, intent, bpc).map(|(rgb, _)| rgb)
+    }
+
+    /// [`Self::to_rgb_of`], and whether the conversion went without the black-point compensation
+    /// asked for because this profile's black can't be measured, or because `dest` converts through
+    /// tables and this is a CMYK profile.
+    pub(super) fn to_rgb_of_with_status(&self, dest: &IccProfile, v: &[f32], intent: Intent, bpc: bool) -> Option<([f32; 3], bool)> {
         let t = self.direct_xf(dest, intent, bpc && intent != Intent::AbsoluteColorimetric)?;
         let mut src = v.to_vec();
         src.resize(self.channels(), 0.0);
         let mut lin = [0.0f32; 3];
         eval(&t.to_linear, &src, &mut lin)?;
-        let Some(to_dest) = &t.to_dest else { return Some(lin.map(unit)) };
+        let Some(to_dest) = &t.to_dest else { return Some((lin.map(unit), t.bpc_skipped)) };
         if t.black > 0.0 {
             lin = lin.map(|x| (x - t.black) / (1.0 - t.black));
         }
         let lin = lin.map(unit);
         let mut out = [0.0f32; 3];
         eval(to_dest, &lin, &mut out)?;
-        Some(out.map(unit))
+        Some((out.map(unit), t.bpc_skipped))
+    }
+
+    /// [`Self::to_rgb_of`] for a run of pixels: `v` holds this profile's channels a pixel, `out`
+    /// three values a pixel. `None` when they don't hold the same number of whole pixels, `dest`
+    /// isn't RGB or no transform can be built.
+    pub fn to_rgb_pixels_of(&self, dest: &IccProfile, v: &[f32], out: &mut [f32], intent: Intent, bpc: bool) -> Option<()> {
+        let n = self.channels();
+        if !v.len().is_multiple_of(n) || out.len() != v.len() / n * 3 {
+            return None;
+        }
+        let t = self.direct_xf(dest, intent, bpc && intent != Intent::AbsoluteColorimetric)?;
+        let v: Vec<f32> = v.iter().map(|v| unit(*v)).collect();
+        t.to_linear.convert_f32(&v, n, out, 3, false).ok()?;
+        if let Some(to_dest) = &t.to_dest {
+            let linear: Vec<f32> = out.iter().map(|x| unit(if t.black > 0.0 { (x - t.black) / (1.0 - t.black) } else { *x })).collect();
+            to_dest.convert_f32(&linear, 3, out, 3, false).ok()?;
+        }
+        out.iter_mut().for_each(|x| *x = unit(*x));
+        Some(())
     }
 
     /// Convert a device pixel to D50 Lab through the linear transform into ProPhoto RGB.
@@ -560,7 +615,9 @@ impl IccProfile {
         let mut bpc_skipped = false;
         if bpc && intent != Intent::AbsoluteColorimetric {
             match self.source_black[intent_index(intent)].get_or_init(|| self.source_black_luminance(p, xf.to_linear.as_ref())) {
-                Some(black) => linear = remap_black(linear, *black, 0.0),
+                // Inks darker than the black are black.
+                Some(black) if *black > 0.0 => linear = remap_black(linear, *black, 0.0).map(|v| v.max(0.0)),
+                Some(_) => {}
                 None => bpc_skipped = true,
             }
         }
@@ -599,19 +656,16 @@ impl IccProfile {
     fn build_direct(&self, dest: &IccProfile, intent: Intent, bpc: bool) -> Option<Direct> {
         let d = &dest.profile;
         let Some(linear) = linear_rgb(d) else {
-            return Some(Direct { to_linear: transform(&self.profile, d, intent)?, to_dest: None, black: 0.0 });
+            let to_linear = transform(&self.profile, d, intent)?;
+            return Some(Direct { to_linear, to_dest: None, black: 0.0, bpc_skipped: bpc && self.kind == ProfileKind::Cmyk });
         };
         let to_linear = transform(&self.profile, &linear, intent)?;
         let to_dest = transform(&linear, d, Intent::RelativeColorimetric)?;
-        // The source black: the darkest colour the profile reproduces, found as lcms does for an
-        // output profile (black sent into the profile and read back), made neutral. Without a
+        // The source black: black sent into the profile and read back, as lcms finds it for an
+        // output profile with Relative Colorimetric ([`Self::black_device`]), made neutral. Without a
         // measurement, colors convert with `intent` all the same, uncompensated.
-        let black = if bpc && self.kind == ProfileKind::Cmyk {
-            self.black_device().and_then(|inks| black_luminance(&inks, &linear, &to_linear)).unwrap_or(0.0)
-        } else {
-            0.0
-        };
-        Some(Direct { to_linear, to_dest: Some(to_dest), black })
+        let black = if bpc { self.source_black_luminance(&linear, &to_linear) } else { Some(0.0) };
+        Some(Direct { to_linear, to_dest: Some(to_dest), black: black.unwrap_or(0.0), bpc_skipped: black.is_none() })
     }
 
     /// Device values of this profile → device values of `dest`, a profile of the same model,
@@ -672,23 +726,76 @@ impl IccProfile {
         let linear = linear_rgb(&rgb_space(super::PROPHOTO_RGB)?)?;
         let into = transform(&self.profile, &linear, intent)?;
         let out_of = transform(&linear, &dest.profile, intent)?;
-        let black = if bpc { self.model_black_points(dest, &linear, into.as_ref(), intent) } else { Some([0.0; 2]) };
+        let black = if bpc { self.model_black_points(dest, &linear, [into.as_ref(), out_of.as_ref()], intent) } else { Some([0.0; 2]) };
         Some(SameModel { into, out_of, black })
     }
 
-    fn model_black_points(&self, dest: &IccProfile, linear: &Profile, into: &Transform, intent: Intent) -> Option<[f32; 2]> {
+    /// The black-point luminances of this profile and of `dest` for `intent`, measured with the
+    /// transforms into the `linear` space and out of it.
+    fn model_black_points(&self, dest: &IccProfile, linear: &Profile, [into, out_of]: [&Transform; 2], intent: Intent) -> Option<[f32; 2]> {
         let source_black = self.source_black_luminance(linear, into)?;
         if self.kind != ProfileKind::Cmyk
             && dest.kind == ProfileKind::Cmyk
             && matches!(intent, Intent::Perceptual | Intent::Saturation)
-            && dest.has_generated_cmyk_tables()
+            && dest.compensates_black(intent)
         {
             // The generated table expects zero at the source endpoint. Keep the source normalization.
             return Some([source_black, 0.0]);
         }
+        if matches!(intent, Intent::Perceptual | Intent::Saturation) && dest.profile.b2a.iter().any(Option::is_some) {
+            // Two version 4 presses share the reference medium's black, whatever they print.
+            let press = self.kind == ProfileKind::Cmyk && self.profile.version.0 >= 4 && self.profile.a2b.iter().any(Option::is_some);
+            let source_black = if press { REFERENCE_MEDIUM_BLACK } else { source_black };
+            return Some([source_black, dest.table_black_luminance(linear, out_of)?]);
+        }
         let dest_black = dest.black_device()?;
         let back = transform(&dest.profile, linear, intent)?;
-        Some([source_black, black_luminance(&dest_black, linear, back.as_ref())?])
+        let dest_black = black_luminance(&dest_black, linear, back.as_ref())?;
+        // The press's black is that of a colorimetric table which keeps the lightness of the
+        // midtones. One which does not starts elsewhere, if it has shadows to tell where.
+        if dest.kind == ProfileKind::Cmyk
+            && let Some(shown) = dest.printed_ramp(linear, out_of)
+            && !straight_midtones(&shown)?
+        {
+            return Some([source_black, shadow_start(shown, COLORIMETRIC_SHADOWS).map_or(dest_black, luminance_of)]);
+        }
+        Some([source_black, dest_black])
+    }
+
+    /// The luminance of the black that this profile's perceptual or saturation table, which `out_of`
+    /// the `linear` space separates with, is made for. A version 4 table is taken to have the black
+    /// of the ICC specification's reference medium, for saturation as well, as LittleCMS does. For
+    /// an earlier one it is where the lightness of the [`Self::printed_ramp`] starts to rise. The
+    /// darkest ink is no measure of it, as a table may compress the shadows down to L* 0 into the
+    /// inks it has. `None` when a table gives no number or no rising ramp.
+    fn table_black_luminance(&self, linear: &Profile, out_of: &Transform) -> Option<f32> {
+        if self.profile.version.0 >= 4 {
+            return Some(REFERENCE_MEDIUM_BLACK);
+        }
+        shadow_start(self.printed_ramp(linear, out_of)?, COMPRESSED_SHADOWS).map(luminance_of)
+    }
+
+    /// The L* at which each gray of the ramp of [`ramp_lightness`] is printed: separated `out_of`
+    /// the `linear` space with a table of this profile, and read back colorimetrically. A gray
+    /// printed lighter than a lighter gray is noise, and gets the lightness of that one. `None` when
+    /// a table gives no number.
+    fn printed_ramp(&self, linear: &Profile, out_of: &Transform) -> Option<[f32; RAMP]> {
+        let back = transform(&self.profile, linear, Intent::RelativeColorimetric)?;
+        let mut inks = vec![0.0f32; self.channels()];
+        let mut shown = [0.0f32; RAMP];
+        for (i, shown) in shown.iter_mut().enumerate() {
+            eval(out_of, &[luminance_of(ramp_lightness(i)); 3], &mut inks)?;
+            if !inks.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            *shown = lab::xyz_to_lab([0.0, luminance(&inks, linear, &back)?, 0.0]).l;
+        }
+        let mut lightest = f32::INFINITY;
+        for l in shown.iter_mut().skip(1).rev() {
+            lightest = lightest.min(*l);
+            *l = lightest;
+        }
+        Some(shown)
     }
 
     fn source_black_luminance(&self, linear: &Profile, into: &Transform) -> Option<f32> {
@@ -721,12 +828,145 @@ impl IccProfile {
     }
 }
 
-fn black_luminance(values: &[f32], linear: &Profile, xf: &Transform) -> Option<f32> {
+/// The luminance of the device `values` that `xf` takes into the `linear` space, when it is a number.
+fn luminance(values: &[f32], linear: &Profile, xf: &Transform) -> Option<f32> {
     let mut lin = [0.0f32; 3];
     eval(xf, values, &mut lin)?;
     let [_, [r, g, b], _] = linear.matrix?.map(|row| row.map(|v| v as f32));
-    let lum = lin[0] * r + lin[1] * g + lin[2] * b;
-    lum.is_finite().then(|| lum.clamp(0.0, 0.5))
+    Some(lin[0] * r + lin[1] * g + lin[2] * b).filter(|lum| lum.is_finite())
+}
+
+fn black_luminance(values: &[f32], linear: &Profile, xf: &Transform) -> Option<f32> {
+    luminance(values, linear, xf).map(|lum| lum.clamp(0.0, 0.5))
+}
+
+/// The luminance of black on the reference medium of the perceptual intent of ICC version 4
+/// profiles (ICC.1:2010, 6.3.4.4).
+const REFERENCE_MEDIUM_BLACK: f32 = 0.003_473_1;
+
+/// How many grays the ramp of [`IccProfile::printed_ramp`] has.
+const RAMP: usize = 256;
+
+/// The part of a ramp's range that counts as its shadows ([`shadow_start`]): in a table which
+/// compresses them, as perceptual and saturation ones do, and in a colorimetric one.
+const COMPRESSED_SHADOWS: std::ops::Range<f64> = 0.03..0.25;
+const COLORIMETRIC_SHADOWS: std::ops::Range<f64> = 0.1..0.5;
+
+/// The L* of gray `i` of the ramp, from 0 to 100.
+fn ramp_lightness(i: usize) -> f32 {
+    i as f32 * 100.0 / (RAMP - 1) as f32
+}
+
+/// The luminance of the neutral of lightness `l`.
+fn luminance_of(l: f32) -> f32 {
+    let [_, y, _] = lab::lab_to_xyz(lab::Lab::new(l, 0.0, 0.0));
+    y
+}
+
+/// Whether a table prints the grays above the darkest fifth of its range within L* 4 of the ones
+/// asked for, when it prints the gray of [`ramp_lightness`] `i` at L* `shown[i]`. `None` when the
+/// ramp does not rise before white, which is the paper's in any table.
+fn straight_midtones(shown: &[f32; RAMP]) -> Option<bool> {
+    let [darkest, .., light, white] = *shown;
+    let shadows = darkest + 0.2 * (white - darkest);
+    let kept = |(i, l): (usize, &f32)| ramp_lightness(i) <= shadows || (ramp_lightness(i) - l).abs() < 4.0;
+    (light - darkest > 1.0).then(|| shown.iter().enumerate().all(kept))
+}
+
+/// The L*, from 0 to 50, at which a ramp of grays leaves its darkest lightness, when the gray of
+/// [`ramp_lightness`] `i` is printed at L* `shown[i]`: where a quadratic curve fitted to the
+/// `shadows`, a part of the ramp's range, starts, so that noise and a rounded corner at black do not
+/// count. `None` when the ramp does not rise, or has too few grays there to fit a curve to.
+fn shadow_start(shown: [f32; RAMP], shadows: std::ops::Range<f64>) -> Option<f32> {
+    let [darkest, .., white] = shown;
+    if darkest >= white {
+        return None;
+    }
+    // Sums of x^n and of x^n·y over the shadows, for the normal equations of y = c + b·x + a·x².
+    // L* counts from 0 to 1 here.
+    let (mut points, mut x_sums, mut y_sums) = (0, [0.0f64; 5], [0.0f64; 3]);
+    for (i, l) in shown.into_iter().enumerate() {
+        let (x, y) = (f64::from(ramp_lightness(i)) / 100.0, f64::from((l - darkest) / (white - darkest)));
+        if shadows.contains(&y) {
+            points += 1;
+            let powers = [1.0, x, x * x, x * x * x, x * x * x * x];
+            x_sums.iter_mut().zip(powers).for_each(|(sum, power)| *sum += power);
+            y_sums.iter_mut().zip(powers).for_each(|(sum, power)| *sum += power * y);
+        }
+    }
+    if points < 4 {
+        return None;
+    }
+    let [s0, s1, s2, s3, s4] = x_sums;
+    let columns = [[s0, s1, s2], [s1, s2, s3], [s2, s3, s4]];
+    let determinant =
+        |[p, q, r]: [[f64; 3]; 3]| p[0] * (q[1] * r[2] - q[2] * r[1]) - p[1] * (q[0] * r[2] - q[2] * r[0]) + p[2] * (q[0] * r[1] - q[1] * r[0]);
+    let [k0, k1, k2] = columns;
+    let whole = determinant(columns);
+    let [c, b, a] = [[y_sums, k1, k2], [k0, y_sums, k2], [k0, k1, y_sums]].map(|m| determinant(m) / whole);
+    // The rising side of the curve crosses 0 at the start. A curve that only comes near 0, as one
+    // fitted to shadows that rise slowly at first may, starts at its lowest point: the root is 0.
+    let root = (b * b - 4.0 * a * c).max(0.0).sqrt();
+    // Both forms are the same number: each is exact where the other subtracts nearly equal ones,
+    // and the first holds for a straight line too.
+    let start = if b >= 0.0 { -2.0 * c / (b + root) } else { (root - b) / (2.0 * a) };
+    Some(start).filter(|start| start.is_finite()).map(|start| (start * 100.0).clamp(0.0, 50.0) as f32)
+}
+
+/// Ramps whose lightness starts to rise at a known gray.
+#[test]
+fn a_ramp_starts_where_its_lightness_starts_to_rise() {
+    let measured = |shown: &dyn Fn(f32) -> f32| shadow_start(std::array::from_fn(|i| shown(ramp_lightness(i))), COMPRESSED_SHADOWS);
+    let ramp = |shown: &dyn Fn(f32) -> f32| measured(shown).unwrap();
+    let line = |l: f32| 10.0 + 90.0 * ((l - 16.0) / 84.0).max(0.0);
+    assert!((ramp(&line) - 16.0).abs() < 0.01, "{}", ramp(&line));
+    // Curves whose other end is at L* -20, 5 and 16: from steep at black to flat there.
+    for end in [-20.0f32, 5.0, 16.0] {
+        let curve = |l: f32| if l < 16.0 { 10.0 } else { 10.0 + 90.0 * (l - 16.0) * (l - end) / (84.0 * (100.0 - end)) };
+        assert!((ramp(&curve) - 16.0).abs() < 0.1, "{}", ramp(&curve));
+    }
+    // A rounded corner at black does not move the start.
+    let rounded = |l: f32| if l < 18.0 { 10.0 + 2.0 * (l / 18.0).powi(8) } else { line(l) };
+    assert!((ramp(&rounded) - 16.0).abs() < 0.3, "{}", ramp(&rounded));
+    // Shadows that rise too slowly for the fitted curve to reach 0 start after the first ones do,
+    // not at L* 0.
+    let slow = ramp(&|l| 10.0 + 90.0 * ((l - 16.0) / 84.0).max(0.0).powi(3));
+    assert!(slow > 16.0 && slow < 50.0, "{slow}");
+    // The shadows of the whole ramp are compressed: it rises from the first gray on.
+    assert!(ramp(&|l| 15.0 + 0.85 * l) < 0.01);
+    // No ramp to measure.
+    assert_eq!(measured(&|_| 40.0), None);
+    assert_eq!(measured(&|l| 100.0 - l), None);
+    // One step from black to white leaves no shadows to fit.
+    assert_eq!(measured(&|l| if l < 60.0 { 0.0 } else { 100.0 }), None);
+    // Printed white from L* 90 on, but light grays only from L* 70: no black is lighter than L* 50.
+    assert_eq!(ramp(&|l| ((l - 70.0) * 5.0).clamp(0.0, 100.0)), 50.0);
+}
+
+/// Midtones are straight up to L* 4 off, and shadows whatever they are.
+#[test]
+fn midtones_near_the_grays_asked_for_are_straight() {
+    let straight = |shown: &dyn Fn(f32) -> f32| straight_midtones(&std::array::from_fn(|i| shown(ramp_lightness(i))));
+    // The darkest fifth of the range ends at L* 29.6.
+    let ramp = |corner: f32, off: f32| {
+        move |l: f32| {
+            if l < corner {
+                12.0
+            } else if (50.0..70.0).contains(&l) {
+                l + off
+            } else {
+                l
+            }
+        }
+    };
+    assert_eq!(straight(&ramp(12.0, 0.0)), Some(true));
+    assert_eq!(straight(&ramp(12.0, 3.9)), Some(true));
+    for off in [4.1, -4.1] {
+        assert_eq!(straight(&ramp(12.0, off)), Some(false), "{off}");
+    }
+    assert_eq!(straight(&ramp(29.0, 0.0)), Some(true));
+    assert_eq!(straight(&ramp(31.0, 0.0)), Some(false));
+    assert_eq!(straight(&|l| if l < 100.0 { 40.0 } else { l }), None);
 }
 
 /// The colorants of RGB profile `p` with linear tone curves; `None` when colors don't convert into

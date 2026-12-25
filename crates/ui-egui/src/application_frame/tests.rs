@@ -183,6 +183,13 @@ fn nothing_is_drawn_between_the_docks_and_the_pointer_goes_through() {
     let out = window.settle();
     assert!(!covers(&out) && !window.app.pointer_area().takes(middle), "the Home button shows the desktop again");
 
+    window.app.stop_window("the window failed");
+    let out = window.settle();
+    assert!(covers(&out) && window.app.pointer_area().takes(middle), "the error of a stopped window fills the middle");
+    window.click(center_of(&out, "Try Again"));
+    let out = window.settle();
+    assert!(!covers(&out) && !window.app.pointer_area().takes(middle), "the desktop shows again once the window runs");
+
     window.run(FRAME, json!({ "on": true })).unwrap();
     let out = window.settle();
     assert!(covers(&out), "a window again, it has a background");

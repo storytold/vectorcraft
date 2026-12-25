@@ -39,12 +39,18 @@
 //! angle. A version 1 document's Twist angles are negated when it opens, unless the file is of
 //! [`PLACED_SINCE`] or later and its `generator` is VectorCraft 0.21.0 or later, which turned them
 //! clockwise already; [`save_with`] writes a version 1 document with them negated back for a file
-//! version older than [`PLACED_SINCE`] ([`vectorcraft_doc::twist`]).
+//! version older than [`PLACED_SINCE`] ([`vectorcraft_doc::twist`]). A document before version 4 has
+//! its Pucker & Bloat amounts halved when it opens
+//! ([`vectorcraft_doc::Document::migrate_pucker_bloat`]); [`save_with`] writes a version 3 document
+//! (version 1 with the Twist angles) with them doubled back for a file version older than
+//! [`LIVE_STAR_SINCE`].
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
 #[cfg(not(target_arch = "wasm32"))]
 mod atomic;
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+mod folder_flush;
 mod legacy;
 mod stream;
 mod unpack;
@@ -332,6 +338,12 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     let blobs = std::mem::take(&mut d.images);
     if version < 3 {
         d.store_legacy_color_profiles();
+    }
+    // Every app that doesn't read version 5 moves an anchor half its Pucker & Bloat amount. (So do
+    // VectorCraft 0.25.3 to 0.27.0, which read version 5 with the amounts as they are.) Before the
+    // conversions below, which mark the document a still earlier version.
+    if version < LIVE_STAR_SINCE {
+        d.store_legacy_pucker_bloat();
     }
     // Apps before version 4 take Color Halftone's Max Radius in points (#3260), and predate
     // 0.21.0, turning Twist the other way. The radii first: their conversion runs only on a
@@ -689,6 +701,9 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     doc.migrate_overprint_black();
     // Saved before v3: the assigned profiles move out of `unknown`.
     doc.migrate_color_profiles();
+    // A document before version 4: Pucker & Bloat amounts, which moved an anchor half as far, are
+    // halved. Before the radii, whose conversion marks the document today's version.
+    doc.migrate_pucker_bloat();
     // A document before version 3: Color Halftone's Max Radius in points becomes pixels (#3260).
     doc.migrate_halftone_radii();
     doc.fix_next_id();
@@ -702,6 +717,9 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     doc.raster_effects.add_around = doc.raster_effects.add_around.clamp(0.0, vectorcraft_doc::rastersettings::MAX_ADD_AROUND);
     let mut depth_notes = vec![];
     doc.limit_depth_noting(&mut depth_notes);
+    if !depth_notes.is_empty() {
+        doc.forget_removed_objects();
+    }
     // Untrusted: ruler guide nodes only directly in layers, above their art (after the depth limit:
     // the walk recurses; before the canvas check, which takes a layer's first member as its
     // clipping path).
@@ -1926,6 +1944,33 @@ mod tests {
         }
     }
 
+    /// Pucker & Bloat moves an anchor its whole amount of the way to the center since document
+    /// version 4: a document from before opens with its amount halved, one saved since as it was,
+    /// and a save for an older file version doubles the amount back.
+    #[test]
+    fn pucker_bloat_amounts_follow_the_document_version() {
+        let mut d = Document::new(100.0, 100.0);
+        let (l, id) = (d.layers[0].id, d.alloc_id());
+        let mut look = Appearance::default_art();
+        let params = serde_json::json!({"amount": 40.0});
+        look.effects.push(vectorcraft_doc::Effect { id: "distort.puckerBloat".into(), params, visible: true });
+        d.insert(Some(l), 0, Node::path(id, shapes::ellipse(Rect::new(0.0, 0.0, 10.0, 10.0)), look)).unwrap();
+        let amount = |d: &Document| d.node(id).unwrap().appearance.effects[0].params["amount"].as_f64().unwrap();
+        for version in MIN_VERSION..=VERSION {
+            let bytes = save_with(&d, &SaveOptions { version, ..SaveOptions::default() }).unwrap();
+            let json = String::from_utf8(unpack::Unpacked::new(&bytes).unwrap().json().to_vec()).unwrap();
+            let at = json.find("\"amount\":").unwrap() + "\"amount\":".len();
+            let saved: f64 = json[at..].split([',', '}']).next().unwrap().trim().parse().unwrap();
+            assert_eq!(saved, if version < LIVE_STAR_SINCE { 80.0 } else { 40.0 }, "file version {version}");
+            assert_eq!(amount(&load(&bytes).unwrap()), 40.0, "file version {version} opens as it was");
+        }
+        for version in 1..4 {
+            d.version = version;
+            let old = load(&save(&d, false)).unwrap();
+            assert_eq!((old.version, amount(&old)), (vectorcraft_doc::FORMAT_VERSION, 20.0), "document version {version}");
+        }
+    }
+
     #[test]
     fn roundtrip() {
         let mut d = Document::new(100.0, 100.0);
@@ -2151,11 +2196,16 @@ mod tests {
         let again = load(&save(&old, false)).unwrap();
         assert_eq!((again.version, angle(&again)), (now, Some(-30.0)), "saved again, it is the current version");
         // Saved for an older file version (apps before 0.21.0): version 1 with the angle negated
-        // back, whatever the generator, and it reopens as it was. Version 4 and later keep it.
+        // back, whatever the generator, and it reopens as it was. Version 4 (a version 3 document)
+        // and later keep it.
         for version in MIN_VERSION..=VERSION {
             let bytes = save_with(&d, &SaveOptions { version, ..SaveOptions::default() }).unwrap();
             let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            let (document, saved) = if version < 4 { (1, r#""angle":-30.0"#) } else { (now, r#""angle":30.0"#) };
+            let (document, saved) = match version {
+                ..4 => (1, r#""angle":-30.0"#),
+                4 => (3, r#""angle":30.0"#),
+                _ => (now, r#""angle":30.0"#),
+            };
             assert_eq!(v["document"]["version"], document, "file version {version}");
             assert!(String::from_utf8_lossy(&bytes).contains(saved), "file version {version}");
             let back = load(&bytes).unwrap();
