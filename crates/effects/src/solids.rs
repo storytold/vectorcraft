@@ -22,6 +22,7 @@ use crate::{GeomContext, apply_geometry_with, is_geometry};
 pub(crate) mod classic;
 pub use classic::{CLASSIC_EXTRUDE, CLASSIC_ROTATE, ROTATE_SURFACES, SHADING_COLORS, classic_extrude_options, classic_shading};
 
+pub(crate) mod bent_type;
 mod source;
 pub(crate) use source::{resolve, resolve_for, resolves_live, without_instance_pathfinder};
 
@@ -3119,6 +3120,7 @@ pub(crate) fn built_group(n: &Node, index: usize, children: Vec<Arc<Node>>) -> N
     art.appearance = Appearance { effects: past_effect(&n.appearance.effects, index, n.id.0), ..Default::default() }.into();
     if let Some(extras) = art.extras_if_any() {
         extras.object_pieces = false;
+        extras.bent_type = None;
     }
     art
 }
