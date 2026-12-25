@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use vectorcraft_doc::appearance::AppearanceItem;
 use vectorcraft_doc::overprint::{DiscardWhite, image_overprints_whole};
+use vectorcraft_doc::pattern::uses_pattern;
 use vectorcraft_render::effects::stroke::trims_inner_lobes;
 
 use super::super::pathops::with_trim_param;
@@ -9,8 +10,8 @@ use super::super::rasterfx;
 use super::super::variablecmds::settle_typing;
 use super::analysis::{draws_image, reach};
 use super::apply::{
-    apply, apply_with_repeat_placement, group_clip_layers, group_flattened_layers, needs_selected_repeat_placement, place_selected_repeat_sources,
-    plan, plan_placed_sources, see_through_clip_layers,
+    Plan, apply, apply_with_repeat_placement, group_clip_layers, group_flattened_layers, needs_selected_repeat_placement,
+    place_selected_repeat_sources, plan, plan_placed_sources, see_through_clip_layers,
 };
 use super::files::unread_warning;
 use super::presets::{FlattenerPreset, saved_preset};
@@ -459,6 +460,35 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// Whether `n` of `d` can hold a group or layer with an effect of its own, or a compound shape: one of
+/// its objects is such a group, or draws art from elsewhere, such as a symbol or a placed document.
+/// The art of opacity masks and of the tiles of patterns that paint its objects counts too.
+fn can_hold_group_effects(d: &Document, n: &Node) -> bool {
+    let mut pending = vec![n];
+    let mut tiles = HashSet::new();
+    while let Some(c) = pending.pop() {
+        let holds = match c.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_) => false,
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => c.is_compound_shape() || !c.appearance.effects.is_empty(),
+            _ => true,
+        };
+        if holds {
+            return true;
+        }
+        pending.extend(c.children().into_iter().flatten().map(|child| &**child));
+        pending.extend(c.extras().mask.as_deref().map(|mask| &*mask.art));
+        if uses_pattern(c, None) {
+            let used = d.patterns.iter().filter(|p| uses_pattern(c, Some(&p.name)));
+            for p in used {
+                if tiles.insert(p.name.as_str()) {
+                    pending.extend(p.art.iter().map(|art| &**art));
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Plan and apply the flattening using the current trimming setting. `unread` takes how many
 /// placed documents an outline option could not look into.
 fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targets, mut o: FlattenOptions, unread: &mut usize) -> Result<Value> {
@@ -476,18 +506,21 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
     }
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let effects_left_out = vectorcraft_render::effects::group_effects_left_out();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let place_sources = needs_selected_repeat_placement(&src, &roots, &o);
     let planned = if place_sources { None } else { Some(plan(&src, &roots, &o, true, None)?.with_art_of_kept_layers(&src, &o)) };
-    let planning_warnings = || {
-        rasterfx::undecoded_warning(failed)
-            .into_iter()
-            .chain(rasterfx::rasterize_band_warning(band_fallbacks))
-            .chain(rasterfx::uncut_strokes_warning(uncut_before))
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
+    let planning_warnings = |d: &Document, planned: &Plan| {
+        let drawn =
+            [rasterfx::undecoded_warning(failed), rasterfx::rasterize_band_warning(band_fallbacks), rasterfx::uncut_strokes_warning(uncut_before)];
+        let mut warnings = drawn.into_iter().flatten().map(str::to_owned).collect::<Vec<_>>();
+        // The objects that are not flattened keep their effects.
+        if planned.flat.iter().flat_map(|f| &f.roots).any(|id| d.node(*id).is_some_and(|n| can_hold_group_effects(d, n))) {
+            rasterfx::note_group_effects(effects_left_out, &mut warnings);
+        }
+        warnings
     };
-    let mut warnings = if place_sources { vec![] } else { planning_warnings() };
+    let mut warnings = planned.as_ref().map_or_else(Vec::new, |planned| planning_warnings(&src, planned));
     // For a plan that changes nothing; applying one counts what the opened files leave.
     *unread = planned.iter().flat_map(|p| &p.work).fold(0, |sum: usize, k| sum.saturating_add(k.unread));
     let options = serde_json::to_value(&o).unwrap_or_default();
@@ -511,7 +544,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
             let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(placed);
             let roots = place_selected_repeat_sources(d, roots, &o, &mut expansion)?;
             let mut planned = plan_placed_sources(d, &roots, &o, true)?.with_art_of_kept_layers(d, &o);
-            warnings = planning_warnings();
+            warnings = planning_warnings(d, &planned);
             group_flattened_layers(d, &mut planned, &o)?;
             let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion, unread)?;
             let mut linked = expansion.into_linked();
@@ -863,6 +896,36 @@ mod tests {
         let n = Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
         let layer = d.layers[0].id;
         d.insert(Some(layer), 0, n).unwrap();
+    }
+
+    /// Flattening an object draws the tiles of its patterns and its opacity mask, so a group there can
+    /// lose its effects too.
+    #[test]
+    fn group_effects_are_looked_for_in_pattern_tiles_and_masks() {
+        use std::sync::Arc;
+
+        use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+        let path = |id, paint| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(paint, Paint::None, 0.0));
+        let group = |effects| {
+            let mut n = Node::group(NodeId(2), vec![Arc::new(path(1, Paint::solid(Color::BLACK)))]);
+            n.appearance.effects = effects;
+            n
+        };
+        let moved = || vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveV": 5}), visible: true }];
+        let mut d = Document::new(100.0, 100.0);
+        d.patterns.push(PatternDef::new("Plain", vec![Arc::new(group(vec![]))]));
+        d.patterns.push(PatternDef::new("Moved", vec![Arc::new(group(moved()))]));
+        // One tile painted with another, and one painted with itself.
+        d.patterns.push(PatternDef::new("Nested", vec![Arc::new(path(3, pattern_paint("Moved")))]));
+        d.patterns.push(PatternDef::new("Itself", vec![Arc::new(path(4, pattern_paint("Itself")))]));
+        for (name, holds) in [("Plain", false), ("Moved", true), ("Nested", true), ("Itself", false)] {
+            assert_eq!(can_hold_group_effects(&d, &path(5, pattern_paint(name))), holds, "{name}");
+        }
+        for (art, holds) in [(group(vec![]), false), (group(moved()), true)] {
+            let mut n = path(5, Paint::solid(Color::BLACK));
+            n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+            assert_eq!(can_hold_group_effects(&d, &n), holds, "in a mask");
+        }
     }
 
     #[test]

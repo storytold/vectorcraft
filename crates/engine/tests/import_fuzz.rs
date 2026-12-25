@@ -1931,6 +1931,13 @@ fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
         ] {
             if let Some(item) = got[list].get(0) {
                 let _ = no_panic(s.execute("library.use", &json!({"library": lib, "kind": kind, "item": item[key]})));
+                // Opened for editing, changed and saved back into the library, then closed.
+                if kind == "graphic" && no_panic(s.execute("library.editGraphic", &json!({"library": lib, "item": item[key]}))).is_ok() {
+                    let _ = no_panic(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})));
+                    let _ = no_panic(s.execute("document.save", &json!({})));
+                    let closed = no_panic(s.execute("file.close", &json!({})));
+                    assert!(closed.is_ok(), "the graphic's document closes: {closed:?}");
+                }
                 let to = json!({"library": lib, "kind": kind, "item": item[key], "group": got["groups"][0]["name"]});
                 let _ = no_panic(s.execute("library.moveItem", &to));
                 // Next to the last item of its kind, whatever group that is in.
@@ -8380,6 +8387,7 @@ const SCRIPT_PIECES: &[&str] = &[
     "#target acme",
     "//@include 'a.jsxinc'",
     "#includepath 'x;..'",
+    "#engine '$lib'",
     "#pragma",
     "app",
     "activeDocument",
