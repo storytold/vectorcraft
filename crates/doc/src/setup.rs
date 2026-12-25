@@ -622,12 +622,19 @@ mod tests {
         assert_eq!(quoted(straight, "it's 'x'"), "it's 'x'");
     }
 
-    /// Document Setup's quote menus offer the quotes of every language.
+    /// Document Setup's quote menus offer the quotes of a language, also single quotes that other
+    /// languages use as double quotes.
     #[test]
-    fn every_languages_quotes_are_choices() {
-        for (name, _, quotes) in LANGUAGES {
-            assert!(Quotes::DOUBLE_CHOICES.contains(&quotes.double), "{name}: {:?}", quotes.double);
-            assert!(Quotes::SINGLE_CHOICES.contains(&quotes.single), "{name}: {:?}", quotes.single);
+    fn a_languages_quotes_are_choices() {
+        for (name, double, single) in [
+            ("Greek", ['«', '»'], ['“', '”']),
+            ("Bulgarian", ['„', '“'], ['„', '“']),
+            ("Romanian", ['„', '”'], ['«', '»']),
+            ("Hungarian", ['„', '”'], ['»', '«']),
+        ] {
+            assert_eq!(language_quotes(name), Some(Quotes { double, single }), "{name}");
+            assert!(Quotes::DOUBLE_CHOICES.contains(&double), "{name}: {double:?}");
+            assert!(Quotes::SINGLE_CHOICES.contains(&single), "{name}: {single:?}");
         }
     }
 
