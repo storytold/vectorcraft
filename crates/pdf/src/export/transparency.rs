@@ -573,16 +573,18 @@ impl<'s, 'a> Search<'s, 'a> {
                         })
                 }),
                 _ => vectorcraft_doc::live::with_generation_budget(super::nodes::generation_limit(), || {
-                    let art = vectorcraft_doc::symbol_overrides::with_source_inks(|| {
-                        if let Some(source) = &n.extras().mounted_live_source {
+                    let (art, painted) = vectorcraft_doc::symbol_overrides::with_source_inks(|| {
+                        let mut art = if let Some(source) = &n.extras().mounted_live_source {
                             let mut art = vectorcraft_effects::expand_live_deep_mounted(doc, source, Vec2::ZERO);
                             vectorcraft_doc::placed_document::rebase_mounted_art(&mut art, self.mounted_origin);
                             art
                         } else {
                             vectorcraft_effects::expand_live_deep_mounted(doc, n, self.mounted_origin)
-                        }
+                        };
+                        let painted = vectorcraft_effects::paint_groups(Some(doc), &mut art);
+                        (art, painted)
                     });
-                    !self.charge(&art) || art.children().into_iter().flatten().any(|c| self.node(c, Some(page), at))
+                    !painted || !self.charge(&art) || art.children().into_iter().flatten().any(|c| self.node(c, Some(page), at))
                 }),
             };
         }
