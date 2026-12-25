@@ -265,7 +265,7 @@ impl<'a> Reader<'a> {
             }
             self.pictures.enter(&part.name, &part.doc, cmd);
             self.lists.start_again();
-            self.block(&part.doc, 0);
+            self.read_story(&part.doc);
             self.end_story();
             if !self.boxes.is_empty() {
                 boxes.push((part, std::mem::take(&mut self.boxes)));

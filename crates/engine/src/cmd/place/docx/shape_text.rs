@@ -37,7 +37,7 @@
 //! - <https://learn.microsoft.com/en-us/openspecs/office_standards/ms-oi29500/87e635df-37bf-42ef-87b6-fdd8abac88e1>
 //! - <https://learn.microsoft.com/en-us/openspecs/office_standards/ms-oi29500/f9366bfc-1f6c-4e97-a2f5-40f83aebb61c>
 
-use super::merged::shape_rows;
+use super::merged::{Content, shape_rows};
 use super::pictures::{emu, get, has_fill, number, percentage};
 use super::{Align, Chars, El, Kashida, Para, ParaProps, Reader, RunProps, Script, hex};
 
@@ -60,7 +60,7 @@ pub(super) fn has_text(body: &El) -> bool {
 
 /// Does the table `table` (`a:tbl`) have a cell with more than blank paragraphs?
 pub(super) fn table_has_text(table: &El) -> bool {
-    shape_rows(table).into_iter().flatten().flatten().filter_map(|cell| get(cell, "a:txBody")).any(has_text)
+    shape_rows(table).into_iter().flatten().filter_map(Content::placed).filter_map(|cell| get(cell, "a:txBody")).any(has_text)
 }
 
 /// The formatting of text that nothing formats.
@@ -72,7 +72,7 @@ impl Reader<'_> {
     /// Reads the text of the table `table` (`a:tbl`).
     pub(super) fn shape_table(&mut self, table: &El) {
         let blank = (Para::default(), unformatted());
-        self.rows(shape_rows(table), blank, |r, cell| {
+        self.rows(shape_rows(table), blank, 0, |r, cell| {
             if let Some(body) = get(cell, "a:txBody") {
                 r.shape_text(body);
             }

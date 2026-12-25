@@ -18358,7 +18358,10 @@ whose mark is hidden or deleted goes on in the next one; the next one's marker i
 middle of that line. A level that a list skips counts as used once: after `1` and `1.1.1`, the next number of the second
 level is `1.2`, and in a list that starts at `1.1`, the next number of the first level is `2`. Hidden and deleted text,
 table rows and cells deleted with Track Changes, field instructions, shapes, charts and comments are left
-out. A package with more than 10,000 files, an XML part that unpacks to more than 16 MiB or nests elements more than 256
+out. When a complex field (`w:fldChar`) goes on to its result or ends in a cell that is left out, the text after the cell
+is placed, and a field that begins in one hides no text after it. A field that its story (the main text, a text box, a
+note, a header or a footer) doesn't end is none: its text is placed, without its instructions.
+A package with more than 10,000 files, an XML part that unpacks to more than 16 MiB or nests elements more than 256
 deep, and a document with more than 4 MiB of text (markers placed as text included; those a list draws are not text),
 100,000 paragraphs or runs (those of its text boxes, notes, headers and footers and blank ones that are left out
 included) or 10,000 text boxes are refused, except that a document whose numbering part is too large, nested too deep or

@@ -531,9 +531,13 @@ fn arb_docx_paragraph() -> impl Strategy<Value = String> {
         "<w:cellDel/><w:vMerge w:val=\"restart\"/>",
     ]);
     let cell = (merge, arb_docx_para()).prop_map(|(merge, para)| format!("<w:tc><w:tcPr>{merge}</w:tcPr>{para}</w:tc>"));
-    let skipped =
-        prop::sample::select(vec!["", "<w:trPr><w:gridBefore w:val=\"1\"/></w:trPr>", "<w:trPr><w:gridBefore w:val=\"4294967295\"/></w:trPr>"]);
-    let row = (skipped, prop::collection::vec(cell, 2)).prop_map(|(skipped, cells)| format!("<w:tr>{skipped}{}</w:tr>", cells.concat()));
+    let props = prop::sample::select(vec![
+        "",
+        "<w:trPr><w:gridBefore w:val=\"1\"/></w:trPr>",
+        "<w:trPr><w:gridBefore w:val=\"4294967295\"/></w:trPr>",
+        "<w:trPr><w:del/></w:trPr>",
+    ]);
+    let row = (props, prop::collection::vec(cell, 2)).prop_map(|(props, cells)| format!("<w:tr>{props}{}</w:tr>", cells.concat()));
     prop_oneof![
         3 => arb_docx_para(),
         1 => prop::collection::vec(row, 2).prop_map(|rows| format!("<w:tbl>{}</w:tbl>", rows.concat())),

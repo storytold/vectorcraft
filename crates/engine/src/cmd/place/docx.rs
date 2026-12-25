@@ -10,8 +10,8 @@
 //!   separated by tabs. A text-wrapping break (`w:br`) and a carriage return (`w:cr`) start a new
 //!   paragraph; page and column breaks are skipped. `w:tab` and `w:ptab` are tabs, and
 //!   `w:noBreakHyphen` and `w:softHyphen` are their hyphens. Text in insertions, moves, hyperlinks,
-//!   smart tags, content controls, custom XML and simple fields is read, and of a complex field,
-//!   its result.
+//!   smart tags, content controls, custom XML and simple fields is read, and of a complex field
+//!   ([`fields`]), its result.
 //! - Merged cells ([`merged`]): the text of cells merged into one is that of the first. A cell that
 //!   continues one to its left has no tab, and one that continues one above it is blank. What a covered
 //!   cell holds is left out as deleted text is: its pictures, text boxes, tables and notes with it, and
@@ -81,6 +81,7 @@ use super::{EngineError, Paint, Result, bad, fileio};
 use crate::cmd::fileio::zip::{self, Archive, ReadError};
 
 mod background;
+mod fields;
 mod headers;
 mod lists;
 mod merged;
@@ -218,7 +219,7 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
     let mut headers_placed = false;
     if let Some(body) = child(&doc, "body") {
         r.pictures.define(body);
-        r.block(body, 0);
+        r.read_story(body);
         r.text_boxes();
         r.place_notes(cmd);
         headers_placed = r.place_headers(&headers, cmd);
@@ -700,6 +701,11 @@ struct Reader<'a> {
     fields: Vec<bool>,
     /// Fields begun past [`MAX_DEPTH`] and not yet ended.
     field_overflow: usize,
+    /// The characters that begin the fields the story doesn't end and that are not read yet, the last
+    /// one first.
+    unended: Vec<&'a El>,
+    /// A field that begins in a cell that is left out, and doesn't end there, is forgotten after it.
+    forget_left_out: bool,
     /// The text, in runs of one character formatting; paragraphs end with `\n`.
     spans: Vec<(String, Chars)>,
     /// The bytes of text in `spans`.
@@ -881,16 +887,15 @@ impl<'a> Reader<'a> {
     /// A table: each row a paragraph, its cells separated by tabs.
     fn table(&mut self, tbl: &'a El, depth: usize) {
         let rows = merged::word_rows(tbl, depth);
-        if rows.is_empty() {
-            return;
-        }
-        // A paragraph with a hidden or deleted mark doesn't go on in a table.
-        let joined = self.joined.take();
-        if self.in_line() {
-            self.pending = self.pending.or(joined);
+        // A paragraph with a hidden or deleted mark doesn't go on in a table with cells.
+        if rows.iter().flatten().any(merged::Content::is_cell) {
+            let joined = self.joined.take();
+            if self.in_line() {
+                self.pending = self.pending.or(joined);
+            }
         }
         let blank = self.default_paragraph();
-        self.rows(rows, blank, |r, cell| r.block(cell, depth + 1));
+        self.rows(rows, blank, depth, |r, cell| r.block(cell, depth + 1));
     }
 
     /// The formatting of an empty paragraph in the default paragraph style, and of its mark.
@@ -905,24 +910,34 @@ impl<'a> Reader<'a> {
         (para, mark)
     }
 
-    /// The rows of a table, each a paragraph whose cells, which `read` reads, are separated by tabs. A
-    /// covered cell takes the formatting of the cell before it in its row, and `blank` has that of the
-    /// first one.
-    fn rows<'e>(&mut self, rows: merged::Rows<'e>, blank: (Para, Chars), read: impl Fn(&mut Self, &'e El)) {
+    /// The rows of a table at `depth`, each a paragraph whose cells, which `read` reads, are separated by
+    /// tabs. A covered cell takes the formatting of the cell before it in its row, and `blank` has that of
+    /// the first one.
+    fn rows<'e>(&mut self, rows: merged::Rows<'e>, blank: (Para, Chars), depth: usize, read: impl Fn(&mut Self, &'e El)) {
+        use merged::Content;
         for row in rows {
-            for cell in row {
+            let has_cells = row.iter().any(Content::is_cell);
+            for content in row {
                 if self.full {
                     return;
                 }
+                let (cell, covered) = match content {
+                    Content::Placed(cell) => (cell, false),
+                    Content::Covered(cell) => (cell, true),
+                    Content::LeftOut(n) => {
+                        self.left_out(n, depth);
+                        continue;
+                    }
+                };
                 self.flush();
                 self.tables += 1;
-                match cell {
-                    Some(cell) => read(self, cell),
-                    None => {
-                        // No line is drawn along the tab to a blank cell.
-                        let (para, mark) = self.cell_end.unwrap_or(blank);
-                        self.pending = Some((para, Chars { underline: false, strike: false, dstrike: false, ..mark }));
-                    }
+                if covered {
+                    self.left_out(cell, depth);
+                    // No line is drawn along the tab to a blank cell.
+                    let (para, mark) = self.cell_end.unwrap_or(blank);
+                    self.pending = Some((para, Chars { underline: false, strike: false, dstrike: false, ..mark }));
+                } else {
+                    read(self, cell);
                 }
                 // The cell's last paragraph goes on in the next cell, after a tab, whether or not
                 // its mark is hidden.
@@ -941,8 +956,10 @@ impl<'a> Reader<'a> {
                 self.cell_end = end.or(self.cell_end);
                 self.cell_tab = true;
             }
-            self.cell_tab = false;
-            self.pending = self.cell_end.take();
+            if has_cells {
+                self.cell_tab = false;
+                self.pending = self.cell_end.take();
+            }
         }
     }
 
@@ -1164,20 +1181,7 @@ impl<'a> Reader<'a> {
                 Some("softHyphen") => self.put('\u{AD}', chars),
                 Some("br") if matches!(attr(c, "type"), None | Some("textWrapping")) => self.line_break(chars),
                 Some("cr") => self.line_break(chars),
-                Some("fldChar") => match attr(c, "fldCharType") {
-                    Some("begin") if self.fields.len() < MAX_DEPTH => self.fields.push(true),
-                    Some("begin") => self.field_overflow += 1,
-                    Some("separate") if self.field_overflow == 0 => {
-                        if let Some(instructions) = self.fields.last_mut() {
-                            *instructions = false;
-                        }
-                    }
-                    Some("end") if self.field_overflow > 0 => self.field_overflow -= 1,
-                    Some("end") => {
-                        self.fields.pop();
-                    }
-                    _ => {}
-                },
+                Some("fldChar") => self.field_char(c),
                 Some("footnoteReference" | "endnoteReference" | "footnoteRef" | "endnoteRef") if !self.skipped(&chars) => {
                     for ch in self.notes.number(c).unwrap_or_default().chars() {
                         self.put(ch, chars);
@@ -1213,14 +1217,14 @@ impl<'a> Reader<'a> {
             match content.name.as_str() {
                 "a:txBody" => self.shape_text(content),
                 "a:tbl" => self.shape_table(content),
-                _ => self.block(content, 0),
+                _ => self.read_story(content),
             }
             self.boxes_placed |= self.end_story();
             boxes.extend(self.boxes.drain(..).rev());
         }
     }
 
-    /// Ends the story being read: its open fields end with it, the blank paragraphs at its end are
+    /// Ends the story being read: no field is open in the next one, the blank paragraphs at its end are
     /// dropped, and the next story starts a paragraph. Does the story have text or a picture?
     fn end_story(&mut self) -> bool {
         // Past a limit nothing is placed, and `len` counts text that isn't in `spans`.
@@ -1228,6 +1232,7 @@ impl<'a> Reader<'a> {
             return false;
         }
         self.fields.clear();
+        self.unended.clear();
         self.field_overflow = 0;
         // The paragraph a hidden mark ends doesn't go on in the next story.
         let joined = self.joined.take().map(|(_, mark)| (self.para, mark));

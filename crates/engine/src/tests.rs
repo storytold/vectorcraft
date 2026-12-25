@@ -61,6 +61,7 @@ mod docsetup;
 mod document_close;
 mod document_move;
 mod docx_backgrounds;
+mod docx_fields;
 mod docx_headers;
 mod docx_merged_cells;
 mod docx_notes;

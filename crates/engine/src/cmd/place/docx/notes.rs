@@ -216,7 +216,7 @@ impl<'a> Reader<'a> {
                     return;
                 }
                 self.notes.reading = Some((kind, number));
-                self.block(text, 0);
+                self.read_story(text);
                 self.end_story();
                 self.text_boxes();
             }
