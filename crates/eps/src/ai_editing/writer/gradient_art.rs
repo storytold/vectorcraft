@@ -67,8 +67,7 @@ impl Writer<'_> {
     /// gradient mesh, of transparency `xy`. False, writing nothing, when the mesh would not read
     /// back as it is or there is no room for it ([`Self::fitted_art`]).
     pub(super) fn freeform_art(&mut self, path: &PathData, rule: FillRule, g: &GradientPaint, xy: Xy) -> bool {
-        let Some(mesh) = self.freeform_mesh(path.to_bezpath().bounding_box(), g).filter(|m| self.nest < MAX_NEST && self.mesh_record(m).is_some())
-        else {
+        let Some(mesh) = self.freeform_mesh(path.to_bezpath().bounding_box(), g).filter(|m| self.nest < MAX_NEST && self.mesh_fits(m)) else {
             return false;
         };
         let Some(left) = self.freeform_patches.checked_sub(mesh.rows as usize * mesh.cols as usize) else { return false };

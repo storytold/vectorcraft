@@ -998,6 +998,7 @@ impl Reader<'_> {
         style.stroke = paint(stroke, unread_stroke, &gs.stroke);
         style.stroke_width = if stroke { gs.line_width() } else { 0.0 };
         (style.stroke_cap, style.stroke_join, style.stroke_miter_limit, style.stroke_dash) = (gs.cap, gs.join, gs.miter, gs.dash.clone());
+        style.keep_stroke_in_range();
         (style.overprint_fill, style.overprint_stroke) = (gs.overprint_fill, gs.overprint_stroke);
         let mut text = String::new();
         if let Some(brk) = brk {

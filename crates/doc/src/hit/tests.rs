@@ -2321,6 +2321,34 @@ fn clicks_measure_a_symbol_instances_painted_shapes_once_until_it_changes() {
     assert!(measured() >= before + 5, "each click measures it: {}", measured() - before);
 }
 
+/// The shapes that a group's own fills paint are kept, unless a live object in the group holds an
+/// image, whose outline can follow pixels that change when the file is read again.
+#[test]
+fn a_groups_painted_shapes_are_kept_unless_a_live_object_in_it_holds_an_image() {
+    set_image_paint(painted_far_away);
+    let mut d = Document::new(1000.0, 1000.0);
+    let image = {
+        let xf = craft_geom::Affine::IDENTITY;
+        let im = crate::ImageObject { key: "k".into(), width: 10, height: 10, xf, link: None, placement: Default::default(), pixels: None };
+        Arc::new(Node::new(d.alloc_id(), NodeKind::Image(Box::new(im))))
+    };
+    let path = Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art()));
+    let blend = |d: &mut Document, key: &Arc<Node>| {
+        Arc::new(Node::new(d.alloc_id(), NodeKind::Blend { children: vec![path.clone(), key.clone()], spec: Default::default() }))
+    };
+    let (of_paths, of_image) = (blend(&mut d, &path), blend(&mut d, &image));
+    let mut measured = |member: &Arc<Node>| {
+        let group = Node::group(d.alloc_id(), vec![member.clone()]);
+        let before = PAINT_EVALUATED.with(std::cell::Cell::get);
+        image_paint(Some(&d), &group);
+        image_paint(Some(&d), &group);
+        PAINT_EVALUATED.with(std::cell::Cell::get) - before
+    };
+    assert_eq!(measured(&of_paths), 1);
+    assert_eq!(measured(&image), 1, "an image adds no shape to its group");
+    assert_eq!(measured(&of_image), 2, "a blend's art can follow the image's pixels");
+}
+
 /// A kept evaluation is the evaluation of the object only while the fonts and plug-ins
 /// ([`LiveInputs`]) are as they were.
 #[test]
@@ -2406,6 +2434,7 @@ const SELECTING: HitOptions = HitOptions {
     fill_only: false,
     painted_coverage: false,
     hides_below: false,
+    erases_below: false,
     hide_templates: false,
     type_path_only: false,
     skip_guides: false,
@@ -2915,7 +2944,7 @@ fn hit_hiding_art_counts_type_by_its_box() {
 
 /// Art that shows what is below it hides nothing, whether it is looked for or asked about again: with
 /// an opacity below 100% or a blend mode other than Normal, its own, its fill's or that of a group or
-/// layer around it. A group or layer that holds the object below too fades both, and an opaque fill
+/// layer around it, or with an opacity mask, its own or theirs. A group or layer that holds the object below too fades both, and an opaque fill
 /// still hides under a translucent one. A template layer hides what is below it unless the view hides
 /// template layers. [`hit_test_covering_art`] takes them all.
 #[test]
@@ -2947,6 +2976,14 @@ fn art_that_shows_what_is_below_it_hides_nothing() {
     let mut d = blank.clone();
     d.node_mut(sheet).unwrap().appearance.fill_mut().unwrap().opacity = 0.5;
     assert!(!hides(&d, sheet, below), "a translucent fill");
+    for id in [sheet, group, layer] {
+        let mut d = blank.clone();
+        let art = square(d.alloc_id());
+        d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(crate::OpacityMask::new(art, true)));
+        assert!(!hides(&d, sheet, below), "opacity mask of {id:?}");
+        d.node_mut(id).unwrap().extras_mut().mask.as_mut().unwrap().disabled = true;
+        assert!(hides(&d, sheet, below), "disabled opacity mask of {id:?}");
+    }
     let solid = AppearanceItem::Fill(crate::FillLayer::new(blank.node(sheet).unwrap().appearance.fill_paint()));
     d.node_mut(sheet).unwrap().appearance.insert_item(0, solid);
     assert!(hides(&d, sheet, below), "an opaque fill in the same object");
@@ -3058,10 +3095,64 @@ fn an_element_of_a_knockout_group_hides_the_elements_below_it() {
     let mask = crate::OpacityMask { art, clip: true, invert: false, disabled: false, linked: true };
     d.node_mut(over).unwrap().extras_mut().mask = Some(Box::new(mask));
     assert!(!hides(&d, inner), "the mask defines the knockout shape");
+    d.node_mut(over).unwrap().blend = BlendMode::Normal;
+    assert!(!hides(&d, inner), "also in Normal mode");
+    d.node_mut(over).unwrap().knockout_shape = false;
+    assert!(hides(&d, inner), "the mask does not define the knockout shape");
+    assert!(!hides(&d, under), "below the group the mask shows it");
 
     let mut d = with(Knockout::On, 1.0, BlendMode::Normal);
-    d.node_mut(over).unwrap().appearance.fill_mut().unwrap().opacity = 0.5;
+    let fill = |d: &mut Document, opacity, blend| {
+        let fill = d.node_mut(over).unwrap().appearance.fill_mut().unwrap();
+        (fill.opacity, fill.blend) = (opacity, blend);
+    };
+    fill(&mut d, 0.5, BlendMode::Normal);
     assert!(!hides(&d, inner), "a translucent fill erases half");
+    fill(&mut d, 1.0, BlendMode::Multiply);
+    assert!(hides(&d, inner), "a fill that multiplies erases by its coverage");
+    assert!(!hides(&d, under), "and shows what is below the group");
+}
+
+/// Inside an element of a knockout group, a member erases by its opacity and mask, whatever its blend
+/// mode. In the element that holds the object below too, blend modes count as anywhere else.
+#[test]
+fn a_member_of_a_knockout_element_hides_whatever_its_blend_mode() {
+    use crate::Knockout;
+    let mut d = Document::new(200.0, 200.0);
+    let layer = d.layers[0].id;
+    let [low, held, member, element, both] = std::array::from_fn(|_| d.alloc_id());
+    let square = |id| Arc::new(Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art()));
+    let mut faded = Node::group(element, vec![square(held), square(member)]);
+    faded.opacity = 0.5;
+    let mut knockout = Node::group(both, vec![square(low), Arc::new(faded)]);
+    knockout.knockout = Knockout::On;
+    d.insert(Some(layer), 0, knockout).unwrap();
+    d.node_mut(element).unwrap().knockout = Knockout::Off;
+    d.node_mut(member).unwrap().blend = BlendMode::Multiply;
+    let p = Point::new(50.0, 50.0);
+    let hides = |d: &Document, below| {
+        let found = hit_test_hiding_art(d, below, p, SELECTING, &|id| [low, held].contains(&id)).is_some();
+        assert_eq!(still_hides(d, member, below, p, SELECTING), found);
+        found
+    };
+    assert!(hides(&d, low), "the member erases what is below its group");
+    assert!(!hides(&d, held), "and multiplies with what is in its group");
+    // A geometry effect of the knockout group that draws its art twice, once in its own place.
+    set_drawn_art(shifted_art);
+    let mut copied = d.clone();
+    copied.node_mut(both).unwrap().appearance.effects.push(effect("test.copy"));
+    let hit = |below| hit_test_hiding_art(&copied, below, p, SELECTING, &|id| [low, held].contains(&id)).map(|h| h.leaf);
+    assert_eq!(hit(low), Some(member), "the art of the group's effect erases it too");
+    assert_eq!(hit(held), None);
+    let mut plain = d.clone();
+    plain.node_mut(both).unwrap().knockout = Knockout::Off;
+    assert!(!hides(&plain, low), "no knockout");
+    let mut masked = d.clone();
+    let art = Node::clone(&square(masked.alloc_id()));
+    masked.node_mut(member).unwrap().extras_mut().mask = Some(Box::new(crate::OpacityMask::new(art, true)));
+    assert!(!hides(&masked, low), "a mask in the element shows what is below");
+    d.node_mut(member).unwrap().opacity = 0.5;
+    assert!(!hides(&d, low), "a translucent member erases half");
 }
 
 /// An image counts as hiding art, also where its layer or a layer around that one dims its images: it
@@ -3075,6 +3166,7 @@ fn a_dimmed_image_is_hiding_art() {
     let outer = d.add_layer(Some("Outer"));
     let (inner, image) = (d.alloc_id(), d.alloc_id());
     let xf = Affine::IDENTITY;
+    d.images.insert("k".into(), ImageBlob::new("image/png", vec![1]));
     let im = crate::ImageObject { key: "k".into(), width: 100, height: 100, xf, link: None, placement: Default::default(), pixels: None };
     let mut sublayer = d.node(outer).unwrap().clone();
     sublayer.id = inner;
@@ -3099,6 +3191,117 @@ fn a_dimmed_image_is_hiding_art() {
         assert!(hides(&d, image), "dimmed by {layer:?}");
         dim(&mut d, layer, None);
     }
+}
+
+/// An image covers what is below it only while it has pixels to show: not with no pixels in the
+/// document, nor with ones that do not decode. Pixels that the image holds itself count too, and a fill
+/// that its effects draw past its frame covers either way.
+#[test]
+fn an_image_without_pixels_hides_nothing() {
+    set_image_paint(painted_far_away);
+    set_image_decodes(|blob| blob.bytes.as_slice() != b"cut short", || 0);
+    let blob = |bytes: &[u8]| ImageBlob::new("image/png", bytes.to_vec());
+    let mut d = Document::new(200.0, 200.0);
+    let below = d.alloc_id();
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+    d.insert(Some(d.layers[0].id), 0, Node::path(below, square, Appearance::default_art())).unwrap();
+    let image = d.alloc_id();
+    let xf = Affine::IDENTITY;
+    let im = |key: &str| crate::ImageObject { key: key.into(), width: 100, height: 100, xf, link: None, placement: Default::default(), pixels: None };
+    d.insert(Some(d.layers[0].id), 1, Node::new(image, NodeKind::Image(Box::new(im("k"))))).unwrap();
+    let covers = |d: &Document, p| {
+        let found = hit_test_hiding_art(d, below, p, SELECTING, &|id| id == below).is_some();
+        assert_eq!(still_hides(d, image, below, p, SELECTING), found);
+        assert_eq!(hit_test_covering_art(d, p, SELECTING).is_some_and(|h| h.leaf == image), found);
+        found
+    };
+    let p = Point::new(50.0, 50.0);
+    assert!(!covers(&d, p), "no pixels");
+    d.images.insert("k".into(), blob(b"cut short"));
+    assert!(!covers(&d, p), "pixels that do not decode");
+    d.images.insert("k".into(), blob(b"whole"));
+    assert!(covers(&d, p), "pixels in the document");
+    d.images.clear();
+    if let NodeKind::Image(im) = &mut d.node_mut(image).unwrap().kind {
+        im.pixels = Some(Arc::new(blob(b"whole")));
+    }
+    assert!(covers(&d, p), "pixels of its own");
+
+    d.node_mut(image).unwrap().kind = NodeKind::Image(Box::new(im("FillAndStrokeFrame")));
+    assert!(covers(&d, Point::new(110.0, 50.0)), "a fill past the frame of an image without pixels");
+}
+
+/// A mesh-warped image covers what is below its pieces, cut by clipping paths or by opacity masks. Where
+/// the warp folds its lower left corner in, it covers nothing, though the frame of a piece reaches there.
+#[test]
+fn a_warped_image_hides_what_is_below_its_pieces() {
+    let xf = Affine::scale(10.0);
+    let im = crate::ImageObject { key: "k".into(), width: 10, height: 10, xf, link: None, placement: Default::default(), pixels: None };
+    let fold = |p: Point| if p.x < 1.0 && p.y > 99.0 { Point::new(40.0, 60.0) } else { p };
+    for masked in [false, true] {
+        let mut d = Document::new(200.0, 200.0);
+        let layer = d.layers[0].id;
+        d.images.insert("k".into(), ImageBlob::new("image/png", vec![1]));
+        let (below, image) = (d.alloc_id(), d.alloc_id());
+        d.insert(Some(layer), 0, Node::path(below, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art())).unwrap();
+        let flat = Node::new(image, NodeKind::Image(Box::new(im.clone())));
+        d.insert(Some(layer), 1, crate::live::mesh_warp_image(&flat, &im, &fold, 1, false, masked)).unwrap();
+        let hides = |x, y| hit_test_hiding_art(&d, below, Point::new(x, y), SELECTING, &|id| id == below).is_some();
+        assert!(hides(70.0, 30.0), "the upper piece, masked {masked}");
+        assert!(hides(40.0, 50.0), "the folded piece, masked {masked}");
+        assert!(!hides(30.0, 50.0), "just past the folded edge, masked {masked}");
+        assert!(!hides(10.0, 90.0), "past the fold, masked {masked}");
+        if !masked {
+            // An opacity mask added to each piece shows what is below it.
+            let dark = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+            let NodeKind::Group { children, .. } = &mut d.node_mut(image).unwrap().kind else { panic!("the pieces are in a group") };
+            for piece in children {
+                Arc::make_mut(piece).extras_mut().mask = Some(Box::new(crate::OpacityMask::new(dark.clone(), true)));
+            }
+            assert!(hit_test_hiding_art(&d, below, Point::new(70.0, 30.0), SELECTING, &|id| id == below).is_none(), "a mask added to the pieces");
+        }
+    }
+}
+
+/// The canvas draws a template layer filled whatever its Preview option and that of a layer around it,
+/// so its art covers what is below it. Another layer whose Preview is off is drawn in outline and
+/// covers nothing. A plain click still takes the template layer's art in outline.
+#[test]
+fn a_template_layer_without_preview_hides_what_is_below_it() {
+    let mut d = Document::new(200.0, 200.0);
+    let below = d.alloc_id();
+    let square = |id| Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+    d.insert(Some(d.layers[0].id), 0, square(below)).unwrap();
+    let outer = d.add_layer(Some("Outer"));
+    let (inner, sheet) = (d.alloc_id(), d.alloc_id());
+    let mut sublayer = d.node(outer).unwrap().clone();
+    sublayer.id = inner;
+    d.insert(Some(outer), 0, sublayer).unwrap();
+    d.insert(Some(inner), 0, square(sheet)).unwrap();
+    let with = |options: [(NodeId, bool, bool); 2]| {
+        let mut d = d.clone();
+        for (id, show, as_template) in options {
+            if let NodeKind::Layer { preview, template, .. } = &mut d.node_mut(id).unwrap().kind {
+                (*preview, *template) = (show, as_template);
+            }
+        }
+        d
+    };
+    let p = Point::new(50.0, 50.0);
+    let hides = |d: &Document, opt| {
+        let found = hit_test_hiding_art(d, below, p, opt, &|id| id == below).is_some();
+        assert_eq!(still_hides(d, sheet, below, p, opt), found);
+        assert_eq!(hit_test_covering_art(d, p, opt).is_some_and(|h| h.leaf == sheet), found);
+        found
+    };
+    let sub = with([(outer, true, false), (inner, false, true)]);
+    assert!(hides(&sub, SELECTING), "a template sublayer");
+    assert!(!hides(&sub, HitOptions { hide_templates: true, ..SELECTING }), "a hidden template sublayer");
+    assert_eq!(hit_test_visible(&sub, p, SELECTING).map(|h| h.leaf), Some(below), "a click takes its art in outline");
+    assert!(hides(&with([(outer, false, true), (inner, true, false)]), SELECTING), "a template layer");
+    assert!(hides(&with([(outer, false, false), (inner, false, true)]), SELECTING), "a template sublayer of a layer in outline");
+    assert!(!hides(&with([(outer, true, false), (inner, false, false)]), SELECTING), "a sublayer in outline");
+    assert!(!hides(&with([(outer, false, true), (inner, false, false)]), SELECTING), "a sublayer in outline of a template layer");
 }
 
 /// Whether art hides another point is told from that art alone: by its fill, inside the masks that
@@ -3271,6 +3474,7 @@ fn hit_covering_art_uses_the_affine_image_frame_without_tolerance() {
     // Shear a 40 pt square so its left edge runs from (20, 20) to (60, 60).
     let xf = craft_geom::Affine::new([1.0, 0.0, 1.0, 1.0, 20.0, 20.0]);
     let im = crate::ImageObject { key: "sheared".into(), width: 40, height: 40, xf, link: None, placement: Default::default(), pixels: None };
+    d.images.insert("sheared".into(), ImageBlob::new("image/png", vec![1]));
     d.insert(Some(l), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
     let opt = HitOptions::default();
     let cover = |d: &Document, p| hit_test_covering_art(d, p, opt).map(|h| h.leaf);

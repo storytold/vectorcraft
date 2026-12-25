@@ -393,9 +393,9 @@ impl Writer<'_> {
             self.warn(SYMBOL_OPTIONS);
         }
         // The art's effects are its own, not those of a drawn look that first places it, and its
-        // text wrap options are its own, not left out with the drawn art that first places it.
-        let in_look = std::mem::take(&mut self.in_look);
-        let drawn = std::mem::take(&mut self.drawn);
+        // text wrap options are its own, not left out with the drawn art that first places it. Nor is
+        // it art of the pattern's tile whose opacity mask first places it.
+        let placed_in = (std::mem::take(&mut self.in_look), std::mem::take(&mut self.drawn), std::mem::take(&mut self.pattern_mask_art));
         self.defining_symbols.push(name.to_string());
         // The objects of this definition and of those it defines first.
         let before = self.charges();
@@ -412,7 +412,7 @@ impl Writer<'_> {
             self.defining_symbols.pop();
             self.keep_since(before);
             self.warn(SYMBOL_COUNT);
-            (self.in_look, self.drawn) = (in_look, drawn);
+            (self.in_look, self.drawn, self.pattern_mask_art) = placed_in;
             return false;
         }
         // The group that holds the art is an object of the definition ([`Self::take_objects`]);
@@ -422,7 +422,7 @@ impl Writer<'_> {
         if !self.take_objects(1) {
             self.defining_symbols.pop();
             self.keep_since(before);
-            (self.in_look, self.drawn) = (in_look, drawn);
+            (self.in_look, self.drawn, self.pattern_mask_art) = placed_in;
             return false;
         }
         // The art is written in the symbol's space, from the state `0 A` and `0 Xw` set, from the
@@ -507,7 +507,7 @@ impl Writer<'_> {
             self.texts.links,
         ) = saved;
         self.doc = page_doc;
-        (self.in_look, self.drawn) = (in_look, drawn);
+        (self.in_look, self.drawn, self.pattern_mask_art) = placed_in;
         let art = std::mem::replace(&mut self.body, art);
         self.defining_symbols.pop();
         if self.left_out_since(art_start) {

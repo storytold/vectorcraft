@@ -326,7 +326,8 @@ impl<'a> Reader<'a> {
             self.foreign_left_out(NON_NATIVE_ART_UNREAD);
             return Ok(());
         }
-        let opts = vectorcraft_pdf::ImportOptions { layers: false, ..Default::default() };
+        // The strokes are kept in range below, at the size the art is drawn at.
+        let opts = vectorcraft_pdf::ImportOptions { layers: false, strokes_in_range: false, ..Default::default() };
         if in_symbol && !self.symbol_pdfs.start() {
             self.left_out_of_symbol();
             return Ok(());
@@ -408,6 +409,7 @@ impl<'a> Reader<'a> {
         self.mixed_inks |= read.warnings.iter().any(|w| vectorcraft_pdf::is_inks_note(w)) || gradients_mix_inks(&read.document);
         for n in &mut art {
             n.transform(fit, true);
+            n.keep_strokes_in_range();
             // The PDF's swatches stay with it: its colours keep their values, unlinked.
             self.reid(n);
         }
@@ -596,7 +598,7 @@ impl<'a> Reader<'a> {
             match unread_bounds {
                 Some(b) if sane(b) && b.area() > 0.0 => {
                     if !self.mark_unread("pattern fills".into()) {
-                        self.unread.push((unread_id, vec!["pattern fills".into()]));
+                        self.unread.push(unread_id, vec!["pattern fills".into()]);
                     }
                 }
                 _ => {
@@ -717,6 +719,7 @@ impl<'a> Reader<'a> {
             d
         });
         st.overprint = gs.overprint_stroke;
+        st.keep_in_range();
         st
     }
 
@@ -1077,6 +1080,7 @@ impl<'a> Reader<'a> {
         // A 1-bit image mask (ImageMask 1) keeps the color that colorizes it once its file is relinked.
         let image_mask = bits == 1.0 && n.get(7) == Some(&1.0) && n.get(11) == Some(&1.0);
         let colorize = image_mask.then(|| self.mask_paint());
+        self.placeholder_images.push(NodeId(self.doc.peek_next_id()));
         self.add_image_colorized(im, None, colorize, hidden)?;
         self.mask_tail = image_mask;
         Ok(())

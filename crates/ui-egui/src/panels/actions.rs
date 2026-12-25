@@ -25,6 +25,7 @@ pub(crate) mod menu;
 pub(crate) mod model;
 pub(crate) mod playback;
 pub(crate) use model::prefs;
+mod recorded;
 mod recording;
 mod step_dialogs;
 #[cfg(test)]
@@ -44,6 +45,8 @@ mod tests_limits;
 mod tests_menu;
 #[cfg(test)]
 mod tests_playback;
+#[cfg(test)]
+mod tests_recorded;
 #[cfg(test)]
 mod tests_recording;
 #[cfg(test)]

@@ -559,7 +559,7 @@ impl Writer<'_> {
     /// ([`super::texts::TextDoc::set_link`]): each is held by an art style of one paint, its color
     /// with its swatch at its tint or its pattern as placed in the document (in a symbol's art, in the
     /// symbol's space), which key 5 of a run's paint names ([`Self::type_paint_style`]), or by none.
-    pub(super) fn link_type_paints(&mut self, texts: &[&vectorcraft_doc::TextObject]) {
+    pub(in crate::ai_editing) fn link_type_paints(&mut self, texts: &[&vectorcraft_doc::TextObject]) {
         // A style's pattern is placed in art space, in a symbol's art in the one its instances'
         // matrices are written in there: the reader takes it where it takes the type's own place.
         let to_art = self.to_art;
@@ -983,7 +983,9 @@ impl Writer<'_> {
                 "Adobe Zigzag" // brand-ok: the filter's name in the files
             }
             "blur.gaussian" => {
-                d.real("blur", num(p, "radius")?);
+                // The blur's standard deviation (half the radius) in pixels at the raster effects
+                // resolution, 72 to the inch in a file that doesn't give one, as this one doesn't.
+                d.real("blur", num(p, "radius")? / 2.0);
                 "Adobe PSL Gaussian Blur" // brand-ok: the filter's name in the files
             }
             _ => return None,
