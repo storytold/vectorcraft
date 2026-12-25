@@ -218,7 +218,7 @@ fn render_layer(
     let Measured { rect, cols, rows, samples: k, low, .. } = m;
     scene.ssaa = k;
     if lighting.shade {
-        super::environment::reflect(&mut scene, lighting.environment);
+        super::environment::reflect(&mut scene, lighting.environment).ok_or_else(too_large)?;
     }
     #[cfg(test)]
     RASTERIZATIONS.with(|n| n.set(n.get() + 1));

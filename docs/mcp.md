@@ -10508,7 +10508,7 @@ default 0; about the page's vertical axis, counterclockwise seen from above) and
 100), set with `effect.apply` or `effect.setParams` in one undo step. They set the surroundings the surface reflects while
 `shade` is on, scaled by `ambient`: at `ambient` 0 nothing is reflected. A material with a low `roughness` or a high `metallic`
 shows the most. With the three defaults only a material other than the default reflects the studio in the shaded faces;
-any other setting is reflected by every material. A `"rendered"` image draws `studio` as even ambient light without
+any other setting is reflected by every material while `ambient` and `environmentIntensity` are both above 0. A `"rendered"` image draws `studio` as even ambient light without
 reflections and reflects the other environments. Wireframe draws the same edges
 in every environment, `effect.lightingPreset` leaves it unchanged, and Export 3D Object does not write it. An unknown
 name, a value out of range or of another type, and any of the three on the Classic effects are refused before the document

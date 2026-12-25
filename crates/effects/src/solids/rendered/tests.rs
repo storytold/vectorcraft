@@ -1771,8 +1771,8 @@ fn a_mirror_plane_renders_the_environment_it_faces() {
             let (meshes, lighting) = scene_of(&mirror(x, y, &settings));
             let m = measure(&meshes, &lighting, RenderSettings { quality: 0, ..MEDIUM }, 72.0, false, &Limits::default()).unwrap();
             let mut scene = scene(&meshes, &lighting, Layer::All, &m, &Textures::default()).unwrap();
-            super::super::environment::reflect(&mut scene, lighting.environment);
-            assert_eq!(scene.ambient, [0.0; 3], "the environment gives the ambient light");
+            super::super::environment::reflect(&mut scene, lighting.environment).unwrap();
+            assert_eq!(scene.materials[0].ambient_k, 0.0, "a metal takes no ambient light besides the reflections");
             // The plane's normal toward the viewer, and the direction it mirrors straight-on sight to.
             let n = scene.vertices[0].normal.map(f64::from);
             let n = if n[2] < 0.0 { n.map(|c| -c) } else { n };
@@ -1785,6 +1785,55 @@ fn a_mirror_plane_renders_the_environment_it_faces() {
         }
         let (dim, bright) = mirrored.iter().fold((f64::INFINITY, 0.0f64), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
         assert!(bright > 5.0 && dim < 1.0, "turned {rotation}: {mirrored:?}");
+    }
+}
+
+/// At Environment Intensity 0% the ambient light on the paint is the studio's, also on a plane seen
+/// at a grazing angle, and Metallic takes its share away.
+#[test]
+fn the_ambient_light_on_the_paint_is_even_in_every_environment() {
+    let center = |metallic: f64, environment: Value| {
+        let mut n = mirror(0.0, 80.0, &environment);
+        n.appearance.effects[0].params["material"] = json!({"roughness": 0.3, "metallic": metallic});
+        let (meshes, lighting) = scene_of(&n);
+        let m = measure(&meshes, &lighting, RenderSettings { quality: 0, ..MEDIUM }, 72.0, false, &Limits::default()).unwrap();
+        let mut scene = scene(&meshes, &lighting, Layer::All, &m, &Textures::default()).unwrap();
+        super::super::environment::reflect(&mut scene, lighting.environment).unwrap();
+        let target = craft_raster3d::try_render(&scene, &Limits::default()).unwrap();
+        target.color[(m.rows / 2 * m.cols + m.cols / 2) as usize]
+    };
+    for source in ["studioSoft", "overcast", "night"] {
+        let unlit = json!({"environment": source, "environmentIntensity": 0});
+        assert_eq!(center(0.0, unlit.clone()), center(0.0, json!({})), "{source}");
+        let half = center(0.5, unlit);
+        assert!((half[0] - 0.5).abs() < 1e-6, "{source}, Metallic 0.5: {half:?}");
+    }
+}
+
+/// With a metallic map, a point the map makes a dielectric keeps ambient light on its paint, and a
+/// metal point takes none. A roughness map alone, whose texture has 1 for Metallic, and a white
+/// metallic map rounded to just under 1 leave the ambient light as it is without a map.
+#[test]
+fn a_metallic_map_shares_out_the_ambient_light() {
+    let (meshes, lighting) = scene_of(&mirror(0.0, 80.0, &json!({"environment": "overcast", "environmentIntensity": 0})));
+    let m = measure(&meshes, &lighting, RenderSettings { quality: 0, ..MEDIUM }, 72.0, false, &Limits::default()).unwrap();
+    // A solid of Metallic `metallic` with a map of one texel, which scales it by `map`.
+    let center = |metallic: f32, map: f32| {
+        let mut scene = scene(&meshes, &lighting, Layer::All, &m, &Textures::default()).unwrap();
+        scene.textures.push(craft_raster3d::TexInfo { offset: 0, width: 1, height: 1, wrap_u: 0, wrap_v: 0 });
+        scene.texels.push([1.0, 1.0, map, 1.0]);
+        scene.materials[0].metallic = metallic;
+        scene.materials[0].tex_mr = 0;
+        super::super::environment::reflect(&mut scene, lighting.environment).unwrap();
+        let target = craft_raster3d::try_render(&scene, &Limits::default()).unwrap();
+        target.color[(m.rows / 2 * m.cols + m.cols / 2) as usize][0]
+    };
+    let dielectric = center(1.0, 0.0);
+    assert!(dielectric > 0.1 && dielectric < 1.0, "a dielectric point: {dielectric}");
+    assert_eq!(center(1.0, 1.0), 0.0, "a metal point");
+    for white in [1.0, 1.0 - f32::EPSILON] {
+        let half = center(0.5, white);
+        assert!((half - 0.5).abs() < 1e-6, "a map of {white}: {half}");
     }
 }
 

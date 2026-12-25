@@ -601,7 +601,7 @@ shading is exactly as before.
 
 Below Ambient Light, the Lighting tab of Revolve, Extrude & Bevel, Inflate and Rotate sets the surroundings the
 surface reflects. The environments, their names, the ranges and the defaults are VectorCraft's own. Every environment
-is computed; none is an image file.
+is computed; none is an image file. In the 3D and Materials panel the three settings stand in a frame of their own.
 
 | Option | |
 |---|---|
@@ -615,9 +615,11 @@ is computed; none is an image file.
 - A low Roughness or a high Metallic ([Material properties](#material-properties)) shows the most of the environment. At
   Roughness 1 and Metallic 0 the reflections are faint.
 - With the three default settings, only a material other than the default reflects the studio in the shaded faces. Any
-  other setting is reflected by every material.
+  other setting is reflected by every material while Ambient Light and Environment Intensity are both above 0 %.
 - Render Settings › Rendered draws Studio as even ambient light without reflections, at any rotation and intensity. It
-  reflects the other environments, and a metal then takes its ambient light from the reflections alone.
+  reflects the other environments, and a metal then takes its ambient light from the reflections alone. When a material
+  with a Metallic above 0 has a metallic map, the image's ambient light on the paint is slightly dimmer,
+  most where the surface is seen at a grazing angle.
 - With Shading off the three settings are unavailable and draw nothing. Wireframe draws the same edges in every
   environment. A lighting preset leaves the environment unchanged, and Reset all puts it back to the default.
   Export 3D Object does not write it. The 3D (Classic) effects have none.
@@ -681,8 +683,8 @@ These rules are VectorCraft's own:
 - Any other material is shaded with the metallic-roughness BRDF of
   [glTF 2.0](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html) (Appendix B) for each
   light, and with the split-sum approximation of the same BRDF for the effect's [environment](#environment), scaled by
-  Ambient Light. An environment other than the default shades the default material this way too. A lower Roughness
-  makes a smaller, brighter highlight. A higher Metallic tints the reflected light with the paint and takes
+  Ambient Light. An environment other than the default shades the default material this way too while Ambient Light and
+  Environment Intensity are both above 0 %. A lower Roughness makes a smaller, brighter highlight. A higher Metallic tints the reflected light with the paint and takes
   away the diffuse light, so a metal of Metallic 1 shows only reflected light.
 - The light the surface reflects is screened over each face as a vector gradient ramp (one gray ramp, or one ramp
   per color channel under colored lights). The paint itself is shaded in RGB, as under colored lights. On a

@@ -41,24 +41,46 @@ pub(crate) fn read(p: &Value) -> Environment {
     Environment::new(source, rotation, intensity).unwrap_or_default()
 }
 
-/// Light the rendered image of `scene` with `environment` in place of its even ambient light: the
-/// environment's levels and one texel of even diffuse light. So that the image takes the
-/// environment as the shaded faces do, the intensity scales the reflections only, and both scale
-/// with Ambient Light. The scene stays as it is for the studio, which a rendered image takes as even
-/// ambient light at any rotation and intensity, and when the environment could not be built.
-pub(super) fn reflect(scene: &mut Scene, environment: Environment) {
+/// Light the rendered image of `scene` with the reflections of `environment` as the shaded faces take
+/// them: the intensity scales the reflections only, they scale with Ambient Light, and the even
+/// ambient light on the paint is scaled by `1 − metallic`. The scene stays as it is for the studio,
+/// which a rendered image takes as even ambient light at any rotation and intensity. `None`, leaving
+/// the scene as it is, when the environment could not be built.
+///
+/// A metallic map changes the share of the ambient light from point to point, which the renderer
+/// only gives the diffuse light of an environment. With such a map on a solid whose Metallic is above
+/// 0, every solid takes its ambient light from one even diffuse texel, less what its surface reflects.
+pub(super) fn reflect(scene: &mut Scene, environment: Environment) -> Option<()> {
     if environment.source() == EnvironmentSource::Studio {
-        return;
+        return Some(());
     }
-    if let Some(env) = add_light(scene, environment) {
-        scene.env = Some(env);
+    // The solids of an effect share their textures: each is read once.
+    let maps: std::collections::BTreeSet<i32> = scene.materials.iter().filter(|m| m.metallic > 0.0).map(|m| m.tex_mr).collect();
+    let mapped = maps.into_iter().any(|texture| varies_metallic(scene, texture));
+    scene.env = Some(add_light(scene, environment, if mapped { 1.0 } else { 0.0 })?);
+    if mapped {
         scene.ambient = [0.0; 3];
+    } else {
+        for material in &mut scene.materials {
+            material.ambient_k = 1.0 - material.metallic;
+        }
     }
+    Some(())
 }
 
-/// The light [`reflect`] gives, with its images added to the textures of `scene`; `None`, adding
-/// nothing, when it could not be built.
-fn add_light(scene: &mut Scene, environment: Environment) -> Option<EnvInfo> {
+/// Does the packed roughness and metallic texture `texture` of `scene` scale the Metallic anywhere? Not
+/// without a texture (a negative index), nor where a roughness map alone leaves the metallic channel at 1
+/// or resizing a white map rounds it to just under 1, by less than half a step of an 8-bit map.
+fn varies_metallic(scene: &Scene, texture: i32) -> bool {
+    const WHITE: f32 = 1.0 - 0.5 / 255.0;
+    let Some(info) = usize::try_from(texture).ok().and_then(|i| scene.textures.get(i)) else { return false };
+    let (start, count) = (info.offset as usize, info.width as usize * info.height as usize);
+    scene.texels.iter().skip(start).take(count).any(|t| t[2] < WHITE)
+}
+
+/// The light [`reflect`] gives, with its images added to the textures of `scene` and `diffuse` as its
+/// even diffuse light; `None`, adding nothing, when it could not be built.
+fn add_light(scene: &mut Scene, environment: Environment, diffuse: f32) -> Option<EnvInfo> {
     let [ambient, ..] = scene.ambient;
     let (textures, texels) = (&mut scene.textures, &mut scene.texels);
     let levels = environment.levels()?;
@@ -80,7 +102,7 @@ fn add_light(scene: &mut Scene, environment: Environment) -> Option<EnvInfo> {
         texels.extend(level.radiance.iter().map(|[r, g, b]| [r * intensity, g * intensity, b * intensity, 1.0]));
     }
     add(1, 1);
-    texels.push([1.0; 4]);
+    texels.push([diffuse, diffuse, diffuse, 1.0]);
     Some(EnvInfo {
         radiance,
         mips,
