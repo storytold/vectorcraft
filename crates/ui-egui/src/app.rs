@@ -52,6 +52,7 @@ mod prefs;
 mod tests;
 pub(crate) mod view;
 
+pub(crate) use control::DialogWork;
 pub use fonts::MAX_RECENT_FONTS;
 
 /// VectorCraft as the framework's services know it: the settings id, the name and the version.
@@ -195,6 +196,8 @@ impl VectorcraftApp {
                 carry_target: None,
                 carry_cursor: None,
                 last_drag: None,
+                brush_rest: None,
+                brush_press: false,
                 escaped_press: false,
                 press_selection: None,
                 pressed_at: None,
@@ -265,6 +268,7 @@ impl VectorcraftApp {
             held_set: None,
             held_before: crate::control::Hiding::default(),
             held_confirms: Vec::new(),
+            dialog_work: Default::default(),
             control_rotate_press: None,
             pointer_waits: Vec::new(),
             context: 0,
