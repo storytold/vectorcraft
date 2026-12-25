@@ -111,9 +111,12 @@ pub(crate) struct GeomEntry {
     pub(crate) path: Option<Arc<BezPath>>,
     /// The bits of the raster effects resolution ([`Document::raster_ppi`]) `bounds` was measured at.
     pub(crate) raster_ppi: u64,
-    /// The bits of a frame's points per output pixel and how far the strokes drawn wider at that
-    /// zoom can paint past `bounds` (`changed::widened_past_bounds`), once measured.
-    pub(crate) widened: Option<(u64, f64)>,
+    /// The most that strokes drawn wider at any zoom can paint past `bounds`, in output pixels, two
+    /// of them included (`Renderer::hairlines_of`), once measured.
+    pub(crate) hairlines: Option<f64>,
+    /// The bits of a frame's points per output pixel and `bounds` grown by what the strokes drawn
+    /// wider at that zoom paint past them (`Renderer::with_widened_strokes`), once measured.
+    pub(crate) widened: Option<(u64, Rect)>,
     pub(crate) stamp: u64,
 }
 
@@ -496,11 +499,15 @@ impl Frame<'_> {
     /// The frame that sets `paint` of a fill or stroke composited with `blend`. Only pattern paints
     /// draw editor marks (those in their tiles, or the placeholder of a missing pattern).
     pub(crate) fn paint_frame(&self, paint: &Paint, blend: Blend) -> Cow<'_, Self> {
-        let follows_marks = self.blended_editor_marks.is_some() || self.neutral_editor_marks || self.editor_probe.is_some();
-        if blend == Blend::Normal || !follows_marks || !matches!(paint, Paint::Pattern { .. }) {
+        if blend == Blend::Normal || !self.follows_marks() || !matches!(paint, Paint::Pattern { .. }) {
             return Cow::Borrowed(self);
         }
         Cow::Owned(self.blended(blend))
+    }
+
+    /// Whether what this frame draws for editor marks depends on the blend modes around them.
+    pub(crate) fn follows_marks(&self) -> bool {
+        self.blended_editor_marks.is_some() || self.neutral_editor_marks || self.editor_probe.is_some()
     }
 
     /// Whether a fill or stroke of `paint` composited with `blend` is drawn as a group that can

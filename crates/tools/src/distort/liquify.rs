@@ -919,6 +919,10 @@ impl Tool for LiquifyTool {
     fn id(&self) -> &'static str {
         self.params.kind.id()
     }
+    /// With Use Pressure Pen.
+    fn reads_pen(&self) -> bool {
+        self.params.use_pressure
+    }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
         self.hover = Some(p);
@@ -1291,6 +1295,14 @@ mod tests {
         assert_eq!(p, q);
         let r = LiquifyParams::from_json(&json!({"tool": "warp", "diameter": 40, "intensity": 80})).unwrap();
         assert_eq!((r.width, r.height, r.intensity), (40.0, 40.0, 0.8));
+    }
+
+    #[test]
+    fn a_liquify_tool_reads_the_pen_with_use_pressure_pen() {
+        let mut t = LiquifyTool::new("pucker");
+        assert!(!t.reads_pen());
+        t.set_option("usePressure", &json!(true));
+        assert!(t.reads_pen());
     }
 
     #[test]

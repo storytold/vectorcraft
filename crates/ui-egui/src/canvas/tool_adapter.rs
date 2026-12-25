@@ -30,7 +30,7 @@ thread_local! {
 }
 
 /// The tools that change only the view: they neither autoscroll nor take the document's presses under a modal.
-const VIEW_TOOLS: [&str; 3] = ["hand", "zoom", "rotateView"];
+pub(super) const VIEW_TOOLS: [&str; 3] = ["hand", "zoom", "rotateView"];
 
 const BRACKETS: &[Chord] = &[Chord::plain(Key::OpenBracket), Chord::plain(Key::CloseBracket)];
 const BRACKETS_CURLY: &[Chord] = &[
@@ -287,16 +287,7 @@ impl<'a> SessionTool<'a> {
 
     /// Takes `key` for the tool when it claims it; whether it did.
     fn send_key(&self, key: EngineKey, mods: Mods) -> bool {
-        let mut app = self.app();
-        if !app.session.tool_claims_key_with(key, mods, self.view) {
-            return false;
-        }
-        let r = app.session.tool_key(key, mods, self.view);
-        if r.is_ok() {
-            sync_artboard(&mut app);
-        }
-        apply_requests(&mut app, r);
-        true
+        take_key(&mut self.app(), key, mods, self.view)
     }
 
     /// [`tool_enter`] in this canvas's view.
@@ -321,17 +312,7 @@ impl<'a> SessionTool<'a> {
     /// grid's rows and columns, the Perspective Selection tool's planes) → whether it took the key; other keys are
     /// [`Self::again`]'s.
     fn busy_key(&self, key: EngineKey) -> bool {
-        let mut app = self.app();
-        if !busy_tool(&app) || !matches!(key, EngineKey::Left | EngineKey::Right | EngineKey::Up | EngineKey::Down | EngineKey::Digit(_)) {
-            return false;
-        }
-        // Quick Pen claims the plain arrows it uses. A modified arrow must not be retried as a plain one.
-        if app.session.tool_id() == vectorcraft_tools::quickpen::ID {
-            return true;
-        }
-        let r = app.session.tool_key(key, Mods::default(), self.view);
-        apply_requests(&mut app, r);
-        true
+        take_busy_key(&mut self.app(), key, self.view)
     }
 
     /// While the gesture runs, the active tool's own shortcut chooses it again between clicks, which ends the gesture
@@ -349,7 +330,7 @@ impl<'a> SessionTool<'a> {
                 _ => false,
             }
         });
-        if own && !app.session.pointer_held() {
+        if own && !press_held(&app) {
             let tool = app.session.tool_id().to_owned();
             app.select_tool(&tool);
         }
@@ -357,18 +338,81 @@ impl<'a> SessionTool<'a> {
     }
 }
 
-/// Whether the active tool's gesture runs (a press, an open pick or loop), outside text editing: production gave the
-/// keys to the tool then and ran no shortcut.
-pub(crate) fn busy_tool(app: &VectorcraftApp) -> bool {
-    app.session.tool_busy() && !app.session.tool_wants_text()
+/// A press of a tool that samples the screen when the press is let go outside the window
+/// ([`vectorcraft_engine::Session::press_samples_screen`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScreenPress {
+    /// The document the press was made in ([`crate::screen_color::active_doc`]).
+    doc: Option<(u64, u64)>,
+    tool: &'static str,
+    /// The press and the view it was made in, which the tool gets once it is let go in the window: a zoom meanwhile
+    /// can bring a widget over the point. `None` where the screen cannot be captured: the tool then got the press at
+    /// once.
+    held: Option<(PointerEvent, ViewInfo)>,
 }
 
-/// Whether an edit on the canvas is under way: an open interaction, or a tool that drags with the button down.
+impl ScreenPress {
+    /// The press `ev`, made by `pointer`, when the active tool samples the screen with it. A finger does not leave the
+    /// window with a press, and a press during another screen pick goes to the tool at once.
+    fn of(app: &mut VectorcraftApp, pointer: &ToolPointer, ev: PointerEvent, view: ViewInfo) -> Option<Self> {
+        if pointer.button != craft::behavior::PointerButton::Primary
+            || pointer.kind == Device::Touch
+            || app.screen_pick.busy()
+            || !app.session.press_samples_screen(&ev, view)
+        {
+            return None;
+        }
+        let held = crate::screen_color::available(app).then_some((ev, view));
+        Some(ScreenPress { doc: crate::screen_color::active_doc(app), tool: app.session.tool_id(), held })
+    }
+
+    /// Whether the press's tool and document are the active ones, and the document was not reverted since.
+    fn is_for(&self, app: &VectorcraftApp) -> bool {
+        app.session.tool_id() == self.tool && crate::screen_color::active_doc(app) == self.doc
+    }
+
+    /// The press was let go at `at`: outside the window the screen is sampled there, and inside it the tool gets the
+    /// press it waited for. A press that is no longer for the active tool and document ([`Self::is_for`]) does nothing.
+    fn let_go(self, app: &mut VectorcraftApp, ctx: &egui::Context, at: egui::Pos2) {
+        if !self.is_for(app) {
+            return;
+        }
+        if crate::screen_color::outside_window(ctx, at) {
+            crate::screen_color::released_outside(app, ctx, at, self.held.is_some());
+        } else if let Some((press, view)) = self.held {
+            dispatch(app, &press, view);
+        }
+    }
+}
+
+/// Whether the active tool's gesture runs (a press, an open pick or loop), outside text editing: production gave the
+/// keys to the tool then and ran no shortcut. A press that waits for its release ([`ScreenPress`]) counts.
+pub(crate) fn busy_tool(app: &VectorcraftApp) -> bool {
+    app.session.tool_busy() && !app.session.tool_wants_text() || press_waits(app)
+}
+
+/// Whether a press waits for its release before the tool gets it ([`ScreenPress`]). The Home screen shows no canvas to
+/// let it go in.
+fn press_waits(app: &VectorcraftApp) -> bool {
+    app.canvas.screen_press.is_some_and(|press| press.held.is_some() && press.is_for(app)) && !crate::menus::home_showing(app)
+}
+
+/// Whether the button is down in a press of the active tool, one that waits for its release included.
+pub(crate) fn press_held(app: &VectorcraftApp) -> bool {
+    app.session.pointer_held() || press_waits(app)
+}
+
+/// Whether an edit on the canvas is under way: an open interaction, or a tool press with the button down.
 /// Background work that changes the document or activates another waits for its end, and so does the progress window,
 /// which would block the input that ends it.
 pub(crate) fn edit_in_progress(app: &VectorcraftApp) -> bool {
-    let session = &app.session;
-    session.in_interaction() || (session.tool_busy() && session.pointer_held())
+    app.session.in_interaction() || press_in_progress(app)
+}
+
+/// Whether a tool holds a press with the pointer button down, with or without an interaction open
+/// ([`vectorcraft_engine::Session::tool_holds_press`]), or will get one that waits for its release ([`ScreenPress`]).
+pub(crate) fn press_in_progress(app: &VectorcraftApp) -> bool {
+    app.session.tool_holds_press() || press_waits(app)
 }
 
 /// The engine's key for the letter or digit key `key`, from its physical name (`KeyA`, `Digit5`).
@@ -441,8 +485,9 @@ impl CanvasTool for SessionTool<'_> {
         }
         // A tool option being typed in the Properties panel applies to the stroke this press begins.
         crate::panels::properties::commit_tool_draft(&mut app);
-        // A length being typed in the Path Length panel goes to the paths it was typed for.
-        crate::panels::path_length::commit_draft(&mut app);
+        // A length being typed in the Path Length panel goes to the paths it was typed for. The canvas has not shown them at
+        // that length yet, so the press still picks from the art it was aimed at.
+        let shown = crate::panels::path_length::commit_draft(&mut app);
         let mut ev = pointer_event(PointerKind::Down, pointer, cx);
         // Brush Options' Key Color pick samples the click whatever is held: Cmd or Ctrl lends no selection tool.
         let key_pick = crate::dialogs::brush_art_options::key_color_pick_active(&app);
@@ -459,8 +504,15 @@ impl CanvasTool for SessionTool<'_> {
             app.canvas.kept_copy = false;
             app.canvas.last_drag = None;
         }
-        if sampler || !intercepted {
+        app.canvas.screen_press = if intercepted { None } else { ScreenPress::of(&mut app, pointer, ev, self.view) };
+        if app.canvas.screen_press.as_ref().is_some_and(|press| press.held.is_some()) {
+            // The tool gets the press when it is let go in the window. It uses the tool of a held key already.
+            crate::shortcuts::note_tool_use(&mut app);
+        } else if sampler || !intercepted {
+            super::context_widget::landed(&mut app, &self.ctx, self.view);
+            app.session.set_press_shown(shown);
             dispatch(&mut app, &ev, self.view);
+            app.session.set_press_shown(None);
             // An Alt-press that sizes the brush, and a press a running script refused, began no stroke.
             app.canvas.brush_press = app.session.tool_wants_ticks() && !app.session.script_running();
         }
@@ -471,6 +523,7 @@ impl CanvasTool for SessionTool<'_> {
             // An armed pick takes this press whole, as does the one of the pass that ended a stale pick: no drag or
             // release follows, and it is not a click of a run.
             app.ui.trace_pick_clicks = pointer.clicks;
+            app.session.forget_tool_press();
             return ToolAction::Done;
         }
         drop(app);
@@ -521,6 +574,10 @@ impl CanvasTool for SessionTool<'_> {
         // The press ends where it went up, with the keys held at its release.
         let up = self.keeping_copy(self.at_release(pointer, pointer_event(PointerKind::Up, pointer, cx)));
         let covered = self.covered(pointer);
+        let screen_press = self.app().canvas.screen_press.take();
+        if let Some(press) = screen_press {
+            press.let_go(&mut self.app(), &self.ctx, pointer.pos);
+        }
         // Carried art released off the canvas goes to the target the drag session resolves in this pass, a pane drawn
         // later in the pass included: the session delivers the drop in the next pass.
         let carried = super::drops::carried(&self.app(), cx, pointer, covered).is_some();
@@ -599,10 +656,12 @@ impl CanvasTool for SessionTool<'_> {
             return;
         }
         app.canvas.grab = None;
+        app.canvas.screen_press = None;
         let view = self.view;
         let mods = tool_mods(cx.mods, cx.held(Key::Space));
         let r = if reason == CancelReason::Escape {
             app.canvas.escaped_press = true;
+            app.session.forget_tool_press();
             app.session.tool_key(EngineKey::Escape, mods, view)
         } else {
             app.session.drop_tool_press(view).map(|()| vec![])
@@ -671,28 +730,7 @@ impl CanvasTool for SessionTool<'_> {
                 _ => true,
             },
             ToolKey::Nudge { direction, mods, held: with, .. } => {
-                let (k, arrow) = match (direction.x.abs() > direction.y.abs(), direction.x < 0.0, direction.y < 0.0) {
-                    (true, true, _) => (EngineKey::Left, Key::Left),
-                    (true, false, _) => (EngineKey::Right, Key::Right),
-                    (false, _, true) => (EngineKey::Up, Key::Up),
-                    (false, _, false) => (EngineKey::Down, Key::Down),
-                };
-                let patterns_only = with.contains(&Key::Backtick);
-                let quick_pen_vertical =
-                    matches!(k, EngineKey::Up | EngineKey::Down) && self.app().session.tool_id() == vectorcraft_tools::quickpen::ID;
-                if quick_pen_vertical && fire_arrow_shortcut(&self.app(), *mods, arrow) {
-                    return true;
-                }
-                if quick_pen_vertical && patterns_only {
-                    if !self.busy_key(k) {
-                        crate::shortcuts::nudge(&mut self.app(), *direction, *mods, true);
-                    }
-                    return true;
-                }
-                if self.send_key(k, tool_mods(*mods, space)) || self.busy_key(k) {
-                    return true;
-                }
-                canvas_arrow(&mut self.app(), *direction, *mods, arrow, patterns_only);
+                run_arrow(&mut self.app(), *direction, *mods, with.contains(&Key::Backtick), space, self.view);
                 true
             }
             ToolKey::Delete { forward, .. } => self.send_key(if *forward { EngineKey::Delete } else { EngineKey::Backspace }, held),
@@ -716,8 +754,8 @@ impl CanvasTool for SessionTool<'_> {
                     crate::dialogs::rearrange_artboards::cancel_placement(&mut app);
                     return true;
                 }
-                // And ends Compare Fonts.
-                if super::font_comparison::cancel(&mut app) {
+                // And ends Compare Fonts, or closes the Context widget.
+                if super::font_comparison::cancel(&mut app) || super::context_widget::close(&mut app) {
                     return true;
                 }
                 drop(app);
@@ -799,7 +837,12 @@ impl CanvasTool for SessionTool<'_> {
     fn autoscrolls(&self) -> bool {
         // Sampled freehand tools trace the pointer on the artwork. Scrolling
         // under a held pen would extend the stroke without another sample.
-        !self.carrying.get() && !self.view_only() && !self.app().session.tool_wants_samples()
+        // A press that can end on the desktop leaves the view where it is.
+        if self.carrying.get() || self.view_only() {
+            return false;
+        }
+        let app = self.app();
+        !app.session.tool_wants_samples() && app.canvas.screen_press.is_none()
     }
 
     fn view_only(&self) -> bool {
@@ -830,6 +873,70 @@ pub(crate) fn canvas_has_keys(app: &VectorcraftApp, canvas: egui::Id) -> bool {
 fn canvas_arrow(app: &mut VectorcraftApp, direction: egui::Vec2, mods: craft::keymap::Mods, arrow: Key, patterns_only: bool) {
     if !fire_arrow_shortcut(app, mods, arrow) {
         crate::shortcuts::nudge(app, direction, mods, patterns_only);
+    }
+}
+
+/// An arrow pressed in a window that has no canvas and leaves the key to it: what the canvas does with it, in the
+/// current view.
+pub(crate) fn window_arrow(app: &mut VectorcraftApp, direction: egui::Vec2, mods: craft::keymap::Mods, patterns_only: bool) {
+    let view = app.view_info();
+    run_arrow(app, direction, mods, patterns_only, false, view);
+}
+
+/// An arrow key of the canvas: the tool takes it when it claims it or while its gesture runs, else it is
+/// [`canvas_arrow`]'s. With Quick Pen, an application command bound to Up or Down runs before the tool sees the key, and
+/// Backtick (`patterns_only`) keeps the key from the tool. `space`: Space is held.
+fn run_arrow(app: &mut VectorcraftApp, direction: egui::Vec2, mods: craft::keymap::Mods, patterns_only: bool, space: bool, view: ViewInfo) {
+    let (key, arrow) = arrow_key(direction);
+    let quick_pen_vertical = matches!(key, EngineKey::Up | EngineKey::Down) && app.session.tool_id() == vectorcraft_tools::quickpen::ID;
+    if quick_pen_vertical && fire_arrow_shortcut(app, mods, arrow) {
+        return;
+    }
+    if quick_pen_vertical && patterns_only {
+        if !take_busy_key(app, key, view) {
+            crate::shortcuts::nudge(app, direction, mods, true);
+        }
+        return;
+    }
+    if !take_key(app, key, tool_mods(mods, space), view) && !take_busy_key(app, key, view) {
+        canvas_arrow(app, direction, mods, arrow, patterns_only);
+    }
+}
+
+/// `busy_key` of the canvas, in `view`: gives an arrow or a digit to a tool whose gesture runs; whether it did.
+fn take_busy_key(app: &mut VectorcraftApp, key: EngineKey, view: ViewInfo) -> bool {
+    if !busy_tool(app) || !matches!(key, EngineKey::Left | EngineKey::Right | EngineKey::Up | EngineKey::Down | EngineKey::Digit(_)) {
+        return false;
+    }
+    // Quick Pen claims the plain arrows it uses. A modified arrow must not be retried as a plain one.
+    if app.session.tool_id() == vectorcraft_tools::quickpen::ID {
+        return true;
+    }
+    let r = app.session.tool_key(key, Mods::default(), view);
+    apply_requests(app, r);
+    true
+}
+
+/// Gives the tool `key` when it claims it; whether it did.
+fn take_key(app: &mut VectorcraftApp, key: EngineKey, mods: Mods, view: ViewInfo) -> bool {
+    if !app.session.tool_claims_key_with(key, mods, view) {
+        return false;
+    }
+    let r = app.session.tool_key(key, mods, view);
+    if r.is_ok() {
+        sync_artboard(app);
+    }
+    apply_requests(app, r);
+    true
+}
+
+/// The arrow key that points the way of `direction`, as the engine and the keymap name it.
+fn arrow_key(direction: egui::Vec2) -> (EngineKey, Key) {
+    match (direction.x.abs() > direction.y.abs(), direction.x < 0.0, direction.y < 0.0) {
+        (true, true, _) => (EngineKey::Left, Key::Left),
+        (true, false, _) => (EngineKey::Right, Key::Right),
+        (false, _, true) => (EngineKey::Up, Key::Up),
+        (false, _, false) => (EngineKey::Down, Key::Down),
     }
 }
 
@@ -973,8 +1080,8 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
         && ui.input(|i| i.pointer.has_pointer())
         && crate::stylus::sync_eraser_tool(app)
     {
-        // Before the press, which holds what the host was told about the wheel until its release.
-        crate::stylus::sync_wheel_use(app);
+        // Before the press, which holds what the host was told about the pen until its release.
+        crate::stylus::sync_pen_use(app);
     }
     // A press on the canvas that a view tool takes (a middle-button pan, a held Space's Hand) counts as a press
     // elsewhere for the clicks the tool's double-click or triple-click compares.
@@ -1017,7 +1124,9 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
     let mut rehover = None;
     let mut response = if let Some(id) = color_picker::canvas_picker(app, pass.id) {
         sample_for_picker(app, ui, pass, id)
-    } else if crate::dialogs::recolor::edit_tab::with_theme_pick(app, |app, tool| picked = host_run(app, ui, pass, tool)) {
+    } else if crate::dialogs::recolor::edit_tab::with_theme_pick(app, |app, tool| picked = host_run(app, ui, pass, tool))
+        || crate::panels::retype::scan::run_on_canvas(app, |app, tool| picked = host_run(app, ui, pass, tool))
+    {
         picked
     } else if VIEW_TOOLS.contains(&app.session.tool_id()) && app.ui.screen_mode != 3 && app.ui.rearrange_placement.is_none() {
         let options = crate::app::view::navigation(&app.session.prefs);
@@ -1227,6 +1336,7 @@ fn drop_lost_press(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) {
 /// Drops the press the canvas gave the tool, as the tool drops a press the framework cancels.
 pub(crate) fn drop_press(app: &mut VectorcraftApp) {
     app.canvas.grab = None;
+    app.canvas.screen_press = None;
     let view = app.view_info();
     let r = app.session.drop_tool_press(view).map(|()| vec![]);
     apply_requests(app, r);

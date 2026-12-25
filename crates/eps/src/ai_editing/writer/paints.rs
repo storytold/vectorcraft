@@ -1,12 +1,13 @@
 //! Gradients and patterns: their definitions in the setup, gradient instances on paths and the
 //! pattern operators (see [`crate::ai_editing`] for the form).
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, Rect, Shape, Vec2};
+use vectorcraft_brush::PieceRoom;
 use vectorcraft_color::gradient::GradientGeom;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
@@ -18,8 +19,7 @@ use crate::ai_ops::{self, average, unit};
 use crate::gradient_key::gradient_key;
 use crate::ps;
 
-pub(in crate::ai_editing) const GRADIENTS: &str =
-    "freeform gradients, and gradients along or across strokes, are written as their average color in the editing data for other apps";
+pub(in crate::ai_editing) const GRADIENTS: &str = "freeform gradients on a large canvas, in art cut to a clipping object and on brushed strokes, those that overprint, those with a see-through point in version 14 files and those past 262,144 mesh patches, gradients along or across brushed strokes or strokes whose pieces are too many or show too many stops, and both kinds on clipping paths with an opacity mask and in pattern tiles, live envelopes and blends are written as their average color in the editing data for other apps";
 pub(in crate::ai_editing) const GRADIENT_SHAPES: &str = "gradients without stops or with more than 256, gradients whose ramp has no length and radial gradients flattened to a line are written as their average color in the editing data for other apps";
 pub(in crate::ai_editing) const SWATCH_PLACEMENT: &str =
     "the placement of pattern swatches that move, turn or scale their pattern is left out of the editing data for other apps";
@@ -95,6 +95,12 @@ thread_local! {
     pub(in crate::ai_editing) static SCANNED_DEFINITIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How many times [`GradientDefs::find`] has compared two gradients on this thread.
     pub(in crate::ai_editing) static GRADIENT_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// [`MAX_TILE_CHECKS`] for the checks made on this thread.
+    pub(in crate::ai_editing) static TILE_CHECK_LIMIT: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_TILE_CHECKS) };
+    /// [`MAX_TILE_COPIED`] and [`MAX_TILE_POINTS`] for the checks made on this thread.
+    static TILE_COPY_LIMITS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((MAX_TILE_COPIED, MAX_TILE_POINTS)) };
+    /// How many pieces of brushes have been made on this thread to check whether tiles hold them.
+    static PIECES_CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many definitions [`GradientDefs::truncate`] has marked unused on this thread.
     pub(in crate::ai_editing) static GRADIENTS_UNDONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -263,7 +269,7 @@ pub(super) fn writable_gradient(g: &Gradient) -> bool {
 /// its curve in process colors ([`Gradient::as_classic_curve`]), no more than the `.ai` reader
 /// reads when it pads ([`GRADIENT_PERCEPTUAL`], [`GRADIENT_HUE`]); a classic one, and one the
 /// data can't hold as a gradient ([`writable_gradient`]), as it is.
-fn curve_as_stops(g: &Gradient) -> std::borrow::Cow<'_, Gradient> {
+pub(super) fn curve_as_stops(g: &Gradient) -> std::borrow::Cow<'_, Gradient> {
     use std::borrow::Cow;
     if g.method.is_classic() || !writable_gradient(g) {
         return Cow::Borrowed(g);
@@ -407,7 +413,7 @@ impl Writer<'_> {
     /// written as the stops on its curve ([`curve_as_stops`]): [`GRADIENT_PERCEPTUAL`] or
     /// [`GRADIENT_HUE`], and [`STOP_LINKS`] when one of its stops is linked to a global process
     /// color (the stops on the curve hold no links).
-    fn warn_curve(&mut self, g: &Gradient) {
+    pub(super) fn warn_curve(&mut self, g: &Gradient) {
         self.warn(if g.method.is_hue() { GRADIENT_HUE } else { GRADIENT_PERCEPTUAL });
         let doc = self.doc;
         if g.stops.iter().any(|s| links_global_process(doc, s)) {
@@ -418,16 +424,22 @@ impl Writer<'_> {
     /// The fills and strokes of `n` that paint (outline `bp`), their gradients placed
     /// ([`Self::placed`]): a fill's on the shape's bounds, a stroke's on what it paints, the stops
     /// of one that repeats or reflects repeated over the box the stroke paints, miter spikes
-    /// included ([`StrokeLayer::bounds_on`]). A gradient along or across a stroke is its average
-    /// color (the stroke is written as its outline).
+    /// included ([`StrokeLayer::bounds_on`]). A freeform gradient that can be written as a mesh keeps
+    /// its points ([`Self::freeform_kept`]), and a gradient along or across a stroke stays for
+    /// [`Self::stroke_gradient_art`]. On a brushed stroke, and where [`Self::flat_gradients`] is on,
+    /// both are their average color.
     pub(super) fn items(&mut self, n: &vectorcraft_doc::Node, bp: &BezPath) -> Vec<AppearanceItem> {
         let bounds = bp.bounding_box();
         super::visible_items(n)
             .into_iter()
             .map(|i| match i {
-                AppearanceItem::Fill(f) => AppearanceItem::Fill(FillLayer { paint: self.placed(&f.paint, bounds), ..f.clone() }),
+                AppearanceItem::Fill(f) => {
+                    let paint = self.freeform_kept(&f.paint, f.overprint, bounds).unwrap_or_else(|| self.placed(&f.paint, bounds));
+                    AppearanceItem::Fill(FillLayer { paint, ..f.clone() })
+                }
                 AppearanceItem::Stroke(s) => {
                     let paint = match s.path_gradient() {
+                        Some(_) if s.brush.is_none() && !self.flat_gradients => s.paint.clone(),
                         Some(g) => {
                             self.warn(GRADIENTS);
                             Paint::solid(average(&g.gradient))
@@ -435,7 +447,9 @@ impl Writer<'_> {
                         None => {
                             let spread = matches!(&s.paint, Paint::Gradient(g) if g.gradient.is_spread());
                             let reach = if spread { s.bounds_on(bp, bounds) } else { bounds };
-                            self.placed_over(&s.paint, s.paint_bounds(bounds), reach)
+                            let on = s.paint_bounds(bounds);
+                            let kept = if s.brush.is_none() { self.freeform_kept(&s.paint, s.overprint, on) } else { None };
+                            kept.unwrap_or_else(|| self.placed_over(&s.paint, on, reach))
                         }
                     };
                     AppearanceItem::Stroke(StrokeLayer { paint, ..s.clone() })
@@ -456,9 +470,10 @@ impl Writer<'_> {
     }
 
     /// Does a plain line of `s`'s paint draw it ([`Self::direct`], and the line style operators can
-    /// write it)? A gradient on a stroke is newer than version 14 files.
+    /// write it)? Gradients on strokes are in files from version 16 on, and one along or across the
+    /// stroke is written as pieces of it ([`Self::stroke_gradient_art`]).
     pub(super) fn direct_stroke(&self, s: &StrokeLayer) -> bool {
-        if self.v14 && matches!(s.paint, Paint::Gradient(_)) {
+        if (!self.version.holds(16) && matches!(s.paint, Paint::Gradient(_))) || s.path_gradient().is_some() {
             return false;
         }
         let [a, b, c, d, ..] = self.to_art.as_coeffs();
@@ -722,7 +737,9 @@ impl Writer<'_> {
     /// off its art, so a pattern of other tiles or of art past its tile is written as one period of
     /// its tiling ([`Fold`]), with a warning.
     /// False when it can't be ([`Self::pattern_writable`]), or when its box and art don't all fit
-    /// within the object limit ([`Self::take_objects`]).
+    /// within the limits ([`Self::take_art`]). Art that didn't fit is written again only when there is
+    /// more room than there was for it, or another definition has been written since
+    /// ([`Self::still_short`]).
     fn define_pattern(&mut self, name: &str) -> bool {
         if !self.pattern_writable(name) {
             return false;
@@ -732,11 +749,23 @@ impl Writer<'_> {
             p.used |= used;
             return true;
         }
+        // Art that didn't fit is written again only when it may fit now.
+        let short = self.short_patterns.get(name).copied();
+        if self.still_short(short) {
+            return false;
+        }
         let doc = self.doc;
         // The tile's box is an object of the definition ([`Self::take_objects`]).
         let (before, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
         let Some(def) = doc.pattern(name) else { return false };
         let fold = if self.tile_form(name) == Some(TileForm::Period) { Fold::of(def, doc) } else { None };
+        // The anchors of the copies of its art in one period, which count as copies made.
+        let repeated = fold.as_ref().and_then(|fold| fold.repeated_anchors(def));
+        if repeated.is_some_and(|anchors| !self.take_made(anchors)) {
+            let short = self.shortfall(before, short);
+            self.short_patterns.insert(name.to_string(), short);
+            return false;
+        }
         let (cell, folded) = match &fold {
             Some(fold) => (fold.cell, Some(self.folded_art(def, fold))),
             None => (def.tile, None),
@@ -745,9 +774,13 @@ impl Writer<'_> {
         // Charge its objects outside the symbol-art budget and isolate parent dictionaries.
         let in_symbol = std::mem::take(&mut self.in_symbol);
         if !self.take_objects(1) {
+            let short = self.shortfall(before, short);
+            self.short_patterns.insert(name.to_string(), short);
             self.in_symbol = in_symbol;
             return false;
         }
+        #[cfg(test)]
+        super::DEFINITIONS_WRITTEN.with(|c| c.set(c.get() + 1));
         self.defining.push(name.to_string());
         // The art is written in the pattern's space, y up, from the state a definition starts in.
         let saved = (
@@ -773,12 +806,17 @@ impl Writer<'_> {
         self.line("n\n%_/ArtDictionary :\n%_1 /Bool (AIPattern_Editor_Backing_Tile_Rect) ,\n%_;\n%_");
         self.nest += 1;
         self.hidden += 1;
-        // The tile's effects are its own, not those of a drawn look that first uses it.
-        let in_look = std::mem::take(&mut self.in_look);
+        // The tile's effects are its own, not those of a drawn look that first uses it, and it isn't a
+        // copy, whatever copy of art first uses it. One period that repeats the art holds copies of it.
+        let used_in = (std::mem::take(&mut self.in_look), std::mem::replace(&mut self.copied, u32::from(repeated.is_some())));
+        let rebound = self.on_path.rebound;
+        let flat = std::mem::replace(&mut self.flat_gradients, true);
         for a in folded.as_ref().unwrap_or(&def.art) {
             self.node(a);
         }
-        self.in_look = in_look;
+        self.flat_gradients = flat;
+        (self.in_look, self.copied) = used_in;
+        self.on_path.rebound = rebound;
         self.hidden -= 1;
         self.nest -= 1;
         let art;
@@ -798,6 +836,8 @@ impl Writer<'_> {
             self.give_back(before, &art);
             self.bound.truncate(bound);
             self.assets_back(assets);
+            let short = self.shortfall(before, short);
+            self.short_patterns.insert(name.to_string(), short);
             return false;
         }
         self.keep_since(before);
@@ -988,12 +1028,31 @@ fn placement(geom: &GradientGeom, radial: bool, path: &BezPath, canvas: Affine) 
 }
 
 /// The most objects of symbol and brush art, including opacity mask art, placed to see whether a pattern's art is within its tile.
-const MAX_TILE_CHECKS: u64 = 20_000;
+pub(in crate::ai_editing) const MAX_TILE_CHECKS: u64 = 20_000;
+
+/// Copying this many objects of brush art for the pieces of a tile's strokes, those the pieces leave
+/// out included, ends the check of the tile.
+const MAX_TILE_COPIED: usize = 200_000;
+
+/// Pieces with this many anchors, those of the masks of instances they leave out included, together with
+/// the mesh points and bytes of type copied for them ([`PieceRoom::points`]), end the check of a tile.
+/// One stroke of a scatter or pattern brush stops at 2,000,000 anchors.
+const MAX_TILE_POINTS: usize = 5_000_000;
+
+/// The room a check starts with: [`MAX_TILE_CHECKS`], [`MAX_TILE_COPIED`] and [`MAX_TILE_POINTS`].
+fn tile_check_room() -> PieceRoom {
+    #[cfg(test)]
+    let (objects, (copied, points)) = (TILE_CHECK_LIMIT.get(), TILE_COPY_LIMITS.get());
+    #[cfg(not(test))]
+    let (objects, (copied, points)) = (MAX_TILE_CHECKS, (MAX_TILE_COPIED, MAX_TILE_POINTS));
+    PieceRoom { objects: usize::try_from(objects).unwrap_or(usize::MAX), copied, points }
+}
 
 /// Do `def`'s tiles make a grid, with its art (something) within the tile, symbol instances and
 /// brushed strokes measured by the art of `doc` they show? Art past the tile would be cut off at
 /// the tile's edge. False too for a tile whose instances and brushed strokes together place more
-/// than [`MAX_TILE_CHECKS`] objects.
+/// than [`MAX_TILE_CHECKS`] objects, or whose brushes with art of their own reach [`MAX_TILE_COPIED`]
+/// or [`MAX_TILE_POINTS`]. No more pieces of such a brush are made than show it.
 fn tile_holds_art(def: &PatternDef, doc: &Document) -> bool {
     let t = def.tile;
     let tile_ok = [t.x0, t.y0, t.x1, t.y1].iter().all(|v| v.is_finite()) && t.width() > 0.0 && t.height() > 0.0;
@@ -1007,8 +1066,15 @@ fn tile_holds_art(def: &PatternDef, doc: &Document) -> bool {
 pub(super) fn art_within(art: &[Arc<Node>], tile: Rect, doc: &Document) -> bool {
     let symbols = doc.symbol_boxes();
     let symbol_brushes = doc.symbol_boxes().with_brush_art();
-    let check = TileCheck { doc, symbols: &symbols, symbol_brushes: &symbol_brushes, room: tile.inflate(1e-6, 1e-6), brushes: OnceCell::new() };
-    let mut left = MAX_TILE_CHECKS;
+    let check = TileCheck {
+        doc,
+        symbols: &symbols,
+        symbol_brushes: &symbol_brushes,
+        room: tile.inflate(1e-6, 1e-6),
+        brushes: OnceCell::new(),
+        known: RefCell::default(),
+    };
+    let mut left = tile_check_room();
     art.iter().any(|n| n.visual_bounds_with(&symbols).is_some()) && art.iter().all(|n| check.holds(n, &mut left, 0))
 }
 
@@ -1020,16 +1086,18 @@ struct TileCheck<'a, 'b> {
     symbol_brushes: &'b SymbolBoxes<'a>,
     room: Rect,
     brushes: OnceCell<Vec<vectorcraft_brush::Brush>>,
+    /// Which symbols and patterns draw brushed strokes, so that a check looks at each once.
+    known: RefCell<vectorcraft_brush::Known>,
 }
 
 impl TileCheck<'_, '_> {
     /// Is what `n` draws within the tile, including hidden objects when shown? `left` is how many
-    /// more objects of symbol and brush art may be placed, and `nest` how many symbols and brushes
-    /// `n` is in. Live art other than symbol instances, and a group with brushed strokes of its own,
-    /// count as reaching as far as their brush art can ([`vectorcraft_brush::reach_within`]).
-    /// Live art also accounts for brush art in nested symbols and is rejected if a stroke
-    /// override could add paint beyond the measured bounds.
-    fn holds(&self, n: &Node, left: &mut u64, nest: u32) -> bool {
+    /// more objects of symbol and brush art may be placed, and how much brush art may be copied for
+    /// them. `nest` is how many symbols and brushes `n` is in. Live art other than symbol instances,
+    /// and a group with brushed strokes of its own, count as reaching as far as their brush art can
+    /// ([`vectorcraft_brush::reach_within`]). Live art also accounts for brush art in nested symbols
+    /// and is rejected if a stroke override could add paint beyond the measured bounds.
+    fn holds(&self, n: &Node, left: &mut PieceRoom, nest: u32) -> bool {
         let Some(b) = n.visual_bounds_with(self.symbols) else { return true };
         let fits = |o: f64| b.x0 - o >= self.room.x0 && b.y0 - o >= self.room.y0 && b.x1 + o <= self.room.x1 && b.y1 + o <= self.room.y1;
         match &n.kind {
@@ -1040,7 +1108,10 @@ impl TileCheck<'_, '_> {
             }
             NodeKind::SymbolInstance { symbol, xf } => {
                 let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol) else { return fits(0.0) };
-                let mut take = |count: u64| left.checked_sub(count).map(|rest| *left = rest).is_some();
+                let mut take = |count: u64| {
+                    let rest = usize::try_from(count).ok().and_then(|count| left.objects.checked_sub(count));
+                    rest.map(|rest| left.objects = rest).is_some()
+                };
                 if !fits(0.0) || nest >= MAX_NEST || !take(sym.art.count_with_masks() as u64) {
                     return false;
                 }
@@ -1060,9 +1131,17 @@ impl TileCheck<'_, '_> {
                 let brushes = self.brushes.get_or_init(|| vectorcraft_brush::library(self.doc));
                 strokes.all(|(st, name)| {
                     let Some(brush) = brushes.iter().find(|b| b.name == name) else { return true };
-                    let pieces = vectorcraft_brush::stroke_pieces(self.doc, brush, &bp, st);
-                    let Some(rest) = left.checked_sub(pieces.iter().map(|p| p.count_with_masks() as u64).sum()) else { return false };
-                    *left = rest;
+                    // One object more than fits tells pieces that just fit from those that don't.
+                    let mut room = PieceRoom { objects: left.objects.saturating_add(1), ..*left };
+                    let pieces = vectorcraft_brush::stroke_pieces_within_objects(self.doc, brush, &bp, st, &mut room, &mut self.known.borrow_mut());
+                    #[cfg(test)]
+                    PIECES_CHECKED.with(|c| c.set(c.get() + pieces.len()));
+                    if room.spent() {
+                        return false;
+                    }
+                    // The outlines a brush without art of its own makes aren't taken off `room`.
+                    let Some(objects) = left.objects.checked_sub(pieces.iter().map(Node::count_with_masks).sum()) else { return false };
+                    *left = PieceRoom { objects, ..room };
                     pieces.iter().all(|p| self.holds(p, left, nest + 1))
                 })
             }
@@ -1098,6 +1177,11 @@ impl TileCheck<'_, '_> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use craft_geom::{PathData, SubPath, shapes};
+    use vectorcraft_doc::{Appearance, NodeId, Symbol};
+
     use super::*;
 
     fn two(a: f32, b: Color) -> Gradient {
@@ -1206,5 +1290,204 @@ mod tests {
             defs.push(PatternOut { name: name.into(), written: name.into(), text: String::new(), height: 10.0, used: false });
         }
         assert_eq!((defs.find("Dots"), defs.find("Checks"), defs.find("Stripes")), (Some(0), Some(1), None));
+    }
+
+    /// A 2 × 2 square.
+    fn dot() -> Node {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 2.0, 2.0)), look)
+    }
+
+    /// A 40-point line at `y` stroked with the brush `Mark`.
+    fn marked(y: f64) -> Node {
+        let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        let mut line = Node::path(NodeId(0), shapes::line((20.0, y).into(), (60.0, y).into()), look);
+        line.appearance.stroke_mut().unwrap().brush = Some("Mark".into());
+        line
+    }
+
+    /// An instance of the symbol `Again`, whose box is 0.4 points wide and high in a brush's art.
+    fn again() -> Node {
+        Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Again".into(), xf: Affine::scale(0.02) })
+    }
+
+    /// A document whose brush `Mark` scatters `art`, and a pattern of `strokes` lines stroked with it
+    /// in a 100 × 100 tile.
+    fn marked_tile(art: Node, strokes: usize) -> (Document, PatternDef) {
+        let mut doc = Document::new(100.0, 100.0);
+        let scatter = vectorcraft_brush::Scatter {
+            art,
+            size: (100.0, 100.0),
+            spacing: (100.0, 100.0),
+            scatter: (0.0, 0.0),
+            rotation: (0.0, 0.0),
+            colorization: vectorcraft_brush::Colorization::None,
+            ..Default::default()
+        };
+        vectorcraft_brush::store(&mut doc, &[vectorcraft_brush::Brush { name: "Mark".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) }]);
+        let mut def = PatternDef::new("Marks", (0..strokes).map(|i| Arc::new(marked(20.0 + 10.0 * i as f64))).collect());
+        def.tile = Rect::new(0.0, 0.0, 100.0, 100.0);
+        (doc, def)
+    }
+
+    /// Whether the tile of `def` holds its art when at most `limit` objects are placed to see it, and
+    /// how many pieces of brushes are made for that.
+    fn checked((doc, def): &(Document, PatternDef), limit: u64) -> (bool, usize) {
+        TILE_CHECK_LIMIT.with(|c| c.set(limit));
+        PIECES_CHECKED.with(|c| c.set(0));
+        let holds = tile_holds_art(def, doc);
+        TILE_CHECK_LIMIT.with(|c| c.set(MAX_TILE_CHECKS));
+        (holds, PIECES_CHECKED.with(std::cell::Cell::get))
+    }
+
+    /// [`checked`] with limits of its own on the objects of brush art copied and on the anchors and
+    /// bytes of type.
+    fn checked_copying(tile: &(Document, PatternDef), copied: usize, points: usize) -> (bool, usize) {
+        TILE_COPY_LIMITS.set((copied, points));
+        let checked = checked(tile, MAX_TILE_CHECKS);
+        TILE_COPY_LIMITS.set((MAX_TILE_COPIED, MAX_TILE_POINTS));
+        checked
+    }
+
+    /// The pieces of a brushed stroke in a tile are made up to one more than the limit. A tile whose
+    /// pieces just fit is accepted, and one of one more piece isn't.
+    #[test]
+    fn a_tiles_brush_pieces_are_made_only_up_to_the_limit() {
+        // GUARDS: every piece of the stroke was made before they were counted.
+        let tile = marked_tile(dot(), 1);
+        let (holds, all) = checked(&tile, MAX_TILE_CHECKS);
+        assert!(holds && all > 10, "{all} pieces");
+        assert_eq!(checked(&tile, all as u64), (true, all));
+        assert_eq!(checked(&tile, all as u64 - 1), (false, all));
+        assert_eq!(checked(&tile, 5), (false, 6));
+        assert_eq!(checked(&tile, 0), (false, 1));
+    }
+
+    /// Two brushed strokes in a tile share the limit: the second has what the first leaves.
+    #[test]
+    fn brushed_strokes_in_a_tile_share_the_limit() {
+        // GUARDS: the second stroke made all its pieces, however little the first left.
+        let each = checked(&marked_tile(dot(), 1), MAX_TILE_CHECKS).1;
+        assert!(each > 10, "{each} pieces");
+        let tile = marked_tile(dot(), 2);
+        assert_eq!(checked(&tile, 2 * each as u64), (true, 2 * each));
+        assert_eq!(checked(&tile, 2 * each as u64 - 1), (false, 2 * each));
+        assert_eq!(checked(&tile, each as u64 + 3), (false, each + 4));
+    }
+
+    /// The limit is on objects: pieces of 500 anchors each take no more of it than squares do.
+    #[test]
+    fn anchors_of_brush_pieces_do_not_count_against_a_tile() {
+        let corners: Vec<_> = (0..500).map(|i| (Vec2::from_angle(f64::from(i) * std::f64::consts::TAU / 500.0)).to_point()).collect();
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let round = Node::path(NodeId(0), PathData::single(SubPath::polyline(&corners, true)), look);
+        let tile = marked_tile(round, 1);
+        let (holds, all) = checked(&tile, MAX_TILE_CHECKS);
+        assert!(holds && all > 10, "{all} pieces");
+        assert_eq!(checked(&tile, all as u64), (true, all));
+        assert_eq!(checked(&tile, 5), (false, 6));
+    }
+
+    /// An instance in a brush's art that would draw a brushed stroke again is left out of the pieces,
+    /// and takes none of the limit: each piece holds its group and square.
+    #[test]
+    fn art_left_out_of_brush_pieces_does_not_count_against_a_tile() {
+        let (mut doc, def) = marked_tile(Node::group(NodeId(0), vec![Arc::new(dot()), Arc::new(again())]), 1);
+        doc.symbols.push(Symbol { name: "Again".into(), art: Arc::new(marked(0.0)), dynamic: false });
+        let tile = (doc, def);
+        let (holds, all) = checked(&tile, MAX_TILE_CHECKS);
+        assert!(holds && all > 10, "{all} pieces");
+        assert_eq!(checked(&tile, 2 * all as u64), (true, all));
+        assert_eq!(checked(&tile, 2 * all as u64 - 1), (false, all));
+        // Six pieces are the first to hold more than ten objects.
+        assert_eq!(checked(&tile, 10), (false, 6));
+    }
+
+    /// The strokes of a tile share the answer to whether a symbol draws a brushed stroke, so that its
+    /// art is walked once for all of them.
+    #[test]
+    fn brushed_strokes_in_a_tile_share_what_is_known_of_symbols() {
+        // GUARDS: every stroke of the tile walked the art of each symbol again.
+        let (mut doc, def) = marked_tile(Node::group(NodeId(0), vec![Arc::new(dot()), Arc::new(again())]), 2);
+        doc.symbols.push(Symbol { name: "Again".into(), art: Arc::new(marked(0.0)), dynamic: false });
+        let (symbols, symbol_brushes) = (doc.symbol_boxes(), doc.symbol_boxes().with_brush_art());
+        let check = TileCheck {
+            doc: &doc,
+            symbols: &symbols,
+            symbol_brushes: &symbol_brushes,
+            room: def.tile,
+            brushes: OnceCell::new(),
+            known: RefCell::default(),
+        };
+        let mut left = tile_check_room();
+        assert!(check.holds(&def.art[0], &mut left, 0));
+        let used = tile_check_room().objects - left.objects;
+        assert!(used > 20, "{used} objects");
+        let symbol = (false, "Again".to_string());
+        assert_eq!(check.known.borrow().get(&symbol), Some(&true));
+        // The second stroke has just the room it needs.
+        let room = PieceRoom { objects: used, ..tile_check_room() };
+        assert!(check.holds(&def.art[1], &mut room.clone(), 0));
+        // It goes by the answer found for the first: with the other one, its pieces keep the instance
+        // and need more.
+        check.known.borrow_mut().insert(symbol, false);
+        assert!(!check.holds(&def.art[1], &mut room.clone(), 0));
+    }
+
+    /// Making the pieces of a tile's strokes stops at a limit on the brush art copied, what the pieces
+    /// leave out included, and the strokes share it.
+    #[test]
+    fn copies_of_brush_art_for_a_tile_stop_at_their_limit() {
+        // GUARDS: a brush of one square and thousands of left out instances was copied for every piece.
+        let mut members = vec![Arc::new(dot())];
+        members.extend((0..8).map(|_| Arc::new(again())));
+        let art = Node::group(NodeId(0), members);
+        for strokes in [1, 2] {
+            let (mut doc, def) = marked_tile(art.clone(), strokes);
+            doc.symbols.push(Symbol { name: "Again".into(), art: Arc::new(marked(0.0)), dynamic: false });
+            let tile = (doc, def);
+            let (holds, all) = checked(&tile, MAX_TILE_CHECKS);
+            assert!(holds && all > 10 * strokes, "{all} pieces");
+            assert_eq!(checked_copying(&tile, 10 * all + 1, MAX_TILE_POINTS), (true, all));
+            assert_eq!(checked_copying(&tile, 10 * all, MAX_TILE_POINTS), (false, all - 1));
+            assert_eq!(checked_copying(&tile, 45, MAX_TILE_POINTS), (false, 4));
+        }
+    }
+
+    /// Making the pieces of a tile's strokes stops at a limit on their anchors, which the strokes
+    /// share.
+    #[test]
+    fn anchors_of_brush_pieces_for_a_tile_stop_at_their_limit() {
+        for strokes in [1, 2] {
+            let tile = marked_tile(dot(), strokes);
+            let (holds, all) = checked(&tile, MAX_TILE_CHECKS);
+            assert!(holds && all > 10 * strokes, "{all} pieces");
+            assert_eq!(checked_copying(&tile, MAX_TILE_COPIED, 4 * all + 1), (true, all));
+            assert_eq!(checked_copying(&tile, MAX_TILE_COPIED, 4 * all), (false, all));
+            assert_eq!(checked_copying(&tile, MAX_TILE_COPIED, 20), (false, 5));
+        }
+    }
+
+    /// A stroke whose brush's art is left out whole takes none of the limits, even after another stroke
+    /// has used them up.
+    #[test]
+    fn a_brush_of_left_out_art_does_not_count_against_a_tile() {
+        let (mut doc, mut def) = marked_tile(dot(), 1);
+        doc.symbols.push(Symbol { name: "Again".into(), art: Arc::new(marked(0.0)), dynamic: false });
+        let mut brushes = vectorcraft_brush::library(&doc);
+        let mut gone = brushes[0].clone();
+        gone.name = "Gone".into();
+        let vectorcraft_brush::BrushKind::Scatter(scatter) = &mut gone.kind else { panic!("scatter brush") };
+        scatter.art = again();
+        brushes.push(gone);
+        vectorcraft_brush::store(&mut doc, &brushes);
+        let mut line = marked(50.0);
+        line.appearance.stroke_mut().unwrap().brush = Some("Gone".into());
+        def.art.push(Arc::new(line));
+        let tile = (doc, def);
+        let (holds, all) = checked(&tile, MAX_TILE_CHECKS);
+        assert!(holds && all > 10, "{all} pieces");
+        assert_eq!(checked(&tile, all as u64), (true, all));
+        assert_eq!(checked_copying(&tile, all + 1, MAX_TILE_POINTS), (true, all));
     }
 }

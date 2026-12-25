@@ -65,7 +65,7 @@ use std::collections::BTreeSet;
 
 use craft_geom::{BezPath, Point, Rect, SubPath, Vec2};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AnchorRef, Document, NodeId, Selection, Unit};
 
@@ -173,6 +173,12 @@ pub struct HoverTarget {
 pub trait Tool: Send {
     fn id(&self) -> &'static str;
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action>;
+    /// The press `ev`, made on the document `shown` while an edit the press entered (a length typed in a panel) has
+    /// already made it `now`. The selection tools, Free Transform, Magic Wand and Eyedropper pick from `shown`, where the
+    /// press was aimed, and drag the art as it is `now`. Other tools press on the document as it is now.
+    fn press_shown(&mut self, _shown: &ToolContext, now: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        self.pointer(now, ev)
+    }
     /// Cmd/Ctrl was released during the current press.
     fn pointer_cmd_released(&mut self) {}
     fn key(&mut self, _cx: &ToolContext, _key: ToolKey, _mods: Mods) -> Vec<Action> {
@@ -183,6 +189,17 @@ pub trait Tool: Send {
     /// Escape, as during a drag.
     fn drop_press(&mut self, cx: &ToolContext) -> Vec<Action> {
         self.key(cx, ToolKey::Escape, Mods::default())
+    }
+    /// Does a press of the tool, let go outside the app's window, sample the color on the screen
+    /// there ([`Self::screen_sample`])? The frontend then gives the tool the press only once it is
+    /// let go inside the window.
+    fn samples_screen(&self) -> bool {
+        false
+    }
+    /// Where a color sampled from the screen goes: the params of `paint.sampleColor` besides the
+    /// color. By default it becomes the active fill or stroke of the selection.
+    fn screen_sample(&self, _cx: &ToolContext) -> Value {
+        json!({})
     }
     fn overlays(&self, _cx: &ToolContext) -> Vec<Overlay> {
         vec![]
@@ -425,6 +442,12 @@ pub trait Tool: Send {
     /// with Stylus Wheel variation)? A host that has to open a tablet interface of its own to read
     /// the wheel opens it only while this is so.
     fn reads_wheel(&self, _cx: &ToolContext) -> bool {
+        false
+    }
+    /// Does a stroke the tool draws now take anything a pen reports besides its place: its pressure,
+    /// tilt, bearing, rotation or finger wheel? A host that has to open a tablet interface of its own
+    /// to read a pen opens it only while this is so.
+    fn reads_pen(&self) -> bool {
         false
     }
     /// Is the tool waiting for work it runs on another thread (the planar map of a large selection
@@ -1002,7 +1025,6 @@ pub(crate) mod testutil {
             double_click_isolate: true,
             double_click_adds_anchor: false,
             paintbrush_click_dot: false,
-            corner_tool_last_radius: false,
             select_behind: true,
             behind_armed: false,
             highlight_anchors: true,

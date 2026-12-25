@@ -20,7 +20,7 @@ use craft_svg::tree::usvg::roxmltree;
 
 use super::budget::{XLINK_NS, is_part, svg_name};
 use super::css::XNode;
-use super::{SVG_NS, nesting};
+use super::{SVG_NS, nesting, scan};
 
 /// The deepest an SVG's elements may nest, references followed. Far beyond what drawing apps
 /// write, and deeper than a document's objects may nest ([`vectorcraft_doc::MAX_DEPTH`]: wrappers
@@ -146,8 +146,11 @@ pub(crate) fn prescan(svg: &str) -> Prescan<'_> {
 /// the markers are the whole text.
 fn prescan_with(svg: &str, most: usize) -> Prescan<'_> {
     let b = svg.as_bytes();
-    let find =
-        |from: usize, what: &[u8]| b.get(from..).and_then(|rest| rest.windows(what.len()).position(|w| w == what)).map(|at| from + at + what.len());
+    let find = |from: usize, what: &[u8]| {
+        let end = b.get(from..).and_then(|rest| rest.windows(what.len()).position(|w| w == what)).map(|at| from + at + what.len());
+        scan::count(end.unwrap_or(b.len()).saturating_sub(from));
+        end
+    };
     // The `data:` attribute values seen: each from past its opening quote to its closing quote.
     let mut data_values: Vec<(usize, usize)> = vec![];
     let is = |at: usize, what: &[u8]| b.get(at..at + what.len()).is_some_and(|v| v.eq_ignore_ascii_case(what));
@@ -199,22 +202,27 @@ fn prescan_with(svg: &str, most: usize) -> Prescan<'_> {
     };
     // (now, deepest) of the elements, and of the markup inside the document type.
     let (mut elements, mut entities) = ((0usize, 0usize), (0usize, 0usize));
-    let mut doctype_end = 0;
+    // Where the document type ends, once the scan is past its start.
+    let mut doctype_end = None;
     let mut i = 0;
     while let Some(at) = b.get(i..).and_then(|rest| rest.iter().position(|c| *c == b'<')).map(|at| i + at) {
         let rest = b.get(at..).unwrap_or_default();
-        let depth = if at < doctype_end { &mut entities } else { &mut elements };
+        let in_doctype = doctype_end.is_some_and(|end| at < end);
+        let depth = if in_doctype { &mut entities } else { &mut elements };
         i = if rest.starts_with(b"<!--") {
             find(at, b"-->").unwrap_or(b.len())
         } else if rest.starts_with(b"<![CDATA[") {
             find(at, b"]]>").unwrap_or(b.len())
         } else if rest.starts_with(b"<?") {
             find(at, b"?>").unwrap_or(b.len())
-        } else if rest.starts_with(b"<!DOCTYPE") {
-            // Up to the `>` that ends it: after its internal subset (`[` … `]`) when it has one.
+        } else if doctype_end.is_none() && rest.starts_with(b"<!DOCTYPE") {
+            // Up to the `>` that ends it: after its internal subset (`[` … `]`) when it has one. XML
+            // has one document type at most, so another is not measured: it is text in this one's
+            // values, or the XML reader refuses the file.
             let plain = tag_end(at, false).0;
+            scan::count(plain.saturating_sub(at));
             let subset = b.get(at..plain).is_some_and(|head| head.contains(&b'['));
-            doctype_end = if subset { find(at, b"]>").unwrap_or(b.len()) } else { plain };
+            doctype_end = Some(if subset { find(at, b"]>").unwrap_or(b.len()) } else { plain });
             at + 2
         } else if rest.starts_with(b"<!") {
             // A declaration of the document type: the markup in its value is counted as it comes.
@@ -222,7 +230,7 @@ fn prescan_with(svg: &str, most: usize) -> Prescan<'_> {
         } else if rest.starts_with(b"</") {
             depth.0 = depth.0.saturating_sub(1);
             tag_end(at, false).0
-        } else if at < doctype_end {
+        } else if in_doctype {
             // In an entity's value, itself in quotes: up to the tag's `>`.
             let end = find(at, b">").unwrap_or(b.len());
             depth.1 = depth.1.max(depth.0 + 1);
@@ -311,6 +319,28 @@ mod tests {
         let bomb = format!("<!DOCTYPE svg [ <!ENTITY a \"{}&a;{}\"> ]>", "<g>".repeat(tenth), "</g>".repeat(tenth));
         assert!(xml_too_deep(&format!("{bomb}<svg>&a;</svg>")));
         assert!(!xml_too_deep(""));
+    }
+
+    /// A `<!DOCTYPE` in an entity's value doesn't end the document type it is in: the markup of the
+    /// entities after it still counts ten times.
+    #[test]
+    fn a_document_type_in_an_entity_starts_no_other() {
+        let tenth = MAX_ELEMENT_DEPTH / 10 + 1;
+        let nested = format!("{}{}", "<g>".repeat(tenth), "</g>".repeat(tenth));
+        let file = |markup: &str| format!("<!DOCTYPE svg [ <!ENTITY a \"<!DOCTYPE x>\"> <!ENTITY b \"{markup}\"> ]><svg>&b;</svg>");
+        assert!(xml_too_deep(&file(&nested)));
+        assert!(!xml_too_deep(&file("<g></g>")));
+    }
+
+    #[test]
+    fn a_damaged_document_type_is_searched_for_its_end_once() {
+        // Without the `]>` that ends the first, and without any `>`.
+        for start in ["<!DOCTYPE svg [>", "<!DOCTYPE svg "] {
+            let text = start.repeat(500);
+            let read = scan::bytes_read(|| assert!(!xml_too_deep(&text)));
+            assert!(read >= text.len(), "the search for the end is counted: {read}");
+            assert!(read <= 2 * text.len(), "{read} bytes read of {}", text.len());
+        }
     }
 
     /// The prepass searches the markers, not the text: an embedded picture is left out of them,

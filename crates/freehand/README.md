@@ -41,7 +41,8 @@ invert). Conic gradients become linear. Contour gradients become radial. Tapered
 without a stop list become linear. A content fill (the `contents` paint, a drawing used as a
 fill) becomes a clip group: the shape clips that drawing, and a stroke on the shape is kept.
 When the referenced art is missing or empty, the shape stays and one warning is recorded. A
-zero id is no paint. Blends are drawn from the objects already stored, not regenerated.
+zero id is no paint. Blends, those of groups (`MultiBlend`) included, open as the objects they
+blend. The steps in between are not stored, and are left out with a warning.
 Arrowheads are left off: `ArrowPath` has a known size and is a closed cubic, and the description
 does not say how that art is placed, scaled or rotated onto the stroke. Brushes, envelopes,
 perspective, extrusion, shadows, glows and other filters are not applied. Guides are not drawn.
@@ -122,7 +123,7 @@ is not.
 ## Provenance and clean-room
 
 FreeHand has no file-format specification we can use. The initial reader was built from a
-written description of the format. Later FreeHand 9, 10 and MX compatibility adjustments were
+written description of the format. Later FreeHand 8, 9, 10 and MX compatibility adjustments were
 checked by inspecting existing files locally. All fixtures checked into this repository are synthetic.
 
 * **No FreeHand or Adobe software.** FreeHand and Adobe applications were never downloaded,
@@ -134,11 +135,22 @@ checked by inspecting existing files locally. All fixtures checked into this rep
   `85ac573dae4dd4569dc4ad2e12b3a4b80fb4a5c2`) and re-described in our own words before this Rust
   was written. No code was translated or copied.
 * **Checked locally, not committed.** The reader was checked against FreeHand 9 and 10 files and a
-  collection of MX files their owners supplied for local testing. Those files are not in this
-  repository.
+  collection of MX files their owners supplied for local testing. The record sizes of version 8 were
+  checked against one drawing copied as clipboard data. Those files are not in this repository.
+* **Attribute lists in version 8.** `ElemPropLst` and `StylePropLst` start with the number of pairs
+  there is room for, then the number of pairs, as in version 9. The reference leaves the first number
+  out of version 8. It comes from a drawing copied as FreeHand 8 clipboard data, whose 79 records line up
+  only with it. All of that drawing's lists are full. The room left in a list that is not full is
+  skipped, as it is in the other version 8 lists, but no such list was available to check.
 * **Placed images.** The record layout, version 8 included, is in the same reference. It was
   checked against placed bitmaps in FreeHand 9, 10 and MX files. No version 8 file with a placed
   image was available to check.
+* **Blends of groups.** The reference gives `MultiBlend` no parent id and does not say what its
+  lists hold. Both come from a FreeHand 9 file with two such blends: the parent is the layer they
+  are on, and the record after each blend lines up only with that id. In those blends and in the
+  69 `NewBlend` records of two more FreeHand 9 files and a FreeHand 10 file, the last two lists
+  repeat the paths of the first and the last object, with the same boxes and paint. No version 8
+  or MX file with a blend was available to check.
 
 ## Validation
 
@@ -170,11 +182,12 @@ checked by inspecting existing files locally. All fixtures checked into this rep
 ## Safety limits
 
 Every size is checked before it is allocated (`Limits`): 512 MiB of input, 256 MiB decompressed,
-1_000_000 records, 8_192 dictionary names, 16_000_000 cumulative list and property entries and a separate cap of 2_000_000 path nodes,
-2_000_000 cubic segments of built path geometry, strings of at most 1_048_576 bytes. The
+1_000_000 records, 8_192 dictionary names, 16_000_000 cumulative list and property entries, 8_000_000 path nodes,
+8_000_000 cubic segments of built path geometry, 2_000_000 visits of objects while the drawing is built, strings of at most 1_048_576 bytes. The
 inflated stream is capped before it grows. A large file may pass 256 MiB decompressed, up to 32
-times its compressed size and at most 2 GiB. The web build reads at most 64 MiB of input and 256 MiB
-decompressed. Memory grows with the bytes that are really there, and
+times its compressed size and at most 2 GiB. A file of less than 8 MB may have one node and one
+segment for each of its bytes, or 2_000_000 when that is more. The web build and 32-bit builds
+read at most 64 MiB of input, 256 MiB decompressed, 2_000_000 path nodes and 2_000_000 segments. Memory grows with the bytes that are really there, and
 the pieces of stored pictures are read in place instead of being copied, except in version 8, whose
 stream is not compressed. A child list spends its length from the object
 budget before it is walked, including a zero id and an entry the cycle or depth check then
@@ -191,7 +204,8 @@ kept once; finding the copies compares at most 2 GiB. An image whose joined file
 is left out with a warning. The engine decodes each file once, embeds a PNG, JPEG, GIF or WebP file that
 is not turned without copying it, and the images of
 one drawing share an allowance of decoded pixels (`IMAGE_BYTES`). An image past either budget is
-left out with a warning.
+left out with a warning. So is one too large to be drawn at any size, and one that is drawn at a reduced
+size but whose pixels cannot be read.
 Record-graph cycles,
 a symbol whose art contains that symbol, style chains and group nesting stop at 64 levels in
 this crate; the engine then merges anything past its own document depth, the same way it does

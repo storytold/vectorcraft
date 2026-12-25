@@ -1734,7 +1734,7 @@ mod tests {
     fn frame_of<'a>(page: &'a Document, areas: &[Rect]) -> Frame<'a> {
         let first = areas[0];
         let more = areas[1..].iter().map(|r| (*r, *r)).collect();
-        Frame { page, page_rect: first, rect: first, whole: false, pages: vec![], more, non_printing: false }
+        Frame { page, page_rect: first, rect: first, whole: false, pages: vec![], more, non_printing: false, lines: HashMap::new() }
     }
 
     /// Type on a template layer, or at 0% opacity by the layer around it, isn't on the page: a
