@@ -99,7 +99,7 @@ impl Space {
 impl Writer<'_> {
     /// The warning for mesh `m`, written as its drawn look.
     pub(super) fn mesh_drawn_why(&self, m: &GradientMesh) -> &'static str {
-        if self.v14 && see_through(m) { MESH_OPACITY_14 } else { MESHES }
+        if !self.version.holds(15) && see_through(m) { MESH_OPACITY_14 } else { MESHES }
     }
 
     /// May a freeform gradient be written as a mesh here? Not in art cut to a clipping object, in
@@ -132,7 +132,7 @@ impl Writer<'_> {
             || !m.is_valid()
             || m.rows as usize > MAX_MESH_SIDE
             || m.cols as usize > MAX_MESH_SIDE
-            || (self.v14 && see_through(m))
+            || (!self.version.holds(15) && see_through(m))
         {
             return None;
         }
@@ -196,7 +196,8 @@ impl Writer<'_> {
         let (rows, cols) = (m.rows as usize, m.cols as usize);
         let at = |r: usize, c: usize| m.points.get(r * (cols + 1) + c);
         // Version 2: each corner has an opacity. Version 14 data has version 1, without them.
-        let version = if self.v14 { 1 } else { 2 };
+        let opacities = self.version.holds(15);
+        let version = if opacities { 2 } else { 1 };
         let mut s = String::from("/Mesh X!\n");
         let _ = writeln!(s, "%_{version} /Version X#\n%_/Cartesian /Type X#\n%_[{rows} {cols}] /Size X#\n%_/Data X#");
         let mut space = None;
@@ -208,7 +209,7 @@ impl Writer<'_> {
                 for (p, next, prev) in
                     [(at(r, c)?, H_DOWN, H_RIGHT), (at(r + 1, c)?, H_RIGHT, H_UP), (at(r + 1, c + 1)?, H_UP, H_LEFT), (at(r, c + 1)?, H_LEFT, H_DOWN)]
                 {
-                    corner(&mut s, &mut space, to_art, p, (next, prev), !self.v14)?;
+                    corner(&mut s, &mut space, to_art, p, (next, prev), opacities)?;
                 }
                 s.push_str("%_/E X#\n");
             }
