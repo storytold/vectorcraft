@@ -70,7 +70,8 @@ thread_local! {
     static SCOPED_TRIM: Cell<Option<bool>> = const { Cell::new(None) };
 
     /// How far the inner side of a turn of a constant-width stroke runs backward before its lobe is
-    /// trimmed on this thread.
+    /// trimmed on this thread. It is [`OUTLINE_TOL`] times how much larger than its own size the
+    /// stroke is outlined, also when nothing is trimmed.
     static LOBE_CUTOFF: Cell<f64> = const { Cell::new(OUTLINE_TOL) };
 
     /// Whether the current fallback scope saw an outline that had to keep its lobes.

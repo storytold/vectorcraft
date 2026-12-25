@@ -6,7 +6,7 @@ use kurbo::{Affine, BezPath, Point, Rect, Shape};
 use vectorcraft_color::gradient::Ramp;
 use vectorcraft_color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint};
 
-use super::{EnlargedStroke, enlarged_for_writer, with_trim_inner_lobes};
+use super::{EnlargedStroke, enlarged_for_writer, line_outline, with_trim_inner_lobes};
 use crate::{Dash, StrokeLayer};
 
 fn black(width: f64) -> StrokeLayer {
@@ -158,6 +158,51 @@ fn an_enlarged_stroke_keeps_the_lobes_it_has_at_its_own_size() {
         assert!(!paints_lobe(1.0), "an arc at its size loses the lobe");
         assert!(paints_lobe(5e-6), "a tiny one keeps it");
     });
+}
+
+/// The canvas ignores a handle too short to give the path a direction at its own size. An enlarged
+/// stroke ignores the same ones, so that its caps face the same way, trimmed or not.
+#[test]
+fn an_enlarged_stroke_ignores_the_handles_ignored_at_its_own_size() {
+    // A handle straight up from the start of a curve that leaves toward the upper right. Where the
+    // handle counts, the stroke turns on the spot and paints a wedge behind the slanted cap.
+    let from_start = |handle: f64| format!("M0 0 C0 {handle} .05 .02 .1 .02");
+    let to_end = |handle: f64| format!("M.1 .02 C.05 .02 0 {handle} 0 0");
+    let short_dashes = || StrokeLayer { dash: Some(Dash { pattern: vec![0.001, 0.05], offset: 0.0, align_corners: false }), ..black(0.01) };
+    let cases = [
+        (from_start(5e-7), black(0.01), false),
+        (from_start(1.5e-6), black(0.01), true),
+        (to_end(5e-7), black(0.01), false),
+        (to_end(1.5e-6), black(0.01), true),
+        // Without the handle these are straight.
+        ("M0 0 C0 .0000005 .05 0 .1 0".into(), black(0.01), false),
+        ("M0 0 C0 .0000015 .05 0 .1 0".into(), black(0.01), true),
+        ("M.1 0 C.05 0 0 .0000005 0 0".into(), black(0.01), false),
+        // The dash cut from the start of the curve has a much shorter handle than the curve.
+        (from_start(4e-6), short_dashes(), false),
+    ];
+    let (wedge, band) = (Point::new(-0.0029, 0.00196), Point::new(0.0003, 0.00012));
+    for trim in [false, true] {
+        for (svg, st, counts) in &cases {
+            let path = BezPath::from_svg(svg).unwrap();
+            let own = with_trim_inner_lobes(trim, || line_outline(&path, st, st.width, 1e-4));
+            let enlarged = with_trim_inner_lobes(trim, || EnlargedStroke::new(&path, st, 1000.0).region(FillRule::NonZero)).unwrap().to_bezpath();
+            let paints = |p: Point| [own.winding(p) != 0, fill_contains(&enlarged, FillRule::NonZero, Point::new(1000.0 * p.x, 1000.0 * p.y))];
+            assert_eq!(paints(band), [true; 2], "{svg}, trimming {trim}: the stroke is painted");
+            assert_eq!(paints(wedge), [*counts; 2], "{svg}, trimming {trim}: the wedge at its own size and enlarged");
+        }
+    }
+}
+
+/// A closed curve too small to have directions paints the round turn it paints at its own size, also
+/// when it is enlarged past the outline's tolerance.
+#[test]
+fn an_enlarged_stroke_keeps_a_curve_too_small_to_have_directions() {
+    let path = BezPath::from_svg("M0 0 C.0000009 0 0 .0000009 0 0").unwrap();
+    let st = black(0.01);
+    assert_ne!(line_outline(&path, &st, st.width, 1e-4).winding(Point::new(0.003, 0.0005)), 0, "at its own size");
+    let region = EnlargedStroke::new(&path, &st, 20000.0).region(FillRule::NonZero).unwrap().to_bezpath();
+    assert!(fill_contains(&region, FillRule::NonZero, Point::new(60.0, 10.0)), "enlarged");
 }
 
 /// Each turn of a stroke is decided on its own: one that is trimmed does not trim the others.
