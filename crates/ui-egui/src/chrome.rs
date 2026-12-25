@@ -29,7 +29,7 @@ mod tabs;
 pub use control_bar::{
     AnchorControls, CONTROL_BAR_EDGES, CONTROL_BAR_GROUPS, anchor_buttons, anchor_controls, control_bar, control_bar_placement, read_hidden_groups,
 };
-pub(crate) use control_bar::{control_bar_place, control_version, rank, set_control_bar_place};
+pub(crate) use control_bar::{control_bar_place, control_version, preference_switch, rank, set_control_bar_place};
 pub use document_bar::{DOCUMENT_BAR_SLOT, document_bar};
 pub(crate) use document_bar::{document_bar_version, document_bar_visible};
 #[cfg(test)]

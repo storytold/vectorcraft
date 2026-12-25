@@ -68,6 +68,33 @@ pub(super) const OPTION_DIALOGS: &[(&str, &str, &str)] = &[
     ("openGlyphSnapOptions", "Snap to Glyph Options…", "snap snapping glyph baseline"),
 ];
 
+/// A setting a tool shows in the Control bar in place of a row of the window. A search that matches it lists a button
+/// that goes there.
+pub(super) struct Elsewhere {
+    /// The key of the button's row.
+    pub(super) row: &'static str,
+    /// The setting's key in the preferences.
+    setting: &'static str,
+    /// The page that lists it, by its id.
+    page: &'static str,
+    /// The tool whose options hold it (`tool.options`).
+    tool: &'static str,
+    /// Where it is, in English.
+    place: &'static str,
+    /// What it needs while the Control bar can't show it, in English.
+    off: &'static str,
+}
+
+/// The settings a search of the window finds in the Control bar.
+pub(super) const ELSEWHERE: &[Elsewhere] = &[Elsewhere {
+    row: "showWidthToolStartArrow",
+    setting: "widthToolStartArrow",
+    page: "Selection & Anchor Display",
+    tool: "width",
+    place: "This switch is in the Control bar while the Width tool is active.",
+    off: "This switch is in the Control bar while the Width tool is active. The bar shows it with a document in view, outside Presentation Mode.",
+}];
+
 /// The options dialog a row's button opened over the window.
 pub(super) struct OptionsAsked {
     pub(super) id: DialogId,
@@ -550,6 +577,23 @@ impl Live<'_> {
         Some(self.row(key, label, english, kind))
     }
 
+    /// The row a search finds for a setting that is elsewhere, in a group without a title: the setting's name and the
+    /// button that goes to it.
+    fn elsewhere_group(&self, elsewhere: &Elsewhere) -> Option<GroupSpec<'_>> {
+        let setting = spec(elsewhere.setting)?;
+        let row = self.row(elsewhere.row, tl!(setting.label), intern(format!("{} {}", setting.label, setting.key)), RowKind::Custom);
+        let help = if crate::toolbar::width_options_off(self.app).is_some() { elsewhere.off } else { elsewhere.place };
+        Some(GroupSpec::new(None, vec![row.help(tl!(help))]))
+    }
+
+    /// Goes to the setting: its tool's options show, and the window closes unless it holds changes to apply.
+    fn go_elsewhere(&mut self, elsewhere: &Elsewhere) {
+        match self.app.run("tool.options", json!({ "tool": elsewhere.tool })) {
+            Ok(_) => self.w.leave = !self.differs(),
+            Err(e) => self.app.status(e),
+        }
+    }
+
     /// The page `placed`: its sections, each a group of its rows.
     fn page(&self, placed: &'static placement::Page) -> PageSpec<'_> {
         let groups = placed
@@ -569,6 +613,7 @@ impl Live<'_> {
                 }
                 GroupSpec::new(title, rows)
             })
+            .chain(ELSEWHERE.iter().filter(|e| self.w.searched && e.page == placed.id).filter_map(|e| self.elsewhere_group(e)))
             .collect();
         // The id is the English category (the window's `selected`, `prefs_dialog::page`).
         let mut page = PageSpec::new(placed.id, tl!(placed.id), Vec::new());
@@ -780,6 +825,13 @@ impl PreferencesModel for Live<'_> {
                 self.open_options(key);
             }
             // Nothing of the draft changes: the dialog applies its own options.
+            return false;
+        }
+        if let Some(elsewhere) = ELSEWHERE.iter().find(|e| e.row == key) {
+            let on = crate::toolbar::width_options_off(self.app).is_none();
+            if Button::new(tl!("Show in the Control Bar")).enabled(on).show(ui).clicked() {
+                self.go_elsewhere(elsewhere);
+            }
             return false;
         }
         match key {

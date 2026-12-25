@@ -2282,6 +2282,28 @@ fn with_no_document_the_paint_controls_under_the_tools_are_dimmed() {
     }
 }
 
+/// The Width tool's options are in the Control bar: they select the tool and show a hidden bar and its Tool Options
+/// group. With no document, whose bar has no options, nothing changes.
+#[test]
+fn the_width_tools_options_show_the_control_bar() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.ui.control_bar = false;
+    app.ui.control_bar_hidden_groups = ["opacity", "toolOptions"].map(String::from).into();
+    assert_eq!(app.run("tool.options", json!({ "tool": "width" })), Err("no document".to_string()));
+    assert!(!app.ui.control_bar);
+    app.run("file.new", json!({ "width": 200, "height": 200 })).unwrap();
+    assert_eq!(app.run("tool.options", json!({ "tool": "width" })), Ok(json!({ "controlBar": true })));
+    assert_eq!(app.session.tool_id(), "width");
+    assert!(app.ui.control_bar, "the hidden bar shows");
+    assert_eq!(app.ui.control_bar_hidden_groups, ["opacity".to_string()].into(), "the other hidden group stays hidden");
+
+    app.select_tool("selection");
+    app.ui.screen_mode = 3;
+    let error = "the Control bar can't be shown in Presentation Mode";
+    assert_eq!(app.run("tool.options", json!({ "tool": "width" })), Err(error.to_string()));
+    assert_eq!(app.session.tool_id(), "selection");
+}
+
 /// A double click on a tool button shows the error of options that can't open, such as the Artboard tool's with no
 /// document; a tool without options shows nothing.
 #[test]

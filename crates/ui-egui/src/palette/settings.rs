@@ -1233,9 +1233,10 @@ const KEYED: &[(&str, &[&str])] = &[
     ("object.path.offsetPath", &["offset", "joins", "miterLimit"]),
 ];
 
-/// The labels of the tool options dialogs' settings, as the dialogs write them: (tool id, labels). Their results open
-/// the dialog as a double-click on the tool does ([`opening`]).
-const TOOL_OPTIONS: &[(&str, &[&str])] = &[(vectorcraft_tools::addons::measure_inspect::ID, &["Curve Normal Divisions"])];
+/// The labels of the tools' options, as their dialogs write them or, for the Width tool, as its Control bar switch is
+/// named: (tool id, labels). Their results show the options as a double-click on the tool does ([`opening`]).
+const TOOL_OPTIONS: &[(&str, &[&str])] =
+    &[(vectorcraft_tools::addons::measure_inspect::ID, &["Curve Normal Divisions"]), ("width", &["Show a Start Arrow with the Width Tool"])];
 
 /// The names, in English and in `lang`, of the settings [`TOOL_OPTIONS`] gives the tool whose result is `id`.
 pub(super) fn tool_option_names(id: &str, lang: Lang) -> impl Iterator<Item = String> {

@@ -202,6 +202,11 @@ pub struct PrefsWindow {
     templates_default: Option<String>,
     /// The page a link on another page goes to, once the running pass has given the page state back.
     go_to: Option<&'static str>,
+    /// The search field has held text: from then on the pages also list the settings that are elsewhere
+    /// ([`model::ELSEWHERE`]). They stay when the search clears, as picking one of its results does.
+    searched: bool,
+    /// A row showed a setting that is elsewhere: the window closes as Cancel does once the running pass ends.
+    leave: bool,
 }
 
 impl PrefsWindow {
@@ -427,6 +432,8 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
         automated: false,
         templates_default: vectorcraft_engine::cmd::fileio::templates_folder(&vectorcraft_engine::Prefs::default()),
         go_to: None,
+        searched: false,
+        leave: false,
     };
     w.state.selected = selected.to_string();
     w.sync_strings();
@@ -445,6 +452,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     }
     // Rows drawn by `PathSetting` edit the draft directly.
     w.sync_strings();
+    w.searched |= !w.state.search.trim().is_empty();
     let mut state = std::mem::take(&mut w.state);
     let out = {
         let mut live = Live { app: &mut *app, w: &mut w };
@@ -460,6 +468,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         // A search would keep the page it found in view.
         w.state.search.clear();
         ui.ctx().request_repaint();
+    }
+    // The pass that takes the first text built its pages without the settings that are elsewhere.
+    if !w.searched && !w.state.search.trim().is_empty() {
+        ui.ctx().request_repaint();
+    }
+    if std::mem::take(&mut w.leave) && out.closed.is_none() {
+        (Live { app: &mut *app, w: &mut w }).cancel();
+        return;
     }
     if let Some(request) = out.pick_color {
         w.nested.open(ColorPickerDialog::from_request(request).swatch_view(crate::dialogs::color_picker::swatch_view(app)));

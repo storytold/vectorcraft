@@ -1,7 +1,7 @@
 use craft::behavior::IconId;
 use craft::draw::ui::transform::TransformGroups;
 use craft::ui::bars::{Bar, BarKind};
-use craft::ui::buttons::{Button, IconButton};
+use craft::ui::buttons::{Button, IconButton, ToggleButton};
 use craft::ui::contract::{Bind, Gap, LeastWidth, MemoProps, PopupKind, Props as _, Show as _, ShowContainer as _, SideLabel, Trigger};
 use craft::ui::display::{Divider, Elide, Shade, Text};
 use craft::ui::form::Field;
@@ -34,7 +34,7 @@ pub(crate) mod rank {
     /// before every other member, so Opacity, the Style chip and Recolor Artwork show while type is selected.
     pub const TYPE: u8 = 6;
     /// The parts of a group that its other members work without: the width profile, Recolor Artwork, Global Edit
-    /// Options, Document Setup, an image's Edit Original.
+    /// Options, Document Setup, an image's Edit Original, the label of the selected anchor points' Interpolate switch.
     pub const DETAIL: u8 = 7;
     /// The Opacity link and field: they leave before the groups, so the narrower Style link and chip after them
     /// can show without them.
@@ -131,6 +131,30 @@ pub fn anchor_buttons(app: &mut VectorcraftApp, ui: &mut Ui, controls: AnchorCon
     if let Some((id, p)) = run {
         crate::menus::invoke(app, id, p);
     }
+}
+
+/// Shows `switch` at `on`, the value of the on/off preference `key`; a click saves the other one.
+pub(crate) fn preference_switch(app: &mut VectorcraftApp, ui: &mut Ui, key: &str, on: bool, switch: ToggleButton<'_>) {
+    let picked = switch.show(ui).events.committed().copied();
+    if let Some(value) = picked.filter(|value| *value != on)
+        && let Err(e) = app.run("prefs.set", json!({ "key": key, "value": value }))
+    {
+        app.status(e);
+    }
+}
+
+/// Interpolate Control Points When Moving Anchors, after the anchor buttons while anchor points are selected: a label
+/// that leaves a narrow bar before the switch does.
+fn interpolate_switch(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let on = app.session.prefs.interpolate_control_points;
+    ranked(ui, rank::DETAIL, |ui| {
+        Text::new(tl!("Interpolate:")).show(ui);
+    });
+    ranked(ui, rank::GROUP, |ui| {
+        let name = tl!("Interpolate Control Points When Moving Anchors");
+        let switch = ToggleButton::new(name, Bind::given(on)).icon(IconId::new("dc-handles-interpolate")).icon_only().tooltip(name);
+        preference_switch(app, ui, "interpolateControlPoints", on, switch);
+    });
 }
 
 /// The Corners link and the radius of the selected paths' picked corners
@@ -653,6 +677,9 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     if anchors != AnchorControls::None && group_on(app, "anchors") {
         group(ui, rank::GROUP, |ui| anchor_buttons(app, ui, anchors));
+        if anchors == AnchorControls::All {
+            interpolate_switch(app, ui);
+        }
         corner_radius(app, ui);
     }
     let object_options = group_on(app, "objectOptions");
@@ -806,7 +833,7 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
         (
             (st.uid, st.revision, st.reverts),
             (placement, groups.clone(), ctx.input(|input| input.modifiers)),
-            (tool, inputs::tool_options(app, ctx), session.select_similar),
+            (tool, inputs::tool_options(app, ctx), session.select_similar, session.prefs.interpolate_control_points),
             inputs::editing(app, ctx),
             inputs::alignment(app),
             inputs::transform(app),

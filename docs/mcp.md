@@ -16751,8 +16751,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   for newly drawn art still selected on a locked artboard. If none of the opening picks survive, the drawing
   stays unselected. Playback restores recorded anchor picks by index, including picks on an object targeted in the
   Layers panel, and leaves additional anchors unselected.
-- `widthToolStartArrow` (Selection & Anchor Display › Show a Start Arrow with the Width Tool, off by default): when on,
-  the Width tool shows a triangle outside the stroke's edge on each closed subpath of a selected or hovered stroke with a
+- `widthToolStartArrow` (Show a Start Arrow with the Width Tool, off by default; the Start Arrow switch in the Control
+  bar while the Width tool is active, which `tool.options {tool: "width"}` shows): when on, the Width tool shows a triangle outside the stroke's edge on each closed subpath of a selected or hovered stroke with a
   width profile, and dragging it moves where the profile starts (`stroke.widthProfile.setStart`). When off, the triangle
   is not drawn and takes no clicks or drags: a press there does what it does elsewhere on the canvas, such as adding a
   width point where the stroke is in reach. A start already set keeps its effect, and `stroke.widthProfile.setStart`
@@ -16835,8 +16835,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
 - `showHandlesMultipleAnchors` (on by default): off, Direct Selection (and the Anchor Point tool, and the Pen with Alt)
   shows and drags direction handles only while a single anchor is selected. On, the handles of the direct-selected
   anchors, or of every anchor of a path selected as a whole, show and drag. `handleStyle` (`solid`, `hollow`, `large`) draws their ends (desktop app).
-- `interpolateControlPoints` (General › Interpolate Control Points When Moving Anchors, off by default): the default of
-  the `interpolate` param of `path.moveAnchors` (a Direct Selection drag), `object.nudge` (the arrow keys),
+- `interpolateControlPoints` (General › Interpolate Control Points When Moving Anchors, also the Interpolate switch in
+  the Control bar while anchor points are selected, off by default): the default of the `interpolate` param of `path.moveAnchors` (a Direct Selection drag), `object.nudge` (the arrow keys),
   `object.move`, `object.transform` and `object.transformAgain`. It applies when they move direct-selected anchors
   without turning or scaling them. `object.setBounds` (only `x` or `y` changed) and `guide.move` (with art selected
   too) take the same param and follow the preference when they move direct-selected anchors.

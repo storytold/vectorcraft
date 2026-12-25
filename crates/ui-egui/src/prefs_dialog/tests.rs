@@ -3640,6 +3640,46 @@ fn an_options_dialog_clears_a_pending_reset_for_a_field_already_set() {
     assert_eq!(prefs["pixelSnap"]["moving"], Prefs::default().to_json()["pixelSnap"]["moving"], "the other field still resets");
 }
 
+/// The start arrow's switch is in the Control bar. A search of the window finds it there: the button of its row selects
+/// the Width tool, shows the bar and closes the window, which stays open while it holds a change to apply.
+#[test]
+fn a_search_leads_to_the_start_arrow_switch_in_the_control_bar() {
+    use egui::accesskit::Role;
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    for changed in [false, true] {
+        let mut a = app();
+        a.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        a.ui.control_bar = false;
+        open(&mut a, Some("Selection & Anchor Display"));
+        if changed {
+            let other = json!(!a.session.prefs.select_newly_drawn_objects);
+            set_field(&mut a, "selectNewlyDrawnObjects", other).unwrap();
+        }
+        assert!(named(&settled_tree(&mut a), "Show in the Control Bar", Role::Button).is_empty(), "the page has no row for it before a search");
+        set_field(&mut a, "__search", json!("start arrow")).unwrap();
+        let (button, _) = the_control(&mut a, "Show in the Control Bar", Role::Button);
+        act(&mut a, button, egui::accesskit::Action::Click);
+        app_tree(&mut a, vec![]);
+        assert_eq!(a.session.tool_id(), "width", "{}", a.ui.status);
+        assert!(a.ui.control_bar);
+        assert_eq!(is_open(&a), changed, "only a window with changes to apply stays open");
+    }
+}
+
+/// With no document, the Control bar can't show the switch: the search still finds it, and its button is disabled.
+#[test]
+fn the_start_arrow_button_is_disabled_with_no_document() {
+    use egui::accesskit::Role;
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut a = app();
+    open(&mut a, Some("Selection & Anchor Display"));
+    settled_tree(&mut a);
+    set_field(&mut a, "__search", json!("start arrow")).unwrap();
+    let (button, _) = the_control(&mut a, "Show in the Control Bar", Role::Button);
+    let tree = settled_tree(&mut a);
+    assert!(tree.nodes.iter().any(|(id, node)| *id == button && node.is_disabled()));
+}
+
 /// OK in an options dialog with the values it opened with runs nothing; OK with a changed value runs its command once.
 #[test]
 fn an_options_dialog_runs_nothing_when_its_values_are_unchanged() {
