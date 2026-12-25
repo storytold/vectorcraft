@@ -98,7 +98,9 @@ fn the_shared_points_pointers_follow_what_is_under_them() {
     let (corner, edge) = (path.subpaths[0].anchors[0].p, craft_geom::ParamCurve::eval(&path.subpaths[0].segment(0), 0.5));
     let mut t = DirectSelectionTool::shared_points();
     assert_eq!(t.cursor(&c, corner, Mods::default()), Cursor::SharedPointsAnchor);
+    let before = shared::SEARCHES.get();
     assert_eq!(t.cursor(&c, edge, Mods::default()), Cursor::SharedPointsSegment);
+    assert_eq!(shared::SEARCHES.get(), before, "a pointer over a curve searches for no shared segments");
     assert_eq!(t.cursor(&c, Point::new(-500.0, -500.0), Mods::default()), Cursor::SharedPoints);
     let mut sel = Selection::default();
     sel.add(arch);

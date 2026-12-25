@@ -1331,7 +1331,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Library Items",
             [],
             None,
-            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library (one kept in the same file is an error)} move items to another library: they are added there as library.copyItems adds them, then, once its file is known to be flushed, removed from the library they were in and from its groups; a document open to edit one of them keeps saving to it; all are moved or, on an error, none (both libraries keep them when the file of the first is left damaged or the file of `to` can't be written again); not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
+            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library (one kept in the same file is an error)} move items to another library: they are added there as library.copyItems adds them, then, once its file is known to be flushed, removed from the library they were in and from its groups; a document open to edit one of them keeps saving to it, or has no file from then on when another document is open to edit an item `to` had already in its place; all are moved or, on an error, none (both libraries keep them when the file of the first is left damaged or the file of `to` can't be written again); not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
             always,
             move_items
         ),
@@ -1984,8 +1984,8 @@ fn open_to_edit(s: &Session, item: &EditedItem) -> bool {
 }
 
 /// Documents open to edit item `item` of library `library` (`None`: any of its items), which was
-/// deleted, or changed by another program, are documents without a file from now on. They hold the
-/// only copy of their art or text, so they count as not saved.
+/// deleted, joined to one another document is open for, or changed by another program, are documents
+/// without a file from now on. No item is saved from them any more, so they count as not saved.
 fn end_edits(s: &mut Session, library: &str, item: Option<&ItemRef>) {
     for (uid, link) in &mut s.libraries.edits {
         if link.take_if(|at| at.library == library && item.is_none_or(|r| at.item == *r)).is_some()
@@ -2546,8 +2546,14 @@ fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Valu
         }
         // `got` has the items in the order they were picked.
         for (item, now) in picked.into_iter().zip(&got).filter(|(r, _)| matches!(r.kind, ItemKind::Graphic | ItemKind::Text)) {
-            let was = EditedItem { library: from.clone(), item };
-            s.libraries.follow_item(&was, EditedItem { library: to.clone(), item: now.r.clone() }, now.existing);
+            let there = EditedItem { library: to.clone(), item: now.r.clone() };
+            // One document edits an item. Where one is open for the item `to` had already, that of the
+            // moved item is a document without a file from now on.
+            if now.existing && open_to_edit(s, &there) {
+                end_edits(s, &from, Some(&item));
+            } else {
+                s.libraries.follow_item(&EditedItem { library: from.clone(), item }, there, now.existing);
+            }
         }
     }
     let items: Vec<Value> = got.iter().map(|x| json!({ "kind": x.r.kind, "item": x.r.item, "name": x.name, "existing": x.existing })).collect();

@@ -2126,7 +2126,10 @@ impl DirectSelectionTool {
         let curve =
             Some(&h).filter(|h| matches!(h.kind, HitKind::Stroke | HitKind::Outline)).and_then(|h| segment_at(cx, h.leaf, p)).filter(|s| s.curved)?;
         // On a straight edge of another shape, the two move instead of bending.
-        let with = self.segments_with(cx, h.leaf, (curve.si, curve.seg));
+        // The document is searched for it only where the answer can matter.
+        let segment = (curve.si, curve.seg);
+        let search = whole || self.shared && shared::nearly_straight(cx, h.leaf, segment);
+        let with = if search { self.segments_with(cx, h.leaf, segment) } else { vec![] };
         if with.iter().any(|s| s.straight) {
             return None;
         }

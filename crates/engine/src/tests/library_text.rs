@@ -568,6 +568,11 @@ fn imported_text_items_are_made_consistent() {
 fn opened(s: &mut Session, item: &str) -> NodeId {
     let r = run(s, "library.editText", json!({"item": item}));
     assert_eq!((&r["item"], &r["title"], &r["warnings"]), (&json!(item), &json!(item), &json!([])), "{r}");
+    type_object(s)
+}
+
+/// The one type object of the front document, opened for editing.
+fn type_object(s: &Session) -> NodeId {
     let mut found = vec![];
     s.doc().unwrap().doc.walk(|n| {
         if matches!(n.kind, NodeKind::Text(_)) {
@@ -844,7 +849,7 @@ fn an_edited_text_item_is_saved_in_the_library_it_moved_to() {
     let other = text(&mut s, "Other sale");
     run(&mut s, "library.add", json!({"library": to, "kind": "text", "ids": [other.0], "name": "Sale now"}));
     run(&mut s, "library.editText", json!({"library": from, "item": "Sale now"}));
-    let id = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
+    let id = type_object(&s);
     let moved = run(&mut s, "library.moveItems", json!({"library": from, "items": [{"kind": "text", "item": "Sale now"}], "to": to}));
     assert_eq!(moved["items"][0]["item"], "Sale now 2");
     assert!(!s.doc().unwrap().is_dirty(), "the library still holds the text");
@@ -857,6 +862,35 @@ fn an_edited_text_item_is_saved_in_the_library_it_moved_to() {
         assert_eq!(obj(&s, placed).plain_text(), want);
     }
     assert_eq!(run(&mut s, "library.editText", json!({"library": to, "item": "Sale now 2"}))["index"], 1, "still the open document");
+}
+
+/// A moved text item that the other library has already joins the one there. A document open for that
+/// one stays the only one that saves to it.
+#[test]
+fn a_text_item_moved_onto_one_open_elsewhere_leaves_its_document_without_a_file() {
+    let (mut s, _) = sale();
+    let from = s.libraries.current().unwrap().to_string();
+    let to = run(&mut s, "library.create", json!({"name": "Other"}))["id"].as_str().unwrap().to_string();
+    let items = json!([{"kind": "text", "item": "Sale now"}]);
+    run(&mut s, "library.copyItems", json!({"library": from, "items": items, "to": to}));
+    let open = |s: &mut Session, library: &str| -> (u64, NodeId) {
+        run(s, "library.editText", json!({"library": library, "item": "Sale now"}));
+        (s.doc().unwrap().uid, type_object(s))
+    };
+    let (there, id) = open(&mut s, &to);
+    let (moved, _) = open(&mut s, &from);
+    let r = run(&mut s, "library.moveItems", json!({"library": from, "items": items, "to": to}));
+    assert_eq!(r["items"][0]["existing"], true);
+    let doc = |s: &Session, uid: u64| s.docs.iter().position(|d| d.uid == uid).unwrap();
+    let st = &s.docs[doc(&s, moved)];
+    assert!(st.is_dirty(), "no item is saved from it");
+    assert!(s.libraries.edited_in(st).is_none(), "it saves to no item");
+    let at = doc(&s, there);
+    s.set_active(at);
+    assert!(!s.doc().unwrap().is_dirty());
+    retype(&mut s, id, 0, 4, "Deals");
+    let r = run(&mut s, "document.save", json!({}));
+    assert_eq!((r["library"].as_str(), &r["item"]), (Some(to.as_str()), &json!("Sale now")));
 }
 
 /// A failed `command.batch` that closed a text item's document and opened another item's puts the
