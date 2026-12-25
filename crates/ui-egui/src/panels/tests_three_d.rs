@@ -1022,6 +1022,36 @@ fn the_delete_key_deletes_the_selected_graphic() {
     assert!(!panel.enabled("Delete Graphic"));
 }
 
+/// Commands can delete the selected graphic and store other art under its name before the panel is
+/// drawn again, as while it is closed. That art starts unselected.
+#[test]
+fn a_graphic_replaced_between_two_frames_starts_unselected() {
+    let mut app = app();
+    app.run("threeD.addGraphic", json!({"name": "Logo"})).unwrap();
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 2400.0));
+    panel.frame();
+    panel.click("Logo");
+    assert!(panel.enabled("Delete Graphic"));
+    // An edit that leaves the graphic alone keeps it selected.
+    panel.app().run("threeD.addGraphic", json!({"name": "Badge"})).unwrap();
+    panel.frame();
+    assert!(panel.enabled("Delete Graphic"), "Logo is still selected");
+    panel.app().run("symbol.delete", json!({"name": "Logo"})).unwrap();
+    panel.app().run("threeD.addGraphic", json!({"name": "Logo"})).unwrap();
+    panel.frame();
+    assert_eq!(symbols(&panel.app()), ["Badge", "Logo"]);
+    assert!(!panel.enabled("Delete Graphic"), "the new Logo is not the graphic that was selected");
+    // Undo takes a graphic away as well.
+    panel.click("Logo");
+    assert!(panel.enabled("Delete Graphic"));
+    panel.app().run("edit.undo", json!({})).unwrap();
+    panel.app().run("threeD.addGraphic", json!({"name": "Logo"})).unwrap();
+    panel.frame();
+    assert_eq!(symbols(&panel.app()), ["Badge", "Logo"]);
+    assert!(!panel.enabled("Delete Graphic"), "the Logo added after Undo is not the graphic that was selected");
+}
+
 #[test]
 fn a_right_click_deletes_a_graphic_without_mapping_it() {
     let (mut app, _) = materials_app();
