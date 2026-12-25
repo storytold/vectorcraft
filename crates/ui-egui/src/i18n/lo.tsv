@@ -932,7 +932,7 @@
 	Built-in presets don't change: New… starts an editable copy.	ຄ່າຕັ້ງໄວ້ທີ່ຕິດມາກັບລະບົບບໍ່ສາມາດປ່ຽນແປງໄດ້: ສ້າງໃໝ່… ຈະເລີ່ມສຳເນົາທີ່ທ່ານສາມາດແກ້ໄຂໄດ້.
 	Butt Cap	ປາຍຕັດຮາບ
 	Byte Order:	ລຳດັບໄບຕ໌:
-	CMYK colours print with their own values; off, they go through the colour settings too.	ສີ CMYK ຈະພິມດ້ວຍຄ່າຂອງມັນເອງ; ຫາກປິດ, ສີຈະຜ່ານການຕັ້ງຄ່າສີເຊັ່ນກັນ.
+	CMYK colors print with their own values; off, they go through the color settings too.	ສີ CMYK ຈະພິມດ້ວຍຄ່າຂອງມັນເອງ; ຫາກປິດ, ສີຈະຜ່ານການຕັ້ງຄ່າສີເຊັ່ນກັນ.
 	Can't print these settings: see the Summary	ບໍ່ສາມາດພິມດ້ວຍການຕັ້ງຄ່ານີ້: ກະລຸນາເບິ່ງບົດສະຫຼຸບ
 	Cancel	ຍົກເລີກ
 	Cancel Key Object	ຍົກເລີກວັດຖຸຫຼັກ
@@ -1076,7 +1076,7 @@
 	Compatible Gradient and Gradient Mesh Printing	ການພິມໄລ່ລະດັບສີ ແລະ ຕາໜ່າງໄລ່ລະດັບສີທີ່ເຂົ້າກັນໄດ້
 	Complement	ສີກົງກັນຂ້າມ
 	Complexity:	ຄວາມຊັບຊ້ອນ:
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	ສີປະສົມຈະຖືກແປງໄປເປັນໂປຣໄຟລ໌ນີ້; ສ່ວນການແຍກສີຈະແຍກດ້ວຍໂປຣໄຟລ໌ນີ້ເມື່ອເປັນໂປຣໄຟລ໌ CMYK.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	ສີປະສົມຈະຖືກແປງໄປເປັນໂປຣໄຟລ໌ນີ້; ສ່ວນການແຍກສີຈະແຍກດ້ວຍໂປຣໄຟລ໌ນີ້ເມື່ອເປັນໂປຣໄຟລ໌ CMYK.
 	Compress (RLE)	ບີບອັດ (RLE)
 	Compress text and line art	ບີບອັດຂໍ້ຄວາມ ແລະ ຮູບລາຍເສັ້ນ
 	Compression:	ການບີບອັດ:
@@ -1543,7 +1543,7 @@
 	Horizontal Plane	ລະນາບແນວນອນ
 	Horizontal Scale %	ອັດຕາສ່ວນລວງນອນ %
 	Horizontal:	ລວງນອນ:
-	How colours outside the press's gamut are separated.	ວິທີແຍກສີທີ່ຢູ່ນອກຂອບເຂດສີຂອງເຄື່ອງພິມ.
+	How colors outside the press's gamut are separated.	ວິທີແຍກສີທີ່ຢູ່ນອກຂອບເຂດສີຂອງເຄື່ອງພິມ.
 	Hue	ໂທນສີ (Hue)
 	Hyphenate	ໃສ່ຂີດຕໍ່
 	Hyphenation	ການໃສ່ຂີດຕໍ່
