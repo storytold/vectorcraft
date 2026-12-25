@@ -2478,11 +2478,14 @@ struct Painted {
     /// pattern, a stroke with more to it than [`Mark::Stroke`] says, or art with an effect or an
     /// opacity mask that isn't on its outline.
     color: Option<[f32; 3]>,
-    /// With that of the object and the groups around it inside the whole ([`Around`]).
+    /// With that of the object and the groups around it that draw nothing else ([`Outlines::end`]).
     opacity: f32,
-    /// The blend modes other than Normal of the groups around it, the object and the item.
-    blends: Vec<BlendMode>,
+    /// Its own, or that of such an object or group.
+    blend: BlendMode,
     mark: Mark,
+    /// The innermost object or group around it that draws its contents as one: a [`Fence`], by its
+    /// place in [`Outlines::fences`].
+    fence: Option<usize>,
 }
 
 /// Where a [`Painted`] paints.
@@ -2503,7 +2506,7 @@ enum Mark {
 impl Painted {
     /// Do `self` and `other`, on the same outline, look the same: each color channel within 1/50,
     /// the opacity within 1/100 and the measures of a stroke within 1/100 of a point or of
-    /// themselves?
+    /// themselves? What is around them is left out ([`same_fences`]).
     fn alike(&self, other: &Self) -> bool {
         let close = |a: f64, b: f64| (a - b).abs() <= 0.01 * a.abs().max(b.abs()).max(1.0);
         let marks = match (&self.mark, &other.mark) {
@@ -2518,39 +2521,81 @@ impl Painted {
             _ => false,
         };
         let (Some(a), Some(b)) = (self.color, other.color) else { return false };
-        marks && a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 0.02) && (self.opacity - other.opacity).abs() <= 0.01 && self.blends == other.blends
+        marks && a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 0.02) && (self.opacity - other.opacity).abs() <= 0.01 && self.blend == other.blend
     }
 
     /// Does painting it once more on the same outline draw nothing new?
     fn covers(&self) -> bool {
-        self.opacity >= 1.0 && self.blends.is_empty()
+        self.opacity >= 1.0 && self.blend == BlendMode::Normal
     }
 }
 
-/// What the groups around an object do to its paint, the whole group's own transparency left out: an
-/// object's is written on its look too.
-#[derive(Clone)]
-struct Around {
+/// An object or group that draws what is in it as one before it goes on what is below it, so that
+/// it looks unlike the same art without it ([`Outlines::end`]).
+struct Fence {
     opacity: f32,
-    /// Their blend modes other than Normal.
-    blends: Vec<BlendMode>,
+    blend: BlendMode,
+    /// Is it isolated, with art in it that blends with what is below that art?
+    isolate: bool,
+    /// Does the art in it knock out what is below that art in it, where that changes anything?
+    knocks: bool,
+    /// Does its opacity scale what it knocks out of the knockout group around it?
+    shape: bool,
+    /// The next one around it.
+    around: Option<usize>,
+}
+
+impl Fence {
+    /// Do `self` and `other` draw the same contents the same, the opacity within 1/100?
+    fn alike(&self, other: &Self) -> bool {
+        (self.opacity - other.opacity).abs() <= 0.01
+            && (self.blend, self.isolate, self.knocks, self.shape) == (other.blend, other.isolate, other.knocks, other.shape)
+    }
+}
+
+/// A fill or stroke, or a [`Fence`] with what is in it: one step of what an object draws.
+#[derive(Clone, Copy)]
+struct Element {
+    at: At,
+    /// Does it blend with what is below it in a mode other than Normal?
+    blends: bool,
+    /// Does it cover what is below it ([`Painted::covers`])?
+    solid: bool,
+}
+
+/// Where in [`Outlines`] an [`Element`] is.
+#[derive(Clone, Copy)]
+enum At {
+    /// The outline, and the fill or stroke on it.
+    Paint(usize, usize),
+    Fence(usize),
+}
+
+/// What the groups around an object mean for its paint. The whole group's opacity, blend mode and
+/// isolation are left out: an object's are written on its look too.
+#[derive(Clone, Copy)]
+struct Around {
     /// Has none of them an opacity mask or an effect that doesn't only reshape outlines?
     plain: bool,
+    /// Do objects knock out what is below them in the innermost one?
+    knocks: bool,
 }
 
 impl Around {
-    const NOTHING: Self = Self { opacity: 1.0, blends: vec![], plain: true };
+    /// Inside a whole group with Knockout Group set to `knockout`. Where that is `Neutral`, it is left
+    /// to what is around the group, which isn't read yet: that counts as no knockout.
+    fn whole(knockout: Knockout) -> Self {
+        Self { plain: true, knocks: knockout.resolve(false) }
+    }
 
     /// `self` and `n` in it, around what is in `n`.
-    fn and(&self, n: &Node) -> Self {
-        let mut blends = self.blends.clone();
-        blends.extend((n.blend != BlendMode::Normal).then_some(n.blend));
+    fn and(self, n: &Node) -> Self {
         let plain = self.plain && n.extras().mask.is_none() && n.appearance.effects.iter().all(|e| !e.visible || reshapes(e));
-        Self { opacity: self.opacity * n.opacity, blends, plain }
+        Self { plain, knocks: n.knockout.resolve(self.knocks) }
     }
 
     /// What `a` paints in it on an outline filled by `rule`, bottom first.
-    fn paints(&self, a: &Appearance, rule: FillRule) -> Vec<Painted> {
+    fn paints(self, a: &Appearance, rule: FillRule) -> Vec<Painted> {
         let shown = a.items.iter().filter(|i| i.visible() && !i.paint().is_none());
         let painted = shown.map(|item| {
             let (mark, plain) = match item {
@@ -2572,24 +2617,136 @@ impl Around {
                 Paint::Solid { color, .. } if plain && self.plain && item.effects().is_empty() => Some(color.to_rgb()),
                 _ => None,
             };
-            let blends = self.blends.iter().copied().chain((item.blend() != BlendMode::Normal).then_some(item.blend())).collect();
-            Painted { color, opacity: self.opacity * item.opacity(), blends, mark }
+            Painted { color, opacity: item.opacity(), blend: item.blend(), mark, fence: None }
         });
         painted.collect()
     }
 }
 
-/// Outlines, bottom first, each with what paints it.
-type Outlines = Vec<(PathData, Vec<Painted>)>;
+/// The outlines an object draws, bottom first, each with what paints it, and how the objects and
+/// groups they are in draw them together.
+#[derive(Default)]
+struct Outlines {
+    paths: Vec<(PathData, Vec<Painted>)>,
+    fences: Vec<Fence>,
+    /// What isn't in a fence yet, bottom first.
+    open: Vec<Element>,
+}
+
+impl Outlines {
+    /// The outline of a path or compound path, above the others. Lone anchors draw nothing.
+    fn push(&mut self, path: PathData, by: Vec<Painted>) {
+        let n = self.paths.len();
+        let element = |(i, p): (usize, &Painted)| Element { at: At::Paint(n, i), blends: p.blend != BlendMode::Normal, solid: p.covers() };
+        if path.subpaths.iter().any(|s| s.segment_count() > 0) {
+            self.open.extend(by.iter().enumerate().map(element));
+        }
+        self.paths.push((path, by));
+    }
+
+    /// Everything that `n`, in `around`, draws has been added, after the first `from` of
+    /// [`Self::open`]. Where `n` draws its contents like the same art without `n`, no fence is added:
+    /// its opacity and blend mode go to the only thing in it, or it has neither. Otherwise `n` is a
+    /// [`Fence`]. It is one too where they are the same only as nothing in it overlaps.
+    fn end(&mut self, n: &Node, from: usize, around: Around) {
+        let inside = self.open.get(from..).unwrap_or_default();
+        let Some(&first) = inside.first() else { return };
+        if n.passes_knockout_through() {
+            return;
+        }
+        let one = inside.len() == 1;
+        let (blends, solid) = (inside.iter().any(|e| e.blends), inside.iter().all(|e| e.solid));
+        let normal = n.blend == BlendMode::Normal;
+        let isolate = n.isolate && blends;
+        // A path's fills and strokes don't knock each other out. Neither one thing alone nor art that
+        // covers what is below it looks different for it.
+        let knocks = n.knocks_out(around.knocks) && !one && !solid;
+        let shape = n.knockout_shape && n.opacity < 1.0 && around.knocks;
+        // Among objects that knock each other out, the things in `n` do so together, and one alone
+        // that isn't opaque knocks out less in `n`: there only the opacity of the object itself is
+        // left out of what it knocks out.
+        let apart = around.knocks && !solid;
+        let alike = !apart && if one { !blends || (normal && !isolate) } else { normal && n.opacity >= 1.0 && !isolate && !knocks };
+        if !alike || shape {
+            let fence = Some(self.fences.len());
+            for e in self.open.drain(from..) {
+                match e.at {
+                    At::Paint(path, i) => {
+                        if let Some(p) = self.paths.get_mut(path).and_then(|(_, by)| by.get_mut(i)) {
+                            p.fence = fence;
+                        }
+                    }
+                    At::Fence(f) => {
+                        if let Some(f) = self.fences.get_mut(f) {
+                            f.around = fence;
+                        }
+                    }
+                }
+            }
+            self.open.push(Element { at: At::Fence(self.fences.len()), blends: !normal || (blends && !isolate), solid: false });
+            self.fences.push(Fence { opacity: n.opacity, blend: n.blend, isolate, knocks, shape, around: None });
+        } else if one {
+            let (opacity, blend) = match first.at {
+                At::Paint(path, i) => {
+                    let Some(p) = self.paths.get_mut(path).and_then(|(_, by)| by.get_mut(i)) else { return };
+                    (&mut p.opacity, &mut p.blend)
+                }
+                At::Fence(f) => {
+                    let Some(f) = self.fences.get_mut(f) else { return };
+                    (&mut f.opacity, &mut f.blend)
+                }
+            };
+            *opacity *= n.opacity;
+            if !normal {
+                *blend = n.blend;
+            }
+            if let Some(e) = self.open.last_mut() {
+                e.blends |= !normal;
+                e.solid &= normal && n.opacity >= 1.0;
+            }
+        }
+    }
+}
+
+/// Are fences `a` of `ours` and `b` of `theirs`, with all those around them, alike one by one
+/// ([`Fence::alike`])? `pairs` holds which of `theirs` each of `ours` stands for, and the other way
+/// round, from the calls before: each stands for one.
+fn same_fences(
+    (mut a, ours): (Option<usize>, &[Fence]),
+    (mut b, theirs): (Option<usize>, &[Fence]),
+    pairs: &mut (Vec<Option<usize>>, Vec<Option<usize>>),
+) -> bool {
+    loop {
+        let (x, y) = match (a, b) {
+            (None, None) => return true,
+            (Some(x), Some(y)) => (x, y),
+            _ => return false,
+        };
+        let (Some(o), Some(t)) = (ours.get(x), theirs.get(y)) else { return false };
+        let (Some(for_o), Some(for_t)) = (pairs.0.get_mut(x), pairs.1.get_mut(y)) else { return false };
+        match (*for_o, *for_t) {
+            (None, None) if o.alike(t) => (*for_o, *for_t) = (Some(y), Some(x)),
+            // Those around them were paired with them.
+            (Some(paired), _) => return paired == y,
+            _ => return false,
+        }
+        (a, b) = (o.around, t.around);
+    }
+}
 
 /// Do `ours` and `theirs`, each fill and stroke bottom first with the index of its outline, draw the
-/// same one after another? `same` holds, for each outline of `theirs`, those of `ours` that it
-/// matches, in order. A fill or stroke that draws the one before it once more counts with that one
-/// where it draws nothing new ([`Painted::covers`]).
-fn paints_alike(ours: &[(usize, &Painted)], theirs: &[(usize, &Painted)], same: &[Vec<usize>]) -> bool {
-    let alike = |i: usize, j: usize| {
+/// same one after another, in fences alike (`ours_in` and `theirs_in`)? `same` holds, for each outline
+/// of `theirs`, those of `ours` that it matches, in order. A fill or stroke that draws the one before
+/// it once more counts with that one where it draws nothing new ([`Painted::covers`]).
+fn paints_alike(
+    (ours, ours_in): (&[(usize, &Painted)], &[Fence]),
+    (theirs, theirs_in): (&[(usize, &Painted)], &[Fence]),
+    same: &[Vec<usize>],
+) -> bool {
+    let mut pairs = (vec![None; ours_in.len()], vec![None; theirs_in.len()]);
+    let mut alike = |i: usize, j: usize| {
         let (Some((o, a)), Some((t, b))) = (ours.get(i), theirs.get(j)) else { return false };
-        a.alike(b) && same.get(*t).is_some_and(|on| on.binary_search(o).is_ok())
+        a.alike(b) && same.get(*t).is_some_and(|on| on.binary_search(o).is_ok()) && same_fences((a.fence, ours_in), (b.fence, theirs_in), &mut pairs)
     };
     let (mut i, mut j) = (0, 0);
     while alike(i, j) {
@@ -2615,7 +2772,7 @@ fn with_drawn(n: &Node, drawn: &mut HashMap<NodeId, Node>, depth: usize) -> Node
     for c in n.children_mut().into_iter().flatten().filter(|c| drawn_reshaped(c)) {
         if let Some(mut art) = drawn.remove(&c.id) {
             // The art was worked out before the object's transparency was read.
-            (art.opacity, art.blend) = (c.opacity, c.blend);
+            (art.opacity, art.blend, art.isolate, art.knockout, art.knockout_shape) = (c.opacity, c.blend, c.isolate, c.knockout, c.knockout_shape);
             *c = Arc::new(art);
         } else if matches!(c.kind, NodeKind::Group { .. }) {
             *c = Arc::new(with_drawn(c, drawn, depth + 1));
@@ -2627,22 +2784,27 @@ fn with_drawn(n: &Node, drawn: &mut HashMap<NodeId, Node>, depth: usize) -> Node
 /// The outlines `object` draws with `appearance`'s effects, each with what paints it, which its
 /// drawn look must show: a path's or compound path's own, or those of a
 /// group's shown members, reshaped with the whole group. With them, that art as an object without
-/// effects. Members in `drawn` are taken from it as they draw. `None` for any other object.
-fn live_outlines(object: &Node, appearance: &Appearance, drawn: &mut HashMap<NodeId, Node>) -> Option<(Outlines, Node)> {
-    fn members(n: &Node, around: &Around, out: &mut Outlines, depth: usize) -> bool {
+/// effects. Members in `drawn` are taken from it as they draw. `whole` is the Knockout Group that a
+/// group's look has for it. `None` for any other object.
+fn live_outlines(object: &Node, appearance: &Appearance, whole: Knockout, drawn: &mut HashMap<NodeId, Node>) -> Option<(Outlines, Node)> {
+    fn members(n: &Node, around: Around, out: &mut Outlines, depth: usize) -> bool {
         if !n.visible || n.is_guide() {
             return true;
         }
-        let around = around.and(n);
+        let (inside, from) = (around.and(n), out.open.len());
         if let Some(path) = leaf_outline(n) {
-            out.push((path, around.paints(&n.appearance, path_rule(n))));
-            return true;
+            out.push(path, inside.paints(&n.appearance, path_rule(n)));
+        } else if !matches!(n.kind, NodeKind::Group { clip: false, .. })
+            || depth >= MAX_DEPTH
+            || !n.children().into_iter().flatten().all(|c| members(c, inside, out, depth + 1))
+        {
+            return false;
         }
-        matches!(n.kind, NodeKind::Group { clip: false, .. })
-            && depth < MAX_DEPTH
-            && n.children().into_iter().flatten().all(|c| members(c, &around, out, depth + 1))
+        out.end(n, from, around);
+        true
     }
     let plain = Appearance { effects: vec![], ..appearance.clone() };
+    let (around, mut out) = (Around::whole(whole), Outlines::default());
     if let Some(path) = leaf_outline(object) {
         // Its effects work from its own bounds.
         let bounds = path.bounds().unwrap_or_default();
@@ -2650,22 +2812,24 @@ fn live_outlines(object: &Node, appearance: &Appearance, drawn: &mut HashMap<Nod
         let kind = NodeKind::Path { path: path.clone(), rule: path_rule(object), live: None, clipping: false, guide: object.is_guide() };
         let mut art = Node::new(object.id, kind);
         art.appearance = plain.into();
-        return Some((vec![(path, Around::NOTHING.paints(appearance, path_rule(object)))], art));
+        out.push(path, around.paints(appearance, path_rule(object)));
+        return Some((out, art));
     }
     let mut live = with_drawn(object, drawn, 0);
     live.appearance = appearance.clone().into();
     let mut art = vectorcraft_effects::evaluate_container(None, &live)?;
     art.appearance = plain.into();
-    let mut out = vec![];
-    art.children().into_iter().flatten().all(|c| members(c, &Around::NOTHING, &mut out, 1)).then_some((out, art))
+    art.children().into_iter().flatten().all(|c| members(c, around, &mut out, 1)).then_some((out, art))
 }
 
 /// Does path, compound path or group `object` with `appearance`'s effects draw every outline of its
 /// drawn look `look`, as `look` draws its own (each within [`OUTLINE_TOLERANCE`] of the other), and
 /// does `look` show and paint every outline that `object` paints, and no others (a hidden `object`'s
 /// look is hidden with it, and need only paint them)? A group's look also has to paint them alike and
-/// in the same order ([`paints_alike`]): its members have paint of their own, where a path's comes
-/// from its style. `false` for anything else: a look holding
+/// in the same order, in objects and groups that draw them together alike ([`paints_alike`]): its
+/// members have paint of their own, where a path's comes from its style. An outline that both fill by
+/// the Non-Zero rule has to run the same way everywhere in both, or everywhere the other way: a loop
+/// run the other way alone can make a hole or fill one. `false` for anything else: a look holding
 /// other than paths or a path with a reshaping effect of its own, outlines too detailed to compare,
 /// and paths that one has in a compound path and the other as separate ones (a compound path's fill
 /// has holes where its paths overlap, by its fill rule, and separate paths cover each other). The
@@ -2673,10 +2837,14 @@ fn live_outlines(object: &Node, appearance: &Appearance, drawn: &mut HashMap<Nod
 /// taken from what `checks` has left before it is done, and `false` once that runs out. `checks`
 /// keeps what an accepted object draws, for a group around it.
 fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node, checks: &mut OutlineChecks) -> bool {
+    /// A line of a flattened outline, and the direction the outline runs there ([`directed`]).
+    type Directed = (kurbo::Line, kurbo::Vec2);
     /// An outline of the object, flattened.
     struct Live {
-        lines: Vec<kurbo::Line>,
+        lines: Vec<Directed>,
         bounds: kurbo::Rect,
+        /// Does a fill by the Non-Zero rule paint it?
+        wound: bool,
         /// Must the look show it, as the object paints it, and does it?
         needed: bool,
         shown: bool,
@@ -2685,8 +2853,9 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node, check
     /// group around it is hidden (`around` is `None`). Each object's segments (an object without any
     /// counts as one) are taken from `left` before they are copied: `false` once that runs out, and
     /// where an object draws its paths reshaped by effects of its own.
-    fn leaves(n: &Node, visible: bool, around: Option<&Around>, out: &mut Outlines, left: &mut usize, depth: usize) -> bool {
-        let around = around.filter(|_| n.visible || !visible).map(|a| if depth == 0 { a.clone() } else { a.and(n) });
+    fn leaves(n: &Node, visible: bool, around: Option<Around>, out: &mut Outlines, left: &mut usize, depth: usize) -> bool {
+        let inside = around.filter(|_| n.visible || !visible).map(|a| if depth == 0 { a } else { a.and(n) });
+        let from = out.open.len();
         let members: usize = match &n.kind {
             NodeKind::Compound { children, .. } => children.iter().map(|c| path_size(c).0.max(1)).sum(),
             _ => path_size(n).0,
@@ -2700,12 +2869,22 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node, check
             return false;
         }
         if let Some(path) = leaf_outline(n) {
-            out.push((path, around.map_or(vec![], |a| a.paints(&n.appearance, path_rule(n)))));
-            return true;
+            out.push(path, inside.map_or(vec![], |a| a.paints(&n.appearance, path_rule(n))));
+        } else if !matches!(n.kind, NodeKind::Group { clip: false, .. })
+            || depth >= MAX_DEPTH
+            || !n.children().into_iter().flatten().all(|c| leaves(c, visible, inside, out, left, depth + 1))
+        {
+            return false;
         }
-        matches!(n.kind, NodeKind::Group { clip: false, .. })
-            && depth < MAX_DEPTH
-            && n.children().into_iter().flatten().all(|c| leaves(c, visible, around.as_ref(), out, left, depth + 1))
+        // The look's own transparency is the object's.
+        if let Some(around) = around.filter(|_| depth > 0) {
+            out.end(n, from, around);
+        }
+        true
+    }
+    /// Does one of `by` fill by the Non-Zero rule?
+    fn wound(by: &[Painted]) -> bool {
+        by.iter().any(|p| matches!(p.mark, Mark::Fill(FillRule::NonZero)))
     }
     /// The segments of `path`, drawn `scale` times as large, flattened, taken from the `left` that
     /// the object's outlines and its look's share: `None` without any, or with more than are left
@@ -2744,33 +2923,63 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node, check
         *left -= out.len();
         (!out.is_empty()).then_some(out)
     }
+    /// `lines`, each with the direction its outline runs there: its own where it is longer than
+    /// [`OUTLINE_TOLERANCE`], and otherwise that of the shortest run of such lines from one end to
+    /// the other that gets that far. It is zero in a run that doesn't: that can go any way on
+    /// outlines that close.
+    fn directed(lines: Vec<kurbo::Line>) -> Vec<Directed> {
+        let mut out: Vec<Directed> = Vec::with_capacity(lines.len());
+        // Where the run begins: the index of its first line, and that line's start.
+        let mut run: Option<(usize, kurbo::Point)> = None;
+        for l in lines {
+            let own = l.p1 - l.p0;
+            // Another subpath begins, or a line that needs no run.
+            if own.hypot() > OUTLINE_TOLERANCE || out.last().is_some_and(|(before, _)| before.p1 != l.p0) {
+                run = None;
+            }
+            if own.hypot() > OUTLINE_TOLERANCE {
+                out.push((l, own));
+                continue;
+            }
+            let (first, start) = *run.get_or_insert((out.len(), l.p0));
+            out.push((l, kurbo::Vec2::ZERO));
+            let chord = l.p1 - start;
+            if chord.hypot() > OUTLINE_TOLERANCE {
+                out.iter_mut().skip(first).for_each(|(_, way)| *way = chord);
+                run = None;
+            }
+        }
+        out
+    }
     /// Does every point of segments `a` lie close enough to segments `b` ([`OUTLINE_POINT_LIMIT`])?
     /// Each segment is checked at both ends (the last point of an open outline starts no segment)
     /// and at points at most [`OUTLINE_SPACING`] apart between them (two outlines can share their
     /// vertices and join them differently). Each distance worked out from a point to a segment of
     /// `b` (a projection onto it) is taken from `budget`: `false` once that runs out. A point is
     /// tried first against the segment the point before it was close to, as neighbors mostly share
-    /// it.
-    fn near(a: &[kurbo::Line], b: &[kurbo::Line], budget: &mut usize) -> bool {
+    /// it. With `way` 1, a segment of `b` whose direction ([`directed`]) is more than 120° from that
+    /// of one of `a` doesn't count for it, and with -1, one that is so far from the opposite one.
+    fn near(a: &[Directed], b: &[Directed], way: Option<f64>, budget: &mut usize) -> bool {
         use kurbo::{ParamCurve, ParamCurveArclen, ParamCurveNearest};
         let mut at = 0;
-        let mut close = |p: kurbo::Point| {
+        let runs = |u: kurbo::Vec2, v: kurbo::Vec2| way.is_none_or(|way| way * u.dot(v) >= -0.5 * u.hypot() * v.hypot());
+        let mut close = |along: kurbo::Vec2, p: kurbo::Point| {
             for i in (at..b.len()).chain(0..at) {
-                let (Some(left), Some(t)) = (budget.checked_sub(1), b.get(i)) else { return false };
+                let (Some(left), Some((t, runs_along))) = (budget.checked_sub(1), b.get(i)) else { return false };
                 *budget = left;
                 #[cfg(test)]
                 OUTLINE_PAIRS.set(OUTLINE_PAIRS.get() + 1);
-                if t.nearest(p, 1e-6).distance_sq <= OUTLINE_POINT_LIMIT * OUTLINE_POINT_LIMIT {
+                if t.nearest(p, 1e-6).distance_sq <= OUTLINE_POINT_LIMIT * OUTLINE_POINT_LIMIT && runs(along, *runs_along) {
                     at = i;
                     return true;
                 }
             }
             false
         };
-        for s in a {
+        for (s, along) in a {
             let steps = (s.arclen(1e-6) / OUTLINE_SPACING).ceil();
             let steps = if steps.is_finite() && steps >= 1.0 { steps as usize } else { 1 };
-            if !(0..=steps).all(|k| close(s.eval(k as f64 / steps as f64))) {
+            if !(0..=steps).all(|k| close(*along, s.eval(k as f64 / steps as f64))) {
                 return false;
             }
         }
@@ -2785,21 +2994,15 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node, check
     /// the object paints too where the look paints it, and show every one of `ours` that it must,
     /// both drawn `scale` times as large, with the segments and distances taken from `left`? With
     /// `paints`, does it paint them alike too ([`paints_alike`])?
-    fn same_outlines(
-        ours: &[(PathData, Vec<Painted>)],
-        theirs: &[(PathData, Vec<Painted>)],
-        paints: bool,
-        scale: f64,
-        left: &mut OutlineWork,
-    ) -> bool {
+    fn same_outlines(ours: &Outlines, theirs: &Outlines, paints: bool, scale: f64, left: &mut OutlineWork) -> bool {
         let mut live = vec![];
         let mut painted = vec![];
         // Lone anchors draw no outline.
-        for (path, by) in ours.iter().filter(|(p, _)| p.subpaths.iter().any(|s| s.segment_count() > 0)) {
+        for (path, by) in ours.paths.iter().filter(|(p, _)| p.subpaths.iter().any(|s| s.segment_count() > 0)) {
             let Some(lines) = segments(path, scale, &mut left.lines) else { return false };
             let Some(bounds) = bounds(&lines) else { return false };
             painted.extend(by.iter().map(|p| (live.len(), p)));
-            live.push(Live { lines, bounds, needed: !by.is_empty(), shown: false });
+            live.push(Live { lines: directed(lines), bounds, wound: wound(by), needed: !by.is_empty(), shown: false });
         }
         if live.is_empty() {
             return false;
@@ -2811,15 +3014,19 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node, check
         // Each of the look's outlines (a fill and a stroke draw the same one) is one of the object's:
         // one the object paints where the look draws it, so that no art of the look is lost.
         let mut same = vec![];
-        for (t, by) in theirs {
+        for (t, by) in &theirs.paths {
             let draws = !by.is_empty();
             let Some(t) = segments(t, scale, &mut left.lines) else { return false };
             let Some(r) = bounds(&t) else { return false };
+            let t = directed(t);
+            let ways: &[Option<f64>] = if wound(by) { &[Some(1.0), Some(-1.0)] } else { &[None] };
             let (mut drawn, mut on) = (false, vec![]);
             for (i, o) in live.iter_mut().enumerate() {
                 let Some(rest) = left.pairs.checked_sub(1) else { return false };
                 left.pairs = rest;
-                if boxed(r, o.bounds) && near(&t, &o.lines, &mut left.pairs) && near(&o.lines, &t, &mut left.pairs) {
+                let ways: &[Option<f64>] = if o.wound { ways } else { &[None] };
+                let mut near = |way| near(&t, &o.lines, way, &mut left.pairs) && near(&o.lines, &t, way, &mut left.pairs);
+                if boxed(r, o.bounds) && ways.iter().any(|way| near(*way)) {
                     o.shown |= draws;
                     drawn |= o.needed || !draws;
                     on.push(i);
@@ -2833,8 +3040,8 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node, check
         if !live.iter().all(|o| o.shown || !o.needed) {
             return false;
         }
-        let shown: Vec<_> = theirs.iter().enumerate().flat_map(|(t, (_, by))| by.iter().map(move |p| (t, p))).collect();
-        !paints || paints_alike(&painted, &shown, &same)
+        let shown: Vec<_> = theirs.paths.iter().enumerate().flat_map(|(t, (_, by))| by.iter().map(move |p| (t, p))).collect();
+        !paints || paints_alike((&painted, &ours.fences), (&shown, &theirs.fences), &same)
     }
     /// Counts an object before its effects run.
     struct Count<'a> {
@@ -2894,10 +3101,10 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node, check
     }
     let (taken, lost) = (most - count.left, count.lost);
     work.lines -= taken;
-    let mut theirs = vec![];
+    let mut theirs = Outlines::default();
     let most = MAX_OUTLINE_LINES.min(work.lines);
     let mut left = most;
-    let read = leaves(look, object.visible, Some(&Around::NOTHING), &mut theirs, &mut left, 0);
+    let read = leaves(look, object.visible, Some(Around::whole(look.knockout)), &mut theirs, &mut left, 0);
     work.lines -= most - left;
     if !read {
         return false;
@@ -2906,7 +3113,7 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node, check
         let Some(rest) = work.lines.checked_sub(MAX_OUTLINE_LINES) else { return false };
         work.lines = rest;
     }
-    let Some((ours, art)) = live_outlines(object, appearance, &mut checks.drawn) else { return false };
+    let Some((ours, art)) = live_outlines(object, appearance, look.knockout, &mut checks.drawn) else { return false };
     let work = &mut checks.left;
     let mut made = Count { drawn: &HashMap::new(), left: usize::MAX, seen: 0, lost: 0 };
     if made.take(&art, &[], Makes::NONE, true, 0) {
@@ -3556,9 +3763,9 @@ mod tests {
     /// What `object` with `effects` draws, as its drawn look.
     fn look_of(object: &Node, effects: &[Effect]) -> Node {
         let appearance = Appearance { effects: effects.to_vec(), ..(*object.appearance).clone() };
-        let (outlines, _) = live_outlines(object, &appearance, &mut HashMap::new()).expect("it draws outlines");
+        let (outlines, _) = live_outlines(object, &appearance, Knockout::Neutral, &mut HashMap::new()).expect("it draws outlines");
         let black = || Appearance::basic(Paint::solid(vectorcraft_doc::color::Color::BLACK), Paint::None, 0.0);
-        let drawn = (100..).zip(outlines).map(|(id, (path, _))| Arc::new(Node::path(NodeId(id), path, black()))).collect();
+        let drawn = (100..).zip(outlines.paths).map(|(id, (path, _))| Arc::new(Node::path(NodeId(id), path, black()))).collect();
         Node::group(NodeId(99), drawn)
     }
 
@@ -3713,8 +3920,8 @@ mod tests {
         let object = Node::group(NodeId(1), vec![Arc::new(square(2, 0.0, both(2.0))), Arc::new(square(3, 10.0, filled(blue())))]);
         let effects = vec![zig_zag(1)];
         let appearance = Appearance { effects, ..Appearance::default() };
-        let (outlines, _) = live_outlines(&object, &appearance, &mut HashMap::new()).unwrap();
-        let [(first, _), (second, _)] = outlines.as_slice() else { panic!("two members") };
+        let (outlines, _) = live_outlines(&object, &appearance, Knockout::Neutral, &mut HashMap::new()).unwrap();
+        let [(first, _), (second, _)] = outlines.paths.as_slice() else { panic!("two members") };
         // Whether the group is live over a look of those outlines painted so, bottom first.
         let live = |object: &Node, look: Vec<(&PathData, Appearance, f32)>| {
             let drawn = (100..).zip(look).map(|(id, (path, a, opacity))| {
@@ -3750,6 +3957,170 @@ mod tests {
         let kept = with_drawn(&half, &mut checks.drawn, 0);
         assert!(kept.children().unwrap().iter().all(|c| c.opacity == 0.5));
         assert!(live(&half, vec![(first, both(2.0), 0.5), (second, filled(blue()), 0.5)]), "half the opacity in both");
+    }
+
+    /// A group's look has to draw a nested group's members together as that group does: its opacity
+    /// and blend mode go on them as one, isolation keeps their blending in it, and Knockout Group
+    /// leaves only the topmost where they overlap. A group around one member, or one whose setting
+    /// changes nothing, is that member or the members without it.
+    #[test]
+    fn a_groups_look_composites_its_members_alike() {
+        // GUARDS: a nested group's opacity was compared on each of its members, and its isolation and
+        // knockout weren't, so a group came in live whose overlaps don't look like its drawn look's.
+        type Set = fn(&mut Node);
+        const NOTHING: Set = |_| ();
+        const HALF: Set = |n| n.opacity = 0.5;
+        const MULTIPLY: Set = |n| n.blend = BlendMode::Multiply;
+        const ISOLATED: Set = |n| n.isolate = true;
+        const KNOCKOUT: Set = |n| n.knockout = Knockout::On;
+        const NO_KNOCKOUT: Set = |n| n.knockout = Knockout::Off;
+        let color = |r: f32, b: f32| Appearance::basic(Paint::solid(vectorcraft_doc::color::Color::rgb(r, 0.0, b)), Paint::None, 0.0);
+        let square = |id: u64, from: f64, a: Appearance| Node::path(NodeId(id), shapes::rectangle(Rect::new(from, 0.0, from + 40.0, 40.0)), a);
+        let appearance = Appearance { effects: vec![zig_zag(1)], ..Appearance::default() };
+        // Red and blue squares that overlap in a nested group: that group, and each square, set so.
+        fn nested<const N: usize>(mut squares: [Node; N], inner: Set, each: Set) -> Node {
+            squares.iter_mut().for_each(each);
+            let mut group = Node::group(NodeId(4), squares.map(Arc::new).to_vec());
+            inner(&mut group);
+            group
+        }
+        let plain = [square(2, 0.0, color(1.0, 0.0)), square(3, 10.0, color(0.0, 1.0))];
+        let bare = Node::group(NodeId(1), vec![Arc::new(nested(plain.clone(), NOTHING, NOTHING))]);
+        let (outlines, _) = live_outlines(&bare, &appearance, Knockout::Neutral, &mut HashMap::new()).unwrap();
+        let [(first, _), (second, _)] = outlines.paths.as_slice() else { panic!("two members") };
+        let drawn = [Node::path(NodeId(5), first.clone(), color(1.0, 0.0)), Node::path(NodeId(6), second.clone(), color(0.0, 1.0))];
+        for (what, ours, theirs, live) in [
+            ("half the opacity on both groups", (HALF, NOTHING), (HALF, NOTHING), true),
+            ("half the opacity on the group, and on each square", (HALF, NOTHING), (NOTHING, HALF), false),
+            ("Multiply on the group, and on each square", (MULTIPLY, NOTHING), (NOTHING, MULTIPLY), false),
+            ("Multiply in two isolated groups", (ISOLATED, MULTIPLY), (ISOLATED, MULTIPLY), true),
+            ("Multiply in an isolated group, and in a plain one", (ISOLATED, MULTIPLY), (NOTHING, MULTIPLY), false),
+            ("isolation around Normal blending", (ISOLATED, NOTHING), (NOTHING, NOTHING), true),
+            ("translucent squares in two knockout groups", (KNOCKOUT, HALF), (KNOCKOUT, HALF), true),
+            ("translucent squares in a knockout group, and in a plain one", (KNOCKOUT, HALF), (NO_KNOCKOUT, HALF), false),
+            ("opaque squares in a knockout group", (KNOCKOUT, NOTHING), (NO_KNOCKOUT, NOTHING), true),
+            // A neutral group in a look that has Knockout Group off, or leaves it neutral, has it off too.
+            ("Knockout Group off, and neutral where it is off", (NO_KNOCKOUT, HALF), (NOTHING, HALF), true),
+        ] {
+            let object = Node::group(NodeId(1), vec![Arc::new(nested(plain.clone(), ours.0, ours.1))]);
+            for whole in [Knockout::Off, Knockout::Neutral] {
+                let mut look = Node::group(NodeId(99), vec![Arc::new(nested(drawn.clone(), theirs.0, theirs.1))]);
+                look.knockout = whole;
+                assert_eq!(draws_look_outline(&object, &appearance, &look, &mut OutlineChecks::new()), live, "{what}, in a look with {whole:?}");
+            }
+        }
+
+        // In a knockout group, a translucent square knocks out what is below it whole, and in a group
+        // of its own only as far as it is opaque.
+        let [below, above] = plain.clone();
+        let object = Node::group(NodeId(1), vec![Arc::new(below), Arc::new(nested([above], NO_KNOCKOUT, HALF))]);
+        for (grouped, live) in [(true, true), (false, false)] {
+            let [below, mut above] = drawn.clone();
+            let above = if grouped {
+                nested([above], NO_KNOCKOUT, HALF)
+            } else {
+                above.opacity = 0.5;
+                above
+            };
+            let mut look = Node::group(NodeId(99), vec![Arc::new(below), Arc::new(above)]);
+            look.knockout = Knockout::On;
+            assert_eq!(draws_look_outline(&object, &appearance, &look, &mut OutlineChecks::new()), live, "one square, grouped: {grouped}");
+        }
+
+        // One square alone in a translucent group is that square at the group's opacity.
+        let alone = |n: &Node, inner: Set, each: Set| {
+            let (mut n, id) = (n.clone(), NodeId(n.id.0 + 10));
+            each(&mut n);
+            let mut group = Node::group(id, vec![Arc::new(n)]);
+            inner(&mut group);
+            Node::group(NodeId(1), vec![Arc::new(group)])
+        };
+        let (object, look) = (alone(&plain[0], HALF, NOTHING), alone(&drawn[0], NOTHING, HALF));
+        assert!(draws_look_outline(&object, &appearance, &look, &mut OutlineChecks::new()), "one square");
+
+        // A path's opacity goes on its fill and stroke as one, as a group's around them does.
+        let blue = || Paint::solid(vectorcraft_doc::color::Color::rgb(0.0, 0.0, 1.0));
+        let mut both = square(2, 0.0, Appearance::basic(blue(), blue(), 4.0));
+        both.opacity = 0.5;
+        let object = Node::group(NodeId(1), vec![Arc::new(both)]);
+        let apart = [
+            Node::path(NodeId(5), first.clone(), Appearance::basic(blue(), Paint::None, 0.0)),
+            Node::path(NodeId(6), first.clone(), Appearance::basic(Paint::None, blue(), 4.0)),
+        ];
+        for (inner, each, live) in [(HALF, NOTHING, true), (NOTHING, HALF, false)] {
+            let look = Node::group(NodeId(99), vec![Arc::new(nested(apart.clone(), inner, each))]);
+            assert_eq!(draws_look_outline(&object, &appearance, &look, &mut OutlineChecks::new()), live, "a fill and a stroke");
+        }
+    }
+
+    /// By the Non-Zero rule, two nested squares in one compound path fill it whole when they run the
+    /// same way round and leave a hole when they don't. A look whose inner square runs the other way
+    /// isn't the object's, in a group or alone, and one whose squares both do is. By the Even-Odd rule
+    /// they leave the hole either way.
+    #[test]
+    fn a_compound_paths_look_runs_round_as_it_does() {
+        // GUARDS: the outlines were compared without the way round they run, so an object came in live
+        // that fills the hole its drawn look has.
+        let black = || Appearance::basic(Paint::solid(vectorcraft_doc::color::Color::BLACK), Paint::None, 0.0);
+        let appearance = Appearance { effects: vec![zig_zag(1)], ..black() };
+        let squares = [shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0))];
+        let compound = |id: u64, paths: &[PathData], rule: FillRule| {
+            let children = (id + 1..).zip(paths).map(|(id, p)| Arc::new(Node::path(NodeId(id), p.clone(), black()))).collect();
+            let mut n = Node::new(NodeId(id), NodeKind::Compound { children, rule });
+            n.appearance = black().into();
+            n
+        };
+        // The path with its corners in the other order: Zig Zag with corner points draws straight sides.
+        let reversed = |p: &PathData| {
+            let corners = |s: &craft_geom::SubPath| s.anchors.iter().rev().map(|a| a.p).collect::<Vec<_>>();
+            PathData::new(p.subpaths.iter().map(|s| craft_geom::SubPath::polyline(&corners(s), s.closed)).collect())
+        };
+        for (rule, hole_alike) in [(FillRule::NonZero, false), (FillRule::EvenOdd, true)] {
+            let alone = compound(10, &squares, rule);
+            let group = Node::group(NodeId(1), vec![Arc::new(alone.clone())]);
+            for (what, object, appearance) in
+                [("alone", &alone, appearance.clone()), ("in a group", &group, Appearance { items: vec![], ..appearance.clone() })]
+            {
+                let (outlines, _) = live_outlines(object, &appearance, Knockout::Neutral, &mut HashMap::new()).unwrap();
+                let [(drawn, _)] = outlines.paths.as_slice() else { panic!("one compound path") };
+                let [outer, inner] = drawn.subpaths.as_slice() else { panic!("two squares") };
+                let (outer, inner) = (PathData::single(outer.clone()), PathData::single(inner.clone()));
+                let live = |paths: &[PathData]| {
+                    let look = Node::group(NodeId(99), vec![Arc::new(compound(50, paths, rule))]);
+                    draws_look_outline(object, &appearance, &look, &mut OutlineChecks::new())
+                };
+                assert!(live(&[outer.clone(), inner.clone()]), "{rule:?}, {what}: as drawn");
+                assert!(live(&[reversed(&inner), reversed(&outer)]), "{rule:?}, {what}: both the other way round");
+                assert_eq!(live(&[outer, reversed(&inner)]), hole_alike, "{rule:?}, {what}: the inner one the other way round");
+            }
+        }
+
+        // One path round a square and then, over a line it also comes back by, round one in it, large
+        // and small beside the outer one, and in steps shorter than the outlines may lie apart: Zig
+        // Zag of no size leaves it where it is.
+        let flat = effect("distort.zigZag", serde_json::json!({"size": 0.0, "relative": false, "ridges": 1, "points": "corner"}));
+        let appearance = Appearance { effects: vec![flat], ..black() };
+        for (side, from, to, steps) in [(40.0, 10.0, 30.0, 1), (1000.0, 10.0, 20.0, 1), (40.0, 10.0, 30.0, 100)] {
+            let round = |inner: Vec<[f64; 2]>| {
+                let outer = [[0.0, 0.0], [side, 0.0], [side, side], [0.0, side], [0.0, 0.0]];
+                let points: Vec<_> = outer.into_iter().chain(inner).map(|[x, y]| craft_geom::Point::new(x, y)).collect();
+                PathData::single(craft_geom::SubPath::polyline(&points, true))
+            };
+            let corners = [[from, from], [to, from], [to, to], [from, to], [from, from]];
+            let between = |a: [f64; 2], b: [f64; 2], t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+            let sides = corners.windows(2).flat_map(|c| (0..steps).map(move |k| between(c[0], c[1], f64::from(k) / f64::from(steps))));
+            let inner: Vec<_> = sides.chain([[from, from]]).collect();
+            let other_way: Vec<_> = inner.iter().rev().copied().collect();
+            let object = Node::path(NodeId(1), round(inner.clone()), appearance.clone());
+            for (inner, live) in [(inner, true), (other_way, false)] {
+                let look = Node::group(NodeId(99), vec![Arc::new(Node::path(NodeId(2), round(inner), black()))]);
+                assert_eq!(
+                    draws_look_outline(&object, &appearance, &look, &mut OutlineChecks::new()),
+                    live,
+                    "{from} to {to} in {side}, {steps} steps"
+                );
+            }
+        }
     }
 
     /// A hidden member keeps its plain outline in the bounds that a group's effect works from: a
