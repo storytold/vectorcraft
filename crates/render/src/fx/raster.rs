@@ -43,6 +43,16 @@ pub(super) fn effect_paint(f: &Frame, color: vectorcraft_doc::color::Color) -> p
 /// cropped to the view when its effects only look nearby, else rendered at a lower resolution.
 pub(crate) const PIXEL_BUDGET: f64 = 8.4e6;
 
+/// The largest pixels (document units) that effects on art over `rect` run on when it is drawn in
+/// pixels `px` across: larger ones where theirs would be too many ([`PIXEL_BUDGET`],
+/// [`crate::MAX_RASTER_SIDE`]).
+pub fn effect_pixel(rect: Rect, px: f64) -> f64 {
+    // The raster ([`Renderer::pixel_content`]) goes two pixels past the art on each side, and its
+    // origin lies on a whole pixel, up to one farther.
+    let (w, h) = (rect.width() + 5.0 * px, rect.height() + 5.0 * px);
+    px.max((w * h / super::pixels::pixel_content_budget()).sqrt()).max(w.max(h) / f64::from(crate::MAX_RASTER_SIDE))
+}
+
 /// Most Rasterize effects of one stack that [`Renderer::raster_fx`] draws (the last ones): each
 /// draws the content again inside the one after it.
 pub(super) const MAX_RASTERIZE: usize = 16;
@@ -964,10 +974,10 @@ pub(super) fn reads_whole_color(fx: &RasterFx) -> bool {
 }
 
 /// Whether `fx` draws the art again from its tones instead of adjusting its colors: the Sketch
-/// filters except Plaster and Water Paper, which keep the art's colors, Neon Glow, and Glowing
-/// Edges and Smart Blur's Edge Only mode, which draw bright lines on black. On each ink plane
-/// alone they would take the ink the plane lacks for white and paint the finished picture once
-/// per plane.
+/// filters except Plaster and Water Paper, which keep the art's colors, Neon Glow, Colored Pencil,
+/// which draws on gray paper, and Glowing Edges and Smart Blur's Edge Only mode, which draw bright
+/// lines on black. On each ink plane alone they would take the ink the plane lacks for white and
+/// paint the finished picture once per plane.
 pub(super) fn redraws_tones(fx: &PixelFx) -> bool {
     matches!(
         fx,
@@ -975,6 +985,7 @@ pub(super) fn redraws_tones(fx: &PixelFx) -> bool {
             | PixelFx::ChalkCharcoal { .. }
             | PixelFx::Charcoal { .. }
             | PixelFx::Chrome { .. }
+            | PixelFx::ColoredPencil { .. }
             | PixelFx::ConteCrayon { .. }
             | PixelFx::GraphicPen { .. }
             | PixelFx::HalftonePattern { .. }

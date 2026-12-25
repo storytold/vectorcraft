@@ -227,9 +227,15 @@ pub struct CanvasCache {
     /// Where the press of the gesture running on the canvas landed, in document points: a move carried out of the
     /// canvas drops its art there relative to the pointer (`canvas::drops`).
     pub grab: Option<Point>,
+    /// Art this gesture carried off the canvas has shown a copy, which Alt-Drag Keeps the Copy When Alt Is Released
+    /// First keeps: its drop on another view of its document copies with Alt up too (`canvas::drops`).
+    pub(crate) kept_copy: bool,
     /// The uid of the document a tab rest showed while art carried off the canvas waits over it: only its canvas takes
     /// the art, so a target closed or left by other means carries nothing (`canvas::drops`).
     pub carry_target: Option<u64>,
+    /// The window with the pane that would take the art carried off the canvas, the main window's frame it was held
+    /// over it in, and the cursor that says what a release there does (`canvas::drops`).
+    pub carry_cursor: Option<(egui::ViewportId, u64, craft::behavior::CursorIcon)>,
     /// The last drag the tool was sent and the screen point it was at: when the view scrolls under the held
     /// pointer, the drag goes on at that point in the scrolled view.
     pub last_drag: Option<(egui::Pos2, vectorcraft_tools::PointerEvent)>,

@@ -63,6 +63,7 @@ pub mod find_font;
 /// Downloads into the Craft apps' shared font store (desktop: the web has no store).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod font_downloads;
+pub mod font_library;
 pub mod font_menu;
 mod font_studio;
 mod frame_rate;
@@ -308,6 +309,8 @@ pub struct VectorcraftApp {
     /// The Fonts panel's browser while it is open ([`panels::fonts`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fonts_panel: panels::fonts::Runtime,
+    /// The user's font library, whose marks the font menu filters by ([`font_library`]). The web has none.
+    pub(crate) font_library: font_library::Runtime,
     /// The Retype panel's fonts to download that look like the selection ([`panels::retype::similar`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) similar_fonts: panels::retype::similar::Similar,
@@ -343,6 +346,8 @@ pub struct VectorcraftApp {
     /// The undo step each value gesture in progress edits under: a scrub or a slider drag is one
     /// step however many values it sets.
     pub(crate) edit_scopes: HashMap<GestureId, edits::OpenScope>,
+    /// What the latest gesture in progress of a corner field has set on its corners.
+    pub(crate) corner_edit: Option<panels::CornerEdit>,
     /// The engine interaction each preview gesture in progress opened with its first preview.
     pub(crate) edit_previews: HashMap<GestureId, edits::OpenPreview>,
     /// The next command on the text the Type tool edits is the preview of a field's gesture

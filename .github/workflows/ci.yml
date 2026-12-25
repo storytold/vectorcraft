@@ -31,6 +31,10 @@ jobs:
     permissions:
       contents: read
     uses: storytold/craft-common-actions/.github/workflows/main-ci-turn.yml@main
+    with:
+      # Every push to main runs its CI at once: no commit is superseded, so each has a result
+      # (the nightly signer needs one for its exact commit).
+      interval-minutes: 0
 
   gate:
     needs: turn

@@ -159,6 +159,16 @@ impl DraftKind {
             DraftKind::Bristle(_) => Tool::Bristle,
         }
     }
+
+    /// The section of each copy of art the brush holds; `None` for a Pattern brush whose tiles aren't
+    /// all known ([`PatternTiles::of`]).
+    pub(super) fn copies(&self) -> Option<Vec<&str>> {
+        match self {
+            DraftKind::Calligraphic(_) | DraftKind::Bristle(_) => Some(vec![]),
+            DraftKind::Pattern { tiles, .. } => PatternTiles::of(tiles).map(|t| t.copies()),
+            DraftKind::Scatter { art, .. } | DraftKind::Art { art, .. } => Some(vec![art.as_str()]),
+        }
+    }
 }
 
 /// Why a brush's object isn't read.
@@ -606,13 +616,7 @@ pub(super) fn kept_brushes(drafts: &[BrushDraft], art: &HashMap<String, Node>, b
         .into_iter()
         .chain(pattern)
         .map(|(i, d)| {
-            // The section of each copy of art the brush holds.
-            let copies: Option<Vec<&str>> = match &d.kind {
-                _ if names.contains(d.name.as_str()) => None,
-                DraftKind::Calligraphic(_) | DraftKind::Bristle(_) => Some(vec![]),
-                DraftKind::Pattern { tiles, .. } => PatternTiles::of(tiles).map(|t| t.copies()),
-                DraftKind::Scatter { art: name, .. } | DraftKind::Art { art: name, .. } => Some(vec![name.as_str()]),
-            };
+            let copies = if names.contains(d.name.as_str()) { None } else { d.kind.copies() };
             let total = copies.and_then(|copies| {
                 copies.into_iter().try_fold(copied, |sum, name| {
                     let (key, a) = art.get_key_value(name)?;
