@@ -751,6 +751,45 @@ fn swap_replays_with_the_corner_scaling_it_ran_with() {
     replays_the_corner_scaling_it_ran_with("addon.arrange.swap", json!({"size": true}));
 }
 
+/// Each command that moves or sizes objects takes Transform Patterns as `patterns`, over the
+/// preference, and refuses a value that is not true or false.
+#[test]
+fn transform_patterns_is_a_param_of_each_command_that_moves_objects() {
+    for (cmd, p) in [
+        ("addon.arrange.grid", json!({"layout": "row", "gapX": 30})),
+        ("addon.arrange.offset", json!({"gap": 30})),
+        ("addon.arrange.swap", json!({})),
+        ("addon.arrange.replace", json!({"fit": "bounds"})),
+        ("addon.arrange.size", json!({"width": 30})),
+        ("addon.arrange.sort", json!({"by": "width", "apply": "width", "order": "descending"})),
+    ] {
+        let mut s = session();
+        let tile = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+        select(&mut s, &[tile]);
+        s.execute("object.pattern.make", &json!({"name": "Dots", "width": 20, "height": 20})).unwrap();
+        s.execute("object.pattern.done", &json!({})).unwrap();
+        let a = rect(&mut s, 100.0, 100.0, 20.0, 20.0);
+        let b = rect(&mut s, 200.0, 100.0, 40.0, 20.0);
+        s.execute("paint.setFill", &json!({"ids": [a.0, b.0], "swatch": "Dots"})).unwrap();
+        s.execute("prefs.set", &json!({"key": "transformPatternTiles", "value": true})).unwrap();
+        select(&mut s, &[a, b]);
+        let with = |patterns: Value| {
+            let mut given = p.clone();
+            given["patterns"] = patterns;
+            given
+        };
+        refuses(&mut s, cmd, &[with(json!(0)), with(json!("no"))]);
+        let given = with(json!(false));
+        s.execute(cmd, &given).unwrap();
+        let (id, q) = s.journal.last().unwrap().clone();
+        assert_eq!((id.as_str(), &q["patterns"]), (cmd, &json!(false)), "the journal keeps the choice");
+        s.execute("edit.undo", &json!({})).unwrap();
+        select(&mut s, &[a, b]);
+        s.execute(cmd, &p).unwrap();
+        assert_eq!(s.journal.last().unwrap().1["patterns"], json!(true), "{cmd} follows the preference without it");
+    }
+}
+
 #[test]
 fn match_stacking_leaves_a_clipping_path_in_place() {
     let mut s = session();
