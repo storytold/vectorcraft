@@ -52,8 +52,8 @@ None of these licenses is on the
 The same is true of the general Finnish file, `hyph-fi.tex`.
 
 Icelandic, Latvian, Hungarian and Romanian are also in the Language menu without
-bundled patterns. A word in one of them breaks only where the Exceptions list
-marks it.
+bundled patterns. A word in one of them breaks at the patterns of its installed
+Language pack, and without one only where the Exceptions list marks it.
 
 ## Indian languages
 

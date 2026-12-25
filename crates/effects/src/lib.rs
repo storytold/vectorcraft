@@ -79,9 +79,10 @@ pub use adjust::{
 pub use bake::with_repeater_allowance;
 pub use bake::{
     GROUP_EFFECTS_LEFT_OUT, REPEATER_UNDISTORTED, StrokeArt, UndistortedCopies, WrittenArt, WrittenLayers, bake_appearance, bake_art, bake_document,
-    bake_document_placing_symbols, bake_type_appearance, bake_whole_appearance, builds_faces, expand_art, expand_leaf,
+    bake_document_placing_symbols, bake_type_appearance, bake_whole_appearance, builds_faces, expand_art, expand_carrying_solids, expand_leaf,
     expand_with_undistorted_copies, fresh_ids, fresh_ids_with, group_effects_left_out, holds_distorted_repeater, in_faces, is_undistorted_group,
-    needs_bake, separate_type_path, settle_object_pieces, settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance,
+    needs_bake, needs_reshaping, separate_type_path, settle_object_pieces, settle_object_pieces_in, take_group_effects, take_live_effects,
+    try_bake_appearance,
 };
 pub use clip::{
     PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paint_effects, clip_paints, expand_clipping,
@@ -96,9 +97,9 @@ pub use drawn::{BrushArt, MAX_LOOKED_AT, art_draws};
 pub use group::{
     OutlineHook, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PathfinderEffectOptions,
     SharedSymbolArt, compound_shape_area, compound_shape_art, cuts_members, draws_effects, evaluate_container, evaluate_container_rows,
-    has_container_appearance, has_pathfinder, has_plain_group_paint, is_pathfinder, member_leaves, member_shapes, paint_groups, paints,
-    paints_when_shown, pathfinder_children, pinned_container_appearance, shape_art, takes_part, takes_pathfinder_options,
-    within_budget as pathfinder_within_budget,
+    finish_solids, has_container_appearance, has_pathfinder, has_plain_group_paint, is_pathfinder, member_leaves, member_shapes, paint_groups,
+    paints, paints_when_shown, pathfinder_children, pinned_container_appearance, shape_art, solids_may_carry_raster, takes_part,
+    takes_pathfinder_options, within_budget as pathfinder_within_budget,
 };
 pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
@@ -149,7 +150,7 @@ pub use solids::{
 };
 pub use solids::{
     MAP_ART, MAP_ART_NOT_TAKEN, MAP_INVISIBLE, MAP_SHADE, MAX_MAP_SURFACE, MAX_MAPS, MAX_REACH_STEPS, MapSurface, MeshMap, SurfaceKind, SurfaceMap,
-    divide_mapped, map_surfaces_at, map_surfaces_with, paths_reach, surface_maps, takes_map_art, with_surface_map,
+    divide_mapped, graphics_work, map_surfaces_at, map_surfaces_with, paths_reach, surface_maps, takes_map_art, with_surface_map,
 };
 pub use stylize::{ScribbleSetting, scribble_setting_id, scribble_settings};
 pub use svg_filter::SVG_FILTER;

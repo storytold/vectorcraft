@@ -3,7 +3,7 @@ use super::compare::{
     comparison_samples, non_printing_in, on_page, pixels_compared,
 };
 use super::mask_type::{MaskPlaces, MaskType, mask_frames, mask_type_made, masks_hold_type, masks_show_type, take_mask_type};
-use super::plan::{FlowedPathMatches, StoryReads, made_only, made_or_blank, make_slots, plan, readable_all, shows_made_words, spelling};
+use super::plan::{FlowedPathMatches, StoryReads, TypeNotes, made_only, made_or_blank, make_slots, plan, readable_all, shows_made_words, spelling};
 use super::slots::{
     ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, LineStrokes, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo,
     TEXT_LEFT_OUT, TYPE_LEFT_OUT, box_with_line, collect_slots, extent, few, fill_slots, letters, see_through, text_objects, words,
@@ -244,16 +244,19 @@ impl ReadText {
         self.texts.get_or_insert_with(|| Texts::read(data).map(|t| t.with_page_widths(page_widths))).as_ref()
     }
 
-    /// [`Self::texts`] with its characters painted by `paints` ([`Texts::with_paints`]).
+    /// [`Self::texts`] with its characters painted by `paints` ([`Texts::with_paints`]), or in the
+    /// black of a document of color mode `mode` where they have no paint
+    /// ([`Texts::with_default_black`]).
     fn texts_with(
         &mut self,
         data: &[u8],
         paints: std::collections::HashMap<String, vectorcraft_color::Paint>,
+        mode: vectorcraft_doc::ColorMode,
         page_widths: &vectorcraft_pdf::PageWidths,
     ) -> Option<&Texts> {
         self.forget_in_tests();
         let read = self.texts.take().unwrap_or_else(|| Texts::read(data).map(|t| t.with_page_widths(page_widths)));
-        self.texts.insert(read.map(|t| t.with_paints(paints))).as_ref()
+        self.texts.insert(read.map(|t| t.with_paints(paints).with_default_black(ai::default_black(mode)))).as_ref()
     }
 }
 
@@ -313,7 +316,7 @@ fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> boo
     let mut stories = read.stories(&infos);
     leave_later_frames(&infos, &broken, &mut stories);
     stories.iter().all(Option::is_some)
-        && make_slots(&infos, &stories, template, structure.to_doc, &mut vec![], |_| false).iter().all(Option::is_some)
+        && make_slots(&infos, &stories, template, structure.to_doc, &mut read.notes, |_| false).iter().all(Option::is_some)
 }
 
 /// The frame or path in art space of the text object of slot `info`: the object's own, by its slot's
@@ -468,7 +471,7 @@ impl<'a> SlotFonts<'a> {
         infos: &[SlotInfo],
         stories: &[Option<Arc<Story>>],
         (template, to_doc): (Option<(f64, f64)>, Affine),
-        notes: &mut Vec<String>,
+        notes: &mut TypeNotes,
     ) -> Vec<Option<super::plan::Made>> {
         make_slots(infos, stories, template, to_doc, notes, |t| self.bind(t, &mut doc.images))
     }
@@ -541,6 +544,7 @@ pub(super) fn build_weighing(
         page_widths,
         canvas_scale,
         symbols_own_size,
+        symbol_guides,
         template_layers_flagged: _,
         xml_ids,
         mut text_looks,
@@ -551,7 +555,9 @@ pub(super) fn build_weighing(
         mut typed_blends,
         frames_of_left_keys,
         mixed_inks,
+        graph_labels,
         line_strokes,
+        unset_black: _,
         mut warnings,
     } = *structure;
     *page_inks |= mixed_inks;
@@ -702,7 +708,7 @@ pub(super) fn build_weighing(
     if outlined && (in_symbols || infos.iter().any(|i| i.shown) || doc.layers.iter().any(|l| masks_show_type(l))) {
         return Err("its type is to come in as outlines, which only its page has".into());
     }
-    let texts = text.texts_with(data, text_paints, &page_widths);
+    let texts = text.texts_with(data, text_paints, doc.color_mode, &page_widths);
     let center = template.map(|t| ((t[0] + t[2]) / 2.0, (t[1] + t[3]) / 2.0));
     // Match shown page text to symbol instances when no layer slot shows. Match hidden page text
     // to instances when the layers have no slots.
@@ -721,6 +727,7 @@ pub(super) fn build_weighing(
         &mut page_fonts,
         &mut warnings,
     )?;
+    warnings.extend(crate::symbol_guides::settle(&mut doc, &symbol_guides));
     // The sizes of the layers' and the opacity masks' stories are held to the limit before any of them is decoded.
     // The type of blends' key objects gives way to the masks' ([`slots_within_limits`]).
     let own_text = read.size_of_all(infos.iter().filter(|i| !i.key));
@@ -752,7 +759,9 @@ pub(super) fn build_weighing(
     let typed_blends = slots_within_limits(typed_blends, &mut doc, &mut infos, &mut read, (text_elsewhere, pieces), &mut notes)?;
     let mut stories = read.stories(&infos);
     leave_later_frames(&infos, &broken, &mut stories);
-    let made = page_fonts.make(&mut doc, &infos, &stories, (template, to_doc), &mut notes);
+    let made = page_fonts.make(&mut doc, &infos, &stories, (template, to_doc), &mut read.notes);
+    // The type of the symbols, the opacity masks and the layers is made: its notes count all of it.
+    read.notes.add_to(&mut notes);
     // The page's type that shows outside placed files and visible symbol instances' type.
     let own = (!outlined).then_some(|| without_instance_type(outside_placed_files(&shown, &doc, &placed_elsewhere), instances.shown()));
     let (mut content, reflow, flowed_paths) =
@@ -931,6 +940,9 @@ pub(super) fn build_weighing(
     }
     let typed_blends = blends_left_waiting(typed_blends, &mut doc, &filled, &mut notes);
     doc.limit_depth_noting(&mut notes);
+    // Before a graph variable binds a graph, which may be plain art after all, and before the document is
+    // scaled: a graph's data keeps the file's units.
+    ai::settle_label_styles(&mut doc, graph_labels, &mut notes);
     let (skipped, bound) = bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, [&text_looks, &retyped_ids]);
     settle_typed_blends(typed_blends, &mut doc, &filled, &mut notes);
     // The bindings of the key objects of a blend that keeps its drawn steps go with those objects.
