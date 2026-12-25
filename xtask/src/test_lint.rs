@@ -213,6 +213,10 @@
 //! - `unpainted-stroke`: an edit of the stroke of an object that has no stroke ([`unpainted_stroke`]).
 //! - `unpainted-bounds`: a list of the bounds of every path in some art, with the paths that draw
 //!   nothing ([`unpainted_bounds`]).
+//! - `thread-limit`: a test lowers a limit of its own thread, or reads a counter of it, around a call
+//!   that does its work on another thread ([`thread_limit`]).
+//! - `private-guides`: a test of a tool that checks the guides its snapping keeps, and not what the tool
+//!   draws ([`private_guides`]).
 //!
 //! Two rules read code that ships, for work that grows with the square of what a file holds:
 //! - `name-scan-in-loop`: a loop that searches a list by name and adds to the same list
@@ -280,6 +284,7 @@ mod paired_search;
 mod panel_dialog;
 mod parallel;
 mod path_word;
+mod private_guides;
 mod reach;
 mod render_origin;
 mod section_name;
@@ -288,6 +293,7 @@ mod set_compare;
 mod shared_process;
 mod shared_state;
 mod tag_count;
+mod thread_limit;
 mod timed_gate;
 mod unbounded_wait;
 mod unpainted_bounds;
@@ -399,12 +405,14 @@ pub enum Rule {
     ColorPresence,
     UnpaintedStroke,
     UnpaintedBounds,
+    ThreadLimit,
+    PrivateGuides,
     NameScanInLoop,
     PairedSearch,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 60] = [
+    pub const ALL: [Rule; 62] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -463,6 +471,8 @@ impl Rule {
         Rule::ColorPresence,
         Rule::UnpaintedStroke,
         Rule::UnpaintedBounds,
+        Rule::ThreadLimit,
+        Rule::PrivateGuides,
         Rule::NameScanInLoop,
         Rule::PairedSearch,
     ];
@@ -527,6 +537,8 @@ impl Rule {
             Rule::ColorPresence => "color-presence",
             Rule::UnpaintedStroke => "unpainted-stroke",
             Rule::UnpaintedBounds => "unpainted-bounds",
+            Rule::ThreadLimit => "thread-limit",
+            Rule::PrivateGuides => "private-guides",
             Rule::NameScanInLoop => "name-scan-in-loop",
             Rule::PairedSearch => "paired-search",
         }
@@ -662,6 +674,12 @@ impl Rule {
             Rule::UnpaintedBounds => {
                 "take only the paths that draw, or assert that each path draws: `n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke()`; for the members of a compound path, look at the compound"
             }
+            Rule::ThreadLimit => {
+                "call the function that does the work on the thread that asks, such as `crate::import::read` instead of `import_with_report`; or set the limit, or set and read the counter, inside the closure that the other thread runs"
+            }
+            Rule::PrivateGuides => {
+                "compare the labels and the lines that `overlays(&cx)` returns; it can take the place of `snap.guides()`, or stand next to it"
+            }
             Rule::NameScanInLoop => {
                 "keep the names in a `HashSet` next to the list, or their places in a `HashMap`, filled before the loop: a file with many names makes the loop take the square of their number. If the list stays short, say what limits it in an allow comment"
             }
@@ -720,8 +738,8 @@ impl Hit {
 
 /// What the rules need beyond the file: asserting helper names by crate, the variables CI sets, the
 /// `cfg` predicates each file's module inherits from the `mod` declarations above it, by module the
-/// titles of the collapsible sections with whether each starts open, and the parameters each command
-/// lists.
+/// titles of the collapsible sections with whether each starts open, the parameters each command
+/// lists, and by crate the limits of a thread with the functions that work on another one.
 #[derive(Default)]
 pub struct Ctx {
     pub helpers: HashMap<String, HashSet<String>>,
@@ -729,6 +747,7 @@ pub struct Ctx {
     pub module_cfgs: HashMap<String, Vec<String>>,
     pub sections: HashMap<String, HashMap<String, Option<bool>>>,
     pub params: HashMap<String, BTreeSet<String>>,
+    pub threads: thread_limit::Threads,
 }
 
 /// Whether a parent file's changed lines touch a `mod` declaration or `cfg` attribute that `gates`
@@ -819,7 +838,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let overrides = with_root_routes(path_overrides(sources.iter().map(|(p, s)| (p.as_str(), s.as_str()))), &files);
         let module_cfgs = module_cfgs(&files, &read_work, &overrides);
         let params = command_params::listed(&sources);
-        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections: section_name::titles(&sources), params };
+        let (sections, threads) = (section_name::titles(&sources), thread_limit::threads(&sources));
+        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections, params, threads };
         let hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         print!("{}", report(&hits, sources.len()));
         return Ok(());
@@ -858,7 +878,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     // A test of any crate can run a command, so the commands are read wherever the change is.
     let commands: Vec<String> = files.iter().filter(|p| command_specs::declares(p)).cloned().collect();
     let params = command_params::listed(&read_all(root, &commands)?);
-    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections: section_name::titles(&beside), params };
+    let (sections, threads) = (section_name::titles(&beside), thread_limit::threads(&beside));
+    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections, params, threads };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
     // test when it becomes newly off or moves from report-only to failing.
     let base_gates = module_gates(&gated, &read_base, &base_overrides);
@@ -3105,6 +3126,8 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(color_presence::hits(&file));
     hits.extend(unpainted_stroke::hits(&file));
     hits.extend(unpainted_bounds::hits(&file));
+    hits.extend(thread_limit::hits(&file, &ctx.threads));
+    hits.extend(private_guides::hits(&file));
     hits.extend(name_scan::hits(&file, inherited_cfgs));
     hits.extend(paired_search::hits(&file, inherited_cfgs));
     let allows = allows(src, &file.m);
