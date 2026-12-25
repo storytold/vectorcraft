@@ -359,8 +359,8 @@ impl Writer<'_> {
 
     /// Image object `im` of node `n`, of transparency `xy`: embedded, a raster ([`Self::raster`]); linked, a
     /// placed file with a preview ([`Self::placed_file`]), except in version 14 data, in a part of the
-    /// data written on `%_` lines (other than a styled object's copy on the layers,
-    /// [`Self::styled_object`]) and in a symbol's art. One whose pixels can't be read is its outline filled mid gray. Where the art is
+    /// data written on `%_` lines (other than a styled object's copy on the layers or an image in
+    /// one, [`Self::styled_object`]) and in a symbol's art. One whose pixels can't be read is its outline filled mid gray. Where the art is
     /// cut to a clipping path, the image is in a clipping group of that path; a raster of pixels
     /// written whole already is then the part of them that the path shows ([`ai_ops::image_window`]).
     /// An embedded image colorized with a spot ink or Registration is written in that ink's
@@ -372,7 +372,8 @@ impl Writer<'_> {
         let doc = self.doc;
         let blob = doc.image_blob(im);
         let read = blob.and_then(|b| self.samples(b));
-        let placed = im.link.is_some() && !self.v14 && (self.hidden == 0 || self.styled_copy) && !self.in_symbol;
+        let on_layers = self.hidden == 0 || self.at_styled_copy();
+        let placed = im.link.is_some() && !self.v14 && on_layers && !self.in_symbol;
         let colorized = match (&read, blob) {
             (Some(read), Some(blob)) => self.colorized(n, blob, read, placed),
             _ => None,
@@ -427,9 +428,10 @@ impl Writer<'_> {
                 // An image written whole already: the part its region shows, placed where it is in
                 // the image (the pieces of a warped image each show a small part of the same one).
                 // An object's editable original (on `%_` lines) and an image in an opacity mask's art
-                // are written whole.
+                // are written whole; the drawn look of a member of a group's copy is written in parts.
                 let data = blob.map(|b| &b.bytes);
-                let written = self.hidden == 0 && data.is_some_and(|d| self.whole_images.contains_key(&(Arc::as_ptr(d) as usize)));
+                let drawn = self.hidden == 0 || (self.in_look && self.hidden == self.look_hidden);
+                let written = drawn && data.is_some_and(|d| self.whole_images.contains_key(&(Arc::as_ptr(d) as usize)));
                 let window = written
                     .then(|| {
                         let clips: Vec<_> = self.shown.iter().cloned().chain(cut.iter().map(PathData::to_bezpath)).collect();

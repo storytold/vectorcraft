@@ -1085,8 +1085,9 @@ pub(in crate::ai_editing) struct TextDoc {
     stories: Vec<V>,
     /// The story and frame each text object of a thread is written as.
     threaded: HashMap<NodeId, (usize, usize)>,
-    /// The threads (by their first frame) already planned.
+    /// The threads (by their first frame) already planned, and their frames in the order planned.
     planned: HashSet<NodeId>,
+    plans: Vec<Vec<NodeId>>,
     /// Whether the patterns of each thread looked at (by its first frame) are held
     /// ([`Self::patterns_held`]), one answer for all its frames.
     threads_held: HashMap<NodeId, bool>,
@@ -1601,6 +1602,7 @@ impl TextDoc {
     ) -> Option<(usize, usize)> {
         let first = *thread.first()?;
         if self.planned.insert(first) {
+            self.plans.push(thread.to_vec());
             let members: Option<Vec<&Node>> = thread.iter().map(|i| doc.node(*i)).collect();
             // The first frame holds the story; the others hold no text of their own.
             // The frames of a story share one orientation (the reader reads no other).
@@ -1653,14 +1655,20 @@ impl TextDoc {
 
     /// Where the text document written so far ends, for [`Self::take_back`].
     pub(in crate::ai_editing) fn written(&self) -> TextMark {
-        TextMark { at: self.mark(), values: self.doc_values, lost: self.lost, planned: self.planned.len() }
+        TextMark { at: self.mark(), values: self.doc_values, lost: self.lost, planned: self.plans.len() }
     }
 
-    /// Take the frames, stories and fonts added since `m` out again, with what they counted. Where
-    /// a thread was planned since, its frames name its story, so nothing is taken out.
+    /// Take the frames, stories and fonts added since `m` out again, with what they counted. The
+    /// text objects written since are taken out too, so a thread planned since is planned again when
+    /// one of its frames is next written.
     pub(in crate::ai_editing) fn take_back(&mut self, m: TextMark) {
-        if self.planned.len() != m.planned {
-            return;
+        for thread in self.plans.drain(m.planned.min(self.plans.len())..) {
+            for id in &thread {
+                self.threaded.remove(id);
+            }
+            if let Some(first) = thread.first() {
+                self.planned.remove(first);
+            }
         }
         let (frames, stories, bytes, text, fonts) = m.at;
         self.frames.truncate(frames);
