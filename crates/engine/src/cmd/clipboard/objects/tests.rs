@@ -1645,3 +1645,201 @@ fn offer_budget_counts_identical_stored_images_once() {
     assert_eq!(payload.nodes.len(), 2);
     assert!(super::to_objects_with_limit(&clip, png.len() - 1).is_none());
 }
+
+/// A clipboard with an instance of symbol "S`last`". "S0" is a filled square, and each symbol after it is
+/// a group of two instances of the one before.
+fn doubling_symbols(last: usize) -> Clipboard {
+    let instance = |id: usize, level: usize, x: f64| {
+        Node::new(NodeId(id as u64), NodeKind::SymbolInstance { symbol: format!("S{level}"), xf: Affine::translate((x, 0.0)) })
+    };
+    let square = path(1, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), vec![fill(Paint::solid(Color::BLACK))]);
+    let mut symbols = vec![vectorcraft_doc::Symbol { name: "S0".into(), art: Arc::new(square), dynamic: false }];
+    for level in 1..=last {
+        let id = 10 * level;
+        let both = vec![Arc::new(instance(id + 1, level - 1, 0.0)), Arc::new(instance(id + 2, level - 1, 12.0))];
+        let art = Arc::new(Node::group(NodeId(id as u64), both));
+        symbols.push(vectorcraft_doc::Symbol { name: format!("S{level}"), art, dynamic: false });
+    }
+    Clipboard { nodes: vec![instance(9000, last, 0.0)], symbols, ..Clipboard::default() }
+}
+
+/// The objects that an instance of "S3" of [`doubling_symbols`] shows. Each instance shows a group that
+/// holds its symbol's art: 2 objects for one of "S0", and 4 with those of two instances for the others.
+const S3_OBJECTS: u64 = 4 + 2 * (4 + 2 * (4 + 2 * 2));
+
+/// Symbols that double the objects at each level copy as paths while the copy has room for all of
+/// them, and as one image with room for one object less.
+#[test]
+fn nested_symbols_copy_as_one_image_past_the_limit_on_their_objects() {
+    use super::budget::SymbolBudget;
+    use crate::tests_persp_select::images_and_paths;
+
+    let clip = doubling_symbols(3);
+    for (room, want) in [(S3_OBJECTS, (0, 8)), (S3_OBJECTS - 1, (1, 0))] {
+        let mut w = super::write::Writer::new(&clip, usize::MAX);
+        w.symbols = SymbolBudget::with_room(room);
+        let bytes = bundle::encode(&w.payload().unwrap(), &Limits::DEFAULT).unwrap();
+        let (back, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+        assert_eq!(back.nodes.len(), 1);
+        assert_eq!(images_and_paths(&back.nodes[0]), want, "room for {room} objects");
+        assert_images_show(&back, "past the limit");
+    }
+}
+
+/// The fallback of an object counts the symbol art in it again, against what writing the object left.
+#[test]
+fn a_fallback_counts_the_symbol_art_of_its_object_again() {
+    use super::budget::SymbolBudget;
+
+    let mut clip = doubling_symbols(3);
+    let mut group = Node::group(NodeId(9001), vec![Arc::new(clip.nodes.remove(0))]);
+    group.appearance.items.push(fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))));
+    for (room, image) in [(2 * S3_OBJECTS + 1000, None), (2 * S3_OBJECTS - 1, Some(S3_OBJECTS - 1))] {
+        let mut w = super::write::Writer::new(&clip, usize::MAX);
+        w.symbols = SymbolBudget::with_room(room);
+        let node = w.node(&group, false, super::write::Mode::Full, &mut vec![]).unwrap();
+        assert_eq!(node.requires, ["vectorcraft_container_paint"]);
+        match image {
+            // There is no room to expand it, so nothing more is counted.
+            Some(left) => {
+                assert!(matches!(node.fallback, Some(Fallback::Image { .. })), "{:?}", node.fallback);
+                assert_eq!(w.symbols.left(), left);
+            }
+            // Object › Expand gives the group of two, whose instances then show 20 objects each.
+            None => {
+                assert!(matches!(node.fallback, Some(Fallback::Nodes(_))), "{:?}", node.fallback);
+                assert!(w.symbols.left() <= room - S3_OBJECTS - 40, "{} of {room} left", w.symbols.left());
+            }
+        }
+    }
+}
+
+/// The instances that Object › Expand leaves become their art while there is room for all of it,
+/// counted against one budget however many objects are drawn. Past it no art is made, also when the
+/// objects are more than a number holds.
+#[test]
+fn instances_left_by_expand_are_drawn_within_one_budget() {
+    use super::budget::{NoRoom, SymbolBudget};
+    use super::write::draw_instances;
+    use crate::tests_persp_select::images_and_paths;
+
+    let clip = doubling_symbols(3);
+    let doc = clip.to_document();
+    let mut budget = SymbolBudget::with_room(2 * S3_OBJECTS - 1);
+    let mut first = clip.nodes[0].clone();
+    assert_eq!(draw_instances(&mut first, &doc, &mut vec![], &mut budget), Ok(()));
+    assert_eq!(images_and_paths(&first), (0, 8));
+    assert_eq!(budget.left(), S3_OBJECTS - 1);
+    let mut second = clip.nodes[0].clone();
+    assert_eq!(draw_instances(&mut second, &doc, &mut vec![], &mut budget), Err(NoRoom));
+    assert_eq!(second, clip.nodes[0]);
+    assert_eq!(budget.left(), S3_OBJECTS - 1);
+
+    let clip = doubling_symbols(70);
+    let mut budget = SymbolBudget::with_room(u64::MAX - 1);
+    let mut n = clip.nodes[0].clone();
+    assert_eq!(draw_instances(&mut n, &clip.to_document(), &mut vec![], &mut budget), Err(NoRoom));
+    assert_eq!(n, clip.nodes[0]);
+    assert_eq!(budget.left(), u64::MAX - 1);
+}
+
+/// The PNGs of a copy draw as much symbol art as one PNG can. The copy goes without this format when
+/// they would draw more.
+#[test]
+fn a_copy_whose_images_draw_too_much_symbol_art_leaves_the_format_out() {
+    use super::budget::SymbolBudget;
+
+    let (clip, large) = (doubling_symbols(3), doubling_symbols(40));
+    for (drawn_before, offered) in [(false, true), (true, false)] {
+        let mut w = super::write::Writer::new(&clip, usize::MAX);
+        w.symbols = SymbolBudget::with_room(1);
+        if drawn_before {
+            assert_eq!(w.symbols.fallback(&large.to_document(), &large.nodes[0], true, false), Ok(()));
+        }
+        assert_eq!(w.payload().is_some(), offered, "drawn before: {drawn_before}");
+    }
+}
+
+/// An instance too large for a PNG copies as paths when there is room for them. Without room the copy
+/// goes without this format, so the art is never missing from what it holds.
+#[test]
+fn an_instance_that_has_no_room_and_no_image_leaves_the_format_out() {
+    use super::budget::SymbolBudget;
+
+    let mut clip = doubling_symbols(3);
+    clip.nodes[0].kind = NodeKind::SymbolInstance { symbol: "S3".into(), xf: Affine::scale(1e6) };
+    for (room, offered) in [(S3_OBJECTS, true), (S3_OBJECTS - 1, false)] {
+        let mut w = super::write::Writer::new(&clip, usize::MAX);
+        w.symbols = SymbolBudget::with_room(room);
+        assert_eq!(w.payload().is_some(), offered, "room for {room} objects");
+    }
+}
+
+/// The pieces of a warped image paste as one image. When that image is too large to make, the copy goes
+/// without this format.
+#[test]
+fn a_warped_image_that_has_no_image_of_its_own_leaves_the_format_out() {
+    for (side, offered) in [(100.0, true), (1e6, false)] {
+        let mut clip = group_with_distorted_images(&[Rect::new(0.0, 0.0, side, side)]);
+        let mut piece = (*clip.nodes[0].children().unwrap()[1]).clone();
+        piece.extras_mut().warp_piece = true;
+        clip.nodes = vec![Node::group(NodeId(9001), vec![Arc::new(piece)])];
+        assert_eq!(super::to_objects_with_limit(&clip, usize::MAX).is_some(), offered, "{side} points a side");
+    }
+}
+
+/// The copies of a Repeat each count, art that does not fit leaves the room as it was for smaller
+/// art, and symbols by the same name in another document are counted again.
+#[test]
+fn the_symbol_art_limit_counts_what_each_object_shows() {
+    use super::budget::{NoRoom, SymbolBudget};
+
+    let clip = doubling_symbols(3);
+    let doc = clip.to_document();
+    let spec = vectorcraft_doc::RepeatSpec::radial(vec![Arc::new(clip.nodes[0].clone())], 3, Some(40.0));
+    let repeat = Node::new(NodeId(9002), NodeKind::Repeat(spec));
+    let mut budget = SymbolBudget::with_room(4 * S3_OBJECTS - 1);
+    assert_eq!(budget.take(&doc, &repeat), Ok(()));
+    assert_eq!(budget.left(), S3_OBJECTS - 1);
+    assert_eq!(budget.take(&doc, &repeat), Err(NoRoom));
+    assert_eq!(budget.spend(S3_OBJECTS), Err(NoRoom));
+    assert_eq!((budget.left(), budget.refusals()), (S3_OBJECTS - 1, 2));
+    // Dropped art gives its room back.
+    assert_eq!(budget.spend(3), Ok(()));
+    budget.give_back(S3_OBJECTS - 1);
+    assert_eq!(budget.left(), S3_OBJECTS - 1);
+
+    let mut other = doc.clone();
+    other.symbols[3].art = other.symbols[0].art.clone();
+    budget.forget_symbols();
+    assert_eq!(budget.room_for(&other, &clip.nodes[0]), Ok(2));
+}
+
+/// Finding out what images an object adds leaves the payload as it is, and counts each file that
+/// the payload does not have yet once.
+#[test]
+fn measuring_the_images_of_an_object_adds_nothing_to_the_payload() {
+    let mut clip = sample();
+    let image = clip.nodes.pop().unwrap();
+    let brand = Paint::Solid { color: Color::cmyk(0.1, 0.8, 0.6, 0.0), swatch: Some("Brand".into()), tint: 1.0 };
+    let square = path(20, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), vec![fill(brand)]);
+    let art = [square, image.clone(), image];
+    clip.nodes.clear();
+    let mut w = super::write::Writer::new(&clip, usize::MAX);
+
+    for _ in 0..2 {
+        assert_eq!(w.core_image_bytes(&art), Some(fixtures::PNG_2X2.len()));
+        assert_eq!((w.payload.assets.len(), w.payload.swatches.len()), (0, 0));
+    }
+
+    let mut lost = vec![];
+    let nodes: Vec<CoNode> = art.iter().filter_map(|n| w.node(n, false, super::write::Mode::Core, &mut lost)).collect();
+    assert_eq!((nodes.len(), lost.len()), (3, 0));
+    assert_eq!((w.payload.assets.len(), w.payload.swatches.len()), (1, 1));
+    assert_eq!(w.core_image_bytes(&art), Some(0));
+    assert_eq!((w.payload.assets.len(), w.payload.swatches.len()), (1, 1));
+
+    let mut faded = art[0].clone();
+    faded.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true });
+    assert_eq!(w.core_image_bytes(&[faded]), None, "the core has no effects");
+}

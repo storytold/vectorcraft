@@ -15,6 +15,7 @@ use vectorcraft_doc::appearance::{AppearanceItem, LineCap, LineJoin, StrokeAlign
 use vectorcraft_doc::{Appearance, Document, ImageBlob, ImageObject, Knockout, Node, NodeKind, Scaling};
 
 use super::super::Clipboard;
+use super::budget::{NoRoom, SymbolBudget, weight};
 use super::text;
 use crate::Session;
 use crate::cmd::flatten::{draws_faces, instance_group, with_three_d_art};
@@ -110,6 +111,11 @@ pub(super) struct Writer<'a> {
     /// The symbols whose art the node being written is in. An instance of one of them has no end to
     /// its art, so it is written as its fallback.
     showing: Vec<String>,
+    /// The symbol art that the copy may still make. An instance that shows more is written as a PNG.
+    pub(super) symbols: SymbolBudget,
+    /// The copy goes without this format: its fallbacks draw too much symbol art, or an object that is
+    /// written without its art has no fallback.
+    left_out: bool,
 }
 
 impl<'a> Writer<'a> {
@@ -128,6 +134,8 @@ impl<'a> Writer<'a> {
             session: None,
             clipping: false,
             showing: Vec::new(),
+            symbols: SymbolBudget::default(),
+            left_out: false,
         };
         if let Some([rgb, cmyk]) = &clip.source_profiles {
             w.profiles = [w.profile(rgb), w.profile(cmyk)];
@@ -172,7 +180,15 @@ impl<'a> Writer<'a> {
     }
 
     fn over_offer_limit(&self) -> bool {
-        self.stored_image_bytes > self.offer_limit
+        self.left_out || self.stored_image_bytes > self.offer_limit
+    }
+
+    /// Count a fallback of `n` ([`SymbolBudget::fallback`]), a PNG when `drawn`. Without room for it
+    /// the format is left out of the copy, as it is with too many image bytes.
+    fn count_fallback(&mut self, n: &Node, drawn: bool) -> Option<()> {
+        let inside = !self.showing.is_empty();
+        self.left_out |= self.symbols.fallback(&self.doc, n, drawn, inside).is_err();
+        (!self.left_out).then_some(())
     }
 
     /// PNG and JPEG members are stored verbatim in the bundle. Count their bytes only when
@@ -281,6 +297,12 @@ impl<'a> Writer<'a> {
         own.sort_unstable();
         own.dedup();
         let text = matches!(node.kind, CoKind::Text(_));
+        // Written as an empty group: only its fallback has its art.
+        let undrawn = match &n.kind {
+            NodeKind::SymbolInstance { .. } => own.contains(&needs::LIVE_OBJECT),
+            NodeKind::Group { .. } => is_warped_image(n),
+            _ => false,
+        };
         // A reader may fall back an entire story if any frame needs an unsupported feature.
         if matches!(mode, Mode::Full)
             && own.is_empty()
@@ -289,6 +311,7 @@ impl<'a> Writer<'a> {
         {
             self.text_frames.insert(n.id, (node.id, text.story));
         }
+        let refusals = self.symbols.refusals();
         match mode {
             Mode::Core => lost.extend(own),
             Mode::Full if self.clipping && !own.is_empty() => {
@@ -319,6 +342,11 @@ impl<'a> Writer<'a> {
                 }
             }
             Mode::Full => {}
+        }
+        // Without a fallback, art that is not written would be missing from a paste.
+        let missing = undrawn || self.symbols.refusals() > refusals;
+        if missing && mode == Mode::Full && !self.clipping && node.fallback.is_none() && self.drawn_bounds(&unshown(n)).is_some() {
+            self.left_out = true;
         }
         Some(node)
     }
@@ -391,12 +419,19 @@ impl<'a> Writer<'a> {
                 // Other apps have no symbols: the instance is the art it shows, on its perspective
                 // plane when it has one.
                 let projected = n.projection().is_some();
-                let mut shown = shown_art(&self.doc, n, projected);
-                if projected && shown.is_none() {
+                let mut shown = shown_art(&mut self.symbols, &self.doc, n, projected);
+                if projected && matches!(shown, Ok(None)) {
                     own.push(needs::PERSPECTIVE);
-                    shown = shown_art(&self.doc, n, false);
+                    shown = shown_art(&mut self.symbols, &self.doc, n, false);
                 }
-                let Some(art) = shown else { return Some(CoKind::Group(Group::default())) };
+                let art = match shown {
+                    Ok(Some(art)) => art,
+                    Ok(None) => return Some(CoKind::Group(Group::default())),
+                    Err(NoRoom) => {
+                        own.push(needs::LIVE_OBJECT);
+                        return Some(CoKind::Group(Group::default()));
+                    }
+                };
                 self.showing.push(symbol.clone());
                 let node = self.node(&art, knockout, mode, own);
                 self.showing.pop();
@@ -691,6 +726,7 @@ impl<'a> Writer<'a> {
             return None;
         }
         let plain = unshown(n);
+        let room = self.symbols.left();
         if let Some(mut expanded) = self.expanded(&plain)
             && self.draw_distorted_images(&mut expanded, unit).is_some()
         {
@@ -700,6 +736,7 @@ impl<'a> Writer<'a> {
                 return Some(Fallback::Nodes(nodes));
             }
         }
+        self.symbols.give_back(room);
         self.rendered(plain, unit)
     }
 
@@ -740,7 +777,8 @@ impl<'a> Writer<'a> {
             art.walk(&mut |c| found |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
             found
         };
-        if let Some(mut drawn) = plain.then(|| on_plane(&self.doc, n)).flatten().filter(|d| !unresolved(d))
+        let room = self.symbols.left();
+        if let Some(mut drawn) = plain.then(|| self.on_plane(n)).flatten().filter(|d| !unresolved(d))
             && self.draw_distorted_images(std::slice::from_mut(&mut drawn), 1.0).is_some()
             && let Some((local, _)) = own_space(&drawn, transform)
         {
@@ -750,6 +788,7 @@ impl<'a> Writer<'a> {
                 return Some(Fallback::Nodes(nodes));
             }
         }
+        self.symbols.give_back(room);
         // Drawn on the page, then placed in the node's space.
         match self.rendered(unshown(n), 1.0) {
             Some(Fallback::Image { asset, transform }) => Some(Fallback::Image { asset, transform: to_local * transform }),
@@ -759,11 +798,26 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// Type or a symbol instance `n` drawn on its perspective plane ([`on_plane`]); `None` also when
+    /// the copy has no room for the symbol art in it.
+    pub(super) fn on_plane(&mut self, n: &Node) -> Option<Node> {
+        n.projection()?;
+        if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+            return self.symbols.instance(&self.doc, n, || on_plane(&self.doc, n)).ok()?;
+        }
+        self.symbols.take(&self.doc, n).ok()?;
+        on_plane(&self.doc, n)
+    }
+
     /// `n` as Object › Expand leaves it (symbols, blends, repeats, effects, strokes and type
-    /// expanded); `None` when it can't expand. The symbol instances that Expand leaves are the art they
-    /// show ([`draw_instances`]). The images of an object that holds a distorted one have their pixels,
-    /// which the document Expand ran in keeps.
+    /// expanded); `None` when it can't expand, or when the copy has no room for the symbol art in it.
+    /// The symbol instances that Expand leaves are the art they show ([`draw_instances`]). The images of
+    /// an object that holds a distorted one have their pixels, which the document Expand ran in keeps.
     fn expanded(&mut self, n: &Node) -> Option<Vec<Node>> {
+        self.count_fallback(n, false)?;
+        let shows = self.symbols.room_for(&self.doc, n).ok()? > 0;
+        // Outside symbol art, only what Expand adds to `n` counts.
+        let own = if self.showing.is_empty() { weight(&self.doc, n) } else { 0 };
         let mut doc = self.doc.clone();
         let mut top = 0;
         n.walk(&mut |c| top = top.max(c.id.0));
@@ -778,9 +832,19 @@ impl<'a> Writer<'a> {
             s.execute("object.expand", &json!({ "fill": false })).ok()?;
             let st = s.doc().ok()?;
             let mut nodes: Vec<Node> = st.doc.layers.first()?.children()?.iter().map(|c| (**c).clone()).collect();
+            if shows || !self.showing.is_empty() {
+                // The instances that Expand leaves count when their art is made.
+                let objects = nodes.iter().fold(0_u64, |sum, n| sum.saturating_add(weight(&st.doc, n)));
+                self.symbols.spend(objects.saturating_sub(own)).ok()?;
+            }
+            // Expand adds the symbols of a placed document, and another one can have others by the
+            // same names.
+            if st.doc.symbols.len() != self.doc.symbols.len() {
+                self.symbols.forget_symbols();
+            }
             for n in &mut nodes {
                 if holds_instance(n) {
-                    draw_instances(n, &st.doc, &mut Vec::new());
+                    draw_instances(n, &st.doc, &mut Vec::new(), &mut self.symbols).ok()?;
                 }
                 if distorted_images(n) > 0 {
                     hold_pixels(n, &st.doc);
@@ -788,6 +852,9 @@ impl<'a> Writer<'a> {
             }
             Some(nodes)
         })();
+        if s.doc().is_ok_and(|st| st.doc.symbols.len() != self.doc.symbols.len()) {
+            self.symbols.forget_symbols();
+        }
         s.close_document(index);
         out
     }
@@ -798,6 +865,7 @@ impl<'a> Writer<'a> {
         if self.over_offer_limit() {
             return None;
         }
+        self.count_fallback(&n, true)?;
         // The PNG covers all the node draws, its effects' reach included.
         let b = self.drawn_bounds(&n)?;
         let scale = (FALLBACK_SCALE * unit).min(FALLBACK_SIDE / b.width().max(b.height()));
@@ -853,14 +921,8 @@ impl<'a> Writer<'a> {
                 Some(())
             })?;
         }
-        let mut lost = Vec::new();
-        for n in &rest {
-            self.node(n, false, Mode::Core, &mut lost);
-        }
-        if !lost.is_empty() {
-            return None;
-        }
-        let mut bytes = self.offer_limit.saturating_sub(self.stored_image_bytes);
+        let stored = self.stored_image_bytes.checked_add(self.core_image_bytes(&rest)?)?;
+        let mut bytes = self.offer_limit.checked_sub(stored)?;
         let mut draw = |n: &mut Node| {
             let (png, (width, height), xf) = self.picture(unshown(n), bounds.pop_front()?, scale)?;
             bytes = bytes.checked_sub(png.len())?;
@@ -874,6 +936,27 @@ impl<'a> Writer<'a> {
             Some(())
         };
         art.iter_mut().try_for_each(|n| each_distorted_image(n, &mut draw))
+    }
+
+    /// The bytes of the images that writing `art` in [`Mode::Core`] would add to the payload; `None` when
+    /// the core cannot carry all of `art`, or when its images alone pass the offer limit. The payload
+    /// stays as it is.
+    pub(super) fn core_image_bytes(&mut self, art: &[Node]) -> Option<usize> {
+        let assets = std::mem::take(&mut self.payload.assets);
+        let stored = std::mem::take(&mut self.stored_image_bytes);
+        let swatches = self.payload.swatches.len();
+        let mut lost = Vec::new();
+        for n in art {
+            self.node(n, false, Mode::Core, &mut lost);
+        }
+        let carried = lost.is_empty() && !self.over_offer_limit();
+        let tried = std::mem::replace(&mut self.payload.assets, assets);
+        self.stored_image_bytes = stored;
+        self.payload.swatches.truncate(swatches);
+        self.swatches.retain(|_, id| id.is_none_or(|id| (id.0 as usize) < swatches));
+        let kept = &self.payload.assets;
+        let added = tried.iter().filter(|(_, new)| !kept.iter().any(|(_, old)| old == *new));
+        carried.then(|| added.fold(0_usize, |sum, (_, new)| sum.saturating_add(new.bytes.len())))
     }
 }
 
@@ -919,28 +1002,30 @@ fn holds_instance(n: &Node) -> bool {
 /// ([`shown_art`]), which keeps the instance's transparency, mask and effects: [`Writer::kind`] writes
 /// both the same way, and the images in a group can be found and drawn. Clipping paths, masks, an
 /// instance that is not complete on its perspective plane and one of the symbols `showing`, whose
-/// art `n` is in, stay.
-fn draw_instances(n: &mut Node, doc: &Document, showing: &mut Vec<String>) {
+/// art `n` is in, stay. Fails without room for the art in `symbols`, before that art is made.
+pub(super) fn draw_instances(n: &mut Node, doc: &Document, showing: &mut Vec<String>, symbols: &mut SymbolBudget) -> Result<(), NoRoom> {
     if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
         if showing.contains(symbol) {
-            return;
+            return Ok(());
         }
-        if let Some(mut art) = shown_art(doc, n, n.projection().is_some()) {
+        if let Some(mut art) = shown_art(symbols, doc, n, n.projection().is_some())? {
             if holds_instance(&art) {
                 showing.push(symbol.clone());
-                draw_instances(&mut art, doc, showing);
+                let drawn = draw_instances(&mut art, doc, showing, symbols);
                 showing.pop();
+                drawn?;
             }
             // The art has the instance's own fills and strokes.
             n.appearance.items.clear();
             n.kind = NodeKind::Group { children: vec![Arc::new(art)], clip: false };
         }
-        return;
+        return Ok(());
     }
     let clip = usize::from(n.clips());
     for c in n.children_mut().into_iter().flatten().skip(clip).filter(|c| holds_instance(c)) {
-        draw_instances(Arc::make_mut(c), doc, showing);
+        draw_instances(Arc::make_mut(c), doc, showing, symbols)?;
     }
+    Ok(())
 }
 
 /// Give each image in `n`, its masks included, the pixels that `doc` has for it.
@@ -1019,16 +1104,17 @@ pub(super) fn on_plane(doc: &Document, n: &Node) -> Option<Node> {
 
 /// The art that symbol instance `n` of `doc` shows, on its perspective plane ([`on_plane`]) with
 /// `projected`, without the name, visibility, transparency, mask and effects of `n`, which the object
-/// that holds the art carries.
-fn shown_art(doc: &Document, n: &Node, projected: bool) -> Option<Node> {
-    let mut art = if projected { on_plane(doc, n) } else { with_three_d_art(draws_faces(n), || instance_group(doc, n)) }?;
+/// that holds the art carries. Fails when `symbols` has no room for all that `n` shows.
+fn shown_art(symbols: &mut SymbolBudget, doc: &Document, n: &Node, projected: bool) -> Result<Option<Node>, NoRoom> {
+    let make = || if projected { on_plane(doc, n) } else { with_three_d_art(draws_faces(n), || instance_group(doc, n)) };
+    let Some(mut art) = symbols.instance(doc, n, make)? else { return Ok(None) };
     art.name = None;
     art.visible = true;
     art.opacity = 1.0;
     art.blend = BlendMode::Normal;
     art.appearance.effects.clear();
     art.extras_mut().mask = None;
-    Some(art)
+    Ok(Some(art))
 }
 
 /// `n` without its own opacity, blending, visibility and lock, which the node of a fallback keeps.

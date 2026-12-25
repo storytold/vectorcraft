@@ -20,7 +20,7 @@ use vectorcraft_doc::{CharStyle, DocSetup, Node, NodeKind, ParaStyle, TabStop, T
 use vectorcraft_text::{FontDb, FontMatch};
 
 use super::read::Reader;
-use super::write::{Mode, Writer, invertible, needs, on_plane};
+use super::write::{Mode, Writer, invertible, needs};
 use crate::cmd::textstyles::{NORMAL_CHAR, NORMAL_PARA, char_attrs as char_style_attrs, para_attrs as para_style_attrs, with_attrs};
 
 /// Copy: the kind of type object `n` (its type `t`). In [`Mode::Core`] it is drawn with core
@@ -60,7 +60,7 @@ pub(super) fn fallback(w: &mut Writer<'_>, local: &Node, own: &[&'static str], u
 fn outlines(w: &mut Writer<'_>, n: &Node, mode: Mode, own: &mut Vec<&'static str>) -> CoKind {
     // The outlines group carries the node's transparency, which the node itself keeps: only its
     // members are drawn here.
-    let drawn = on_plane(&w.doc, n);
+    let drawn = w.on_plane(n);
     if drawn.is_none() && n.projection().is_some() {
         // Its flat outlines leave the plane.
         own.push(needs::PERSPECTIVE);

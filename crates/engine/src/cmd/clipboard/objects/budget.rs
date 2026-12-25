@@ -1,0 +1,188 @@
+//! The limits on the symbol art in one copy. Instances of symbols that hold several instances of
+//! others multiply at each level, which the limit on nesting does not stop.
+
+use std::collections::HashMap;
+
+use craft_geom::Affine;
+use vectorcraft_doc::swatches::walk_with_masks;
+use vectorcraft_doc::{Document, MAX_SYMBOL_NODES, Node, NodeKind};
+use vectorcraft_render::effects::SYMBOL_ART_MAX_NODES;
+
+/// A path counts as one more object for each of this many anchor points, and an image for each of
+/// this many bytes: every instance writes them again.
+const ANCHORS_AN_OBJECT: usize = 32;
+const IMAGE_BYTES_AN_OBJECT: usize = 1 << 16;
+/// The objects that a fallback of an object in symbol art, or of one that shows some, counts as at
+/// least.
+const FALLBACK_OBJECTS: u64 = 512;
+
+/// The copy has no room left for the art of a symbol instance.
+#[derive(Debug, PartialEq)]
+pub(super) struct NoRoom;
+
+/// What the symbol instances of one copy may still make.
+pub(super) struct SymbolBudget {
+    /// Objects of symbol art, in the objects written and in those that Object › Expand gives for a
+    /// fallback.
+    left: u64,
+    /// Objects of symbol art that the PNGs of fallbacks draw, those made and then dropped for lack of
+    /// room, and the cost of the fallbacks in symbol art.
+    fallbacks_left: u64,
+    /// How many times there was no room for art.
+    refusals: u64,
+    /// The objects that the art of each symbol counted so far shows, by name.
+    arts: HashMap<String, u64>,
+}
+
+impl Default for SymbolBudget {
+    fn default() -> Self {
+        Self::with_room(SYMBOL_ART_MAX_NODES)
+    }
+}
+
+impl SymbolBudget {
+    /// A budget with room for `left` objects of symbol art.
+    pub(super) fn with_room(left: u64) -> Self {
+        Self { left, fallbacks_left: MAX_SYMBOL_NODES, refusals: 0, arts: HashMap::new() }
+    }
+
+    /// How many times there was no room for art so far.
+    pub(super) fn refusals(&self) -> u64 {
+        self.refusals
+    }
+
+    /// Count the art of each symbol again, for a document whose symbols are not those counted so far.
+    pub(super) fn forget_symbols(&mut self) {
+        self.arts.clear();
+    }
+
+    /// The objects of symbol art that the copy may still make.
+    pub(super) fn left(&self) -> u64 {
+        self.left
+    }
+
+    /// Give back the room taken since there were `left` objects left, for art that is dropped. It
+    /// counts with the fallbacks instead.
+    pub(super) fn give_back(&mut self, left: u64) {
+        self.fallbacks_left = self.fallbacks_left.saturating_sub(left.saturating_sub(self.left));
+        self.left = left;
+    }
+
+    /// The art that `make` gives symbol instance `n` of `doc`, when there is room for all that `n`
+    /// shows, the instances in its art included. That is counted before `make` runs. The art counts
+    /// against the budget without that of the instances in it, which count when their own art is made.
+    pub(super) fn instance(&mut self, doc: &Document, n: &Node, make: impl FnOnce() -> Option<Node>) -> Result<Option<Node>, NoRoom> {
+        self.room_for(doc, n)?;
+        let Some(art) = make() else { return Ok(None) };
+        self.spend(weight(doc, &art))?;
+        Ok(Some(art))
+    }
+
+    /// The objects that the symbol instances and inline graphics in `n`, an object of `doc`, show, the
+    /// instances in that art included, when there is room for all of them. They are not counted yet.
+    pub(super) fn room_for(&mut self, doc: &Document, n: &Node) -> Result<u64, NoRoom> {
+        let all = self.shown(doc, n);
+        if all > self.left {
+            self.refusals += 1;
+            return Err(NoRoom);
+        }
+        Ok(all)
+    }
+
+    /// Count all that [`Self::room_for`] finds.
+    pub(super) fn take(&mut self, doc: &Document, n: &Node) -> Result<(), NoRoom> {
+        self.left -= self.room_for(doc, n)?;
+        Ok(())
+    }
+
+    /// Count `objects` more of symbol art, made already. Those that do not fit are dropped, and count
+    /// with the fallbacks.
+    pub(super) fn spend(&mut self, objects: u64) -> Result<(), NoRoom> {
+        let Some(left) = self.left.checked_sub(objects) else {
+            self.refusals += 1;
+            self.fallbacks_left = self.fallbacks_left.saturating_sub(objects);
+            return Err(NoRoom);
+        };
+        self.left = left;
+        Ok(())
+    }
+
+    /// Count a fallback of `n`, an object of `doc`: the symbol art its PNG draws with `drawn`, as much
+    /// as one PNG draws at most. One that draws such art, or of an object in it (`inside`), counts at
+    /// least [`FALLBACK_OBJECTS`].
+    pub(super) fn fallback(&mut self, doc: &Document, n: &Node, drawn: bool, inside: bool) -> Result<(), NoRoom> {
+        let art = if drawn { self.shown(doc, n).min(MAX_SYMBOL_NODES) } else { 0 };
+        let cost = if inside || art > 0 { art.max(FALLBACK_OBJECTS) } else { 0 };
+        self.fallbacks_left = self.fallbacks_left.checked_sub(cost).ok_or(NoRoom)?;
+        Ok(())
+    }
+
+    /// The objects that the symbol instances and inline graphics in `n` show, each with the group that
+    /// holds its art and with what the instances in that art show, all the way down. What a Repeat holds
+    /// counts for each of its copies.
+    fn shown(&mut self, doc: &Document, n: &Node) -> u64 {
+        let mut all = 0_u64;
+        for c in n.children().into_iter().flatten() {
+            all = all.saturating_add(self.shown(doc, c));
+        }
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, xf } => {
+                // Placing art through 9-slice guides keeps an instance in it whole.
+                all = self.art(doc, symbol).saturating_add(cut_pieces(doc, n, symbol, *xf)).saturating_add(1);
+            }
+            NodeKind::Text(t) => {
+                for graphic in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
+                    all = all.saturating_add(self.art(doc, &graphic.symbol)).saturating_add(1);
+                }
+            }
+            NodeKind::Repeat(repeat) if all > 0 => all = all.saturating_mul(repeat.instances(None) as u64),
+            _ => {}
+        }
+        if let Some(mask) = n.extras().mask.as_deref() {
+            all = all.saturating_add(self.shown(doc, &mask.art));
+        }
+        all
+    }
+
+    /// The objects in the art of the symbol of `doc` named `symbol`, with those that the instances in
+    /// it show. An instance inside its own symbol shows nothing.
+    fn art(&mut self, doc: &Document, symbol: &str) -> u64 {
+        if let Some(art) = self.arts.get(symbol) {
+            return *art;
+        }
+        self.arts.insert(symbol.to_string(), 0);
+        let Some(found) = doc.symbols.iter().find(|s| s.name == symbol) else { return 0 };
+        let art = weight(doc, &found.art).saturating_add(self.shown(doc, &found.art));
+        self.arts.insert(symbol.to_string(), art);
+        art
+    }
+}
+
+/// How many more objects than its art holds instance `n` of `symbol` shows when 9-slice guides cut
+/// that art into pieces.
+fn cut_pieces(doc: &Document, n: &Node, symbol: &str, xf: Affine) -> u64 {
+    if doc.symbol_nine_slice(symbol).is_none() {
+        return 0;
+    }
+    let Some(found) = doc.symbols.iter().find(|s| s.name == symbol) else { return 0 };
+    let art = vectorcraft_render::instance_art(&found.art, n);
+    doc.symbol_slice_map(symbol, xf).map_or(0, |m| m.most_placed(&art, doc).saturating_sub(art.count_with_masks() as u64))
+}
+
+/// The objects in `n`, art of `doc`, its masks included, with those that long paths, type (one for
+/// each byte of its text) and large images count as.
+pub(super) fn weight(doc: &Document, n: &Node) -> u64 {
+    let mut total = 0_u64;
+    walk_with_masks(n, &mut |c| {
+        let more = match &c.kind {
+            NodeKind::Path { path, .. } => path.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>() / ANCHORS_AN_OBJECT,
+            NodeKind::Text(t) => t.runs.iter().map(|r| r.text.len()).sum(),
+            NodeKind::Image(im) => {
+                im.pixels.as_deref().or_else(|| doc.images.get(&im.key)).map_or(0, |blob| blob.bytes.len()) / IMAGE_BYTES_AN_OBJECT
+            }
+            _ => 0,
+        };
+        total = total.saturating_add(more as u64).saturating_add(1);
+    });
+    total
+}
