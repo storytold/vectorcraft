@@ -76,13 +76,26 @@ proptest! {
     ) {
         vectorcraft_text::FontDb::global().set_system_fallback(false);
         let w = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"";
-        let document = format!("<w:document {w}><w:body>{}</w:body></w:document>", body.concat());
+        let document = format!("<w:document {w} {DOCX_PICTURE_NS}><w:body>{}</w:body></w:document>", body.concat());
         let styles = format!("<w:styles {w}>{}</w:styles>", styles.concat());
         let numbering = format!("<w:numbering {w}>{}</w:numbering>", numbering.concat());
-        let files =
-            [("word/document.xml", document.as_bytes()), ("word/styles.xml", styles.as_bytes()), ("word/numbering.xml", numbering.as_bytes())];
+        let page = craft_geom::Rect::new(0.0, 0.0, 20.0, 10.0);
+        let wmf = vectorcraft_metafile::export(&vectorcraft_doc::Document::new(20.0, 10.0), page, vectorcraft_metafile::Kind::Wmf).unwrap().bytes;
+        let bmp = bmp();
+        let mut wmz = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
+        std::io::Write::write_all(&mut wmz, &wmf).unwrap();
+        let wmz = wmz.finish().unwrap();
+        let files = [
+            ("word/document.xml", document.as_bytes()),
+            ("word/_rels/document.xml.rels", DOCX_PICTURE_RELS.as_bytes()),
+            ("word/styles.xml", styles.as_bytes()),
+            ("word/numbering.xml", numbering.as_bytes()),
+            ("word/media/image1.bmp", bmp.as_slice()),
+            ("word/media/image2.wmf", wmf.as_slice()),
+            ("word/media/image4.wmz", wmz.as_slice()),
+        ];
         let mut data = vectorcraft_engine::cmd::fileio::zip::store(&files).unwrap();
-        // A changed byte anywhere: in a header, a size, the directory or the XML.
+        // A changed byte anywhere: in a header, a size, the directory, the XML or a picture.
         for (at, byte) in changes {
             let i = at.index(data.len());
             data[i] = byte;
@@ -108,15 +121,20 @@ proptest! {
         istd in 0u16..4,
         stsh in prop_oneof![1 => prop::collection::vec(any::<u8>(), 0..120), 3 => arb_stsh()],
         ffn in prop::collection::vec(any::<u8>(), 0..80),
+        boxes in prop::option::of(arb_text_boxes()),
         changes in prop_oneof![
             3 => Just(vec![]),
             1 => prop::collection::vec((any::<bool>(), any::<prop::sample::Index>(), any::<u8>()), 1..4),
         ],
+        pictures in prop_oneof![1 => Just(vec![]), 3 => arb_doc_picture()],
         name in prop::sample::select(vec!["fuzz.doc", "fuzz.bin"]),
     ) {
         vectorcraft_text::FontDb::global().set_system_fallback(false);
         let text: String = text.into_iter().collect();
         let (mut wd, mut table) = word97((&text, compressed, prm), &prcs, &chpx, istd, &papx, &stsh, &ffn);
+        if let Some(boxes) = &boxes {
+            boxes.add(&mut wd, &mut table, text.encode_utf16().count());
+        }
         // A changed byte anywhere in either stream: in the FIB, the text, a property page or a
         // table.
         for (in_table, at, byte) in changes {
@@ -124,7 +142,7 @@ proptest! {
             let i = at.index(stream.len());
             stream[i] = byte;
         }
-        let data = compound_file(&wd, &table, cfb::Version::V4);
+        let data = compound_file(&wd, &table, &pictures, cfb::Version::V4);
         let r = catch_quiet(|| {
             let mut s = vectorcraft_engine::Session::new();
             s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
@@ -153,7 +171,7 @@ proptest! {
         if large {
             wd.resize(9000, 0);
         }
-        let mut data = compound_file(&wd, &table, if v3 { cfb::Version::V3 } else { cfb::Version::V4 });
+        let mut data = compound_file(&wd, &table, &[], if v3 { cfb::Version::V3 } else { cfb::Version::V4 });
         let mut s = vectorcraft_engine::Session::new();
         s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
         let p = json!({"name": "fuzz.doc", "dataBase64": vectorcraft_format::base64_encode(&data)});
@@ -183,11 +201,15 @@ fn no_panic(r: Result<serde_json::Value, vectorcraft_engine::EngineError>) -> Re
     r
 }
 
-/// A compound file of `version` holding the WordDocument stream `wd` and the table stream `table`.
-fn compound_file(wd: &[u8], table: &[u8], version: cfb::Version) -> Vec<u8> {
+/// A compound file of `version` holding the WordDocument stream `wd`, the table stream `table` and,
+/// unless it is empty, the Data stream `pictures`.
+fn compound_file(wd: &[u8], table: &[u8], pictures: &[u8], version: cfb::Version) -> Vec<u8> {
     let mut cf = cfb::CompoundFile::create_with_version(version, std::io::Cursor::new(Vec::new())).unwrap();
     std::io::Write::write_all(&mut cf.create_stream("WordDocument").unwrap(), wd).unwrap();
     std::io::Write::write_all(&mut cf.create_stream("1Table").unwrap(), table).unwrap();
+    if !pictures.is_empty() {
+        std::io::Write::write_all(&mut cf.create_stream("Data").unwrap(), pictures).unwrap();
+    }
     cf.flush().unwrap();
     cf.into_inner().into_inner()
 }
@@ -358,6 +380,11 @@ fn arb_grpprl() -> impl Strategy<Value = Vec<u8>> {
             &[0x00, 0x08, 0x01],
             &[0x01, 0x08, 0x01],
             &[0x55, 0x08, 0x01],
+            // The picture at the start of the `Data` stream, ones elsewhere, and binary data.
+            &[0x55, 0x08, 0x01, 0x03, 0x6A, 0x00, 0x00, 0x00, 0x00],
+            &[0x55, 0x08, 0x01, 0x03, 0x6A, 0x44, 0x00, 0x00, 0x00],
+            &[0x03, 0x6A, 0xFF, 0xFF, 0xFF, 0xFF],
+            &[0x06, 0x08, 0x01],
             &[0x30, 0x4A, 0x0A, 0x00],
             &[0x30, 0x4A, 0xFF, 0xFF],
             &[0x33, 0x2A, 0x00],
@@ -479,6 +506,73 @@ fn word97(
     (wd, table)
 }
 
+/// Text boxes that take the last characters of a [`word97`] document's text.
+#[derive(Debug)]
+struct TextBoxes {
+    /// How many characters are left to the main text.
+    main: prop::sample::Index,
+    /// The PlcftxbxTxt's CPs, and each FTXBXS's `fReusable` and `lid`.
+    cps: Vec<u32>,
+    entries: Vec<(u16, u32)>,
+    /// The CPs end where the text does.
+    whole: bool,
+    /// The PlcfSpa's anchors: a CP and a shape's identifier each.
+    anchors: Vec<(u32, u32)>,
+}
+
+impl TextBoxes {
+    /// Writes them into the streams of a document whose text is `len` characters long.
+    fn add(&self, wd: &mut [u8], table: &mut Vec<u8>, len: usize) {
+        let main = self.main.index(len + 1) as u32;
+        let mut put = |at: usize, v: u32| wd[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        // ccpText, ccpFtn and ccpTxbx.
+        put(76, main);
+        put(80, 0);
+        put(100, len as u32 - main);
+        let mut cps = self.cps.clone();
+        if self.whole {
+            cps.retain(|cp| *cp < len as u32 - main);
+            cps.push(len as u32 - main);
+        }
+        let mut text: Vec<u8> = cps.iter().flat_map(|cp| cp.to_le_bytes()).collect();
+        for (reusable, shape) in self.entries.iter().take(cps.len() - 1) {
+            text.extend([&[0; 8][..], &reusable.to_le_bytes(), &[0; 4], &shape.to_le_bytes(), &[0; 4]].concat());
+        }
+        let mut anchors: Vec<u8> = self.anchors.iter().map(|a| a.0).chain([main]).flat_map(u32::to_le_bytes).collect();
+        for (_, shape) in &self.anchors {
+            anchors.extend([&shape.to_le_bytes()[..], &[0; 22]].concat());
+        }
+        for (index, part) in [(40, anchors), (56, text)] {
+            put(154 + 8 * index, table.len() as u32);
+            put(158 + 8 * index, part.len() as u32);
+            table.extend(part);
+        }
+    }
+}
+
+/// Text boxes with CPs mostly in order, shapes that repeat and anchors anywhere.
+fn arb_text_boxes() -> impl Strategy<Value = TextBoxes> {
+    let cps = (prop::collection::vec(0u32..30, 2..8), prop::bool::weighted(0.8)).prop_map(|(mut cps, in_order)| {
+        if in_order {
+            cps.sort_unstable();
+            cps.dedup();
+            // The first text box starts the text boxes' text.
+            cps[0] = 0;
+        }
+        cps
+    });
+    // An entry for each CP but the last, the text's end included.
+    let entries = prop::collection::vec((prop_oneof![4 => Just(0u16), 1 => any::<u16>()], 0u32..4), 8);
+    let anchors = prop::collection::vec((0u32..30, 0u32..4), 0..4);
+    (any::<prop::sample::Index>(), cps, entries, prop::bool::weighted(0.8), anchors).prop_map(|(main, cps, entries, whole, anchors)| TextBoxes {
+        main,
+        cps,
+        entries,
+        whole,
+        anchors,
+    })
+}
+
 /// A well-formed paragraph, or a table row of two such paragraphs.
 fn arb_docx_paragraph() -> impl Strategy<Value = String> {
     prop_oneof![
@@ -490,15 +584,152 @@ fn arb_docx_paragraph() -> impl Strategy<Value = String> {
 /// A well-formed paragraph: properties and runs of empty elements and text.
 fn arb_docx_para() -> impl Strategy<Value = String> {
     let leaves = || prop::collection::vec(arb_docx_leaf(), 0..4);
-    (leaves(), prop::collection::vec((leaves(), arb_docx_leaf()), 0..6)).prop_map(|(ppr, runs)| {
-        let runs: String = runs.iter().map(|(rpr, t)| format!("<w:r><w:rPr>{}</w:rPr><w:t>{t}</w:t></w:r>", rpr.concat())).collect();
+    let inside = prop_oneof![4 => arb_docx_leaf().prop_map(|t| format!("<w:t>{t}</w:t>")), 1 => arb_docx_picture(), 1 => arb_docx_group()];
+    (leaves(), prop::collection::vec((leaves(), inside), 0..6)).prop_map(|(ppr, runs)| {
+        let runs: String = runs.iter().map(|(rpr, inside)| format!("<w:r><w:rPr>{}</w:rPr>{inside}</w:r>", rpr.concat())).collect();
         format!("<w:p><w:pPr>{}</w:pPr>{runs}</w:p>", ppr.concat())
+    })
+}
+
+/// The namespaces of the drawings [`arb_docx_picture`] and [`arb_docx_group`] make.
+const DOCX_PICTURE_NS: &str = r#"xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:wpg="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape""#;
+
+/// The relationships those pictures name: an image, a metafile, a file outside the package and a
+/// compressed metafile.
+const DOCX_PICTURE_RELS: &str = r#"<Relationships><Relationship Id="rId1" Type="image" Target="media/image1.bmp"/><Relationship Id="rId2" Type="image" Target="media/image2.wmf"/><Relationship Id="rId3" Type="image" Target="file:///logo.png" TargetMode="External"/><Relationship Id="rId4" Type="image" Target="media/image4.wmz"/></Relationships>"#;
+
+/// A BMP image of 4 by 2 pixels.
+fn bmp() -> Vec<u8> {
+    let mut out = b"BM".to_vec();
+    out.extend([78u32, 0, 54, 40, 4, 2].iter().flat_map(|v| v.to_le_bytes()));
+    out.extend([1u16, 24].iter().flat_map(|v| v.to_le_bytes()));
+    out.extend([0u32, 24, 0, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()));
+    out.extend([90; 24]);
+    out
+}
+
+/// A `Data` stream of one picture: a shape with properties in and out of range and files whose
+/// headers and compression say what their bytes are or not, some bytes of it changed.
+fn arb_doc_picture() -> impl Strategy<Value = Vec<u8>> {
+    let record = |instance: u16, kind: u16, body: &[u8]| {
+        [&(instance << 4).to_le_bytes()[..], &kind.to_le_bytes(), &(body.len() as u32).to_le_bytes(), body].concat()
+    };
+    let property = (
+        prop::sample::select(vec![0x4104u16, 0x4104, 0x4104, 0x0004, 0x0100, 0x0101, 0x0102, 0x0103, 0x0106, 0x03BF, 0x4186, 0x410F]),
+        prop::sample::select(vec![0, 1, 0x4000, 0x1_0000, 0x5A_0000, -0x8000, 0x2_0002, i32::MAX, i32::MIN]),
+    );
+    let file = (prop::sample::select(vec![0xF01Au16, 0xF01B, 0xF01C, 0xF01D, 0xF01E, 0xF01F, 0xF029]), any::<bool>(), 0u8..4).prop_map(
+        move |(kind, two, form)| {
+            let ids = vec![0; if two { 32 } else { 16 }];
+            let image = bmp();
+            let body = if kind > 0xF01C {
+                // A tag, then an image with or without its file header.
+                [&[0xFF][..], if form == 0 { &image[..] } else { &image[14..] }].concat()
+            } else {
+                let mut packed = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::fast());
+                std::io::Write::write_all(&mut packed, &image).unwrap();
+                let packed = if form == 0 { image.clone() } else { packed.finish().unwrap() };
+                let (size, compression) = [(78u32, 0xFE), (78, 0), (77, 0), (u32::MAX, 0)][usize::from(form)];
+                [&size.to_le_bytes()[..], &[0; 24], &(packed.len() as u32).to_le_bytes(), &[compression, 0xFE], &packed].concat()
+            };
+            let blip = record(u16::from(two), kind, &[ids, body].concat());
+            // Half of them inside an FBSE.
+            if form % 2 == 0 { blip } else { record(0, 0xF007, &[&[0; 36][..], &blip].concat()) }
+        },
+    );
+    (
+        prop::sample::select(vec![0x64u16, 0x64, 0x66, 8]),
+        any::<[i16; 4]>(),
+        any::<u8>(),
+        prop::collection::vec(property, 0..6),
+        prop::collection::vec(file, 0..3),
+        prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 0..3),
+    )
+        .prop_map(move |(mm, sizes, flags, properties, files, changes)| {
+            let entries: Vec<u8> = properties.iter().flat_map(|(id, op)| [&id.to_le_bytes()[..], &op.to_le_bytes()].concat()).collect();
+            let shape = record(75, 0xF00A, &[0, 4, 0, 0, flags, 0, 0, 0]);
+            let shape = record(0, 0xF004, &[shape, record(properties.len() as u16, 0xF00B, &entries)].concat());
+            let name = if mm == 0x66 { b"\x05a.png".to_vec() } else { vec![] };
+            let rest = [name, shape, files.concat()].concat();
+            let mut data = (0x44 + rest.len() as u32).to_le_bytes().to_vec();
+            data.extend([0x44, 0]);
+            data.extend(mm.to_le_bytes());
+            data.extend([0; 20]);
+            data.extend(sizes.iter().flat_map(|v| v.to_le_bytes()));
+            data.resize(0x44, 0);
+            data.extend(rest);
+            for (at, byte) in changes {
+                let at = at.index(data.len());
+                data[at] = byte;
+            }
+            data
+        })
+}
+
+/// A picture of the package's image parts or of another relationship: a drawing, a VML shape (a
+/// picture's or an embedded object's) or both as alternate content, its size, crop, turn and flip
+/// in or out of range.
+fn arb_docx_picture() -> impl Strategy<Value = String> {
+    let id = prop::sample::select(vec!["rId1", "rId2", "rId3", "rId4", "none", ""]);
+    let length = || prop::sample::select(vec!["127000", "0", "-5", "9999999999999", "2in", "1e999", "x"]);
+    let part = || prop::sample::select(vec!["0", "25000", "50%", "100000", "-900000", "99999999999", "x"]);
+    let turn = prop::sample::select(vec!["0", "5400000", "123456", "-99999999999999", "1e999"]);
+    let drawing = (id.clone(), any::<bool>(), (length(), length()), (part(), part(), part(), part()), turn, any::<bool>()).prop_map(
+        |(id, anchored, (cx, cy), (l, t, r, b), turn, flip)| {
+            let kind = if anchored { "anchor" } else { "inline" };
+            format!(
+                "<w:drawing><wp:{kind}><wp:extent cx=\"{cx}\" cy=\"{cy}\"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed=\"{id}\"/>\
+                 <a:srcRect l=\"{l}\" t=\"{t}\" r=\"{r}\" b=\"{b}\"/></pic:blipFill><pic:spPr><a:xfrm rot=\"{turn}\" flipH=\"{flip}\">\
+                 <a:ext cx=\"{cy}\" cy=\"{cx}\"/></a:xfrm></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:{kind}></w:drawing>"
+            )
+        },
+    );
+    let side = || prop::sample::select(vec!["72pt", "1in", "96", "-3px", "1e999", "auto"]);
+    let crop = prop::sample::select(vec!["0", "16384f", ".5", "120%", "-1e300", "x"]);
+    let holder = prop::sample::select(vec!["pict", "object"]);
+    let vml = (id, side(), side(), crop, side(), holder).prop_map(|(id, w, h, crop, turn, holder)| {
+        format!(
+            "<w:{holder}><v:shape style=\"width:{w};height:{h};rotation:{turn};flip:x y\"><v:imagedata r:id=\"{id}\" cropleft=\"{crop}\"/></v:shape></w:{holder}>"
+        )
+    });
+    prop_oneof![
+        drawing.clone(),
+        vml.clone(),
+        (drawing, vml).prop_map(|(d, v)| format!(
+            "<mc:AlternateContent><mc:Choice Requires=\"wps\">{d}</mc:Choice><mc:Fallback>{v}</mc:Fallback></mc:AlternateContent>"
+        )),
+    ]
+}
+
+/// Pictures and text boxes in up to four levels of DrawingML or VML groups, embedded objects or text
+/// boxes in the text of text boxes, the groups' sizes, units, turns and flips in or out of range.
+fn arb_docx_group() -> impl Strategy<Value = String> {
+    let leaves = (arb_docx_leaf(), arb_docx_leaf(), arb_docx_leaf());
+    let text = leaves.prop_map(|(ppr, rpr, t)| {
+        format!("<w:txbxContent><w:p><w:pPr>{ppr}</w:pPr><w:r><w:rPr>{rpr}</w:rPr><w:t>{t}</w:t></w:r></w:p></w:txbxContent>")
+    });
+    prop_oneof![arb_docx_picture(), text].prop_recursive(4, 16, 3, |inside| {
+        let length = || prop::sample::select(vec!["127000", "0", "-5", "9999999999999", "2in", "1e999", "x"]);
+        let turn = prop::sample::select(vec!["0", "5400000", "-99999999999999", "1e308"]);
+        let units = prop::sample::select(vec!["1000,1000", "21600", "0,-1", "1e-300,1e300", "x"]);
+        let shapes = prop::collection::vec(inside, 1..3).prop_map(|s| s.concat());
+        (0..4, (length(), length(), length(), length()), turn, any::<bool>(), units, shapes).prop_map(
+            |(kind, (cx, cy, across, down), turn, flip, units, shapes)| match kind {
+                0 => format!(
+                    "<w:drawing><wp:anchor><a:graphic><a:graphicData><wpg:wgp><wpg:grpSpPr><a:xfrm rot=\"{turn}\" flipV=\"{flip}\"><a:ext cx=\"{cx}\" cy=\"{cy}\"/>\
+                     <a:chExt cx=\"{across}\" cy=\"{down}\"/></a:xfrm></wpg:grpSpPr>{shapes}</wpg:wgp></a:graphicData></a:graphic></wp:anchor></w:drawing>"
+                ),
+                1 => format!("<w:pict><v:group style=\"width:{cx};height:{cy};rotation:{turn};flip:y\" coordsize=\"{units}\">{shapes}</v:group></w:pict>"),
+                2 => format!("<w:object>{shapes}</w:object>"),
+                _ => format!("<w:pict><v:shape><v:textbox><w:txbxContent><w:p><w:r>{shapes}</w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict>"),
+            },
+        )
     })
 }
 
 /// Elements the Word document reader knows that hold others, opened or closed by
 /// [`arb_docx_token`].
-const DOCX_TAGS: &str = "p r t pPr rPr tbl tr tc sdt sdtContent hyperlink del ins style docDefaults rPrDefault pPrDefault";
+const DOCX_TAGS: &str = "p r t pPr rPr tbl tr tc sdt sdtContent hyperlink del ins style docDefaults rPrDefault pPrDefault pict txbxContent";
 
 /// Empty elements the Word document reader knows.
 const DOCX_EMPTY: &str = "b i caps smallCaps strike dstrike vanish tab ptab br cr noBreakHyphen softHyphen bidi p";
@@ -594,7 +825,7 @@ fn arb_docx_leaf() -> impl Strategy<Value = String> {
 
 /// Control words the RTF reader knows, and one it doesn't.
 const RTF_WORDS: &str = "par line pard plain b i ul ulnone fs f cf u uc qc qj li fi sb sa rtlpar cell row tab fonttbl colortbl red blue \
-                         pict bin deff super sub up dn scaps caps ansicpg mac stylesheet upr ud zzunknown";
+                         pict bin deff super sub up dn scaps caps ansi ansicpg mac pc pca fcharset cpg stylesheet upr ud zzunknown";
 
 /// A piece of an RTF file: a brace, a control word the reader knows or doesn't (with a parameter
 /// in or out of range, or none), a control symbol, text or raw bytes.
@@ -611,6 +842,9 @@ fn arb_rtf_token() -> impl Strategy<Value = Vec<u8>> {
         Just(b"\\*".to_vec()),
         Just(b";".to_vec()),
         (words, param, any::<bool>()).prop_map(word),
+        // Code pages the reader knows, with lead and trail bytes of the double-byte ones.
+        prop::sample::select(vec!["\\ansicpg932 ", "\\ansicpg1251 ", "\\fcharset128 ", "\\fcharset0 ", "\\cpg950 ", "\\'93", "\\'93\\'fa"])
+            .prop_map(|s| s.as_bytes().to_vec()),
         prop::sample::select(vec!["\\'e9", "\\'9", "\\~", "\\-", "\\_", "\\\\", "\\{", "\\}", "\\\r\n", "\\|"]).prop_map(|s| s.as_bytes().to_vec()),
         "[a-z ]{0,6}".prop_map(String::into_bytes),
         prop::collection::vec(any::<u8>(), 0..4),

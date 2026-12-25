@@ -1,15 +1,16 @@
 //! PSD export: a layered bitmap at 8 bits per channel, written from the format's public
-//! specification. The file holds the header, the resolution, colour profile and slices resources,
-//! the layer records and their channels (PackBits row by row; groups as section dividers), then the
-//! merged image, which readers that skip layers show. RGB, CMYK (stored as 255 − ink, as the
-//! format keeps inks) or grayscale.
+//! specification. The file holds the header, the resolution, colour profile, slices and XMP
+//! resources, the layer records and their channels (PackBits row by row; groups as section
+//! dividers), then the merged image, which readers that skip layers show. RGB, CMYK (stored as
+//! 255 − ink, as the format keeps inks) or grayscale.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{Point, Rect};
+use craft_geom::{PathData, Point, Rect};
 use vectorcraft_color::{BlendMode, cms};
+use vectorcraft_doc::open_fills::fills_only_closed;
 use vectorcraft_doc::text::TypeAntiAlias;
 use vectorcraft_doc::{
     AppearanceItem, Document, Effect, Knockout, LayerColor, Node, NodeId, NodeKind, SliceKind, SliceOptions, SliceSource, SymbolBoxes, TextObject,
@@ -303,7 +304,7 @@ fn resource(out: &mut Vec<u8>, id: u16, data: &[u8]) -> Result<(), String> {
 }
 
 /// Everything a PSD file holds.
-struct File {
+struct File<'a> {
     width: u32,
     height: u32,
     model: ColorModel,
@@ -316,6 +317,8 @@ struct File {
     icc: Option<Arc<[u8]>>,
     /// Image resource 1050's data, when the file has slices.
     slices: Option<Vec<u8>>,
+    /// The XMP packet, when the file has one.
+    xmp: Option<&'a str>,
 }
 
 /// Refuse a size the format can't store.
@@ -326,7 +329,7 @@ fn check_size(w: u32, h: u32) -> Result<(), String> {
     Ok(())
 }
 
-impl File {
+impl File<'_> {
     fn write(&self) -> Result<Vec<u8>, String> {
         let (w, h) = (self.width, self.height);
         check_size(w, h)?;
@@ -347,7 +350,7 @@ impl File {
         // No colour mode data.
         out.extend(0u32.to_be_bytes());
         // Image resources: the resolution (16.16 fixed point, pixels per inch shown in inches), the
-        // profile, the slices.
+        // profile, the slices, the XMP packet.
         let ppi = if self.ppi.is_finite() && self.ppi > 0.0 { self.ppi } else { 72.0 };
         let fixed = (ppi.min(30_000.0) * 65536.0).round() as u32;
         let res = [fixed.to_be_bytes(), [0, 1, 0, 1], fixed.to_be_bytes(), [0, 1, 0, 1]].concat();
@@ -358,6 +361,9 @@ impl File {
         }
         if let Some(slices) = &self.slices {
             resource(&mut resources, SLICES, slices)?;
+        }
+        if let Some(xmp) = self.xmp {
+            resource(&mut resources, XMP, xmp.as_bytes())?;
         }
         out.extend(len32(resources.len())?.to_be_bytes());
         out.extend(resources);
@@ -414,19 +420,19 @@ fn icc(o: &PsdOptions) -> Result<Option<Arc<[u8]>>, String> {
 }
 
 /// `img` as a flat PSD: the merged image alone, on white where it is transparent (CMYK separated
-/// from the screen colours; [`export`] draws inks).
-pub fn encode(img: &Rendered, ppi: f64, o: &PsdOptions) -> Result<Vec<u8>, String> {
+/// from the screen colours; [`export`] draws inks), holding the XMP packet `xmp`, if any.
+pub fn encode(img: &Rendered, ppi: f64, xmp: Option<&str>, o: &PsdOptions) -> Result<Vec<u8>, String> {
     let inks = (o.color_model == ColorModel::Cmyk).then(|| jpeg::separated(img));
     let merged = planes(o.color_model, &img.to_straight(), inks.as_deref(), true, false);
-    File { width: img.width, height: img.height, model: o.color_model, merged, alpha: false, records: vec![], ppi, icc: icc(o)?, slices: None }
+    File { width: img.width, height: img.height, model: o.color_model, merged, alpha: false, records: vec![], ppi, icc: icc(o)?, slices: None, xmp }
         .write()
 }
 
 /// `region` of `doc` as a PSD with `opts` (see [`PsdOptions`]). The merged image is the export's
 /// render; with Write Layers each part is also drawn alone as its own layer, cropped to what it
 /// paints, its opacity and blend mode in the layer's record. The user and object slices that reach
-/// into `region` are written with or without layers ([`slices`]). Returned with the file: what its
-/// layers hold and lose.
+/// into `region` are written with or without layers ([`slices`]), and so is the XMP packet of `opts`.
+/// Returned with the file: what its layers hold and lose.
 pub(crate) fn export(r: &mut Renderer, doc: &Document, region: Rect, opts: &RasterExportOptions) -> Result<(Vec<u8>, LayerReport), String> {
     export_within(r, doc, region, opts, MAX_LAYER_BYTES)
 }
@@ -444,6 +450,8 @@ pub(crate) fn export_within(
     opts: &RasterExportOptions,
     layer_bytes: u64,
 ) -> Result<(Vec<u8>, LayerReport), String> {
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     let o = &opts.psd;
     let scale = opts.scale();
     let (width, height) = crate::region_pixels(region, scale);
@@ -508,12 +516,16 @@ pub(crate) fn export_within(
         merged.pop();
         alpha = false;
     }
-    let file = File { width, height, model: o.color_model, merged, alpha, records, ppi: opts.ppi, icc: icc(o)?, slices }.write()?;
+    let xmp = opts.xmp.as_deref();
+    let file = File { width, height, model: o.color_model, merged, alpha, records, ppi: opts.ppi, icc: icc(o)?, slices, xmp }.write()?;
     Ok((file, report))
 }
 
 /// The image resource that holds the slices.
 const SLICES: u16 = 1050;
+
+/// The image resource that holds the XMP packet, as UTF-8 (ISO 16684-3).
+const XMP: u16 = 1060;
 
 /// The most slices one file holds (as many as `document.open` reads).
 pub(crate) const MAX_SLICES: usize = 10_000;
@@ -1073,15 +1085,20 @@ fn type_layer(c: &Node, by: Blending, hidden: bool) -> bool {
     (c.visible || hidden) && (psd_type::editable(c).is_some() || holds_type(c, by, hidden))
 }
 
-/// Do the own fills and strokes of layer or group `n` have a shape to paint? Its Pathfinder and
+/// Does own fill or stroke `i` of layer or group `n` have a shape to paint? Its Pathfinder and
 /// geometry effects are applied first, as [`effects::evaluate_container`] applies them, and the
 /// shapes are the ones it paints ([`effects::member_shapes`]): images, symbol instances and guides
 /// give none, and a clipping path gives its outline. Raster effects, color adjustments, Crop Marks
 /// and Vector Halftone work on what the fills and strokes have painted, and add no shape. A 3D
-/// effect builds its own.
-fn has_shape(doc: &Document, n: &Node) -> bool {
+/// effect builds its own. A fill that Don't Fill Open Paths limits to closed subpaths
+/// ([`fills_only_closed`]) needs one among the members.
+fn has_shape(doc: &Document, n: &Node, i: &AppearanceItem) -> bool {
     if effects::has_solid(n) || effects::has_revolve(n) {
         return true;
+    }
+    let closed = |(path, _): &(PathData, _)| path.subpaths.iter().any(|sp| sp.closed);
+    if fills_only_closed(i) && !effects::member_shapes(Some(doc), n).iter().any(closed) {
+        return false;
     }
     let reshaped = effects::has_pathfinder(n) || effects::has_geometry(&n.appearance.effects);
     let art = reshaped.then(|| effects::evaluate_container(Some(doc), n)).flatten();
@@ -1127,7 +1144,7 @@ fn blends_through(n: &Node, by: Blending) -> bool {
             let mut members = children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| drawn(c));
             let outlined = |c: &Node| effects::outline_object(Some(by.doc), c);
             members.any(|c| inside(c)) && effects::compound_shape_area(Some(by.doc), n, Some(&outlined)).is_none()
-                || items().any(effects::paints) && has_shape(by.doc, n)
+                || items().any(|i| effects::paints(i) && has_shape(by.doc, n, i))
         }
         // Their art is made from these: a blend's steps from two of them, whatever each one paints.
         _ => n.children().is_some_and(|children| children.iter().any(|c| c.visible && inside(c))),

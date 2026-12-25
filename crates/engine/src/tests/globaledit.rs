@@ -764,6 +764,7 @@ fn symbol_instances_of_one_symbol_match() {
     let was = xf(&s, second);
     s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
     let (now, want) = (xf(&s, second).as_coeffs(), (Affine::translate((10.0, 0.0)) * was).as_coeffs());
+    // test-lint: allow all-unguarded `as_coeffs` gives an array of six numbers
     assert!(now.iter().zip(want).all(|(p, q)| (p - q).abs() < 1e-6), "{now:?} vs {want:?}");
 }
 
@@ -1479,5 +1480,6 @@ fn a_rotated_symbol_instance_is_taken_and_a_reflected_one_is_not() {
     // The instance turned by 30° counter-clockwise moves along its own direction.
     let moved = Affine::rotate((-30f64).to_radians()) * Point::new(10.0, 0.0);
     let (now, want) = (xf(&s, turned).as_coeffs(), (Affine::translate(moved.to_vec2()) * was).as_coeffs());
+    // test-lint: allow all-unguarded `as_coeffs` gives an array of six numbers
     assert!(now.iter().zip(want).all(|(p, q)| (p - q).abs() < 1e-6), "{now:?} vs {want:?}");
 }

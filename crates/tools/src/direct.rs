@@ -282,6 +282,16 @@ fn reshape_params(cx: &ToolContext, items: &[(NodeId, Vec<AnchorRef>)], d: Vec2)
     drawn::on_canvas(cx, items.iter().map(|(id, _)| *id), params)
 }
 
+/// The params of `text.reshapeArea` moving the selected frame anchors `items` by `d` on the canvas
+/// and the selected ruler guides by `guides`.
+fn picked_frame_params(cx: &ToolContext, items: &[(NodeId, Vec<AnchorRef>)], d: Vec2, guides: Vec2) -> Value {
+    let mut params = reshape_params(cx, items, d);
+    if !cx.selection.guides.is_empty() {
+        params["guides"] = json!([guides.x, guides.y]);
+    }
+    params
+}
+
 /// The preview of a drag that moves the direct-selected anchors and the objects selected whole by
 /// `d` on the canvas.
 fn move_selected_anchors(cx: &ToolContext, d: Vec2) -> Action {
@@ -351,6 +361,8 @@ pub struct DirectSelectionTool {
     /// What the anchor holding paths moved whole snaps to while Alt makes a copy: the original left
     /// behind too. Gathered with [`Self::anchor_snap`], before the previews move the original.
     copy_snap: Option<PointSnap>,
+    /// The last preview of the drag of whole objects showed a copy ([`ToolContext::drag_copies`]).
+    move_copies: bool,
     /// With Smart Guides › Snap to Last Location, for paths selected whole that an anchor holds
     /// while they move: the targets that put the move back where it began, and the bounds it began
     /// with. Set when the move begins.
@@ -475,6 +487,7 @@ impl DirectSelectionTool {
             anchor_snap: None,
             line_end: None,
             copy_snap: None,
+            move_copies: false,
             last_location: None,
             handle_snap: HandleSnap::default(),
             move_snap: None,
@@ -524,17 +537,13 @@ impl DirectSelectionTool {
 
     /// The selected frame anchors that still apply, each object with its anchors. They apply while
     /// nothing else changed the document or the selection since they were picked (a drag of them
-    /// changes it as it goes), and only while the selection holds nothing else: every selected
-    /// object is editable area type with selected frame anchors, and no path anchors or ruler
-    /// guides are selected. Otherwise the type is selected whole.
+    /// changes it as it goes), and only while no other object is selected: every selected object is
+    /// editable area type with selected frame anchors, and no path anchors are selected. Otherwise
+    /// the type is selected whole. Selected ruler guides move with the anchors
+    /// ([`picked_frame_params`]).
     fn frame_anchors(&self, cx: &ToolContext) -> FrameAnchors {
         let dragging = matches!(self.state, State::TypeArea { began: true, .. });
-        if self.group
-            || self.frame.is_empty()
-            || (!dragging && cx.revision != self.frame_revision)
-            || !cx.selection.anchors.is_empty()
-            || !cx.selection.guides.is_empty()
-        {
+        if self.group || self.frame.is_empty() || (!dragging && cx.revision != self.frame_revision) || !cx.selection.anchors.is_empty() {
             return vec![];
         }
         let editable = cx.doc.editable();
@@ -1443,7 +1452,9 @@ impl Tool for DirectSelectionTool {
         }
         if let Some((items, d)) = self.frame_nudge(cx, key, mods) {
             self.hover = None;
-            return vec![Action::Exec("text.reshapeArea".into(), reshape_params(cx, &items, d)), Action::Notify(FRAME_PICKED.into())];
+            // The guides keep to the page's axes, as `object.nudge` moves them.
+            let guides = ToolContext { constrain_angle: 0.0, ..*cx }.arrow_nudge(key, mods).unwrap_or(d);
+            return vec![Action::Exec("text.reshapeArea".into(), picked_frame_params(cx, &items, d, guides)), Action::Notify(FRAME_PICKED.into())];
         }
         if self.claims_letter(key)
             && let State::Marquee { enclosed, .. } = &mut self.state
@@ -1687,7 +1698,9 @@ impl Tool for DirectSelectionTool {
                 }
                 let d = move_delta(start, p, ev.mods.shift, cx.constrain_angle);
                 let cmd = if on_path { "text.reshapePath" } else { "text.reshapeArea" };
-                out.push(Action::Preview(cmd.into(), reshape_params(cx, &items, d)));
+                let picked = !self.frame_anchors(cx).is_empty();
+                let params = if picked { picked_frame_params(cx, &items, d, d) } else { reshape_params(cx, &items, d) };
+                out.push(Action::Preview(cmd.into(), params));
                 self.state = State::TypeArea { items, start, began: true, deselect };
                 out
             }
@@ -1870,7 +1883,7 @@ impl Tool for DirectSelectionTool {
         if !self.group {
             match self.state {
                 // Alt-dragging leaves a copy behind.
-                State::MoveObject { began: true, .. } if m.alt => return Cursor::SelectionCopy,
+                State::MoveObject { began: true, .. } if cx.drag_copies(m.alt, self.move_copies) => return Cursor::SelectionCopy,
                 // An Alt-marquee is Group Selection's until it is released.
                 State::Marquee { whole: true, .. } => return Cursor::GroupSelection,
                 // Bending a segment keeps the cursor that offered it.
@@ -2202,11 +2215,11 @@ impl DirectSelectionTool {
         }
         // The selected objects follow: the type is selected while it has selected frame anchors, and
         // a click that picks a new anchor without Shift selects that type's type path alone unless
-        // the type is the one object selected. Shift adds or takes away a type path among selected
+        // the type is the only thing selected. Shift adds or takes away a type path among selected
         // type paths, and the type itself among other selected objects (a marquee's).
         let mut out = vec![];
         let any = picked.contains_key(&id);
-        if !shift && !on && cx.selection.objects != [id] {
+        if !shift && !on && (cx.selection.objects != [id] || !cx.selection.guides.is_empty()) {
             out.push(select_type_path(id, "set"));
         } else if shift && cx.selection.contains(id) != any {
             out.push(if cx.selection.is_empty() || cx.selection.is_type_paths() {
@@ -2434,6 +2447,7 @@ impl DirectSelectionTool {
             return self.press_frame_anchor(cx, id, (si, ai), p, ev.mods.shift);
         }
         if cx.doc.node(id).is_some_and(is_path_type) {
+            self.frame.clear();
             return self.press_type_area(cx, id, vec![(id, vec![(si, ai)])], p, ev.mods.shift);
         }
         // Alt picks the whole path (and Alt-drag copies it), as on a segment. On a path
@@ -2848,20 +2862,20 @@ impl DirectSelectionTool {
         (start, grab, hold, edge, began): (Point, Option<Point>, Point, bool, bool),
     ) -> Vec<Action> {
         let mut out = vec![];
+        let copy = cx.drag_copies(ev.mods.alt, began && self.move_copies);
         if !began {
             if p.distance(start) < cx.tol(3.0) {
                 return out;
             }
             // With direct-selected anchors or segments in the selection, the drag moves
             // them and the objects selected whole (`path.moveAnchors`), as an anchor drag
-            // does, while Alt is up; the other anchors of a partly selected path stay in
+            // does, while it makes no copy; the other anchors of a partly selected path stay in
             // place. The history names the move or the copy at the end.
             self.partial_snap =
                 (!cx.selection.anchors.is_empty()).then(|| PointSnap::moving(cx, || Targets::for_anchor_drag(cx.snap_art(), cx.selection)));
             let grid = self.partial_snap.is_some() && grab.is_none() && (cx.snap_to_grid || cx.snaps_to_pixel(PixelOp::Moving));
             self.partial_grid = grid.then(|| MoveSnap::grid_only(drawn_anchor_bounds(cx)));
-            let copy = ev.mods.alt && self.partial_snap.is_none();
-            out.push(Action::Begin(if copy { "Copy".into() } else { "Move".into() }));
+            out.push(Action::Begin(if copy && self.partial_snap.is_none() { "Copy".into() } else { "Move".into() }));
             self.state = State::MoveObject { start, grab, hold, edge, began: true, deselect: None };
             if grab.is_some() {
                 // Alt can go down or up at any time: gather both while nothing has moved.
@@ -2880,9 +2894,8 @@ impl DirectSelectionTool {
         // A Cmd/Ctrl pressed during the drag suspends snapping until it is let go: the grid, Smart
         // Guides, Snap to Point and Snap to Last Location alike.
         let free = self.cmd.suspends_snapping(ev.mods);
-        if !ev.mods.alt
-            && let Some(snap) = &self.partial_snap
-        {
+        self.move_copies = copy;
+        if !copy && let Some(snap) = &self.partial_snap {
             let held = grab.unwrap_or(hold);
             if !free {
                 let shift = ev.mods.shift.then(|| Leave::segment(cx, held, true));
@@ -2905,11 +2918,11 @@ impl DirectSelectionTool {
             out.push(move_selected_anchors(cx, d));
             return out;
         }
-        let snap = if ev.mods.alt { &self.copy_snap } else { &self.anchor_snap };
+        let snap = if copy { &self.copy_snap } else { &self.anchor_snap };
         let back = self
             .last_location
             .as_ref()
-            .filter(|_| cx.smart_guides && !cx.grid_overrides_snap_targets() && cx.snap_to_last_location && !ev.mods.alt && !free)
+            .filter(|_| cx.smart_guides && !cx.grid_overrides_snap_targets() && cx.snap_to_last_location && !copy && !free)
             .and_then(|(t, from)| t.snap_back(*from, d, cx.snap_tol()));
         if let (Some(_), Some(ov)) = (grab, back) {
             (d, self.guides) = (Vec2::ZERO, ov);
@@ -2918,13 +2931,13 @@ impl DirectSelectionTool {
             let (q, guides) = snap.snap_from(cx, grab + (p - start), shift.as_ref());
             (d, self.guides) = (q - grab, guides);
         } else if !free && let Some(snap) = &mut self.move_snap {
-            (d, self.guides) = if ev.mods.shift { snap.snap_along(cx, hold, d, ev.mods.alt) } else { snap.snap(cx, hold, d, ev.mods.alt) };
+            (d, self.guides) = if ev.mods.shift { snap.snap_along(cx, hold, d, copy) } else { snap.snap(cx, hold, d, copy) };
         }
         self.snapped = snapped(d, unsnapped, ev.mods.shift, &self.guides);
         self.moved = Some(d);
-        let mut params = json!({"matrix": matrix_json(craft_geom::Affine::translate(d)), "copy": ev.mods.alt});
+        let mut params = json!({"matrix": matrix_json(craft_geom::Affine::translate(d)), "copy": copy});
         // An Alt-drag copy follows Draw Behind.
-        if ev.mods.alt {
+        if copy {
             params["drawBehind"] = json!(true);
         }
         out.push(Action::Preview("object.transform".into(), drawn::transform_on_canvas(cx, params)));
@@ -2947,7 +2960,7 @@ impl DirectSelectionTool {
         if let (false, Some((id, anchor))) = (began, self.frame_click.take()) {
             self.frame = BTreeMap::from([(id, BTreeSet::from([anchor]))]);
             let mut out = vec![];
-            if cx.selection.objects != [id] {
+            if cx.selection.objects != [id] || !cx.selection.guides.is_empty() {
                 out.push(select_type_path(id, "set"));
             }
             out.push(Action::Notify(FRAME_PICKED.into()));

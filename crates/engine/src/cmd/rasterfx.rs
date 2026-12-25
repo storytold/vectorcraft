@@ -295,7 +295,7 @@ fn effect_region(d: &Document, whole: &Node, scale: f64) -> Option<(Rect, f64)> 
     // effects reach beyond that.
     let b = effects::stroke::without_lobe_fallback(|| vectorcraft_render::painted_bounds(d, whole))?;
     let rows = whole.appearance.items.iter().filter(|i| effects::draws_effects(whole, i));
-    let reach = rows.map(|i| effects::outset(i.effects(), b)).fold(0.0, f64::max) + 2.0 + d.raster_effects.add_around;
+    let reach = rows.map(|i| effects::outset(i.effects(), b, whole.id.0)).fold(0.0, f64::max) + 2.0 + d.raster_effects.add_around;
     let b = b.inflate(reach, reach);
     // An area too large for f64 gives a zero scale and an image transform that is not finite.
     let area = b.width() * b.height();
@@ -441,19 +441,23 @@ pub(crate) fn raster_fx_below(n: &Node, row: usize) -> Vec<RasterFx> {
         return vec![];
     }
     let rows = n.appearance.items.iter().take(row).filter(|i| effects::draws_effects(n, i)).map(AppearanceItem::effects);
-    std::iter::once(&n.appearance.effects).chain(rows).flat_map(|e| effects::raster_effects(e)).collect()
+    std::iter::once(&n.appearance.effects).chain(rows).flat_map(|e| effects::raster_effects_of(e, n.id.0)).collect()
 }
 
-/// Remove the raster effects that [`raster_fx_below`] lists.
+/// Remove the raster effects that [`raster_fx_below`] lists. Its Transform effects keep their
+/// reference points ([`effects::pin_transforms`]).
 pub(crate) fn strip_raster_below(n: &mut Node, row: usize) {
+    effects::pin_transforms(n);
     n.appearance.effects.retain(|e| !effects::is_raster(&e.id));
     for it in n.appearance.items.iter_mut().take(row) {
         it.effects_mut().retain(|e| !effects::is_raster(&e.id));
     }
 }
 
-/// Remove the raster effects of the fills and strokes of `n` from `row` up.
+/// Remove the raster effects of the fills and strokes of `n` from `row` up. Its Transform effects
+/// keep their reference points ([`effects::pin_transforms`]).
 pub(crate) fn strip_raster_rows(n: &mut Node, row: usize) {
+    effects::pin_transforms(n);
     for it in n.appearance.items.iter_mut().skip(row) {
         it.effects_mut().retain(|e| !effects::is_raster(&e.id));
     }
@@ -466,8 +470,10 @@ pub(crate) fn strip_raster(n: &mut Node, members: bool) {
 }
 
 /// Keep the effects of `n` (its own and its fills' and strokes') that `keep` accepts and, with
-/// `members`, of everything inside it.
+/// `members`, of everything inside it. The Transform effects among them keep their reference points
+/// ([`effects::pin_transforms`]).
 fn retain_effects(n: &mut Node, members: bool, keep: &dyn Fn(&Effect) -> bool) {
+    effects::pin_transforms(n);
     n.appearance.effects.retain(keep);
     for it in &mut n.appearance.items {
         it.effects_mut().retain(keep);
@@ -661,10 +667,13 @@ pub(crate) fn images_made(n: &Node) -> u32 {
 /// 0 when it paints nothing.
 pub(crate) fn raster_pixels(d: &Document, n: &Node, below: bool, members: bool) -> u64 {
     if !below && let Some((art, r, _)) = rasterize_effect_art(d, n) {
+        if draws_view_items_alone(d, &art) {
+            return 0;
+        }
         // Measured as Object › Rasterize measures it.
         let scale = r.ppi.unwrap_or(d.raster_effects_ppi) / 72.0;
         let side = f64::from(vectorcraft_render::MAX_RASTER_SIDE);
-        let size = vectorcraft_render::drawn_bounds(d, &art).map(|b| {
+        let size = vectorcraft_render::rasterize_bounds(d, &art).map(|b| {
             let b = b.inflate(r.add_around, r.add_around);
             ((b.width() * scale).ceil().max(1.0), (b.height() * scale).ceil().max(1.0))
         });
@@ -681,15 +690,27 @@ pub(crate) fn raster_pixels(d: &Document, n: &Node, below: bool, members: bool) 
         .map_or(0, |(r, scale)| ((r.width() * scale).round() * (r.height() * scale).round()) as u64)
 }
 
+/// Does `whole` draw only guides and template layers, which an image of it leaves out? The dots that an
+/// inverted Vector Halftone fills their area with are other art.
+fn draws_view_items_alone(d: &Document, whole: &Node) -> bool {
+    effects::stroke::without_lobe_fallback(|| {
+        vectorcraft_render::rasterize_bounds(d, whole).is_none() && vectorcraft_render::drawn_bounds(d, whole).is_some()
+    })
+}
+
 /// The images Effect › Rasterize makes of `n`, keeping its spot inks when eligible, when
 /// that is its only visible raster effect and is its own (not a fill's or a stroke's): made of `n`
 /// without that effect and without its transparency, which stays on the object. When Transform
 /// effects after the Rasterize effect move or copy its image ([`vectorcraft_render::rasterize_stage`]),
 /// the image is made of the art before them once and placed by each of their maps, as the canvas
-/// draws it: with copies, a group of the placements with the lowest first. `None` otherwise, when
+/// draws it: with copies, a group of the placements with the lowest first. An empty group when `n`
+/// holds only guides and template layers, which no image shows. `None` otherwise, when
 /// those Transform effects flatten every placement, or when the image can't be made.
 fn rasterize_effect_image(d: &mut Document, n: &Node, report: Option<&mut FlattenReport>) -> Option<Node> {
     let (whole, r, maps) = rasterize_effect_art(d, n)?;
+    if draws_view_items_alone(d, &whole) {
+        return Some(Node::group(d.alloc_id(), vec![]));
+    }
     let p = json!({
         "ppi": r.ppi.unwrap_or(d.raster_effects_ppi),
         "colorModel": r.color_model.id(),
@@ -842,7 +863,7 @@ pub(crate) fn put_below(d: &mut Document, m: &mut Node, image: Node) {
         NodeKind::Layer { children, clip, .. } => children.insert(usize::from(*clip).min(children.len()), Arc::new(image)),
         _ => {
             let mut inner = m.clone();
-            inner.id = d.alloc_id();
+            d.set_fresh_id(&mut inner);
             (inner.name, inner.opacity, inner.blend, inner.isolate) = (None, 1.0, Default::default(), false);
             (inner.visible, inner.locked) = (true, false);
             inner.extras_mut().mask = None;
@@ -892,6 +913,9 @@ pub(crate) fn split_at(n: &Node) -> usize {
     }
     let over = over_art(n);
     let at = match n.kind {
+        // Each copy of the object has the raster effects of its fills and strokes, and an image's
+        // fills and strokes paint a shape of their own on each.
+        NodeKind::Text(_) | NodeKind::Image(_) | NodeKind::SymbolInstance { .. } if effects::copies_carry_raster(n) => 0,
         // Each copy has its own fills and strokes: the shadows of one fall on the copies under it.
         NodeKind::Path { .. } | NodeKind::Compound { .. } if effects::has_transform_art(n) || effects::has_transform_copies(n) => {
             if items.iter().skip(over).any(has_fx) { 0 } else { items.len() }
@@ -939,6 +963,7 @@ fn placed_symbol(d: &Document, n: &Node) -> Option<Node> {
     let mut art = vectorcraft_render::instance_art(&d.symbols.iter().find(|s| s.name == *symbol)?.art, n);
     art.transform(*xf, false);
     let mut g = n.clone();
+    g.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(n);
     g.kind = NodeKind::Group { children: vec![Arc::new(art)], clip: false };
     Some(g)
 }
@@ -1299,7 +1324,7 @@ fn staged_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> 
 /// Does `n`, its drawable type path, or anything inside it or its enabled opacity mask, list a Rasterize effect whose
 /// image the Transform effects after it move ([`effects::rasterize_stage`])?
 fn holds_stage(n: &Node) -> bool {
-    effects::rasterize_stage(&n.appearance.effects).is_some()
+    effects::rasterize_stage(&n.appearance.effects, n.id.0).is_some()
         || n.type_path_shape().is_some_and(|shape| holds_stage(&shape))
         || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && holds_stage(&m.art))
         || n.children().is_some_and(|ch| ch.iter().any(|c| holds_stage(c)))
@@ -1313,7 +1338,8 @@ fn inks_for(out: &mut Document, which: Which) {
 }
 
 /// A copy of `doc` with [`staged`] applied in its layers, symbol definitions and pattern tiles,
-/// `None` when nothing changes.
+/// `None` when nothing changes. Its placed files are mounted, so that the images are drawn with the
+/// images, symbols and patterns of those files.
 fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     let holds = doc.layers.iter().any(|n| holds_stage(n))
         || doc.symbols.iter().any(|s| holds_stage(&s.art))
@@ -1321,7 +1347,7 @@ fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Documen
     if !holds {
         return None;
     }
-    let mut out = doc.clone();
+    let mut out = doc.with_placed_art().into_owned();
     inks_for(&mut out, report.which);
     let mut changed = false;
     if let Some(layers) = staged_all(&mut out, &doc.layers, report) {
@@ -1423,7 +1449,8 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     if !any(&doc.layers) && !doc.symbols.iter().any(|s| needs_shown(&s.art, which)) && !doc.patterns.iter().any(|p| any(&p.art)) {
         return None;
     }
-    let shown = symbol_roots_shown(doc);
+    let scoped = vectorcraft_brush::with_placed_brushes(doc);
+    let shown = symbol_roots_shown(&scoped);
     let doc = &*shown;
     // Rasterize images that Transform effects after them move, before those effects are baked.
     let pre = staged_document(doc, report);
@@ -1827,6 +1854,27 @@ mod tests {
             s.execute("layer.target", &json!({"id": id.0})).unwrap();
             s.execute("effect.expandAppearance", &json!({})).unwrap();
             assert_type_clip_art(&doc, &s.doc().unwrap().doc);
+        }
+    }
+
+    /// The groups that stand in for a symbol instance while its raster effects become images and
+    /// while transparency is flattened take its effects without its Pathfinder effect.
+    #[test]
+    fn placed_symbols_leave_out_an_instances_pathfinder_effect() {
+        use vectorcraft_doc::{Document, Effect, Node, NodeId, Symbol};
+
+        let mut d = Document::new(100.0, 100.0);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 30.0, 30.0));
+        let art = Node::path(NodeId(800), square, vectorcraft_doc::Appearance::default_art());
+        d.symbols.push(Symbol { dynamic: false, name: "S".into(), art: std::sync::Arc::new(art) });
+        let mut n = Node::new(NodeId(900), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+        for id in ["pathfinder.add", "stylize.dropShadow"] {
+            n.appearance.effects.push(Effect { id: id.into(), params: json!({}), visible: true });
+        }
+        for group in [super::placed_symbol(&d, &n), crate::cmd::flatten::instance_group(&d, &n)] {
+            let group = group.unwrap();
+            assert!(matches!(group.kind, NodeKind::Group { .. }));
+            assert_eq!(group.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"]);
         }
     }
 

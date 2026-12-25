@@ -166,7 +166,7 @@ const IMAGE_MAP: FormatOption = FormatOption {
     name: "imageMap",
     ty: "string",
     default: "\"none\"",
-    description: "none, client (an HTML page with <map>, <stem>.html) or server (an NCSA <stem>.map): the areas of objects with a URL and an Image Map shape (attributes.set)",
+    description: "none, client (an HTML page with <map>, <stem>.html) or server (an NCSA <stem>.map): the areas of objects with a URL and an Image Map shape (attributes.set); javascript:, vbscript:, data: and file: URLs are left out with a warning",
 };
 
 const COLORS: FormatOption =
@@ -755,7 +755,7 @@ const WORD_EXTS: &[&str] = &["docx", "doc"];
 /// sets it ([`TEXT_EXTS`], [`RTF_EXTS`], [`DOCX_EXTS`] and [`DOC_EXTS`]).
 pub const TEXT_DOCUMENT_EXTS: &[&str] = &["txt", "rtf", "docx", "doc"];
 
-/// The Open and Place dialogs' filters of text, RTF and Word files, after the document formats.
+/// The Open and Place dialogs' filters of text, RTF and Word files.
 fn text_document_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
     [("Text", TEXT_EXTS), ("RTF", RTF_EXTS), ("Word", WORD_EXTS)].into_iter()
 }
@@ -932,13 +932,16 @@ pub fn readable_format_for_name(name: &str) -> Option<&'static Format> {
     Some(extension(name)).filter(|e| !e.is_empty()).and_then(|e| readable_format(&e))
 }
 
-/// One dialog filter per readable format.
-fn format_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+/// One filter of an open dialog: its name and the extensions it lists.
+pub type DialogFilter = (&'static str, &'static [&'static str]);
+
+/// One dialog filter per readable format, in the order of [`FORMATS`].
+fn format_filters() -> impl Iterator<Item = DialogFilter> {
     format_filters_in(Decoders::BUILT)
 }
 
 /// [`format_filters`] in a build with `decoders`.
-fn format_filters_in(decoders: Decoders) -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+fn format_filters_in(decoders: Decoders) -> impl Iterator<Item = DialogFilter> {
     FORMATS.iter().filter(move |f| reads_in(f, decoders)).map(|f| (f.label, read_extensions(f)))
 }
 
@@ -1042,29 +1045,51 @@ pub fn open_extensions() -> &'static [&'static str] {
     importer_open_part().0
 }
 
+/// The key that sorts format names in dialogs: alphabetically, ignoring letter case.
+pub fn label_sort_key(label: &str) -> String {
+    label.to_lowercase()
+}
+
+/// `filters` in the order dialogs list them: the VectorCraft format, then the others by name
+/// ([`label_sort_key`]). Filters of one name keep their order.
+pub(super) fn in_dialog_order(filters: impl IntoIterator<Item = DialogFilter>) -> Vec<DialogFilter> {
+    let mut filters: Vec<DialogFilter> = filters.into_iter().collect();
+    // By extension: a plug-in can take the format's name but not its extension.
+    filters.sort_by_cached_key(|(label, exts)| (!exts.contains(&"vectorcraft"), label_sort_key(label)));
+    filters
+}
+
+/// File › Open's filters ([`open_filters_with`]) for the files the engine opens.
+pub fn open_filters() -> impl Iterator<Item = DialogFilter> {
+    open_filters_with([])
+}
+
 /// File › Open's filters: "All readable files" first ([`open_extensions`] with
-/// [`TEXT_DOCUMENT_EXTS`]), then one per readable format, then text, RTF and Word (`.docx` and
-/// `.doc`), then one per importer plug-in (under its name, with the extensions [`open_extensions`]
-/// takes from it), then swatch and graphic style libraries (which open in their library panels),
-/// Libraries panel libraries, flattener, PDF, print, perspective grid and export presets and
-/// composite fonts (imported), shortcut sets, scripts (checked without running them) and plug-ins
-/// (installed).
-pub fn open_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+/// [`TEXT_DOCUMENT_EXTS`]), then VectorCraft, then the other documents by name: the readable
+/// formats, text, RTF and Word (`.docx` and `.doc`) and one per importer plug-in (under its name,
+/// with the extensions [`open_extensions`] takes from it). The files that are not documents follow
+/// as a group of their own, by name: swatch and graphic style libraries (which open in their library
+/// panels), Libraries panel libraries, flattener, PDF, print, perspective grid and export presets and
+/// composite fonts (imported), shortcut sets, scripts (checked without running them), plug-ins
+/// (installed) and `others`, the ones only the caller opens.
+pub fn open_filters_with(others: impl IntoIterator<Item = DialogFilter>) -> impl Iterator<Item = DialogFilter> {
     let (_, all, importers) = importer_open_part();
-    std::iter::once(("All readable files", all)).chain(format_filters()).chain(text_document_filters()).chain(importers).chain(other_open_filters())
+    std::iter::once(("All readable files", all))
+        .chain(in_dialog_order(format_filters().chain(text_document_filters()).chain(importers)))
+        .chain(in_dialog_order(other_open_filters().chain(others)))
 }
 
-/// [`open_filters`] without the importer plug-ins: "All readable files" lists [`OPEN_EXTS`]. For
-/// open dialogs whose files the built-in readers read (New from Template, Load Styles, a document
-/// picked for its swatches, symbols, brushes or graphic styles).
-pub fn builtin_open_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
-    std::iter::once(("All readable files", open_exts())).chain(format_filters()).chain(other_open_filters())
+/// [`open_filters`] without text, RTF and Word files and the importer plug-ins: "All readable files"
+/// lists [`OPEN_EXTS`]. For open dialogs whose files the built-in readers read (New from Template,
+/// Load Styles, a document picked for its swatches, symbols, brushes or graphic styles).
+pub fn builtin_open_filters() -> impl Iterator<Item = DialogFilter> {
+    std::iter::once(("All readable files", open_exts())).chain(in_dialog_order(format_filters())).chain(in_dialog_order(other_open_filters()))
 }
 
-/// The open-dialog filters after the document formats: swatch and graphic style libraries,
-/// Libraries panel libraries, presets (perspective grid presets among them), composite fonts,
-/// shortcut sets, scripts and plug-ins.
-fn other_open_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+/// The open-dialog filters of files that are not documents, unsorted: swatch and graphic style
+/// libraries, Libraries panel libraries, presets (perspective grid presets among them), composite
+/// fonts, shortcut sets, scripts and plug-ins.
+fn other_open_filters() -> impl Iterator<Item = DialogFilter> {
     std::iter::once(("Swatch libraries", crate::cmd::swatchlib::LIBRARY_EXTS))
         .chain(std::iter::once(("Graphic Style Libraries", std::slice::from_ref(&vectorcraft_doc::style_libs::STYLES_EXT))))
         .chain(std::iter::once(("Libraries", crate::cmd::library::LIBRARY_EXTS)))
@@ -1091,12 +1116,15 @@ pub fn library_open_filters(
     std::iter::once((library_label, library_exts)).chain(builtin_open_filters().filter(move |f| f.0 != library_label))
 }
 
-/// File → Place dialog filters: "All placeable files", then one per placeable format, then text,
-/// RTF and Word (`.docx` and `.doc`).
-pub fn place_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
-    std::iter::once(("All placeable files", place_exts()))
-        .chain(format_filters().filter(|(_, exts)| exts.iter().all(|ext| PLACE_EXTS.contains(ext))))
-        .chain(text_document_filters())
+/// File → Place dialog filters: "All placeable files", then VectorCraft, then the other placeable
+/// formats, text, RTF and Word (`.docx` and `.doc`) by name.
+pub fn place_filters() -> impl Iterator<Item = DialogFilter> {
+    std::iter::once(("All placeable files", place_exts())).chain(in_dialog_order(placeable_filters()))
+}
+
+/// One dialog filter per built-in format File › Place reads, text, RTF and Word among them, unsorted.
+fn placeable_filters() -> impl Iterator<Item = DialogFilter> {
+    format_filters().filter(|(_, exts)| exts.iter().all(|ext| PLACE_EXTS.contains(ext))).chain(text_document_filters())
 }
 
 /// File › Place's part for the installed importer plug-ins whose manifests set `place`: the
@@ -1143,11 +1171,11 @@ fn importer_place_part() -> ImporterPart {
 
 /// File › Place's own dialog filters: [`place_filters`], with the extensions of the installed
 /// importer plug-ins that place their files in "All placeable files" and one filter per such
-/// importer after the others, under its name ([`places_with_importer`]). Pickers that relink an
-/// image use [`place_filters`].
-pub fn place_dialog_filters() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+/// importer, under its name ([`places_with_importer`]) and sorted among the others. Pickers that
+/// relink an image use [`place_filters`].
+pub fn place_dialog_filters() -> impl Iterator<Item = DialogFilter> {
     let (all, importers) = importer_place_part();
-    std::iter::once(("All placeable files", all)).chain(place_filters().skip(1)).chain(importers)
+    std::iter::once(("All placeable files", all)).chain(in_dialog_order(placeable_filters().chain(importers)))
 }
 
 /// A format by id or extension (any case, leading dot allowed; `jpeg` finds `jpg`): a built-in
