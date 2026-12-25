@@ -399,7 +399,7 @@ impl VectorcraftApp {
         self.run_command(id, params, false)
     }
 
-    /// Run an export command for a browser download and discard its journal entry.
+    /// Run a command and discard its journal entry: an export for a browser download, or a font scan that nobody chose.
     pub(crate) fn run_for_download(&mut self, id: &str, params: Value) -> Result<Value, String> {
         self.run_command(id, params, true)
     }
@@ -540,6 +540,10 @@ impl VectorcraftApp {
     fn execute_engine_command(&mut self, id: &str, params: &Value, for_download: bool) -> Result<Value, String> {
         let at = self.session.journal.len();
         let result = crate::print::execute_listing_printers(self, id, params);
+        #[cfg(not(target_arch = "wasm32"))]
+        if id == "text.rescanFonts" && result.is_ok() {
+            self.fonts_panel.command_scanned();
+        }
         // Remove the provisional entry before counting recorded steps.
         if for_download && result.is_ok() {
             let _ = self.session.take_back_journaled(at, id);
