@@ -7,7 +7,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Rect, shapes};
 use serde_json::{Value, json};
 
-use super::{RESOURCE_PREFIX, each_mut, roots, walk_all};
+use super::{RESOURCE_PREFIX, each_mut, walk_all};
 use crate::{Appearance, Document, GraphDesign, Node, NodeKind, SYMBOL_HALF, SYMBOL_SIZES, Symbol};
 
 /// In each graph design of `d` past [`GraphDesign::MAX_NODES`] objects, put the art of each placed
@@ -47,11 +47,16 @@ impl FreeNames {
                 taken.insert(symbol.into());
             }
         };
-        for root in roots(d) {
+        for root in d.art_roots() {
             walk_all(root, &mut |n| {
                 match &n.kind {
                     NodeKind::SymbolInstance { symbol, .. } => take(symbol),
-                    NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| take(&i.symbol)),
+                    NodeKind::Text(t) => {
+                        t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| take(&i.symbol));
+                        if let Some(a) = &t.type_path_paint {
+                            effect_symbols(a, &mut take);
+                        }
+                    }
                     _ => {}
                 }
                 effect_symbols(&n.appearance, &mut take);
@@ -409,10 +414,14 @@ mod tests {
         let mut text = crate::TextObject::point(craft_geom::Point::new(0.0, 0.0), "a", Default::default());
         text.runs[0].inline = Some(crate::InlineArt { symbol: "Coin".into(), scale: 1.0, baseline_shift: 0.0, bounds: None });
         let text = Node::new(NodeId(5), NodeKind::Text(Box::new(text)));
-        let mut solid = square(5, Rect::new(0.0, 0.0, 5.0, 5.0));
         let graphics = json!({"graphics": [{"symbol": "Coin", "face": "front"}]});
-        solid.appearance.effects.push(crate::Effect { id: "threeD.extrude".into(), params: graphics, visible: true });
-        for gone in [instance, text, solid] {
+        let extrude = crate::Effect { id: "threeD.extrude".into(), params: graphics, visible: true };
+        let mut solid = square(5, Rect::new(0.0, 0.0, 5.0, 5.0));
+        solid.appearance.effects.push(extrude.clone());
+        let mut on_path = crate::TextObject::point(craft_geom::Point::new(0.0, 0.0), "a", Default::default());
+        on_path.type_path_paint = Some(Box::new(Appearance { effects: vec![extrude], ..Default::default() }));
+        let on_path = Node::new(NodeId(5), NodeKind::Text(Box::new(on_path)));
+        for gone in [instance.clone(), text, solid, on_path] {
             let mut d = Document::new(200.0, 200.0);
             design(&mut d, "Bar", gone);
             let placed = placement(&mut d, 7, GraphDesign::MAX_NODES);
@@ -421,6 +430,11 @@ mod tests {
             let names: Vec<_> = older.symbols.iter().map(|s| s.name.as_str()).collect();
             assert_eq!(names, ["Coin 2"], "{:?}", d.graph_designs[0].art);
         }
+        // The tile that canceling pattern editing puts back.
+        let mut d = Document::new(200.0, 200.0);
+        let original = Some(crate::PatternDef::new("Tile", vec![Arc::new(instance)]));
+        d.pattern_edit = Some(crate::PatternEdit { pattern: "Tile".into(), layer: NodeId(0), original });
+        assert_eq!(FreeNames::of(&d).take("Coin"), "Coin 2");
         // A graphic style's 3D effect, and a brush's art.
         let mut d = Document::new(200.0, 200.0);
         let effect = crate::Effect { id: "threeD.extrude".into(), params: json!({"graphics": [{"symbol": "Coin"}]}), visible: true };
