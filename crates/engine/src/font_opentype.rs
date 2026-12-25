@@ -1621,6 +1621,10 @@ impl Features {
             if letters[&ch].0.is_empty() {
                 continue;
             }
+            // A stand-in can be wider than the drawing the bearing is for. One that does not fit there keeps its place.
+            if letters.stands_in(ch) && self.check_bearing(letters, ch).is_err() {
+                continue;
+            }
             let placement = self.bearing_placement(letters, ch, metric, plan.weight_sources(ch))?;
             plan.bearing_placements.insert(ch, placement);
         }

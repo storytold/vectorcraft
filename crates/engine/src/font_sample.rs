@@ -452,6 +452,34 @@ mod tests {
         Ok(())
     }
 
+    /// The box of a letter with a custom bearing starts at the bearing. Where the box would pass the coordinate limit there, it
+    /// keeps its place on the artboard, 50 units from the left, and does not stop the preview. A recipe that uses the letter
+    /// follows it.
+    #[test]
+    fn a_box_that_does_not_fit_at_its_bearing_keeps_its_place() -> Result<(), String> {
+        let doc = drawing(&[("A", true), ("B", false), ("C", false)])?;
+        for true_type_bearings in [None, Some(false)] {
+            for auto_space in [false, true] {
+                for (left_bearing, left) in [(90, 90), (15_500, 15_500), (15_990, 50)] {
+                    let features = Features {
+                        glyph_metrics: [('B', crate::font_export::GlyphMetrics { advance: 500, left_bearing })].into(),
+                        components: "C=B".into(),
+                        true_type_bearings,
+                        ..Default::default()
+                    };
+                    let case = format!("{true_type_bearings:?}, {auto_space}, {left_bearing}");
+                    let mut letters = collect_for_preview(&doc, "", 800, auto_space, 50, &features)?;
+                    features.apply(&mut letters).map_err(|error| format!("{case}: {error}"))?;
+                    let art = art(&letters, "ABC", &features).map_err(|error| format!("{case}: {error}"))?;
+                    let placed = |ch: char| letters[&ch].0.bounding_box().x0 + f64::from(letters.plan.bearing_offset(ch));
+                    assert_eq!((placed('B').round(), placed('C').round()), (f64::from(left), f64::from(left)), "{case}");
+                    assert_eq!(dashed(&art.fit(400., 120., 80., INK)?), [false, true, true], "{case}");
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The missing characters are those of the glyphs the sample is set with: a base and an accent count as the letter they
     /// make.
     #[test]
