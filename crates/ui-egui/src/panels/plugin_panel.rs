@@ -255,11 +255,11 @@ pub(super) fn send_all(app: &mut VectorcraftApp, id: &str, events: Vec<Value>) {
 }
 
 /// What a selection event tells apart: the active document and the objects selected in it, in
-/// order (not their anchors, nor edits to them).
+/// order, with the anchors and segments picked on them (not edits to them).
 fn selection_key(app: &VectorcraftApp) -> u64 {
     let mut h = DefaultHasher::new();
     match app.session.active() {
-        Some(d) => (d.uid, &d.selection.objects).hash(&mut h),
+        Some(d) => (d.uid, &d.selection.objects, &d.selection.anchors, &d.selection.segments).hash(&mut h),
         None => 0u8.hash(&mut h),
     }
     h.finish()

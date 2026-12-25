@@ -79,7 +79,8 @@ impl CMap {
     fn read(d: &Dict) -> Self {
         let items = |k: &str| d.get(&Key::name(k)).and_then(|a| a.items().map(|i| i.to_vec())).unwrap_or_default();
         let bytes = |o: &Obj| match o {
-            Obj::Str(s) => Some(s.to_vec()),
+            // A longer code is none, and isn't copied.
+            Obj::Str(s) if s.len() <= MAX_CODE => Some(s.to_vec()),
             _ => None,
         };
         let space = items(CODESPACE)
@@ -184,14 +185,14 @@ fn base_of(dst: &Obj, k: u32) -> Option<Base> {
     }
 }
 
-/// [`base_of`] for a string or a name.
+/// [`base_of`] for a string or a name (one too long to name a glyph gives none).
 fn base_of_leaf(dst: &Obj, k: u32) -> Option<Base> {
     match dst {
         Obj::Str(s) => {
             let last = u32::from(s.len().checked_sub(1).and_then(|i| s.get(i))?).checked_add(k)?;
             Some(Base::Code(u8::try_from(last).ok()?))
         }
-        Obj::Name(n) if k == 0 => Some(Base::Name(n.clone())),
+        Obj::Name(n) if k == 0 && !super::text::too_long(n) => Some(Base::Name(n.clone())),
         _ => None,
     }
 }
@@ -340,6 +341,7 @@ impl Interp<'_> {
 
     /// The operands down to the mark that a `begin…` operator pushed.
     fn pop_mark_items(&mut self) -> Res<Vec<Obj>> {
+        self.spend_bytes(self.stack.len())?;
         let at = self.stack.iter().rposition(|o| matches!(o, Obj::Mark)).ok_or(PsError::Ps("unmatchedmark", String::new()))?;
         self.spend((self.stack.len() - at) as u64)?;
         let items = self.stack.split_off(at + 1);
@@ -350,13 +352,15 @@ impl Interp<'_> {
     /// `items` added to the CMap being defined (the current dictionary) under `key`.
     fn cmap_append(&mut self, key: &str, items: Vec<Obj>) -> Res {
         let d = self.dicts.last().cloned().ok_or(PsError::Ps("dictstackunderflow", key.into()))?;
-        let mut all = d.borrow().get(&Key::name(key)).and_then(|a| a.items().map(|i| i.to_vec())).unwrap_or_default();
-        if all.len().saturating_add(items.len()) > MAX_RANGES * 4 {
+        let old = d.borrow().get(&Key::name(key)).and_then(|a| a.items().cloned());
+        let n = old.as_ref().map_or(0, Shared::len);
+        if n.saturating_add(items.len()) > MAX_RANGES * 4 {
             return Err(PsError::Limit("a CMap has too many mappings"));
         }
         self.alloc(items.len() * std::mem::size_of::<Obj>())?;
         // The mappings so far are copied too: a CMap of many small blocks pays for each copy.
-        self.spend_bytes(all.len().saturating_mul(std::mem::size_of::<Obj>()))?;
+        self.spend_bytes(n.saturating_mul(std::mem::size_of::<Obj>()))?;
+        let mut all = old.map(|i| i.to_vec()).unwrap_or_default();
         all.extend(items);
         self.insert(&d, Key::name(key), Some(Obj::array(all)))
     }
@@ -366,7 +370,7 @@ impl Interp<'_> {
         if let Obj::Dict(d) = name {
             return Ok(d.clone());
         }
-        let key = name.key().ok_or(PsError::Ps("typecheck", "CMap".into()))?;
+        let key = self.key_of(name)?.ok_or(PsError::Ps("typecheck", "CMap".into()))?;
         if let Some(Obj::Dict(d)) = self.instances(&Obj::name("CMap"))?.borrow().get(&key) {
             return Ok(d.clone());
         }
@@ -376,6 +380,8 @@ impl Interp<'_> {
         let predefined = super::predefined_cmap::known(&text).then(|| super::predefined_cmap::vertical(&text));
         match predefined {
             Some(vertical) => {
+                // Made again each time it is named: three entries and the name.
+                self.alloc(3 * std::mem::size_of::<(Key, Obj)>() + text.len())?;
                 let mut d = Dict::new();
                 d.insert(Key::name("CMapName"), Obj::name(&text));
                 d.insert(Key::name("CMapType"), Obj::Int(1));
@@ -393,13 +399,17 @@ impl Interp<'_> {
         if let Obj::Dict(d) = name {
             return Ok(d.clone());
         }
-        let key = name.key().ok_or(PsError::Ps("typecheck", "composefont".into()))?;
+        let key = self.key_of(name)?.ok_or(PsError::Ps("typecheck", "composefont".into()))?;
         if let Some(Obj::Dict(d)) = self.instances(&Obj::name("CIDFont"))?.borrow().get(&key) {
             return Ok(d.clone());
         }
         if let Some(Obj::Dict(d)) = self.fonts.borrow().get(&key) {
             return Ok(d.clone());
         }
+        // Made again for each name asked for, and kept by the font over it: the name, four entries,
+        // and the six numbers of the matrix.
+        self.keep_key(name, &key)?;
+        self.alloc(4 * std::mem::size_of::<(Key, Obj)>() + 6 * std::mem::size_of::<Obj>())?;
         let mut d = Dict::new();
         d.insert(Key::name("CIDFontName"), key.obj());
         d.insert(Key::name("CIDFontType"), Obj::Int(0));
@@ -413,20 +423,31 @@ impl Interp<'_> {
     fn compose_font(&mut self) -> Res {
         let fonts = self.pop()?;
         let cmap = self.pop()?;
-        let key = self.pop()?.key().ok_or(PsError::Ps("typecheck", "composefont".into()))?;
-        let names = fonts.items().map(|i| i.to_vec()).ok_or(PsError::Ps("typecheck", "composefont".into()))?;
+        let name = self.pop()?;
+        let key = self.key_of(&name)?.ok_or(PsError::Ps("typecheck", "composefont".into()))?;
+        let names = fonts.items().ok_or(PsError::Ps("typecheck", "composefont".into()))?;
+        // Found first: an unknown CMap makes no font to count.
         let cmap = self.find_cmap(&cmap)?;
+        // The new font keeps it as its name.
+        self.keep_key(&name, &key)?;
+        // Each name makes or finds a font, which the new font keeps with a code for it.
+        self.spend(names.len() as u64)?;
+        self.alloc(names.len().saturating_mul(2 * std::mem::size_of::<Obj>()))?;
+        let names = names.to_vec();
         let mut deps = Vec::with_capacity(names.len());
         for n in &names {
             deps.push(Obj::Dict(self.find_cid_font(n)?));
         }
-        let font = self.composed(key, cmap, deps);
+        let font = self.composed(key, cmap, deps)?;
         self.push(Obj::Dict(font))
     }
 
     /// The Type 0 font `key` with `FMapType` 9 over CMap `cmap` and descendants `deps`, defined
     /// as a font.
-    pub(super) fn composed(&mut self, key: Key, cmap: DictRef, deps: Vec<Obj>) -> DictRef {
+    pub(super) fn composed(&mut self, key: Key, cmap: DictRef, deps: Vec<Obj>) -> Res<DictRef> {
+        // Kept for each font made: eight entries, its own entry among the fonts, and the six
+        // numbers of the matrix.
+        self.alloc(9 * std::mem::size_of::<(Key, Obj)>() + 6 * std::mem::size_of::<Obj>())?;
         let mut d = Dict::new();
         d.insert(Key::name("FontName"), key.obj());
         d.insert(Key::name("FontType"), Obj::Int(0));
@@ -440,7 +461,7 @@ impl Interp<'_> {
         d.insert(Key::name("CMap"), Obj::Dict(cmap));
         let font = DictRef::new(d);
         self.fonts.borrow_mut().insert(key, Obj::Dict(font.clone()));
-        font
+        Ok(font)
     }
 
     /// `StartData`: `(Binary) n StartData` in a Type 0 CIDFont file reads its binary data section
@@ -462,10 +483,10 @@ impl Interp<'_> {
         if n > MAX_GLYPH_DATA {
             return Err(PsError::Limit("a font's data is too large"));
         }
+        // Reading the data counts its bytes as operations.
         self.alloc(n)?;
-        self.spend((n / 256) as u64)?;
         let hex = match &kind {
-            Obj::Str(s) => s.to_vec() == b"Hex",
+            Obj::Str(_) => kind.is("Hex"),
             _ => false,
         };
         let data = if hex {
@@ -486,8 +507,9 @@ impl Interp<'_> {
         // The changes go through the journal, so `restore` undoes them as it does the program's.
         if !d.borrow().contains_key(&Key::name("FontMatrix")) {
             self.insert(&d, Key::name("FontMatrix"), Some(matrix_obj(craft_geom::Affine::scale(0.001))))?;
-            let fds = d.borrow().get(&Key::name("FDArray")).and_then(|a| a.items().map(|i| i.to_vec())).unwrap_or_default();
-            for fd in fds {
+            let fds = d.borrow().get(&Key::name("FDArray")).and_then(|a| a.items().cloned());
+            self.spend(fds.as_ref().map_or(0, Shared::len) as u64)?;
+            for fd in fds.map(|i| i.to_vec()).unwrap_or_default() {
                 if let Obj::Dict(fd) = fd {
                     let m = fd.borrow().get(&Key::name("FontMatrix")).and_then(|o| o.items().and_then(|i| super::interp::matrix_of(&i.borrow())));
                     if let Some(m) = m {
@@ -496,9 +518,13 @@ impl Interp<'_> {
                 }
             }
         }
-        let name = d.borrow().get(&Key::name("CIDFontName")).and_then(Obj::key);
-        if let Some(k) = name {
-            self.instances(&Obj::name("CIDFont"))?.borrow_mut().insert(k, Obj::Dict(d.clone()));
+        let name = d.borrow().get(&Key::name("CIDFontName")).cloned().unwrap_or(Obj::Null);
+        if let Some(k) = self.key_of(&name)? {
+            let fonts = self.instances(&Obj::name("CIDFont"))?;
+            if !fonts.borrow().contains_key(&k) {
+                self.keep_key(&name, &k)?;
+            }
+            fonts.borrow_mut().insert(k, Obj::Dict(d.clone()));
         }
         if self.dicts.len() > 3 && self.dicts.last().is_some_and(|t| t.same(&d)) {
             self.dicts.pop();
@@ -551,8 +577,10 @@ impl Interp<'_> {
         if let Some((_, m)) = self.cmaps.iter().find(|(k, _)| k.iter().zip(&key).all(|(a, b)| same(a, b))) {
             return Ok(m.clone());
         }
+        // Every entry of the arrays is copied and looked at, a mapping or not. A mapping has up to
+        // four.
+        self.spend(key.iter().flatten().map(Shared::len).sum::<usize>().div_ceil(4) as u64)?;
         let m = Rc::new(CMap::read(&d.borrow()));
-        self.spend((m.cids.len() + m.space.len() + m.notdefs.len() + m.bases.len()) as u64)?;
         if self.cmaps.len() >= MAX_CMAPS {
             self.cmaps.remove(0);
         }
@@ -614,10 +642,13 @@ impl Interp<'_> {
                 Some(Obj::Dict(d)) => d.borrow().get(&Key::Int(i64::from(cid))).and_then(Obj::as_num).filter(|g| *g >= 0.0).map(|g| g as u64),
                 Some(Obj::Str(s)) => (cid as usize).checked_mul(gd).and_then(|at| number(&s.borrow(), at, gd)),
                 Some(Obj::Array { items, .. }) => {
-                    // The strings one after another, each a whole number of entries.
+                    // The strings one after another, each a whole number of entries. Those before the
+                    // one the CID is in are gone through for each glyph.
                     let Some(mut at) = (cid as usize).checked_mul(gd) else { return Ok(None) };
                     let mut found = None;
+                    let mut seen = 0;
                     for s in items.borrow().iter() {
+                        seen += 1;
                         let Obj::Str(s) = s else { continue };
                         let s = s.borrow();
                         let len = s.len() - s.len() % gd;
@@ -627,6 +658,7 @@ impl Interp<'_> {
                         }
                         at -= len;
                     }
+                    self.spend_items(seen)?;
                     found
                 }
                 Some(_) => None,
@@ -676,7 +708,7 @@ impl Interp<'_> {
                 };
                 match entry {
                     Some(Obj::Str(s)) => {
-                        let s = s.to_vec();
+                        let s = s.borrow();
                         let fd = number(&s, 0, fd_bytes).unwrap_or(0) as usize;
                         Some((fd, s.get(fd_bytes..).unwrap_or_default().to_vec()))
                     }
@@ -697,6 +729,8 @@ impl Interp<'_> {
             }),
         };
         let Some((fd, charstring)) = found.filter(|(_, c)| !c.is_empty()) else { return Ok(None) };
+        // The charstring was copied, and is run when the font has the rest.
+        self.spend((charstring.len() as u64).saturating_add(64))?;
         let Some(Obj::Dict(fd)) = f.get(&Key::name("FDArray")).and_then(|a| a.items().and_then(|i| i.get(fd))) else { return Ok(None) };
         drop(f);
         let fd = fd.borrow();
@@ -708,7 +742,6 @@ impl Interp<'_> {
         drop(fd);
         let len_iv = private.borrow().get(&Key::name("lenIV")).and_then(Obj::as_num).unwrap_or(4.0);
         let subrs = self.cid_subrs(&private, data.as_ref(), len_iv)?;
-        self.spend((charstring.len() as u64).saturating_add(64))?;
         let charstring = decrypt(&charstring, len_iv);
         let (glyph, work) = type1_glyph(&charstring, &subrs);
         // The subroutines it ran, which the evaluator limits for each glyph, not for the file.

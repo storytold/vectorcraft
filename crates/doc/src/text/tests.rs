@@ -274,6 +274,51 @@ fn damaged_warichu_counts_are_read_and_kept_in_range() {
     }
 }
 
+/// A character stroke's weight, miter limit and dashes are kept within the ranges the style
+/// commands take. A miter limit saved as null reads as the largest one, and the commands' check of
+/// their JSON refuses it.
+#[test]
+fn character_stroke_numbers_are_kept_in_range() {
+    let stroke = |key: &str| ["stroke_width", "stroke_miter_limit", "stroke_dash"].contains(&key);
+    let mut style = CharStyle {
+        stroke_width: f64::INFINITY,
+        stroke_miter_limit: f64::INFINITY,
+        stroke_dash: Some(Dash { pattern: vec![1e30, 2.0], offset: 0.0, align_corners: false }),
+        ..CharStyle::default()
+    };
+    assert!(style.check_ranges(stroke).is_err());
+    style.keep_stroke_in_range();
+    assert_eq!(style.check_ranges(stroke), Ok(()));
+    assert_eq!((style.stroke_width, style.stroke_miter_limit), (crate::MAX_COORD, 500.0));
+    assert_eq!(style.stroke_dash.as_ref().map(|d| d.pattern.clone()), Some(vec![crate::MAX_COORD, 2.0]));
+    let saved = serde_json::to_string(&style).unwrap();
+    assert_eq!(serde_json::from_str::<CharStyle>(&saved).unwrap(), style, "{saved}");
+
+    let mut saved = serde_json::to_value(CharStyle::default()).unwrap();
+    saved["stroke_miter_limit"] = serde_json::Value::Null;
+    assert_eq!(serde_json::from_str::<CharStyle>(&saved.to_string()).unwrap().stroke_miter_limit, 500.0);
+    let refused = CharStyle::check_whole_numbers(saved.as_object().unwrap());
+    assert_eq!(refused.map_err(|e| e.key), Err("stroke_miter_limit".to_string()));
+    saved["stroke_miter_limit"] = serde_json::json!(4.0);
+    assert_eq!(CharStyle::check_whole_numbers(saved.as_object().unwrap()), Ok(()));
+}
+
+/// A character style saved with a null miter limit holds the largest one once its file opens, as
+/// its type does, so the style commands take it. A style's other nulls and limits stay.
+#[test]
+fn a_character_styles_null_miter_limit_becomes_the_largest() {
+    use serde_json::{Value, json};
+    let mut d = crate::Document::new(100.0, 100.0);
+    for attrs in [json!({"stroke_miter_limit": null, "leading": null}), json!({"stroke_miter_limit": 4.0}), json!({"size": 12.0})] {
+        d.char_styles.push(TextStyleDef { name: "Inked".into(), attrs: attrs.as_object().cloned().unwrap() });
+    }
+    d.keep_values_in_range();
+    let limits: Vec<Option<f64>> = d.char_styles.iter().map(|s| s.attrs.get("stroke_miter_limit").and_then(Value::as_f64)).collect();
+    assert_eq!(limits, [Some(500.0), Some(4.0), None]);
+    assert_eq!(d.char_styles[0].attrs.get("leading"), Some(&Value::Null));
+    assert_eq!(CharStyle::check_whole_numbers(&d.char_styles[0].attrs), Ok(()));
+}
+
 /// Each Indic numeral system draws 0–9 (and the Arabic-Indic sets) as the ten digits of its
 /// script's block; every system saves under its id, which reads back, and other names are refused.
 #[test]
@@ -811,6 +856,537 @@ fn overlapping_objects_in_a_clip_groups_clipping_path_wrap_as_members() {
     }
 }
 
+/// A clip group with the id `id` whose clipping path is a group of `members` that clips to where
+/// they overlap.
+fn clipped_by_overlap(id: u64, members: Vec<crate::Node>) -> crate::Node {
+    use crate::{Node, NodeId, NodeKind};
+    use std::sync::Arc;
+
+    let mut mask = Node::group(NodeId(id + 1), members.into_iter().map(Arc::new).collect());
+    mask.extras_mut().clip_intersect = true;
+    let art = clip_member(id + 2, Rect::new(0.0, 0.0, 200.0, 200.0));
+    Node::new(NodeId(id), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(art)], clip: true })
+}
+
+fn clip_member(id: u64, r: Rect) -> crate::Node {
+    crate::Node::path(crate::NodeId(id), craft_geom::shapes::rectangle(r), crate::Appearance::default())
+}
+
+/// The outline text wraps around for `n` is the rectangle `r`, within the tolerance of a boolean.
+#[track_caller]
+fn assert_wraps_by(n: &crate::Node, r: Rect, case: &str) {
+    assert_wraps_by_part(n, r, r.area(), case);
+}
+
+/// The outline text wraps around for `n` has the box `r` and fills `area` of it, within the
+/// tolerance of a boolean.
+#[track_caller]
+fn assert_wraps_by_part(n: &crate::Node, r: Rect, area: f64, case: &str) {
+    let outline = wrap_outline(n);
+    let b = outline.bounds().unwrap_or_else(|| panic!("{case}: no outline"));
+    let off = (b.x0 - r.x0).abs().max((b.y0 - r.y0).abs()).max((b.x1 - r.x1).abs()).max((b.y1 - r.y1).abs());
+    assert!(off < 1e-3, "{case}: {b:?}, not {r:?}");
+    let filled = craft_pathops::area(&outline, craft_geom::FillRule::EvenOdd);
+    assert!((filled - area).abs() < 1e-2, "{case}: {filled} of {r:?} filled, not {area}");
+}
+
+/// Text wraps around a clip group whose clipping path clips to where its members overlap by that
+/// overlap, as one member of the wrap shape. The clip group can be nested in a group or be the
+/// clipping path of another clip group.
+#[test]
+fn a_clip_group_that_clips_by_overlap_wraps_by_the_overlap() {
+    use crate::{Document, Node, NodeId, NodeKind};
+    use std::sync::Arc;
+
+    let clip =
+        || clipped_by_overlap(110, vec![clip_member(101, Rect::new(60.0, 40.0, 80.0, 60.0)), clip_member(102, Rect::new(70.0, 45.0, 90.0, 65.0))]);
+    let art = Arc::new(clip_member(120, Rect::new(0.0, 0.0, 200.0, 200.0)));
+    let nested = Node::new(NodeId(121), NodeKind::Group { children: vec![Arc::new(clip()), art], clip: true });
+    let grouped = Node::group(NodeId(121), vec![Arc::new(clip())]);
+    for (case, mut source) in [("clip group", clip()), ("nested", nested), ("grouped", grouped)] {
+        assert_wraps_by(&source, Rect::new(70.0, 45.0, 80.0, 60.0), case);
+        source.extras_mut().wrap = Some(TextWrap::default());
+        let mut d = Document::new(300.0, 300.0);
+        let layer = d.default_layer();
+        let frame = d.alloc_id();
+        d.insert(layer, usize::MAX, Node::new(frame, NodeKind::Text(Box::new(area_type())))).unwrap();
+        d.insert(layer, usize::MAX, source).unwrap();
+        assert_eq!(resolve_wrap(None, &mut d), vec![frame], "{case}");
+        let NodeKind::Text(t) = &d.node(frame).unwrap().kind else { panic!("the frame is area type") };
+        assert_eq!((t.wrap.len(), t.wrap[0].path.subpaths.len(), t.wrap[0].member_ends.len()), (1, 1, 0), "{case}");
+        // The anchors of the outline, its subpath, a possible member boundary and the shape, and the
+        // work of intersecting the two rectangles.
+        assert_eq!(wrap_copy_units(&d), t.wrap[0].path.anchor_count() + 3 + wrap::overlap_work(8), "{case}");
+    }
+}
+
+/// `mask` with Text Wrap options of its own above an area type object, held by a new clip group or,
+/// with `layer`, by a clipped layer. `at` is its place among the holder's two children. Gives the
+/// document, the area type and the holder.
+fn mask_with_options(mut mask: crate::Node, layer: bool, at: usize) -> (crate::Document, crate::NodeId, crate::NodeId) {
+    use crate::{LayerColor, Node, NodeId};
+    use std::sync::Arc;
+
+    mask.extras_mut().wrap = Some(TextWrap::default());
+    let mut children = vec![Arc::new(clip_member(221, Rect::new(0.0, 0.0, 200.0, 200.0)))];
+    children.insert(at, Arc::new(mask));
+    let mut holder = if layer { Node::layer(NodeId(220), "Clipped", LayerColor::Preset(0)) } else { Node::group(NodeId(220), vec![]) };
+    *holder.children_mut().unwrap() = children;
+    holder.set_clips(true);
+    let (mut d, frames) = below_wrap_objects(1, |_| vec![]);
+    let layer = d.default_layer();
+    let holder = d.insert(layer, usize::MAX, holder).unwrap();
+    (d, frames[0], holder)
+}
+
+/// The clipping path of a clip group made by [`clipped_by_overlap`].
+fn overlapping_mask(members: Vec<crate::Node>) -> crate::Node {
+    (*clipped_by_overlap(110, members).children().unwrap()[0]).clone()
+}
+
+/// A clipping path that clips to where its members overlap wraps by that overlap when the Text Wrap
+/// options are its own, as its clip group does when the options are on that. It can be in a clip
+/// group, a clipped layer or the clipping path of another clip group. Out of the first place, or in a
+/// group that does not clip, it clips nothing and wraps by its members.
+#[test]
+fn a_clipping_path_with_its_own_options_wraps_by_the_overlap() {
+    use crate::{Node, NodeId, NodeKind};
+    use std::sync::Arc;
+
+    let members = || vec![clip_member(101, Rect::new(60.0, 40.0, 80.0, 60.0)), clip_member(102, Rect::new(70.0, 45.0, 90.0, 65.0))];
+    let (mut whole, frames) = below_wrap_objects(1, |_| vec![clipped_by_overlap(110, members())]);
+    resolve_wrap(None, &mut whole);
+    let expected = wrap_shapes(&whole, frames[0]);
+    assert_eq!((expected.len(), expected[0].path.subpaths.len()), (1, 1));
+
+    let mask = || overlapping_mask(members());
+    let mut nested = mask_with_options(mask(), false, 0);
+    let inner = nested.0.remove(nested.2).unwrap();
+    let art = Arc::new(clip_member(231, Rect::new(0.0, 0.0, 200.0, 200.0)));
+    let layer = nested.0.default_layer();
+    nested.0.insert(layer, usize::MAX, Node::new(NodeId(230), NodeKind::Group { children: vec![inner, art], clip: true })).unwrap();
+    let cases = [("clip group", mask_with_options(mask(), false, 0)), ("clipped layer", mask_with_options(mask(), true, 0)), ("nested", nested)];
+    for (case, (mut d, frame, _)) in cases {
+        assert_eq!(resolve_wrap(None, &mut d), vec![frame], "{case}");
+        assert_eq!(wrap_shapes(&d, frame), expected, "{case}");
+        assert_eq!(wrap_copy_units(&d), wrap_copy_units(&whole), "{case}");
+    }
+
+    let mut plain = mask_with_options(mask(), false, 0);
+    plain.0.node_mut(plain.2).unwrap().set_clips(false);
+    for (case, (mut d, frame, _)) in [("second", mask_with_options(mask(), false, 1)), ("no clip", plain)] {
+        assert_eq!(resolve_wrap(None, &mut d), vec![frame], "{case}");
+        let shapes = wrap_shapes(&d, frame);
+        assert_eq!((shapes.len(), shapes[0].path.subpaths.len(), shapes[0].member_ends.as_slice()), (1, 2, [1].as_slice()), "{case}");
+    }
+}
+
+/// A clipping path whose members share no area hides the art of its clip group, and its own Text
+/// Wrap options keep no text away.
+#[test]
+fn a_clipping_path_with_its_own_options_and_no_overlap_wraps_no_text() {
+    let members = vec![clip_member(101, Rect::new(60.0, 40.0, 70.0, 60.0)), clip_member(102, Rect::new(80.0, 40.0, 90.0, 60.0))];
+    let (mut d, _, _) = mask_with_options(overlapping_mask(members), false, 0);
+    assert!(resolve_wrap(None, &mut d).is_empty());
+    assert_eq!(wrap_copy_units(&d), 0);
+}
+
+/// A clipping path that only changes places in its clip group wraps by other shapes, so the shapes
+/// worked out before are not kept.
+#[test]
+fn a_clipping_path_moved_out_of_its_place_wraps_again() {
+    let members = vec![clip_member(101, Rect::new(60.0, 40.0, 80.0, 60.0)), clip_member(102, Rect::new(70.0, 45.0, 90.0, 65.0))];
+    let (mut d, frame, holder) = mask_with_options(overlapping_mask(members), false, 0);
+    resolve_wrap(None, &mut d);
+    let subpaths = |d: &crate::Document| wrap_shapes(d, frame).iter().map(|s| s.path.subpaths.len()).collect::<Vec<_>>();
+    assert_eq!(subpaths(&d), [1]);
+    for expected in [2, 1] {
+        let before = d.clone();
+        d.node_mut(holder).unwrap().children_mut().unwrap().swap(0, 1);
+        assert!(!same_wrap_inputs(&before.layers, &d.layers));
+        let mut budget = MAX_WRAP_WORK;
+        assert_eq!(resolve_wrap_bounded(&before, &mut d, &mut budget), Some(vec![frame]));
+        assert_eq!(subpaths(&d), [expected]);
+    }
+}
+
+/// Members that share no area, or one that clips nothing, hide the art of the clip group, which then
+/// keeps no text away. A single visible member clips by its whole shape.
+#[test]
+fn a_clip_group_whose_members_share_no_area_wraps_no_text() {
+    use crate::{Document, Node, NodeKind};
+
+    let left = || clip_member(101, Rect::new(60.0, 40.0, 70.0, 60.0));
+    let right = || clip_member(102, Rect::new(80.0, 40.0, 90.0, 60.0));
+    let touching = clip_member(102, Rect::new(70.0, 40.0, 90.0, 60.0));
+    let mut guide = left();
+    if let NodeKind::Path { guide, .. } = &mut guide.kind {
+        *guide = true;
+    }
+    // The boxes share an area, the shapes do not: two triangles on either side of a diagonal gap.
+    let triangle = |id: u64, points: [(f64, f64); 3]| {
+        let anchors = points.map(|p| craft_geom::Anchor::corner(Point::from(p)));
+        crate::Node::path(crate::NodeId(id), PathData::new(vec![craft_geom::SubPath::new(anchors.to_vec(), true)]), crate::Appearance::default())
+    };
+    let below = triangle(101, [(60.0, 40.0), (60.0, 60.0), (80.0, 60.0)]);
+    let above = triangle(102, [(65.0, 40.0), (85.0, 40.0), (85.0, 60.0)]);
+    // Only members whose boxes share an area are intersected.
+    let cases = [
+        ("apart", vec![left(), right()], 0),
+        ("touching", vec![left(), touching], 0),
+        ("a guide", vec![left(), guide], 0),
+        ("triangles", vec![below, above], wrap::overlap_work(6)),
+    ];
+    for (case, members, work) in cases {
+        let mut source = clipped_by_overlap(110, members);
+        assert!(wrap_outline(&source).is_empty(), "{case}");
+        source.extras_mut().wrap = Some(TextWrap::default());
+        let mut d = Document::new(300.0, 300.0);
+        let layer = d.default_layer();
+        let frame = d.alloc_id();
+        d.insert(layer, usize::MAX, Node::new(frame, NodeKind::Text(Box::new(area_type())))).unwrap();
+        d.insert(layer, usize::MAX, source).unwrap();
+        assert!(resolve_wrap(None, &mut d).is_empty(), "{case}");
+        assert_eq!(wrap_copy_units(&d), work, "{case}");
+    }
+    let mut hidden = right();
+    hidden.visible = false;
+    assert_wraps_by(&clipped_by_overlap(110, vec![left(), hidden.clone()]), Rect::new(60.0, 40.0, 70.0, 60.0), "one visible member");
+    assert!(wrap_outline(&clipped_by_overlap(110, vec![hidden])).is_empty(), "no visible member");
+}
+
+/// The objects of a member that is a group count together, and a compound path counts by its fill
+/// rule: a hole in it stays out of the overlap.
+#[test]
+fn the_overlap_text_wraps_around_follows_the_shapes_of_each_member() {
+    use crate::{Node, NodeId, NodeKind};
+    use std::sync::Arc;
+
+    let pair = Node::group(
+        NodeId(101),
+        vec![Arc::new(clip_member(102, Rect::new(0.0, 0.0, 10.0, 10.0))), Arc::new(clip_member(103, Rect::new(30.0, 0.0, 40.0, 10.0)))],
+    );
+    let clip = clipped_by_overlap(110, vec![pair, clip_member(104, Rect::new(5.0, 0.0, 35.0, 10.0))]);
+    assert_wraps_by_part(&clip, Rect::new(5.0, 0.0, 35.0, 10.0), 100.0, "a group");
+    assert_eq!(wrap_outline(&clip).subpaths.len(), 2);
+
+    let ring = [Rect::new(0.0, 0.0, 40.0, 40.0), Rect::new(10.0, 10.0, 30.0, 30.0)];
+    let contours: Vec<_> = ring.iter().zip(101..).map(|(r, id)| Arc::new(clip_member(id, *r))).collect();
+    let compound = |rule| Node::new(NodeId(100), NodeKind::Compound { children: contours.clone(), rule });
+    // The band of the ring at the left of the hole.
+    let clip = clipped_by_overlap(110, vec![compound(craft_geom::FillRule::EvenOdd), clip_member(104, Rect::new(5.0, 12.0, 28.0, 28.0))]);
+    assert_wraps_by(&clip, Rect::new(5.0, 12.0, 10.0, 28.0), "a hole");
+    // A member over the whole ring leaves the hole in the overlap.
+    let clip = clipped_by_overlap(110, vec![compound(craft_geom::FillRule::EvenOdd), clip_member(104, Rect::new(-5.0, -5.0, 45.0, 45.0))]);
+    assert_wraps_by_part(&clip, Rect::new(0.0, 0.0, 40.0, 40.0), 1200.0, "a hole inside");
+    let outline = wrap_outline(&clip);
+    assert_eq!(outline.subpaths.len(), 2);
+    // The hole of the ring fills up the overlap, so the overlap's own hole is in the same place.
+    let hole = craft_geom::shapes::rectangle(ring[1]);
+    let (even_odd, union) = (craft_geom::FillRule::EvenOdd, craft_pathops::BoolOp::Union);
+    let filled = craft_pathops::area(&craft_pathops::boolean(&outline, even_odd, &hole, even_odd, union), even_odd);
+    assert!((filled - 1600.0).abs() < 1e-2, "a hole inside: {filled} filled with the hole of the ring");
+    // Contours that run the same way leave no hole under the non-zero rule, in a single member too.
+    let clip = clipped_by_overlap(110, vec![compound(craft_geom::FillRule::NonZero)]);
+    assert_wraps_by(&clip, Rect::new(0.0, 0.0, 40.0, 40.0), "no hole");
+    assert_eq!(wrap_outline(&clip).subpaths.len(), 1);
+}
+
+/// `count` rectangles as one path: `r` and copies of it, each two units further along `axis`.
+fn bars(id: u64, count: usize, r: Rect, axis: craft_geom::Vec2) -> crate::Node {
+    let subpaths = (0..count).flat_map(|i| craft_geom::shapes::rectangle(r + axis * (2.0 * i as f64)).subpaths);
+    crate::Node::path(crate::NodeId(id), PathData::new(subpaths.collect()), crate::Appearance::default())
+}
+
+/// A clip group whose clipping path has a member with a row of `squares` unit squares, one every two
+/// units, and a rectangle over the first five of them. Its ids are the five from `id`.
+fn clipped_row(id: u64, squares: usize) -> crate::Node {
+    let row = bars(id + 3, squares, Rect::new(0.0, 0.0, 1.0, 1.0), craft_geom::Vec2::new(1.0, 0.0));
+    clipped_by_overlap(id, vec![row, clip_member(id + 4, Rect::new(0.0, 0.0, 10.0, 1.0))])
+}
+
+/// Members with more anchors than the limit are not intersected, and an overlap with more anchors is
+/// not used: text wraps around the box that the members' boxes share.
+#[test]
+fn overlaps_past_the_anchor_limit_wrap_by_the_box_the_members_share() {
+    // The rectangle has four of the anchors.
+    let most = (wrap::MAX_OVERLAP_ANCHORS - 4) / 4;
+    assert_eq!(wrap_outline(&clipped_row(110, most)).subpaths.len(), 5);
+    let past = wrap_outline(&clipped_row(110, most + 1));
+    assert_eq!(past.subpaths, craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 1.0)).subpaths);
+    // 40 bars across and 40 bars down hold 320 anchors and cross in 1,600 squares.
+    let across = bars(113, 40, Rect::new(0.0, 0.0, 79.0, 1.0), craft_geom::Vec2::new(0.0, 1.0));
+    let down = bars(114, 40, Rect::new(0.0, 0.0, 1.0, 79.0), craft_geom::Vec2::new(1.0, 0.0));
+    let crossed = wrap_outline(&clipped_by_overlap(110, vec![across, down]));
+    assert_eq!(crossed.subpaths, craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 79.0, 79.0)).subpaths);
+}
+
+/// A document with an area type object below `sources` in each of `layers` layers, every source a
+/// wrap object, and the ids of the area type.
+fn below_wrap_objects(layers: usize, mut sources: impl FnMut(u64) -> Vec<crate::Node>) -> (crate::Document, Vec<crate::NodeId>) {
+    let mut d = crate::Document::new(300.0, 300.0);
+    let mut frames = vec![];
+    for layer in 0..layers {
+        let id = if layer == 0 { d.layers[0].id } else { d.add_layer(None) };
+        let frame = d.alloc_id();
+        d.insert(Some(id), usize::MAX, crate::Node::new(frame, crate::NodeKind::Text(Box::new(area_type())))).unwrap();
+        frames.push(frame);
+        for mut source in sources(layer as u64) {
+            source.extras_mut().wrap = Some(TextWrap::default());
+            d.insert(Some(id), usize::MAX, source).unwrap();
+        }
+    }
+    (d, frames)
+}
+
+fn wrap_shapes(d: &crate::Document, frame: crate::NodeId) -> Vec<WrapShape> {
+    let crate::NodeKind::Text(t) = &d.node(frame).unwrap().kind else { panic!("the frame is area type") };
+    t.wrap.clone()
+}
+
+/// The overlaps of one layer are measured from the top down until their work reaches the budget, and
+/// the clip groups below wrap by the box that their members share, whether or not the overlaps are
+/// already kept. With a clip group gone, the budget has room for the overlap of the next one.
+#[test]
+fn a_layer_measures_overlaps_up_to_its_budget() {
+    // 255 squares and a rectangle hold 1,024 anchors.
+    let fit = wrap::MAX_OVERLAP_WORK / wrap::overlap_work(1024);
+    let groups = fit + 3;
+    let (mut d, frames) = below_wrap_objects(1, |_| (0..groups as u64).map(|i| clipped_row(1000 + 10 * i, 255)).collect());
+    let start = wrap::OVERLAPS_MEASURED.with(|c| c.get());
+    // The shapes are bottom first. Each measured one is the five squares under the rectangle.
+    let expected = |boxes: usize, measured: usize| [vec![1; boxes], vec![5; measured]].concat();
+    let subpaths = |d: &crate::Document| wrap_shapes(d, frames[0]).iter().map(|s| s.path.subpaths.len()).collect::<Vec<_>>();
+    for pass in 0..2 {
+        resolve_wrap(None, &mut d);
+        assert_eq!(subpaths(&d), expected(3, fit), "pass {pass}");
+        assert!(wrap_copy_units(&d) >= fit * wrap::overlap_work(1024));
+        assert_eq!(wrap::OVERLAPS_MEASURED.with(|c| c.get()) - start, fit, "pass {pass}");
+    }
+    let before = d.clone();
+    d.remove(crate::NodeId(1000 + 10 * (groups as u64 - 1))).unwrap();
+    let mut budget = MAX_WRAP_WORK;
+    assert_eq!(resolve_wrap_bounded(&before, &mut d, &mut budget), Some(frames.clone()));
+    assert_eq!(subpaths(&d), expected(2, fit));
+}
+
+/// Move the Text Wrap options of clip group `id`, made by [`clipped_by_overlap`], to its clipping path.
+fn move_options_to_mask(d: &mut crate::Document, id: u64) {
+    let wrap = d.node_mut(crate::NodeId(id)).unwrap().extras_mut().wrap.take();
+    assert!(wrap.is_some());
+    d.node_mut(crate::NodeId(id + 1)).unwrap().extras_mut().wrap = wrap;
+}
+
+/// Clipping paths with options of their own use up the budget of their layer as clip groups do, and
+/// those below it wrap by the box that their members share.
+#[test]
+fn clipping_paths_with_their_own_options_share_the_budget_of_their_layer() {
+    let groups = wrap::MAX_OVERLAP_WORK / wrap::overlap_work(1024) + 3;
+    let (mut whole, frames) = below_wrap_objects(1, |_| (0..groups as u64).map(|i| clipped_row(1000 + 10 * i, 255)).collect());
+    let mut own = whole.clone();
+    for i in 0..groups as u64 {
+        move_options_to_mask(&mut own, 1000 + 10 * i);
+    }
+    resolve_wrap(None, &mut whole);
+    resolve_wrap(None, &mut own);
+    let shapes = wrap_shapes(&own, frames[0]);
+    assert_eq!(shapes.len(), groups);
+    assert_eq!((shapes[0].path.subpaths.len(), shapes[groups - 1].path.subpaths.len()), (1, 5));
+    assert_eq!(shapes, wrap_shapes(&whole, frames[0]));
+    assert_eq!(wrap_copy_units(&own), wrap_copy_units(&whole));
+}
+
+/// With another wrap object gone, the kept shape of a clipping path with options of its own stays,
+/// for less work than making it again.
+#[test]
+fn releasing_another_wrap_object_keeps_the_shape_of_a_clipping_path() {
+    let (mut d, frames) = below_wrap_objects(1, |_| vec![clipped_row(1000, 255), clip_member(2000, Rect::new(0.0, 20.0, 10.0, 30.0))]);
+    move_options_to_mask(&mut d, 1000);
+    resolve_wrap(None, &mut d);
+    let shapes = wrap_shapes(&d, frames[0]);
+    // The clipping path is the lower of the two. Its shape is the five squares under the rectangle.
+    assert_eq!((shapes.len(), shapes[0].path.subpaths.len()), (2, 5));
+    let before = d.clone();
+    d.node_mut(crate::NodeId(2000)).unwrap().extras_mut().wrap = None;
+    let rebuild = changed_wrap_copy_units(&before, &d);
+    let mut budget = MAX_WRAP_WORK;
+    assert_eq!(resolve_wrap_bounded(&before, &mut d, &mut budget), Some(frames.clone()));
+    assert_eq!(wrap_shapes(&d, frames[0]), shapes[..1]);
+    assert!(MAX_WRAP_WORK - budget < rebuild, "{} units, not less than {rebuild}", MAX_WRAP_WORK - budget);
+}
+
+/// With a complex clipping path gone and a simple wrap object left, the shapes are made again without
+/// measuring the overlap that is gone: finding what it left behind would cost more.
+#[test]
+fn releasing_a_complex_clipping_path_measures_no_overlap() {
+    let (mut d, frames) = below_wrap_objects(1, |_| vec![clipped_row(1000, 255), clip_member(2000, Rect::new(0.0, 20.0, 10.0, 30.0))]);
+    let before = d.clone();
+    d.remove(crate::NodeId(1000)).unwrap();
+    let rebuild = changed_wrap_copy_units(&before, &d);
+    assert!(rebuild < wrap::overlap_work(1024));
+    let start = wrap::OVERLAPS_MEASURED.with(|c| c.get());
+    let mut budget = MAX_WRAP_WORK;
+    assert_eq!(resolve_wrap_bounded(&before, &mut d, &mut budget), Some(frames.clone()));
+    assert_eq!(wrap::OVERLAPS_MEASURED.with(|c| c.get()) - start, 0);
+    assert_eq!(wrap_shapes(&d, frames[0]).len(), 1);
+    assert_eq!(MAX_WRAP_WORK - budget, rebuild);
+}
+
+/// The room that an attempt to keep the shapes has for an overlap is what the shapes it copied above
+/// that overlap left. With less than the overlap takes, the overlap is not measured.
+#[test]
+fn an_overlap_with_no_room_beside_the_copied_shapes_is_not_measured() {
+    let released = clip_member(2000, Rect::new(0.0, 20.0, 10.0, 30.0));
+    let kept = bars(2010, 13, Rect::new(0.0, 0.0, 1.0, 1.0), craft_geom::Vec2::new(1.0, 0.0));
+    let (mut d, _) = below_wrap_objects(1, |_| vec![clipped_row(1000, 15), released.clone(), kept.clone()]);
+    // Another area type object between the clipping path and the two paths.
+    let (layer, above) = (d.layers[0].id, d.alloc_id());
+    d.insert(Some(layer), 2, crate::Node::new(above, crate::NodeKind::Text(Box::new(area_type())))).unwrap();
+    resolve_wrap(None, &mut d);
+    assert_eq!(wrap_shapes(&d, above).len(), 2);
+    // The clipping path moves in memory, so its overlap is no longer kept.
+    d.node_mut(crate::NodeId(1001)).unwrap();
+    let before = d.clone();
+    for id in [1000, 2000] {
+        d.remove(crate::NodeId(id)).unwrap();
+    }
+    // The attempt takes less work than wrapping again does. That has room for the overlap, and not for
+    // the overlap and the 14 contours copied for the upper object.
+    let (rebuild, overlap) = (changed_wrap_copy_units(&before, &d), wrap::overlap_work(64));
+    assert!((overlap + 1..overlap + 14).contains(&rebuild), "{rebuild} units and {overlap} for the overlap");
+    let start = wrap::OVERLAPS_MEASURED.with(|c| c.get());
+    let mut budget = MAX_WRAP_WORK;
+    assert!(resolve_wrap_bounded(&before, &mut d, &mut budget).is_some());
+    assert_eq!(wrap::OVERLAPS_MEASURED.with(|c| c.get()) - start, 0);
+    assert_eq!(wrap_shapes(&d, above).len(), 1);
+    assert_eq!(MAX_WRAP_WORK - budget, rebuild);
+}
+
+/// Counting the wrap work of a document stops measuring overlaps once the count is past the limit
+/// that refuses it.
+#[test]
+fn a_document_stops_measuring_overlaps_past_the_work_limit() {
+    let squares = (wrap::MAX_OVERLAP_ANCHORS - 4) / 4;
+    let work = wrap::overlap_work(wrap::MAX_OVERLAP_ANCHORS);
+    // One overlap fits in each layer, and the first `most` of them are past the limit together.
+    let most = MAX_WRAP_WORK / work + 1;
+    let document = || below_wrap_objects(most + 3, |layer| vec![clipped_row(1000 + 10 * layer, squares)]).0;
+    let before = crate::Document::new(300.0, 300.0);
+    let changed = |d: &crate::Document| changed_wrap_copy_units(&before, d);
+    for (case, count) in [("file", &wrap_work as &dyn Fn(&crate::Document) -> usize), ("copies", &wrap_copy_units), ("changed", &changed)] {
+        let d = document();
+        let start = wrap::OVERLAPS_MEASURED.with(|c| c.get());
+        assert!(count(&d) > MAX_WRAP_WORK, "{case}");
+        assert_eq!(wrap::OVERLAPS_MEASURED.with(|c| c.get()) - start, most, "{case}");
+    }
+    let mut d = document();
+    let mut budget = MAX_WRAP_WORK;
+    let start = wrap::OVERLAPS_MEASURED.with(|c| c.get());
+    assert_eq!(resolve_wrap_bounded(&before, &mut d, &mut budget), None);
+    assert_eq!(budget, MAX_WRAP_WORK);
+    assert_eq!(wrap::OVERLAPS_MEASURED.with(|c| c.get()) - start, most);
+}
+
+/// An edit that can't keep the cached wrap shapes measures no overlap of the layer as it was, or
+/// counts the ones it measured toward the edit's work limit.
+#[test]
+fn overlaps_of_the_layer_before_an_edit_count_toward_its_work_limit() {
+    let measured = || wrap::OVERLAPS_MEASURED.with(|c| c.get());
+    // The outlines of 100 squares take more work than both overlaps.
+    let squares = || bars(1020, 100, Rect::new(0.0, 0.0, 1.0, 1.0), craft_geom::Vec2::new(1.0, 0.0));
+    let rows = || vec![clipped_row(1000, 15), clipped_row(1010, 15)];
+    let cases = [
+        // Both overlaps of the edited layer are kept from counting its work. Text wraps by the moved
+        // one, so the one before the move is not measured.
+        ("moved", [vec![squares()], rows()].concat(), true, 0, 0),
+        // The text holds no shape to remove, which shows only once the overlaps are measured.
+        ("removed", [vec![squares()], rows()].concat(), false, 1, wrap::overlap_work(64)),
+        // The two overlaps take more work than wrapping by the one that is left.
+        ("removed at a loss", rows(), false, 0, 0),
+    ];
+    for (case, sources, moved, extra, charged) in cases {
+        // The wrap shapes of `before` are not resolved, so none of its overlaps are kept.
+        let (before, _) = below_wrap_objects(1, |_| sources.clone());
+        let mut d = before.clone();
+        if moved {
+            d.node_mut(crate::NodeId(1010)).unwrap().transform(Affine::translate((5.0, 0.0)), false);
+        } else {
+            d.remove(crate::NodeId(1010)).unwrap();
+        }
+        let units = changed_wrap_copy_units(&before, &d);
+        let start = measured();
+        // A limit that the layer just fits in still takes it.
+        for limit in [MAX_WRAP_WORK, units] {
+            let mut budget = limit;
+            assert!(resolve_wrap_bounded(&before, &mut d.clone(), &mut budget).is_some(), "{case}");
+            assert_eq!(measured() - start, extra, "{case}");
+            assert_eq!(budget, limit.saturating_sub(units + charged), "{case}");
+        }
+    }
+}
+
+/// A clip group below every area type object of its layer wraps no text: an edit above it keeps the
+/// cached shapes, and its overlap is not measured or counted.
+#[test]
+fn an_overlap_below_the_area_type_costs_an_edit_nothing() {
+    use crate::NodeId;
+
+    let (mut d, frames) = below_wrap_objects(1, |_| vec![clip_member(1020, Rect::new(0.0, 0.0, 20.0, 20.0))]);
+    let mut below = clipped_row(1000, 255);
+    below.extras_mut().wrap = Some(TextWrap::default());
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, below).unwrap();
+    let start = wrap::OVERLAPS_MEASURED.with(|c| c.get());
+    assert_eq!(resolve_wrap(None, &mut d), frames);
+    let before = d.clone();
+    d.node_mut(NodeId(1020)).unwrap().appearance = crate::Appearance::default_art().into();
+    let mut budget = MAX_WRAP_WORK;
+    assert_eq!(resolve_wrap_bounded(&before, &mut d, &mut budget), Some(vec![]));
+    assert_eq!((budget, wrap::OVERLAPS_MEASURED.with(|c| c.get()) - start), (MAX_WRAP_WORK, 0));
+}
+
+/// Every overlap of a layer with many clip groups is kept, so the passes after the first one measure
+/// none again.
+#[test]
+fn the_overlaps_of_many_clip_groups_are_measured_once() {
+    let groups = 1000;
+    let member = |id: u64, x: f64| clip_member(id, Rect::new(x, 0.0, x + 20.0, 20.0));
+    let (mut d, frames) = below_wrap_objects(1, |_| {
+        let ids = (0..groups as u64).map(|i| 1000 + 10 * i);
+        ids.map(|id| clipped_by_overlap(id, vec![member(id + 3, 0.0), member(id + 4, 10.0)])).collect()
+    });
+    let start = wrap::OVERLAPS_MEASURED.with(|c| c.get());
+    for pass in 0..2 {
+        assert!(wrap_copy_units(&d) <= MAX_WRAP_WORK);
+        resolve_wrap(None, &mut d);
+        assert_eq!(wrap_shapes(&d, frames[0]).len(), groups);
+        assert_eq!(wrap::OVERLAPS_MEASURED.with(|c| c.get()) - start, groups, "pass {pass}");
+    }
+}
+
+/// The overlap is measured once for the passes that count, outline and count again, and again when a
+/// member of the clipping path changes.
+#[test]
+fn an_unchanged_overlap_is_measured_once() {
+    use std::sync::Arc;
+
+    let clip = clipped_by_overlap(110, vec![clip_member(101, Rect::new(0.0, 0.0, 20.0, 20.0)), clip_member(102, Rect::new(10.0, 0.0, 30.0, 20.0))]);
+    let measured = || wrap::OVERLAPS_MEASURED.with(|c| c.get());
+    let start = measured();
+    let copy = clip.clone();
+    for n in [&clip, &copy, &clip] {
+        assert_wraps_by(n, Rect::new(10.0, 0.0, 20.0, 20.0), "unchanged");
+    }
+    assert_eq!(measured() - start, 1);
+    drop(copy);
+    let mut moved = clip;
+    let mask = Arc::make_mut(&mut moved.children_mut().unwrap()[0]);
+    let member = Arc::make_mut(&mut mask.children_mut().unwrap()[1]);
+    member.transform(Affine::translate((5.0, 0.0)), false);
+    assert_wraps_by(&moved, Rect::new(15.0, 0.0, 20.0, 20.0), "moved");
+    assert_eq!(measured() - start, 2);
+}
+
 #[test]
 fn repainting_a_wrap_path_keeps_cached_shapes_at_the_work_limit() {
     use crate::{Appearance, Document, Node, NodeKind};
@@ -916,7 +1492,7 @@ fn a_wrap_object_below_every_area_type_object_makes_no_outline() {
     let id = d.alloc_id();
     d.insert(Some(l), 9, Node::new(id, NodeKind::Text(Box::new(area_type())))).unwrap();
     let above = wrap(&mut d, Rect::new(60.0, 40.0, 80.0, 60.0));
-    d.insert(Some(l), 9, above).unwrap();
+    let wraps = d.insert(Some(l), 9, above).unwrap();
     wrap::OUTLINES_MADE.with(|c| c.set(0));
     let mut sources = 0;
     wrap_sources(&d, |_, objects, shapes| {
@@ -927,13 +1503,17 @@ fn a_wrap_object_below_every_area_type_object_makes_no_outline() {
     assert_eq!(wrap::OUTLINES_MADE.with(|c| c.get()), 1, "only the wrap object above the type is outlined");
     // The objects alone come without a copy of any shape into text space.
     let mut found = vec![];
-    wrap_source_objects(&d, |n, objects| found.push((n.id, objects.iter().map(|o| o.id).collect::<Vec<_>>())));
+    wrap_source_objects(&d, &[wraps], |n, objects| found.push((n.id, objects.iter().map(|o| o.id).collect::<Vec<_>>())));
     let mut expected = vec![];
     wrap_sources(&d, |n, objects, _| expected.push((n.id, objects.iter().map(|o| o.id).collect::<Vec<_>>())));
     assert_eq!(found, expected);
     wrap::SHAPES_COPIED.with(|c| c.set(0));
-    wrap_source_objects(&d, |_, _| {});
+    wrap_source_objects(&d, &[wraps], |_, _| {});
     assert_eq!(wrap::SHAPES_COPIED.with(|c| c.get()), 0, "no wrap shape is copied");
+    // A layer without one of the objects asked for is not outlined.
+    wrap::OUTLINES_MADE.with(|c| c.set(0));
+    wrap_source_objects(&d, &[id], |_, _| panic!("the area type is not a wrap object"));
+    assert_eq!(wrap::OUTLINES_MADE.with(|c| c.get()), 0);
 }
 
 #[test]
@@ -1850,6 +2430,32 @@ fn baking_text_scale_leaves_gradients_fitted_on_type_that_draws_nothing() {
             assert_eq!((now.fill == style.fill, now.stroke == style.stroke), (stays, stays), "{text:?} in {bounds:?}, {stroke:?} stroke");
         }
     }
+}
+
+/// The letters' distance from the frame of area type counts the sides they stand out of, where the
+/// document places them, and is 0 for letters inside it, type not laid out and point type.
+#[test]
+fn letters_past_bounds_measures_the_sides_they_stand_out_of() {
+    let mut t = TextObject::point(Point::ZERO, "Type", CharStyle::default());
+    t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)) };
+    assert_eq!(t.letters_past_bounds(), 0.0, "not laid out");
+    let mut past = |ink: Rect, xf: Affine| {
+        (t.cached_bounds, t.cached_ink, t.xf) = (Some(ink), Some((ink, Some(ink))), xf);
+        t.letters_past_bounds()
+    };
+    assert_eq!(past(Rect::new(10.0, 10.0, 90.0, 50.0), Affine::IDENTITY), 0.0, "inside");
+    assert_eq!(past(Rect::new(10.0, -8.0, 90.0, 50.0), Affine::IDENTITY), 8.0, "above");
+    assert_eq!(past(Rect::new(10.0, 10.0, 103.0, 64.0), Affine::translate((5.0, 5.0)) * Affine::scale(2.0)), 10.0, "past a corner, scaled");
+    t.kind = TextKind::Point;
+    assert_eq!(t.letters_past_bounds(), 0.0, "point type");
+
+    // A 10 pt mitered stroke with the miter limit 10 can paint 50 pt past letters 10 pt inside the frame.
+    t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)) };
+    let ink = Rect::new(10.0, 10.0, 90.0, 50.0);
+    (t.cached_bounds, t.cached_ink, t.xf) = (Some(ink), Some((ink, Some(ink))), Affine::IDENTITY);
+    let style = &mut t.runs[0].style;
+    (style.stroke, style.stroke_width, style.stroke_miter_limit) = (Paint::solid(Color::BLACK), 10.0, 10.0);
+    assert!((t.letters_past_bounds() - 40.0 * std::f64::consts::SQRT_2).abs() < 1e-9, "the miter spikes of the strokes");
 }
 
 /// Type that is joined to other type keeps its fitted gradients fitted.

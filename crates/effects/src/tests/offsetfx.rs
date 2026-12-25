@@ -157,3 +157,26 @@ fn overlapping_transform_copies_are_offset_together() {
         assert_eq!([50.0, 250.0].map(|x| out.winding(Point::new(x, 50.0))), [0, 0], "{where_}: the hole and its copy stay");
     }
 }
+
+/// Copies that a Transform mirrors wind the other way, and are united with the others all the same.
+#[test]
+fn mirrored_copies_are_offset_together() {
+    let square = path("M0 0h20v20h-20z");
+    let effects = [fx("distort.transform", json!({"moveH": 10, "reflectX": true, "copies": 2})), fx("path.offsetPath", json!({"offset": 2}))];
+    let ctx = GeomContext { rule: FillRule::EvenOdd, ..GeomContext::default() };
+    let out = apply_geometry_with(&effects, &square, square.bounds().unwrap(), &ctx);
+    let bare = apply_geometry_with(&effects[..1], &square, square.bounds().unwrap(), &ctx).bounds().unwrap();
+    assert!(bare.width() > 20.0 && bare.width() < 60.0, "the copies overlap: {bare:?}");
+    let area = (bare.width() + 4.0) * (bare.height() + 4.0);
+    assert!(out.subpaths.len() == 1 && close(out.subpaths[0].area().abs(), area, 0.1), "{out:?}");
+}
+
+/// An Offset Path of 0 leaves the copies before it as they are.
+#[test]
+fn an_offset_of_zero_changes_no_copies() {
+    let squares = path("M0 0h20v20h-20zM10 0h20v20h-20z");
+    let ctx = GeomContext { rule: FillRule::EvenOdd, ..GeomContext::default() };
+    let copy = fx("distort.transform", json!({"moveH": 200, "copies": 1}));
+    let run = |effects: &[Effect]| apply_geometry_with(effects, &squares, squares.bounds().unwrap(), &ctx);
+    assert_eq!(run(&[copy.clone(), fx("path.offsetPath", json!({"offset": 0}))]), run(&[copy]));
+}

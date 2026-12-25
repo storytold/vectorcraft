@@ -720,6 +720,28 @@ fn inside_and_outside_strokes_are_clipped_to_their_side_and_drawn_twice_as_wide(
     assert_eq!(line_at(&page, |l| l == "W" || l == "W*"), None, "{page}");
 }
 
+/// A fill or stroke whose pattern is missing is mid-gray on a composite page and is left out of a
+/// plate, where gray is the plate's own ink. The art around it is drawn on both.
+#[test]
+fn a_missing_pattern_puts_no_ink_on_a_plate() {
+    let missing = || Paint::Pattern { pattern: "gone".into(), xf: Affine::IDENTITY };
+    for (fill, stroke) in [(missing(), Paint::None), (Paint::None, missing())] {
+        let d = doc_with(|d| {
+            let below = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Paint::solid(Color::rgb(0.25, 0.25, 0.25)), Paint::None, 0.0);
+            vec![below, path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), fill, stroke, 4.0)]
+        });
+        for plate in [false, true] {
+            let out = crate::scene::Scene::new(&d, &opts(&d)).on_plate(plate).run();
+            assert!(out.body.contains("0.25 0.25 0.25 rg"), "{plate}: {}", out.body);
+            assert_eq!(out.body.contains("0.5 g\n"), !plate, "{plate}: {}", out.body);
+            assert_eq!(out.body.contains("rectfill"), !plate, "{plate}: {}", out.body);
+            let left_out = out.warnings.iter().any(|w| w == crate::scene::MISSING_PATTERN_OFF_PLATE);
+            let gray = out.warnings.iter().any(|w| w.contains("mid-grey"));
+            assert_eq!((left_out, gray), (plate, !plate), "{:?}", out.warnings);
+        }
+    }
+}
+
 /// A stroke painted with a pattern is written as the area it covers, filled with the pattern's
 /// tiles, not as a stroke.
 #[test]
@@ -1146,17 +1168,129 @@ fn gradients_mixing_spot_inks_with_other_inks_are_device_n_shadings() {
     assert!(out.warnings.iter().any(|w| w.contains("process colors at PostScript Level 2")), "{:?}", out.warnings);
 }
 
+/// The warning for RGB and Lab colors written in CMYK beside a spot ink.
+const SEPARATED: &str = "written in CMYK, so the spot ink keeps its plate";
+/// The warning for a gradient that mixes a spot ink with RGB or Lab colors and leaves the ink out.
+const INK_LEFT_OUT: &str = "RGB or Lab colors are written without the spot ink";
+
+/// How many of `warnings` contain `what`.
+fn warned(warnings: &[String], what: &str) -> usize {
+    warnings.iter().filter(|w| w.contains(what)).count()
+}
+
+/// In an RGB export, a gradient from a spot ink to an RGB or Lab color is a DeviceN shading of the
+/// ink and the CMYK amounts of that color, with one warning. An export in CMYK writes the same
+/// shading without it.
 #[test]
-fn a_gradient_mixing_a_spot_ink_with_rgb_is_written_without_the_ink() {
-    let d = spot_gradient_doc(vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), GradientStop::new(1.0, Color::rgb(0.0, 1.0, 0.0))]);
-    let out = export(&d, &opts(&d), None, None).unwrap();
-    let ps = text(&out);
-    assert!(!ps.contains("/Separation") && !ps.contains("/DeviceN"), "{ps}");
-    assert!(out.warnings.iter().any(|w| w.contains("RGB or Lab colors are written without the spot ink")), "{:?}", out.warnings);
-    // Written as CMYK, the green stop mixes with the ink.
-    let out = export(&d, &EpsOptions { cmyk: true, ..opts(&d) }, None, None).unwrap();
-    assert!(text(&out).contains("/ColorSpace VCdn0"));
-    assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{:?}", out.warnings);
+fn spot_gradients_to_rgb_and_lab_stops_keep_the_ink() {
+    let source = vectorcraft_color::cms::active();
+    for other in [Color::rgb(0.2, 0.7, 0.4), Color::lab(50.0, 40.0, -30.0)] {
+        let d = spot_gradient_doc(vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), GradientStop::new(1.0, other)]);
+        let (mut names, mut first, mut last) = (String::new(), String::new(), String::new());
+        for (name, v) in ["Cyan", "Magenta", "Yellow", "Black"].into_iter().zip(source.to_cmyk(&other, source.settings().intent)) {
+            if v > 0.0 {
+                names.push_str(&format!("/{name} "));
+                first.push_str("0 ");
+                last.push_str(&format!("{} ", crate::ps::num(f64::from(v))));
+            }
+        }
+        assert!(!names.is_empty(), "{other:?} has process ink");
+        for cmyk in [false, true] {
+            let out = export(&d, &EpsOptions { cmyk, ..opts(&d) }, None, None).unwrap();
+            let ps = text(&out);
+            let what = format!("{other:?}, cmyk {cmyk}: {:?}\n{ps}", out.warnings);
+            assert_eq!(dsc(&ps, "DocumentCustomColors").as_deref(), Some("(Gold Ink)"), "{what}");
+            assert!(ps.contains(&format!("/VCdn0 [/DeviceN [{names}(Gold Ink) cvn ] /DeviceCMYK")), "{what}");
+            let page = checked_page(&ps);
+            assert!(page.contains("/ShadingType 2 /ColorSpace VCdn0 /Coords"), "{what}");
+            assert!(page.contains(&format!("/C0 [{first}1] /C1 [{last}0]")), "Gold Ink alone, then {last}of process ink: {what}");
+            assert_eq!(warned(&out.warnings, SEPARATED), usize::from(!cmyk), "{what}");
+            assert_eq!(warned(&out.warnings, INK_LEFT_OUT), 0, "{what}");
+        }
+        // Level 2 has no DeviceN: the gradient is in process colors, which its own warning says.
+        let out = export(&d, &EpsOptions { level: Level::Two, ..opts(&d) }, None, None).unwrap();
+        assert!(!text(&out).contains("/DeviceN"), "{other:?}");
+        assert_eq!(warned(&out.warnings, "process colors at PostScript Level 2"), 1, "{:?}", out.warnings);
+        assert_eq!(warned(&out.warnings, SEPARATED) + warned(&out.warnings, INK_LEFT_OUT), 0, "{:?}", out.warnings);
+    }
+}
+
+/// The operands of a gradient from Gold Ink to RGB 0.2, 0.8, 0.4, worked out by hand. In the
+/// uncalibrated CMYK space, black is 1 - 0.8 = 0.2, cyan (0.8 - 0.2) / 0.8 = 0.75, magenta 0 and
+/// yellow (0.8 - 0.4) / 0.8 = 0.5. At the midpoint each ink is halfway.
+#[test]
+fn a_spot_gradient_to_an_rgb_stop_is_written_in_the_cmyk_amounts_of_the_active_profile() {
+    use vectorcraft_color::cms::{Cms, ColorSettings, DEVICE_CMYK, with_active};
+    let settings = ColorSettings { cmyk: DEVICE_CMYK.into(), ..ColorSettings::default() };
+    with_active(Arc::new(Cms::new(&settings).unwrap()), || {
+        let gold = GradientStop { midpoint: 0.3, ..spot_stop(0.0, "Gold Ink", GOLD, 1.0) };
+        let d = spot_gradient_doc(vec![gold, GradientStop::new(1.0, Color::rgb(0.2, 0.8, 0.4))]);
+        let ps = text(&export(&d, &opts(&d), None, None).unwrap());
+        assert!(ps.contains("/VCdn0 [/DeviceN [/Cyan /Yellow /Black (Gold Ink) cvn ] /DeviceCMYK {4 array astore"), "{ps}");
+        let page = checked_page(&ps);
+        assert!(page.contains("/Bounds [0.3 ]"), "{page}");
+        assert!(page.contains("/C0 [0 0 0 1] /C1 [0.375 0.25 0.1 0.5]"), "{page}");
+        assert!(page.contains("/C0 [0.375 0.25 0.1 0.5] /C1 [0.75 0.5 0.2 0]"), "{page}");
+        // Read back as bands, the tint transform gives each end's CMYK amounts.
+        let out = export(&d, &EpsOptions { compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+        let colors = fill_colors(&import(&out.bytes).unwrap().document);
+        assert!(has_cmyk(&colors, [0.0, 0.2, 0.8, 0.1]) && has_cmyk(&colors, [0.75, 0.0, 0.5, 0.2]), "{colors:?}");
+    });
+}
+
+/// A gradient along or across a stroke that mixes a spot ink with an RGB color has no DeviceN
+/// shading and gives a warning. One within the stroke keeps the ink.
+#[test]
+fn spot_gradients_to_rgb_stops_along_and_across_strokes_leave_the_ink_out() {
+    use vectorcraft_doc::StrokeGradientMode;
+    for (mode, keeps) in [(StrokeGradientMode::Within, true), (StrokeGradientMode::Along, false), (StrokeGradientMode::Across, false)] {
+        let mut d = doc_with(|_| vec![]);
+        d.swatches.push(Swatch { name: "Gold Ink".into(), paint: Paint::solid(GOLD), global: true, spot: true });
+        let stops = vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), GradientStop::new(1.0, Color::rgb(0.2, 0.7, 0.4))];
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        let mut n = path(&mut d, shapes::ellipse(Rect::new(40.0, 40.0, 160.0, 160.0)), Paint::None, paint, 8.0);
+        n.appearance.stroke_mut().unwrap().gradient_mode = mode;
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        let ps = text(&out);
+        assert!(checked_page(&ps).contains("/ShadingType 2"), "{mode:?}: {ps}");
+        assert_eq!(ps.contains("/DeviceN ["), keeps, "{mode:?}: {ps}");
+        assert_eq!(warned(&out.warnings, SEPARATED), usize::from(keeps), "{mode:?}: {:?}", out.warnings);
+        assert_eq!(warned(&out.warnings, INK_LEFT_OUT), usize::from(!keeps), "{mode:?}: {:?}", out.warnings);
+    }
+}
+
+/// The process inks of an RGB stop count toward the 32 colorants of a DeviceN space, and many RGB
+/// stops share one space and one warning.
+#[test]
+fn spot_gradients_with_rgb_stops_have_one_device_n_space_of_at_most_32_colorants() {
+    use vectorcraft_color::cms::{Cms, ColorSettings, DEVICE_CMYK, with_active};
+    let settings = ColorSettings { cmyk: DEVICE_CMYK.into(), ..ColorSettings::default() };
+    // In the uncalibrated CMYK space this color has cyan, yellow and black.
+    let three_inks = Color::rgb(0.2, 0.8, 0.4);
+    with_active(Arc::new(Cms::new(&settings).unwrap()), || {
+        for (spots, keeps) in [(29, true), (30, false)] {
+            let names: Vec<String> = (0..spots).map(|i| format!("Ink {i}")).collect();
+            let mut stops: Vec<GradientStop> = names.iter().enumerate().map(|(i, n)| spot_stop(i as f32 / 40.0, n, LEAF, 1.0)).collect();
+            stops.push(GradientStop::new(1.0, three_inks));
+            let mut d = spot_gradient_doc(stops);
+            d.swatches.extend(names.iter().map(|n| Swatch { name: n.clone(), paint: Paint::solid(LEAF), global: true, spot: true }));
+            let out = export(&d, &opts(&d), None, None).unwrap();
+            let ps = text(&out);
+            assert_eq!(ps.contains("/DeviceN [/Cyan /Yellow /Black (Ink 0) cvn "), keeps, "{spots} spot inks: {ps}");
+            assert_eq!(warned(&out.warnings, SEPARATED), usize::from(keeps), "{spots} spot inks: {:?}", out.warnings);
+            assert_eq!(warned(&out.warnings, "can't share a DeviceN color space"), usize::from(!keeps), "{spots} spot inks: {:?}", out.warnings);
+        }
+        // 400 stops: Gold Ink and 399 RGB ones, each stretch between two of them one function.
+        let mut stops = vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0)];
+        stops.extend((1..400).map(|i| GradientStop::new(i as f32 / 399.0, three_inks)));
+        let d = spot_gradient_doc(stops);
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        let ps = text(&out);
+        assert_eq!(ps.matches("/DeviceN [").count(), 1, "{ps}");
+        assert_eq!(checked_page(&ps).matches("/FunctionType 2").count(), 399, "{ps}");
+        assert_eq!(warned(&out.warnings, SEPARATED), 1, "{:?}", out.warnings);
+    });
 }
 
 #[test]
@@ -1534,7 +1668,8 @@ fn near_white_stops_next_to_a_spot_ink_keep_their_ink() {
     // A near-white RGB stop is RGB, not paper.
     let d = spot_gradient_doc(vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), GradientStop::new(1.0, Color::rgb(1.0, 1.0, 0.999))]);
     let out = export(&d, &opts(&d), None, None).unwrap();
-    assert!(out.warnings.iter().any(|w| w.contains("RGB or Lab colors are written without the spot ink")), "{:?}", out.warnings);
+    assert_eq!(dsc(&text(&out), "DocumentCustomColors").as_deref(), Some("(Gold Ink)"));
+    assert_eq!(warned(&out.warnings, SEPARATED), 1, "{:?}", out.warnings);
 }
 
 #[test]
@@ -1757,6 +1892,77 @@ fn images_are_flate_with_masked_pixels_at_level_3_and_run_length_at_level_2() {
     let row = [g, g, [255; 3], [255; 3]].concat();
     assert_eq!(unpack(&image_data(&ps)), [row.clone(), row].concat());
     assert!(l2.warnings.iter().any(|w| w.contains("written white at PostScript Level 2")), "{:?}", l2.warnings);
+}
+
+/// An image marked pixelated is written with `Interpolate false`, one that isn't without the entry,
+/// though both place the same pixels; opening the file again marks the same one. So are images
+/// colorized by an ink, one drawing for each ink of an overprinting color included.
+#[test]
+fn a_pixelated_image_comes_back_pixelated_from_eps() {
+    let marks = |d: &Document, level: Level| {
+        let ps = page_of(d, &EpsOptions { level, ..opts(d) });
+        let back = import(&export(d, &EpsOptions { level, ..opts(d) }, None, None).unwrap().bytes).unwrap();
+        let mut marks = vec![];
+        back.document.walk(|n| {
+            if matches!(n.kind, NodeKind::Image(_)) {
+                marks.push(n.extras().pixelated);
+            }
+        });
+        (ps.matches("/Interpolate false").count(), ps.matches("/Interpolate").count(), marks)
+    };
+    let tints = overprinting_colorized_doc(vec![0, 128, 255], Color::cmyk(0.4, 1.0, 0.0, 0.0), true);
+    for (what, mut d, inks) in [
+        ("image", png_doc(), 1),
+        ("stencil", colorized_doc(vec![0, 255, 0], Some(Paint::solid(Color::rgb8(255, 0, 0)))), 1),
+        ("tints of two inks", tints, 2),
+    ] {
+        // A second placement of the image, marked, over the first.
+        let first = d.layers[0].children().unwrap()[0].clone();
+        let mut second = (*first).clone();
+        second.id = d.alloc_id();
+        second.extras_mut().pixelated = true;
+        d.insert(d.default_layer(), 1, second).unwrap();
+        for level in [Level::Two, Level::Three] {
+            // Overprinting tints are one image an ink at Level 2, one image of both at Level 3.
+            let drawn = if level == Level::Two { inks } else { 1 };
+            let (hard, any, marks) = marks(&d, level);
+            assert_eq!((hard, any), (drawn, drawn), "{what}, {level:?}");
+            assert_eq!(marks, [vec![false; drawn], vec![true; drawn]].concat(), "{what}, {level:?}");
+        }
+    }
+}
+
+/// An image is written with its own pixels and marking whatever its key is: two images, one of them
+/// marked pixelated, are never taken for one another.
+#[test]
+fn an_image_key_never_stands_for_another_image_marked_pixelated() {
+    for key in ["\u{0}pixelated\u{0}pic", "pixelatedpic", "pic\u{0}pixelated"] {
+        let mut d = png_doc();
+        let other = image_doc(&image::RgbaImage::from_pixel(4, 2, image::Rgba([200, 0, 0, 255])), 10.0);
+        let first = d.layers[0].children().unwrap()[0].id;
+        d.node_mut(first).unwrap().extras_mut().pixelated = true;
+        d.images.insert(key.into(), other.images["pic"].clone());
+        let mut second = (*other.layers[0].children().unwrap()[0]).clone();
+        second.id = d.alloc_id();
+        let NodeKind::Image(im) = &mut second.kind else { panic!("an image") };
+        im.key = key.into();
+        d.insert(d.default_layer(), 1, second).unwrap();
+        for level in Level::ALL {
+            let o = EpsOptions { level, ..opts(&d) };
+            let (_, encodes) = crate::scene::Scene::new(&d, &o).run_counting_encodes();
+            assert_eq!(encodes, 2, "{key:?}, {level:?}");
+            let back = import(&export(&d, &o, None, None).unwrap().bytes).unwrap().document;
+            let mut drawn = vec![];
+            back.walk(|n| {
+                if let NodeKind::Image(im) = &n.kind {
+                    let px = image::load_from_memory(&back.images[&im.key].bytes).unwrap().to_rgba8();
+                    drawn.push((n.extras().pixelated, px.get_pixel(0, 0)[0] > px.get_pixel(0, 0)[1]));
+                }
+            });
+            // The green image is marked, the red one over it isn't.
+            assert_eq!(drawn, [(true, false), (false, true)], "{key:?}, {level:?}");
+        }
+    }
 }
 
 /// Run-length data decoded up to its end marker.
@@ -3824,4 +4030,42 @@ fn eps_contour_coverage_budgets_the_cached_image_reference() {
     assert!(reused.body.matches("VCim").count() > single.body.matches("VCim").count());
     let skipped = crate::scene::Scene::new(&two, &o).with_max_body(single.body.len() + 1).run();
     assert!(skipped.warnings.iter().any(|w| w.contains("uses its first color stop")), "{:?}", skipped.warnings);
+}
+
+/// Type of a hundredth of a point stretched to 84 by 42 looks as the same type set at 14 pt does on
+/// the canvas: its fitted dashes and its pattern stroke are outlined at the size they are shown at.
+/// A pattern whose art has strokes is stretched evenly here: the reader gives a stroke drawn under an
+/// uneven scale one weight.
+#[test]
+fn tiny_stretched_type_keeps_its_outlined_strokes() {
+    use vectorcraft_doc::{CharStyle, PatternDef, TextObject};
+    // The size the type is shown at, and whether the art of its pattern has a stroke, for a pattern.
+    let shown = |size: f64, (w, h): (f64, f64), stroked: Option<bool>| {
+        let patterned = stroked.is_some();
+        let mut d = doc_with(|d| {
+            let stroke =
+                if patterned { Paint::Pattern { pattern: "Dots".into(), xf: Affine::scale(size / 14.0) } } else { Paint::solid(Color::BLACK) };
+            let dash = Dash { pattern: vec![0.3 * size, 0.4 * size], offset: 0.0, align_corners: true };
+            let stroke_dash = (!patterned).then_some(dash);
+            let style = CharStyle { size, fill: Paint::None, stroke, stroke_width: 0.15 * size, stroke_dash, ..Default::default() };
+            let mut text = TextObject::point(Point::new(40.0, 120.0), "O", style);
+            text.xf *= Affine::scale_non_uniform(w / size, h / size);
+            vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))]
+        });
+        // A filled square whose stroke is as heavy for its size however large the tiles are.
+        let black = Paint::solid(Color::BLACK);
+        let line = if stroked == Some(true) { black.clone() } else { Paint::None };
+        let dot = path(&mut d, shapes::rectangle(Rect::new(0.5, 0.5, 2.5, 2.5)), black, line, 1.0);
+        let mut dots = PatternDef::new("Dots", vec![Arc::new(dot)]);
+        dots.tile = Rect::new(0.0, 0.0, 6.0, 6.0);
+        d.patterns.push(dots);
+        d
+    };
+    for (at, stroked) in [((84.0, 42.0), None), ((84.0, 42.0), Some(false)), ((84.0, 84.0), Some(true))] {
+        let tiny = shown(0.014, at, stroked);
+        let back = import_with(&export(&tiny, &opts(&tiny), None, None).unwrap().bytes, false).unwrap().document;
+        let canvas = vectorcraft_testkit::raster::render_artboard(&shown(14.0, at, stroked));
+        assert!(canvas.ink() > 200, "the stroke shows on the canvas");
+        vectorcraft_testkit::raster::assert_similar(&canvas, &vectorcraft_testkit::raster::render_artboard(&back), 24.0, 0.003);
+    }
 }

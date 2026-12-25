@@ -59,8 +59,10 @@ pub enum BrushKind {
 }
 
 impl BrushKind {
+    /// Can a stroke with this brush take its size from its width points
+    /// (`StrokeLayer::brush_uses_width_profile`)?
     pub fn takes_width_profile(&self) -> bool {
-        matches!(self, Self::Art(_) | Self::Pattern(_))
+        matches!(self, Self::Art(_) | Self::Pattern(_) | Self::Calligraphic(_))
     }
 
     pub fn label(&self) -> &'static str {
@@ -1154,7 +1156,7 @@ pub struct BrushLookup {
     mounted: std::cell::RefCell<HashMap<Arc<str>, MountedBrushes>>,
 }
 
-type MountedBrushes = HashMap<String, Option<Arc<Brush>>>;
+type MountedBrushes = HashMap<String, Option<(Arc<Brush>, bool)>>;
 
 impl BrushLookup {
     /// Look up a brush in the document's own library.
@@ -1163,32 +1165,70 @@ impl BrushLookup {
         local.iter().find(|brush| brush.name == name).cloned()
     }
 
-    /// Look up the stroke's brush in its owning document.
+    /// Look up the brush the stroke draws with.
     pub fn stroke(&self, doc: &Document, stroke: &StrokeLayer) -> Option<Arc<Brush>> {
-        let name = stroke.brush.as_deref()?;
-        let Some(key) = &stroke.brush_placement else { return self.get(doc, name) };
-        doc.placed_brush_owner(key)?;
-        self.mounted
-            .borrow_mut()
-            .entry(key.clone())
-            .or_default()
-            .entry(name.to_owned())
-            .or_insert_with(|| mounted_brush(doc, key, name).map(Arc::new))
-            .clone()
+        self.resolved_stroke(doc, stroke).map(|(brush, _)| brush)
     }
 
     /// [`Brush::art_along`] for the stroke's brush; `None` without one.
     pub fn art_along(&self, doc: &Document, path: Option<&BezPath>, stroke: &StrokeLayer, left: &mut usize) -> Option<Vec<Node>> {
-        self.stroke(doc, stroke)?.art_along(doc, path, stroke, left)
+        let (brush, stroke) = self.resolved_stroke(doc, stroke)?;
+        brush.art_along(doc, path, &stroke, left)
+    }
+
+    /// Look up the brush the stroke draws with, and the stroke naming where that brush is from
+    /// ([`resolve_stroke`]).
+    fn resolved_stroke<'a>(&self, doc: &Document, stroke: &'a StrokeLayer) -> Option<(Arc<Brush>, std::borrow::Cow<'a, StrokeLayer>)> {
+        resolve_stroke(doc, stroke, |key, name| {
+            let Some(key) = key else { return self.get(doc, name).map(|brush| (brush, false)) };
+            doc.placed_brush_owner(key)?;
+            self.mounted
+                .borrow_mut()
+                .entry(key.clone())
+                .or_default()
+                .entry(name.to_owned())
+                .or_insert_with(|| placed_brush_with_resources(doc, key, name))
+                .clone()
+        })
     }
 }
 
-/// The brush `name` of the file mounted in `doc` under `key`, its resources and swatches named as
-/// `doc` holds them.
+/// [`mounted_brush`], and whether its art uses images, patterns, symbols or placed files.
+pub fn placed_brush_with_resources(doc: &Document, key: &str, name: &str) -> Option<(Arc<Brush>, bool)> {
+    let brush = mounted_brush(doc, key, name)?;
+    let uses_resources = brush.art().into_iter().any(vectorcraft_doc::placed_document::uses_resources);
+    Some((Arc::new(brush), uses_resources))
+}
+
+/// The brush `stroke` draws with in `doc`, and the stroke to draw. `lookup` gives a brush of the file
+/// placed under a key, or of `doc` itself without one, and whether its art uses resources of that
+/// file. A stroke whose placed file's brush uses resources that `doc` does not hold
+/// ([`Document::holds_placed_resources`]) takes `doc`'s own brush of that name, and the stroke given
+/// back then names no placed file.
+pub fn resolve_stroke<'a>(
+    doc: &Document,
+    stroke: &'a StrokeLayer,
+    mut lookup: impl FnMut(Option<&Arc<str>>, &str) -> Option<(Arc<Brush>, bool)>,
+) -> Option<(Arc<Brush>, std::borrow::Cow<'a, StrokeLayer>)> {
+    let name = stroke.brush.as_deref()?;
+    let key = stroke.brush_placement.as_ref();
+    let (brush, uses_resources) = lookup(key, name)?;
+    if let Some(key) = key
+        && uses_resources
+        && !doc.holds_placed_resources(key)
+    {
+        let (own, _) = lookup(None, name)?;
+        return Some((own, std::borrow::Cow::Owned(StrokeLayer { brush_placement: None, ..stroke.clone() })));
+    }
+    Some((brush, std::borrow::Cow::Borrowed(stroke)))
+}
+
+/// The brush `name` of the file placed in `doc` under `key` ([`Document::placed_brush_owner`]), its
+/// resources and swatches named as `doc` holds them once the file is mounted.
 pub fn mounted_brush(doc: &Document, key: &str, name: &str) -> Option<Brush> {
     let source = doc.placed_brush_owner(key)?;
     let prepared = doc.mounted_brush_art(key, name);
-    let mut brush = as_drawn(source, stored_brush(source, prepared.map_or(name, |(original, _)| original))?);
+    let mut brush = as_drawn(&source, stored_brush(&source, prepared.map_or(name, |(original, _)| original))?);
     if let Some((_, art)) = prepared {
         replace_brush_art(&mut brush, art);
     } else {
@@ -1200,6 +1240,18 @@ pub fn mounted_brush(doc: &Document, key: &str, name: &str) -> Option<Brush> {
 /// Give placed brushes the file's resource namespace and mount the links used by those brushes.
 pub fn scope_placed_brushes(doc: &mut Document) {
     doc.scope_placed_brushes(brush_dependencies);
+}
+
+/// `doc` as a writer bakes it, so that the strokes in the art of placed files are written with the
+/// brushes of those files ([`scope_placed_brushes`]). Borrowed when `doc` holds no placed document
+/// and no stored brushes, whose art can hold one.
+pub fn with_placed_brushes(doc: &Document) -> std::borrow::Cow<'_, Document> {
+    if !doc.has_placed() && !doc.unknown.contains_key(DOC_KEY) {
+        return std::borrow::Cow::Borrowed(doc);
+    }
+    let mut scoped = doc.clone();
+    scope_placed_brushes(&mut scoped);
+    std::borrow::Cow::Owned(scoped)
 }
 
 fn brush_dependencies(doc: &Document, art: &[&Node]) -> Vec<vectorcraft_doc::PlacedDocument> {
@@ -1558,7 +1610,8 @@ fn stroke_pieces_at(
     let brush = with_stroke_settings(brush, stroke);
     let brush = brush.as_ref();
     let w = stroke_weight(stroke);
-    let owner = stroke.brush_placement.as_deref().and_then(|key| doc.placed_brush_owner(key)).unwrap_or(doc);
+    let owner = stroke.brush_placement.as_deref().and_then(|key| doc.placed_brush_owner(key));
+    let owner = owner.as_deref().unwrap_or(doc);
     let name = brush.name.as_str();
     let seed_name = owner.unknown.get(SEED_NAMES).and_then(|names| names.get(name)).and_then(serde_json::Value::as_str).unwrap_or(name);
     let seed_of = |salt| match source_path {
@@ -1698,6 +1751,7 @@ fn materialize_brush_symbols(n: &mut Node, doc: &Document, plate: &vectorcraft_d
             // must draw that root as a child while respecting its descendants' visibility.
             art.visible = true;
             materialize_brush_symbols(&mut art, doc, plate, budget, depth + 1);
+            n.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(n);
             n.kind = NodeKind::Group { children: vec![Arc::new(art)], clip: false };
         } else {
             n.visible = false;
@@ -1933,13 +1987,13 @@ pub fn node_pieces(doc: &Document, n: &Node) -> Option<Vec<Node>> {
     let mut any = false;
     for item in &n.appearance.items {
         let AppearanceItem::Stroke(st) = item else { continue };
-        let Some(b) = brushes.stroke(doc, st) else { continue };
+        let Some((b, st)) = brushes.resolved_stroke(doc, st) else { continue };
         if !st.visible || st.paint.is_none() {
             any = true;
             continue;
         }
         any = true;
-        let pieces = stroke_pieces(doc, &b, &bp, st);
+        let pieces = stroke_pieces(doc, &b, &bp, &st);
         if st.opacity < 1.0 || st.blend != vectorcraft_color::BlendMode::Normal {
             let mut row = Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect());
             row.opacity = st.opacity;
@@ -1992,15 +2046,7 @@ pub fn reach(n: &Node) -> f64 {
     if !items().any(paints) {
         return 0.0;
     }
-    let w = items()
-        .filter_map(|i| {
-            if let AppearanceItem::Stroke(s) = i {
-                Some(s.width * if s.brush_uses_width_profile { s.profile_max().max(1.0) } else { 1.0 })
-            } else {
-                None
-            }
-        })
-        .fold(1.0, f64::max);
+    let w = items().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.brush_weight()) } else { None }).fold(1.0, f64::max);
     16.0 * w + 8.0
 }
 

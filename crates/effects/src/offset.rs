@@ -1,6 +1,6 @@
 //! Offset Path of the area a path fills.
 
-use craft_geom::{FillRule, PathData, SubPath};
+use craft_geom::{Affine, FillRule, PathData, SubPath};
 use craft_pathops::{DEFAULT_PRECISION, Join, PathOpsError, try_area, try_normalize, try_offset_path};
 use vectorcraft_doc::Effect;
 
@@ -56,9 +56,11 @@ pub(crate) fn fill_outline(path: &PathData, rule: FillRule, inset: bool) -> Opti
     Some(outline)
 }
 
-/// Is an Offset Path effect in `later`, the effects after one in its list?
+/// Is an Offset Path effect in `later`, the effects after one in its list? One of 0 leaves the path as it
+/// is.
 pub(crate) fn offsets<'a>(later: impl IntoIterator<Item = &'a Effect>) -> bool {
-    later.into_iter().any(|e| e.visible && e.id == "path.offsetPath")
+    let moves = |e: &Effect| crate::util::num(&crate::merged_params(&e.id, &e.params), "offset", 10.0).abs() >= 1e-9;
+    later.into_iter().any(|e| e.visible && e.id == "path.offsetPath" && moves(e))
 }
 
 /// `path`, filled by `rule`, as a Transform effect copies it when an Offset Path comes later: the outline
@@ -68,11 +70,24 @@ pub(crate) fn to_copy(path: PathData, rule: FillRule) -> PathData {
 }
 
 /// `copies`, which a Transform effect made of a path from [`to_copy`] filled by `rule`, for an Offset
-/// Path that comes later. Copies that overlap cover one area together, and Offset Path offsets that
+/// Path that comes later. They follow each other in it, the path of `each` subpaths first, and each is
+/// the one before it mapped by `m`. Copies that overlap cover one area together, and Offset Path offsets that
 /// area: by the even-odd rule they would cut holes in one another, so they become the outline of all of
 /// them.
-pub(crate) fn united(copies: PathData, rule: FillRule) -> PathData {
-    if rule == FillRule::NonZero { copies } else { covered(&copies).unwrap_or(copies) }
+pub(crate) fn united(copies: PathData, rule: FillRule, (m, each): (Affine, usize)) -> PathData {
+    if rule == FillRule::NonZero {
+        return copies;
+    }
+    if m.determinant() >= 0.0 {
+        return covered(&copies).unwrap_or(copies);
+    }
+    // Every other copy is mirrored and winds the other way, so the non-zero rule would cancel it where it
+    // overlaps the one before it.
+    let mut alike = copies.clone();
+    for copy in alike.subpaths.chunks_mut(each.max(1)).skip(1).step_by(2) {
+        copy.iter_mut().for_each(SubPath::reverse);
+    }
+    covered(&alike).unwrap_or(copies)
 }
 
 /// The outline of what the closed subpaths of `path` cover together, with its open subpaths, when the
