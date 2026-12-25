@@ -19351,6 +19351,11 @@ without it, and their results carry the `warning` that Flatten Transparency give
 each frame of threaded text that it rasterizes out of its thread with the text it shows, as `type.createOutlines` does (see
 Threading text from the in and out ports), and the other frames keep the text they hold. `object.rasterize`
 refuses an image larger than 64 million pixels or longer than 32,768 pixels a side, and the art stays as it was.
+When a geometry effect that shows in the art can't be applied in full, for the reasons listed under Expand Appearance,
+`object.rasterize` fails without changes: "Rasterize: a geometry effect could not be applied in full". This covers a
+live-effect plug-in that is missing, fails or is off in Safe Mode, and effects in the symbols, pattern tiles and opacity
+masks of the art. Hidden art in a group does not count, nor does art at 0% opacity, unless it is in a knockout group or
+gives its shape to the clipping mask that `clippingMask` asks for.
 With `ids`, `object.rasterize` rasterizes those objects instead of the selection and leaves the selection as it was,
 without the objects it replaced. An object inside another listed one is left out, as it is from a selection. An id
 listed twice, a layer, a path of a compound path or a part of another object that is not a group, a clip group's

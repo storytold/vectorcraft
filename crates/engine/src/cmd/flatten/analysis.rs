@@ -2050,7 +2050,7 @@ pub(crate) fn separate_clipping_type(d: &mut Document, id: NodeId, on_plane: boo
             return masks.then_some(painted);
         }
         let mut for_bake = painted.clone();
-        clear_nonpainting_row_effects(&mut for_bake);
+        clear_nonpainting_row_effects(&mut for_bake, false);
         if !crate::cmd::expand::has_seeded(&for_bake) {
             return masks.then_some(painted);
         }
@@ -2092,7 +2092,7 @@ fn bake_seeded_masks(d: &mut Document, n: &mut Node) -> Result<bool, effects::In
         if !masking || !seeded_here {
             return Ok(changed);
         }
-        clear_nonpainting_row_effects(n);
+        clear_nonpainting_row_effects(n, false);
         let evaluated =
             effects::try_live_outlines(|| effects::try_whole_effects(|| effects::bake_art(d, n))).map_err(|_| effects::IncompleteEffect)??;
         *n = evaluated.ok_or(effects::IncompleteEffect)?;
@@ -2102,28 +2102,30 @@ fn bake_seeded_masks(d: &mut Document, n: &mut Node) -> Result<bool, effects::In
     visit(d, n, false)
 }
 
-/// Clear effects on rows that cannot draw while preserving appearance order and row identities.
-fn clear_nonpainting_row_effects(n: &mut Node) {
+/// Clear effects on rows that cannot draw while preserving appearance order and row identities. With
+/// `keep_clips`, clipping paths in `n` keep theirs, which reshape the clip whatever the rows paint.
+fn clear_nonpainting_row_effects(n: &mut Node, keep_clips: bool) {
     let symbol = matches!(n.kind, NodeKind::SymbolInstance { .. });
     for row in n.appearance.items.iter_mut().filter(|row| !row.visible() || (!symbol && row.paint().is_none())) {
         row.effects_mut().clear();
     }
-    for child in n.children_mut().into_iter().flatten() {
-        clear_nonpainting_row_effects(Arc::make_mut(child));
+    let kept = usize::from(keep_clips && n.clips());
+    for child in n.children_mut().into_iter().flatten().skip(kept) {
+        clear_nonpainting_row_effects(Arc::make_mut(child), keep_clips);
     }
     if n.extras().mask.is_some()
         && let Some(mask) = n.extras_mut().mask.as_mut().filter(|mask| !mask.disabled)
     {
-        clear_nonpainting_row_effects(Arc::make_mut(&mut mask.art));
+        clear_nonpainting_row_effects(Arc::make_mut(&mut mask.art), keep_clips);
     }
 }
 
 /// Take the art out of `n` that cannot draw, with its effects: the objects in it that are hidden or at 0%
 /// opacity, but for clipping paths and the members of compound shapes and live objects, and the effects
-/// of rows that do not paint. An object or row at 0% opacity stays as it is in a knockout group, where it
+/// of rows that do not paint, but for those of clipping paths. An object or row at 0% opacity stays as it is in a knockout group, where it
 /// removes the art below it, and in an object that draws with its shape ([`draws_member_shapes`]).
 /// `keep_clear` tells whether `n` is in one of those.
-pub(super) fn drop_hidden_art(n: &mut Node, keep_clear: bool) {
+pub(crate) fn drop_hidden_art(n: &mut Node, keep_clear: bool) {
     fn visit(n: &mut Node, knockout: bool, in_shapes: bool) {
         if !knockout && !in_shapes {
             for row in n.appearance.items.iter_mut().filter(|row| row.opacity() <= 0.0) {
@@ -2157,7 +2159,7 @@ pub(super) fn drop_hidden_art(n: &mut Node, keep_clear: bool) {
         });
     }
     visit(n, keep_clear, keep_clear);
-    clear_nonpainting_row_effects(n);
+    clear_nonpainting_row_effects(n, true);
 }
 
 /// [`effects::bake_art`], where an effect that could not be applied in full fails the enclosing

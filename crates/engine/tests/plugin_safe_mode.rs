@@ -500,6 +500,34 @@ fn flatten_transparency_keeps_a_plug_in_effect_safe_mode_skips() {
     }
 }
 
+/// In Safe Mode, Object › Rasterize refuses an object whose plug-in effect its image would lose, and
+/// makes the image with the effect once Safe Mode is off.
+#[test]
+fn rasterize_keeps_a_plug_in_effect_safe_mode_skips() {
+    use craft_geom::{PathData, Point, SubPath};
+    let _f = fresh();
+    let mut s = Session::new();
+    let triangle = PathData::single(SubPath::polyline(&[Point::new(20.0, 20.0), Point::new(80.0, 20.0), Point::new(50.0, 70.0)], true));
+    let output = json!({"objects": [{"path": triangle}]}).to_string();
+    let fx = wat::parse_str(tpl::returning(&tpl::manifest("test.sm.raster", "effect", "{}"), &output)).unwrap();
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&fx)})).unwrap();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 20, "height": 50})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "plugin.test.sm.raster"})).unwrap();
+
+    safe_mode::set_active(Some(safe_mode::Source::Flag));
+    let before = s.execute("document.inspect", &json!({})).unwrap();
+    let err = s.execute("object.rasterize", &json!({"ppi": 72})).unwrap_err().to_string();
+    assert_eq!(err, "Rasterize: a geometry effect could not be applied in full");
+    assert_eq!(s.execute("document.inspect", &json!({})).unwrap(), before, "nothing changes");
+
+    safe_mode::set_active(None);
+    let image = s.execute("object.rasterize", &json!({"ppi": 72})).unwrap();
+    let (width, height) = (image["width"].as_u64().unwrap(), image["height"].as_u64().unwrap());
+    assert!(width > height, "the image shows the wide triangle, not the tall rectangle: {image}");
+}
+
 /// In Safe Mode, Expand Appearance refuses a group whose raster effect makes an image of a plain
 /// instance in it when the instance's symbol art holds a plug-in effect.
 #[test]
