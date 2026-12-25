@@ -753,6 +753,56 @@ fn a_groups_effects_after_its_symbol_instances_own_expand_as_the_canvas_draws_th
     assert_eq!(symbol_art(&s), art, "the symbol keeps its art");
 }
 
+/// A group's Transform effect scales the 3D art of a member, depth included, in Expand Appearance as on
+/// the canvas, and undo puts the member's 3D effect back.
+#[test]
+fn a_groups_effects_after_its_members_3d_effects_expand_as_the_canvas_draws_them() {
+    let mut s = session();
+    let square = run(&mut s, "shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100}))["id"].as_u64().unwrap();
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    run(&mut s, "effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 60, "position": "isometricTop"}}));
+    let solid = vectorcraft_render::effects::solid_art(&node(&s, NodeId(square))).and_then(|art| art.geometric_bounds()).unwrap();
+    run(&mut s, "object.group", json!({}));
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 50, "scaleV": 50}}));
+    let before = render(&s);
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let after = render(&s);
+    let diff = differing(&before, &after, 64);
+    assert_eq!(diff, 0, "{diff} pixels differ");
+    let doc = &s.doc().unwrap().doc;
+    let drawn = doc.node(doc.layers[0].id).and_then(|l| l.geometric_bounds()).unwrap();
+    // The narrow strokes that close the seams between the faces can add to the size.
+    assert!((drawn.width() - solid.width() / 2.0).abs() < 1.0, "{drawn:?} from {solid:?}");
+    assert!((drawn.height() - solid.height() / 2.0).abs() < 1.0, "{drawn:?} from {solid:?}");
+    run(&mut s, "edit.undo", json!({}));
+    let effects: Vec<String> = node(&s, NodeId(square)).appearance.effects.iter().map(|e| e.id.clone()).collect();
+    assert_eq!(effects, ["threeD.extrude"]);
+}
+
+/// Expand Appearance of a symbol instance with a Transform effect keeps the rendered image of an extruded
+/// member of a group in the symbol whose own Transform effect scales it.
+#[test]
+fn an_instances_expanded_art_keeps_the_rendered_3d_images_in_its_symbols_groups() {
+    let mut s = session();
+    run(&mut s, "shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100}));
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    let params = json!({"depth": 60, "position": "isometricTop", "render": {"mode": "rendered", "quality": "low"}});
+    run(&mut s, "effect.apply", json!({"effect": "threeD.extrude", "params": params}));
+    run(&mut s, "object.group", json!({}));
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 50, "scaleV": 50}}));
+    run(&mut s, "symbol.new", json!({"name": "Solid"}));
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveH": 10}}));
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let (mut images, mut instances) = (0, 0);
+    s.doc().unwrap().doc.walk(|n| {
+        images += usize::from(matches!(n.kind, NodeKind::Image(_)));
+        instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. }));
+    });
+    assert_eq!((images, instances), (1, 0));
+}
+
 /// A group's Transform effect runs after the own Offset Path of a member with a linked opacity mask
 /// in Expand Appearance as on the canvas. The mask covers part of the member, so the expanded art
 /// has to keep it.
@@ -2519,12 +2569,19 @@ fn cyan_to_rgb_red() -> Value {
     json!([{"offset": 0, "color": {"c": 1, "m": 0, "y": 0, "k": 0}}, {"offset": 1, "color": "#ff0000"}])
 }
 
-/// Native stops with an off-center midpoint have an RGB midpoint color on the canvas.
+/// Native stops with an off-center midpoint expand to inks: black alone between two grays.
 #[test]
 fn native_gradient_midpoints_expand_as_the_canvas_draws_them() {
     for (a, b) in [(json!({"c": 1, "m": 0, "y": 0, "k": 0}), json!({"c": 0, "m": 0, "y": 0, "k": 1})), (json!({"gray": 0}), json!({"gray": 1}))] {
         for command in ["objects", "mesh", "create"] {
             let (mut s, id) = cmyk_gradient(json!([{"offset": 0, "midpoint": 0.3, "color": a}, {"offset": 1, "color": b}]));
+            let check = |c: Color| {
+                if a.get("gray").is_some() {
+                    assert!(c.black_ink().is_some(), "{command}: black ink alone between two grays, not {c:?}");
+                } else {
+                    inks(c);
+                }
+            };
             let before = render(&s);
             match command {
                 "objects" => {
@@ -2545,14 +2602,14 @@ fn native_gradient_midpoints_expand_as_the_canvas_draws_them() {
                 let (_, strips) = clip_parts(&result);
                 assert!(!strips.is_empty());
                 for strip in strips {
-                    inks(fill_color(strip));
+                    check(fill_color(strip));
                 }
             } else {
                 let mesh = if command == "create" { &result } else { clip_parts(&result).1[0] };
                 let NodeKind::Mesh(m) = &mesh.kind else { panic!("a mesh: {:?}", mesh.kind) };
                 assert!(!m.points.is_empty());
                 for p in &m.points {
-                    inks(p.color);
+                    check(p.color);
                 }
             }
         }
