@@ -6,7 +6,8 @@
 //! What counts is the tree usvg walks, not the XML alone: a `<use>` holds a copy of what it
 //! refers to, and a clip path, mask, pattern, marker or filter is converted where it is used
 //! (`clip-path: url(#a)` on an element of a clip path makes a chain as deep as there are clip
-//! paths). So each element's depth is the deepest of what it holds and what it refers to.
+//! paths). So each element's depth is the deepest of what it holds and what it refers to
+//! ([`nesting`]).
 //!
 //! An SVG image (`<image>` of SVG data or an SVG file) is read while the SVG showing it is, on
 //! the same stack: the depths of the SVGs around it are added to its own, and an image past the
@@ -14,11 +15,12 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 
 use craft_svg::tree::usvg::roxmltree;
 
-use super::css::{Styles, XNode, parse_decls};
+use super::budget::{XLINK_NS, is_part, svg_name};
+use super::css::XNode;
+use super::{SVG_NS, nesting};
 
 /// The deepest an SVG's elements may nest, references followed. Far beyond what drawing apps
 /// write, and deeper than a document's objects may nest ([`vectorcraft_doc::MAX_DEPTH`]: wrappers
@@ -42,36 +44,72 @@ const LEVEL_STACK: usize = 15 << 10;
 /// measure. 1,048,576 / (2 × 15,360) = 34.
 const WEB_DEPTH: usize = WEB_STACK / (2 * LEVEL_STACK);
 
-/// Properties whose value an element's descendants use too: the paint server they name is
-/// converted at each descendant, under everything between.
-const INHERITED: [&str; 6] = ["fill", "stroke", "marker", "marker-start", "marker-mid", "marker-end"];
-
-/// The ids of the `url(#id)` references in a property value.
-fn urls(value: &str) -> impl Iterator<Item = &str> {
-    value.split("url(").skip(1).filter_map(|rest| {
-        let id = rest.trim_start().trim_start_matches(['"', '\'']).strip_prefix('#')?;
-        id.split([')', '"', '\'']).next().map(str::trim).filter(|id| !id.is_empty())
+/// The ids of the `url(#id)` references in a property value, as usvg reads them: one in quotes goes
+/// up to the closing quote, a `)` in it included, and any other up to a space or `)`. A `filter`
+/// may have spaces before its `(`. Only spaces may come before the `)` that closes it: usvg reads
+/// nothing from there on otherwise.
+pub(super) fn urls(value: &str) -> impl Iterator<Item = &str> {
+    let mut left = value;
+    std::iter::from_fn(move || {
+        loop {
+            left = left.split_once("url")?.1.trim_start();
+            let Some(inside) = left.strip_prefix('(') else { continue };
+            left = inside.trim_start();
+            let quote = left.chars().next().filter(|c| matches!(c, '"' | '\''));
+            if let Some(quoted) = quote.and_then(|q| left.strip_prefix(q)) {
+                left = quoted.trim_start();
+            }
+            let Some(named) = left.strip_prefix('#') else { continue };
+            let (id, rest) = match quote {
+                Some(q) => named.split_once(q).map(|(id, rest)| (id.trim_end(), rest)),
+                None => named.find([' ', ')']).map(|at| named.split_at(at)),
+            }?;
+            left = rest.trim_start().strip_prefix(')')?;
+            if !id.is_empty() {
+                return Some(id);
+            }
+        }
     })
 }
 
-/// The elements `n` refers to, each with whether `n`'s descendants use it too.
-fn references<'a, 'i>(n: XNode<'a, 'i>, ids: &HashMap<&str, XNode<'a, 'i>>, css: &Styles, out: &mut Vec<(XNode<'a, 'i>, bool)>) {
-    let add = |out: &mut Vec<(XNode<'a, 'i>, bool)>, name: &str, value: &str| {
-        let inherited = INHERITED.contains(&name);
-        out.extend(urls(value).filter_map(|id| ids.get(id)).map(|t| (*t, inherited)));
-    };
-    for a in n.attributes() {
-        match a.name() {
-            "href" => out.extend(a.value().trim().strip_prefix('#').and_then(|id| ids.get(id)).map(|t| (*t, false))),
-            // Read with the style sheets' rules below.
-            "style" if css.has_rules() => {}
-            "style" => parse_decls(a.value()).iter().for_each(|(k, v, _)| add(out, k, v)),
-            name => add(out, name, a.value()),
+/// The elements the ids of an SVG name in usvg, for every link but that of a `<use>`: it looks them up
+/// in the tree it made, where the last element it kept with an id is the one the id names. (A `<use>`
+/// shows the first element of the XML with the id: `budget`.)
+pub(super) fn by_id<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> HashMap<&'a str, XNode<'a, 'i>> {
+    kept(xml).filter_map(|n| Some((kept_id(n)?, n))).collect()
+}
+
+/// The elements of `xml` that usvg keeps with their ids, in document order. It skips the elements it
+/// doesn't read and a `<style>`, each with all it holds. Of what a `<text>` holds it keeps only the
+/// spans, and of a `<use>` only what it shows, without the ids. The spans of a text a `<use>` shows
+/// do keep theirs and are left out here: usvg converts nothing for a link to a span, so a file can
+/// only come out deeper for it.
+fn kept<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> impl Iterator<Item = XNode<'a, 'i>> {
+    // Each with whether it is in a text.
+    let mut todo = vec![(xml.root_element(), false)];
+    std::iter::from_fn(move || {
+        let (n, in_text) = todo.pop()?;
+        let name = svg_name(n);
+        let (is_text, is_tref) = (name == Some("text"), name == Some("tref"));
+        if in_text || is_text {
+            let span = |c: &XNode| match svg_name(*c) {
+                Some("a" | "tspan" | "tref") => !is_tref,
+                Some("textPath") => is_text,
+                _ => false,
+            };
+            todo.extend(n.children().rev().filter(span).map(|c| (c, true)));
+        } else if name != Some("use") {
+            todo.extend(n.children().rev().filter(is_part).map(|c| (c, false)));
         }
-    }
-    if css.has_rules() {
-        css.declared(n).iter().for_each(|(k, v)| add(out, k, v));
-    }
+        Some(n)
+    })
+}
+
+/// The id usvg keeps for element `n`: the first of an `id` and an `xml:id`, and none in a namespace
+/// it doesn't read.
+fn kept_id<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
+    let read = |ns: Option<&str>| matches!(ns, None | Some(SVG_NS | XLINK_NS | roxmltree::NS_XML_URI));
+    n.attributes().find(|a| a.name() == "id" && read(a.namespace())).map(|a| a.value())
 }
 
 /// What one pass over the XML text `svg` finds before any XML reader: whether its elements nest
@@ -217,52 +255,10 @@ fn prescan_with(svg: &str, most: usize) -> Prescan<'_> {
 }
 
 /// How deep the elements of `xml` nest, references followed (the root alone is 1); `None` past
-/// `most`. Without recursion.
+/// `most`. At least as deep as usvg goes, whichever values its cascade picks ([`nesting`]); for an SVG
+/// `budget` passed, which bounds the rules matched here. Without recursion.
 pub(super) fn height(xml: &roxmltree::Document, most: usize) -> Option<usize> {
-    let elements = || xml.descendants().filter(|n| n.is_element());
-    // The first element of an id, as usvg resolves references: a later one of the same id would
-    // hide a deep target behind a shallow one.
-    let mut ids: HashMap<&str, XNode> = HashMap::new();
-    for n in elements() {
-        if let Some(id) = n.attribute("id") {
-            ids.entry(id).or_insert(n);
-        }
-    }
-    let css = Styles::new(xml);
-    // How deep each element's own tree goes, itself included; 0 while it is being worked out: a
-    // reference back to it then is a loop, which usvg leaves out.
-    let mut heights: HashMap<roxmltree::NodeId, usize> = HashMap::new();
-    enum Step<'a, 'i> {
-        Enter(XNode<'a, 'i>),
-        Leave(XNode<'a, 'i>, Vec<(XNode<'a, 'i>, bool)>),
-    }
-    let mut stack = vec![Step::Enter(xml.root_element())];
-    while let Some(step) = stack.pop() {
-        match step {
-            Step::Enter(n) => {
-                match heights.entry(n.id()) {
-                    Entry::Occupied(_) => continue,
-                    Entry::Vacant(v) => v.insert(0),
-                };
-                let mut refs = vec![];
-                references(n, &ids, &css, &mut refs);
-                let targets: Vec<XNode> = refs.iter().map(|(t, _)| *t).collect();
-                stack.push(Step::Leave(n, refs));
-                stack.extend(n.children().filter(|c| c.is_element()).chain(targets).map(Step::Enter));
-            }
-            Step::Leave(n, refs) => {
-                let of = |n: XNode| heights.get(&n.id()).copied().unwrap_or(0);
-                let held = n.children().filter(|c| c.is_element()).map(of).max().unwrap_or(0);
-                let used = |inherited: bool| refs.iter().filter(|(_, i)| *i == inherited).map(|(t, _)| of(*t)).max().unwrap_or(0);
-                let height = 1 + held.max(used(false)) + used(true);
-                if height > most {
-                    return None;
-                }
-                heights.insert(n.id(), height);
-            }
-        }
-    }
-    heights.get(&xml.root_element().id()).copied()
+    Some(nesting::deepest(xml)).filter(|height| *height <= most)
 }
 
 #[cfg(test)]
@@ -402,13 +398,97 @@ mod tests {
     }
 
     #[test]
-    fn a_reference_follows_the_first_element_of_its_id() {
+    fn a_use_follows_the_first_element_of_its_id() {
         // A chain of `<use>`s as deep as the cap, each link's id given again later to an empty group:
         // usvg follows the first, so the chain is deep.
         let chain: String = (1..MAX_ELEMENT_DEPTH).map(|i| format!("<g id='a{i}'><use href='#a{}'/></g>", i - 1)).collect();
         let shallow: String = (1..MAX_ELEMENT_DEPTH).map(|i| format!("<g id='a{i}'/>")).collect();
         let top = format!("<use href='#a{}'/>", MAX_ELEMENT_DEPTH - 1);
         assert!(deep(&svg(&format!("<defs><g id='a0'><rect width='1' height='1'/></g>{chain}{shallow}</defs>{top}"))));
+    }
+
+    /// `n` clip paths, each clipped by the next, and a rectangle clipped by the first.
+    fn clips(n: usize) -> String {
+        let chain: String = (0..n).map(|i| format!("<clipPath id='c{i}' clip-path='url(#c{})'/>", i + 1)).collect();
+        format!("{chain}<rect width='1' height='1' clip-path='url(#c0)'/>")
+    }
+
+    /// An empty clip path for each id of [`clips`].
+    fn empty_clips(n: usize) -> String {
+        (0..n).map(|i| format!("<clipPath id='c{i}'/>")).collect()
+    }
+
+    #[test]
+    fn a_link_by_url_or_href_follows_the_last_element_of_its_id() {
+        let n = MAX_ELEMENT_DEPTH;
+        let (chain, empty) = (clips(n), empty_clips(n));
+        assert!(deep(&svg(&format!("{empty}{chain}"))), "the empty ones come first");
+        assert!(!deep(&svg(&format!("{chain}{empty}"))), "the empty ones come last");
+        let patterns: String = (0..n).map(|i| format!("<pattern id='p{i}' href='#p{}'/>", i + 1)).collect();
+        let bare: String = (0..n).map(|i| format!("<pattern id='p{i}'/>")).collect();
+        let filled = "<rect width='1' height='1' fill='url(#p0)'/>";
+        assert!(deep(&svg(&format!("{bare}{patterns}{filled}"))));
+        assert!(!deep(&svg(&format!("{patterns}{bare}{filled}"))));
+    }
+
+    #[test]
+    fn an_id_usvg_does_not_keep_hides_no_deep_target() {
+        let n = MAX_ELEMENT_DEPTH;
+        let (chain, empty) = (clips(n), empty_clips(n));
+        for (open, close) in [
+            ("<foreignObject>", "</foreignObject>"),
+            ("<metadata>", "</metadata>"),
+            ("<q:part xmlns:q='urn:test'>", "</q:part>"),
+            ("<style>", "</style>"),
+            ("<use>", "</use>"),
+            ("<text>", "</text>"),
+        ] {
+            assert!(deep(&svg(&format!("{chain}{open}{empty}{close}"))), "{open}");
+        }
+        for (open, close) in [("<g>", "</g>"), ("<defs>", "</defs>"), ("<a>", "</a>"), ("<symbol>", "</symbol>")] {
+            assert!(!deep(&svg(&format!("{chain}{open}{empty}{close}"))), "{open}");
+        }
+        let spans = |tag: &str| -> String { (0..n).map(|i| format!("<{tag} id='c{i}'/>")).collect() };
+        assert!(!deep(&svg(&format!("{chain}<text>{}</text>", spans("tspan")))));
+        assert!(!deep(&svg(&format!("{chain}<text>{}</text>", spans("textPath")))));
+        assert!(deep(&svg(&format!("{chain}<text><tspan>{}</tspan></text>", spans("textPath")))), "only directly in a text");
+        assert!(deep(&svg(&format!("{chain}<text><tref>{}</tref></text>", spans("tspan")))), "a `<tref>` shows other text");
+    }
+
+    #[test]
+    fn an_element_goes_by_the_first_id_usvg_reads() {
+        let n = MAX_ELEMENT_DEPTH;
+        let with = |attributes: &dyn Fn(usize) -> String| {
+            let later: String = (0..n).map(|i| format!("<clipPath {}/>", attributes(i))).collect();
+            svg(&format!("{}{later}", clips(n)))
+        };
+        assert!(!deep(&with(&|i| format!("xml:id='c{i}'"))));
+        assert!(!deep(&with(&|i| format!("id='c{i}' xml:id='x{i}'"))));
+        assert!(deep(&with(&|i| format!("id='x{i}' xml:id='c{i}'"))));
+        assert!(deep(&with(&|i| format!("xmlns:q='urn:test' q:id='c{i}'"))));
+    }
+
+    #[test]
+    fn the_ids_of_urls_are_read_as_usvg_reads_them() {
+        let ids = |value| urls(value).collect::<Vec<_>>();
+        assert_eq!(ids("url(#a) red"), ["a"]);
+        assert_eq!(ids("url( #a )"), ["a"]);
+        assert_eq!(ids("url( ' #a ' )"), ["a"]);
+        assert_eq!(ids(r##"url("#a)b")"##), ["a)b"]);
+        assert_eq!(ids(r##"url("#a url(#b")"##), ["a url(#b"]);
+        assert_eq!(ids("blur(2) url(#a) url('#b')"), ["a", "b"]);
+        assert_eq!(ids("blur(2) url (#a) url\n( '#b')"), ["a", "b"]);
+        assert_eq!(ids("url(a.svg#a) url(#) url() url #a"), [""; 0]);
+        for unclosed in ["url(#a", "url(#a junk)", "url('#a)", "url('#a' junk)", "url('#a'", "url(#a url(#b)"] {
+            assert_eq!(ids(unclosed), [""; 0], "{unclosed}");
+        }
+        // A chain whose links hold a `)`.
+        let chain = |n: usize| -> String {
+            let clips: String = (0..n).map(|i| format!("<clipPath id='c){i}' clip-path='url(\"#c){}\")'/>", i + 1)).collect();
+            svg(&format!("{clips}<rect width='1' height='1' clip-path='url(\"#c)0\")'/>"))
+        };
+        assert!(!deep(&chain(MAX_ELEMENT_DEPTH - 2)));
+        assert!(deep(&chain(MAX_ELEMENT_DEPTH)));
     }
 
     #[test]

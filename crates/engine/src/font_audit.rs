@@ -106,7 +106,7 @@ pub enum GlyphFilter {
 impl GlyphFilter {
     /// `None` means all mapped characters. Use the sorted result of `glyph_artboards` and the completed outline check.
     pub fn characters(self, mapped: &[(char, usize)], features: &Features, audit: Option<&OutlineAudit>) -> Result<Option<BTreeSet<char>>, String> {
-        let audit = || audit.ok_or_else(|| "Run Check Outlines to use this filter.".to_owned());
+        let audit = || audit.ok_or_else(|| "Run Check to use this filter.".to_owned());
         let selected = match self {
             Self::All => return Ok(None),
             Self::EmptyOutline => audit()?.issues.iter().filter(|issue| issue.message == NO_OUTLINE).map(|issue| issue.character).collect(),
