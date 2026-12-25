@@ -1030,6 +1030,124 @@ fn remove_all_keeps_images_on_a_locked_artboard() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// `placedItems` and `rasterItems` read with a name give what `getByName` gives, the topmost image of
+/// that name, and a name none of their images has throws as it does, read or assigned, and is not
+/// `in` the collection. The text of a number that is not an array index is looked up as a name.
+#[test]
+fn image_collections_read_with_a_name_give_the_named_image() {
+    let base = folder("by-name");
+    let a = base.join("main/a.png");
+    std::fs::write(&a, gray_png(4, 4)).unwrap();
+    let mut s = session();
+    for link in [true, false] {
+        for _ in 0..4 {
+            place(&mut s, &a, link);
+        }
+    }
+    let steps = undo_steps(&s);
+    for (list, other) in [("placedItems", "rasterItems"), ("rasterItems", "placedItems")] {
+        let out = log(
+            &mut s,
+            &base,
+            &format!(
+                "var d = app.activeDocument, c = d.{list}, odd = 'a \"b\"/\\u00fc #1', m = [];\
+                 c[0].name = 'Twin'; c[1].name = 'Twin'; c[2].name = '-1'; c[3].name = odd; d.{other}[0].name = 'Other';\
+                 vc.log([c['Twin'] === c[0], c['Twin'] === c.getByName('Twin'), c[odd] === c[3], c['-1'] === c[2], c['1'] === c[1]]);\
+                 vc.log([odd in c, '-1' in c, 'Other' in c, '' in c, '1.5' in c, c['1.5'] === undefined, c[4] === undefined]);\
+                 try {{ c['Other']; }} catch (e) {{ m.push(e.message); }}\
+                 try {{ c['']; }} catch (e) {{ m.push(e.message); }}\
+                 try {{ c['Other'] = 1; }} catch (e) {{ m.push(e.message); }}\
+                 vc.log(m);"
+            ),
+        );
+        assert_eq!(
+            out,
+            [
+                json!([true, true, true, true, true]),
+                json!([true, true, false, false, false, true, true]),
+                json!(["Not found", "Not found", "Not found"])
+            ],
+            "{list}"
+        );
+    }
+    assert_eq!(undo_steps(&s), steps + 2);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// The group made of `first`, at its bottom, and `above`.
+fn group_of(s: &mut Session, first: NodeId, above: NodeId) -> NodeId {
+    s.execute("select.set", &json!({"ids": [first.0, above.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let d = &s.active().unwrap().doc;
+    let g = d.parent_of(first).unwrap();
+    assert_eq!(d.node(g).unwrap().children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>(), [first, above]);
+    g
+}
+
+/// `removeAll()` on images releases the mask of a clip group whose clipping path is one of them, so
+/// the art above it is not made the clipping path.
+#[test]
+fn remove_all_images_releases_the_mask_of_a_clipping_image() {
+    let base = folder("clipping-image");
+    let a = base.join("main/a.png");
+    std::fs::write(&a, gray_png(4, 4)).unwrap();
+    for (link, list) in [(true, "placedItems"), (false, "rasterItems")] {
+        let mut s = session();
+        let mask = place(&mut s, &a, link);
+        let art = NodeId(s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+        let g = group_of(&mut s, mask, art);
+        s.edit("Clip", |d, _| {
+            d.node_mut(g).unwrap().set_clips(true);
+            Ok(())
+        })
+        .unwrap();
+        let steps = undo_steps(&s);
+        log(&mut s, &base, &format!("app.activeDocument.{list}.removeAll();"));
+        let group = s.active().unwrap().doc.node(g).unwrap();
+        assert!(!group.clips(), "{list}");
+        assert_eq!(group.children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>(), [art], "{list}");
+        assert_eq!(undo_steps(&s), steps + 1, "{list}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// `removeAll()` on images and on symbol instances refuses to leave an image first in an ordinary
+/// group named as a tracing.
+#[test]
+fn remove_all_images_or_instances_makes_no_tracing() {
+    let base = folder("remove-all-names");
+    let a = base.join("main/a.png");
+    std::fs::write(&a, gray_png(4, 4)).unwrap();
+    for list in ["rasterItems", "symbolItems"] {
+        let mut s = session();
+        let first = if list == "rasterItems" {
+            place(&mut s, &a, false)
+        } else {
+            s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+            s.execute("symbol.new", &json!({"name": "Mark"})).unwrap();
+            NodeId(s.execute("symbol.place", &json!({"name": "Mark", "x": 100, "y": 100})).unwrap()["id"].as_u64().unwrap())
+        };
+        let above = place(&mut s, &a, true);
+        let g = group_of(&mut s, first, above);
+        // An unclipped group of that name with an image first is a tracing already, so the embedded
+        // image is a clipping path instead.
+        s.edit("Name", |d, _| {
+            let group = d.node_mut(g).unwrap();
+            group.name = Some("Image Trace".into());
+            group.set_clips(list == "rasterItems");
+            Ok(())
+        })
+        .unwrap();
+        let (before, steps) = (vectorcraft_format::save(&s.active().unwrap().doc, false), undo_steps(&s));
+        let e = failure(&mut s, &base, &format!("app.activeDocument.{list}.removeAll();"));
+        assert!(e.contains("Only Image Trace can make a tracing"), "{list}: {e}");
+        assert_eq!(vectorcraft_format::save(&s.active().unwrap().doc, false), before, "{list}");
+        assert_eq!(undo_steps(&s), steps, "{list}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
 #[test]
 fn stale_and_foreign_placed_items_are_refused() {
     let base = folder("stale");
