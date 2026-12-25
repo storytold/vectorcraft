@@ -369,7 +369,7 @@ fn report_with_plan(
         let plan = make_plan()?;
         let r = report_plan(doc, &plan);
         if (o.text_to_outlines || o.strokes_to_outlines) && plan.work.iter().any(|k| k.changes) {
-            apply_with_repeat_placement(&mut doc.clone(), &mut Selection::default(), plan, o, expansion)?;
+            apply_with_repeat_placement(&mut doc.clone(), &mut Selection::default(), plan, o, expansion, &mut 0)?;
         }
         Ok(r)
     });
