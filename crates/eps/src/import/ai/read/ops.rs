@@ -2185,6 +2185,23 @@ fn look_placements(
     (placed, moved)
 }
 
+/// Does `object`, a text object's `slot` or not, keep its drawn look since style `st` isn't one [`styled`] reads on it?
+/// `stacked`: the style has several fills and strokes, or an effect, that it reads on a path.
+fn keeps_look(object: &Node, st: &crate::import::ai::style::ArtStyle, slot: bool, stacked: bool) -> bool {
+    // One Warp on an image, checked against its drawn look by the caller ([`look_alike`]).
+    let image_warp = !st.simple && image_warps(object, st);
+    // A symbol instance draws its symbol's art: it keeps its drawn look.
+    !(st.plain || stacked)
+        || matches!(object.kind, NodeKind::SymbolInstance { .. })
+        // The caller checks a stroke with one centered width array against a look that draws.
+        || (!slot && !st.simple && !stacked && !image_warp && !st.uneven)
+        || (object.is_container() && !slot && !matches!(object.kind, NodeKind::Compound { .. }) && !st.items.is_empty())
+        || (st.pathfinder
+            && (slot || !st.items.is_empty() || object.is_compound_shape() || !matches!(object.kind, NodeKind::Group { clip: false, .. })))
+        || (!slot && st.moves_outline() && !moves_with(object, st))
+        || (slot && st.unplaced_gradient_stroke())
+}
+
 /// `object`'s appearance with style `st`, its drawn look `look`: `None` when the style isn't one
 /// this reads, asks a group for fills or strokes, has Pathfinder effects on anything but a group
 /// with no fills or strokes, moves the outline of an object it isn't read on ([`moves_with`]), or
@@ -2197,19 +2214,7 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
     // The caller checks one whose Warp or fill or stroke effect shows against its drawn look
     // ([`look_alike`]).
     let stacked = !slot && !st.simple && (st.stacked || st.path_warp) && matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-    // One Warp on an image, checked against its drawn look by the caller ([`look_alike`]).
-    let image_warp = !st.simple && image_warps(object, st);
-    // A symbol instance draws its symbol's art: it keeps its drawn look.
-    if !(st.plain || stacked)
-        || matches!(object.kind, NodeKind::SymbolInstance { .. })
-        // The caller checks a stroke with one centered width array against a look that draws.
-        || (!slot && !st.simple && !stacked && !image_warp && !st.uneven)
-        || (object.is_container() && !slot && !matches!(object.kind, NodeKind::Compound { .. }) && !st.items.is_empty())
-        || (st.pathfinder
-            && (slot || !st.items.is_empty() || object.is_compound_shape() || !matches!(object.kind, NodeKind::Group { clip: false, .. })))
-        || (!slot && st.moves_outline() && !moves_with(object, st))
-        || (slot && st.unplaced_gradient_stroke())
-    {
+    if keeps_look(object, st, slot, stacked) {
         return None;
     }
     // Zig Zag on an object other than type. The live effect leaves a gradient where it is placed, so
