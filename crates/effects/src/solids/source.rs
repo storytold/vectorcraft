@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Rect, SubPath};
 use craft_pathops as po;
+use vectorcraft_doc::live::PlacementCharges;
 use vectorcraft_doc::{Appearance, AppearanceItem, BlendSpacing, Document, FillLayer, Node, NodeKind, RepeatKind};
 
 use super::{Adrift, MAX_MEMBERS, Profile, Room, Scope, bent_type, carried, is_container, members_apart, mesh_paint, profile, region, solid_paints};
@@ -185,17 +186,24 @@ fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Optio
     let every_fill = fx.is_some_and(|(id, _)| super::is_plane(id));
     let resolver = |room| Resolver { doc, label, every_fill, place, room, leaves: 0, work: 0, cuts: 0, apart: false, shown: None };
     let room = Room::of(n, fx.map_or(crate::REVOLVE, |(id, _)| id));
+    let charges = PlacementCharges::now();
     let mut r = resolver(room);
     // The effect builds from the outlines of the objects, not from the faces that 3D effects in them draw.
     let mut children = crate::group::keeping_three_d_members(|| r.content(n, 0));
     // Are the solids of the pieces, after the geometry effects before the 3D effect, past the limits
-    // of one object?
+    // of one object? The shapes are only measured here, so they take nothing from a limit on the
+    // objects of the result: those the solids are built from do.
     let past = |kids: &[Arc<Node>]| {
-        let (Some(fx), Ok(mut shapes)) = (fx, members_apart(&Node::group(n.id, kids.to_vec()), label, room)) else { return false };
-        let effects = &n.appearance.effects;
-        let before = super::solid(effects).and_then(|(index, _)| effects.get(..index)).unwrap_or(effects);
-        carried::reshape(before, &mut shapes, &GeomContext::of(n), room);
-        carried::past_limits(fx, &shapes)
+        let Some(fx) = fx else { return false };
+        let measured = PlacementCharges::now();
+        let shapes = members_apart(&Node::group(n.id, kids.to_vec()), label, room).map(|mut shapes| {
+            let effects = &n.appearance.effects;
+            let before = super::solid(effects).and_then(|(index, _)| effects.get(..index)).unwrap_or(effects);
+            carried::reshape(before, &mut shapes, &GeomContext::of(n), room);
+            shapes
+        });
+        measured.take_back();
+        shapes.is_ok_and(|shapes| carried::past_limits(fx, &shapes))
     };
     let refused = match &children {
         Ok(kids) => r.apart && past(kids),
@@ -203,6 +211,7 @@ fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Optio
     };
     if refused {
         // Art past the limits with its copies apart may fit them with the copies as one outline.
+        charges.take_back();
         r = resolver(room.none());
         children = crate::group::keeping_three_d_members(|| r.content(n, 0));
     }
@@ -565,12 +574,11 @@ impl Resolver<'_> {
                 let mut cut = vec![];
                 for mut s in shapes {
                     let one_color = if self.place { s.in_one_color() } else { Adrift::default() };
-                    if self.place
-                        && let Some(b) = s.path.bounds()
-                    {
+                    let fit = s.gradient_box().filter(|_| self.place);
+                    if let Some(b) = fit {
                         mesh_paint::before_cut(&mut s.items, b);
                     }
-                    let whole = one_color.on(shape(n, s.path, s.rule, s.items));
+                    let whole = one_color.on(mesh_paint::cut_from(shape(n, s.path, s.rule, s.items), fit));
                     if let Some(c) = self.clipped(&whole, clip, depth + 1)? {
                         cut.push((s.scopes, c));
                     }
@@ -615,12 +623,9 @@ impl Resolver<'_> {
         };
         let mut pieces = vec![];
         for mut art in shapes {
-            // The points of a freeform gradient spread by the size of the area it paints, which the
-            // cut changes.
-            let one_color = if self.place { art.in_one_color().with_freeform() } else { Adrift::default() };
-            if self.place
-                && let Some(b) = art.path.bounds()
-            {
+            let one_color = if self.place { art.in_one_color() } else { Adrift::default() };
+            let fit = art.gradient_box().filter(|_| self.place);
+            if let Some(b) = fit {
                 mesh_paint::before_cut(&mut art.items, b);
             }
             let Profile { path, rule, items, .. } = art;
@@ -636,7 +641,8 @@ impl Resolver<'_> {
                         };
                         if let Some(area) = area {
                             let painted = if self.every_fill { vec![item.clone()] } else { fills.clone() };
-                            pieces.push(Arc::new(one_color.on(shape(n, area, FillRule::NonZero, painted))));
+                            let piece = shape(n, area, FillRule::NonZero, painted);
+                            pieces.push(Arc::new(one_color.on(mesh_paint::cut_from(piece, fit))));
                         }
                     }
                     AppearanceItem::Fill(_) => {}
@@ -648,7 +654,8 @@ impl Resolver<'_> {
                             fill.blend = s.blend;
                             // The cut leaves an area to fill in place of the stroke that a gradient runs along or across.
                             let one_color = if self.place && s.path_gradient().is_some() { one_color.with_gradients() } else { one_color };
-                            pieces.push(Arc::new(one_color.on(shape(n, area, FillRule::NonZero, vec![AppearanceItem::Fill(fill)]))));
+                            let piece = shape(n, area, FillRule::NonZero, vec![AppearanceItem::Fill(fill)]);
+                            pieces.push(Arc::new(one_color.on(mesh_paint::cut_from(piece, fit.map(|b| s.paint_bounds(b))))));
                         }
                     }
                 }
