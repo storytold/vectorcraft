@@ -940,7 +940,7 @@ fn pinch(f: &dyn Fn(Point) -> Local, start: Point, round: f64) -> Option<(Point,
     let (join, apart) = (round * round * along * along / (2.0 * across), round * round * across * across / (2.0 * along));
     // (A waist that is round by itself needs less help the rounder it is, and none at all from
     // [`FADE`] times `join`, so that a joining dot fades out as the tone rises.)
-    (c < FADE * join && c > -apart).then(|| (p, if c > 0.0 { 1.0 - c / (FADE * join) } else { 1.0 }))
+    (c < FADE * join && c > -apart).then_some((p, if c > 0.0 { 1.0 - c / (FADE * join) } else { 1.0 }))
 }
 
 /// The lowest point of `f` nearest to `start` when `f` < 0 there in a hole narrower than

@@ -109,6 +109,7 @@ fn two_colours_give_a_two_colour_palette() {
         let colors: Vec<&str> = pv["colors"].as_array().unwrap().iter().map(|c| c["color"].as_str().unwrap()).collect();
         assert_eq!(colors.len(), 2, "{format}: {colors:?}");
         assert!(colors.contains(&"#ff0000") && colors.contains(&"#0000ff"));
+        // test-lint: allow all-unguarded colors above holds one entry for each of these rows, and its length is checked
         assert!(pv["colors"].as_array().unwrap().iter().all(|c| c["webSafe"] == true && c["transparent"] == false));
     }
     // PNG-8 of two colours is one bit per pixel.
@@ -662,6 +663,69 @@ fn image_size_region_and_metadata() {
     assert!(!has(&one(&mut s, json!({"format": "gif", "metadata": "none"})), "Someone"));
     assert!(has(&one(&mut s, json!({"format": "gif"})), "Copyright: (c) Someone"));
     assert!(has(&one(&mut s, json!({"format": "jpg"})), "Copyright: (c) Someone"));
+}
+
+/// The File Info in the XMP packet of `file`.
+fn packet(file: &[u8]) -> Option<vectorcraft_pdf::FileInfo> {
+    let xmp = craft_image_codecs::decode(file).unwrap().meta.xmp?;
+    Some(vectorcraft_pdf::read_template(xmp.as_bytes()).unwrap())
+}
+
+/// A JPEG's XMP packet holds the File Info that Metadata keeps.
+#[test]
+fn a_jpegs_xmp_packet_follows_the_metadata_choice() {
+    let mut s = two_colours();
+    let info = json!({
+        "title": "Flags", "author": "Ann", "authorTitle": "Editor", "description": "Two flags", "keywords": ["red"], "rating": 3,
+        "copyrightStatus": "copyrighted", "copyrightNotice": "(c) Someone", "copyrightUrl": "https://example.com/rights",
+    });
+    run(&mut s, "file.info", info);
+    let copyright = vectorcraft_pdf::FileInfo {
+        copyrighted: Some(true),
+        copyright_notice: Some("(c) Someone".into()),
+        copyright_url: Some("https://example.com/rights".into()),
+        ..Default::default()
+    };
+    let contact = vectorcraft_pdf::FileInfo { author: Some("Ann".into()), ..copyright.clone() };
+    let all = vectorcraft_pdf::FileInfo {
+        title: Some("Flags".into()),
+        author_title: Some("Editor".into()),
+        description: Some("Two flags".into()),
+        keywords: Some(vec!["red".into()]),
+        rating: Some(3),
+        ..contact.clone()
+    };
+    for (choice, kept) in [("none", None), ("copyright", Some(copyright)), ("contact", Some(contact)), ("all", Some(all))] {
+        assert_eq!(packet(&one(&mut s, json!({"format": "jpg", "metadata": choice}))), kept, "{choice}");
+    }
+    // Nothing the choice keeps: no packet.
+    run(&mut s, "file.info", json!({"copyrightStatus": "unknown", "copyrightNotice": "", "copyrightUrl": ""}));
+    assert_eq!(packet(&one(&mut s, json!({"format": "jpg"}))), None);
+}
+
+/// A packet too long for a JPEG is left out of the images, and the export, the preview and Optimize
+/// to File Size say so. A choice that leaves the long field out, or another format, does not.
+#[test]
+fn a_packet_too_long_for_a_jpeg_is_left_out_with_a_warning() {
+    let mut s = two_colours();
+    run(&mut s, "file.info", json!({"description": "d".repeat(65_536), "copyrightNotice": "(c) Someone"}));
+    let warned = |r: &Value| r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("too long for the XMP packet"));
+    let all = json!({"format": "jpg", "metadata": "all"});
+    let r = run(&mut s, "document.exportForWeb", all.clone());
+    assert!(warned(&r), "{}", r["warnings"]);
+    assert_eq!(packet(&files(&r)[0].1), None);
+    let r = run(&mut s, "document.exportForWeb.preview", all);
+    assert!(warned(&r), "{}", r["warnings"]);
+    // Optimize to File Size warns for the format it settles on: Auto takes GIF for two colors.
+    for (start, warns) in [("current", true), ("auto", false)] {
+        let p = json!({"format": "jpg", "metadata": "all", "desiredK": 1000, "startWith": start});
+        let r = run(&mut s, "webExport.optimizeToFileSize", p);
+        assert_eq!((r["format"] == "jpg", warned(&r)), (warns, warns), "{start}: {r}");
+    }
+    for fits in [json!({"format": "jpg"}), json!({"format": "png24", "metadata": "all"})] {
+        let r = run(&mut s, "document.exportForWeb", fits);
+        assert_eq!(r["warnings"], json!([]));
+    }
 }
 
 #[test]
@@ -1303,6 +1367,7 @@ fn optimize_to_file_size_measures_the_slices_as_use_says() {
     let r = optimize_to(&mut s, merge(&start, json!({"desiredK": (largest * 3 / 4) as f64 / 1024.0, "use": "eachSlice"})));
     let after = sizes(&mut s, &r["settings"]);
     assert_eq!(*after.iter().max().unwrap(), r["bytes"].as_u64().unwrap() as usize, "the largest slice file");
+    assert_eq!(after.len(), layout.len());
     assert!(r["achieved"].as_bool().unwrap() && after.iter().all(|n| *n <= r["targetBytes"].as_u64().unwrap() as usize), "{r}");
     let n = layout[0]["number"].as_u64().unwrap();
     let one_slice = written(&mut s, &merge(&start, json!({"slice": n})));

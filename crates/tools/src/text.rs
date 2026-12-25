@@ -18,6 +18,9 @@
 //! While no type is being edited, a press with Shift held makes the new type with the tool's
 //! horizontal or vertical counterpart, and a press with Alt (Option) held makes it with Type on a
 //! Path in place of Area Type or the reverse ([`TypeTool::acting`]); the pointer shows that tool.
+//! A click on an in port or out port of selected type ends the editing and loads the pointer with
+//! the type's text, which the next click or drag threads as with the Selection tool
+//! ([`LoadedText`]); a double-click on a threaded port breaks the thread there.
 //!
 //! While editing: caret movement by character / word (Cmd or Alt) / line (Up/Down) / line ends
 //! (Home/End; Cmd = whole text), Shift extends the selection, drag selects, double-click selects a
@@ -36,7 +39,7 @@
 use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use craft_geom::{BezPath, Homography, Point, Rect, Shape};
+use craft_geom::{BezPath, Homography, Point, Rect, Shape, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::hit_test;
 use vectorcraft_doc::{NodeId, NodeKind, Quotes, TextKind, TextObject, TextRun, TypeFragment};
@@ -45,12 +48,14 @@ use vectorcraft_text::{FontDb, LayoutSharing, TextLayout, edit};
 use crate::guides::DrawSnap;
 use crate::{Action, Cursor, DrawingSelection, HoverTarget, Mods, Overlay, PointerEvent, PointerKind, SurroundingUnit, Tool, ToolContext, ToolKey};
 
+mod loaded;
 mod missing;
 mod plain;
 mod ports;
 mod side;
 mod tool;
 
+pub(crate) use loaded::{LoadedText, double_click_port};
 pub use missing::MISSING_FONT_EDIT;
 use missing::PendingEdit;
 #[cfg(test)]
@@ -289,7 +294,15 @@ pub struct TypeTool {
     snap: DrawSnap,
     /// The press landed in the edited text: dragging selects.
     selecting: bool,
-    /// This saves the edit target, caret, and anchor until the press ends.
+    /// The text a click on a port of selected type loaded, until a press threads it.
+    loaded: Option<LoadedText>,
+    /// Where the port press that loaded the text was, when it repeated a click there that had put the
+    /// caret in: a double-click or triple-click there selects a word or a paragraph, and a drag from
+    /// the press selects text.
+    loaded_over_caret: Option<Point>,
+    /// The next press edits the type under it, even on a port (the `editAtPress` option).
+    edit_at_press: bool,
+    /// This saves the edit target, caret, anchor, selected story and loaded text until the press ends.
     before_press: Option<BeforePress>,
     /// Click counting for double/triple click (position of the last click, count).
     clicks: (Option<Point>, u8),
@@ -317,12 +330,27 @@ pub struct TypeTool {
     frames: Mutex<FrameLayouts>,
 }
 
+/// How far (screen px) inside area type's frame, or on the characters' side of a path, a port still
+/// takes a press on a character.
+const PORT_INSIDE_PX: f64 = 1.5;
+
+/// How far apart (screen px) the clicks of a double-click can be.
+const DOUBLE_CLICK_PX: f64 = 6.0;
+
+/// Is `p` in the quad `q` of [`vectorcraft_text::selection_quads`]?
+fn quad_contains(q: &[Point; 4], p: Point) -> bool {
+    let (along, up, at) = (q[2] - q[3], q[0] - q[3], p - q[3]);
+    (0.0..=along.hypot2()).contains(&at.dot(along)) && (0.0..=up.hypot2()).contains(&at.dot(up))
+}
+
 struct BeforePress {
     editing: Option<NodeId>,
     fresh: Option<NodeId>,
     before_new: Option<DrawingSelection>,
     caret: usize,
     anchor: usize,
+    story: Vec<NodeId>,
+    loaded: Option<LoadedText>,
 }
 
 impl TypeTool {
@@ -739,6 +767,7 @@ impl TypeTool {
         self.goal_x = None;
         self.typing = None;
         self.preedit = None;
+        self.loaded = None;
     }
 
     /// Typed list detection, after a space typed on its own at the caret: when the characters
@@ -968,17 +997,22 @@ impl TypeTool {
         }
     }
 
-    /// Byte under `p` in the edited text if `p` is inside it (frame, path band or layout bounds).
+    /// Byte under `p` in the edited text if `p` is inside it: area type's frame, or the layout bounds
+    /// of other type. In area type and type on a path also outside these, on the letters and their
+    /// strokes, where a click would edit this type ([`Self::type_under`]) and not type in front.
     fn hit_edited(&self, cx: &ToolContext, p: Point) -> Option<usize> {
         let t = self.current(cx)?;
-        let local = Self::layout_point(cx, self.editing?, &t, p)?;
+        let editing = self.editing?;
+        let local = Self::layout_point(cx, editing, &t, p)?;
         let lay = self.layout(&t);
         let tol = cx.tol(4.0);
+        let within = |b: Rect| b.inflate(tol, tol).contains(local);
         let inside = match &t.kind {
-            TextKind::Area { frame } => frame.bounds().is_some_and(|b| b.inflate(tol, tol).contains(local)),
-            _ => lay.bounds.inflate(tol, tol).contains(local),
+            TextKind::Area { frame } => frame.bounds().is_some_and(within),
+            _ => within(lay.bounds),
         };
-        inside.then(|| vectorcraft_text::hit_byte(&lay, local))
+        let inside = inside || !matches!(t.kind, TextKind::Point) && Self::type_under(cx, p).is_some_and(|(id, _)| id == editing);
+        inside.then(|| vectorcraft_text::hit_byte_of(&t, &lay, local))
     }
 
     fn select_word_or_para(&mut self, cx: &ToolContext, para: bool) {
@@ -1051,14 +1085,14 @@ impl TypeTool {
         if !same_story {
             let fonts = missing::unavailable_fonts(cx.doc, id);
             if !fonts.0.is_empty() {
-                let byte = vectorcraft_text::hit_byte(&vectorcraft_text::layout(FontDb::global(), t), local);
+                let byte = vectorcraft_text::hit_byte_of(t, &vectorcraft_text::layout(FontDb::global(), t), local);
                 let token = next_edit_session();
                 self.pending_edit = Some(PendingEdit { token, revision: cx.revision, id, byte, accepted: false });
                 self.clicks = (None, 0);
                 return Some(vec![Action::Dialog(MISSING_FONT_EDIT.into(), missing::question(token, id, &fonts))]);
             }
         }
-        let byte = vectorcraft_text::hit_byte(&self.layout(t), local);
+        let byte = vectorcraft_text::hit_byte_of(t, &self.layout(t), local);
         Some(self.begin_edit(cx, id, byte, p))
     }
 
@@ -1074,6 +1108,117 @@ impl TypeTool {
         self.clicks = (Some(p), 1);
         out.push(Action::Exec("select.set".into(), json!({"ids": [id.0]})));
         out
+    }
+
+    /// The text a press at `p` on a port of selected type loads. The characters come first: the ports
+    /// of area type reach into its frame, and those of type on a closed path lie on the path along the
+    /// characters. A press on a character there, more than [`PORT_INSIDE_PX`] on screen from the frame's side
+    /// or the path, edits the text (None), and so does one on a character of other type: the type being
+    /// edited, or the type a click there edits ([`Self::type_under`]).
+    fn port_text(&self, cx: &ToolContext, p: Point) -> Option<LoadedText> {
+        let text = LoadedText::at_port(cx, p)?;
+        let id = text.source();
+        let under = Self::type_under(cx, p).map(|(under, _)| under);
+        if [self.editing, under].into_iter().flatten().any(|other| other != id && self.on_character(cx, other, p)) {
+            return None;
+        }
+        let edited = self.current(cx).filter(|_| self.editing == Some(id));
+        let t = edited.as_ref().or_else(|| Self::text(cx, id))?;
+        let at = Self::layout_point(cx, id, t, p)?;
+        // The layout distance along unit `normal` that is PORT_INSIDE_PX on screen from a line across it.
+        let inside = |normal: Vec2| {
+            let [a, b, c, d, ..] = t.xf.as_coeffs();
+            let line = Vec2::new(c * normal.x - a * normal.y, d * normal.x - b * normal.y);
+            cx.tol(PORT_INSIDE_PX) * line.hypot() / t.xf.determinant().abs()
+        };
+        let quads = || vectorcraft_text::selection_quads(&self.layout(t), 0, edit::runs_len(&t.runs));
+        let over = if let TextKind::Area { frame } = &t.kind {
+            let inside = inside(Vec2::new(1.0, 0.0));
+            let within = Point::new(if text.before() { at.x - inside } else { at.x + inside }, at.y);
+            // A space at a line's end can lie outside the frame, where the port takes the press.
+            frame.bounds().is_some_and(|b| b.contains(within)) && quads().iter().any(|q| quad_contains(q, at))
+        } else {
+            let port = port_centre(t, if text.before() { Port::In } else { Port::Out }, cx.tol(1.0))?;
+            let port = Self::layout_point(cx, id, t, port)?;
+            // The characters' side of the path at the port.
+            quads().iter().any(|q| {
+                let up = (q[0] - q[3]).normalize();
+                let side = (q[0].midpoint(q[2]) - port).dot(up).signum();
+                quad_contains(q, at) && (at - port).dot(up) * side > inside(up)
+            })
+        };
+        (!over).then_some(text)
+    }
+
+    /// Is `p` on a character of the type `id`?
+    fn on_character(&self, cx: &ToolContext, id: NodeId, p: Point) -> bool {
+        let edited = self.current(cx).filter(|_| self.editing == Some(id));
+        let Some(t) = edited.as_ref().or_else(|| Self::text(cx, id)) else { return false };
+        let Some(at) = Self::layout_point(cx, id, t, p) else { return false };
+        vectorcraft_text::selection_quads(&self.layout(t), 0, edit::runs_len(&t.runs)).iter().any(|q| quad_contains(q, at))
+    }
+
+    /// A press on a port of selected type loads its text → the actions that end the edit in
+    /// progress; None where there is no port. The type stays selected, so its ports stay to click:
+    /// what was selected before the tool made it is not selected again.
+    fn load_at(&mut self, cx: &ToolContext, p: Point) -> Option<Vec<Action>> {
+        let text = self.port_text(cx, p)?;
+        let repeated = self.editing == Some(text.source()) && self.clicks.0.is_some_and(|q| (q - p).hypot() <= cx.tol(DOUBLE_CLICK_PX));
+        self.loaded_over_caret = repeated.then_some(p);
+        self.clicks = (None, 0);
+        self.pending_edit = None;
+        self.before_new = None;
+        self.snap.clear();
+        let out = self.finish(cx);
+        self.loaded = Some(text);
+        Some(out)
+    }
+
+    /// Escape during a press that would make type cancels it: the release makes none, and type being
+    /// edited stays in editing. With text loaded it drops the text. False when there was neither.
+    fn cancel_press(&mut self) -> bool {
+        if self.press.is_none() && self.loaded.is_none() {
+            return false;
+        }
+        (self.press, self.held, self.drag, self.loaded) = (None, None, None, None);
+        self.before_press = None;
+        self.snap.clear();
+        true
+    }
+
+    /// A drag or the release with text loaded ([`LoadedText::pointer`]). None with none loaded.
+    fn move_loaded(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Option<Vec<Action>> {
+        let (text, out) = self.loaded?.pointer(cx, ev);
+        self.loaded = text;
+        out
+    }
+
+    /// The double-click, or triple-click (`para`), at `p` whose last press loaded the text of the
+    /// type the clicks before it edited: the text is put down, and the word or the paragraph there
+    /// is selected. None after any other press.
+    fn select_over_port(&mut self, cx: &ToolContext, p: Point, para: bool) -> Option<Vec<Action>> {
+        let out = self.edit_over_port(cx, p, self.loaded_over_caret.is_some_and(|q| (q - p).hypot() <= cx.tol(DOUBLE_CLICK_PX)))?;
+        self.select_word_or_para(cx, para);
+        self.clicks = (Some(p), if para { 0 } else { 2 });
+        Some(out)
+    }
+
+    /// A drag to `p` from a press on a port that repeated a click in the text there
+    /// ([`Self::loaded_over_caret`]): the text is put down and the drag selects from the press. None
+    /// for any other drag, and until it leaves the reach of a double-click.
+    fn select_from_port(&mut self, cx: &ToolContext, p: Point) -> Option<Vec<Action>> {
+        let press = self.loaded_over_caret.filter(|q| self.before_press.is_some() && (*q - p).hypot() > cx.tol(DOUBLE_CLICK_PX))?;
+        let out = self.edit_over_port(cx, press, true)?;
+        self.selecting = true;
+        Some(out)
+    }
+
+    /// Put the loaded text down and edit the type it came from, with the caret at `p`, when `there`.
+    fn edit_over_port(&mut self, cx: &ToolContext, p: Point, there: bool) -> Option<Vec<Action>> {
+        let id = self.loaded.filter(|text| there && !text.pressed())?.source();
+        let t = Self::text(cx, id)?;
+        let byte = vectorcraft_text::hit_byte(&self.layout(t), Self::layout_point(cx, id, t, p)?);
+        Some(self.begin_edit(cx, id, byte, p))
     }
 
     /// The answer to the [`MISSING_FONT_EDIT`] question whose token is `token`: OK (`ok`) lets the

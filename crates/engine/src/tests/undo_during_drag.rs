@@ -180,7 +180,7 @@ fn a_group_selection_marquee_finishes_after_history_commands() {
 /// A frame drawn with loaded text is a document edit, even though it looks like a marquee.
 #[test]
 fn undo_during_loaded_text_placement_keeps_the_steps_to_redo() {
-    for undo in [false, true] {
+    for (tool, undo) in [("selection", false), ("selection", true), ("type", false), ("type", true)] {
         let mut s = session();
         let view = ViewInfo::default();
         let params = json!({
@@ -190,11 +190,11 @@ fn undo_during_loaded_text_placement_keeps_the_steps_to_redo() {
         let text = s.execute("text.create", &params).unwrap()["id"].clone();
         s.execute("shape.rectangle", &json!({"x": 600, "y": 500, "width": 40, "height": 40})).unwrap();
         s.execute("select.set", &json!({"ids": [text]})).unwrap();
-        s.select_tool("selection", view).unwrap();
+        s.select_tool(tool, view).unwrap();
         for kind in [PointerKind::Down, PointerKind::Up] {
             s.pointer(&PointerEvent::new(kind, 150.0, 90.0 - vectorcraft_tools::text::PORT_RISE_PX), view).unwrap();
         }
-        assert_eq!(s.cursor(Point::new(300.0, 300.0), Mods::default(), view), vectorcraft_tools::Cursor::LoadedText);
+        assert_eq!(s.cursor(Point::new(300.0, 300.0), Mods::default(), view), vectorcraft_tools::Cursor::LoadedText, "{tool}");
         for (kind, x, y) in [(PointerKind::Down, 300.0, 300.0), (PointerKind::Drag, 450.0, 400.0)] {
             s.pointer(&PointerEvent::new(kind, x, y), view).unwrap();
         }
@@ -205,10 +205,10 @@ fn undo_during_loaded_text_placement_keeps_the_steps_to_redo() {
         let after = state(&s);
         s.pointer(&PointerEvent::new(PointerKind::Up, 450.0, 400.0), view).unwrap();
         if undo {
-            assert_eq!(state(&s), after, "Undo drops the placement");
+            assert_eq!(state(&s), after, "{tool}: Undo drops the placement");
             assert!(s.doc().unwrap().doc.text_threads.is_empty());
         } else {
-            assert_ne!(state(&s).2, after.2, "the uninterrupted release places the text");
+            assert_ne!(state(&s).2, after.2, "{tool}: the uninterrupted release places the text");
             assert!(!s.doc().unwrap().doc.text_threads.is_empty());
         }
     }
