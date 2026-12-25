@@ -301,6 +301,10 @@ fn scissors_nearest_point(cx: &ToolContext, raw: Point) -> Option<Point> {
             ts.push(c.inv_arclen(want, 1e-3));
             ts.push(c.inv_arclen(total - want, 1e-3));
         }
+        // Where a mask cuts the segment there is no anchor to take the click.
+        if (from, to) != WHOLE_SEGMENT {
+            ts.extend([0.0, 1.0]);
+        }
         if cx.snap_to_grid {
             let stride = cx.grid_step().max(total / 256.0);
             let mut s = want;

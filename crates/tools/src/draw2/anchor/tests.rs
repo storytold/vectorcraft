@@ -1678,6 +1678,44 @@ fn scissors_highlight_skips_what_a_mask_hides() {
     assert!(whole.distance(Point::new(540.0, 450.0)) < 1e-3, "{whole:?}");
 }
 
+/// The highlight goes to the mask's edge where the open end beside it takes every nearer click: 4.8 pt
+/// of the line show, and the end takes the clicks within 4.5 pt.
+#[test]
+fn scissors_highlight_reaches_the_mask_edge_beside_an_open_end() {
+    let (mut d, clip, _) = masked_line(Point::new(495.2, 450.0), Point::new(560.0, 450.0));
+    d.node_mut(clip).unwrap().locked = true;
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { highlight_nearest_scissors_cut: true, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let mut tool = AnchorTool::new("scissors");
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Move, 480.0, 470.0));
+    let marks = scissors_nearest_marks(&tool, &c);
+    let [mark] = marks[..] else { panic!("one mark: {marks:?}") };
+    assert!(mark.distance(Point::new(500.0, 450.0)) < 1e-3, "{mark:?}");
+}
+
+/// The highlight is searched again when stroke trimming changes what a mask made from a stroke shows,
+/// with the pointer, the view and the document as they were.
+#[test]
+fn scissors_highlight_follows_a_mask_that_trimming_changes() {
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+    let (d, a, b) = doc_with_stroke_lobe_clip();
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { highlight_nearest_scissors_cut: true, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let on_edge = a.midpoint(b);
+    let along = (b - a).normalize();
+    let raw = on_edge + craft_geom::Vec2::new(along.y, -along.x) * 5.0;
+    let mut tool = AnchorTool::new("scissors");
+    let mut marks_edge = |trim: bool| {
+        with_trim_inner_lobes(trim, || {
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Move, raw.x, raw.y));
+            scissors_nearest_marks(&tool, &c).iter().any(|mark| mark.distance(on_edge) < 1e-3)
+        })
+    };
+    assert!(marks_edge(false), "the edge shows");
+    assert!(!marks_edge(true), "trimming hides the edge");
+}
+
 /// A direction handle's end keeps its press over an anchor that the mask of a selected clip group
 /// hides, and leaves it to the clipping path's own corner.
 #[test]
