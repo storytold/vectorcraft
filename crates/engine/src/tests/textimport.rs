@@ -2423,11 +2423,18 @@ fn doc_notes_whose_number_settings_cant_be_read_are_numbered_with_a_warning() {
     let new = || Word97 { sections: vec![Some(number_prls(0, (1, 9, 1))); 2], ..numbered(0, &[2, 1]) };
     let old = |restart| Word97 { nfib_new: 0, dop: dop(restart), ..new() };
     let outside = Some(0x00FF_0000);
+    // The format of the sections' numbers is there, and the starting number after it is cut short.
+    let cut = |doc: Word97| {
+        let section = [prls(&[(0x5040, &[1, 0])]), vec![0x3F, 0x50, 9]].concat();
+        Word97 { sections: vec![Some(section); 2], ..doc }
+    };
     let unread = "the Word document's settings for the numbers of its footnotes can't all be read, so its own numbers may be others";
     for (case, doc, numbers, from, warned) in [
         ("no list of sections", Word97 { sections: vec![], ..new() }, "1 2 3", "1", false),
         ("section properties outside the file", Word97 { fc_sepx: outside, ..new() }, "1 2 3", "1", true),
         ("sections that fall", Word97 { section_cps: vec![5, 0], ..new() }, "1 2 3", "1", true),
+        ("section properties cut short", cut(new()), "I II III", "I", true),
+        ("a document's own numbers, and section properties cut short", cut(old(0)), "5 6 7", "5", false),
         ("document properties cut short", Word97 { dop: Some(vec![0x15; 495]), ..old(0) }, "1 2 3", "1", true),
         ("a document's own numbers, which need no sections", Word97 { fc_sepx: outside, ..old(0) }, "5 6 7", "5", false),
         ("a document's own restarts, which need them", Word97 { fc_sepx: outside, ..old(1) }, "5 6 7", "5", true),

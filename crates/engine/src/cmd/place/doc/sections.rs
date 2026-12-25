@@ -39,19 +39,21 @@ pub(super) struct Section {
     pub(super) title_page: bool,
     /// How its footnotes and its endnotes are numbered.
     pub(super) numbers: [Numbers; 2],
+    /// One of its properties is cut short: that one and the ones after it aren't read.
+    pub(super) cut_short: bool,
 }
 
 impl Default for Section {
     fn default() -> Self {
-        Self { title_page: false, numbers: DEFAULTS }
+        Self { title_page: false, numbers: DEFAULTS, cut_short: false }
     }
 }
 
 impl Section {
     /// The section with the properties `grpprl`.
     fn of(grpprl: &[u8]) -> Self {
-        let Self { mut title_page, numbers: [mut footnotes, mut endnotes] } = Self::default();
-        each_prl(grpprl, |sprm, op| {
+        let Self { mut title_page, numbers: [mut footnotes, mut endnotes], .. } = Self::default();
+        let whole = each_prl(grpprl, |sprm, op| {
             let byte = op.first().copied().unwrap_or_default();
             let word = u16_at(op, 0).unwrap_or_default();
             match sprm {
@@ -70,7 +72,7 @@ impl Section {
             }
         });
         let numbers = [footnotes, endnotes].map(|n| if n.restart == Restart::Never { n } else { Numbers { start: 1, ..n } });
-        Self { title_page, numbers }
+        Self { title_page, numbers, cut_short: !whole }
     }
 }
 
@@ -80,8 +82,8 @@ pub(super) fn has_list(table: &[u8], fib: &Fib, cmd: &str) -> bool {
 }
 
 /// The sections of the document of the WordDocument stream `wd`, whose tables are in the stream
-/// `table`; their properties are taken from `prl_left`. None when there is no list of them, it or the
-/// properties of one are damaged, or there are more than [`MAX_SECTIONS`].
+/// `table`; their properties are taken from `prl_left`. None when there is no list of them, it is
+/// damaged, the properties of one lie outside the stream, or there are more than [`MAX_SECTIONS`].
 pub(super) fn read((wd, table): (&[u8], &[u8]), fib: &Fib, prl_left: &mut usize, cmd: &str) -> Result<Option<Sections>> {
     let Ok(Some(plc)) = fib.part(table, PLCF_SED, cmd) else { return Ok(None) };
     let Some(n) = entries(plc, SED).filter(|n| *n <= MAX_SECTIONS) else { return Ok(None) };

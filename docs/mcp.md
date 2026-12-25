@@ -17876,10 +17876,12 @@ anchors (text boxes in a group have none of their own and come last), then its f
 from a new paragraph in the order of their references. The reference of an automatically numbered note, and the place of
 the number in the note's text, are placed as the note's number, with the number format, the starting number and the
 restarts the document gives the notes of each section, or 1, 2, 3 for footnotes and i, ii, iii for endnotes when it
-gives none. The placed notes are counted, and letters and roman numerals past 3,999 are digits. With a warning, numbers
+gives none. In files of Word 2002 and later, the numbers of a section that restart start at 1 whatever its starting
+number is. The placed notes are counted, and letters and roman numerals past 3,999 are digits. With a warning, numbers
 in a format other than digits (01, 02, 03 included), letters and roman numerals are placed as 1, 2, 3 or i, ii, iii,
 numbers that restart on each page restart at each section instead, and settings of the numbers that can't be read are
-the ones of a document that gives none. The headers and footers come last,
+the ones of a document that gives none. In files up to Word 2000, which give the numbers for the whole document, sections
+that can't be read lose only the restarts. The headers and footers come last,
 each from a new paragraph and each one once, not once for each page: for each section its headers and then its footers,
 those of the first page, of odd pages (every page, when even pages have none of their own) and of even pages. One that a
 section takes from the section before it is not placed again, a header that several sections each hold a copy of places

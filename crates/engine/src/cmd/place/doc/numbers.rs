@@ -147,7 +147,9 @@ impl<'a> Numbering<'a> {
         if let Some((starts, list)) = sections.and_then(|s| Some((s.starts.as_deref()?, &s.list))) {
             let numbers = || list.iter().map(|s| dop.unwrap_or(s.numbers));
             let rules = [rules(footnotes, numbers().map(|[n, _]| n)), rules(endnotes, numbers().map(|[_, n]| n))];
-            return Self { starts, rules, unread: [damaged; 2] };
+            // The properties a section lost can be the numbers of either kind.
+            let lost = dop.is_none() && list.iter().any(|s| s.cut_short);
+            return Self { starts, rules, unread: [damaged || lost; 2] };
         }
         // The whole text is one section. The Dop's numbers need the sections only to restart.
         let numbers = dop.unwrap_or(DEFAULTS);

@@ -672,19 +672,21 @@ thread_local! {
     pub(crate) static PRLS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Calls `f` with each Prl of `grpprl`: its sprm and its operand.
-fn each_prl(grpprl: &[u8], mut f: impl FnMut(u16, &[u8])) {
+/// Calls `f` with each Prl of `grpprl`: its sprm and its operand. Are they all whole? The ones before
+/// the first one that is cut short are read; bytes of 0 at the end are none.
+fn each_prl(grpprl: &[u8], mut f: impl FnMut(u16, &[u8])) -> bool {
     let mut at = 0;
     while let Some(sprm) = u16_at(grpprl, at) {
         #[cfg(test)]
         PRLS_READ.with(|n| n.set(n.get() + 1));
         let rest = grpprl.get(at + 2..).unwrap_or_default();
-        let Some((n, op)) = operand_len(sprm, rest).and_then(|n| Some((n, rest.get(..n)?))) else { return };
+        let Some((n, op)) = operand_len(sprm, rest).and_then(|n| Some((n, rest.get(..n)?))) else { break };
         // A variable operand's bytes follow its size.
         let op = if sprm >> 13 == 6 && !matches!(sprm, 0xD608 | 0xC615) { op.get(1..).unwrap_or_default() } else { op };
         f(sprm, op);
         at += 2 + n;
     }
+    grpprl.get(at..).unwrap_or_default().iter().all(|b| *b == 0)
 }
 
 /// A style of the style sheet.
@@ -1411,6 +1413,9 @@ struct Reader<'a> {
     spans: Vec<(String, Chars)>,
     /// The bytes of text in `spans`.
     len: usize,
+    /// The bytes of text before the blank text that [`Reader::end_story`] drops if the story ends
+    /// here; None: it drops none. The blank text counts towards the limit once text follows it.
+    blank_from: Option<usize>,
     /// The formatting of each paragraph that has ended.
     paras: Vec<Para>,
     /// Past [`MAX_PARAGRAPHS`], [`MAX_RUNS`] or [`text::MAX_TEXT`].
@@ -1447,6 +1452,7 @@ impl<'a> Reader<'a> {
             field_overflow: 0,
             spans: vec![],
             len: 0,
+            blank_from: Some(0),
             paras: vec![],
             full: false,
             seen: Seen::default(),
@@ -1679,6 +1685,7 @@ impl<'a> Reader<'a> {
             Part::Header if !blank => self.seen.headers = true,
             _ => {}
         }
+        self.blank_from = Some(self.len);
         self.story = StoryStart {
             spans: self.spans.len(),
             last: self.spans.last().map_or(0, |(s, _)| s.len()),
@@ -1892,8 +1899,13 @@ impl<'a> Reader<'a> {
 
     /// Adds `c` to the text in formatting `chars`.
     fn push(&mut self, c: char, chars: Chars) {
+        if !c.is_whitespace() {
+            self.blank_from = None;
+        } else if c == '\n' {
+            self.blank_from.get_or_insert(self.len);
+        }
         self.len += c.len_utf8();
-        if self.len > text::MAX_TEXT {
+        if self.blank_from.unwrap_or(self.len) > text::MAX_TEXT {
             self.full = true;
             return;
         }
@@ -2002,14 +2014,17 @@ impl<'a> Reader<'a> {
 
     /// The text read, without blank paragraphs at its end, and each paragraph's attributes.
     fn finish(mut self, cmd: &str) -> Result<Story> {
-        if self.full {
-            return Err(bad(
+        let refused = || {
+            bad(
                 cmd,
                 format!(
                     "the Word document has too much text or formatting to place as type (at most {MAX_PARAGRAPHS} paragraphs, {MAX_RUNS} runs and {} MB of text)",
                     text::MAX_TEXT >> 20
                 ),
-            ));
+            )
+        };
+        if self.full {
+            return Err(refused());
         }
         let last = self.pending.take().map_or(self.para, |(para, _)| para);
         self.paras.push(last);
@@ -2020,6 +2035,10 @@ impl<'a> Reader<'a> {
         {
             all.truncate(at);
             self.paras.pop();
+        }
+        // The blank first paragraph of a document without text is kept.
+        if all.len() > text::MAX_TEXT {
+            return Err(refused());
         }
         let mut keep = all.len();
         let mut runs: Vec<TextRun> = vec![];
@@ -2055,8 +2074,12 @@ mod tests {
         let mut seen = vec![];
         // sprmCFBold 1, sprmCHps 24, sprmCCv, a variable operand of 2 bytes, then a cut-off Prl.
         let grpprl = [0x35, 0x08, 0x01, 0x43, 0x4A, 24, 0, 0x70, 0x68, 1, 2, 3, 0, 0x2A, 0xC6, 2, 9, 9, 0x43, 0x4A, 1];
-        each_prl(&grpprl, |sprm, op| seen.push((sprm, op.to_vec())));
+        assert!(!each_prl(&grpprl, |sprm, op| seen.push((sprm, op.to_vec()))));
         assert_eq!(seen, [(0x0835, vec![1]), (0x4A43, vec![24, 0]), (0x6870, vec![1, 2, 3, 0]), (0xC62A, vec![9, 9])]);
+        // Whole ones, alone and with a byte of 0 after them, and half of a sprm.
+        for (end, whole) in [(&[][..], true), (&[0][..], true), (&[0x43][..], false)] {
+            assert_eq!(each_prl(&[&grpprl[..18], end].concat(), |_, _| {}), whole, "{end:?}");
+        }
     }
 
     #[test]
@@ -2074,6 +2097,34 @@ mod tests {
             sizes.push((r.spans.iter().map(|(s, _)| s.as_str()).collect::<String>(), r.len));
         }
         assert_eq!(sizes, [("a".to_string(), 1), ("a".to_string(), 1), ("a\né".to_string(), 4)]);
+    }
+
+    /// Blank text longer than the limit is dropped at the end of a story, and refused when text
+    /// follows it in the story or when it is kept.
+    #[test]
+    fn blank_text_past_the_limit_is_refused_only_when_it_is_kept() {
+        let sheet = Sheet::default();
+        let spaces = "\u{3000}".repeat(text::MAX_TEXT / 3 + 1);
+        let read = |stories: &[&str]| {
+            let mut r = Reader::new(&sheet, &[], &[]);
+            for story in stories {
+                story.chars().for_each(|c| r.character(c, Chars::default(), false));
+                r.end_story();
+            }
+            r.finish("test").map(|story| story.runs.iter().map(|run| run.text.as_str()).collect::<String>()).map_err(|e| e.to_string())
+        };
+        assert_eq!(read(&["a\r", &spaces, "b\r"]).as_deref(), Ok("a\nb"));
+        assert_eq!(read(&[&format!("a\r{spaces}\r"), "b\r"]).as_deref(), Ok("a\nb"));
+        let [between, before, after] = [format!("a\r{spaces}b\r"), format!("{spaces}b\r"), format!("a{spaces}\r")];
+        for kept in [&[between.as_str()][..], &["a\r", before.as_str()], &[after.as_str(), "b\r"]] {
+            let refused = read(kept);
+            assert!(refused.as_ref().is_err_and(|e| e.contains("4 MB of text")), "{refused:?}");
+        }
+        // Without a story after it, the main text's own end isn't one: its first paragraph is kept.
+        let mut r = Reader::new(&sheet, &[], &[]);
+        spaces.chars().for_each(|c| r.character(c, Chars::default(), false));
+        assert!(!r.full);
+        assert!(r.finish("test").is_err_and(|e| e.to_string().contains("4 MB of text")));
     }
 
     #[test]
