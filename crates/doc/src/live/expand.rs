@@ -106,6 +106,11 @@ pub struct Hooks<'a> {
     pub in_knockout: Option<bool>,
     /// A placed document's art evaluated in its file's coordinates, then placed.
     pub placed_art: Option<crate::placed_document::FileArtHook<'a>>,
+    /// A placed document in the art an envelope bends whose file isn't read, or is shown by its saved
+    /// preview, stays a placed document in the bent art instead of giving nothing or the image of
+    /// that preview. It has no key, so no file read in the meantime is its file. In clipping paths and
+    /// opacity masks it is given as elsewhere.
+    pub keep_unread: bool,
     /// An envelope gives each placed document in it as a clip group of its art, clipped to its frame
     /// ([`Node::with_framed_placed_art`]): Expand in a clipping path. Art that a clip group in the
     /// envelope clips adds nothing to the region, so it is given as elsewhere.
@@ -168,7 +173,7 @@ impl Hooks<'_> {
 
     /// The hooks for the art of a linked opacity mask, which is painted art also in a clipping path.
     fn mask_art(self) -> Self {
-        Self { mark_pattern_tiles: false, ..self.child().painted_art() }
+        Self { mark_pattern_tiles: false, keep_unread: false, ..self.child().painted_art() }
     }
 
     /// The hooks for painted art, in a clipping path too: those that [`Self::painted_hooks`] keeps.
@@ -454,8 +459,15 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
             }
         }
         // Its art is plain, so it warps at this depth.
-        NodeKind::PlacedDocument(_) => {
+        NodeKind::PlacedDocument(p) => {
             let hooks = if w.hooks.clipped_art { w.hooks.painted_art() } else { w.hooks };
+            if hooks.keep_unread && !hooks.clipping && p.is_unread(hooks.symbols) {
+                let mut kept = n.clone();
+                if let NodeKind::PlacedDocument(p) = &mut kept.kind {
+                    p.key.clear();
+                }
+                return map_plain_node(&kept, w);
+            }
             return Warper { hooks, ..*w }.map_generated(&expanded_member(n, hooks), before);
         }
         _ => {}

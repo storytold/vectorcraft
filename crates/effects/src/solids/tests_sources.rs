@@ -545,6 +545,19 @@ fn intertwine(id: u64) -> Node {
     Node::new(NodeId(id), NodeKind::Intertwine { children: vec![Arc::new(back), Arc::new(rect(id + 2, 120.0, 110.0, 160.0, 140.0, 0.0))] })
 }
 
+/// An envelope that bends `content` into an arc.
+fn arc(id: u64, content: Vec<Node>) -> Node {
+    let kind = NodeKind::Envelope {
+        content: content.into_iter().map(Arc::new).collect(),
+        kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+        frame: Box::new(Affine::IDENTITY),
+        options: Default::default(),
+        fidelity: 50.0,
+        editing: false,
+    };
+    Node::new(NodeId(id), kind)
+}
+
 /// The object that shows the file `key`, 40 by 30 pt, with its top left corner at (100, 100).
 fn placement(key: &str) -> PlacedDocument {
     PlacedDocument {
@@ -911,6 +924,65 @@ fn a_placed_document_with_an_image_or_no_file_is_refused_by_name() {
     }
 }
 
+/// An envelope around a placed document whose file isn't read, or is shown by its saved preview, is
+/// refused with the file named, also when a symbol, another placed file or a pattern whose tiles it
+/// bends shows the placed document. One that doesn't show in the bent art refuses nothing.
+#[test]
+fn a_placed_document_without_its_file_in_an_envelope_is_refused_by_name() {
+    let mut d = document();
+    let missing = |id: u64| Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(placement("bent-missing"))));
+    let square = || rect(41, 100.0, 100.0, 140.0, 130.0, 0.0);
+    d.symbols.push(Symbol { dynamic: false, name: "Missing".into(), art: Arc::new(missing(0)) });
+    let previewed = PlacedDocument { key: "bent-previewed".into(), ..placement("bent-missing") };
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbImage::new(2, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let mut blob = vectorcraft_doc::ImageBlob::new("application/json", b"no file".to_vec());
+    blob.proxy = Some(Arc::new(png.into_inner()));
+    assert!(vectorcraft_doc::placed_document::read_saved_preview(&previewed, &blob).is_some_and(|read| read.is_preview()));
+    d.images.insert(previewed.key.clone(), blob);
+    let previewed = Node::new(NodeId(42), NodeKind::PlacedDocument(Box::new(previewed)));
+    let tiled = |name: &str| {
+        let fill = vectorcraft_doc::pattern::pattern_paint(name);
+        Node::path(NodeId(42), shapes::rectangle(Rect::new(100.0, 100.0, 140.0, 130.0)), Appearance::basic(fill, Paint::None, 0.0))
+    };
+    let hidden = || Node { visible: false, ..missing(42) };
+    d.patterns.push(PatternDef::new("Shown", vec![Arc::new(square()), Arc::new(missing(0))]));
+    d.patterns.push(PatternDef::new("Hidden", vec![Arc::new(square()), Arc::new(hidden())]));
+    let outer = plain_group(0, vec![square(), missing(0)]);
+    let outer = place(&mut d, &placement("bent-outer"), 42, (Document::new(40.0, 30.0), outer));
+    let empty = place(&mut d, &placement("bent-empty"), 42, (Document::new(40.0, 30.0), plain_group(0, vec![])));
+    let clipped_by = |clip: Node| Node::new(NodeId(43), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(square())], clip: true });
+    let clip = rect(44, 200.0, 200.0, 220.0, 220.0, 0.0);
+    let outside = Node::new(NodeId(43), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(missing(42))], clip: true });
+    let cases = [
+        ("a placed document", missing(42), true),
+        ("one in a group", plain_group(43, vec![missing(42)]), true),
+        ("one in an envelope", arc(43, vec![missing(42)]), true),
+        ("one in a symbol", instance(43, "Missing", Affine::IDENTITY), true),
+        ("one in a placed file", outer, true),
+        ("one shown by its preview", previewed, true),
+        ("one in the tiles of a pattern fill", tiled("Shown"), true),
+        ("one in the tiles of a clipping path", clipped_by(tiled("Shown")), true),
+        ("a hidden one", hidden(), false),
+        ("a hidden one in the tiles of a pattern fill", tiled("Hidden"), false),
+        ("one that clips", clipped_by(missing(42)), false),
+        ("one outside the clipping path around it", outside, true),
+        ("a file without art", empty, false),
+    ];
+    for (what, member, refused) in cases {
+        for id in [EXTRUDE, crate::REVOLVE] {
+            let mut n = with(arc(40, vec![square(), member.clone()]), id, json!({}));
+            if let NodeKind::Envelope { options, .. } = &mut n.kind {
+                (options.distort_appearance, options.distort_pattern_fills) = (true, true);
+            }
+            let result = validate_three_d_in(Some(&d), &n, id, &json!({}));
+            let named = result.as_ref().is_err_and(|e| e.contains("the placed document \"bent-missing.vectorcraft\": its file isn't read"));
+            assert_eq!((result.is_err(), named), (refused, refused), "{id}: {what}: {result:?}");
+            assert_eq!(art(&d, &n, id).is_none(), refused, "{id}: {what}");
+        }
+    }
+}
+
 /// Outline mode shows a placed document as its box crossed from corner to corner, which builds no
 /// solid.
 #[test]
@@ -934,17 +1006,6 @@ fn an_envelope_around_too_many_copies_is_refused_before_they_are_made() {
         (*r, *c) = (rows, cols);
         Node::new(NodeId(id), NodeKind::Repeat(spec))
     };
-    let envelope = |id: u64, content: Vec<Node>| {
-        let kind = NodeKind::Envelope {
-            content: content.into_iter().map(Arc::new).collect(),
-            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
-            frame: Box::new(Affine::IDENTITY),
-            options: Default::default(),
-            fidelity: 50.0,
-            editing: false,
-        };
-        Node::new(NodeId(id), kind)
-    };
     let square = || rect(21, 0.0, 0.0, 10.0, 10.0, 0.0);
     let many = || grid(22, square(), 70, 70);
     let keys = (0..6).map(|i| Arc::new(rect(31 + i, 100.0 * i as f64, 0.0, 100.0 * i as f64 + 40.0, 40.0, 0.0))).collect();
@@ -953,7 +1014,7 @@ fn an_envelope_around_too_many_copies_is_refused_before_they_are_made() {
     let cases = [
         ("a Repeat", many()),
         ("a Repeat in a group", Node::group(NodeId(23), vec![Arc::new(many())])),
-        ("a Repeat in an envelope", envelope(24, vec![many()])),
+        ("a Repeat in an envelope", arc(24, vec![many()])),
         ("a Repeat in a Repeat", grid(25, grid(22, square(), 40, 40), 1, 3)),
         ("a Repeat in an Intertwine", Node::new(NodeId(26), NodeKind::Intertwine { children: vec![Arc::new(many())] })),
         ("a blend", steps),
@@ -961,7 +1022,7 @@ fn an_envelope_around_too_many_copies_is_refused_before_they_are_made() {
         ("a Repeat of a gradient mesh", grid(25, mesh(27, 40, 40, |_| 0.5), 1, 3)),
     ];
     for (what, content) in cases {
-        let n = with(envelope(20, vec![content]), EXTRUDE, json!({}));
+        let n = with(arc(20, vec![content]), EXTRUDE, json!({}));
         let err = validate_three_d_in(Some(&d), &n, EXTRUDE, &json!({})).unwrap_err();
         assert!(err.contains("takes at most 4096 objects"), "{what}: {err}");
         assert_eq!(source::WORK.with(std::cell::Cell::get), 1, "{what}: only the envelope itself is visited");
@@ -971,7 +1032,7 @@ fn an_envelope_around_too_many_copies_is_refused_before_they_are_made() {
     let mut source = square();
     source.visible = false;
     for (what, content) in [("a hidden Repeat", hidden), ("a Repeat of a hidden object", grid(22, source, 70, 70))] {
-        let n = with(envelope(20, vec![square(), content]), EXTRUDE, json!({}));
+        let n = with(arc(20, vec![square(), content]), EXTRUDE, json!({}));
         assert_eq!(validate_three_d_in(Some(&d), &n, EXTRUDE, &json!({})), Ok(()), "{what}");
     }
 }

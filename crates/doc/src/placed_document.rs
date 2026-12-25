@@ -190,6 +190,12 @@ impl PlacedDocument {
         (read, scoped_brushes || names_brush_owners())
     }
 
+    /// Whether the object's art is not that of its file, because the file isn't read or its saved
+    /// preview stands in for it. The box that [`Crossed`] gives needs no file.
+    pub(crate) fn is_unread(&self, doc: Option<&Document>) -> bool {
+        !crossed() && self.art_read(doc).0.is_none_or(|read| read.is_preview())
+    }
+
     /// Mounted art rebased to the file's frame in f64, its placement transform and source origin.
     /// Writers keep local stroke widths and can use the origin to preserve coordinate-based seeds.
     pub fn mounted_art(&self, doc: &Document) -> Option<(Node, Affine, craft_geom::Vec2)> {

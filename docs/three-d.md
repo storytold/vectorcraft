@@ -454,10 +454,11 @@ solids are ([Groups](#groups)), turned about one shared axis.
 - A placed document builds from the art of its file inside its crop, with the symbols and patterns of that file, also
   where the document has others of the same names, and with the art of the files placed in that file. Expanding it
   leaves the effect on a group of that art, which draws the same solids. A placed document whose file is missing, or
-  one nested in more files than drawing reads, is refused by name: relink or update it in the Links panel. Without a
-  solid it draws as it does with no 3D effect. So does a linked file that the canvas has not read yet, as after
-  opening a document that stores only its preview: the solid shows once the file is read, which a zoom past the
-  preview's resolution or an export does. In Outline mode it shows its crossed box.
+  one nested in more files than drawing reads, is refused by name: relink or update it in the Links panel. So is a
+  group or an envelope that holds one, also where a clipping path hides it, unless it is hidden itself or is the
+  clipping path. Without a solid it draws as it does with no 3D effect. So does a linked file that the canvas has not
+  read yet, as after opening a document that stores only its preview: the solid shows once the file is read, which a
+  zoom past the preview's resolution or an export does. In Outline mode it shows its crossed box.
 - Art whose symbol instances, live objects and clipping groups take more than 262,144 objects to go through (counting
   hidden objects, and a symbol's art once for each instance that shows it) is refused. The art of a placed document
   counts before it is copied.

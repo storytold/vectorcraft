@@ -158,10 +158,11 @@ pub fn expand_live(doc: Option<&Document>, n: &Node) -> Vec<Node> {
 
 /// [`expand_live_for_drawing`] making at most `left` objects, opacity masks included, which it takes
 /// from `left`. `None` when they do not fit there or in a placement limit already running
-/// ([`live::with_inner_placement_work`]).
+/// ([`live::with_inner_placement_work`]). A placed document whose file isn't read stays in the art
+/// an envelope bends ([`Hooks::keep_unread`]), for the caller to refuse.
 pub(crate) fn expand_live_charged(doc: Option<&Document>, n: &Node, left: &mut usize) -> Option<Vec<Node>> {
     let made = live::with_inner_placement_work(left, || {
-        let art = expand_live_for_drawing(doc, n);
+        let art = with_drawing_hooks(doc, |h| live::expand_live_hooks(n, Hooks { keep_unread: true, ..h }));
         let used = art.iter().map(Node::count_with_masks).sum();
         (art, used)
     });
