@@ -348,13 +348,19 @@ impl Interp<'_> {
             }
             DefineFont => {
                 let font = self.pop_dict()?;
-                let k = self.pop()?.key().ok_or(PsError::Ps("typecheck", "definefont".into()))?;
-                font.borrow_mut().entry(Key::name("FontName")).or_insert_with(|| k.obj());
-                self.fonts.borrow_mut().insert(k, Obj::Dict(font.clone()));
+                let k = self.pop()?;
+                let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", "definefont".into()))?;
+                // Kept as the font's name when it has none, and among the fonts when it is new there.
+                if !font.borrow().contains_key(&Key::name("FontName")) || !self.fonts.borrow().contains_key(&key) {
+                    self.keep_key(&k, &key)?;
+                }
+                font.borrow_mut().entry(Key::name("FontName")).or_insert_with(|| key.obj());
+                self.fonts.borrow_mut().insert(key, Obj::Dict(font.clone()));
                 self.push(Obj::Dict(font))?;
             }
             UndefineFont => {
-                let k = self.pop()?.key().ok_or(PsError::Ps("typecheck", "undefinefont".into()))?;
+                let k = self.pop()?;
+                let k = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", "undefinefont".into()))?;
                 self.fonts.borrow_mut().remove(&k);
             }
             ScaleFont | MakeFont => {
@@ -365,6 +371,7 @@ impl Interp<'_> {
                     self.pop_matrix()?
                 };
                 let font = self.pop_dict()?;
+                self.spend_entries(&font)?;
                 self.push(Obj::Dict(transformed(&font, m)))?;
             }
             SetFont => {
@@ -378,6 +385,7 @@ impl Interp<'_> {
                 };
                 let k = self.pop()?;
                 let font = self.find_font(&k)?;
+                self.spend_entries(&font)?;
                 self.g.font = Some(transformed(&font, m));
             }
             CurrentFont => {
@@ -390,33 +398,40 @@ impl Interp<'_> {
             FindResource => {
                 let category = self.pop()?;
                 let k = self.pop()?;
-                if category.text().as_deref() == Some("Font") {
+                if category.is("Font") {
                     let font = self.find_font(&k)?;
                     return self.push(Obj::Dict(font));
                 }
-                let key = k.key().ok_or(PsError::Ps("typecheck", "findresource".into()))?;
+                let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", "findresource".into()))?;
                 let v = self.category(&category)?.borrow().get(&key).cloned();
                 self.push(v.ok_or_else(|| PsError::Ps("undefinedresource", k.text().map(|t| t.to_string()).unwrap_or_default()))?)?;
             }
             DefineResource => {
                 let category = self.pop()?;
                 let v = self.pop()?;
-                let k = self.pop()?.key().ok_or(PsError::Ps("typecheck", "defineresource".into()))?;
+                let k = self.pop()?;
+                let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", "defineresource".into()))?;
                 // A category is defined by its implementation dictionary.
-                if category.text().as_deref() == Some("Category") && !matches!(v, Obj::Dict(_)) {
+                if category.is("Category") && !matches!(v, Obj::Dict(_)) {
                     return ps_err("typecheck", "defineresource");
                 }
-                self.instances(&category)?.borrow_mut().insert(k, v.clone());
+                let instances = self.instances(&category)?;
+                if !instances.borrow().contains_key(&key) {
+                    self.keep_key(&k, &key)?;
+                }
+                instances.borrow_mut().insert(key, v.clone());
                 self.push(v)?;
             }
             UndefineResource => {
                 let category = self.pop()?;
-                let k = self.pop()?.key().ok_or(PsError::Ps("typecheck", "undefineresource".into()))?;
+                let k = self.pop()?;
+                let k = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", "undefineresource".into()))?;
                 self.instances(&category)?.borrow_mut().remove(&k);
             }
             ResourceStatus => {
                 let category = self.pop()?;
-                let k = self.pop()?.key().ok_or(PsError::Ps("typecheck", "resourcestatus".into()))?;
+                let k = self.pop()?;
+                let k = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", "resourcestatus".into()))?;
                 let known = self.instances(&category)?.borrow().contains_key(&k);
                 if known {
                     self.push(Obj::Int(1))?;
@@ -440,7 +455,7 @@ impl Interp<'_> {
             }
             CShow => {
                 // The procedure shows or places each character: it gets its code and width.
-                let s = self.pop_str()?.to_vec();
+                let s = self.pop_shown()?;
                 let proc = self.pop_proc()?;
                 // In a CIDFont only named, a code may be several bytes: the procedure runs once for
                 // each code.
@@ -472,7 +487,9 @@ impl Interp<'_> {
                 }
             }
             GlyphShow => {
-                let name = self.pop()?.text().unwrap_or_else(|| Rc::from(""));
+                let name = self.pop()?;
+                self.spend_bytes(name.text_len())?;
+                let name = name.text().unwrap_or_else(|| Rc::from(""));
                 match self.type3_font() {
                     Some(font) => {
                         let start = self.out.drawn.len();
@@ -495,14 +512,14 @@ impl Interp<'_> {
                 }
             }
             StringWidth => {
-                let s = self.pop_str()?.to_vec();
+                let s = self.pop_shown()?;
                 let v = self.width_of(&s)?;
                 self.push_num(v.x)?;
                 self.push_num(v.y)?;
             }
             CharPath => {
                 self.pop_bool()?;
-                let s = self.pop_str()?.to_vec();
+                let s = self.pop_shown()?;
                 self.char_path(&s)?;
             }
             // A glyph procedure gives its width (`w0x w0y` first).
@@ -527,6 +544,20 @@ impl Interp<'_> {
         Ok(())
     }
 
+    /// Count looking glyph name `name` up in an `Encoding` ([`encoding_code`]), which compares it with
+    /// up to 256 entries. One too long to name a glyph isn't looked up.
+    fn spend_encoding(&mut self, name: &str) -> Res {
+        self.spend_bytes(if too_long(name) { 0 } else { 256 * name.len() })
+    }
+
+    /// The string operand of an operator that sets or measures type: a copy, counted before it is
+    /// made, since a Type 3 glyph's procedure may change the string.
+    fn pop_shown(&mut self) -> Res<Vec<u8>> {
+        let s = self.pop_str()?;
+        self.spend_bytes(s.len())?;
+        Ok(s.to_vec())
+    }
+
     /// The string of a show operator and how it spaces its glyphs.
     fn show_operands(&mut self, op: Op) -> Res<(Vec<u8>, Spacing)> {
         use Op::*;
@@ -534,13 +565,16 @@ impl Interp<'_> {
         if matches!(op, XShow | YShow | XYShow) {
             // A number array (an encoded number string spaces glyphs by their widths).
             let widths = match self.pop()? {
-                Obj::Array { items, .. } => items.borrow().iter().filter_map(Obj::as_num).collect(),
+                Obj::Array { items, .. } => {
+                    self.spend_items(items.len())?;
+                    items.borrow().iter().filter_map(Obj::as_num).collect()
+                }
                 _ => vec![],
             };
-            let s = self.pop_str()?.to_vec();
+            let s = self.pop_shown()?;
             return Ok((s, Spacing::Widths(widths, op)));
         }
-        let s = self.pop_str()?.to_vec();
+        let s = self.pop_shown()?;
         let spacing = match op {
             AShow => Spacing::Add(num_vec(self.nums()?), None),
             WidthShow => {
@@ -623,18 +657,14 @@ impl Interp<'_> {
             let fm = outer * font_matrix(&f, 0.001);
             (fm, get("BuildGlyph"), get("BuildChar"), get("Encoding"))
         };
-        let code_of = |name: &str| -> Option<u8> {
-            let items = encoding.as_ref()?.items()?.to_vec();
-            items.iter().position(|o| o.text().as_deref() == Some(name)).and_then(|i| u8::try_from(i).ok())
-        };
         let (name, code) = match glyph {
-            Glyph::Code(c) => {
-                let name = encoding.as_ref().and_then(|e| e.items()?.get(usize::from(c))).and_then(|o| o.text());
-                (name.unwrap_or_else(|| Rc::from(".notdef")), Some(c))
-            }
+            Glyph::Code(c) => (encoding_name(encoding.as_ref(), c), Some(c)),
             Glyph::Name(n) => {
-                let code = code_of(&n);
-                (n, code)
+                // Of the name as given: the standard encodings are all `.notdef` here, so its code
+                // there says nothing.
+                self.spend_encoding(&n)?;
+                let code = encoding_code(encoding.as_ref(), &n);
+                (if too_long(&n) { Rc::from(".notdef") } else { n }, code)
             }
         };
         let arg = match (build_glyph, build_char, code) {
@@ -657,8 +687,7 @@ impl Interp<'_> {
         let r = self.push(Obj::Dict(font.clone())).and_then(|()| self.push(arg)).and_then(|()| self.call(proc));
         self.out.apart -= 1;
         let [wx, wy] = self.glyph_width.take().unwrap_or_default();
-        self.saved.truncate(depth);
-        self.grestore();
+        self.end_gsave(depth);
         r?;
         Ok(fm * Point::new(wx, wy) - fm * Point::ZERO)
     }
@@ -686,14 +715,18 @@ impl Interp<'_> {
     /// A name that ends in a predefined CMap other than a Unicode CMap and that an installed face
     /// has is that face's ([`Self::predefined_split`]).
     fn find_font(&mut self, k: &Obj) -> Res<DictRef> {
-        let key = k.key().ok_or(PsError::Ps("typecheck", "findfont".into()))?;
+        let key = self.key_of(k)?.ok_or(PsError::Ps("typecheck", "findfont".into()))?;
         if let Some(Obj::Dict(d)) = self.fonts.borrow().get(&key) {
             return Ok(d.clone());
         }
+        // The font made below keeps it as its name.
+        self.keep_key(k, &key)?;
         let text = k.text().map(|t| t.to_string()).unwrap_or_default();
         let unicode = text
             .match_indices('-')
             .map(|(i, _)| i)
+            // No predefined CMap name is longer than 32 bytes.
+            .filter(|&i| text.len() - i <= 33)
             .find(|&i| i > 0 && super::predefined_cmap::unicode_cmap(text.get(i + 1..).unwrap_or_default()).is_some())
             .and_then(|i| Some((text.get(..i)?, text.get(i + 1..)?)));
         let split = match unicode {
@@ -702,9 +735,14 @@ impl Interp<'_> {
         };
         if let Some((cid_font, cmap)) = split {
             let cmap = self.find_cmap(&Obj::name(cmap))?;
-            let dep = self.find_cid_font(&Obj::name(cid_font))?;
-            return Ok(self.composed(key, cmap, vec![Obj::Dict(dep)]));
+            // As a string, so that a descendant made here counts its copy of the name, and one the
+            // program defined counts none.
+            let dep = self.find_cid_font(&Obj::string(cid_font.as_bytes().to_vec()))?;
+            return self.composed(key, cmap, vec![Obj::Dict(dep)]);
         }
+        // Kept for each name asked for: six entries, the 256 names of the encoding, the four numbers
+        // of the box and the six of the matrix. `char_strings` counts its own.
+        self.alloc(6 * std::mem::size_of::<(Key, Obj)>() + (256 + 4 + 6) * std::mem::size_of::<Obj>())?;
         let mut d = Dict::new();
         d.insert(Key::name("FontName"), key.obj());
         d.insert(Key::name("FontType"), Obj::Int(1));
@@ -712,17 +750,16 @@ impl Interp<'_> {
         d.insert(Key::name("FontBBox"), Obj::array(vec![Obj::Int(0), Obj::Int(-250), Obj::Int(1000), Obj::Int(1000)]));
         d.insert(Key::name("Encoding"), Obj::array(vec![Obj::name(".notdef"); 256]));
         d.insert(Key::name("CharStrings"), Obj::Dict(self.char_strings(&text)?));
-        // The encoding's entries.
-        self.alloc(256 * std::mem::size_of::<Obj>())?;
-        let font = DictRef::new(d);
-        self.fonts.borrow_mut().insert(key, Obj::Dict(font.clone()));
-        // Finding the font is counted as laying out type in it is (`set_text_in`), and the encoding
-        // and this dictionary against the memory.
+        // Finding the font is counted as laying out type in it is (`set_text_in`), and this
+        // dictionary against the memory (the encoding is counted above).
         self.spend(300)?;
         self.spend_bytes(text.len())?;
         // The names in it are copies of the font's.
-        self.alloc((256 * std::mem::size_of::<Obj>() + 1024).saturating_add(text.len().saturating_mul(8)))?;
-        font.borrow_mut().insert(Key::name("FontInfo"), Obj::dict(super::font_info::entries(&text)));
+        self.alloc(text.len().saturating_mul(8).saturating_add(1024))?;
+        d.insert(Key::name("FontInfo"), Obj::dict(super::font_info::entries(&text)));
+        // Found again only once it is whole.
+        let font = DictRef::new(d);
+        self.fonts.borrow_mut().insert(key, Obj::Dict(font.clone()));
         Ok(font)
     }
 
@@ -784,7 +821,9 @@ impl Interp<'_> {
             None => self.find_font(&Obj::name(DEFAULT_FONT))?,
         };
         let f = font.borrow();
-        let name = f.get(&Key::name("FontName")).and_then(Obj::text).map_or_else(|| DEFAULT_FONT.to_string(), |n| n.to_string());
+        let name = f.get(&Key::name("FontName"));
+        self.spend_bytes(name.map_or(0, Obj::text_len))?;
+        let name = name.and_then(Obj::text).map_or_else(|| DEFAULT_FONT.to_string(), |n| n.to_string());
         // A composite font's glyphs are its descendants', in their glyph space under its matrix
         // (PLRM 3rd ed., §5.10 "Composite Fonts"): the first descendant stands for them all.
         if font_type(&f) == Some(0.0) {
@@ -844,6 +883,7 @@ impl Interp<'_> {
         // (measured), so `{ (a) stringwidth pop pop } loop` or `cshow` on a long string ends
         // within the budget like any other loop instead of running for minutes.
         self.spend((text.len() as u64).saturating_mul(64).saturating_add(300))?;
+        self.spend_bytes(super::graphics::paint_bytes(&self.g.paint))?;
         let (name, f1) = self.font()?;
         // Text space (y down, `size` points an em) onto the document.
         let m = self.xf() * Affine::translate(at.to_vec2()) * f1;
@@ -1076,6 +1116,8 @@ impl Interp<'_> {
         // Nothing shows on the null device (`nulldevice`, a Type 3 glyph only measured);
         // `charpath` adds the outlines there too.
         let painted = draw == Draw::Path || (!self.g.paint.is_none() && !self.g.null);
+        // What the copy of its paint that each run of a type object has takes.
+        let paint_of_run = |t: &TextObject| t.runs.first().map_or(0, |r| super::graphics::paint_bytes(&r.style.fill));
         if across {
             // Moves across the baseline (`yshow`, `xyshow`): each character where the file puts it.
             let mut pen = at;
@@ -1090,7 +1132,12 @@ impl Interp<'_> {
                         if kept {
                             super::file_fonts::mark(&mut t);
                         }
-                        self.push_type(t);
+                        // `kshow`'s procedure can have changed the paint.
+                        let bytes = paint_of_run(&t);
+                        self.keep(bytes)?;
+                        if !self.push_type(t) {
+                            self.unalloc(bytes);
+                        }
                     }
                 }
                 pen += *d;
@@ -1119,6 +1166,9 @@ impl Interp<'_> {
                 // Hundredths of a thousandth of an em: no drift along a line, no noise in the panels.
                 .map(|(want, has)| (((want - has) / size * 1000.0).clamp(-1000.0, 10000.0) * 100.0).round() / 100.0)
                 .collect();
+            let copied = paint_of_run(&t);
+            self.keep(copied)?;
+            let mut kept_bytes = copied;
             if tracking.iter().any(|t| *t != 0.0)
                 && let Some(run) = t.runs.first().cloned()
             {
@@ -1126,14 +1176,22 @@ impl Interp<'_> {
                 for (c, tr) in text.chars().zip(&tracking) {
                     match runs.last_mut() {
                         Some(last) if last.style.tracking == *tr => last.text.push(c),
-                        _ => runs.push(vectorcraft_doc::TextRun {
-                            text: c.to_string(),
-                            style: CharStyle { tracking: *tr, ..run.style.clone() },
-                            inline: run.inline.clone(),
-                        }),
+                        _ => {
+                            self.keep(copied)?;
+                            self.spend_bytes(copied)?;
+                            kept_bytes += copied;
+                            runs.push(vectorcraft_doc::TextRun {
+                                text: c.to_string(),
+                                style: CharStyle { tracking: *tr, ..run.style.clone() },
+                                inline: run.inline.clone(),
+                            });
+                        }
                     }
                 }
                 t.runs = runs;
+                // The run they replace no longer counts.
+                self.unalloc(copied);
+                kept_bytes -= copied;
                 t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
             }
             if lead != Vec2::ZERO {
@@ -1141,13 +1199,15 @@ impl Interp<'_> {
             }
             if draw == Draw::Path {
                 self.type_path(&t)?;
+                // The path has only the outlines of the type.
+                self.unalloc(kept_bytes);
             } else {
                 if kept {
                     super::file_fonts::mark(&mut t);
                 }
-                if self.push_type(t)
-                    && let Some(after) = self.out.drawn.get_mut(start..)
-                {
+                if !self.push_type(t) {
+                    self.unalloc(kept_bytes);
+                } else if let Some(after) = self.out.drawn.get_mut(start..) {
                     after.rotate_right(1);
                 }
             }
@@ -1492,7 +1552,9 @@ impl Interp<'_> {
     fn cid_chars(&mut self, font: &DictRef, s: &[u8]) -> Res<Vec<Mapped>> {
         let (cmap, fonts, outer, wmode) = {
             let f = font.borrow();
-            let fonts = f.get(&Key::name("FDepVector")).and_then(|e| e.items().map(|i| i.to_vec())).unwrap_or_default();
+            let fonts = f.get(&Key::name("FDepVector")).and_then(Obj::items);
+            self.spend(fonts.map_or(0, |i| i.len()) as u64)?;
+            let fonts = fonts.map(|i| i.to_vec()).unwrap_or_default();
             let wmode = f.get(&Key::name("WMode")).and_then(Obj::as_num);
             (f.get(&Key::name("CMap")).cloned(), fonts, font_matrix(&f, 1.0), wmode)
         };
@@ -1503,6 +1565,12 @@ impl Interp<'_> {
         let (chars, work) = map.decode(s, self.ops_left().saturating_mul(64));
         // Each code is compared with the CMap's ranges and mappings until one matches.
         self.spend((s.len() as u64).saturating_add(work / 64))?;
+        // The glyph names among them are looked up in their fonts' encodings.
+        for c in &chars {
+            if let Some(Base::Name(name)) = &c.base {
+                self.spend_encoding(name)?;
+            }
+        }
         Ok(chars
             .into_iter()
             .filter_map(|c| match (fonts.get(c.font), c.base) {
@@ -1587,8 +1655,7 @@ impl Interp<'_> {
         let Some((_, font, name, vertical)) = self.named_cid_parts() else { return Ok(None) };
         // The composite font is copied under the CIDFont's name for every string: charged by
         // its size, so a huge font dictionary shown in a loop runs out of the budget.
-        let entries = font.borrow().len();
-        self.spend(entries as u64)?;
+        self.spend_entries(&font)?;
         let mut named = font.borrow().clone();
         named.insert(Key::name("FontName"), name);
         Ok(Some(NamedCid { codes: Decoded::default(), font: DictRef::new(named), vertical, ems: vertical }))
@@ -1626,7 +1693,8 @@ impl Interp<'_> {
         if cmap.contains_key(&Key::name("CodeSpaceRange")) {
             return None;
         }
-        let cmap_name = cmap.get(&Key::name("CMapName")).and_then(Obj::text)?.to_string();
+        // No predefined CMap name is longer than 32 bytes: a longer one isn't copied.
+        let cmap_name = cmap.get(&Key::name("CMapName")).filter(|n| n.text_len() <= 32).and_then(Obj::text)?.to_string();
         if !super::predefined_cmap::known(&cmap_name) {
             return None;
         }
@@ -1721,8 +1789,7 @@ impl Interp<'_> {
             self.push_num(v.y)?;
             // Scaling the descendant copies its dictionary for every character: charged by its
             // size, so a huge font dictionary in a loop runs out of the budget.
-            let entries = g.font.borrow().len();
-            self.spend(entries as u64)?;
+            self.spend_entries(&g.font)?;
             // Without a matrix, a Type 42 font or a Type 2 CIDFont is in ems, as `composite_glyph`
             // and `cid_glyph_at` draw it.
             let selected = {
@@ -1799,9 +1866,10 @@ impl Interp<'_> {
             }
         }
         if text.trim().is_empty()
-            && let Some(name) = self.g.font.as_ref().and_then(|f| f.borrow().get(&Key::name("FontName")).and_then(Obj::text))
+            && let Some(name) = self.g.font.as_ref().and_then(|f| f.borrow().get(&Key::name("FontName")).cloned())
         {
-            text = name.to_string();
+            self.spend_bytes(name.text_len())?;
+            text = name.text().map_or(text, |n| n.to_string());
         }
         // What `kshow`'s procedure draws goes after the type, outside its group.
         let mut art = Vec::new();
@@ -1843,8 +1911,7 @@ impl Interp<'_> {
         let Ok(byte) = u8::try_from(u32::from(c)) else { return Ok(Vec2::ZERO) };
         // Scaling the descendant copies its dictionary for every character: charged by its size,
         // so a huge font dictionary shown in a loop runs out of the budget.
-        let entries = g.font.borrow().len();
-        self.spend(entries as u64)?;
+        self.spend_entries(&g.font)?;
         let saved = self.g.font.replace(transformed(&g.font, g.outer));
         let r = match paint {
             Draw::Fill => {
@@ -2006,9 +2073,10 @@ impl Interp<'_> {
         // Fonts whose data can't be read are kept too, so they are copied only once.
         let data = super::type42::font_data(&sfnts.borrow()).map(|d| Rc::new(super::type42::Font::new(d)));
         if let Some(d) = &data
-            && self.type42_counted.insert(sfnts.clone())
+            && !self.type42_counted.contains(&sfnts)
         {
             self.alloc(d.data.len())?;
+            self.type42_counted.insert(sfnts.clone());
         }
         if self.type42.len() >= MAX_TYPE42 {
             self.type42.remove(0);
@@ -2162,13 +2230,42 @@ fn code_char(f: &Dict, code: u8) -> char {
 
 /// The code font `f`'s `Encoding` gives glyph name `name`, if any.
 fn encoded(f: &Dict, name: &str) -> Option<u8> {
-    let items = f.get(&Key::name("Encoding"))?.items()?.to_vec();
-    items.iter().position(|o| o.text().as_deref() == Some(name)).and_then(|i| u8::try_from(i).ok())
+    encoding_code(f.get(&Key::name("Encoding")), name)
 }
 
 /// The glyph name font `f`'s `Encoding` gives code `code` (`.notdef` without one).
 fn glyph_name(f: &Dict, code: u8) -> Rc<str> {
-    f.get(&Key::name("Encoding")).and_then(|e| e.items()?.get(usize::from(code))).and_then(|o| o.text()).unwrap_or_else(|| Rc::from(".notdef"))
+    encoding_name(f.get(&Key::name("Encoding")), code)
+}
+
+/// Most bytes a name has (PLRM 3rd ed., appendix B, table B.1). Glyph names are read for each
+/// character shown: a longer one is not copied, hashed or compared, and names no glyph.
+const MAX_NAME: usize = 127;
+
+/// Is `name` longer than [`MAX_NAME`]? A byte that isn't UTF-8 is a U+FFFD of three bytes in the
+/// text of a name (`cvn`), and counts as the one byte it was.
+pub(super) fn too_long(name: &str) -> bool {
+    let given = || name.chars().map(|c| if c == char::REPLACEMENT_CHARACTER { 1 } else { c.len_utf8() }).sum::<usize>();
+    name.len() > MAX_NAME && (name.len() > 3 * MAX_NAME || given() > MAX_NAME)
+}
+
+/// The code encoding array `encoding` gives glyph name `name`, if any, read in place.
+fn encoding_code(encoding: Option<&Obj>, name: &str) -> Option<u8> {
+    let items = encoding?.items().filter(|_| !too_long(name))?.borrow();
+    // A code is a byte: only the first 256 entries have one.
+    items.iter().take(256).position(|o| o.is(name)).and_then(|i| u8::try_from(i).ok())
+}
+
+/// The glyph name encoding array `encoding` gives code `code` (`.notdef` without one).
+fn encoding_name(encoding: Option<&Obj>, code: u8) -> Rc<str> {
+    encoding
+        .and_then(|e| e.items()?.get(usize::from(code)))
+        .filter(|o| match o {
+            Obj::Name(n) | Obj::Exec(n) => !too_long(n),
+            o => o.text_len() <= MAX_NAME,
+        })
+        .and_then(|o| o.text())
+        .unwrap_or_else(|| Rc::from(".notdef"))
 }
 
 /// The character glyph name `name` (at code `code`) says: a single character or `uniXXXX`; a
@@ -2206,6 +2303,7 @@ pub(super) fn glyph_char(name: &str) -> char {
         return c;
     }
     if let Some(hex) = name.strip_prefix("uni").or_else(|| name.strip_prefix('u'))
+        && hex.len() <= 8
         && hex.chars().all(|c| c.is_ascii_hexdigit())
         && let Some(c) = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
     {

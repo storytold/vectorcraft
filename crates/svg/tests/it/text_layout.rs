@@ -650,8 +650,8 @@ fn run_languages_read_back() {
     }
 }
 
-/// Character Direction: live text writes each run set Left to Right as a bidi embedding
-/// (`direction` and `unicode-bidi`). Type with a run set Right to Left is written as outlines.
+/// Character Direction: live text writes each run set Left to Right or Right to Left as a bidi
+/// embedding (`direction` and `unicode-bidi`).
 #[test]
 fn character_direction_is_written_on_its_runs() {
     use vectorcraft_doc::ParaDirection;
@@ -677,13 +677,211 @@ fn character_direction_is_written_on_its_runs() {
     let tags = tspans(&svg);
     assert!(svg.contains("<textPath") && tags.len() == 2, "{svg}");
     assert!(!tags[0].contains("direction") && tags[1].contains(" direction=\"ltr\" unicode-bidi=\"embed\""), "{svg}");
-    // A run set Right to Left is written as outlines, also when its characters are drawn left to
-    // right (digits inside an embedding stay left to right).
+    // A run set Right to Left, nested in its line's `<tspan>`, also when its characters are drawn
+    // left to right (digits inside an embedding stay left to right).
     let rtl = CharStyle { char_direction: Some(ParaDirection::RightToLeft), ..style(12.0) };
     for date in ["21 10 2026", "2026"] {
         let d = area_doc(vec![run("Due ", style(12.0)), run(date, rtl.clone())], 280.0, Justify::Left);
         let svg = export(&d, &ExportOptions::default());
-        assert!(!svg.contains("<text"), "{date}: {svg}");
+        let tags = tspans(&svg);
+        assert_eq!(tags.len(), 3, "{date}: {svg}");
+        assert!(attr(tags[0], "x").is_some() && !tags[1].contains("direction"), "{date}: {svg}");
+        assert!(tags[2].contains(" direction=\"rtl\" unicode-bidi=\"embed\"") && attr(tags[2], "x").is_none(), "{date}: {svg}");
+        assert_reads_back(&d, &svg);
+    }
+}
+
+/// The one type object of `d`.
+fn only_text(d: &Document) -> TextObject {
+    let mut texts = vec![];
+    d.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            texts.push((**t).clone());
+        }
+    });
+    assert_eq!(texts.len(), 1);
+    texts.remove(0)
+}
+
+/// `svg` opens as one type object with the characters, runs' directions and places of the type of `d`.
+#[track_caller]
+fn assert_reads_back(d: &Document, svg: &str) {
+    let (was, now) = (only_text(d), only_text(&vectorcraft_svg::import(svg).unwrap()));
+    assert_eq!(now.plain_text(), was.plain_text(), "{svg}");
+    let directions = |t: &TextObject| t.runs.iter().map(|r| r.style.char_direction).collect::<Vec<_>>();
+    assert_eq!(directions(&now), directions(&was), "{svg}");
+    let places = |t: &TextObject| {
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        lay.glyphs.iter().map(|g| (g.byte, g.rtl, t.xf * g.origin)).collect::<Vec<_>>()
+    };
+    let (was, now) = (places(&was), places(&now));
+    assert_eq!(now.len(), was.len(), "{svg}");
+    for (a, b) in was.iter().zip(&now) {
+        assert!((a.0, a.1) == (b.0, b.1) && (a.2 - b.2).hypot() < 0.02, "{a:?} {b:?}: {svg}");
+    }
+}
+
+/// Point type `text` at (150, 50) in a 300 × 200 document, changed by `edit`.
+fn bidi_doc(text: &str, edit: impl FnOnce(&mut TextObject)) -> Document {
+    let mut t = TextObject::point(Point::new(150.0, 50.0), text, style(12.0));
+    edit(&mut t);
+    let mut d = Document::new(300.0, 200.0);
+    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    d
+}
+
+/// The start tag of the `<text>` of `svg`.
+fn text_tag(svg: &str) -> &str {
+    let from = svg.find("<text").unwrap_or_else(|| panic!("no live text: {svg}"));
+    &svg[from..from + svg[from..].find('>').unwrap()]
+}
+
+/// Right-to-left type is live text in logical order with its base direction, anchored where the
+/// paragraph is aligned (`start` is the right end of right-to-left text), and opens again as the
+/// same type in the same place.
+#[test]
+fn right_to_left_type_is_written_as_live_text() {
+    let text = "\u{5D0}\u{5D1}\u{5D2} abc 12.";
+    for (justify, anchor) in [(Justify::Auto, None), (Justify::Left, Some("end")), (Justify::Center, Some("middle")), (Justify::Right, None)] {
+        for fewer_tspans in [false, true] {
+            let d = bidi_doc(text, |t| t.para.justify = justify);
+            let svg = export(&d, &ExportOptions { fewer_tspans, ..Default::default() });
+            let tag = text_tag(&svg);
+            assert!(tag.contains(" direction=\"rtl\""), "{justify:?}: {svg}");
+            match anchor {
+                Some(anchor) => assert!(tag.contains(&format!(" text-anchor=\"{anchor}\"")), "{justify:?}: {svg}"),
+                None => assert!(!svg.contains("text-anchor"), "{justify:?}: {svg}"),
+            }
+            assert!(svg.contains(&format!("<tspan>{text}</tspan>")), "{justify:?}: {svg}");
+            assert_reads_back(&d, &svg);
+        }
+    }
+    // Spaces typed at the end are drawn left of the line and are not part of its alignment: the
+    // line is anchored at its right end.
+    for justify in [Justify::Auto, Justify::Left, Justify::Center, Justify::Right] {
+        let d = bidi_doc("\u{5D0}\u{5D1}\u{5D2}  ", |t| t.para.justify = justify);
+        let svg = export(&d, &ExportOptions::default());
+        assert!(text_tag(&svg).contains(" direction=\"rtl\"") && !svg.contains("text-anchor"), "{justify:?}: {svg}");
+        assert_reads_back(&d, &svg);
+    }
+    // A right-to-left word in left-to-right type.
+    let d = bidi_doc("abc \u{5D0}\u{5D1}\u{5D2} def", |_| {});
+    let svg = export(&d, &ExportOptions::default());
+    assert!(!text_tag(&svg).contains("direction") && svg.contains("<tspan>abc \u{5D0}\u{5D1}\u{5D2} def</tspan>"), "{svg}");
+    assert_reads_back(&d, &svg);
+}
+
+/// Lines aligned to different sides carry their own `text-anchor`. Lines whose order needs
+/// different base directions keep their look as outlines, since a `<text>` has one.
+#[test]
+fn lines_of_bidirectional_type_share_one_base_direction() {
+    let d = bidi_doc("\u{5D0}\u{5D1}\u{5D2}\nabc", |t| t.para.justify = Justify::Auto);
+    let svg = export(&d, &ExportOptions::default());
+    let lines: Vec<&str> = tspans(&svg).into_iter().filter(|t| attr(t, "x").is_some()).collect();
+    assert_eq!(lines.len(), 2, "{svg}");
+    assert!(text_tag(&svg).contains(" direction=\"rtl\""), "{svg}");
+    assert!(lines[0].contains(" text-anchor=\"start\"") && lines[1].contains(" text-anchor=\"end\""), "{svg}");
+    assert_reads_back(&d, &svg);
+
+    // So do lines whose right-to-left words a reader that orders the whole `<text>` as one line
+    // joins across the line break, which leaves the room of one line's word empty in the other.
+    for text in ["\u{5D0}\u{5D1}\u{5D2} abc\nabc \u{5D0}\u{5D1}\u{5D2}", "abc \u{5D0}\u{5D1}\u{5D2}\n\u{5D3}\u{5D4}\u{5D5} def"] {
+        let d = bidi_doc(text, |t| t.para.direction = Some(vectorcraft_doc::ParaDirection::LeftToRight));
+        let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
+        let live = out.svg.contains("<text");
+        // Both lines of the first text read left to right here, and no word meets another.
+        assert_eq!(live, text.starts_with('\u{5D0}'), "{text}: {:?}: {}", out.warnings, out.svg);
+        assert_ne!(live, out.warnings.iter().any(|w| w.contains("bidirectional")), "{text}: {:?}", out.warnings);
+    }
+    let d = bidi_doc("\u{5D0}\u{5D1}\u{5D2} abc\nabc \u{5D0}\u{5D1}\u{5D2}", |t| t.para.justify = Justify::Auto);
+    let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
+    assert!(!out.svg.contains("<text") && out.warnings.iter().any(|w| w.contains("bidirectional")), "{:?}: {}", out.warnings, out.svg);
+}
+
+/// Bidirectional type that a reader would draw differently keeps its look as outlines: a tab, letter
+/// spacing on right-to-left characters, optical kerning, whole-point widths, a path, a Standard
+/// composer.
+#[test]
+fn bidirectional_type_readers_draw_differently_is_outlined() {
+    let hebrew = "\u{5D0}\u{5D1}\u{5D2}";
+    let outlined = |name: &str, d: Document| {
+        let svg = export(&d, &ExportOptions::default());
+        assert!(!svg.contains("<text"), "{name}: {svg}");
+    };
+    outlined("tab", bidi_doc(&format!("{hebrew}\tabc"), |_| {}));
+    outlined("tracking", bidi_doc(hebrew, |t| t.runs[0].style.tracking = 100.0));
+    let cancel = |t: &mut TextObject| (t.runs[0].style.tracking, t.runs[0].style.kerning) = (100.0, Some(-100.0));
+    outlined("tracking and kerning that cancel out", bidi_doc(hebrew, cancel));
+    outlined("optical kerning", bidi_doc(hebrew, |t| t.runs[0].style.optical_kerning = true));
+    outlined("whole-point widths", bidi_doc(hebrew, |t| t.fractional_widths = false));
+    outlined("system layout", bidi_doc(hebrew, |t| t.system_layout = true));
+    // On a straight path, where the characters stand as on a line, and one character on a slope.
+    for (text, end) in [(hebrew, (280.0, 100.0)), ("\u{5D0}", (280.0, 180.0))] {
+        let mut line = BezPath::new();
+        line.move_to((20.0, 100.0));
+        line.line_to(end);
+        let path = PathData::from_bezpath(&line);
+        outlined("on a path", bidi_doc(text, |t| t.kind = TextKind::OnPath { path, start: 0.0, end: None }));
+    }
+    outlined("composer", bidi_doc(hebrew, |t| t.para.composer = vectorcraft_doc::Composer::StandardEveryLine));
+}
+
+/// A word wider than its area frame wraps between two letters. Arabic letters keep the joined forms
+/// there that a reader, which draws each line on its own, doesn't give them, so the type keeps its look
+/// as outlines, also when the letter before the wrap has a mark. Hebrew letters don't join and stay live.
+#[test]
+fn an_arabic_word_wrapped_between_its_letters_is_outlined() {
+    for (letter, live) in [("\u{628}", false), ("\u{628}\u{64E}", false), ("\u{5D0}", true)] {
+        let d = area_doc(vec![run(&letter.repeat(24), style(12.0))], 60.0, Justify::Auto);
+        let text = only_text(&d);
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
+        assert!(lay.lines.len() > 1, "{letter}: the word doesn't wrap: {:?}", lay.lines);
+        let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
+        assert_eq!(out.svg.contains("<text"), live, "{letter}: {:?}: {}", out.warnings, out.svg);
+        assert_ne!(live, out.warnings.iter().any(|w| w.contains("bidirectional")), "{letter}: {:?}", out.warnings);
+    }
+}
+
+/// An Arabic word with a style change between two of its letters keeps its look as outlines: some
+/// readers don't join letters across a `<tspan>`. A change at a space or between Hebrew letters stays
+/// live.
+#[test]
+fn an_arabic_word_with_a_style_change_between_its_letters_is_outlined() {
+    let underlined = || CharStyle { underline: true, ..style(12.0) };
+    for (first, second, live) in
+        [("\u{628}\u{628}", "\u{628}\u{628}", false), ("\u{628}\u{628} ", "\u{628}\u{628}", true), ("\u{5D0}\u{5D1}", "\u{5D2}\u{5D3}", true)]
+    {
+        let d = bidi_doc("", |t| t.runs = vec![run(first, style(12.0)), run(second, underlined())]);
+        let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
+        assert_eq!(out.svg.contains("<text"), live, "{first} {second}: {:?}: {}", out.warnings, out.svg);
+        assert_ne!(live, out.warnings.iter().any(|w| w.contains("bidirectional")), "{first} {second}: {:?}", out.warnings);
+    }
+}
+
+/// An embedded subset holds no mirrored forms and no kerning: a bracket drawn right to left, and a
+/// left-to-right pair the font kerns (A followed by V), keep their look as outlines when fonts are
+/// embedded, and are live text when they are not. A full stop is its own mirror image and stays live.
+#[test]
+fn embedded_fonts_keep_the_mirrored_forms_and_kerning_of_bidirectional_type() {
+    use vectorcraft_text::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};
+    vectorcraft_text::FontDb::global().add_font(pair_kerning_font().unwrap());
+    let rtl = |text: &str| {
+        bidi_doc(text, |t| {
+            t.para.direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
+            t.runs[0].style.font_family = PAIR_KERNING_FAMILY.into();
+        })
+    };
+    for (text, embed_fonts, live) in
+        [("(abc", false, true), ("(abc", true, false), ("abc.", true, true), ("AV.", false, true), ("AV.", true, false), ("VA.", true, true)]
+    {
+        let d = rtl(text);
+        let svg = export(&d, &ExportOptions { embed_fonts, ..Default::default() });
+        assert_eq!(svg.contains("<text"), live, "{text} {embed_fonts}: {svg}");
+        if live && !embed_fonts {
+            assert_reads_back(&d, &svg);
+        }
     }
 }
 

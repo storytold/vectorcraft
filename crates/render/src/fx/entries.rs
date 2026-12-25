@@ -337,8 +337,9 @@ pub(crate) struct Reads {
     /// progressive previews are on. Symbol and brush art can hold placed documents. Pattern tiles
     /// draw with progressive previews off.
     pub(super) placed_documents: bool,
-    /// Placed document nodes in the content or its opacity masks: the installed plug-ins that
-    /// effects in the placed art draw with.
+    /// Placed document nodes, and strokes with the brush of a placed file
+    /// ([`vectorcraft_doc::StrokeLayer::brush_placement`]), in the content or its opacity masks: the
+    /// installed plug-ins that effects in the placed art or in the art of that brush draw with.
     pub(super) holds_placed_documents: bool,
     /// Brushed strokes, symbol art and pattern art: the brush library. Brush art can hold
     /// anything, so content that uses a brushed stroke reads everything else too.
@@ -443,6 +444,8 @@ impl Reads {
             self.spots |= two_inks(item.paint());
             self.patterns |= pattern(item.paint());
             self.brushes |= matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some());
+            // The brush of a placed file is not in the brush library, and its art can have effects.
+            self.holds_placed_documents |= matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some() && s.brush_placement.is_some());
         }
         // A brush's art can hold 3D effects too.
         self.three_d |= self.brushes;

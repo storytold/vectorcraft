@@ -253,6 +253,41 @@ fn other_cmyk_images_keep_their_ink_amounts() {
     }
 }
 
+/// Images whose inks there isn't enough memory for open in RGB with the warning that their samples
+/// couldn't be read: CMYK, Indexed over CMYK, a DeviceN of process plates, and one spot ink,
+/// Indexed or not. With the memory each needs, they open without it.
+#[test]
+fn images_without_the_memory_for_their_inks_open_in_rgb_with_a_warning() {
+    use crate::import_image::{UNREAD, UNREAD_TINTS};
+    let tint = "<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 1 0] /N 1 >>";
+    let gold = format!("[/Separation /Gold /DeviceCMYK {tint}]");
+    let plates = "[/DeviceN [/Cyan /Black] /DeviceCMYK 6 0 R]";
+    let transform = stream("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1]", b"{ 0 0 3 -1 roll }");
+    // (color space, the samples of two pixels, the bytes of the largest buffer, the warning)
+    let cases = [
+        ("/DeviceCMYK".to_string(), vec![255, 0, 0, 0, 0, 255, 0, 0], 8, UNREAD),
+        ("[/Indexed /DeviceCMYK 1 <00FF000000000080>]".to_string(), vec![1, 0], 8, UNREAD),
+        (plates.to_string(), vec![255, 0, 0, 255], 8, UNREAD),
+        (gold.clone(), vec![255, 0], 2, UNREAD_TINTS),
+        (format!("[/Indexed {gold} 1 <00FF>]"), vec![1, 0], 2, UNREAD_TINTS),
+    ];
+    for (space, data, need, warning) in cases {
+        let image = [(format!("/Width 2 /Height 1 /ColorSpace {space} /BitsPerComponent 8"), data)];
+        let file = pdf_with_images(&image, std::slice::from_ref(&transform));
+        // Read on this thread, which the room is set for.
+        let read = |room| vectorcraft_doc::cmyk::with_image_room(room, || crate::import::read(&file, &ImportOptions::default())).unwrap();
+        for room in [need - 1, 1] {
+            let r = read(room);
+            assert_eq!(blobs(&r.document).len(), 1, "{space}: {:?}", r.warnings);
+            assert!(!blobs(&r.document)[0].is_cmyk(), "{space}: in RGB");
+            assert!(r.warnings.iter().any(|w| w == warning), "{space}, {room} bytes: {:?}", r.warnings);
+        }
+        let r = read(need);
+        assert!(!r.warnings.iter().any(|w| w == warning), "{space}: {:?}", r.warnings);
+        assert_eq!(blobs(&r.document)[0].is_cmyk(), warning == UNREAD, "{space}: its inks, or the tints of one");
+    }
+}
+
 #[test]
 fn cmyk_images_with_odd_samples_open_in_rgb_with_a_warning() {
     let four_bits = cmyk_dict(2, 2, "").replace("/BitsPerComponent 8", "/BitsPerComponent 4");
@@ -769,7 +804,7 @@ fn cmyk_jpeg_with(inks: &[u8], w: u16, h: u16, icc: &[u8]) -> Vec<u8> {
 /// stores a CMYK JPEG that carries one).
 fn cmyk_tiff_with(ink: [u8; 4], w: u16, h: u16, icc: &[u8]) -> ImageBlob {
     let jpg = cmyk_jpeg_with(&flat(ink, usize::from(w) * usize::from(h)), w, h, icc);
-    let (tiff, _) = vectorcraft_doc::cmyk::turned_cmyk(&jpg, image::metadata::Orientation::NoTransforms, None).unwrap();
+    let (tiff, _) = vectorcraft_doc::cmyk::turned_cmyk(&jpg, image::metadata::Orientation::NoTransforms, None).unwrap().unwrap();
     let blob = ImageBlob::new("image/tiff", tiff);
     assert_eq!(blob.cmyk_icc_profile().as_deref(), Some(icc), "the TIFF carries the profile");
     blob
