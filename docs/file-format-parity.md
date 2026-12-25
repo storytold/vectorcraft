@@ -410,9 +410,10 @@ private editing data. VectorCraft:
   stack with a gradient fill also needs an outline that the object's effects don't leave empty. A path or
   compound path with Warps on the object, or with Warps and other geometry effects on its fills and strokes, 32 in all at most,
   keeps them in an art style too, with solid colors and one gradient fill that no effect moves, where it draws as its drawn
-  look. The geometry effects are Offset Path, Outline Object, Outline Stroke, Round Corners, Scribble, Convert to Shape,
-  Pucker & Bloat, Twist, Zig Zag, Transform without copies or Random and Free Distort to a parallelogram; a path with
-  Roughen or Tweak on a fill or stroke is written as its drawn look, with a warning. Other
+  look. The geometry effects are Offset Path, Outline Object, Outline Stroke at the stroke's width, Round Corners,
+  Scribble with seed 0, Convert to Shape but an ellipse sized from the object, Pucker & Bloat, Twist, Zig Zag,
+  Transform without copies or Random and Free Distort to a parallelogram; a path with another form
+  of one of these, or with Roughen or Tweak, on a fill or stroke is written as its drawn look, with a warning. Other
   paths, those in symbols and pattern tiles, those in a graph that stays live, those that define a knockout shape,
   clipping paths, those on a large canvas, and an object with one shown fill or stroke that type wraps around are written
   with a path for each fill and stroke that has its opacity and blending mode. The paths of a clipping path's fills and
@@ -551,8 +552,8 @@ private editing data. VectorCraft:
   and 146–158), its table holds at least one number, its art draws the plot's left and bottom edges, and each series'
   group is tagged once and paints its marks with one fill and one stroke, which the graph keeps as that series'
   paint, with the stroke's caps, joins, miter limit and dashes; Graph Data then edits it. Other graphs (pie and
-  scatter graphs, graphs with designs or customizations, a series whose marks differ in any of these or have a fill or
-  stroke that overprints, records of later versions) come in as plain groups, paths and type, with a note. Saving a graph to
+  scatter graphs, graphs with designs or customizations, a series whose marks differ in any of these, have a fill or
+  stroke that overprints or have an effect, records of later versions) come in as plain groups, paths and type, with a note. Saving a graph to
   `.ai`, in either form, writes these records around its art when the reader above reads them back as the same graph,
   so the file opens again with its data and settings; any other graph is written as its art, with a warning. A
   legend swatch the graph tools draw has the stroke of its series' marks, so a drawn stacked column or area graph

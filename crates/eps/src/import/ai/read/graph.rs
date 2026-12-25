@@ -496,7 +496,7 @@ fn as_drawn(n: &Node) -> bool {
 /// without a stroke, keeps no stroke at all, so when the graph draws thin lines, its line has the
 /// series color at 1 pt, as for a graph drawn here, unless [`keep_empty_lines`] keeps it empty. `None`
 /// when they differ, a band has another outline or dashes, or the group, its own appearance or a path
-/// is drawn otherwise than [`as_drawn`].
+/// is drawn otherwise than [`as_drawn`] or has an effect.
 fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, line: bool, bands: bool) -> Option<Vec<SeriesPaint>> {
     let mut paints = vec![SeriesPaint::default(); tags.len()];
     for group in art.children().into_iter().flatten() {
@@ -506,8 +506,8 @@ fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, line: bool, bands: boo
         (!paths.is_empty() && paths.iter().all(|p| matches!(p.kind, NodeKind::Path { .. }))).then_some(())?;
         let (mut fills, mut strokes, mut banded) = (vec![], vec![], false);
         for p in &paths {
-            // A series' paint holds no Warp, and the graph would draw the mark again without it.
-            (as_drawn(p) && !p.appearance.effects.iter().any(|e| e.id.starts_with("warp."))).then_some(())?;
+            // A series' paint holds no effect, and the graph would draw the mark again without it.
+            (as_drawn(p) && p.appearance.effects.is_empty()).then_some(())?;
             let filled = shown(p, true).ok()?;
             let outline = shown(p, false).ok()?;
             if bands && filled.is_some() && band_outline(outline.as_ref()) {
@@ -731,20 +731,27 @@ mod tests {
         assert!(series_paints(&art(two, |_| {}), &tags, false, false).is_none());
     }
 
-    /// A series whose mark has a Warp, on the object or on its fill, isn't drawn again so.
+    /// A series whose mark has an effect, on the object or on its fill, isn't drawn again so.
     #[test]
-    fn a_series_mark_with_a_warp_has_no_series_paint() {
-        let warp = || vectorcraft_doc::Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 40.0}), visible: true };
+    fn a_series_mark_with_an_effect_has_no_series_paint() {
         let plain = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
-        let (mut object, mut fill) = (plain.clone(), plain.clone());
-        object.effects.push(warp());
-        for item in fill.items.iter_mut().filter(|i| i.is_fill()) {
-            item.effects_mut().push(warp());
-        }
         let tags = HashMap::from([(NodeId(2), 0)]);
-        assert!(series_paints(&art(plain, |_| {}), &tags, false, false).is_some());
-        assert!(series_paints(&art(object, |_| {}), &tags, false, false).is_none(), "on the object");
-        assert!(series_paints(&art(fill, |_| {}), &tags, false, false).is_none(), "on the fill");
+        assert!(series_paints(&art(plain.clone(), |_| {}), &tags, false, false).is_some());
+        for (id, params) in [
+            ("warp.arc", serde_json::json!({"bend": 40.0})),
+            ("path.offsetPath", serde_json::json!({"offset": 3.0})),
+            ("distort.zigZag", serde_json::json!({"size": 3.0})),
+            ("stylize.dropShadow", serde_json::json!({})),
+        ] {
+            let effect = vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+            let (mut object, mut fill) = (plain.clone(), plain.clone());
+            object.effects.push(effect.clone());
+            for item in fill.items.iter_mut().filter(|i| i.is_fill()) {
+                item.effects_mut().push(effect.clone());
+            }
+            assert!(series_paints(&art(object, |_| {}), &tags, false, false).is_none(), "{id} on the object");
+            assert!(series_paints(&art(fill, |_| {}), &tags, false, false).is_none(), "{id} on the fill");
+        }
     }
 
     /// With filled lines, a band's thin black outline is not the series' stroke: its markers' stroke

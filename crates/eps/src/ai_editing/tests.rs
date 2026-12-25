@@ -12190,6 +12190,47 @@ fn only_envelopes_written_live_take_checks_from_warped_type() {
     }
 }
 
+/// With more symbols than the reader keeps, an instance of a symbol without a definition is written as
+/// its art, and its envelope takes a check from type with a Warp. One of a symbol defined before the
+/// type takes none of its own.
+#[test]
+fn an_envelope_in_a_symbol_past_the_readers_count_takes_a_check_from_warped_type() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let limit = crate::import::ENVELOPE_CHECKS;
+    let points = [(30.0, 10.0), (170.0, 0.0), (30.0, 90.0), (170.0, 90.0)].map(kurbo::Point::from).to_vec();
+    let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+    for (defined, stays) in [(true, true), (false, false)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let art = envelope_node(&mut doc, kind.clone(), 50.0, false, EnvelopeOptions::NEW);
+        doc.symbols.push(Symbol { dynamic: false, name: "Bent".into(), art: Arc::new(art) });
+        for i in 0..crate::import::MAX_SYMBOLS {
+            let art = square(&mut doc, Rect::new(0.0, 0.0, 4.0, 4.0), Color::gray(0.5));
+            doc.symbols.push(Symbol { dynamic: false, name: format!("S{i}"), art: Arc::new(art) });
+        }
+        if defined {
+            let first = instance(&mut doc, "Bent", Affine::IDENTITY);
+            put(&mut doc, first);
+        }
+        for i in 0..crate::import::MAX_SYMBOLS {
+            let one = instance(&mut doc, &format!("S{i}"), Affine::translate((10.0, 10.0)));
+            put(&mut doc, one);
+        }
+        let mut n = label(&mut doc, 60.0, 60.0, "First");
+        n.appearance.effects = vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
+        put(&mut doc, n);
+        for _ in 0..limit {
+            let one = instance(&mut doc, "Bent", Affine::IDENTITY);
+            put(&mut doc, one);
+        }
+        let (p, warnings) = private_data(&doc, &opts()).unwrap();
+        assert!(warnings.iter().any(|w| w == writer::SYMBOL_COUNT), "{warnings:?}");
+        assert_eq!(!warnings.iter().any(|w| w == writer::TYPE), stays, "{warnings:?}");
+        let (back, _) = crate::ai_alone(&p.data).unwrap();
+        let typed = back.layers[0].children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).count();
+        assert_eq!(typed, usize::from(stays), "defined: {defined}");
+    }
+}
+
 /// An envelope of type with text wrap options and one of type in a symbol's definition, which are
 /// written as their art, leave the last check to type with a Warp. An envelope in the definition whose
 /// type is only in an envelope it holds is written live with that type as art, so it takes the check,
