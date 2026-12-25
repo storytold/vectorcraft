@@ -409,23 +409,22 @@ impl Writer<'_> {
         im.link.is_some() && !self.v14 && self.hidden == 0 && !self.in_symbol
     }
 
-    /// Whether image `im` of node `n` can be written with an art style whose drawn look is the image
-    /// too ([`Self::styled_object`]): its pixels can be read, and two copies of them, as
-    /// [`Self::image`] writes them, stay within the limit on image data. Not an image whose alpha
-    /// channel opens as an opacity mask, as that of CMYK pixels and of an ink's tints does: the mask
-    /// would hide the effects around the image.
-    pub(super) fn image_takes_style(&mut self, n: &Node, im: &ImageObject) -> bool {
+    /// The bytes of one copy of image `im` of node `n`, as [`Self::image`] writes it, when the image
+    /// can be written with an art style whose drawn look holds the image too
+    /// ([`Self::styled_object`]): its pixels can be read. `None` for an image whose alpha channel
+    /// opens as an opacity mask, as that of CMYK pixels and of an ink's tints does: the mask would
+    /// hide the effects around the image, and Transforms don't move it.
+    pub(super) fn style_image_bytes(&mut self, n: &Node, im: &ImageObject) -> Option<usize> {
         let doc = self.doc;
-        let Some(blob) = doc.image_blob(im) else { return false };
-        let Some(read) = self.samples(blob) else { return false };
+        let blob = doc.image_blob(im)?;
+        let read = self.samples(blob)?;
         let placed = self.image_placed(im);
         let written = self.colorized(n, blob, &read, placed).unwrap_or(read);
         let samples = &written.0;
         if !placed && samples.alpha.is_some() && (samples.kind == 4 || matches!(samples.form, Form::Ink(_))) {
-            return false;
+            return None;
         }
-        let bytes = if placed { preview_bytes(samples) } else { samples.raster_bytes(samples.width, samples.height) };
-        self.payload_bytes.saturating_add(bytes.saturating_mul(2)) <= max_image_data()
+        Some(if placed { preview_bytes(samples) } else { samples.raster_bytes(samples.width, samples.height) })
     }
 
     /// Image object `im` of node `n`, of transparency `xy`: embedded, a raster ([`Self::raster`]); linked, a
