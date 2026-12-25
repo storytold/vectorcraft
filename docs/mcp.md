@@ -18742,18 +18742,22 @@ another format's signature, such as a PDF header, that format's reader reads the
   [pen modes](https://dev.os9.ca/techpubs/mac/QuickDraw/QuickDraw-75.html) and the
   [color modes](https://dev.os9.ca/techpubs/mac/QuickDraw/QuickDraw-199.html). What a mode leaves alone is
   transparent. An inverted shape, or one in an XOR mode, is white in the Difference blending mode; a highlighted one is
-  the highlight color in Multiply; and the add, subtract, maximum and minimum modes use Screen, Multiply, Lighten and
-  Darken. A white copy of a shape in Difference, Lighten or Screen goes under all of the art, as the paper it is drawn
-  on. These blending modes give the picture's colors in an RGB document. A picture opens in one; placed in a CMYK
-  document, they blend the inks, and black ink apart from the others, so the colors there can differ.
+  the highlight color in Multiply; and the add and subtract modes that stop at a limit (`addPin`, `subPin`), the maximum
+  and the minimum use Screen, Multiply, Lighten and Darken. The add and subtract modes that wrap around (`addOver`,
+  `subOver`) are drawn in Normal. A white copy of a shape in Difference, Lighten or Screen goes under all of the art, as
+  the paper it is drawn on. A picture opens in an RGB document, where these blending modes give its colors, except for
+  the drawings that are only approximated (see the warnings below): those can differ in any document. Placed in a CMYK
+  document, the blending modes blend the inks, and black ink apart from the others, so the other colors can differ too.
 
 `file.place` places the picture as one group clipped to its frame. What isn't read or is only close comes back in
-`warnings`, once each: drawings in a transfer mode that blending can only approximate (the adding modes that wrap
-around, a highlight over a background that isn't white, and text whose mode also changes the cells behind the letters,
-among others), QuickTime images in other formats, TIFF images with fax or JPEG compression, and regions or images past
-the reader's limits. The images of one picture hold at most 40,000,000 pixels together. A picture cut short keeps what
-came before it with a warning, and one that draws nothing VectorCraft reads opens empty with a warning. A file that
-holds no picture is refused with "not a PICT file".
+`warnings`. One warning counts the drawings in a transfer mode that blending can only approximate: `addOver` and
+`subOver`, `addPin` and `subPin` in a color with a red, green or blue part that is neither 0 nor full, a highlight while
+the picture's background color isn't white, and text whose mode also changes the cells behind the letters, among others.
+The highlight check reads only that color setting, so a highlight over colored art can differ without a warning. One
+warning counts the images left out, among them QuickTime images in other formats and TIFF images with fax or JPEG
+compression, and doesn't name the format. Regions and images past the reader's limits are reported too. The images of
+one picture hold at most 40,000,000 pixels together. A picture cut short keeps what came before it with a warning, and one that draws nothing
+VectorCraft reads opens empty with a warning. A file that holds no picture is refused with "not a PICT file".
 
 ```json
 {"name":"run_command","arguments":{"command":"file.place","params":{"path":"/tmp/logo.pct","at":[300,200]}}}
