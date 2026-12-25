@@ -4,7 +4,10 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
-use crate::cmd::prefscmds::{PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, PREFS_FORMAT, import_for_build, list_for_build, set_for_build, validate};
+use crate::cmd::prefscmds::{
+    PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, PREFS_FORMAT, ROWLESS_SAMPLES, import_for_build, list_for_build, list_row, set_for_build, spec,
+    unread_warning, validate,
+};
 use crate::*;
 
 #[test]
@@ -676,6 +679,57 @@ fn list_describes_every_pref() {
     let a = l.as_array().unwrap();
     assert_eq!(a.len(), PREF_SPECS.len());
     assert!(a.iter().any(|e| e["key"] == "renderThreads" && e["kind"] == "integer" && e["min"] == -1));
+}
+
+/// `prefs.list` names the control or gesture that stands in for a preference's row in the Preferences window and keeps
+/// the rest of the row; a preference with a row has no `control`.
+#[test]
+fn list_names_the_control_of_a_preference_without_a_row() {
+    let [at, always] = &ROWLESS_SAMPLES;
+    assert_eq!(
+        list_row(at, &json!(true)),
+        json!({
+            "key": "showToolTips", "category": "General", "section": "Options", "label": "Show Tool Tips",
+            "kind": "bool", "value": true, "control": "Layers panel menu",
+        })
+    );
+    let row = list_row(always, &json!(12.0));
+    assert_eq!(row["control"], json!("Shift+Click with the Pen tool"));
+    assert_eq!((&row["kind"], &row["max"], &row["measure"]), (&json!("number"), &json!(1296.0), &json!("general")));
+
+    let list = Session::new().execute("prefs.list", &json!({})).unwrap();
+    let row = list.as_array().unwrap().iter().find(|r| r["key"] == "keyboardIncrement").expect("listed");
+    assert_eq!(row.get("control"), None);
+}
+
+/// Only a preference that nothing reads warns that it has no effect: one with a row or another control does not.
+#[test]
+fn only_a_preference_replaced_by_a_gesture_warns_that_it_has_no_effect() {
+    let [at, always] = &ROWLESS_SAMPLES;
+    assert_eq!(unread_warning(always).unwrap(), "cornerRadius is stored but has no effect: Shift+Click with the Pen tool always works.");
+    assert_eq!(unread_warning(at), None);
+    assert_eq!(unread_warning(spec("cornerRadius").expect("listed")), None);
+}
+
+/// The Scissors tool's Shift+Alt cut replaced `scissorsCutWidthProfile`: `prefs.set` stores the value and warns,
+/// `prefs.import` stores it without a warning, and `prefs.list` names the gesture.
+#[test]
+fn the_replaced_scissors_preference_is_stored_and_warns_only_when_set() {
+    let mut s = Session::new();
+    let key = "scissorsCutWidthProfile";
+    let reply = set_for_build(&mut s, &json!({"values": {(key): true, "showToolTips": false}}), true, false).unwrap();
+    let warning = "scissorsCutWidthProfile is stored but has no effect: Shift+Alt+Click with the Scissors tool always works.";
+    assert_eq!(reply, json!({(key): true, "showToolTips": false, "warnings": [warning]}));
+    assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(true));
+
+    let file = json!({"format": PREFS_FORMAT, "version": 1, "prefs": {(key): false}});
+    let reply = import_for_build(&mut s, &json!({"data": file.to_string()}), true, false).unwrap();
+    assert_eq!(reply, json!({"imported": 1}));
+    assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(false));
+
+    let list = s.execute("prefs.list", &json!({})).unwrap();
+    let row = list.as_array().unwrap().iter().find(|r| r["key"] == key).expect("listed");
+    assert_eq!(row["control"], json!("Shift+Alt+Click with the Scissors tool"));
 }
 
 #[test]
