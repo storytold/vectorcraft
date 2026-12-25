@@ -743,14 +743,86 @@ fn convert_to_cmyk_stores_an_opaque_rgb_image_as_cmyk() {
     assert_eq!(inks_of(&s, id), None, "one undo step restores the RGB image");
 }
 
-/// Convert to CMYK leaves an image with transparent pixels as RGB, keeping its alpha.
+/// The warning about one image that a conversion to CMYK leaves as it is.
+const KEPT_IMAGE: &str = "1 image that can't be stored as CMYK, such as one with transparent pixels, was left unchanged";
+
+/// Convert to CMYK, and Adjust Colors converting to CMYK with no ink moved, leave an image with
+/// transparent pixels as it is and say so, however often they run, and convert the other art.
 #[test]
-fn convert_to_cmyk_keeps_an_image_with_transparency_rgb() {
+fn convert_to_cmyk_leaves_an_image_with_transparency_as_it_is() {
+    let px = [[0, 255, 0, 255], [0, 0, 0, 0], [120, 60, 200, 255], [255, 255, 255, 128]];
+    for (cmd, p) in [
+        ("edit.colors.toCMYK", json!({"stroke": false})),
+        ("edit.colors.adjustBalance", json!({"mode": "cmyk", "c": 0, "convert": true, "stroke": false})),
+    ] {
+        let mut s = session();
+        let id = image_of(&mut s, px);
+        let steps = s.doc().unwrap().history.undo.len();
+        for run in ["first", "second"] {
+            let r = s.execute(cmd, &p).unwrap();
+            assert_eq!(r["changed"], 0, "{cmd}, {run} run");
+            assert_eq!(r["warning"], KEPT_IMAGE, "{cmd}, {run} run");
+            assert_eq!(r["warningDetails"], json!([KEPT_IMAGE]), "{cmd}, {run} run");
+        }
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{cmd}: no undo step");
+        assert_eq!(pixels(&s, id), px, "{cmd}: the same pixels");
+
+        let r = rect(&mut s, json!("#00ff00"));
+        s.execute("select.all", &json!({})).unwrap();
+        assert_eq!(s.execute(cmd, &p).unwrap()["changed"], 1, "{cmd}: the rectangle alone");
+        assert!(matches!(fill_of(&s, r), Color::Cmyk { .. }), "{cmd}");
+        assert_eq!(pixels(&s, id), px, "{cmd}: the same pixels beside it");
+    }
+}
+
+/// An adjustment that moves an ink still changes an image with transparent pixels, which shows the
+/// new inks in RGB and keeps its alpha.
+#[test]
+fn adjust_colors_converting_to_cmyk_recolors_an_image_with_transparency() {
     let mut s = session();
     let id = image_node(&mut s);
-    s.execute("edit.colors.toCMYK", &json!({})).unwrap();
-    assert_eq!(inks_of(&s, id), None);
-    assert_eq!(pixels(&s, id)[3][3], 128, "alpha kept");
+    let r = s.execute("edit.colors.adjustBalance", &json!({"mode": "cmyk", "k": 50, "convert": true})).unwrap();
+    assert_eq!(r["changed"], 1);
+    assert!(r.get("warning").is_none(), "no image was left unchanged: {r}");
+    assert_eq!(inks_of(&s, id), None, "still RGB");
+    let px = pixels(&s, id);
+    assert_eq!(px[0], Color::cmyk(0.0, 1.0, 1.0, 0.5).to_rgba8(1.0), "red with half black");
+    assert_eq!(px[3][3], 128, "alpha kept");
+}
+
+/// Convert to CMYK does not count a locked image it would leave as it is among the objects left out.
+#[test]
+fn convert_to_cmyk_does_not_count_a_locked_image_with_transparency() {
+    let mut s = session();
+    let id = image_node(&mut s);
+    s.execute("layer.setProps", &json!({"ids": [id.0], "locked": true})).unwrap();
+    rect(&mut s, json!("#ff0000"));
+    s.execute("select.all", &json!({})).unwrap();
+    let r = s.execute("edit.colors.toCMYK", &json!({"stroke": false})).unwrap();
+    assert_eq!(r["changed"], 1, "{r}");
+    assert_eq!(r["notChanged"], json!({"locked": 0, "hidden": 0}), "{r}");
+    assert!(r.get("warning").is_none(), "the image isn't one the command recolors: {r}");
+}
+
+/// The warning counts every object whose image is left as it is, also when two share the image, and
+/// follows the one about objects left out. `warningDetails` lists the two on their own.
+#[test]
+fn convert_to_cmyk_warns_of_each_image_it_leaves() {
+    let mut s = session();
+    image_node(&mut s);
+    s.execute("edit.duplicate", &json!({})).unwrap();
+    let hidden = rect(&mut s, json!("#ff0000"));
+    s.execute("layer.setProps", &json!({"ids": [hidden.0], "visible": false})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    let r = s.execute("edit.colors.toCMYK", &json!({})).unwrap();
+    let details = [
+        "Recolor completed; 1 hidden object was left unchanged",
+        "2 images that can't be stored as CMYK, such as ones with transparent pixels, were left unchanged",
+    ];
+    assert_eq!(r["warningDetails"], json!(details), "{r}");
+    assert_eq!(r["warning"], details.join(". "), "{r}");
+    let r = s.execute("edit.colors.toCMYK", &json!({"includeImages": false})).unwrap();
+    assert_eq!(r["warning"], details[0], "images out of scope aren't counted: {r}");
 }
 
 const CMYK_PX: [[u8; 4]; 4] = [[255, 0, 0, 0], [0, 128, 0, 0], [0, 0, 64, 32], [10, 20, 30, 40]];
@@ -1010,6 +1082,27 @@ fn convert_to_cmy_takes_faint_black_out_of_a_deep_image() {
         assert_eq!(vectorcraft_doc::ppi::resolution(&new.bytes), Some((300.0, 150.0)), "{black}, {bits} bits: the resolution");
         if black <= 100 {
             assert_eq!(inks_of(&s, id).unwrap(), [100, 0, 20, 0, 0, 0, 0, 0]);
+        }
+    }
+}
+
+/// Convert to CMY and Convert to CMYK leave a 16-bit image as it is, and count it, when its alpha is
+/// just below the largest and rounds to 255 at 8 bits. An opaque one becomes a CMYK image.
+#[test]
+fn a_faint_16_bit_transparency_keeps_an_image_as_it_is() {
+    let deep = |alpha: u16| {
+        let img = image::ImageBuffer::from_pixel(2, 1, image::Rgba([0, u16::MAX, 0, alpha]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba16(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        vectorcraft_doc::ImageBlob::png(png)
+    };
+    for command in ["edit.colors.toCMY", "edit.colors.toCMYK"] {
+        for (alpha, changed) in [(65_500, 0), (u16::MAX, 1)] {
+            let mut s = session();
+            place_blob(&mut s, deep(alpha));
+            let r = s.execute(command, &json!({})).unwrap();
+            assert_eq!(r["changed"], changed, "{command}, alpha {alpha}: {r}");
+            assert_eq!(r.get("warning").is_some(), changed == 0, "{command}, alpha {alpha}: {r}");
         }
     }
 }

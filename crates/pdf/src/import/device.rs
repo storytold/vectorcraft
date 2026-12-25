@@ -357,8 +357,8 @@ impl<'a> Device<'a> for Builder<'_> {
             // is still text: type with neither fill nor stroke, so it stays searchable.
             GlyphDrawMode::Invisible => {
                 let typed = match glyph {
-                    Glyph::Outline(o) => self.type_glyph(o, transform * glyph_transform, mean_scale(transform), None, None, false),
-                    Glyph::Type3(t3) => self.type_type3_glyph(t3, transform * glyph_transform, mean_scale(transform), None, None, false),
+                    Glyph::Outline(o) => self.type_glyph(o, transform * glyph_transform, transform, None, None, false),
+                    Glyph::Type3(t3) => self.type_type3_glyph(t3, transform * glyph_transform, transform, None, None, false),
                 };
                 if !typed {
                     self.warn(INVISIBLE_TEXT_NOTE);
@@ -373,7 +373,7 @@ impl<'a> Device<'a> for Builder<'_> {
                 self.flush_type3();
                 let scale = mean_scale(transform);
                 let overprint = self.glyph_overprint(stroke.is_some());
-                if self.type_glyph(o, transform * glyph_transform, scale, Some(paint), stroke.as_ref(), overprint) {
+                if self.type_glyph(o, transform * glyph_transform, transform, Some(paint), stroke.as_ref(), overprint) {
                     return;
                 }
                 // A line kept as outlines leaves them open: this glyph joins them.
@@ -401,10 +401,9 @@ impl<'a> Device<'a> for Builder<'_> {
                 if self.nested >= MAX_NESTED {
                     return;
                 }
-                let scale = mean_scale(transform);
                 let overprint = self.glyph_overprint(stroke.is_some());
                 // Draw the glyph's artwork below when empty ActualText suppresses live text.
-                if self.type_type3_glyph(t3, transform * glyph_transform, scale, Some(paint), stroke.as_ref(), overprint) {
+                if self.type_type3_glyph(t3, transform * glyph_transform, transform, Some(paint), stroke.as_ref(), overprint) {
                     return;
                 }
                 self.flush_glyphs();

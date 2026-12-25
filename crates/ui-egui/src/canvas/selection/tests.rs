@@ -2161,7 +2161,7 @@ fn a_press_on_an_anchor_and_tab_reach_what_they_reached_with_the_overlay() {
 
 thread_local! {
     /// How many times the canvas built the selection's marks ([`SelectionMarks::build`]).
-    pub(super) static MARKS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(in crate::canvas) static MARKS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The marks the canvas drew last, for comparing with what the builders give now.

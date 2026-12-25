@@ -677,6 +677,7 @@ proptest! {
             .filter(|v| v.get("method").is_none())
             .map(|v| v["id"].as_u64().unwrap())
             .collect();
+        // test-lint: allow all-unguarded steps of cancels alone ask for no answer, and one answer is in order
         prop_assert!(ids.windows(2).all(|w| w[0] < w[1]), "answered once each, in request order: {:?}", ids);
         for id in &asked {
             if !cancelled.contains(id) {
