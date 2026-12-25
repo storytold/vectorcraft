@@ -115,6 +115,14 @@ impl Writer<'_> {
         self.opts.profile == Profile::Tiny12
     }
 
+    /// The id of a new `<clipPath>`. The SVG Tiny 1.2 profile keeps clipping paths, with a warning.
+    pub(super) fn clip_path_id(&mut self) -> String {
+        if self.tiny() {
+            self.warn("SVG Tiny 1.2 has no clipping paths: viewers limited to it draw clipped art whole");
+        }
+        self.fresh_id("clip-path")
+    }
+
     pub(super) fn num(&self, v: f64) -> String {
         fmt_num(v, self.decimals)
     }
@@ -256,6 +264,7 @@ impl Writer<'_> {
         if !out.is_empty() && n.is_layer() && self.layer_nest > 1 {
             out.push_str(&format!(" {}=\"sublayer\"", crate::import::SUBLAYER));
         }
+        out.push_str(self.mixes(n));
         let classes: Vec<&str> = n
             .extras()
             .attrs
@@ -390,6 +399,12 @@ impl Writer<'_> {
         if props.is_empty() {
             return String::new();
         }
+        // An attribute of ours, which no style sheet takes.
+        if let Some(at) = props.iter().position(|p| p.0 == crate::import::FACE) {
+            let mut rest = props.clone();
+            let (key, face) = rest.remove(at);
+            return format!("{} {key}=\"{}\"", self.attrs(&rest), xml_escape(&face));
+        }
         match self.styling() {
             Styling::PresentationAttributes => {
                 // CSS-only properties go in a style attribute (SVG Tiny has none: left out), with
@@ -411,8 +426,19 @@ impl Writer<'_> {
             Styling::InlineStyle => format!(" style=\"{}\"", xml_escape(&css::declarations(props))),
             Styling::StyleEntities => format!(" style=\"&st{};\"", self.class(css::declarations(props))),
             Styling::InternalCss => {
+                // The fill and stroke are also presentation attributes, which the style rule overrides
+                // (https://www.w3.org/TR/SVG11/styling.html#UsingPresentationAttributes). A reader
+                // that skips `<style>` otherwise takes their initial values: an opaque black fill
+                // under the nonzero rule, also in unfilled shapes and holes, and no stroke (#10564).
+                // So are the opacity, which a fill or stroke drawn as a group (outlines, brush art,
+                // an image) has on that group, and `display`, which hides kept hidden art.
+                let paint: String = props
+                    .iter()
+                    .filter(|(k, _)| k.starts_with("fill") || k.starts_with("stroke") || matches!(*k, "paint-order" | "opacity" | "display"))
+                    .map(|(k, v)| format!(" {k}=\"{}\"", xml_escape(v)))
+                    .collect();
                 let i = self.class(css::declarations(props));
-                format!(" class=\"{}-{i}\"", super::CLASS_PREFIX_SLOT)
+                format!("{paint} class=\"{}-{i}\"", super::CLASS_PREFIX_SLOT)
             }
         }
     }
