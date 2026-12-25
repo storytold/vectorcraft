@@ -119,7 +119,7 @@ winit = { version = "0.30", default-features = false, features = ["wayland-csd-a
 # second X connection, x11rb's pure-Rust `RustConnection`. MIT OR Apache-2.0, already in the build
 # through winit with the `xinput` feature.
 # RandR reads a display's `_ICC_PROFILE` for the canvas (src/display_profile.rs).
-x11rb = { version = "0.13", default-features = false, features = ["randr", "xinput"] }
+x11rb = { version = "0.14", default-features = false, features = ["randr", "xinput"] }
 # `tablet-egui` and `tablet-wayland`: a pen's pressure, tilt, rotation, wheel, eraser end, moves and presses on a
 # native Wayland window, through the compositor's tablet v2 protocol (src/tablet.rs).
 # `window-wayland`: Caps Lock on a native Wayland window (src/caps_lock.rs).
@@ -133,7 +133,7 @@ wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 # The display's color profile over D-Bus (src/display_profile.rs). MIT, already in the build through
 # accesskit. Pinned exactly: review the diff before bumping.
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))'.dependencies]
-zbus = "=5.19.0"
+zbus = "=6.3.0"
 # Closes the app's X11 windows before quitting (src/quit_windows.rs), on the BSDs as on Linux.
 x11rb = { version = "0.13", default-features = false }
 
