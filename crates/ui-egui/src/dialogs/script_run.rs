@@ -1062,21 +1062,50 @@ pub(crate) const PRINT_ENABLE_DELAY_SECS: f64 = 1.0;
 
 /// Opens the question before the jobs a script prepared for a printer are sent, once the run has
 /// ended, no question or popup is open and nothing is being typed: while a text field or text on the
-/// canvas has the keyboard it waits, and a later poll opens it. Text the tool edits as the run left
-/// it is not being typed. A script's palettes stay open beside the question.
+/// canvas has the keyboard it waits, and a later poll opens it, or [`ask_print_over_text`]. A script's
+/// palettes stay open beside the question.
 pub(crate) fn ask_print(app: &mut VectorcraftApp) {
+    // A hidden window draws no pass, and its canvas takes no keys.
+    let hidden = app.ui_ctx.as_ref().is_some_and(|ctx| app.viewport_hidden(ctx));
+    if !app.session.tool_wants_text() || (hidden && app.session.script_left_text()) {
+        open_print_question(app);
+    }
+}
+
+/// [`ask_print`] while the tool edits text as the run left it, which is not being typed. The app calls
+/// this at the end of a pass: the text has taken the pass's keys and clicks by then, in a floating
+/// document window too, and text they changed is being typed. After a pass with keys or clicks the next
+/// one asks, so that a popup a click opened blocks the question.
+pub(crate) fn ask_print_over_text(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    use egui::Event;
+    if !app.session.tool_wants_text() || !app.session.script_left_text() || !app.session.script_prints_waiting() {
+        return;
+    }
+    let used = |e: &Event| {
+        matches!(e, Event::Copy | Event::Cut | Event::Paste(_) | Event::Text(_) | Event::Key { .. } | Event::PointerButton { .. } | Event::Ime(_))
+    };
+    if ctx.input(|i| i.events.iter().any(used)) {
+        ctx.request_repaint();
+        return;
+    }
+    open_print_question(app);
+}
+
+fn open_print_question(app: &mut VectorcraftApp) {
     // Between two queued runs, the jobs the ended run prepared are asked about before the next starts.
     let between_runs = app.session.script_name().is_none();
     let blocked = app.asking_dialog_open() || with_host(app, |host, _| other_than_palettes(host)).unwrap_or(false);
     if (app.session.script_running() && !between_runs) || !app.session.script_prints_waiting() || blocked {
         return;
     }
-    let on_canvas = app.session.tool_wants_text() && !app.session.script_left_text();
-    if on_canvas || app.ui_ctx.as_ref().is_some_and(egui::Context::text_edit_focused) {
+    if app.ui_ctx.as_ref().is_some_and(egui::Context::text_edit_focused) {
         return;
     }
     let dialog = ScriptPrint::new(app.session.script_prints());
-    with_host(app, |host, _| host.open(dialog));
+    with_host(app, |host, ctx| {
+        host.open(dialog);
+        ctx.request_repaint();
+    });
 }
 
 /// One job as the print question lists it.

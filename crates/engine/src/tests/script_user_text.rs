@@ -563,6 +563,57 @@ fn a_document_left_and_shown_again_in_a_run_does_not_have_the_text_again() {
     assert_eq!(in_tool(&s), [json!(id.0), json!(7), json!(4)]);
 }
 
+/// A type tool the script chooses does not have the person's text when the person ended its edit
+/// while the script ran, whichever way they ended it and in either frame of a story. It has text
+/// the script selects, and the person's text when they stayed in it.
+#[test]
+fn a_tool_the_script_chooses_does_not_have_text_the_person_left() {
+    const PICK: &str = "app.selectTool('type');";
+    let finish = |s: &mut Session, source: &str, leave: &str| {
+        s.script_frames = true;
+        assert_eq!(run(s, source).unwrap()["running"], true);
+        match leave {
+            "tool" => {
+                s.select_tool("selection", ViewInfo::default()).unwrap();
+            }
+            "document" => {
+                s.add_document(Document::new(300.0, 300.0), None);
+                assert!(s.close_document(1));
+            }
+            "view" => s.reset_tool(),
+            _ => {}
+        }
+        (0..10_000).find_map(|_| s.script_pump()).expect("the run ends").unwrap();
+        assert_eq!(s.tool_id(), "type", "{leave} {source}");
+    };
+    for leave in ["tool", "document", "view"] {
+        let (mut s, id) = editing(7, 4);
+        finish(&mut s, PICK, leave);
+        assert_eq!(s.tool_options()["editing"], Value::Null, "{leave}");
+        assert_eq!(selected(&s), [id], "{leave}");
+        let (mut s, id) = editing(7, 4);
+        finish(&mut s, &format!("app.activeDocument.textFrames[0].words[0].select(); {PICK}"), leave);
+        assert_eq!(in_tool(&s), [json!(id.0), json!(0), json!(3)], "{leave}");
+        for caret_in in [0, 1] {
+            let (mut s, frames, _) = threaded("ab");
+            select_text(&mut s, "type", frames[caret_in], 0, 0);
+            s.set_tool_option("selectAll", &json!({"story": frames.map(|id| id.0), "editing": frames[caret_in].0}));
+            let source = "var st = app.activeDocument.stories[0]; st.words[0].duplicate(st.textRange, ElementPlacement.PLACEATEND);";
+            finish(&mut s, &format!("{source} {PICK}"), leave);
+            assert_eq!(s.tool_options()["editing"], Value::Null, "{leave} {caret_in}");
+        }
+        // The edit's end discards new type that the script emptied.
+        let (mut s, id, rect) = new_type();
+        s.tool_text("new", ViewInfo::default()).unwrap();
+        finish(&mut s, &format!("app.activeDocument.textFrames[0].contents = ''; {PICK}"), leave);
+        assert!(s.active().unwrap().doc.node(id).is_none(), "{leave}");
+        assert_eq!(selected(&s), [rect], "{leave}");
+    }
+    let (mut s, id) = editing(7, 4);
+    finish(&mut s, PICK, "");
+    assert_eq!(in_tool(&s), [json!(id.0), json!(7), json!(4)]);
+}
+
 /// A type tool and the Eyedropper hand selected characters to each other while a script runs, as
 /// they do without one, so the edit goes on in the tool chosen last, whether the run ends or
 /// fails. An insertion point is not handed over, and no other tool hands characters on.

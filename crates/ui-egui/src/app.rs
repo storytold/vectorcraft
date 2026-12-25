@@ -1030,6 +1030,7 @@ impl VectorcraftApp {
         // The commands this pass's keys fired run after the window's own keys, as they did in the next frame,
         // and the pass egui runs again shows what they did. A Copy among them publishes its text now.
         self.run_key_fired_in_pass(&ctx);
+        dialogs::script_run::ask_print_over_text(self, &ctx);
         self.flush_clipboard_out();
         self.note_presented(&ctx, pass);
         self.note_paste_origin(&ctx);
