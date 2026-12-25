@@ -1278,6 +1278,9 @@ impl Writer<'_> {
     /// for the whole group. Its opacity mask is such a part, because the pieces alone may leave room
     /// for it. Groups in one another's masks aren't each tried again.
     fn with_applied_style(&mut self, n: &Node, applied: &Node, name: &str) -> bool {
+        // The definitions that the group's masks ask for stay when it is taken out again, so they are
+        // written before the marks: the stories of type in those masks go with the group.
+        self.define_asked_symbols(n);
         let charges = self.charges();
         if self.styled_object(n, applied, name, None, None) {
             return true;
@@ -1393,18 +1396,23 @@ impl Writer<'_> {
                 #[cfg(test)]
                 GROUP_STYLES_TRIED.set(GROUP_STYLES_TRIED.get() + 1);
             }
-            if let NodeKind::SymbolInstance { symbol, xf } = &orig.kind
-                && !self.styled_instance(orig, symbol, *xf)
-            {
-                return false;
-            }
-            let Some(name) = self.object_style(n, orig) else {
-                // The entries that [`Self::styled_instance`] prepared.
-                if matches!(orig.kind, NodeKind::SymbolInstance { .. }) {
-                    self.instance_entries = None;
+            if let NodeKind::SymbolInstance { symbol, xf } = &orig.kind {
+                let charges = self.charges();
+                if !self.styled_instance(orig, symbol, *xf) {
+                    return false;
                 }
-                return false;
-            };
+                let name = self.object_style(n, orig);
+                let left_out = self.left_out;
+                if name.is_some_and(|name| self.styled_object(n, orig, &name, None, None)) {
+                    return true;
+                }
+                // The entries that [`Self::styled_instance`] prepared and, in a copy of art, the texts it
+                // charged, which the instance written without a style charges itself.
+                self.instance_entries = None;
+                self.give_back(charges, "");
+                return self.left_out != left_out;
+            }
+            let Some(name) = self.object_style(n, orig) else { return false };
             let left_out = self.left_out;
             // Without room even for the start of it, the object is left out.
             return self.styled_object(n, orig, &name, None, None) || self.left_out != left_out;
@@ -1415,7 +1423,7 @@ impl Writer<'_> {
         if on_layers && type_style_reads(orig) {
             #[cfg(test)]
             TYPE_STYLES_TRIED.set(TYPE_STYLES_TRIED.get() + 1);
-            let before = self.texts.written();
+            let (before, definitions) = (self.texts.written(), self.typed_definitions);
             let typed = self.styled_type(orig.id, t);
             name = typed.as_ref().and_then(|_| self.object_style(n, orig));
             let written = match (&name, &typed) {
@@ -1423,7 +1431,7 @@ impl Writer<'_> {
                 _ => false,
             };
             if !written {
-                self.texts.take_back(before);
+                self.texts_back(before, definitions);
             }
         }
         if name.is_none() && !holds_type(n) {
@@ -1542,19 +1550,13 @@ impl Writer<'_> {
         // A group, an instance and live art draw their art twice, and are taken out again when it doesn't
         // all fit.
         let twice = live.is_some() || matches!(orig.kind, NodeKind::Group { .. } | NodeKind::SymbolInstance { .. });
-        // The symbols of what holds type are defined before it starts: its stories, written after them,
-        // can then be taken back ([`Self::undo_style`]). A definition that doesn't fit is tried again when
-        // the object is written.
-        let typed_art = twice && holds_type(orig);
-        if typed_art {
-            let charges = self.charges();
-            vectorcraft_doc::swatches::walk_with_masks(orig, &mut |m| {
-                if let NodeKind::SymbolInstance { symbol, .. } = &m.kind {
-                    self.define_symbol(symbol);
-                }
-            });
-            self.forget_left_out(charges);
+        // Definitions stay when it is taken out again. They are written before the marks when any type
+        // is about, so that the stories of type in its art and masks go with it ([`Self::texts_back`]).
+        let defined = self.defined_symbols.len();
+        if twice {
+            self.define_mask_symbols(orig);
         }
+        let took_room = self.defined_symbols.len() != defined;
         let start = twice.then(|| self.style_start());
         let copied = if let NodeKind::Image(im) = &orig.kind {
             let im = self.doc.shown_image(orig, im);
@@ -1565,9 +1567,9 @@ impl Writer<'_> {
         };
         let charges = self.charges();
         if !self.take_art(1 + own, long_text(name.len())) {
-            // One object, such as a mesh, may still fit without its look, and so may a group whose
-            // symbols took room.
-            if let Some(start) = start.filter(|_| live.is_some() || typed_art) {
+            // One object, such as a mesh, may still fit without its look, and so may a group of type or
+            // an object whose symbols took room.
+            if let Some(start) = start.filter(|_| live.is_some() || took_room || holds_type(orig)) {
                 self.undo_style(orig.id, start, "");
             }
             return false;
@@ -1767,6 +1769,7 @@ impl Writer<'_> {
             body: self.body.len(),
             lists: (self.bound.len(), self.asset_order.len(), self.defined_symbols.len()),
             texts: self.texts.written(),
+            typed: self.typed_definitions,
             state: (self.state, self.gs),
             blends: self.blend_budget,
             on_path: self.on_path_mark(),
@@ -1789,8 +1792,8 @@ impl Writer<'_> {
         self.assets_back(assets);
         // A definition written since may name some of the stories and hold brushed strokes; none holds a
         // blend.
+        self.texts_back(start.texts, start.typed);
         if self.defined_symbols.len() == defined {
-            self.texts.take_back(start.texts);
             self.brush_set.live_written = start.brushed;
         }
         self.blend_budget = start.blends;
@@ -1895,6 +1898,8 @@ struct StyleStart {
     /// How many objects were bound to variables, objects of assets written and symbols defined.
     lists: (usize, usize, usize),
     texts: texts::TextMark,
+    /// How many definitions written held type ([`Writer::typed_definitions`]).
+    typed: usize,
     /// The lock and hidden state, and the transparency, in force.
     state: (Option<(bool, bool)>, Option<Xy>),
     /// What was left of the reader's budget for blends.

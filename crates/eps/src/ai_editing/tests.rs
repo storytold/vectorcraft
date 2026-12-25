@@ -9580,6 +9580,22 @@ fn text_document(text: &str) -> String {
     String::from_utf8_lossy(&text_document_bytes(text)).replace('\0', "")
 }
 
+/// The words of the story that each text object of program `text` names, one of `words`, with whether
+/// the text object is in a symbol's definition. Each story of the text document is named once.
+fn named_stories<'a>(text: &str, words: &[&'a str], what: &str) -> Vec<(&'a str, bool)> {
+    let decoded = text_document(text);
+    let mut stories: Vec<(usize, &str)> = words.iter().flat_map(|w| decoded.match_indices(w).map(|(at, _)| (at, *w))).collect();
+    stories.sort_unstable();
+    let stubs: Vec<(usize, usize)> =
+        text.match_indices(" /StoryIndex ,").map(|(at, _)| (at, text[..at].rsplit(['\n', '_']).next().unwrap().parse().unwrap())).collect();
+    assert_eq!(stubs.len(), text.matches("/AI11Text :").count(), "{what}");
+    let mut named: Vec<usize> = stubs.iter().map(|(_, story)| *story).collect();
+    named.sort_unstable();
+    assert_eq!(named, (0..stories.len()).collect::<Vec<_>>(), "{what}: {decoded}");
+    let in_symbol = |at: usize| text[..at].rfind("%AI14_BeginSymbol\n") > text[..at].rfind("%AI10_EndSymbol\n");
+    stubs.into_iter().map(|(at, story)| (stories[story].1, in_symbol(at))).collect()
+}
+
 /// The text document: its section after the document data, ASCII85 on comment lines none of which
 /// is a `%_` line; a stub for each text object, area type and type on a path with their paths.
 #[test]
@@ -11560,23 +11576,373 @@ fn type_aligned_to_the_start_of_its_direction_keeps_its_side() {
     assert_eq!(sides, [Justify::Right, Justify::Left]);
 }
 
-/// Type in an opacity mask is written as its outlines; the type beside it as text.
+/// Type in an opacity mask is written as type, as the type beside it is, and is the mask's art again.
 #[test]
-fn type_in_opacity_masks_is_written_as_its_outlines() {
+fn type_in_opacity_masks_is_written_as_type() {
     let mut doc = Document::new(200.0, 100.0);
-    let layer = doc.layers[0].id;
-    let label = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 40.0), "Mask", style(18.0, Color::BLACK));
-    let label = text_node(&mut doc, label);
-    let mut square = square(&mut doc, Rect::new(0.0, 0.0, 100.0, 100.0), Color::rgb(1.0, 0.0, 0.0));
-    square.extras_mut().mask = Some(Box::new(OpacityMask::new(label, false)));
-    doc.insert(Some(layer), usize::MAX, square).unwrap();
+    let label = black_type(&mut doc, (12.0, 40.0), "Mask");
+    let masked = masked_square(&mut doc, label);
+    put(&mut doc, masked);
     let plain = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 90.0), "Plain", style(18.0, Color::BLACK));
     let plain = text_node(&mut doc, plain);
-    doc.insert(Some(layer), usize::MAX, plain).unwrap();
+    put(&mut doc, plain);
     let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert_eq!(out.warnings, [writer::TYPE]);
-    let text = program(&doc);
-    assert_eq!(text.matches("/AI11Text :").count(), 1);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert_eq!(program(&doc).matches("/AI11Text :").count(), 2);
+    let back = read_back(&doc);
+    let art = mask_art_in(&back.layers[0]).unwrap();
+    let NodeKind::Text(t) = &art.kind else { panic!("{:?}", art.kind) };
+    assert_eq!(t.plain_text(), "Mask");
+}
+
+/// Black point type `text` at `at`, 18 points: in a mask, it hides what is under it.
+fn black_type(doc: &mut Document, at: (f64, f64), text: &str) -> Node {
+    let t = vectorcraft_doc::TextObject::point(at.into(), text, style(18.0, Color::BLACK));
+    text_node(doc, t)
+}
+
+/// The words of each text object in the opacity masks of `n`, with its box.
+fn type_in_masks(n: &Node) -> Vec<(String, Rect)> {
+    let mut out = vec![];
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+        if let Some(m) = n.extras().mask.as_deref() {
+            m.art.walk(&mut |n| {
+                if let NodeKind::Text(t) = &n.kind {
+                    out.push((t.plain_text(), n.geometric_bounds().unwrap()));
+                }
+            });
+        }
+    });
+    out
+}
+
+/// `got` and `want` hold the same words in the same order, with their boxes in the same places.
+#[track_caller]
+fn same_type(got: &[(String, Rect)], want: &[(String, Rect)], what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}: {got:?}, want {want:?}");
+    for ((words, at), (want_words, want_at)) in got.iter().zip(want) {
+        assert_eq!(words, want_words, "{what}");
+        let apart = [at.x0 - want_at.x0, at.y0 - want_at.y0, at.x1 - want_at.x1, at.y1 - want_at.y1];
+        assert!(apart.iter().all(|d| d.abs() < 0.01), "{what}: {at:?}, want {want_at:?}");
+    }
+}
+
+/// `a` and `b` draw alike.
+#[track_caller]
+fn same_picture(a: &Document, b: &Document, what: &str) {
+    let (a, b) = (vectorcraft_testkit::raster::render_artboard(a), vectorcraft_testkit::raster::render_artboard(b));
+    let st = vectorcraft_testkit::raster::perceptual_diff(&a, &b, 8.0);
+    assert!((st.bad_pixels as f64) < 0.002 * st.pixels as f64, "{what}: {} of {} pixels differ", st.bad_pixels, st.pixels);
+}
+
+/// Point, vertical, area and path type in an opacity mask, alone, in a group and in a mask of the
+/// mask's art, comes back as type in its place, and the object draws as it did.
+#[test]
+fn every_kind_of_type_in_an_opacity_mask_comes_back_in_its_place() {
+    use vectorcraft_doc::{TextKind, TextObject};
+    let point = TextObject::point((12.0, 40.0).into(), "Mask", style(18.0, Color::BLACK));
+    let mut down = TextObject::point((40.0, 14.0).into(), "Dn", style(14.0, Color::BLACK));
+    down.vertical = true;
+    let mut area = TextObject::point((0.0, 0.0).into(), "Two short lines", style(12.0, Color::BLACK));
+    (area.kind, area.xf) = (TextKind::Area { frame: shapes::rectangle(Rect::new(12.0, 12.0, 66.0, 48.0)) }, Affine::IDENTITY);
+    let mut on_path = TextObject::point((0.0, 0.0).into(), "Along", style(12.0, Color::BLACK));
+    let line = shapes::line((14.0, 40.0).into(), (66.0, 30.0).into());
+    (on_path.kind, on_path.xf) = (TextKind::OnPath { path: line, start: 0.1, end: None }, Affine::IDENTITY);
+    for (kind, t) in [("point", point), ("vertical", down), ("area", area), ("path", on_path)] {
+        for place in ["alone", "in a group", "in a mask's mask"] {
+            let what = format!("{kind} type {place}");
+            let mut doc = Document::new(200.0, 100.0);
+            let n = text_node(&mut doc, t.clone());
+            let art = match place {
+                "alone" => n,
+                "in a group" => {
+                    let dot = square(&mut doc, Rect::new(60.0, 40.0, 68.0, 48.0), Color::BLACK);
+                    group(&mut doc, vec![dot, n], false)
+                }
+                _ => {
+                    let cover = square(&mut doc, Rect::new(5.0, 5.0, 75.0, 55.0), Color::BLACK);
+                    with_mask(cover, n)
+                }
+            };
+            let masked = masked_square(&mut doc, art);
+            put(&mut doc, masked);
+            let out = export_ai_editing(&doc, &opts()).unwrap();
+            assert!(out.warnings.is_empty(), "{what}: {:?}", out.warnings);
+            let back = read_back(&doc);
+            let want = type_in_masks(&doc.layers[0]);
+            assert_eq!(want.len(), 1, "{what}");
+            same_type(&type_in_masks(&back.layers[0]), &want, &what);
+            same_picture(&back, &doc, &what);
+            if place == "alone" {
+                // The type shows: without the mask that is all of it, the object draws otherwise.
+                let mut bare = back.clone();
+                let id = bare.layers[0].children().unwrap()[0].id;
+                bare.node_mut(id).unwrap().extras_mut().mask = None;
+                assert!(pixels_apart(&back, &bare) > 20, "{what}");
+            }
+        }
+    }
+}
+
+/// Type of a large canvas's opacity masks, linked and unlinked, comes back at its size and place.
+#[test]
+fn type_in_opacity_masks_of_a_large_canvas_keeps_its_place() {
+    for linked in [true, false] {
+        let mut doc = on_large_canvas(Document::new(200.0, 100.0));
+        let label = black_type(&mut doc, (12.0, 40.0), "Mask");
+        let mut masked = masked_square(&mut doc, label);
+        masked.extras_mut().mask.as_mut().unwrap().linked = linked;
+        put(&mut doc, masked);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "linked {linked}: {:?}", out.warnings);
+        same_type(&type_in_masks(&read_back(&doc).layers[0]), &type_in_masks(&doc.layers[0]), &format!("linked {linked}"));
+    }
+}
+
+/// Threaded type in an opacity mask, and type in the masks of a symbol's art, is written as its
+/// outlines with a warning, and the symbol opens live. An envelope whose contents hold type in a mask
+/// is written as its art, with a warning of its own.
+#[test]
+fn type_the_reader_doesnt_make_in_opacity_masks_is_written_as_its_outlines() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let outlined = |doc: &Document, what: &str| -> Document {
+        let out = export_ai_editing(doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{what}: {:?}", out.warnings);
+        assert_eq!(program(doc).matches("/AI11Text :").count(), 0, "{what}");
+        read_back(doc)
+    };
+    let mut threaded = Document::new(200.0, 100.0);
+    let mut first = vectorcraft_doc::TextObject::point((0.0, 0.0).into(), "Flows on", style(12.0, Color::WHITE));
+    first.xf = Affine::IDENTITY;
+    let mut second = first.clone();
+    second.runs = vec![vectorcraft_doc::TextRun::new("", style(12.0, Color::WHITE))];
+    let area = |r| vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(r) };
+    first.kind = area(Rect::new(12.0, 12.0, 60.0, 28.0));
+    second.kind = area(Rect::new(12.0, 30.0, 60.0, 48.0));
+    let (first, second) = (text_node(&mut threaded, first), text_node(&mut threaded, second));
+    threaded.text_threads.push(vec![first.id, second.id]);
+    let art = group(&mut threaded, vec![first, second], false);
+    let masked = masked_square(&mut threaded, art);
+    put(&mut threaded, masked);
+    assert!(mask_art_in(&outlined(&threaded, "a thread").layers[0]).is_some());
+
+    let mut symbol = Document::new(200.0, 100.0);
+    let label = black_type(&mut symbol, (12.0, 40.0), "Mask");
+    let art = masked_square(&mut symbol, label);
+    symbol.symbols.push(Symbol { dynamic: false, name: "Masked".into(), art: Arc::new(art) });
+    let one = instance(&mut symbol, "Masked", Affine::translate((20.0, 20.0)));
+    put(&mut symbol, one);
+    let back = outlined(&symbol, "a symbol");
+    assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
+    assert!(mask_art_in(&back.symbols[0].art).is_some());
+
+    let kind = EnvelopeKind::Mesh { rows: 2, cols: 3, points: envelope_points(2, 3), handles: vec![] };
+    let mut bent = Document::new(200.0, 100.0);
+    let mut envelope = envelope_node(&mut bent, kind, 50.0, false, EnvelopeOptions::NEW);
+    let label = black_type(&mut bent, (45.0, 60.0), "Mask");
+    let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+    let first = Arc::make_mut(&mut content[0]);
+    first.extras_mut().mask = Some(Box::new(OpacityMask::new(label, false)));
+    put(&mut bent, envelope);
+    let out = export_ai_editing(&bent, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::ENVELOPES), "{:?}", out.warnings);
+    assert!(!matches!(read_back(&bent).layers[0].children().unwrap()[0].kind, NodeKind::Envelope { .. }));
+}
+
+/// Area type with a painted frame in an opacity mask is written as its outlines, as the text document
+/// doesn't hold the frame's paint: the mask hides the same part of the object.
+#[test]
+fn type_with_a_painted_frame_in_an_opacity_mask_is_written_as_its_outlines() {
+    let mut doc = Document::new(200.0, 100.0);
+    let mut area = vectorcraft_doc::TextObject::point((0.0, 0.0).into(), "Two short lines", style(12.0, Color::WHITE));
+    (area.kind, area.xf) = (vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(12.0, 12.0, 66.0, 48.0)) }, Affine::IDENTITY);
+    area.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+    let area = text_node(&mut doc, area);
+    let masked = masked_square(&mut doc, area);
+    put(&mut doc, masked);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+    assert_eq!(program(&doc).matches("/AI11Text :").count(), 0);
+    let back = read_back(&doc);
+    assert!(mask_art_in(&back.layers[0]).is_some());
+    same_picture(&back, &doc, "a painted frame");
+}
+
+/// An envelope whose opacity mask holds type opens live, with the type in its mask.
+#[test]
+fn an_envelope_with_type_in_its_opacity_mask_is_read_back_live() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let kind = EnvelopeKind::Mesh { rows: 2, cols: 3, points: envelope_points(2, 3), handles: vec![] };
+    let mut doc = Document::new(200.0, 100.0);
+    let envelope = envelope_node(&mut doc, kind, 50.0, false, EnvelopeOptions::NEW);
+    let label = black_type(&mut doc, (60.0, 55.0), "Mask");
+    let mut envelope = with_mask(envelope, label);
+    // A mask that clips hides the envelope outside its art.
+    envelope.extras_mut().mask.as_mut().unwrap().clip = true;
+    put(&mut doc, envelope);
+    let (back, warnings, notes) = envelope_back(&doc);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(matches!(back.kind, NodeKind::Envelope { .. }), "{back:#?} {notes:?}");
+    same_type(&type_in_masks(&back), &type_in_masks(&doc.layers[0]), "the envelope's mask");
+}
+
+/// The symbol `Box`, of the type "Badge" when `typed` and of a black rectangle otherwise, in `doc`, and
+/// an instance of it.
+fn boxed_instance(doc: &mut Document, typed: bool) -> Node {
+    let art = if typed { black_type(doc, (0.0, 6.0), "Badge") } else { square(doc, Rect::new(0.0, 0.0, 8.0, 6.0), Color::BLACK) };
+    doc.symbols.push(Symbol { dynamic: false, name: "Box".into(), art: Arc::new(art) });
+    instance(doc, "Box", Affine::translate((60.0, 42.0)))
+}
+
+/// A line stroked with the Scatter brush `Scattered` of `doc`, whose art is a square and `placed`.
+fn scattered_line(doc: &mut Document, placed: Node) -> Node {
+    let dot = square(doc, Rect::new(50.0, 42.0, 68.0, 48.0), Color::BLACK);
+    let kind = vectorcraft_brush::BrushKind::Scatter(vectorcraft_brush::Scatter {
+        art: group(doc, vec![dot, placed], false),
+        size: (100.0, 100.0),
+        spacing: (100.0, 100.0),
+        scatter: (0.0, 0.0),
+        rotation: (0.0, 0.0),
+        colorization: vectorcraft_brush::Colorization::None,
+        ..Default::default()
+    });
+    vectorcraft_brush::store(doc, &[vectorcraft_brush::Brush { name: "Scattered".into(), kind }]);
+    let line = shapes::line((10.0, 50.0).into(), (40.0, 50.0).into());
+    let mut line = Node::path(doc.alloc_id(), line, Appearance::basic(Paint::None, solid(Color::BLACK), 1.0));
+    line.appearance.stroke_mut().unwrap().brush = Some("Scattered".into());
+    line
+}
+
+/// A mask that doesn't fit within the object limit takes the story of its type out of the text
+/// document with it: the document holds the story at most once, and only with a stub that names it.
+/// So does a mask that is the first to use a symbol, whose definition stays with the story of its own
+/// type: an instance of it in the mask, in a symbol written as its art there, or in the art of a brush
+/// on a path or on type's frame.
+#[test]
+fn a_mask_left_out_for_the_object_limit_leaves_no_story() {
+    let cases = [
+        ("no symbol", false),
+        ("an instance", false),
+        ("an instance in an isolated one", false),
+        ("an instance in an isolated one", true),
+        ("a tiny instance in an enlarged isolated one", true),
+        ("a stained instance in an isolated one that takes the stain away", true),
+        ("an instance in a brush", false),
+        ("an instance in a brush", true),
+        ("an instance in the brush of a frame", true),
+    ];
+    for (what, typed) in cases {
+        let symbol = what != "no symbol";
+        let mut doc = Document::new(200.0, 100.0);
+        let mut art = vec![black_type(&mut doc, (12.0, 40.0), "Masked words")];
+        if symbol {
+            let placed = boxed_instance(&mut doc, typed);
+            art.push(match what {
+                "an instance in an isolated one" => {
+                    // An instance with isolation of its own is written as its symbol's art.
+                    doc.symbols.push(Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(placed) });
+                    let mut isolated = instance(&mut doc, "Holder", Affine::IDENTITY);
+                    isolated.isolate = true;
+                    isolated
+                }
+                "a tiny instance in an enlarged isolated one" => {
+                    // Too small for an instance by its own matrix, and written about as large as it is
+                    // in the other cases.
+                    let tiny = instance(&mut doc, "Box", Affine::scale(1e-7) * Affine::translate((60.0, 42.0)));
+                    doc.symbols.push(Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(tiny) });
+                    let mut isolated = instance(&mut doc, "Holder", Affine::scale(1e7));
+                    isolated.isolate = true;
+                    isolated
+                }
+                "a stained instance in an isolated one that takes the stain away" => {
+                    let mut stained = placed;
+                    stained.appearance = Appearance::basic(solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+                    doc.symbols.push(Symbol { dynamic: true, name: "Holder".into(), art: Arc::new(stained) });
+                    let mut isolated = instance(&mut doc, "Holder", Affine::IDENTITY);
+                    isolated.isolate = true;
+                    isolated.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { fill: Some(Paint::None), ..Default::default() }];
+                    isolated
+                }
+                "an instance in a brush" => scattered_line(&mut doc, placed),
+                "an instance in the brush of a frame" => {
+                    // Type with a painted frame is written as its outlines and the frame.
+                    let line = scattered_line(&mut doc, placed);
+                    let mut area = vectorcraft_doc::TextObject::point((0.0, 0.0).into(), "Hi", style(8.0, Color::BLACK));
+                    let frame = shapes::rectangle(Rect::new(12.0, 52.0, 42.0, 72.0));
+                    (area.kind, area.xf) = (vectorcraft_doc::TextKind::Area { frame }, Affine::IDENTITY);
+                    area.type_path_paint = Some(Box::new((*line.appearance).clone()));
+                    text_node(&mut doc, area)
+                }
+                _ => placed,
+            });
+        }
+        for i in 0..6 {
+            let x = f64::from(i) * 10.0;
+            art.push(square(&mut doc, Rect::new(x, 42.0, x + 8.0, 48.0), Color::BLACK));
+        }
+        let art = group(&mut doc, art, false);
+        let masked = masked_square(&mut doc, art);
+        put(&mut doc, masked);
+        let all = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(text_document(&String::from_utf8_lossy(&all.program).replace("\r\n", "\n")).contains("Masked words"));
+        let read = crate::import::objects_read(&all.program).unwrap();
+        let (mut limited, mut defined_alone) = (0, 0);
+        for max in 1..read {
+            let out = export_within(&doc, &opts(), max).unwrap();
+            limited += usize::from(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT));
+            let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
+            // Each text object names a story of its own, that of the symbol's type included.
+            let stories = named_stories(&text, &["Masked words", "Badge"], &format!("{what}, typed {typed}, room for {max}"));
+            let masked = stories.iter().filter(|(words, _)| *words == "Masked words").count();
+            defined_alone += usize::from(masked == 0 && text.contains("%AI14_BeginSymbol\n(Box)"));
+            assert!(masked <= 1, "{what}, typed {typed}, room for {max}: {stories:?}");
+            assert!(!stories.contains(&("Masked words", true)), "{what}, typed {typed}, room for {max}: {stories:?}");
+        }
+        assert!(limited > 0, "{what}, typed {typed}");
+        assert_eq!(defined_alone > 0, symbol, "{what}, typed {typed}: a mask left out after its symbol is defined");
+    }
+}
+
+/// An envelope of type that doesn't fit within the object limit takes the story of its type out of the
+/// text document with it, also when it is the first to use a symbol of type, whose definition stays:
+/// one that the brush of a stroke in its contents places, or one in the envelope's own opacity mask.
+#[test]
+fn an_envelope_left_out_for_the_object_limit_leaves_no_story() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    for what in ["a brush", "the envelope's mask"] {
+        let mut doc = Document::new(200.0, 100.0);
+        let kind = EnvelopeKind::Mesh { rows: 2, cols: 3, points: envelope_points(2, 3), handles: vec![] };
+        let mut envelope = envelope_node(&mut doc, kind, 50.0, false, EnvelopeOptions::NEW);
+        let words = black_type(&mut doc, (60.0, 62.0), "Bent words");
+        let placed = boxed_instance(&mut doc, true);
+        let line = if what == "a brush" {
+            Some(scattered_line(&mut doc, placed))
+        } else {
+            let square = square(&mut doc, Rect::new(0.0, 0.0, 200.0, 100.0), Color::rgb(1.0, 1.0, 1.0));
+            let art = group(&mut doc, vec![square, placed], false);
+            envelope.extras_mut().mask = Some(Box::new(OpacityMask::new(art, false)));
+            None
+        };
+        let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+        content.push(Arc::new(words));
+        content.extend(line.map(Arc::new));
+        put(&mut doc, envelope);
+        let all = export_ai_editing(&doc, &opts()).unwrap();
+        let text = String::from_utf8_lossy(&all.program).replace("\r\n", "\n");
+        assert!(text.contains("AIDeformOptionsKey") && text_document(&text).contains("Bent words"), "{what}: {:?}", all.warnings);
+        let read = crate::import::objects_read(&all.program).unwrap();
+        let mut defined_alone = 0;
+        for max in 1..read {
+            let out = export_within(&doc, &opts(), max).unwrap();
+            let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
+            let stories = named_stories(&text, &["Bent words", "Badge"], &format!("{what}, room for {max}"));
+            let bent = stories.iter().filter(|(words, _)| *words == "Bent words").count();
+            defined_alone += usize::from(!text.contains("AIDeformOptionsKey") && text.contains("%AI14_BeginSymbol\n(Box)"));
+            assert_eq!(bent, usize::from(text.contains("AIDeformOptionsKey")), "{what}, room for {max}: {stories:?}");
+            assert!(!stories.contains(&("Bent words", true)), "{what}, room for {max}: {stories:?}");
+        }
+        assert!(defined_alone > 0, "{what}: an envelope left out after the symbol is defined");
+    }
 }
 
 /// Gives each text object on `doc`'s layers an opacity mask of a white rectangle: each its own
@@ -16132,6 +16498,42 @@ fn an_applied_pathfinder_group_that_does_not_fit_twice_keeps_its_pieces() {
                 assert_eq!(group, None, "{what}");
             }
         }
+    }
+}
+
+/// A Pathfinder group with a shadow that doesn't fit within the object limit with its style takes the
+/// story of the type in its hidden member's opacity mask out of the text document, also when that mask
+/// is the first to use a symbol, whose definition stays: the pieces alone add the story again.
+#[test]
+fn an_applied_pathfinder_group_written_again_as_its_pieces_adds_a_masks_story_once() {
+    for symbol in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let label = ann(&mut doc);
+        let mut n = with_member(&mut doc, label, vec![fx("pathfinder.trim", serde_json::json!({})), drop_shadow()]);
+        let mut art = vec![black_type(&mut doc, (12.0, 40.0), "Masked words")];
+        if symbol {
+            art.push(boxed_instance(&mut doc, false));
+        }
+        let art = group(&mut doc, art, false);
+        let mut hidden = masked_square(&mut doc, art);
+        hidden.visible = false;
+        n.children_mut().unwrap().push(Arc::new(hidden));
+        // The group's own mask is written after its members.
+        let squares = (0..4).map(|i| square(&mut doc, Rect::new(f64::from(i) * 10.0, 10.0, f64::from(i) * 10.0 + 8.0, 60.0), Color::WHITE)).collect();
+        let squares = group(&mut doc, squares, false);
+        put(&mut doc, with_mask(n, squares));
+        let all = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(String::from_utf8_lossy(&all.program).contains("1 (Anon 1) XW"), "symbol {symbol}: the group with its style");
+        let read = crate::import::objects_read(&all.program).unwrap();
+        let mut again = 0;
+        for max in 1..read {
+            let out = export_within(&doc, &opts(), max).unwrap();
+            let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
+            // Each story is named by one text object.
+            let stories = named_stories(&text, &["Masked words"], &format!("symbol {symbol}, room for {max}"));
+            again += usize::from(!stories.is_empty() && !text.contains("1 (Anon 1) XW"));
+        }
+        assert!(again > 0, "symbol {symbol}: the pieces alone with the type in the mask");
     }
 }
 

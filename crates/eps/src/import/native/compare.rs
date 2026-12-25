@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use vectorcraft_doc::{ColorMode, Symbol};
 
@@ -26,6 +26,21 @@ pub(super) fn on_page(n: &Node, non_printing: bool) -> bool {
 /// group that only has its Print option off.
 pub(super) fn non_printing_in(n: &Node, non_printing: bool) -> bool {
     non_printing || !n.is_layer()
+}
+
+/// The layers of `doc` that its page doesn't draw ([`on_page`]), with all that is in them.
+pub(super) fn off_page(doc: &Document, non_printing: bool) -> HashSet<NodeId> {
+    fn walk(n: &Node, non_printing: bool, within: bool, out: &mut HashSet<NodeId>) {
+        let within = within || !on_page(n, non_printing);
+        if within {
+            out.insert(n.id);
+        }
+        let non_printing = non_printing_in(n, non_printing);
+        n.children().into_iter().flatten().for_each(|c| walk(c, non_printing, within, out));
+    }
+    let mut out = HashSet::new();
+    doc.layers.iter().for_each(|l| walk(l, non_printing, false, &mut out));
+    out
 }
 
 /// `doc` with the layers its page doesn't draw ([`on_page`]) hidden, when it has any: the template

@@ -1656,3 +1656,48 @@ fn pieces_of_a_brush_of_type_without_room_are_not_made() {
     let (cut, left_out) = made(1);
     assert!((1..=2).contains(&cut) && left_out, "{cut} pieces, left out: {left_out}");
 }
+
+/// An instance with a live effect that is written without its style, because no style holds the effect
+/// or its opacity mask doesn't fit within the object limit, leaves the copy after it as much room as an
+/// instance of a symbol with a short name does.
+#[test]
+fn an_instance_written_without_its_style_leaves_the_room_of_its_symbols_name() {
+    // GUARDS: the length of the symbol's name stayed charged once the style was not written.
+    const LONG: usize = 50;
+    let make = |name: &str, effect: vectorcraft_doc::Effect| {
+        let mut doc = Document::new(400.0, 100.0);
+        let square = polygon(&mut doc, 4);
+        let art = group(&mut doc, vec![square], false);
+        add_symbol(&mut doc, name, art);
+        let leaf = polygon(&mut doc, 100);
+        add_symbol(&mut doc, "Leaf", leaf);
+        let mut n = with_effects(instance(&mut doc, name, Affine::translate((50.0, 0.0))), &[effect]);
+        let mask = (0..4).map(|_| polygon(&mut doc, 4)).collect();
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(group(&mut doc, mask, false), false)));
+        put(&mut doc, n);
+        let after = isolated(&mut doc, "Leaf", 0.0);
+        put(&mut doc, after);
+        doc
+    };
+    let long = "L".repeat(writer::SHORT_TEXT + LONG);
+    for (effect, objects) in
+        [(fx("warp.arc", serde_json::json!({"bend": 30.0})), false), (fx("stylize.roundCorners", serde_json::json!({"radius": 3.0})), true)]
+    {
+        let docs = ["Short", &long].map(|name| make(name, effect.clone()));
+        let all = crate::import::objects_read(&export_ai_editing(&docs[0], &opts()).unwrap().program).unwrap();
+        // Whether the instance has a style, and whether the copy after it is written whole.
+        let written = |doc: &Document, max: usize, limit: usize| {
+            let out = with_copied_anchors(limit, || export_within(doc, &opts(), max).unwrap());
+            let styled = String::from_utf8_lossy(&out.program).contains("(Anon 1) XW");
+            (styled, anchors_written(&out).0.contains(&100))
+        };
+        let mut seen = 0;
+        for max in if objects { 1..all } else { all..all + 1 } {
+            let Some(least) = (100..100 + LONG).find(|&limit| written(&docs[0], max, limit) == (false, true)) else { continue };
+            // The symbol's name has room before the copy.
+            assert_eq!(written(&docs[1], max, least), (false, true), "{}, room for {max} objects and {least} anchors", effect.id);
+            seen += 1;
+        }
+        assert!(seen > 0, "{}: the copy fits where the instance has no style", effect.id);
+    }
+}
