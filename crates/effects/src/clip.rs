@@ -329,36 +329,47 @@ fn clear_paint_beside_glyphs(n: &mut Node) {
 }
 
 /// Is `n` a live object that holds a compound shape, or a group or layer with a Pathfinder effect
-/// other than Trap, whose operation the region it clips to takes ([`operated_live_art`])? A placed
-/// document clips by its frame, so an operation in its art does not count.
+/// other than Trap, whose operation the region it clips to takes ([`operated_live_art`]), or a
+/// Repeater whose boundary's effects distort its copies as one group? A placed document clips by its
+/// frame, so an operation in its art does not count.
 fn holds_operation(n: &Node) -> bool {
     fn holds(n: &Node) -> bool {
         n.children().is_some_and(|ch| ch.iter().any(|c| crate::group::cuts_members(c) || holds(c)))
     }
-    vectorcraft_doc::live::is_live(n) && !matches!(n.kind, NodeKind::PlacedDocument(_)) && holds(n)
+    match &n.kind {
+        NodeKind::PlacedDocument(_) => false,
+        NodeKind::Repeat(r) if r.distorted() => true,
+        _ => vectorcraft_doc::live::is_live(n) && holds(n),
+    }
 }
 
 /// Live object `n`, a clipping path or part of one, as the group of the art it clips by when it
-/// [holds an operation](holds_operation), with the live objects in that art evaluated too and the
-/// effects of each on its group, but for its visible Pathfinder effects, which do nothing on a live
-/// object ([`vectorcraft_doc::Effect::goes_on_art`]). A placed document in that art is the path of its
-/// frame, with its effects ([`Node::placed_frame`]). The operations and effects in the art are left
-/// for [`clip_effects_applied`], which flattening reaches with the same art. All the objects made
-/// count against one [`vectorcraft_doc::live::MAX_GENERATED`]; a live object past it adds nothing.
+/// [holds an operation or a distortion](holds_operation), with the live objects in that art evaluated
+/// too and the effects of each on its group, but for its visible Pathfinder effects, which do nothing
+/// on a live object ([`vectorcraft_doc::Effect::goes_on_art`]). A placed document in that art is the
+/// path of its frame, with its effects ([`Node::placed_frame`]). The operations and effects in the art
+/// are left for [`clip_effects_applied`], which flattening reaches with the same art. All the objects
+/// made count against one [`vectorcraft_doc::live::MAX_GENERATED`]; a live object past it adds nothing.
 /// `None` for any other object.
 fn operated_live_art(n: &Node) -> Option<Node> {
+    holds_operation(n).then(|| evaluated_clip_art(n, None))
+}
+
+/// Live object `n` as [`operated_live_art`] gives one that holds an operation, whatever it holds. Live
+/// art is charged to `reserve` while it is made.
+fn evaluated_clip_art(n: &Node, reserve: Option<&dyn Fn(usize) -> bool>) -> Node {
     use vectorcraft_doc::intertwine::MarkRaised;
     use vectorcraft_doc::live;
 
     // What a nested clip group clips stays as it is: only an operation around that group takes it, as
     // the art it draws.
-    fn evaluated(n: &Node) -> Node {
+    fn evaluated(n: &Node, hooks: live::Hooks) -> Node {
         // A placed document clips by its frame, whatever its art.
         if let Some(frame) = n.placed_frame() {
             return frame;
         }
         let mut art = if live::is_live(n) {
-            let Some(mut art) = live::expanded_clip_group(n, crate::live::clip_region_hooks(None)) else {
+            let Some(mut art) = live::expanded_clip_group(n, hooks) else {
                 return Node { visible: n.visible, ..Node::group(n.id, vec![]) };
             };
             // A distorted Repeater's group has its boundary's effects, which run before its own.
@@ -374,12 +385,252 @@ fn operated_live_art(n: &Node) -> Option<Node> {
         for (i, c) in art.children_mut().into_iter().flatten().enumerate() {
             let adds = if clips { i == 0 } else { c.visible };
             if adds && live::subtree_has_live(c) {
-                *c = std::sync::Arc::new(evaluated(c));
+                *c = std::sync::Arc::new(evaluated(c, hooks));
             }
         }
         art
     }
-    holds_operation(n).then(|| live::with_generation_budget(live::MAX_GENERATED, || evaluated(n)))
+    let hooks = live::Hooks { reserve, ..crate::live::clip_region_hooks(None) };
+    live::with_generation_budget(live::MAX_GENERATED, || evaluated(n, hooks))
+}
+
+/// Live object `n`, a clipping path or part of one, with visible geometry effects as the group of the
+/// one shape it clips to before them ([`geometric_clip_outline`]), with those effects on the group,
+/// so that they reshape that shape as they reshape the region on the canvas ([`clip_outline`]), and
+/// its strokes and patterns where they ask for it. Outline Stroke and live-effect plug-ins, which
+/// read the strokes of `n`, are applied to the shape with the effects before them. The shape has the
+/// fills and strokes of the topmost painted shape of `n`'s art and is as transparent as that shape is
+/// drawn; the group paints nothing where it clips ([`Node::clip_paint`]). An object that
+/// [holds an operation or a distortion](holds_operation) is the group of its evaluated art, as on the
+/// canvas. A placed document is left to the caller, which gives it as its frame.
+/// The objects made count against [`vectorcraft_doc::live::MAX_GENERATED`] and `reserve`. An object
+/// past the first adds nothing, and once `reserve` refuses, the group is empty. `None` for an object
+/// without visible geometry effects and one that is not live.
+pub(crate) fn live_clip_shape(n: &Node, reserve: Option<&dyn Fn(usize) -> bool>) -> Option<Node> {
+    use vectorcraft_doc::live;
+
+    if !live::is_live(n) || matches!(n.kind, NodeKind::PlacedDocument(_)) || !crate::has_geometry(&n.appearance.effects) {
+        return None;
+    }
+    let empty = || Node { visible: n.visible, ..Node::group(n.id, vec![]) };
+    if holds_operation(n) {
+        let charged = std::cell::Cell::new(0_usize);
+        let counting = |count: usize| {
+            let accepted = reserve.is_none_or(|reserve| reserve(count));
+            charged.set(charged.get().saturating_add(count));
+            accepted
+        };
+        let mut art = evaluated_clip_art(n, if reserve.is_some() { Some(&counting) } else { None });
+        // What live evaluation did not charge while it made the art.
+        if reserve.is_some_and(|reserve| !reserve(art.count_with_masks().saturating_sub(charged.get()))) {
+            return Some(empty());
+        }
+        crate::raster::pin_list(&mut art.appearance.effects);
+        art.appearance.effects.retain(|e| e.visible && crate::is_geometry(&e.id));
+        // Its shapes carry its transparency, as the one shape of any other object does.
+        crate::group::transparency_onto_members(&mut art);
+        return Some(art);
+    }
+    let shape = live::with_generation_budget(live::MAX_GENERATED, || {
+        // The hooks that the region of a clipping path is measured with.
+        let hooks = live::Hooks {
+            outline: Some(&outline_text),
+            clipping: true,
+            visible_appearance_only: true,
+            without_masks: true,
+            reserve,
+            ..Default::default()
+        };
+        // The topmost shape is that of the stacking order, whatever an Intertwine raises.
+        let _marks = vectorcraft_doc::intertwine::MarkRaised::enter();
+        let mut art = clip_group_art(n, hooks)?;
+        evaluate_clip_members(&mut art, hooks);
+        let top = topmost_paint(&art, hooks);
+        if reserve.is_some_and(|reserve| !reserve(0)) {
+            return None;
+        }
+        let (region, region_rule) = geometric_clip_outline(&art)?;
+        let mut shape = Node::path(n.id, PathData::from_bezpath(&region), Appearance::default());
+        if let NodeKind::Path { rule, .. } = &mut shape.kind {
+            *rule = region_rule;
+        }
+        (shape.opacity, shape.blend) = (n.opacity, n.blend);
+        if let Some(top) = top {
+            (shape.opacity, shape.blend) = (top.opacity, top.blend);
+            shape.appearance.items.clone_from(&top.appearance.items);
+        }
+        Some(shape)
+    });
+    let Some(mut shape) = shape else { return Some(empty()) };
+    // As on the canvas, the effects that read strokes read those of `n` and not the ones copied onto the
+    // shape, so they are applied here with the effects before them.
+    let reads_strokes =
+        |e: &vectorcraft_doc::Effect| e.visible && (e.id == "path.outlineStroke" || vectorcraft_plugins::effect::plugin_id(&e.id).is_some());
+    let mut effects = n.appearance.effects.clone();
+    crate::raster::pin_list(&mut effects);
+    if let Some(last) = effects.iter().rposition(reads_strokes) {
+        let after = effects.split_off(last + 1);
+        let reshaped = shape.path_data().map(|path| crate::bake::apply(&effects, path, &crate::GeomContext::of(n)));
+        if let Some((reshaped, carry)) = reshaped.filter(|(path, _)| path.bounds().is_some()) {
+            if effects.iter().any(crate::reshape::reaches_appearance) {
+                effects.retain(|e| !reads_strokes(e));
+                restyle(&mut shape, effects);
+            } else if carry.moves(&shape.appearance) {
+                carry.apply(&mut shape.appearance);
+            }
+            if let NodeKind::Path { path, .. } = &mut shape.kind {
+                *path = reshaped;
+            }
+            effects = after;
+        } else {
+            // With the strokes of `n`, the effects leave nothing of the shape again.
+            shape.appearance.items.clone_from(&n.appearance.items);
+            effects.extend(after);
+        }
+    }
+    effects.retain(|e| e.visible && crate::is_geometry(&e.id));
+    let mut group = Node { visible: n.visible, ..Node::group(n.id, vec![std::sync::Arc::new(shape)]) };
+    group.name.clone_from(&n.name);
+    group.appearance.effects = effects;
+    group.set_clipping_path(n.is_clipping_path());
+    group.take_shape_mode(n);
+    Some(group)
+}
+
+/// Give path `shape` the fills and strokes that the geometry effects among `effects` leave it, with
+/// its geometry as it was. A Transform effect that makes copies leaves those of the original as they
+/// are.
+fn restyle(shape: &mut Node, mut effects: Vec<vectorcraft_doc::Effect>) {
+    let copies = |e: &vectorcraft_doc::Effect| e.params.get("copies").and_then(serde_json::Value::as_f64).is_some_and(|c| c > 0.0);
+    effects.retain(|e| e.visible && crate::is_geometry(&e.id) && !(e.id == "distort.transform" && copies(e)));
+    let mut around = Node::group(shape.id, vec![std::sync::Arc::new(shape.clone())]);
+    around.appearance.effects = effects;
+    let art = crate::group::evaluate_container(None, &around);
+    if let Some(top) = art.and_then(|art| topmost_paint(&art, Default::default())) {
+        shape.appearance.items.clone_from(&top.appearance.items);
+    }
+}
+
+/// The group of the art that live object `n` clips by ([`vectorcraft_doc::live::expanded_clip_group`]).
+/// The type that an envelope maps in a clipping path has no paint in that art, so where type is the
+/// topmost object that paints in the envelope, the topmost path of the art is given its fills and
+/// strokes.
+fn clip_group_art(n: &Node, hooks: vectorcraft_doc::live::Hooks) -> Option<Node> {
+    let mut art = vectorcraft_doc::live::expanded_clip_group(n, hooks)?;
+    if matches!(n.kind, NodeKind::Envelope { .. })
+        && type_on_top(n) == Some(true)
+        && let Some(top) = n.children().into_iter().flatten().rev().find_map(|c| topmost_paint(c, hooks))
+    {
+        paint_topmost(&mut art, &top.appearance.items);
+    }
+    Some(art)
+}
+
+/// Give the topmost visible path or compound path in `art` the fills and strokes `items`. Returns
+/// whether there is one.
+fn paint_topmost(art: &mut Node, items: &[vectorcraft_doc::AppearanceItem]) -> bool {
+    if !art.visible || art.extras().raised_copy {
+        return false;
+    }
+    if matches!(art.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) {
+        art.appearance.items = items.to_vec();
+        return true;
+    }
+    art.children_mut().into_iter().flatten().rev().any(|c| paint_topmost(std::sync::Arc::make_mut(c), items))
+}
+
+/// Replace each live object that `art` clips by, at any depth, by the group of its art, evaluated with
+/// `hooks`. Their effects are left out, as [`geometric_clip_outline`] leaves them out. A placed document
+/// stays, as it clips by its frame. An object past the limits becomes an empty group.
+fn evaluate_clip_members(art: &mut Node, hooks: vectorcraft_doc::live::Hooks) {
+    use vectorcraft_doc::live;
+
+    let members: Vec<usize> = clip_members(art).filter(|(_, c)| live::subtree_has_live(c)).map(|(i, _)| i).collect();
+    let Some(children) = art.children_mut() else { return };
+    for i in members {
+        let Some(c) = children.get_mut(i) else { continue };
+        if matches!(c.kind, NodeKind::PlacedDocument(_)) {
+            continue;
+        }
+        if live::is_live(c) {
+            let made = clip_group_art(c, hooks);
+            let made = made.unwrap_or_else(|| Node { visible: c.visible, ..Node::group(c.id, vec![]) });
+            *c = std::sync::Arc::new(made);
+        }
+        evaluate_clip_members(std::sync::Arc::make_mut(c), hooks);
+    }
+}
+
+/// The topmost visible path or compound path in `art` that paints, with its painting fills and strokes
+/// alone, their gradients where it has them, and the opacity and blend mode of the groups around it
+/// added to its own. Type counts as its outlines, and a live object as the art `hooks` evaluate it to.
+/// `None` when nothing paints or no more art may be made.
+fn topmost_paint(art: &Node, hooks: vectorcraft_doc::live::Hooks) -> Option<Node> {
+    use vectorcraft_doc::live;
+
+    if !art.visible || art.extras().raised_copy {
+        return None;
+    }
+    let mut top = match &art.kind {
+        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
+            if !art.appearance.items.iter().any(crate::paints) {
+                return None;
+            }
+            let mut top = art.clone();
+            top.pin_gradients();
+            top.appearance.items.retain(crate::paints);
+            for i in &mut top.appearance.items {
+                i.effects_mut().clear();
+            }
+            return Some(top);
+        }
+        NodeKind::Text(_) => return topmost_paint(&crate::outline_text(art)?, hooks),
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().rev().find_map(|c| topmost_paint(c, hooks))?,
+        NodeKind::PlacedDocument(_) => return None,
+        _ if live::is_live(art) => return topmost_paint(&clip_group_art(art, hooks)?, hooks),
+        _ => return None,
+    };
+    crate::group::within(&mut top, art);
+    Some(top)
+}
+
+/// Is the topmost visible object that paints in `n`, or in what it is made of, type? `None` when
+/// nothing in it paints.
+fn type_on_top(n: &Node) -> Option<bool> {
+    if !n.visible {
+        return None;
+    }
+    match &n.kind {
+        NodeKind::Text(_) => Some(true),
+        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => n.appearance.items.iter().any(crate::paints).then_some(false),
+        NodeKind::Mesh(_) => Some(false),
+        _ => n.children()?.iter().rev().find_map(|c| type_on_top(c)),
+    }
+}
+
+/// `n`, the clipping path of a clip group, with each live object it clips by at any depth of its
+/// groups and layers given as its shape with its geometry effects ([`live_clip_shape`]). The members of
+/// a compound shape or a Pathfinder operation stay, as the operation takes the art they draw. `None`
+/// when nothing changes.
+pub(crate) fn with_live_clip_shapes(n: &Node) -> Option<Node> {
+    if !n.visible {
+        return None;
+    }
+    if vectorcraft_doc::live::is_live(n) {
+        return live_clip_shape(n, None);
+    }
+    if crate::group::cuts_members(n) || !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+        return None;
+    }
+    let mut out: Option<Node> = None;
+    for (i, c) in clip_members(n) {
+        if let Some(shape) = with_live_clip_shapes(c)
+            && let Some(slot) = out.get_or_insert_with(|| n.clone()).children_mut().and_then(|ch| ch.get_mut(i))
+        {
+            *slot = std::sync::Arc::new(shape);
+        }
+    }
+    out
 }
 
 /// Does `n`, a clipping path or part of one, or anything it clips by have a visible geometry effect

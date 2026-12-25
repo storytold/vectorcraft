@@ -33,6 +33,9 @@ pub type PatternTiles<'a> = &'a dyn Fn(&str, Affine, Rect) -> Option<Vec<Node>>;
 /// The art a live object at a drawing level draws with its own effects (see [`Hooks::live_member`]).
 pub type LiveMemberHook<'a> = &'a dyn Fn(&Node, usize) -> Option<Node>;
 
+/// The shape a live object gives a clipping path, with its effects (see [`Hooks::clip_member`]).
+pub type ClipMemberHook<'a> = &'a dyn Fn(&Node) -> Option<Node>;
+
 /// A value held while the members of an object are evaluated (see [`Hooks::enter_member`]).
 pub type EnterMemberHook<'a> = &'a dyn Fn(&Node) -> Option<Box<dyn std::any::Any>>;
 
@@ -124,6 +127,13 @@ pub struct Hooks<'a> {
     /// also gets the drawing level of the object, as [`Hooks::outline_at_depth`] counts it (0 without
     /// that hook).
     pub live_member: Option<LiveMemberHook<'a>>,
+    /// A live object that is a clipping path inside the art that [`expand_deep_hooks`] evaluates, or
+    /// that a clipping path clips by at any depth of its groups, as the shape it gives the region, with
+    /// any effects left on it for the caller (`None` when none of its effects reshapes it). It is not
+    /// asked for the live objects in a live object that supplies a region, for the members of a
+    /// compound shape or of a group or layer whose Pathfinder effect combines them, nor for what a
+    /// clip group in a clipping path clips.
+    pub clip_member: Option<ClipMemberHook<'a>>,
     /// Asked about each object that is or holds a live object inside the art that
     /// [`expand_deep_hooks`] evaluates, but not about the object that call is given or one that
     /// [`Self::live_member`] gives as art. What it returns is dropped once the object's members
@@ -205,6 +215,13 @@ impl Hooks<'_> {
     /// The hooks for the members of `n`. A hidden contour of a compound path still shapes it.
     fn members_of(self, n: &Node) -> Self {
         if matches!(n.kind, NodeKind::Compound { .. }) { Self { enter_hidden: None, ..self } } else { self }
+    }
+
+    /// The hooks for a member of `n`, which a clip group `clipped` or not, without
+    /// [`Self::clip_member`] where the member does not supply the region of a clipping path itself.
+    fn clip_members_of(self, n: &Node, clipped: bool) -> Self {
+        let apart = self.clipping && (clipped || is_drawn_live(n) || combines_members(n));
+        if apart { Self { clip_member: None, ..self } } else { self }
     }
 
     fn outline_node(self, n: &Node) -> Option<Node> {
@@ -1341,8 +1358,9 @@ pub fn expand_deep(n: &Node, outline: Outliner) -> Node {
 /// [`MAX_GENERATED`] ([`Generating`]): blends of blends kept their inner blends live, and each
 /// copy expanded on its own, so step counts capped one by one multiplied. Past it, live art
 /// expands to nothing. The effects of the live objects are left out, except those inside `n` that
-/// [`Hooks::live_member`] gives as the art they draw with them. The art of a member of a compound
-/// shape keeps the member's shape mode.
+/// [`Hooks::live_member`] gives as the art they draw with them, and those of clipping paths that
+/// [`Hooks::clip_member`] applies or keeps on the shape. The art of a member of a compound shape
+/// keeps the member's shape mode.
 pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
     expand_deep_drawing(n, hooks, false)
 }
@@ -1396,9 +1414,10 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
                 continue;
             }
             if subtree_has_drawn_live(c) {
-                let hooks = hooks.members_of(n).member(index == 0 && clips);
+                let hooks = hooks.members_of(n).clip_members_of(n, index > 0 && clips).member(index == 0 && clips);
                 let _hidden = hooks.enter_if_hidden(c);
-                let mut art = live_member_art(c, hooks).unwrap_or_else(|| {
+                let shape = clip_member_art(c, hooks, keep_mounted).or_else(|| live_member_art(c, hooks));
+                let mut art = shape.unwrap_or_else(|| {
                     let _entered = hooks.enter_member.and_then(|enter| enter(c));
                     expand_deep_drawing(c, hooks, keep_mounted)
                 });
@@ -1446,6 +1465,26 @@ fn live_member_art(n: &Node, hooks: Hooks) -> Option<Node> {
         return Some(Node::new(n.id, NodeKind::Group { children: vec![], clip: false }));
     }
     Some(art)
+}
+
+/// Does an operation combine the members of `n`: is it a compound shape, or a group or layer with a
+/// visible Pathfinder effect other than Trap, which keeps them?
+fn combines_members(n: &Node) -> bool {
+    let combines = |e: &crate::Effect| e.visible && e.id.starts_with("pathfinder.") && e.id != "pathfinder.trap";
+    n.is_compound_shape() || (crate::intertwine::takes_shapes(n) && n.appearance.effects.iter().any(combines))
+}
+
+/// The shape [`Hooks::clip_member`] gives for `n`, a clipping path or part of one, with the live
+/// objects that shape still holds evaluated.
+fn clip_member_art(n: &Node, hooks: Hooks, keep_mounted: bool) -> Option<Node> {
+    if !hooks.clipping || !is_live(n) || hooks.skips(n) {
+        return None;
+    }
+    let shape = (hooks.clip_member?)(n)?;
+    if !subtree_has_drawn_live(&shape) {
+        return Some(shape);
+    }
+    Some(expand_deep_drawing(&shape, Hooks { clip_member: None, ..hooks }, keep_mounted))
 }
 
 /// Hidden contours and clipping paths still supply geometry to their containers.
@@ -1956,6 +1995,39 @@ mod tests {
         assert_eq!(*member(&member(&art, 1), 1), Node::group(NodeId(60), vec![]), "the hook's art stands for the object");
         assert_eq!(*member(&art, 0), expand_deep_hooks(&mesh(3), hooks), "without art from the hook, the object is evaluated");
         assert!(asked.take().is_empty(), "the evaluated object itself is left to the caller");
+    }
+
+    /// The clip member hook gets the live objects that a clipping path clips by itself: not the
+    /// clipped art, the members of a live object, of a compound shape or of a group that a Pathfinder
+    /// effect combines, or what a nested clip group clips. A hidden effect and Trap combine nothing.
+    #[test]
+    fn the_clip_member_hook_gets_the_live_objects_that_supply_the_region() {
+        let mesh = |id| Arc::new(Node { id: NodeId(id), ..mesh_fixture() });
+        let nested = Node::new(NodeId(20), NodeKind::Group { children: vec![mesh(6), mesh(7)], clip: true });
+        let mut shape = Node::group(NodeId(21), vec![mesh(8)]);
+        shape.extras_mut().compound_shape = true;
+        let woven = Node::new(NodeId(9), NodeKind::Intertwine { children: vec![mesh(10)] });
+        let with_effect = |id, member, effect: &str, visible| {
+            let mut group = Node::group(NodeId(id), vec![mesh(member)]);
+            group.appearance.effects = vec![crate::Effect { id: effect.into(), params: serde_json::json!({}), visible }];
+            Arc::new(group)
+        };
+        let combined = with_effect(25, 11, "pathfinder.add", true);
+        let hidden = with_effect(26, 12, "pathfinder.add", false);
+        let trapped = with_effect(27, 13, "pathfinder.trap", true);
+        let clip = Node::group(NodeId(22), vec![mesh(5), Arc::new(nested), Arc::new(shape), Arc::new(woven), combined, hidden, trapped]);
+        let clipped = Node::new(NodeId(23), NodeKind::Group { children: vec![Arc::new(clip), mesh(4)], clip: true });
+        let root = Node::group(NodeId(24), vec![Arc::new(clipped), mesh(3)]);
+        let asked = std::cell::RefCell::new(vec![]);
+        let own = |n: &Node| {
+            asked.borrow_mut().push(n.id);
+            (n.id == NodeId(5)).then(|| Node::group(NodeId(50), vec![]))
+        };
+        let art = expand_deep_hooks(&root, Hooks { clip_member: Some(&own), ..Default::default() });
+        assert_eq!(asked.take(), [5, 6, 9, 12, 13].map(NodeId));
+        let member = |n: &Node, i: usize| Arc::clone(&n.children().unwrap()[i]);
+        assert_eq!(*member(&member(&member(&art, 0), 0), 0), Node::group(NodeId(50), vec![]), "the hook's shape stands for the object");
+        assert!(!subtree_has_live(&art), "the others are evaluated");
     }
 
     /// The art of a live object in a compound shape keeps the object's shape mode, when the live

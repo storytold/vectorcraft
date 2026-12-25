@@ -117,7 +117,7 @@ fn item_transform_options(item: &AppearanceItem) -> bool {
 }
 
 /// Is `e` a visible Transform effect whose Transform Patterns or Scale Strokes & Effects is on?
-fn reaches_appearance(e: &Effect) -> bool {
+pub(crate) fn reaches_appearance(e: &Effect) -> bool {
     e.visible && e.id == "distort.transform" && crate::distort::TransformOptions::of(&e.params).reach_appearance()
 }
 
@@ -659,6 +659,7 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
         let print = transfer.print.map(|(cache, _, outline)| (cache, &charge as ReserveArtwork<'_>, outline));
         row_member_art(node, RowTransfer { print, level: transfer.level + level, ..transfer })
     };
+    let clip_member = |node: &Node| crate::clip::live_clip_shape(node, Some(&charge));
     let outline = |node: &Node, level, clipping| outline(node, transfer.level + level, transfer.slice_levels, clipping);
     // The envelope charges what the split returns, so the split charges only the outlines it checks.
     // It leaves out the contents of a glyph clip that reveals nothing. Other clipping type stays
@@ -694,6 +695,7 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     let art = crate::live::with_distort_hooks(transfer.doc, Some(&charge), |h| {
         let hooks = Hooks {
             live_member: Some(&live_member),
+            clip_member: Some(&clip_member),
             enter_member: Some(&enter_member),
             outline_at_depth: Some(DepthOutliner::new(&outline)),
             separate_clip: Some(&separate_type_clip),
@@ -2723,10 +2725,12 @@ pub(crate) fn has_instance_geometry(n: &Node) -> bool {
 /// A visible live object inside `n` with effects of its own becomes the art it draws with them
 /// ([`live_member_art`]), except in a clipping path and in the contents of an envelope
 /// ([`Hooks::live_member`]), and its raster effects follow the Transform
-/// effects of the groups and live objects around it inside `n` as well ([`later_effects_of`]). An
-/// instance that art still holds ends the art of a symbol that holds itself, so it stays an
-/// instance. The effects of `n` itself are left to the caller. An envelope bends its strokes and
-/// effects as its options ask, except for [`PathShapes`].
+/// effects of the groups and live objects around it inside `n` as well ([`later_effects_of`]). One
+/// that is a clipping path becomes the shape it clips to and keeps its geometry effects, for the
+/// caller to apply as those of a path that clips ([`crate::clip::live_clip_shape`]). An instance that
+/// art still holds ends the art of a symbol that holds itself, so it stays an instance. The effects
+/// of `n` itself are left to the caller. An envelope bends its strokes and effects as its options
+/// ask, except for [`PathShapes`].
 /// `reserve` is charged for live art while it is generated. It is given only with an `outline` that
 /// leaves symbol instances in place, and a placed document is then expanded without `file_art`,
 /// which does not charge what it makes.
@@ -2789,6 +2793,7 @@ fn resolved_with(
         note_instances(&art, &mut finished.borrow_mut());
         Some(art)
     };
+    let clip_member = |m: &Node| crate::clip::live_clip_shape(m, reserve);
     let _shapes = PathShapes::for_members_of(n);
     // An export also bakes the clipping path of a clip group through here. Where something takes
     // the shapes of the paths, strokes and pattern fills already stay paint.
@@ -2801,6 +2806,7 @@ fn resolved_with(
                 symbols: doc,
                 placed_art: if reserve.is_none() { Some(&placed) } else { None },
                 live_member: Some(&live_member),
+                clip_member: Some(&clip_member),
                 enter_member: Some(&enter_member),
                 reserve,
                 ..h
@@ -4527,6 +4533,7 @@ fn outlined_painted_art(doc: Option<&Document>, art: &Node, reserve: Option<Rese
         None => {
             let _later = later_effects_of(art);
             let live_member = |m: &Node, _: usize| live_member(m, Some(&hook_charge));
+            let clip_member = |m: &Node| crate::clip::live_clip_shape(m, Some(&hook_charge));
             // As `evaluated` evaluates it: type outlined and symbol instances left in place.
             let _shapes = PathShapes::for_members_of(art);
             let mut out = crate::live::with_distort_hooks(doc, Some(&hook_charge), |h| {
@@ -4537,6 +4544,7 @@ fn outlined_painted_art(doc: Option<&Document>, art: &Node, reserve: Option<Rese
                     symbols: doc,
                     reserve: Some(&hook_charge),
                     live_member: Some(&live_member),
+                    clip_member: Some(&clip_member),
                     enter_member: Some(&enter_member),
                     ..h
                 };

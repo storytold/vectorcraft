@@ -184,9 +184,10 @@ pub type OutlineHook<'a> = &'a dyn Fn(&Node) -> Option<Node>;
 /// shapes the operation leaves, and type and symbol instances as their art through `hook`. A symbol
 /// instance in a clipping path, which draws nothing and does not clip, adds nothing, and neither do
 /// further instances past [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) objects of symbol
-/// art. A placed document takes part as its art, and in a clipping path as its frame. The swatches
-/// and patterns that live-effect plug-ins painting their pieces name are looked up in `doc`
-/// ([`shape_art`]).
+/// art. A placed document takes part as its art, and in a clipping path as its frame. A live object
+/// with geometry effects that is a clipping path takes part as the one outline the canvas clips to
+/// ([`crate::clip_outline`]). The swatches and patterns that live-effect plug-ins painting their
+/// pieces name are looked up in `doc` ([`shape_art`]).
 pub fn member_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Vec<Node> {
     let mut out = vec![];
     leaves(doc, n, hook, &SymbolNodes::default(), &mut out);
@@ -289,6 +290,8 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
                 let region = |m: &Node| region_art(hook, m);
                 let clipping_path = usize::from(n.clips());
                 for c in children.iter().take(clipping_path) {
+                    let shaped = crate::clip::with_live_clip_shapes(c);
+                    let c: &Node = shaped.as_ref().unwrap_or(c);
                     let framed = c.with_placed_frames(Some(&crate::clip::glyph_runs));
                     let hook = hook.is_some().then_some(&region as OutlineHook);
                     in_region(true, || leaves(doc, framed.as_ref().unwrap_or(c), hook, nodes, out));
@@ -461,7 +464,7 @@ fn stays_with_effects(doc: Option<&Document>, n: &Node, masked: &mut HashMap<Str
 
 /// `l`, a path drawn inside `n`: its opacity multiplied by `n`'s, and `n`'s blend mode when it is
 /// not Normal.
-fn within(l: &mut Node, n: &Node) {
+pub(crate) fn within(l: &mut Node, n: &Node) {
     drawn_in(l, n.opacity, n.blend);
 }
 
