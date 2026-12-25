@@ -64,8 +64,7 @@ fn set(app: &mut VectorcraftApp, row: &OptionRow, params: &Value) -> Result<Valu
     let shown = (row.shown)(&app.session.prefs);
     let on = crate::menus::opt_bool(params, "on")?.unwrap_or(!shown);
     if on != shown {
-        app.run("prefs.set", json!({ "key": row.key, "value": on }))?;
-        crate::prefs_dialog::snapshot(app);
+        crate::prefs_dialog::set_by_command(app, row.key, on)?;
     }
     if on {
         (row.reveal)(app);
