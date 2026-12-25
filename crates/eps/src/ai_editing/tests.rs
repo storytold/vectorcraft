@@ -18051,6 +18051,59 @@ fn a_shadowed_image_at_the_object_limit_loses_its_shadow() {
     }
 }
 
+/// Paths above an image with a shadow are not left out for the two more objects the shadow takes: at
+/// an object limit that has no room for all of them, the image is written without its shadow.
+#[test]
+fn a_shadowed_image_leaves_room_for_the_paths_above_it() {
+    let mut doc = photo_doc(|d| warped_photo(d, vec![drop_shadow()]));
+    for x in [10.0, 40.0] {
+        let n = square(&mut doc, Rect::new(x, 10.0, x + 20.0, 30.0), SKY);
+        put(&mut doc, n);
+    }
+    let all = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    for (fewer, styled) in [(0, true), (1, false), (2, false)] {
+        let out = export_within(&doc, &opts(), all - fewer).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{fewer} fewer: {:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w == writer::EFFECTS), !styled, "{fewer} fewer: {:?}", out.warnings);
+        let (back, _) = crate::ai_alone(&out.program).unwrap();
+        let [photo, a, b] = back.layers[0].children().unwrap().as_slice() else { panic!("{fewer} fewer: {:#?}", lines(&back)) };
+        assert!(matches!(photo.kind, NodeKind::Image(_)), "{fewer} fewer: {photo:?}");
+        assert_eq!(photo.appearance.effects.len(), usize::from(styled), "{fewer} fewer: {photo:?}");
+        assert!(matches!((&a.kind, &b.kind), (NodeKind::Path { .. }, NodeKind::Path { .. })), "{fewer} fewer: {a:?} {b:?}");
+    }
+}
+
+/// An image with a shadow and an opacity mask keeps all of the mask, and loses the shadow, at an
+/// object limit that has room for the image and its mask but not for the shadow too. Nothing is left
+/// out then, so the image below it keeps its own shadow.
+#[test]
+fn a_shadowed_image_without_room_for_its_mask_keeps_the_mask() {
+    let masked = |effects: Vec<vectorcraft_doc::Effect>| {
+        let mut doc = photo_doc(|d| warped_photo(d, vec![drop_shadow()]));
+        let n = warped_photo(&mut doc, effects);
+        let at = |i: i32| 20.0 + 10.0 * f64::from(i);
+        let row = (0..6).map(|i| square(&mut doc, Rect::new(at(i), 20.0, at(i) + 5.0, 40.0), Color::WHITE)).collect();
+        let art = group(&mut doc, row, false);
+        put(&mut doc, with_mask(n, art));
+        doc
+    };
+    let read = |doc: &Document| crate::import::objects_read(&export_ai_editing(doc, &opts()).unwrap().program).unwrap();
+    let doc = masked(vec![drop_shadow()]);
+    let (bare, all) = (read(&masked(vec![])), read(&doc));
+    assert_eq!(all, bare + 2);
+    for max in bare..=all {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::EFFECTS), max < all, "room for {max} of {all}: {:?}", out.warnings);
+        let (back, _) = crate::ai_alone(&out.program).unwrap();
+        let [below, n] = back.layers[0].children().unwrap().as_slice() else { panic!("room for {max} of {all}: {:#?}", lines(&back)) };
+        assert!(matches!(n.kind, NodeKind::Image(_)), "room for {max} of {all}: {n:?}");
+        let effects = (below.appearance.effects.len(), n.appearance.effects.len());
+        assert_eq!(effects, (1, usize::from(max == all)), "room for {max} of {all}: {below:?} {n:?}");
+        let art = mask_art_in(&back.layers[0]).unwrap_or_else(|| panic!("room for {max} of {all}: no mask on {n:?}"));
+        assert_eq!(art.children().map(Vec::len), Some(6), "room for {max} of {all}");
+    }
+}
+
 /// An image whose alpha channel opens as an opacity mask, which would hide the shadow around the
 /// image, is written without its shadow and with the warning: a gray image with clear pixels
 /// colorized with a spot ink, or with levels of gray in a CMYK process color. An RGB image with clear
@@ -18082,11 +18135,12 @@ fn an_image_whose_clear_pixels_open_as_a_mask_loses_its_shadow() {
 }
 
 /// A Gaussian Blur keeps its radius whatever the document's raster effects resolution, on an image,
-/// on type and in the Graphic Styles panel: the data has it in pixels at that resolution.
+/// on type and in the Graphic Styles panel: the data has it in pixels at that resolution. So does the
+/// longest radius, which rounding doesn't make longer, and one at the lowest resolution.
 #[test]
 fn a_blur_keeps_its_radius_at_another_raster_effects_resolution() {
-    let blur = || Appearance { effects: vec![fx("blur.gaussian", serde_json::json!({"radius": 10.0}))], ..Appearance::default() };
-    for ppi in [36.0, 300.0, 72.5] {
+    for (ppi, wanted) in [(36.0, 10.0), (300.0, 10.0), (72.5, 10.0), (1.0, 10.0), (1.0, 1000.0), (96.0, 1000.0)] {
+        let blur = || Appearance { effects: vec![fx("blur.gaussian", serde_json::json!({"radius": wanted}))], ..Appearance::default() };
         let mut doc = photo_doc(|d| warped_photo(d, blur().effects));
         doc.raster_effects_ppi = ppi;
         let mut g = vectorcraft_doc::GraphicStyle::new("Soft", blur());
@@ -18104,7 +18158,7 @@ fn a_blur_keeps_its_radius_at_another_raster_effects_resolution() {
             let [read] = ap.effects.as_slice() else { panic!("{ppi} {what}: {ap:?}") };
             assert_eq!(read.id, "blur.gaussian", "{ppi} {what}");
             let radius = read.params["radius"].as_f64().unwrap();
-            assert!((radius - 10.0).abs() < 6e-3, "{ppi} {what}: {radius}");
+            assert!((radius - wanted).abs() < 1e-6 && radius <= 1000.0, "{ppi} {what}: {radius} for {wanted}");
         }
     }
 }

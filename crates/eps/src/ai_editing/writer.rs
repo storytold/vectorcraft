@@ -925,10 +925,12 @@ impl<'a> Writer<'a> {
     }
 
     /// Whether data that holds an image with effects twice left an image out for the limit on image
-    /// data, or went past it with the first copies of other images: without those effects the limit
-    /// may have room for every image.
+    /// data, or went past it with the first copies of other images, or left art out for the object
+    /// limit with nothing else written in its place ([`Self::replaced`]): without those effects the
+    /// limits may have room for more of the art.
     pub(super) fn image_effects_cut(&self) -> bool {
-        self.image_effects_written && (self.image_left_out || self.payload_bytes > images::max_image_data())
+        let objects = self.left_out_objects() > 0 && self.left_out > self.replaced;
+        self.image_effects_written && (objects || self.image_left_out || self.payload_bytes > images::max_image_data())
     }
 
     /// Whether art was left out for a limit ([`Self::left_out`]) since `c`.

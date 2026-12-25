@@ -560,7 +560,12 @@ struct Entries(String);
 
 impl Entries {
     fn real(&mut self, key: &str, v: f64) {
-        ps::push_num(&mut self.0, v);
+        self.real_places(key, v, ps::PLACES);
+    }
+
+    /// `v` with at most `places` decimals.
+    fn real_places(&mut self, key: &str, v: f64, places: u32) {
+        ps::push_num_places(&mut self.0, v, places);
         let _ = writeln!(self.0, " /Real {} ,", ps::bytes(key.as_bytes()));
     }
 
@@ -571,6 +576,21 @@ impl Entries {
     fn bool(&mut self, key: &str, v: bool) {
         let _ = writeln!(self.0, "{} /Bool {} ,", u8::from(v), ps::bytes(key.as_bytes()));
     }
+}
+
+/// Decimals of a Gaussian Blur's standard deviation ([`blur_deviation`]). At 1 ppi the reader
+/// multiplies it by 144.
+const BLUR_PLACES: u32 = 9;
+
+/// A Gaussian Blur of `radius` points as the data gives it: its standard deviation (half the
+/// radius) in pixels at the raster effects resolution `ppi`, rounded to [`BLUR_PLACES`]. It is
+/// rounded down where the reader would otherwise read the longest radius it takes
+/// ([`vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS`]) as a longer one.
+fn blur_deviation(radius: f64, ppi: f64) -> f64 {
+    let longest = vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS;
+    let scale = 10f64.powi(BLUR_PLACES as i32);
+    let written = (radius / 2.0 * ppi / 72.0 * scale).round() / scale;
+    if radius <= longest && written * (2.0 * 72.0 / ppi) > longest { written - 1.0 / scale } else { written }
 }
 
 /// `p`'s entry `key` as a number.
@@ -828,9 +848,7 @@ impl Writer<'_> {
         let name = if id.starts_with("stylize.") {
             self.stylize_entries(id, &p, &mut d)?
         } else if id == "blur.gaussian" {
-            // The blur's standard deviation (half the radius) in pixels at the raster effects
-            // resolution the data gives.
-            d.real("blur", num(&p, "radius")? / 2.0 * self.styles.parsed.ppi / 72.0);
+            d.real_places("blur", blur_deviation(num(&p, "radius")?, self.styles.parsed.ppi), BLUR_PLACES);
             "Adobe PSL Gaussian Blur" // brand-ok: the filter's name in the files
         } else if id.starts_with("warp.") || id.starts_with("distort.") {
             Self::distort_entries(id, &p, &mut d)?
@@ -1950,6 +1968,21 @@ pub(super) fn near(a: &Value, b: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// At every raster effects resolution, the longest Gaussian Blur radius and a short one are written
+    /// so that the reader's radius is no longer than the longest it takes, and within `1e-6` pt.
+    #[test]
+    fn a_blur_reads_back_at_every_resolution() {
+        for ppi in (1..=2400).map(f64::from) {
+            for radius in [1000.0, 10.0, 0.1] {
+                let mut d = Entries::default();
+                d.real_places("blur", blur_deviation(radius, ppi), BLUR_PLACES);
+                let written: f64 = d.0.split(' ').next().unwrap().parse().unwrap();
+                let read = written * (2.0 * 72.0 / ppi);
+                assert!(read <= 1000.0 && (read - radius).abs() < 1e-6, "{radius} pt at {ppi} ppi: {read}");
+            }
+        }
+    }
 
     /// A style text after its name: a stroke `width` pt wide.
     fn stroke_style(width: usize) -> String {

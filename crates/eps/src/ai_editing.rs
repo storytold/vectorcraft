@@ -511,7 +511,7 @@ fn export_held(
 
 /// Bake and write the editing data, retrying with type outlined if needed, and without the shadows,
 /// glows, feathers and blurs of images (`image_effects`) where an image was left out for the limit on
-/// image data ([`Writer::image_effects_cut`]).
+/// image data or other art for the object limit ([`Writer::image_effects_cut`]).
 fn export_held_inner(
     source: &Document,
     o: &AiEditingOptions,
