@@ -470,7 +470,7 @@ mod tests {
             (0..links).map(|i| builder.one(12 + 3 * i, IDENTITY).expect("within the budgets").iter().map(tiles_deep).sum()).collect();
         assert_eq!(depths[..3], [1, 2, 3]);
         let cap = usize::from(builder.depth_cap);
-        assert!(depths.iter().all(|&d| d < cap), "{depths:?}");
+        assert!(depths.iter().max().is_some_and(|&deepest| deepest < cap), "{depths:?}");
         assert!(builder.notes.contains_key("cyclic or deeply nested objects were left out"), "{:?}", builder.notes);
     }
 
