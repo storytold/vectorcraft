@@ -163,6 +163,23 @@ pub(crate) fn finish_tool_edit(app: &mut VectorcraftApp) {
     crate::canvas::apply_requests(app, r);
 }
 
+/// Waits for the files being written in the background, then [`finish_tool_edit`]: for a caller that
+/// has to answer at once ([`crate::apple_events`]). A queued save that opens a question brings its
+/// document to the front; otherwise the front document stays in front.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn finish_pending(app: &mut VectorcraftApp) {
+    background::wait_all(app);
+    finish_tool_edit(app);
+}
+
+/// [`finish_pending`] before document `uid` closes, which waits only when a file of that document is being
+/// written or queued ([`background::wait_for_files_of`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn finish_pending_of(app: &mut VectorcraftApp, uid: u64) {
+    background::wait_for_files_of(app, uid);
+    finish_tool_edit(app);
+}
+
 /// Whether the files a close follows are still being written: those of its document, of every open
 /// document for Close All, and every one for Quit, which also follows a font being installed or removed. Quit
 /// Without Waiting follows none.
@@ -477,6 +494,23 @@ fn close_by(app: &mut VectorcraftApp, i: usize, by: By) -> Result<Value, String>
     let i = position(app, uid).ok_or("no such document")?;
     let doc = app.session.documents().get(i).ok_or("no such document")?;
     if has_unsaved_changes(app, doc) { ask(app, i, Then::Close, by) } else { close_now(app, i, None, &by) }
+}
+
+/// Closes document `i` without asking and without any unsaved edits it has, as Don't Save does, for a
+/// caller that already has that answer ([`crate::apple_events`]). The front document stays in front, and
+/// a close the person started for other documents goes on. A document with a file that is queued and
+/// cannot be written yet stays open. The closed document is not listed for reopening.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn close_discarding(app: &mut VectorcraftApp, i: usize) -> Result<Value, String> {
+    refuse_while_picking(app)?;
+    let uid = app.session.documents().get(i).ok_or("no such document")?.uid;
+    finish_pending_of(app, uid);
+    if app.background.writes_for(uid) {
+        return Err("Not closed: a file of the document waits to be written.".into());
+    }
+    let i = position(app, uid).ok_or("no such document")?;
+    let front = app.session.active().map(|d| d.uid);
+    close_now(app, i, front, &By::Other)
 }
 
 /// File → Close All (`then` = `closeAll`) or Quit (`quit`): ask about documents with unsaved edits, or
