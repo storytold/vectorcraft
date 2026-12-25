@@ -2743,7 +2743,7 @@ swatch	Chocolate	شوكولاتة
 @msg	CMX text, images, rectangles, ellipses, clipping paths and other objects VectorCraft doesn't read yet were left out	استُبعدت نصوص CMX والصور والمستطيلات والأشكال البيضاوية ومسارات القطع والكائنات الأخرى التي لا يقرؤها VectorCraft بعد
 	CMYK	CMYK
 	CMYK Color	ألوان CMYK
-	CMYK colours print with their own values; off, they go through the colour settings too.	تُطبع ألوان CMYK بقيمها الخاصة؛ وعند إيقاف هذا الخيار، تمر عبر إعدادات الألوان أيضًا.
+	CMYK colors print with their own values; off, they go through the color settings too.	تُطبع ألوان CMYK بقيمها الخاصة؛ وعند إيقاف هذا الخيار، تمر عبر إعدادات الألوان أيضًا.
 	CMYK Equivalents	مكافئات CMYK
 	CMYK Images	صور CMYK
 @msg	CMYK images whose samples couldn't be read in CMYK were imported in RGB	استُوردت بنظام RGB صور CMYK التي تعذرت قراءة عيناتها بنظام CMYK
@@ -2915,7 +2915,7 @@ swatch	Coffee	قهوة
 	Complexity:	التعقيد:
 @msg	composer must be "singleLine", "everyLine", "standardSingleLine" or "standardEveryLine"	يجب أن تكون قيمة composer هي "singleLine" أو "everyLine" أو "standardSingleLine" أو "standardEveryLine"
 	Composite	مركّب
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	تُحوَّل الألوان المركبة إليه؛ وتُفصل الفواصل اللونية به عندما يكون ملف تعريف CMYK.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	تُحوَّل الألوان المركبة إليه؛ وتُفصل الفواصل اللونية به عندما يكون ملف تعريف CMYK.
 	Composite Font	خط مركب
 	Composite Fonts	الخطوط المركبة
 	Composite fonts	الخطوط المركبة
@@ -4511,6 +4511,176 @@ file-filter	Flattener presets	الإعدادات المسبقة للمسطِّح
 	Font Technology	تقنية الخط
 	Font:	الخط:
 	Fonts	الخطوط
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	تطبيق {style}
+	Available to all apps	متاح لكل التطبيقات
+	Cancel the download	إلغاء التنزيل
+	Cancel the download of {style}	إلغاء تنزيل {style}
+	Couldn't save where this family should be available: {error}	تعذّر حفظ مكان إتاحة هذه العائلة: {error}
+	Left in your system's fonts folder because the copies changed: {files}	تُركت في مجلد خطوط نظامك لأن النسخ تغيّرت: {files}
+	Couldn't copy to your system's fonts folder: {error}	تعذّر النسخ إلى مجلد خطوط نظامك: {error}
+	Not copied to your system's fonts folder: {file} is in the way	لم يُنسخ إلى مجلد خطوط نظامك: يوجد فيه ملف باسم {file} بالفعل
+	Not copied to your system's fonts folder: {file} already has the font name {name}	لم يُنسخ إلى مجلد خطوط نظامك: الملف {file} يحمل اسم الخط {name} بالفعل
+	Couldn't download	تعذّر التنزيل
+	Couldn't install	تعذّر التثبيت
+	Couldn't remove	تعذّرت الإزالة
+	Couldn't update system fonts	تعذّر تحديث خطوط النظام
+	Designed by {designer}	تصميم {designer}
+	Downloading	جارٍ التنزيل
+	Install All	تثبيت الكل
+	Install for All Apps	تثبيت لكل التطبيقات
+	More Install All options	المزيد من خيارات «تثبيت الكل»
+	Install for Craft Apps Only	تثبيت لتطبيقات Craft فقط
+	Install {style}	تثبيت {style}
+	Installed on this system	مثبّت على هذا النظام
+	Installing	جارٍ التثبيت
+	Keep in Craft apps only	إبقاؤه في تطبيقات Craft فقط
+	Kept in Craft apps only	محفوظ في تطبيقات Craft فقط
+	Languages · {n}	اللغات · {n}
+	{list} and {n} more	{list} و{n} غيرها
+	License	الترخيص
+	License text	نص الترخيص
+	Loading…	جارٍ التحميل…
+	Make available to all apps	إتاحته لكل التطبيقات
+	No styles	لا توجد أنماط
+	Not curated	غير مراجَع
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	تأتي هذه العائلة من مصدر أضفته ({url}). لا تراجع Craft خطوطه ولا تراخيصها.
+	Select a font to see its styles.	حدد خطًا لعرض أنماطه.
+	Notice	الإشعار القانوني
+	Only in Craft apps: {reason}	في تطبيقات Craft فقط: {reason}
+	Preview downloads this font ({size}) for this session without installing it.	تنزّل المعاينة هذا الخط ({size}) لهذه الجلسة دون تثبيته.
+	{what} {percent}	{what} {percent}
+	{what}…	{what}…
+	Remove All	إزالة الكل
+	Remove {style}	إزالة {style}
+	Removing	جارٍ الإزالة
+	Retry	إعادة المحاولة
+	Show License Text	عرض نص الترخيص
+	Show Notice	عرض الإشعار القانوني
+@plural	{n} style|{n} styles	{n} نمط|{n} نمط|{n} نمط|{n} أنماط|{n} نمطًا|{n} نمط
+	{styles}, {size}	{styles}، {size}
+@plural	{n} style installed|{n} styles installed	{n} نمط مثبّت|{n} نمط مثبّت|{n} نمط مثبّت|{n} أنماط مثبّتة|{n} نمطًا مثبّتًا|{n} نمط مثبّت
+	Some styles haven't been copied to your system's fonts folder yet	لم تُنسخ بعض الأنماط إلى مجلد خطوط نظامك بعد
+	System fonts are removed with your system's own font tools.	تُزال خطوط النظام بأدوات الخطوط في نظامك.
+	Remove it with your system's font tools	يُزال بأدوات الخطوط في نظامك
+	Updating system fonts	جارٍ تحديث خطوط النظام
+	Upstream: {url}	المشروع الأصلي: {url}
+	Couldn't remove copies from your system's fonts folder: {error}	تعذّرت إزالة النسخ من مجلد خطوط نظامك: {error}
+	Preview of {family} unavailable	معاينة {family} غير متاحة
+	Unavailable	غير متاحة
+	Add a source	إضافة مصدر
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	لا تخضع المصادر التي تضيفها للمراجعة: أضف فقط الفهارس التي تثق بها. ومع ذلك يُفحص كل خط وفق فهرسه قبل استخدامه.
+	Added. It downloads once downloads are allowed.	أُضيف المصدر. سيُنزَّل بعد السماح بالتنزيل.
+	Allow downloads to update	اسمح بالتنزيل للتحديث
+	Changed since added	تغيّر منذ إضافته
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	الفهرس الموجود في هذا العنوان ليس هو الذي نُزّل منه أول مرة. تحقق من المصدر قبل التثبيت منه.
+	The source couldn't be added: {error}	تعذّرت إضافة المصدر: {error}
+	The source couldn't be removed: {error}	تعذّرت إزالة المصدر: {error}
+	Downloading the sources…	جارٍ تنزيل المصادر…
+@plural	{n} family|{n} families	{n} عائلة|{n} عائلة|{n} عائلة|{n} عائلات|{n} عائلة|{n} عائلة
+	Index address	عنوان الفهرس
+	Font list from {date}	قائمة الخطوط بتاريخ {date}
+	Remove {source}	إزالة {source}
+	Font sources	مصادر الخطوط
+	Update sources	تحديث المصادر
+	All categories	كل الفئات
+	All sources	كل المصادر
+	Allow Downloads	السماح بالتنزيل
+	Allow font downloads	السماح بتنزيل الخطوط
+	Alphabet	الأبجدية
+	Answer the question about downloads first.	أجب أولًا عن السؤال المتعلق بالتنزيل.
+	Any language	أي لغة
+	Any script	أي نظام كتابة
+	Apply {family}	تطبيق {family}
+	Cancel the download of {family}	إلغاء تنزيل {family}
+	Families	العائلات
+	Clear Filters	مسح المرشحات
+	Clear Search	مسح البحث
+	Keep fonts in Craft apps only	إبقاء الخطوط في تطبيقات Craft فقط
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	عند الإيقاف: ينسخ «تثبيت» الخطوط أيضًا إلى مجلد خطوط نظامك، لكل التطبيقات. تحتفظ الخطوط المثبّتة بالفعل بإعدادها الخاص.
+	From each font's source, only when you install or preview a font.	من مصدر كل خط، فقط عند تثبيت خط أو معاينته.
+	Downloads are off	التنزيل متوقف
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	تظهر عينات الخطوط غير المثبّتة بعد معاينتها. لا يُنزَّل شيء حتى تسمح بذلك.
+	{what}: {error}	{what}: {error}
+	Filters are narrowing the list. Clear them to search every font.	تحدّ المرشحات من القائمة. امسحها للبحث في كل الخطوط.
+@plural	Filters: {n} on|Filters: {n} on	المرشحات المفعّلة: {n}|المرشحات المفعّلة: {n}|المرشحات المفعّلة: {n}|المرشحات المفعّلة: {n}|المرشحات المفعّلة: {n}|المرشحات المفعّلة: {n}
+	Hide installed fonts	إخفاء الخطوط المثبّتة
+	The font indexes can't be read: {error}	تتعذّر قراءة فهارس الخطوط: {error}
+	Install {family}	تثبيت {family}
+	Fonts you install from Browse go here, for every Craft app.	تظهر هنا الخطوط التي تثبّتها من «تصفح»، لكل تطبيقات Craft.
+	Installed from {source}	مثبّت من {source}
+	The {source} family of this name is installed. Install offers to replace it.	عائلة {source} التي تحمل هذا الاسم مثبّتة. يعرض عليك «تثبيت» استبدالها.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	تستخدم كل تطبيقات Craft الخطوط الموجودة في مخزن الخطوط. تُضاف خطوط النظام وتُزال بأدوات الخطوط في نظامك.
+	Nothing is installed until you allow downloads.	لا يُثبَّت شيء حتى تسمح بالتنزيل.
+	Can't open the font list	يتعذّر فتح قائمة الخطوط
+	The list on this computer is damaged. Your installed fonts still work.	القائمة الموجودة على هذا الكمبيوتر تالفة. ما زالت خطوطك المثبّتة تعمل.
+	A newer font list couldn't be used in full, so the list in use stays.	تعذّر استخدام قائمة خطوط أحدث كاملةً، لذا تبقى القائمة الحالية قيد الاستخدام.
+	A newer font list needs an app update.	تتطلب قائمة الخطوط الأحدث تحديث التطبيق.
+	A newer font list failed its check, so it wasn't used.	لم تجتز قائمة خطوط أحدث الفحص، لذا لم تُستخدم.
+	The font list offered is older than the one in use, so it wasn't used.	قائمة الخطوط المعروضة أقدم من القائمة المستخدمة حاليًا، لذا لم تُستخدم.
+	Couldn't check for a newer font list. Showing the built-in list.	تعذّر التحقق من وجود قائمة خطوط أحدث. تُعرض القائمة المضمّنة.
+	Couldn't check for a newer font list. Showing the list from {date}.	تعذّر التحقق من وجود قائمة خطوط أحدث. تُعرض القائمة بتاريخ {date}.
+	Loading fonts…	جارٍ تحميل الخطوط…
+	Looking for installed fonts…	جارٍ البحث عن الخطوط المثبّتة…
+	More options for {family}	المزيد من الخيارات لـ {family}
+	{shown} of {total} families	العائلات: {shown} من {total}
+	No installed fonts match	لا توجد خطوط مثبّتة مطابقة
+	No fonts match	لا توجد خطوط مطابقة
+	No fonts match “{text}”	لا توجد خطوط تطابق «{text}»
+	This family comes from a source you added. Craft doesn't review it.	تأتي هذه العائلة من مصدر أضفته. لا تراجعها Craft.
+	You're offline	أنت غير متصل بالإنترنت
+	Samples load when you reconnect.	تُحمَّل العينات عند عودة الاتصال.
+	Font previews are unavailable	معاينات الخطوط غير متاحة
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	تعذّر الوصول إلى خادم المعاينة {server}: {error}. تحقق من العنوان في الإعدادات ← متقدم.
+	{what} {percent} %	{what} {percent}%
+	{what}, {percent}% of {size}	{what}، {percent}% من {size}
+	Remove…	إزالة…
+	Try {family} again	إعادة محاولة {family}
+	Same name installed	خط بالاسم نفسه مثبّت
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	يحمل خط مثبّت خارج مخزن الخطوط هذا الاسم. أزِله بأدوات الخطوط في نظامك لتثبيت هذا الخط.
+	Sample Text	نص العينة
+@id	fontsBrowse.script	نظام الكتابة
+	Search fonts	البحث في الخطوط
+	Search installed fonts	البحث في الخطوط المثبّتة
+	Selected text	النص المحدد
+	Sentence	جملة
+	Show Details	عرض التفاصيل
+	Show Installed	عرض المثبّتة
+	{source}: {error}	{source}: {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	تعذّر تحميل {n} مصدر خطوط|تعذّر تحميل {n} مصدر خطوط|تعذّر تحميل {n} مصدر خطوط|تعذّر تحميل {n} مصادر خطوط|تعذّر تحميل {n} مصدرًا للخطوط|تعذّر تحميل {n} مصدر خطوط
+	Try Again	إعادة المحاولة
+	Try another name.	جرّب اسمًا آخر.
+	Your text	نصك
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	سيُنزَّل {family} ({size}) من {source}. تسري إجابتك على كل تطبيقات ArtCraft.
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	سيُنزَّل {family} ({size}) من {host}، خادم {source}، وهو مصدر أضفته. تسري إجابتك على كل تطبيقات ArtCraft.
+	Allow font downloads?	هل تريد السماح بتنزيل الخطوط؟
+	Downloads stay allowed until you turn them off.	يبقى التنزيل مسموحًا حتى توقفه.
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	ينزّل Craft Font Manager الخط {family} ({size}) من {source}، ويفحص كل ملف قبل استخدامه.
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	ينزّل Craft Font Manager الخط {family} ({size}) من {host}، خادم {source}، وهو مصدر أضفته، ويفحص كل ملف قبل استخدامه.
+	Download from {source}?	هل تريد التنزيل من {source}؟
+	The Craft apps only setting couldn't be applied: {error}	تعذّر تطبيق إعداد «تطبيقات Craft فقط»: {error}
+	Download canceled.	أُلغي التنزيل.
+	{family} is installed.	تم تثبيت {family}.
+	Font store	مخزن الخطوط
+	Handwriting	خط اليد
+	Monospace	أحادي المسافة
+	There are no font files to remove.	لا توجد ملفات خطوط لإزالتها.
+	Not Now	ليس الآن
+	Only you can make this change, with your own click or key press. An automation client can't.	أنت وحدك من يمكنه إجراء هذا التغيير، بنقرة أو ضغطة مفتاح منك. لا يمكن لبرنامج أتمتة إجراؤه.
+	{family} couldn't be removed: {error}	تعذّرت إزالة {family}: {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	ستتوقف تطبيقات Craft عن استخدام هذا الخط. وستعرض المستندات التي تستخدمه خطًا آخر مكانه.
+	Remove {family}?	هل تريد إزالة {family}؟
+	{family} is already installed from {installed}. Replace it with the {source} version?	الخط {family} مثبّت بالفعل من {installed}. هل تريد استبداله بإصدار {source}؟
+	Replace {family}?	هل تريد استبدال {family}؟
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	يجري تثبيت {family} من {installed}. بعد اكتمال ذلك، يمكنك استبداله بإصدار {source}.
+	A font from {installed} is being removed. Try again when that finishes.	تجري إزالة خط من {installed}. أعد المحاولة بعد اكتمال ذلك.
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	يوجد خط مثبّت خارج مخزن الخطوط يحمل بالفعل اسم {family} أو اسم أحد أنماطه، ولا يمكن لمخزن الخطوط استبداله. لتثبيت إصدار {source}، أزِل ذلك الخط أولًا بأدوات الخطوط في نظامك.
+	{family} can't be installed	لا يمكن تثبيت {family}
+	Sans serif	بلا زوائد
+	Serif	بزوائد
+	The download setting couldn't be saved: {error}	تعذّر حفظ إعداد التنزيل: {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	تعذّر تحديث خطوط {families} في مجلد خطوط نظامك. افتح إحدى العائلات لمعرفة السبب.
+	Your system's fonts folder couldn't be updated: {error}	تعذّر تحديث مجلد خطوط نظامك: {error}
 	Fonts added in the last 30 days	الخطوط المضافة خلال آخر 30 يومًا
 	Fonts in Document	الخطوط في المستند
 	Fonts in Document: {count}	الخطوط في المستند: {count}
@@ -5098,7 +5268,7 @@ effect	Horizontal	أفقي
 	Horizontal:	أفقي:
 	Horizontally	أفقيًا
 @msg	horizontalScale	horizontalScale
-	How colours outside the press's gamut are separated.	كيفية فصل الألوان الواقعة خارج نطاق ألوان المطبعة.
+	How colors outside the press's gamut are separated.	كيفية فصل الألوان الواقعة خارج نطاق ألوان المطبعة.
 	How far an arrow key moves the selection; with Shift, it moves ten times as far.	المسافة التي يحرّك بها مفتاح السهم التحديد؛ ومع Shift يحرّكه عشرة أضعافها.
 	How far right and down Paste moves the copy when it is given no position, as from a script; Paste in the app centers it in the view.	المسافة يمينًا ولأسفل التي يحرّك بها اللصق النسخةَ عندما لا يُعطى موضعًا، كما من برنامج نصي؛ أما اللصق في التطبيق فيضعها في وسط العرض.
 	How light or dark the interface is.	مدى فتح الواجهة أو قتامتها.

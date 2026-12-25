@@ -119,6 +119,41 @@ pub(super) fn outline_spans(
     (out, lobes)
 }
 
+/// The outline of the two segments `segs` of a longer subpath (`closed`: a closed one), with the join
+/// the whole subpath's outline has where they meet, `at` a fraction of the subpath's length `total`
+/// (1 where a closed one closes). It stops square at the far ends of the two and keeps its inner lobes.
+pub(super) fn corner_outline(
+    segs: [PathSeg; 2],
+    (at, total): (f64, f64),
+    closed: bool,
+    width: f64,
+    profile: &WidthProfile,
+    st: &StrokeLayer,
+    tol: f64,
+) -> BezPath {
+    let ctx = Ctx { cap: LineCap::Butt, ..Ctx::new(width, profile, st, tol, false) };
+    let flat = ctx.flatten(&segs, false);
+    let mut out = BezPath::new();
+    let distances = chord_distances(&flat.pts, false);
+    let (Some(corner), Some(whole)) = (flat.seg_of.iter().position(|&seg| seg == 1), distances.last()) else { return out };
+    // Measured along the flattened pieces, so that the corner is exactly `at`, where the profile can step.
+    let before = distances[corner];
+    let span = (at - before / total, at + (whole - before) / total);
+    ctx.subpath(&mut out, &flat, &segs, (false, closed), span, Lobes::Cutoff);
+    out
+}
+
+/// Where each of the segments `segs` of a subpath (`closed`: a closed one) starts in the outline that
+/// [`corner_outline`] is part of: fractions of the length of the flattened subpath, and that length.
+pub(super) fn starts_along(segs: &[PathSeg], closed: bool, width: f64, profile: &WidthProfile, st: &StrokeLayer, tol: f64) -> (Vec<f64>, f64) {
+    let flat = Ctx::new(width, profile, st, tol, false).flatten(segs, closed);
+    let distances = chord_distances(&flat.pts, closed);
+    let total = distances.last().copied().unwrap_or_default().max(1e-12);
+    // The flattened pieces follow the segments' order.
+    let piece = |seg: usize| flat.seg_of.partition_point(|of| *of < seg);
+    ((0..segs.len()).map(|seg| distances.get(piece(seg)).map_or(1.0, |d| d / total)).collect(), total)
+}
+
 /// Left normal in y-down space (left of the direction of travel).
 pub(super) fn left(t: Vec2) -> Vec2 {
     Vec2::new(t.y, -t.x)
@@ -163,7 +198,8 @@ pub(super) fn flatten(segs: &[PathSeg], closed: bool, tol: f64) -> Flat {
 fn flatten_with_turns(segs: &[PathSeg], closed: bool, tol: f64, keep_turns: bool) -> Flat {
     let Some(s0) = segs.first() else { return Flat { pts: vec![], corner: vec![], seg_of: vec![], param: vec![] } };
     let mut flat = Flat { pts: vec![s0.start()], corner: vec![false], seg_of: vec![], param: vec![] };
-    // The last segment that drew something, and the last parameter it reached.
+    // The first and last segments that drew something, and the last parameter reached.
+    let mut first: Option<&PathSeg> = None;
     let mut prev: Option<&PathSeg> = None;
     let mut last_added: Option<(usize, f64)> = None;
     for (si, seg) in segs.iter().enumerate() {
@@ -221,6 +257,7 @@ fn flatten_with_turns(segs: &[PathSeg], closed: bool, tol: f64, keep_turns: bool
             if let Some(p) = prev {
                 flat.corner[at] = kink(p, seg);
             }
+            first = first.or(Some(seg));
             prev = Some(seg);
         }
     }
@@ -229,7 +266,8 @@ fn flatten_with_turns(segs: &[PathSeg], closed: bool, tol: f64, keep_turns: bool
             flat.pts.pop();
             flat.corner.pop();
         }
-        if let (Some(a), Some(b)) = (segs.last(), segs.first()) {
+        // A segment without length, as between two anchors at one point, has no direction.
+        if let (Some(a), Some(b)) = (prev, first) {
             flat.corner[0] = kink(a, b);
         }
         // The closing piece comes from the last source segment even when its endpoint is the
@@ -1003,6 +1041,17 @@ fn crossing(p: Point, a: Point, q: Point, b: Point) -> Option<Point> {
     ((0.0..1.0).contains(&s) && (0.0..1.0).contains(&t)).then(|| p + u * s)
 }
 
+/// Which of the widths at a point of the path [`Ctx::join`] draws a side at.
+#[derive(Clone, Copy, PartialEq)]
+enum Step {
+    /// The only one: the width does not step there.
+    None,
+    /// The one before a step, which the segment that ends there has.
+    Before,
+    /// The one after a step, which the segment that starts there has.
+    After,
+}
+
 /// A vertex of a flattened subpath: where it is, the directions in and out, whether it is a corner
 /// of the path (else a smooth point) and, at a corner, how long the segments either side are along
 /// their inner sides.
@@ -1172,13 +1221,14 @@ impl<'a> Ctx<'a> {
             // Both ends of that straight piece are corners: the run before it must not round
             // into the step.
             let (step_l, step_r) = (wl_a != wl_b, wr_a != wr_b);
-            self.join(lpts, &v, wl_b, 1.0, step_l);
-            self.join(rpts, &v, wr_b, -1.0, step_r);
+            let before = |step: bool| if step { Step::Before } else { Step::None };
+            self.join(lpts, &v, wl_b, 1.0, before(step_l));
+            self.join(rpts, &v, wr_b, -1.0, before(step_r));
             if step_l {
-                self.join(lpts, &v, wl_a, 1.0, true);
+                self.join(lpts, &v, wl_a, 1.0, Step::After);
             }
             if step_r {
-                self.join(rpts, &v, wr_a, -1.0, true);
+                self.join(rpts, &v, wr_a, -1.0, Step::After);
             }
         }
         let mut far = Vec::new();
@@ -1242,7 +1292,8 @@ impl<'a> Ctx<'a> {
     /// Each point says whether the outline is sharp there: a path corner, a miter tip, a width
     /// step or a butt cap end. Only those break the smooth fitting; a rapid width change makes
     /// the offset turn sharply, but it is not a corner and must not be fitted as one.
-    fn join(&self, pts: &mut Vec<(Point, bool)>, v: &Vertex, w: f64, side: f64, step: bool) {
+    fn join(&self, pts: &mut Vec<(Point, bool)>, v: &Vertex, w: f64, side: f64, at_step: Step) {
+        let step = at_step != Step::None;
         let (na, nb) = (left(v.a) * side, left(v.b) * side);
         let mid = na + nb;
         // Cosine of half the turn; the miter point is `w / c` out along `mid`.
@@ -1268,11 +1319,17 @@ impl<'a> Ctx<'a> {
                     (join, Some(m)) if excess <= self.tol || (join == LineJoin::Miter && 1.0 / c <= self.miter_limit) => {
                         // The miter alone stands for the ends of both segments' own offsets, which
                         // lie in line with it, unless one is so short that its offset may turn
-                        // back before it gets there.
-                        if w * (1.0 - c * c).sqrt() / c <= v.la.min(v.lb) {
-                            pts.push((m, true));
-                        } else {
-                            pts.extend([(v.p + na * w, true), (m, true), (v.p + nb * w, true)]);
+                        // back before it gets there. At a step only one of the two segments is
+                        // `w` wide, and the side runs from the one miter straight to the other.
+                        // The end of the other segment's offset at `w` lies off that line, and
+                        // how long the pieces beside the corner are does not add it.
+                        let short = w * (1.0 - c * c).sqrt() / c > v.la.min(v.lb);
+                        if short && at_step != Step::After {
+                            pts.push((v.p + na * w, true));
+                        }
+                        pts.push((m, true));
+                        if short && at_step != Step::Before {
+                            pts.push((v.p + nb * w, true));
                         }
                     }
                     (LineJoin::Miter | LineJoin::Bevel, _) => pts.extend([(v.p + na * w, true), (v.p + nb * w, true)]),
@@ -1933,6 +1990,36 @@ mod tests {
         assert!(step, "{o:?}");
     }
 
+    /// Where the width steps at a mitered corner, the outline runs from the tip of the one miter straight
+    /// to the tip of the other, however finely the profile is sampled beside the corner. The triangle's
+    /// left side is 6 pt wide where the path starts, at (10, 10), and 3.6 pt where it ends there, so the
+    /// tips are at (4, 2.32) and (6.4, 5.39).
+    #[test]
+    fn a_step_at_a_mitered_corner_paints_alike_at_each_tolerance() {
+        let triangle = |second: (f64, f64), third: (f64, f64)| {
+            let mut bp = BezPath::new();
+            bp.move_to((10.0, 10.0));
+            bp.line_to(second);
+            bp.line_to(third);
+            bp.close_path();
+            bp
+        };
+        let forward = WidthProfile { points: vec![(0.0, 2.0, 0.5), (0.6, 0.8, 1.6), (1.0, 1.2, 0.3)] };
+        let backward = WidthProfile { points: vec![(0.0, 0.3, 1.2), (0.4, 1.6, 0.8), (1.0, 0.5, 2.0)] };
+        let mut st = capped(LineCap::Butt);
+        (st.join, st.miter_limit) = (LineJoin::Miter, 10.0);
+        for (way, bp, profile) in
+            [("forward", triangle((90.0, 30.0), (10.0, 50.0)), forward), ("backward", triangle((10.0, 50.0), (90.0, 30.0)), backward)]
+        {
+            for tol in [0.001, OUTLINE_TOL, 0.1, 0.25] {
+                let o = width_outline(&bp, 6.0, &profile, &st, tol);
+                // 1.8 pt past the line between the tips, beside the end that is 3.6 pt wide.
+                assert!(!o.contains(Point::new(4.371, 5.608)), "{way}, tolerance {tol}: painted past the step");
+                assert!(o.contains(Point::new(6.0, 4.0)), "{way}, tolerance {tol}: the miter of the wide end is painted");
+            }
+        }
+    }
+
     #[test]
     fn added_samples_follow_the_curve_not_the_flattened_chord() {
         // A cubic with a tight S: its chords are far from its tangents. A sample inserted inside a
@@ -2021,6 +2108,39 @@ mod tests {
         let p = WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] };
         let a = area(&width_outline(&sq, 10.0, &p, &capped(LineCap::Butt), 0.01));
         assert!((a - (110.0 * 110.0 - 90.0 * 90.0)).abs() < 1e-6, "{a}");
+    }
+
+    /// Two anchors at one point have a segment without length between them. Where a closed path
+    /// starts, only the segments that draw decide whether it has a corner.
+    #[test]
+    fn a_closed_path_has_a_corner_at_its_start_where_the_segments_that_draw_meet_at_one() {
+        // One curve that leaves along +x and comes back along -y, and two that go straight on.
+        for (curves, corner) in [("C80 0 0 80 0 0", true), ("C0 -40 60 -40 60 0 C60 40 0 40 0 0", false)] {
+            for path in [format!("M0 0 {curves} Z"), format!("M0 0 {curves} L0 0 Z"), format!("M0 0 L0 0 {curves} L1e-10 0 Z")] {
+                let bp = BezPath::from_svg(&path).unwrap();
+                let flat = flatten(&segments(bp.elements()), true, OUTLINE_TOL);
+                assert!(flat.pts.len() > 2, "{path}");
+                assert_eq!(flat.corner[0], corner, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_loop_of_one_curve_that_leaves_along_x_has_the_join_at_its_corner() {
+        // The outside of the corner is up and to the left, and its miter ends at (-5, -5).
+        let bp = BezPath::from_svg("M0 0 C80 0 0 80 0 0 L0 0 Z").unwrap();
+        let uniform = WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] };
+        for (join, mitered) in [(LineJoin::Miter, true), (LineJoin::Bevel, false)] {
+            let mut st = capped(LineCap::Butt);
+            st.join = join;
+            let o = width_outline(&bp, 10.0, &uniform, &st, 0.01);
+            assert_eq!(o.contains(Point::new(-4.6, -4.6)), mitered, "{join:?}: {o:?}");
+        }
+        // With a gradient across the stroke, a slice covers the miter.
+        let mut st = capped(LineCap::Butt);
+        st.gradient_mode = crate::StrokeGradientMode::Across;
+        let slices = crate::stroke_geometry::gradient_slices(&bp, craft_geom::FillRule::NonZero, &st, 0.01, 0.5, 0.0);
+        assert!(slices.iter().any(|s| s.shape.contains(Point::new(-4.6, -4.1))), "{slices:?}");
     }
 
     #[test]

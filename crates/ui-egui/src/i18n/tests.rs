@@ -253,6 +253,14 @@ const UI_STRINGS: &[(&str, &[&str])] = &[
             "Load…",
         ],
     ),
+    (
+        "print color management notes",
+        &[
+            "Composite colors are converted to it; separations separate with it when it is a CMYK profile.",
+            "How colors outside the press's gamut are separated.",
+            "CMYK colors print with their own values; off, they go through the color settings too.",
+        ],
+    ),
     ("nature icons library", &["Nature Icons", "Leaf", "Flower", "Tree", "Mountain", "Wave"]),
     ("objects on path", &["Detach", "Detach Object from Path"]),
     (
@@ -277,6 +285,7 @@ const UI_STRINGS: &[(&str, &[&str])] = &[
         ],
     ),
     ("rearrange selected artboards", &["Rearrange…", "Selected Artboards: {n}"]),
+    ("fonts panel", &["Allow font downloads?", "Install {family}", "Make available to all apps"]),
 ];
 
 #[test]
@@ -692,9 +701,11 @@ fn a_language_set_by_another_test_leaves_this_one_in_english() {
     assert_eq!(t("Layers"), "Layers");
 }
 
-/// Every bundled catalog is well-formed, and every command id a row names is a command.
+/// Every bundled catalog is well-formed, and every id a row names is a command, an effect or a word of the Fonts
+/// panel.
 #[test]
 fn bundled_catalogs_are_consistent() {
+    use craft::i18n::WordSet as _;
     let problems = shared().check_all();
     assert!(problems.is_empty(), "{problems:#?}");
     for (code, _, app) in unpacked() {
@@ -706,8 +717,9 @@ fn bundled_catalogs_are_consistent() {
             let known = id == "language.name"
                 || crate::menus::UI_COMMANDS.iter().any(|c| c.0 == id)
                 || vectorcraft_engine::cmd::command_specs().iter().any(|c| c.id == id)
-                || vectorcraft_effects::effect_catalog().iter().any(|e| e.id == id);
-            assert!(known, "{code}: unknown command id {id:?}");
+                || vectorcraft_effects::effect_catalog().iter().any(|e| e.id == id)
+                || craft::font_manager::FontsBrowseWords::word(id).is_some();
+            assert!(known, "{code}: unknown id {id:?}");
         }
     }
 }

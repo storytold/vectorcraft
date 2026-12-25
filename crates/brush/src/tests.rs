@@ -3834,6 +3834,25 @@ fn pieces_stop_at_the_callers_limit() {
     }
 }
 
+/// A piece made of type comes off the caller's limit as one object and each byte of its text: with room
+/// for three pieces of two letters, three are made.
+#[test]
+fn pieces_of_type_come_off_the_callers_limit_by_their_text() {
+    // GUARDS: type took one object off the limit however long its text.
+    let doc = Document::new(1.0, 1.0);
+    let art = type_art(Paint::solid(Color::BLACK), Paint::None);
+    let brush = Brush { name: "b".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) };
+    let path = line(0.0, 0.0, 1000.0, 0.0);
+    let within = |mut left: usize| {
+        let pieces = brush.art_along(&doc, Some(&path), &stroke(1.0), &mut left).unwrap();
+        (pieces.len(), left)
+    };
+    let (all, left) = within(1_000_000);
+    assert!(all > 9, "{all} pieces");
+    assert_eq!(1_000_000 - left, 3 * all);
+    assert_eq!(within(9), (3, 0));
+}
+
 /// Pieces sized by the stroke's width profile come off the caller's limit too, with the outlines
 /// that replace the strokes of their art.
 #[test]

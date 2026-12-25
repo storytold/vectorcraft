@@ -5,8 +5,9 @@
 //!   glyph stroked, one path per glyph, right after the type (or right before it): it is the
 //!   type's stroke again, so the type stays one object;
 //! - type filled and stroked (text rendering modes 2 and 6) at less than full opacity comes as the
-//!   type filled and the same type stroked, each at its own opacity: it is one type object with a
-//!   fill and a stroke that keep those opacities, where that looks the same;
+//!   type filled and the same type stroked. At one opacity for both it is one type object at that
+//!   opacity, its stroke replacing the fill below it. At two opacities it is one type object with a
+//!   fill and a stroke that keep them, and the fill shows through the stroke;
 //! - area type comes as a line of point type per line, each wrapped line ending in a space. Lines
 //!   in a row sharing an edge (left or right) or a center, a font, size and leading (and paragraph
 //!   spacing) are one area type object again, with that alignment or justified, where laying its
@@ -292,11 +293,13 @@ fn with_own_fill(n: &Node) -> Option<Node> {
 /// Type `below`, filled in solid colors, and `above`, the same type drawn with `stroke` alone, as
 /// one object that looks as the file draws them one over the other: its stroke has the opacity of
 /// `above`, over its characters' fill, or over a fill of its own with the opacity of `below` where
-/// that is less than full ([`with_own_fill`]). The object's stroke has a round pen, also on slanted
-/// type, whose characters' stroke leans with them: a pen that leans in the file is for the caller
-/// to leave out ([`LineFacts::leaning_pen`]). `None` when they aren't such a pair, both are opaque,
-/// or no one object looks as they do.
-fn filled_and_stroked(below: &Node, above: &Node, stroke: &StrokeLayer) -> Option<Node> {
+/// that is less than full ([`with_own_fill`]). A stroke that `replaces` the fill below it
+/// ([`stroke_replaces_fill`]) at the same opacity is opaque over an opaque fill, and the object has
+/// the opacity. The object's stroke has a round pen, also on slanted type, whose characters' stroke
+/// leans with them: a pen that leans in the file is for the caller to leave out
+/// ([`LineFacts::leaning_pen`]). `None` when they aren't such a pair, both are opaque, or no one
+/// object looks as they do.
+fn filled_and_stroked(below: &Node, above: &Node, stroke: &StrokeLayer, replaces: bool) -> Option<Node> {
     if below.opacity >= OPAQUE && above.opacity >= OPAQUE {
         return None;
     }
@@ -308,10 +311,24 @@ fn filled_and_stroked(below: &Node, above: &Node, stroke: &StrokeLayer) -> Optio
     if bare != (TextObject { cached_bounds: bare.cached_bounds, ..unpainted(over) }) {
         return None;
     }
-    let mut n =
-        if below.opacity < OPAQUE { with_own_fill(below)? } else { (!has_color_glyphs(t)).then(|| Node { opacity: 1.0, ..below.clone() })? };
-    n.appearance.items.push(AppearanceItem::Stroke(StrokeLayer { opacity: above.opacity, ..stroke.clone() }));
+    // An object's opacity applies to its fill and stroke together, so no fill shows through the stroke.
+    let together = replaces && (below.opacity - above.opacity).abs() < 0.001;
+    let (object, opacity) = if together { (below.opacity, 1.0) } else { (1.0, above.opacity) };
+    let mut n = if together || below.opacity >= OPAQUE {
+        (!has_color_glyphs(t)).then(|| Node { opacity: object, ..below.clone() })?
+    } else {
+        with_own_fill(below)?
+    };
+    n.appearance.items.push(AppearanceItem::Stroke(StrokeLayer { opacity, ..stroke.clone() }));
     Some(n)
+}
+
+/// Does the see-through stroke of the line `above` replace the same type filled as the line `below`,
+/// where they overlap, instead of compositing with it? The fill and stroke of one operator are a
+/// knockout group, whatever the text knockout (PDF Reference 1.7, section 7.6.3, "Special
+/// Path-Painting Considerations"), and so are the glyphs of a text object with text knockout on.
+fn stroke_replaces_fill(below: &LineFacts, above: &LineFacts) -> bool {
+    above.fill_stroke || (above.knockout_object.is_some() && above.knockout_object == below.knockout_object)
 }
 
 /// Does type `t` draw glyphs that are images or layers of their own, whatever their characters'
@@ -345,11 +362,12 @@ fn join_fills_and_strokes(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, Li
     let mut kept: Vec<(Arc<Node>, Option<Rect>)> = Vec::with_capacity(nodes.len());
     for n in nodes.drain(..) {
         let area = painted_area(&n, lines);
-        let stroke = if lines.get(&n.id).is_some_and(|f| !f.leaning_pen) { stroked_only(&n) } else { None };
+        let stroke = lines.get(&n.id).filter(|f| !f.leaning_pen).and_then(|f| Some((f, stroked_only(&n)?)));
         let mut joined = None;
-        if let Some(stroke) = &stroke {
+        if let Some((facts, stroke)) = &stroke {
             for (i, (below, under)) in kept.iter().enumerate().rev().take(MAX_LINES_BETWEEN + 1) {
-                joined = lines.contains_key(&below.id).then(|| filled_and_stroked(below, &n, stroke)).flatten().map(|both| (i, both));
+                let both = lines.get(&below.id).and_then(|f| filled_and_stroked(below, &n, stroke, stroke_replaces_fill(f, facts)));
+                joined = both.map(|both| (i, both));
                 if joined.is_some() || !under.zip(area).is_some_and(|(a, b)| clear(a, b)) {
                     break;
                 }

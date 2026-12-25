@@ -255,6 +255,25 @@ fn saved_with(h: &mut Headless, dir: &TempFolder, name: &str, mut args: Value) -
     std::fs::read(&path).unwrap()
 }
 
+/// `save_file` without a path saves a document opened from a library graphic to its library, and
+/// still asks for a path for any other document without a file.
+#[test]
+fn save_file_puts_an_edited_library_graphic_back() {
+    let mut h = Headless::new();
+    let mut run = |command: &str, params: Value| h.call("engine.execute", json!({"command": command, "params": params})).unwrap();
+    run("file.new", json!({"width": 100, "height": 100}));
+    run("library.create", json!({"name": "Brand"}));
+    let id = run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}))["id"].clone();
+    let item = run("library.add", json!({"kind": "graphic", "ids": [id], "name": "Logo"}))["id"].clone();
+    assert!(h.call("app.save", json!({})).unwrap_err().contains("missing `path`"));
+    let mut run = |command: &str, params: Value| h.call("engine.execute", json!({"command": command, "params": params})).unwrap();
+    run("library.editGraphic", json!({"item": item}));
+    run("shape.rectangle", json!({"x": 50, "y": 0, "width": 10, "height": 10}));
+    let r = h.call("app.save", json!({})).unwrap();
+    assert_eq!((&r["kind"], &r["item"]), (&json!("graphic"), &item));
+    assert!(h.session.libraries.get("Brand").unwrap().graphics[0].width > 50.0);
+}
+
 #[test]
 fn save_file_takes_the_native_save_options() {
     let dir = TempFolder::new("fileio-save-options");

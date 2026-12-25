@@ -261,6 +261,7 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
         g.name = Some(format!("{} Graph", kind.label()));
         d.insert(parent, usize::MAX, g)?;
         regenerate(d, gid, spec)?;
+        crate::cmd::intertwine::check_placed(d, &[gid], C)?;
         sel.set([gid]);
         Ok(gid)
     })?;
@@ -404,6 +405,18 @@ fn draw_new_lines(stored: &GraphSpec, spec: &mut GraphSpec) {
     }
 }
 
+/// Drop the stroke overprint of each series of `spec` that keeps no stroke when only one of `stored` and `spec` draws the
+/// series with a white separator, the default stroke of stacked segments, area bands and pie wedges: the overprint was set
+/// on the default stroke of the other type, and a line's would make the separators vanish in print.
+fn drop_default_stroke_overprint(stored: &GraphSpec, spec: &mut GraphSpec) {
+    let separated =
+        |g: &GraphSpec, i: usize| matches!(g.series_kind(i), GraphKind::StackedColumn | GraphKind::StackedBar | GraphKind::Area | GraphKind::Pie);
+    let changed: Vec<bool> = (0..spec.series_paints.len()).map(|i| separated(stored, i) != separated(spec, i)).collect();
+    for (slot, changed) in spec.series_paints.iter_mut().zip(changed) {
+        slot.stroke_overprint &= !(changed && slot.stroke.is_none());
+    }
+}
+
 pub(super) fn set_type(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "graph.setType";
     let id = target(s, p, C)?;
@@ -483,6 +496,7 @@ pub(super) fn set_type(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         draw_new_lines(&stored, &mut spec);
+        drop_default_stroke_overprint(&stored, &mut spec);
     }
     if let Some(v) = new_axis {
         let side = ValueAxisSide::parse(v).ok_or_else(|| bad(C, format!("unknown value axis `{v}` (left, right or both)")))?;

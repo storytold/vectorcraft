@@ -1090,6 +1090,124 @@ fn tiles_smooth_their_images_when_the_frame_does() {
     assert_eq!(greys(false), 0, "not smoothed again: the smoothed tile is not shown");
 }
 
+/// The template layers and guides in a pattern's tile, and in the tile of a pattern that fills its
+/// art, are drawn when the frame draws them, and left out when an export or the view leaves them
+/// out. A layer with Preview off is an outline on screen only. Tiles drawn each way are kept apart.
+#[test]
+fn tiles_leave_out_the_templates_and_guides_the_frame_does() {
+    use vectorcraft_doc::LayerColor;
+    let square = |id: u64, r: Rect, c: Color| Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(Paint::solid(c), Paint::None, 0.0));
+    let layer = |id: u64, held: Node, set: &dyn Fn(&mut NodeKind)| {
+        let mut n = Node::layer(NodeId(id), "Sublayer", LayerColor::Preset(1));
+        n.children_mut().unwrap().push(Arc::new(held));
+        set(&mut n.kind);
+        Arc::new(n)
+    };
+    let notes = layer(910, square(911, Rect::new(10.0, 0.0, 20.0, 10.0), Color::rgb(0.0, 0.0, 1.0)), &|k| {
+        if let NodeKind::Layer { template, .. } = k {
+            *template = true;
+        }
+    });
+    let outlined = layer(920, square(921, Rect::new(0.0, 10.0, 10.0, 20.0), Color::rgb(0.0, 1.0, 0.0)), &|k| {
+        if let NodeKind::Layer { preview, .. } = k {
+            *preview = false;
+        }
+    });
+    let mut guide = square(930, Rect::new(12.0, 12.0, 18.0, 18.0), Color::BLACK);
+    if let NodeKind::Path { guide, .. } = &mut guide.kind {
+        *guide = true;
+    }
+    let guide = Arc::new(guide);
+    let tile = |added: &[&Arc<Node>], nested: bool| {
+        let mut d = doc_with_pattern(TileType::Grid);
+        d.patterns[0].art.extend(added.iter().map(|n| (*n).clone()));
+        if nested {
+            let mut cover = square(940, Rect::new(0.0, 0.0, 20.0, 20.0), Color::BLACK);
+            cover.appearance = Appearance::basic(pattern_paint("Checks"), Paint::None, 0.0).into();
+            d.patterns.push(PatternDef::new("Outer", vec![Arc::new(cover)]));
+            let filled = d.layers[0].children().unwrap()[0].id;
+            d.node_mut(filled).unwrap().appearance = Appearance::basic(pattern_paint("Outer"), Paint::None, 0.0).into();
+        }
+        d
+    };
+    let screen = RenderOptions { background: Some([255; 4]), ..Default::default() };
+    let export = RenderOptions { skip_templates: true, ..screen.clone() };
+    let no_templates = RenderOptions { hide_templates: true, ..screen.clone() };
+    let no_guides = RenderOptions { hide_guides: true, ..screen.clone() };
+    let mut r = Renderer::new();
+    let mut draw = |d: &Document, opts: &RenderOptions| r.render(d, 80, 80, Affine::scale(2.0), opts);
+    for nested in [false, true] {
+        let all = tile(&[&notes, &outlined, &guide], nested);
+        let shown = draw(&all, &screen);
+        assert_eq!(shown.pixel(30, 10), [0, 0, 255, 255], "nested {nested}: the canvas shows the template");
+        assert_eq!(shown.pixel(10, 30), [255; 4], "nested {nested}: Preview is off");
+        let exported = draw(&all, &export);
+        assert_eq!(exported.pixel(10, 30), [0, 255, 0, 255], "nested {nested}: an export ignores Preview");
+        assert!(exported.pixels == draw(&tile(&[&outlined], nested), &export).pixels, "nested {nested}: an export leaves out both");
+        assert!(draw(&all, &no_templates).pixels == draw(&tile(&[&outlined, &guide], nested), &screen).pixels, "nested {nested}: Hide Template");
+        let without_guide = draw(&tile(&[&notes, &outlined], nested), &screen);
+        assert!(shown.pixels != without_guide.pixels, "nested {nested}: the canvas shows the guide");
+        assert!(draw(&all, &no_guides).pixels == without_guide.pixels, "nested {nested}: Hide Guides");
+        assert!(draw(&all, &screen).pixels == shown.pixels, "nested {nested}: the canvas shows both again");
+    }
+}
+
+/// The tiles of patterns whose art holds nothing that a view or an export leaves out are drawn once
+/// for all of them. A template layer in the art of a symbol that the inner pattern shows makes each
+/// view that leaves it out draw its own tiles, which are kept as well.
+#[test]
+fn a_tile_that_leaving_templates_out_does_not_change_serves_every_view() {
+    use vectorcraft_doc::{LayerColor, Symbol};
+    // `repeated`: the color a Repeater gives a symbol instance paints the inner pattern.
+    let doc = |template: bool, repeated: bool| {
+        let mut d = doc_with_pattern(TileType::Grid);
+        let mut layer = Node::layer(NodeId(950), "Art", LayerColor::Preset(1));
+        if let NodeKind::Layer { template: is, children, .. } = &mut layer.kind {
+            *is = template;
+            children.append(&mut d.patterns[0].art);
+        }
+        d.symbols.push(Symbol { name: "Dot".into(), art: Arc::new(Node::group(NodeId(951), vec![Arc::new(layer)])), dynamic: false });
+        let shown = Node::new(NodeId(952), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+        d.patterns[0].art = vec![Arc::new(shown)];
+        let fill = if repeated { Paint::solid(Color::BLACK) } else { pattern_paint("Checks") };
+        let mut cover = Node::path(NodeId(953), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::basic(fill, Paint::None, 0.0));
+        if repeated {
+            d.symbols.push(Symbol { name: "Cover".into(), art: Arc::new(cover), dynamic: false });
+            cover = Node::new(NodeId(954), NodeKind::SymbolInstance { symbol: "Cover".into(), xf: Affine::IDENTITY });
+            cover.extras_mut().repeater_color = Some(Box::new(pattern_paint("Checks")));
+        }
+        d.patterns.push(PatternDef::new("Outer", vec![Arc::new(cover)]));
+        let filled = d.layers[0].children().unwrap()[0].id;
+        d.node_mut(filled).unwrap().appearance = Appearance::basic(pattern_paint("Outer"), Paint::None, 0.0).into();
+        d
+    };
+    let screen = RenderOptions { background: Some([255; 4]), ..Default::default() };
+    let views = [
+        screen.clone(),
+        RenderOptions { skip_templates: true, ..screen.clone() },
+        RenderOptions { hide_templates: true, ..screen.clone() },
+        RenderOptions { hide_guides: true, ..screen },
+    ];
+    for (template, repeated) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (d, mut r) = (doc(template, repeated), Renderer::new());
+        let mut draws = || {
+            views.each_ref().map(|opts| {
+                let drawn = DRAWN.get();
+                let red = is_red(r.render(&d, 80, 80, Affine::scale(2.0), opts).pixel(5, 5));
+                (red, DRAWN.get() - drawn)
+            })
+        };
+        let first = draws();
+        let shown = first.map(|(red, _)| red);
+        let case = format!("template {template}, by a Repeater's color {repeated}");
+        assert_eq!(shown, if template { [true, false, false, true] } else { [true; 4] }, "{case}");
+        let drawn = first.map(|(_, drawn)| drawn);
+        assert_eq!(drawn, if template { [2; 4] } else { [2, 0, 0, 0] }, "{case}: the outer and the inner tile");
+        let again = draws();
+        assert_eq!(again, shown.map(|red| (red, 0)), "{case}: every tile is kept");
+    }
+}
+
 /// A black-and-white colorized image (a 1-bit image mask) in a pattern's tile is drawn as the
 /// frame draws such images ([`RenderOptions::hard_image_masks`]): magnified, hard with the option
 /// on, smoothed with it off, as the import's page check draws it, the same as a plain RGBA image of

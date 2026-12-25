@@ -40,8 +40,13 @@ pub(crate) fn raster_pixel_limit(memory: Option<u64>, peak_bytes: u64) -> u64 {
 /// An error when `w` × `h` pixels exceed [`MAX_RASTER_SIDE`] or, for an export that peaks at
 /// `peak_bytes` per pixel, what this computer's memory allows ([`raster_pixel_limit`]).
 pub(crate) fn check_raster_size(w: u32, h: u32, peak_bytes: u64) -> Result<(), String> {
+    check_raster_memory(w, h, peak_bytes, memory())
+}
+
+/// This computer's memory ([`crate::installed_memory`]), read once.
+fn memory() -> Option<u64> {
     static MEMORY: OnceLock<Option<u64>> = OnceLock::new();
-    check_raster_memory(w, h, peak_bytes, *MEMORY.get_or_init(crate::installed_memory))
+    *MEMORY.get_or_init(crate::installed_memory)
 }
 
 /// [`check_raster_size`] on a computer with `memory` bytes. The error names that computer's limit,
@@ -53,6 +58,52 @@ pub(crate) fn check_raster_memory(w: u32, h: u32, peak_bytes: u64, memory: Optio
     }
     Err(format!(
         "the image would be {w} × {h} pixels; raster exports are limited to {MAX_RASTER_SIDE} pixels per side and {} megapixels: lower the scale or resolution",
+        limit / 1_000_000
+    ))
+}
+
+/// Largest image drawn in tiles ([`needs_tiles`]): a byte for each pixel of the 4 GiB that TIFF
+/// addresses, or [`BASE_RASTER_PIXELS`] where the address space is 32-bit. The computer's memory can
+/// set a lower limit ([`check_tiled_memory`]).
+const MAX_TILED_PIXELS: u64 = if cfg!(target_pointer_width = "64") { u32::MAX as u64 } else { BASE_RASTER_PIXELS };
+
+/// Estimated peak bytes per pixel of an export drawn in tiles, which holds the file and not the
+/// picture: a byte for a grey pixel stored as it is, and the room a compressed file takes as it
+/// grows.
+const TILED_PEAK_BYTES: u64 = 3;
+
+/// Whether an image of `w` × `h` pixels is too large to draw in one piece on every computer. The
+/// computer's memory is left out of it, so that a file is the same whichever computer writes it.
+pub(crate) fn needs_tiles(w: u32, h: u32) -> bool {
+    w > MAX_RASTER_SIDE || h > MAX_RASTER_SIDE || u64::from(w) * u64::from(h) > BASE_RASTER_PIXELS
+}
+
+/// An error when an image of `w` × `h` pixels drawn in tiles is larger than this computer's memory
+/// allows beside `held` bytes of other files of the same export.
+pub(crate) fn check_tiled_size(w: u32, h: u32, held: u64) -> Result<(), String> {
+    check_tiled_memory(w, h, held, memory())
+}
+
+/// [`check_tiled_size`] on a computer with `memory` bytes: as [`raster_pixel_limit`], three quarters
+/// of it may be used, [`BASE_RASTER_PIXELS`] are always allowed for an image on its own, and no more
+/// than those where the memory isn't known. An image that would fit without the other files says so.
+pub(crate) fn check_tiled_memory(w: u32, h: u32, held: u64, memory: Option<u64>) -> Result<(), String> {
+    let limit = |held: u64| {
+        let least = if held == 0 { BASE_RASTER_PIXELS } else { 0 };
+        memory.map_or(BASE_RASTER_PIXELS, |m| ((m / 4 * 3).saturating_sub(held) / TILED_PEAK_BYTES).clamp(least, MAX_TILED_PIXELS))
+    };
+    let pixels = u64::from(w) * u64::from(h);
+    if pixels <= limit(held) {
+        return Ok(());
+    }
+    if pixels <= limit(0) {
+        return Err(format!(
+            "the images would not fit in this computer's memory together (one is {w} × {h} pixels): export fewer artboards at a time, or lower the scale or resolution"
+        ));
+    }
+    let limit = limit(0);
+    Err(format!(
+        "the image would be {w} × {h} pixels; grayscale TIFF exports are limited to {} megapixels: lower the scale or resolution",
         limit / 1_000_000
     ))
 }
@@ -423,17 +474,23 @@ pub struct Rendered<P = Vec<u8>> {
     pub pixels: P,
 }
 
+/// A premultiplied pixel with its alpha divided out. A clear pixel stays as it is.
+pub(crate) fn straight(mut px: [u8; 4]) -> [u8; 4] {
+    let a = px[3] as u32;
+    if a != 0 && a != 255 {
+        for c in &mut px[..3] {
+            *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+        }
+    }
+    px
+}
+
 impl Rendered {
     /// Un-premultiplied RGBA8 copy.
     pub fn to_straight(&self) -> Vec<u8> {
         let mut out = self.pixels.clone();
         for px in out.as_chunks_mut::<4>().0 {
-            let a = px[3] as u32;
-            if a != 0 && a != 255 {
-                for c in &mut px[..3] {
-                    *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
-                }
-            }
+            *px = straight(*px);
         }
         out
     }

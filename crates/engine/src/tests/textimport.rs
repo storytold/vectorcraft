@@ -970,6 +970,22 @@ fn docx_numbers_count_on_from_a_level_that_was_skipped() {
 }
 
 #[test]
+fn docx_a_replaced_level_starts_a_list_but_does_not_restart_it() {
+    // The second instance replaces the level with one that starts at 5, without `w:startOverride`.
+    let replaced = concat!(
+        r#"<w:num w:numId="2"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="0"><w:lvl w:ilvl="0"><w:start w:val="5"/>"#,
+        r#"<w:numFmt w:val="decimal"/><w:lvlText w:val="%1:"/></w:lvl></w:lvlOverride></w:num>"#
+    );
+    let numbering = format!("{}{replaced}", list_definition(1, &lvl(0, "decimal", "%1)", "")));
+    let markers = |nums: &[usize]| {
+        let body: String = nums.iter().map(|&num| list_para(num, 0, "", &word_run("x"))).collect();
+        placed_lists(&body, "", &numbering).0.plain_text()
+    };
+    assert_eq!(markers(&[1, 2, 2]), "1)\tx\n2:\tx\n3:\tx", "the list has started, so it counts on");
+    assert_eq!(markers(&[2, 1]), "5:\tx\n6)\tx", "the list starts at the replaced level's start");
+}
+
+#[test]
 fn docx_list_markers_stay_beside_their_text() {
     let indent = r#"<w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>"#;
     let numbering = [

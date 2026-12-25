@@ -61,6 +61,7 @@ impl<'a> Exporter<'a> {
             warp_size: None,
             brushes: Default::default(),
             brush_plate: doc.brush_plate.as_ref().filter(|plate| !plate.is_postscript()),
+            brush_colors: None,
             mounted_origin: craft_geom::Vec2::ZERO,
             knockout: doc.page_knockout,
             lab_spots: vec![],

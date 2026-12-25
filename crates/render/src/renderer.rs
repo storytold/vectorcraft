@@ -62,6 +62,15 @@ pub(crate) fn frame_draws() -> u64 {
     FRAME_DRAWS.get()
 }
 
+/// Pixels of a picture, counted from its top left one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PixelRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// [`Document::with_open_fills_hidden`], or `None` when that is `doc` itself. On the heap: drawing a
 /// document can read the files placed in it, which are drawn in turn.
 #[inline(never)]
@@ -130,6 +139,11 @@ impl Renderer {
             wide_layers_dropped: 0,
             kept: PtrMap::default(),
             symbols: vec![],
+            symbol_scales: [None, None],
+            reaches: vec![],
+            reaches_of: vec![],
+            #[cfg(test)]
+            reaches_measured: 0,
             plugin_revision: 0,
             trim_key: 0,
             brush_library: None,
@@ -148,6 +162,10 @@ impl Renderer {
             fx_geom: PtrMap::default(),
             fx_stages: PtrMap::default(),
             fx_placement: None,
+            fx_placed: None,
+            fx_places: None,
+            fx_reach: PtrMap::default(),
+            fx_place: 0,
             stamp: 0,
             alpha: 1.0,
             band: None,
@@ -180,6 +198,13 @@ impl Renderer {
             three_d_kept: 0,
             #[cfg(test)]
             three_d_sweeps: 0,
+            rasterize_bounds: PtrMap::default(),
+            shown_bounds: PtrMap::default(),
+            shown_kept: 0,
+            #[cfg(test)]
+            shown_sweeps: 0,
+            #[cfg(test)]
+            shown_measured: 0,
             placed_arts: FrameCache::new(lru::PLACED_ART_BUDGET, 256),
             placed_frame: None,
             nested: 0,
@@ -190,6 +215,7 @@ impl Renderer {
             clip_paths: vec![],
             picture: None,
             image_left_out: None,
+            tile_side: None,
             offscreen_live: 0,
             offscreen_budget: 0,
             symbol_nodes: 0,
@@ -365,6 +391,7 @@ impl Renderer {
         let bitmap_source = source.as_deref().map(|doc| doc.symbol_boxes().quick());
         let prepared = proof::prepare(doc, opts, &mut self.proof_art);
         let doc: &Document = &prepared;
+        self.measure_reaches_in(&[doc]);
         let w = width.clamp(1, MAX_CONTEXT_SIDE) as u16;
         let h = height.clamp(1, MAX_CONTEXT_SIDE) as u16;
         // Raster filters (drop shadow, glows, blur) are rendered offscreen on this thread when the
@@ -642,6 +669,7 @@ impl Renderer {
         self.bitmap_ink_pass = false;
         // Nothing is drawn offscreen yet (even if an earlier frame stopped part way).
         (self.offscreen_live, self.offscreen_budget) = (0, 0);
+        (self.fx_placement, self.fx_placed, self.fx_places, self.fx_place) = (None, None, None, 0);
         self.symbol_nodes = 0;
         self.work_asked = Default::default();
         self.rasterize_band = None;
@@ -670,6 +698,8 @@ impl Renderer {
     /// than three frames before frame `g`.
     fn sweep_node_geometry(&mut self, g: u64) {
         let recent = |stamp: u64| g.saturating_sub(stamp) <= 3;
+        // The document measured can be dropped before the next frame, and its address used again.
+        self.measure_reaches_in(&[]);
         // Swept however few the entries: each keeps its node alive, and an object dragged or
         // edited makes a new node (with its layer) in every frame. Kept until there were 1,024 of
         // them, a drag left up to that many old copies of the object alive, each with all its
@@ -742,6 +772,9 @@ impl Renderer {
         }
         if self.fx_stages.len() > 256 {
             self.fx_stages.retain(|_, e| recent(e.3));
+        }
+        if self.fx_reach.len() > 256 {
+            self.fx_reach.retain(|_, e| recent(e.stamp));
         }
         if self.bilevel.len() > 1024 {
             self.bilevel.retain(|_, e| recent(e.1));
@@ -933,11 +966,42 @@ impl Renderer {
     }
 
     fn region<P: FramePixels>(&mut self, doc: &Document, region: Rect, scale: f64, opts: &RenderOptions, output: FrameOutput<'_>) -> Rendered<P> {
-        let (w, h) = region_pixels(region, scale);
+        let (width, height) = region_pixels(region, scale);
+        self.region_part(doc, region, scale, opts, output, PixelRect { x: 0, y: 0, width, height })
+    }
+
+    /// The pixels `part` of what [`Self::render_region_with`] draws of `region`, for a picture too
+    /// large to draw in one piece. The parts of one picture share its pixel grid, and are at most
+    /// `side` pixels a side.
+    pub(crate) fn render_region_part(
+        &mut self,
+        doc: &Document,
+        region: Rect,
+        scale: f64,
+        opts: &RenderOptions,
+        part: PixelRect,
+        side: u32,
+    ) -> Rendered {
+        self.tile_side = Some(side);
+        let drawn = self.region_part(doc, region, scale, opts, FrameOutput::Display, part);
+        self.tile_side = None;
+        drawn
+    }
+
+    fn region_part<P: FramePixels>(
+        &mut self,
+        doc: &Document,
+        region: Rect,
+        scale: f64,
+        opts: &RenderOptions,
+        output: FrameOutput<'_>,
+        part: PixelRect,
+    ) -> Rendered<P> {
         let view = Affine::scale(scale) * Affine::translate((-region.x0, -region.y0));
+        let view = Affine::translate((-f64::from(part.x), -f64::from(part.y))) * view;
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         let _frame = vectorcraft_text::KeptLayoutsFrame::begin();
-        self.render_as(doc, w, h, view, opts, output, true, 1, None)
+        self.render_as(doc, part.width, part.height, view, opts, output, true, 1, None)
     }
 
     /// `region` of `doc` as ink amounts in the working CMYK space, 4 bytes a pixel (0 = no ink):
