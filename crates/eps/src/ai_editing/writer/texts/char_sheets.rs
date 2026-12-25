@@ -7,12 +7,15 @@ use serde_json::{Map, Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{CharStyle, Document, TextObject, TextRun, TextStyleDef};
 
-use super::sheets::{Attributes, Sheets, StyleScales, copy, over, overlaid};
-use super::{TextDoc, V, dict, link_key, within_reader};
+use super::sheets::{Attributes, Sheets, StyleScales, copy, over, overlaid, resource};
+use super::{TextDoc, V, dict, drawn, held_char, link_key, within_reader};
 use crate::import::NORMAL_CHAR_STYLE;
 
 /// What the text document leaves out of the document's character styles.
-pub(in crate::ai_editing) const CHARACTER_STYLES: &str = "attributes of character styles other than font, size, horizontal and vertical scale, tracking, baseline shift, solid fill, solid stroke and its weight, swatch links of their colors other than to spot colors, global process colors and Registration, and character styles without a name, with the name of an earlier one, with a name longer than 256 bytes or past the 4,095th are left out of the editing data for other apps";
+pub(in crate::ai_editing) const CHARACTER_STYLES: &str = "attributes of character styles other than font, size, leading, horizontal and vertical scale, tracking, baseline shift, rotation, kerning of 0 or Optical, All Caps, Small Caps, Superscript and Subscript at the proportions of Document Setup, Standard Vertical Roman Alignment (except in the Normal style), Tate-chu-yoko, Insert Aki, solid fill, solid stroke with its weight, cap, join, miter limit and overprint, swatch links of their colors other than to spot colors, global process colors and Registration, and character styles without a name, with the name of an earlier one, with a name longer than 256 bytes, past the 4,095th or, with their fonts, past the size the editing data has for styles are left out of the editing data for other apps";
+
+/// The key of a character style's attributes in its sheet.
+const ATTRIBUTES: u32 = 6;
 
 /// The character styles of a document as the text document's sheets.
 pub(super) struct CharSheets {
@@ -36,22 +39,24 @@ impl CharSheets {
 
     /// The sheet a run in the style named `style` names, and those of its attributes `features` the
     /// run keeps: the ones that differ from its style's, or all of them for a run in no style that
-    /// is written.
+    /// is written. An attribute that `features` leaves out as it is without a key ([`unset`]) is
+    /// written where the run's sheet, Normal's for a run in no style, sets another value.
     pub(super) fn run(&self, style: Option<&str>, features: V) -> (V, usize) {
-        match (self.sheets.place(style), features) {
-            (Some(at), V::Dict(mut d)) => {
-                d.retain(|(k, v)| !self.sheets.gives(at, *k, v));
-                (dict(d), at)
-            }
-            (_, features) => (features, 0),
+        let place = self.sheets.place(style);
+        let at = place.unwrap_or(0);
+        let V::Dict(mut d) = features else { return (features, at) };
+        d.extend(unset(&d).into_iter().filter(|(k, v)| self.sheets.sets(at, *k) && !self.sheets.gives(at, *k, v)));
+        d.sort_by_key(|(k, _)| *k);
+        if place.is_some() {
+            d.retain(|(k, v)| !self.sheets.gives(at, *k, v));
         }
+        (dict(d), at)
     }
 
     /// The sheets as the resources of the text document. A named one gives no sheet it is based on:
-    /// type in it takes Normal's attributes for those it doesn't set all the same, while the reader
-    /// would make a style based on Normal set Normal's too.
+    /// type in it takes Normal's attributes for those it doesn't set all the same.
     pub(super) fn resources(&self) -> Vec<V> {
-        self.sheets.resources(6, None)
+        self.sheets.resources(ATTRIBUTES, None)
     }
 }
 
@@ -76,16 +81,27 @@ impl TextDoc {
         let mut normals = defs.iter().filter(|d| d.name == NORMAL_CHAR_STYLE);
         let given = normals.next();
         let base = CharStyle::default();
-        let (style, own, held) = given.map_or((base.clone(), vec![], true), |d| self.char_defined(&base, &d.attrs, scales.scale(&d.name)));
+        let fonts = self.fonts.len();
+        let (mut style, mut own, mut held) =
+            given.map_or((base.clone(), vec![], true), |d| self.char_defined(&base, &d.attrs, scales.scale(&d.name)));
+        // Every Normal sheet has Standard Vertical Roman Alignment, where new type starts
+        // ([`TextDoc::normal_char`]): the reader doesn't take it as the style's own.
+        held &= !style.standard_vertical_roman;
         // The font new type starts in is the first, whichever Normal has.
         self.font(&style);
+        if !self.style_room(&resource(NORMAL_CHAR_STYLE, &over(&start, &own), ATTRIBUTES, None), fonts) {
+            // Without room for Normal's font, Normal is the app's.
+            (style, own, held) = (base.clone(), vec![], false);
+            self.font(&style);
+            self.style_room(&resource(NORMAL_CHAR_STYLE, &start, ATTRIBUTES, None), fonts);
+        }
         let mut sheets = normal(over(&start, &own), !held || normals.next().is_some());
         sheets.add(defs.iter().filter(|d| d.name != NORMAL_CHAR_STYLE), |d| {
+            let fonts = self.fonts.len();
             let (_, own, held) = self.char_defined(&style, &d.attrs, scales.scale(&d.name));
-            (own, held)
+            self.style_room(&resource(&d.name, &own, ATTRIBUTES, None), fonts).then_some((own, held))
         });
         self.char_sheets = CharSheets { sheets, own_normal: style != base };
-        self.count_sheets(&self.char_sheets.resources());
     }
 
     /// Whether the document's character styles have something the text document leaves out
@@ -137,35 +153,70 @@ impl TextDoc {
             }
             other => other.clone(),
         };
-        let kept = CharStyle {
-            font_family: style.font_family.clone(),
-            font_style: style.font_style.clone(),
-            font_version: style.font_version.clone(),
-            font_postscript: style.font_postscript.clone(),
-            size: style.size,
-            h_scale: style.h_scale,
-            v_scale: style.v_scale,
-            tracking: style.tracking.round(),
-            baseline_shift: style.baseline_shift,
-            fill: color(&style.fill),
-            stroke: color(&style.stroke),
-            // The reader gives a stroke's weight only with the stroke. Without one the weight draws
-            // nothing, but a style that sets the weight alone gives it to stroked type.
-            stroke_width: if style.stroke.is_none() && attrs.contains_key("stroke_width") && !attrs.contains_key("stroke") {
-                CharStyle::default().stroke_width
-            } else {
-                style.stroke_width
-            },
-            ..CharStyle::default()
-        };
+        let paints = [color(&style.fill), color(&style.stroke)];
+        // The reader gives a stroke's attributes only with the stroke. Without one they draw
+        // nothing, but a style that sets them gives them to type it doesn't take the stroke from. A
+        // weight beside a stroke turned off says nothing: files give 0.
+        if style.stroke.is_none() {
+            let unstroked = CharStyle::default();
+            for name in STROKE {
+                let Some(v) = attrs.remove(name) else { continue };
+                let said = name != "stroke_width" || !attrs.contains_key("stroke");
+                held &= !said || read(&unstroked, &Map::from_iter([(name.to_string(), v)])).0 == unstroked;
+            }
+        }
+        let mut kept = held_char(&style, paints, None, self.scripts);
+        // Key 12 holds one of the two: All Caps is read back without the small capitals.
+        kept.small_caps = kept.small_caps.filter(|_| !kept.all_caps);
+        // One of these the text document has no value for is left out, and type in the style follows
+        // Normal's. One the style doesn't set gives way to the one it does that shares its key.
+        let differs = [
+            ("kerning", kept.kerning != style.kerning),
+            ("opticalKerning", kept.optical_kerning != style.optical_kerning || kept.kerning != style.kerning),
+            ("small_caps", kept.small_caps != style.small_caps),
+            ("position", kept.position != style.position),
+            ("standardVerticalRoman", kept.standard_vertical_roman != style.standard_vertical_roman),
+            ("akiLeft", kept.aki_left != style.aki_left),
+            ("akiRight", kept.aki_right != style.aki_right),
+            ("stroke_miter_limit", !style.stroke.is_none() && kept.stroke_miter_limit != style.stroke_miter_limit),
+        ];
+        let set = attrs.len();
+        attrs.retain(|k, _| !differs.contains(&(k.as_str(), true)));
         let sets_font = attrs.keys().any(|k| FONT.contains(&k.as_str()));
-        held &= kept == style && (!sets_font || self.resolved.kept(&style));
-        // The font record holds Variable Font settings, as a run's does.
-        let written = CharStyle { font_axes: style.font_axes.clone(), ..kept.clone() };
-        let V::Dict(mut own) = self.char_features(&written, scale) else { return (kept, vec![], false) };
+        let rest = CharStyle {
+            kerning: kept.kerning,
+            optical_kerning: kept.optical_kerning,
+            small_caps: kept.small_caps,
+            position: kept.position,
+            standard_vertical_roman: kept.standard_vertical_roman,
+            aki_left: kept.aki_left,
+            aki_right: kept.aki_right,
+            stroke_miter_limit: kept.stroke_miter_limit,
+            ..drawn(style.clone())
+        };
+        held &= attrs.len() == set && kept == rest && (!sets_font || self.resolved.kept(&style));
+        // The font record holds Variable Font settings, as a run's does. The reader takes none from
+        // it, so they count as lost above, but a style over this one writes its font with them.
+        kept.font_axes = style.font_axes.clone();
+        let V::Dict(mut own) = self.char_features(&kept, scale) else { return (kept, vec![], false) };
+        own.extend(unset(&own));
         own.retain(|(k, _)| sets(&attrs, *k));
-        (kept, own, held)
+        own.sort_by_key(|(k, _)| *k);
+        // A style that adds a stroke to Normal's type gives it the weight Normal has for one.
+        (CharStyle { stroke_width: style.stroke_width, ..kept }, own, held)
     }
+}
+
+/// The attributes of a run or style with the attributes `features` that `TextDoc::char_features`
+/// leaves out of them, at the values type without their keys has: upright (10), the font's own
+/// kerning (11), no aki added (49, 50) and Overprint Stroke off (60). Overprint is one of them only
+/// with a stroke, as the reader takes none without.
+fn unset(features: &[(u32, V)]) -> Attributes {
+    let stroked = features.iter().any(|(k, v)| *k == 57 && matches!(v, V::Bool(true)));
+    [(10, V::Small(0.0)), (11, V::Int(1)), (49, V::Small(0.0)), (50, V::Small(0.0)), (60, V::Bool(false))]
+        .into_iter()
+        .filter(|(k, _)| (*k != 60 || stroked) && !features.iter().any(|(f, _)| f == k))
+        .collect()
 }
 
 /// Can a style's sheet hold paint `p`: a solid color or none? A pattern is placed in the document by
@@ -230,6 +281,9 @@ fn normal_attributes() -> Attributes {
 /// The attributes that make up a style's font.
 const FONT: [&str; 5] = ["font_family", "font_style", "font_version", "font_postscript", "fontAxes"];
 
+/// The attributes of a stroke that type without one has none of.
+const STROKE: [&str; 5] = ["stroke_width", "stroke_cap", "stroke_join", "stroke_miter_limit", "overprint_stroke"];
+
 /// Does a style that sets the attributes `attrs` write the text document's attribute `key`? Only
 /// those the reader's catalog takes from a sheet are written: type in the style writes the others
 /// itself.
@@ -237,13 +291,25 @@ fn sets(attrs: &Map<String, Value>, key: u32) -> bool {
     let names: &[&str] = match key {
         0 => &FONT,
         1 => &["size"],
+        4 | 5 => &["leading"],
         6 => &["h_scale"],
         7 => &["v_scale"],
         8 => &["tracking"],
         9 => &["baseline_shift"],
+        10 => &["rotation"],
+        11 => &["kerning", "opticalKerning"],
+        12 => &["all_caps", "small_caps"],
+        13 => &["position"],
+        35 => &["tateChuYoko", "standardVerticalRoman"],
+        49 => &["akiLeft"],
+        50 => &["akiRight"],
         53 | 56 => &["fill"],
         54 | 57 => &["stroke"],
+        60 => &["overprint_stroke"],
+        61 => &["stroke_cap"],
+        62 => &["stroke_join"],
         63 => &["stroke", "stroke_width"],
+        64 => &["stroke_miter_limit"],
         _ => return false,
     };
     names.iter().any(|n| attrs.contains_key(*n))

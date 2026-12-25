@@ -531,17 +531,15 @@ impl Contents<'_> {
             let mut remove = None;
             control_list(ui, "imported-glyph-metrics", 170., |ui, view| {
                 for (ch, metrics) in &mut s.features.glyph_metrics {
-                    ui.push_id(*ch, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            Text::new(ch.to_string()).show(ui);
-                            changed |= listed_number(ui, view, &format!("{} {ch}", tr("Advance")), &mut metrics.advance, 0..=16000);
-                            changed |= listed_number(ui, view, &format!("{} {ch}", tr("Left bearing")), &mut metrics.left_bearing, -16000..=16000);
-                            let reset = Button::new(format!("{} {ch}", tr("Reset metrics"))).show(ui);
-                            reveal_in_list(&reset, view);
-                            if reset.clicked() {
-                                remove = Some((*ch, reset.has_focus()));
-                            }
-                        });
+                    list_row(ui, *ch, |ui| {
+                        Text::new(ch.to_string()).show(ui);
+                        changed |= listed_number(ui, view, &format!("{} {ch}", tr("Advance")), &mut metrics.advance, 0..=16000);
+                        changed |= listed_number(ui, view, &format!("{} {ch}", tr("Left bearing")), &mut metrics.left_bearing, -16000..=16000);
+                        let reset = Button::new(format!("{} {ch}", tr("Reset metrics"))).show(ui);
+                        reveal_in_list(&reset, view);
+                        if reset.clicked() {
+                            remove = Some((*ch, reset.has_focus()));
+                        }
                     });
                 }
             });

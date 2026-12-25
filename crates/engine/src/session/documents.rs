@@ -245,6 +245,7 @@ impl Session {
             liquify_stroke: None,
             plane_widget_press: false,
             pointer_held: false,
+            tool_pressed: false,
             holds_previews: false,
             sampled_preview: None,
             feeds_samples: false,
@@ -430,6 +431,7 @@ impl Session {
         }
         self.keep_tool_settings();
         self.tool = self.make_tool(self.tool.id());
+        self.tool_pressed = false;
         self.tool_resets = self.tool_resets.wrapping_add(1);
         self.tool_set_since_reset = false;
     }

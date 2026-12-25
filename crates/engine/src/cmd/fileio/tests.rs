@@ -3295,6 +3295,35 @@ fn tiff_with_icc(tiff: &[u8], icc: &[u8]) -> Vec<u8> {
     out
 }
 
+/// A CMYK TIFF with an alpha channel, chunky or planar, converts its inks through the CMYK profile
+/// it embeds, and through the active color settings with a damaged one or none.
+#[test]
+fn cmyk_tiffs_with_alpha_convert_through_their_profile() {
+    use super::tests_psdread::{black_ink_only_profile, near};
+    let icc = black_ink_only_profile();
+    let mut broken = icc.clone();
+    broken[36] = b'x';
+    // Cyan, then black ink at 128 of 255 (L 49.8, sRGB gray 118), then no ink.
+    let none = vec![0; 6];
+    let channels = [vec![255, 0, 0, 0, 0, 0], none.clone(), none, vec![0, 128, 0, 0, 0, 0], vec![255, 255, 0, 255, 255, 255]];
+    for planar in [false, true] {
+        let tiff = hand_tiff(5, 8, &[2], planar, &channels);
+        let read = |bytes: &[u8]| {
+            let (stored, _, px) = stored_pixels("a CMYK TIFF with alpha", &raster_image(bytes).unwrap());
+            assert_eq!(stored, None, "the pixels are sRGB");
+            px.to_rgba8()
+        };
+        let px = read(&tiff_with_icc(&tiff, &icc));
+        let [cyan, gray, clear] = [0, 1, 2].map(|x| px.get_pixel(x, 0).0);
+        assert!(near(cyan, [255; 4], 1), "planar {planar}: the profile's cyan prints nothing: {cyan:?}");
+        assert!(near(gray, [118, 118, 118, 255], 2), "planar {planar}: {gray:?}");
+        assert_eq!(clear[3], 0);
+        let active = read(&tiff);
+        assert!(active.get_pixel(0, 0).0[0] < 128, "cyan in the active settings: {:?}", active.get_pixel(0, 0));
+        assert!(read(&tiff_with_icc(&tiff, &broken)) == active, "planar {planar}: a damaged profile");
+    }
+}
+
 /// The ICC profile and pixels of a stored image, read by the image decoder for its format.
 fn stored_pixels(what: &str, img: &RasterImage) -> (Option<Vec<u8>>, image::ExtendedColorType, image::DynamicImage) {
     use image::ImageDecoder as _;

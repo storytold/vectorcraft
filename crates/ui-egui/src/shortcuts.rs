@@ -350,6 +350,9 @@ fn window_escape(app: &mut VectorcraftApp, ctx: &egui::Context, first_escape: Op
     if crate::canvas::font_comparison::cancel(app) {
         return;
     }
+    if crate::canvas::context_widget::close(app) {
+        return;
+    }
     // The Retype panel's scan mode runs in place of the tool, so it ends before the tool gets the key.
     if crate::panels::retype::scan::escape(app) {
         return;
