@@ -216,11 +216,14 @@ filled area after rounding to font units.
    visible outlines** is enabled.
    TrueType metrics include curve control points, so the reported side
    bearings can differ from the visible margins in TTF, WOFF and WOFF2.
-4. Choose **Auto Space and Kern** on the **Kerning** tab to space and kern every
-   character of the font in one step. **Margin on each side** sets the space
-   around each glyph. The run shows its progress and has a **Cancel** button.
-   Pairs that you added, changed or deleted stay that way in the next run unless
-   you turn off **Keep pairs set by hand**. One undo step takes the result back.
+4. Choose **Auto Space and Kern** on the **Kerning** tab to space and kern the
+   whole font in one step. **Margin on each side** sets the space around each
+   glyph. A glyph with custom metrics keeps them. Combining marks, right-to-left
+   characters, Han, kana, Hangul, private-use characters and the underscore get no
+   automatic pairs; enter the pairs that they need yourself. The run shows its
+   progress and has a **Cancel** button. Pairs that you added, changed or deleted
+   stay that way in the next run unless you turn off **Keep pairs set by hand**.
+   One undo step takes the result back.
    You can also enter kerning pairs such as `AV -60, To -30`.
    Enter sample text to see the compiled outlines and pair adjustments. The
    preview follows each change of the settings and the drawing after a short

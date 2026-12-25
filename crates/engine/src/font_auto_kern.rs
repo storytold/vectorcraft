@@ -94,6 +94,8 @@ pub fn auto_space_and_kern(doc: &Document, saved: &Value, margin: Option<u16>, r
     automatic.sort_unstable();
     settings.auto_kerning = pairs_text(&automatic);
     let settings = serde_json::to_value(&settings).map_err(|e| bad(COMMAND, e.to_string()))?;
+    // Work canceled after the last pairs were compared saves nothing either.
+    cancel::check()?;
     Ok(AutoKerning { settings, pairs: pairs.len(), by_hand: kept.by_hand.len(), left_out })
 }
 
@@ -140,13 +142,14 @@ pub(crate) fn parse_record(automatic: &str) -> Result<Vec<Kern>, String> {
 }
 
 /// The record of the last run after an import replaced the pairs `before` with `after`. A pair that the import took away
-/// was not deleted by a person, so it leaves the record and the next run can make it again. When `before` was cleared or
-/// cannot be read, no missing pair counts as deleted.
+/// was not deleted by a person, so it leaves the record and the next run can make it again. When the pairs of a run were
+/// cleared from `before`, or it cannot be read, no missing pair counts as deleted.
 pub fn record_after_import(before: &str, after: &str, automatic: &str) -> String {
     let present = |pairs: &str| parse_pairs(pairs).map(|pairs| pairs.into_iter().map(|(a, b, _)| (a, b)).collect::<BTreeSet<Pair>>());
     let (Ok(after), Ok(mut automatic)) = (present(after), parse_record(automatic)) else { return String::new() };
-    let before = present(before).unwrap_or_default();
-    let is_deleted = |pair: &Pair| !before.is_empty() && !before.contains(pair);
+    let made_pairs = automatic.iter().any(|(.., delta)| *delta != BY_PERSON);
+    let before = present(before).ok().filter(|before| !before.is_empty() || !made_pairs);
+    let is_deleted = |pair: &Pair| before.as_ref().is_some_and(|before| !before.contains(pair));
     automatic.retain(|&(a, b, _)| after.contains(&(a, b)) || is_deleted(&(a, b)));
     pairs_text(&automatic)
 }
@@ -428,6 +431,8 @@ fn kern(font: &Font, margin: u16, clearance: u16, settled: &BTreeSet<Pair>, room
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::Cell, rc::Rc};
+
     use super::*;
     use crate::{EngineError, Session};
     use craft_geom::{PathData, Rect};
@@ -564,7 +569,7 @@ mod tests {
         let glyphs: &[(char, &[(f64, f64)])] = &[('H', LEANING_STEM), ('N', LEANING_STEM)];
         let run_with = |italic_angle: i32| {
             let mut session = session(glyphs);
-            let settings = json!({"family": "Proof", "features": {"italicAngle": italic_angle}});
+            let settings = json!({"family": "Proof", "features": {"style": "italic", "italicAngle": italic_angle}});
             session.execute("document.setFontSettings", &settings).unwrap();
             run(&mut session, json!({}));
             kern_of(&session, "HN")
@@ -581,7 +586,7 @@ mod tests {
         let wedge: &[(f64, f64)] = &[(148.8, 100.), (548.8, 100.), (200., 800.)];
         let low: &[(f64, f64)] = &[(221.3, 700.), (321.3, 700.), (300., 800.), (200., 800.)];
         let mut session = session(&[('M', narrow_top), ('W', narrow_foot), ('V', wedge), ('u', low)]);
-        let settings = json!({"family": "Proof", "margin": 40, "features": {"italicAngle": -12}});
+        let settings = json!({"family": "Proof", "margin": 40, "features": {"style": "italic", "italicAngle": -12}});
         session.execute("document.setFontSettings", &settings).unwrap();
         run(&mut session, json!({}));
         assert_eq!(kern_of(&session, "MW"), None);
@@ -605,6 +610,11 @@ mod tests {
         assert_eq!(record_after_import("AV -9, To -8", "AV -9, To -8", record), record);
         assert_eq!(record_after_import("", "AV -5", record), "AV -9");
         assert_eq!(record_after_import("AV -9, To", "AV -9, To -8", record), "AV -9, To -8");
+        // A run that made no pairs leaves an empty list and a record of the deleted ones.
+        for after in ["", "To -8"] {
+            assert_eq!(record_after_import("", after, "VA -32768"), "VA -32768", "after {after:?}");
+        }
+        assert_eq!(record_after_import("AV", "", "VA -32768"), "", "the pairs before cannot be read");
     }
 
     #[test]
@@ -649,6 +659,35 @@ mod tests {
         let result = cancel::scope(&token, None, || session.execute(COMMAND, &json!({"family": "Proof"})));
         assert!(matches!(result, Err(EngineError::Cancelled)), "{result:?}");
         assert_eq!(saved(&session), Value::Null);
+    }
+
+    /// The last report comes after the last look at the token between two groups of glyph sides.
+    #[test]
+    fn a_run_canceled_at_its_last_report_changes_nothing() {
+        let glyphs: &[(char, &[(f64, f64)])] = &[('A', TRIANGLE), ('V', WEDGE)];
+        // Runs the command and cancels it at the report number `stop`. → its result, how many reports came, what it saved.
+        let run_until = |stop: usize| {
+            let mut session = session(glyphs);
+            let token = cancel::CancelToken::new();
+            let reports = Rc::new(Cell::new(0));
+            let sink: cancel::ProgressSink = {
+                let (token, reports) = (token.clone(), reports.clone());
+                Rc::new(move |_, _, _| {
+                    reports.set(reports.get() + 1);
+                    if reports.get() == stop {
+                        token.cancel();
+                    }
+                })
+            };
+            let result = cancel::scope(&token, Some(sink), || session.execute(COMMAND, &json!({"family": "Proof"})));
+            (result, reports.get(), saved(&session))
+        };
+        let (result, reports, _) = run_until(usize::MAX);
+        assert!(result.is_ok() && reports > 0, "{result:?}");
+        let (result, canceled_at, saved) = run_until(reports);
+        assert_eq!(canceled_at, reports);
+        assert!(matches!(result, Err(EngineError::Cancelled)), "{result:?}");
+        assert_eq!(saved, Value::Null);
     }
 
     #[test]

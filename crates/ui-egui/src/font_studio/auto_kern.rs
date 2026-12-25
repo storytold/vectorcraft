@@ -406,6 +406,27 @@ mod tests {
         assert!(panel.app().ui.font_drafts[&uid].auto_kern.running.is_none());
     }
 
+    /// A result that is ready in the frame that closes the window is dropped, and that frame ends the run.
+    #[test]
+    fn closing_the_window_drops_a_result_that_is_ready() {
+        let jobs = Arc::new(ManualJobs::new());
+        let mut panel = kerning_tab(&jobs);
+        panel.click(LABEL);
+        panel.frame();
+        panel.hover("Close");
+        let close = panel.rect("Close").center();
+        panel.press_at_next_frame(close);
+        assert!(studio(&panel).open);
+        jobs.run_all();
+        crate::background::wait_lookups(&mut panel.app());
+        assert!(studio(&panel).auto_kern.running.is_some_and(|running| running.result.is_some()));
+
+        panel.release();
+        let closed = studio(&panel);
+        assert!(!closed.open && closed.auto_kern.running.is_none());
+        assert_eq!(saved_pairs(&panel), "");
+    }
+
     #[test]
     fn a_font_scan_during_a_run_keeps_its_result() {
         let jobs = Arc::new(ManualJobs::new());

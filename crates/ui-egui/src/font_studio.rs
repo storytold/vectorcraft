@@ -2601,8 +2601,10 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             Err(error) => s.fail(error),
         }
     }
-    auto_kern::save_result(&mut s, app, &ctx);
-    let kern_asked = std::mem::take(&mut app.ui.font_studio_view.auto_kern) && uid.is_some();
+    if open {
+        auto_kern::save_result(&mut s, app, &ctx);
+    }
+    let kern_asked = std::mem::take(&mut app.ui.font_studio_view.auto_kern) && uid.is_some() && open;
     if let Some(ext) = action.or(kern_asked.then_some("auto-kern")) {
         s.perform_action(app, ext);
     }
@@ -2615,6 +2617,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         install::update(&mut s, app, &ctx, asked_install);
     } else {
         // `window_closed` reaches only the settings in the window state, and these are not back there yet.
+        s.auto_kern.cancel();
         #[cfg(not(target_arch = "wasm32"))]
         s.install.window_closed();
         window_closed(app);
