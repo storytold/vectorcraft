@@ -112,7 +112,7 @@ pub(super) fn fill_totals(t: &mut TextObject, v: f64) -> bool {
 }
 
 /// Is `n` type that holds a total ([`total_spans`])?
-fn holds_total(n: &Node) -> bool {
+pub(crate) fn holds_total(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Text(t) if !total_spans(&t.plain_text()).is_empty())
 }
 
