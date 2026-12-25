@@ -45,6 +45,14 @@ pub(super) fn image(bytes: &[u8]) -> Result<RasterImage> {
 
 /// [`image`], its layers combined only when that takes at most `max_work` ([`reading_work`]).
 pub(super) fn image_within(bytes: &[u8], max_work: u64) -> Result<RasterImage> {
+    let img = read(bytes, max_work)?;
+    // Canceled while the image was decoded or encoded, which doesn't stop.
+    cancel::check()?;
+    Ok(img)
+}
+
+/// [`image_within`], without the check that the work wasn't canceled at its end.
+fn read(bytes: &[u8], max_work: u64) -> Result<RasterImage> {
     let limits = limits();
     let canvas: Canvas = craft_doc::pcraft_document_with_cancel(bytes, &limits, &cancel::is_cancelled).map_err(read_err)?;
     let (w, h) = (canvas.size.width, canvas.size.height);
@@ -276,8 +284,8 @@ fn unsupported(l: &Layer) -> Option<String> {
 }
 
 /// The work of reading `layers` one at a time from a bundle, on a canvas of `w` × `h` pixels.
-/// craft-doc lists the bundle and reads its manifest again for each layer (`per_layer` bytes, with
-/// what the bundle's files are larger packed than unpacked), then fills the canvas, reads the
+/// craft-doc lists the bundle twice and reads its manifest again for each layer (`per_layer` bytes,
+/// with what the bundle's files are larger packed than unpacked), then fills the canvas, reads the
 /// tiles over it, and does the same for a layer mask, whether or not the mask is on. Each byte and
 /// each pixel, up to the edge of the last tile, counts as one.
 fn reading_work<'a>(layers: impl Iterator<Item = &'a Layer>, (w, h): (u32, u32), per_layer: u64) -> u64 {
@@ -319,8 +327,12 @@ fn combine(bytes: &[u8], canvas: &Canvas, limits: &Limits, max_work: u64) -> Res
     if let Some(reason) = visible.iter().find_map(|&i| unsupported(&layers[i])) {
         return Ok(Err(reason));
     }
-    // Files larger packed than unpacked take more to read than their size says.
-    let per_layer = |a: Archive| Some((a.exact_size("manifest.json")? as u64).saturating_add(a.directory_size()? as u64).saturating_add(a.padding()));
+    // Each layer lists the bundle twice: to tell what kind of file it is, and to read it. Files
+    // larger packed than unpacked take more to read than their size says.
+    let per_layer = |a: Archive| {
+        let listed = (a.directory_size()? as u64).saturating_mul(2);
+        Some((a.exact_size("manifest.json")? as u64).saturating_add(listed).saturating_add(a.padding()))
+    };
     let Some(per_layer) = Archive::open(bytes, usize::from(u16::MAX)).ok().and_then(per_layer) else {
         return no("the sizes of the files in the document can't be read");
     };
@@ -352,13 +364,9 @@ fn combine(bytes: &[u8], canvas: &Canvas, limits: &Limits, max_work: u64) -> Res
             },
             None => None,
         };
-        let opacity = l.opacity * l.fill_opacity;
-        for (p, b) in out.iter_mut().enumerate() {
-            let coverage = mask.as_ref().map_or(1.0, |(m, density)| 1.0 - density * (1.0 - m.at(p)));
-            let s = [rgba.at(p * 4), rgba.at(p * 4 + 1), rgba.at(p * 4 + 2), rgba.at(p * 4 + 3)];
-            *b = over(*b, s, opacity * coverage);
-        }
+        lay(&mut out, w as usize, &rgba, mask.as_ref(), l.opacity * l.fill_opacity)?;
     }
+    cancel::check()?;
     let img: image::DynamicImage = if deep {
         let samples = out.iter().flat_map(|p| level16(*p)).collect();
         image::ImageBuffer::from_raw(w, h, samples)
@@ -374,8 +382,25 @@ fn combine(bytes: &[u8], canvas: &Canvas, limits: &Limits, max_work: u64) -> Res
     as_png(img, icc, canvas.ppi()).map(Ok)
 }
 
+/// Lay a layer's pixels `rgba` over `out`, rows of `width` pixels, its alpha scaled by `opacity` and
+/// by its layer mask, given with the mask's density. Stops before the next row with
+/// [`EngineError::Cancelled`] when the work running on this thread is canceled.
+pub(super) fn lay(out: &mut [[f32; 4]], width: usize, rgba: &Levels, mask: Option<&(Levels, f32)>, opacity: f32) -> Result<()> {
+    let width = width.max(1);
+    for (y, row) in out.chunks_mut(width).enumerate() {
+        cancel::check()?;
+        for (x, b) in row.iter_mut().enumerate() {
+            let p = y * width + x;
+            let coverage = mask.map_or(1.0, |(m, density)| 1.0 - density * (1.0 - m.at(p)));
+            let s = [rgba.at(p * 4), rgba.at(p * 4 + 1), rgba.at(p * 4 + 2), rgba.at(p * 4 + 3)];
+            *b = over(*b, s, opacity * coverage);
+        }
+    }
+    Ok(())
+}
+
 /// 8- or 16-bit samples read as levels from 0 to 1.
-enum Levels<'a> {
+pub(super) enum Levels<'a> {
     U8(&'a [u8]),
     U16(&'a [u16]),
 }

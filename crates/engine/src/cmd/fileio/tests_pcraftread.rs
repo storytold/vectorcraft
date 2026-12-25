@@ -274,6 +274,10 @@ fn layers_past_the_files_allowance_leave_the_preview() {
     let mut files = super::zip::entries(&two).unwrap();
     files.extend(["a", "b"].map(|n| (n.repeat(40_000), vec![])));
     left(read(&super::zip::store(&files).unwrap()));
+    // The list is read twice for each layer: one that fits once is too long.
+    let mut files = super::zip::entries(&two).unwrap();
+    files.push(("a".repeat(40_000), vec![]));
+    left(read(&super::zip::store(&files).unwrap()));
 
     // And what the archive's files are larger packed than the archive says they are unpacked.
     let mut files = super::zip::entries(&two).unwrap();
@@ -312,6 +316,22 @@ fn a_canceled_read_stops_as_canceled() {
     assert!(super::pcraftread::image(&file).is_ok());
     assert!(matches!(scope(&token, None, || super::pcraftread::image(&file)), Err(Cancelled)));
     assert!(matches!(scope(&token, None, || crate::cmd::clipboard::read_image(&file)), Err(Cancelled)));
+}
+
+/// A layer that was read is not laid over the ones below it once the read is canceled.
+#[test]
+fn a_canceled_read_stops_while_layers_are_combined() {
+    use super::pcraftread::{Levels, lay};
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+    let red = Levels::U8(&[255, 0, 0, 255, 255, 0, 0, 255]);
+    let mut out = [[0.0; 4]; 2];
+    let token = CancelToken::new();
+    token.cancel();
+    let laid = scope(&token, None, || lay(&mut out, 1, &red, None, 1.0));
+    assert!(matches!(laid, Err(crate::EngineError::Cancelled)));
+    assert_eq!(out, [[0.0; 4]; 2]);
+    lay(&mut out, 1, &red, None, 1.0).unwrap();
+    assert_eq!(out, [[1.0, 0.0, 0.0, 1.0]; 2]);
 }
 
 /// Relink, a data set, an effect's texture and Embed stopped while they read their file change
