@@ -990,14 +990,14 @@ pub const ART_PAGE_NEEDS_PDF: &str = "pdfCompatible: false needs the artboards t
 /// `doc`'s visible art on the layers its pages draw ([`super::pdf::art_page`]). It carries neither
 /// the native document nor the editing copy for other apps, and its notes end with
 /// [`AI_EDITING_NEEDS_THE_ARTBOARDS`].
-/// `pdfCompatible: false` is refused, and so is version 14, which only the editing copy holds.
+/// `pdfCompatible: false` is refused, and so is an older version, which only the editing copy holds.
 /// `None` when `p` asks for the artboards or for a legacy version 7 `.ai` file.
 pub(super) fn encode_ai_art_page(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<Option<Encoded>> {
     if super::encode::use_artboards(cmd, p)? != Some(false) || super::legacy_ai::wanted(cmd, f, p)? {
         return Ok(None);
     }
-    if super::legacy_ai::editing_version(cmd, f, p)? == AiVersion::V14 {
-        return Err(bad(cmd, "aiVersion 14 needs the artboards: useArtboards can't be false"));
+    if let Some(n) = super::legacy_ai::editing_version(cmd, f, p)?.number() {
+        return Err(bad(cmd, format!("aiVersion {n} needs the artboards: useArtboards can't be false")));
     }
     if !bool_or(p, "pdfCompatible", true) {
         return Err(bad(cmd, ART_PAGE_NEEDS_PDF));
@@ -1009,7 +1009,8 @@ pub(super) fn encode_ai_art_page(cmd: &str, f: &Format, doc: &Document, p: &Valu
 }
 
 /// The shared Save and Export encoder for `.ai` files (and `.ait` templates, the same file):
-/// PDF-compatible by default (with version 14's editing data for `aiVersion: "14"`), without PDF
+/// PDF-compatible by default (with an older version's editing data for `aiVersion: "14"`, `"15"` or
+/// `"16"`), without PDF
 /// content (`pdfCompatible: false`), or legacy version 7 `.ai` files (`aiVersion: "7"`).
 pub(super) fn encode_ai(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<Encoded> {
     if super::legacy_ai::wanted(cmd, f, p)? {
@@ -1045,7 +1046,7 @@ fn ai_pdf_params(p: &Value, editing: bool) -> Value {
 
 /// The options of a `.ai` file that isn't a legacy one: those of its native document, and the form
 /// of its editing copy for other apps with its `embedProfiles` option (`None` without a copy). A
-/// file without PDF content and one of version 14, which only that copy holds, need every artboard.
+/// file without PDF content and one of an older version, which only that copy holds, need every artboard.
 fn ai_page_options(cmd: &str, f: &Format, doc: &Document, params: &Value) -> Result<(vectorcraft_format::SaveOptions, Option<(AiVersion, bool)>)> {
     let version = super::legacy_ai::editing_version(cmd, f, params)?;
     version.check_artboards(doc).map_err(|e| bad(cmd, e))?;
@@ -1053,9 +1054,9 @@ fn ai_page_options(cmd: &str, f: &Format, doc: &Document, params: &Value) -> Res
     let f = &if pdf_compatible { *f } else { without_pdf(f) };
     let native_options = super::native::ai_options(cmd, f, doc, params)?;
     let needs_all = if !pdf_compatible {
-        Some("pdfCompatible: false needs every artboard to keep the editable artwork")
+        Some("pdfCompatible: false needs every artboard to keep the editable artwork".to_string())
     } else {
-        (version == AiVersion::V14).then_some("aiVersion 14 needs every artboard")
+        version.number().map(|n| format!("aiVersion {n} needs every artboard"))
     };
     if let Some(why) = needs_all {
         let picked: ArtboardPick = super::encode::options(f, params)?;
@@ -1066,8 +1067,8 @@ fn ai_page_options(cmd: &str, f: &Format, doc: &Document, params: &Value) -> Res
     }
     let other_apps: AiEditingData = super::encode::options(f, params)?;
     let editing = other_apps.editing_data.unwrap_or(true);
-    if !editing && version == AiVersion::V14 {
-        return Err(bad(cmd, "aiVersion 14 is the form of the editing data: editingData can't be false"));
+    if let Some(n) = version.number().filter(|_| !editing) {
+        return Err(bad(cmd, format!("aiVersion {n} is the form of the editing data: editingData can't be false")));
     }
     Ok((native_options, editing.then_some((version, other_apps.embed_profiles.unwrap_or(true)))))
 }

@@ -2313,6 +2313,16 @@ arrowhead	Feather	இறகு
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	எழுத்துருச் சேமிப்பகத்திற்கு வெளியே நிறுவப்பட்ட ஓர் எழுத்துருவுக்கு இதே பெயர் உள்ளது. இந்த எழுத்துருவை நிறுவ, அதை உங்கள் கணினியின் எழுத்துருக் கருவிகளால் அகற்றவும்.
 	Sample Text	மாதிரி உரை
 @id	fontsBrowse.script	எழுத்துமுறை
+	Browse	உலாவு
+	Category	வகை
+@id	fontsBrowse.tabInstalled	நிறுவப்பட்டவை
+	Source	மூலம்
+	Sample	மாதிரி
+@id	fontsPanel.display	தலைப்பு எழுத்து
+@id	fontPicker.scriptFilter	எழுத்துமுறை
+@id	fontPicker.classScript	தொடரெழுத்து
+@id	fontsBrowse.variable	மாறி எழுத்துரு
+@id	fontPicker.formatVariable	மாறி எழுத்துரு
 	Search fonts	எழுத்துருக்களைத் தேடு
 	Search installed fonts	நிறுவப்பட்ட எழுத்துருக்களைத் தேடு
 	Selected text	தேர்ந்தெடுத்த உரை
