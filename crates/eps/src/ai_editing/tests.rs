@@ -18816,6 +18816,7 @@ fn a_symbol_in_a_transformed_images_mask_takes_its_check_first() {
         assert!(!notes.iter().any(|n| n.contains("drawn look") || n == crate::import::ENVELOPE_DRAWN), "{left} left: {notes:?}");
         let photo = back.layers[0].children().unwrap().last().unwrap();
         assert_eq!(photo.appearance.effects.len(), usize::from(live), "{left} left: {photo:?} {notes:?}");
+        assert_eq!(instances(photo), 1, "{left} left: {photo:?}");
         let symbol = back.symbols.iter().find(|s| s.name == "Bent").expect("the symbol in the mask");
         let mut envelopes = 0;
         symbol.art.walk(&mut |n| envelopes += usize::from(matches!(n.kind, NodeKind::Envelope { .. })));
