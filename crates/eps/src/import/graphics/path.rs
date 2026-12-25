@@ -31,6 +31,8 @@ impl Interp<'_> {
         if self.saved.len() >= MAX_GSAVE {
             return Err(PsError::Limit("too many saved graphics states"));
         }
+        // The copy saved counts what its paint takes for as long as it is there (`GState::live`).
+        self.spend_bytes(super::paint_bytes(&self.g.paint))?;
         self.alloc(std::mem::size_of_val(self.g.path.elements()))?;
         self.saved.push(self.g.clone());
         Ok(())
@@ -209,8 +211,15 @@ impl Interp<'_> {
         if self.g.paint.is_none() {
             return Ok(());
         }
+        // Each object drawn has a copy of its paint: a gradient's stops can take far more than its path.
+        let bytes = super::paint_bytes(&self.g.paint);
+        self.spend_bytes(bytes)?;
+        self.keep(bytes)?;
         let (paint, overprint) = (self.g.paint.clone(), self.g.overprint);
-        self.out.fill(bp, rule, paint, overprint, &self.g.clips);
+        if !self.out.fill(bp, rule, paint, overprint, &self.g.clips) {
+            // The object left out took its copy with it.
+            self.unalloc(bytes);
+        }
         Ok(())
     }
 
@@ -233,13 +242,17 @@ impl Interp<'_> {
         if extent.as_ref().is_some_and(|pts| pts.len() < 3) {
             return Ok(());
         }
+        let bytes = super::paint_bytes(&paint);
+        self.keep(bytes)?;
         if let Some(pts) = extent {
             self.clip_with(polygon(&pts), FillRule::NonZero);
         }
         let item = AppearanceItem::Fill(FillLayer { overprint: self.g.overprint, ..FillLayer::new(paint) });
         let node = Node::path(NodeId(0), PathData::from_bezpath(&area), Appearance { items: vec![item], ..Appearance::default() });
         let inside = std::mem::replace(&mut self.g.clips, clips);
-        self.out.push(node.with_mask(mask.map(Box::new)), &inside);
+        if self.out.push(node.with_mask(mask.map(Box::new)), &inside).is_none() {
+            self.unalloc(bytes);
+        }
         Ok(())
     }
 
@@ -248,14 +261,19 @@ impl Interp<'_> {
             return Ok(());
         }
         let st = self.stroke_layer()?;
-        self.out.stroke(bp, st, &self.g.clips);
+        let bytes = super::paint_bytes(&st.paint);
+        self.keep(bytes)?;
+        if !self.out.stroke(bp, st, &self.g.clips) {
+            self.unalloc(bytes);
+        }
         Ok(())
     }
 
     /// The stroke the graphics state draws, in document space. Each entry of the dash pattern it
-    /// copies counts as an operation.
+    /// copies counts as an operation, and its paint by the bytes copied.
     pub(super) fn stroke_layer(&mut self) -> Res<StrokeLayer> {
         self.spend(self.g.dash.len() as u64)?;
+        self.spend_bytes(super::paint_bytes(&self.g.paint))?;
         let k = self.scale();
         let w = self.g.width * k;
         let mut st = StrokeLayer::new(self.g.paint.clone(), if w > 0.0 && w.is_finite() { w } else { HAIRLINE });
@@ -442,12 +460,17 @@ impl Interp<'_> {
     }
 
     pub(super) fn clip_with(&mut self, path: BezPath, rule: FillRule) {
-        let Some(c) = self.out.clip(path, rule) else { return };
-        if self.g.clips.len() < MAX_NEST {
-            self.g.clips.push(c);
-        } else {
-            self.out.warn(&deep_clips());
+        if self.out.repeats_clip(&path, rule, self.saved.len(), &self.g.clips) {
+            return;
         }
+        if let Some(c) = self.out.clip(path, rule) {
+            if self.g.clips.len() < MAX_NEST {
+                self.g.clips.push(c);
+            } else {
+                self.out.warn(&deep_clips());
+            }
+        }
+        self.out.clipped(&self.g.clips);
     }
 
     /// The area the clip leaves, in document space (the page without a clip). The clip path read

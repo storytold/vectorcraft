@@ -3,7 +3,11 @@
 //! `/Array` there is no key), `;` closes it (after a last `values /key` entry, or a bare value: its
 //! content), leaving it as a value.
 
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
+
+use vectorcraft_color::Color;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum V {
@@ -149,18 +153,50 @@ const MAX_NAMES_COUNTED: usize = 10_000;
 
 /// The names read in a [`NameEncoding`], and the notes on those that weren't UTF-8: one for each
 /// name (the first [`MAX_NAME_NOTES`]), then one counting the others (up to
-/// [`MAX_NAMES_COUNTED`]).
+/// [`MAX_NAMES_COUNTED`]). With them, what a named color needs beside its own operands: the
+/// document's color model and the CMYK colors of its named colors.
 #[derive(Debug, Default)]
 pub struct Names {
     pub encoding: NameEncoding,
     noted: Vec<(String, bool)>,
     /// Hashes of the other names.
-    more: std::collections::HashSet<u64>,
+    more: HashSet<u64>,
+    /// The document is CMYK (`%AI9_ColorModel: 2`): a named color defined in RGB takes the CMYK
+    /// values the file gives beside its RGB ones.
+    pub(super) cmyk: bool,
+    /// The color each named color of a CMYK document has, by name ([`Names::add_inks`]).
+    inks: Arc<HashMap<String, Color>>,
 }
 
 impl Names {
     pub fn new(encoding: NameEncoding) -> Self {
         Self { encoding, ..Self::default() }
+    }
+
+    /// Take the colors `inks` of named colors, by name, for names that have none yet. Only a CMYK
+    /// document needs them.
+    pub(super) fn add_inks(&mut self, inks: impl Iterator<Item = (String, Color)>) {
+        if self.cmyk {
+            let kept = Arc::make_mut(&mut self.inks);
+            for (name, color) in inks {
+                kept.entry(name).or_insert(color);
+            }
+        }
+    }
+
+    /// The names for a reader of part of the same data: these without their notes.
+    pub(super) fn part(&self) -> Self {
+        Self { encoding: self.encoding, cmyk: self.cmyk, inks: self.inks.clone(), ..Self::default() }
+    }
+
+    /// The color of the named color `name`, read without a note, when that is a CMYK one.
+    pub(super) fn ink(&self, name: &V) -> Option<Color> {
+        let color = match name {
+            V::Str(s) => self.inks.get(&self.quiet(s)),
+            V::Name(n) => self.inks.get(n),
+            _ => None,
+        };
+        color.copied().filter(|c| matches!(c, Color::Cmyk { .. }))
     }
 
     /// `bytes` read in the encoding, without a note (a list or a parameter string that repeats

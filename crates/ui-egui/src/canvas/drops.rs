@@ -5,7 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
-use craft::behavior::{CanvasView, CursorIcon, CursorPriority, DropOperation, Input, Metrics, Sense};
+use craft::behavior::{CanvasView, Cursor, CursorIcon, CursorPriority, DropOperation, Input, Metrics, Sense};
 use craft::ui::canvas::{ToolContext, ToolPointer};
 use craft::ui::contract::{
     Common, Component, Cx, DragPreview, DropMark, DropTarget, ListDrag, MeasureCx, OsFiles, Pointer as _, Props, Role, Show as _,
@@ -15,6 +15,7 @@ use craft_geom::Point;
 use egui::{Pos2, Rect, Response, Ui, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
+use vectorcraft_engine::cmd::library::ItemKind;
 use vectorcraft_tools::drawn::objects_on_canvas;
 
 use super::BodyKind;
@@ -132,8 +133,11 @@ pub(crate) struct CanvasDrops<'a> {
     /// has the content the move started from ([`CarriedArt::before`]), and the document a tab rest showed is still the
     /// current one.
     given_up: bool,
-    /// Whether another window lies over the canvas at a point of it: a floating panel's OS window.
+    /// Whether another window lies over the canvas at a point of it: a floating panel's OS window, or another
+    /// document's.
     covered: &'a dyn Fn(Pos2) -> bool,
+    /// The cursor of the art held over the pane, set in a pass the pane would take it.
+    cursor: &'a Cell<Option<CursorIcon>>,
     out: &'a RefCell<Option<Dropped>>,
     /// The files from the OS the canvas places, and where their drop goes.
     files: (CanvasFiles<'a>, &'a RefCell<Option<CanvasDrop>>),
@@ -175,6 +179,7 @@ impl Component for CanvasDrops<'_> {
             // Into another view of its document the art moves, unless Alt copies it; another document takes a copy.
             let icon = if carried.document == self.document && op != DropOperation::Copy { CursorIcon::Move } else { CursorIcon::Copy };
             cx.cursor(icon, CursorPriority::Drag);
+            self.cursor.set(Some(icon));
         }
         if self.kind == BodyKind::Live {
             // The art of this canvas's own document is not accepted as a panel payload: its move resumes.
@@ -214,16 +219,20 @@ impl Component for CanvasDrops<'_> {
 }
 
 /// Shows the drop catcher over the body of window `win` and applies the drop released on it. While the tiled panes
-/// draw before the current window's body ([`super::panes`]), a pane's catcher waits for that body, whose tool starts
-/// the carry it catches: the pane's area is noted instead.
+/// draw before the current window's body ([`super::panes`]), the catcher of a pane in the main window waits for that
+/// body, whose tool starts the carry it catches: the pane's area is noted instead. A pane in an OS window of its own
+/// catches in that window, in its own points.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: BodyKind) {
     let rect = ui.max_rect();
     if kind == BodyKind::Pane
+        && ui.ctx().viewport_id() == egui::ViewportId::ROOT
         && let Some(later) = &mut app.canvas.panes.drops
     {
         later.push((win, rect, ui.layer_id()));
         return;
     }
+    #[cfg(test)]
+    app.caught.fail("drops", win);
     let view = match kind {
         BodyKind::Live => app.canvas_view(),
         BodyKind::Pane => pane_view(app, win, rect),
@@ -238,7 +247,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: BodyKi
         app.canvas.carry_target.is_none_or(|target| Some(target) == current)
             && app.session.documents().iter().any(|d| d.uid == a.document && d.same_content(&a.before))
     });
-    let (out, files_out) = (RefCell::new(None), RefCell::new(None));
+    let (out, files_out, cursor) = (RefCell::new(None), RefCell::new(None), Cell::new(None));
     let ctx = ui.ctx().clone();
     let accept_os_files = crate::place::os_drop_for_viewport(app, &ctx);
     let covered = |at: Pos2| crate::panel_docking::os_window_at(app, &ctx, at);
@@ -253,11 +262,13 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: BodyKi
         sources,
         given_up,
         covered: &covered,
+        cursor: &cursor,
         out: &out,
         files,
         accept_os_files,
     };
     drops.id_salt(("canvas-drops", win)).show_at(ui, rect);
+    follow_carry_cursor(app, &ctx, cursor.get());
     if let Some(files) = files_out.take() {
         app.canvas.windows.os_drop_viewport = None;
         if kind == BodyKind::Pane {
@@ -279,6 +290,11 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: BodyKi
         }
         BodyKind::Pane => drop_on_pane(app, win, &drop),
     }
+    // The keyboard follows the art out of a document's OS window; a floating window takes it as it comes to the front.
+    #[cfg(not(target_arch = "wasm32"))]
+    if ui.ctx().viewport_id() == egui::ViewportId::ROOT && crate::doc_windows::current(app) == Some(win) {
+        crate::doc_windows::focus_main_window(app, ui.ctx());
+    }
     ui.ctx().request_repaint();
 }
 
@@ -299,6 +315,25 @@ pub(crate) fn drop_on_pane(app: &mut VectorcraftApp, win: Win, drop: &Dropped) {
     }
     if let Err(e) = result {
         app.status(e);
+    }
+}
+
+/// Shows the cursor of the pane that would take the carried art in the other windows too: during the drag the OS shows
+/// the cursor of the window the button was pressed in. `icon` is the one the running window's pane asked for.
+fn follow_carry_cursor(app: &mut VectorcraftApp, ctx: &egui::Context, icon: Option<CursorIcon>) {
+    let (here, frame) = (ctx.viewport_id(), ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT));
+    if let Some(icon) = icon {
+        let before = app.canvas.carry_cursor.replace((here, frame, icon));
+        if before.is_none_or(|(window, seen, shown)| (window, shown) != (here, icon) || seen + 1 < frame) {
+            // The window with the button may have drawn before this one.
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    } else if let Some((window, seen, icon)) = app.canvas.carry_cursor
+        && window != here
+        && frame <= seen + 1
+        && craft::ui::runtime::drag::active::<CarriedArt>(ctx).is_some()
+    {
+        craft::ui::runtime::cursor::request(ctx, Cursor::System(icon), CursorPriority::Drag);
     }
 }
 
@@ -371,6 +406,9 @@ pub(crate) fn apply_drop(app: &mut VectorcraftApp, drop: &Dropped) -> Result<(),
         },
         Payload::Panel(PanelDrag::LibraryGraphic { library, item }) => {
             run(app, "library.use", json!({"library": library, "kind": "graphic", "item": item, "center": [at.x, at.y]}))
+        }
+        Payload::Panel(PanelDrag::LibraryItem { library, kind: ItemKind::Text, item }) => {
+            run(app, "library.use", json!({"library": library, "kind": "text", "item": item, "center": [at.x, at.y]}))
         }
         Payload::Brush(key) if app.session.active().is_some_and(|st| (st.uid, st.reverts) == (key.doc, key.reverts)) => match hit() {
             None if brush_has_art(app, key) && no_art_at(app, at, zoom) => {

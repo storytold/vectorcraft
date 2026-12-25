@@ -173,9 +173,9 @@ const ART: Rect = Rect::new(10.0, 10.0, 50.0, 50.0);
 const PAPER_WHITE: Color = Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 0.0 };
 const BLACK_INK: Color = Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 1.0 };
 
-/// The Sketch filters, Neon Glow, Glowing Edges and Smart Blur's Edge Only mode draw art in a CMYK
-/// document as they draw art of the same screen color in an RGB document, whichever inks hold it:
-/// none, black, the other three, or both.
+/// The Sketch filters, Neon Glow, Colored Pencil, Glowing Edges and Smart Blur's Edge Only mode draw
+/// art in a CMYK document as they draw art of the same screen color in an RGB document, whichever
+/// inks hold it: none, black, the other three, or both.
 #[test]
 fn filters_that_redraw_tones_read_all_the_inks_once() {
     let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
@@ -183,6 +183,11 @@ fn filters_that_redraw_tones_read_all_the_inks_once() {
     let neon = [("artistic.neonGlow", serde_json::json!({"glowBrightness": 50}))];
     let glowing = [("stylize.glowingEdges", serde_json::json!({"edgeWidth": 1, "edgeBrightness": 3, "smoothness": 1}))];
     let edges = [("blur.smart", serde_json::json!({"radius": 3, "blurMode": "edgeOnly"}))];
+    let pencil = [("artistic.coloredPencil", serde_json::json!({"strokePressure": 15}))];
+    let white_in_gray = vec![(ART, Color::cmyk(0.0, 0.0, 0.0, 0.3)), (Rect::new(20.0, 20.0, 40.0, 40.0), PAPER_WHITE)];
+    // Bare gray paper, and the lightest strokes.
+    let no_strokes = [("sketch.chalkCharcoal", serde_json::json!({"chalkArea": 0, "charcoalArea": 0}))];
+    let no_pressure = [("sketch.chalkCharcoal", serde_json::json!({"strokePressure": 0}))];
     let (white, middle) = (vec![(ART, PAPER_WHITE)], (30, 30));
     let light_in_black = vec![(ART, BLACK_INK), (Rect::new(20.0, 20.0, 40.0, 40.0), Color::cmyk(0.0, 0.0, 0.0, 0.3))];
     for (art, effects, at) in [
@@ -191,10 +196,14 @@ fn filters_that_redraw_tones_read_all_the_inks_once() {
         (vec![(ART, Color::cmyk(1.0, 1.0, 0.0, 0.0))], &relief, middle),
         (vec![(ART, Color::cmyk(0.0, 1.0, 0.0, 0.5))], &relief, middle),
         (white.clone(), &neon, middle),
+        // Beside the white square, where the pencil lines hide the gray paper.
+        (white_in_gray, &pencil, (16, 30)),
         // Just inside the art's left side, where its edge glows.
         (white, &glowing, (11, 30)),
         // Just inside the light square's left side.
         (light_in_black, &edges, (21, 30)),
+        (vec![(ART, Color::cmyk(0.0, 1.0, 0.0, 0.5))], &no_strokes, middle),
+        (vec![(ART, Color::cmyk(0.0, 1.0, 0.0, 0.5))], &no_pressure, middle),
     ] {
         let [r, g, b, a] = pixel(&filtered(ColorMode::Rgb, &art, effects), at, &opts);
         assert_eq!(a, 255, "{effects:?} on {art:?}");
@@ -204,18 +213,6 @@ fn filters_that_redraw_tones_read_all_the_inks_once() {
         let got = pixel(&filtered(ColorMode::Cmyk, &art, effects), at, &opts);
         assert!(near(got, want, 10), "{effects:?} on {art:?}: {got:?}, expected {want:?}");
     }
-}
-
-/// Chalk & Charcoal without stroke pressure leaves the art as it is, in its own inks.
-#[test]
-fn a_sketch_filter_that_changes_nothing_keeps_the_inks() {
-    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
-    let inks = |params: serde_json::Value| {
-        let d = filtered(ColorMode::Cmyk, &[(ART, BLACK_INK)], &[("sketch.chalkCharcoal", params)]);
-        Renderer::new().render_region_inks(&d, d.artboards[0].rect, 1.0, &opts).as_chunks::<4>().0[30 * 60 + 30]
-    };
-    assert_eq!(inks(serde_json::json!({"strokePressure": 0})), [0, 0, 0, 255], "no pressure");
-    assert_eq!(inks(serde_json::json!({"chalkArea": 0, "charcoalArea": 0})), [0, 0, 0, 255], "no chalk or charcoal");
 }
 
 /// A Drop Shadow after a Rasterize and a Sketch filter keeps the filter's picture: the filter reads

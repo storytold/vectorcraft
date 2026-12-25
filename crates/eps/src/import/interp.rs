@@ -50,6 +50,40 @@ pub(crate) fn with_ops_limit<R>(limit: u64, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The most memory the objects a program holds take at one time on this thread ([`MAX_MEMORY`]
+    /// unless a test lowered it).
+    static LIVE_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_MEMORY) };
+}
+
+/// The most memory (bytes) the strings, arrays, dictionaries and graphics states a program holds
+/// take at one time: [`MAX_MEMORY`].
+#[cfg(not(test))]
+const fn max_live() -> usize {
+    MAX_MEMORY
+}
+
+/// The most memory (bytes) the strings, arrays, dictionaries and graphics states a program holds
+/// take at one time: [`LIVE_LIMIT`] of this thread.
+#[cfg(test)]
+fn max_live() -> usize {
+    LIVE_LIMIT.get()
+}
+
+/// Runs `f` with [`max_live`] set to `limit` on this thread, and restores it afterwards.
+#[cfg(test)]
+pub(crate) fn with_live_limit<R>(limit: usize, f: impl FnOnce() -> R) -> R {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LIVE_LIMIT.set(self.0);
+        }
+    }
+    let _restore = Restore(LIVE_LIMIT.replace(limit));
+    f()
+}
+
 /// More operations a file may run for each byte of its program: a large file that draws a lot
 /// runs proportionally more, and stays bounded by its length.
 const OPS_PER_BYTE: u64 = 64;
@@ -66,12 +100,20 @@ pub(crate) const MAX_GSAVE: usize = 1000;
 /// Most read-only procedures remembered (see `Interp::readonly`); each keeps its procedure.
 const MAX_READONLY: usize = 1 << 16;
 /// Most memory (bytes) a program may ask for in all: strings, arrays, decoded data, images,
-/// saved paths.
+/// saved paths. The strings, arrays and dictionaries a program holds at one time have a limit of
+/// their own, as large ([`max_live`]).
 const MAX_MEMORY: usize = 1 << 30;
 
 pub(crate) struct Interp<'a> {
     /// The list of the arrays and dictionaries made since this started ([`super::obj::track`]).
     made: u64,
+    /// The bytes of the strings, arrays and dictionaries alive on this thread when this started
+    /// ([`super::obj::live_bytes`]).
+    live_before: usize,
+    /// The names the scanner made that the program can keep ([`Interp::count_name`]).
+    names_scanned: super::obj::Names,
+    /// The program's own file, one object whatever number of times `currentfile` gives it.
+    pub own_file: Rc<RefCell<Stream>>,
     pub lex: Lexer<'a>,
     /// The files being run (`cvx exec`), innermost last: the program reads from the last one, and
     /// it is `currentfile` while it runs.
@@ -152,6 +194,9 @@ pub(crate) struct Interp<'a> {
     /// `bind` in chapter 8), so a procedure bound when it was defined keeps the names it didn't
     /// bind then, whatever operators they name by the time a later procedure that holds it is bound.
     readonly: HashSet<Shared<Obj>>,
+    /// The interpreter's own strings, `product` and `version`: read-only, whatever dictionary or
+    /// interval a program reaches them through (see [`Interp::write_str`]).
+    own_strings: [Shared<u8>; 2],
 }
 
 /// Where a PostScript error was raised: the operator that raised it (none for an unknown name)
@@ -228,10 +273,14 @@ const CATEGORIES: &str = "Category Generic Font CIDFont CMap FontSet Encoding Fo
 impl<'a> Interp<'a> {
     pub fn new(src: &'a [u8], g: GState, out: Out) -> Self {
         let made = super::obj::track();
+        let live_before = super::obj::live_bytes();
         let system = new_dict();
         // The standard encodings are also instances of the Encoding category, the same arrays
         // (PLRM 3rd ed., §3.9.2 and `findencoding`, <https://www.adobe.com/jp/print/postscript/pdfs/PLRM.pdf>).
         let encodings = new_dict();
+        let (product, version) = (Shared::new(b"VectorCraft".to_vec()), Shared::new(b"3010".to_vec()));
+        let own_strings = [product.clone(), version.clone()];
+        let (product, version, revision) = (Obj::Str(product), Obj::Str(version), Obj::Int(1));
         {
             let mut d = system.borrow_mut();
             for (op, name) in Op::ALL.iter().filter(|(op, _)| !Op::PROCSET.contains(op)) {
@@ -242,9 +291,21 @@ impl<'a> Interp<'a> {
                 d.insert(Key::name(name), e.clone());
                 encodings.borrow_mut().insert(Key::name(name), e);
             }
-            // An integer, as interpreters have it (`systemdict /languagelevel get 2 ge`): run, the
+            // The constants, and what the interpreter is, as values (PLRM 3rd ed., §8.2): `get` and
+            // `load` find the value itself (`systemdict /languagelevel get 2 ge`), and run, the
             // name pushes it all the same.
-            d.insert(Key::name("languagelevel"), Obj::Int(3));
+            for (name, v) in [
+                ("true", Obj::Bool(true)),
+                ("false", Obj::Bool(false)),
+                ("null", Obj::Null),
+                ("languagelevel", Obj::Int(3)),
+                ("version", version),
+                ("product", product.clone()),
+                ("revision", revision.clone()),
+                ("serialnumber", Obj::Int(0)),
+            ] {
+                d.insert(Key::name(name), v);
+            }
         }
         // Each category's implementation dictionary (`/Generic /Category findresource`).
         let categories: Dict =
@@ -273,6 +334,10 @@ impl<'a> Interp<'a> {
             system.borrow_mut().insert(Key::name(name), Obj::Dict(fonts.clone()));
         }
         let (user, global, status, error) = (new_dict(), new_dict(), new_dict(), new_dict());
+        // Programs older than language level 2 ask statusdict for these, with the same values as
+        // systemdict's (PostScript Language Reference Supplement for versions 3010 and 3011, §6.2,
+        // <https://web.archive.org/web/2016/http://partners.adobe.com/public/developer/en/ps/PS3010and3011.Supplement.pdf>).
+        status.borrow_mut().extend([(Key::name("product"), product), (Key::name("revision"), revision)]);
         // Errors don't reach the program's handler, but prologs wrap the one they find.
         error.borrow_mut().insert(Key::name("handleerror"), Obj::proc(vec![]));
         // The standard dictionaries are values in systemdict, so `get`, `load` and `where` find
@@ -289,6 +354,9 @@ impl<'a> Interp<'a> {
         }
         Self {
             made,
+            live_before,
+            names_scanned: super::obj::Names::default(),
+            own_file: Rc::new(RefCell::new(Stream::Current)),
             lex: Lexer::new(src),
             running: vec![],
             stack: vec![],
@@ -328,13 +396,16 @@ impl<'a> Interp<'a> {
             out,
             illustrator: false,
             readonly: HashSet::new(),
+            own_strings,
         }
     }
 
     /// Run the program to its end, its first `showpage` or `quit`.
     pub fn run(&mut self) -> Res {
         loop {
-            let Some(o) = self.lex.next()? else { return Ok(()) };
+            // The end counts as an operation, so a limit that the last one went past, or that an image
+            // left out hid, ends the program with its error.
+            let Some(o) = self.lex.next()? else { return self.tick() };
             let o = self.scanned(o, self.lex.immediate)?;
             // A group begins before its `u` runs (`Some(true)`) and ends after its `U`
             // has (`Some(false)`).
@@ -372,6 +443,12 @@ impl<'a> Interp<'a> {
         self.journal.clear();
         // What the program linked into itself, reachable or not.
         super::obj::release_tracked(self.made);
+    }
+
+    /// The bytes counted against [`MAX_MEMORY`] now.
+    #[cfg(test)]
+    pub(crate) fn allocated(&self) -> usize {
+        self.allocated
     }
 
     // ---------- the operand stack ----------
@@ -447,6 +524,24 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// Is `s` one of the interpreter's own strings, or part of one?
+    fn is_own_string(&self, s: &Shared<u8>) -> bool {
+        self.own_strings.iter().any(|own| own.shares(s))
+    }
+
+    /// `invalidaccess` when string `s` is the interpreter's own (`product` is read-only, PLRM 3rd
+    /// ed., §8.2).
+    pub fn check_writable(&self, s: &Shared<u8>) -> Res {
+        if self.is_own_string(s) { ps_err("invalidaccess", "") } else { Ok(()) }
+    }
+
+    /// Write `bytes` into string `s` from `at` ([`Self::write`]): `rangecheck` when they don't fit,
+    /// `invalidaccess` when it is read-only ([`Self::check_writable`]).
+    pub fn write_str(&mut self, s: &Shared<u8>, at: usize, bytes: &[u8]) -> Res {
+        self.check_writable(s)?;
+        if self.write(s, at, bytes, Undo::Bytes)? { Ok(()) } else { ps_err("rangecheck", "") }
+    }
+
     /// An array or procedure.
     pub fn pop_array(&mut self) -> Res<Shared<Obj>> {
         match self.pop()? {
@@ -496,8 +591,24 @@ impl<'a> Interp<'a> {
         self.allocated = self.allocated.saturating_sub(bytes);
     }
 
+    /// Count one operation, and check what the program holds by then: the entries and elements made
+    /// from operands are counted where they are held ([`super::obj::live_bytes`]), not by
+    /// [`Self::alloc`].
     fn tick(&mut self) -> Res {
+        if self.holds_too_much() {
+            // Names the program dropped can still count. A program near the limit can sweep them
+            // over and over, so the work is charged.
+            self.spend((self.names_scanned.len() / 4) as u64)?;
+            self.names_scanned.sweep();
+            if self.holds_too_much() {
+                return Err(PsError::Limit("the program uses too much memory"));
+            }
+        }
         self.spend(1)
+    }
+
+    fn holds_too_much(&self) -> bool {
+        super::obj::live_bytes().saturating_sub(self.live_before) > max_live()
     }
 
     /// Charge for work on `n` bytes or objects in one operator: one operation per 256, as `search`
@@ -548,7 +659,7 @@ impl<'a> Interp<'a> {
                 // The run the values came from, so they fit.
                 Undo::Items(run, old) => _ = run.write(0, &old),
                 Undo::Bytes(run, old) => _ = run.write(0, &old),
-                Undo::Room(d, room) => d.borrow_mut().shrink_to(room),
+                Undo::Room(d, room) => d.shrink_to(room),
             }
         }
         spare.ops = self.ops_left();
@@ -715,9 +826,30 @@ impl<'a> Interp<'a> {
         r
     }
 
+    /// Count a name the scanner made and the program can keep: one text can run again and again, and
+    /// each run makes its names anew. They don't count by [`Self::alloc`], which refuses every byte
+    /// once an image left out has used up the memory, while the program goes on.
+    pub fn count_name(&mut self, name: &Rc<str>) -> Res {
+        self.names_scanned.add(name);
+        self.spend_bytes(name.len())
+    }
+
+    /// [`Self::count_name`] for scanned object `o`, or for the names in the procedure it is.
+    fn count_names(&mut self, o: &Obj, depth: usize) -> Res {
+        match o {
+            // It runs and isn't kept, so a long program can have any number of them. `token`, which
+            // gives it to the program, counts it.
+            Obj::Exec(_) if depth == 0 => Ok(()),
+            Obj::Name(name) | Obj::Exec(name) => self.count_name(name),
+            Obj::Array { items, .. } if depth < MAX_DEPTH as usize => items.borrow().iter().try_for_each(|i| self.count_names(i, depth + 1)),
+            _ => Ok(()),
+        }
+    }
+
     /// An object as the scanner gives it: with `immediate`, its `//name`s replaced by their
     /// values (down through procedures), as they are when read.
     pub fn scanned(&mut self, o: Obj, immediate: bool) -> Res<Obj> {
+        self.count_names(&o, 0)?;
         // Every scan builds a fresh string or procedure, so a loop that rescans one text is charged
         // for each copy it keeps, not only for the text.
         self.charge_scanned(&o, 0)?;
@@ -1087,9 +1219,6 @@ impl<'a> Interp<'a> {
                 let r = if s >= 0 { v.checked_shl(s.min(63) as u32) } else { v.checked_shr(s.saturating_neg().min(63) as u32) };
                 self.push(Obj::Int(r.unwrap_or(0)))?;
             }
-            True => self.push(Obj::Bool(true))?,
-            False => self.push(Obj::Bool(false))?,
-            Null => self.push(Obj::Null)?,
             Exec => {
                 let o = self.pop()?;
                 self.call(o)?;
@@ -1191,18 +1320,20 @@ impl<'a> Interp<'a> {
                 } else {
                     show_text(&self.pop()?)
                 };
-                if !self.write(&s, 0, text.as_bytes(), Undo::Bytes)? {
-                    return ps_err("rangecheck", "");
-                }
+                self.write_str(&s, 0, text.as_bytes())?;
                 self.push_interval(Obj::Str(s), 0, text.len())?;
             }
             ReadOnly | ExecuteOnly | NoAccess => self.restrict_access(),
             SetPacking | SetGlobal | SetObjectFormat => {
                 self.pop()?;
             }
-            Rcheck | Wcheck => {
+            Rcheck => {
                 self.pop()?;
                 self.push(Obj::Bool(true))?;
+            }
+            Wcheck => {
+                let writable = !matches!(self.pop()?, Obj::Str(s) | Obj::ExecStr(s) if self.is_own_string(&s));
+                self.push(Obj::Bool(writable))?;
             }
             CurrentPacking | CurrentGlobal => self.push(Obj::Bool(false))?,
             NewArray => {
@@ -1257,7 +1388,8 @@ impl<'a> Interp<'a> {
                     Obj::Array { items, .. } => self.write(&items, index(&k)?, std::slice::from_ref(&v), Undo::Items)?,
                     Obj::Str(s) => {
                         let b = v.as_num().ok_or(PsError::Ps("typecheck", String::new()))?;
-                        self.write(&s, index(&k)?, &[b as i64 as u8], Undo::Bytes)?
+                        self.write_str(&s, index(&k)?, &[b as i64 as u8])?;
+                        true
                     }
                     Obj::Dict(d) => {
                         let key = k.key().ok_or(PsError::Ps("typecheck", String::new()))?;
@@ -1286,7 +1418,8 @@ impl<'a> Interp<'a> {
                     }
                     (Obj::Str(s), Obj::Str(from)) => {
                         self.spend_bytes(from.len())?;
-                        self.write(&s, at, &from.to_vec(), Undo::Bytes)?
+                        self.write_str(&s, at, &from.to_vec())?;
+                        true
                     }
                     _ => return ps_err("typecheck", ""),
                 };
@@ -1426,10 +1559,6 @@ impl<'a> Interp<'a> {
                     self.push(Obj::Int(v))?;
                 }
             }
-            Version => self.push(Obj::string(b"3010".to_vec()))?,
-            Revision => self.push(Obj::Int(1))?,
-            SerialNumber => self.push(Obj::Int(0))?,
-            Product => self.push(Obj::string(b"VectorCraft".to_vec()))?,
             RealTime | UserTime => self.push(Obj::Int(0))?,
             Print | EqPrint | EqEqPrint => {
                 self.pop()?;
@@ -1527,9 +1656,7 @@ impl<'a> Interp<'a> {
             Obj::Str(s) => {
                 let from = self.pop_str()?.to_vec();
                 self.spend_bytes(from.len())?;
-                if !self.write(&s, 0, &from, Undo::Bytes)? {
-                    return ps_err("rangecheck", "copy");
-                }
+                self.write_str(&s, 0, &from)?;
                 self.push_interval(Obj::Str(s), 0, from.len())?;
             }
             Obj::Dict(d) => {
@@ -1723,9 +1850,7 @@ impl<'a> Interp<'a> {
             if !self.matches(&template, &name)? {
                 continue;
             }
-            if !scratch.write(0, &name) {
-                return ps_err("rangecheck", "resourceforall");
-            }
+            self.write_str(&scratch, 0, &name)?;
             self.push_interval(Obj::Str(scratch.clone()), 0, name.len())?;
             if !self.body(&p)? {
                 break;
@@ -1804,6 +1929,9 @@ fn equal(a: &Obj, b: &Obj) -> bool {
         (Obj::Bool(x), Obj::Bool(y)) => x == y,
         (Obj::Array { items: x, .. }, Obj::Array { items: y, .. }) => x.same(y),
         (Obj::Dict(x), Obj::Dict(y)) => Rc::ptr_eq(x, y),
+        (Obj::File { stream: x, .. }, Obj::File { stream: y, .. }) => Rc::ptr_eq(x, y),
+        (Obj::GState(x), Obj::GState(y)) => Rc::ptr_eq(x, y),
+        (Obj::Save(x), Obj::Save(y)) => x == y,
         (Obj::Op(x), Obj::Op(y)) => x == y,
         _ => match (a.as_num(), b.as_num()) {
             (Some(x), Some(y)) => x == y,

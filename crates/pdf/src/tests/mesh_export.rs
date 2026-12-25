@@ -148,6 +148,7 @@ fn a_gradient_mesh_is_written_as_a_smooth_patch_shading() {
     });
     for want in [rgb(0, 0), rgb(2, 2), rgb(1, 1)] {
         let want = want.to_rgb();
+        // test-lint: allow all-unguarded each corner and want are [f32; 3]
         assert!(corners.iter().any(|c| c.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.02)), "{want:?} in {corners:?}");
     }
     assert_similar(&render_artboard(&d), &render_artboard(&back), 6.0, 0.01);

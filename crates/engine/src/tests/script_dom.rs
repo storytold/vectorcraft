@@ -5178,7 +5178,7 @@ fn z_order_position_of_each_layer_lists_them_once() {
 }
 
 /// `groupItems.createFromFile` on a collection whose group is gone reports the stale object before
-/// the member that is not available yet.
+/// it looks at the file.
 #[test]
 fn create_from_file_on_a_stale_group_collection_reports_it_stale() {
     let (mut s, a, b) = doc();
@@ -5187,8 +5187,8 @@ fn create_from_file_on_a_stale_group_collection_reports_it_stale() {
     s.execute("select.none", &json!({})).unwrap();
     let e = failure(&mut s, "var g = app.activeDocument.groupItems[0], c = g.groupItems; g.remove(); c.createFromFile(new File('x.svg'));");
     assert!(e.contains("Stale page item"), "{e}");
-    let e = failure(&mut s, "app.activeDocument.groupItems[0].groupItems.createFromFile(new File('x.svg'));");
-    assert!(e.contains("GroupItems.createFromFile is not available yet"), "{e}");
+    let e = failure(&mut s, "app.activeDocument.groupItems[0].groupItems.createFromFile('x.svg');");
+    assert!(e.contains("imageFile must be a File"), "{e}");
 }
 
 /// Each `getByName` on a layer's `pageItems` is charged to the host budget like one on the

@@ -82,7 +82,7 @@ impl ScreenFrame {
     pub fn to_screen(&self, p: Point) -> Option<(f64, f64)> {
         let (r, d, v) = (self.right, self.down, p - self.origin);
         let det = r.x * d.y - d.x * r.y;
-        (det.is_finite() && det.abs() > 1e-12).then(|| ((v.x * d.y - d.x * v.y) / det, (r.x * v.y - v.x * r.y) / det))
+        (det.is_finite() && det.abs() > 1e-12).then_some(((v.x * d.y - d.x * v.y) / det, (r.x * v.y - v.x * r.y) / det))
     }
 }
 
@@ -360,9 +360,6 @@ pub struct ToolContext<'a> {
     /// and the type tools select again what was selected before a new path or type object once it
     /// is finished.
     pub select_new_art: bool,
-    /// Selection & Anchor Display → Cut Width Profiles with Scissors (Shift+Alt) (off by default):
-    /// on, Shift+Alt with the Scissors tool splits/rotates variable-width profiles.
-    pub scissors_cut_width_profile: bool,
     /// Selection & Anchor Display → Select Paths Edited with Width Tool (off by default): on,
     /// modifying an unselected path's variable-width stroke with the Width tool selects it.
     pub select_width_edited_paths: bool,
@@ -399,6 +396,9 @@ pub struct ToolContext<'a> {
     /// General → Paintbrush Click Draws a Dot: a Paintbrush click that does not drag, with no named
     /// brush, draws a dot at the click (`path.freehand` with `dot: true`).
     pub paintbrush_click_dot: bool,
+    /// General → Corner Tool Uses Last Corner Radius: a Corner Tool drag that sizes a corner leaves
+    /// its final radius in the tool for the next click.
+    pub corner_tool_last_radius: bool,
     /// Selection & Anchor Display → Command Click to Select Objects Behind: once a Cmd/Ctrl press
     /// with the Selection tool has armed it ([`Self::behind_armed`]), a Cmd/Ctrl-click selects the
     /// object under the selected one, the next click the one under that.
@@ -516,13 +516,17 @@ pub struct ToolContext<'a> {
     /// which each preview of the interaction replaces the document with before it applies. None
     /// outside an interaction.
     pub interaction_doc: Option<&'a Document>,
+    /// While an interaction is in progress: the selection its previews start from, without the objects
+    /// that a command run during it removed, hid or locked, and the document revision
+    /// ([`Self::revision`]) at which it began or such a command last changed [`Self::interaction_doc`].
+    pub interaction_base: Option<(&'a Selection, u64)>,
 }
 
 impl<'a> ToolContext<'a> {
     /// The art snap targets are gathered from: the document, limited as Smart Guides › Snapping
-    /// Scope asks ([`Self::snap_scope`]).
+    /// Scope asks ([`Self::snap_scope`]), with the art its clipping masks show in the current view.
     pub fn snap_art(&self) -> guides::SnapArt<'a> {
-        guides::SnapArt { doc: self.doc, scope: self.snap_scope }
+        guides::SnapArt { doc: self.doc, scope: self.snap_scope, masks: self.hit_options() }
     }
 }
 

@@ -273,7 +273,7 @@ fn checked(cmd: &str, f: &str) -> Result<&'static Format> {
 pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     let cmd = mode.command();
     let st = s.doc()?;
-    let source = save_source(st);
+    let source = st.confirmed_doc();
     let path = str_param(p, "path").map(str::to_string);
     let format = match (mode, str_param(p, "format"), path.as_deref().and_then(format_for_name)) {
         // `.ait` when the format or else the path's extension names it; else a native template.
@@ -321,7 +321,7 @@ pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     };
     // With no options given, use the ones the document was last saved with in this format if requested.
     let from_memory = use_remembered && given.is_empty() && format.id == st.format;
-    let mut options = if from_memory { remembered_save_options_for(st, source) } else { given };
+    let mut options = if from_memory { remembered_save_options(st) } else { given };
     if is_svg(format)
         && st.svg_open_sizing == vectorcraft_svg::ImportSizing::Standard
         && use_remembered
@@ -390,7 +390,7 @@ pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     // again.
     let mut kept = Map::new();
     if format.id == "ai" && format.id == st.format {
-        let last = remembered_save_options_for(st, source);
+        let last = remembered_save_options(st);
         for o in format.options.iter().filter(|o| !file_reads(format, legacy, o.name)) {
             let value = if from_memory {
                 options.remove(o.name)
@@ -484,12 +484,9 @@ fn native_preference(s: &Session, st: Option<&DocState>, key: &str) -> Option<bo
 /// left out, and one that moved is named by its new number. When none of the artboards the save
 /// used is left, the pick is left out, and a save without options writes the artboards it writes
 /// when none is named. `range` `"all"` stays as it is. Artboards given to a save are still checked.
+/// The artboards are those of the document a save writes ([`DocState::confirmed_doc`]).
 pub fn remembered_save_options(st: &DocState) -> Map<String, Value> {
-    remembered_save_options_for(st, &st.doc)
-}
-
-/// Resolve remembered artboard IDs in the drawing the caller will use.
-fn remembered_save_options_for(st: &DocState, source: &Document) -> Map<String, Value> {
+    let source = st.confirmed_doc();
     let mut options = st.save_options.clone();
     // Version 6 adds only the infinite canvas. A remembered version on the other side of it from the
     // canvas (below 6 for an infinite canvas, which it can't hold; 6 or later for a standard one,
@@ -676,6 +673,7 @@ fn fidelity_warning(f: &Format) -> Option<String> {
 #[derive(Clone)]
 pub struct SaveJob {
     plan: SavePlan,
+    _document_fonts: Option<Arc<crate::cmd::documentfonts::DocumentFonts>>,
     /// The document as written (with the view to reopen at, links relative to the file).
     doc: Arc<Document>,
     /// The encoder's params.
@@ -800,19 +798,23 @@ pub(super) fn artboard_doc(doc: &Document, i: usize) -> Document {
 pub(super) fn keep_art_on(d: &mut Document, r: craft_geom::Rect) {
     d.last_view = None;
     d.layers_open = None;
-    for layer in &mut d.layers {
-        keep_on(layer, r);
+    let mut layers = std::mem::take(&mut d.layers);
+    let symbols = d.symbol_boxes();
+    for layer in &mut layers {
+        keep_on(layer, &symbols, r);
     }
+    drop(symbols);
+    d.layers = layers;
 }
 
 /// Keep in layer `n` (and its sublayers) only the objects touching `r`, and those without bounds.
-fn keep_on(n: &mut Arc<vectorcraft_doc::Node>, r: craft_geom::Rect) {
+fn keep_on(n: &mut Arc<vectorcraft_doc::Node>, symbols: &vectorcraft_doc::SymbolBoxes, r: craft_geom::Rect) {
     let touches = |b: craft_geom::Rect| b.x0 <= r.x1 && b.x1 >= r.x0 && b.y0 <= r.y1 && b.y1 >= r.y0;
     if let Some(children) = Arc::make_mut(n).children_mut() {
         // An object whose bounds can't be measured (type in a missing font) stays: dropping it loses art.
-        children.retain(|c| c.is_layer() || c.visual_bounds().is_none_or(touches));
+        children.retain(|c| c.is_layer() || c.visual_bounds_with(symbols).is_none_or(touches));
         for c in children.iter_mut().filter(|c| c.is_layer()) {
-            keep_on(c, r);
+            keep_on(c, symbols, r);
         }
     }
 }
@@ -1034,11 +1036,6 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, editing: bo
     Ok(enc)
 }
 
-/// The confirmed document a save writes. A dialog preview can stay on show while it is saved.
-fn save_source(st: &DocState) -> &Arc<Document> {
-    st.interaction.as_ref().filter(|it| it.dialog_preview).map_or(&st.doc, |it| &it.doc)
-}
-
 /// Snapshot the active document's confirmed drawing for `plan` (stamping File Info's dates on the
 /// snapshot when the file becomes the document's own; the live document gets them in [`SaveJob::finish`]).
 /// Bad options fail here, before anything is encoded.
@@ -1048,13 +1045,13 @@ pub fn save_job(s: &mut Session, plan: SavePlan) -> Result<SaveJob> {
     // The web build, without a clock, leaves the dates unless given one.
     let at = if plan.path.is_some() && plan.retargets() { clock_date(s, "modified", plan.modified) } else { None };
     let st = s.doc()?;
-    job_for_stamped(s, st, save_source(st), plan, at)
+    job_for_stamped(s, st, st.confirmed_doc(), plan, at)
 }
 
-/// Snapshot `st` (any open document of `s`) for `plan`, without stamping dates (Data Recovery
-/// snapshots documents that aren't active).
+/// Snapshot the confirmed drawing of `st` (any open document of `s`) for `plan`, without stamping
+/// dates (Data Recovery snapshots documents that aren't active).
 pub(crate) fn job_for(s: &Session, st: &DocState, plan: SavePlan) -> Result<SaveJob> {
-    job_for_stamped(s, st, &st.doc, plan, None)
+    job_for_stamped(s, st, st.confirmed_doc(), plan, None)
 }
 
 fn job_for_stamped(s: &Session, st: &DocState, source: &Arc<Document>, plan: SavePlan, stamped: Option<i64>) -> Result<SaveJob> {
@@ -1137,6 +1134,7 @@ fn job_for_stamped(s: &Session, st: &DocState, source: &Arc<Document>, plan: Sav
     let link_paths = (st.path.clone(), st.links_from.clone());
     Ok(SaveJob {
         plan,
+        _document_fonts: st.document_fonts(),
         doc,
         params,
         recording_options,
@@ -1165,7 +1163,7 @@ impl SavePlan {
     /// During a dialog preview, check the confirmed document.
     pub fn validate(&self, s: &Session) -> Result<()> {
         let st = s.doc()?;
-        job_for_stamped(s, st, save_source(st), self.clone(), None).map(drop)
+        job_for_stamped(s, st, st.confirmed_doc(), self.clone(), None).map(drop)
     }
 }
 
@@ -1535,8 +1533,9 @@ impl SaveJob {
         }
         if saved {
             // A background save may have written an older snapshot. Keep the recovery copy
-            // while newer edits are still unsaved, including if the next save fails.
-            if s.document_mut(uid).is_none_or(|st| !st.is_dirty()) {
+            // while newer edits are still unsaved, including if the next save fails. A dialog's
+            // live preview is not such an edit.
+            if s.document_mut(uid).is_none_or(|st| !st.has_unsaved_work()) {
                 crate::cmd::recovery::forget(s, uid);
             }
             // Also when the document closed while its file was being written.

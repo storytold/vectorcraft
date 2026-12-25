@@ -23,6 +23,14 @@ impl Effect {
                 "convertToShape.rectangle" | "convertToShape.roundedRectangle" | "convertToShape.ellipse" | "path.outlineObject"
             )
     }
+
+    /// Whether the group of an object's art carries this effect of the object, for an object that is
+    /// no group or layer (type, a symbol instance, a path drawn as pieces). A visible Pathfinder
+    /// effect does nothing on such an object, but would combine the pieces of its art in the group,
+    /// so it stays off it.
+    pub fn goes_on_art(&self) -> bool {
+        !(self.visible && self.id.starts_with("pathfinder."))
+    }
 }
 
 fn yes() -> bool {
@@ -55,6 +63,10 @@ pub struct FillLayer {
     /// them out (Overprint Preview and Separations Preview show it).
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub overprint: bool,
+    /// What Don't Fill Open Paths did with this fill in a document as it is drawn
+    /// ([`crate::Document::with_open_fills_hidden`]). Never saved.
+    #[serde(skip)]
+    pub open: crate::open_fills::OpenFill,
 }
 
 impl FillLayer {
@@ -75,6 +87,7 @@ impl FillLayer {
             visible: true,
             effects: vec![],
             overprint: false,
+            open: Default::default(),
         }
     }
 }
@@ -311,6 +324,11 @@ impl StrokeLayer {
     /// The widest the width profile makes the stroke, as a factor of its weight (1 without one).
     pub fn profile_max(&self) -> f64 {
         self.profile.as_ref().and_then(|p| p.points.iter().map(|&(_, l, r)| l.max(r)).reduce(f64::max)).unwrap_or(1.0).max(0.0)
+    }
+    /// The stroke's weight, times the most its brush widens with the width points it follows. The
+    /// room left for brush art is measured from it.
+    pub fn brush_weight(&self) -> f64 {
+        self.width * if self.brush_uses_width_profile { self.profile_max().max(1.0) } else { 1.0 }
     }
     /// [`Self::profile_start`] wrapped into `[0, 1)`, returning `0.0` when there is no profile or
     /// the offset is non-finite.

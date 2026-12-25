@@ -40,6 +40,7 @@ pub mod autosave;
 pub mod background;
 mod brand;
 pub mod canvas;
+mod caught;
 pub mod chrome;
 pub mod community;
 pub mod control;
@@ -180,10 +181,12 @@ pub struct VectorcraftApp {
     pub perf: Perf,
     /// The parts of the main window's last finished frame, which `ui.inspect` reports.
     pub(crate) spans: caches::FrameSpans,
+    /// The panics caught while the window drew, and the parts of it that stopped for them.
+    pub(crate) caught: caught::Caught,
     /// Docking state that lives for the session only.
     pub(crate) dock_rt: panel_docking::Runtime,
-    /// macOS: the room the app bar keeps at its left for the window buttons over it, in points
-    /// (0 where the OS draws no buttons over the app bar).
+    /// macOS: the room the app bar keeps for the window buttons the host centered on it, in the
+    /// interface's points (0 where the host centers none, and the title bar keeps its own room).
     pub titlebar_inset: f32,
     /// Last applied effect (Effect → Apply Last Effect).
     pub last_effect: Option<(String, serde_json::Value)>,
@@ -291,12 +294,17 @@ pub struct VectorcraftApp {
     pub concept_runs: panels::concept_vector::ConceptRuns,
     /// Retype's search of the installed fonts, off the UI thread ([`retype_runs`]).
     pub retype_runs: retype_runs::RetypeRuns,
+    /// The fonts next to documents being read off the UI thread ([`dialogs::missing_fonts`]).
+    pub(crate) document_fonts: Vec<dialogs::missing_fonts::Reading>,
     /// Language packs: the Preferences page's and the missing-pack bar's state ([`language_packs`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) language_packs: language_packs::Runtime,
     /// The font list and the font download running ([`font_downloads`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) font_downloads: font_downloads::Runtime,
+    /// The Fonts panel's browser while it is open ([`panels::fonts`]). The web has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fonts_panel: panels::fonts::Runtime,
     /// The Retype panel's fonts to download that look like the selection ([`panels::retype::similar`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) similar_fonts: panels::retype::similar::Similar,
@@ -332,6 +340,8 @@ pub struct VectorcraftApp {
     /// The undo step each value gesture in progress edits under: a scrub or a slider drag is one
     /// step however many values it sets.
     pub(crate) edit_scopes: HashMap<GestureId, edits::OpenScope>,
+    /// What the latest gesture in progress of a corner field has set on its corners.
+    pub(crate) corner_edit: Option<panels::CornerEdit>,
     /// The engine interaction each preview gesture in progress opened with its first preview.
     pub(crate) edit_previews: HashMap<GestureId, edits::OpenPreview>,
     /// The next command on the text the Type tool edits is the preview of a field's gesture

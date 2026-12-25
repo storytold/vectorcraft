@@ -40,6 +40,7 @@ mod ate;
 mod cid;
 mod data;
 mod file_fonts;
+mod font_info;
 mod graphics;
 mod interp;
 mod lex;
@@ -57,6 +58,8 @@ mod tests;
 #[cfg(test)]
 mod tests_cid;
 #[cfg(test)]
+mod tests_color_spaces;
+#[cfg(test)]
 mod tests_composite;
 #[cfg(test)]
 mod tests_fontnames;
@@ -66,6 +69,8 @@ mod tests_generators;
 mod tests_illustrator;
 #[cfg(test)]
 mod tests_images;
+#[cfg(test)]
+mod tests_memory;
 #[cfg(test)]
 mod tests_native;
 #[cfg(test)]
@@ -106,8 +111,8 @@ pub(crate) use ai::{
 };
 pub use ai::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
 pub(crate) use ate::{
-    MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_SEGMENTS, MAX_SPACING_NUMBER, MAX_STORY, MAX_VALUES as MAX_TEXT_VALUES, STRAIGHT_TURN,
-    record_version, spacing_share, turn_under,
+    MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_KERN_RUNS, MAX_SEGMENTS, MAX_SPACING_NUMBER, MAX_STORY, MAX_TAB_POSITION, MAX_TABS,
+    MAX_VALUES as MAX_TEXT_VALUES, STRAIGHT_TURN, dictionary_language_code, justification_percent, record_version, spacing_share, turn_under,
 };
 pub use file_fonts::PageFonts;
 pub use native::{
@@ -222,6 +227,7 @@ impl Dsc {
 /// and leaves the error's name out.
 pub const POSTSCRIPT_ERRORS: &[(&str, &str)] = &[
     ("dictstackunderflow", "the program ends a dictionary it didn't begin"),
+    ("invalidaccess", "the program writes into a string that is read-only"),
     ("invalidfileaccess", "the program opens a file, which the reader can't do"),
     ("invalidrestore", "the program restores a saved state that was already restored"),
     ("ioerror", "data the program reads is damaged or cut short, or the program asks for a position in a file that has none"),

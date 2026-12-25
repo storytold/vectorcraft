@@ -7,6 +7,8 @@ use vectorcraft_doc::{NodeKind, TextKind};
 
 use crate::*;
 
+pub(crate) mod doc_pictures;
+
 fn session() -> Session {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
@@ -553,9 +555,8 @@ fn malformed_docx_fails_cleanly() {
     zip64[end + 10..end + 12].copy_from_slice(&0xFFFFu16.to_le_bytes());
     let e = place(&mut s, "a.docx", &zip64).unwrap_err();
     assert!(e.contains("uses ZIP64 records"), "{e}");
-    // One paragraph more than placed type takes: a paragraph is written when the next one starts, so 100,002
-    // paragraphs write 100,001.
-    let e = place(&mut s, "a.docx", &store(&[("word/document.xml", document(&"<w:p/>".repeat(100_002)).as_bytes())])).unwrap_err();
+    // One paragraph more than placed type takes.
+    let e = place(&mut s, "a.docx", &store(&[("word/document.xml", document(&"<w:p/>".repeat(100_001)).as_bytes())])).unwrap_err();
     assert!(e.contains("too much text or formatting"), "{e}");
     // Containers nested past the depth read are skipped, and a part nested deeper still is refused.
     let nested = |n: usize| {
@@ -881,6 +882,18 @@ fn docx_hidden_and_deleted_paragraph_marks_and_line_ends_in_the_xml_keep_lists_i
     assert_eq!(t.plain_text(), "1.\tx\n2.\tx\n3.\tx\n4.\tx");
 }
 
+/// A list goes on in the document's text boxes, whose text comes after its own.
+#[test]
+fn docx_lists_go_on_in_text_boxes() {
+    let boxed = |text: &str| format!("<w:r><w:pict><w:txbxContent>{}</w:txbxContent></w:pict></w:r>", list_para(1, 0, "", &word_run(text)));
+    let first = [word_run("one"), boxed("three"), boxed("four")].concat();
+    let body = [list_para(1, 0, "", &first), list_para(1, 0, "", &word_run("two"))].concat();
+    let (t, _) = placed_lists(&body, "", &list_definition(1, &lvl(0, "decimal", "%1.", "")));
+    assert_eq!(t.plain_text(), "one\ntwo\nthree\nfour");
+    let markers: Vec<_> = list_markers(&t).into_iter().flatten().collect();
+    assert_eq!(markers, ["1.", "2.", "3.", "4."]);
+}
+
 #[test]
 fn docx_deleted_table_rows_and_cells_are_left_out_and_not_counted() {
     let numbered = format!("<w:tc>{}</w:tc>", list_para(1, 0, "", ""));
@@ -1057,6 +1070,36 @@ fn docx_whose_numbering_part_cannot_be_read_places_without_its_lists() {
     });
 }
 
+/// A document whose relationships name parts that its package doesn't have is placed with a warning
+/// for each, and one without such parts or relationships is placed without warnings.
+#[test]
+fn docx_names_the_parts_its_package_does_not_have() {
+    let document = format!(r#"<w:document xmlns:w="{W_NS}"><w:body>{}</w:body></w:document>"#, list_para(1, 0, "", &word_run("kept")));
+    let place = |rels: &str| {
+        let rels = format!("<Relationships>{rels}</Relationships>");
+        let files = [("word/document.xml", document.as_str()), ("word/_rels/document.xml.rels", rels.as_str())];
+        let zip = cmd::fileio::zip::store(&files).unwrap();
+        let mut s = session();
+        let r = s.execute("file.place", &json!({"name": "a.docx", "dataBase64": vectorcraft_format::base64_encode(&zip)})).unwrap();
+        assert_eq!(placed(&s, &r).0, "kept");
+        r["warnings"].clone()
+    };
+    let rel = |kind: &str, target: &str| format!(r#"<Relationship Id="{kind}" Type="officeDocument/{kind}" Target="{target}"/>"#);
+    assert_eq!(place(""), json!([]));
+    let lists = |name: &str| format!("the Word document's list numbers, bullets and list indents were left out: its package has no `{name}`");
+    let all = [rel("theme", "theme/theme1.xml"), rel("numbering", "lists.xml"), rel("styles", "/word/styles.xml")].concat();
+    assert_eq!(
+        place(&all),
+        json!([
+            "the Word document's theme fonts were left out: its package has no `word/theme/theme1.xml`",
+            lists("word/lists.xml"),
+            "the Word document's styles were left out: its package has no `word/styles.xml`",
+        ])
+    );
+    // A long name is cut to 256 bytes.
+    assert_eq!(place(&rel("numbering", &"x".repeat(1000))), json!([lists(&format!("word/{}", "x".repeat(251)))]));
+}
+
 #[test]
 fn docx_paragraph_that_names_only_its_list_keeps_its_styles_level() {
     let two = [lvl(0, "decimal", "%1.", ""), lvl(1, "lowerLetter", "%2.", "")].concat();
@@ -1132,6 +1175,8 @@ struct Word97 {
     clx: Option<Vec<u8>>,
     /// Changes the character properties' bin table: its file positions, then its page numbers.
     chpx_bin: Option<fn(&mut Vec<u32>)>,
+    /// The `Data` stream, which holds the pictures; empty: there is none.
+    data: Vec<u8>,
 }
 
 /// One 512-byte property page of `runs` (file positions and properties), written to `wd`; its
@@ -1287,12 +1332,16 @@ impl Word97 {
         for (i, (fc, lcb)) in pairs.iter().enumerate() {
             put(154 + 8 * i, &[fc.to_le_bytes(), lcb.to_le_bytes()].concat());
         }
-        compound_file(&[("WordDocument", &wd), (if self.zero_table { "0Table" } else { "1Table" }, &table)])
+        let mut streams = vec![("WordDocument", wd.as_slice()), (if self.zero_table { "0Table" } else { "1Table" }, &table)];
+        if !self.data.is_empty() {
+            streams.push(("Data", &self.data));
+        }
+        compound_file(&streams)
     }
 }
 
 /// A compound file holding `streams`.
-fn compound_file(streams: &[(&str, &[u8])]) -> Vec<u8> {
+pub(crate) fn compound_file(streams: &[(&str, &[u8])]) -> Vec<u8> {
     let mut cf = cfb::CompoundFile::create(std::io::Cursor::new(Vec::new())).unwrap();
     for (name, bytes) in streams {
         std::io::Write::write_all(&mut cf.create_stream(name).unwrap(), bytes).unwrap();
@@ -1605,7 +1654,8 @@ fn doc_indents_set_later_hold_over_the_styles_physical_or_logical_ones() {
 fn doc_tables_breaks_and_other_stories_place_as_paragraphs_and_tabs_with_warnings() {
     let in_table = prls(&[(0x2416, &[1])]);
     // A line break; a table row of two cells; a page break inside a paragraph and a section break
-    // that ends one; a picture, a tab and a nonbreaking hyphen; right-to-left justified text.
+    // that ends one; a picture that names no picture data, a tab and a nonbreaking hyphen;
+    // right-to-left justified text.
     let text = "Line one\u{B}line two\ra\u{7}b\u{7}\u{7}x\u{C}y\rsec\u{C}next\rpic\u{1}ture\tend\u{1E}ok\rrtl\r";
     let doc = Word97 {
         pieces: vec![(text, true)],
@@ -1639,9 +1689,9 @@ fn doc_tables_breaks_and_other_stories_place_as_paragraphs_and_tabs_with_warning
     assert_eq!(
         r["warnings"],
         json!([
-            "the Word document's pictures and embedded objects were left out",
             "the Word document's tables were placed as paragraphs with their cells separated by tabs",
             "the Word document's footnotes and comments were left out",
+            "1 picture in the Word document was left out: missing from the document or damaged",
         ])
     );
 }
@@ -1833,22 +1883,19 @@ fn place_reads_what_open_reads_and_text_files() {
     use cmd::fileio::{DOC_EXTS, DOCX_EXTS, OPEN_EXTS, PLACE_EXTS, RTF_EXTS, TEXT_EXTS};
     assert_eq!(PLACE_EXTS, [OPEN_EXTS, TEXT_EXTS, RTF_EXTS, DOCX_EXTS, DOC_EXTS].concat());
     let filters: Vec<_> = cmd::fileio::place_filters().collect();
-    let word: (&str, &[&str]) = ("Word", &["docx", "doc"]);
-    assert_eq!((filters.first(), filters.last()), (Some(&("All placeable files", cmd::fileio::place_exts())), Some(&word)));
-    assert_eq!(filters.get(filters.len() - 3..), Some(&[("Text", TEXT_EXTS), ("RTF", RTF_EXTS), word][..]));
-    // File › Open lists them in "All readable files", after the formats it reads, and in filters
-    // of their own after the format filters; the documents File › Open reads (Batch's source files,
-    // `openExtensions`) leave them out.
+    assert_eq!(filters.first(), Some(&("All placeable files", cmd::fileio::place_exts())));
+    // File › Open lists them in "All readable files", after the formats it reads, and both dialogs
+    // in filters of their own, sorted among the format filters; the documents File › Open reads
+    // (Batch's source files, `openExtensions`) leave them out.
     let open: Vec<_> = cmd::fileio::open_filters().collect();
     assert_eq!(open[0].0, "All readable files");
     assert!(open[0].1.starts_with(cmd::fileio::place_exts()), "{:?}", open[0].1);
-    let text = open.iter().position(|f| f.0 == "Text").expect("File › Open has a Text filter");
-    assert_eq!(open.get(text..text + 3), Some(&[("Text", TEXT_EXTS), ("RTF", RTF_EXTS), word][..]));
-    assert_eq!(
-        open.get(text - 1).map(|f| f.0),
-        cmd::fileio::FORMATS.iter().rfind(|f| cmd::fileio::reads(f)).map(|f| f.label),
-        "after the format filters"
-    );
+    for filters in [&filters, &open] {
+        let at = |label: &str| filters.iter().position(|f| f.0 == label).unwrap_or_else(|| panic!("no {label} filter: {filters:?}"));
+        assert_eq!((filters[at("Text")].1, filters[at("RTF")].1, filters[at("Word")].1), (TEXT_EXTS, RTF_EXTS, &["docx", "doc"][..]));
+        assert!(at("PSD") < at("RTF") && at("RTF") < at("SVG"), "{filters:?}");
+        assert!(at("Targa") < at("Text") && at("Text") < at("TIFF") && at("WMF") < at("Word"), "{filters:?}");
+    }
     assert!(!cmd::fileio::open_extensions().iter().any(|e| ["txt", "rtf", "docx", "doc"].contains(e)));
 }
 

@@ -417,6 +417,31 @@ fn a_queue_that_makes_the_copies_gets_one() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A job for a route that draws the pages in RGB holds a CMYK document's colors in sRGB.
+#[test]
+fn a_route_that_draws_in_rgb_gets_a_cmyk_document_in_srgb() {
+    let base = folder("srgb-drawing");
+    let mut s = session(&base);
+    s.execute("file.new", &json!({"width": 300, "height": 200, "colorMode": "cmyk"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
+    s.execute("paint.setFill", &json!({"color": {"c": 29, "m": 100, "y": 98, "k": 40}})).unwrap();
+    for srgb in [false, true] {
+        s.script_printers = Some(printers().with_srgb_drawing(srgb));
+        run(&mut s, &base, "app.activeDocument.print();").unwrap();
+        let jobs = s.take_script_prints();
+        assert_eq!(String::from_utf8_lossy(&jobs[0].pdf).contains("/ICCBased"), !srgb, "sRGB: {srgb}");
+        let mut fills = vec![];
+        vectorcraft_pdf::import(&jobs[0].pdf).unwrap().walk(|n| {
+            if let Some(vectorcraft_color::Paint::Solid { color, .. }) = n.appearance.fill().map(|f| &f.paint) {
+                fills.push(*color);
+            }
+        });
+        let model = if srgb { vectorcraft_color::cms::Model::Rgb } else { vectorcraft_color::cms::Model::Cmyk };
+        assert!(!fills.is_empty() && fills.iter().all(|c| c.model() == model), "sRGB: {srgb}: {fills:?}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// A run that throws, runs out of fuel or ends at a failed command keeps no job.
 #[test]
 fn a_run_that_fails_keeps_no_print_job() {
@@ -588,11 +613,12 @@ fn disabling_fit_preserves_other_base_scaling_modes() {
     let base = folder("fit-false");
     let mut s = session(&base);
     let dir = data_folder(&mut s, &base);
+    // The bounds of each path, and whether it draws.
     let boxes = |path: &Path| {
         let mut boxes = Vec::new();
         vectorcraft_pdf::import(&std::fs::read(path).unwrap()).unwrap().walk(|node| {
             if let Some(bounds) = node.path_data().and_then(|p| p.bounds()) {
-                boxes.push(bounds);
+                boxes.push((bounds, node.appearance.has_drawn_fill() || node.appearance.has_drawn_stroke()));
             }
         });
         boxes
@@ -619,7 +645,7 @@ fn disabling_fit_preserves_other_base_scaling_modes() {
                 ),
             );
             let expected = boxes(&dir.join("want.pdf"));
-            assert!(!expected.is_empty());
+            assert!(expected.iter().any(|(_, draws)| *draws), "{mode}: nothing on the page draws: {expected:?}");
             assert_eq!(boxes(&out), expected, "{mode}, preset: {preset}");
             assert_eq!(pages(&out).len() as u64, want["pages"].as_u64().unwrap());
         }
