@@ -2328,7 +2328,14 @@ fn effects_of_a_repeated_object_do_not_move_the_copies() {
         key.transform(Affine::translate((0.0, 200.0)), true);
         let spec = Box::new(vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() });
         let blend = Node::new(NodeId(800), NodeKind::Blend { children: vec![square(effect.clone()), Arc::new(key)], spec });
-        let cases = [("grid", repeat(grid(effect.clone()))), ("radial", repeat(radial)), ("mirror", repeat(mirror)), ("blend", blend)];
+        let envelope = Node { id: NodeId(800), ..envelope(Node { id: NodeId(803), ..repeat(grid(effect.clone())) }, false) };
+        let cases = [
+            ("grid", repeat(grid(effect.clone()))),
+            ("radial", repeat(radial)),
+            ("mirror", repeat(mirror)),
+            ("blend", blend),
+            ("envelope", envelope),
+        ];
         for (what, n) in cases {
             let live = doc_with(n);
             let expanded = doc_with(crate::expanded_live_group(Some(&live), live.node(NodeId(800)).unwrap()));
@@ -2338,6 +2345,38 @@ fn effects_of_a_repeated_object_do_not_move_the_copies() {
             assert_eq!(baked.node(NodeId(800)).unwrap().knockout == Knockout::Off, what != "blend", "{what}");
         }
     }
+}
+
+/// The copies of an undistorted Repeater stay clipped to its boundary, and the copies of a Repeat that
+/// is a clipping path stay where the canvas puts them, when the repeated object has an effect.
+#[test]
+fn effects_of_a_repeated_object_keep_the_boundary_and_the_clipping_path() {
+    let mut square = Node::path(NodeId(801), shapes::rectangle(Rect::new(100.0, 100.0, 140.0, 140.0)), Appearance::default_art());
+    square.appearance.effects.push(fx("path.offsetPath", json!({"offset": 10})));
+    let edge = Rect::new(90.0, 90.0, 250.0, 250.0);
+    let boundary = Node::path(NodeId(802), shapes::rectangle(edge), Appearance::default_art());
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(square.clone())], Arc::new(boundary));
+    let vectorcraft_doc::RepeatKind::Repeater(tiles) = &mut spec.kind else { panic!("a Repeater") };
+    tiles.clipped = true;
+    let live = doc_with(Node::new(NodeId(800), NodeKind::Repeat(spec)));
+    let baked = bake_document(&live).unwrap();
+    let mut clips = vec![];
+    baked.node(NodeId(800)).unwrap().walk(&mut |n| {
+        if n.clips() {
+            clips.extend(n.children().unwrap()[0].geometric_bounds());
+        }
+    });
+    assert_eq!(clips, [edge]);
+
+    let copies = Node::new(NodeId(800), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(square)], 10.0, 10.0)));
+    let baked = bake_document(&doc_with(clipping_to(copies))).unwrap();
+    let mut lefts = HashSet::new();
+    baked.node(NodeId(800)).unwrap().walk(&mut |n| {
+        if n.path_data().is_some() {
+            lefts.extend(n.geometric_bounds().map(|b| b.x0.round() as i64));
+        }
+    });
+    assert_eq!(lefts, HashSet::from([90, 140, 190]), "50 pt apart");
 }
 
 /// A writer gets the copies of a repeat with ids of their own, given after the effects ran: the random
@@ -2360,17 +2399,19 @@ fn baked_copies_of_a_repeat_have_their_own_ids_and_keep_their_random_effects() {
     assert_eq!(boxes(&written), kept);
 }
 
-/// What a repeat that does not fit has used of the allowance is not there for the next one.
+/// A Repeat whose copies fit in the allowance but not with what their effects add stays live, and its
+/// source is baked.
 #[test]
-fn a_repeat_that_does_not_fit_uses_up_its_part_of_the_allowance() {
+fn a_repeat_past_the_allowance_with_its_effects_stays_live() {
     let mut square = Node::path(NodeId(801), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::default_art());
-    square.appearance.effects.push(fx("path.offsetPath", json!({"offset": 10})));
-    let n = grid(square);
-    let mut d = doc_with(n.clone());
-    let _budget = RepeaterBudget::enter();
-    REPEATS_LEFT.with(|c| c.set(3));
-    assert!(bake_repeat(&mut d, &n).is_none());
-    assert!(REPEATS_LEFT.with(std::cell::Cell::get) < 3);
+    square.appearance.effects.push(fx("distort.transform", json!({"moveH": 5, "copies": 50})));
+    let d = doc_with(grid(square));
+    for (limit, live) in [(100, true), (10_000, false)] {
+        let out = with_repeater_allowance(limit, || bake_document(&d)).unwrap();
+        let n = out.node(NodeId(800)).unwrap();
+        assert_eq!(matches!(n.kind, NodeKind::Repeat(_)), live, "{limit}");
+        assert!(!needs_bake(n), "{limit}");
+    }
 }
 
 /// `n` in an envelope, with or without Distort Pattern Fills.

@@ -160,28 +160,23 @@ thread_local! {
     /// symbol instances add nothing to the region ([`Node::clip_shapes`]) and stay as they are.
     static CLIPPING_PATH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// While the outermost [`bake_document`] or [`bake_art`] runs: the objects that the distorted
-    /// Repeaters it bakes, with the live objects in their copies and in nested bakes, may still
-    /// generate ([`charged_to_repeaters`]), out of [`vectorcraft_doc::live::MAX_GENERATED`].
+    /// Repeaters it bakes and the live objects it expands ([`bake_live_contents`]), with the live
+    /// objects in their copies and in nested bakes, may still generate ([`charged_to_repeaters`]),
+    /// out of [`vectorcraft_doc::live::MAX_GENERATED`].
     static REPEATER_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    /// The objects that the other Repeats a bake expands ([`bake_repeat`]) may still generate, out of
-    /// [`vectorcraft_doc::live::MAX_GENERATED`].
-    static REPEATS_LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(vectorcraft_doc::live::MAX_GENERATED) };
-    /// Whether [`charged_to_repeaters`] is baking a distorted Repeater, whose copies' own
-    /// distorted Repeaters are charged to that Repeater's allowance.
+    /// Inside [`keeping_spot_blends`]: blends between different spot colors stay live.
+    static KEEP_SPOT_BLENDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether [`charged_to_repeaters`] is baking a distorted Repeater or a live object, whose
+    /// copies' own distorted Repeaters and live objects are charged to the same allowance.
     static IN_REPEATER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Starts [`REPEATER_LEFT`] and [`REPEATS_LEFT`] for the outermost bake on this thread, and ends the
-/// first with that bake.
+/// Starts [`REPEATER_LEFT`] for the outermost bake on this thread and ends it with that bake.
 struct RepeaterBudget(bool);
 
 impl RepeaterBudget {
     fn enter() -> Self {
-        let outermost = REPEATER_LEFT.with(|c| c.get().is_none() && c.replace(Some(vectorcraft_doc::live::MAX_GENERATED)).is_none());
-        if outermost {
-            REPEATS_LEFT.with(|c| c.set(vectorcraft_doc::live::MAX_GENERATED));
-        }
-        Self(outermost)
+        Self(REPEATER_LEFT.with(|c| c.get().is_none() && c.replace(Some(vectorcraft_doc::live::MAX_GENERATED)).is_none()))
     }
 }
 
@@ -518,8 +513,8 @@ pub fn is_undistorted_group(n: &Node) -> bool {
     n.extras().repeater_copies && matches!(n.kind, NodeKind::Group { .. })
 }
 
-/// Runs `f` with the distorted Repeaters of each bake in it sharing at most `limit` generated
-/// objects, for tests of what a writer does with the ones that do not fit.
+/// Runs `f` with the distorted Repeaters and expanded live objects of each bake in it sharing at
+/// most `limit` generated objects, for tests of what a writer does with the ones that do not fit.
 #[doc(hidden)]
 pub fn with_repeater_allowance<T>(limit: usize, f: impl FnOnce() -> T) -> T {
     struct Outer(Option<usize>);
@@ -576,11 +571,14 @@ fn with_own_look(mut m: Node, n: &Node) -> Node {
 /// something in its source, and a blend or envelope that holds such a Repeat as its art, baked. The
 /// canvas places the copies by the source without its effects, and then applies the effects to each
 /// copy; a writer that expands a Repeat of a baked source would place them by what the effects made of
-/// it. `None` for other objects, for a distorted Repeater ([`bake_distorted_repeater`]), inside an
+/// it. The objects it generates, those its effects add included, are charged to [`REPEATER_LEFT`].
+///
+/// `None` for other objects, for a distorted Repeater ([`bake_distorted_repeater`]), inside an
 /// object the export leaves out ([`UNWRITTEN`]), for an envelope in a clipping path, which the writers
-/// evaluate as a region, and when the art does not fit in what the Repeats of the
-/// bake may generate ([`REPEATS_LEFT`]).
-fn bake_repeat(d: &mut Document, n: &Node) -> Option<Node> {
+/// evaluate as a region, for a blend or envelope whose spot colors a caller keeps
+/// ([`keeping_spot_blends`]) and when the art does not fit in the allowance; the contents of `n` are
+/// then baked and `n` stays live.
+fn bake_live_contents(d: &mut Document, n: &Node) -> Option<Node> {
     fn reshapes(n: &Node) -> bool {
         reshapes_own(n) || n.children().is_some_and(|ch| ch.iter().any(|c| reshapes(c)))
     }
@@ -590,28 +588,87 @@ fn bake_repeat(d: &mut Document, n: &Node) -> Option<Node> {
             _ => n.children().is_some_and(|ch| ch.iter().any(|c| holds(c))),
         }
     }
-    if !matches!(n.kind, NodeKind::Repeat(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. })
+    let repeat = matches!(n.kind, NodeKind::Repeat(_));
+    if !(repeat || matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. }))
         || is_distorted_repeater(n)
         || UNWRITTEN.with(std::cell::Cell::get)
         || (baking_clipping_path() && matches!(n.kind, NodeKind::Envelope { .. }))
         || !holds(n)
+        // The copies of a Repeat keep the blends in them live.
+        || (!repeat && KEEP_SPOT_BLENDS.with(std::cell::Cell::get) && blends_spots(d, n))
     {
         return None;
     }
-    let mut left = REPEATS_LEFT.with(std::cell::Cell::get);
-    let made = vectorcraft_doc::live::with_inner_placement_work(&mut left, || {
-        let m = crate::expanded_live_group(Some(d), n);
-        let made = m.count_with_masks();
-        (m, made)
-    });
-    // Work on art that did not fit counts too.
-    REPEATS_LEFT.with(|c| c.set(left));
-    Some(baked_copies(d, made?.0, n))
+    let counts = [(&PLACED_NODES, &DROPPED_NODES), (&NESTED_NODES, &NESTED_DROPPED)];
+    let before = counts.map(|(kept, _)| kept.with(std::cell::Cell::get));
+    let expanded = |d: &mut Document| Some(baked_copies(d, crate::expanded_live_group(Some(d), n), n));
+    let baked = if IN_REPEATER.with(std::cell::Cell::get) { expanded(d) } else { charged_to_repeaters(|| expanded(d)) };
+    if baked.is_none() {
+        // The symbol art in it is dropped with it.
+        for ((kept, dropped), before) in counts.iter().zip(before) {
+            let lost = kept.with(|c| c.replace(before)).saturating_sub(before);
+            dropped.with(|c| c.set(c.get().saturating_add(lost)));
+        }
+        crate::note_incomplete_effect();
+    }
+    baked
 }
 
-/// `bake` run for a distorted Repeater, with the objects it generates, the live objects in the
-/// copies included, charged to [`REPEATER_LEFT`]. `None` when they do not fit there; the Repeater
-/// then stays as it is.
+/// Is `n` a blend whose keys link their paints to different spot colors, or one key to a spot color
+/// and the next to none, or does it hold such a blend, in the art of its symbol instances too? The
+/// steps between them are mixed colors without a link to a spot color. Registration counts as a
+/// spot color, as it prints on the plates of spot colors.
+fn blends_spots(d: &Document, n: &Node) -> bool {
+    /// The art of the symbols that `n` shows, each symbol once.
+    fn symbol_art<'a>(d: &'a Document, n: &Node, seen: &mut HashSet<String>, out: &mut Vec<&'a Node>) {
+        let mut names = vec![];
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &c.kind {
+                names.push(symbol.clone());
+            }
+        });
+        for name in names {
+            if let Some(s) = d.symbols.iter().find(|s| s.name == name).filter(|_| seen.insert(name)) {
+                out.push(&s.art);
+                symbol_art(d, &s.art, seen, out);
+            }
+        }
+    }
+    let mut spots = d.spot_names();
+    spots.push(vectorcraft_doc::color::swatch::REGISTRATION.into());
+    let links = |key: &Node| {
+        let mut art = vec![key];
+        symbol_art(d, key, &mut HashSet::new(), &mut art);
+        let mut links = vec![];
+        for n in art {
+            vectorcraft_doc::swatches::map_node_solid_paints(&mut n.clone(), &mut |_, link, _| {
+                links.push(link.clone().filter(|l| spots.contains(l)));
+                false
+            });
+        }
+        links
+    };
+    let mut art = vec![n];
+    symbol_art(d, n, &mut HashSet::new(), &mut art);
+    let mut found = false;
+    for n in art {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
+            if let NodeKind::Blend { children, .. } = &c.kind {
+                found = found
+                    || children.windows(2).any(|keys| {
+                        let (from, to) = (links(&keys[0]), links(&keys[1]));
+                        // Keys with different numbers of paints and no spot color blend no spot color.
+                        from != to && from.iter().chain(&to).any(Option::is_some)
+                    });
+            }
+        });
+    }
+    found
+}
+
+/// `bake` run for a distorted Repeater or a live object ([`bake_live_contents`]), with the objects
+/// it generates, the live objects in the copies included, charged to [`REPEATER_LEFT`]. `None` when
+/// they do not fit there; the object then stays live.
 fn charged_to_repeaters(bake: impl FnOnce() -> Option<Node>) -> Option<Node> {
     let _budget = RepeaterBudget::enter();
     let mut left = REPEATER_LEFT.with(std::cell::Cell::get).unwrap_or_default();
@@ -1011,7 +1068,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     if let Some(m) = keeping_type.or_else(|| evaluate_container(Some(d), n)) {
         return Some(bake_pieces(d, m));
     }
-    if let Some(m) = bake_distorted_repeater(d, n).or_else(|| bake_repeat(d, n)) {
+    if let Some(m) = bake_distorted_repeater(d, n).or_else(|| bake_live_contents(d, n)) {
         return Some(m);
     }
     if let Some(ch) = n.children() {
@@ -2000,6 +2057,20 @@ fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline: Option<
 /// there is nothing to do (export it as is).
 pub fn bake_document(doc: &Document) -> Option<Document> {
     bake(doc, None)
+}
+
+/// Runs `f` with each [`bake_document`] and [`bake_art`] in it leaving blends between different spot
+/// colors, and the envelopes they are in, live, for a caller that separates the document: it gives the
+/// keys of a blend the grays of each plate, and the steps then blend ink by ink.
+pub fn keeping_spot_blends<T>(f: impl FnOnce() -> T) -> T {
+    struct Outer(bool);
+    impl Drop for Outer {
+        fn drop(&mut self) {
+            KEEP_SPOT_BLENDS.with(|c| c.set(self.0));
+        }
+    }
+    let _outer = Outer(KEEP_SPOT_BLENDS.with(|c| c.replace(true)));
+    f()
 }
 
 /// `n`, art drawn in `doc` with the resources `doc` holds already (a placed document's art in a

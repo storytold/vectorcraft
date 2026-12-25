@@ -1938,7 +1938,7 @@ pub(super) fn art_image(
     }
     if let Some((set, ink)) = plate {
         // Printing renders raster effects before applying print settings and separating inks.
-        doc = vectorcraft_engine::flatten_raster_effects(&doc).unwrap_or(doc);
+        doc = vectorcraft_effects::keeping_spot_blends(|| vectorcraft_engine::flatten_raster_effects(&doc)).unwrap_or(doc);
         doc = vectorcraft_pdf::plate_document(&doc, set, ink);
     } else if simulate {
         // Use the document prepared by the writer so the same overprinting art darkens the composite preview.
