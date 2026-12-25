@@ -19713,7 +19713,9 @@ following paragraph with the destination's attributes. Reflow of threaded text c
 keeping each base together across frame boundaries. Converting a frame recovers only text beyond its rendered boundary;
 ruby spanning that cut is omitted from recovered overflow. Extracted visible art keeps readings over its visible base
 characters. On the canvas, Paste makes point type. Paste Without Formatting, and a
-paste after something else was copied, take the surrounding text's formatting.
+paste after something else was copied, take the surrounding text's formatting. On the web, the app can't tell which app
+copied the text of a paste: text equal to the characters copied last in VectorCraft pastes with their formatting and
+resources, also when another app has copied it since.
 
 Characters copied from another document and pasted into type bring what they use: the symbols of their inline
 graphics, patterns, global and spot swatches, gradient swatches, character and paragraph styles, composite fonts and
