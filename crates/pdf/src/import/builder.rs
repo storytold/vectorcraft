@@ -142,6 +142,7 @@ impl<'p> Builder<'p> {
             patterns: vec![],
             pattern_keys: HashMap::new(),
             cell_blends: HashMap::new(),
+            opaque_cells: HashSet::new(),
             function_paints: HashMap::new(),
             function_budget: FunctionBudget::new(),
             objects_left: max_objects(),
@@ -1810,6 +1811,7 @@ impl<'p> Builder<'p> {
             type3_run: outer_type3,
             clip_pair: std::mem::take(&mut self.clip_pair),
             open_groups: std::mem::replace(&mut self.open_groups, open_groups),
+            last_fill: if glyph { None } else { self.last_fill.take() },
         };
         let outer_scope = std::mem::replace(&mut self.image_scope, scope);
         self.nested += 1;
@@ -1821,6 +1823,10 @@ impl<'p> Builder<'p> {
         (self.stack, self.root_groups, self.blend, self.mask, self.page, self.type3_run, self.clip_pair) =
             (saved.stack, saved.root_groups, saved.blend, saved.mask, saved.page, saved.type3_run, saved.clip_pair);
         self.open_groups = saved.open_groups;
+        // A stroke in a pattern still joins the fill drawn before its cell was read.
+        if !glyph {
+            self.last_fill = saved.last_fill;
+        }
         Some(art)
     }
 
@@ -2010,8 +2016,8 @@ impl<'p> Builder<'p> {
         let sig = paints(&art);
         let blend = shared_cell_blend(&art, t.bbox, tile);
         let lifted = lifts && blend != BlendMode::Normal;
-        let readings = self.pattern_keys.entry(key).or_default();
-        if let Some(made) = readings.iter_mut().find(|r| r.paints == sig && r.fits(shown) && r.blend == blend && r.lifted == lifted) {
+        let mut readings = self.pattern_keys.get_mut(&key).into_iter().flatten();
+        if let Some(made) = readings.find(|r| r.paints == sig && r.fits(shown) && r.blend == blend && r.lifted == lifted) {
             made.times = made.times.saturating_add(1);
             return Some((Paint::Pattern { pattern: made.name.clone(), xf }, made.object_blend()));
         }
@@ -2022,13 +2028,36 @@ impl<'p> Builder<'p> {
         if let Some(found) = cell_blend(&art, &self.cell_blends) {
             self.cell_blends.insert(name.clone(), found);
         }
+        if self.opaque_art(&art) {
+            self.opaque_cells.insert(name.clone());
+        }
         let mut def = PatternDef::new(&name, art);
         def.tile = tile;
         self.patterns.push(def);
         let made = PatternReading { paints: sig, name: name.clone(), size, times: 1, blend, lifted };
         let object = made.object_blend();
-        readings.push(made);
+        self.pattern_keys.entry(key).or_default().push(made);
         Some((Paint::Pattern { pattern: name, xf }, object))
+    }
+
+    /// Does each object of `art` hide what is below it wherever it paints? `false` also when that is not
+    /// told here: only paths in opaque colors and gradients and images without alpha, in groups and clips
+    /// or not, are looked into.
+    fn opaque_art(&self, art: &[Arc<Node>]) -> bool {
+        art.iter().all(|n| match &n.kind {
+            // The first child of a clip group is its clip.
+            NodeKind::Group { children, clip } => {
+                n.has_default_transparency() && self.opaque_art(children.get(usize::from(*clip)..).unwrap_or_default())
+            }
+            // The white of an image that a color colorizes lets what is below show, unless the image is opaque.
+            NodeKind::Image(i) => {
+                n.has_default_transparency()
+                    && (n.extras().colorize.is_none() || n.extras().colorize_opaque)
+                    && !n.colorize_overprints()
+                    && self.images.get(&i.key).is_some_and(|blob| crate::images::is_alpha_free(&blob.bytes))
+            }
+            _ => hides_all_below(n),
+        })
     }
 
     /// Image `st` of one ink (`w` × `h` pixels) as the paint of its ink at 100 % (a spot swatch, a

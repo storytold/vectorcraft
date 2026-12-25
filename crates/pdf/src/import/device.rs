@@ -72,10 +72,11 @@ impl Builder<'_> {
         !self.scan.shadings.is_empty() && [self.view, self.clipped_view()].iter().any(|fill| same_rect(area, *fill, 0.1))
     }
 
-    /// The object just filled with the path `bp` itself, unstroked and under the same mask and blend
-    /// mode, which a stroke along `bp` belongs to. The fill is forgotten.
+    /// The object just filled with the path `bp` itself, unstroked, in the same optional content group and
+    /// under the same mask and blend mode, which a stroke along `bp` belongs to. The fill is forgotten.
     fn take_filled(&mut self, bp: &BezPath) -> Option<&mut Node> {
-        let (id, outline) = self.last_fill.take()?;
+        let current = self.current_group();
+        let (id, outline, _) = self.last_fill.take().filter(|(_, _, group)| *group == current)?;
         let blend = self.blend;
         let last = match self.mask {
             Some(_) => self.masked.last_mut(),
@@ -257,11 +258,13 @@ impl<'a> Device<'a> for Builder<'_> {
         let stroke = matches!(draw_mode, PathDrawMode::Stroke(_));
         let tiled = matches!(paint, craft::pdf::interpret::Paint::Pattern(p) if matches!(p.as_ref(), Pattern::Tiling(_)));
         let (paint, opacity, cell_blend) = self.path_paint(paint, stroke, walked);
-        let blends =
-            cell_blend != BlendMode::Normal || matches!(&paint, super::Paint::Pattern { pattern, .. } if self.cell_blends.contains_key(pattern));
         // A stroke in a see-through or blending tiling pattern blends with the fill of its path or replaces
-        // it, so the two stay apart.
-        let apart = tiled && (opacity < 0.999 || blends);
+        // it, so the two stay apart. A cell that only shows what is below it does so on the fill of one
+        // object too, but in a knockout group it replaces the fill.
+        let in_knockout = self.open_groups.draws_elements();
+        let shows = |cell: &String| self.cell_blends.contains_key(cell) || (in_knockout && !self.opaque_cells.contains(cell));
+        let apart = tiled
+            && (opacity < 0.999 || cell_blend != BlendMode::Normal || matches!(&paint, super::Paint::Pattern { pattern, .. } if shows(pattern)));
         // How large the stroke is, or the area it paints instead.
         let mean = mean_scale(transform);
         let (scales, mut outline) = match draw_mode {
@@ -314,7 +317,7 @@ impl<'a> Device<'a> for Builder<'_> {
                     *r = fill_rule(*rule);
                 }
                 n.blend = cell_blend;
-                self.last_fill = (cell_blend == BlendMode::Normal).then_some((n.id, bp));
+                self.last_fill = (cell_blend == BlendMode::Normal).then(|| (n.id, bp, self.current_group()));
                 let n = wrap(self, n);
                 self.push_node(n);
             }

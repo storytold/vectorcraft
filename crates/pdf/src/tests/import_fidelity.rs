@@ -630,10 +630,11 @@ fn blended_mask_art_of_an_earlier_file_opens_apart_from_the_backdrop() {
 }
 
 /// The resources of a page of [`pattern_page`], a cell or a mask: the graphics states of
-/// [`blended_mask`], and the patterns `/P0`, `/P1` and on, of which there are `count`, from object `first`.
+/// [`blended_mask`] and `/Half`, which paints at half opacity, and the patterns `/P0`, `/P1` and on, of
+/// which there are `count`, from object `first`.
 fn pattern_resources(first: usize, count: usize) -> String {
     let patterns: String = (0..count).map(|i| format!("/P{i} {} 0 R ", first + i)).collect();
-    format!("/ExtGState << {} >> /Pattern << {patterns} >>", blend_modes())
+    format!("/ExtGState << {}/Half << /ca 0.5 /CA 0.5 >> >> /Pattern << {patterns} >>", blend_modes())
 }
 
 /// The tiling patterns that draw `cells`, one after another from object `first`, with a tile of 20 × 20
@@ -655,15 +656,21 @@ fn pattern_page(content: &str, width: u32, cells: &[&str]) -> Vec<u8> {
 /// A page filling a red square through a luminosity mask: a rectangle of gray `cover` over the page, and
 /// the square from 40 to 60 in the first pattern of `cells`.
 fn pattern_mask(cover: f32, cells: &[&str]) -> Vec<u8> {
+    mask_page("", &format!("{cover} g 0 0 100 100 re f /Pattern cs /P0 scn 40 40 20 20 re f"), cells)
+}
+
+/// A page filling a red square through a luminosity mask that draws `content` with the patterns of
+/// [`tilings`] and the font `/F1`. `entries` are more entries of the mask.
+fn mask_page(entries: &str, content: &str, cells: &[&str]) -> Vec<u8> {
     let g = first_extra(1);
-    let resources = pattern_resources(g + 1, cells.len());
+    let resources = format!("{} {HELVETICA}", pattern_resources(g + 1, cells.len()));
     let group = stream(
         &format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >> /Resources << {resources} >>"),
-        &format!("{cover} g 0 0 100 100 re f /Pattern cs /P0 scn 40 40 20 20 re f"),
+        content,
     );
     let tilings = tilings(g + 1, 20, cells);
     let extra: Vec<&str> = std::iter::once(&group).chain(&tilings).map(String::as_str).collect();
-    let resources = format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /G {g} 0 R >> >> >>");
+    let resources = format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity {entries} /G {g} 0 R >> >> >>");
     one_page("/GS0 gs 1 0 0 rg 0 0 100 100 re f", &resources, &extra)
 }
 
@@ -783,6 +790,42 @@ fn a_background_of_a_soft_mask_that_a_part_of_a_pattern_blends_with_stays_in_its
     }
 }
 
+/// Blending in the art of a mask doesn't reach its backdrop, so a gray one, which comes in as a rectangle
+/// below the art, has the art above it in an isolated group when a cell of the art blends.
+#[test]
+fn a_pattern_that_blends_is_kept_apart_from_the_gray_backdrop_of_its_mask() {
+    for (cell, isolated) in [(MIXED_CELL, true), ("1 g 0 0 20 20 re f", false)] {
+        let d = open(&mask_page("/BC [0.4 0.4 0.4]", "/Pattern cs /P0 scn 40 40 20 20 re f", &[cell]));
+        let (_, m) = the_mask(&d);
+        let art = m.art.children().expect("the backdrop and the art above it");
+        assert_eq!(art.iter().map(|n| n.isolate).collect::<Vec<_>>(), [false, isolated], "{cell}");
+    }
+}
+
+/// Type painted with a pattern leaves the blend modes in its cell, filled or stroked. The black rectangle
+/// at the bottom of a mask stays for the outlines that type comes in as there, and an isolated group on
+/// the page stays round live type.
+#[test]
+fn type_painted_with_a_pattern_that_blends_leaves_the_cell_its_blend_mode() {
+    let cell = "/Multiply gs 1 g 0 0 20 20 re f";
+    let form = first_extra(1);
+    let resources = format!("{} {HELVETICA}", pattern_resources(form + 1, 1));
+    let dict = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >>";
+    for paint in ["/Pattern cs /P0 scn 0 Tr", "/Pattern CS /P0 SCN 1 w 1 Tr"] {
+        let content = format!("BT /F1 40 Tf {paint} 20 40 Td (H) Tj ET");
+        let isolated = stream(&format!("{dict} /Resources << {resources} >>"), &content);
+        let page = open(&one_page("/X Do", &format!("/XObject << /X {form} 0 R >>"), &[&isolated, &tilings(form + 1, 20, &[cell])[0]]));
+        assert_eq!((all(&page).iter().filter(|n| n.isolate).count(), texts(&page).len()), (1, 1), "{paint}");
+        let mask = open(&mask_page("", &format!("0 g 0 0 100 100 re f {content}"), &[cell]));
+        let (_, m) = the_mask(&mask);
+        assert_eq!(painted_blends(&[m.art]), [BlendMode::Normal; 2], "{paint}");
+        for d in [&page, &mask] {
+            let cells: Vec<Vec<BlendMode>> = d.patterns.iter().map(|p| painted_blends(&p.art)).collect();
+            assert_eq!(cells, [[BlendMode::Multiply]], "{paint}");
+        }
+    }
+}
+
 /// The blend mode that all of a cell has goes to the object painted with the pattern, whose tile is a
 /// picture of its own on the canvas. The cell keeps its blend modes where its objects blend with each
 /// other or differ in them, where it reaches onto the next tile, and in an object with a blend mode of its
@@ -795,6 +838,11 @@ fn an_object_painted_with_a_pattern_has_the_blend_mode_of_all_of_the_cell() {
     let stroke = "/Pattern CS /P0 SCN 20 w 40 50 m 60 50 l S";
     // Cyan (0, 1, 1) multiplied with the yellow (1, 1, 0) of the page is (0, 1, 0).
     let green = Some([0, 255, 0]);
+    // Objects 1 pt wide, apart from each other.
+    let strips = |count: u32| -> String {
+        std::iter::once("/Multiply gs 0 1 1 rg".to_string()).chain((0..count).map(|i| format!(" {} 0 1 20 re f", f64::from(i) * 1.125))).collect()
+    };
+    let (compared, more) = (strips(16), strips(17));
     for (case, ops, width, cell, object, art, drawn) in [
         ("a fill", fill, 20, whole, Multiply, vec![Normal], green),
         ("a stroke", stroke, 20, whole, Multiply, vec![Normal], green),
@@ -813,6 +861,10 @@ fn an_object_painted_with_a_pattern_has_the_blend_mode_of_all_of_the_cell() {
             None,
         ),
         ("a blend mode of its own", "/Multiply gs /Pattern cs /P0 scn 40 40 20 20 re f", 20, whole, Multiply, vec![Multiply], None),
+        // The fill and the stroke of one operator are a group in the blend mode of the graphics state.
+        ("in a group that blends", "/Difference gs 0 g /Pattern CS /P0 SCN 10 w 40 40 20 20 re B", 20, whole, Normal, vec![Multiply], None),
+        ("as many objects as are compared", fill, 20, compared.as_str(), Multiply, vec![Normal; 16], None),
+        ("one more", fill, 20, more.as_str(), Normal, vec![Multiply; 17], None),
     ] {
         let d = open(&pattern_page(&format!("1 1 0 rg 0 0 100 100 re f {ops}"), width, &[cell]));
         assert_eq!(patterned(&d), [(object, art)], "{case}");
@@ -829,31 +881,53 @@ fn an_object_painted_with_a_pattern_has_the_blend_mode_of_all_of_the_cell() {
 
 /// The operator that fills and strokes a path is a knockout group (ISO 32000-1, 11.7.4.4): the stroke
 /// replaces the fill, and the blend mode of the cell of its pattern blends it with what is below both. A
-/// stroke of its own blends with a fill that is drawn before it.
+/// stroke of its own blends with a fill that is drawn before it. An opaque stroke hides the fill either
+/// way, so the two are one object. All of it holds for the first stroke in the pattern, whose cell is read
+/// between the fill and the stroke, and for one after so many that the cell is not read again.
 #[test]
 fn a_stroke_over_the_fill_of_its_path_blends_with_it_only_as_the_file_says() {
-    let cyan = "/Multiply gs 0 1 1 rg 0 0 20 20 re f";
-    let (page, square) = ("1 1 0 rg 0 0 100 100 re f", "40 40 20 20 re");
-    // The blend modes of the objects over the yellow page, and the colors at x = 37 and 43, where the
-    // stroke is outside and inside the square.
-    let (red, green, black) = ([255, 0, 0], [0, 255, 0], [0, 0, 0]);
+    let (blending, plain) = ("/Multiply gs 0 1 1 rg 0 0 20 20 re f", "0 1 1 rg 0 0 20 20 re f");
+    let square = "40 40 20 20 re";
+    // The blend modes of the objects of the square over the yellow page, and the colors at x = 37 and 43,
+    // where the stroke is outside and inside the square.
+    let (red, green, black, cyan) = ([255, 0, 0], [0, 255, 0], [0, 0, 0], [0, 255, 255]);
+    let (pale, teal) = ([128, 255, 128], [0, 128, 128]);
     let (normal, multiply) = (BlendMode::Normal, BlendMode::Multiply);
-    for (ops, blends, outside, inside) in [
+    for (cell, ops, blends, outside, inside) in [
         // Cyan multiplied with the yellow page is green, also where the stroke covers the black fill.
-        (format!("0 g /Pattern CS /P0 SCN 10 w {square} B"), vec![normal, multiply], green, green),
-        (format!("/Pattern cs /P0 scn /Pattern CS /P0 SCN 10 w {square} B"), vec![multiply; 2], green, green),
+        (blending, format!("0 g /Pattern CS /P0 SCN 10 w {square} B"), vec![normal, multiply], green, green),
+        (blending, format!("/Pattern cs /P0 scn /Pattern CS /P0 SCN 10 w {square} B"), vec![multiply; 2], green, green),
         // The same with a stroke of its own: cyan multiplied with the black fill is black.
-        (format!("0 g {square} f /Pattern CS /P0 SCN 10 w {square} S"), vec![normal, multiply], green, black),
+        (blending, format!("0 g {square} f /Pattern CS /P0 SCN 10 w {square} S"), vec![normal, multiply], green, black),
         // Red multiplied with the yellow is red, and with the green of the fill it is black.
-        (format!("/Pattern cs /P0 scn {square} f /Multiply gs 1 0 0 RG 10 w {square} S"), vec![multiply; 2], red, black),
+        (blending, format!("/Pattern cs /P0 scn {square} f /Multiply gs 1 0 0 RG 10 w {square} S"), vec![multiply; 2], red, black),
+        // Half cyan on the yellow page, also in place of the black fill, and on the fill for a stroke of its own.
+        (plain, format!("0 g /Half gs /Pattern CS /P0 SCN 10 w {square} B"), vec![normal; 2], pale, pale),
+        (plain, format!("0 g {square} f /Half gs /Pattern CS /P0 SCN 10 w {square} S"), vec![normal; 2], pale, teal),
+        (plain, format!("0 g /Pattern CS /P0 SCN 10 w {square} B"), vec![normal], cyan, cyan),
+        (plain, format!("0 g {square} f /Pattern CS /P0 SCN 10 w {square} S"), vec![normal], cyan, cyan),
     ] {
-        let d = open(&pattern_page(&format!("{page} {ops}"), 20, &[cyan]));
-        let objects: Vec<Node> = all(&d).into_iter().filter(|n| !n.appearance.items.is_empty()).collect();
-        assert_eq!(objects.iter().skip(1).map(|n| n.blend).collect::<Vec<_>>(), blends, "{ops}");
-        let drawn = vectorcraft_testkit::raster::render_artboard(&d);
-        for (at, want) in [(37, outside), (43, inside)] {
-            vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+        for lines in [0, 20] {
+            let before = "/Pattern CS /P0 SCN 2 w 70 10 m 90 10 l S ".repeat(lines);
+            let d = open(&pattern_page(&format!("1 1 0 rg 0 0 100 100 re f {before}{ops}"), 20, &[cell]));
+            let objects: Vec<Node> = all(&d).into_iter().filter(|n| !n.appearance.items.is_empty()).collect();
+            let found: Vec<BlendMode> = objects.iter().skip(1 + lines).map(|n| n.blend).collect();
+            assert_eq!(found, blends, "{ops} after {lines} lines");
+            let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+            for (at, want) in [(37, outside), (43, inside)] {
+                vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+            }
         }
+    }
+    // A stroke whose cell shows what is below it knocks out the fill, so the two stay a knockout group. A
+    // stroke of its own is one object with the fill.
+    let clipped = "q 0 0 20 20 re W n q 2 2 8 8 re W n 1 0 0 rg 0 0 m 20 0 l 20 20 l f Q q 12 2 6 8 re W n 0 0 1 rg 0 0 m 20 0 l 20 20 l f Q Q";
+    let picture = "q 20 0 0 20 0 0 cm BI /W 1 /H 1 /CS /RGB /BPC 8 /F /AHx ID 00FFFF> EI Q";
+    for (cell, groups) in [("/Half gs 0 1 1 rg 0 0 20 20 re f", 1), (plain, 0), (clipped, 0), (picture, 0)] {
+        let d = open(&pattern_page(&format!("0 g /Pattern CS /P0 SCN 10 w {square} B"), 20, &[cell]));
+        assert_eq!(all(&d).iter().filter(|n| n.knockout == Knockout::On).count(), groups, "{cell}");
+        let d = open(&pattern_page(&format!("0 g {square} f /Pattern CS /P0 SCN 10 w {square} S"), 20, &[cell]));
+        assert_eq!(all(&d).iter().filter(|n| !n.appearance.items.is_empty()).count(), 1, "{cell}");
     }
 }
 

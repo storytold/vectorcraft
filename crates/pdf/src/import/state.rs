@@ -498,6 +498,9 @@ impl Builder<'_> {
     }
 }
 
+/// The node of a filled path, its outline, and the optional content group it was drawn in.
+pub(super) type LastFill = (NodeId, BezPath, Option<usize>);
+
 /// Builder state a nested interpretation (soft mask, pattern cell) starts afresh and gives back.
 pub(super) struct Saved {
     pub(super) stack: Vec<Frame>,
@@ -508,6 +511,8 @@ pub(super) struct Saved {
     pub(super) type3_run: Option<Type3Run>,
     pub(super) clip_pair: crate::unpainted::ClipPair,
     pub(super) open_groups: OpenGroups,
+    /// `None` for the reading of a type 3 glyph, which draws on the page.
+    pub(super) last_fill: Option<LastFill>,
 }
 
 pub(super) struct Builder<'p> {
@@ -632,6 +637,8 @@ pub(super) struct Builder<'p> {
     pub(super) pattern_keys: HashMap<(u128, bool), Vec<PatternReading>>,
     /// The swatches of `patterns` whose cells blend with what is below the pattern.
     pub(super) cell_blends: CellBlends,
+    /// The swatches of `patterns` whose art hides what is below each of its objects.
+    pub(super) opaque_cells: HashSet<String>,
     /// Per function-based shading (and the inks it paints with): what it comes in as, read once.
     pub(super) function_paints: HashMap<(u128, Option<Vec<String>>), Paint>,
     /// What is left of the import's function evaluations for those shadings.
@@ -682,7 +689,7 @@ pub(super) struct Builder<'p> {
     pub(super) keeps_cells: bool,
     /// The last filled path: its node and its outline (a stroke of the same outline joins it). None for
     /// one with the blend mode of a pattern's cell, which a stroke of its own blends with.
-    pub(super) last_fill: Option<(NodeId, BezPath)>,
+    pub(super) last_fill: Option<LastFill>,
     /// What each line of type made tells beyond its text object ([`crate::import_lines`]).
     pub(super) lines: HashMap<NodeId, LineFacts>,
     /// Which page each object is on, and which are clipped to it.
