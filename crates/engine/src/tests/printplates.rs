@@ -65,9 +65,12 @@ fn ink_at(plate: &Rendered, (x, y): (u32, u32)) -> i32 {
     ((255 - gray) * 100 + 127) / 255
 }
 
+/// Inks and their percentages.
+type Inks<'a> = &'a [(&'a str, i32)];
+
 /// Checks the ink of the PostScript plates at `points`, each given with the inks that print there
 /// and their percentages (every other ink has none), and against the plates of a PDF.
-fn check(s: &mut Session, points: &[((u32, u32), &[(&str, i32)])]) {
+fn check(s: &mut Session, points: &[((u32, u32), Inks<'_>)]) {
     for ink in INKS {
         let [ps, pdf] = ["postscript", "pdf"].map(|format| plate(s, format, ink, "medium").0);
         for (at, inks) in points {
@@ -121,10 +124,9 @@ fn spot_art_that_fades_or_is_masked_stays_on_its_plate() {
         let mask = square(s, 20.0, 160.0, json!({"color": {"gray": 50}}));
         run(s, "transparency.makeOpacityMask", json!({"ids": [art, mask]}));
     };
-    let cases: [(&str, &dyn Fn(&mut Session)); 2] = [("fade", &fade), ("mask", &mask)];
-    for (name, make) in cases {
+    for name in ["fade", "mask"] {
         let mut s = session();
-        make(&mut s);
+        if name == "fade" { fade(&mut s) } else { mask(&mut s) }
         for ink in INKS {
             let [ps, pdf] = ["postscript", "pdf"].map(|format| ink_at(&plate(&mut s, format, ink, "medium").0, (100, 100)));
             if ink == "Red Ink" {
