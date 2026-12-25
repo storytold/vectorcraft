@@ -28,7 +28,7 @@ fn cases() -> Vec<(&'static str, TextObject)> {
         ("kerned", with("AVATAR", |s| s.kerning = Some(-60.0))),
         ("Insert Aki", with("Office", |s| (s.aki_left, s.aki_right) = (100.0, 250.0))),
         ("small", with("Office illusion", |s| s.size = 0.8)),
-        ("warichu", with("Office illusion", |s| s.warichu = true)),
+        ("warichu", with("Office illusion", |s| (s.warichu, s.tracking) = (true, 30.0))),
         ("turned by 180", with("Office AVATAR", |s| s.rotation = 180.0)),
         ("justified", area(LOREM, style(9.0), frame, Justify::JustifyLeft)),
         ("inset", inset),
@@ -88,7 +88,10 @@ fn only_whole_point_advances_keep_a_width() {
     t.set_whole_widths(false, true);
     t.set_whole_widths(false, false);
     assert_eq!(t.whole_widths(), Some(1.0));
-    // A damaged file.
+    // Fractional advances with a width, as only a damaged file has.
+    (t.fractional_widths, t.whole_width) = (true, 2.0);
+    t.set_whole_widths(false, false);
+    assert_eq!(t.whole_widths(), Some(1.0));
     for width in [0.0, -2.0, f64::NAN, f64::INFINITY] {
         t.whole_width = width;
         assert_eq!(t.whole_widths(), Some(1.0));

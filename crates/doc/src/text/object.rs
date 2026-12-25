@@ -156,8 +156,8 @@ impl TextObject {
         }
         let across = scale.points * scale.horizontal;
         let (along, between) = if self.vertical { (scale.points, across) } else { (across, scale.points) };
-        if let Some(unit) = self.whole_widths() {
-            self.whole_width = unit * along;
+        if let Some(width) = self.whole_widths().map(|unit| unit * along).filter(|w| w.is_finite() && *w > 0.0) {
+            self.whole_width = width;
         }
         // A paragraph that only implicit tab stops would change keeps the standard grid when no tab
         // goes to one, as new type of its size has it.
@@ -196,11 +196,12 @@ impl TextObject {
         (self.system_layout || !self.fractional_widths).then_some(if unit.is_finite() && unit > 0.0 { unit } else { 1.0 })
     }
 
-    /// Turns System Layout and Fractional Widths on or off. Type that no longer has whole-point
-    /// advances forgets [`Self::whole_width`], so they are whole points when it has them again.
+    /// Turns System Layout and Fractional Widths on or off. Type that gets whole-point advances or
+    /// no longer has them forgets [`Self::whole_width`]: they are whole points when it gets them.
     pub fn set_whole_widths(&mut self, system_layout: bool, fractional_widths: bool) {
+        let had = self.whole_widths().is_some();
         (self.system_layout, self.fractional_widths) = (system_layout, fractional_widths);
-        if self.whole_widths().is_none() {
+        if !(had && self.whole_widths().is_some()) {
             self.whole_width = 1.0;
         }
     }

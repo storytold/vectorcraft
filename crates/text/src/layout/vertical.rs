@@ -2,8 +2,8 @@ use super::flow::flow;
 use super::region::Region;
 use super::{Affine, Ctx, Mojikumi, Punct, Range, Rect, SGlyph, Tcy, TextLayout, TextObject, VerticalAlign, continues_cluster, is_cjk, punct};
 
-/// `v` as the nearest multiple of `unit`, the point that whole-point advances are counted in. A scale
-/// that isn't a whole number leaves noise in both, so a half is told to a billionth.
+/// `v` as the nearest multiple of `unit`, the point that whole-point advances are counted in. With a
+/// unit other than 1 pt both numbers hold the noise of a scale, so a half is told to a billionth.
 pub(super) fn in_whole(v: f64, unit: f64) -> f64 {
     if unit == 1.0 {
         return v.round();

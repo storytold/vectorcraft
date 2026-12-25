@@ -204,8 +204,8 @@ struct Ctx<'a> {
     /// a quarter turn back (see [`stands_upright`]); [`TextLayout::line_xf`] then stands the lines
     /// up as columns.
     vertical: bool,
-    /// System Layout on or Fractional Widths off (Character panel menu): positive advances are
-    /// multiples of this, 1 pt ([`TextObject::whole_widths`]).
+    /// System Layout on or Fractional Widths off (Character panel menu): what positive advances are
+    /// multiples of ([`TextObject::whole_widths`]).
     whole_widths: Option<f64>,
     /// Vertical type: the upright glyph [`Self::emit`] placed last, as (its byte, the index the
     /// next glyph of its cluster would take, the turn it got, the line-space x that next glyph is
