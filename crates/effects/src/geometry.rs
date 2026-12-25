@@ -137,6 +137,12 @@ impl Budget {
         cost.anchors <= self.anchors && cost.lines <= self.lines
     }
 
+    /// What each of `shapes` shapes may make for all of them to fit this budget.
+    pub(crate) fn shared_by(self, shapes: usize) -> Self {
+        let shapes = shapes.max(1);
+        Self { anchors: self.anchors / shapes, lines: self.lines / shapes }
+    }
+
     /// What is left of this budget once `cost` is spent.
     pub(crate) fn minus(self, cost: Self) -> Self {
         Self { anchors: self.anchors.saturating_sub(cost.anchors), lines: self.lines.saturating_sub(cost.lines) }
@@ -222,6 +228,18 @@ pub(crate) fn optimize_geometry_effects<'a>(effects: &[&'a Effect], style_safe: 
         }
     }
     out
+}
+
+/// Is the effective style of `ctx` one whose Offset Path effects [`optimize_geometry_effects`] may
+/// run before a Transform effect's copies: a NonZero fill and no stroke?
+pub(crate) fn offsets_first(ctx: &GeomContext) -> bool {
+    let drawn = |s: &StrokeLayer| !s.paint.is_none() && s.width > 0.0;
+    let has_stroke = match ctx.item.and_then(|i| ctx.appearance?.items.get(i)) {
+        Some(AppearanceItem::Stroke(s)) => drawn(s),
+        Some(AppearanceItem::Fill(_)) => false,
+        None => ctx.stroke.is_some_and(drawn),
+    };
+    ctx.rule == FillRule::NonZero && !has_stroke
 }
 
 /// [`apply_geometry_with`] whose effects keep to `budget`, raised to what `path` costs where that
@@ -523,9 +541,8 @@ pub(crate) fn chain(
     budget: Budget,
     (mut carry, mut showing, mut work): (Option<&mut Carry>, Option<Showing<'_>>, Option<&mut Budget>),
 ) -> Option<PathData> {
-    let style_safe = ctx.rule == FillRule::NonZero && !strokes(ctx);
     let visible_fx: Vec<&Effect> = effects.iter().filter(|e| e.visible && is_geometry(&e.id)).collect();
-    let fx = optimize_geometry_effects(&visible_fx, style_safe);
+    let fx = optimize_geometry_effects(&visible_fx, offsets_first(ctx));
     if !fx.is_empty() && work.as_deref_mut().is_some_and(|left| !left.take(Budget::of(path))) {
         return None;
     }
@@ -593,17 +610,6 @@ pub(crate) fn chain(
         }
     }
     Some(cur)
-}
-
-/// Does what the effects of `ctx` are on have a stroke that paints: the stroke they sit on, or the
-/// object's?
-fn strokes(ctx: &GeomContext) -> bool {
-    let paints = |s: &StrokeLayer| !s.paint.is_none() && s.width > 0.0;
-    match ctx.item.and_then(|at| ctx.appearance?.items.get(at)) {
-        Some(AppearanceItem::Stroke(s)) => paints(s),
-        Some(AppearanceItem::Fill(_)) => false,
-        None => ctx.stroke.is_some_and(paints),
-    }
 }
 
 /// What geometry effect `id` with params `p` is expected to make of `path`, whose reference box is
