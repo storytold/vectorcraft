@@ -30,6 +30,9 @@ pub struct Loaded {
     /// Only a stand-in picture of the file (an Affinity document whose native data couldn't be
     /// read): Open shows it with its warning; Place, templates and libraries refuse it.
     pub preview_only: bool,
+    /// An EPS or PostScript `.ai` whose program couldn't be read: the document shows the preview
+    /// the file carries. It opens and places all the same, with its warning.
+    pub eps_preview: bool,
     /// A PDF, or a `.ai` or `.ait` that holds a PDF, read through the editor's own copy of its art
     /// that it carries (its layers), not from its PDF part alone.
     pub editing_data: bool,
@@ -861,6 +864,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     let mut file_info = None;
     let mut converted = false;
     let mut preview_only = false;
+    let mut eps_preview = false;
     let mut icc_left_out = false;
     let mut editing_data = false;
     let mut visual_mismatch = false;
@@ -883,6 +887,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             restore_or_import(editing, || {
                 let r = import(bytes, opts.editing_data, opts.trust_editing_data, opts.legacy_names)
                     .map_err(|e| err(format!("can't open `{}`: {e}", file_name(name))))?;
+                eps_preview = r.preview;
                 Ok((r.document, r.warnings))
             })?
         }
@@ -1273,6 +1278,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         restored,
         converted,
         preview_only,
+        eps_preview,
         editing_data,
         editor_copy,
         text_as,
@@ -1557,6 +1563,7 @@ fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Resu
         restored: false,
         converted: false,
         preview_only: false,
+        eps_preview: false,
         editing_data: false,
         editor_copy: false,
         text_as: opts.text_as,
@@ -1964,6 +1971,7 @@ fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions
         restored: false,
         converted: false,
         preview_only: false,
+        eps_preview: false,
         editing_data: false,
         editor_copy: false,
         text_as: opts.text_as,
