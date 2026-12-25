@@ -22,22 +22,32 @@ struct Separated {
     table: Vec<Option<[f32; 4]>>,
 }
 
+/// The colors a part of [`SEPARATED`] is for.
+#[derive(Clone, Copy)]
+enum Of {
+    /// Numbers of the working RGB space, with the settings' intent ([`inks`]).
+    Working,
+    /// Display (sRGB) numbers ([`display_inks`]).
+    Display,
+}
+
 thread_local! {
-    /// With the settings' intent, and with the relative colorimetric one where that is another.
+    /// One part for each [`Of`].
     static SEPARATED: RefCell<[Separated; 2]> = RefCell::default();
-    /// Whether [`inks`] reads the table ([`with_ink_table`]).
+    /// Whether [`inks`] and [`display_inks`] read the table ([`with_ink_table`]).
     static READ_TABLE: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Run `f` with [`Color::inks`] on this thread reading an RGB color from a table that is solved only
-/// where it is read, mixing the entries around the color: a photo can hold more colors than can be
-/// separated one by one.
+/// Run `f` with [`Color::inks`] and [`Color::changed_to`] on this thread reading an RGB color from a
+/// table that is solved only where it is read, mixing the entries around the color: a photo can hold
+/// more colors than can be separated one by one.
 pub fn with_ink_table<T>(f: impl FnOnce() -> T) -> T {
     reading_table(true, f)
 }
 
-/// Run `f` with [`Color::inks`] on this thread separating each color itself, also inside
-/// [`with_ink_table`]: for a color that many pixels take, which matches the same color in a fill.
+/// Run `f` with [`Color::inks`] and [`Color::changed_to`] on this thread separating each color
+/// itself, also inside [`with_ink_table`]: for a color that many pixels take, which matches the same
+/// color in a fill.
 pub fn without_ink_table<T>(f: impl FnOnce() -> T) -> T {
     reading_table(false, f)
 }
@@ -53,31 +63,45 @@ fn reading_table<T>(on: bool, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// [`Color::inks`] of `c`. With `in_reach`, a color the inks print keeps its look whatever the
-/// settings' intent, which could compress it (relative colorimetric).
-pub(crate) fn inks(c: &Color, in_reach: bool) -> [f32; 4] {
+/// [`Color::inks`] of `c`.
+pub(crate) fn inks(c: &Color) -> [f32; 4] {
     let cms = active();
-    let own = cms.settings().intent;
-    let intent = if in_reach && cms.can_separate(Intent::RelativeColorimetric) { Intent::RelativeColorimetric } else { own };
+    let intent = cms.settings().intent;
+    let &Color::Rgb { r, g, b } = c else { return cms.to_cmyk(c, intent) };
+    read(&cms, Of::Working, [r, g, b], |[r, g, b]| cms.to_cmyk(&Color::Rgb { r, g, b }, intent))
+}
+
+/// The inks of the display (sRGB) color `rgb`, also of one the working RGB space can't hold. A color
+/// the inks print keeps its look whatever the settings' intent, which could compress it (relative
+/// colorimetric).
+pub(crate) fn display_inks(rgb: [f32; 3]) -> [f32; 4] {
+    let cms = active();
+    let intent = if cms.can_separate(Intent::RelativeColorimetric) { Intent::RelativeColorimetric } else { cms.settings().intent };
+    read(&cms, Of::Display, rgb, |rgb| cms.srgb_to_cmyk(rgb, intent))
+}
+
+/// The inks `solve` gives `rgb`, kept in the part of [`SEPARATED`] for `of`.
+fn read(cms: &Arc<Cms>, of: Of, rgb: [f32; 3], solve: impl Fn([f32; 3]) -> [f32; 4]) -> [f32; 4] {
     // The profile-free formula is as fast as reading what was separated.
-    let (&Color::Rgb { r, g, b }, false) = (c, matches!(cms.cmyk, CmykSpace::Device)) else { return cms.to_cmyk(c, intent) };
-    let solve = |[r, g, b]: [f32; 3]| cms.to_cmyk(&Color::Rgb { r, g, b }, intent);
+    if matches!(cms.cmyk, CmykSpace::Device) {
+        return solve(rgb);
+    }
     SEPARATED.with_borrow_mut(|both| {
-        let own = &mut both[usize::from(intent != own)];
-        if own.cms.as_ref().is_none_or(|used| !Arc::ptr_eq(used, &cms)) {
+        let own = &mut both[of as usize];
+        if own.cms.as_ref().is_none_or(|used| !Arc::ptr_eq(used, cms)) {
             *own = Separated { cms: Some(cms.clone()), ..Separated::default() };
         }
         if READ_TABLE.get() {
-            return mix(&mut own.table, STEPS, [r, g, b], solve);
+            return mix(&mut own.table, STEPS, rgb, solve);
         }
-        let key = [r, g, b].map(f32::to_bits);
+        let key = rgb.map(f32::to_bits);
         if let Some(inks) = own.colors.get(&key) {
             return *inks;
         }
         if own.colors.len() >= KEPT {
             own.colors.clear();
         }
-        let inks = solve([r, g, b]);
+        let inks = solve(rgb);
         own.colors.insert(key, inks);
         inks
     })

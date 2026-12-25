@@ -11094,9 +11094,10 @@ hides pixels, because a CMYK image can't be masked. `edit.colors.toCMYK`, and `e
 `changed`. `warning`, which the app shows in the status bar, then gives the number of images left as they are, and
 `warningDetails` lists each warning on its own. A pass that also changes the colors, such as `recolor.apply`, shows the new inks in the image's RGB pixels.
 `edit.colors.toRGB`, and any other pass that gives RGB colors, stores a CMYK image as an RGB image.
-`edit.colors.toCMYK` gives a color the inks `file.documentColorMode` gives it, through the document's CMYK profile (the
+`edit.colors.toCMYK` gives an RGB color the inks `file.documentColorMode` gives it, through the document's CMYK profile (the
 working CMYK space where none is assigned) and the rendering intent of the color settings: an RGB black takes the inks of
-that space, a CMYK color keeps its own and a gray becomes black ink alone. The inks `edit.colors.adjustBalance` moves with
+that space. A CMYK color keeps its inks. A Lab color is separated the same way and a gray becomes black ink alone, while
+`file.documentColorMode` leaves Lab and gray colors as they are. The inks `edit.colors.adjustBalance` moves with
 `mode: "cmyk"` are the same ones; without `convert`, a color of another model goes the same share of the way to black or
 white in each of red, green and blue as the look of those inks, and stays as it is when none of them move. Both read an
 image's pixels from a table of these separations, so a pixel's inks can differ slightly from a fill's.
@@ -13278,7 +13279,7 @@ colours and leaves the rest alone.
 of each targeted gradient. Each object and text run keeps its other stops, placement, gradient kind and
 appearance rows. `stop` also accepts `swatch` with optional `tint` (%), `opacity`,
 `offset` (0 to 1), or `colorMode` (`rgb`, `cmyk`, `grayscale`, `websafe`). A mode converts each stop's
-own color, `cmyk` through the color settings as `file.documentColorMode` does, and removes its
+own color, `cmyk` through the color settings as `edit.colors.toCMYK` does, and removes its
 color-swatch link. A color or swatch replaces that stop's color and link.
 Changing `offset` can reorder stops and change their indices. The command returns object IDs.
 Callers should read the stops again before another indexed edit.

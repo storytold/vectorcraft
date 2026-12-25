@@ -815,6 +815,28 @@ fn conversions_to_cmyk_separate_as_document_color_mode_does() {
     }
 }
 
+/// Convert to CMYK separates a Lab color and puts a gray on black ink alone. Document Color Mode
+/// leaves both as they are.
+#[test]
+fn convert_to_cmyk_converts_the_lab_and_gray_colors_document_color_mode_leaves() {
+    let gray = Color::gray(0.4);
+    for (c, inks) in [(Color::lab(60.0, 30.0, 20.0), Color::lab(60.0, 30.0, 20.0).separated()), (gray, Color::cmyk(0.0, 0.0, 0.0, 0.4))] {
+        let converted = |cmd: &str, p: Value| {
+            let mut s = session();
+            let id = rect(&mut s, json!("#000000"));
+            s.edit("Fill", |d, _| {
+                d.node_mut(id).unwrap().appearance.set_fill(Paint::solid(c));
+                Ok(())
+            })
+            .unwrap();
+            s.execute(cmd, &p).unwrap();
+            fill_of(&s, id)
+        };
+        assert_eq!(converted("edit.colors.toCMYK", json!({})), inks, "{c:?}: Convert to CMYK");
+        assert_eq!(converted("file.documentColorMode", json!({"mode": "cmyk"})), c, "{c:?}: Document Color Mode");
+    }
+}
+
 /// Without Convert, an RGB color goes toward black or white as the look of its inks does, so a color
 /// beside one none of whose inks move stays beside it and full black and no ink reach the ends, also
 /// for a color no inks print.

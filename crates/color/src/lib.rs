@@ -138,7 +138,7 @@ impl Color {
             differs(rgb, own) > 0.01 && differs(share(rgb), share(own)) > 0.02
         };
         if c.max(m).max(y) > 0.005 || hue_added() {
-            let [c, m, y, k] = cms::inks(&Color::from_display_rgb(rgb), true);
+            let [c, m, y, k] = cms::display_inks(rgb);
             return Color::Cmyk { c, m, y, k };
         }
         if cms::cmyk_is_device() {
@@ -182,7 +182,7 @@ impl Color {
     /// Document Color Mode converts it to CMYK. A CMYK color keeps its inks and a gray is black ink
     /// only.
     pub fn inks(&self) -> [f32; 4] {
-        cms::inks(self, false)
+        cms::inks(self)
     }
     /// This color as a CMYK color of its [`Color::inks`].
     pub fn separated(&self) -> Color {
@@ -779,6 +779,28 @@ mod tests {
             }
         }
         icc
+    }
+
+    /// A CMYK color changed to a display color takes the inks of that color, also where the working
+    /// RGB space can't hold it.
+    #[test]
+    fn a_changed_cmyk_color_takes_inks_past_the_working_space() {
+        let narrow = cms::register_icc(&narrow_rgb_icc(), Some("Changed Ink Narrow RGB".into())).unwrap().name;
+        let green = [0.0, 1.0, 0.0];
+        let changed = [cms::DEVICE_CMYK, cms::GENERIC_CMYK].map(|cmyk| {
+            let settings = cms::ColorSettings { rgb: narrow.clone(), cmyk: cmyk.into(), ..Default::default() };
+            let cms = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+            cms::with_active(cms.clone(), || {
+                let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+                (red.changed_to(green), Color::from_display_rgb(green).separated(), cms.srgb_to_cmyk(green, cms::Intent::RelativeColorimetric))
+            })
+        });
+        assert!(cms::unregister_icc(&narrow));
+        for (got, clipped, [c, m, y, k]) in changed {
+            assert_ne!(got, clipped, "the working space clips the color");
+            assert_eq!(got, Color::cmyk(c, m, y, k));
+        }
+        assert_eq!(changed[0].0, Color::cmyk(1.0, 0.0, 1.0, 0.0), "the whole green of the device inks");
     }
 
     /// CMYK and Lab colors invert to the inverse of their display color, also where that is
