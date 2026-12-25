@@ -762,6 +762,7 @@ fn finish(
         }
     }
     let asks = matches!(out, Ok(v) if v.get("pending").is_some());
+    let wrote_file = written.is_some();
     if !retargets && flow_asks(app, uid) {
         // A copy leaves the document unsaved. A flow that still compares, asks or picks once the copy is written belongs
         // to another save, which goes on after it.
@@ -772,16 +773,33 @@ fn finish(
     }
     // A queued save that asks about files it would replace ends there: that question's OK is a save of its own.
     let follow = if retargets { take_follow(app, uid, true).filter(|_| !asks) } else { None };
-    if !asks {
+    // The changed-on-disk question of another save of the document. A save that wrote nothing leaves it open.
+    let question = app.saves.done.get(&uid).and_then(|d| d.question);
+    if !asks && (wrote_file || question.is_none()) {
         // A comparison still pending belongs to the save this one ends (a save with an explicit path
         // ran meanwhile): it is dropped and its flow freed, since its answer would ask about the file
-        // with no save left to apply the answer.
-        if app.saves.drop_check(uid)
+        // with no save left to apply the answer. A question already open closes for the same reason. What
+        // follows that save goes on, since the document is saved, unless the question got its Cancel before.
+        let mut ended = out.clone();
+        if let Some(id) = question
+            && let (Some(dialogs), Some(ctx)) = (app.dialogs(), app.ui_ctx.clone())
+        {
+            dialogs.with(|host| match host.take_by_id::<StandardPrompt>(id) {
+                Some(DialogResult::Ok(_)) => {}
+                Some(_) => ended = Err("cancelled".into()),
+                None => {
+                    host.cancel_by_id(&ctx, id);
+                    let _ = host.take_by_id::<StandardPrompt>(id);
+                }
+            });
+        }
+        let compared = app.saves.drop_check(uid);
+        if (compared || question.is_some())
             && let Some(flow) = app.saves.flows.get_mut(&uid)
         {
             let _ = flow.cancel(app.host.files());
         }
-        terminate(app, uid, out.clone());
+        terminate(app, uid, ended);
     }
     if let Some(follow) = follow {
         follow(app, out.clone());
@@ -1022,16 +1040,21 @@ fn next_step(app: &mut VectorcraftApp, uid: u64) -> Option<SaveStep<SaveKey>> {
         return Some(over_own_copy(app, uid, check, step));
     }
     if let Some(id) = app.saves.done.get(&uid).and_then(|d| d.question) {
-        let answer = app.dialogs()?.with(|host| host.take_by_id::<StandardPrompt>(id))?;
+        let (answer, open) = app.dialogs()?.with(|host| (host.take_by_id::<StandardPrompt>(id), host.open_serial(id).is_some()));
+        if answer.is_none() && open {
+            return None;
+        }
         let asked_about = app.saves.done.get_mut(&uid).and_then(|done| {
             done.question = None;
             done.asked_about.take()
         });
         let flow = app.saves.flows.get_mut(&uid)?;
         return match answer {
-            DialogResult::Ok(a) if a.choice == PromptChoice::Proceed => Some(flow.replace()),
-            DialogResult::Ok(a) if a.choice == PromptChoice::Alternate => Some(flow.save_elsewhere(app.host.files())),
-            _ => {
+            Some(DialogResult::Ok(a)) if a.choice == PromptChoice::Proceed => Some(flow.replace()),
+            Some(DialogResult::Ok(a)) if a.choice == PromptChoice::Alternate => Some(flow.save_elsewhere(app.host.files())),
+            // The question went with a window's replaced graphics context: its save ends unanswered.
+            None => flow.cancel(app.host.files()),
+            Some(_) => {
                 let step = flow.cancel(app.host.files());
                 // The automatic saves leave this version of the file alone ([`crate::autosave::declined`]).
                 if let Some((path, stamp)) = asked_about {
