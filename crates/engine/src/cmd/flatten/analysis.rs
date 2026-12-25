@@ -1518,6 +1518,12 @@ pub(crate) fn holds_graphics(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
 }
 
+/// Whether `n` is type with inline graphics that becomes outlines only with their art: it is on a
+/// perspective plane and has a shape effect, which does not reach the art of instances.
+pub(crate) fn needs_graphics_art(n: &Node) -> bool {
+    holds_graphics(n) && n.projection().is_some() && effects::has_geometry(&n.appearance.effects)
+}
+
 /// [`outlined_text`] with the art of the type's inline graphics
 /// ([`effects::outline_text_with_complete_graphics`]). When a limit leaves some of that art out, the
 /// graphics are instances of the symbols of `doc` instead ([`outlined_text_with_instances`]).
@@ -1547,8 +1553,9 @@ pub(crate) fn outlined_text_as_drawn(doc: &Document, n: &Node) -> Option<Node> {
 /// from `graphics`. Type whose graphics do not fit in that, or pass a limit of their own, gets them as
 /// instances of the symbols of `doc`, and counts as [`effects::SYMBOL_ART_MAX_NODES`] objects or more.
 /// Shape effects of type on a perspective plane do not reach the art of instances, so that type gets
-/// the art of the graphics that a limit of its own has room for. Once `graphics` is spent, no more art
-/// is built, and that type gives nothing.
+/// the art of the graphics that a limit of its own has room for. When that art does not fit in
+/// `graphics` either, it spends the rest. Once `graphics` is spent, no more art is built, and that type
+/// ([`needs_graphics_art`]) gives nothing.
 fn outlined_text_within(doc: &Document, n: &Node, graphics: &Cell<u64>) -> Option<Node> {
     use vectorcraft_doc::live::with_placement_work;
 
@@ -1579,10 +1586,11 @@ fn outlined_text_within(doc: &Document, n: &Node, graphics: &Cell<u64>) -> Optio
             return Some(art);
         }
     }
-    if on_plane && effects::has_geometry(&n.appearance.effects) {
+    if needs_graphics_art(n) {
         let art = if graphics.get() > 0 { drawn_in_perspective(doc, n, None)? } else { return None };
-        graphics.set(graphics.get().saturating_sub(art.count_with_masks() as u64));
-        return Some(art);
+        let left = graphics.get().checked_sub(art.count_with_masks() as u64);
+        graphics.set(left.unwrap_or(0));
+        return left.map(|_| art);
     }
     let art = outlined_text_with_instances(doc, n);
     if on_plane { drawn_in_perspective(doc, n, Some(&art?)) } else { art }
@@ -1803,11 +1811,10 @@ impl LiveClipWork {
     /// `out` of it, still paints as type: no objects are left for its inline graphics, which its shape
     /// effect would miss as instances.
     pub(super) fn graphics_stay(&self, d: &Document, id: NodeId, out: Option<&OutlinedInPlace>) -> bool {
-        let stays = |n: &Node| holds_graphics(n) && n.projection().is_some() && effects::has_geometry(&n.appearance.effects);
         self.graphics.get() == 0
             && match out {
-                Some(out) => out.painted.iter().any(stays),
-                None => d.node(id).is_some_and(stays),
+                Some(out) => out.painted.iter().any(needs_graphics_art),
+                None => d.node(id).is_some_and(needs_graphics_art),
             }
     }
 
@@ -2151,18 +2158,29 @@ fn region_unpainted(d: &Document, holder: NodeId) -> bool {
     fully_transparent(d, holder) && !around.iter().any(painted)
 }
 
-/// Whether type `id` of `d` draws nothing for its opacity, nor for that of the groups and layers around
-/// it ([`region_unpainted`]). For type in a live object, or in one with effects that can draw with its
-/// shapes ([`effects_mix_members`]), the outermost of those objects decides: a step of a blend shows
-/// between type at 0% opacity and other type. On a page that is a knockout group, art at 0% opacity
-/// removes the art below it.
+/// Whether type `id` of `d` draws nothing for its opacity or that of the groups and layers around it
+/// ([`draws_nothing_at_opacity`]), and no group or layer around it that shows has a fill or stroke of
+/// its own, which would paint the shapes of the type. For type in a live object, or in one with effects
+/// that can draw with its shapes ([`effects_mix_members`]), the outermost of those objects decides: a
+/// step of a blend shows between type at 0% opacity and other type.
 fn type_unpainted(d: &Document, id: NodeId) -> bool {
     let around = d.ancestry(id).unwrap_or_default();
     let decides = |n: &Node| vectorcraft_doc::live::is_live(n) || effects_mix_members(n);
     let outer = around.into_iter().find(|a| *a != id && d.node(*a).is_some_and(decides)).unwrap_or(id);
-    let (opacity, knockout) = enclosing_transparency_from(d, outer, d.page_knockout);
-    let transparent = opacity <= 0.0 || (!knockout && d.node(outer).is_some_and(|n| n.opacity <= 0.0));
-    transparent && region_unpainted(d, outer)
+    let painted = |id: &NodeId| d.node(*id).is_some_and(|n| n.appearance.paints_members()) && !draws_nothing_at_opacity(d, *id);
+    draws_nothing_at_opacity(d, outer) && !d.ancestry(outer).unwrap_or_default().iter().any(painted)
+}
+
+/// Whether object `id` of `d`, or a group or layer around it, is at 0% opacity and removes no art below
+/// it. A member of a knockout group, or of a page that is one, removes the art below it at any opacity,
+/// unless its opacity and mask define its knockout shape ([`Node::knockout_shape`]).
+fn draws_nothing_at_opacity(d: &Document, id: NodeId) -> bool {
+    let mut in_knockout = d.page_knockout;
+    d.ancestry(id).into_iter().flatten().filter_map(|id| d.node(id)).any(|n| {
+        let removes = in_knockout && !n.knockout_shape;
+        in_knockout = n.knocks_out(in_knockout);
+        n.opacity <= 0.0 && !removes
+    })
 }
 
 /// What object `id` of `d` clips as the clipping path of a clip group or clipping layer, or in it.
@@ -2243,14 +2261,9 @@ fn visible_fx(fx: &[Effect]) -> bool {
 /// The opacity of the groups and layers around object `id` of `d`, multiplied, leaving out those that
 /// are members of a knockout group, and whether the innermost one is a knockout group.
 pub(super) fn enclosing_transparency(d: &Document, id: NodeId) -> (f32, bool) {
-    enclosing_transparency_from(d, id, false)
-}
-
-/// [`enclosing_transparency`], where `page` tells whether the page is a knockout group.
-fn enclosing_transparency_from(d: &Document, id: NodeId, page: bool) -> (f32, bool) {
     let ancestry = d.ancestry(id).unwrap_or_default();
     let around = ancestry.iter().take(ancestry.len().saturating_sub(1)).filter_map(|id| d.node(*id));
-    around.fold((1.0, page), |(opacity, knockout), a| (if knockout { opacity } else { opacity * a.opacity }, a.knocks_out(knockout)))
+    around.fold((1.0, false), |(opacity, knockout), a| (if knockout { opacity } else { opacity * a.opacity }, a.knocks_out(knockout)))
 }
 
 /// Effects on the object or on one of its fills or strokes that draws them, not a hidden one
@@ -5051,6 +5064,23 @@ mod tests {
         shaped.node_mut(texts[3]).unwrap().visible = true;
         assert!(work.shows(&shaped, texts[3]));
 
+        // The art that type of that kind gets when a graphic passes a limit of its own takes its objects
+        // from the shared limit too: one object short, the type stays type and nothing is left.
+        let mut past_own = shaped.clone();
+        let keys = [0.0, 20.0].map(|x| Arc::new(black_square(&mut past_own, Rect::new(x, 0.0, x + 10.0, 10.0))));
+        let blend = Node::new(past_own.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: Default::default() });
+        past_own.symbols.iter_mut().find(|s| s.name == "Dot").unwrap().art = Arc::new(blend);
+        let outline = |left: u64| {
+            let (mut d, mut work) = (past_own.clone(), LiveClipWork { graphics: Cell::new(left), ..Default::default() });
+            let out = vectorcraft_doc::live::with_generation_budget(1, || outline_text_in_place(&mut d, texts[3], &mut work, &|_| {})).unwrap();
+            (out.is_some(), work.graphics.get(), work.graphics_stay(&d, texts[3], out.as_ref()))
+        };
+        let (made, left, _) = outline(vectorcraft_doc::MAX_SYMBOL_NODES);
+        let used = vectorcraft_doc::MAX_SYMBOL_NODES - left;
+        assert!(made && used > effects::SYMBOL_ART_MAX_NODES, "the graphic passes its own limit: {used}");
+        assert_eq!(outline(used), (true, 0, false));
+        assert_eq!(outline(used - 1), (false, 0, true));
+
         // Type at 0% opacity that draws nothing takes from the limit of the type that does not show.
         let mut transparent = shaped.clone();
         transparent.node_mut(texts[3]).unwrap().opacity = 0.0;
@@ -5111,6 +5141,32 @@ mod tests {
                 d.node_mut(layer).unwrap().knockout = knockout;
                 assert_eq!(LiveClipWork::default().shows(&d, id), on_page, "{what}, page knockout, layer {knockout:?}");
             }
+        }
+    }
+
+    /// In a knockout group, or on a page that is one, an object at 0% opacity removes the art below it,
+    /// so type in it shows. When its opacity defines its knockout shape it removes nothing, and the type
+    /// does not show. The object is the type itself or a group around it.
+    #[test]
+    fn type_at_no_opacity_shows_in_a_knockout_group_unless_its_opacity_shapes_the_knockout() {
+        use vectorcraft_doc::{CharStyle, TextObject};
+
+        for (grouped, on_page, shape) in (0..8).map(|i| (i & 1 != 0, i & 2 != 0, i & 4 != 0)) {
+            let mut d = Document::new(100.0, 100.0);
+            let text = TextObject::point(craft_geom::Point::new(10.0, 50.0), "A", CharStyle::default());
+            let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+            let id = text.id;
+            let mut member = if grouped { Node::group(d.alloc_id(), vec![Arc::new(text)]) } else { text };
+            (member.opacity, member.knockout_shape) = (0.0, shape);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), usize::MAX, member).unwrap();
+            if on_page {
+                d.page_knockout = true;
+            } else {
+                d.node_mut(layer).unwrap().knockout = Knockout::On;
+            }
+            let shows = LiveClipWork::default().shows(&d, id);
+            assert_eq!(shows, !shape, "in a group: {grouped}, page knockout: {on_page}, opacity shapes the knockout: {shape}");
         }
     }
 
