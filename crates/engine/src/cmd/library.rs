@@ -319,12 +319,23 @@ impl Libraries {
     /// another name or other contents than here or no longer has it: a save would write over that
     /// change → `at` and the other items opened for editing with other contents in the file or gone from
     /// it, once for each document opened for them, closed ones included; none when `at` is the same
-    /// there. Its group and its place among the items are not compared. A file that is missing or can't
-    /// be read is left to the write.
-    fn changed_in_file(&mut self, at: &EditedItem) -> Vec<EditedItem> {
-        let Some(file) = self.path(&at.library).and_then(|path| read_library(&path)) else { return vec![] };
+    /// there. Its group, its place among the items, its thumbnail and a graphic's size are not
+    /// compared: a save makes the last two again from the art. A missing file is left to the write,
+    /// which makes it again. One that is there but can't be read is an error, since a save would write
+    /// over what another program put in it.
+    fn changed_in_file(&mut self, at: &EditedItem) -> Result<Vec<EditedItem>> {
+        let Some(path) = self.path(&at.library) else { return Ok(vec![]) };
+        let Some(file) = read_library(&path) else {
+            return match std::path::Path::new(&path).try_exists() {
+                Ok(false) => Ok(vec![]),
+                _ => Err(EngineError::Other(
+                    "the library's file can't be read, and saving would write over it: save the document to a file of its own to keep your changes"
+                        .into(),
+                )),
+            };
+        };
         if file.stored(&at.item) == self.stored(at) {
-            return vec![];
+            return Ok(vec![]);
         }
         // Another graphic with a new name only keeps its document: read again here, it has that name.
         let differs = |e: &EditedItem| e == at || file.stored(&e.item).map(|(_, data)| data) != self.stored(e).map(|(_, data)| data);
@@ -333,7 +344,7 @@ impl Libraries {
             *lib = file;
         }
         self.changed();
-        changed
+        Ok(changed)
     }
 
     /// The item `library.editGraphic` or `library.editText` opened `st` from, which a save of `st`
@@ -736,7 +747,7 @@ fn clean_gradient(g: &mut GradientPaint) -> bool {
 
 #[cfg(test)]
 thread_local! {
-    /// The bytes [`file_text`] allows in a test, in place of [`MAX_FILE`].
+    /// The bytes [`file_text`] and [`read_library`] allow in a test, in place of [`MAX_FILE`].
     pub(crate) static MAX_FILE_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_FILE) };
 }
 
@@ -838,7 +849,7 @@ fn thumbnail_ok(b64: &str) -> bool {
 /// file is the app's own: automation roots don't apply to it ([`crate::file_access`]).
 fn read_library(path: &str) -> Option<Library> {
     let bytes = crate::file_access::unconfined(|| {
-        super::fileio::file_stamp(path).filter(|(len, _)| *len <= MAX_FILE).and_then(|_| super::fileio::read_file(path).ok())
+        super::fileio::file_stamp(path).filter(|(len, _)| *len <= max_file()).and_then(|_| super::fileio::read_file(path).ok())
     })?;
     let mut lib = serde_json::from_slice::<Library>(&bytes).ok()?;
     lib.sanitize();
@@ -1029,7 +1040,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Library Graphic",
             [],
             None,
-            "{library?: id or name (default: the current library), item: the graphic's id or name} open the graphic's art as a document named after it, without a file, or bring the document it is open in already to the front. document.save without a path, format or options puts the document's art back into the library, in place of the graphic's art, size and thumbnail, with warnings for what the graphic does not keep (template layers, layers that do not print, Page Isolated Blending and Page Knockout Group); hidden art, guides made from paths, template layers in a symbol's art and instances of symbols that draw nothing are kept without adding to the size (a blend, envelope or repeat counts its symbols whole); copies placed before stay as they are. A library file in which another program changed, renamed or deleted the graphic is an error: the library then has what its file has, and the document stays open as one that was never saved. A change there to the graphic's group or place, or to another item, is not an error, and the save writes over it. The document stops saving to the library once it is saved to a file of its own (file.saveAs, document.save with a path) or the graphic or its library is deleted, which leaves the document not saved; a copy Data Recovery brings back is an ordinary document → {library, item: the graphic's id, index, title, warnings, missingLinks?, modifiedLinks?: as document.open gives them, unless the document was open already}",
+            "{library?: id or name (default: the current library), item: the graphic's id or name} open the graphic's art as a document named after it, without a file, or bring the document it is open in already to the front. document.save without a path, format or options puts the document's art back into the library, in place of the graphic's art, size and thumbnail, with warnings for what the graphic does not keep (template layers, layers that do not print, Page Isolated Blending and Page Knockout Group); hidden art, guides made from paths, template layers in a symbol's art and instances of symbols that draw nothing are kept without adding to the size (a blend, envelope or repeat counts its symbols whole); copies placed before stay as they are. A library file in which another program changed, renamed or deleted the graphic is an error: the library then has what its file has, and the document stays open as one that was never saved. A change there to the graphic's group, place, size or thumbnail alone, or to another item, is not an error, and the save writes over it. A library file that is there but can't be read is an error that leaves the file, the library and the document as they are. The document stops saving to the library once it is saved to a file of its own (file.saveAs, document.save with a path) or the graphic or its library is deleted, which leaves the document not saved; a copy Data Recovery brings back is an ordinary document → {library, item: the graphic's id, index, title, warnings, missingLinks?, modifiedLinks?: as document.open gives them, unless the document was open already}",
             always,
             edit_graphic
         ),
@@ -1038,7 +1049,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Library Text",
             [],
             None,
-            "{library?: id or name (default: the current library), item: the text item's name} open the text item as a document named after it, without a file, or bring the document it is open in already to the front. document.save without a path, format or options puts the document's text back into the library with its character and paragraph attributes and styles, in place of the item's text and thumbnail; the item keeps its name, group and place, and copies placed before stay as they are. The document must hold one text then: one type object, or the frames of one threaded text, whose whole text is saved in its first frame's shape (guides, empty type objects and groups around the text do not count); other art, a second text or no characters is an error that leaves the item as it was. `warnings` say what the item does not keep: effects, transparency, fills, strokes, perspective and attributes (URL, note, image map, SVG events) of the type object or of its groups and layers, that the text is hidden or does not print, Page Isolated Blending and Page Knockout Group, changed Document Raster Effects Settings, variables and data sets. A library file in which another program changed, renamed or deleted the item is an error too: the library then has what its file has, and the document stays open as one that was never saved. A change there to the item's group or place, or to another item, is not an error, and the save writes over it. The document follows the item when it is renamed. It stops saving to the library once it is saved to a file of its own (file.saveAs, document.save with a path) or the item or its library is deleted, which leaves the document not saved; a copy Data Recovery brings back is an ordinary document → {library, item: the text item's name, index, title, warnings, missingLinks?, modifiedLinks?: as document.open gives them, unless the document was open already}",
+            "{library?: id or name (default: the current library), item: the text item's name} open the text item as a document named after it, without a file, or bring the document it is open in already to the front. document.save without a path, format or options puts the document's text back into the library with its character and paragraph attributes and styles, in place of the item's text and thumbnail; the item keeps its name, group and place, and copies placed before stay as they are. The document must hold one text then: one type object, or the frames of one threaded text, whose whole text is saved in its first frame's shape (guides, empty type objects and groups around the text do not count); other art, a second text or no characters is an error that leaves the item as it was. `warnings` say what the item does not keep: effects, transparency, fills, strokes, perspective and attributes (URL, note, image map, SVG events) of the type object or of its groups and layers, that the text is hidden or does not print, Page Isolated Blending and Page Knockout Group, changed Document Raster Effects Settings, variables and data sets. A library file in which another program changed, renamed or deleted the item is an error too: the library then has what its file has, and the document stays open as one that was never saved. A change there to the item's group, place or thumbnail alone, or to another item, is not an error, and the save writes over it. A library file that is there but can't be read is an error that leaves the file, the library and the document as they are. The document follows the item when it is renamed. It stops saving to the library once it is saved to a file of its own (file.saveAs, document.save with a path) or the item or its library is deleted, which leaves the document not saved; a copy Data Recovery brings back is an ordinary document → {library, item: the text item's name, index, title, warnings, missingLinks?, modifiedLinks?: as document.open gives them, unless the document was open already}",
             always,
             edit_text
         ),
@@ -1619,7 +1630,7 @@ pub(crate) fn save_item(s: &mut Session, at: &EditedItem, doc: &Document, change
         } else {
             Item::Graphic(edited_graphic(&doc, name.clone(), &mut warnings, C)?)
         };
-        let differ = s.libraries.changed_in_file(at);
+        let differ = s.libraries.changed_in_file(at)?;
         if !differ.is_empty() {
             let others = if differ.iter().any(|item| item != at && open_to_edit(s, item)) {
                 ". Other items open for editing were changed or deleted there too"

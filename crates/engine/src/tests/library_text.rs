@@ -886,15 +886,77 @@ fn a_text_item_that_cannot_be_written_keeps_its_old_text() {
     // A folder where the file goes.
     std::fs::remove_file(&file).unwrap();
     std::fs::create_dir(&file).unwrap();
-    refused(&mut s);
+    let e = refused(&mut s);
+    assert!(e.contains("the library's file can't be read"), "{e}");
     assert_eq!(kept(&s), before);
     assert!(s.doc().unwrap().is_dirty());
     assert_eq!(obj(&s, id).plain_text(), "Deal now");
 
+    // No file is there, and the library is too large for one: the write fails.
     std::fs::remove_dir(&file).unwrap();
+    let max = &cmd::library::MAX_FILE_IN_TEST;
+    let usual = max.replace(1);
+    let e = refused(&mut s);
+    max.set(usual);
+    assert!(e.contains("the library's file would be larger than"), "{e}");
+    assert_eq!(kept(&s), before);
+    assert!(s.doc().unwrap().is_dirty());
+
     assert_eq!(run(&mut s, "document.save", json!({}))["kind"], "text");
     assert!(!s.doc().unwrap().is_dirty());
     assert_ne!(kept(&s), before);
+}
+
+/// Save does not write over a library file that is there but can't be read: one larger than a library
+/// may be, or a damaged one. The library, the document and its link to the item stay as they are, and
+/// once the file can be read, Save finds the other program's change to the item in it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_library_file_that_cannot_be_read_is_not_overwritten() {
+    for (how, kind) in [("too large", "text"), ("damaged", "text"), ("too large", "graphic"), ("damaged", "graphic")] {
+        let dir = vectorcraft_testkit::TempDir::new("library-edit-unreadable");
+        let (mut s, file) = sale_on_disk(&dir);
+        let logo = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}))["id"].clone();
+        run(&mut s, "library.add", json!({"kind": "graphic", "ids": [logo], "name": "Logo"}));
+        let before = s.libraries.all().to_vec();
+        let mut other = session();
+        other.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+        for (session, insert, x) in [(&mut s, "Deal", 80), (&mut other, "Look", 180)] {
+            if kind == "text" {
+                let id = opened(session, "Sale now");
+                retype(session, id, 0, 4, insert);
+            } else {
+                run(session, "library.editGraphic", json!({"item": "Logo"}));
+                run(session, "shape.rectangle", json!({"x": x, "y": 0, "width": 20, "height": 20}));
+            }
+        }
+        assert_eq!(run(&mut other, "document.save", json!({}))["kind"], kind);
+        let theirs = std::fs::read(&file).unwrap();
+
+        let max = &cmd::library::MAX_FILE_IN_TEST;
+        let usual = max.get();
+        let unreadable = if how == "too large" {
+            // White space after the library makes the file one byte too large, and leaves room for ours.
+            let mut padded = theirs.clone();
+            padded.resize(theirs.len() + (1 << 20), b' ');
+            max.set(padded.len() as u64 - 1);
+            padded
+        } else {
+            theirs[..theirs.len() / 2].to_vec()
+        };
+        std::fs::write(&file, &unreadable).unwrap();
+        let e = refused(&mut s);
+        max.set(usual);
+        assert!(e.contains("the library's file can't be read"), "{how} {kind}: {e}");
+        assert!(std::fs::read(&file).unwrap() == unreadable, "{how} {kind}: the file is not written");
+        assert_eq!(s.libraries.all(), before, "{how} {kind}");
+        assert!(s.doc().unwrap().is_dirty(), "{how} {kind}");
+
+        std::fs::write(&file, &theirs).unwrap();
+        let e = refused(&mut s);
+        assert!(e.contains("changed or deleted in the library's file"), "{how} {kind}: {e}");
+        assert_eq!(s.libraries.all(), other.libraries.all(), "{how} {kind}");
+    }
 }
 
 /// Save does not write over an item that another program changed in the library's file, or bring back

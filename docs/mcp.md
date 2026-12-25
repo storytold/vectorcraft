@@ -12083,8 +12083,10 @@ file of its own, puts the document's art back into the library: the graphic gets
 place (→ `{library, kind: "graphic", item, name, warnings}`). A document without unsaved changes writes nothing, and one
 without art is an error that leaves the graphic as it was. So is a graphic that another program changed, renamed or deleted
 in the library's file since: the document stays open with its changes as one that was never saved, and the library shows
-what the file has. A save writes the whole library file, so it overwrites another program's change to the graphic's group or
-place, or to another item. The graphic keeps the document's color mode. Layers come back
+what the file has. A save writes the whole library file, so it overwrites another program's change to only the graphic's group,
+place, size or thumbnail, or to another item; the size and the thumbnail are made again from the art. A library file that is
+there but can't be read (larger than 512 MB, damaged, no permission) is an error too: the file, the library and the document
+stay as they are. A library whose file was deleted is written again. The graphic keeps the document's color mode. Layers come back
 as their contents; a hidden or clipping layer, or one with opacity, a mask or an appearance of its own, comes back as an
 unlocked group, and template layers and ruler guides are left out. Hidden art, paths made into guides, template layers in
 a symbol's art and instances of symbols that draw nothing are kept but do not count in the size, and a save with nothing else is an error. In
@@ -12216,8 +12218,9 @@ the item as it was. `warnings` says when effects, transparency, fills, strokes, 
 or SVG events) of the object, its groups or its layers, or Page Isolated Blending, Page Knockout Group, changed Document
 Raster Effects Settings, variables and data sets of the document, are not kept, and when hidden or non-printing text shows and prints as a text item. After a rename in the library, Save writes the item under its new name. When another
 program changed, renamed or deleted the item in the library's file, Save is an error: the library shows what the file has, and the
-document stays open with its changes as one that was never saved. As for a graphic, another program's change to the item's
-group or place, or to another item, is overwritten. When the file can't be written, Save is an error too, the
+document stays open with its changes as one that was never saved. As for a graphic, another program's change to only the item's
+group, place or thumbnail, or to another item, is overwritten, and a library file that is there but can't be read is an error that leaves the
+file, the library and the document as they are. When the file can't be written, Save is an error too, the
 library keeps what it had, and the document can be saved to it again. A library whose file was deleted is written again. Deleting the item or its library in VectorCraft makes the
 document one that was never saved, as for a graphic. Copies placed before stay as they are. A double click on a text item in the panel,
 or Edit in its context menu, runs the command. Scripts and plug-ins can't run it. A version of
