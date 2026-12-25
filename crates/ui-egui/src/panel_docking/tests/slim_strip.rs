@@ -146,25 +146,82 @@ fn give_room_to_the_canvas(node: &mut Node<String>) -> bool {
     }
 }
 
-/// Along the bottom of the window the strip keeps the height of one whole chip with its padding.
-#[test]
-fn a_strip_along_the_bottom_keeps_the_height_of_one_chip() {
-    let mut h = Harness::new();
+/// Docks the strip along the bottom of the window at its least height, and returns the rect of its body.
+fn docked_at_the_bottom(h: &mut Harness) -> Rect {
     h.app.run("window.panel.dock", json!({"panel": ID, "anchor": CANVAS, "placement": {"Edge": "Bottom"}})).unwrap();
     let mut layout = h.layout();
     assert!(layout.root.as_mut().is_some_and(give_room_to_the_canvas), "the strip lies in a split under the canvas");
     h.set_layout(layout);
     h.frames(3);
     // The tab panel is the whole group; its body starts under the tab.
-    let group = nodes_in(&h, Role::TabPanel, Rect::EVERYTHING).into_iter().find(|(name, _)| name == TITLE).expect("the strip's group is drawn").1;
+    let group = nodes_in(h, Role::TabPanel, Rect::EVERYTHING).into_iter().find(|(name, _)| name == TITLE).expect("the strip's group is drawn").1;
     let tab = h.named(ID, Role::Tab).expect("the strip's tab is drawn");
-    let body = Rect::from_min_max(pos2(group.left(), tab.bottom()), group.max);
+    Rect::from_min_max(pos2(group.left(), tab.bottom()), group.max)
+}
+
+/// Along the bottom of the window the strip keeps the height of one whole chip with its padding.
+#[test]
+fn a_strip_along_the_bottom_keeps_the_height_of_one_chip() {
+    let mut h = Harness::new();
+    let body = docked_at_the_bottom(&mut h);
     let (_, chip) = nodes_in(&h, Role::ColorWell, body).into_iter().find(|(name, _)| name == "None").expect("the None chip is drawn");
     let (above, below) = (chip.top() - body.top(), body.bottom() - chip.bottom());
     // A chip's bounds end where the panel cuts it off, so a cut chip is not square.
     assert!((chip.width() - chip.height()).abs() < 1.0, "the chip shows its whole height: {chip:?}");
     assert!(above > 0.0 && below > 0.0, "the chip has padding over and under it: {above} over it, {below} under it");
     assert!(body.height() < 3.0 * chip.height(), "the strip is one row high: {body:?} around {chip:?}");
+}
+
+/// The fills the last frame painted over the middle of `chip`, in paint order: the color of each rect, and the most opaque
+/// color of each mesh, such as a gradient. Clear fills are left out.
+fn fills_over(h: &Harness, chip: Rect) -> Vec<egui::Color32> {
+    let middle = chip.shrink(chip.height().min(chip.width()) / 4.0);
+    crate::tests_labels::painted_shapes(&h.shapes)
+        .into_iter()
+        .filter_map(|(shape, transform, clip)| {
+            let color = match shape {
+                egui::Shape::Rect(rect) => rect.fill,
+                egui::Shape::Mesh(mesh) => mesh.vertices.iter().map(|vertex| vertex.color).max_by_key(|color| color.a())?,
+                _ => return None,
+            };
+            let seen = clip.intersect(transform * shape.visual_bounding_rect()).intersect(middle);
+            (color.a() > 0 && seen.is_positive()).then_some(color)
+        })
+        .collect()
+}
+
+/// Every chip in view shows its swatch's own color with nothing painted over it, also at the edge past which more chips
+/// are hidden: in the one row along the bottom of the window, and in a column one chip wide.
+#[test]
+fn chips_beside_hidden_ones_show_their_own_color() {
+    // More chips of one color than a row or a column of the window holds, ahead of the document's other swatches.
+    let tones: Vec<String> = (0..60).map(|i| format!("Tone {i}")).collect();
+    let teal = egui::Color32::from_rgb(0x2a, 0x9d, 0x8f);
+    for bottom in [true, false] {
+        let mut h = Harness::new();
+        for name in &tones {
+            h.app.run("swatch.new", json!({"name": name, "color": "#2a9d8f"})).unwrap();
+        }
+        h.app.run("swatch.move", json!({"names": &tones, "to": 0})).unwrap();
+        let strip = if bottom {
+            docked_at_the_bottom(&mut h)
+        } else {
+            h.app.run("window.panel.dock", json!({"panel": ID, "anchor": "properties", "placement": {"Column": {"after": false}}})).unwrap();
+            h.frames(3);
+            narrow(&mut h);
+            strip_column(&h)
+        };
+        // No chip is under the pointer.
+        h.frame(vec![Event::PointerGone]);
+        h.frames(3);
+        // A chip's bounds end where the panel cuts it off. One with less than half its height left shows little but its outline.
+        let cut_short = |chip: &Rect| chip.height() < chip.width() / 2.0;
+        let shown: Vec<_> = nodes_in(&h, Role::ColorWell, strip).into_iter().filter(|(name, chip)| name != "None" && !cut_short(chip)).collect();
+        assert!(shown.len() > 2 && shown.len() < tones.len(), "bottom {bottom}: some chips show and some are hidden: {}", shown.len());
+        for (name, chip) in shown {
+            assert_eq!(fills_over(&h, chip).last(), Some(&teal), "bottom {bottom}: {name} at {chip:?} shows its own color");
+        }
+    }
 }
 
 /// At its least width the strip's group keeps its panel menu, which closes the panel, and a drag of its header moves the

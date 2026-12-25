@@ -174,7 +174,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Where each chip shows (clipped to the scroll area), for placing the frame's right-button events.
     // A sizing pass draws the chips first; the drawing pass after it writes over its rects.
     let mut hits: Vec<Option<Rect>> = vec![None; chips.len()];
-    Stack::new().id_salt(ID).fill().scroll(Scroll::vertical()).show(ui, |ui, _| {
+    // The scroll area's edge fade is nearly as long as a chip is high, so it would tint every chip of a one-row strip.
+    Stack::new().id_salt(ID).fill().scroll(Scroll::vertical().unfaded()).show(ui, |ui, _| {
         Row::new().fill_width().wrap(true).show(ui, |ui, _| {
             for (at, (chip, key)) in chips.iter().zip(keys).enumerate() {
                 let swatch = match chip.color {
