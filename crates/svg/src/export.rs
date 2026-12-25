@@ -68,6 +68,7 @@ pub fn source_path_data(path: &PathData) -> String {
 }
 
 pub(crate) fn export(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, observe: Option<&ImageSourceObserver<'_>>) -> Output {
+    let _profiles = vectorcraft_render::keep_cmyk_profiles();
     let (mut out, fallback) =
         stroke::with_lobe_fallback(|| vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native, observe).0));
     if fallback {
