@@ -75,9 +75,13 @@ pub fn auto_space_and_kern(doc: &Document, saved: &Value, margin: Option<u16>, r
     // A canceled collection fails with a message of its own.
     cancel::check()?;
     let font = font.map_err(|e| bad(COMMAND, e))?;
-    crate::font_export::validate(&font.letters, "Proof", &pairs_text(&kept.by_hand)).map_err(|e| bad(COMMAND, e))?;
+    crate::font_export::validate(&font.letters, &settings.family, &pairs_text(&kept.by_hand)).map_err(|e| bad(COMMAND, e))?;
     let settled: BTreeSet<Pair> = kept.by_hand.iter().map(|&(a, b, _)| (a, b)).chain(kept.removed).collect();
-    let room = MAX_PAIRS.saturating_sub(kept.by_hand.len()).min(MAX_RECORD.saturating_sub(settled.len()));
+    let Some(recorded) = MAX_RECORD.checked_sub(settled.len()) else {
+        let msg = "More than 43,680 pairs were set or deleted by hand. Turn off Keep pairs set by hand, or set replace to true.";
+        return Err(bad(COMMAND, msg));
+    };
+    let room = MAX_PAIRS.saturating_sub(kept.by_hand.len()).min(recorded);
     let clearance = settings.margin.min(MOST_CLEARANCE);
     let (found, left_out) = kern(&font, settings.margin, clearance, &settled, room)?;
 
@@ -135,35 +139,16 @@ pub(crate) fn parse_record(automatic: &str) -> Result<Vec<Kern>, String> {
     parse_pairs_up_to(automatic, MAX_RECORD, "Use at most 43,680 pairs in the record of Auto Space and Kern.")
 }
 
-/// The record of the last run for `pairs` that were imported: only the pairs that are the same. The others were not
-/// deleted by a person, so the next run can make them again.
-pub fn record_after_import(pairs: &str, automatic: &str) -> String {
-    let (Ok(pairs), Ok(mut automatic)) = (parse_pairs(pairs), parse_record(automatic)) else { return String::new() };
-    let pairs: BTreeSet<Kern> = pairs.into_iter().collect();
-    automatic.retain(|pair| pairs.contains(pair));
+/// The record of the last run after an import replaced the pairs `before` with `after`. A pair that the import took away
+/// was not deleted by a person, so it leaves the record and the next run can make it again. When `before` was cleared or
+/// cannot be read, no missing pair counts as deleted.
+pub fn record_after_import(before: &str, after: &str, automatic: &str) -> String {
+    let present = |pairs: &str| parse_pairs(pairs).map(|pairs| pairs.into_iter().map(|(a, b, _)| (a, b)).collect::<BTreeSet<Pair>>());
+    let (Ok(after), Ok(mut automatic)) = (present(after), parse_record(automatic)) else { return String::new() };
+    let before = present(before).unwrap_or_default();
+    let is_deleted = |pair: &Pair| !before.is_empty() && !before.contains(pair);
+    automatic.retain(|&(a, b, _)| after.contains(&(a, b)) || is_deleted(&(a, b)));
     pairs_text(&automatic)
-}
-
-/// The kerning `pairs` and the record of the last run, without the pairs that lost the artboard of a glyph; `None` when no
-/// pair did. Font settings with such a pair cannot be saved. A pair set by hand stays unless `replace` is set.
-pub fn without_lost_glyphs(doc: &Document, sequence: &str, pairs: &str, automatic: &str, replace: bool) -> Result<Option<(String, String)>, String> {
-    let mapped: BTreeSet<char> = crate::font_export::glyph_artboards(doc, sequence)?.into_iter().map(|(ch, _)| ch).collect();
-    let (pairs, mut automatic) = (parse_pairs(pairs)?, parse_record(automatic)?);
-    let made = made_by_run(&automatic);
-    let is_dropped = |pair: &Kern| (!mapped.contains(&pair.0) || !mapped.contains(&pair.1)) && (replace || made.contains(pair));
-    let (dropped, pairs): (Vec<Kern>, Vec<Kern>) = pairs.into_iter().partition(is_dropped);
-    if dropped.is_empty() {
-        return Ok(None);
-    }
-    // The pairs that a person set or deleted stay in the record for when the artboard comes back.
-    let dropped: BTreeSet<Kern> = dropped.into_iter().collect();
-    automatic.retain(|pair| !dropped.contains(pair));
-    Ok(Some((pairs_text(&pairs), pairs_text(&automatic))))
-}
-
-/// The pairs that the last run made itself, of those in its record.
-fn made_by_run(automatic: &[Kern]) -> BTreeSet<Kern> {
-    automatic.iter().copied().filter(|(.., delta)| *delta != BY_PERSON).collect()
 }
 
 /// What a person changed in the kerning.
@@ -176,14 +161,14 @@ struct Kept {
 }
 
 impl Kept {
-    /// Compares the kerning `pairs` with the record of the last run. Without any pair left, the next run starts over.
+    /// Compares the kerning `pairs` with the record of the last run. When a person deleted all pairs of that run and no
+    /// other pair is left, the next run starts over.
     fn read(pairs: &str, automatic: &str) -> Result<Self, String> {
-        let pairs = parse_pairs(pairs)?;
-        if pairs.is_empty() {
+        let (pairs, automatic) = (parse_pairs(pairs)?, parse_record(automatic)?);
+        let made: BTreeSet<Kern> = automatic.iter().copied().filter(|(.., delta)| *delta != BY_PERSON).collect();
+        if pairs.is_empty() && !made.is_empty() {
             return Ok(Self::default());
         }
-        let automatic = parse_record(automatic)?;
-        let made = made_by_run(&automatic);
         let present: BTreeSet<Pair> = pairs.iter().map(|&(a, b, _)| (a, b)).collect();
         Ok(Self {
             by_hand: pairs.into_iter().filter(|pair| !made.contains(pair)).collect(),
@@ -615,8 +600,22 @@ mod tests {
 
     #[test]
     fn imported_pairs_keep_only_the_same_pairs_of_the_record() {
-        assert_eq!(record_after_import("AV -9, To -5", "AV -9, To -8, VA -9, WA -32768"), "AV -9");
-        assert_eq!(record_after_import("AV", "AV -9"), "");
+        let record = "AV -9, To -8, VA -9, WA -32768";
+        assert_eq!(record_after_import("AV -9, To -8", "AV -9", record), "AV -9, VA -9, WA -32768");
+        assert_eq!(record_after_import("AV -9, To -8", "AV -9, To -8", record), record);
+        assert_eq!(record_after_import("", "AV -5", record), "AV -9");
+        assert_eq!(record_after_import("AV -9, To", "AV -9, To -8", record), "AV -9, To -8");
+    }
+
+    #[test]
+    fn too_many_deleted_pairs_name_the_way_out() {
+        let session = session(&[('A', TRIANGLE), ('V', WEDGE)]);
+        let doc = session.active().unwrap().doc.clone();
+        let record: Vec<Kern> = ('\u{4e00}'..).take(MAX_RECORD).map(|ch| (ch, 'A', BY_PERSON)).collect();
+        let settings = json!({"family": "Proof", "pairs": "AV -9", "autoKerning": pairs_text(&record)});
+        let error = auto_space_and_kern(&doc, &settings, None, false).unwrap_err().to_string();
+        assert!(error.contains("Keep pairs set by hand"), "{error}");
+        assert!(auto_space_and_kern(&doc, &settings, None, true).is_ok());
     }
 
     #[test]
@@ -656,10 +655,23 @@ mod tests {
     fn pairs_of_a_glyph_without_an_artboard_are_dropped_unless_set_by_hand() {
         let session = session(&[('A', TRIANGLE), ('V', WEDGE)]);
         let doc = &session.active().unwrap().doc;
-        let drop = |pairs, replace| without_lost_glyphs(doc, "", pairs, "AV -9, AW -8, WA -8", replace).unwrap();
-        assert_eq!(drop("AV -9, AW -8, WA -3", false), Some(("AV -9, WA -3".into(), "AV -9, WA -8".into())));
-        assert_eq!(drop("AV -9, AW -8, WA -3", true), Some(("AV -9".into(), "AV -9, WA -8".into())));
-        assert_eq!(drop("AV -9", false), None);
+        let run = |pairs, replace| {
+            let settings = json!({"family": "Proof", "pairs": pairs, "autoKerning": "AW -8, WA -8"});
+            auto_space_and_kern(doc, &settings, None, replace).map(|made| made.settings)
+        };
+        let made = run("AW -8", false).unwrap();
+        let text = |key: &str| made[key].as_str().unwrap().to_owned();
+        assert!(text("pairs").contains("AV -") && !text("pairs").contains('W'), "{}", text("pairs"));
+        assert!(text("autoKerning").contains("WA -32768") && !text("autoKerning").contains("AW"), "a deleted pair stays in the record");
+        assert!(run("AW -8, WA -3", false).is_err(), "WA was set by hand");
+        assert!(run("AW -8, WA -3", true).is_ok());
+    }
+
+    #[test]
+    fn deleted_pairs_stay_away_after_a_run_without_any_pair() {
+        let record = |pairs, automatic| Kept::read(pairs, automatic).unwrap().removed;
+        assert_eq!(record("", "VA -32768"), [('V', 'A')]);
+        assert!(record("", "AV -9, VA -32768").is_empty());
     }
 
     #[test]

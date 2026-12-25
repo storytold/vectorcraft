@@ -6,7 +6,7 @@ use craft::ui::display::Progress as ProgressBar;
 use serde_json::Value;
 use vectorcraft_engine::EngineError;
 use vectorcraft_engine::cmd::fileio::progress::{self, Progress};
-use vectorcraft_engine::font_auto_kern::{AutoKerning, auto_space_and_kern, without_lost_glyphs};
+use vectorcraft_engine::font_auto_kern::{AutoKerning, auto_space_and_kern};
 
 use super::*;
 
@@ -102,7 +102,8 @@ pub(super) fn show(ui: &mut egui::Ui, studio: &mut Studio, action: &mut Option<&
     changed
 }
 
-/// Saves the settings shown, so undo takes back the spacing and the kerning alone, and starts the job.
+/// Saves the settings shown, so undo takes back the spacing and the kerning alone, and starts the job. Settings that the
+/// run can put right, such as the pairs of a lost artboard, do not save yet; the result then saves them too.
 pub(super) fn start(studio: &mut Studio, app: &mut VectorcraftApp) -> Result<(), String> {
     if studio.auto_kern.running.is_some() {
         return Ok(());
@@ -112,22 +113,13 @@ pub(super) fn start(studio: &mut Studio, app: &mut VectorcraftApp) -> Result<(),
     }
     studio.auto_kern.made = None;
     let replace = studio.auto_kern.replace;
-    let state = app.session.active().ok_or("Open a document first.")?;
-    if let Some((pairs, automatic)) = without_lost_glyphs(&state.doc, &studio.sequence, &studio.pairs, &studio.auto_kerning, replace)? {
-        (studio.pairs, studio.auto_kerning) = (pairs, automatic);
-    }
-    studio.store(&mut app.session)?;
     let settings = studio.settings_value()?;
+    // The job checks the settings again and reports what stays wrong.
+    let _ = studio.store(&mut app.session);
+    let job = settings.clone();
     let state = app.session.active().ok_or("Open a document first.")?;
     let (uid, doc) = (state.uid, state.doc.clone());
-    let running = Running {
-        ticket: Arc::new(()),
-        doc: doc.clone(),
-        revision: state.revision,
-        settings: settings.clone(),
-        progress: Progress::new(),
-        result: None,
-    };
+    let running = Running { ticket: Arc::new(()), doc: doc.clone(), revision: state.revision, settings, progress: Progress::new(), result: None };
     let (ticket, lost_ticket, shown) = (running.ticket.clone(), running.ticket.clone(), running.progress.clone());
     studio.auto_kern.running = Some(running);
     let lost = Box::new(move |app: &mut VectorcraftApp| {
@@ -135,7 +127,7 @@ pub(super) fn start(studio: &mut Studio, app: &mut VectorcraftApp) -> Result<(),
     });
     crate::background::look_up(app, "vectorcraft-font-kerning", lost, move || {
         let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&doc.composite_fonts);
-        let made = progress::scope(&shown, || auto_space_and_kern(&doc, &settings, None, replace));
+        let made = progress::scope(&shown, || auto_space_and_kern(&doc, &job, None, replace));
         let made = made.map_err(|error| match error {
             EngineError::BadParams { msg, .. } => msg,
             other => other.to_string(),
@@ -256,7 +248,10 @@ mod tests {
 
     /// The Kerning tab of Create Font.
     fn kerning_tab(jobs: &Arc<ManualJobs>) -> Panel {
-        let mut app = app_with_letters(jobs);
+        kerning_tab_of(app_with_letters(jobs))
+    }
+
+    fn kerning_tab_of(mut app: VectorcraftApp) -> Panel {
         let uid = app.session.active().map(|state| state.uid);
         app.ui.font_studio = Some(Studio { open: true, uid, family: "Proof".into(), margin: 50, ..Default::default() });
         let mut panel = clean_glyph_panel(app);
@@ -349,6 +344,65 @@ mod tests {
         assert_eq!(studio(&panel).pairs, CHANGED_PAIR);
         assert_eq!(saved_pairs(&panel), "");
         assert!(panel.shows(CHANGED));
+    }
+
+    #[test]
+    fn a_deleted_pair_stays_away_when_the_other_pairs_lost_their_artboard() {
+        let jobs = Arc::new(ManualJobs::new());
+        let mut panel = kerning_tab(&jobs);
+        panel.click(LABEL);
+        finish_jobs(&mut panel, &jobs);
+        let made = saved_pairs(&panel);
+        let kept = made.split(", ").find(|pair| pair.starts_with("AV")).unwrap();
+        panel.set_text("Kerning (AV -60, To -30)", kept);
+        for name in ["X", "V"] {
+            panel.app().run("artboard.rename", serde_json::json!({"index": 2, "name": name})).unwrap();
+            panel.frame();
+            // A canceled run changes neither the pairs nor their record.
+            let before = studio(&panel);
+            panel.click(LABEL);
+            panel.frame();
+            panel.click("Cancel");
+            panel.frame();
+            assert_eq!((studio(&panel).pairs, studio(&panel).auto_kerning), (before.pairs, before.auto_kerning));
+            panel.click(LABEL);
+            finish_jobs(&mut panel, &jobs);
+            assert!(saved_pairs(&panel).contains(&format!("A{name} -")), "{}", studio(&panel).error);
+        }
+        assert!(!saved_pairs(&panel).contains("VA -"));
+    }
+
+    #[test]
+    fn a_run_fits_an_artboard_that_is_wider_than_a_glyph_can_be() {
+        let jobs = Arc::new(ManualJobs::new());
+        let mut app = app_with_letters(&jobs);
+        Arc::make_mut(&mut app.session.active_mut().unwrap().doc).artboards[2].rect = Rect::new(1400., 0., 18400., 1000.);
+        let mut panel = kerning_tab_of(app);
+        panel.click(LABEL);
+        finish_jobs(&mut panel, &jobs);
+        assert!(saved_pairs(&panel).contains("AV -"), "{}", studio(&panel).error);
+        assert!(studio(&panel).auto_space);
+        panel.app().run("edit.undo", serde_json::json!({})).unwrap();
+        panel.frame();
+        assert!(!studio(&panel).auto_space, "one undo step takes the fitted spacing back too");
+    }
+
+    #[test]
+    fn closing_the_window_stops_the_runs_of_other_drawings() {
+        let jobs = Arc::new(ManualJobs::new());
+        let mut panel = kerning_tab(&jobs);
+        panel.click(LABEL);
+        panel.frame();
+        let running = studio(&panel);
+        let progress = running.auto_kern.running.as_ref().unwrap().progress.clone();
+        {
+            let mut app = panel.app();
+            app.ui.font_drafts.insert(running.uid.unwrap(), running);
+            app.ui.font_studio = None;
+        }
+        panel.frame();
+        assert!(progress.cancelled());
+        assert!(panel.app().ui.font_drafts.values().all(|draft| draft.auto_kern.running.is_none()));
     }
 
     #[test]

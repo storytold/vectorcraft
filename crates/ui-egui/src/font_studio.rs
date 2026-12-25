@@ -718,7 +718,7 @@ impl Studio {
                 let pairs = result["pairs"].as_str().ok_or("Missing kerning pairs.")?.to_owned();
                 let studio = app.ui.font_studio.as_mut().ok_or("The font project closed.")?;
                 studio.features = features;
-                studio.auto_kerning = vectorcraft_engine::font_auto_kern::record_after_import(&pairs, &studio.auto_kerning);
+                studio.auto_kerning = vectorcraft_engine::font_auto_kern::record_after_import(&studio.pairs, &pairs, &studio.auto_kerning);
                 studio.auto_kern.settings_changed();
                 studio.pairs = pairs;
                 studio.drop_preview();
@@ -2328,12 +2328,12 @@ fn kerning_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Doc
     changed
 }
 
-/// Drops the import choices of a closed Create Font and stops the updates of its installed font.
+/// Drops the import choices of a closed Create Font, and stops its kerning runs and the updates of its installed font.
 fn window_closed(app: &mut VectorcraftApp) {
     app.ui.font_import_pick = None;
     app.ui.font_import_collection = None;
     app.ui.font_import_coverage = None;
-    if let Some(studio) = &mut app.ui.font_studio {
+    for studio in app.ui.font_studio.iter_mut().chain(app.ui.font_drafts.values_mut()) {
         studio.auto_kern.cancel();
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -2344,7 +2344,13 @@ fn window_closed(app: &mut VectorcraftApp) {
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     if !app.ui.font_drafts.is_empty() {
-        app.ui.font_drafts.retain(|uid, _| app.session.documents().iter().any(|doc| doc.uid == *uid));
+        app.ui.font_drafts.retain(|uid, studio| {
+            let open = app.session.documents().iter().any(|doc| doc.uid == *uid);
+            if !open {
+                studio.auto_kern.cancel();
+            }
+            open
+        });
     }
     if !app.ui.font_export_warnings.is_empty() {
         app.ui.font_export_warnings.retain(|uid, _| app.session.documents().iter().any(|doc| doc.uid == *uid));
@@ -2901,8 +2907,8 @@ mod tests {
         let uid = app.session.active().unwrap().uid;
         let revision = app.session.active().unwrap().revision;
         let picker = crate::tests::picks::scripted_browser(&mut app);
-        let mut studio = Studio { open: true, uid: Some(uid), sequence: "AV".into(), pairs: "AV -20".into(), ..Default::default() };
-        studio.auto_kerning = "AV -80, VA -20".into();
+        let mut studio = Studio { open: true, uid: Some(uid), sequence: "AV".into(), pairs: "AV -20, VA -20".into(), ..Default::default() };
+        studio.auto_kerning = "AV -20, VA -20".into();
         studio.perform_action(&mut app, "fea-import");
         app.ui.font_studio = Some(studio);
         assert_eq!(picker.requests()[0].filters[0].extensions, ["fea"]);
@@ -2910,7 +2916,7 @@ mod tests {
         file_asks::poll(&mut app);
         let mut studio = app.ui.font_studio.take().unwrap();
         assert_eq!(studio.pairs, "AV -80");
-        assert_eq!(studio.auto_kerning, "AV -80", "a pair that the file lacks was not deleted by hand");
+        assert_eq!(studio.auto_kerning, "AV -20", "a pair that the file took away was not deleted by hand");
         assert_eq!(app.session.active().unwrap().revision, revision);
         assert!(!app.session.active().unwrap().doc.unknown.contains_key(KEY));
 
