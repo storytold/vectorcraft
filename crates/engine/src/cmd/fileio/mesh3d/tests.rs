@@ -546,7 +546,8 @@ fn a_freeform_gradient_on_clipped_art_is_exported_as_the_canvas_draws_it() {
 #[test]
 fn a_freeform_gradient_on_type_is_exported_as_the_canvas_draws_it() {
     let origin = Point::new(200.0, 200.0);
-    // On the crossbars of the first two letters: 20 pt and 84 pt along the line, 25 pt above it.
+    // On the crossbar of the first letter and the right stem of the second: 20 pt and 84 pt along the
+    // line, 25 pt above it.
     let paint = |xf: Affine| red_and_blue((xf * Point::new(20.0, -25.0), 0.8), (xf * Point::new(84.0, -25.0), 0.0));
     let place = Affine::translate(origin.to_vec2());
     let word = |fill: Paint| {
