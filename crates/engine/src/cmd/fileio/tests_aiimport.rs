@@ -1207,6 +1207,7 @@ fn a_copied_ai_file_pastes_from_its_editing_data() {
     let shown = |nodes: Vec<&Node>| nodes.iter().map(|n| (n.name.clone().unwrap_or_default(), n.visible)).collect::<Vec<_>>();
     assert_eq!(shown(st.selection.in_paint_order(&st.doc).into_iter().filter_map(|id| st.doc.node(id)).collect()), shown(pasted.iter().collect()));
     let (r, page) = paste(&mut s, &file, false);
+    assert_eq!(page.len(), 3, "{r}");
     assert!(page.iter().all(|n| n.name.is_none()), "{r}");
     // A page of text only, or only a placeholder (saved without PDF compatibility): the editing
     // data's objects all the same.
@@ -1237,6 +1238,7 @@ fn a_copied_ai_file_pastes_from_its_editing_data() {
     let (r, pasted) = paste(&mut s, &saved, true);
     assert_eq!(pasted.iter().map(|n| n.visible).collect::<Vec<_>>(), [true, false], "{r}");
     let (r, page) = paste(&mut s, &saved, false);
+    assert_eq!(page.len(), 1, "{r}");
     assert!(page.iter().all(|n| n.visible), "{r}");
 }
 
@@ -1992,6 +1994,7 @@ fn an_ai_file_whose_pdf_part_draws_nothing_opens_from_its_editing_data() {
         // The PDF part alone, as asked: its empty page.
         open(&mut s, "blank.ai", &ai::ai_with(&compressed(&ai::sample_data()), "", boxed), json!({"editingData": false})).unwrap();
         let layers = &s.doc().unwrap().doc.layers;
+        assert_eq!(layers.len(), 1, "{boxed:?}");
         assert!(layers.iter().all(|l| l.children().is_none_or(|c| c.is_empty())), "{boxed:?}");
     }
     // Editing data that can't be read leaves the empty page, as before.

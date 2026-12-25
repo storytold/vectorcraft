@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use craft_geom::Affine;
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Color, Paint};
 
@@ -61,7 +62,7 @@ impl SymbolOverride {
             }
         } else {
             if let Some(p) = &self.fill {
-                n.appearance.set_fill(p.clone());
+                crate::open_fills::set_instance_fill(n, p);
             }
             if let Some(p) = &self.stroke {
                 // A stroke without paint has no weight; painting it gives it 1 pt.
@@ -73,6 +74,7 @@ impl SymbolOverride {
                     s.width = 1.0;
                 }
                 n.appearance.set_stroke(p.clone());
+                crate::open_fills::settle_stroke(&mut n.appearance);
                 if let Some(stroke) = n.appearance.stroke_mut().filter(|stroke| stroke.brush.is_some()) {
                     stroke.plate_source = plate_stroke.cloned().map(Box::new);
                 }
@@ -143,6 +145,32 @@ fn part_mut<'a>(art: &'a mut Node, path: &[u32]) -> Option<&'a mut Node> {
 /// Put `overrides` on symbol art `art`; an override naming no object of it is left out.
 pub fn apply(art: &mut Node, overrides: &[SymbolOverride]) {
     apply_with_plate_strokes(art, overrides, &[]);
+}
+
+/// How far symbol art `art` with `overrides` on it ([`apply`]) and placed by `xf` reaches past its
+/// box, where `reach` measures how far an object reaches past the box of each object in a list, the
+/// farthest of them. The box of an instance is that of the art as the symbol has it, or of the art
+/// with the overrides when the instance scales its strokes, so the reach is measured past both. An
+/// instance's box leaves out the hidden members of the art, which can lie past everything that is
+/// drawn, so the reach is also measured without them, and the farthest counts: a hidden object's
+/// effects still give room, and a hidden object does not take in the reach of a visible one. The two
+/// copies that are compared lose the same members, so a clip group that only one of them draws stays
+/// in both.
+pub fn reach_past_art(art: &Node, overrides: &[SymbolOverride], xf: Affine, reach: impl Fn(&Node, &[&Node]) -> f64) -> f64 {
+    let place = |mut art: Node| {
+        art.transform(xf, false);
+        art
+    };
+    let plain = place(art.clone());
+    let changed = overrides.iter().any(|o| !o.is_empty()).then(|| {
+        let mut changed = art.clone();
+        apply(&mut changed, overrides);
+        place(changed)
+    });
+    let drawn = crate::symbols::pruned_drawn_art(changed.as_ref().unwrap_or(&plain)).map_or(0.0, |drawn| reach(&drawn, &[&drawn]));
+    let Some(changed) = changed else { return drawn.max(reach(&plain, &[&plain])) };
+    let alike = crate::symbols::pruned_alike([&changed, &plain]).map_or(0.0, |[changed, plain]| reach(&changed, &[&plain, &changed]));
+    drawn.max(alike).max(reach(&changed, &[&plain, &changed]))
 }
 
 /// A copy of each object of symbol art `art` that `overrides` changes, with that change.
@@ -310,6 +338,23 @@ pub(crate) type PaintKey = Vec<(Vec<u32>, [Option<PaintExtent>; 2])>;
 pub(crate) fn paint_key(overrides: &[SymbolOverride]) -> PaintKey {
     let extent = |p: &Option<Paint>| p.as_ref().map(PaintExtent::of);
     overrides.iter().filter(|o| o.fill.is_some() || o.stroke.is_some()).map(|o| (o.path.clone(), [extent(&o.fill), extent(&o.stroke)])).collect()
+}
+
+/// What tells the overrides of two instances apart when the reach of the effects in their art is
+/// kept ([`crate::SymbolBoxes::effects_reach`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ReachPaints {
+    /// What in the overridden paints can change a box.
+    Extents(PaintKey),
+    /// Every value the overrides hold, colors and opacities included.
+    Values(String),
+}
+
+impl ReachPaints {
+    /// The key of `overrides`: every value in them when `by_value` is true.
+    pub(crate) fn of(overrides: &[SymbolOverride], by_value: bool) -> Self {
+        if by_value && !overrides.is_empty() { ReachPaints::Values(format!("{overrides:?}")) } else { ReachPaints::Extents(paint_key(overrides)) }
+    }
 }
 
 fn apply_with_plate_strokes(art: &mut Node, overrides: &[SymbolOverride], plate_strokes: &[Option<Paint>]) {

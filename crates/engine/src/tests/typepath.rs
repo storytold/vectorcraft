@@ -569,6 +569,119 @@ fn shift_adds_a_type_path_and_toggle_takes_it_away() {
     assert!(s.doc().unwrap().selection.is_type_paths());
 }
 
+fn select_type_paths(s: &mut Session, ids: &[NodeId], mode: &str) {
+    let ids: Vec<u64> = ids.iter().map(|id| id.0).collect();
+    s.execute("select.typePath", &json!({"ids": ids, "mode": mode})).unwrap();
+}
+
+fn selection(s: &Session) -> vectorcraft_doc::Selection {
+    s.doc().unwrap().selection.clone()
+}
+
+/// Three area type objects and a ruler guide at x = 10; the type paths of the first two are
+/// selected with the guide.
+fn two_type_paths_and_a_guide() -> (Session, [NodeId; 3]) {
+    let mut s = session();
+    let ids = [(); 3].map(|_| area(&mut s));
+    s.execute("guide.add", &json!({"vertical": true, "pos": 10})).unwrap();
+    select_type_paths(&mut s, &ids[..2], "set");
+    s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+    (s, ids)
+}
+
+/// `select.typePath` with mode add or toggle keeps the key object while it stays selected and the
+/// selected ruler guides, as `select.add` and `select.toggle` do; mode set drops them.
+#[test]
+fn adding_a_type_path_keeps_the_key_object_and_the_selected_guides() {
+    let (mut s, [a, b, c]) = two_type_paths_and_a_guide();
+    s.execute("select.key", &json!({"id": a.0})).unwrap();
+    select_type_paths(&mut s, &[c], "add");
+    let sel = selection(&s);
+    assert_eq!(sel.objects, [a, b, c]);
+    assert!(sel.is_type_paths());
+    assert_eq!((sel.key, super::selected_guides(&s)), (Some(a), vec![0]));
+    // Adding what is selected, and a refused request, change nothing.
+    let n = undo_len(&s);
+    select_type_paths(&mut s, &[b], "add");
+    assert_eq!((selection(&s), undo_len(&s)), (sel.clone(), n));
+    for mode in ["add", "toggle"] {
+        s.execute("select.typePath", &json!({"ids": [b.0, u64::MAX], "mode": mode})).unwrap_err();
+        assert_eq!(selection(&s), sel, "{mode}");
+    }
+    select_type_paths(&mut s, &[b], "toggle");
+    assert_eq!((selection(&s).objects, selection(&s).key), (vec![a, c], Some(a)));
+    select_type_paths(&mut s, &[a, b], "toggle");
+    assert_eq!((selection(&s).objects, selection(&s).key), (vec![c, b], None), "the key object left");
+    assert_eq!(super::selected_guides(&s), [0]);
+    s.execute("select.key", &json!({"id": b.0})).unwrap();
+    select_type_paths(&mut s, &[a, b], "set");
+    assert_eq!((selection(&s).objects, selection(&s).key), (vec![a, b], None));
+    assert!(selection(&s).guides.is_empty(), "a new selection");
+}
+
+/// A key guide stays the key while type paths join and leave the selection, until none is left to
+/// line up on it.
+#[test]
+fn adding_a_type_path_keeps_the_key_guide() {
+    let (mut s, [a, b, c]) = two_type_paths_and_a_guide();
+    s.execute("select.key", &json!({"guide": 0})).unwrap();
+    for (ids, mode, left) in [(&[c][..], "add", 3), (&[a][..], "toggle", 2)] {
+        select_type_paths(&mut s, ids, mode);
+        assert_eq!((selection(&s).objects.len(), super::key_guide(&s)), (left, Some(0)), "{mode}");
+    }
+    select_type_paths(&mut s, &[b, c], "toggle");
+    assert!(selection(&s).is_empty());
+    assert_eq!((super::selected_guides(&s), super::key_guide(&s)), (vec![0], None));
+}
+
+/// Undo brings back the key object and the guides selected when the undone edit was made, and
+/// playing the recorded commands gives the same selection.
+#[test]
+fn undo_and_playback_give_back_the_key_object_and_guides_of_added_type_paths() {
+    let (mut s, [a, b, c]) = two_type_paths_and_a_guide();
+    s.execute("select.key", &json!({"id": a.0})).unwrap();
+    select_type_paths(&mut s, &[c], "add");
+    let before = selection(&s);
+    assert_eq!((before.objects.as_slice(), before.key, before.guides.len()), ([a, b, c].as_slice(), Some(a), 1));
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(selection(&s), before);
+    // The selection given back after another one is recorded with its key object and guides.
+    s.execute("select.none", &json!({})).unwrap();
+    let uid = s.doc().unwrap().uid;
+    s.restore_selection(uid, before.clone()).unwrap();
+    assert_eq!(selection(&s), before);
+    select_type_paths(&mut s, &[b], "toggle");
+    let mut replayed = Session::new();
+    for (id, params) in s.journal.iter() {
+        replayed.replay(id, params).unwrap();
+    }
+    assert_eq!(selection(&replayed), selection(&s));
+    assert_eq!((selection(&replayed).key, super::selected_guides(&replayed)), (Some(a), vec![0]));
+}
+
+/// With only ruler guides selected, Shift-clicks on area type frames select their type paths beside
+/// the guides, and a Shift-click on a selected one takes that type path away alone.
+#[test]
+fn shift_clicks_on_frames_keep_the_selected_guides() {
+    let shift = Mods { shift: true, ..Mods::default() };
+    for tool in ["directSelection", "groupSelection"] {
+        let mut s = session();
+        let a = area(&mut s);
+        let b = id_of(&s.execute("text.create", &json!({"x": 20, "y": 150, "size": 12, "area": {"width": 160, "height": 40}, "text": "B"})).unwrap());
+        s.execute("guide.add", &json!({"vertical": true, "pos": 10})).unwrap();
+        s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+        assert!(selection(&s).is_empty());
+        for (at, objects) in [(100.0, vec![a]), (170.0, vec![a, b]), (100.0, vec![b])] {
+            click(&mut s, tool, Point::new(180.0, at), shift);
+            assert_eq!(selection(&s).objects, objects, "{tool}");
+            assert!(selection(&s).is_type_paths(), "{tool}");
+            assert_eq!(super::selected_guides(&s), [0], "{tool}");
+        }
+    }
+}
+
 #[test]
 fn direct_selection_on_the_frame_selects_the_type_path() {
     let mut s = session();
@@ -954,7 +1067,7 @@ fn stroke_inspection_reads_selected_type_paths() {
     s.edit("Brush", |d, _| {
         for id in [a, b] {
             let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("not text") };
-            t.type_path_paint.as_deref_mut().unwrap().stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+            t.type_path_paint.as_deref_mut().unwrap().stroke_mut().unwrap().brush = Some("Bristle Round".into());
         }
         Ok(())
     })

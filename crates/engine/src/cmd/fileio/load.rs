@@ -95,7 +95,8 @@ pub struct RasterImage {
     /// [`psdread::clipping_path`]).
     pub clip: Option<(craft_geom::PathData, craft_geom::FillRule)>,
     /// What the image leaves out of its file, for Open, Place and the Links commands to warn of: a
-    /// `.pcraft` document read as its reduced preview ([`super::pcraftread`]).
+    /// `.pcraft` document read as its reduced preview ([`super::pcraftread`]), or the ink plates of
+    /// a Multichannel PSD or PSB file ([`psdread::MULTICHANNEL_NOTE`]).
     pub note: Option<String>,
 }
 
@@ -1164,7 +1165,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             let comp = super::psdcomps::chosen(bytes, opts.layer_comp.as_ref()).map_err(|e| bad("document.open", e))?;
             match super::psdlayers::import_active(bytes, opts.hidden_layers, comp.as_ref()) {
                 Ok(Some((doc, warnings))) => (doc, warnings, false),
-                Ok(None) => (raster_doc(&title, bytes)?, vec![], false),
+                Ok(None) => {
+                    let (doc, note) = noted_raster_doc(&title, bytes)?;
+                    (doc, note.into_iter().collect(), false)
+                }
                 // The merged image shows the layers as the file stores them, not as the comp does.
                 Err(e) if comp.is_some() => {
                     return Err(bad("document.open", format!("the layers can't be read ({e}), so the layer comp can't be applied")));
@@ -1200,7 +1204,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             };
             (doc, warnings, false)
         }
-        _ if format.raster => (raster_doc(&title, bytes)?, vec![], false),
+        _ if format.raster => {
+            let (doc, note) = noted_raster_doc(&title, bytes)?;
+            (doc, note.into_iter().collect(), false)
+        }
         _ => return Err(err(format!("{} files can't be opened yet", format.label))),
     };
     // A PSD or PSB file's slices become user slices over its canvas (`importSlices`, default on),
@@ -2092,7 +2099,8 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
             return Ok(img);
         }
         let cms = vectorcraft_color::cms::active();
-        let img = as_png(psdread::decode(bytes, MAX_RASTER_ALLOC, |c| cms.cmyk_to_srgb(c, false)).map_err(err)?, None, ppi)?;
+        let mut img = as_png(psdread::decode(bytes, MAX_RASTER_ALLOC, |c| cms.cmyk_to_srgb(c, false)).map_err(err)?, None, ppi)?;
+        img.note = psdread::is_multichannel(bytes).then(|| psdread::MULTICHANNEL_NOTE.into());
         return Ok(png_with_clip(img, psdread::clipping_path(bytes)));
     }
     if jxlread::is_jxl(bytes) {
@@ -2446,6 +2454,13 @@ pub(super) fn raster_doc(name: &str, bytes: &[u8]) -> Result<Document> {
     image_doc(name, raster_image(bytes)?)
 }
 
+/// [`raster_doc`], with what the image leaves out of its file ([`RasterImage::note`]).
+fn noted_raster_doc(name: &str, bytes: &[u8]) -> Result<(Document, Option<String>)> {
+    let mut img = raster_image(bytes)?;
+    let note = img.note.take();
+    Ok((image_doc(name, img)?, note))
+}
+
 /// [`raster_doc`] of an image already read.
 fn image_doc(name: &str, img: RasterImage) -> Result<Document> {
     let RasterImage { key, blob, width, height, ppi, clip, note: _ } = img;
@@ -2482,7 +2497,7 @@ pub(crate) fn file_clipped(d: &mut Document, image: Node, clip: Option<craft_geo
 
 /// Does this import note say that the file has something the document doesn't?
 fn is_loss(note: &str) -> bool {
-    note == vectorcraft_pdf::OFF_ARTBOARD_NOTE || vectorcraft_eps::is_loss(note)
+    note == vectorcraft_pdf::OFF_ARTBOARD_NOTE || note == psdread::MULTICHANNEL_NOTE || vectorcraft_eps::is_loss(note)
 }
 
 /// Writing the file `target` for document `st`: not over the file `st` was read from when reading

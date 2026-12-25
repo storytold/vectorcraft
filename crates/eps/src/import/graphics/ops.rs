@@ -100,7 +100,13 @@ impl Interp<'_> {
         use Op::*;
         match op {
             Gsave => self.gsave()?,
-            Grestore => self.grestore(),
+            Grestore => {
+                let unpainted = self.out.unpainted(self.saved.len(), &self.g.clips);
+                self.grestore();
+                if let Some(path) = unpainted {
+                    self.out.push(path, &self.g.clips);
+                }
+            }
             GrestoreAll => {
                 if let Some(g) = self.saved.first().cloned() {
                     self.saved.clear();
@@ -154,20 +160,23 @@ impl Interp<'_> {
                 self.push(Obj::Int(0))?;
             }
             GStateNew => {
+                self.spend_bytes(super::paint_bytes(&self.g.paint))?;
                 self.spend_elements(self.g.path.elements().len())?;
                 self.alloc(std::mem::size_of_val(self.g.path.elements()))?;
-                self.push(Obj::GState(Rc::new(self.g.clone())))?;
+                self.push(self.g.to_object())?;
             }
             CurrentGState => {
                 self.pop()?;
+                self.spend_bytes(super::paint_bytes(&self.g.paint))?;
                 self.spend_elements(self.g.path.elements().len())?;
                 self.alloc(std::mem::size_of_val(self.g.path.elements()))?;
-                self.push(Obj::GState(Rc::new(self.g.clone())))?;
+                self.push(self.g.to_object())?;
             }
             SetGState => match self.pop()? {
                 Obj::GState(g) => {
+                    self.spend_bytes(super::paint_bytes(&g.paint))?;
                     self.spend_elements(g.path.elements().len())?;
-                    self.g = (*g).clone();
+                    self.g = GState::from_object(&g);
                 }
                 _ => return ps_err("typecheck", ""),
             },
@@ -547,8 +556,13 @@ impl Interp<'_> {
                 None => area.to_path(0.1),
             };
             let paint = Paint::Gradient(Box::new(g));
+            let bytes = super::paint_bytes(&paint);
+            self.keep(bytes)?;
             let clips = self.g.clips.clone();
-            self.out.fill(path, FillRule::NonZero, paint, self.g.overprint, &clips);
+            if !self.out.fill(path, FillRule::NonZero, paint, self.g.overprint, &clips) {
+                self.unalloc(bytes);
+                return Ok(());
+            }
             // Only a fill of the whole clip can stand in for the clip's shape.
             if extent.is_none()
                 && let Some((_, n)) = self.out.drawn.last()

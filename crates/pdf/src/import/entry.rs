@@ -496,9 +496,11 @@ fn read_opened(
         }
         // A PDF-compatible `.ai` (the editor's private data next to the PDF art).
         let ai = crate::pages::has_private_data(page);
-        let view = b.place_page(ab, ai.then(|| crate::pages::boxes(page, xf)));
+        let shown = xf.transform_rect_bbox(crate::pages::page_box(page, CropTo::Crop));
+        let view = b.place_page(ab, shown, ai.then(|| crate::pages::boxes(page, xf)));
         // The first id of this page's art.
         let first_id = b.next;
+        b.pages.starts.push(vectorcraft_doc::NodeId(first_id));
         #[cfg(any(test, feature = "read-count"))]
         crate::import_scan::FORM_CONTENT_WALKED.set(0);
         let scan = scan_page(page, &mut ocgs, all_on, &mut b.fonts, pdf.decode_limits().max_decoded_stream());
@@ -554,7 +556,6 @@ fn read_opened(
         // The crop box is what viewers show, whichever box the artboard takes. Not in a
         // PDF-compatible `.ai`: its PDF part stands in for the editable document, whose art
         // crossing the artboard edge isn't clipped, so it opens whole (#646).
-        let shown = xf.transform_rect_bbox(crate::pages::page_box(page, CropTo::Crop));
         let page_box = shown.inflate(PAGE_EDGE_TOLERANCE, PAGE_EDGE_TOLERANCE);
         if !ai && clip_past_page(&mut parts, &mut b, shown, page_box) {
             b.warn(PAST_PAGE_NOTE);
@@ -650,7 +651,7 @@ fn read_opened(
         };
         if let Some(art) = layer.children_mut() {
             keep_file_fonts(art, &b.lines, &kept, &b.images);
-            crate::import_lines::rebuild(art, &b.lines);
+            crate::import_lines::rebuild(art, &b.lines, &b.pages);
         }
         doc.layers.push(Arc::new(layer));
     }
@@ -876,6 +877,7 @@ fn clip_past_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder
             if n.visual_bounds().is_some_and(|r| !contains(page_box, r)) {
                 let clip = Arc::new(b.clip_node(&shown.to_path(0.1), FillRule::NonZero));
                 *n = Arc::new(Node::new(b.id(), NodeKind::Group { children: vec![clip, n.clone()], clip: true }));
+                b.pages.clips.insert(n.id);
                 clipped = true;
             }
         }

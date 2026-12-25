@@ -241,6 +241,34 @@ pub(super) fn all(d: &Document) -> Vec<Arc<Node>> {
     out
 }
 
+/// A clip repeated at once with nothing drawn in it is an open path that nothing paints, which the
+/// writer holds that way. Two clips to one path in any other case clip.
+#[test]
+fn a_repeated_clip_is_an_unpainted_path_only_when_nothing_is_between() {
+    const PATH: &str = "newpath 10 10 moveto 50 10 lineto 50 50 lineto";
+    const DRAW: &str = "newpath 0 0 60 60 rectfill";
+    let clip_groups = |body: &str| {
+        let clips = |n: &&Arc<Node>| matches!(n.kind, NodeKind::Group { clip: true, .. });
+        all(&read(body).document).iter().filter(clips).count()
+    };
+    let unpainted = read(&format!("gsave {PATH} clip {PATH} clip grestore"));
+    let [path] = &objects(&unpainted.document)[..] else { panic!("one object") };
+    let NodeKind::Path { path: held, .. } = &path.kind else { panic!("a path") };
+    assert!(!held.subpaths[0].closed && held.subpaths[0].anchors.len() == 3 && path.appearance.items.is_empty());
+    // A state saved and restored inside the clips does not end them: they hold what is drawn next.
+    let nested = read(&format!("gsave {PATH} clip {PATH} clip newpath gsave 1 setlinewidth grestore {DRAW} grestore"));
+    let unpainted = |n: &Arc<Node>| matches!(n.kind, NodeKind::Path { clipping: false, .. }) && n.appearance.items.is_empty();
+    assert!(!all(&nested.document).iter().any(unpainted));
+    // The first clip is no longer in force.
+    for undone in ["save SET restore", "SET initclip", "clipsave SET cliprestore", "gsave gsave SET grestoreall"] {
+        let first = undone.replace("SET", &format!("{PATH} clip newpath"));
+        assert_eq!(clip_groups(&format!("{first} {PATH} clip {DRAW}")), 1, "{undone}");
+    }
+    // The even-odd clip can leave out areas the first one has.
+    assert_eq!(clip_groups(&format!("{PATH} clip {PATH} eoclip {DRAW}")), 2);
+    assert_eq!(clip_groups(&format!("{PATH} clip {PATH} clip {DRAW}")), 1, "both clip to one area");
+}
+
 pub(super) fn fill(n: &Node) -> Option<&Paint> {
     n.appearance.items.iter().find_map(|i| match i {
         AppearanceItem::Fill(f) => Some(&f.paint),
@@ -1137,6 +1165,68 @@ fn languagelevel_is_an_integer_and_runs() {
     );
     check("languagelevel 3 eq");
     check("{ languagelevel } bind exec 3 eq");
+}
+
+/// `true`, `false` and `null` are values in systemdict too (PLRM 3rd ed., §8.2), so what `get` and
+/// `load` find is a boolean or null rather than an operator, and a bound procedure still pushes it.
+#[test]
+fn true_false_and_null_are_values_in_systemdict() {
+    check("systemdict /true get type /booleantype eq /true load and");
+    check("/false load not systemdict /false get not and");
+    check("/null load null eq systemdict /null get type /nulltype eq and");
+    check("{ true false null } bind exec null eq exch not and and");
+}
+
+/// `version`, `product`, `revision` and `serialnumber` are values in systemdict, and statusdict
+/// has `product` and `revision` with the same values (PLRM 3rd ed., §8.2 and §A.2.5; PostScript
+/// Language Reference Supplement for versions 3010 and 3011, §6.2).
+#[test]
+fn the_product_and_version_are_values_in_systemdict_and_statusdict() {
+    check("systemdict /version get version eq systemdict /version get cvr 47.1 gt and");
+    check("systemdict /revision get revision eq revision type /integertype eq and");
+    check("systemdict /serialnumber get serialnumber eq serialnumber type /integertype eq and");
+    check("systemdict /product get product eq product type /stringtype eq and product length 0 gt and");
+    check("statusdict /product known statusdict /product get product eq and");
+    check("statusdict /revision known statusdict /revision get revision eq and");
+    check("statusdict begin product revision end systemdict /revision get eq exch systemdict /product get eq and");
+    // Run from a bound procedure, or from what `load` or `get` found.
+    check("{ version cvr } bind exec 47.1 gt statusdict /product get exec product eq and");
+    // A program may keep its own product there.
+    check("statusdict /product (Example) put statusdict /product get (Example) eq product (Example) ne and");
+}
+
+/// The interpreter's own strings are read-only (PLRM 3rd ed., `product` in §8.2): every operator
+/// that writes into a string refuses them with `invalidaccess`, through any dictionary or interval,
+/// and later reads find them unchanged. A copy a program makes of them stays writable.
+#[test]
+fn the_product_and_version_strings_are_read_only() {
+    for s in ["product", "version", "statusdict /product get", "systemdict /version get", "product 1 2 getinterval", "/product load"] {
+        for write in [
+            "0 88 put",
+            "0 (X) putinterval",
+            "(X) exch copy",
+            "7 exch cvs",
+            "7 10 3 -1 roll cvrs",
+            "(X) /ReusableStreamDecode filter exch readstring",
+            "(58) /ReusableStreamDecode filter exch readhexstring",
+            "(X\n) /ReusableStreamDecode filter exch readline",
+            "(*) exch { pop } exch /Category resourceforall",
+        ] {
+            // Not caught, the error stops the file with its name and the operator: the last one of `write`.
+            let op = write.rsplit(' ').next().unwrap();
+            let err = import(&eps(&format!("{s} {write}"))).unwrap_err();
+            assert!(err.contains(&format!("invalidaccess in `{op}`")), "{s} {write}: {err}");
+            check(&format!(
+                "/before {s} dup length string copy def mark {{ {s} {write} }} stopped /refused exch def cleartomark refused {s} before eq and"
+            ));
+        }
+        check(&format!("{s} wcheck not {s} rcheck and {s} dup length string copy wcheck and"));
+        check(&format!("/s {s} dup length string copy def s 0 88 put s 0 get 88 eq"));
+    }
+    // A refused read leaves the file where it was: its first byte comes next.
+    for read in ["readstring", "readhexstring", "readline"] {
+        check(&format!("/f (58\n) /ReusableStreamDecode filter def mark {{ f product {read} }} stopped cleartomark f read pop 53 eq"));
+    }
 }
 
 #[test]

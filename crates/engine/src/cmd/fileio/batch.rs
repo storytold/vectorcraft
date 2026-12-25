@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 
-use super::super::{Result, Session, bad, changes_fonts, str_param};
+use super::super::{Result, Session, bad, str_param};
 use crate::interaction::BatchStash;
 use crate::{BatchStepGroups, DocState, EngineError};
 
@@ -225,7 +225,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     // A font scan may reflow the Type selection into another frame. On error the old drawing
     // comes back, but the available fonts do not. Keep the original tool range for that rollback.
     let font_selection =
-        if cmds.iter().any(|step| step["command"].as_str().is_some_and(changes_fonts)) && super::super::font_reflow_selection(s).is_some() {
+        if cmds.iter().any(|step| step["command"].as_str().is_some_and(crate::refreshes_fonts)) && super::super::font_reflow_selection(s).is_some() {
             Some((s.tool_id(), s.tool_options(), super::super::fonts::generation()))
         } else {
             None
@@ -478,11 +478,11 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
     let repeater_last = s.repeater_last.clone();
     let (gradient_marks, press_point, caps_lock) = (s.gradient_marks(), s.press_point, (s.caps_lock, s.caps_lock_set));
     let (concept_jobs, swatch_renames, opens) = (s.concept_jobs_snapshot(), s.swatch_renames.clone(), s.plugin_events_mark());
-    let refreshes_fonts = parsed.iter().any(|(id, _)| changes_fonts(id))
+    let refreshes_fonts = parsed.iter().any(|(id, _)| crate::refreshes_fonts(id))
         || preview.as_ref().is_some_and(|(id, params)| {
-            changes_fonts(id)
+            crate::refreshes_fonts(id)
                 || (*id == "command.batch"
-                    && params["commands"].as_array().into_iter().flatten().any(|step| step["command"].as_str().is_some_and(changes_fonts)))
+                    && params["commands"].as_array().into_iter().flatten().any(|step| step["command"].as_str().is_some_and(crate::refreshes_fonts)))
         });
     let font_selection =
         refreshes_fonts.then(|| super::super::font_reflow_selection(s)).flatten().map(|range| (range, super::super::fonts::generation()));
