@@ -291,7 +291,7 @@ pub fn layered_ai_with_mismatch(
         // The editing data's locks, read again only here (and only when its layers could be read):
         // the layers read below are spent on the editable document, which most files open as.
         if layers_read {
-            match ai::read_over_page(&data, false, names) {
+            match ai::read_locks(&data, names) {
                 Ok(layers) => {
                     let private_layers: Vec<LockTree> = layers.doc.layers.iter().map(|l| LockTree::from_node(l)).collect();
                     apply_private_layer_locks(&mut visible.layers, &private_layers);
@@ -751,7 +751,9 @@ fn use_variables(data: &[u8], doc: &mut Document, warnings: &mut Vec<String>, na
 /// it is when the palette is empty. Whether the palette's swatches came in. `names` reads the
 /// palette's names and keeps the notes on those the swatches take.
 fn use_palette(data: &[u8], doc: &mut Document, names: &mut ai::Names) -> bool {
-    let Some(ai::PaletteSwatches { swatches, groups, patterns, images }) = ai::palette(data, &doc.patterns, names) else { return false };
+    let Some(ai::PaletteSwatches { swatches, groups, patterns, images }) = ai::palette(data, &doc.patterns, doc.color_mode, names) else {
+        return false;
+    };
     for (key, blob) in images {
         doc.images.entry(key).or_insert(blob);
     }
@@ -786,7 +788,7 @@ fn add_notes(warnings: &mut Vec<String>, notes: Vec<String>) {
 /// and keeps the notes on them.
 fn use_brushes(data: &[u8], doc: &mut Document, have: usize, warnings: &mut Vec<String>, names: &mut ai::Names) {
     let page = doc.patterns.get(..have).unwrap_or(&doc.patterns);
-    let Some(ai::Brushes { brushes, patterns, images, notes }) = ai::brushes(data, page, names) else { return };
+    let Some(ai::Brushes { brushes, patterns, images, notes }) = ai::brushes(data, page, doc.color_mode, names) else { return };
     for (key, blob) in images {
         doc.images.entry(key).or_insert(blob);
     }
@@ -833,7 +835,7 @@ fn use_styles(
     };
     let pattern_placement_known = !matches!(page, LibraryPage::Pdf { trim: Some(PdfTrim { transform: None, .. }), .. });
     let ai::GraphicStyles { mut styles, patterns, images, swatches, canvas_scale, warning } =
-        ai::graphic_styles(data, visible_space.is_some(), page_patterns, visible_space, pattern_placement_known, names);
+        ai::graphic_styles(data, visible_space.is_some(), page_patterns, doc.color_mode, visible_space, pattern_placement_known, names);
     if let Some(warning) = warning.filter(|note| !warnings.contains(note)) {
         warnings.push(warning);
     }
@@ -907,7 +909,7 @@ fn data_scale(doc: &Document, unit: f64, canvas: f64, boards: &[(String, Rect)],
 }
 
 /// `doc` (a file read as its page or PDF part, in place of its layers) with the symbols of its
-/// editing data `data` ([`ai::symbols`]), their registration points, the images their art shows and
+/// editing data `data` ([`ai::symbols`]), their Symbol Options, the images their art shows and
 /// the global and spot colors it is linked to that `doc` has no such swatch for (a color whose name
 /// another swatch has takes that swatch's place when it is a default swatch and not `own_palette`,
 /// the swatches being those of the editing data's palette, and else comes in under a free variant
@@ -932,8 +934,9 @@ fn use_symbols(
     if !doc.symbols.is_empty() {
         return;
     }
-    let Some(ai::Symbols { symbols, images, swatches, canvas_scale, own_size }) = ai::symbols(data, doc, names) else { return };
-    let (mut symbols, registrations): (Vec<_>, Vec<_>) = symbols.into_iter().unzip();
+    let Some(ai::Symbols { symbols, guides_warning, images, swatches, canvas_scale, own_size }) = ai::symbols(data, doc, names) else { return };
+    warnings.extend(guides_warning);
+    let (mut symbols, options): (Vec<_>, Vec<_>) = symbols.into_iter().unzip();
     let k = match page {
         _ if own_size => None,
         LibraryPage::Eps(_) => Some(canvas_scale),
@@ -947,13 +950,13 @@ fn use_symbols(
     }
     let renamed = merge_file_inks(doc, swatches, !own_palette, Some(style_inks));
     let mut follow = |_: &mut vectorcraft_color::Color, link: &mut Option<String>, _: &mut f32| follow_ink(&renamed, link);
-    for (mut symbol, registration) in symbols.into_iter().zip(registrations) {
+    for (mut symbol, options) in symbols.into_iter().zip(options) {
         let mut art = reid_page_art(doc, &symbol.art);
         if !renamed.is_empty() {
             vectorcraft_doc::swatches::map_node_solid_paints(&mut art, &mut follow);
         }
         symbol.art = Arc::new(art);
-        doc.set_symbol_registration(&symbol.name, registration);
+        options.give(doc, &symbol.name);
         doc.symbols.push(symbol);
     }
     // Symbols that hold instances of themselves can't be drawn: those instances go.
@@ -972,26 +975,38 @@ fn merge_file_inks(
     let is_default = |have: &vectorcraft_color::Swatch| {
         defaults.as_ref().is_some_and(|(swatches, groups)| swatches.iter().chain(groups.iter().flat_map(|g| &g.swatches)).any(|d| d == have))
     };
+    // The document's swatches by name, the built-in Registration swatch included, and the names in
+    // use, kept up as inks are added: looked up rather than searched for each ink.
+    let registration = vectorcraft_color::swatch::registration();
+    let mut known: HashMap<String, vectorcraft_color::Swatch> = HashMap::new();
+    for have in doc.swatches_iter().chain([registration]) {
+        known.entry(have.name.clone()).or_insert_with(|| have.clone());
+    }
+    let mut names = doc.free_swatch_names();
     let mut renamed = HashMap::new();
     for s in swatches {
         if let Some(alias) = aliases.and_then(|a| a.get(&s.name))
-            && doc.swatch(alias).is_some_and(|have| have.paint == s.paint && have.global == s.global && have.spot == s.spot)
+            && known.get(alias).is_some_and(|have| have.paint == s.paint && have.global == s.global && have.spot == s.spot)
         {
             renamed.insert(s.name, alias.clone());
             continue;
         }
-        match doc.swatch(&s.name) {
-            None if !doc.swatch_name_taken(&s.name) => doc.swatches.push(s),
+        match known.get(&s.name) {
             Some(have) if have == &s || (s.name.starts_with('[') && s.name.ends_with(']')) => {}
             Some(have) if is_default(have) => {
                 if let Some(default) = doc.swatch_mut(&s.name) {
-                    *default = s;
+                    default.clone_from(&s);
+                    known.insert(s.name.clone(), s);
                 }
             }
             _ => {
-                let name = doc.free_swatch_name(&s.name);
-                renamed.insert(s.name.clone(), name.clone());
-                doc.swatches.push(vectorcraft_color::Swatch { name, ..s });
+                let name = names.take(&s.name);
+                if name != s.name {
+                    renamed.insert(s.name.clone(), name.clone());
+                }
+                let added = vectorcraft_color::Swatch { name, ..s };
+                known.insert(added.name.clone(), added.clone());
+                doc.swatches.push(added);
             }
         }
     }
@@ -1213,6 +1228,74 @@ pub(super) fn closed_where_ends_meet(mut path: PathData) -> PathData {
         sp.closed = true;
     }
     path
+}
+
+#[cfg(test)]
+mod merge_inks_tests {
+    use vectorcraft_color::{Color, Paint, Swatch, SwatchGroup, default_swatches};
+    use vectorcraft_doc::swatches::swatch_scans;
+
+    use super::{Document, HashMap, merge_file_inks};
+
+    fn ink(name: &str, k: f32) -> Swatch {
+        Swatch { name: name.into(), paint: Paint::solid(Color::gray(k)), global: true, spot: true }
+    }
+
+    fn document() -> Document {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.swatches = vec![ink("Red", 0.1)].into();
+        doc.swatch_groups = vec![SwatchGroup { name: "Inks".into(), swatches: vec![ink("Grouped", 0.2)] }].into();
+        doc
+    }
+
+    #[test]
+    fn a_files_inks_take_free_names_and_equal_ones_are_kept() {
+        let mut doc = document();
+        let theirs = vec![
+            // The document's own, in the list and in a group.
+            ink("Red", 0.1),
+            ink("Grouped", 0.2),
+            // Other colors of a name, one of them the name of a color group.
+            ink("Red", 0.5),
+            ink("Inks", 0.6),
+            ink("New", 0.3),
+            // The one just added, then another color of its name.
+            ink("New", 0.3),
+            ink("New", 0.4),
+            // Known in the document under another name.
+            ink("Alias", 0.1),
+        ];
+        let aliases = HashMap::from([("Alias".to_string(), "Red".to_string())]);
+        let renamed = merge_file_inks(&mut doc, theirs, false, Some(&aliases));
+        assert_eq!(doc.swatches.to_vec(), [ink("Red", 0.1), ink("Red 2", 0.5), ink("Inks 2", 0.6), ink("New", 0.3), ink("New 2", 0.4)]);
+        let pair = |from: &str, to: &str| (from.to_string(), to.to_string());
+        assert_eq!(renamed, HashMap::from([pair("Red", "Red 2"), pair("Inks", "Inks 2"), pair("New", "New 2"), pair("Alias", "Red")]));
+    }
+
+    /// With replacement a default swatch takes the file's color in its place, once: the file's
+    /// second color of that name gets a free name.
+    #[test]
+    fn a_files_ink_replaces_a_default_swatch_of_its_name() {
+        let mut doc = document();
+        let (defaults, _) = default_swatches(doc.color_mode.model());
+        let default = defaults.into_iter().find(|s| !s.name.starts_with('[')).unwrap();
+        let name = default.name.clone();
+        doc.swatches = vec![ink("Red", 0.1), default].into();
+        let renamed = merge_file_inks(&mut doc, vec![ink(&name, 0.7), ink(&name, 0.8)], true, None);
+        let second = format!("{name} 2");
+        assert_eq!(doc.swatches.to_vec(), [ink("Red", 0.1), ink(&name, 0.7), ink(&second, 0.8)]);
+        assert_eq!(renamed, HashMap::from([(name, second)]));
+    }
+
+    #[test]
+    fn a_files_inks_are_added_without_searching_the_document_for_each() {
+        const INKS: usize = 200;
+        let mut doc = document();
+        let before = swatch_scans();
+        merge_file_inks(&mut doc, (0..INKS).map(|i| ink(&format!("Ink {i}"), 0.5)).collect(), false, None);
+        assert_eq!(swatch_scans() - before, 0);
+        assert_eq!(doc.swatches.len(), INKS + 1);
+    }
 }
 
 #[cfg(test)]

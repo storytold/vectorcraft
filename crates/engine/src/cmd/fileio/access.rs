@@ -361,6 +361,11 @@ pub(crate) fn with_read_limit<T>(max: usize, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// The limit [`with_read_limit`] set on the calling thread, to set on a thread that reads for it.
+pub(crate) fn read_limit() -> Option<usize> {
+    READ_LIMIT.with(std::cell::Cell::get)
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 thread_local! {
     /// The paths [`read_file`] has read on this thread, in order.

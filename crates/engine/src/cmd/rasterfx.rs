@@ -537,7 +537,8 @@ fn below_images(d: &mut Document, n: &Node, compression: PngCompression, cache: 
 /// object whose only raster effect is its own Rasterize gets [`rasterize_effect_image`]'s image),
 /// without `n`'s transparency (that stays on the object). With `below` (they all paint below it:
 /// shadows and outer glows) the image holds just them; with `members` too, a group's or layer's
-/// image leaves out its members' raster effects (they get images of their own).
+/// image leaves out its members' raster effects (they get images of their own), though its shadows
+/// and glows fall from what those effects paint too, as on the canvas ([`effect_art`]).
 pub(crate) fn raster_image(d: &mut Document, n: &Node, below: bool, members: bool) -> Option<Node> {
     raster_image_with_compression(d, n, below, members, PngCompression::default(), None, None)
 }
@@ -629,11 +630,13 @@ fn make_raster_image(
 }
 
 /// The art [`raster_image`] renders the raster effects of `n` from with `below` and `members`:
-/// `n` without its transparency, a group's or layer's members without their raster effects when
-/// both are set.
+/// `n` without its transparency. With both, a group's or layer's members keep their raster effects
+/// only where the group's or layer's shadows and glows draw alone ([`vectorcraft_render::casts_alone`]):
+/// the silhouette that casts those holds what the members' effects paint, as on the canvas, and the
+/// image does not.
 fn effect_art(n: &Node, below: bool, members: bool) -> Node {
     let mut whole = effect_source(n);
-    if below && members && is_container(&whole) {
+    if below && members && is_container(&whole) && !vectorcraft_render::casts_alone(&whole, split_at(&whole)) {
         for c in whole.children_mut().into_iter().flatten() {
             strip_raster(Arc::make_mut(c), true);
         }
