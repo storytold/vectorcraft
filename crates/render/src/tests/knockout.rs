@@ -517,7 +517,8 @@ fn nested_knockout_groups_draw_in_proportion_to_their_depth() {
 
 /// The same for Multiply elements that aren't isolated, each with a half-opaque group whose Multiply
 /// square blends with the gray square below it in the element: an element with its own blend mode is
-/// drawn once at each deeper level too.
+/// drawn once at each deeper level too. The levels are the first past the limit on knockout passes,
+/// where the limit on groups drawn twice does not hold the work down yet.
 #[test]
 fn nested_multiply_elements_draw_in_proportion_to_their_depth() {
     let drawn = |levels| {
@@ -537,7 +538,7 @@ fn nested_multiply_elements_draw_in_proportion_to_their_depth() {
         })
         .1
     };
-    let [a, b, c] = [8, 10, 12].map(drawn);
+    let [a, b, c] = [5, 6, 7].map(drawn);
     assert!(a < b, "{a}, {b}");
     assert_eq!(c - b, b - a, "{a}, {b}, {c} objects drawn");
 }
@@ -758,9 +759,11 @@ fn a_mask_that_defines_the_knockout_shape_keeps_the_blend_mode() {
     assert_eq!(channels_near(px, want), 3, "{px:?}, want {want:?}");
 }
 
+type MakeNode = fn(&mut Document) -> Node;
+
 /// Violet objects around (50, 50) that hold a blend mode without having one of their own: Multiply on
 /// the fill, on the stroke and on the member of a group.
-const BLENDING_INSIDE: [(&str, fn(&mut Document) -> Node); 3] = [
+const BLENDING_INSIDE: [(&str, MakeNode); 3] = [
     ("fill", |d| {
         let mut n = square(d, Rect::new(40.0, 40.0, 60.0, 60.0), VIOLET);
         n.appearance.fill_mut().unwrap().blend = Blend::Multiply;
@@ -829,29 +832,36 @@ fn nested_masked_objects_blend_with_the_art_below_the_knockout_group() {
 }
 
 /// In an element of an isolated knockout group, on its own and inside seven more knockout groups,
-/// the same objects multiply with the orange square below them in the element.
+/// the same objects multiply with the orange square below them in the element. A half-opaque element
+/// whose opacity defines its knockout shape leaves half of the red square below it.
 #[test]
 fn nested_masked_objects_blend_inside_an_element_without_a_backdrop() {
     let multiplied = [0, 1, 2].map(|i| ORANGE[i] * VIOLET[i]);
     for (what, object) in BLENDING_INSIDE {
         for (how, tweak, shown) in GROUPED {
-            let draw = |levels| {
+            let draw = |levels, half_shape: bool| {
                 draw_new(|d| {
                     let cell = Rect::new(40.0, 40.0, 60.0, 60.0);
                     let (red, orange) = (square(d, cell, [1.0, 0.0, 0.0]), square(d, cell, ORANGE));
                     let mut top = object(d);
                     tweak(d, &mut top);
-                    let element = group_of(d, Knockout::Off, vec![orange, top]);
+                    let mut element = group_of(d, Knockout::Off, vec![orange, top]);
+                    if half_shape {
+                        (element.opacity, element.knockout_shape) = (0.5, true);
+                    }
                     let mut knockout = group_of(d, Knockout::On, vec![red, element]);
                     knockout.isolate = true;
                     in_knockout_groups(d, knockout, levels, |_, _| {})
                 })
             };
+            let blended = [0, 1, 2].map(|i| ORANGE[i] * (1.0 - shown) + multiplied[i] * shown);
             for levels in [0, 7] {
-                let (px, want) = (draw(levels).0.pixel(50, 50), mixed(ORANGE, multiplied, shown));
-                assert_eq!(channels_near(px, want), 3, "{what}, {how}, {levels} around: {px:?}, want {want:?}");
+                for (half_shape, part) in [(false, 1.0), (true, 0.5)] {
+                    let (px, want) = (draw(levels, half_shape).0.pixel(50, 50), mixed([1.0, 0.0, 0.0], blended, part));
+                    assert_eq!(channels_near(px, want), 3, "{what}, {how}, {levels} around, half shape {half_shape}: {px:?}, want {want:?}");
+                }
             }
-            let [a, b, c] = [6, 9, 12].map(|levels| draw(levels).1);
+            let [a, b, c] = [6, 9, 12].map(|levels| draw(levels, false).1);
             assert!(a < b, "{what}, {how}: {a}, {b}");
             assert_eq!(c - b, b - a, "{what}, {how}: {a}, {b}, {c} objects drawn");
         }
