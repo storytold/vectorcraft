@@ -3694,6 +3694,32 @@ mod tests {
         }
     }
 
+    /// An object whose URL an image map leaves out does not count: no map is written, so an `a.html` in
+    /// the destination folder does not number the source file's name. It does count after a step that
+    /// can give it another URL.
+    #[test]
+    fn batch_reserves_no_image_map_for_an_object_whose_url_the_map_leaves_out() {
+        let src = tmp("keep-map-refused-src");
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 2, "y": 2, "width": 6, "height": 6})).unwrap();
+        s.execute("attributes.set", &json!({"url": "javascript:alert(1)", "imageMap": "rectangle"})).unwrap();
+        s.execute("document.save", &json!({"path": src.join("a.vectorcraft").to_string_lossy()})).unwrap();
+        let select = json!({"command": "select.all", "params": {}});
+        let relink = json!({"command": "attributes.set", "params": {"url": "https://example.com/a"}});
+        let plain: &[&str] = &["a.html", "a.jpg"];
+        let numbered: &[&str] = &["a-2.html", "a-2.jpg", "a.html"];
+        for (tag, mut commands, expected) in [("as-saved", vec![], plain), ("relinked", vec![select, relink], numbered)] {
+            let dest = tmp(&format!("keep-map-refused-{tag}"));
+            std::fs::write(dest.join("a.html"), b"keep").unwrap();
+            commands.push(json!({"command": "document.export", "params": {"format": "jpg", "imageMap": "client"}}));
+            let r = batch_into(&src, &dest, json!({}), Value::Array(commands));
+            assert_eq!(r["failed"], 0, "{tag}: {r}");
+            assert_eq!(std::fs::read(dest.join("a.html")).unwrap(), b"keep", "{tag}: {r}");
+            assert_eq!(file_names(&dest), expected, "{tag}: {r}");
+        }
+    }
+
     /// A later number of an export counts what is already in the destination folder as the first one
     /// does: a file with the name of its image map and a link that leads nowhere.
     #[test]
