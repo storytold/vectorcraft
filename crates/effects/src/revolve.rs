@@ -50,7 +50,7 @@ pub(crate) const MAX_OVERLAP_TESTS: usize = 1 << 22;
 const SEAM_WIDTH: f64 = 0.75;
 
 /// About the bytes one copy of `paint` takes, with the strings it owns (swatch and pattern names).
-fn paint_bytes(paint: &Paint) -> usize {
+pub(crate) fn paint_bytes(paint: &Paint) -> usize {
     use std::mem::size_of;
     use vectorcraft_doc::color::{FreeformPoint, GradientStop};
     let own = size_of::<Paint>();

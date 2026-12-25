@@ -76,7 +76,9 @@ use vectorcraft_plugins::permissions::{self, Grant, GrantToken, Permission};
 use vectorcraft_plugins::picked::PickedFiles;
 
 mod context;
+mod mapped_art;
 pub use context::{CONTEXT_FUEL_PER_ITEM, MAX_CONTEXT_BYTES, MAX_CONTEXT_ITEMS};
+pub(crate) use mapped_art::MappedArt;
 
 /// What a plug-in error looks like to the user. A run the caller cancelled changed nothing.
 fn err(e: vectorcraft_plugins::Error) -> EngineError {
@@ -677,7 +679,9 @@ impl FilterRun {
         let build = |now: &Document, objects: Vec<objects::OutObject>| -> Result<(Document, Vec<NodeId>)> {
             let mut d = now.clone();
             let before = (!may_write).then(|| d.layers.clone());
-            let ids = objects::apply_output(&mut d, &inputs, objects, parent, &admit_effects).map_err(err)?;
+            let art = MappedArt::from_art(inputs.iter().filter_map(|id| now.node(*id)));
+            let admit = |d: &Document, fx: &[Effect], n: &Node| admit_effects("plugin.run", &art, d, fx, n);
+            let ids = objects::apply_output(&mut d, &inputs, objects, parent, &admit).map_err(err)?;
             if before.is_some_and(|b| b != d.layers) {
                 return Err(not_granted(&m.name, Permission::DocWrite));
             }
@@ -1460,13 +1464,12 @@ fn run_plugin_command(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
 /// counted), which must fit it, and the `textureImage` of an effect with Load Texture (Glass,
 /// Texturizer, Rough Pastels) comes as the effect stores it, never as a file to read: a plug-in
 /// can't have the host read one.
-fn admit_effects(fx: &[Effect], n: &Node) -> std::result::Result<Vec<Effect>, String> {
-    admit_effects_for("plugin.run", fx, n)
-}
-
-/// [`admit_effects`] for command `cmd`, which bad parameters name: `plugin.run`, or `document.open`
-/// for the objects an importer plug-in returns.
-pub(crate) fn admit_effects_for(cmd: &str, fx: &[Effect], n: &Node) -> std::result::Result<Vec<Effect>, String> {
+///
+/// The symbols a 3D effect's graphics and Map Art name are those of `doc`, the document the object
+/// goes into: each has to be there, unless the art `art` was made from already names it
+/// ([`MappedArt::missing`]), and the art of a visible effect's symbols has to fit the limits, those
+/// of `art` over the whole output included. Bad parameters name command `cmd`.
+pub(crate) fn admit_effects(cmd: &str, art: &MappedArt, doc: &Document, fx: &[Effect], n: &Node) -> std::result::Result<Vec<Effect>, String> {
     use vectorcraft_render::effects;
     let mut out = Vec::with_capacity(fx.len());
     for (j, e) in fx.iter().enumerate() {
@@ -1490,7 +1493,15 @@ pub(crate) fn admit_effects_for(cmd: &str, fx: &[Effect], n: &Node) -> std::resu
         }
         let mut admitted = effects::new_effect(&e.id, &params).ok_or_else(|| refuse("no such effect".into()))?;
         if effects::is_three_d(&e.id) {
-            effects::validate_three_d(n, &e.id, &admitted.params).map_err(refuse)?;
+            // A hidden effect draws nothing: its symbols' art is not read, only looked up.
+            let named = mapped_art::names(&admitted.params);
+            let reads = e.visible && !named.is_empty();
+            let before = effects::graphics_work();
+            effects::validate_three_d_in(reads.then_some(doc), n, &e.id, &admitted.params).map_err(refuse)?;
+            art.charge(effects::graphics_work().saturating_sub(before)).map_err(refuse)?;
+            if let Some(name) = art.missing(doc, &named) {
+                return Err(refuse(format!("no symbol named `{name}`")));
+            }
         }
         admitted.visible = e.visible;
         out.push(admitted);
