@@ -315,6 +315,7 @@ impl Source {
         p.optical_margin = self.t.optical_margin;
         p.system_layout = self.t.system_layout;
         p.fractional_widths = self.t.fractional_widths;
+        p.whole_width = self.t.whole_width;
         p.ruby =
             self.t.ruby.iter().filter(|r| a <= r.start && r.end <= b).map(|r| RubySpan { start: r.start - a, end: r.end - a, ..r.clone() }).collect();
         // The paragraphs it holds, with their styles; the first keeps its bullet only from its start.
