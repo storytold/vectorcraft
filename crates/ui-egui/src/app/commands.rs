@@ -18,9 +18,9 @@ fn completed_pathfinder_operation<'a>(id: &'a str, params: &'a Value) -> Option<
 /// lists its encoding's warnings, which a cut file written once the replace question is answered reports here, and Use
 /// Profile Defaults lists the color profiles and fonts of the profile's file that can't be used. Engine open,
 /// template and Revert replies list import and color-policy warnings, and so do the replies of the commands that
-/// embed linked images and replace embedded ones. Link updates and paste commands list image and swatch
-/// warnings, and `prefs.import` warns when the build cannot show the imported Regular-Width Tab Titles setting.
-/// Direct saves include warnings from the save and any omitted draft.
+/// embed linked images and replace embedded ones. Link updates list image warnings, and paste commands list
+/// those of the import that loaded the art, its images and its swatches. `prefs.import` warns when the build
+/// cannot show the imported Regular-Width Tab Titles setting. Direct saves include warnings from the save and any omitted draft.
 fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
     let mut warnings = panels::primary_warnings(v);
     if matches!(
@@ -45,6 +45,9 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
     (!warnings.is_empty()).then_some(warnings)
 }
 
+/// The warning that asks for a new selection after a font refresh ended the Type edit.
+const FONT_RESELECTION: &str = "The selected characters moved to another frame when the fonts changed. Select them again.";
+
 /// The status bar shows warnings from the reply itself or from the first step that has warnings.
 /// A later font refresh can end the Type edit, so also keep its warning asking for a new selection.
 /// Batch results follow the order of the commands in `params`. Return the warnings with their first command ID.
@@ -57,9 +60,8 @@ fn command_status_warning<'a, 'b>(id: &'a str, params: &'a Value, v: &'b Value) 
             };
             // An automatically reported font-selection warning stands beside the batch's first
             // step warning. A batch's own warning still takes precedence over its steps.
-            let font_reselection = "The selected characters moved to another frame when the fonts changed. Select them again.";
             let pending_font_warning =
-                first.take_if(|(warnings, _)| v["warning"].as_str() == Some(font_reselection) && warnings.as_slice() == [font_reselection]);
+                first.take_if(|(warnings, _)| v["warning"].as_str() == Some(FONT_RESELECTION) && warnings.as_slice() == [FONT_RESELECTION]);
             for (result, step) in results.iter().zip(steps) {
                 let source_id = step["command"].as_str().unwrap_or_default();
                 match &mut first {
@@ -209,6 +211,9 @@ fn a_batch_status_keeps_first_step_warning_with_pending_font_reselection() {
     let mut app = VectorcraftApp::new(Default::default(), Default::default());
     let before = app.ui.status_sets;
     app.report_command_reply_status("command.batch", &params, &reply, before, false);
+    assert_eq!(app.ui.status, expected.join("; "));
+    // Beside what a paste's art lost, too, which else shows as the first note and a count.
+    app.set_command_warning("command.batch", "edit.paste", &expected);
     assert_eq!(app.ui.status, expected.join("; "));
 
     reply["results"] = json!([{}, {}, {}]);
@@ -790,9 +795,13 @@ impl VectorcraftApp {
 
     /// Choosing or stepping to a data set clears the status bar before the reply's `warning` appears if no object is
     /// bound to a variable the data set has a value for. A successful Use Profile Defaults run clears the previous
-    /// run's warning or error if the status bar still shows it.
+    /// run's warning or error if the status bar still shows it, and a paste the message of an earlier paste's warnings.
     fn clear_command_status(&mut self, id: &str) {
         match id {
+            _ if id.starts_with("edit.paste") => {
+                let left = self.ui.paste_warning.take();
+                io::clear_notes_left(self, left);
+            }
             "dataset.select" | "dataset.next" | "dataset.prev" => self.status(""),
             "file.newProfiles.applyDefaults" => {
                 let left = self.ui.profile_defaults_warning.take();
@@ -820,7 +829,19 @@ impl VectorcraftApp {
     }
 
     fn set_command_warning(&mut self, id: &str, source_id: &str, warnings: &[&str]) {
-        self.status_with_command_warnings(warnings);
+        // Another app's art can bring many notes: the first and their count, the rest for the hover. A request to
+        // select characters again, which a batch adds, stays in sight.
+        let paste = source_id.starts_with("edit.paste");
+        if paste
+            && !warnings.contains(&FONT_RESELECTION)
+            && let [first, _, ..] = warnings
+        {
+            let notes = warnings.iter().map(|note| (*note).to_owned()).collect();
+            io::show_with_notes(self, crate::sysclip::pasted_with_notes(warnings.len(), first), notes);
+        } else {
+            self.status_with_command_warnings(warnings);
+        }
+        self.ui.paste_warning = paste.then(|| (self.ui.status.clone(), self.ui.status_sets));
         self.ui.profile_defaults_warning = (source_id == "file.newProfiles.applyDefaults").then(|| (self.ui.status.clone(), self.ui.status_sets));
         if id != "text.replaceFont" {
             self.ui.replace_font_warning = None;

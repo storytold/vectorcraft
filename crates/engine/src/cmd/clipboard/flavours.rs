@@ -879,6 +879,7 @@ fn import_loaded(s: &mut Session, p: &Value, cmd: &str, mut loaded: fileio::Load
     if clip.is_empty() {
         return Err(bad(cmd, "the picture has no objects"));
     }
+    clip.read_warnings.clone_from(&loaded.warnings);
     let count = s.load_clipboard(clip, p)?;
     Ok(json!({ "count": count, "warnings": loaded.warnings }))
 }
@@ -920,10 +921,11 @@ fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
     };
     doc.type_measured.set(fonts);
     doc.drop_edit_modes();
-    let clip = Clipboard::from_document(&doc);
+    let mut clip = Clipboard::from_document(&doc);
     if clip.is_empty() {
         return Err(bad(C, format!("page {page} of the PDF has no objects")));
     }
+    clip.read_warnings.clone_from(&warnings);
     let count = s.load_clipboard(clip, p)?;
     Ok(json!({ "count": count, "warnings": warnings }))
 }

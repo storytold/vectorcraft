@@ -1085,8 +1085,8 @@ lists to the system clipboard (once they are written, the status bar shows the f
 `warnings`, such as an image that couldn't be decoded, and how many there are, and hovering the message lists them, unless
 another message has replaced the Copy or Cut's meanwhile), and every Paste command first loads what another app copied (`clipboard.importSvg`,
 `importPdf`, `importEps`, `importText` or `importImage`, centred in the view; the desktop app reads PDF and EPS from
-the Windows clipboard and, with SVG, from the macOS pasteboard, and an `.eps` file, or a `.ai` or `.ait` file that holds a PDF or PostScript, copied in a file manager anywhere; a copied `.ai` or `.ait` file that holds a PDF loads with `importPdf {editingData: true}`, which reads its editing data); an import error answers the Paste with that error
-and pastes nothing. After a Copy or Cut whose formats could not be written to the system clipboard, every Paste
+the Windows clipboard and, with SVG, from the macOS pasteboard, and an `.eps` file, or a `.ai` or `.ait` file that holds a PDF or PostScript, copied in a file manager anywhere; a copied `.ai` or `.ait` file that holds a PDF loads with `importPdf {editingData: true}`, which reads its editing data); what reading the art left out or changed is in the Paste's `warnings` and the status bar,
+and an import error answers the Paste with that error and pastes nothing. After a Copy or Cut whose formats could not be written to the system clipboard, every Paste
 command takes the internal clipboard instead until another app copies something (only while the clipboard held text
 that could be read when the write failed). After a `clipboard.import*` command, also one in a batch or a script, every
 Paste command takes what it imported until something is copied, in VectorCraft or in another app; the paste keys in type

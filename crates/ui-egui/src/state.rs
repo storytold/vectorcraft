@@ -880,6 +880,10 @@ pub struct UiState {
     /// Not saved.
     #[serde(skip)]
     pub profile_defaults_warning: Option<(String, u64)>,
+    /// The message the last paste's warnings left and its [`Self::status_sets`] value. The next paste clears the
+    /// message if the status bar still shows it. Not saved.
+    #[serde(skip)]
+    pub paste_warning: Option<(String, u64)>,
     /// The status text a save left when it omitted an SVG Source draft, and [`Self::status_sets`] after it was shown.
     /// Not saved.
     #[serde(skip)]
@@ -1879,6 +1883,7 @@ impl Default for UiState {
             script_print_receipt: None,
             replace_font_warning: None,
             profile_defaults_warning: None,
+            paste_warning: None,
             svg_source_save_warning: None,
             live_warning: None,
             last_find: None,

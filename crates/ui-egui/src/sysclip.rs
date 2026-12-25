@@ -948,6 +948,11 @@ pub(crate) fn copied_with_notes(cut: bool, n: usize, first: &str) -> String {
     crate::i18n::msg_n(n as u64, one, other, &[("first", first)])
 }
 
+/// The status bar's line after a paste with `n` notes, the first of them `first`.
+pub(crate) fn pasted_with_notes(n: usize, first: &str) -> String {
+    crate::i18n::msg_n(n as u64, "Pasted with {n} note: {first}", "Pasted with {n} notes: {first}", &[("first", first)])
+}
+
 /// Show a Copy's (or with `cut`, a Cut's) formats' `notes` in the status bar: the first of them
 /// and how many there are, with the rest for the message's hover. Without notes, the message an
 /// earlier Copy's or Cut's notes left is cleared while nothing has set the status since, and any

@@ -453,6 +453,31 @@ fn copied_ai_files_paste_as_the_pdf_or_postscript_inside() {
     assert_eq!(r["count"], 1, "{r}");
 }
 
+/// `clipboard.importSvg` says what reading the SVG left out, and so does each paste of its objects,
+/// with formatting or without. A Copy of the pasted objects has nothing to say.
+#[test]
+fn a_paste_lists_what_reading_the_svg_left_out() {
+    let mut s = session();
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="20" height="10" fill="lab(50% 40 60)"/></svg>"#;
+    let read = run(&mut s, "clipboard.importSvg", json!({ "svg": svg }))["warnings"].clone();
+    assert!(read[0].as_str().is_some_and(|w| w.contains("lab(50% 40 60)")), "{read}");
+    for paste in ["edit.paste", "edit.pasteInPlace", "edit.pasteWithoutFormatting"] {
+        assert_eq!(run(&mut s, paste, json!({}))["warnings"], read, "{paste}");
+    }
+    run(&mut s, "edit.copy", json!({}));
+    assert_eq!(run(&mut s, "edit.paste", json!({}))["warnings"], json!([]));
+}
+
+/// A paste lists the warnings the import of another format gave: here a plot whose label is left out.
+#[test]
+fn a_paste_lists_the_warnings_of_a_picture() {
+    let mut s = session();
+    let plot = vectorcraft_format::base64_encode(b"IN;SP1;PA0,0;PD1016,0;PU;LBwords\x03;");
+    let read = run(&mut s, "clipboard.importCad", json!({"dataBase64": plot, "format": "hpgl"}))["warnings"].clone();
+    assert!(read[0].as_str().is_some_and(|w| w.contains("labels")), "{read}");
+    assert_eq!(run(&mut s, "edit.paste", json!({}))["warnings"], read);
+}
+
 #[test]
 fn import_text_then_paste_gives_point_text() {
     let mut s = session();
