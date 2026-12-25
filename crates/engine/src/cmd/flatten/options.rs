@@ -12,6 +12,7 @@ use super::apply::{
     apply, apply_with_repeat_placement, group_clip_layers, group_flattened_layers, needs_selected_repeat_placement, place_selected_repeat_sources,
     plan, plan_placed_sources, see_through_clip_layers,
 };
+use super::files::unread_warning;
 use super::presets::{FlattenerPreset, saved_preset};
 use super::report::{Targets, target_roots};
 use super::{
@@ -241,9 +242,9 @@ impl FlattenOptions {
     /// The visible images under object `root` of `d` (itself included) that
     /// [`Self::keeps_overprinting_colorize`] accepts under `white`, added to `out` with their image
     /// keys. Hidden objects and everything inside them are left out, and so are images inside a
-    /// knockout group or a clip group or clipping layer, the groups and layers around `root`
-    /// included: those stay transparency, which knocks out and clips as the groups do. `pixels`:
-    /// as [`Self::keeps_overprinting_colorize`] says.
+    /// knockout group, a blend object whose steps knock each other out, a clip group or a clipping
+    /// layer, the groups and layers around `root` included: those stay transparency, which knocks
+    /// out and clips as the groups do. `pixels`: as [`Self::keeps_overprinting_colorize`] says.
     pub(crate) fn overprinting_colorize_of(
         &self,
         d: &Document,
@@ -256,7 +257,7 @@ impl FlattenOptions {
         let ancestry = d.ancestry(root).unwrap_or_default();
         let (mut knockout, mut inside) = (false, false);
         for a in ancestry.iter().take(ancestry.len().saturating_sub(1)).filter_map(|id| d.node(*id)) {
-            knockout = a.knocks_out(knockout);
+            knockout = members_knock_out(a, knockout);
             inside |= knockout || a.clips();
         }
         self.overprinting_colorize_under(d, n, white, (knockout, inside), pixels, out);
@@ -283,7 +284,7 @@ impl FlattenOptions {
         {
             out.insert(n.id, im.key.clone());
         }
-        let knockout = n.knocks_out(knockout);
+        let knockout = members_knock_out(n, knockout);
         let inside = inside || knockout || n.clips();
         for c in n.children().into_iter().flatten() {
             self.overprinting_colorize_under(d, c, white, (knockout, inside), pixels, out);
@@ -329,6 +330,15 @@ impl FlattenOptions {
     }
 }
 
+/// Whether the members of `n`, in a group whose members knock each other out when `enclosing`, knock
+/// each other out: those of a knockout group, and the steps of a blend object whose knockout shows.
+fn members_knock_out(n: &Node, enclosing: bool) -> bool {
+    match n.kind {
+        NodeKind::Blend { .. } => n.knockout.resolve(enclosing) && vectorcraft_doc::blend::knockout_shows(n),
+        _ => n.knocks_out(enclosing),
+    }
+}
+
 const SELECT_OBJECTS: &str = "Flatten Transparency: select objects to flatten";
 
 pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
@@ -346,7 +356,8 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let revision = st.revision;
     let current = st.current_layer().and_then(|id| st.doc.ancestry(id)).unwrap_or_default();
-    let mut out = with_trim_param(s, p, C, |s| flatten_targets(s, targets, o))?;
+    let mut unread = 0;
+    let mut out = with_trim_param(s, p, C, |s| flatten_targets(s, targets, o, &mut unread))?;
     // A current sublayer that went into the flat art leaves the layer around it current.
     let st = s.doc_mut()?;
     if !current.is_empty() && st.current_layer().is_none() {
@@ -359,11 +370,19 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
         fields.remove("warning");
         fields.remove("warningDetails");
     }
+    // A placed document whose file can't be read stays linked, also when nothing else changes.
+    if let Some(warning) = unread_warning(unread) {
+        let mut details = out["warningDetails"].as_array().cloned().unwrap_or_default();
+        details.push(json!(warning));
+        out["warning"] = json!(details.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "));
+        out["warningDetails"] = json!(details);
+    }
     Ok(out)
 }
 
-/// Plan and apply the flattening using the current trimming setting.
-fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targets, mut o: FlattenOptions) -> Result<Value> {
+/// Plan and apply the flattening using the current trimming setting. `unread` takes how many
+/// placed documents an outline option could not look into.
+fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targets, mut o: FlattenOptions, unread: &mut usize) -> Result<Value> {
     o.in_layers = true;
     let mut src = s.doc()?.doc.clone();
     let clip_layers = see_through_clip_layers(&src, &clip_layers, &o)?;
@@ -390,6 +409,8 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
             .collect::<Vec<_>>()
     };
     let mut warnings = if place_sources { vec![] } else { planning_warnings() };
+    // For a plan that changes nothing; applying one counts what the opened files leave.
+    *unread = planned.iter().flat_map(|p| &p.work).fold(0, |sum: usize, k| sum.saturating_add(k.unread));
     let options = serde_json::to_value(&o).unwrap_or_default();
     if let Some(p) = planned.as_ref().filter(|p| p.flat.is_empty() && !p.work.iter().any(|k| k.changes)) {
         // The clip groups of clipping layers are in `src` alone.
@@ -404,7 +425,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         group_clip_layers(d, vec![], &clip_layers);
         let out = if let Some(mut planned) = planned {
             group_flattened_layers(d, &mut planned, &o)?;
-            apply(d, sel, planned, &o, placed)?
+            apply(d, sel, planned, &o, placed, unread)?
         } else {
             // The selected source roots become their placed copies before the plan measures or
             // replaces artwork. Keep all placements in the same bounded expansion operation.
@@ -413,7 +434,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
             let mut planned = plan_placed_sources(d, &roots, &o, true)?.with_art_of_kept_layers(d, &o);
             warnings = planning_warnings();
             group_flattened_layers(d, &mut planned, &o)?;
-            let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion)?;
+            let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion, unread)?;
             let mut linked = expansion.into_linked();
             if !linked.is_empty() {
                 let mut surviving = HashSet::new();
@@ -542,7 +563,7 @@ impl<'a> Painters<'a> {
             .iter()
             .filter(|i| i.visible())
             .filter_map(|i| match i {
-                AppearanceItem::Stroke(s) if s.brush.is_some() => Some(16.0 * s.width.max(1.0) + 8.0),
+                AppearanceItem::Stroke(s) if s.brush.is_some() => Some(16.0 * s.brush_weight().max(1.0) + 8.0),
                 _ => None,
             })
             .fold(0.0_f64, f64::max);

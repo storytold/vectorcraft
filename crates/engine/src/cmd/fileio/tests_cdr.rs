@@ -822,6 +822,23 @@ fn lenses_and_transparency_are_named_in_the_warnings() {
     assert_eq!(warnings, ["CDR lenses and object transparency were not applied, and the objects they are on show opaque"]);
 }
 
+/// A shape filled with a two-color pattern opens without a fill, and the warnings say so.
+#[test]
+fn pattern_fills_are_named_in_the_warnings() {
+    let v = V(1300);
+    let inks = [synth::color(2, [0, 100, 0, 0]), synth::color(5, [0, 0, 255, 0])];
+    let fill = v.tiles(1, synth::Tile { picture: 9, size: [127_000, 63_500], ..synth::Tile::default() }, Some(inks));
+    let pattern = synth::bmpf(9, 8, &[vec![0b1010_0000], vec![0b0000_1111]]);
+    let paints = list(b"doc ", vec![list(b"filt", vec![chunk(b"fild", fill)]), list(b"bmpt", vec![pattern])]);
+    let shape = synth::object(v, 1, &[(20, 1u32.to_le_bytes().to_vec()), (30, v.rect(40.0, 40.0, 0.0))], None);
+    let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "Art", vec![shape])]);
+    let bytes = synth::riff(1300, &[chunk(b"vrsn", 1300u16.to_le_bytes().to_vec()), paints, page]);
+    let (doc, warnings) = super::cdr::import(&bytes).unwrap();
+    let [square] = paths(&doc).try_into().unwrap_or_else(|p| panic!("{p:?}"));
+    assert!(square.appearance.items.is_empty(), "{:?}", square.appearance);
+    assert_eq!(warnings, ["CDR fountain, pattern, texture and PostScript fills were left out"]);
+}
+
 /// A uniform transparency, a winding flag and hidden and locked flags of a drawing of version 16
 /// open as the object's opacity, blend mode and fill rule and as hidden and locked nodes, without
 /// a warning.
