@@ -73,7 +73,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Default Fill and Stroke",
             [],
             Some("D"),
-            "{ids?|id?, defaultsOnly?: bool} white fill and 1 pt black stroke for the selection and the defaults (in a document whose Default Graphic Style differs from the shipped one, as a New Document profile can redefine it: that style's fills, strokes and effects, without its opacity or a link to it); type characters get black fill and no stroke. With only type paths selected and no ids or id, the type paths instead get the default art appearance (white fill and 1 pt black stroke, or the redefined Default Graphic Style), and the characters keep their appearance. A Live Paint group's faces get no fill and its edges get a 0.5 pt black stroke, in place of their whole appearance and also when the Default Graphic Style is redefined, and with only Live Paint groups selected (or in ids) the defaults become no fill and a 0.5 pt black stroke (with New Art Has Basic Appearance off, new art then takes the selection's appearance, as after any command). On a path directly in a graph series, the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke, and on a graph label the black fill and no stroke of its characters for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (exceptions: docs/mcp.md). While the Live Paint Bucket or the Shape Builder is the active tool and no ids or id are given (saved steps count a null one as none), or `defaultsOnly: true` is given, only the defaults change",
+            "{ids?|id?, defaultsOnly?: bool} white fill and 1 pt black stroke for the selection and the defaults (in a document whose Default Graphic Style differs from the shipped one, as a New Document profile can redefine it: that style's fills, strokes and effects, without its opacity or a link to it); type characters get black fill and no stroke. With only type paths selected and no ids or id, the type paths instead get the default art appearance (white fill and 1 pt black stroke, or the redefined Default Graphic Style), and the characters keep their appearance. A Live Paint group's faces get no fill and its edges get a 0.5 pt black stroke, in place of their whole appearance and also when the Default Graphic Style is redefined, and with only Live Paint groups selected (or in ids) the defaults become no fill and a 0.5 pt black stroke (with New Art Has Basic Appearance off, new art then takes the selection's appearance, as after any command). On a path directly in a graph series, the graph also stores the paint, weight, opacity, blend mode and overprint of the topmost visible fill and stroke, and on a graph label the black fill and no stroke of its characters for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (exceptions: docs/mcp.md). While the Live Paint Bucket or the Shape Builder is the active tool and no ids or id are given (saved steps count a null one as none), or `defaultsOnly: true` is given, only the defaults change",
             has_doc,
             default_paint
         ),
@@ -1926,13 +1926,14 @@ impl DocState {
 }
 
 /// The instance whose object is selected with Direct Selection, and that object's path
-/// ([`super::brushsym::selected_part`]), when `p` names no `ids`, `id` or `item`: the paint commands
-/// then change that object. A bad `target` or `aligned` is refused as it is for any other selection.
+/// ([`super::brushsym::selected_paint_part`]), when `p` names no `ids`, `id` or `item`: the paint
+/// commands then change that object. A bad `target` or `aligned` is refused as it is for any other
+/// selection, and so is a nested symbol instance, which takes no fill or stroke here.
 fn selected_part_target(s: &Session, p: &Value, cmd: &str) -> Result<Option<(NodeId, Vec<u32>)>> {
     if names(p, "ids") || names(p, "id") || p.get("item").is_some() {
         return Ok(None);
     }
-    let part = super::brushsym::selected_part(s)?;
+    let part = super::brushsym::selected_paint_part(s)?;
     if part.is_some() {
         item_target(s, p, cmd)?;
     }

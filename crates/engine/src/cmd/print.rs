@@ -4,13 +4,14 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
 };
 
 use craft_geom::{Affine, Rect, Vec2};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use vectorcraft_color::cms::{self, Cms, RetainedProfile};
 use vectorcraft_doc::{Document, ImageBlob, Node, NodeId};
 use vectorcraft_eps::{DataFormat, DeviceInk, Level, MAX_PPD_BYTES, Ppd, PrintFonts, PrintJob, PrintPage};
 use vectorcraft_pdf::{
@@ -18,14 +19,14 @@ use vectorcraft_pdf::{
     PrintSettings,
 };
 use vectorcraft_render::DecodeFailures;
-use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
+use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
+use vectorcraft_text::FontDb;
 
 use super::fileio::pdf::{merge, pdf_error};
 use super::fileio::{extension, write_or_return};
-use super::flatten::{
-    FlattenOptions, brush_art_shows_transparency, has_transparent_tile_images, placed_art_shows_transparency, symbol_art_shows_transparency,
-};
+use super::flatten::{FlattenOptions, brush_art_shows_transparency, placed_art_shows_transparency, symbol_art_shows_transparency};
 use super::fonts::PrintedImage;
+use super::printadvanced::JobFormat;
 use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, bristle_strokes, cmd, has_doc, str_param, switch_or, u64_req};
 
 const SETUP: &str = "print.setup";
@@ -785,13 +786,17 @@ fn print_leaves_template_sublayers_out_of_a_symbols_fill() {
 }
 
 fn full_print_art(state: &crate::DocState, which: PrintLayers) -> Document {
-    let doc = &state.doc;
+    full_print_art_of(&state.doc, super::links::LinkBase::of(state), which)
+}
+
+/// [`full_print_art`] of `doc`, whose links are looked for from `base`.
+fn full_print_art_of(doc: &Document, base: super::links::LinkBase<'_>, which: PrintLayers) -> Document {
     let selected = select_print_layers(doc, which);
     let selected = match selected.with_open_fills_hidden() {
         Cow::Borrowed(_) => selected,
         Cow::Owned(drawn) => drawn,
     };
-    match super::place::document::full_print_documents(&selected, doc, super::links::LinkBase::of(state)) {
+    match super::place::document::full_print_documents(&selected, doc, base) {
         Cow::Borrowed(_) => selected,
         Cow::Owned(full) => full,
     }
@@ -825,9 +830,131 @@ fn add_print_lobe_warning(result: &mut Value, fallback: bool) {
 /// Prepare the document and write the requested PDF or PostScript job.
 fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Result<Value> {
     vectorcraft_doc::cancel::check()?;
-    if let Some(path) = str_param(p, "path") {
+    let path = str_param(p, "path");
+    if let Some(path) = path {
         super::fileio::check_not_lossy_overwrite(s.doc()?, path, p, PRINT)?;
     }
+    let request = print_request(s, p, preview)?;
+    if s.print_hand_off.is_some() {
+        request.set.check().map_err(|e| pdf_error(PRINT, e))?;
+        if request.set.artboards == vectorcraft_pdf::PrintArtboards::Range {
+            vectorcraft_doc::range::parse_range(&request.set.range, request.source.artboards.len()).map_err(|e| bad(PRINT, e))?;
+        }
+        // Tiles and Copies per Sheet can lay out many rectangles, so their errors come with the job.
+        if request.preview_art.is_none() && !request.set.copies_per_sheet && !request.set.scaling.tiles() {
+            pages_by_artboards(&request.source, &request.set)?;
+        }
+        s.print_hand_off = Some(Some(PrintTask::new(s.doc()?, request)));
+        return Ok(json!({}));
+    }
+    let ComposedPrint { bytes, reply } = compose(request)?;
+    match bytes {
+        Some(bytes) => write_or_return(path, &bytes, reply),
+        None => Ok(reply),
+    }
+}
+
+/// What `file.print` reads from the session and its params, every option checked.
+struct PrintRequest {
+    source: Arc<Document>,
+    /// The document's file and the file it was read from, which its links are looked for beside.
+    link_paths: (Option<String>, Option<String>),
+    /// The artwork of a confirmed Print dialog preview, printed as it is.
+    preview_art: Option<Arc<Document>>,
+    set: PrintSettings,
+    postscript: bool,
+    spooler_copies: bool,
+    for_printer: bool,
+    /// How a PDF writes the colors of a CMYK document.
+    colors: DocumentColors,
+    level: Level,
+    data: DataFormat,
+    max_pages: Option<u64>,
+    include_fill: bool,
+    flattener: Option<FlattenOptions>,
+    flattener_presets: Vec<super::FlattenerPreset>,
+    rich_black: bool,
+}
+
+/// A `file.print` job taken from the session ([`Session::prepare_print`]): the document as it is
+/// then, with the settings, colors and fonts it prints with. [`PrintTask::compose`] makes the job
+/// without the session, on any thread.
+pub struct PrintTask {
+    request: PrintRequest,
+    cms: Arc<Cms>,
+    /// The document's profiles and the printer profile, which the app can remove while the job waits.
+    profiles: Vec<RetainedProfile>,
+    trim_inner_lobes: bool,
+    document_fonts: Option<Arc<super::documentfonts::DocumentFonts>>,
+}
+
+/// A composed `file.print` job.
+pub struct ComposedPrint {
+    /// The PDF or PostScript bytes; `None` for a job of more pages than its `maxPages`.
+    pub bytes: Option<Vec<u8>>,
+    /// The command's reply without the bytes: `{pages, format, warnings, copies?, collate?,
+    /// printerOptions?}`, or `{pages, format}` with no bytes.
+    pub reply: Value,
+}
+
+impl PrintTask {
+    fn new(state: &crate::DocState, request: PrintRequest) -> Self {
+        let cms = super::colormgmt::doc_cms(&request.source);
+        let colors = cms.settings();
+        let names = [request.set.color.profile.trim(), colors.rgb.as_str(), colors.cmyk.as_str()];
+        let profiles = names.into_iter().filter(|name| !name.is_empty()).filter_map(RetainedProfile::resolve).collect();
+        // The documents placed in it are read as the job is composed, and their type may be drawn in
+        // any open document's fonts.
+        let mut places = false;
+        super::links::with_brush_art(&request.source).visit_placed(|_, _| places = true);
+        let document_fonts = if places { super::documentfonts::snapshot_every_font(state) } else { state.document_fonts() };
+        Self { profiles, trim_inner_lobes: trims_inner_lobes(), document_fonts, cms, request }
+    }
+
+    /// The printer driver options of the job's settings, which go to the print queue with it.
+    pub fn printer_options(&self) -> &BTreeMap<String, String> {
+        &self.request.set.printer_options
+    }
+
+    /// Compose the job, with the colors and fonts of its own document whichever one is in front by
+    /// then. Linked files are read now.
+    pub fn compose(self) -> Result<ComposedPrint> {
+        let Self { request, cms, profiles, trim_inner_lobes, document_fonts: _document_fonts } = self;
+        let source = request.source.clone();
+        let _lent = FontDb::global().lend_document_composite_fonts(&source.composite_fonts);
+        let run = || RetainedProfile::with_lookups(profiles, || cms::with_active(cms, || compose(request)));
+        let (composed, fallback) = with_trim_inner_lobes(trim_inner_lobes, || with_lobe_fallback(run));
+        let mut composed = composed?;
+        add_print_lobe_warning(&mut composed.reply, fallback);
+        Ok(composed)
+    }
+}
+
+impl Session {
+    /// Run `file.print` with `params` (no `path`) as a command, checked and journaled as any other,
+    /// that composes nothing → the job it prepared and the command's reply, which has no pages, bytes
+    /// or warnings of the job. A drag in progress goes on, and a preview it has not applied stays
+    /// unapplied and out of the job. `preview` is the artwork and layout of a confirmed Print
+    /// dialog preview, as [`Session::execute_print_preview`] takes it. An error that needs the art,
+    /// the tiles or the copies laid out comes from [`PrintTask::compose`].
+    pub fn prepare_print(&mut self, params: &Value, preview: Option<&PreviewArtwork>) -> Result<(PrintTask, Value)> {
+        if params.get("path").is_some_and(|v| !v.is_null()) {
+            return Err(bad(PRINT, "a prepared print job takes no path"));
+        }
+        self.print_hand_off = Some(None);
+        let r = match preview {
+            Some(preview) => self.execute_print_preview(params, preview),
+            None => self.execute(PRINT, params),
+        };
+        let handed = self.print_hand_off.take().flatten();
+        let reply = r?;
+        let task = handed.ok_or_else(|| bad(PRINT, "the command prepared no print job"))?;
+        Ok((task, reply))
+    }
+}
+
+/// Check the params of `file.print` and take what it prints from the session.
+fn print_request(s: &Session, p: &Value, preview: Option<&PreviewArtwork>) -> Result<PrintRequest> {
     let postscript = to_postscript(PRINT, p.get("format"), str_param(p, "path"))?;
     let spooler_copies = switch_or(p, "spoolerCopies", false, PRINT)?;
     if spooler_copies && (postscript || str_param(p, "path").is_some()) {
@@ -845,7 +972,6 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
         None => None,
         Some(_) => Some(u64_req(p, "maxPages", PRINT)?),
     };
-    let too_many = |pages: usize| max_pages.is_some_and(|m| pages as u64 > m);
     let data = match p.get("dataFormat").filter(|v| !v.is_null()) {
         None => None,
         Some(Value::String(f)) if f == "ascii" => Some(DataFormat::Ascii),
@@ -867,7 +993,6 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
         set.advanced.flattener_preset = preset.to_string();
     }
     let include_fill = super::fileio::include_artboard_fill(p).map_err(|e| bad(PRINT, e))?;
-    let bitmap = set.advanced.print_as_bitmap && set.output.mode == vectorcraft_pdf::OutputMode::Composite;
     let level = match p.get("level").filter(|v| postscript && !v.is_null()) {
         Some(v) => {
             let t = super::fileio::dxf::text(v);
@@ -884,35 +1009,92 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
             PostScriptLevel::Three => Level::Three,
         },
     };
+    let data = data.unwrap_or(match set.graphics.data_format {
+        PrintDataFormat::Ascii => DataFormat::Ascii,
+        PrintDataFormat::Binary => DataFormat::Binary,
+    });
+    let flattener = super::printadvanced::flattener(PRINT, &set, &s.prefs.flattener_presets)?;
+    Ok(PrintRequest {
+        source: state.doc.clone(),
+        link_paths: (state.path.clone(), state.links_from.clone()),
+        preview_art: preview.map(|(_, art)| art.clone()),
+        set,
+        postscript,
+        spooler_copies,
+        for_printer: bool_or(p, "forPrinter", false),
+        colors,
+        level,
+        data,
+        max_pages,
+        include_fill,
+        flattener,
+        flattener_presets: s.prefs.flattener_presets.clone(),
+        rich_black: s.prefs.black_output == "rich",
+    })
+}
+
+/// The pages of a job whose artboards alone determine them, counted on the artboards of `doc` with
+/// no art; `None` for any other job.
+fn pages_by_artboards(doc: &Document, set: &PrintSettings) -> Result<Option<usize>> {
+    if set.skip_blank || matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore) || set.output.mode != vectorcraft_pdf::OutputMode::Composite
+    {
+        return Ok(None);
+    }
+    let mut bare = Document::new(0.0, 0.0);
+    bare.artboards = doc.artboards.clone();
+    bare.setup.bleed = doc.setup.bleed;
+    bare.color_mode = doc.color_mode;
+    bare.layers.clear();
+    vectorcraft_pdf::preview(&bare, set).map(|pv| Some(pv.pages)).map_err(|e| pdf_error(PRINT, e))
+}
+
+/// Prepare the document of `request` and make its PDF or PostScript job.
+fn compose(request: PrintRequest) -> Result<ComposedPrint> {
+    let PrintRequest {
+        source,
+        link_paths,
+        preview_art,
+        mut set,
+        postscript,
+        spooler_copies,
+        for_printer,
+        colors,
+        level,
+        data,
+        max_pages,
+        include_fill,
+        flattener,
+        flattener_presets,
+        rich_black,
+    } = request;
+    let too_many = |pages: usize| max_pages.is_some_and(|m| pages as u64 > m);
+    let format = if postscript { "postscript" } else { "pdf" };
+    let pages_only = |pages: usize| ComposedPrint { bytes: None, reply: json!({ "pages": pages, "format": format }) };
+    let bitmap = set.advanced.print_as_bitmap && set.output.mode == vectorcraft_pdf::OutputMode::Composite;
     // When only the artboards determine the page count, reject oversized jobs before preparing any
     // artwork. The pages are counted again on the prepared art.
-    let flattener = super::printadvanced::flattener(PRINT, &set, &s.prefs.flattener_presets)?;
-    let by_artboards = !set.skip_blank
-        && !matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore)
-        && set.output.mode == vectorcraft_pdf::OutputMode::Composite;
-    // Those pages are counted on the artboards with no art, which is not prepared for the count.
-    if max_pages.is_some() && by_artboards {
+    if max_pages.is_some() {
         vectorcraft_doc::cancel::check()?;
-        let mut bare = Document::new(0.0, 0.0);
-        bare.artboards = doc.artboards.clone();
-        bare.setup.bleed = doc.setup.bleed;
-        bare.color_mode = doc.color_mode;
-        bare.layers.clear();
-        let pv = vectorcraft_pdf::preview(&bare, &set).map_err(|e| pdf_error(PRINT, e))?;
-        if too_many(pv.pages) {
+        if let Some(pages) = pages_by_artboards(&source, &set)?
+            && too_many(pages)
+        {
             vectorcraft_doc::cancel::check()?;
-            return Ok(json!({ "pages": pv.pages, "format": if postscript { "postscript" } else { "pdf" } }));
+            return Ok(pages_only(pages));
         }
     }
-    let full = match preview {
-        Some((_, art)) => Cow::Borrowed(art.as_ref()),
-        None => Cow::Owned(full_print_art(state, set.print_layers)),
+    let full = match &preview_art {
+        Some(art) => Cow::Borrowed(art.as_ref()),
+        None => {
+            let base = super::links::LinkBase::of_files(link_paths.0.as_deref(), link_paths.1.as_deref());
+            Cow::Owned(full_print_art_of(&source, base, set.print_layers))
+        }
     };
     let _reads = full.use_prepared_placed_reads();
     // The artboards' background colors print behind the art.
     let filled = include_fill.then(|| full.with_artboard_fills(0..full.artboards.len())).flatten();
     let warning_art = filled.as_ref().unwrap_or(&full);
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let effects_left_out = vectorcraft_render::effects::group_effects_left_out();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     // Raster effects print as images at the document's raster effects resolution.
     let undecoded = vectorcraft_render::decode_failures();
@@ -920,23 +1102,11 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
     let lost = LostImages { any: vectorcraft_render::decode_failures() > undecoded, by_object: notes.lost, staged_images: notes.staged_images };
     let flattened = vectorcraft_render::rasterize_band_fallbacks();
     let doc = flat.as_ref().unwrap_or(warning_art);
-    // The flattener expands pattern fills whose tile images need flattening, in the layers that print.
-    let tile_images =
-        postscript && !bitmap && flattener.as_ref().is_some_and(|o| has_transparent_tile_images(&vectorcraft_pdf::printed_document(doc, &set), o));
     // Print as Bitmap and the flattener preset (Advanced) render and flatten it first.
     let mut prepared_notes = super::printadvanced::PreparedNotes::default();
-    let rich_black = s.prefs.black_output == "rich";
-    let prepared = super::printadvanced::prepare_noting(
-        PRINT,
-        doc,
-        &set,
-        &s.prefs.flattener_presets,
-        rich_black,
-        (!postscript).then_some(colors),
-        &mut prepared_notes,
-    )?;
-    let super::printadvanced::PreparedNotes { notes: bitmap_notes, losses: mut prepared_losses } = prepared_notes;
-    let path = str_param(p, "path");
+    let job_format = if postscript { JobFormat::PostScript(level) } else { JobFormat::Pdf(colors) };
+    let prepared = super::printadvanced::prepare_noting(PRINT, doc, &set, &flattener_presets, rich_black, job_format, &mut prepared_notes)?;
+    let super::printadvanced::PreparedNotes { notes: bitmap_notes, losses: mut prepared_losses, images_flattened } = prepared_notes;
     // The type is read before raster effects and Print as Bitmap turn it into images.
     if !postscript {
         let printed = prepared.as_ref().unwrap_or(doc);
@@ -944,7 +1114,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
         // `maxPages` is checked on the art as it prints, before the job is composed.
         if too_many(laid_out.pages) {
             vectorcraft_doc::cancel::check()?;
-            return Ok(json!({ "pages": laid_out.pages, "format": "pdf" }));
+            return Ok(pages_only(laid_out.pages));
         }
         let printed_areas = areas(&laid_out);
         let live = !bitmap && flattener.is_none();
@@ -958,7 +1128,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
             // Copies per Sheet fills a geometric grid independently of the number of sheet repetitions.
             set.copies = 1;
         }
-        let options = PrintOptions { settings: set, for_printer: bool_or(p, "forPrinter", false), colors, rich_black, ..Default::default() };
+        let options = PrintOptions { settings: set, for_printer, colors, rich_black, ..Default::default() };
         let r = vectorcraft_pdf::print(printed, &options).map_err(|e| pdf_error(PRINT, e))?;
         // What the job loses comes first, then the notes on the options. Preparing the art and the
         // PDF writer can both report the same loss.
@@ -970,8 +1140,9 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
         warnings.extend(r.warnings.into_iter().filter(|w| !prepared_losses.contains(w)));
         warnings.extend(printed_strokes_warning(warning_art, &printed_areas, uncut_before));
         warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened, bitmap));
+        super::rasterfx::note_group_effects(effects_left_out, &mut warnings);
         warnings.extend(typed);
-        warnings.extend(bristle_strokes::warning(&state.doc).map(str::to_owned));
+        warnings.extend(bristle_strokes::warning(&source).map(str::to_owned));
         warnings.extend(r.setting_notes);
         warnings.extend(bitmap_notes);
         let mut reply = json!({ "pages": r.pages, "format": "pdf", "warnings": warnings });
@@ -984,17 +1155,13 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
             reply["printerOptions"] = json!(driver);
         }
         vectorcraft_doc::cancel::check()?;
-        return write_or_return(path, &r.bytes, reply);
+        return Ok(ComposedPrint { bytes: Some(r.bytes), reply });
     }
     // What the job loses, then the notes on the options: a reply lists them in that order.
     let mut setting_notes = bitmap_notes;
-    let data = data.unwrap_or(match set.graphics.data_format {
-        PrintDataFormat::Ascii => DataFormat::Ascii,
-        PrintDataFormat::Binary => DataFormat::Binary,
-    });
     let transparency_warning = if !bitmap {
         let selected = select_print_layers(doc, set.print_layers);
-        let transparent = tile_images
+        let transparent = images_flattened
             || selected.layers.iter().any(|l| l.shows_transparency())
             || placed_art_shows_transparency(&selected, &FlattenOptions::default())
             || symbol_art_shows_transparency(&selected, &FlattenOptions::default())
@@ -1013,7 +1180,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
     let plan = vectorcraft_pdf::plan(prepared.as_ref().unwrap_or(doc), &options).map_err(|e| pdf_error(PRINT, e))?;
     if too_many(plan.order.len()) {
         vectorcraft_doc::cancel::check()?;
-        return Ok(json!({ "pages": plan.order.len(), "format": "postscript" }));
+        return Ok(pages_only(plan.order.len()));
     }
     let pages: Vec<PrintPage> = plan
         .sheets
@@ -1061,8 +1228,9 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
             warnings.push(w.clone());
         }
     }
+    super::rasterfx::note_group_effects(effects_left_out, &mut warnings);
     warnings.extend(typed);
-    warnings.extend(bristle_strokes::warning(&state.doc).map(str::to_owned));
+    warnings.extend(bristle_strokes::warning(&source).map(str::to_owned));
     for w in plan.setting_notes.iter().chain(&out.setting_notes) {
         if !warnings.contains(w) && !setting_notes.contains(w) {
             setting_notes.push(w.clone());
@@ -1070,7 +1238,8 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
     }
     warnings.extend(setting_notes);
     vectorcraft_doc::cancel::check()?;
-    write_or_return(path, &out.bytes, json!({ "pages": plan.order.len(), "format": "postscript", "warnings": warnings }))
+    let reply = json!({ "pages": plan.order.len(), "format": "postscript", "warnings": warnings });
+    Ok(ComposedPrint { bytes: Some(out.bytes), reply })
 }
 
 /// The warning of a print job for white strokes left in halftone dots since the count was `before`,

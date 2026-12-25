@@ -141,6 +141,19 @@ pub fn missing_fonts(d: &Document) -> Vec<MissingFont> {
         .collect()
 }
 
+/// Whether type of `d` is set in one of the `styles` of `family`, in its layers, symbols and patterns, opacity masks and
+/// the parts of composite fonts included. Letter case makes no difference. Type can name the font by any name that gives
+/// exactly that font, such as its PostScript name. Type of another style that the font stands in for is not counted.
+pub fn uses_font(d: &Document, family: &str, styles: &[impl AsRef<str>]) -> bool {
+    let db = FontDb::global();
+    let _fonts = db.lend_document_composite_fonts(&d.composite_fonts);
+    let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+    let is_font = |used: &str, style: &str| same(used, family) && styles.iter().any(|listed| same(style, listed.as_ref()));
+    let resolves =
+        |used: &str, style: &str| db.resolve(used, style).is_some_and(|(face, m)| m == FontMatch::Exact && is_font(&face.family, &face.style));
+    super::fonts::used_fonts(d).iter().any(|(used, style, _)| is_font(used, style) || resolves(used, style))
+}
+
 /// `text.missingFonts`'s answer for the open document `st`, where searches go by `rules` (this
 /// computer's when `None`).
 pub fn missing_fonts_of(st: &DocState, rules: Option<&findfiles::Rules>) -> Value {
