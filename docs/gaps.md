@@ -353,8 +353,9 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   Rotation (codes 4, 5 and 6) come in as those channels instead of Random. Others keep their drawn look.
   Paths with an Art brush open the same way when the brush bends art of solid-filled paths along the path, and
   the path has none of its own settings, variable width, effects or a swatch stroke in Tints. The brush may be
-  in None or Tints, at a fixed width, stretched to the path or between guides, and flipped along or across.
-  Other Art brushes (Tints and Shades or Hue Shift, a width that follows the pen, Scale Proportionately, guides
+  in None, Tints or Tints and Shades (where the path's drawn look has the colors the brush gives its art), at a
+  fixed width, stretched to the path or between guides, and flipped along or across.
+  Other Art brushes (Hue Shift, a width that follows the pen, Scale Proportionately, guides
   that leave no art between them, a `Spacing`, `Adjustment` or `FoldAdjustment` other than 0, 1 and 1, art with
   strokes, gradients or patterns) and type with an Art brush keep the drawn look.
 

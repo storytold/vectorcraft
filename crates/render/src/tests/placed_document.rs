@@ -7,6 +7,25 @@ use vectorcraft_doc::{Appearance, ImageBlob, LinkInfo, Node, NodeId, NodeKind, P
 
 use crate::*;
 
+/// What a `nested-extent` file reads as ([`blue_page`]).
+fn nested_extent_page(bytes: &[u8]) -> (Document, Node, Rect) {
+    let mut d = Document::new(40.0, 20.0);
+    let (key, inner) = if bytes.ends_with(b"nib") {
+        ("inner-nib", b"nib".as_slice())
+    } else if bytes.ends_with(b"bad") {
+        ("inner-extent", b"bad".as_slice())
+    } else {
+        ("inner-extent", b"tall".as_slice())
+    };
+    d.images.insert(key.into(), ImageBlob::new("application/json", inner.to_vec()));
+    let mut art = placed_node(2, key, 40.0, 20.0, Affine::IDENTITY);
+    if bytes.ends_with(b"symbol") {
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nested extent".into(), art: Arc::new(art) });
+        art = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Nested extent".into(), xf: Affine::IDENTITY });
+    }
+    (d, art, Rect::new(0.0, 0.0, 40.0, 20.0))
+}
+
 /// Every file reads as a 40×20 artboard filled blue; a file whose bytes start with `loop` also
 /// places itself (the same key) in its middle, one whose bytes start with `cut` also shows an
 /// image whose pixels can't be decoded over its left half, one whose bytes start with `pict` also
@@ -77,21 +96,7 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
         return Some((d, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
     }
     if bytes.starts_with(b"nested-extent") {
-        let mut d = Document::new(40.0, 20.0);
-        let (key, inner) = if bytes.ends_with(b"nib") {
-            ("inner-nib", b"nib".as_slice())
-        } else if bytes.ends_with(b"bad") {
-            ("inner-extent", b"bad".as_slice())
-        } else {
-            ("inner-extent", b"tall".as_slice())
-        };
-        d.images.insert(key.into(), ImageBlob::new("application/json", inner.to_vec()));
-        let mut art = placed_node(2, key, 40.0, 20.0, Affine::IDENTITY);
-        if bytes.ends_with(b"symbol") {
-            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nested extent".into(), art: Arc::new(art) });
-            art = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Nested extent".into(), xf: Affine::IDENTITY });
-        }
-        return Some((d, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+        return Some(nested_extent_page(bytes));
     }
     if bytes.starts_with(b"bad") {
         return None;
