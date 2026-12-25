@@ -19,7 +19,10 @@ pub use solid::{
 };
 pub use visibility::{VisibleFace, visible_faces};
 mod work;
-pub use work::{geometry_work, segment_boxes, spend_face_work, spend_geometry_work, spend_overlap_work, within_geometry_work};
+pub use work::{
+    geometry_work, segment_boxes, spend_boolean_work, spend_face_work, spend_geometry_work, spend_overlap_work, spend_union_work,
+    whole_geometry_work, within_geometry_work,
+};
 mod shading;
 pub use shading::{ClassicShading, ClassicSurface, LightGradient, RgbGradient, ShadeGradient};
 mod lights;

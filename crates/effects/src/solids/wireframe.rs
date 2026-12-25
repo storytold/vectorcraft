@@ -9,7 +9,7 @@ use serde_json::Value;
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::segment_length::segment_length;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, LineJoin, Node, NodeId, RasterColorModel, StrokeLayer};
-use vectorcraft_three_d::{Facet, plane_lines};
+use vectorcraft_three_d::{Facet, plane_lines, spend_boolean_work};
 
 use super::{
     CLASSIC_EXTRUDE, CLASSIC_ROTATE, EXTRUDE, INFLATE, MAX_SEAM, Part, Profile, ROTATE, built_solids, facets, geometry, has_solid, is_container,
@@ -477,7 +477,8 @@ fn trace_strokes(shapes: &[Profile], parts: &mut Vec<Part<'_>>) {
 /// Does the area inside `path` under the even-odd rule have all of `path` as its edge? Parts of it
 /// that run along each other cancel there: two shapes that share a side, or one drawn twice. The
 /// area is worked out as the solids work it out for a path whose parts meet, and one the boolean
-/// refuses is built from the path as it is.
+/// refuses is built from the path as it is, as is one that takes more steps than are left for 3D
+/// geometry ([`spend_boolean_work`]).
 ///
 /// The boolean drops slivers thinner than 1e-6 pt, whose edges can be some hundredths of a point
 /// long (two circles that all but touch). So the area's edge may be shorter than the path by 0.05 pt
@@ -490,6 +491,9 @@ fn keeps_edges(path: &PathData) -> bool {
             .map(|c| segment_length(&PathSeg::Cubic(c), ((c.p0.distance(c.p1) + c.p1.distance(c.p2) + c.p2.distance(c.p3)) * 1e-7).max(1e-12)))
             .sum()
     };
+    if !spend_boolean_work([path]) {
+        return true;
+    }
     match craft_pathops::try_unite_all_with(&[(path, FillRule::EvenOdd)], 1e-6) {
         Ok(area) => {
             let whole = length(path);

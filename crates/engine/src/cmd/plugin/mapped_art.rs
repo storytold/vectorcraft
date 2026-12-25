@@ -17,11 +17,12 @@ use vectorcraft_render::effects;
 const MAX_WORK: u64 = 64_000_000;
 
 /// The most work the 3D effects of one output take together to build their solids and surfaces, in
-/// steps ([`effects::geometry_work`]). Most stages of a build count their steps before they run; a
-/// few count them when they end, so a build may pass this by one stage, which has a limit of its
-/// own. One beveled letter takes about 70,000 steps and an inflated one about 1,000,000, so this
-/// holds about ten thousand of the first or a thousand of the second. The first effect is let
-/// through whatever it takes: on its own it has the limits of one 3D effect.
+/// steps ([`effects::geometry_work`]). Most stages of a build count their steps before they run, the
+/// unions and cuts of clipping paths among them; a few count them when they end, so a build may pass
+/// this by one stage, which has a limit of its own. One beveled letter takes about 70,000 steps and
+/// an inflated one about 1,000,000, so this holds about ten thousand of the first or a thousand of
+/// the second. The first effect is let through whatever it takes: on its own it has the limits of
+/// one 3D effect.
 const MAX_GEOMETRY: u64 = 1_000_000_000;
 
 #[cfg(test)]

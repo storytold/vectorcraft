@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeId, TextObject};
-use vectorcraft_render::effects::stroke;
+use vectorcraft_render::effects::{stroke, whole_geometry_work};
 
 use super::{
     Arc, Clipboard, Color, CommandInfo, DocState, Document, DrawMode, EngineError, GradientPaint, Journal, NodeKind, PaintDefaults, Prefs, Result,
@@ -30,8 +30,10 @@ impl Session {
             let scope = file_access::ScopeHandle::capture();
             Box::new(move |f: &mut dyn FnMut()| scope.run(f))
         });
+        // The document crate keeps what the hooks for clicks and bounds give it, so they evaluate
+        // effects in full also while the geometry of a plug-in's output is limited.
         // Clicks find an image's own fills and strokes where their effects draw them.
-        vectorcraft_doc::hit::set_image_paint(vectorcraft_render::effects::image_paint);
+        vectorcraft_doc::hit::set_image_paint(|doc, n| whole_geometry_work(|| vectorcraft_render::effects::image_paint(doc, n)));
         // Clicks and marquees find the letters that stand out of a type area or off a type path.
         vectorcraft_doc::hit::set_letter_boxes(vectorcraft_render::effects::preview::letter_boxes);
         // An image that a renderer found it can't decode covers nothing.
@@ -56,10 +58,10 @@ impl Session {
         vectorcraft_doc::hit::set_instance_row_art(vectorcraft_render::effects::add_instance_row_effects_to_parts);
         vectorcraft_doc::hit::set_instance_reshapes(vectorcraft_render::effects::has_item_geometry);
         // Clicks inside a clip group fall in the region its clipping path's effects give it.
-        vectorcraft_doc::hit::set_clip_region(vectorcraft_render::effects::reshaped_clip_outline);
+        vectorcraft_doc::hit::set_clip_region(|clip| whole_geometry_work(|| vectorcraft_render::effects::reshaped_clip_outline(clip)));
         // Clicks and marquees find paths, compound paths, groups and layers where their geometry
         // effects draw them.
-        vectorcraft_doc::hit::set_drawn_art(vectorcraft_render::effects::preview::drawn_art);
+        vectorcraft_doc::hit::set_drawn_art(|symbols, n| whole_geometry_work(|| vectorcraft_render::effects::preview::drawn_art(symbols, n)));
         vectorcraft_doc::hit::set_trimmed_stroke_hit(
             stroke::trimmed_stroke_hit,
             stroke::trimmed_stroke_hit_segment,
@@ -68,11 +70,17 @@ impl Session {
         );
         // Clicks find a blend's steps and an envelope's distorted art where the canvas draws them,
         // evaluated again when the fonts, hyphenation exceptions, plug-ins or stroke trimming change.
-        vectorcraft_doc::hit::set_live_art(vectorcraft_render::effects::expand_live, || {
-            let mut h = std::hash::DefaultHasher::new();
-            std::hash::Hash::hash(&(vectorcraft_text::layout_inputs(), vectorcraft_render::effects::plugin_revision(), stroke::trim_key()), &mut h);
-            std::hash::Hasher::finish(&h)
-        });
+        vectorcraft_doc::hit::set_live_art(
+            |doc, n| whole_geometry_work(|| vectorcraft_render::effects::expand_live(doc, n)),
+            || {
+                let mut h = std::hash::DefaultHasher::new();
+                std::hash::Hash::hash(
+                    &(vectorcraft_text::layout_inputs(), vectorcraft_render::effects::plugin_revision(), stroke::trim_key()),
+                    &mut h,
+                );
+                std::hash::Hasher::finish(&h)
+            },
+        );
         // Envelopes map type from the bounds of its glyph outlines, underlines and strikethroughs.
         vectorcraft_text::register_envelope_ink();
         // Exports bake Vector Halftone into the dots the renderer samples.

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use craft_geom::{Affine, shapes};
 use serde_json::json;
 use vectorcraft_doc::color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
@@ -247,6 +249,96 @@ fn a_resolved_shaper_group_builds_from_what_it_draws() {
 /// A clipping group: `art` inside a rectangular clipping path covering `clip`.
 fn clip_group(id: u64, clip: Rect, art: Node) -> Node {
     Node::new(NodeId(id), NodeKind::Group { children: vec![Arc::new(clipping_path(id + 1, clip)), Arc::new(art)], clip: true })
+}
+
+/// Twenty bars side by side in one path, each across the whole of a square of 80 pt: upright ones or
+/// lying ones. A path of each together has 20 × 20 crossings of bars, each of four pairs of sides.
+fn bars(id: u64, upright: bool) -> Node {
+    let bar = |i: i32| {
+        let (from, to) = (f64::from(i) * 4.0 + 1.0, f64::from(i) * 4.0 + 3.0);
+        let r = if upright { Rect::new(from, 0.0, to, 80.0) } else { Rect::new(0.0, from, 80.0, to) };
+        shapes::rectangle(r).subpaths
+    };
+    let path = PathData::new((0..20).flat_map(bar).collect());
+    Node::path(NodeId(id), path, Appearance::basic(Paint::solid(Color::rgb(0.2, 0.5, 0.8)), Paint::None, 0.0))
+}
+
+/// The steps that the pairs of sides in the crossings of upright and lying [`bars`] count as.
+const CROSSINGS: u64 = 20 * 20 * 4 * 64;
+
+/// What `build` gives, and the steps of 3D geometry it counts.
+fn counted<T>(build: impl FnOnce() -> T) -> (T, u64) {
+    let before = vectorcraft_three_d::geometry_work();
+    let built = build();
+    (built, vectorcraft_three_d::geometry_work() - before)
+}
+
+/// Cutting a clipping group's art to its clipping path counts the sides that may cross, before the
+/// cut: art and a clipping path of many segments take more steps than plain ones, and art whose cut
+/// takes more than are left is refused.
+#[test]
+fn a_clipping_group_counts_the_cuts_of_its_art_before_they_are_made() {
+    let d = document();
+    let group = |clip: Node| Node::new(NodeId(10), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(bars(12, false))], clip: true });
+    let grid = group(bars(11, true));
+    let (cut, steps) = counted(|| resolve(Some(&d), &grid, "Extrude").map(Cow::into_owned));
+    assert!(cut.is_ok());
+    assert!(steps >= CROSSINGS, "{steps}");
+    let few = counted(|| resolve(Some(&d), &group(clipping_path(11, Rect::new(-1.0, -1.0, 81.0, 81.0))), "Extrude").is_ok());
+    assert!(few.0 && few.1 < steps / 4, "a plain clipping path: {} of {steps}", few.1);
+    let limited = vectorcraft_three_d::within_geometry_work(CROSSINGS - 1, || resolve(Some(&d), &grid, "Extrude").map(Cow::into_owned));
+    assert!(limited.is_err_and(|e| e.contains("too many objects")));
+}
+
+/// A clipping path of several shapes counts their union before it is made, and an image cut to a
+/// clipping path counts the cut.
+#[test]
+fn a_clipping_path_counts_the_union_of_its_shapes_and_the_cut_of_an_image() {
+    let mask = Node::group(NodeId(11), vec![Arc::new(bars(13, true)), Arc::new(bars(14, false))]);
+    let (outline, steps) = counted(|| crate::clip_outline(&mask));
+    assert!(outline.is_some());
+    assert!(steps >= CROSSINGS, "{steps}");
+    // Past the limit the shapes are not united: every bar keeps its own outline.
+    let (kept, _) = vectorcraft_three_d::within_geometry_work(1, || crate::clip_outline(&mask)).unwrap();
+    assert_eq!(PathData::from_bezpath(&kept).subpaths.len(), 40);
+
+    // An image outside a clipping path's shape, within its bounds, is cut to find that.
+    let corner = PathData::single(craft_geom::SubPath::polyline(&[Point::new(-60.0, -60.0), Point::new(60.0, -60.0), Point::new(-60.0, 60.0)], true));
+    let mut clip = clipping_path(16, Rect::ZERO);
+    if let NodeKind::Path { path, .. } = &mut clip.kind {
+        *path = corner;
+    }
+    let mut photo = image(17);
+    if let NodeKind::Image(i) = &mut photo.kind {
+        i.xf = Affine::translate((45.0, 45.0));
+    }
+    let art = |children: Vec<Node>| Node::new(NodeId(10), NodeKind::Group { children: children.into_iter().map(Arc::new).collect(), clip: true });
+    let shape = rect(12, -50.0, -50.0, -40.0, -40.0, 0.0);
+    let with_image = art(vec![clip.clone(), photo, shape.clone()]);
+    let without = art(vec![clip, shape]);
+    let d = document();
+    let ((image_left_out, more), (plain, fewer)) =
+        (counted(|| resolve(Some(&d), &with_image, "Extrude").is_ok()), counted(|| resolve(Some(&d), &without, "Extrude").is_ok()));
+    assert!(image_left_out && plain);
+    // The image counts as an object listed and one cut, 32 steps each; its frame and the clipping
+    // path have seven segments of 8 steps, and each has its own corners as pairs of 64.
+    assert!(more >= fewer + 2 * 32 + 7 * 8 + 7 * 64, "{more} {fewer}");
+}
+
+/// The copies of a repeat, and the art of a symbol instance, count their anchors.
+#[test]
+fn copies_of_art_count_their_anchors() {
+    let mut d = document();
+    d.symbols.push(Symbol { dynamic: false, name: "Bars".into(), art: Arc::new(bars(0, true)) });
+    let (placed, steps) = counted(|| resolve(Some(&d), &instance(30, "Bars", Affine::IDENTITY), "Extrude").is_ok());
+    assert!(placed && steps >= 80 * 16, "{steps}");
+    let n = repeat(RepeatSpec::grid(vec![Arc::new(bars(21, true))], 10.0, 10.0));
+    let (resolved, steps) = counted(|| resolve(Some(&d), &n, "Extrude").map(Cow::into_owned));
+    let mut copies = 0u64;
+    resolved.unwrap().walk(&mut |c| copies += u64::from(c.path_data().is_some()));
+    assert!(copies >= 2, "{copies}");
+    // Eighty anchors each, of 16 steps.
+    assert!(steps >= copies * 80 * 16, "{steps} for {copies} copies");
 }
 
 fn blend(id: u64, steps: u32) -> Node {

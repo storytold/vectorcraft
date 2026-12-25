@@ -2230,6 +2230,26 @@ fn a_filters_3d_effects_build_a_limited_amount_of_geometry() {
     assert_eq!(node(&s, ids[0]).appearance.effects[0].params["twist"].as_f64(), Some(180.0));
 }
 
+/// The region of a clipping path measured while the geometry of an output is limited is whole: it is
+/// kept for later clicks and measurements. Its steps count.
+#[test]
+fn a_clipping_region_kept_for_clicks_is_whole_inside_a_geometry_limit() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_render::effects;
+    // A session registers how the document measures such a region.
+    let _s = Session::new();
+    let member = |id: u64, x: f64| {
+        std::sync::Arc::new(vectorcraft_doc::Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Default::default()))
+    };
+    let mut mask = vectorcraft_doc::Node::group(NodeId(1), vec![member(2, 0.0), member(3, 4.0)]);
+    mask.extras_mut().clip_intersect = true;
+    let before = effects::geometry_work();
+    let limited = effects::within_geometry_work(0, || mask.clip_box(None)).expect("the members overlap");
+    assert!(effects::geometry_work() > before);
+    assert!((limited.x0 - 4.0).abs() < 0.01 && (limited.x1 - 10.0).abs() < 0.01, "{limited:?}");
+    assert_eq!(mask.clip_box(None), Some(limited), "the same region after the limit");
+}
+
 /// The limit on the geometry of one output counts only the 3D effects the output adds: those the
 /// objects already had are not built again, and other effects build none.
 #[test]

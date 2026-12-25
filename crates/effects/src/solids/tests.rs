@@ -3189,6 +3189,27 @@ fn a_stroke_counts_its_outline_before_it_is_built() {
     assert!(steps(&stroke(1.0, long)) >= 40 * 1_000, "the pattern is followed on every subpath");
     let (area, _) = vectorcraft_three_d::within_geometry_work(narrow - 1, || region(&path, FillRule::NonZero, &stroke(1.0, vec![])));
     assert!(area.is_empty());
+    // So does one outlined where an envelope or an effect needs its area.
+    let s = StrokeLayer::new(Paint::solid(RED), 1.0);
+    let live = || crate::geometry::live_outline_region(&path, FillRule::NonZero, &s);
+    let before = vectorcraft_three_d::geometry_work();
+    assert!(!live().is_empty());
+    assert_eq!(vectorcraft_three_d::geometry_work() - before, narrow);
+    assert!(vectorcraft_three_d::within_geometry_work(narrow - 1, live).is_empty());
+}
+
+/// Cutting the curved outline of a face in two counts its steps before the cut, and gives no piece
+/// when they are more than are left.
+#[test]
+fn a_face_cut_in_two_counts_the_cut() {
+    let c = [Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(10.0, 10.0), Point::new(0.0, 10.0)];
+    let outline = PathData::single(craft_geom::SubPath::polyline(&c, true));
+    let half = || clip_to_side(&outline, &c, &[-1.0, 1.0, 1.0, -1.0], 1.0);
+    let before = vectorcraft_three_d::geometry_work();
+    assert!(half().is_some());
+    // Eight segments of 8 steps, and at least the four corners of each outline as pairs of 64.
+    assert!(vectorcraft_three_d::geometry_work() - before >= 8 * 8 + 8 * 64);
+    assert!(vectorcraft_three_d::within_geometry_work(8 * 64, half).is_none());
 }
 
 /// The isometric presets tilt by atan(1/√2) exactly, so each object axis draws at √(2/3) of its length in all

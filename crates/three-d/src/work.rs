@@ -1,9 +1,10 @@
 //! How much work building 3D geometry takes. Most stages of a surface count their steps before they
 //! run, from sizes known by then (the outline's points, its edges, the bands and slices of a solid,
-//! the steps of a sweep). A stage whose steps show only as it runs, such as a search or the copies
-//! an effect makes, counts them when it ends and has a limit of its own. With these counts a caller
-//! that builds many surfaces can bound them together ([`within_geometry_work`]) as well as each by
-//! its own limits. A step is one edge of an outline looked at.
+//! the steps of a sweep), or the segments of the outlines that a boolean unites or cuts. A stage
+//! whose steps show only as it runs, such as a search or the copies an effect makes, counts them when
+//! it ends and has a limit of its own. With these counts a caller that builds many surfaces can bound
+//! them together ([`within_geometry_work`]) as well as each by its own limits. A step is one edge of
+//! an outline looked at.
 
 use std::cell::Cell;
 
@@ -40,16 +41,27 @@ pub fn geometry_work() -> u64 {
 /// stage that would pass them, or after it where the stage is counted when it ends.
 /// [`geometry_work`] then counts more than `steps` for it, which tells the caller that it did not fit.
 pub fn within_geometry_work<T>(steps: u64, build: impl FnOnce() -> T) -> T {
-    struct Restore(u64);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            MOST.set(self.0);
-        }
-    }
-    let outer = MOST.get();
-    let _restore = Restore(outer);
-    MOST.set(WORK.get().saturating_add(steps).min(outer));
+    let _restore = Restore(MOST.get());
+    MOST.set(WORK.get().saturating_add(steps).min(MOST.get()));
     build()
+}
+
+/// `build` without the limit of the enclosing [`within_geometry_work`], for a build whose result is
+/// kept for later uses and so has to be complete. Its steps count, so the next count after it is
+/// refused when they do not fit.
+pub fn whole_geometry_work<T>(build: impl FnOnce() -> T) -> T {
+    let _restore = Restore(MOST.get());
+    MOST.set(u64::MAX);
+    build()
+}
+
+/// Sets [`MOST`] back to what it was when dropped.
+struct Restore(u64);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        MOST.set(self.0);
+    }
 }
 
 /// Counts `steps`, before they are taken where their number is known by then. `false` when they do
@@ -86,9 +98,31 @@ pub fn spend_overlap_work(boxes: &[Rect], times: usize) -> bool {
     spend_geometry_work(boxes.len().saturating_mul(POINT).saturating_add(pairs.saturating_mul(PAIR)))
 }
 
-/// Counts the work of uniting the outlines of `path` before it is done ([`spend_overlap_work`]).
+/// Counts the work of one boolean on `areas` together before it is done: each segment of them, and
+/// each pair whose bounds overlap ([`spend_overlap_work`]). An open subpath counts with the segment
+/// that closes it, as a boolean closes it. `false` as [`spend_geometry_work`] gives it.
+pub fn spend_boolean_work<'a>(areas: impl IntoIterator<Item = &'a PathData>) -> bool {
+    let mut boxes = vec![];
+    for area in areas {
+        boxes.extend(segment_boxes(area));
+        let open = area.subpaths.iter().filter(|sp| !sp.closed && sp.anchors.len() >= 2);
+        boxes.extend(open.filter_map(|sp| {
+            let (last, first) = (sp.anchors.last()?, sp.anchors.first()?);
+            Some(Rect::from_points(last.p, first.p).union_pt(last.h_out).union_pt(first.h_in))
+        }));
+    }
+    spend_overlap_work(&boxes, 1)
+}
+
+/// Counts the work of uniting `areas` before it is done: a boolean on each alone, then one on all of
+/// them ([`spend_boolean_work`]). `false` as [`spend_geometry_work`] gives it.
+pub fn spend_union_work(areas: &[&PathData]) -> bool {
+    areas.iter().all(|area| spend_boolean_work([*area])) && (areas.len() < 2 || spend_boolean_work(areas.iter().copied()))
+}
+
+/// [`spend_boolean_work`] on the outlines of `path` as the result a build returns.
 pub(crate) fn charge_union(path: &PathData) -> Result<(), String> {
-    if spend_overlap_work(&segment_boxes(path), 1) { Ok(()) } else { charge(0) }
+    if spend_boolean_work([path]) { Ok(()) } else { charge(0) }
 }
 
 /// Counts that are added to at a place and summed up to one, each in the logarithm of their number
@@ -244,6 +278,38 @@ mod tests {
         // More pairs than a union takes count as the most it takes.
         let piled = PathData::new((0..1_000).map(|_| square(0.0, 0.0, 10.0)).collect());
         assert_eq!(steps(|| charge_union(&piled).unwrap()), (4_000 * POINT + MAX_UNION_PAIRS * PAIR) as u64);
+    }
+
+    /// A boolean counts its areas together, open ones as closed; a union counts each area alone first.
+    #[test]
+    fn a_boolean_counts_its_areas_together_and_a_union_each_alone_too() {
+        let (a, b) = (PathData::new(vec![square(0.0, 0.0, 10.0)]), PathData::new(vec![square(5.0, 5.0, 10.0)]));
+        let one = steps(|| assert!(spend_boolean_work([&a])));
+        // Its four corners.
+        assert_eq!(one, (4 * (POINT + PAIR)) as u64);
+        // Two squares that overlap cross at two places.
+        let both = steps(|| assert!(spend_boolean_work([&a, &b])));
+        assert_eq!(both, 2 * one + (2 * PAIR) as u64);
+        assert_eq!(steps(|| assert!(spend_union_work(&[&a, &b]))), 2 * one + both);
+        assert_eq!(steps(|| assert!(spend_union_work(&[&a]))), one);
+        let mut open = a.clone();
+        open.subpaths[0].closed = false;
+        assert_eq!(steps(|| assert!(spend_boolean_work([&open]))), one);
+        assert!(!within_geometry_work(both - 1, || spend_boolean_work([&a, &b])));
+    }
+
+    /// A build whose result is kept runs to its end inside a limit, also a limit passed before it,
+    /// and what follows it is refused.
+    #[test]
+    fn a_kept_build_is_whole_and_counts_against_the_limit() {
+        let taken = steps(|| {
+            within_geometry_work(10, || {
+                assert!(whole_geometry_work(|| spend_geometry_work(100)));
+                assert!(!spend_geometry_work(0), "the limit is back, and passed");
+                assert!(whole_geometry_work(|| spend_geometry_work(1)));
+            });
+        });
+        assert_eq!(taken, 101);
     }
 
     /// The sweep counts the pairs that comparing every two boxes counts, those that touch and those

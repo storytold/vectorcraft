@@ -317,6 +317,7 @@ fn make(doc: &Document, n: &Node, ht: &Halftone, draft: bool) -> Option<Node> {
     let (object, mut group) = split(n);
     let bounds = crate::drawn_bounds(doc, &object)?;
     let (region, scale) = ht.plan(bounds)?;
+    ht.count_work(region, scale);
     let read = read(doc, vec![object], ht, region, scale, draft)?;
     if read.uncut {
         add_uncut_strokes(1);

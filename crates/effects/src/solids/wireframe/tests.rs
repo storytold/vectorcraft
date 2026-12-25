@@ -805,6 +805,15 @@ fn lost_edges_are_found_at_any_size() {
     assert!(keeps_edges(&touching), "a sliver too thin for the area is not an edge");
 }
 
+/// The check for lost edges counts its boolean first, and takes a path as it is when no steps are
+/// left for it.
+#[test]
+fn the_check_for_lost_edges_stops_at_the_steps_left() {
+    let twice = PathData::new([square(100.0, 100.0, 10.0), square(100.0, 100.0, 10.0)].into_iter().flat_map(|p| p.subpaths).collect());
+    assert!(!keeps_edges(&twice));
+    assert!(vectorcraft_three_d::within_geometry_work(1, || keeps_edges(&twice)));
+}
+
 /// A subpath of one anchor draws nothing, so it does not stand in the way of the solid.
 #[test]
 fn a_stray_anchor_does_not_keep_the_stroke_s_band() {

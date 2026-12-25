@@ -547,6 +547,23 @@ fn live_halftone_rerenders_after_a_brush_colorization_edit() {
     assert!(after == pixels(&mut Renderer::new(), &d), "the reused renderer draws the updated halftone");
 }
 
+/// Inside a limit on 3D geometry the dots are made whole and counted, since they are kept for later
+/// drawing, and once the limit is passed no more are made.
+#[test]
+fn dots_made_inside_a_geometry_limit_are_whole_and_counted() {
+    use vectorcraft_effects::addons::halftone::{halftone_art, set_art};
+    use vectorcraft_effects::{geometry_work, within_geometry_work};
+    set_art(art);
+    let (d, n) = doc(33.0, 60.0, json!({"frequency": 6}));
+    let before = geometry_work();
+    let (first, second) = within_geometry_work(1, || (halftone_art(&d, &n), halftone_art(&d, &n)));
+    // The square is five cells wide and high, of 256 steps each.
+    assert!(geometry_work() - before >= 25 * 256);
+    assert!(first.is_some() && second.is_none());
+    let (d, n) = doc(33.0, 60.0, json!({"frequency": 6, "angle": 45}));
+    assert_eq!(art(&d, &n), first, "the same dots as without a limit");
+}
+
 #[test]
 fn thin_scattered_art_can_be_sampled_within_render_limits() {
     use vectorcraft_effects::addons::halftone::Halftone;

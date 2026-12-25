@@ -11,9 +11,10 @@ use std::sync::Arc;
 use craft_geom::{FillRule, PathData, Rect, SubPath};
 use craft_pathops as po;
 use vectorcraft_doc::{Appearance, AppearanceItem, BlendSpacing, Document, FillLayer, Node, NodeKind, RepeatKind};
-use vectorcraft_three_d::spend_face_work;
+use vectorcraft_three_d::{spend_boolean_work, spend_face_work, spend_geometry_work};
 
 use super::{MAX_MEMBERS, Scope, geometry, is_container, members, mesh_paint, profile, region, reshape_members, solid_paints};
+use crate::geometry::ANCHOR_WORK;
 use crate::{GeomContext, is_geometry, is_pathfinder};
 
 /// The deepest nesting of objects that [`resolves`] takes resolved for one 3D effect.
@@ -229,6 +230,18 @@ impl Resolver<'_> {
         Ok(())
     }
 
+    /// Count `anchors` anchors just made among the steps left for all 3D geometry, or an error when
+    /// they do not fit.
+    fn spend_anchors(&self, anchors: usize) -> Result<(), String> {
+        if spend_geometry_work(anchors.saturating_mul(ANCHOR_WORK)) { Ok(()) } else { Err(self.too_much_work()) }
+    }
+
+    /// Count cutting `area` to `clip` among the steps left for all 3D geometry before it is done
+    /// ([`spend_boolean_work`]), or an error when it does not fit.
+    fn spend_cut(&self, area: &PathData, clip: &PathData) -> Result<(), String> {
+        if spend_boolean_work([area, clip]) { Ok(()) } else { Err(self.too_much_work()) }
+    }
+
     fn too_much_work(&self) -> String {
         format!(
             "{} can't build solids from this art: its symbol instances, blends, envelopes, repeats and clipping groups hold too many objects",
@@ -275,6 +288,7 @@ impl Resolver<'_> {
                 return Err(self.too_much_work());
             }
             self.spend(1)?;
+            self.spend_cut(&left, &clip.0)?;
             left =
                 po::try_boolean(&left, FillRule::NonZero, &clip.0, clip.1, po::BoolOp::Intersect, CUT_PRECISION).map_err(|_| self.too_complex())?;
             if left.subpaths.iter().all(|s| s.area().abs() <= SHOWN_AREA) {
@@ -303,6 +317,7 @@ impl Resolver<'_> {
                 if self.work.saturating_add(sym.art.count_with_masks()) > MAX_WORK {
                     return Err(self.too_much_work());
                 }
+                self.spend_anchors(anchors_of(std::slice::from_ref(&sym.art)))?;
                 let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
                 let most = doc.symbol_slice_map(symbol, *xf).map_or(art.count_with_masks() as u64, |m| m.most_placed(&art, doc));
                 if (self.work as u64).saturating_add(most) > MAX_WORK as u64 {
@@ -319,6 +334,7 @@ impl Resolver<'_> {
                 }
                 self.spend(made)?;
                 let steps: Vec<Arc<Node>> = crate::expand_live(self.doc, n).into_iter().map(Arc::new).collect();
+                self.spend_anchors(anchors_of(&steps))?;
                 Ok(self.list(&steps, depth + 1)?.0)
             }
             NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
@@ -338,6 +354,7 @@ impl Resolver<'_> {
                 spend_face_work((MAX_WORK - left).saturating_sub(self.work));
                 self.work = MAX_WORK - left;
                 let art: Vec<Arc<Node>> = art.ok_or_else(|| self.too_much_work())?.into_iter().map(Arc::new).collect();
+                self.spend_anchors(anchors_of(&art))?;
                 Ok(self.list(&art, depth + 1)?.0)
             }
             _ if n.clips() => {
@@ -346,6 +363,8 @@ impl Resolver<'_> {
                     return Err(self.too_deep());
                 }
                 let clip = Arc::new(clip_area(first));
+                // The unions the area takes count before they are made; one that does not fit fails here.
+                self.spend_anchors(clip.0.anchor_count())?;
                 // An image wholly outside what the clips around it show together draws nothing and
                 // is left out.
                 let here = clip.0.bounds().unwrap_or(Rect::ZERO);
@@ -499,6 +518,7 @@ impl Resolver<'_> {
             mesh_paint::before_cut(&mut items, b);
         }
         let cut = |area: &PathData, rule: FillRule| -> Result<Option<PathData>, String> {
+            self.spend_cut(area, &clip.0)?;
             let inside =
                 po::try_boolean(area, rule, &clip.0, clip.1, po::BoolOp::Intersect, po::DEFAULT_PRECISION).map_err(|_| self.too_complex())?;
             Ok(inside.bounds().is_some().then_some(inside))
@@ -533,6 +553,15 @@ impl Resolver<'_> {
         }
         Ok((!pieces.is_empty()).then(|| wrap(n, pieces)))
     }
+}
+
+/// The anchors of every path in `art`.
+fn anchors_of(art: &[Arc<Node>]) -> usize {
+    let mut anchors = 0usize;
+    for n in art {
+        n.walk(&mut |c| anchors = anchors.saturating_add(c.path_data().map_or(0, PathData::anchor_count)));
+    }
+    anchors
 }
 
 /// The area clipping path `first` keeps, as the renderer clips by it ([`crate::clip_outline`]): a

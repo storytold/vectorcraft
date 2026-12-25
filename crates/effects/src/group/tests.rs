@@ -16,6 +16,28 @@ fn sq(id: u64, x: f64, color: Color) -> Arc<Node> {
     Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::basic(Paint::solid(color), Paint::None, 0.0)))
 }
 
+/// A compound shape and a Pathfinder effect count the booleans on their members as steps of 3D
+/// geometry before they are made. When they are more than a check of a 3D effect has left, the shape
+/// has no area and the members stay as they are.
+#[test]
+fn pathfinder_operations_count_their_booleans() {
+    let steps = |build: &dyn Fn()| {
+        let before = vectorcraft_three_d::geometry_work();
+        build();
+        vectorcraft_three_d::geometry_work() - before
+    };
+    // Two squares side by side that overlap: ten pairs of sides or more, of 64 steps each.
+    let least = 10 * 64;
+    let mut shape = group_with("pathfinder.add");
+    let united = |g: &Node| pathfinder_children(None, g, None).unwrap().len();
+    assert!(steps(&|| assert_eq!(united(&shape), 1)) >= least);
+    assert_eq!(vectorcraft_three_d::within_geometry_work(least - 1, || united(&shape)), 2);
+    shape.appearance.effects.clear();
+    shape.extras_mut().compound_shape = true;
+    assert!(steps(&|| assert!(compound_shape_area(None, &shape, None).is_some())) >= least);
+    assert!(vectorcraft_three_d::within_geometry_work(least - 1, || compound_shape_area(None, &shape, None)).is_none());
+}
+
 fn group_with(effect: &str) -> Node {
     let mut g = Node::group(NodeId(10), vec![sq(1, 0.0, Color::rgb(1.0, 0.0, 0.0)), sq(2, 5.0, Color::rgb(0.0, 0.0, 1.0))]);
     g.appearance.effects.push(Effect { id: effect.into(), params: serde_json::json!({}), visible: true });

@@ -488,17 +488,30 @@ impl Steps {
 
 /// The steps of 3D geometry ([`spend_geometry_work`]) one anchor a geometry effect reads or makes
 /// counts as.
-const ANCHOR_WORK: usize = 16;
+pub(crate) const ANCHOR_WORK: usize = 16;
+
+/// The steps one anchor counts as in one pass of Simplify: about 32 points of the outlines there are
+/// each measured to a curve.
+const SIMPLIFY_WORK: usize = 256;
 
 /// The steps one run of a live-effect plug-in counts as, however much it does: a run has limits of
 /// its own.
 const PLUGIN_WORK: usize = 1_000_000;
 
-/// The steps geometry effect `id` counts as on `path` before it is applied: its anchors read, and a
-/// plug-in's run. Those that do more count it themselves as they are applied.
+/// The steps geometry effect `id` counts as on `path` before it is applied: its anchors read, a
+/// plug-in's run, and the passes of Simplify, each of which takes away about half the anchors that
+/// can go. Those that do more count it themselves as they are applied.
 fn effect_work(id: &str, path: &PathData) -> usize {
-    let run = if vectorcraft_plugins::effect::plugin_id(id).is_some() { PLUGIN_WORK } else { 0 };
-    path.anchor_count().saturating_mul(ANCHOR_WORK).saturating_add(run)
+    let anchors = path.anchor_count();
+    let run = if vectorcraft_plugins::effect::plugin_id(id).is_some() {
+        PLUGIN_WORK
+    } else if id == crate::addons::path::SIMPLIFY && anchors <= crate::addons::path::MAX_SIMPLIFY_ANCHORS {
+        let passes = (usize::BITS - anchors.leading_zeros()) as usize;
+        anchors.saturating_mul(SIMPLIFY_WORK).saturating_mul(passes)
+    } else {
+        0
+    };
+    anchors.saturating_mul(ANCHOR_WORK).saturating_add(run)
 }
 
 /// The steps of 3D geometry one anchor or dash counts as when a stroke is outlined or a path offset.
@@ -760,8 +773,12 @@ pub fn live_outlines_failed() -> bool {
 
 /// The filled outline of stroke `st` along `path`. When the caller requires complete outlines
 /// ([`try_live_outlines`]), a stroke too complex to outline completely gives an empty path and
-/// is reported as a failure of the enclosing evaluation.
+/// is reported as a failure of the enclosing evaluation. A stroke whose outline takes more steps than
+/// are left for 3D geometry ([`spend_stroke_work`]) gives an empty path too.
 pub(crate) fn live_outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> PathData {
+    if !spend_stroke_work(path, st) {
+        return PathData::default();
+    }
     if !requires_complete_outlines() {
         return stroke::outline_region(path, rule, st);
     }
@@ -781,6 +798,9 @@ pub(crate) fn live_outline_region(path: &PathData, rule: FillRule, st: &StrokeLa
 pub(crate) fn live_outline_region_enlarged(path: &PathData, rule: FillRule, st: &StrokeLayer, scale: f64) -> PathData {
     let enlarged = stroke::EnlargedStroke::new(&path.to_bezpath(), st, scale);
     let shown = PathData::from_bezpath(&enlarged.path);
+    if !spend_stroke_work(&shown, &enlarged.stroke) {
+        return PathData::default();
+    }
     let region = enlarged.outlined(|| stroke::try_outline_region(&shown, rule, &enlarged.stroke)).unwrap_or_else(|_| {
         let own = live_outline_region(path, rule, st).transformed(Affine::scale(scale));
         if own.is_empty() { enlarged.outlined(|| live_outline_region(&shown, rule, &enlarged.stroke)) } else { own }
@@ -892,7 +912,7 @@ fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomCont
                 Some(w) => std::borrow::Cow::Owned(StrokeLayer { width: w, ..base.clone() }),
                 None => std::borrow::Cow::Borrowed(base),
             };
-            if st.width.is_nan() || st.width <= 0.0 || !spend_stroke_work(path, &st) {
+            if st.width.is_nan() || st.width <= 0.0 {
                 return path.clone();
             }
             live_outline_region(path, ctx.rule, &st)

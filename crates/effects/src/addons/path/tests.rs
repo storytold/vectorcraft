@@ -270,6 +270,21 @@ fn junk_params_and_paths_are_harmless() {
     }
 }
 
+/// Simplify counts its passes over the anchors as steps of 3D geometry before it runs, and leaves
+/// the path when they are more than a check of a 3D effect has left.
+#[test]
+fn simplify_counts_its_passes_before_it_runs() {
+    let pts: Vec<(f64, f64)> = (0..64).map(|i| (f64::from(i), (f64::from(i) / 63.0 * std::f64::consts::PI).sin() * 3.0)).collect();
+    let path = line(&pts, false);
+    let simplify = || run(SIMPLIFY, json!({"tolerance": 200}), &path);
+    let before = vectorcraft_three_d::geometry_work();
+    assert!(simplify().anchor_count() < 64);
+    // Seven passes over 64 anchors, of 256 steps each.
+    let passes = 7 * 64 * 256;
+    assert!(vectorcraft_three_d::geometry_work() - before >= passes);
+    assert_eq!(vectorcraft_three_d::within_geometry_work(passes, simplify), path);
+}
+
 /// The dash generator's limit holds: a pattern too fine for the path leaves it solid.
 #[test]
 fn too_many_dashes_leave_the_path() {

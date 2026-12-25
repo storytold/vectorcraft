@@ -50,7 +50,7 @@ const MAX_TOLERANCE: f64 = 200.0;
 // shortcut: simplifying measures every anchor on every draw, so a larger path draws as it is; lift
 // this if the kernel gets an incremental pass.
 /// Most anchors [`SIMPLIFY`] takes in one path.
-const MAX_SIMPLIFY_ANCHORS: usize = 50_000;
+pub(crate) const MAX_SIMPLIFY_ANCHORS: usize = 50_000;
 /// A path with a coordinate past this, or one that isn't finite, is left as it is: lengths measured
 /// on it would overflow.
 const MAX_COORDINATE: f64 = 1e12;

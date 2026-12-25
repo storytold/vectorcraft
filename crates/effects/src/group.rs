@@ -28,6 +28,7 @@ use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::open_fills;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, ShapeMode, StrokeLayer};
+use vectorcraft_three_d::spend_union_work;
 
 use crate::reshape::SymbolNodes;
 
@@ -745,8 +746,9 @@ fn shape_op(mode: ShapeMode) -> po::BoolOp {
 /// The area compound shape `n` draws: each visible member's shape (a group's leaves together, type
 /// as its outlines through `hook`, open paths closed) combined with the area of the members below
 /// it by the member's shape mode; the backmost member starts the area. `None` when `n` is not a
-/// compound shape, or its members are past a live Pathfinder's budget ([`PATHFINDER_MAX_SEGMENTS`],
-/// [`PATHFINDER_MAX_OVERLAPS`], [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES)).
+/// compound shape, its members are past a live Pathfinder's budget ([`PATHFINDER_MAX_SEGMENTS`],
+/// [`PATHFINDER_MAX_OVERLAPS`], [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES)), or combining
+/// them takes more steps than a check of a 3D effect has left ([`spend_union_work`]).
 pub fn compound_shape_area(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Option<PathData> {
     compound_shape_area_in(doc, n, hook, &SymbolNodes::default())
 }
@@ -766,7 +768,7 @@ fn compound_shape_area_in(doc: Option<&Document>, n: &Node, hook: Option<Outline
             members.push((shape_op(c.extras().shape_mode), all.len() - before));
         }
     }
-    if nodes.spent() || !within_budget(&all) {
+    if nodes.spent() || !within_budget(&all) || !spend_leaves(&all) {
         return None;
     }
     if all.is_empty() {
@@ -1022,6 +1024,14 @@ pub fn within_budget<'a>(leaves: impl IntoIterator<Item = &'a Node>) -> bool {
     true
 }
 
+/// Counts the steps of the booleans a Pathfinder operation makes of `leaves` before they are made
+/// ([`spend_union_work`]). `false` when they do not fit the steps left for 3D geometry, which only the
+/// check of a 3D effect limits.
+fn spend_leaves<'a>(leaves: impl IntoIterator<Item = &'a Node>) -> bool {
+    let shapes: Vec<PathData> = leaves.into_iter().filter_map(geometry).map(|(path, _)| path).collect();
+    spend_union_work(&shapes.iter().collect::<Vec<_>>())
+}
+
 /// Evaluate the visible Pathfinder effects of `group` in order: the resulting child objects.
 /// `None` when the group has no Pathfinder effect. Past the budget ([`PATHFINDER_MAX_SEGMENTS`],
 /// [`PATHFINDER_MAX_OVERLAPS`], [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) for
@@ -1111,7 +1121,7 @@ fn pathfinder_pieces(
                 leaves(doc, c, hook, nodes, &mut lv);
             }
             let lv = shaped_leaves(doc, lv, &mut 0);
-            if nodes.spent() || !within_budget(&lv) {
+            if nodes.spent() || !within_budget(&lv) || !spend_leaves(&lv) {
                 return past_budget(lv, members);
             }
             let (ids, srcs): (Vec<NodeId>, Vec<crate::trap::TrapSource>) = lv
@@ -1144,7 +1154,7 @@ fn pathfinder_pieces(
                 shaped_leaves(doc, lv, &mut segments)
             })
             .collect();
-        if nodes.spent() || !within_budget(all.iter().flatten()) {
+        if nodes.spent() || !within_budget(all.iter().flatten()) || !spend_leaves(all.iter().flatten()) {
             return past_budget(all.into_iter().flatten().collect(), members);
         }
         if several && members.is_none() {
