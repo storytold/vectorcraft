@@ -1872,6 +1872,18 @@ fn setting_the_export_preset_field_applies_the_preset() {
     assert_eq!((field(&app, "exportPreset"), field(&app, "subfolderBy")), (json!("Logo Package"), json!("scale")));
 }
 
+/// A refused batch keeps the choice of folder per item, which the older field for it would replace.
+#[test]
+fn a_refused_batch_keeps_a_folder_per_item() {
+    let (mut app, _) = app(1, false);
+    open(&mut app);
+    set(&mut app, "folders", json!("item"));
+    let prefix = field(&app, "prefix");
+    let batch = [("prefix", json!("x")), ("exportPreset", json!("Never saved"))];
+    super::batch::refused_in::<super::export_for_screens::ExportForScreensDialog>(&app, &batch);
+    assert_eq!((field(&app, "folders"), field(&app, "prefix")), (json!("item"), prefix));
+}
+
 /// The Asset Export panel menu's Import Preset… and Export Preset… show their file dialogs off the UI
 /// thread (as sheets on macOS) and read or write the file when the dialog answers.
 #[cfg(not(target_arch = "wasm32"))]
