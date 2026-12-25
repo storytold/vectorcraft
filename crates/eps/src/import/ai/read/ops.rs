@@ -941,7 +941,9 @@ impl<'a> Reader<'a> {
         let space = self.space();
         self.note_brushes_kept();
         let pages = self.pages_in_doc();
-        let in_mask = self.in_mask();
+        // In the masks of the layers' art. Those in the art of symbols, patterns and brushes, which readers
+        // of their own read, aren't compared with the page, so no look is kept for the objects in them.
+        let in_mask = self.subreader_depth == 0 && self.in_mask();
         // An open object around this one that comes in as the page's art, for something in it that
         // isn't read: the drawn look can hold that ([`Reader::mark_unread`]).
         let unread_around = self.top_object().and_then(|i| self.frames.get(i)).is_some_and(|f| !f.unread.is_empty());

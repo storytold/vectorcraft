@@ -12911,6 +12911,23 @@ fn an_object_in_an_opacity_mask_without_room_for_its_look_comes_in_as_the_look()
     }
 }
 
+/// The masks in a symbol's art aren't compared with the page, so an object in one needs no room for its drawn
+/// look and keeps its appearance.
+#[test]
+fn an_object_in_an_opacity_mask_of_a_symbol_needs_no_room_for_its_look() {
+    let limit = &crate::import::ai::LOOKS_LIMIT;
+    let art = masked_by(&tapered_object(&tapered_look(8.0, &TAPER)).replace("%_", ""));
+    let defs = format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Tag", &art, 5));
+    let file = private(&native(&(tapered_style(8.0, &TAPER, None) + &defs + &layer("Art", true, &square(10, 10)))));
+    let was = limit.replace(1);
+    let (d, notes) = crate::ai_alone(&file).unwrap();
+    limit.set(was);
+    let symbol = d.symbols.iter().find(|s| s.name == "Tag").unwrap_or_else(|| panic!("{notes:?}"));
+    let mut masks = vec![];
+    vectorcraft_doc::swatches::walk_with_masks(&symbol.art, &mut |n| masks.extend(n.extras().mask.as_deref().map(|m| m.art.clone())));
+    assert_eq!(masks.iter().map(|m| has_appearance(m)).collect::<Vec<_>>(), [true], "{masks:#?}");
+}
+
 /// The copy of a clipping path's mask, on the path that keeps its fill, has the look of its object too:
 /// past what the page allows, both masks have the look, each with ids of its own.
 #[test]

@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use vectorcraft_doc::{MAX_DEPTH, Node, NodeId};
+use vectorcraft_doc::{MAX_DEPTH, Node, NodeId, NodeKind};
 
 use super::envelope::can_go;
 use super::with_parts;
@@ -26,6 +26,8 @@ pub(super) struct InMask {
     /// Whether it can go, or another object take its place, with what holds it staying what it is
     /// ([`can_go`]). Another object can take the place of a mask's root.
     pub(super) can_go: bool,
+    /// Whether it is a part of a compound path, which paints it with an appearance of its own.
+    pub(super) part: bool,
 }
 
 /// The objects of `wanted` in the art of the opacity masks on `layers` and on the art kept `aside` (each
@@ -60,7 +62,7 @@ impl Find<'_> {
     /// not (`in_mask`).
     fn node(&mut self, n: &Node, shown: bool, depth: usize, in_mask: bool) {
         if in_mask && self.wanted.contains(&n.id) {
-            let root = || InMask { node: n.clone(), shown, depth, place: None, clips: false, can_go: true };
+            let root = || InMask { node: n.clone(), shown, depth, place: None, clips: false, can_go: true, part: false };
             let found = self.found.entry(n.id).or_insert_with(root);
             (found.shown, found.depth) = (found.shown || shown, found.depth.max(depth));
         }
@@ -71,6 +73,7 @@ impl Find<'_> {
             self.node(c, shown && c.visible, depth + 1, in_mask);
             if in_mask && let Some(found) = self.found.get_mut(&c.id) {
                 (found.place, found.clips, found.can_go) = (Some((n.id, at)), at == 0 && n.clips(), can_go(n, at));
+                found.part = matches!(n.kind, NodeKind::Compound { .. });
             }
         }
     }
@@ -171,7 +174,7 @@ impl Replace {
 
 #[cfg(test)]
 mod tests {
-    use vectorcraft_doc::{NodeKind, OpacityMask, TextObject};
+    use vectorcraft_doc::{OpacityMask, TextObject};
 
     use super::*;
 

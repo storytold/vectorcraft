@@ -1515,8 +1515,9 @@ impl WarpedType {
     /// is left of the share of a page it is on, or of the comparisons with pages ([`Spent`],
     /// [`MAX_PAGE_COMPARISONS`]), with that look, in the order they were read. They are in the opacity
     /// masks of `doc`'s layers and of the art kept `aside` (each with how deep it would be), whose shown
-    /// art the comparisons with the page see. An object in a mask that doesn't show takes no share, and
-    /// one that another of them holds is compared as part of that one ([`held_by_others`]). One whose
+    /// art the comparisons with the page see. An object in a mask that doesn't show takes no share, nor does
+    /// a part of a compound path, whose own appearance paints it, and one that another of them holds is
+    /// compared as part of that one ([`held_by_others`]). One whose
     /// place takes no other object ([`can_go`]), as where it clips the group around it, stays with
     /// what it holds, and so does one whose look would nest past the depth limit; what they differ by
     /// counts all the same. Returns how many were replaced.
@@ -1533,7 +1534,7 @@ impl WarpedType {
         // No more objects are drawn than there can be comparisons, those on no page among them.
         let mut checks = MAX_PAGE_COMPARISONS;
         for (id, mut look) in masked {
-            let own = found.remove(&id).filter(|f| f.shown && !held.contains(&id));
+            let own = found.remove(&id).filter(|f| f.shown && !f.part && !held.contains(&id));
             let Some(InMask { node: whole, depth, can_go, .. }) = own else { continue };
             let (mut live, mut drawn) = (whole.clone(), look.clone());
             // The mask would be on either, so what it covers is compared too.
@@ -1754,6 +1755,7 @@ fn on_layer(doc: &Document, id: NodeId, shown: &BTreeSet<NodeId>) -> Option<InMa
         place: holder.map(|(p, at)| (p.id, at)),
         clips: holder.is_some_and(|(p, at)| at == 0 && p.clips()),
         can_go: holder.is_some_and(|(p, at)| can_go(p, at)),
+        part: holder.is_some_and(|(p, _)| matches!(p.kind, NodeKind::Compound { .. })),
     })
 }
 
@@ -2021,7 +2023,8 @@ fn alike_on_pages(live: &Node, drawn: &Node, layer: NodeId, shared: &Shared<'_>,
 
 /// Do `x` and `y`, which draw in `region`, differ on each of `pages` they are on within what `spent`
 /// leaves of its share? What they differ by is added to `spent` when they do on every one. An object that
-/// `stays` counts as within the share.
+/// `stays` counts as within the share, which can then be overspent, and so does one that doesn't differ on
+/// the page.
 fn within_share(x: &Document, y: &Document, region: Rect, pages: &[Rect], spent: &mut Spent, stays: bool) -> bool {
     let mut added = vec![];
     for &page in pages.iter().filter(|p| p.is_finite() && p.width() > 0.0 && p.height() > 0.0) {
@@ -2037,6 +2040,9 @@ fn within_share(x: &Document, y: &Document, region: Rect, pages: &[Rect], spent:
         }
         spent.compared += 1;
         let Some((any, solid, _)) = differing(x, y, on_page, scale) else { return false };
+        if any == 0 {
+            continue;
+        }
         let pixels = (page.width() * scale * page.height() * scale).max(1.0);
         let (was_any, was_solid) = spent.on(page);
         let (any, solid) = (was_any + any as f64 / pixels, was_solid + solid as f64 / pixels);
@@ -2671,8 +2677,9 @@ mod tests {
     }
 
     /// The look that takes an object's place in mask art that several objects share has the object's id,
-    /// name, lock and transparency, and the art stays shared after one comparison. What clips the art or is
-    /// a part of a compound path stays, as its look would clip or be painted otherwise.
+    /// name, lock and transparency, and the art stays shared after one comparison. What clips the art stays,
+    /// as its look would clip otherwise. So does a part of a compound path, which isn't compared: the compound
+    /// path's appearance paints it.
     #[test]
     fn a_look_takes_the_place_of_an_object_in_a_shared_mask() {
         for holder in ["group", "clipping group", "compound path"] {
@@ -2695,9 +2702,13 @@ mod tests {
                 doc.insert(Some(doc.layers[0].id), at, object).unwrap();
             }
             assert_eq!(warped.settle_masked(&mut doc, &mut []), usize::from(!stays), "{holder}");
-            assert_eq!(warped.spent.compared, 1, "{holder}");
-            // What an object that stays differs by is spent, past what the page allows too.
-            assert_eq!(warped.spent.on(page).1, if stays { 100.0 / 160_000.0 } else { 0.0 }, "{holder}");
+            // What the clipping path differs by is spent, past what the page allows too.
+            let (compared, spent) = match holder {
+                "group" => (1, 0.0),
+                "clipping group" => (1, 100.0 / 160_000.0),
+                _ => (0, 0.0),
+            };
+            assert_eq!((warped.spent.compared, warped.spent.on(page).1), (compared, spent), "{holder}");
             let objects = doc.layers[0].children().unwrap();
             let changed = mask_of(&objects[0]);
             assert!(Arc::ptr_eq(changed, mask_of(&objects[1])), "{holder}");
@@ -2705,6 +2716,23 @@ mod tests {
             assert_eq!(taken.children().map(Vec::len), (!stays).then_some(2), "{holder}: {taken:#?}");
             assert_eq!((taken.id, taken.name.as_deref(), taken.locked), (id, Some("Leaf"), true), "{holder}");
             assert_eq!((taken.opacity, taken.blend), (0.5, BlendMode::Multiply), "{holder}");
+        }
+    }
+
+    /// Past the share of a page, an object that draws as its look keeps its appearance, and one that differs
+    /// from it takes the look.
+    #[test]
+    fn an_object_that_draws_as_its_look_stays_past_the_share() {
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        for (extra, replaced) in [(0.0, 0), (2.0, 1)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let (live, look) = square_and_look(&mut doc, extra);
+            let mut warped = WarpedType { pages: vec![page], masked: BTreeMap::from([(live.id, look)]), ..Default::default() };
+            warped.spent.set(page, MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE);
+            let object = masked_square(&mut doc, &Arc::new(live));
+            doc.insert(Some(doc.layers[0].id), 0, object).unwrap();
+            assert_eq!(warped.settle_masked(&mut doc, &mut []), replaced, "{extra}");
+            assert_eq!(warped.spent.compared, 1, "{extra}");
         }
     }
 
