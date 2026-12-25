@@ -3954,6 +3954,72 @@ fn collections_of_a_live_paint_group_make_nothing() {
     assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before);
 }
 
+/// A Live Paint group renamed by a script stays one: its collections make nothing in it and the
+/// Live Paint commands take it, also after an object in it was sent to the back. Ungroup takes it
+/// apart, and the group it was in does not become a Live Paint group.
+#[test]
+fn a_renamed_live_paint_group_stays_one() {
+    use vectorcraft_tools::builder::is_live_paint;
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let g = s.execute("livePaint.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let live = |s: &Session, id: u64| is_live_paint(s.active().unwrap().doc.node(NodeId(id)).unwrap());
+    for name in ["Badge", ""] {
+        let out = log(
+            &mut s,
+            &format!(
+                "var d = app.activeDocument, g = d.pageItems[0], m = []; g.name = {}; vc.log(g.name);\
+                 var makes = [function () {{ g.pathItems.add(); }}, function () {{ g.pathItems.rectangle(10, 10, 5, 5); }},\
+                              function () {{ g.groupItems.add(); }}, function () {{ g.compoundPathItems.add(); }},\
+                              function () {{ g.placedItems.add(); }}];\
+                 for (var i = 0; i < makes.length; i++) {{ try {{ makes[i](); m.push('made'); }} catch (e) {{ m.push(e.message); }} }}\
+                 vc.log(m);",
+                json!(name)
+            ),
+        );
+        assert_eq!(out[0], json!(name));
+        assert_eq!(out[1], json!(vec!["Cannot add an object to a Live Paint group"; 5]), "{name}");
+        assert!(live(&s, g), "{name}");
+    }
+    let r = s.execute("livePaint.fill", &json!({"group": g, "point": [25, 40], "color": "#00ff00"}));
+    assert!(r.is_ok(), "{r:?}");
+    // Type drawn in the group and sent to the back, below the group's sources.
+    s.execute("object.isolate", &json!({"id": g})).unwrap();
+    let t = s.execute("text.create", &json!({"x": 20, "y": 20, "text": "Hi"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [t]})).unwrap();
+    s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+    s.execute("object.exitIsolation", &json!({})).unwrap();
+    assert!(live(&s, g));
+    // Back to the default Gap Options, and renamed by either command from the default name.
+    for command in ["object.setProps", "layer.setProps"] {
+        s.execute("livePaint.gapOptions", &json!({"id": g, "detect": true})).unwrap();
+        s.execute("livePaint.gapOptions", &json!({"id": g, "detect": false})).unwrap();
+        assert!(live(&s, g), "{command}");
+        s.edit("default name", |d, _| {
+            let n = d.node_mut(NodeId(g)).unwrap();
+            n.name = Some("Live Paint Group".into());
+            n.extras_mut().live_paint_gaps = None;
+            Ok(())
+        })
+        .unwrap();
+        s.execute(command, &json!({"id": g, "name": "Badge"})).unwrap();
+        assert!(live(&s, g), "{command}");
+    }
+    // Expand keeps the name it was given.
+    s.execute("livePaint.expand", &json!({"ids": [g]})).unwrap();
+    assert!(!live(&s, g));
+    assert_eq!(s.active().unwrap().doc.node(NodeId(g)).unwrap().name.as_deref(), Some("Badge"));
+    s.execute("edit.undo", &json!({})).unwrap();
+    // Ungrouped inside a plain group.
+    let c = rect(&mut s, 300.0, 10.0, 5.0, 5.0);
+    s.execute("select.set", &json!({"ids": [g, c.0]})).unwrap();
+    let outer = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [g]})).unwrap();
+    s.execute("object.ungroup", &json!({})).unwrap();
+    assert!(s.active().unwrap().doc.node(NodeId(g)).is_none());
+    assert!(!live(&s, outer), "the group around it is a plain group");
+}
+
 #[test]
 fn compound_path_items_add_makes_an_empty_compound_path_that_takes_paths() {
     let (mut s, a, b) = doc();
