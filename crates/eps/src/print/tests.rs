@@ -1519,6 +1519,7 @@ fn a_cmyk_image_on_an_in_rip_page_keeps_its_ink_amounts() {
     assert_eq!(written(true), (vec![ink, [0, 0, 0, 255]], ink));
     let (pixels, fill) = written(false);
     assert_ne!(fill, ink, "the fill is separated again");
+    assert_eq!((pixels.len(), pixels[0].len()), (2, 4));
     // The image is converted through a table.
     assert!(pixels[0].iter().zip(fill).all(|(a, b)| a.abs_diff(b) <= 2), "{pixels:?} vs {fill:?}");
 }
