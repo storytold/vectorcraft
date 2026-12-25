@@ -359,6 +359,44 @@ fn a_gray_backdrop_of_a_soft_mask_is_apart_from_its_art() {
     assert_eq!(mask_fills(&the_mask(&open(&hidden)).1.art).len(), 2);
 }
 
+/// A black or white background of a soft mask that has a blend mode, as the art above it does, stays in
+/// the mask's art, where the art above blends with it. It opens in Normal mode, with nothing below it.
+#[test]
+fn a_background_of_a_soft_mask_with_a_blend_mode_stays_below_the_art_that_blends_with_it() {
+    let g = first_extra(1);
+    // On the page, red shows at (10, 50) through the background, and at (50, 50) through the square.
+    let (red, half, none) = ([255, 0, 0], [255, 128, 128], [255; 3]);
+    // The gray of the background and of the square, and the colors on the page.
+    for (mode, background, square, outside, inside) in [
+        // 0 * 1 = 0, and 1 * 0.5 = 0.5.
+        (BlendMode::Multiply, 0, 1.0, none, none),
+        (BlendMode::Multiply, 1, 0.5, red, half),
+        // 1 + 0.5 - 1 * 0.5 = 1, and 0 + 0.5 - 0 = 0.5.
+        (BlendMode::Screen, 1, 0.5, red, red),
+        (BlendMode::Screen, 0, 0.5, none, half),
+        // |1 - 1| = 0.
+        (BlendMode::Difference, 1, 1.0, red, none),
+    ] {
+        let case = format!("{mode:?} on {background}");
+        let group = stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >> \
+                 /Resources << /ExtGState << /B << /BM /{mode:?} >> >> >>"
+            ),
+            &format!("/B gs {background} g 0 0 100 100 re f {square} g 40 40 20 20 re f"),
+        );
+        let resources = format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /G {g} 0 R >> >> >>");
+        let d = open(&one_page("/GS0 gs 1 0 0 rg 0 0 100 100 re f", &resources, &[&group]));
+        let (_, m) = the_mask(&d);
+        let [below, above] = m.art.children().expect("the background and the square").as_slice() else { panic!("{case}: {:#?}", m.art) };
+        assert_eq!((below.blend, above.blend), (BlendMode::Normal, mode), "{case}");
+        let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+        for (at, want) in [(10, outside), (50, inside)] {
+            vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+        }
+    }
+}
+
 /// A gray backdrop reaches as far as what is masked shows: past an artboard on the trim box, and
 /// over the whole cell of a pattern.
 #[test]

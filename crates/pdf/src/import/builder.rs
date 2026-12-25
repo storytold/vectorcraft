@@ -1777,6 +1777,8 @@ impl<'p> Builder<'p> {
         let mut transfer = None;
         let spec = match art {
             Some(mut art) => {
+                // A cover the file blends is art, not the Clip option: what is above may blend with it.
+                let keep_bottom = art.first().is_some_and(|n| n.blend != BlendMode::Normal);
                 unblend_bottom(&mut art);
                 let backdrop = luminance(&crate::import_color::backdrop_color(&m.background_color()));
                 let gray = gray_backdrop(m);
@@ -1799,7 +1801,7 @@ impl<'p> Builder<'p> {
                     inverts
                 });
                 let id = self.id();
-                mask_spec(art, m.mask_type() == MaskType::Alpha, backdrop, inverted, page, |all| Node::group(id, all))
+                mask_spec(art, keep_bottom, m.mask_type() == MaskType::Alpha, backdrop, inverted, page, |all| Node::group(id, all))
             }
             None => {
                 self.warn("soft masks nested too deeply were left out (content drawn unmasked)");
