@@ -2206,7 +2206,7 @@ mod tests {
         let mut v: serde_json::Value = serde_json::from_slice(&compact).unwrap();
         let array = |version: u32| serde_json::to_vec(&serde_json::json!(["vectorcraft", version, v["document"]])).unwrap();
         assert!(load(&array(5)).is_ok());
-        assert!(matches!(load(&array(7)), Err(FormatError::TooNew(7))));
+        assert!(matches!(load(&array(8)), Err(FormatError::TooNew(8))));
         let infinite_array = array(6);
         v["version"] = 6.into();
         let infinite = serde_json::to_vec(&v).unwrap();
