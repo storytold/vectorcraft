@@ -1135,6 +1135,15 @@ fn a_scaled_cidfont_sets_its_characters_at_its_size() {
     ));
 }
 
+/// Whether program `body` runs out of the memory budget. One that doesn't has to run to its end,
+/// where a second square is drawn, and not stop at another limit.
+fn runs_out_of_memory(body: &str) -> bool {
+    let r = super::tests::read(&format!("0 0 10 10 rectfill {body} 30 0 10 10 rectfill"));
+    let full = r.warnings.iter().any(|w| w.contains("too much memory"));
+    assert_eq!(paths(&r).len(), if full { 1 } else { 2 }, "{body}: {:?}", r.warnings);
+    full
+}
+
 /// The copy of a font's dictionary that scaling it makes counts as memory, for `scalefont`,
 /// `makefont` and `selectfont` and for the current font of a `cshow` procedure: here all but 4 MiB
 /// of the memory budget is used first, which the program without the copies stays within.
@@ -1143,10 +1152,7 @@ fn scaled_copies_of_a_font_count_against_the_memory_budget() {
     let set = "/F 4010 dict def F begin /FontType 9 def /CIDFontType 0 def /CIDFontName /Ryumin-Light def /FontMatrix [0.001 0 0 0.001 0 0] def end \
                0 1 3999 { F exch dup put } for /Big F definefont pop /X /Identity-H [F] composefont setfont \
                255 { 4194304 string pop } repeat";
-    let full = |body: &str| {
-        let r = super::tests::read(&format!("0 0 10 10 rectfill {set} 100 {{ {body} }} repeat"));
-        r.warnings.iter().any(|w| w.contains("too much memory"))
-    };
+    let full = |body: &str| runs_out_of_memory(&format!("{set} 100 {{ {body} }} repeat"));
     assert!(!full("F pop"));
     for body in ["F 2 scalefont pop", "F [2 0 0 2 0 0] makefont pop", "/Big 2 selectfont", "/X findfont setfont {pop pop pop} <0022> cshow"] {
         assert!(full(body), "{body}");
@@ -1165,15 +1171,55 @@ fn strings_shown_in_a_show_procedure_count_against_the_memory_budget() {
         ("/Helvetica", "kshow", "pop pop"),
     ] {
         let full = |body: &str| {
-            let r = super::tests::read(&format!(
-                "0 0 10 10 rectfill {font} findfont 20 scalefont setfont 10 20 moveto /S 8192 string def /n 0 def \
+            runs_out_of_memory(&format!(
+                "{font} findfont 20 scalefont setfont 10 20 moveto /S 8192 string def /n 0 def \
                  /p {{ n 0 gt {{ /n n 1 sub def {again} /p load S {op} }} {{ clear }} ifelse }} def \
                  255 {{ 4194304 string pop }} repeat {body}"
-            ));
-            r.warnings.iter().any(|w| w.contains("too much memory"))
+            ))
         };
         assert!(!full(&format!("8 {{ /p load S {op} }} repeat")), "{font} {op}");
         assert!(full(&format!("/n 7 def /p load S {op}")), "{font} {op}");
+    }
+}
+
+/// `glyphshow` in a font over a predefined CMap, whose CIDFont the file only names, copies the
+/// composite font: the copy counts against the memory budget while the glyph is set. One with 60,000
+/// more entries doesn't fit in the 4 MiB that are left. Eight of one with 20,000 more do, one after
+/// another, though they wouldn't together.
+#[test]
+fn a_glyph_shown_by_name_counts_the_copy_of_its_font_against_the_memory_budget() {
+    let full = |entries: usize, body: &str| {
+        runs_out_of_memory(&format!(
+            "/X /90ms-RKSJ-H [/Ryumin-Light] composefont setfont 1 1 {entries} {{ currentfont exch dup put }} for \
+             10 20 moveto 255 {{ 4194304 string pop }} repeat {body}"
+        ))
+    };
+    assert!(!full(60_000, ""));
+    assert!(full(60_000, "/A glyphshow"));
+    assert!(!full(20_000, "8 { /A glyphshow } repeat"));
+}
+
+/// A font name that ends in `H` or `V` stays a font of the whole name also when an open document uses
+/// a font that covers Japanese, of the name before it, from a file of its own.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_font_an_open_document_uses_does_not_split_a_name_ending_in_h_or_v() {
+    let dir = vectorcraft_testkit::temp_dir("cid-prefix-document-font");
+    let path = dir.join("Prefix.ttf");
+    // `IdeographProfileSans-Regular`, with 日.
+    std::fs::write(&path, vectorcraft_text::test_fonts::ideograph_optical_font().unwrap()).unwrap();
+    let db = vectorcraft_text::FontDb::global();
+    let owner = u64::MAX - 2;
+    assert!(db.use_document_fonts(owner, db.read_unloaded_file(&path, u64::MAX).faces));
+    std::fs::remove_file(path).unwrap();
+    let covers = db.find_postscript("IdeographProfileSans-Regular").is_some_and(|face| face.covers('日'));
+    let shown = ["H", "V"]
+        .map(|cmap| super::tests::read(&format!("/IdeographProfileSans-Regular-{cmap} findfont 20 scalefont setfont 10 20 moveto (AB) show")));
+    db.release_document_fonts(owner);
+    assert!(covers);
+    for r in shown {
+        assert_eq!(plain_texts(&r), ["AB"], "{:?}", r.warnings);
+        assert!(!texts(&r)[0].vertical);
     }
 }
 

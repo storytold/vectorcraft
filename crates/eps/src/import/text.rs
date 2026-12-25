@@ -472,11 +472,14 @@ impl Interp<'_> {
                     None => {
                         let ch = (&*name != ".notdef").then(|| named_char(0, &name).unwrap_or('\u{2022}'));
                         // In a CIDFont only named, the character is set as it is, not read through
-                        // the CMap.
-                        if let Some(mut named) = self.named_cid_font()? {
+                        // the CMap: one code, in a copy of the composite font.
+                        let named = self.holding_codes(&[0], |it| {
+                            let Some(mut named) = it.named_cid_font()? else { return Ok(false) };
                             named.codes.push(0, ch.filter(|c| !c.is_control()));
-                            self.show_named_cid(&named, &Spacing::Plain, Draw::Fill)?;
-                        } else {
+                            it.show_named_cid(&named, &Spacing::Plain, Draw::Fill)?;
+                            Ok(true)
+                        })?;
+                        if !named {
                             self.show_glyph(&name, ch)?;
                         }
                     }
@@ -817,7 +820,7 @@ impl Interp<'_> {
     fn predefined_split<'a>(&mut self, name: &'a str) -> Option<(&'a str, &'a str)> {
         let (cid_font, cmap) = super::predefined_cmap::composite_font(name)?;
         let db = vectorcraft_text::FontDb::global();
-        // Not a font an open document uses from a file of its own.
+        // Here and below, not a font an open document uses from a file of its own.
         if db.installed_postscript(name).is_some() {
             return None;
         }
@@ -827,7 +830,7 @@ impl Interp<'_> {
             let cid_font_in = |d: &DictRef| matches!(d.borrow().get(&key), Some(Obj::Dict(f)) if f.borrow().contains_key(&Key::name("CIDFontType")));
             let defined = self.instances(&Obj::name("CIDFont")).is_ok_and(|d| d.borrow().contains_key(&key)) || cid_font_in(&self.fonts);
             // 日 is in the row-and-cell CMaps' character set (JIS X 0208).
-            let installed = || db.find_postscript(cid_font).is_some_and(|face| face.covers('日'));
+            let installed = || db.installed_postscript(cid_font).is_some_and(|face| face.covers('日'));
             let printer = matches!(cid_font, "Ryumin-Light" | "GothicBBB-Medium");
             if !(defined || printer || (cid_font.contains('-') && installed())) {
                 return None;
