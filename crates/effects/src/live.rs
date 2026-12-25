@@ -101,6 +101,12 @@ pub(crate) fn makes_solid(n: &Node) -> bool {
     crate::has_solid(n) || crate::has_revolve(n)
 }
 
+/// `n`, the group that the pieces of one object's fills and strokes make, with the object's own geometry
+/// effects run on it. The 3D effects of the fills and strokes run after those, as on the page.
+fn piece_group_effects(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    crate::group::keeping_three_d_members(|| crate::group::evaluate_container(doc, n))
+}
+
 /// Run `f` with the hooks live evaluation needs; symbols and patterns come from `doc` (without a
 /// document, symbol instances and pattern tiles stay as they are). While an export bakes a clipping
 /// path, the art gives the region the canvas clips to: type as its glyphs alone, with the width of
@@ -129,7 +135,7 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
     let type_appearance = |n: &Node| bake_type_appearance(doc, n);
     let placed_art = |file: &FileArt<'_>| crate::placed::live_art(doc, file);
     let item_pieces = |n: &Node| crate::reshape::item_pieces(doc, n);
-    let piece_group_effects = |n: &Node| crate::group::evaluate_container(doc, n);
+    let piece_group_effects = |n: &Node| piece_group_effects(doc, n);
     let hooks = Hooks {
         outline: Some(&outline),
         outline_clip: Some(&crate::reshape::clipping_text_region),
@@ -195,7 +201,7 @@ pub(crate) fn with_distort_hooks<R>(doc: Option<&Document>, reserve: Option<&dyn
         clip_appearance: Some(&clip_appearance),
         separate_clip_paint: Some(&separate_clip_paint),
         item_pieces: Some(&|n| crate::reshape::item_pieces(doc, n)),
-        piece_group_effects: Some(&|n| bake(&|| crate::group::evaluate_container(doc, n))),
+        piece_group_effects: Some(&|n| bake(&|| piece_group_effects(doc, n))),
         on_plane: Some(&|n, clipping| !clipping && makes_solid(n)),
         pattern: if crate::reshape::marks_strokes() { None } else { Some(&tiles) },
         enter_hidden: Some(&|| Box::new(crate::HiddenArt::enter())),

@@ -111,6 +111,7 @@ pub fn dash_kept(bp: &BezPath, d: &Dash, keep: &dyn Fn(&PathSeg) -> bool) -> Opt
     // Where an exact pattern starts: `offset` into it.
     let mut off = d.offset.rem_euclid(period);
     let mut ix0 = 0;
+    #[allow(clippy::while_float, reason = "`off` is less than the sum of the entries, so about one round of them uses it up")]
     while off > pat[ix0] {
         off -= pat[ix0];
         ix0 = (ix0 + 1) % pat.len();

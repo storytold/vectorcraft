@@ -47,6 +47,7 @@ fn check_clicks(bp: &BezPath, st: &StrokeLayer, region: &BezPath, what: &str) {
     let tol = if st.profile.is_some() { 1.0 } else { 0.25 };
     // Off the outline's own coordinates, so no sample sits level with a vertex.
     let (mut x, mut checked) = (painted.x0 + 0.371, 0);
+    #[allow(clippy::while_float, reason = "1.5 pt steps across the small shapes of these tests")]
     while x <= painted.x1 {
         let mut y = painted.y0 + 0.293;
         while y <= painted.y1 {
@@ -192,6 +193,7 @@ fn check_corners(bp: &BezPath, st: &StrokeLayer, around: Rect, what: &str) {
     let near = |path: &BezPath, p: Point, by: f64| stroke_contains(path, 0.0, by, p);
     let (mut painted, mut unpainted) = (0, 0);
     let mut y = around.y0 + 0.293;
+    #[allow(clippy::while_float, reason = "4.3 pt steps across the area a test gives")]
     while y < around.y1 {
         let mut x = around.x0 + 0.371;
         while x < around.x1 {
