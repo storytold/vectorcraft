@@ -4,7 +4,7 @@ use craft_geom::Point;
 
 use super::MAX_INLINE_DEPTH;
 use super::exporter::{GlyphLine, blend, in_range, norm, to_path, writable, xf};
-use super::images::embed;
+use super::images::{ImageKey, embed};
 use super::nodes::{PaintOverprint, opaque_paint};
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Color, Cow, Embedding, Exporter, Fill, FillRule, Glyph, GlyphId, KrillaGlyph, LineCap, LineJoin,
@@ -573,7 +573,7 @@ impl Exporter<'_> {
         if !writable(s, to_text, image.rect()) {
             return;
         }
-        let cache = format!("\u{0}glyph\u{0}{}", image.blob.content_key());
+        let cache = ImageKey::glyph(image.blob.content_key());
         let img = match self.images.get(&cache) {
             Some(img) => img.clone(),
             None => {
