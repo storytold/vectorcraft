@@ -1274,9 +1274,9 @@ impl BuiltPath {
 struct TextClip {
     /// `None`: no text object is open.
     pending: Option<bool>,
-    /// A clipping mode was set since the last text object ended, in a graphics state that may be
-    /// restored before this one ends: the clip applies to the state it ends in.
-    mode_set: bool,
+    /// The interpreter shows glyphs of this text object in a clipping mode. The clip applies to the
+    /// graphics state the object ends in, which may not be the one the mode was set in.
+    shown: bool,
 }
 
 impl TextClip {
@@ -2076,6 +2076,8 @@ impl<'p> Walker<'_, 'p> {
             return;
         }
         let s = self.state();
+        // Past the interpreter's limit on saved states, its mode may be another one.
+        text_clip.shown |= (4..=7).contains(&s.images.text_mode) || !self.follows_state();
         self.text_images(&s.images, op, res, depth);
         self.overprinting(s.fill || s.stroke);
         let now = TextOverprint::All { fill: s.fill, stroke: s.stroke };
@@ -2822,14 +2824,13 @@ impl<'p> Walker<'_, 'p> {
     /// text may be a clip from now on (ISO 32000-1 §9.3.6), whose extent isn't followed.
     fn follow_text_object(&mut self, op: &TypedInstruction<'_, '_>, text_clip: &mut TextClip) {
         let ends = matches!(op, TypedInstruction::EndText(_));
-        if ends || matches!(op, TypedInstruction::BeginText(_)) {
-            self.text_object = self.text_object.saturating_add(1);
+        if !ends && !matches!(op, TypedInstruction::BeginText(_)) {
+            return;
         }
-        if ends
-            && std::mem::take(&mut text_clip.mode_set)
-            && let Some(state) = self.states.last_mut()
-        {
-            state.clip_rough = true;
+        self.text_object = self.text_object.saturating_add(1);
+        let clips = std::mem::take(&mut text_clip.shown) && ends;
+        if let Some(state) = self.states.last_mut() {
+            state.clip_rough |= clips;
         }
     }
 
@@ -2960,9 +2961,6 @@ impl<'p> Walker<'_, 'p> {
                     if let Some(state) = self.states.last_mut() {
                         state.images.text_mode = mode.0.as_i64();
                         state.variable_storage |= mode.0.as_f32() >= 4.0;
-                        // The extent of text that becomes a clip isn't followed.
-                        state.clip_rough |= state.images.text_mode >= 4;
-                        text_clip.mode_set |= state.images.text_mode >= 4;
                     }
                 }
                 TypedInstruction::LineCap(cap) => self.set_round_caps(cap.0.as_i64() == 1),

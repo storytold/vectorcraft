@@ -483,6 +483,11 @@ const FORM_PAST_A_CURVE: &str = "q 10 10 m 10 100 20 100 20 10 c h W n 10 80 10 
 /// [`SKIPPED_FORM`] below text that becomes a clip where its text object ends, though it was shown in a
 /// graphics state restored before that. The page's walk doesn't follow the extent of the glyphs.
 const FORM_PAST_CLIPPING_TEXT: &str = "q 200 10 10 10 re W n BT /F1 40 Tf 20 100 Td q 7 Tr <glyphs> Q ET /Fm0 Do Q";
+/// [`FORM_PAST_CLIPPING_TEXT`] with the mode set before the text object, and a text object without
+/// glyphs between the two.
+const FORM_PAST_TEXT_IN_A_KEPT_MODE: &str = "q 200 10 10 10 re W n q 7 Tr BT ET BT /F1 40 Tf 20 100 Td <glyphs> Q ET /Fm0 Do Q";
+/// Draws a form after text objects in a clipping mode that show no glyph, so they clip nothing.
+const FORM_PAST_NO_GLYPHS: &str = "q 7 Tr BT ET BT /F1 40 Tf () Tj ET /Fm0 Do Q";
 /// Paints a shading of a type there is none of: the reader draws nothing.
 const UNREAD_SHADING: &str = "/Sh0 sh";
 /// Paints a shading the reader draws.
@@ -563,7 +568,7 @@ fn outlines_and_knockout_warnings(report: &ImportReport) -> (usize, usize) {
 /// only skipped art between, can't be told apart, as when nothing is: it is on, with one warning.
 #[test]
 fn see_through_text_after_skipped_art_does_not_take_the_knockout_of_other_text() {
-    for skipped in [SKIPPED_FORM, FORM_PAST_A_CURVE, FORM_PAST_CLIPPING_TEXT, UNREAD_SHADING] {
+    for skipped in [SKIPPED_FORM, FORM_PAST_A_CURVE, FORM_PAST_CLIPPING_TEXT, FORM_PAST_TEXT_IN_A_KEPT_MODE, UNREAD_SHADING] {
         // Which of two paths in doubt is skipped isn't told, so the first text may be the second.
         let first_in_doubt = if skipped == SKIPPED_FORM { (3 + 1 + 1, 0) } else { (1 + 1 + 1, 1) };
         let files: [(&[&str], (usize, usize)); 11] = [
@@ -605,6 +610,24 @@ fn see_through_text_keeps_its_knockout_after_art_that_is_counted_alike() {
         let report = open(&pages_of_text_and_paths(&[&[art, "/A", PATH, "/K", PATH]]));
         assert_eq!(outlines_and_knockout_warnings(&report), (3 + 1, 0), "{art}: {:?}", report.warnings);
     }
+}
+
+/// Past the reader's limit on saved graphics states, a `Q` leaves it the clipping mode set after the
+/// `q`. The walk can't tell whether the text clips, so the skipped form after it is in doubt.
+#[test]
+fn see_through_text_keeps_its_knockout_after_text_past_the_limit_on_saved_states() {
+    let (saves, restores) = ("q ".repeat(5000), "Q ".repeat(5000));
+    let art = format!("q 200 10 10 10 re W n BT /F1 40 Tf 20 100 Td {saves} q 7 Tr Q <glyphs> {restores} ET /Fm0 Do Q");
+    let report = open(&pages_of_text_and_paths(&[&[&art, "/K", PATH, "/A", PATH]]));
+    assert_eq!(outlines_and_knockout_warnings(&report), (1 + 3, 0), "{:?}", report.warnings);
+}
+
+/// A clipping mode that no glyph is shown in clips nothing, so the form after it is drawn for certain:
+/// the path left out is the shading's, and each text has its own text knockout.
+#[test]
+fn see_through_text_keeps_its_knockout_after_a_clipping_mode_that_shows_no_glyph() {
+    let report = open(&pages_of_text_and_paths(&[&[FORM_PAST_NO_GLYPHS, "/A", PATH, "/K", PATH, UNREAD_SHADING]]));
+    assert_eq!(outlines_and_knockout_warnings(&report), (3 + 1, 0), "{:?}", report.warnings);
 }
 
 /// A form drawn in clips that leave no area and then as it shows: the text after the first has its
