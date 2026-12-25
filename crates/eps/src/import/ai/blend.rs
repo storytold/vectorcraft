@@ -300,6 +300,32 @@ pub(crate) fn for_copies<T: Clone>(copies: &[(NodeId, NodeId)], known: &HashMap<
         .collect()
 }
 
+/// The most objects a step between key objects `a` and `b` holds: those of the members it draws, which
+/// [`member_pairs_of`] pairs (a member paired with several is drawn once for each), a member that doesn't
+/// pair further being the one of its two that holds more. A step between two compound paths has as many
+/// subpaths as the one with more of them, and a member for each where a key's members don't hold as many.
+fn step_objects(a: &Node, b: &Node) -> usize {
+    let own = |n: &Node| n.count_with_masks();
+    if let Some(pairs) = member_pairs_of(a, b) {
+        let members = pairs.into_iter().map(|pair| match pair {
+            (Some(a), Some(b)) => step_objects(a, b),
+            (Some(one), None) | (None, Some(one)) => own(one),
+            (None, None) => 0,
+        });
+        return members.fold(1, usize::saturating_add);
+    }
+    let split = match (&a.kind, &b.kind) {
+        (NodeKind::Compound { children: x, .. }, NodeKind::Compound { children: y, .. }) => {
+            let [x, y] = [x, y].map(|members| members.iter().filter_map(|m| m.path_data()).map(|path| path.subpaths.len()).collect::<Vec<_>>());
+            let [of_x, of_y] = [&x, &y].map(|counts| counts.iter().fold(0usize, |n, &c| n.saturating_add(c)));
+            let whole = of_x == of_y && !x.contains(&0) && !y.contains(&0);
+            if whole { 0 } else { of_x.max(of_y).saturating_add(1) }
+        }
+        _ => 0,
+    };
+    own(a).max(own(b)).max(split)
+}
+
 /// The objects a blend of `keys` lays out, each with whether it is a key; the steps are copied by
 /// `reid`. `ends`: what the keys have become, placed as the keys are. `None` when it would lay out more
 /// objects than there is `room` for.
@@ -312,8 +338,11 @@ fn laid_out(
 ) -> Option<Vec<(bool, Arc<Node>)>> {
     let counts = blend_steps(keys, spec);
     let sizes: Vec<usize> = keys.iter().map(|key| key.count_with_masks()).collect();
-    // A step holds no more objects than the keys on both sides of it.
-    let between = sizes.windows(2).zip(&counts).map(|(pair, &steps)| steps.saturating_mul(pair.iter().sum()));
+    // A step counts as the objects of the keys on both sides of it, or as those it holds where they are more.
+    let between = keys.windows(2).zip(sizes.windows(2)).zip(&counts).filter(|(_, steps)| **steps > 0).map(|((pair, sizes), &steps)| {
+        let held = <&[Arc<Node>; 2]>::try_from(pair).map_or(0, |[a, b]| step_objects(a, b));
+        steps.saturating_mul(sizes.iter().copied().fold(0, usize::saturating_add).max(held))
+    });
     let cost = sizes.iter().copied().chain(between).fold(0, usize::saturating_add);
     if !room.spend(cost) {
         return None;
@@ -2699,6 +2728,60 @@ mod tests {
         let (n, kept, left) = run(&nested, limit);
         assert!(kept && matches!(n.kind, NodeKind::Group { .. }), "the outer blend has room");
         assert!(n.count_with_masks() <= limit + nested.count_with_masks(), "{left} left");
+    }
+
+    /// A step can hold more objects than both keys do: between compound paths whose members don't have as
+    /// many subpaths as it has, and between groups with a member that is paired with several. Those objects
+    /// need room too.
+    #[test]
+    fn steps_with_more_objects_than_their_keys_need_room_for_them() {
+        let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+        // A compound path with a member for each of `members`, of that many bars.
+        let compound = |id: u64, x: f64, members: &[usize], c: Color| {
+            let mut left = (0..).map(|i| x + 2.0 * f64::from(i));
+            let mut bar = || {
+                let x = left.next().expect("a place");
+                craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 1.0, 20.0)).subpaths
+            };
+            let member = |(id, &bars): (u64, &usize)| {
+                let path = PathData::new((0..bars).flat_map(|_| bar()).collect());
+                Arc::new(Node::path(NodeId(id), path, Default::default()))
+            };
+            let children = (id + 1..).zip(members).map(member).collect();
+            let mut n = Node::new(NodeId(id), NodeKind::Compound { children, rule: FillRule::NonZero });
+            n.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(c), Paint::None, 0.0).into();
+            Arc::new(n)
+        };
+        let five = (0..5u32).map(|i| compound(100 + 10 * u64::from(i), 20.0 + 4.0 * f64::from(i), &[1], blue)).collect();
+        let five = Arc::new(Node::group(NodeId(200), five));
+        for (what, keys, of_keys, of_step) in [
+            ("more subpaths than members", [compound(20, 0.0, &[10], red), compound(40, 20.0, &[11], blue)], 4, 12),
+            ("one compound path to five", [compound(20, 0.0, &[1; 10], red), five], 22, 56),
+        ] {
+            assert_eq!(keys.iter().map(|key| key.count_with_masks()).sum::<usize>(), of_keys, "{what}");
+            let spec = BlendSpec { spacing: BlendSpacing::SmoothColor, ..BlendSpec::default() };
+            let steps = blend_steps(&keys, &spec)[0];
+            let blend = Arc::new(Node::new(NodeId(10), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) }));
+            assert!(steps > 1 && !same_steps_scaled(&blend.kind, 0.1), "{what}: {steps}");
+            let run = |left: usize| {
+                let (mut n, mut room) = (blend.clone(), StepRoom::new(left));
+                let kept = keep_rescaled_steps(&mut n, 0.1, &mut room, &mut Node::clone);
+                (n, kept, room.left())
+            };
+            let cost = of_keys + of_step * steps;
+            let (n, kept, left) = run(cost);
+            assert_eq!((kept, left), (true, 0), "{what}");
+            let made: Vec<usize> = n.children().expect("steps").iter().map(|c| c.count_with_masks()).collect();
+            assert_eq!((made.len(), made[1]), (steps + 2, of_step), "{what}: the step beside the first key");
+            let laid: usize = made.iter().sum();
+            assert!(laid > of_keys * (steps + 1) && laid <= cost, "{what}: {laid} objects of {steps} steps");
+            let (n, kept, left) = run(cost - 1);
+            assert!(n == blend && !kept, "{what}: one object short");
+            assert_eq!(left, cost - 1, "{what}");
+        }
+        // Members that have all the subpaths a step has are its members.
+        let same = [compound(20, 0.0, &[10], red), compound(40, 20.0, &[4, 6], blue)];
+        assert_eq!(step_objects(&same[0], &same[1]), 3);
     }
 
     /// The room of steps that leave the art is free again, with no copy of theirs left, until twice the
