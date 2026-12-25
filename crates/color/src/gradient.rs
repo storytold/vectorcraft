@@ -459,6 +459,10 @@ impl GradientStop {
     pub fn half_mix(&self) -> f32 {
         if self.midpoint.is_nan() { 0.5 } else { self.midpoint.clamp(0.01, 0.99) }
     }
+    /// Is the midpoint off center, so that it needs a stop of its own?
+    fn has_moved_midpoint(&self) -> bool {
+        (self.midpoint - 0.5).abs() > 1e-3
+    }
     /// The offset at which this stop and `next`, the stop after it, mix half and half
     /// ([`Self::half_mix`]).
     pub fn half_mix_offset(&self, next: &GradientStop) -> f32 {
@@ -736,23 +740,55 @@ impl Gradient {
     pub fn expanded_stops(&self) -> Vec<(f32, Color, f32)> {
         self.expanded().map(|(t, c, o, _)| (t, c, o)).collect()
     }
+    /// A Classic gradient that moves a midpoint between two different amounts of black ink alone
+    /// ([`Color::black_ink`]: grays, or CMYK colors without cyan, magenta and yellow), for output
+    /// in inks: the midpoints as stops of their own, as [`Self::expanded_stops`] gives them, except
+    /// that the ones between two such colors are half of each one's black ink rather than a display
+    /// color, which would separate into all four inks. The gradient's own stops keep their links.
+    /// `None` for any other gradient, which [`Self::expanded_stops`] gives as it is.
+    pub fn with_black_midpoints(&self) -> Option<Gradient> {
+        let moved = |w: &[GradientStop]| {
+            w[0].color != w[1].color && w[0].has_moved_midpoint() && w[0].color.black_ink().is_some() && w[1].color.black_ink().is_some()
+        };
+        if self.kind == GradientKind::Freeform || !self.method.is_classic() || !self.stops.windows(2).any(moved) {
+            return None;
+        }
+        let method = self.method;
+        let mix = move |a: &Color, b: &Color, v: f32| a.lerp_black(b, v).unwrap_or_else(|| method.mix(a, b, v));
+        let stops = self
+            .expanded_mixed(mix)
+            .map(|(t, color, opacity, _, source, _)| {
+                source
+                    .and_then(|i| self.stops.get(i))
+                    .map_or_else(|| GradientStop { opacity, ..GradientStop::new(t, color) }, |s| GradientStop { midpoint: 0.5, ..s.clone() })
+            })
+            .collect();
+        Some(Gradient { stops, ..self.clone() })
+    }
     /// Whether [`Self::sample_keep_model`] already mixes the stops as ink planes draw them,
     /// linearly in their inks: a Classic gradient whose expanded stops (including generated
-    /// midpoint colors) are all CMYK or all gray, and a gradient without stops.
+    /// midpoint colors, [`Self::with_black_midpoints`]) are all CMYK or all gray, and a gradient
+    /// without stops.
     pub fn mixes_as_inks(&self) -> bool {
         use crate::cms::Model;
         let Some(first) = self.stops.first() else { return true };
         let model = first.color.model();
-        self.method.is_classic() && matches!(model, Model::Cmyk | Model::Gray) && self.expanded().all(|(_, color, _, _)| color.model() == model)
+        if !self.method.is_classic() || !matches!(model, Model::Cmyk | Model::Gray) {
+            return false;
+        }
+        let black = self.with_black_midpoints();
+        black.as_ref().unwrap_or(self).expanded().all(|(_, color, _, _)| color.model() == model)
     }
-    /// The gradient as ink planes draw it: [`Self::as_classic_curve`] with each stop separated
-    /// into CMYK inks by `inks`, so [`Self::sample_keep_model`] mixes the inks linearly between
-    /// them. `None` when its stops already mix that way ([`Self::mixes_as_inks`]).
+    /// The gradient as ink planes draw it: [`Self::as_classic_curve`], its midpoints between black
+    /// inks as [`Self::with_black_midpoints`] gives them, with each stop separated into CMYK inks
+    /// by `inks`, so [`Self::sample_keep_model`] mixes the inks linearly between them. `None` when
+    /// its stops already mix that way ([`Self::mixes_as_inks`]).
     pub fn in_inks(&self, inks: impl Fn(&Color) -> [f32; 4]) -> Option<Gradient> {
         if self.mixes_as_inks() {
             return None;
         }
-        let mut g = self.as_classic_curve();
+        let black = self.with_black_midpoints();
+        let mut g = black.as_ref().unwrap_or(self).as_classic_curve();
         for s in &mut g.stops {
             let [c, m, y, k] = inks(&s.color);
             s.color = Color::cmyk(c, m, y, k);
@@ -783,7 +819,7 @@ impl Gradient {
         let mix = move |a: &Color, b: &Color, v| if a == b { *a } else { mix(a, b, v) };
         self.stops.iter().enumerate().flat_map(move |(i, s)| {
             let next = self.stops.get(i + 1);
-            let off_centre = (s.midpoint - 0.5).abs() > 1e-3;
+            let off_centre = s.has_moved_midpoint();
             // Classic: a stop at the midpoint, when it is off-centre.
             let classic = next.filter(|_| off_centre && self.method.is_classic()).map(|n| {
                 let t = s.half_mix_offset(n);
