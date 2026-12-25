@@ -857,6 +857,7 @@ impl Writer<'_> {
     /// short of, with the room there is for it now. `earlier` is what it fell short of before. The art
     /// that asked for the definition is written without it ([`Self::replaced_since`]).
     pub(super) fn shortfall(&mut self, c: Charges, earlier: Option<Shortfall>) -> Shortfall {
+        self.shortfalls += 1;
         self.replaced_since(c);
         let anchors = self.left_out_anchors - c.left_out_anchors;
         let objects = self.left_out - c.left_out - anchors;

@@ -18350,6 +18350,34 @@ fn a_shadowed_image_leaves_room_for_the_image_in_its_mask() {
     assert_eq!(n.extras().mask.as_ref().map(|m| images_under(&m.art).len()), Some(1), "{n:?}");
 }
 
+/// An image with a shadow keeps it when a second one, above it, loses its own for a copy of the image
+/// in its opacity mask: written once, the second one has room for its mask, and no image is missing.
+#[test]
+fn a_shadowed_image_written_again_with_its_mask_leaves_the_others_their_shadows() {
+    let copy = SPECKLED_WHOLE - 2;
+    let shadowed = |d: &mut Document| {
+        let mut n = speckled_photo(d);
+        n.appearance.effects = vec![drop_shadow()];
+        n
+    };
+    let mut doc = photo_doc(shadowed);
+    let n = shadowed(&mut doc);
+    let art = speckled_photo(&mut doc);
+    put(&mut doc, with_mask(n, art));
+    for (limit, fits) in [(5 * copy, true), (5 * copy - 1, false)] {
+        let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(limit));
+        let (out, back) = (export_ai_editing(&doc, &opts()), read_back(&doc));
+        writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+        let warnings = out.unwrap().warnings;
+        assert_eq!(warnings.iter().any(|w| w == writer::EFFECTS), !fits, "{limit}: {warnings:?}");
+        assert!(!warnings.iter().any(|w| w == writer::IMAGE_DATA), "{limit}: {warnings:?}");
+        let [below, above] = back.layers[0].children().unwrap().as_slice() else { panic!("{limit}: {:#?}", lines(&back)) };
+        let effects = (below.appearance.effects.len(), above.appearance.effects.len());
+        assert_eq!(effects, (1, usize::from(fits)), "{limit}: {below:?} {above:?}");
+        assert_eq!(above.extras().mask.as_ref().map(|m| images_under(&m.art).len()), Some(1), "{limit}: {above:?}");
+    }
+}
+
 /// A shadowed image whose second copy would leave no room for an image above it, another copy of it
 /// or a different image, is written without its shadow, and the image above it isn't left out.
 #[test]

@@ -638,10 +638,13 @@ fn export_held_inner(
         w.layer(layer);
     }
     w.mask_canvas_scale = 1.0;
+    // Each retry lets go of this pass's image data before it writes its own.
     if w.image_effects_cut() || w.image_effects_crowd() {
+        drop(w);
         return export_held_inner(source, o, max_objects, (keep_wraps, false), eps_page);
     }
     if w.wrapped_type_cut() {
+        drop(w);
         return export_held_inner(source, o, max_objects, (false, image_effects), eps_page);
     }
     // The symbols no instance uses too; their art adds definitions.
@@ -652,6 +655,7 @@ fn export_held_inner(
     let mut palette = String::new();
     w.palette(&mut palette);
     if w.image_effects_cut() || w.image_effects_crowd() || w.image_effects_crowd_panels() {
+        drop(w);
         return export_held_inner(source, o, max_objects, (keep_wraps, false), eps_page);
     }
     // Once every definition is written: their opacity masks' art keeps links too.

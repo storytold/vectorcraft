@@ -356,6 +356,8 @@ pub(super) struct Writer<'a> {
     image_effects_written: bool,
     /// An image was left out for the limit on image data.
     image_left_out: bool,
+    /// How many times a definition fell short of a limit ([`Self::shortfall`]).
+    shortfalls: usize,
     /// The objects of the pattern and symbol definitions written so far, which stay written when
     /// the art that first used them is not ([`Self::give_back`]).
     definition_objects: usize,
@@ -796,6 +798,7 @@ impl<'a> Writer<'a> {
             image_effects: true,
             image_effects_written: false,
             image_left_out: false,
+            shortfalls: 0,
             definition_objects: 0,
             definition_links: 0,
             definition_brushed: 0,

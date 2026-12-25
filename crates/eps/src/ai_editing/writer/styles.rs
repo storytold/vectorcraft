@@ -1582,6 +1582,7 @@ impl Writer<'_> {
             return Styling::NoRoom;
         }
         self.image_effects_written |= raster_effects_image(orig);
+        let (image_left_out, shortfalls) = (self.image_left_out, self.shortfalls);
         self.copies_left = copies_left;
         let start = self.body.len();
         let (state, gs, block_start, block_end) = (self.state, self.gs, self.block_start, self.block_end);
@@ -1715,6 +1716,7 @@ impl Writer<'_> {
         if cut {
             // What has no room when it is written without its style is counted then.
             self.replaced_since(charges);
+            self.image_effects_back(orig, charges, image_left_out, shortfalls);
             return Styling::Cut;
         }
         self.forget_left_out(charges);
@@ -1722,6 +1724,22 @@ impl Writer<'_> {
         self.warn(super::images::IMAGE_DATA);
         self.image_left_out = true;
         Styling::NoRoom
+    }
+
+    /// `orig`, cut short since `c` ([`Styling::Cut`]), is written again without its style. An image
+    /// without its effects needs less room, so nothing is missing yet: art and images left out since
+    /// then no longer count, and the warning about images goes. Not when a definition was written since,
+    /// which stays, or fell short, which may not be tried again. At `c`, `image_left_out` was whether an
+    /// image was left out, and `shortfalls` how often definitions fell short.
+    fn image_effects_back(&mut self, orig: &Node, c: super::Charges, image_left_out: bool, shortfalls: usize) {
+        if !raster_effects_image(orig) || self.definition_objects != c.kept_objects || self.shortfalls != shortfalls {
+            return;
+        }
+        self.forget_left_out(c);
+        if !image_left_out {
+            self.image_left_out = false;
+            self.warnings.retain(|w| w != super::images::IMAGE_DATA);
+        }
     }
 
     /// The text object of type written with an art style ([`texts::stub`]), and the warning
@@ -1764,8 +1782,9 @@ impl Writer<'_> {
     /// ([`Styling::Cut`]) leaves none behind, which may name a brush that isn't written.
     pub(in crate::ai_editing) fn art_styles(&self, s: &mut String) {
         let named = self.texts.named_styles();
-        // A group written without its style leaves nothing counted ([`Self::with_applied_style`]).
-        let limited = self.left_out > 0 || self.warnings.iter().any(|w| w == super::OBJECT_LIMIT);
+        // A group or an image with effects written without its style leaves nothing counted
+        // ([`Self::with_applied_style`], [`Self::styled_object`]).
+        let limited = self.left_out > 0 || self.image_effects_written || self.warnings.iter().any(|w| w == super::OBJECT_LIMIT);
         let used: Option<HashSet<&str>> = limited.then(|| {
             let lines = s.lines().chain(self.body.lines()).map(|l| l.trim_start_matches("%_"));
             lines.filter(|l| l.starts_with("1 (") && l.ends_with(") XW")).collect()
